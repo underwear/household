@@ -44,6 +44,8 @@ export class World {
   readonly incarnations = new Map<string, string>([["work/a", "inc-a-1"], ["work/b", "inc-b-1"], ["work/sw", "inc-sw-1"], ["home/c", "inc-c-1"]]);
   readonly stopped = new Set<string>();
   readonly held = new Set<string>();
+  /** Names the daemon's checks would not clear (a deletion of the name unfinished): no adoption for them. */
+  readonly uncleared = new Set<string>();
   readonly features = new Map<string, Record<string, boolean>>();
   timezone = "UTC";
   configured(): House[] {
@@ -112,11 +114,7 @@ export function cronKit(options: CronKitOptions = {}) {
     admit: (house, bot, message) => { admitted.push({ house, bot, message }); },
     timezone: () => world.timezone,
     incarnationOf: (house, bot) => world.incarnations.get(`${house}/${bot}`),
-    ensureIncarnation: (house, bot) => {
-      const key = `${house}/${bot}`;
-      if (!world.incarnations.has(key)) world.incarnations.set(key, `inc-${bot}-ensured`);
-      return world.incarnations.get(key);
-    },
+    cleared: (house, bot) => !world.uncleared.has(`${house}/${bot}`),
     now: () => clock.now,
   });
   const host = new PluginHost({

@@ -45,6 +45,8 @@ class World {
   readonly incarnations = new Map<string, string>([["work/sibling", "inc-sibling-1"], ["work/brother", "inc-brother-1"], ["work/sw-one", "inc-sw-1"], ["home/cousin", "inc-cousin-1"]]);
   readonly stopped = new Set<string>();
   readonly held = new Set<string>();
+  /** Names the daemon's checks would not clear (a deletion of the name unfinished): no adoption for them. */
+  readonly uncleared = new Set<string>();
   timezone = "Europe/Madrid";
   configured(): House[] {
     const houses = [...new Set(this.placed.map((each) => each.house))];
@@ -103,11 +105,7 @@ function setup(options: Setup) {
     admit: (house, bot, message) => { admitted.push({ house, bot, message }); },
     timezone: () => world.timezone,
     incarnationOf: (house, bot) => world.incarnations.get(`${house}/${bot}`),
-    ensureIncarnation: (house, bot) => {
-      const key = `${house}/${bot}`;
-      if (!world.incarnations.has(key)) world.incarnations.set(key, `inc-${bot}-ensured`);
-      return world.incarnations.get(key);
-    },
+    cleared: (house, bot) => !world.uncleared.has(`${house}/${bot}`),
   });
   const legacy: Record<string, LegacyGrant> = options.legacy ?? { tasks: { grants: ["bot-turns"], origins: ["cron"], adoptFrom: { table: "p_tasks__jobs", house: "house", bot: "pet", target: "target" } } };
   const host = new PluginHost({

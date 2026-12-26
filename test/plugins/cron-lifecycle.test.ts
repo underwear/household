@@ -272,3 +272,25 @@ test("a gate row (Opus minor 3): one name in two workspaces, a ghost with tasks 
   kit.tick(60_000);
   expect(kit.admitted.map((each) => `${each.house}/${each.bot}`)).toEqual([`${HOUSE}/a`]);
 });
+
+test("adoption only for a live incarnation whose name the daemon's checks cleared: none made there, none past an unfinished deletion (P5.4 re-review H4)", async () => {
+  const path = join(tempDir(), "household.db");
+  const first = cronKit({ path });
+  await first.start();
+  await create(first, "a", ONCE);
+  await create(first, "b", ONCE);
+  await first.host.stopAll();
+  first.store.close();
+  new Database(path).run("UPDATE cron_jobs SET target = NULL");
+  const kit = cronKit({ path });
+  kit.world.uncleared.add(`${HOUSE}/a`); // a deletion of the name still in force
+  kit.world.incarnations.delete(`${HOUSE}/b`); // no live identity yet (a name put back)
+  await kit.start();
+  expect(kit.lines.filter((line) => line.includes("are taken over"))).toEqual([]);
+  expect(kit.world.incarnations.has(`${HOUSE}/b`)).toBe(false);
+  // Cleared and given an identity by the daemon (its reload), the adoption pass takes them over.
+  kit.world.uncleared.clear();
+  kit.world.incarnations.set(`${HOUSE}/b`, "inc-b-2");
+  await kit.host.adoptTargetless();
+  expect(kit.lines.filter((line) => line.includes("are taken over")).length).toBe(2);
+});

@@ -1233,7 +1233,8 @@ export async function startDaemon(deps: DaemonDeps) {
     admit: (house, pet, message) => delivery.acceptScheduled(house, pet, message),
     timezone: () => timezoneNow(),
     incarnationOf: (house, pet) => records.incarnations.current(house, pet)?.id,
-    ensureIncarnation: (house, pet) => records.incarnations.ensure(house, pet, "bot")?.id,
+    // A deletion of the name unfinished, a helper or another's home under it: no adoption until the daemon's checks pass.
+    cleared: (house, pet) => nameInUse(house, pet) === undefined,
   }) : undefined;
   let subjects: StatusReport["subjects"] = [];
   const modelCatalog = new AgentModels({

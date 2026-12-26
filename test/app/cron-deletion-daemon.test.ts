@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 
+import { SqliteStore } from "../../src/infra/sqlite-store";
 import { waitFor } from "../helpers";
 import { CronStore as V0231CronStore } from "../fixtures/cron-upgrade/v0.23.1/cron-store";
 import { MessageStatusListeners as V0231Listeners } from "../fixtures/cron-upgrade/v0.23.1/message-status";
@@ -90,6 +91,43 @@ test("disable, delete, the name made again, downgrade, a task made there, upgrad
     expect(jobs.map((job) => [job.id, job.name])).toEqual([[made.id, "New one"]]);
     expect(String(jobs[0]!.target)).toMatch(/^tt_/);
   } finally {
+    await daemon.stop();
+  }
+}, 60_000);
+
+test("a deletion cut short before its records were cleared, the name put back, Scheduled tasks on at the next start: the deletion finishes first, the new bot inherits no task and no turn (P5.4 re-review H4)", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  // The fixture's task from before targets, overdue: what a new bot of the name would get if it took it over.
+  {
+    const db = new Database(fixtureDatabase(f.paths.stateDir));
+    db.run("UPDATE cron_jobs SET at = '2026-01-01T09:00:00.000Z'");
+    db.close();
+  }
+  await f.config.setPlugin("cron", { enabled: false });
+  let daemon = await f.start();
+  const cut = spyOn(SqliteStore.prototype, "forgetBot").mockImplementation(() => { throw new Error("power cut"); });
+  try {
+    await waitFor(() => f.lines.some((line) => line.includes("reconciled: ")), 10_000);
+    expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}?files=delete`))!.status).toBe(200);
+    // Its VM gone, its identity retired, the records' step failed: the deletion is still in force.
+    await waitFor(() => (JSON.parse(f.read((store) => store.get("deletions.v1")) ?? "[]") as { phase: string }[]).some((intent) => intent.phase === "purging"), 10_000);
+    expect(f.read((store) => store.incarnations.current(FIXTURE.house, FIXTURE.bot))).toBeUndefined();
+    await daemon.stop();
+    cut.mockRestore();
+    // The name put back while Household is stopped, Scheduled tasks turned on: then a start.
+    await f.config.addPet(FIXTURE.house, FIXTURE.bot, { title: "Sibling", agent: FAKE_HARNESS, key: "fake" });
+    await f.config.setPlugin("cron", { enabled: true });
+    const mark = f.lines.length;
+    daemon = await f.start();
+    await waitFor(() => deletionsDone(f), 10_000);
+    await waitFor(() => f.lines.slice(mark).some((line) => line.includes("reconciled: ")), 10_000);
+    await Bun.sleep(2000);
+    expect(f.lines.slice(mark).filter((line) => line.includes("are taken over"))).toEqual([]);
+    expect(rows(f, `SELECT id FROM cron_jobs WHERE pet = '${FIXTURE.bot}'`)).toEqual([]);
+    expect(rows(f, `SELECT id FROM messages WHERE origin = 'cron' AND pet = '${FIXTURE.bot}'`)).toEqual([]);
+  } finally {
+    cut.mockRestore();
     await daemon.stop();
   }
 }, 60_000);

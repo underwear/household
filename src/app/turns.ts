@@ -30,8 +30,12 @@ export interface TurnsDeps {
   timezone(): string;
   /** The bot's live incarnation. */
   incarnationOf(house: string, bot: string): string | undefined;
-  /** The bot's live incarnation, made now for a configured bot that has none (`IncarnationStore.ensure`). */
-  ensureIncarnation(house: string, bot: string): string | undefined;
+  /**
+   * Whether the bot's name is cleared of what a deletion, a helper or a home under its name could still hold (the
+   * daemon's checks before it makes or revives an identity: `nameInUse`). Adoption never runs for a name that is not:
+   * a deletion left unfinished must finish first (P5.4 re-review, H4).
+   */
+  cleared(house: string, bot: string): boolean;
   now?(): number;
 }
 
@@ -119,11 +123,14 @@ export class Turns {
 
   /**
    * A target for rows of `plugin`'s from before targets (`from`, Household's registry's): only for a configured bot with
-   * scheduled tasks that still has such rows (read, never written), at its current incarnation. Undefined otherwise.
+   * scheduled tasks that still has such rows (read, never written), at its live incarnation, its name cleared. Undefined
+   * otherwise.
    */
   adopt(plugin: string, from: AdoptFrom, house: string, bot: string): string | undefined {
     if (!this.hasTurns(house, bot) || !this.deps.targets.targetless(from, house, bot)) return undefined;
-    const incarnation = this.deps.ensureIncarnation(house, bot);
-    return incarnation === undefined ? undefined : this.issue(plugin, house, bot, incarnation);
+    // Only a live incarnation the daemon made or kept through its own checks, never one made here: a name without one
+    // (re-added while a deletion of it is unfinished, say) is taken over at a reload, once those checks passed (H4).
+    const incarnation = this.deps.incarnationOf(house, bot);
+    return incarnation === undefined || !this.deps.cleared(house, bot) ? undefined : this.issue(plugin, house, bot, incarnation);
   }
 }
