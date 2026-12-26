@@ -26,6 +26,8 @@ export class VaultService {
   readonly contexts: PluginContext[] = [];
   /** What each form it was handed held, in order (its secret field's value included: a test checks it was given once). */
   readonly submitted: Record<string, unknown>[] = [];
+  /** The signal each form's submit was handed, in order. */
+  readonly signals: AbortSignal[] = [];
   /** By `<workspace>/<account>`, the secret each account's form gave (what removing it must delete). */
   readonly kept = new Map<string, string>();
   /** Extra members of each account's view (a test's misbehaving plugin: a secret field shown back, say). */
@@ -80,8 +82,9 @@ export function vaultPlugin(service: VaultService, options: VaultOptions = {}): 
       service.contexts.push(ctx);
       const right: Record<string, unknown> = {
         id: "vault",
-        flows: { form: { submit: async (a: { house: string; fields: Record<string, unknown> }) => {
+        flows: { form: { submit: async (a: { house: string; fields: Record<string, unknown>; signal?: AbortSignal }) => {
           service.submitted.push({ ...a.fields });
+          if (a.signal) service.signals.push(a.signal);
           if (service.hold) await service.hold;
           if (service.failSubmit) throw service.failSubmit(a.fields);
           const name = String(a.fields.name);

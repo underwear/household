@@ -408,6 +408,8 @@ test("v4 (5): an add that outlives its deadline is told so (its signal), answere
   const adding = k.connect("work", { name: "acct-3", secret: SECRET }).catch((error: Error) => error);
   await Bun.sleep(40);
   expect(((await adding) as Error).message).toBe("Vault did not answer in time: the account may have been added or changed; look again (refresh) before trying again");
+  // Told at its deadline: its signal fired while it still runs (a submit checks it right before it commits).
+  expect(k.service.signals.map((signal) => signal.aborted)).toEqual([true]);
   // Past its deadline, still in the plugin: the workspace's next turn waits for it.
   let ran = false;
   const next = k.accounts.exclusive("work", async () => { ran = true; });
