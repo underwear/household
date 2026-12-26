@@ -49,6 +49,20 @@ test("connectors: each kind as the daemon lists it, with how it is connected and
   ]);
 });
 
+test("an account whose sign-in allows no changes says so beside an access that would allow them; read only says nothing more", async () => {
+  const slack: ConnectorSummary = { kind: "slack", label: "Slack", ready: true, connect: "flows", accounts: [
+    { id: "s1", account: "Team · me", bots: ["owl"], access: "auto", needsReconnect: false, signInReadOnly: true },
+    { id: "s2", account: "Team · you", bots: [], access: "disabled", needsReconnect: false, signInReadOnly: true },
+  ] };
+  const { paths, said } = await daemon({ "GET /api/houses/work/connectors": [[slack]] });
+  await runConnectors(paths, "connector", ["ls", "work"], {});
+  expect(said).toEqual([
+    "Slack (slack)  connect: house connector add work slack",
+    "  s1  Team · me  bots: owl  full access (its sign-in allows no changes: connect it again allowing changes)",
+    "  s2  Team · you  bots: -  read only",
+  ]);
+});
+
 test("a form's kind connects from the admin's form as JSON; a device code is shown and waited for; a sign-in page is the admin's", async () => {
   const { paths, calls, said, dir } = await daemon({
     "GET /api/houses/work/connectors": [KINDS],

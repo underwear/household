@@ -70,7 +70,7 @@ test("a connector whose update fails: the start and reloads succeed, the others 
   try {
     await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
     // Every other kind was told of the workspaces; Microsoft To Do failed alone.
-    expect(new Set(updated)).toEqual(new Set(["mail", "slack", "whatsapp"]));
+    expect(new Set(updated)).toEqual(new Set(["mail", "whatsapp"]));
     const reason = "its bots' access could not be updated, so none of its bots may use it";
     const report = (await status(f))!;
     expect(report.state).toBe("running");
@@ -98,7 +98,7 @@ test("a connector whose update fails: the start and reloads succeed, the others 
     // A reload while it still fails: it succeeds, the others updated again.
     updated.length = 0;
     await f.reload();
-    expect(new Set(updated)).toEqual(new Set(["mail", "slack", "whatsapp"]));
+    expect(new Set(updated)).toEqual(new Set(["mail", "whatsapp"]));
     expect((await status(f))!.degraded).toEqual([{ what: "connector Microsoft To Do", reason }]);
 
     // Working again: the next reload clears the mark, and its bot may use it.
@@ -166,7 +166,7 @@ test("a connector whose tools cannot be made: the others' tools are listed, its 
     await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
     const names = await toolNames(f);
     expect(ofKind(names, "microsoft")).toEqual([]);
-    expect(ofKind(names, "slack").length).toBeGreaterThan(0);
+    expect(ofKind(names, "mail").length).toBeGreaterThan(0);
     expect(names).toContain("reply");
     expect((await status(f))!.degraded).toEqual([{ what: "connector Microsoft To Do's tools", reason: "its tools could not be made, so bots don't get them" }]);
     const summaries = (await f.api("GET", `/api/houses/${FIXTURE.house}/connectors`))!.body as ConnectorSummary[];

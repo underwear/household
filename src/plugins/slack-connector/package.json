@@ -1,0 +1,19 @@
+{
+  "name": "household-plugin-slack-connector",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "household": {
+    "id": "slack-connector",
+    "label": "Slack connector",
+    "description": "Slack for the bots you choose: they search and read conversations as you (and post, with your OK), each Slack user signed in through Household's Slack app or with a user token of your own, with its own bots and access (read only, ask me first, full access). Not a chat channel: that is the Slack plugin.",
+    "defaultEnabled": true,
+    "entry": { "daemon": "./daemon.ts" },
+    "grants": ["connector", "outbound", "storage"],
+    "outbound": { "hosts": ["slack.com", "files.slack.com", "files-origin.slack.com", "downloads.slack-edge.com"] },
+    "connect": { "browserHosts": ["slack.com"], "pasteRedirects": ["https://agents-household.dev/slack/callback/"] },
+    "hostEnv": ["HOUSEHOLD_SLACK_CLIENT_ID"],
+    "provides": { "connectors": ["slack"] }
+  }
+}

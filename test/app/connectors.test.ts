@@ -27,13 +27,13 @@ function options(withWhatsApp: boolean): ConnectorOptions {
 test("the registry yields every kind of connector once, in the order a reload tells them, and lists them in the admin's order", () => {
   const connectors = buildConnectors(options(true));
   try {
-    expect(connectors.map((each) => each.provider)).toEqual(["microsoft", "mail", "slack", "whatsapp"]);
-    expect(new Set(connectors.map((each) => each.provider)).size).toBe(4);
-    expect(listed(connectors).map((each) => each.provider)).toEqual(["slack", "microsoft", "mail", "whatsapp"]);
+    expect(connectors.map((each) => each.provider)).toEqual(["microsoft", "mail", "whatsapp"]);
+    expect(new Set(connectors.map((each) => each.provider)).size).toBe(3);
+    expect(listed(connectors).map((each) => each.provider)).toEqual(["microsoft", "mail", "whatsapp"]);
     // Each answers for itself: summaries for `/connectors`, tools of its own, no accounts for a bot bound to none.
     const house: House = { name: "home", pets: [{ name: "alice" }], channels: [], people: { owners: [] }, network: { kind: "allowlist", allow: [] } };
     for (const connector of connectors) connector.setHouses([house]);
-    expect(listed(connectors).map((each) => each.routes.summary?.("home").kind)).toEqual(["slack", "microsoft", "mail", "whatsapp"]);
+    expect(listed(connectors).map((each) => each.routes.summary?.("home").kind)).toEqual(["microsoft", "mail", "whatsapp"]);
     for (const connector of connectors) {
       expect(connector.tools().length).toBeGreaterThan(0);
       expect(connector.accounts({ house: "home", pet: "alice" })).toEqual([]);
@@ -41,14 +41,14 @@ test("the registry yields every kind of connector once, in the order a reload te
     }
     // A bot's tool list has the kinds' tools in their own order.
     const kinds = connectorToolProviders(connectors).flatMap((provider) => provider.tools()).map((tool) => /^household_connectors_([a-z]+)_/.exec(tool.name)?.[1]);
-    expect([...new Set(kinds)]).toEqual(["mail", "whatsapp", "microsoft", "slack"]);
+    expect([...new Set(kinds)]).toEqual(["mail", "whatsapp", "microsoft"]);
   } finally { for (const connector of connectors) connector.stop(); }
 });
 
 test("without WhatsApp's store, WhatsApp is not offered", () => {
   const connectors = buildConnectors(options(false));
   try {
-    expect(connectors.map((each) => each.provider)).toEqual(["microsoft", "mail", "slack"]);
+    expect(connectors.map((each) => each.provider)).toEqual(["microsoft", "mail"]);
   } finally { for (const connector of connectors) connector.stop(); }
 });
 
@@ -169,7 +169,6 @@ test("each connector's tools are a provider of their own, in a bot's tool list's
   try {
     expect(connectorToolProviders(connectors).map((provider) => [provider.id, provider.label])).toEqual([
       ["connectors/mail", "connector Email's tools"], ["connectors/whatsapp", "connector WhatsApp's tools"], ["connectors/microsoft", "connector Microsoft To Do's tools"],
-      ["connectors/slack", "connector Slack's tools"],
     ]);
   } finally { for (const connector of connectors) connector.stop(); }
 });
@@ -270,7 +269,7 @@ test("a connector's own approvals' fresh cards and closing lines reach it while 
 });
 
 test("disconnecting any kind's connection cancels what waits for approval on it (a change, an email), saying which connector; another connection's change waits on", async () => {
-  // Slack's disconnect revokes its token at Slack, best effort: answered here, never sent anywhere.
+  // A disconnect that revokes at its provider, best effort, is answered here: never sent anywhere.
   const fetched = spyOn(globalThis, "fetch").mockImplementation((async () => Response.json({ ok: true })) as unknown as typeof fetch);
   const base = options(true);
   const store = base.store as SqliteStore;
@@ -322,10 +321,10 @@ test("the start's check of a change from before: its connection gone cancels it,
   const connectors = buildConnectors({ ...base, health });
   try {
     for (const connector of connectors) connector.setHouses([HOUSE]);
-    base.store.set("house.connectors.slack.v1", JSON.stringify([{ id: "slack-1", house: "home", pets: ["alice"] }]));
-    const record = (connection: string) => ({ provider: "connector:slack", house: "home", connection, keyNamespace: "writes" as const });
-    expect(connectionGone(connectors, record("slack-1"))).toBeUndefined();
-    expect(connectionGone(connectors, record("slack-2"))).toBe("its Slack account was disconnected, so this change was cancelled; nothing was done.");
+    base.store.set("house.connectors.microsoft.v1", JSON.stringify([{ ...V021_ENTRIES.microsoft, id: "microsoft-1", house: "home" }]));
+    const record = (connection: string) => ({ provider: "connector:microsoft", house: "home", connection, keyNamespace: "writes" as const });
+    expect(connectionGone(connectors, record("microsoft-1"))).toBeUndefined();
+    expect(connectionGone(connectors, record("microsoft-2"))).toBe("its Microsoft To Do account was disconnected, so this change was cancelled; nothing was done.");
     expect(connectionGone(connectors, { provider: "connector:whatsapp", house: "home", connection: "x", keyNamespace: "writes" })).toBeUndefined();
     // An email: said as one, its connector in a sentence's words.
     expect(connectionGone(connectors, { provider: "connector:mail", house: "home", connection: "mail-9", keyNamespace: "smtp" })).toBe("its email account was disconnected, so this email was cancelled; nothing was sent.");
@@ -334,8 +333,8 @@ test("the start's check of a change from before: its connection gone cancels it,
     // (Google is a plugin's kind: its connector, as core's frame makes it, sure the connection is gone.)
     const google = { provider: "google", label: "Google", connected: (_house: string, id: string) => id === "google-1" } as unknown as Connector;
     expect(connectionGone([...connectors, google], { provider: "connector:google", house: "home", connection: "google-2", keyNamespace: "writes", basis: gmail })).toBe("its Google account was disconnected, so this email was cancelled; nothing was sent.");
-    health.degrade(connectorKey("slack"), "connector Slack", "it could not be started");
-    expect(connectionGone(connectors, record("slack-2"))).toBeUndefined();
+    health.degrade(connectorKey("microsoft"), "connector Microsoft To Do", "it could not be started");
+    expect(connectionGone(connectors, record("microsoft-2"))).toBeUndefined();
   } finally { for (const connector of connectors) connector.stop(); }
 });
 
@@ -350,7 +349,7 @@ test("the one access route: every kind takes its own edit through it; a narrowin
     for (const connector of all) connector.setHouses([HOUSE]);
     for (const connector of all) await expect([connector.provider, await access(all, connector.provider, "nope", { pets: [] }).catch((error: Error) => error.message)]).toEqual([connector.provider, expect.stringMatching(/connection not found/i)]);
     expect(await access(all, "elsewhere", "x", { pets: [] })).toMatchObject({ status: 404 });
-    expect(await access(all, "slack", "x", { pets: "alice" }).catch((error: Error) => error.message)).toBe("bots must be a list of this workspace's bot names");
+    expect(await access(all, "microsoft", "x", { pets: "alice" }).catch((error: Error) => error.message)).toBe("bots must be a list of this workspace's bot names");
   } finally { for (const connector of all) connector.stop(); }
   // A Microsoft To Do connection bound to alice with full access, its work under way; then narrowed through the route.
   store.set("house.connectors.microsoft.v1", JSON.stringify([{ ...V021_ENTRIES.microsoft, id: "g1", house: "home", ...failClosedBinding(LEGACY_CONNECTOR_LISTS.get("microsoft")!) }]));

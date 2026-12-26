@@ -4,13 +4,15 @@ import { googleOperations, GOOGLE_PROVIDER } from "../../src/plugins/google/oper
 import { pluginLib } from "../../src/app/plugin-host";
 import { microsoftRequest, MICROSOFT_APPROVAL_OPERATIONS, MICROSOFT_OPERATIONS } from "../../src/infra/microsoft/operations";
 import { MAIL_APPROVAL_OPERATIONS } from "../../src/infra/mail/operations";
-import { SLACK_APPROVAL_OPERATIONS, SLACK_PROVIDER } from "../../src/infra/slack/operations";
+import { slackOperations, SLACK_PROVIDER } from "../../src/plugins/slack-connector/operations.ts";
 import { WHATSAPP_APPROVAL_OPERATIONS } from "../../src/infra/whatsapp/operations";
-import { slackUpload, type SlackUploadWire } from "../../src/infra/slack/files";
-import type { SlackFetch } from "../../src/infra/slack/client";
+import { slackUpload, type SlackUploadWire } from "../../src/plugins/slack-connector/files.ts";
+import type { SlackFetch } from "../../src/plugins/slack-connector/client.ts";
 
 /** Google's operations as its plugin makes them (with the zod and errors Household hands it). */
 export const { googleRequest, GOOGLE_APPROVAL_OPERATIONS, GOOGLE_OPERATIONS } = googleOperations(pluginLib());
+/** The Slack connector's operations as its plugin makes them (the same code moved, src/plugins/slack-connector). */
+export const { SLACK_APPROVAL_OPERATIONS, SLACK_OPERATIONS } = slackOperations(pluginLib());
 
 /** Arguments for every Google operation: the bare minimum, and one with every field its request is built from. */
 export const GOOGLE_SAMPLES: Record<keyof typeof GOOGLE_OPERATIONS, Record<string, unknown>[]> = {
@@ -171,7 +173,8 @@ export const APPROVAL_SAMPLES: Record<string, { content: unknown; blobs: Approva
 async function sentUpload(request: SlackUploadWire, bytes: Uint8Array): Promise<unknown[]> {
   const sent: unknown[] = [];
   const fetcher: SlackFetch = async (url, init = {}) => {
-    const body = init.body instanceof Blob ? await init.body.text() : init.body;
+    // Its bytes as text (sent as bytes now, through `ctx.net`; as a Blob before): what is pinned is what went.
+    const body = init.body instanceof Blob ? await init.body.text() : init.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : init.body;
     sent.push({ url: String(url), method: init.method, headers: init.headers, body });
     return String(url).endsWith("files.getUploadURLExternal") ? Response.json({ ok: true, file_id: "F123", upload_url: "https://files.slack.com/upload/v1/sample" }) : String(url).startsWith("https://files.slack.com/") ? new Response("OK") : Response.json({ ok: true });
   };
