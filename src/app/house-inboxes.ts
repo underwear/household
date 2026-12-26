@@ -114,6 +114,37 @@ export class HouseInboxes {
   pausedReason(house: string): string | undefined {
     return this.houses.some(h => h.name === house) ? undefined : this.pausedHouses.get(house)?.reason;
   }
+  /** The running workspaces as the last completed reload applied them (`applied`): what a deletion is judged against. */
+  private appliedHouses?: House[];
+  /**
+   * A completed reload's running workspaces (`setHouses` too): each inbox it no longer has, in a workspace it still
+   * runs, is retired now (its deletion applied), and what anything kept for it meanwhile goes with it: its poll state
+   * (a check the old running inbox made after the owner removed it, before this reload, included) and its
+   * destination's record. A new inbox of that id then starts clean.
+   */
+  applied(houses: House[]): void {
+    const before = this.appliedHouses;
+    this.appliedHouses = houses;
+    this.setHouses(houses);
+    if (!before) return;
+    for (const house of houses) {
+      const old = before.find((each) => each.name === house.name);
+      for (const inbox of old?.inboxes ?? []) {
+        if ((house.inboxes ?? []).some((each) => each.name === inbox.name)) continue;
+        void this.retire(house.name, inbox.name);
+      }
+    }
+  }
+  /** Inbox `name` retired: its check under way stopped, then its poll state and destination record removed (none recreated since). */
+  private async retire(house: string, name: string): Promise<void> {
+    const key = stateKey(house, name);
+    this.active.get(key)?.abort();
+    await this.finished.get(key)?.catch(() => undefined);
+    // Made again meanwhile (an inbox of that id in what runs now): its state is its own.
+    if (this.houses.find((each) => each.name === house)?.inboxes?.some((each) => each.name === name)) return;
+    this.store.delete(key);
+    this.seam.retired(house, name);
+  }
   setHouses(houses: House[]) {
     this.houses = houses;
     // Bound to who they are now. A bot held back (its name's earlier deletion still under way) has no incarnation yet:

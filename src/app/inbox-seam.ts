@@ -114,6 +114,11 @@ export class InboxSeam {
     this.subscribed = new Map(houses.flatMap((house) => (house.inboxes ?? []).flatMap((inbox) => inbox.pets.map((pet) => [`${house.name}/${pet}`, this.deps.incarnations?.of(house.name, pet)] as const))));
   }
 
+  /** An inbox retired (its deletion applied): its destination's record goes too. */
+  retired(house: string, name: string): void {
+    try { this.deps.destinations?.forget(house, name); } catch { /* removed at its next save, or void by the match rule */ }
+  }
+
   /** The provider of `kind` now: core's for its kinds; an active plugin's for its own. */
   provider(kind: string): SourceProvider | undefined {
     return this.deps.core.get(kind) ?? this.deps.plugins?.().get(kind);

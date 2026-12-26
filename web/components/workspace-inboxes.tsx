@@ -193,8 +193,10 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
                           confirmLabel: "Remove inbox",
                           danger: true,
                           onConfirm: async () => {
-                            await written(api.removeInbox(house.name, inbox.name));
+                            // Still applying, said (it may be checked once more until then), never dropped.
+                            const warning = await written(api.removeInbox(house.name, inbox.name));
                             await refresh();
+                            if (warning) notify(warning, true);
                           },
                         })
                       }

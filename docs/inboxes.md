@@ -28,7 +28,7 @@ Each bot in the inbox's channel is **Receives** or **Silent**, and the inbox can
 
 With posting on, everyone in the channel sees each event, guests included: keep it off for mail and anything private.
 
-On its first check an inbox skips what is already there, unless you ask for the newest 50; the rest of the archive never comes. After that each check brings what is new, at most 50 at a time, oldest first. A bot taken off an inbox, or an inbox paused or removed, gets nothing more of it, not even what was already waiting for it; an inbox with no bots still posts in its channel until you pause it.
+On its first check an inbox skips what is already there, unless you ask for the newest 50; the rest of the archive never comes. After that each check brings what is new, at most 50 at a time, oldest first. Once Household has applied it (usually within seconds), a bot taken off an inbox, or an inbox paused or removed, gets nothing more of it, and its events already queued in the bot's mailbox are dropped; an inbox with no bots still posts in its channel until you pause it.
 
 ## Where an inbox may reach
 
@@ -43,7 +43,7 @@ An inbox reaches its address as it was when you saved it. Household checks the a
 
 So a name that later starts pointing somewhere else can't turn an inbox against your router, a service on this computer or your bots: Household refuses a name that now points from the internet into your network, and a local name that moved to another address. If a local service really moved, save the inbox again: Household checks the new address and shows it.
 
-Pausing an inbox always works, even while its address is down or its name doesn't resolve: it changes nothing else. A pause takes effect once Household has applied it, usually within seconds; from then on nothing is checked or delivered, and its events still waiting for a bot are dropped. Resuming it checks its address again, as saving does.
+Pausing an inbox always works, even while its address is down or its name doesn't resolve: it changes nothing else. A pause takes effect once Household has applied it, usually within seconds; from then on nothing is checked or delivered, and its events already queued in a bot's mailbox are dropped. An event the inbox had taken in but not yet handed to a bot stays with the inbox, and is delivered once it is resumed. Resuming it checks its address again, as saving does.
 
 Some addresses are never reached, whatever you type: Household's own ports, your bots' VMs, cloud-metadata addresses, and a name that points both to the internet and to your network. Saving such an inbox is refused with the reason. A check never follows a redirect.
 

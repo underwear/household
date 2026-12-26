@@ -2925,7 +2925,8 @@ export async function startDaemon(deps: DaemonDeps) {
       const ready = [...await announceStarted(started.filter(still)), ...await pets.awaitReady(resuming)];
       // Complete: nothing of this reload is awaited from here. Its inboxes run as configured, a recovered workspace's
       // too, and what its config no longer has for a bot is withdrawn, before anything is flushed to them (`resume`).
-      houseInboxes.setHouses(running(houses));
+      // Applied: the inboxes it no longer has retired, with what was kept for them meanwhile (`HouseInboxes.applied`).
+      houseInboxes.applied(running(houses));
       houseInboxes.setPaused(pausedInboxes(holding));
       withdrawInboxEvents(running(houses));
       // Their owner destinations, each one no record stands for classified as if saved now (§3.6: at the upgrade, after a

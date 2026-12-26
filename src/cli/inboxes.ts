@@ -92,8 +92,8 @@ export async function runInboxes(paths: Paths, command: string | undefined, args
     return true;
   }
   if (verb === "rm" && house && id && args.length === 3) {
-    await api<WriteView>(paths, "DELETE", `${inboxes(house)}/${enc(id)}`);
-    say(`inbox ${id} removed from workspace '${house}'; its history stays`);
+    const answer = await api<WriteView>(paths, "DELETE", `${inboxes(house)}/${enc(id)}`);
+    say(`inbox ${id} removed from workspace '${house}'; its history stays${answer.applying ? " (saved; Household is still applying it: it may be checked once more until then; house status shows when it is done)" : ""}`);
     return true;
   }
   if (verb === "run" && house && id && args.length === 3) {

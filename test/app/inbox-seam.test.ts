@@ -403,3 +403,28 @@ test("a draft's test: a mailbox at one of Household's ports refused before its h
   await Bun.sleep(300);
   expect(hooks).toBe(0);
 });
+
+test("a check the old running inbox makes between its removal's answer and its reload leaves nothing to an inbox made again under its id (GPT re-check 5)", async () => {
+  const store = new SqliteStore(":memory:");
+  let now = 1_000_000;
+  let polls = 0;
+  const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], source: { kind: "rss", url: "https://feeds.example.com/rss" } });
+  const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => { polls++; throw new InboxPollError("Source returned HTTP 503"); }, () => now, undefined, KEY);
+  service.applied([work([feed])]);
+  // Removed (the route's edit drops its state), its reload pending: the running config still has it, and a tick checks it.
+  await service.edit("work", "feed", async () => {}, true);
+  service.tick();
+  await Bun.sleep(20);
+  expect(polls).toBe(1);
+  expect(JSON.parse(store.get("house.inboxes.v1.work/feed")!)).toMatchObject({ failures: 1, error: "Source returned HTTP 503" });
+  // The reload applies the removal: what that check kept goes with the old inbox.
+  service.applied([work([])]);
+  await Bun.sleep(20);
+  expect(store.get("house.inboxes.v1.work/feed")).toBeUndefined();
+  // Made again under its id: it starts clean, checked at once.
+  service.applied([work([feed])]);
+  const status = service.list("work")[0]!.status;
+  expect([status.failures, status.error, status.nextCheck, status.initialized]).toEqual([0, undefined, 0, false]);
+  now += 1;
+  await service.stop();
+});
