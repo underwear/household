@@ -630,6 +630,17 @@ The flow of a message:
 3. `Delivery` (`app/delivery.ts`) queues it per bot (persisted in SQLite), batches consecutive messages from one person
    and place into one prompt, fetches attachments into the bot's `~/.household/inbox`, and never pastes while a
    dialog is open.
+   A message origin whose plugin is off or failed (`LegacyGrant.origins`: `cron`, `inbox`) is **held** as a mask
+   (p5-design.md §3.4): `Delivery.holdOrigin` adds it to its held set and to every mailbox's `PetInbox` (a mailbox
+   made later takes the set before it restores its queue). Held messages stay queued and stored as `received`;
+   `PetInbox.next` picks the first message, the batch and the inbox digest from unheld ones only, `deliverable` (not
+   `size`) decides a retry, and the flush re-checks the mask after its awaits (`masks`). Withdrawal, restarts,
+   `recoverInbox` and `restore` work on held messages unchanged. `releaseOrigin` clears the mask, marks inbox
+   catch-up (one digest per place) and flushes; no store read. The plugin host holds an origin at disable step 2 and
+   at a failure, releases it once the plugin is on (after its drain, before it registers), and at the start holds
+   every registry origin before `activateAll` (`holdOwnedOrigins`). Withdrawing queued inbox events stays an owner's
+   decision: `inboxStillFor` reads the switch through core's own reader (`inboxesSwitch`), whether the plugin is on
+   or not.
 4. The bot answers with MCP tools (`reply`, `react`, `history`, …). With no channel named it answers where it was last
    asked; it can only name channels it is placed in.
 
