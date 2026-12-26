@@ -3,7 +3,7 @@ import { pluginSection, validateManifest, type ManifestHarness, type PluginManif
 import type { Described, DescribedHarness, DescribedKind, HouseholdPlugin } from "../core/plugin";
 import type { HarnessFacts } from "../core/agent";
 import { declaredKeyEnv, describedHarnessProblem } from "../core/harness-contract";
-import { knownAgents, knownCredentialSources, type HarnessMap, type InstalledHarness } from "./agents";
+import { byHarnessName, knownAgents, knownCredentialSources, type HarnessMap, type InstalledHarness } from "./agents";
 import { liveMap } from "./kinds";
 import { harnessFacts } from "./plugin-harnesses";
 import { channelName, channelSecrets, type ChannelKinds } from "../core/channels";
@@ -197,7 +197,7 @@ export function describedHarnesses(read: readonly BundledRead[], bundled: readon
     const broken = failed.has(harness.plugin) || plugin?.failed === true;
     return { ...harness, on: !broken && plugin?.on === true && facts.has(harness.name), ...(broken ? { failed: true, ...(problem ? { problem } : {}) } : {}) };
   });
-  return Object.assign(facts, { installed: () => installed });
+  return Object.assign(byHarnessName(facts), { installed: () => installed });
 }
 
 /**

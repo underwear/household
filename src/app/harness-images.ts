@@ -1,6 +1,7 @@
 import { realpathSync } from "node:fs";
 import { join, sep } from "node:path";
 import { pluginSection, type ManifestHarness, type PluginManifest } from "../core/plugin-manifest";
+import { COMPILED } from "../infra/release";
 import type { BundledPlugin } from "./plugins";
 
 /*
@@ -10,8 +11,11 @@ import type { BundledPlugin } from "./plugins";
  * a bot of that harness share one image.
  */
 
-/** A harness's image as core boots it: its name (the image's tag and cache key), its build context, and its user's home. */
-export interface UtilityImage { name: string; context: string; home: string }
+/**
+ * A harness's image as core boots it: its name (the image's tag and cache key), its build context (none in a release:
+ * pinned by its lock, by name), and its user's home.
+ */
+export interface UtilityImage { name: string; context?: string; home: string }
 
 /** The image a harness runs from, by its name (`household-agent-<harness>`): what the image lock pins. */
 export const harnessImageName = (harness: string) => `household-agent-${harness}`;
@@ -44,9 +48,25 @@ function bundledHarness(name: string, bundled: readonly BundledPlugin[], manifes
 }
 
 /**
+ * Where bundled harness `name`'s image comes from, whatever its plugin's state (on, off, failed, replaced by an
+ * override, which runs on the bundled image anyway): in a release (`compiled`), lock first: its plugins have no folder,
+ * and the image is the lock's, by its name (`household-agent-<name>`), with no context (`{}`); in a checkout, its folder's
+ * `image.context` (`bundledHarnessImage`). Why not, in the owner's words. The plugin host's harness and the sign-in
+ * VMs of a source both take it from here.
+ */
+export function harnessImageOf(name: string, bundled: readonly BundledPlugin[], manifestOf: ManifestOf, id?: string, compiled = COMPILED): { context?: string } | { problem: string } {
+  const found = bundledHarness(name, bundled, manifestOf, id);
+  if (!found?.harness.image || !("context" in found.harness.image)) return { problem: `its harness ${name} has no image folder Household knows` };
+  // A release builds nothing: its harness images are pinned by its lock, whatever folder a plugin might name.
+  if (compiled) return {};
+  const context = bundledHarnessImage(name, bundled, manifestOf, id);
+  return typeof context === "string" ? { context } : context;
+}
+
+/**
  * The build context of bundled harness `name`'s image: the folder of the bundled plugin whose manifest provides it and
  * its `image.context`, contained by realpath; whatever that plugin's state (on, off, failed, replaced by an override,
- * which runs on the bundled image anyway). Why not, in the owner's words. `PluginHost`'s image folder is this one.
+ * which runs on the bundled image anyway). Why not, in the owner's words. A checkout's (`harnessImageOf`).
  */
 export function bundledHarnessImage(name: string, bundled: readonly BundledPlugin[], manifestOf: ManifestOf, id?: string): string | { problem: string } {
   const found = bundledHarness(name, bundled, manifestOf, id);
@@ -75,13 +95,13 @@ export function pluginWantedOn(sections: Readonly<Record<string, unknown>> | und
 }
 
 /**
- * Every harness's image (`house images`, `house doctor`): core's adapters', then every bundled plugin's harness from its
- * manifest, on or off, by name (the lock pins them all, and sign-in VMs use one: p6-design.md A.2.6). `on`: whether the
- * config has a plugin on; one off is marked "(plugin off)". A plugin whose folder Household doesn't know has no context
+ * Every harness's image (`house images`, `house doctor`): core's adapters' and every bundled plugin's harness from its
+ * manifest, on or off, in the order of their names (the lock pins them all, and sign-in VMs use one: p6-design.md
+ * A.2.6). `on`: whether the config has a plugin on; one off is marked "(plugin off)". A plugin whose folder Household doesn't know has no context
  * (a release's images are pinned by name: `imageSources` says "no image context" where it would build).
  */
-export function harnessImages(core: Iterable<{ name: string; imageContext: string }>, bundled: readonly BundledPlugin[], manifestOf: ManifestOf, on: (plugin: string) => boolean = () => true): HarnessImage[] {
-  const out: HarnessImage[] = [...core].map((agent) => ({ harness: agent.name, image: harnessImageName(agent.name), context: agent.imageContext }));
+export function harnessImages(core: Iterable<{ name: string; imageContext?: string | undefined }>, bundled: readonly BundledPlugin[], manifestOf: ManifestOf, on: (plugin: string) => boolean = () => true): HarnessImage[] {
+  const out: HarnessImage[] = [...core].map((agent) => ({ harness: agent.name, image: harnessImageName(agent.name), ...(agent.imageContext === undefined ? {} : { context: agent.imageContext }) }));
   for (const plugin of bundled) {
     const manifest = manifestOf(plugin);
     for (const harness of manifest?.provides.harnesses ?? []) {
@@ -94,5 +114,5 @@ export function harnessImages(core: Iterable<{ name: string; imageContext: strin
       out.push({ harness: on(manifest!.id) ? harness.name : `${harness.name} (plugin off)`, image: harnessImageName(harness.name), ...(context === undefined ? {} : { context }) });
     }
   }
-  return out;
+  return out.sort((a, b) => (a.image < b.image ? -1 : a.image > b.image ? 1 : 0));
 }

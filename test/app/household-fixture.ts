@@ -38,7 +38,9 @@ export function fakeHarness(name = FAKE_HARNESS): AgentAdapter {
     models: ["small"],
     defaultModel: "small",
     providers: ["anthropic"],
-    keys: [{ provider: "anthropic", kind: "API key", match: { prefix: "" }, env: { FAKE_KEY: "fake-key-placeholder" }, wire: [] }],
+    // A key that starts as an Anthropic one, as the fixture's does (a kind matching every value would make every plugin's
+    // fixed literal look like a key: the Claude Code plugin's scopes, say).
+    keys: [{ provider: "anthropic", kind: "API key", match: { prefix: "sk-" }, env: { FAKE_KEY: "fake-key-placeholder" }, wire: [] }],
     keyProblem: "not a key",
     credentialHeaders: [],
     isReady: async (exec) => {

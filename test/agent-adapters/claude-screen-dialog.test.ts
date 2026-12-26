@@ -1,14 +1,15 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { chooseOnScreen, claudeCodeTmux } from "../../src/plugins/claude-code/daemon";
+import { chooseOnScreen } from "../../src/plugins/claude-code/daemon";
+import { claudeCodeTmux } from "../plugins/claude-code-kit";
 import type { Exec, ScreenDialog } from "../../src/core/agent";
 import { sameAsked, sameScreenDialog, screenDialogComplete, screenDialogOf, unnumberedKeys } from "../../src/plugins/claude-code/screen-dialog";
 
 const screen = (name: string) => readFileSync(join(import.meta.dir, "screens", `${name}.txt`), "utf8");
 const plainOf = (raw: string) => raw.replace(/\x1b\[[0-9;]*m/g, "");
 /** The adapter's choice with short waits: settled over 20 ms, looks 1 ms apart (the adapter's own is tried once below). */
-const chooseFast = (exec: Exec, dialog: ScreenDialog, key: string) => chooseOnScreen(exec, dialog, key, { settleMs: 20, lookMs: 1 });
+const chooseFast = (exec: Exec, dialog: ScreenDialog, key: string) => chooseOnScreen(exec, dialog, key, { settleMs: 20, lookMs: 1, sleep: Bun.sleep });
 
 type Pane = { shown: string; mode: string; keys: string[][]; frames: (string | undefined)[]; view?: () => string; failKeys?: boolean };
 /**
@@ -196,12 +197,12 @@ test("a key goes to a dialog only once it is drawn the same twice: Claude, which
   const menu = trustMenu(plain);
   const restless = fakePane(plain);
   restless.pane.view = () => (++frame % 2 ? menu.no : menu.yes);
-  expect(await chooseOnScreen(restless.exec, trust, "decline", { settleMs: 1, lookMs: 1 })).toBe("not-pressed");
+  expect(await chooseOnScreen(restless.exec, trust, "decline", { settleMs: 1, lookMs: 1, sleep: Bun.sleep })).toBe("not-pressed");
   expect(restless.pane.keys).toEqual([]);
   // Nor one that cannot be read at all.
   const unread = fakePane(plain);
   unread.pane.frames.push(...Array<undefined>(20).fill(undefined));
-  expect(await chooseOnScreen(unread.exec, trust, "decline", { settleMs: 1, lookMs: 1 })).toBe("not-pressed");
+  expect(await chooseOnScreen(unread.exec, trust, "decline", { settleMs: 1, lookMs: 1, sleep: Bun.sleep })).toBe("not-pressed");
   expect(unread.pane.keys).toEqual([]);
 });
 
@@ -366,14 +367,14 @@ test("a hold that lands while the screen is read sends no key: the guard is aske
   const { pane, exec } = fakePane(screen("perm"));
   let looks = 0;
   pane.view = () => { looks++; return screen("perm"); };
-  expect(await chooseOnScreen(exec, perm, "1", { settleMs: 1, lookMs: 1 }, () => looks < 3)).toBe("fenced");
+  expect(await chooseOnScreen(exec, perm, "1", { settleMs: 1, lookMs: 1, sleep: Bun.sleep }, () => looks < 3)).toBe("fenced");
   expect(pane.keys).toEqual([]);
   // The trust menu: the arrow went, then the hold: no Enter.
   const raw = screen("first-run-trust-2.1.323");
   const trust = screenDialogOf(plainOf(raw))!;
   const menu = trustMenu(plainOf(raw));
   const moving = fakePane(menu.no, trustReact(menu));
-  expect(await chooseOnScreen(moving.exec, trust, "trust", { settleMs: 1, lookMs: 1 }, () => moving.pane.keys.length === 0)).toBe("fenced");
+  expect(await chooseOnScreen(moving.exec, trust, "trust", { settleMs: 1, lookMs: 1, sleep: Bun.sleep }, () => moving.pane.keys.length === 0)).toBe("fenced");
   expect(moving.pane.keys).toEqual([["Down"]]);
   // Held while the runtime readies the key's command (after the adapter's own check): the runtime's guard, asked
   // right before it spawns the command, sends nothing, and the choice is fenced.
@@ -383,9 +384,9 @@ test("a hold that lands while the screen is read sends no key: the guard is aske
     if (argv[1] === "send-keys") { readying = true; if (guard && !guard()) return { ok: false, output: "", fenced: true }; }
     return late.exec(argv, stdin);
   };
-  expect(await chooseOnScreen(runtime, perm, "1", { settleMs: 1, lookMs: 1 }, () => !readying)).toBe("fenced");
+  expect(await chooseOnScreen(runtime, perm, "1", { settleMs: 1, lookMs: 1, sleep: Bun.sleep }, () => !readying)).toBe("fenced");
   expect(late.pane.keys).toEqual([]);
   // Not held: as ever.
   const free = fakePane(screen("perm"));
-  expect(await chooseOnScreen(free.exec, perm, "1", { settleMs: 1, lookMs: 1 }, () => true)).toBe("taken");
+  expect(await chooseOnScreen(free.exec, perm, "1", { settleMs: 1, lookMs: 1, sleep: Bun.sleep }, () => true)).toBe("taken");
 });

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { setupCatalogOf } from "../../src/app/agents";
+import { withClaudeCode } from "../plugins/claude-code-kit";
 import { setupCatalog, type SetupHarness, type SetupSource } from "../../src/core/onboarding";
 
 /*
@@ -9,7 +10,8 @@ import { setupCatalog, type SetupHarness, type SetupSource } from "../../src/cor
  * service's fact in core's words (the source's description still says it).
  */
 test("the catalog from the built-in harnesses and sources: main's providers and ways, in main's order", () => {
-  const { providers, methods } = setupCatalogOf();
+  // Claude Code from its plugin, on (as the daemon and the CLI have it with the bundled plugins on).
+  const { providers, methods } = setupCatalogOf(withClaudeCode());
   expect(providers).toEqual([
     { id: "anthropic", label: "Claude", description: "Your bots run Claude Code. A Claude Pro or Max subscription, or an Anthropic API key.", harness: "claude-code-tmux", harnessLabel: "Claude Code" },
     { id: "openai", label: "ChatGPT / OpenAI", description: "Your bots run Codex. A ChatGPT Plus or Pro subscription, or an OpenAI API key.", harness: "codex-app-server", harnessLabel: "Codex" },

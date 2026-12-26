@@ -363,8 +363,11 @@ export interface AgentAdapter {
   readonly description?: string;
   /** The providers setup offers for it, each with its keys pasted in (`core/onboarding.ts`); absent: setup offers none. */
   readonly setup?: readonly ProviderSetup[];
-  /** Docker build context with a Dockerfile. The image's entrypoint is the agent's main process. */
-  readonly imageContext: string;
+  /**
+   * Docker build context with a Dockerfile. The image's entrypoint is the agent's main process. None: Household has no
+   * folder for it (a release's bundled harness plugin), and its image comes from the release's image lock, by name.
+   */
+  readonly imageContext?: string;
   /** The agent user's home; Household keeps it on a per-pet volume so memory survives restarts. */
   readonly home: string;
   /** User skill discovery path relative to home; connected to the house directory. */

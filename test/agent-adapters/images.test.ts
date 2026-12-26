@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { claudeCodeTmux } from "../../src/plugins/claude-code/daemon";
+import { claudeCodeTmux } from "../plugins/claude-code-kit";
 import { codexAppServer } from "../../src/agent-adapters/codex-app-server";
 
 // What every pet image is built from, read from its Dockerfile: no image is built here.
 const adapters = [claudeCodeTmux, codexAppServer];
-const file = (adapter: (typeof adapters)[number], name: string) => readFileSync(join(adapter.imageContext, name), "utf8");
+const file = (adapter: (typeof adapters)[number], name: string) => readFileSync(join(adapter.imageContext!, name), "utf8");
 
 test("each image starts from a base pinned by digest, named in one place", () => {
   for (const adapter of adapters) {

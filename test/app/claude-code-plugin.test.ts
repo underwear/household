@@ -1,0 +1,118 @@
+import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { bundledFolder, bundledManifest, bundledPlugins, type BundledPlugin } from "../../src/app/plugins";
+import { harnessImageOf } from "../../src/app/harness-images";
+import { DIALOG_LIMITS as CORE_DIALOG_LIMITS } from "../../src/core/dialog";
+import { MCP_SERVER as CORE_MCP_SERVER } from "../../src/core/instructions";
+import type { Exec, PluginContext } from "../../src/plugin-api";
+import { SIGNIN_SCOPES as SOURCE_SCOPES } from "../../src/agent-adapters/claude-code-tmux/signin";
+import { readAnthropicAllowance } from "../../src/plugins/claude-code/allowance";
+import { activate, CLAUDE_CODE, describe, SIGNIN_SCOPES } from "../../src/plugins/claude-code/daemon";
+import { DIALOG_LIMITS, MCP_SERVER } from "../../src/plugins/claude-code/household";
+import { waitFor } from "../helpers";
+import { CLAUDE_CODE_MANIFEST, claudeCodeBundled } from "../plugins/claude-code-kit";
+import { FIXTURE, householdFixture } from "./household-fixture";
+
+/*
+ * Claude Code as a bundled harness plugin (p6-design.md §3.3, A.5, A.6, P6.6): what it copies of Household's is held
+ * equal to core's; its scopes literal is the sign-in source's; its driver waits on its activation's timers; and a release
+ * (compiled, whose bundled plugins have no folder) still runs it, and still boots Claude sign-in VMs, from the image lock
+ * by name. Nothing real: a fake runtime, no VM booted, nothing sent to Anthropic.
+ */
+
+test("the plugin's copies of Household's MCP server name and dialog limits equal core's; its scopes literal is the sign-in source's", () => {
+  expect(MCP_SERVER).toBe(CORE_MCP_SERVER);
+  expect(DIALOG_LIMITS).toEqual(CORE_DIALOG_LIMITS);
+  expect(SIGNIN_SCOPES).toBe(SOURCE_SCOPES);
+  expect(CLAUDE_CODE.accepts![0]!.env("org-1")).toEqual({ CLAUDE_CODE_OAUTH_TOKEN: expect.stringContaining("household"), CLAUDE_CODE_OAUTH_SCOPES: "user:inference user:mcp_servers" });
+  // Its manifest: what core knows of it with the plugin off.
+  expect(CLAUDE_CODE_MANIFEST).toMatchObject({ name: "claude-code-tmux", providers: ["anthropic"], wire: ["api.anthropic.com", "mcp-proxy.anthropic.com"], image: { context: "./image" }, reservedEnv: ["ANTHROPIC_", "CLAUDE_"], files: { skills: ".claude/skills", workspaceSkills: ".claude/skills", instructions: "CLAUDE.md", formerInstructions: [".claude/CLAUDE.md"] } });
+  expect(CLAUDE_CODE_MANIFEST.envNames).toHaveLength(20);
+  // Its key kinds' help, in core's words of the problem.
+  expect(CLAUDE_CODE.keys.map((kind) => [kind.kind, kind.match.prefix, kind.help])).toEqual([["subscription", "sk-ant-oat", "from `claude setup-token`"], ["API key", "sk-ant-api", undefined]]);
+});
+
+test("the allowance shim: core's plain record read as the Headers Claude Code's reading takes, the same answer", () => {
+  const headers = { "anthropic-ratelimit-unified-5h-utilization": "0.25", "anthropic-ratelimit-unified-5h-reset": "1767225600", "anthropic-ratelimit-unified-5h-status": "allowed", "anthropic-ratelimit-unified-7d-utilization": "0.5", "anthropic-ratelimit-unified-7d-reset": "1767830400" };
+  expect(CLAUDE_CODE.allowance!.read(headers)).toEqual(readAnthropicAllowance(new Headers(headers)));
+  expect(CLAUDE_CODE.allowance!.read(headers)).toBeDefined();
+  expect(CLAUDE_CODE.allowance!.read({})).toBeUndefined();
+});
+
+test("its driver waits on its activation's timers (ctx.timers.sleep), never a timer of its own", async () => {
+  const slept: number[] = [];
+  const ctx = { timers: { sleep: async (ms: number) => { slept.push(ms); } } } as unknown as PluginContext;
+  const contributed = activate!(ctx) as { harnesses: { interrupt: (exec: Exec) => Promise<{ status: string }> }[] };
+  // A claude at work, which shows its input box again after the Escape.
+  let pressed = false;
+  const working = "──────────────────────────────\n❯\n──────────────────────────────\n  esc to interrupt";
+  const idle = "──────────────────────────────\n❯\n──────────────────────────────\n  ⏵⏵ bypass permissions on";
+  const exec: Exec = async (command) => {
+    if (command.includes("display-message")) return { ok: true, output: "0" };
+    if (command.includes("Escape")) { pressed = true; return { ok: true, output: "" }; }
+    return { ok: true, output: pressed ? idle : working };
+  };
+  expect(await contributed.harnesses[0]!.interrupt(exec)).toEqual({ status: "stopped" });
+  expect(slept).toEqual([300]);
+  // Its modules hold no timer of their own (Bun.sleep, setTimeout, setInterval): its waits end with the plugin.
+  for (const file of ["daemon.ts", "actions.ts", "allowance.ts", "dialogs.ts", "household.ts", "screen-dialog.ts", "translate.ts"]) {
+    expect({ file, timers: /Bun\.sleep|setTimeout|setInterval/.test(readFileSync(join(import.meta.dir, "../../src/plugins/claude-code", file), "utf8")) }).toEqual({ file, timers: false });
+  }
+  expect((describe as unknown as () => { harnesses: unknown[] })().harnesses).toEqual([CLAUDE_CODE]);
+});
+
+/** The bundled plugins as a release has them: the same, but none has a folder (its binary holds no source). */
+const releaseBundled = (): BundledPlugin[] => bundledPlugins().map(({ folder: _folder, ...rest }) => rest);
+
+test("in a release its plugin has no folder, and its image is the lock's, by name: a checkout without the folder can't say where it is", () => {
+  expect(bundledFolder("claude-code", true)).toBeUndefined();
+  expect(bundledFolder("claude-code", false)!()).toEndWith(join("src", "plugins", "claude-code"));
+  expect(claudeCodeBundled().folder).toBeDefined();
+  expect(harnessImageOf("claude-code-tmux", releaseBundled(), bundledManifest, undefined, true)).toEqual({});
+  // A release takes the lock whatever folder a plugin names.
+  expect(harnessImageOf("claude-code-tmux", bundledPlugins(), bundledManifest, undefined, true)).toEqual({});
+  expect(harnessImageOf("claude-code-tmux", bundledPlugins(), bundledManifest, undefined, false)).toEqual({ context: expect.stringMatching(/src\/plugins\/claude-code\/image$/) });
+  expect(harnessImageOf("claude-code-tmux", releaseBundled(), bundledManifest, undefined, false)).toEqual({ problem: "Household does not know where its harness claude-code-tmux's image folder is" });
+  expect(harnessImageOf("nobody-harness", releaseBundled(), bundledManifest, undefined, true)).toEqual({ problem: "its harness nobody-harness has no image folder Household knows" });
+});
+
+test("a release-like start (compiled, no plugin folders): Claude Code is on under Plugins, a Claude bot and a Claude sign-in VM boot its image from the lock, by name, with no folder", async () => {
+  const f = await householdFixture();
+  await f.config.addPet(FIXTURE.house, "claude", { title: "Claude", agent: "claude-code-tmux", key: "fake" });
+  f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?code=true&state=fixture" : "READY");
+  const contexts = new Map<string, string | undefined>();
+  const prepare = f.runtime.prepareImage.bind(f.runtime);
+  Object.assign(f.runtime, { prepareImage: async (tag: string, context?: string) => { contexts.set(tag, context); return prepare(tag); } });
+  const daemon = await f.start({ plugins: { bundled: releaseBundled(), compiled: true } });
+  try {
+    const plugins = ((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; label: string; state: string; reason?: string }[] }).plugins;
+    expect(plugins.find((each) => each.id === "claude-code")).toMatchObject({ label: "Claude Code", state: "active" });
+    await waitFor(() => f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "claude"), 10_000);
+    expect(f.runtime.specs.find((spec) => spec.labels?.["household.pet"] === "claude")!.image).toBe("household-agent-claude-code-tmux");
+    expect(contexts.has("household-agent-claude-code-tmux")).toBe(true);
+    expect(contexts.get("household-agent-claude-code-tmux")).toBeUndefined();
+    contexts.clear();
+    // A sign-in boots the same image, by its name alone.
+    expect((await f.api("POST", "/api/sources/claude-signin/signin", { key: "claude-fixture" }))!.status).toBe(201);
+    await waitFor(() => f.runtime.specs.some((spec) => spec.name.startsWith("household-utility-")), 5000);
+    const vm = f.runtime.specs.find((spec) => spec.name.startsWith("household-utility-"))!;
+    expect(vm.image).toBe("household-agent-claude-code-tmux");
+    expect(vm.env).toMatchObject({ HOME: "/home/agent", HOUSEHOLD_UTILITY: "signin" });
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
+
+test("without the lock-first path a start whose bundled plugins have no folder (a checkout's copy without its source) has Claude Code fail, in words; its bots kept, never launched", async () => {
+  const f = await householdFixture();
+  await f.config.addPet(FIXTURE.house, "claude", { title: "Claude", agent: "claude-code-tmux", key: "fake" });
+  const daemon = await f.start({ plugins: { bundled: releaseBundled(), compiled: false } });
+  try {
+    const plugins = ((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string; reason?: string }[] }).plugins;
+    expect(plugins.find((each) => each.id === "claude-code")).toMatchObject({ state: "failed", reason: expect.stringContaining("Household does not know where its harness claude-code-tmux's image folder is") });
+    expect(f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "claude")).toBe(false);
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);

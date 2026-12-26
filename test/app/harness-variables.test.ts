@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { readFileSync, writeFileSync } from "node:fs";
-import { claudeCodeTmux } from "../../src/plugins/claude-code/daemon";
+import { claudeCodeTmux } from "../plugins/claude-code-kit";
 import { harnessVariables, knownAgents, type PlacedPet } from "../../src/app/agents";
 import type { StatusReport } from "../../src/app/daemon";
 import { doctor } from "../../src/app/doctor";

@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
+import { withClaudeCode } from "../plugins/claude-code-kit";
 import { chmodSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { knownAgents, placePets } from "../../src/app/agents";
+import { placePets } from "../../src/app/agents";
 import { configCheck } from "../../src/app/kinds";
 import { petKeys } from "../../src/app/keys";
 import { SourceValues, type SourceProvider } from "../../src/app/source-values";
@@ -29,7 +30,7 @@ const REF: SourceRef = { target: "secret", house: "work", secret: "gh", account:
 async function household(secrets: { house: string; name: string; value: string; hosts: string[]; header?: string }[]): Promise<Household> {
   const path = join(tempDir(), "household.yaml");
   writeFileSync(path, CONFIG);
-  const config = new ConfigStore(path, withHttpKinds, [], configCheck(knownAgents(), undefined, withHttpPlatforms));
+  const config = new ConfigStore(path, withHttpKinds, [], configCheck(withClaudeCode(), undefined, withHttpPlatforms));
   for (const { house, name, value, hosts, header } of secrets) await config.addSecret(house, name, { value, hosts, env: `${name.toUpperCase()}_TOKEN`, ...(header ? { header } : {}) });
   return config.load();
 }
@@ -57,7 +58,7 @@ function frame(options: { accounts?: Map<string, string[]> } = {}) {
   /** One apply as the daemon does it: prepare, the credentials, the gateway's files written and pruned, then the commit. */
   const apply = (config: Household, between?: () => void) => {
     const stage = values.prepare(config.houses);
-    const credentials = petKeys(placePets(knownAgents(), config).placed, config.keys, new Map(), config.houses, stage);
+    const credentials = petKeys(placePets(withClaudeCode(), config).placed, config.keys, new Map(), config.houses, stage);
     between?.();
     writeSecrets(directory, credentials.secrets);
     pruneSecrets(directory, Object.keys(credentials.secrets));
@@ -339,7 +340,7 @@ test("a literal secret (a personal token) is placed byte for byte as without any
     { house: "work", name: "github", value: "ghp_personal-token-0123456789", hosts: ["github.com", "api.github.com"] },
     { house: "work", name: "jira", value: "Basic dXNlcjp0b2tlbg==", hosts: ["jira.example.com"], header: "x-custom" },
   ]);
-  const placed = placePets(knownAgents(), config).placed;
+  const placed = placePets(withClaudeCode(), config).placed;
   const without = petKeys(placed, config.keys, new Map(), config.houses);
   const f = frame();
   const stage = f.values.prepare(config.houses);

@@ -62,6 +62,8 @@ test("a compiled Household pulls only the digest its lock pins for its arch, and
   const forced = await imageSources({ compiled: true, lock: () => LOCK, version: "1.0.0", arch: "arm64", run: never, env: { HOUSEHOLD_BUILD_IMAGES: "1" } })(IMAGE, "/ctx");
   expect(forced.kind === "pinned" && forced.pin.ref).toMatch(/^ghcr\.io\/underwear\/household-agent-x@sha256:[a-f0-9]{64}$/);
   expect((await sources(IMAGE, "/ctx")).kind).toBe("pinned");
+  // With no folder at all (a release's bundled harness plugin has none): the lock's, by the image's name alone.
+  expect(await sources(IMAGE, undefined)).toEqual(await sources(IMAGE, "/ctx"));
 });
 
 test("a compiled Household without its lock, with another release's, without the image or for another arch is unavailable, with words", async () => {

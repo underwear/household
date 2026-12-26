@@ -1,5 +1,6 @@
 import { knownChannelKinds } from "../../src/app/kinds";
-import { knownAgents, agentCheck } from "../../src/app/agents";
+import { withClaudeCode } from "../plugins/claude-code-kit";
+import { agentCheck } from "../../src/app/agents";
 import { ConfigStore } from "../../src/infra/config-store";
 import { writeFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -24,7 +25,7 @@ function fixture(overrides: Partial<SideworkerDeps> = {}) {
   let reloads = 0, now = 100, idle = true;
   let failing = false;
   const registry = failingAgents(store.agentRecords, (role) => failing && role === "sideworker");
-  const deps: SideworkerDeps = { store, registry, agents: knownAgents(), place: fakeSpawnPlace(() => workers.expanded(config)), configured: async () => config, reload: async () => { reloads++; }, resolveDirectory: async (_h, _p, cwd) => cwd, ready: async () => true, dispatch: async (_caller, pet, text) => { sent.push({ house: "home", pet, text }); },
+  const deps: SideworkerDeps = { store, registry, agents: withClaudeCode(), place: fakeSpawnPlace(() => workers.expanded(config)), configured: async () => config, reload: async () => { reloads++; }, resolveDirectory: async (_h, _p, cwd) => cwd, ready: async () => true, dispatch: async (_caller, pet, text) => { sent.push({ house: "home", pet, text }); },
     isIdle: async () => idle, send: (house, pet, text) => { sent.push({ house, pet, text }); }, log: text => logs.push(text), now: () => now, ...overrides };
   // Chat sees the houses with their workers in them (`expanded`), as the daemon gives it.
   const workers: Sideworkers = new Sideworkers(deps);
@@ -320,7 +321,7 @@ test("unknown, incompatible or invalid profiles fail before reserving a worker o
 test("configured profiles validate with adapter contracts, unique names and key removal guards", async () => {
   const file = join(tempDir(), "config.yaml");
   writeFileSync(file, "keys:\n  openai: {provider: openai, value: sk-household-test-key}\n  claude: {provider: anthropic, value: sk-ant-api03-test-key}\nhouses:\n  home:\n    network: {allow: []}\n");
-  const config = new ConfigStore(file, knownChannelKinds, [], agentCheck(knownAgents()));
+  const config = new ConfigStore(file, knownChannelKinds, [], agentCheck(withClaudeCode()));
   const profiles = [{ name: "codex", agent: "codex-app-server", key: "openai", model: "gpt-6.1-terra" }];
   await config.setSideworkerProfiles("home", profiles);
   expect((await config.load()).houses[0]!.sideworkerProfiles).toEqual(profiles);

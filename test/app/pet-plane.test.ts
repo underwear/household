@@ -744,7 +744,7 @@ test("explicit restart stops/starts the same owned VM and uses latest setup", as
 });
 
 test("terminal capture uses only the adapter's fixed pane and bounds output", async () => {
-  const { claudeCodeTmux } = await import("../../src/plugins/claude-code/daemon");
+  const { claudeCodeTmux } = await import("../plugins/claude-code-kit");
   const { runtime, plane } = setup();
   const placed = { ...pets[0]!, agent: claudeCodeTmux };
   await plane.reconcile({ wanted: [placed] });

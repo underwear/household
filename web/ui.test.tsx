@@ -1,5 +1,5 @@
 import { ConnectorSetup } from "./components/workspace-connectors";
-import { claudeCodeTmux } from "../src/plugins/claude-code/daemon";
+import { claudeCodeTmux, withClaudeCode } from "../test/plugins/claude-code-kit";
 import { NETWORK_PRESETS } from "../src/core/network-presets";
 import { expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
@@ -57,7 +57,7 @@ const agents: HarnessView[] = [
 ];
 const kinds = [telegramPrivate];
 /** What /api/me gives: setup's catalog from the built-in harnesses and sources. */
-const SETUP = setupCatalogOf();
+const SETUP = setupCatalogOf(withClaudeCode());
 const platforms = [{ platform: telegram.platform, label: telegram.label, icon: telegram.icon, ownerId: telegram.ownerId }];
 const keys: KeyView[] = [
   { name: "claude", provider: "anthropic", kind: "subscription", credential: { last4: "test", length: "32–63", fingerprint: "c0ffee12" }, createdAt: Date.UTC(2026, 11, 3), updatedAt: Date.UTC(2026, 11, 10), note: "Max", pets: ["work/sibling"], houses: null, allowOverage: false, allowance: null, accountConnectors: false, signin: null, source: null },

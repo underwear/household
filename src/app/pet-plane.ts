@@ -937,7 +937,7 @@ export class PetPlane {
    * sign-in VM of one harness share it (a failed one is tried again next time). `fetching` hears when it has to be
    * downloaded or built, also when another caller's download is already under way.
    */
-  private image({ name, context }: { name: string; context: string }, fetching?: () => void): Promise<{ ref: string; id: string }> {
+  private image({ name, context }: { name: string; context?: string | undefined }, fetching?: () => void): Promise<{ ref: string; id: string }> {
     let entry = this.images.get(name);
     if (!entry) {
       const made: ImageEntry = { fetching: false, listeners: new Set(), promise: undefined! };

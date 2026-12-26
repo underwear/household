@@ -1,9 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
+import { withClaudeCode } from "../plugins/claude-code-kit";
 import { HomeAccess } from "../../src/app/homes";
 import { guardedHomes, HomeLocks } from "../../src/app/home-locks";
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { knownAgents } from "../../src/app/agents";
+
 import { channelChecks } from "../../src/app/channel-fields";
 import { slackActive } from "../plugins/slack-kit";
 import { Crons } from "../../src/app/crons";
@@ -92,7 +93,7 @@ function fixture() {
   servers.push(slack);
   const configFile = join(dir, "household.yaml");
   writeFileSync(configFile, CONFIG);
-  const store = new ConfigStore(configFile, withHttpKinds, [], configCheck(knownAgents(), HOST, withHttpPlatforms));
+  const store = new ConfigStore(configFile, withHttpKinds, [], configCheck(withClaudeCode(), HOST, withHttpPlatforms));
   const db = new SqliteStore(":memory:");
   servers.push({ stop: () => db.close() });
   const auth = new WebAuth(new SqliteStore(":memory:"));
@@ -101,7 +102,7 @@ function fixture() {
   const kept: KeptVm[] = [{ house: "work", pet: "old", state: "stopped", vm: "id:o" }];
   const deletions = new Deletions(new SqliteStore(":memory:"));
   setWorkers(db.agentRecords, [{ house: "work", name: "sw-scan", parent: "sibling", cwd: "/home/agent/projects/demo", createdAt: 1, cpus: 1, memoryMiB: 512 }]);
-  const sideworkers = new Sideworkers({ place: () => { throw new Error("not called"); }, store: db, registry: db.agentRecords, agents: knownAgents(), configured: async () => { throw new Error("not called"); }, reload: async () => {}, resolveDirectory: async (_h, _p, cwd) => cwd, ready: async () => true, dispatch: async () => {}, isIdle: async () => true, send: () => {}, log: () => {} });
+  const sideworkers = new Sideworkers({ place: () => { throw new Error("not called"); }, store: db, registry: db.agentRecords, agents: withClaudeCode(), configured: async () => { throw new Error("not called"); }, reload: async () => {}, resolveDirectory: async (_h, _p, cwd) => cwd, ready: async () => true, dispatch: async () => {}, isIdle: async () => true, send: () => {}, log: () => {} });
   const telegramSetup = telegramSetupDeps(telegram.url);
   const onboarding = new Onboarding({
     ...telegramSetup.onboarding,
@@ -144,7 +145,7 @@ function fixture() {
     parked: { list: () => ({ entries: [], unreadable: [] }), restore: async () => [], remove: async () => {} },
     auth,
     config: store,
-    agents: knownAgents(),
+    agents: withClaudeCode(),
     channelKinds: withHttpKinds(),
     platforms: withHttpPlatforms(),
     checks,

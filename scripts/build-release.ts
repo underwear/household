@@ -8,6 +8,8 @@
 //   share/web                the web UI, built here (a compiled house has no bundler inputs)
 // Usage: bun scripts/build-release.ts <darwin-arm64|linux-x64|linux-arm64> --image-lock <release-images.json>
 // The image lock (the digests the release's images job pushed, scripts/image-lock.ts), of this version and this commit,
+// with every harness's image (core's adapters' and every bundled harness plugin's, on or off: a release's plugins have
+// no folder, so their images come from it alone, by name),
 // is embedded in bin/house: written over the committed placeholder (src/app/release-images.json) for the compile only,
 // the placeholder put back, then checked to be in the binary (`compileWithLock`).
 // A darwin binary is built on macOS, which signs it (ad hoc); Apple silicon runs nothing unsigned.
@@ -21,7 +23,8 @@ import { copyPluginSkills, packRelease, RELEASE_BUILD_ENV, releaseBuildArgv } fr
 import { compileWithLock, releaseLock } from "./image-lock";
 import { IMAGE_REGISTRY } from "../src/app/agent-images";
 import { knownAgents } from "../src/app/agents";
-import { agentImage } from "../src/app/pet-plane";
+import { harnessImages } from "../src/app/harness-images";
+import { bundledManifest, bundledPlugins } from "../src/app/plugins";
 
 const TARGETS: Record<string, { bun: string; codex: string; msb: string; msbSha256: string }> = {
   "darwin-arm64": { bun: "bun-darwin-arm64", codex: "aarch64-apple-darwin", msb: "darwin-aarch64", msbSha256: "5eb53ca1d6beb36caa64d19602284b9ce37872eff340a8db0542ab91b5808c96" },
@@ -34,7 +37,7 @@ const target = TARGETS[platform];
 const usage = `usage: bun scripts/build-release.ts <${Object.keys(TARGETS).join("|")}> --image-lock <release-images.json>`;
 if (!target || process.argv[3] !== "--image-lock" || !process.argv[4]) throw new Error(usage);
 const head = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: join(import.meta.dir, ".."), stdout: "pipe" }).stdout.toString().trim();
-const imageLock = releaseLock(readFileSync(process.argv[4], "utf8"), { version: pkg.version, registry: IMAGE_REGISTRY, revision: head, images: [...knownAgents().values()].map(agentImage) });
+const imageLock = releaseLock(readFileSync(process.argv[4], "utf8"), { version: pkg.version, registry: IMAGE_REGISTRY, revision: head, images: harnessImages(knownAgents().values(), bundledPlugins(), bundledManifest).map((each) => each.image) });
 if (platform.startsWith("darwin") && process.platform !== "darwin") throw new Error("build darwin releases on macOS: it signs the binary");
 
 const root = join(import.meta.dir, "..");

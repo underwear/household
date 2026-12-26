@@ -13,7 +13,7 @@ import { Database } from "bun:sqlite";
 import { channelLines, signedOutLines } from "../../src/cli/status";
 import { launchWords, notReady, restartsAtOnce, startDaemon, type ApiAnswer, type DaemonDeps, type DashboardLink, type ReloadReport, type StatusReport } from "../../src/app/daemon";
 import { knownAgents } from "../../src/app/agents";
-import { claudeCodeTmux } from "../../src/plugins/claude-code/daemon";
+import { claudeCodeTmux, withClaudeCode } from "../plugins/claude-code-kit";
 import type { AgentAdapter } from "../../src/core/agent";
 import type { Clock } from "../../src/core/clock";
 import type { KeeperOptions } from "../../src/app/subscription-keys";
@@ -828,8 +828,11 @@ test("pets come up; the house gets the hosts its pets' keys go to; each pet's ke
   expect(runtime.containers.has("household.work.sibling")).toBe(true); // pets outlive the daemon
 });
 
-/** A harness like Claude Code's under another name, its session in a file of its own (one a reset would clear). */
-const tester = (withoutToken: "empty" | "refuse" = "empty", own: Partial<AgentAdapter> = {}): AgentAdapter => ({ ...claudeCodeTmux, name: "tester", sessionFile: ".tester-session", accepts: [{ ...claudeCodeTmux.accepts![0]!, withoutToken }], ...own });
+/**
+ * A harness like Claude Code's under another name, its session in a file of its own (one a reset would clear), its skills
+ * in folders of its own (Claude Code's plugin, on beside it, may share no harness's skills folder).
+ */
+const tester = (withoutToken: "empty" | "refuse" = "empty", own: Partial<AgentAdapter> = {}): AgentAdapter => ({ ...claudeCodeTmux, name: "tester", sessionFile: ".tester-session", skillsDirectory: ".tester/skills", workspaceSkillsDirectory: ".tester/skills", accepts: [{ ...claudeCodeTmux.accepts![0]!, withoutToken }], ...own });
 
 /** What the daemon's status says each bot that cannot run as configured needs, and which run on their last working settings. */
 const placement = async (paths: ReturnType<typeof resolvePaths>) => {
@@ -2564,7 +2567,7 @@ test("only its instructions (a feature toggle) and its secrets wait for the bot 
 
 test("which launch changes restart at once, as each harness launches: Claude's effort, Codex's ChatGPT apps, any unknown one; a feature toggle alone or with a secret waits", () => {
   const context = { caCertPath: "/ca.crt", eventsUrl: "http://relay/events", mcpUrl: "http://relay/mcp", instructions: "Be helpful.", model: "m" };
-  const launch = (harness: string, extra: object, secrets: Record<string, string> = {}) => ({ env: { ...secrets, ...knownAgents().get(harness)!.env({ ...context, ...extra }) }, key: [], secrets: Object.keys(secrets) });
+  const launch = (harness: string, extra: object, secrets: Record<string, string> = {}) => ({ env: { ...secrets, ...withClaudeCode().get(harness)!.env({ ...context, ...extra }) }, key: [], secrets: Object.keys(secrets) });
   const changes = (harness: string, before: object, after: object, secrets: [Record<string, string>, Record<string, string>] = [{}, {}]) => launchChanges(launch(harness, before, secrets[0]), launch(harness, after, secrets[1]));
   expect(restartsAtOnce(changes("claude-code-tmux", { reasoningEffort: "low" }, { reasoningEffort: "high" }))).toBe(true);
   expect(restartsAtOnce(changes("codex-app-server", { settings: { chatgptApps: "true" } }, { settings: { chatgptApps: "false" } }))).toBe(true);
@@ -4084,7 +4087,9 @@ test("a resumed sideworker holds restored follow-ups until ready and dispatches 
   await connect(config, "work");
   const sent: string[] = [];
   const sentWhileStarting: boolean[] = [];
-  const adapter = deps.agents.get("claude-code-tmux")!;
+  // Claude Code's harness replaced by core's own stub of it (its bundled plugin, which would provide the name, left out).
+  const adapter = claudeCodeTmux;
+  deps.plugins = { ...deps.plugins, bundled: deps.plugins.bundled!.filter((plugin) => (plugin.manifest as { household: { id: string } }).household.id !== "claude-code") };
   const replacement: typeof adapter = {
     ...adapter,
     dialogVisible: async () => false,

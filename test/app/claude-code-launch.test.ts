@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test";
 import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { harnessLayouts, knownAgents, placePets, type HarnessMap } from "../../src/app/agents";
+import { harnessLayouts, placePets, type HarnessMap } from "../../src/app/agents";
 import { PetPlane } from "../../src/app/pet-plane";
 import type { Household, House, Pet } from "../../src/core/household";
 import type { AgentKey } from "../../src/core/keys";
 import { HouseSkills } from "../../src/infra/house-skills";
 import { tempDir } from "../helpers";
+import { withClaudeCode } from "../plugins/claude-code-kit";
 import { FakeRuntime } from "./fake-runtime";
 
 /*
@@ -69,7 +70,8 @@ export async function claudeLaunches(agents: HarnessMap): Promise<Record<string,
 }
 
 test("Claude Code bots launch byte for byte as before: env, labels and mounts of every kind of launch equal the fixture", async () => {
-  const launches = await claudeLaunches(knownAgents());
+  // Claude Code from its plugin, composed as the daemon composes it with the plugin on.
+  const launches = await claudeLaunches(withClaudeCode());
   if (process.env.WRITE_CLAUDE_LAUNCH_FIXTURE === "1" && !existsSync(FIXTURE)) writeFileSync(FIXTURE, `${JSON.stringify(launches, null, 2)}\n`);
   const fixture = JSON.parse(readFileSync(FIXTURE, "utf8")) as Record<string, unknown>;
   expect(Object.keys(launches)).toEqual(Object.keys(fixture));

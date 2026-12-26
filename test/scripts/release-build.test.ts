@@ -24,6 +24,13 @@ test("the release compiles house in production mode with no development builds o
   expect(existsSync(join(out, "house"))).toBe(true);
   expect(inputs(join(out, "meta.json"))).toContain("src/cli/main.ts");
   expect(inputs(join(out, "meta.json")).filter((path) => /\/dev\/|\/development\.js$/.test(path))).toEqual([]);
+  // The Claude Code plugin's daemon code is in it; its image folder (guest files: its Dockerfile's sentinel) is not
+  // (p6-design.md §3.3): a release pulls that image by its lock, by name.
+  const binary = readFileSync(join(out, "house"));
+  expect(inputs(join(out, "meta.json"))).toContain("src/plugins/claude-code/daemon.ts");
+  expect(inputs(join(out, "meta.json")).filter((path) => path.startsWith("src/plugins/claude-code/image/"))).toEqual([]);
+  expect(readFileSync(join(REPO, "src/plugins/claude-code/image/Dockerfile"), "utf8")).toStartWith("# household-image:claude-code ");
+  expect(binary.includes("household-image:claude-code")).toBe(false);
 }, 60_000);
 
 test("with the release's flags and environment a package resolves to its production build; under another NODE_ENV it would not", () => {

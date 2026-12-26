@@ -1,5 +1,5 @@
 import type { AgentAdapter } from "../core/agent";
-import { knownAgents, type Agents, type InstalledHarness } from "./agents";
+import { byHarnessName, knownAgents, type Agents, type InstalledHarness } from "./agents";
 import { liveMap } from "./kinds";
 import { bundledHarnesses, bundledPlugins, type BundledPlugin } from "./plugins";
 
@@ -32,13 +32,16 @@ export class HarnessRegistry {
     this.source = source;
   }
 
-  /** Core's adapters, then the plugins' on (a plugin's never replaces one of core's: its name is refused at its check). */
+  /**
+   * Core's adapters and the plugins' on, by name (a plugin's never replaces one of core's: its name is refused at its
+   * check).
+   */
   private merged(): ReadonlyMap<string, AgentAdapter> {
     const extra = this.source?.adapters();
     if (!extra?.size) return this.core;
     const all = new Map(this.core);
     for (const [name, adapter] of extra) if (!all.has(name)) all.set(name, adapter);
-    return all;
+    return byHarnessName(all);
   }
 
   /** Every installed plugin's harnesses, on or off (the bundled ones' as their manifests say, until the host attaches). */

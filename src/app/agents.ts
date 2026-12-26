@@ -5,7 +5,6 @@ import { setupCatalog, type SetupCatalog } from "../core/onboarding";
 import { systemPrompt, type ContributedSection, type PromptRole } from "../core/prompts";
 import { codexAppServer } from "../agent-adapters/codex-app-server";
 import { codexSubscription } from "../agent-adapters/codex-app-server/credential-source";
-import { claudeCodeTmux } from "../plugins/claude-code/daemon";
 import { claudeSignin } from "../agent-adapters/claude-code-tmux/credential-source";
 import { DEFAULT_HARNESS, keyUse, layoutOfFiles, type HarnessLayout, placedKeyUse, sourceUseOf, type AgentAdapter, type ExpectedMiss, type HarnessFacts, type KeyUse, type SubscriptionMarker } from "../core/agent";
 import { namesSource, type CredentialSource } from "../core/credential-source";
@@ -105,12 +104,21 @@ export const withOwnLayout = (layouts: readonly HarnessLayout[], agent: HarnessL
 export const DEFAULT_AGENT = DEFAULT_HARNESS;
 
 /**
- * The adapters this build knows. A new agent kind is one more entry here. The bundled plugins' harnesses come with what
- * they describe while they are on (a running daemon's `HarnessRegistry`); here, as installed and off.
+ * The adapters this build has in core (Codex's, until it is a plugin too). The bundled plugins' harnesses (Claude
+ * Code's) come with what they describe while they are on (a running daemon's `HarnessRegistry`, the CLI's
+ * `describedHarnesses`); here, as installed and off.
  */
 export function knownAgents(): Agents {
   let installed: readonly InstalledHarness[] | undefined;
-  return Object.assign(new Map([[claudeCodeTmux.name, claudeCodeTmux], [codexAppServer.name, codexAppServer]]), { installed: () => (installed ??= bundledHarnesses()) });
+  return Object.assign(new Map([[codexAppServer.name, codexAppServer]]), { installed: () => (installed ??= bundledHarnesses()) });
+}
+
+/**
+ * Harnesses by name, in the order of their names: core's and the plugins' alike, so where a harness is offered first
+ * (setup, the admin's pickers) does not depend on which of them a plugin provides (Claude Code before Codex, as before).
+ */
+export function byHarnessName<A>(harnesses: Iterable<readonly [string, A]>): Map<string, A> {
+  return new Map([...harnesses].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 }
 
 /**

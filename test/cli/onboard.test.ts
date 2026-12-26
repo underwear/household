@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { withClaudeCode } from "../plugins/claude-code-kit";
 import { HouseholdError } from "../../src/core/errors";
 import { knownAgents, setupCatalogOf } from "../../src/app/agents";
 import { configCheck } from "../../src/app/kinds";
@@ -66,7 +67,8 @@ function setup(overrides: Partial<OnboardDeps> = {}) {
     checkGroup: async (_token, chat) => ({ id: chat, title: "Home", problems: [] }),
     botName: async (token) => BOTS[token],
     // What setup offers, as the registry's harnesses and sources declare it; a sign-in through the daemon, faked.
-    setup: setupCatalogOf(),
+    setup: setupCatalogOf(withClaudeCode()),
+    agents: withClaudeCode(),
     signin: async (source, name) => {
       calls.push(`${source} ${name}`);
       await config.addKey(name, source === "codex-chatgpt" ? { provider: "openai", value: "sk-codex-test" } : { provider: "anthropic", value: "claude-signin:org-1" });

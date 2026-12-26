@@ -1,8 +1,9 @@
 import { Deletions } from "../../src/app/deletions";
+import { withClaudeCode } from "../plugins/claude-code-kit";
 import { expect, test } from "bun:test";
 import { appendFileSync, existsSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expectedMissesOf, knownAgents } from "../../src/app/agents";
+import { expectedMissesOf } from "../../src/app/agents";
 import { channelChecks } from "../../src/app/channel-fields";
 import { formatLogLine, logLine, readLog } from "../../src/app/household-log";
 import { configCheck, knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
@@ -226,8 +227,8 @@ function routes(petLog?: Parameters<typeof webRoutes>[0]["petLog"]) {
   const eventLog = logFile(daemon("house work created"), deny, request);
   return webRoutes({
     auth: new WebAuth(new SqliteStore(":memory:")),
-    config: new ConfigStore(configFile, knownChannelKinds, [], configCheck(knownAgents())),
-    agents: knownAgents(),
+    config: new ConfigStore(configFile, knownChannelKinds, [], configCheck(withClaudeCode())),
+    agents: withClaudeCode(),
     channelKinds: knownChannelKinds(),
     platforms: knownPlatforms(),
     checks: channelChecks(),
@@ -278,7 +279,7 @@ test("a pet's VM logs: by source, 409 while its VM is not running, 404 for no su
 
 test("Claude Code's managed-settings 404 on every start is no problem; another 404 still is", () => {
   // Each harness declares the misses it takes in its stride (`AgentAdapter.expectedMisses`).
-  const expected = expectedMissesOf(knownAgents());
+  const expected = expectedMissesOf(withClaudeCode());
   const settings = logLine({ ...request, target: "api.anthropic.com:443/api/claude_code/settings", status: 404 } as never, expected);
   expect(settings?.level).toBe("info");
   expect(logLine({ ...request, target: "api.anthropic.com:443/v1/messages", status: 404 } as never, expected)?.level).toBe("warn");

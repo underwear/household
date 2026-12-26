@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { claudeCodeTmux } from "../../src/plugins/claude-code/daemon";
+import { CLAUDE_IMAGE } from "../plugins/claude-code-kit";
 
 test("workspace trust follows Git's main checkout, including linked subdirectories and separate git dirs", () => {
   const temp = realpathSync(mkdtempSync(join(tmpdir(), "household-trust-")));
@@ -11,7 +11,7 @@ test("workspace trust follows Git's main checkout, including linked subdirectori
     expect(result.exitCode).toBe(0);
     return result.stdout.toString();
   };
-  const paths = (cwd: string) => JSON.parse(run(["python3", "-I", join(claudeCodeTmux.imageContext, "trust-paths.py"), cwd]));
+  const paths = (cwd: string) => JSON.parse(run(["python3", "-I", join(CLAUDE_IMAGE, "trust-paths.py"), cwd]));
   try {
     const main = join(temp, 'project "Привет"'), worker = join(temp, "worker checkout"), subdir = join(worker, "subdir");
     run(["git", "init", "-q", main]);

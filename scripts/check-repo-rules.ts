@@ -80,7 +80,8 @@
 //   "claude-code-tmux"), regular expressions, and value imports of vendor packages (VENDOR_PACKAGES). Prose (a string
 //   or a template with whitespace anywhere in its text, JSX text), comments and module specifiers don't count; the
 //   code inside a template's substitutions does. Homes, where a vendor may be named:
-//   the adapter folders, the six registries, and a folder or a file named after the vendor or `<vendor>-connector…`.
+//   the adapter folders, a bundled harness plugin's folder (`src/plugins/claude-code/`: what an agent adapter's folder
+//   was, p6-design.md D15), the six registries, and a folder or a file named after the vendor or `<vendor>-connector…`.
 // - home-paths counts, outside src/app/homes.ts and src/core/names.ts (where they are defined), every reference to
 //   `petVolume` or `homesDirectory` (and the homes module's names outside its allowlist and marked daemon lines),
 //   every template or concatenation ending in `.home` or into `homes/`, every `join(…)` or `resolve(…)` with a literal
@@ -341,8 +342,11 @@ function vendorOfPackage(pkg: string): string | undefined {
  * vendor: a folder (`infra/slack/`), a file (`infra/inbox-pollers/telegram.ts`) or `<vendor>-connector…`, a file
  * (`app/slack-connectors.ts`, `core/whatsapp-connectors.ts`) or a folder (a connector plugin's, `plugins/slack-connector/`).
  */
-export function vendorHome(file: string, vendor: string): boolean {
+export function vendorHome(file: string, vendor: string, plugins: PluginNames = NO_PLUGIN_NAMES): boolean {
   if (isAdapterPath(file) || REGISTRIES.has(file)) return true;
+  // A bundled harness plugin (one with an image folder): an agent adapter's folder, moved (p6-design.md §3.3, D15).
+  const plugin = pluginDir(file);
+  if (plugin !== undefined && plugins.images?.has(plugin)) return true;
   const segments = file.split("/");
   const base = segments.pop()!.replace(/\.tsx?$/, "");
   return segments.some((segment) => segment === vendor || segment.startsWith(`${vendor}-connector`)) || base === vendor || base.startsWith(`${vendor}-connector`);
@@ -393,7 +397,7 @@ function importHits(file: string, sites: ImportSite[], hit: (rule: RuleId, line:
       if (ownPlugin && !PLUGIN_NODE_MODULES.has(to.pkg)) hit("plugin-imports", site.line, detail);
       if (inPluginApi && !site.typeOnly) hit("plugin-api-types-only", site.line, `a value import of ${detail}`);
       const vendor = vendorOfPackage(to.pkg);
-      if (vendor && !site.typeOnly && !vendorHome(file, vendor)) hit("vendor-names", site.line, `${vendor} package "${site.spec}"`);
+      if (vendor && !site.typeOnly && !vendorHome(file, vendor, plugins)) hit("vendor-names", site.line, `${vendor} package "${site.spec}"`);
       continue;
     }
     const repo = to.repo;
@@ -761,7 +765,7 @@ function pluginIdHits(file: string, program: AstNode, specifiers: Set<AstNode>, 
   visit(program);
 }
 
-function vendorHits(file: string, program: AstNode, specifiers: Set<AstNode>, src: string, hit: (rule: RuleId, line: number, detail: string) => void) {
+function vendorHits(file: string, program: AstNode, specifiers: Set<AstNode>, src: string, hit: (rule: RuleId, line: number, detail: string) => void, plugins: PluginNames = NO_PLUGIN_NAMES) {
   const counted = new Set<string>(); // `{ a }` and `import { a }` hold the same identifier twice
   const count = (node: AstNode, kind: string, text: string) => {
     const at = `${node.start}:${node.end}`;
@@ -769,7 +773,7 @@ function vendorHits(file: string, program: AstNode, specifiers: Set<AstNode>, sr
     counted.add(at);
     for (const m of text.matchAll(VENDORS)) {
       const vendor = m[0].toLowerCase();
-      if (!vendorHome(file, vendor)) hit("vendor-names", lineAt(src, node.start), `${vendor} ${kind} ${JSON.stringify(text.length > 70 ? `${text.slice(0, 67)}...` : text)}`);
+      if (!vendorHome(file, vendor, plugins)) hit("vendor-names", lineAt(src, node.start), `${vendor} ${kind} ${JSON.stringify(text.length > 70 ? `${text.slice(0, 67)}...` : text)}`);
     }
   };
   const visit = (node: AstNode) => {
@@ -941,7 +945,7 @@ export function checkFile(file: string, src: string, plugins: PluginNames = NO_P
   importHits(file, sites, hit, plugins);
   pluginApiHits(file, program, src, hit);
   pluginIdHits(file, program, specifiers, src, plugins, hit);
-  vendorHits(file, program, specifiers, src, hit);
+  vendorHits(file, program, specifiers, src, hit, plugins);
   stateHits(program, src, hit);
   loaderHits(program, sites, src, hit);
   homePathHits(file, program, src, hit);

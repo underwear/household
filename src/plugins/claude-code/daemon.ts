@@ -1,10 +1,19 @@
-import { keyProblemOf, withEnvNames, type AgentAdapter, type CommitGuard, type Exec, type KeyKindSpec, type ScreenChoice, type ScreenDialog, type SendResult, type SourceUse, type SubmissionWait } from "../../core/agent";
-import { HOME } from "./actions";
-import { SIGNIN_MARKER, SIGNIN_SCOPES } from "../../agent-adapters/claude-code-tmux/signin";
-import { readAnthropicAllowance } from "./allowance";
-import { answerFor, askOf } from "./dialogs";
-import { translateHook } from "./translate";
-import { sameAsked, sameScreenDialog, screenDialogComplete, screenDialogOf, screenDialogRegion, showsMore, trustSelection, unnumberedKeys } from "./screen-dialog";
+import type { CommitGuard, DescribedHarness, Exec, HarnessDriver, HarnessKeyKind, HarnessSourceUse, HouseholdPlugin, PluginContext, ScreenChoice, ScreenDialog, SendResult, SubmissionWait } from "../../plugin-api/index.ts";
+import { HOME } from "./actions.ts";
+import { readAnthropicAllowance } from "./allowance.ts";
+import { answerFor, askOf } from "./dialogs.ts";
+import { translateHook } from "./translate.ts";
+import { sameAsked, sameScreenDialog, screenDialogComplete, screenDialogOf, screenDialogRegion, showsMore, trustSelection, unnumberedKeys } from "./screen-dialog.ts";
+
+/*
+ * The Claude Code harness (p6-design.md §2, §3.3): interactive Claude Code in tmux session `main` of its bot's VM,
+ * bypass mode, no first-run dialogs. What it declares is `describe`'s (`CLAUDE_CODE`); its driver, which talks to the
+ * session through the exec handle it is given, is `activate`'s, its waits on `ctx.timers`. Its image is `./image`
+ * (guest files only: nothing here imports from it). Its manifest names its files, the variables it sets, its keys' hosts.
+ */
+
+/** How the driver waits between looks at its session: `ctx.timers.sleep`, which ends with the plugin. */
+export type Sleep = (ms: number) => Promise<void>;
 
 /**
  * Placeholder in the shape of a `claude setup-token` OAuth token (a subscription's). Claude Code sends it as
@@ -18,28 +27,34 @@ export const PLACEHOLDER_TOKEN = `sk-ant-oat01-household-placeholder-${"x".repea
  */
 export const PLACEHOLDER_API_KEY = `sk-ant-api03-household-placeholder-${"x".repeat(71)}AA`;
 
-const ANTHROPIC = { host: "api.anthropic.com", port: 443 };
+const ANTHROPIC = "api.anthropic.com";
 /** Where claude calls the account's claude.ai connectors (`/v1/mcp/<server>`), on the same token. */
-const MCP_PROXY = { host: "mcp-proxy.anthropic.com", port: 443 };
+const MCP_PROXY = "mcp-proxy.anthropic.com";
 
-const BEARER = { header: "authorization", prefix: "Bearer " };
+const BEARER = { header: "authorization", prefix: "Bearer " } as const;
 
 /**
  * The Anthropic keys it runs on, by their values: a subscription's OAuth token (`claude setup-token`'s: inference only),
  * or an API key. A sign-in Household holds is `SIGNIN_USE`.
  */
-const KEY_KINDS: KeyKindSpec[] = [
+const KEY_KINDS: HarnessKeyKind[] = [
   { provider: "anthropic", kind: "subscription", match: { prefix: "sk-ant-oat" }, env: { CLAUDE_CODE_OAUTH_TOKEN: PLACEHOLDER_TOKEN }, wire: [{ target: ANTHROPIC, ...BEARER }], help: "from `claude setup-token`" },
   { provider: "anthropic", kind: "API key", match: { prefix: "sk-ant-api" }, env: { ANTHROPIC_API_KEY: PLACEHOLDER_API_KEY }, wire: [{ target: ANTHROPIC, header: "x-api-key", prefix: "" }] },
 ];
 
 /**
- * A sign-in Household holds (`claude-signin:`), connectors and all. A token from the env has no scopes claude can read:
- * it is told the sign-in's, so it loads the connectors. The connectors' proxy gets the token only for a bot that turned
- * them on (core/agent.ts placedKeyUse).
+ * The scopes of a Claude sign-in Household holds (the sign-in source's `SIGNIN_SCOPES`, which a test holds this equal
+ * to): a fixed literal beside the placeholder (p6-design.md A.1), the same for every account.
  */
-const SIGNIN_USE: SourceUse = {
-  source: "claude-signin", marker: SIGNIN_MARKER, kind: "sign-in", accountConnectors: true, withoutToken: "empty",
+export const SIGNIN_SCOPES = "user:inference user:mcp_servers";
+
+/**
+ * A sign-in Household holds (credential source `claude-signin`, by its id), connectors and all. A token from the env has
+ * no scopes claude can read: it is told the sign-in's, so it loads the connectors. The connectors' proxy gets the token
+ * only for a bot that turned them on (core/agent.ts placedKeyUse).
+ */
+const SIGNIN_USE: HarnessSourceUse = {
+  source: "claude-signin", kind: "sign-in", accountConnectors: true, withoutToken: "empty",
   env: () => ({ CLAUDE_CODE_OAUTH_TOKEN: PLACEHOLDER_TOKEN, CLAUDE_CODE_OAUTH_SCOPES: SIGNIN_SCOPES }),
   wire: [{ target: ANTHROPIC, ...BEARER }], connectorWire: [{ target: MCP_PROXY, ...BEARER }],
 };
@@ -144,7 +159,7 @@ function idleBox(screen: string | undefined): string | undefined {
  * copy mode (a scrolled pane would take the key, and its screen is not claude's): then it should show it waits
  * for input.
  */
-async function interrupt(exec: Exec, still: CommitGuard = () => true): Promise<{ status: "stopped" | "idle" | "failed" | "fenced"; leftover?: string }> {
+async function interrupt(sleep: Sleep, exec: Exec, still: CommitGuard = () => true): Promise<{ status: "stopped" | "idle" | "failed" | "fenced"; leftover?: string }> {
   const mode = await exec(["tmux", "display-message", "-p", "-t", PANE, "#{pane_in_mode}"]);
   if (mode.ok && mode.output.trim() === "1") {
     if (!still()) return { status: "fenced" };
@@ -160,16 +175,19 @@ async function interrupt(exec: Exec, still: CommitGuard = () => true): Promise<{
   if (escape.fenced) return { status: "fenced" };
   if (!escape.ok) return { status: "failed" };
   for (let look = 0; look < STOP_LOOKS; look++) {
-    await Bun.sleep(STOP_LOOK_MS);
+    await sleep(STOP_LOOK_MS);
     const box = idleBox(await screen(exec));
     if (box !== undefined) return { status: "stopped", ...(box ? { leftover: box } : {}) };
   }
   return { status: "failed" };
 }
 
-/** How long `choose` waits and looks: a dialog must be drawn the same twice `settleMs` apart before a key goes to it. */
-export interface ChooseTiming { settleMs: number; lookMs: number }
-const TIMING: ChooseTiming = { settleMs: 300, lookMs: 200 };
+/**
+ * How long `choose` waits and looks: a dialog must be drawn the same twice `settleMs` apart before a key goes to it.
+ * `sleep`: how it waits.
+ */
+export interface ChooseTiming { settleMs: number; lookMs: number; sleep: Sleep }
+const timing = (sleep: Sleep): ChooseTiming => ({ settleMs: 300, lookMs: 200, sleep });
 /** Bounds, in looks: settling (about 3 s), the trust menu's highlight moving, and the dialog going (about 2 s). */
 const SETTLE_LOOKS = 10;
 const HIGHLIGHT_LOOKS = 10;
@@ -217,7 +235,7 @@ function goneWatch(dialog: ScreenDialog) {
  * nothing conclusive, is not taken. Gone before anything was pressed is `gone`. Nothing is ever pressed again.
  * `still` is asked right before each key, after every read: refused, nothing more is pressed (`fenced`).
  */
-export async function chooseOnScreen(exec: Exec, dialog: ScreenDialog, key: string, timing: ChooseTiming = TIMING, still: CommitGuard = () => true): Promise<ScreenChoice> {
+export async function chooseOnScreen(exec: Exec, dialog: ScreenDialog, key: string, timing: ChooseTiming, still: CommitGuard = () => true): Promise<ScreenChoice> {
   if (!dialog.options.some(option => option.key === key)) return "not-pressed";
   // Settled: that dialog, its own lines drawn the same on two looks `settleMs` apart.
   const goneBefore = goneWatch(dialog);
@@ -225,7 +243,7 @@ export async function chooseOnScreen(exec: Exec, dialog: ScreenDialog, key: stri
   for (let settle = 0; ; settle++) {
     if (goneBefore(before)) return "gone";
     if (settle === SETTLE_LOOKS) return "not-pressed";
-    await Bun.sleep(timing.settleMs);
+    await timing.sleep(timing.settleMs);
     const again = await look(exec);
     if (showing(again, dialog) && showing(before, dialog) && again!.region === before!.region) break;
     before = again;
@@ -249,7 +267,7 @@ export async function chooseOnScreen(exec: Exec, dialog: ScreenDialog, key: stri
     const goneMoving = goneWatch(dialog);
     for (let at = 0; ; at++) {
       if (at === HIGHLIGHT_LOOKS) return "not-taken";
-      await Bun.sleep(timing.lookMs);
+      await timing.sleep(timing.lookMs);
       if (!(await paneFree(exec))) return "not-taken";
       const moved = await look(exec);
       // Gone before Enter (dismissed in the terminal, say): the arrow answers nothing, so nothing was answered.
@@ -264,7 +282,7 @@ export async function chooseOnScreen(exec: Exec, dialog: ScreenDialog, key: stri
   if (!confirmed.ok) return "not-taken";
   const goneAfter = goneWatch(dialog);
   for (let at = 0; at < OUTCOME_LOOKS; at++) {
-    await Bun.sleep(timing.lookMs);
+    await timing.sleep(timing.lookMs);
     if (goneAfter(await look(exec))) return "taken";
   }
   return "not-taken";
@@ -288,7 +306,7 @@ async function screen(exec: Exec): Promise<string | undefined> {
  * an empty input box, so it never joins someone's typing or an earlier message left unsent, and presses Enter
  * only if the box is still there and the caller agrees: a dialog opening meanwhile would take the Enter.
  */
-async function paste(exec: Exec, text: string, canSubmit: () => boolean, wait?: SubmissionWait): Promise<SendResult> {
+async function paste(sleep: Sleep, exec: Exec, text: string, canSubmit: () => boolean, wait?: SubmissionWait): Promise<SendResult> {
   const mode = await exec(["tmux", "display-message", "-p", "-t", PANE, "#{pane_in_mode}"]);
   if (!mode.ok || mode.output.trim() !== "0") return { status: "refused", reason: "the terminal is in copy mode or unavailable" };
   const before = await screen(exec);
@@ -305,7 +323,7 @@ async function paste(exec: Exec, text: string, canSubmit: () => boolean, wait?: 
   if (!(await exec(["tmux", "paste-buffer", "-p", "-d", "-b", "household", "-t", PANE], undefined, undefined, { writes: true })).ok) {
     return { status: "stuck", reason: "paste-buffer failed" };
   }
-  await Bun.sleep(300); // let the TUI take the paste before Enter
+  await sleep(300); // let the TUI take the paste before Enter
   if (wait?.accepted()) return { status: "sent" };
   const initial = await screen(exec);
   if (initial === undefined) return { status: "stuck", reason: "cannot read the session after the paste; no Enter" };
@@ -328,7 +346,7 @@ async function paste(exec: Exec, text: string, canSubmit: () => boolean, wait?: 
     if (!canSubmit() || (wait && !nativeIdle(after))) {
       if (!wait?.canWait()) return { status: "stuck", reason: "submission was blocked after the paste; no Enter" };
       if (!draft) return { status: "stuck", reason: "cannot identify the pasted draft while waiting; no Enter" };
-      await Bun.sleep(100);
+      await sleep(100);
       if (wait.accepted()) return { status: "sent" };
       const current = await screen(exec);
       if (current === undefined) return { status: "stuck", reason: "cannot read the session while waiting to submit; no Enter" };
@@ -435,8 +453,8 @@ export function modeMismatch(screen: string, mode: string | undefined): string |
   return `claude runs in ${shown ?? "a mode without a footer (manual?)"}, not ${mode}`;
 }
 
-/** Interactive Claude Code in tmux session `main`, bypass mode, no first-run dialogs. */
-export const claudeCodeTmux: AgentAdapter = withEnvNames<Omit<AgentAdapter, "envNames">>({
+/** What Claude Code declares (`describe`): known without its driver, with no IO. */
+export const CLAUDE_CODE: DescribedHarness = {
   name: "claude-code-tmux",
   label: "Claude Code",
   description: "Anthropic's agent. Runs on a Claude subscription or an Anthropic API key.",
@@ -466,83 +484,92 @@ export const claudeCodeTmux: AgentAdapter = withEnvNames<Omit<AgentAdapter, "env
       },
     ],
   }],
-  imageContext: `${import.meta.dir}/image`,
-  // Claude Code reads AGENTS.md too (2.1.323 and later), so a project with only AGENTS.md works; the bot keeps
-  // CLAUDE.md, where its link already is, rather than moving it again.
-  workspaceInstructionsFile: "CLAUDE.md",
-  formerInstructionsFiles: [".claude/CLAUDE.md"],
-  skillsDirectory: ".claude/skills",
-  workspaceSkillsDirectory: ".claude/skills",
+  // Where it keeps its files (skills, CLAUDE.md, the one it had before) is its manifest's `files`. Claude Code reads
+  // AGENTS.md too (2.1.323 and later), so a project with only AGENTS.md works; the bot keeps CLAUDE.md, where its link
+  // already is, rather than moving it again.
   home: HOME,
-  env: ({ caCertPath, eventsUrl, mcpUrl, instructions, model, mode, reasoningEffort, settings, home, workspace, scout, additionalDirectories }) => ({
-    ...(home === undefined ? {} : { HOME: home }),
-    HOUSEHOLD_ADDITIONAL_DIRECTORIES: JSON.stringify(additionalDirectories ?? []),
-    ...(workspace === undefined ? {} : { HOUSEHOLD_WORKSPACE: workspace }),
-    // Household's timer is the only one on claude's permission dialogs (it puts them to the person, then refuses).
-    // No official plugin marketplace fetched on every start (downloads.claude.ai, then a git clone from github.com):
-    // Household gives a bot its skills, and the allowlist would refuse both.
-    CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1",
-    CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT: "1",
-    CLAUDE_CODE_DISABLE_CRON: "1",
-    ENABLE_CLAUDEAI_MCP_SERVERS: !scout && settings?.claudeAiConnectors === "true" ? "true" : "false",
-    CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
-    // Fast mode is billed to credits whatever the plan, and nothing in a pet asks for it: no `/fast`, ever.
-    CLAUDE_CODE_DISABLE_FAST_MODE: "1",
-    // No telemetry, but in auto mode: claude 2.1.323 has no auto-mode classifier without it, and refuses every action.
-    ...(mode === "auto" ? {} : { DISABLE_TELEMETRY: "1" }),
-    // Setup may use its full five-minute guest limit plus termination grace and transport time.
-    MCP_TOOL_TIMEOUT: "330000",
-    CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT: "330000",
-    NODE_EXTRA_CA_CERTS: caCertPath,
-    HOUSEHOLD_EVENTS_URL: eventsUrl, // read by ./household-hook
-    HOUSEHOLD_MCP_URL: mcpUrl, // expanded by claude in ./mcp.json
-    HOUSEHOLD_INSTRUCTIONS: `${instructions}\n${BASH_DESCRIPTIONS}`, // appended to the system prompt by ./entrypoint.sh
-    HOUSEHOLD_MODEL: model, // claude --model, by ./entrypoint.sh
-    ...(reasoningEffort === undefined ? {} : { CLAUDE_CODE_EFFORT_LEVEL: reasoningEffort }),
-    ...(settings?.subagentModel === undefined ? {} : { CLAUDE_CODE_SUBAGENT_MODEL: settings.subagentModel }),
-    // claude --permission-mode, by ./entrypoint.sh: on every launch (the seed's defaultMode only reaches new homes)
-    ...(mode === undefined ? {} : { HOUSEHOLD_PERMISSION_MODE: mode }),
-  }),
   models: MODELS,
   modelOptions: claudeModelOptions,
   acceptsReasoningEffort: (model, effort) => claudeModelOptions(model).supportedReasoningEfforts?.some(option => option.reasoningEffort === effort) ?? false,
   defaultModel: "opus",
   modes: { options: MODES, default: "bypassPermissions" },
   settings: SETTINGS,
-  allowance: { target: ANTHROPIC, read: readAnthropicAllowance },
-  providers: ["anthropic"],
+  // Core reads the answer's headers as a plain record; the reading takes them as Headers.
+  allowance: { target: ANTHROPIC, read: (headers) => readAnthropicAllowance(new Headers(headers)) },
   keys: KEY_KINDS,
   accepts: [SIGNIN_USE],
-  keyProblem: keyProblemOf({ label: "Claude Code", keys: KEY_KINDS }, [{ source: SIGNIN_USE.source, label: SIGNIN_MARKER.label }]),
-  reservedEnv: ["ANTHROPIC_", "CLAUDE_"],
   // Both as core compares them: the envelope's content is compared the same way (trimmed: the rest is normalized).
   sameSubmission: (typed, accepted) => { const paste = PASTE_ENVELOPE.exec(accepted); return paste !== null && typed === paste[3]!.trim(); },
   // claude asks for its account's managed settings on every start, and an account with none gets a 404.
   expectedMisses: [{ status: 404, method: "GET", host: "api.anthropic.com", path: "/api/claude_code/settings" }],
   dialogWaitMs: PERMISSION_HOOK_TIMEOUT_S * 1000,
   credentialHeaders: [{ target: ANTHROPIC, headers: ["authorization", "x-api-key"] }, { target: MCP_PROXY, headers: ["authorization", "x-api-key"] }],
-  async isReady(exec, mode) {
-    const { ok, output } = await exec(CAPTURE);
-    const ready = ok && isClaudeReady(output);
-    const warning = ready ? modeMismatch(output, mode) : undefined;
-    return { ready, output: plainScreen(output), ...(warning ? { warning } : {}) };
-  },
-  translate: translateHook,
-  dialogs: { ask: askOf, answer: answerFor },
-  async isIdle(exec) { const captured = await screen(exec); return captured !== undefined && !idleUncertain(captured) && idleBox(captured) === ""; },
-  send: paste,
-  interrupt,
-  async dialogVisible(exec) {
-    const shown = await screen(exec);
-    return shown === undefined ? undefined : inputBox(shown) === undefined;
-  },
-  screenDialog: {
-    async read(exec) {
-      const shown = await screen(exec);
-      return shown === undefined || inputBox(shown) !== undefined ? undefined : screenDialogOf(plainScreen(shown));
-    },
-    choose: (exec, dialog, key, still) => chooseOnScreen(exec, dialog, key, TIMING, still),
-  },
   attach: ["tmux", "attach-session", "-t", "main"],
   terminalSnapshot: ["tmux", "capture-pane", "-p", "-t", "=main:0.0", "-S", "-200"],
-});
+};
+
+/** Claude Code's driver (`activate`): its bot's environment, and its session read and typed into through `exec`; `sleep` how it waits. */
+export function claudeDriver(sleep: Sleep): HarnessDriver {
+  const choose = timing(sleep);
+  return {
+    name: "claude-code-tmux",
+    env: ({ caCertPath, eventsUrl, mcpUrl, instructions, model, mode, reasoningEffort, settings, home, workspace, scout, additionalDirectories }) => ({
+      ...(home === undefined ? {} : { HOME: home }),
+      HOUSEHOLD_ADDITIONAL_DIRECTORIES: JSON.stringify(additionalDirectories ?? []),
+      ...(workspace === undefined ? {} : { HOUSEHOLD_WORKSPACE: workspace }),
+      // Household's timer is the only one on claude's permission dialogs (it puts them to the person, then refuses).
+      // No official plugin marketplace fetched on every start (downloads.claude.ai, then a git clone from github.com):
+      // Household gives a bot its skills, and the allowlist would refuse both.
+      CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1",
+      CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT: "1",
+      CLAUDE_CODE_DISABLE_CRON: "1",
+      ENABLE_CLAUDEAI_MCP_SERVERS: !scout && settings?.claudeAiConnectors === "true" ? "true" : "false",
+      CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+      // Fast mode is billed to credits whatever the plan, and nothing in a pet asks for it: no `/fast`, ever.
+      CLAUDE_CODE_DISABLE_FAST_MODE: "1",
+      // No telemetry, but in auto mode: claude 2.1.323 has no auto-mode classifier without it, and refuses every action.
+      ...(mode === "auto" ? {} : { DISABLE_TELEMETRY: "1" }),
+      // Setup may use its full five-minute guest limit plus termination grace and transport time.
+      MCP_TOOL_TIMEOUT: "330000",
+      CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT: "330000",
+      NODE_EXTRA_CA_CERTS: caCertPath,
+      HOUSEHOLD_EVENTS_URL: eventsUrl, // read by ./household-hook
+      HOUSEHOLD_MCP_URL: mcpUrl, // expanded by claude in ./mcp.json
+      HOUSEHOLD_INSTRUCTIONS: `${instructions}\n${BASH_DESCRIPTIONS}`, // appended to the system prompt by ./entrypoint.sh
+      HOUSEHOLD_MODEL: model, // claude --model, by ./entrypoint.sh
+      ...(reasoningEffort === undefined ? {} : { CLAUDE_CODE_EFFORT_LEVEL: reasoningEffort }),
+      ...(settings?.subagentModel === undefined ? {} : { CLAUDE_CODE_SUBAGENT_MODEL: settings.subagentModel }),
+      // claude --permission-mode, by ./entrypoint.sh: on every launch (the seed's defaultMode only reaches new homes)
+      ...(mode === undefined ? {} : { HOUSEHOLD_PERMISSION_MODE: mode }),
+    }),
+    async isReady(exec, mode) {
+      const { ok, output } = await exec(CAPTURE);
+      const ready = ok && isClaudeReady(output);
+      const warning = ready ? modeMismatch(output, mode) : undefined;
+      return { ready, output: plainScreen(output), ...(warning ? { warning } : {}) };
+    },
+    translate: translateHook,
+    dialogs: { ask: askOf, answer: answerFor },
+    async isIdle(exec) { const captured = await screen(exec); return captured !== undefined && !idleUncertain(captured) && idleBox(captured) === ""; },
+    send: (exec, text, canSubmit, wait) => paste(sleep, exec, text, canSubmit, wait),
+    interrupt: (exec, still) => interrupt(sleep, exec, still),
+    async dialogVisible(exec) {
+      const shown = await screen(exec);
+      return shown === undefined ? undefined : inputBox(shown) === undefined;
+    },
+    screenDialog: {
+      async read(exec) {
+        const shown = await screen(exec);
+        return shown === undefined || inputBox(shown) !== undefined ? undefined : screenDialogOf(plainScreen(shown));
+      },
+      choose: (exec, dialog, key, still) => chooseOnScreen(exec, dialog, key, choose, still),
+    },
+  };
+}
+
+/** The plugin: its harness as described, and its driver as each activation makes it, waiting on that activation's timers. */
+const plugin: HouseholdPlugin = {
+  describe: () => ({ harnesses: [CLAUDE_CODE] }),
+  activate: (ctx: PluginContext) => ({ harnesses: [claudeDriver((ms) => ctx.timers.sleep(ms))] }),
+};
+export const { describe, activate } = plugin;

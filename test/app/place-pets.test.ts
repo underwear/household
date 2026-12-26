@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { keptSecrets, knownAgents, placedOrRefused, placeEffective, placePets, readiness, subscriptionOf, withHeldWorkspaces, type Agents, type LastGood } from "../../src/app/agents";
+import { claudeCodeTmux, withClaudeCode } from "../plugins/claude-code-kit";
+import { keptSecrets, placedOrRefused, placeEffective, placePets, readiness, subscriptionOf, withHeldWorkspaces, type Agents, type LastGood } from "../../src/app/agents";
 import { petKeys } from "../../src/app/keys";
 import type { AgentAdapter } from "../../src/core/agent";
 import type { AgentKey } from "../../src/core/keys";
@@ -9,7 +10,7 @@ import type { ResourceNeed } from "../../src/core/resource-state";
 import { fakeSourceUse } from "../helpers";
 
 // A harness of the test's own, built on a real adapter for what placing does not look at.
-const base = knownAgents().get("claude-code-tmux")!;
+const base = claudeCodeTmux;
 const fake: AgentAdapter = {
   ...base,
   name: "fake",
@@ -200,11 +201,11 @@ test("a key of a provider no harness takes: its bots are unavailable, needing a 
   expect(JSON.stringify(gateway)).not.toContain(gem.value);
   expect(Object.values(gateway.secrets)).toEqual(["sk-ant-oat01-fixture"]);
   // Nor is it anyone's sign-in, whatever its value looks like.
-  expect(subscriptionOf(knownAgents(), { provider: "gemini", value: "claude-signin:acct" })).toBeUndefined();
-  expect(subscriptionOf(knownAgents(), { provider: "anthropic", value: "claude-signin:acct" })?.agent.name).toBe("claude-code-tmux");
+  expect(subscriptionOf(withClaudeCode(), { provider: "gemini", value: "claude-signin:acct" })).toBeUndefined();
+  expect(subscriptionOf(withClaudeCode(), { provider: "anthropic", value: "claude-signin:acct" })?.agent.name).toBe("claude-code-tmux");
   // A key of a provider a harness takes, but not this bot's, is said as before.
   expect(placeEffective(agents, household({ ...good, key: "openai" })).unavailable[0]!.state.reason).toBe("key 'openai' is of a provider no harness of this Household takes");
-  expect(placeEffective(knownAgents(), household({ name: "x", key: "openai" })).unavailable[0]!.state.reason).toBe("key 'openai' is an openai key, and claude-code-tmux takes anthropic keys");
+  expect(placeEffective(withClaudeCode(), household({ name: "x", key: "openai" })).unavailable[0]!.state.reason).toBe("key 'openai' is an openai key, and claude-code-tmux takes anthropic keys");
 });
 
 describe("kept as it is (p6-design.md §2.10)", () => {

@@ -10,14 +10,16 @@ import type { DescribedHarness } from "../../src/core/plugin";
 import type { ManifestHarness } from "../../src/core/plugin-manifest";
 import { envProblem } from "../../src/core/secrets";
 import { KEY_VALUES, PROVIDERS, SUBMISSIONS, tableOf, type Answers } from "./harness-declarations-grid";
+import { withClaudeCode } from "../plugins/claude-code-kit";
 
 /*
  * The table was recorded from the code before (commit "Record today's key matching…"): `useKey` of each adapter,
  * delivery's `sameText`, household-log's `EXPECTED_MISSES`, core/secrets' `RESERVED_ENV`. What the adapters declare
- * now, through core's matcher and helpers, must give it byte for byte.
+ * now, through core's matcher and helpers, must give it byte for byte: Claude Code's as its plugin declares it, composed
+ * as the daemon composes it (test/plugins/claude-code-kit.ts).
  */
 const TABLE = join(import.meta.dir, "harness-declarations-table.json");
-const agents = knownAgents();
+const agents = withClaudeCode(knownAgents());
 
 const answers: Answers = {
   keyUse: (harness, provider, value) => keyUse(agents.get(harness)!, provider, value),

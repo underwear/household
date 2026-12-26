@@ -1,4 +1,5 @@
-# Pet image for the claude-code-tmux adapter: the claude binary of a pinned release, checked against its checksum.
+# household-image:claude-code (guest files only: the release binary never holds them, test/scripts/release-build.test.ts)
+# Pet image for the claude-code-tmux harness: the claude binary of a pinned release, checked against its checksum.
 # The base by digest (the tag only names it): a rebuild starts from these bytes until the digest is bumped.
 ARG BASE_IMAGE=debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
 

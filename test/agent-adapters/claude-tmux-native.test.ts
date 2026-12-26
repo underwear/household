@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { claudeCodeTmux, inputBox } from "../../src/plugins/claude-code/daemon";
+import { inputBox } from "../../src/plugins/claude-code/daemon";
+import { claudeCodeTmux } from "../plugins/claude-code-kit";
 import type { Exec } from "../../src/core/agent";
 
 // E2E_CLAUDE_TMUX=1 bun test test/agent-adapters/claude-tmux-native.test.ts
