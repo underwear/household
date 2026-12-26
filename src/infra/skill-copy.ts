@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync, writeFileSync, type Stats } from "node:fs";
+import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync, writeFileSync, type Stats } from "node:fs";
 import { dirname, join } from "node:path";
 import type { GuestSkill } from "../core/plugin-manifest";
 import { SKILL_FILE, SKILL_MAX_BYTES, SKILL_MAX_FILES, skillEntryProblem, skillFileProblem } from "../core/skill-rules";
@@ -179,11 +179,16 @@ function entryName(name: string): string {
 export class GuestSkillsFolder {
   constructor(readonly root: string) {}
 
-  /** Makes the folder (and the one around it) when missing; throws when either is anything but a real folder. */
+  /**
+   * Makes the folder (and the one around it) when missing; throws when either is anything but a real folder. The one
+   * around it is Household's alone (0700), also when it was there already.
+   */
   ensure(): void {
     for (const [path, mode] of [[dirname(this.root), 0o700], [this.root, 0o755]] as const) {
       if (!lstatSync(path, { throwIfNoEntry: false })) mkdirSync(path, { recursive: true, mode });
-      if (!lstatSync(path).isDirectory()) throw new Error("the skills folder, or the one around it, is not a folder");
+      const stat = lstatSync(path);
+      if (!stat.isDirectory()) throw new Error("the skills folder, or the one around it, is not a folder");
+      if (path !== this.root && (stat.mode & 0o777) !== mode) chmodSync(path, mode);
     }
   }
 

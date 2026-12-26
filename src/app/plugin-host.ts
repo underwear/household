@@ -2861,7 +2861,6 @@ export class PluginHost {
     }))));
   }
 
-  /** The context tag of every plugin installed, on or off (H1): what the tag guard refuses besides Household's own. */
   /**
    * The skills of the plugins on now (p5-design.md §3.1), each with the folder its skills' paths are inside: a local
    * plugin's digest-checked copy in the state folder, a bundled one's folder (the release's share in a release). Read by
@@ -2877,6 +2876,7 @@ export class PluginHost {
     });
   }
 
+  /** The context tag of every plugin installed, on or off (H1): what the tag guard refuses besides Household's own. */
   contextTags(): string[] {
     return this.sorted().flatMap((entry) => (entry.manifest?.provides.contextTag ? [entry.manifest.provides.contextTag] : []));
   }

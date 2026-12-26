@@ -157,6 +157,12 @@ describe("the folder VMs mount", () => {
     folder.ensure();
     expect(folder.exists()).toBe(true);
     expect(lstatSync(join(state, "guest")).mode & 0o777).toBe(0o700);
+    // There already, open to others: made Household's alone.
+    const open = tempDir();
+    mkdirSync(join(open, "guest"), { mode: 0o755 });
+    chmodSync(join(open, "guest"), 0o755);
+    new GuestSkillsFolder(join(open, "guest", "skills")).ensure();
+    expect(lstatSync(join(open, "guest")).mode & 0o777).toBe(0o700);
     const linked = tempDir();
     symlinkSync(tempDir(), join(linked, "guest"));
     expect(() => new GuestSkillsFolder(join(linked, "guest", "skills")).ensure()).toThrow("not a folder");
