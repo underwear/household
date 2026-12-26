@@ -161,3 +161,32 @@ test("attach and export count the mounts VMs have when they launch, not only tho
   writeFileSync(join(msbHome, "sandboxes", "household.work.owl", "external-mounts.json"), "{not json");
   await expect(attachPet(paths, "work", "sibling")).rejects.toThrow("what bots can reach is not known: the mounts of VM household.work.owl cannot be read");
 });
+
+test("attach to a bot on a plugin's harness asks the running daemon for its command (/api/me); one the daemon doesn't list is said unknown", async () => {
+  const daemonWatch = new MicrosandboxStorageWatch({ env: { MSB_HOME: tempDir() }, options: { managedFile: null }, pinDir: tempDir() });
+  const { reachOf } = await import("../../src/infra/microsandbox-isolation");
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+  writeFileSync(paths.configFile, "keys:\n  fake: {provider: anthropic, value: sk-ant-api03-fixture-key}\n");
+  const config = new ConfigStore(paths.configFile, knownChannelKinds, []);
+  await config.createHouse("work");
+  await config.addPet("work", "cousin", { key: "fake", agent: "echo-harness" });
+  writeFileSync(paths.database, "");
+  setEnv("MSB_HOME", tempDir()); setEnv("MSB_CONFIG_PATH", undefined);
+  const fake = join(tempDir(), "msb");
+  writeFileSync(fake, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "msb 0.7.13"; else echo "[]"; fi\n`, { mode: 0o755 });
+  setEnv("HOUSEHOLD_MSB", fake);
+  const asked: string[] = [];
+  let listed: object[] = [{ name: "echo-harness", attach: ["echo", "attach"] }];
+  const pin = () => ({ ...daemonWatch.msbEnv!, identities: daemonWatch.identities()!, executable: realpathSync(fake), reach: reachOf([]) });
+  const control = await serveControl(paths.socket, {
+    "/status": async () => ({ state: "running", subjects: [], pets: [], msbPin: pin() }),
+    "/api": async (body) => { asked.push((body as { path: string }).path); return { status: 200, body: { agents: listed } }; },
+  });
+  stops.push(control.stop);
+  // The daemon's command found, attach goes on to the VM (none runs here).
+  await expect(attachPet(paths, "work", "cousin")).rejects.toThrow("bot work/cousin is not running");
+  expect(asked).toEqual(["/api/me"]);
+  // A harness the daemon doesn't run now (its plugin off, or gone): no command, said in words.
+  listed = [];
+  await expect(attachPet(paths, "work", "cousin")).rejects.toThrow("bot work/cousin: unknown harness 'echo-harness'");
+});
