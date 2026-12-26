@@ -871,7 +871,8 @@ function copyFlows(flows: unknown): unknown {
 function copySource(raw: unknown): unknown {
   if (!raw || typeof raw !== "object") return raw;
   const own = raw as Record<string, unknown>;
-  return Object.freeze({ id: own.id, accounts: bound(raw, "accounts"), keep: bound(raw, "keep"), flows: copyFlows(own.flows) });
+  const disconnect = bound(raw, "disconnect");
+  return Object.freeze({ id: own.id, accounts: bound(raw, "accounts"), keep: bound(raw, "keep"), flows: copyFlows(own.flows), ...(disconnect === undefined ? {} : { disconnect }) });
 }
 
 /** A harness driver's members (`HarnessDriver`): read once each, functions bound to their object. */
@@ -2532,7 +2533,8 @@ export class PluginHost {
         const described = on ? entry.described?.credentialSources?.find((each) => each.id === source.id) : undefined;
         const contribution: CredentialSourceContribution | undefined = on ? activation?.contributions.credentialSources?.find((each) => each.id === source.id) : undefined;
         return {
-          plugin: entry.id, pluginLabel: entry.label, id: source.id, label: described?.label ?? entry.label, hosts: source.hosts,
+          plugin: entry.id, pluginLabel: entry.label, id: source.id, label: described?.label ?? entry.label, hosts: source.hosts, state: entry.state,
+          ...(described ? { described } : {}),
           active: on && contribution !== undefined && activation?.sourcesRegistered === true,
           ...(activation && on ? { generation: activation.gen.id } : {}), ...(contribution ? { contribution } : {}),
           run: <T>(what: string, fn: () => T, ms?: number): T => this.runSource(entry, what, fn, ms),

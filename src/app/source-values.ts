@@ -1,7 +1,7 @@
 import type { House } from "../core/household";
 import { timerMs } from "../core/clock";
 import { sameEndpoint, type Endpoint } from "../core/network-policy";
-import type { CredentialSourceContribution, SourceOut, SourceRef } from "../core/plugin";
+import type { CredentialSourceContribution, DescribedCredentialSource, PluginState, SourceOut, SourceRef } from "../core/plugin";
 import { refKey, sourceMarker, sourceRefOf, sourceValueProblem } from "../core/secret-sources";
 import { formatHosts, isSourceManaged, secretHost, type Secret } from "../core/secrets";
 import { removeSecret, writeSecrets } from "../infra/secrets";
@@ -31,6 +31,10 @@ export interface SourceProvider {
   label: string;
   /** The hosts its manifest names for its values (`provides.credentialSources[].hosts`): `host`, or `host:port` when not 443. */
   hosts: readonly string[];
+  /** Its plugin's state (on and working, degraded, failed, off): what the owner is told of its secrets. */
+  state?: PluginState;
+  /** What it describes while its plugin is on: its connect flows. */
+  described?: DescribedCredentialSource;
   /** On now: its contribution registered, its plugin's run not ended. */
   active: boolean;
   /** Its plugin's activation now, while on. */

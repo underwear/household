@@ -1,0 +1,230 @@
+import { randomBytes } from "node:crypto";
+import { checkedNewConnection, flowFieldsSchema, flowFieldsWithDefaults, secretFieldKeys } from "../core/connect-flows";
+import { CONNECTOR_DEADLINES_MS } from "../core/connector-contract";
+import { HouseholdError } from "../core/errors";
+import { NotFoundError } from "../infra/config-store";
+import type { ConnectFlowSpec, FormField } from "../core/plugin";
+import { sourceMarker, type SecretSourceView, type SourceAccountView, type SourceSummary } from "../core/secret-sources";
+import type { Secret } from "../core/secrets";
+import type { SourceProvider } from "./source-values";
+
+/*
+ * Core's frame around the accounts of plugins' credential sources (p4-design.md §5.2, §5.3; G2), binding-free: an
+ * account of a source belongs to one workspace and is named by that workspace's secrets (`household-source:<source>:
+ * <account>`), never bound to bots as a connector's connection is: which bots get a secret's placeholder is the secret's
+ * own business. So a source's flow has no last step of bots and access.
+ * - Adding an account: a `form` flow only in this version (§3.3): its fields checked against its spec, its secret fields
+ *   redacted from the moment they arrive, handed to the plugin's `submit` once, never echoed, never logged; the account
+ *   it makes checked. Several of one source at once are capped.
+ * - Listing: a source's accounts in a workspace as the plugin keeps them (`accounts`, synchronous), with only the
+ *   non-secret fields of its form, and which secrets name each; while its plugin is off, none, and why.
+ * - Removing: the plugin's `disconnect` (what it kept for the account deleted at once), refused while a secret names it
+ *   or its plugin is off (its data is kept then).
+ * - A secret added from a source names an account the source has in that same workspace, checked when it is added.
+ */
+
+/** The most flows of one source under way at once. */
+export const SOURCE_FLOWS_MAX = 4;
+
+export interface SourceAccountsDeps {
+  /** Every credential source of every installed plugin, live (`PluginHost.credentialSources`). */
+  sources(): readonly SourceProvider[];
+  /** A value a plugin's code is handed (a form's secret field), redacted from then on; `unmark` lets it go once its flow is over. */
+  mark(plugin: string, slot: string, value: string): void;
+  unmark(plugin: string, slot: string): void;
+  /** A plugin made degraded with why (what it gave was refused). */
+  trouble(plugin: string, reason: string): void;
+  /** Text as the owner may be shown it: every secret Household knows taken out. */
+  redact(text: string): string;
+  log(line: string): void;
+  /** Shorter deadlines of calls into plugins (tests). */
+  deadlineMs?: number;
+}
+
+/** Strings of a plugin's as core shows them: one line, cut short. */
+const shown = (value: unknown, max = 200) => (typeof value === "string" ? value.replace(/[\p{Cc}\p{Cf}]+/gu, " ").trim().slice(0, max) : "");
+
+/** A source's forms (its only flows here). */
+const formsOf = (provider: SourceProvider): (ConnectFlowSpec & { kind: "form" })[] =>
+  (provider.described?.connect ?? []).filter((flow): flow is ConnectFlowSpec & { kind: "form" } => flow.kind === "form");
+
+/** Why a source's secrets get nothing now, in the owner's words (§8.1), or undefined while its plugin is on. */
+export function sourceUnavailable(provider: SourceProvider | undefined, source: string): string | undefined {
+  if (!provider) return `not available: no plugin installed provides ${source}`;
+  if (provider.active && provider.contribution) return undefined;
+  if (provider.state === "failed") return `not available: needs plugin ${provider.pluginLabel} (not working)`;
+  return `not available: needs plugin ${provider.pluginLabel} (off)`;
+}
+
+export class SourceAccounts {
+  /** By source, its flows under way. */
+  private readonly underway = new Map<string, number>();
+
+  constructor(private readonly deps: SourceAccountsDeps) {}
+
+  private providers(): readonly SourceProvider[] {
+    try { return this.deps.sources(); } catch { return []; }
+  }
+
+  private provider(source: string): SourceProvider | undefined {
+    return this.providers().find((each) => each.id === source);
+  }
+
+  /** The source `source`, on: its contribution there to call. */
+  private running(source: string): SourceProvider & { contribution: NonNullable<SourceProvider["contribution"]> } {
+    const provider = this.provider(source);
+    if (!provider) throw new NotFoundError(`no credential source ${source}: no plugin installed provides it`);
+    const why = sourceUnavailable(provider, source);
+    if (why) throw new HouseholdError(`${provider.label} can't be used now: ${why}`);
+    return provider as SourceProvider & { contribution: NonNullable<SourceProvider["contribution"]> };
+  }
+
+  /**
+   * Its accounts in `house` as the plugin lists them (synchronous, its own data), each shown as core shows a plugin's
+   * strings: a form's non-secret fields only (`fields`, checked), never a secret field's value. Undefined when they
+   * can't be read.
+   */
+  private accountsOf(provider: SourceProvider, house: string): Omit<SourceAccountView, "secrets">[] | undefined {
+    if (!provider.active || !provider.contribution) return undefined;
+    let given: unknown;
+    try { given = provider.run("accounts", () => provider.contribution!.accounts(house)); } catch { return undefined; }
+    if (!Array.isArray(given)) return undefined;
+    const fields: FormField[] = formsOf(provider).flatMap((flow) => flow.fields ?? []);
+    const secret = new Set(formsOf(provider).flatMap((flow) => secretFieldKeys(flow.fields)));
+    return given.flatMap((raw: unknown) => {
+      const view = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : undefined;
+      const id = view?.id;
+      if (!view || typeof id !== "string" || !sourceMarker(`household-source:${provider.id}:${id}`)) return [];
+      const kept = view.fields && typeof view.fields === "object" && !Array.isArray(view.fields)
+        ? Object.fromEntries(Object.entries(view.fields as Record<string, unknown>).filter(([key, value]) => !secret.has(key) && fields.some((field) => field.key === key) && flowFieldsSchema(fields.filter((field) => field.key === key)).safeParse({ [key]: value }).success))
+        : undefined;
+      // Redacted before it is made one line: a secret of several lines (a private key) is matched as it was marked.
+      const trouble = typeof view.trouble === "string" ? shown(this.deps.redact(view.trouble), 300) : "";
+      const account = typeof view.account === "string" ? shown(this.deps.redact(view.account)) : "";
+      return [{ id, account: account || id, ...(trouble ? { trouble } : {}), ...(kept && Object.keys(kept).length ? { fields: kept } : {}) }];
+    });
+  }
+
+  /** Every source, with its accounts in `house` and which of `secrets` (the workspace's) name each. */
+  summaries(house: string, secrets: readonly Pick<Secret, "name" | "value">[]): SourceSummary[] {
+    return this.providers().map((provider) => {
+      const unavailable = sourceUnavailable(provider, provider.id);
+      const accounts = (unavailable ? [] : this.accountsOf(provider, house) ?? []).map((account) => ({ ...account, secrets: this.usersOf(secrets, provider.id, account.id) }));
+      return {
+        id: provider.id, label: provider.label, plugin: provider.plugin, pluginLabel: provider.pluginLabel, hosts: [...provider.hosts],
+        ...(unavailable ? { unavailable } : {}),
+        flows: formsOf(provider).map((flow) => ({ kind: "form" as const, label: flow.label, fields: (flow.fields ?? []).map((field) => ({ ...field })) })),
+        accounts,
+      };
+    });
+  }
+
+  /** The names of `secrets` whose value comes from account `account` of source `source`. */
+  usersOf(secrets: readonly Pick<Secret, "name" | "value">[], source: string, account: string): string[] {
+    return secrets.flatMap((secret) => { const marker = sourceMarker(secret.value); return marker?.source === source && marker.account === account ? [secret.name] : []; });
+  }
+
+  /**
+   * An account added to workspace `house` through a form of source `source` (`{flow: "form", fields}`): its fields
+   * checked, its secret ones redacted before the plugin is handed them, once; the account it makes checked. The account,
+   * as the list shows it.
+   */
+  async connect(source: string, house: string, input: unknown): Promise<{ account: string; label: string }> {
+    const provider = this.running(source);
+    const label = provider.label;
+    const body = input && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : {};
+    const forms = formsOf(provider);
+    const spec = body.flow === undefined && forms.length === 1 ? forms[0] : forms.find((flow) => flow.kind === body.flow);
+    if (!spec) throw new HouseholdError(forms.length ? `${label}'s accounts are added with its form` : `${label}'s accounts can't be added here`);
+    const given = body.fields === undefined ? {} : body.fields;
+    if (!given || typeof given !== "object" || Array.isArray(given)) throw new HouseholdError(`Check the ${label} form: its fields are an object`);
+    const fields = flowFieldsSchema(spec.fields).safeParse(flowFieldsWithDefaults(spec.fields, given as Record<string, unknown>));
+    // What is wrong is said by key, never with the value given (a secret field's included).
+    if (!fields.success) throw new HouseholdError(`Check the ${label} form: ${fields.error.issues.map((issue) => `${issue.path.join(".") || "its fields"}: ${issue.message}`).join("; ").slice(0, 500)}`);
+    if ((this.underway.get(source) ?? 0) >= SOURCE_FLOWS_MAX) throw new HouseholdError(`Too many ${label} accounts being added at once; try again in a moment`);
+    this.underway.set(source, (this.underway.get(source) ?? 0) + 1);
+    // A form's secrets are redacted from the moment they arrive: before the plugin is handed them; let go once it is over
+    // (still redacted for an hour then; the plugin marks what it keeps in its own slot).
+    const flow = randomBytes(12).toString("base64url");
+    const marks: string[] = [];
+    for (const key of secretFieldKeys(spec.fields)) {
+      const value = fields.data[key];
+      if (typeof value !== "string" || !value) continue;
+      const slot = `connect/source/${source}/${flow}/${key}`;
+      this.deps.mark(provider.plugin, slot, value);
+      marks.push(slot);
+    }
+    const controller = new AbortController();
+    try {
+      const submit = provider.contribution.flows.form?.submit;
+      if (typeof submit !== "function") throw new HouseholdError(`${label}'s accounts can't be added here`);
+      const made: unknown = await provider.run("form flow's submit", () => submit({ house, fields: { ...fields.data }, signal: controller.signal }), this.deps.deadlineMs ?? CONNECTOR_DEADLINES_MS.flow);
+      const checked = checkedNewConnection(made);
+      if ("refused" in checked) {
+        this.deps.trouble(provider.plugin, `its account's result was refused: ${checked.refused}`);
+        throw new HouseholdError(`${label}'s account was refused: plugin ${provider.pluginLabel}'s ${checked.refused}`);
+      }
+      this.deps.log(`credential source ${label}: an account was added in workspace ${house}`);
+      return { account: checked.connection, label: checked.account };
+    } catch (error) {
+      // As the owner may be shown it: a form's secret the plugin's words quote never comes back.
+      throw new HouseholdError(error instanceof HouseholdError ? this.deps.redact(error.message).slice(0, 500) : `The ${label} account could not be added`);
+    } finally {
+      controller.abort();
+      this.underway.set(source, Math.max(0, (this.underway.get(source) ?? 1) - 1));
+      for (const slot of marks) { try { this.deps.unmark(provider.plugin, slot); } catch { /* never the flow's failure */ } }
+    }
+  }
+
+  /**
+   * Account `account` of source `source` removed from workspace `house` by the owner: its plugin deletes what it kept
+   * for it (a private key, its tokens) at once. Refused while a secret names it (`users`), while its plugin is off (its
+   * data is kept then), and for an account the workspace doesn't have.
+   */
+  async remove(source: string, house: string, account: string, users: readonly string[]): Promise<void> {
+    const provider = this.running(source);
+    const label = provider.label;
+    if (users.length) throw new HouseholdError(`${label} account ${account} is used by secret${users.length === 1 ? "" : "s"} ${users.join(", ")}: remove ${users.length === 1 ? "it" : "them"} first, or add ${users.length === 1 ? "it" : "them"} again from another account`);
+    const listed = this.accountsOf(provider, house);
+    if (!listed) throw new HouseholdError(`${label}'s accounts can't be read now: plugin ${provider.pluginLabel} isn't working`);
+    if (!listed.some((each) => each.id === account)) throw new NotFoundError(`no ${label} account ${account} in workspace ${house}`);
+    const disconnect = provider.contribution.disconnect;
+    if (typeof disconnect !== "function") throw new HouseholdError(`plugin ${provider.pluginLabel} can't remove its accounts`);
+    const controller = new AbortController();
+    try {
+      await provider.run("disconnect", () => disconnect(house, account, controller.signal), this.deps.deadlineMs ?? CONNECTOR_DEADLINES_MS.disconnect);
+    } catch (error) {
+      throw new HouseholdError(error instanceof HouseholdError ? this.deps.redact(error.message).slice(0, 500) : `The ${label} account could not be removed`);
+    } finally { controller.abort(); }
+    if (this.accountsOf(provider, house)?.some((each) => each.id === account)) {
+      this.deps.trouble(provider.plugin, "an account it was told to remove is still listed");
+      throw new HouseholdError(`The ${label} account could not be removed: plugin ${provider.pluginLabel} still lists it`);
+    }
+    this.deps.log(`credential source ${label}: account ${account} was removed from workspace ${house}`);
+  }
+
+  /**
+   * What a secret added from account `account` of source `source` in workspace `house` may go to (its manifest's hosts),
+   * once the source is on and has that account in that workspace; refused otherwise, in the owner's words.
+   */
+  check(source: string, house: string, account: string): { hosts: readonly string[]; label: string } {
+    const provider = this.running(source);
+    const listed = this.accountsOf(provider, house);
+    if (!listed) throw new HouseholdError(`${provider.label}'s accounts can't be read now: plugin ${provider.pluginLabel} isn't working`);
+    if (!listed.some((each) => each.id === account)) throw new HouseholdError(`no ${provider.label} account ${account} in workspace ${house}: add it first (its form), then the secret`);
+    return { hosts: provider.hosts, label: provider.label };
+  }
+
+  /** Where a secret of `house` whose value is `value` gets it (Secrets: "from …"), or undefined for a literal value. */
+  secretSource(house: string, value: string): SecretSourceView | undefined {
+    const marker = sourceMarker(value);
+    if (!marker) return undefined;
+    const provider = this.provider(marker.source);
+    const base = { source: marker.source, label: provider?.label ?? marker.source, account: marker.account };
+    const why = sourceUnavailable(provider, marker.source);
+    if (why) return { ...base, unavailable: why };
+    const found = this.accountsOf(provider!, house)?.find((each) => each.id === marker.account);
+    if (!found) return { ...base, unavailable: `not available: ${provider!.label} has no account ${marker.account} in this workspace` };
+    return { ...base, accountLabel: found.account, ...(found.trouble ? { trouble: found.trouble } : {}) };
+  }
+}

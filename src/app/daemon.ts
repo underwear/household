@@ -122,6 +122,7 @@ import { ChatWatches } from "./chat-watches";
 import { BotReservations, followWrittenConfig, WrittenBots } from "./bot-reservations";
 import { SubscriptionKeys } from "./subscription-keys";
 import { SourceValues } from "./source-values";
+import { SourceAccounts } from "./source-accounts";
 import { coalesced } from "./coalesced";
 import { configKeys, forgetSignin, keepersOf, signinFlows, signinInfo, startCredentialSources, UTILITY_SUBJECT, utilitySubject } from "./credential-sources";
 import { SourceSignins } from "./source-signins";
@@ -1388,6 +1389,16 @@ export async function startDaemon(deps: DaemonDeps) {
   });
   // A plugin's kind's operations, described: what titles a generic card of a change of its.
   connectorWrites.describeOperations((provider, operation) => plugins.connectorKinds().find((each) => each.kind === provider)?.described?.operations.find((each) => each.id === operation)?.description);
+  // The accounts of plugins' credential sources (G2, p4-design.md §5.3): added by a source's form, listed, removed; no
+  // bots or access of their own (a secret names one, and its placeholder goes to whom the secret says).
+  const sourceAccounts = new SourceAccounts({
+    sources: () => plugins.credentialSources(),
+    mark: (plugin, slot, value) => plugins.markFor(plugin, slot, value),
+    unmark: (plugin, slot) => plugins.releaseFor(plugin, slot),
+    trouble: (plugin, reason) => plugins.troubleFor(plugin, reason),
+    redact: (text) => pluginRedact(redactSecrets(text, loggedSecrets())),
+    log: (line) => events.info(line),
+  });
   pluginRedact = (text) => plugins.redactMarked(text);
   events.redactWith((text) => pluginRedact(text));
   // The workspace switches there are: Household's own, and those of the plugins on (`provides.switch`), at once.
@@ -2860,6 +2871,7 @@ export async function startDaemon(deps: DaemonDeps) {
           // A plugin's kind: core's frame answers its paths (its flows, its callback, its list, disconnecting).
           return pluginConnectors?.routes(request);
         },
+        sources: sourceAccounts,
         connectorSummaries: house => [...connectorRouters.flatMap((route) => (route.summary ? [route.summary(house)] : [])), ...(pluginConnectors?.list() ?? []).map((connector) => connector.routes.summary!(house))],
         homePlace: (house, pet) => chat.homePlace(house, pet),
         availability: (house, pet) => {

@@ -24,6 +24,18 @@ export class VaultService {
   failAccounts = false;
   /** Every `ctx` it was given, per activation. */
   readonly contexts: PluginContext[] = [];
+  /** What each form it was handed held, in order (its secret field's value included: a test checks it was given once). */
+  readonly submitted: Record<string, unknown>[] = [];
+  /** By `<workspace>/<account>`, the secret each account's form gave (what removing it must delete). */
+  readonly kept = new Map<string, string>();
+  /** Extra members of each account's view (a test's misbehaving plugin: a secret field shown back, say). */
+  view: (house: string, id: string) => Record<string, unknown> = () => ({});
+  /** Its form's submit fails with this while set (a provider's refusal quoting what it was given, say). */
+  failSubmit?: (fields: Record<string, unknown>) => Error;
+  /** It has no disconnect (an older plugin). */
+  noDisconnect = false;
+  /** Its form's submit waits for this while set. */
+  hold?: Promise<void>;
 
   /** A new token for `account`: long enough to be redacted, recognisable in a test. */
   token(account: string): string {
@@ -58,18 +70,33 @@ export interface VaultOptions {
 export function vaultPlugin(service: VaultService, options: VaultOptions = {}): HouseholdPlugin {
   return {
     describe(lib: PluginLib) {
-      const right = { id: "vault", label: "Vault", target: "secret", connect: [{ kind: "form", label: "Add a vault account", fields: [{ key: "name", label: "Account", type: "string", maxLength: 40 }] }] };
+      const right = { id: "vault", label: "Vault", target: "secret", connect: [{ kind: "form", label: "Add a vault account", fields: [{ key: "name", label: "Account", type: "string", maxLength: 40 }, { key: "secret", label: "Its secret", type: "string", secret: true, multiline: true }] }] };
       return { credentialSources: [(options.described?.(lib) ?? right) as never] };
     },
     activate(ctx: PluginContext) {
       service.contexts.push(ctx);
       const right: Record<string, unknown> = {
         id: "vault",
-        flows: { form: { submit: async (a: { fields: Record<string, unknown> }) => ({ connection: String(a.fields.name), account: String(a.fields.name), accountId: String(a.fields.name) }) } },
+        flows: { form: { submit: async (a: { house: string; fields: Record<string, unknown> }) => {
+          service.submitted.push({ ...a.fields });
+          if (service.hold) await service.hold;
+          if (service.failSubmit) throw service.failSubmit(a.fields);
+          const name = String(a.fields.name);
+          const list = service.accounts.get(a.house) ?? [];
+          if (!list.includes(name)) service.accounts.set(a.house, [...list, name]);
+          if (typeof a.fields.secret === "string") service.kept.set(`${a.house}/${name}`, a.fields.secret);
+          return { connection: name, account: `Vault ${name}`, accountId: name };
+        } } },
         accounts: (house: string) => {
           if (service.failAccounts) throw new Error("the vault's account list can't be read");
-          return (service.accounts.get(house) ?? []).map((id) => ({ id, account: `Vault ${id}`, accountId: id, services: [], writable: [] }));
+          return (service.accounts.get(house) ?? []).map((id) => ({ id, account: `Vault ${id}`, accountId: id, services: [], writable: [], ...service.view(house, id) }));
         },
+        ...(service.noDisconnect ? {} : {
+          disconnect: async (house: string, account: string) => {
+            service.accounts.set(house, (service.accounts.get(house) ?? []).filter((id) => id !== account));
+            service.kept.delete(`${house}/${account}`);
+          },
+        }),
         keep: (generation: number, refs: readonly SourceRef[], out: SourceOut) => {
           service.keeps.push({ generation, refs, out });
           if (!service.auto) return;

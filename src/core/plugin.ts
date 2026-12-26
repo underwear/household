@@ -500,6 +500,12 @@ export interface CredentialSourceContribution {
    * needs, never waiting on the network here.
    */
   keep(generation: number, refs: readonly SourceRef[], out: SourceOut): void;
+  /**
+   * Account `account` of workspace `house` removed by the owner (a core-confirmed action on its row): everything it kept
+   * for it (a private key, its tokens) deleted at once, before this resolves. Without it, its accounts can't be removed
+   * from Household. Added in G2 (p4-design.md §5.3), optional.
+   */
+  disconnect?(house: string, account: string, signal: AbortSignal): Promise<void>;
 }
 
 /** A plugin's log: prefixed with its id, and redacted of every secret Household knows before it is written. */

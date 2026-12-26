@@ -30,8 +30,15 @@ async function household(secrets: { house: string; name: string; value: string; 
   const path = join(tempDir(), "household.yaml");
   writeFileSync(path, CONFIG);
   const config = new ConfigStore(path, withHttpKinds, [], configCheck(knownAgents(), undefined, withHttpPlatforms));
-  for (const { house, name, value, hosts, header } of secrets) await config.addSecret(house, name, { value, hosts, env: `${name.toUpperCase()}_TOKEN`, ...(header ? { header } : {}) });
-  return config.load();
+  // A source's marker as household.yaml would hold it: saved through Household's own path (`from`: a typed one is
+  // refused), then as given (a hand-edited one may be anything).
+  for (const { house, name, value, hosts, header } of secrets) {
+    const marker = value.startsWith("household-source:");
+    await config.addSecret(house, name, { ...(marker ? {} : { value }), hosts, env: `${name.toUpperCase()}_TOKEN`, ...(header ? { header } : {}) }, marker ? { from: { source: "vault", account: "acct-1" } } : {});
+  }
+  const loaded = await config.load();
+  for (const { house, name, value } of secrets) loaded.houses.find((each) => each.name === house)!.secrets!.find((each) => each.name === name)!.value = value;
+  return loaded;
 }
 
 /** A source "vault" of plugin "vault" (its accounts by workspace), and the frame over it. */
