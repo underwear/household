@@ -1121,7 +1121,7 @@ fields marked in a flow slot before the plugin is handed them and released after
 line, so a multi-line secret is still found. Removal goes through the contribution's optional `disconnect` and is
 refused while a secret names the account or the plugin is off. Routes: `GET /api/houses/<ws>/sources`,
 `POST …/sources/<id>/accounts`, `DELETE …/sources/<id>/accounts/<account>`; `POST …/secrets` with `from: {source,
-account}` checks the account against that workspace's and writes the marker through `ConfigStore.addSecret`'s `from`.
+revision, account}` checks the account against that workspace's and writes the marker through `ConfigStore.addSecret`'s `from`.
 Every other writer of a secret (the admin's form, `house secret add|set`, a chat `/secret`, a capability's key) is
 refused a typed marker by the config store (`TYPED_SOURCE_MARKER`); a source's secret's hosts change without its value.
 `SecretView.source` says where a secret's value comes from and why it gets none. The CLI side is `cli/sources.ts`, the
@@ -1135,20 +1135,54 @@ until they expire while the account's `trouble` says why and a retry comes every
 marked whole, per line and as one line; every JWT and token in its own slot. Its manifest's `data.holdsSecrets` puts it
 in an archive's top-level `pluginsHoldingSecrets` once it has data there (`secretHolders`; never a member of the strict
 `plugins` entries, which 0.22 and 0.23 would refuse: `test/fixtures/backup-readers/v023.ts` is their reader), and
-export and import say so (`holdsSecretsNote`). Deleting accounts: never inferred from what a config read says (a blank, missing or truncated household.yaml reads as
-no workspaces). Source accounts are deleted only on the owner's word: one removed; a workspace deleted through
-Household (the `DELETE /api/houses/<ws>` route that the admin and `house workspace delete` use deletes its accounts in
-the same request, once the deletion committed; queued while their plugin is off, deleted before its sources next count
-as on, hidden meanwhile); or the accounts of a workspace that left household.yaml by hand, listed as orphans
-(`StatusReport.orphanedSourceAccounts`, doctor, the admin's Plugins section, `GET /api/sources/orphans`) and deleted by
-`house secret source prune <ws>` or the admin (`DELETE /api/sources/orphans/<ws>`, refused for a workspace the config
-has). Core keeps which workspaces each source has accounts in (owner `source-host`, `source_houses`, written before the
-plugin's `submit`); a pending row is a queued deletion. Everything that changes a workspace's accounts, or adds a secret
-from one, runs alone for that workspace (`SourceAccounts.exclusive`, one turn after another) and is bound to the
-workspace's instance in this run (bumped by its deletion): an add checks the workspace is in the config (under the
-config's lock) within its turn, a plugin call that outlives its deadline is waited for before the turn ends (what it
-made late is let go), and while a deletion is queued the name gets no new account of that source, so the queue only
-ever holds the deleted workspace's. Each deletion is followed by a WAL checkpoint.
+export and import say so (`holdsSecretsNote`). Its data's step 2 deletes the rows of the unreleased builds before core
+kept its records, so no account exists that core doesn't know of. Its `submit` checks its signal right before
+`accounts.put`, and every write of its table happens inside `submit` or `disconnect` before they resolve (the contract on
+`CredentialSourceContribution`: a third-party source must do the same; core can't fence a plugin's writes per workspace,
+as its rows are the plugin's own).
+
+**Refuse, never clean up (G2 v4.1).** Source accounts are deleted only on the owner's word about specific accounts: one
+removed; the accounts a consent names, removed before the workspace is deleted; an orphan's, pruned. No config read, no
+workspace deletion and no plugin's activation deletes anything. Safety across workspaces of one name comes from
+refusals:
+
+- **Records** (owner `source-host`, `infra/source-house-store.ts`): `source_houses (owner, source, house)` is written
+  before the plugin's first possible write for a name (before `submit`), bound to the plugin that keeps the accounts as
+  well as the source's id, and cleared only by that same plugin's whole, valid, empty list inside the workspace's turn
+  (`SourceAccounts.strictly`: an invalid entry, a throw, an off plugin or another plugin claiming the id keeps it).
+- **Workspace deletion** (`DELETE /api/houses/<ws>`, `deleteWithAccounts` in `web-routes.ts`): refused while a source
+  lists accounts there or a record's plugin can't list them. `accounts=remove&consent=…` removes exactly the accounts
+  of `GET /api/houses/<ws>/source-accounts` (`WorkspaceAccountsView.consent`: a hash of this run's boot token, the
+  workspace's revision, each account's revision and the unknown sources), one by one, each checked gone, then deletes
+  only if none is left; a partial outcome is answered exactly (`SourceAccountsRefusal`, 409 with `AccountsOutcome`,
+  the secrets whose markers broke included). `accounts=keep` deletes it and keeps them as orphans. The config edit's
+  `beforeWrite` (`deleteGuard`) checks the revision and that no record is left (unless kept), then bumps the revision.
+- **Creation** (`POST /api/houses`, setup, the CLI through the daemon; `createGuard` under the config's lock): refused
+  while any record of the name stands. With Household stopped, `house workspace create` and onboarding read household.db
+  without writing (`recordedSources`), and refuse when it can't tell ("start Household first").
+- **Revisions**: `source_revisions` per name, a random token bumped in the locked edit of every creation and deletion
+  through Household (never deleted, so never had twice; `INITIAL_REVISION` before the first). A request carries the
+  revision the owner saw (`SourceSummary.revision` for a form; the CLI fetches it before prompting) or takes it at route
+  entry before any await; it is checked in the turn (`locked.expect`) and again in the config edit it makes
+  (`stillGuard` on the marker's `addSecret`, `deleteGuard`). `source_account_revisions` likewise per account (bumped on
+  every add, replacement and removal).
+- **Orphans**: names not in the config with records, `GET /api/sources/orphans` (each a `WorkspaceAccountsView`), status,
+  doctor; `DELETE /api/sources/orphans/<ws>?consent=…` removes exactly those, refused for a name in the config and on a
+  read that can't tell (`ConfigStore.withCurrent`'s `conclusive`: a missing or blank file, or a bare `houses:`).
+- **Turns**: everything that changes a workspace's accounts, or adds a secret from one, runs alone for it
+  (`SourceAccounts.exclusive`); a plugin call past its deadline is answered at once ("may have been added or changed"),
+  its signal fired, never compensated, and the next turn waits until it settles or its activation finishes
+  (`SourceProvider.finished`, the host's `gen.onFinish`: its storage closed).
+- **Gateway bindings (G1)**: a managed rule carries `binding` (`SourceAccounts.binding`: the workspace's revision, the
+  plugin, the account and its revision, the secret). `SourceValues.outlook` ends a rule of another binding (a waiter
+  held across a rebind or a remade workspace), a value staged for another binding is never taken by an apply or written,
+  and the disk fallback serves an earlier file only of the same binding and epoch (`changing`, at each add or
+  replacement, so a narrowing whose write failed never serves the broader file). `applySecrets` never merges the
+  secrets of a workspace whose revision moved since the last full reload into its namesake's still-placed bots.
+
+Limits, documented in `docs/github-app.md`: hand edits (removing and adding a name in household.yaml) and running an
+older Household keep a name's accounts; export and a DB-only migration restore are not paired with household.yaml yet
+(a later "paired snapshots" slice). Each removal is followed by a WAL checkpoint.
 `household.db` runs with `secure_delete` on, so a deleted key leaves no copy in the file's free space. `test/plugins/github-app-kit.ts` runs it in a real host over a fake GitHub with the test's clock.
 
 ## Other subsystems

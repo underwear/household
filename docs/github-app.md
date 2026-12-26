@@ -72,15 +72,43 @@ treats the secrets it already holds:
 - **In backups, on purpose.** `house export` and `house import` say that the backup may hold the App's private keys (it
   does once an account was ever added, unless all were removed since) and is to be kept as safely as the secrets it
   already holds. A Household restored without the plugin keeps the keys unread.
-- **Removed with its account.** Removing an account (in the Secrets list, or `house secret source rm`) deletes its key
-  at once; an account a secret still uses can't be removed. Deleting a workspace in the admin or with
-  `house workspace delete` deletes its accounts too: at once, or, if the plugin is off then, as soon as it is on again;
-  a workspace made again under the same name never sees them. Household never deletes an account because of what
-  household.yaml says: a workspace removed from the file by hand keeps its accounts, and a blank or half-saved file
-  deletes nothing. `house doctor`, `house status` and the admin's Plugins section list such accounts, and
-  `house secret source prune <workspace>` (or the admin) deletes them. A workspace removed and made again under the
-  same name by hand can't be told apart from the first and keeps its accounts: remove them first. Turning the plugin
-  off keeps the keys, as any plugin's data is kept.
+- **Removed with its account, and only on your word.** Removing an account (in the Secrets list, or
+  `house secret source rm`) deletes its key at once; an account a secret still uses can't be removed. Turning the
+  plugin off keeps the keys, as any plugin's data is kept. Household never deletes an account because of what
+  household.yaml says: a blank or half-saved file deletes nothing.
+
+## Deleting a workspace, and orphans
+
+A workspace whose GitHub App accounts are still there isn't deleted as it is: you choose what becomes of them.
+
+- **Remove its accounts, then delete.** The admin's delete dialog lists them; in the terminal,
+  `house workspace delete <workspace> --remove-accounts`. Exactly the accounts you saw are removed, keys and all, then
+  the workspace goes. If one was added, replaced or removed meanwhile, nothing happens and you are asked to look
+  again; if a removal fails half-way, you are told exactly which were removed and what is left.
+- **Delete anyway, keep them.** `--keep-accounts` (or the dialog's second choice): the workspace goes, its accounts
+  stay as **orphans**. While the plugin is off, this is the only way, since its accounts can't be listed: or turn it on
+  first.
+
+Orphans are listed by `house doctor`, `house status` and the admin's Plugins section, and deleted with
+`house secret source prune <workspace>` (or there): exactly the ones listed. While a name has orphans, Household
+refuses to create a workspace of that name (in the admin, setup, `house workspace create`), so a new workspace never
+starts with accounts it didn't add. To keep them on purpose, add the workspace back to household.yaml by hand.
+
+Every change Household makes to a workspace's accounts or secrets is bound to the workspace as you saw it: a form
+opened before a workspace of that name was deleted and made again is refused, never applied to the new one. If GitHub
+is slow, the answer may say the account "may have been added or changed": look again before trying again.
+
+**What this does not cover.** Editing household.yaml by hand is deliberate: a workspace removed and added back under
+the same name by hand keeps its accounts, as does one deleted and made again with an older Household (remove a
+workspace's GitHub App secrets before going back to a version before this plugin). A full `house import` replaces
+household.yaml and the database together, accounts included, as they were in the backup. Two cases aren't paired yet:
+an export taken while a workspace is being deleted and made again, and `house migrate restore` of a database copy
+without the household.yaml beside it; a workspace of the same name then sees the copy's accounts. Avoid both until a
+later release pairs them. `house workspace create` with Household stopped reads its database to check for orphans,
+and if it can't tell, it asks you to start Household first.
+
+## Copies
+
 - **Copies made before an update.** Household copies its database aside before it migrates it (in `backups/` of its
   state folder); a key removed later is still in those copies, as in any backup made while it was there.
 
