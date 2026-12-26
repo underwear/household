@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, ApiError, type ConnectorPendingView, type PluginSettingsView, type PluginView } from "../api";
 import { checkSettings, issueWords, settingFromText, type SettingField } from "../../src/core/plugin-settings";
-import { outboundWords } from "../../src/core/plugin";
+import { outboundWords, processWords } from "../../src/core/plugin";
 import { useDialog } from "./dialog";
 import { Fold, SelectField, Switch, TextField } from "./fields";
 import { Section } from "./layout";
@@ -205,6 +205,7 @@ export function PluginRow({ plugin, onToggle, onFinish, notify }: { plugin: Plug
       {plugin.grants.length > 0 && <p className="muted">It may: {plugin.grants.map((grant) => grant.words).join("; ")}.</p>}
       {plugin.ports.length > 0 && <p className="muted">Listens on port{plugin.ports.length === 1 ? "" : "s"} {plugin.ports.join(", ")}.</p>}
       {plugin.outbound && <p className="muted">Connects outward {outboundWords(plugin.outbound)}.</p>}
+      {plugin.processes && <p className="muted">Runs programs {processWords(plugin.processes)}.</p>}
       {plugin.unstable && <p className="muted">A messenger made for this minor version of Household only: its channels may offer bots tools, a part of the contract not frozen yet.</p>}
       {plugin.hasSettings && notify && <PluginSettings plugin={plugin} notify={notify} />}
       {plugin.provides.some((name) => name.startsWith("connector ")) && <PluginConnectorForgets plugin={plugin} />}

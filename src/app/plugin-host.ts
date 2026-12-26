@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readSync } from "node:fs";
 import type { Server } from "bun";
 import { join } from "node:path";
 import { z } from "zod";
@@ -25,8 +25,8 @@ import type { ContextBlock } from "../core/context";
 import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
-import { grantWords, type OwnerRequestKind, type PluginOwnerRequests, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type PluginTurns, type RouteBot, type ToolCaller, type TurnEvent, type TurnTarget, type ConnectorContribution, type DescribedConnector, type PluginConnectors, type CredentialSourceContribution } from "../core/plugin";
-import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, ownTablePrefix, PLUGIN_ID, pluginSection, sectionWarning, validateManifest, type HarnessFiles, type PluginManifest } from "../core/plugin-manifest";
+import { grantWords, type OwnerRequestKind, type PluginOwnerRequests, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type PluginTurns, type PluginProcess, type ProcessLedger, type RouteBot, type ToolCaller, type TurnEvent, type TurnTarget, type ConnectorContribution, type DescribedConnector, type PluginConnectors, type CredentialSourceContribution } from "../core/plugin";
+import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, SCRIPT_MAX_BYTES, ownTablePrefix, PLUGIN_ID, pluginSection, sectionWarning, validateManifest, type HarnessFiles, type PluginManifest } from "../core/plugin-manifest";
 import { pluginSettings } from "../core/plugin-settings";
 import { errorRef, type McpTool } from "../infra/mcp-server";
 import { digestPluginFolder, readPluginManifest, scanLine, scanPluginFolder } from "../infra/plugin-sources";
@@ -58,6 +58,7 @@ import { layoutOfFiles, type AgentAdapter, type HarnessLayout, type KeyKindSpec,
 import { declaredKeyEnv, describedHarnessProblem, literalsProblem, type DeclaredKeyEnv, type HarnessLiterals } from "../core/harness-contract";
 import type { DescribedHarness, HarnessDriver } from "../core/plugin";
 import type { InstalledHarness } from "./agents";
+import { NO_PYTHON, type PluginProcesses } from "./plugin-processes";
 import { composeHarness, type DriverBounds } from "./plugin-harnesses";
 import { harnessImageOf } from "./harness-images";
 import { legacyBlock } from "./plugin-inherited";
@@ -78,6 +79,8 @@ export const DEACTIVATE_TIMEOUT_MS = 5_000;
 export const IN_FLIGHT_WAIT_MS = 5_000;
 /** How long a claimed change's `execute` may still start requests after its plugin is turned off (p4-design.md §2.6). */
 export const EXECUTE_DRAIN_MS = 30_000;
+/** How long a plugin's disable (Household's stop among them) waits for its programs, killed at its finish, to exit. */
+export const PROCESS_EXIT_WAIT_MS = 2_000;
 /**
  * A harness plugin's errors nothing handled (stray promises) this often within `STRAY_WINDOW_MS` fail it, its bots kept
  * as they are; fewer only degrade it (p6-design.md §2.10, the breaker).
@@ -291,6 +294,8 @@ export interface PluginView {
   pendingUnclearable?: true;
   /** With the grant `outbound`: what its `ctx.net` sent (requests dispatched) and refused since Household started. */
   outbound?: OutboundLedger;
+  /** With the grant `process`: what its programs did since Household started (`ctx.process`). */
+  processes?: ProcessLedger;
   /** Wanted on, and turned on in this many seconds: its previous run is still finishing (§2.6 c). */
   startsIn?: number;
 }
@@ -422,6 +427,15 @@ interface Activation {
   toldTimezone?: string;
   /** The turn targets core issued this activation (`ctx.turns.target`, `adopt`): each frozen object, by its id. */
   targets: WeakMap<object, string>;
+  /**
+   * Its `activate()` and `turns.afterDrain()` calls (their records, which their continuations carry, even after they
+   * returned): no program runs under them (p5-design.md §3.8, the boot-loop lesson).
+   */
+  starting: Set<CallRecord>;
+  /** Its programs' scripts, by id, read once as it was turned on (grant `process`). */
+  scripts: Map<string, string>;
+  /** Its programs running now, by their exits: killed at its finish, and waited for (`PROCESS_EXIT_WAIT_MS`) as it lets go. */
+  children: Set<Promise<unknown>>;
 }
 
 /** Where the host's ports come from and go: the core's, reserved before any plugin runs, and those plugins hold. */
@@ -770,6 +784,11 @@ export interface PluginHostDeps {
    * (turned off, its disable's third step; failed): its requests waiting are cancelled and its previews closed, resolved
    * once their ports are free. None: such a plugin gets no `ctx.ownerRequests`, and its members are not there.
    */
+  /**
+   * Plugins' programs, core's side (app/plugin-processes.ts, p5-design.md §3.8): what `ctx.process` runs through, for a
+   * plugin with the grant `process`. None: such a plugin gets no `ctx.process`.
+   */
+  processes?: PluginProcesses;
   ownerRequests?: {
     preview?: Pick<Previews, "request" | "list" | "close">;
     folder?: Pick<VolumeRequests, "request">;
@@ -1122,6 +1141,29 @@ const canonicalFiles = (files: HarnessFiles) => [files.skills ?? null, files.wor
 const CHANNEL_METHODS = ["isSender", "start", "stop", "post", "notice", "setChoices", "resolve", "delivered", "react"] as const;
 const isChannelShaped = (value: unknown): value is object =>
   !!value && typeof value === "object" && typeof (value as { inbox?: unknown }).inbox === "string" && CHANNEL_METHODS.every((name) => typeof (value as Record<string, unknown>)[name] === "function");
+
+/** A local plugin's script, read once without following a link, at most `SCRIPT_MAX_BYTES` (one bigger is refused). */
+function readScript(path: string): string {
+  let fd: number;
+  try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW); } catch { throw new HouseholdError("a script of its programs cannot be read: run `house plugin add` again"); }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.nlink > 1 || stat.size > SCRIPT_MAX_BYTES) throw new HouseholdError(`a script of its programs is not a plain file of its own of at most ${SCRIPT_MAX_BYTES / 1024} KiB`);
+    const buffer = new Uint8Array(stat.size);
+    let at = 0;
+    while (at < buffer.length) {
+      const read = readSync(fd, buffer, at, buffer.length - at, at);
+      if (read === 0) break;
+      at += read;
+    }
+    return new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, at));
+  } catch (error) {
+    if (error instanceof HouseholdError) throw error;
+    throw new HouseholdError("a script of its programs is not UTF-8 text");
+  } finally {
+    closeSync(fd);
+  }
+}
 
 export class PluginHost {
   private readonly entries = new Map<string, Entry>();
@@ -1642,6 +1684,8 @@ export class PluginHost {
    * its names its own. A plugin that does not pass is `failed` with why; nothing of its code runs. Run once, at the start.
    */
   discover(): void {
+    // What runs of plugins' programs a killed daemon left behind goes, before any plugin activates (p5-design.md §3.8, n7).
+    this.deps.processes?.sweep();
     for (const bundled of this.deps.bundled) {
       const id = PluginHost.idOf(bundled.manifest) ?? "unknown";
       const entry = this.blank(id, "bundled");
@@ -2202,14 +2246,23 @@ export class PluginHost {
     // Its describe-generation's end and finish are this one's too (a failure ends both at once; a disable drains).
     entry.describeGen!.onEnd(() => gen.endDraining(entry.describeGen?.endedAt));
     entry.describeGen!.onFinish(() => gen.finish());
-    const activation: Activation = { gen, contributions: {}, servers: new Set(), listeners: [], wrappers: new WeakMap(), leaving: [], timezoneListeners: [], targets: new WeakMap() };
+    const activation: Activation = { gen, contributions: {}, servers: new Set(), listeners: [], wrappers: new WeakMap(), leaving: [], timezoneListeners: [], targets: new WeakMap(), starting: new Set(), scripts: new Map(), children: new Set() };
     entry.activation = activation;
     gen.onEnd(() => { for (const server of activation.servers) void server.stop(); });
+    // Its programs' scripts, read once now (p5-design.md §3.8, M9 a): a bundled plugin's from the registry's text import
+    // (in the binary), a local one's from its copy whose digest is checked again first. One that can't be had fails it.
+    if (entry.manifest?.processes?.length) {
+      try { for (const [id, text] of await this.scriptsOf(entry)) activation.scripts.set(id, text); } catch (error) {
+        this.failRun(entry, error instanceof HouseholdError ? error.message : this.failureWords(entry, "reading its scripts", error));
+        return;
+      }
+      if (!gen.alive) return;
+    }
     this.deps.marker.enter(entry.id, "activate");
     let contributions: Contributions | undefined;
     try {
       const ctx = this.context(entry, activation);
-      contributions = await timed(Promise.resolve().then(() => this.call(entry.id, gen, "activate", () => plugin.activate!(ctx))), this.timeout("activate"), "activate did not finish within its time");
+      contributions = await timed(Promise.resolve().then(() => this.call(entry.id, gen, "activate", () => plugin.activate!(ctx), { record: (record) => { activation.starting.add(record); } })), this.timeout("activate"), "activate did not finish within its time");
     } catch (error) {
       this.failRun(entry, error instanceof TimedOut ? `activate did not finish within ${this.timeout("activate") / 1000} s` : reasonOf(error));
       return;
@@ -2252,7 +2305,7 @@ export class PluginHost {
     }
     if (copy.turns) {
       try {
-        await timed(Promise.resolve().then(() => this.call(entry.id, gen, "turns.afterDrain", () => copy.turns!.afterDrain(), { record: (record) => { activation.afterDrain = record; } })), this.timeout("activate"), "turns.afterDrain did not finish within its time");
+        await timed(Promise.resolve().then(() => this.call(entry.id, gen, "turns.afterDrain", () => copy.turns!.afterDrain(), { record: (record) => { activation.afterDrain = record; activation.starting.add(record); } })), this.timeout("activate"), "turns.afterDrain did not finish within its time");
       } catch (error) {
         this.failRun(entry, error instanceof TimedOut ? `its turns.afterDrain did not finish within ${this.timeout("activate") / 1000} s` : reasonOf(error));
         return;
@@ -2296,12 +2349,40 @@ export class PluginHost {
     delete entry.drainFailed;
     delete entry.drainFailing;
     delete entry.strays;
+    // Its programs need python3 (resolved at the host's start): without it, it works on, degraded, each run refused.
+    if (entry.manifest?.processes?.length && this.deps.processes && !this.deps.processes.python) this.degrade(entry, NO_PYTHON);
     // On now, its drain and its turns.afterDrain done: the messages of its origins held meanwhile go (inbox events as one
     // digest), before it registers.
     this.markOrigins(entry, "release");
     this.registered(entry.id);
     this.deps.log.info(`plugin ${entry.label} (${entry.id} ${entry.manifest!.version}) is on`);
     if (activation.connectorsRegistered) { try { this.deps.connectors?.active?.(entry.id); } catch { /* what waits is carried over at its next activation */ } }
+  }
+
+  /**
+   * The scripts of `entry`'s programs (`household.processes`), by id, as text, each at most `SCRIPT_MAX_BYTES`: a bundled
+   * plugin's from its registry entry (`BundledPlugin.scripts`, text imports the binary carries, never transpiled); a
+   * local one's from its copy in the state dir, its digest checked again first, each file read without following a link.
+   */
+  private async scriptsOf(entry: Entry): Promise<Map<string, string>> {
+    const out = new Map<string, string>();
+    const programs = entry.manifest?.processes ?? [];
+    if (entry.source === "bundled") {
+      for (const program of programs) {
+        const thunk = entry.bundled?.scripts && Object.hasOwn(entry.bundled.scripts, program.id) ? entry.bundled.scripts[program.id] : undefined;
+        if (!thunk) throw new HouseholdError(`its program ${program.id} has no script in this Household's build`);
+        const loaded: unknown = await thunk();
+        const text = typeof loaded === "string" ? loaded : loaded && typeof loaded === "object" ? (loaded as { default?: unknown }).default : undefined;
+        if (typeof text !== "string") throw new HouseholdError(`its program ${program.id}'s script is not text`);
+        out.set(program.id, text);
+      }
+    } else {
+      const folder = join(pluginsDir(this.deps.stateDir), entry.id);
+      if (digestPluginFolder(folder) !== entry.record!.digest) throw new HouseholdError("changed since added: run `house plugin add` again");
+      for (const program of programs) out.set(program.id, readScript(join(folder, ...program.script.slice(2).split("/"))));
+    }
+    for (const [id, text] of out) if (Buffer.byteLength(text) > SCRIPT_MAX_BYTES) throw new HouseholdError(`its program ${id}'s script is larger than ${SCRIPT_MAX_BYTES / 1024} KiB`);
+    return out;
   }
 
   /** Tells core's frame its connector kinds' run ends (`connectors.ended`); never throws into the protocol. */
@@ -2499,8 +2580,48 @@ export class PluginHost {
       household: this.householdOf(entry, activation, live, strict),
       ...(manifest.grants.includes("bot-turns") && this.deps.turns && this.turnOriginOf(entry) ? { turns: this.turnsOf(entry, activation, live, strict) } : {}),
       ...(manifest.grants.includes("owner-requests") && this.deps.ownerRequests ? { ownerRequests: this.ownerRequestsOf(entry, strict) } : {}),
+      ...(manifest.grants.includes("process") && this.deps.processes ? { process: this.processOf(entry, activation) } : {}),
     };
     return ctx;
+  }
+
+  /**
+   * `ctx.process` (grant `process`, p5-design.md §3.8): its manifest's programs, run through core (app/plugin-processes.ts).
+   * Let through as a new request is (§2.6): live, or from a call still draining until the drain deadline; any other parks.
+   * Never under `activate` or `turns.afterDrain` (their records, which their continuations carry): a program belongs to a
+   * call, a timer or a route (the boot-loop lesson). Each child is tracked in the activation: killed at its finish (the
+   * drain's end, a failure, Household's stop) and waited for as it lets go. What it starts counts in the call's ledger.
+   */
+  private processOf(entry: Entry, activation: Activation): PluginProcess {
+    const { gen } = activation;
+    const processes = this.deps.processes!;
+    const programs = entry.manifest!.processes ?? [];
+    const connectors = new Set(entry.manifest!.provides.connectors ?? []);
+    const run: PluginProcess["run"] = (id, options) => {
+      if (!this.admits(entry, gen, "net")) return this.park(new HouseholdError(offWords(entry.label)));
+      const record = this.calls.getStore();
+      if (record && activation.starting.has(record)) return Promise.reject(new HouseholdError("a program runs for a call, a timer or a route, never as the plugin is turned on (activate)"));
+      return processes.run({
+        plugin: entry.id, id, options,
+        program: typeof id === "string" ? programs.find((each) => each.id === id) : undefined,
+        script: typeof id === "string" ? activation.scripts.get(id) : undefined,
+        // Its own only (n7, T28): a connection of a connector kind it provides, in a workspace there is. No plugin reads
+        // inboxes' sources yet (P5.5 brings them), so no inbox is any plugin's.
+        owns: (resource) => {
+          const words = `the destination ${resource.kind === "inbox" ? `inbox ${resource.house}/${resource.name}` : `${resource.connector} connection ${resource.house}/${resource.connection}`} is not one of plugin ${entry.label}'s`;
+          if (resource.kind !== "connector" || !connectors.has(resource.connector)) return words;
+          return this.deps.houses().some((house) => house.name === resource.house) ? undefined : words;
+        },
+        signal: gen.controller.signal,
+        started: (exited) => {
+          const child = exited.then(() => undefined, () => undefined);
+          activation.children.add(child);
+          void child.then(() => activation.children.delete(child));
+        },
+        dispatched: () => { if (record?.plugin === entry.id && record.generation === gen.id) record.ledger.dispatched++; },
+      });
+    };
+    return Object.freeze({ run });
   }
 
   /**
@@ -4243,9 +4364,11 @@ export class PluginHost {
     // Step 5: what its grants gave is taken back. Its skills leave the folder bots' VMs mount (a VM sees that at its
     // next start).
     if (own.manifest?.guest?.skills.length) { try { this.deps.skillsGone?.(own.id); } catch { /* the next reload's build removes them */ } }
-    // Step 6: its signal fires (and each pending call's), everything still open closes (requests, sockets, sleeps).
+    // Step 6: its signal fires (and each pending call's), everything still open closes (requests, sockets, sleeps), and
+    // its programs are killed: their exits waited for, within a bound (D-75: no child outlives Household's stop).
     own.describeGen?.finish();
     activation?.gen.finish();
+    if (activation?.children.size) await settledWithin([...activation.children], PROCESS_EXIT_WAIT_MS);
     // Its own token stores take a continuation's write for a while yet (§2.6 b): turned on again only once that is over.
     if (how === "off" && hadActivation && own.manifest?.grants.includes("storage") && this.deps.kv) this.windows.set(own.id, endedAt + this.timeout("refreshWindow"));
     if (hadActivation) {
@@ -4346,6 +4469,7 @@ export class PluginHost {
         ...(Object.keys(manifest?.settings?.properties ?? {}).length ? { hasSettings: true as const } : {}),
         ...(pending.length ? { pending } : {}),
         ...(manifest?.grants.includes("outbound") ? { outbound: this.outboundLedger(entry.id) } : {}),
+        ...(manifest?.grants.includes("process") && this.deps.processes ? { processes: this.deps.processes.ledger(entry.id) } : {}),
         ...(entry.wanted && !entry.describeGen?.alive && (this.windows.get(entry.id) ?? 0) > this.now() ? { startsIn: Math.ceil(((this.windows.get(entry.id) ?? 0) - this.now()) / 1000) } : {}),
         ...(entry.drainFailed || entry.drainFailing ? { pendingFailing: true as const } : {}),
         ...(((entry.drainFailed || entry.drainFailing) && entry.drainNoHook) || (!entry.activation?.gen.alive && this.unclearableRows(entry.id)) ? { pendingUnclearable: true as const } : {}),

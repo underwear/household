@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { HouseholdError } from "../core/errors";
 import type { PendingView, PluginView } from "../app/plugin-host";
-import { outboundWords } from "../core/plugin";
+import { outboundWords, processWords } from "../core/plugin";
 import type { ConnectorPendingView, PluginAddView, PluginFinishView, PluginPendingView, PluginSettingsView, PluginsView, PluginToggleView } from "../app/plugin-routes";
 import { fieldZod, settingFromText, type SettingField } from "../core/plugin-settings";
 import type { ConfigStore } from "../infra/config-store";
@@ -50,6 +50,7 @@ export function pluginLines(view: PluginView): string[] {
     ...(view.grants.length ? [`  may: ${view.grants.map((grant) => grant.words).join("; ")}`] : []),
     ...(view.ports.length ? [`  listens on: ${view.ports.join(", ")}`] : []),
     ...(view.outbound ? [`  connects outward ${outboundWords(view.outbound)}`] : []),
+    ...(view.processes ? [`  runs programs ${processWords(view.processes)}`] : []),
     ...(view.unstable ? ["  a messenger made for this minor version of Household only: its channels may offer bots tools, a part of the contract not frozen yet"] : []),
     ...(view.pending?.length ? [`  still keeps data of ${view.pending.length === 1 ? "a deleted bot" : `${view.pending.length} deleted bots`}: \`house plugin pending ${view.id}\``] : []),
   ];

@@ -169,6 +169,18 @@ export class OwnerDestinations {
     return screened;
   }
 
+  /**
+   * `screenOwned` for a destination known only by its resource (a plugin's run names one, p5-design.md §3.8): its record
+   * as the owner's save (or the adoption) kept it, its host and port, screened as `screen` does; the host to check TLS
+   * by, the port, and the one address to connect to. Without a record: waiting for its address, never reached.
+   */
+  async screenResource(resource: string): Promise<{ host: string; port: number; address: string } | { refused: string }> {
+    const record = this.read(resource);
+    if (!record) return { refused: `${resourceLabel(resource)}: ${WAITING}` };
+    const screened = await this.screen({ resource, host: record.host, port: record.port });
+    return "refused" in screened ? screened : { host: record.host, port: record.port, address: screened.address };
+  }
+
   /** A destination's user removed it (an inbox or a connection deleted): its record goes. */
   forget(resource: string): void {
     this.deps.kv.delete(destinationKey(resource));

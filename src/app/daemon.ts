@@ -90,7 +90,10 @@ import type { ProxyLogEntry } from "../infra/proxy-server";
 import { HistoryRunner } from "../infra/history-runner";
 import type { HistorySearch } from "../infra/history-store";
 import type { Paths } from "../infra/paths";
-import type { Resolve } from "../infra/public-resolve";
+import { ownAddresses, systemResolve, type Resolve } from "../infra/public-resolve";
+import { householdPorts, OwnerDestinations } from "./owner-destinations";
+import { PluginProcesses } from "./plugin-processes";
+import { runsDir } from "../infra/plugin-process";
 import type { OutboundDialer } from "../infra/outbound";
 import { outboundOverridesLine, parseOutboundOrigins, type OutboundOrigin } from "../core/outbound";
 import { CredentialTimes, GeneratedTokens, reconcileCredentials } from "./credentials";
@@ -292,7 +295,17 @@ export interface DaemonDeps {
     compiled?: boolean;
     /** What each plugin id keeps from before it was one (tests: a fixture id owning an origin); Household's registry unless given. */
     legacy?: Readonly<Record<string, LegacyGrant>>;
+    /** python3 for plugins' programs (`ctx.process`), resolved once where the daemon starts: an absolute path; none: not installed. */
+    python?: string;
+    /** The most programs run at once host-wide (`HOST_PROCESS_CAP` unless given: tests). */
+    processCap?: number;
   };
+}
+
+/** python3 for plugins' programs as `env`'s `PATH` finds it, resolved once where the daemon starts (doctor shows it). */
+function pythonOf(env: Readonly<Record<string, string | undefined>>): { python?: string } {
+  const found = Bun.which("python3", { PATH: env.PATH ?? "" });
+  return found ? { python: found } : {};
 }
 
 /** No local plugin records (a daemon given none: tests): nothing installed, and nothing can be. */
@@ -1367,6 +1380,18 @@ export async function startDaemon(deps: DaemonDeps) {
   /** Core's own tools' full names: no plugin tool may have one. */
   let coreToolNames: string[] = [];
   const pluginRecords = deps.plugins?.records ?? NO_PLUGIN_RECORDS;
+  // Owner destinations (p5-design.md §3.6): the class each one's save fixed, and the screen every connection to one goes
+  // through; plugins' programs (§3.8) connect to them screened and pinned. Never Household's ports, plugins' held ones or
+  // previews' listening ones.
+  const ownerDestinations = new OwnerDestinations({
+    kv: records, resolve: deps.outbound?.resolve ?? systemResolve, own: deps.outbound?.ownAddresses ?? ownAddresses,
+    ports: householdPorts(ports, () => previews.openPorts()), clock: CLOCK,
+  });
+  const pluginProcesses = new PluginProcesses({
+    root: runsDir(pluginsDir(paths.stateDir)), python: deps.plugins?.python,
+    ...(deps.plugins?.processCap ? { hostCap: deps.plugins.processCap } : {}),
+    screen: (resource) => ownerDestinations.screenResource(resource),
+  });
   const plugins = new PluginHost({
     stateDir: paths.stateDir, version: VERSION, bundled: deps.plugins?.bundled ?? bundledPlugins(), legacy: deps.plugins?.legacy ?? LEGACY_GRANTS,
     ...(deps.plugins?.compiled === undefined ? {} : { compiled: deps.plugins.compiled }),
@@ -1458,6 +1483,8 @@ export async function startDaemon(deps: DaemonDeps) {
     // Plugins' credential sources (p4-design.md §5.2): their values count once each is on, and go the moment its run ends.
     // A removed workspace's accounts of its sources are deleted first, before they count as on (G2).
     credentialSources: { register: async (plugin) => { await sourceAccounts.registered(plugin); sourceValues.register(plugin); }, ended: (plugin, how) => sourceValues.ended(plugin, how) },
+    // Plugins' programs (grant `process`): their runs' folders swept as the plugins are found, before any activates.
+    processes: pluginProcesses,
     // Core's owner-request kinds (p5-design.md §3.9): previews and folder requests, whole, wired below (`wireRequests`);
     // reached only once a plugin is on. A plugin's run ending cancels what it asked for and closes its previews.
     ownerRequests: {
@@ -3778,7 +3805,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       webAssets: () => (COMPILED ? readWebBundle(join(releaseShare(), "web")) : buildWebBundle(WEB_ENTRY)),
       reservedPorts,
       // Plugins' data in the database: the database copied aside before a plugin's data is upgraded.
-      plugins: { bundled, records: store.plugins, storage: store.pluginStorage((owner) => backUpDatabase(paths, `plugin-${owner}`)), marker, ports, hostEnv: pluginHostEnv(process.env, LEGACY_GRANTS) },
+      plugins: { bundled, records: store.plugins, storage: store.pluginStorage((owner) => backUpDatabase(paths, `plugin-${owner}`)), marker, ports, hostEnv: pluginHostEnv(process.env, LEGACY_GRANTS), ...pythonOf(process.env) },
       dataProblems: store.dataProblems.map((problem) => problem.error.message),
       parked: parkedLines(paths.stateDir),
       strayErrors: () => strays?.handled() ?? 0,
