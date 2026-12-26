@@ -1277,7 +1277,10 @@ export async function startDaemon(deps: DaemonDeps) {
     records: pluginRecords,
     log: { info: (line) => events.info(line), warn: (line) => events.warn(line), error: (line) => events.error(line), infoAsync: (line) => events.infoAsync(line), errorAsync: (line) => events.errorAsync(line) },
     redact: (text) => redactSecrets(text, loggedSecrets()),
-    reservedIds: () => [...Object.keys(HOUSE_FEATURES).map((name) => name.toLowerCase()), ...coreToolPrefixes],
+    // Core tools' prefixes, and Household's own switches' names: a plugin's id may be one of those only when its legacy
+    // grant gives it that switch (`featureNames`, p5-design.md §3.2), and never while a core tool has its prefix.
+    reservedIds: () => coreToolPrefixes,
+    featureNames: () => Object.keys(HOUSE_FEATURES).map((name) => name.toLowerCase()),
     coreNames: () => ({
       kinds: knownChannelKinds().keys(), platforms: knownPlatforms().keys(),
       // The connector kinds core runs, and its sign-ins (their ids and their markers' names): no plugin may provide one.
@@ -1321,6 +1324,10 @@ export async function startDaemon(deps: DaemonDeps) {
       const agent = placed.find((each) => each.house === caller.house && each.pet === caller.pet);
       return agent ? { bot: memoryOwnerIn(placed, caller.house, caller.pet), role: roleOf(agent) } : undefined;
     },
+    // What a plugin's caller handles bind and are checked against at each use (p5-design.md M6): the live incarnations,
+    // and the revocations every tool call is fenced by.
+    incarnationOf: (house, name) => records.incarnations.current(house, name)?.id,
+    gate: revocations,
     ...(deps.plugins?.timeouts ? { timeouts: (({ devicePoll: _, ...host }) => host)(deps.plugins.timeouts) } : {}),
     // A plugin turned on while its previous run was still finishing (p4-design.md §2.6 c): a reload turns it on.
     windowClosed: () => { void reload().catch((error: unknown) => logFailure(() => `plugins: the reload that turns a plugin on failed: ${loggable(error)}`)); },
