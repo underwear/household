@@ -25,6 +25,13 @@ export const PLUGIN_HOST_MIGRATIONS: readonly string[] = [
   // The plugin's code gave no way to clear these rows (no botData) the last time it tried: after a restart, a plugin that
   // is off offers its owner the way out (forgetting them) at once.
   `ALTER TABLE plugin_pending ADD COLUMN no_hook INTEGER NOT NULL DEFAULT 0;`,
+  // Turn targets (p5-design.md §3.4, §5.2): which bot a plugin's scheduled turns are for, issued by core
+  // (infra/turn-targets.ts). One row per plugin, bot and incarnation; a bot's deletion removes its rows, and the host's
+  // start sweeps those of incarnations no longer live.
+  `CREATE TABLE turn_targets (id TEXT PRIMARY KEY, plugin TEXT NOT NULL, house TEXT NOT NULL, bot TEXT NOT NULL,
+    incarnation TEXT NOT NULL, created_at INTEGER NOT NULL);
+  CREATE INDEX turn_targets_bot ON turn_targets (house, bot);
+  CREATE UNIQUE INDEX turn_targets_one ON turn_targets (plugin, house, bot, incarnation);`,
 ];
 
 export const pluginHostMigrations = (): OwnerMigrations => ({ owner: PLUGIN_HOST_OWNER, migrations: PLUGIN_HOST_MIGRATIONS });
