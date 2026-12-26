@@ -8,6 +8,8 @@ import type { SenderRef } from "../../src/core/channel";
 import { houseInboxSchema } from "../../src/core/house-inboxes";
 import { BOT_TABLES, BOT_TABLES_KEPT, SqliteStore } from "../../src/infra/sqlite-store";
 import { memoryHost } from "./memory-plugin";
+import { cronRows } from "../cron-rows";
+import { legacyBotRows } from "../../src/app/plugins";
 import type { House } from "../../src/core/household";
 import { tempDir } from "../helpers";
 
@@ -33,6 +35,7 @@ function rowsOf(db: Database, house: string, pet: string): Record<string, number
     chat_journal: count("chat_journal WHERE house = ? AND pet = ?", house, pet),
     inbox_event_pets: count("inbox_event_pets WHERE pet = ? AND event IN (SELECT id FROM inbox_events WHERE house = ?)", pet, house),
     turn_targets: count("turn_targets WHERE house = ? AND bot = ?", house, pet),
+    turn_events_kept: count("turn_events_kept WHERE message IN (SELECT id FROM messages WHERE house = ? AND pet = ?)", house, pet),
   };
 }
 
@@ -53,10 +56,13 @@ test("each table a bot's deletion clears, filled by its own producer, holds noth
   const path = join(tempDir(), "household.db");
   const store = new SqliteStore(path);
   const inbox = houseInboxSchema.parse({ name: "alerts", title: "Alerts", channel: "one", pets: ["sibling", "chair"], source: { kind: "http", url: "https://example.com" } });
+  // No one listening for the turns' events (the plugin off): an agent's answer is kept by core for it.
+  const crons = cronRows(store, { listen: false });
   for (const pet of ["sibling", "chair"]) {
     store.add("work", pet, { origin: "cli", text: `for ${pet}` });
-    const job = store.crons.create("work", pet, { name: "Notes", body: "Read them.", at: "2026-12-20T09:00" }, Date.parse("2026-12-19T09:00:00Z"));
-    store.crons.fire(store.crons.due(Date.parse("2026-12-21T09:00:00Z")).find((each) => each.id === job.id)!, Date.parse("2026-12-21T09:00:00Z"));
+    const job = crons.create("work", pet, { name: "Notes", body: "Read them.", at: "2026-12-20T09:00" }, Date.parse("2026-12-19T09:00:00Z"));
+    const turn = crons.fire(job, Date.parse("2026-12-21T09:00:00Z"))!;
+    store.turnEvent([turn.id], { kind: "turn-finished", text: "Read.", turn: 1 } as never);
     store.turnTargets.issue("tasks", "work", pet, store.incarnations.ensure("work", pet, "bot")!.id);
     store.remember("work", { refs: [`ref-${pet}`], place: `pet:${pet}@telegram-private:1`, pet, journals: [pet], sender: { kind: "person", ref: "telegram.user.1" as SenderRef, name: "Oleg" }, text: "hi", excerpt: "hi" });
   }
@@ -71,8 +77,9 @@ test("each table a bot's deletion clears, filled by its own producer, holds noth
   db.close();
   // Each table the scan lists has a row of the bot before (but the events of a task, which follow its runs).
   for (const [table, rows] of Object.entries(before)) if (table !== "cron_events") expect([table, rows > 0]).toEqual([table, true]);
-  const again = new SqliteStore(path);
-  // The records, then the keepers of bots' data (memory's hook, the plugin's), as a deletion clears them.
+  const again = new SqliteStore(path, undefined, legacyBotRows());
+  // The records (scheduled tasks' legacy rows among them, P5.4 review H2), then the keepers of bots' data (memory's
+  // hook, the plugin's), as a deletion clears them.
   const [memory] = plugin.host.botDataHooks();
   expect(memory!.holds("work").sort()).toEqual(["chair", "sibling"]);
   for (let i = 0; i < 2; i++) { again.forgetBot("work", "sibling"); await memory!.purge("work", "sibling"); } // idempotent

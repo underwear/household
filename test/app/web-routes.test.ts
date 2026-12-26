@@ -12,7 +12,7 @@ import { pluginOwnerApi } from "../../src/app/plugin-routes";
 import { LEGACY_GRANTS } from "../../src/app/plugins";
 import type { House } from "../../src/core/household";
 import { memoryHost } from "./memory-plugin";
-import { Crons } from "../../src/app/crons";
+import { cronKit, World } from "../plugins/cron-kit";
 import { HouseSkills, PetSkills } from "../../src/infra/house-skills";
 import { petEnvironment, type PetEnvironment } from "../../src/app/environment";
 import { afterEach, expect, test } from "bun:test";
@@ -94,7 +94,7 @@ const CONFIG =
   `# my household\nkeys:\n  claude: {provider: anthropic, value: ${KEY}}\nhouses:\n  work: # the rich house\n    network:\n      allow: [github.com] # keep me\n    pets:\n      sibling:\n        key: claude\n` +
   `    people: {owners: {telegram: [100200300]}}\n    channels:\n      - {kind: telegram-private, name: DM, token: "${BOT}", chat: 100200300, pets: [sibling]}\n`;
 
-function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests"], modelCatalog?: WebRoutesDeps["modelCatalog"], environment?: (store: ConfigStore) => PetEnvironment, terminalSnapshot?: WebRoutesDeps["terminalSnapshot"], crons?: Crons, ownerApi?: WebRoutesDeps["pluginOwnerApi"], monitoring?: WebRoutesDeps["monitoring"], sideworkers?: WebRoutesDeps["sideworkers"], onboarding?: (store: ConfigStore, telegramApi: string) => Onboarding, currentBoot?: WebRoutesDeps["currentBoot"], more?: (telegramApi: string, store: ConfigStore) => Partial<WebRoutesDeps>) {
+function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests"], modelCatalog?: WebRoutesDeps["modelCatalog"], environment?: (store: ConfigStore) => PetEnvironment, terminalSnapshot?: WebRoutesDeps["terminalSnapshot"], _scheduler?: undefined, ownerApi?: WebRoutesDeps["pluginOwnerApi"], monitoring?: WebRoutesDeps["monitoring"], sideworkers?: WebRoutesDeps["sideworkers"], onboarding?: (store: ConfigStore, telegramApi: string) => Onboarding, currentBoot?: WebRoutesDeps["currentBoot"], more?: (telegramApi: string, store: ConfigStore) => Partial<WebRoutesDeps>) {
   const dir = tempDir();
   const telegram = fakeTelegram(BOT, BOT_NEW, OTHER_BOT);
   servers.push({ stop: async () => telegram.stop() });
@@ -146,7 +146,6 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
       sideworkers,
       monitoring,
       currentBoot,
-      crons,
       ...(ownerApi ? { pluginOwnerApi: ownerApi } : {}),
       instructions: guardedHomes(new HomeAccess(new HomeLocks(), () => undefined, async () => {}), async () => {}, new PetInstructions(join(dir, "homes")), new PetSkills(join(dir, "homes"))).instructions,
       skills: new HouseSkills(join(dir, "house-skills")),
@@ -973,22 +972,21 @@ test("the built-in skills listed are the ones VMs get (the assembled folder's), 
   expect(listed.map((entry) => entry.path)).toEqual(["review", "review/SKILL.md"]);
 });
 
-test("per-pet scheduled tasks require web auth and validate revisions and schedules", async () => {
-  const db=new SqliteStore(":memory:");
-  const crons=new Crons(db.crons,{acceptScheduled:()=>{}},(house,pet)=>house==="work"&&pet==="sibling",()=>{});
-  const {call,signIn,applied}=setup(CONFIG,undefined,undefined,undefined,undefined,crons);
-  const path="/api/houses/work/pets/sibling/crons";
-  const fields={name:"Reminder",body:"Check status",at:new Date(Date.now()+3600_000).toISOString().slice(0,-1)};
-  expect((await call("POST",path,fields)).status).toBe(401);
-  await signIn();
-  const response=await call("POST",path,fields);expect(response.status).toBe(201);const job=await response.json();
-  expect((await call("GET","/api/houses/work/pets/other/crons")).status).toBe(404);
-  expect((await call("POST",path,{...fields,at:"yesterday"})).status).toBe(400);
-  expect((await call("PUT",`${path}/${job.id}`,{...fields,revision:99})).status).toBe(409);
-  expect((await call("PUT",`${path}/${job.id}`,{name:"Daily",body:"Check",cron:"0 9 * * *",revision:1})).status).toBe(200);
-  expect((await call("DELETE",`${path}/${job.id}`,{revision:2})).status).toBe(200);
-  const view=await (await call("GET",path)).json();expect(view.jobs[0].state).toBe("deleted");expect(view.events).toHaveLength(3);
-  expect(applied).toHaveLength(0);db.close();
+test("per-pet scheduled tasks (the scheduled tasks plugin's routes, and their old paths) require web auth and validate revisions and schedules", async () => {
+  const kit=cronKit({world:new World([{house:"work",pet:"sibling"}])});await kit.start();
+  const {call,signIn,applied}=setup(CONFIG,undefined,undefined,undefined,undefined,undefined,kit.owner);
+  for (const path of ["/api/houses/work/pets/sibling/plugins/cron/tasks","/api/houses/work/pets/sibling/crons"]) {
+    const fields={name:"Reminder",body:"Check status",at:new Date(kit.clock.now+3600_000).toISOString().slice(0,-1)};
+    if (path.endsWith("tasks")) { expect((await call("POST",path,fields)).status).toBe(401); await signIn(); }
+    const response=await call("POST",path,fields);expect(response.status).toBe(201);const job=await response.json();
+    expect((await call("GET",path.replace("sibling","other"))).status).toBe(404);
+    expect((await call("POST",path,{...fields,at:"yesterday"})).status).toBe(400);
+    expect((await call("PUT",`${path}/${job.id}`,{...fields,revision:99})).status).toBe(409);
+    expect((await call("PUT",`${path}/${job.id}`,{name:"Daily",body:"Check",cron:"0 9 * * *",revision:1})).status).toBe(200);
+    expect((await call("DELETE",`${path}/${job.id}`,{revision:2})).status).toBe(200);
+    const view=await (await call("GET",path)).json();expect(view.jobs.find((each:{id:string})=>each.id===job.id).state).toBe("deleted");
+  }
+  expect(applied).toHaveLength(0);
 });
 
 test("Household timezone is a global setting, validated and applied once", async()=>{

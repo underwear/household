@@ -7,10 +7,10 @@ import { isPetLogSource, PET_LOG_SOURCES, type PetLogView } from "../app/pet-log
 import type { ChatWatchStartView, ChatWatchView, HouseView, KeyView, SecretView } from "../app/web-views";
 import { keptVmLine, outcomeLine, type KeptVm } from "../app/deletions";
 import type { WriteView } from "../app/web-views";
-import { runOutcome, type CronJob, type CronRun } from "../core/cron";
 import { credentialDates } from "../core/credentials";
 import { HouseholdError } from "../core/errors";
 import type { MemoryEntry, MemoryPage } from "../plugins/memory/api-types.ts";
+import type { CronJob, CronView } from "../plugins/cron/api-types.ts";
 import { storageRows, type MetricSample } from "../core/metrics";
 import { petResources, type PetResources, type WorkspaceBudget } from "../core/resources";
 import { pausedWords } from "../core/resource-state";
@@ -363,13 +363,17 @@ async function showEnvironment(paths: Paths, house: string, pet: string): Promis
 const timeIn = (at: string, timezone: string) =>
   new Intl.DateTimeFormat("sv-SE", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(at));
 
+/** A bot's scheduled tasks under its API path: the scheduled tasks plugin's. */
+const tasksAt = (bot: string) => `${bot}/plugins/cron/tasks`;
+
 async function showTasks(paths: Paths, house: string, pet: string): Promise<void> {
-  const view = await api<{ timezone: string; jobs: CronJob[]; runs: CronRun[] }>(paths, "GET", `${petPath(house, pet)}/crons`);
+  const view = await api<CronView>(paths, "GET", tasksAt(petPath(house, pet)));
+  if (view.paused === "switch") say(`Scheduled tasks are off in workspace ${house}: these tasks wait, and each one due fires once, late, when it is on again (house features ${house} cron=on)`);
   const live = view.jobs.filter((job) => job.state !== "deleted");
   if (live.length === 0) say("no scheduled tasks");
   for (const job of live) say(`${job.id}  ${job.state.padEnd(9)}  ${job.cron ? `cron ${job.cron}` : `at ${job.localAt ?? job.at}`}  ${job.name}`);
   if (view.runs.length) say(`\nrecent runs (${view.timezone}):`);
-  for (const run of view.runs.slice(0, 10)) say(`  ${timeIn(run.queued, view.timezone)}  ${runOutcome(run).label.padEnd(19)}  ${run.name}${run.error ? `  (${run.error})` : ""}`);
+  for (const run of view.runs.slice(0, 10)) say(`  ${timeIn(run.queued, view.timezone)}  ${run.outcome.label.padEnd(19)}  ${run.name}${run.error ? `  (${run.error})` : ""}`);
 }
 
 /** A bot's HTTP preview as core's `/api/houses/:h/pets/:p/previews` gives it. */
@@ -653,15 +657,15 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
   if (verb === "tasks" && rest.length === 0) return showTasks(paths, house, pet).then(() => true);
   if (verb === "tasks" && sub === "add" && subRest.length === 0) {
     if (!values.name || (!values.at && !values.cron)) throw new UsageError("a task needs --name and --at or --cron");
-    const job = await api<CronJob>(paths, "POST", `${subAt}/crons`, { name: values.name, body: values.text ?? (await textFrom(undefined)), ...(values.at ? { at: values.at } : {}), ...(values.cron ? { cron: values.cron } : {}) });
+    const job = await api<CronJob>(paths, "POST", tasksAt(subAt), { name: values.name, body: values.text ?? (await textFrom(undefined)), ...(values.at ? { at: values.at } : {}), ...(values.cron ? { cron: values.cron } : {}) });
     say(`task ${job.id} scheduled: ${job.cron ? `cron ${job.cron}` : `at ${job.localAt ?? job.at}`}`);
     return true;
   }
   if (verb === "tasks" && (sub === "set" || sub === "rm") && subRest.length === 1) {
-    const view = await api<{ jobs: CronJob[] }>(paths, "GET", `${subAt}/crons`);
+    const view = await api<CronView>(paths, "GET", tasksAt(subAt));
     const job = view.jobs.find((each) => each.id === subRest[0]);
     if (!job) throw new HouseholdError(`no task '${subRest[0]}' of ${subHouse}/${subPet}`);
-    const path = `${subAt}/crons/${enc(job.id)}`;
+    const path = `${tasksAt(subAt)}/${enc(job.id)}`;
     if (sub === "rm") {
       await api(paths, "DELETE", path, { revision: job.revision });
       say(`task ${job.id} deleted`);

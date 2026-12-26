@@ -17,8 +17,7 @@ import { hostCapacity } from "../infra/host";
 import type { Monitoring } from "./monitoring";
 import { householdTimezone, validTimezone } from "../core/timezone";
 import type { ParkedView } from "./parked";
-import type { Crons } from "./crons";
-import { CronError, cronFields } from "../core/cron";
+import { CronError } from "../core/cron";
 import { InstructionFileError } from "../infra/pet-instructions";
 import type { HomeInstructions, HomeSkills } from "./home-locks";
 import { HouseSkills, SkillFileError, builtinSkills, isBuiltinLink, isReservedSkillPath, PERSONAL_SKILLS, type BuiltinSkill } from "../infra/house-skills";
@@ -137,7 +136,6 @@ export interface WebRoutesDeps {
   skillAdded?(house: string, pet: string | undefined, name: string): void;
   /** A bot's instructions, in its home (under its home's lock, `guardedHomes`). */
   instructions?: HomeInstructions;
-  crons?: Crons;
   houseInboxes?: HouseInboxes;
   monitoring?: Pick<Monitoring, "history"> & Partial<Pick<Monitoring, "latest">>;
   /** Which boot a pet's VM is in now, as the host records it (`PetPlane.bootOf`); null, or none given, when not known. */
@@ -1418,24 +1416,6 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["POST", at("/inboxes/([^/]+)/poll"), async ({ params: [house, name] }) => {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
       return json(await deps.houseInboxes.run(house!, name!));
-    }],
-    ["GET", at("/pets/([^/]+)/crons"), async ({ params: [house, pet] }) => {
-      if (!deps.crons) return failure(503, "scheduler unavailable");
-      return json(deps.crons.list(house!, pet!));
-    }],
-    ["POST", at("/pets/([^/]+)/crons"), async ({ request, params: [house, pet] }) => {
-      if (!deps.crons) return failure(503, "scheduler unavailable");
-      return json(deps.crons.create(house!, pet!, await bodyOf(request, cronFields)), 201);
-    }],
-    ["PUT", at("/pets/([^/]+)/crons/([^/]+)"), async ({ request, params: [house, pet, id] }) => {
-      if (!deps.crons) return failure(503, "scheduler unavailable");
-      const { revision, ...fields } = await bodyOf(request, cronFields.extend({ revision: z.number().int().positive() }));
-      return json(deps.crons.update(house!, pet!, id!, revision, fields));
-    }],
-    ["DELETE", at("/pets/([^/]+)/crons/([^/]+)"), async ({ request, params: [house, pet, id] }) => {
-      if (!deps.crons) return failure(503, "scheduler unavailable");
-      const { revision } = await bodyOf(request, z.strictObject({ revision: z.number().int().positive() }));
-      return json(deps.crons.delete(house!, pet!, id!, revision));
     }],
     ["GET", at("/pets/([^/]+)/environment"), async ({ params: [house, pet] }) => {
       if (!deps.environment) return failure(503, "environment setup is unavailable");

@@ -3,7 +3,6 @@ import { SqliteAgentRecords, type AgentRecordStore } from "./agent-record-store"
 import { SqliteApprovalStore, type ApprovalStore } from "./approval-store";
 import { IncarnationStore } from "./incarnation-store";
 import type { AgentEvent } from "../core/agent-events";
-import { CronStore } from "./cron-store";
 import { WhatsAppStore } from "./whatsapp/store";
 import { Database } from "bun:sqlite";
 import { chmodSync, closeSync, existsSync, openSync } from "node:fs";
@@ -16,6 +15,7 @@ import { changedLook, type ChannelFacts, type ChatRecord, type ChatSender, type 
 import { coreMigrations, factsColumn, floorKey, migrate, mint } from "./sqlite-schema";
 import { MigrationRegistry, type OwnerProblem } from "./migration-registry";
 import { pluginHostMigrations, SqlitePluginRecords } from "./plugin-store";
+import { forgetLegacyBotRows, hasLegacyBotRows, legacyBotNames, type LegacyBotRows } from "./legacy-bot-rows";
 import { connectorHostMigrations, SqliteConnectorBindingStore } from "./connector-binding-store";
 import { SqliteSourceHouseStore, sourceHostMigrations } from "./source-house-store";
 import { SqlitePluginStorage } from "./plugin-sql";
@@ -72,13 +72,14 @@ export interface BotRecords {
 /** Every table that holds a bot's rows, by its name or by reference to them, and what a bot's deletion does with them. */
 export const BOT_TABLES: Readonly<Record<string, string>> = {
   messages: "its queue: those not answered or failed yet fail (never delivered to anyone); the rest stay as the workspace's record",
-  cron_jobs: "its scheduled tasks: deleted",
-  cron_runs: "its scheduled tasks' runs: deleted",
-  cron_events: "its scheduled tasks' events: deleted",
+  cron_jobs: "its scheduled tasks: plugin Scheduled tasks' (src/plugins/cron), legacy rows an older Household reads by name (`LegacyGrant.botRows`): deleted by `forgetBot` at once, the plugin on or off; never left pending",
+  cron_runs: "its scheduled tasks' runs: deleted with them",
+  cron_events: "its scheduled tasks' events: deleted with them",
   pet_memory: "its memory: plugin Memory's, deleted by its bots' data hook (src/plugins/memory) after `forgetBot`, its search index following; left pending for it while it is off",
   pet_memory_history: "its memory's history: deleted with it, by the same hook",
   chat_journal: "its journal, what its history tools read: deleted",
   inbox_event_pets: "the inbox events it was an audience of: no longer its (the events stay the workspace's)",
+  turn_events_kept: "what agents did with scheduled turns while no plugin listened for their origin (by message): its messages' deleted",
   turn_targets: "which bot plugins' scheduled turns are for (owner plugin-host, written by core alone): deleted, so a bot made again under its name never matches an old target; the start sweeps those of incarnations no longer live",
 };
 /** Tables with a column that names a bot or its place, that a bot's deletion keeps, and why. */
@@ -354,7 +355,6 @@ export const householdRegistry = () => new MigrationRegistry([coreMigrations(), 
 /** SQLite in the state dir (`:memory:` in tests). Only the daemon opens it: the control socket keeps it single. */
 export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, InboxRenaming, ChatRecords, ChatIds, SessionStore, BotRecords {
   private readonly db: Database;
-  readonly crons: CronStore;
   readonly inboxEvents: InboxEventStore;
   readonly whatsapp: WhatsAppStore;
   readonly incarnations: IncarnationStore;
@@ -384,8 +384,12 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   /** Who hears a message's status change, by its origin: every write of a status notifies them in its transaction. */
   private readonly statuses = new MessageStatusListeners();
 
-  /** `registry`: whose schema it migrates as it opens, after the frozen history; Household's own core unless given. */
-  constructor(path: string, registry = householdRegistry()) {
+  /**
+   * `registry`: whose schema it migrates as it opens, after the frozen history; Household's own core unless given.
+   * `legacyBotRows`: where plugins' tables from before they were plugins name their bots (`LegacyGrant.botRows`): the
+   * records count those rows as a bot's and delete them at its deletion, whether the plugin is on or not.
+   */
+  constructor(path: string, registry = householdRegistry(), private readonly legacyBotRows: readonly LegacyBotRows[] = []) {
     const file = path !== ":memory:" && !path.startsWith("file:");
     // Its owner's alone, as household.yaml: it holds connector passwords and tokens. Made so (or tightened: one an older
     // Household made with the umask) before SQLite opens it, so the WAL and shared-memory files it makes take that mode.
@@ -405,7 +409,6 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     }
     this.commits = new AfterCommit(this.db);
     this.turns = new ScheduledTurns(this.db, this.commits, this.statuses);
-    this.crons = new CronStore(this.db, this.turns, this.commits);
     this.inboxEvents = new InboxEventStore(this.db);
     this.whatsapp = new WhatsAppStore(this.db);
     this.incarnations = new IncarnationStore(this.db);
@@ -539,23 +542,29 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
         .all(house, pet);
       this.db.run("UPDATE messages SET status = 'failed', updated = strftime('%Y-%m-%dT%H:%M:%fZ') WHERE house = ? AND pet = ? AND status IN ('received', 'dispatching', 'delivered')", [house, pet]);
       for (const { id, origin, status } of failing) this.statuses.notify({ id, origin, from: status, to: "failed" });
-      this.crons.purge(house, pet);
       this.turnTargets.forget(house, pet, incarnation);
+      this.turns.forgetKept(house, pet);
+      // Its rows in plugins' tables from before they were plugins, at once, whether the plugin is on or not: an older
+      // Household reads them by name, and nothing of them is left pending for a later purge (P5.4 review, H1, H2).
+      forgetLegacyBotRows(this.db, this.legacyBotRows, house, pet);
       this.db.run("DELETE FROM chat_journal WHERE house = ? AND pet = ?", [house, pet]);
       this.db.run("DELETE FROM inbox_event_pets WHERE pet = ? AND event IN (SELECT id FROM inbox_events WHERE house = ?)", [pet, house]);
     });
   }
 
-  /** Whether the records hold anything of the bot's (`BOT_TABLES`, but memory: its hook's), as a deleted bot that ran leaves until `forgetBot`. */
+  /**
+   * Whether the records hold anything of the bot's (`BOT_TABLES`, but memory's: its hook's), plugins' legacy rows
+   * included (scheduled tasks'), as a deleted bot that ran leaves until `forgetBot`.
+   */
   botsWithRecords(house: string): string[] {
-    return this.db.query<{ pet: string }, string[]>(`SELECT pet FROM messages WHERE house = ? AND status IN ('received', 'dispatching', 'delivered') UNION SELECT pet FROM cron_jobs WHERE house = ?
-      UNION SELECT pet FROM chat_journal WHERE house = ?`).all(house, house, house).map((row) => row.pet);
+    const names = this.db.query<{ pet: string }, string[]>(`SELECT pet FROM messages WHERE house = ? AND status IN ('received', 'dispatching', 'delivered') UNION SELECT pet FROM chat_journal WHERE house = ?`).all(house, house).map((row) => row.pet);
+    return [...new Set([...names, ...legacyBotNames(this.db, this.legacyBotRows, house)])];
   }
 
   hasBotRecords(house: string, pet: string): boolean {
     const any = (sql: string, ...args: string[]) => this.db.query<{ one: number }, string[]>(`SELECT 1 AS one FROM ${sql} LIMIT 1`).get(...args) !== null;
-    return any("messages WHERE house = ? AND pet = ? AND status IN ('received', 'dispatching', 'delivered')", house, pet) || any("cron_jobs WHERE house = ? AND pet = ?", house, pet)
-      || any("chat_journal WHERE house = ? AND pet = ?", house, pet);
+    return any("messages WHERE house = ? AND pet = ? AND status IN ('received', 'dispatching', 'delivered')", house, pet)
+      || any("chat_journal WHERE house = ? AND pet = ?", house, pet) || hasLegacyBotRows(this.db, this.legacyBotRows, house, pet);
   }
 
   remember(house: string, { refs, journals, ...record }: NewChatRecord): ChatRecord {

@@ -7,7 +7,7 @@ import {
 } from "./instructions";
 import { volumeTarget, type VolumeAccess } from "./volumes";
 import { ATTACHMENTS_TAG, BATCH_TAG, CLOCK_TAG, CONTENT_TAG, HEADER_TAG, MESSAGE_TAG } from "./tags";
-import { CRON_BODY_MAX, TASK_FRAME_MEANING } from "./cron";
+import { TASK_FRAME_MEANING } from "./cron";
 
 /**
  * Household's system prompt: what every agent it runs is told at the start of each session, whatever its agent
@@ -52,6 +52,11 @@ export interface PromptContext {
    * own Inbox section (whether or not that is in the prompt), in the order given, for the roles it names.
    */
   contributed?: readonly ContributedSection[];
+  /**
+   * Bots' scheduled tasks are on (the plugin that owns their turns, origin `cron`, is running): a bot is told what a
+   * firing task's `household-task` block means, Household's frame.
+   */
+  scheduledTasks?: boolean;
 }
 
 /** A section a plugin contributes: its heading, its text, and whom it is for (a bot; a bot and its sideworkers). Never a scout. */
@@ -227,15 +232,14 @@ const SECTIONS: readonly Section[] = [
     text: () => "- To delegate work to another bot in its own VM, with your access, see skill household-sideworkers. Close the ones you no longer need.\n- A sideworker starts in any directory of your home except `~/work`, which holds your own instructions and skills. Keep projects you hand to sideworkers elsewhere, such as `~/projects/<name>`.",
   },
   {
+    // How to schedule is the scheduled tasks plugin's section (src/plugins/cron); what a firing task's block means is
+    // Household's, said to a bot while the plugin that owns the turns is on (p5-design.md m7).
     title: "Schedules",
     for: PET_AND_WORKER,
+    when: ({ role, scheduledTasks }) => role.kind === "sideworker" || scheduledTasks === true,
     text: ({ role }) => role.kind === "sideworker"
       ? "- You have no scheduled tasks: ask your parent when future work needs scheduling."
-      : [
-        "- For reminders and anything later or on a schedule, use Household's cron tools (skill household-schedule), never native schedulers, loops, crontab or sleeping processes.",
-        `- A task's body is at most ${CRON_BODY_MAX} characters: instructions, not material. Keep long material in a file or a memory note and name it in the body.`,
-        TASK_FRAME_MEANING,
-      ].join("\n"),
+      : TASK_FRAME_MEANING,
   },
   {
     title: "Network",

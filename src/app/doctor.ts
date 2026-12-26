@@ -287,7 +287,7 @@ export async function doctor({ paths, config, agents = knownAgents(), run, image
       }
       findings.push(...vmFindings(status), ...placementFindings(status, findings), ...degradedFindings(status), ...channelProblemFindings(status), ...signedOutFindings(status), ...pluginFindings(status), ...paused);
       if (status.strayErrors) findings.push({ ok: true, warning: true, text: strayErrorsLine(status.strayErrors) });
-      findings.push(...outboundFindings(status), ...connectorRecordFindings(status), ...destinationFindings(status), ...sourceSecretFindings(status));
+      findings.push(...outboundFindings(status), ...connectorRecordFindings(status), ...destinationFindings(status), ...sourceSecretFindings(status), ...downgradeFindings(status));
     }
   } catch (error) {
     findings.push({ ok: false, text: `daemon: does not answer properly (${(error as Error).message})` });
@@ -362,6 +362,10 @@ export const sourceSecretFindings = (status: Pick<StatusReport, "sourceSecrets">
 /** A warning while `HOUSEHOLD_OUTBOUND_ORIGINS` sends plugins' named hosts to local test servers (`StatusReport.outboundOverrides`). */
 export const outboundFindings = (status: Pick<StatusReport, "outboundOverrides">): Finding[] =>
   status.outboundOverrides?.length ? [{ ok: true, warning: true, text: outboundOverridesLine(status.outboundOverrides) }] : [];
+
+/** Plugins off whose records an older Household would misread (`StatusReport.downgrade`): a warning each. */
+export const downgradeFindings = (status: Pick<StatusReport, "downgrade">): Finding[] =>
+  (status.downgrade ?? []).map((text): Finding => ({ ok: true, warning: true, text }));
 
 /** The owner destinations to look at (`StatusReport.destinations`): a warning each, in status's words. */
 export const destinationFindings = (status: Pick<StatusReport, "destinations">): Finding[] =>

@@ -1110,6 +1110,17 @@ export class Delivery {
     }
   }
 
+  /**
+   * Whether what the bot had been given before a restart is settled: its mailbox exists, and the messages it was given
+   * are told interrupted (failed) or followed as its surviving session's (`tellInterrupted`). Until then a scheduled turn
+   * for it waits (`Turns.ready`), so how fast a start runs never decides whether a recurring task's catch-up fires (its
+   * last run still unfinished, or failed). P5.4 review, M3.
+   */
+  recoverySettled(house: string, pet: string): boolean {
+    const box = this.boxes.get(key(house, pet));
+    return !!box && !box.resumedUndecided && !this.untold.some((update) => update.house === house && update.pet === pet);
+  }
+
   /** Whether the messages of `origin` are held now (`holdOrigin`): a scheduled turn of it waits (`Turns.ready`). */
   isOriginHeld(origin: string): boolean {
     return this.heldOrigins.has(origin);

@@ -74,6 +74,25 @@ their settings.
   and that the memory is kept. A bot deleted while it is off has its memory saved as `memory.md` in its archive and
   cleared when the plugin is next on, as for any plugin. Its built-in skill, `household-memory`, comes with it: with the
   plugin off, bots stop getting it from their next start.
+- **Scheduled tasks** runs each bot's [scheduled tasks](../schedules/): instructions a bot gets at a set time, once or
+  on a repeat. It is on by default, so a household that had tasks before keeps them with nothing to change: the same
+  tasks, their runs and history, each one firing as before; the first start after the update takes them over, and a
+  task that fell due while Household was down fires once, late. It brings a workspace switch, **Scheduled tasks**, also
+  on by default.
+  - **The switch off for a workspace:** its bots lose their task tools, and their tasks stop firing; a task's turn
+    already queued for a bot when you switch it off still goes. You can still see and edit the tasks, and the admin
+    and `house bot tasks` say they wait. The `household-schedule` skill stays, as any skill does with its switch off.
+  - **The plugin off:** no bot's task fires, and a task's turn already queued waits, kept, while the bot answers other
+    messages. The admin and `house bot tasks` say it is off and that the tasks are kept. What a task's turn did while
+    it was off (its answer, a step that failed) is kept and shows in its history once it is on again. Its skill goes
+    with it from the bots' next start.
+  - **On again:** each task that fell due meanwhile fires once, marked late.
+
+  A bot deleted takes its tasks with it at once, whether the plugin is on or off. Which bot a task's turn goes to, and
+  what a firing task means to the bot, stay Household's own. If you go back to an older release, turn Scheduled tasks
+  on first (with it off and runs unfinished, `house status` and `house doctor` remind you): the older release's own
+  scheduler runs the tasks again, and would take a run it never saw end as still running; its answers about a task also show a `target` field it doesn't know (an id, or empty), which
+  means nothing to it.
 - **HTTP previews** lets bots ask to [show you a web app](../previews/) from their VM by a link. It is on by default,
   and asks nothing new of you: the workspace switch **HTTP previews** is still yours (off until you turn it on), and
   every preview still waits for your press on Household's own card. The plugin holds only what bots see: the

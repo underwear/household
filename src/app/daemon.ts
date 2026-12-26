@@ -52,12 +52,10 @@ import { householdTimezone } from "../core/timezone";
 import { inboxTools } from "./inbox-tools";
 import { diskStatusTool } from "./storage-tools";
 import type { InboxEventStore } from "../infra/inbox-event-store";
-import { Crons } from "./crons";
 import { Turns, type TurnReadiness } from "./turns";
 import type { ScheduledTurns } from "../infra/scheduled-turns";
 import type { TurnTargetStore } from "../infra/turn-targets";
 import type { AfterCommit } from "../infra/after-commit";
-import type { CronStore } from "../infra/cron-store";
 import { PetSkills, HouseSkills, houseSkillsRoot, PERSONAL_SKILLS, BUILTIN_SKILLS, guestSkillsRoot } from "../infra/house-skills";
 import { SkillsAssembly } from "./skills-assembly";
 import { petEnvironment } from "./environment";
@@ -116,7 +114,6 @@ import { buildWebBundle, readWebBundle } from "../infra/web-bundle";
 import { serveWeb, type WebAssets } from "../infra/web-server";
 import { AgentModels } from "./agent-models";
 import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, toolFailureLog, type AgentRoutes, type ToolProvider } from "./agent-routes";
-import { cronTools } from "./cron-tools";
 import { sourceUseOf, type AgentAdapter } from "../core/agent";
 import { HarnessRegistry } from "./harness-registry";
 import { DEFAULT_AGENT, harnessLayouts, harnessVariableClashes, reservedVariableClashes, reservedVariableWarning, keptFence, keptSecrets, keptHarnessNames, keptNotice, knownAgents, variableClashWarning, knownCredentialSources, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type KeptPet, type LastGood, type PlacedPet, type PromptSections, type SignedOutKey, type UnplacedPet } from "./agents";
@@ -162,7 +159,7 @@ import { PluginHost, PortBook, type LegacyGrant } from "./plugin-host";
 import { PluginInstalls } from "./plugin-installs";
 import { pluginOwnerApi, pluginRoutes } from "./plugin-routes";
 import { memberChats, messengerSetupRoutes, onboardingSetups } from "./messenger-setup-routes";
-import { bundledHarnesses, bundledManifest, bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
+import { bundledHarnesses, bundledManifest, bundledPlugins, LEGACY_GRANTS, legacyBotRows, type BundledPlugin } from "./plugins";
 import { bundledHarnessImage, type UtilityImage } from "./harness-images";
 import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
 import { markerPath, pluginOfStack, QUICK_STOP_MS, START_LOOP_WORDS, StartMarker } from "./plugin-breaker";
@@ -194,7 +191,11 @@ export interface DaemonDeps {
   pets: PetPlane;
   events: EventLog;
   messages: MessageStore;
-  crons?: CronStore;
+  /**
+   * Household's clock runs: each prompt carries the household-clock block, and scheduled restarts run (production; a
+   * test that wants them says so). Scheduled tasks are the bundled plugin's (src/plugins/cron), on `turns`.
+   */
+  householdClock?: boolean;
   /**
    * Scheduled turns' core side in the database (`SqliteStore.turns`, `turnTargets`): what plugins' `ctx.turns` stands on.
    * None: no plugin starts scheduled turns (one with `bot-turns` fails as it is turned on).
@@ -455,6 +456,8 @@ export interface StatusReport {
   outboundOverrides?: string[];
   /** Workspace secrets' and capability keys' variables a harness sets itself, one line each (`variableClashWarning`). */
   variableClashes?: string[];
+  /** Plugins off whose records an older Household would misread: turn each on before going back (`downgradeWarnings`). */
+  downgrade?: string[];
   /**
    * What Household's records of who uses each connection say (`connectorRecordLines`): why no bot can use any
    * connector (`problem`), a list it could not read or connections waiting to be forgotten (`warnings`), the bindings
@@ -929,7 +932,7 @@ export async function startDaemon(deps: DaemonDeps) {
       if (update.kind === "delivered" && update.messages.some(message => message.origin === "chat")) sideworkers.humanMessage(update.house, update.pet);
     },
     askPerson: (house, pet, dialog, signal, limitMs) => askRedactedDialog(dialog, text => scouts.redact(house, pet, text), shown => chat.ask(house, pet, shown, signal, limitMs)),
-    timezone: deps.crons ? () => timezone : undefined,
+    timezone: deps.householdClock ? () => timezone : undefined,
     // The context blocks, as a list: each plugin's on (memory's among them: its switch on in the workspace, read for the bot
     // whose data the agent uses: a sideworker's parent), then the house's scouts. Their revisions in one, so a change to
     // any sends them all again. None for a scout run (nor a probe: no bot of the config).
@@ -1205,18 +1208,23 @@ export async function startDaemon(deps: DaemonDeps) {
    * Whether a bot may get a scheduled turn (p5-design.md §3.4 `ready`), one predicate for core's scheduled tasks and
    * plugins' turns: its tasks are its own while household.yaml configures it with them (as applied, or as last read, or
    * as the start read it: plugins come on, and adopt, before the first reload places anyone), else `gone`; they fire only
-   * while it is placed, enabled, not suspended or held (a reload making it unavailable holds it before it is no longer
-   * placed), and its name is active (else `waiting`: so too every bot before the first reload).
+   * while its workspace has the switch of the plugin that owns them on (Scheduled tasks), it is placed, enabled, not
+   * suspended or held (a reload making it unavailable holds it before it is no longer placed), its name is active, and
+   * what it was given before a restart is settled (else `waiting`: so too every bot before the first reload).
    */
   const turnBot = (house: string, pet: string): TurnReadiness => {
-    const configured = (appliedHousehold ?? lastRead ?? startRead)?.houses.find((each) => each.name === house)?.pets.find((each) => each.name === pet);
+    const workspace = (appliedHousehold ?? lastRead ?? startRead)?.houses.find((each) => each.name === house);
+    const configured = workspace?.pets.find((each) => each.name === pet);
     if (!configured || !profileOf(configured).crons) return "gone";
-    return placed.some(item => item.house === house && item.pet === pet && item.enabled !== false) && !delivery.isSuspended(house, pet) && !delivery.isHeld(house, pet) && active.name(house, pet) ? "ready" : "waiting";
+    // The workspace's switch of the plugin that owns the scheduled turns (Scheduled tasks), the owner's decision: off,
+    // its bots' tasks wait (and fire once, late, when it is on again).
+    const switched = plugins.originSwitchOn("cron", workspace);
+    return switched && placed.some(item => item.house === house && item.pet === pet && item.enabled !== false) && !delivery.isSuspended(house, pet) && !delivery.isHeld(house, pet) && active.name(house, pet)
+      // What it was given before a restart settled first (told interrupted, or followed): P5.4 review, M3.
+      && delivery.recoverySettled(house, pet) ? "ready" : "waiting";
   };
   /** The household's timezone as applied, or as the config was last read (or read at the start) before any reload applied it. */
   const timezoneNow = () => (appliedHousehold ? timezone : householdTimezone((lastRead ?? startRead)?.timezone));
-  const crons = deps.crons ? new Crons(deps.crons, delivery, (house, pet) => turnBot(house, pet) !== "gone",
-    (message) => events.info(message), undefined, (house, pet) => turnBot(house, pet) === "ready", (error) => loggable(error)) : undefined;
   // What runs after a database commit (a scheduled turn's admission, a status told to its origin's owner) and fails is
   // said in the log, never thrown at the step that committed.
   deps.turns?.commits?.reportFailures((error) => events.error(`a step after a database commit failed: ${loggable(error)}`));
@@ -1227,7 +1235,8 @@ export async function startDaemon(deps: DaemonDeps) {
     admit: (house, pet, message) => delivery.acceptScheduled(house, pet, message),
     timezone: () => timezoneNow(),
     incarnationOf: (house, pet) => records.incarnations.current(house, pet)?.id,
-    ensureIncarnation: (house, pet) => records.incarnations.ensure(house, pet, "bot")?.id,
+    // A deletion of the name unfinished, a helper or another's home under it: no adoption until the daemon's checks pass.
+    cleared: (house, pet) => nameInUse(house, pet) === undefined,
   }) : undefined;
   let subjects: StatusReport["subjects"] = [];
   const modelCatalog = new AgentModels({
@@ -1304,6 +1313,7 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(() => { const count = deps.strayErrors?.() ?? 0; return count ? { strayErrors: count } : {}; })(),
       ...(() => { const lines = connectorRecordLines(connectorBindings, (provider) => allConnectors().find((each) => each.provider === provider)?.label ?? provider); return lines.problem || lines.warnings.length || lines.notes.length ? { connectorRecords: lines } : {}; })(),
       ...(() => { const lines = sourceValues.warnings(); return lines.length ? { sourceSecrets: lines } : {}; })(),
+      ...(() => { const lines = plugins.downgradeWarnings(); return lines.length ? { downgrade: lines } : {}; })(),
       ...(deps.outbound?.origins?.size ? { outboundOverrides: [...deps.outbound.origins.keys()].map((key) => key.replace(/:443$/, "")) } : {}),
       // Secrets' and keys' variables a harness sets itself: launched as ever (the harness's value wins), said here.
       ...(() => { const lines = [...harnessVariableClashes(agents, appliedHousehold?.houses ?? []).map(variableClashWarning), ...reservedVariableClashes(agents, appliedHousehold?.houses ?? []).map(reservedVariableWarning)]; return lines.length ? { variableClashes: lines } : {}; })(),
@@ -1495,6 +1505,8 @@ export async function startDaemon(deps: DaemonDeps) {
   // which agents are told nothing (not even "off": turning the switch on would not bring them back).
   const promptSections: PromptSections = Object.assign((house: House) => plugins.promptSections(house), {
     unavailable: () => (Object.keys(KEPT_SWITCHES) as KeptSwitch[]).filter((name) => !plugins.switches().some((feature) => feature.name === name)),
+    // Bots' scheduled tasks on (the plugin that owns origin `cron` running): what a firing task means is said (m7).
+    scheduledTasks: () => plugins.originActive("cron"),
   });
   // The switches core keeps reading while their plugin is off say so, naming it (`offOwner`).
   const features = new FeatureRegistry(() => plugins.switches(), (name) => plugins.offOwner("switch", name));
@@ -2776,9 +2788,11 @@ export async function startDaemon(deps: DaemonDeps) {
       // What may act through a connection now (an unavailable bot keeps its saved bindings, but is no caller, and work
       // under way for it stops) was followed as the placement was published (`applyPlacement`).
       timezone = householdTimezone(household.timezone);
-      crons?.setTimezone(timezone);
       plugins.timezoneChanged();
       appliedHousehold = household;
+      // Rows of plugins' scheduled tasks without a target of a bot configured now (put back, revived): taken over now,
+      // as applied, this reload's deletions cleared first (P5.4 review, M4).
+      await plugins.adoptTargetless();
       // Published: a preview asked or approved while it was being placed, on the settings in force then, is held to the
       // config now in force, so none on old settings outlives this reload (turned off, or its address changed).
       countPreviewsClosed(await previews.reconcile(houses));
@@ -3045,7 +3059,6 @@ export async function startDaemon(deps: DaemonDeps) {
         currentBoot: (house, pet) => pets.bootOf(house, pet),
         sideworkers,
         previews,
-        crons,
         houseInboxes,
         instructions: adminHomes.instructions,
         // Its writes under each workspace's skills lock, which a backup's copy of them takes.
@@ -3319,7 +3332,6 @@ export async function startDaemon(deps: DaemonDeps) {
           return { placement: placementOf(profileOf(agent)), vm: await pets.vmIncarnation(house, pet), ...(worker ? { parent: { pet: worker.parent, home: worker.parentHome ?? agent.agent.home } } : {}) };
         } })] },
         { id: "places", tools: () => placeTools(chat) },
-        { id: "crons", tools: () => (crons ? cronTools(crons) : []) },
         { id: "network", tools: () => networkTools({ list: (h, p) => networkRequests.list(h, p), request: async (h, p, d, r, port, signal) => { scouts.accessFact(h, p, d, "pending"); const result = await networkRequests.request(h, p, d, r, port, signal); scouts.accessFact(h, p, d, result.status); return result; } }) },
         { id: "environment", tools: () => environmentTools(environment) },
       ];
@@ -3423,8 +3435,8 @@ export async function startDaemon(deps: DaemonDeps) {
     approvalBlobs?.close();
     throw error;
   }
-  // Scheduled restarts run with the scheduler (production), never in a daemon without one.
-  const lifecycles = deps.crons ? new Lifecycles({
+  // Scheduled restarts run with Household's clock (production, `householdClock`), never in a daemon without it.
+  const lifecycles = deps.householdClock ? new Lifecycles({
     // Placed only: an unavailable bot's VM is stopped, and nothing restarts it before a reload places it again.
     pets: () => (appliedHousehold?.houses ?? []).flatMap((house) => house.pets
       .filter((pet) => pet.lifecycle?.enabled && pet.enabled !== false && profileOf(pet).lifecycle && placed.some((each) => each.house === house.name && each.pet === pet.name))
@@ -3478,7 +3490,6 @@ export async function startDaemon(deps: DaemonDeps) {
   scouts.start();
   monitoring?.start();
   harnessWatch.start();
-  crons?.start();
   houseInboxes.start();
   lifecycles?.start();
   const stopSweeping = sweepInboxes(inboxes, events);
@@ -3538,7 +3549,6 @@ export async function startDaemon(deps: DaemonDeps) {
       sideworkers.stop();
       await scouts.stop();
       await monitoring?.stop();
-      crons?.stop();
       // The approvals' service first: a durable change waiting stays waiting (the next start keeps it), its call told so;
       // then the writes' own continuations, whose changes end with this run.
       approvalService.stop();
@@ -3640,7 +3650,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   const registry = householdRegistry();
   const { dir: backup, report } = backUpBeforeMigrating(paths, { registry });
   if (backup) events.info(`to migrate: ${report.pending.map((each) => each.name).join("; ")}; the config and the database are backed up to ${backup}`);
-  const store = new SqliteStore(paths.database, registry);
+  const store = new SqliteStore(paths.database, registry, legacyBotRows(LEGACY_GRANTS));
   for (const problem of store.dataProblems) events.error(problem.error.message);
   for (const warning of store.fileWarnings) events.warn(warning);
   // Records the migration set aside, said once, by the start that migrated: then `house doctor` shows them until the
@@ -3742,7 +3752,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       pets,
       events,
       messages: store,
-      crons: store.crons,
+      householdClock: true,
       turns: { store: store.turns, targets: store.turnTargets, commits: store.commits },
       inboxEvents: store.inboxEvents,
       whatsapp: store.whatsapp,

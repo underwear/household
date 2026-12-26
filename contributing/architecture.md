@@ -57,8 +57,13 @@ web (own package) ──► /api of the daemon; types from src/
   A plugin's `ctx.storage` goes through `infra/plugin-sql.ts`: a token check, then a judgement of what SQLite compiled
   of each statement (`EXPLAIN`, triggers' subprograms included; every build has it), so it reaches only its own tables (`p_<id>__*` and legacy grants). Known limits:
   memory a statement makes from sizes computed as it runs (`printf` widths, `replace`, a recursive CTE) is not bounded,
-  and no heap limit is set on the shared connection; core must never write a table a plugin owns, or a trigger the
-  plugin hangs on it runs unjudged inside core's statement. The guard is for a trusted plugin's honest mistakes.
+  and no heap limit is set on the shared connection; core never writes a table a plugin owns, or a trigger the plugin
+  hangs on it would run unjudged inside core's statement. The one place it does is `LegacyGrant.botRows`: it deletes a
+  deleted bot's rows of tables an older Household reads by name (scheduled tasks'). No trigger may hang on those: the
+  guard refuses `CREATE TRIGGER … ON` them, a plugin whose database holds one fails as it comes on, and the deletion
+  itself refuses (in the records' transaction, nothing deleted, left pending) while one is there. Catalog names are
+  matched as SQLite resolves them, case-insensitively. The guard is for
+  a trusted plugin's honest mistakes.
   A plugin's own outbound traffic is `ctx.net.fetch` and `ctx.net.socket` (grant `outbound`, `app/plugin-net.ts`):
   only to `household.outbound.hosts` (canonical, `core/outbound.ts`; a wildcard never over a public suffix, by
   `tldts`, and never matching a name under a deeper one), https and wss only, every address the name resolves to
@@ -1165,17 +1170,50 @@ turned on, before it counts as on; each deletion followed by a WAL checkpoint), 
 - **Inboxes** (`app/house-inboxes.ts`): host pollers, one per source, that hand new events to bots. Source kinds are
   declared in `core/house-inboxes.ts`; `infra/inbox-pollers.ts` has an exhaustive registry, so a new kind without a
   poller does not compile. Progress is saved before any chat or VM work.
-- **Scheduled tasks** (`app/crons.ts`, `infra/cron-store.ts`): a host scheduler in the household timezone, on
-  scheduled turns' core side (below), as the `cron` plugin will be (p5-design.md §4.2). Firing a job writes its run
-  and asks `ScheduledTurns.schedule` for its message in the same transaction; the turn is admitted to its mailbox after
-  commit. A dispatched task is never re-run automatically. A run follows its message's status and its agent's events
-  through `ScheduledTurns.on`, after commit and at most once, and `CronStore.reconcile` catches a run up with
-  `status()` once a minute and before the one-unfinished-run check: a listener that failed never wedges a job. No
-  trigger and no in-transaction listener couples the tables (core's step 2 dropped `cron_message_status`).
-  Schedules are read by `infra/schedule.ts` only (cron-parser, pinned exactly): `CronStore`, `Lifecycles` and plugins'
-  `lib.schedule` (p5-design.md §3.5). cron-parser asks for its zone maths, `luxon`, under a range (`^3.7.2`); the
-  root `package.json` holds it to one exact version with `overrides` (in `bun.lock` too), so `lib.schedule`'s answers
-  change only with a deliberate bump of either.
+- **Scheduled tasks** are the bundled plugin `src/plugins/cron/` (P5.4, p5-design.md §4.2), on by default: its store
+  over `ctx.storage` (`cron_jobs`, `cron_runs`, `cron_events`, adopted in place by its step 1 with the exact DDL of core's
+  history, the dropped trigger never made again; step 2 adds `cron_jobs.target`), its scheduler on `ctx.timers` (a tick a
+  second, started in `turns.afterDrain`, never `activate`), its tools (`cron_*`, `for: "bot"`), its prompt section, its
+  skill (`household-schedule`, a legacy name), its owner routes (`…/pets/:p/plugins/cron/tasks`, each run with its
+  `outcome` in words and `paused: "switch"` while the workspace's switch is off; the old `…/crons` paths aliased for one
+  release, `LegacyGrant.botRoutes`). `LEGACY_GRANTS.cron` gives it the tables and their indexes, the key
+  `cron.timezone` (the zone last planned in), the skill name, the origin `cron`, the registry grant `bot-turns`,
+  `adoptFrom` and `botRows`. Its rows are ones releases through v0.24.0 read by name, so they are the records' too
+  (`LegacyGrant.botRows`, infra/legacy-bot-rows.ts): `SqliteStore.forgetBot` deletes a deleted bot's tasks, runs and
+  events at once, whether the plugin is on, off, failed or never activated, and `botsWithRecords`/`hasBotRecords` count
+  them (the parent table on its own: a missing dependent's table keeps a deletion of a bot with rows waiting, in
+  words, rather than leave rows), so no deletion misses them and none is left pending; the plugin keeps no `botData`. A task stores the turn target core issued for its bot (`ctx.turns.target`
+  of the caller handle, or of the route bot handle for a task the owner makes); in `turns.afterDrain` it takes over each
+  bot's rows without one (`adopt`, after the drain of deleted bots' data), re-plans if the zone changed (a task already
+  due keeps its time: the catch-up fires it, its next occurrence then in the new zone), reconciles its runs and starts
+  the scheduler, whose first tick is the catch-up. At each reload the host's adoption pass (`PluginHost.adoptTargetless`,
+  after that reload's deletions, the config applied) calls its `turns.adopt` when rows without a target of a bot with
+  scheduled tasks remain (a bot put back); `ctx.turns.adopt` works there too. As it is turned off and at a stop the host
+  calls its `turns.beforeOff`, which reconciles its runs, only while the plugin is active: a run whose message ended
+  while Scheduled tasks was off or failed stays unfinished in the tables, and a release through v0.24.0 would take it as
+  still running (skipping its task's later times) until the plugin is on again. Each tick reconciles once a minute, then asks
+  `ready(target)` of each task due: `waiting` leaves it due (fired once, late, when it may), `gone` leaves it too, said
+  once. Firing is one `ctx.storage.transaction`: the run row, `ctx.turns.schedule` (joined, admitted after commit), the
+  job's update; at most one unfinished run of a recurring task, missed occurrences coalesced, a dispatched task never
+  rerun. Its queries are scoped to the caller's bot or the route's (the honest-plugin line, T26). The workspace switch
+  `cron` (the plugin's own) gates its tools and section, and core's `turnBot` reads the switch of the plugin that owns
+  origin `cron` (`PluginHost.originSwitchOn`): off, that workspace's tasks are `waiting` (a turn already queued still
+  goes: the switch stops new firings only). `turnBot` also waits until what the bot had been given before a restart is
+  settled (`Delivery.recoverySettled`), so a start's speed never decides a catch-up. Its owner routes answer a bot's own
+  path only (a sideworker's is 404; `PluginRoute.helpers: "parent"` is memory's way to share), each bound to the bot's
+  incarnation as the request is recognised, before any await (`PluginHost.botIncarnation`), checked again once the config
+  is read and at dispatch. Adoption (`Turns.adopt`) issues a target only for a bot's live incarnation whose name the
+  daemon's checks clear (`nameInUse`: no unfinished deletion, helper or other's home); it never makes an identity, so a
+  name put back while a deletion of it is unfinished is taken over by the adoption pass after that deletion. While the
+  plugin is not on with unfinished runs in its tables (`LegacyGrant.unfinished`), status and `house doctor` say to turn
+  it on before going back to an older release (`PluginHost.downgradeWarnings`): the owner turns it on and checks that it
+  activated (`house plugin ls`) before downgrading, which is no guarantee Household gives by itself. What a firing task's block
+  means is core's line (`TASK_FRAME_MEANING`), said while that plugin runs (`PluginHost.originActive`,
+  `PromptContext.scheduledTasks`). Schedules are read by `infra/schedule.ts` only (cron-parser, pinned exactly): the
+  plugin through `lib.schedule`, `Lifecycles` directly (p5-design.md §3.5). cron-parser asks for its zone maths, `luxon`,
+  under a range (`^3.7.2`); the root `package.json` holds it to one exact version with `overrides` (in `bun.lock` too),
+  so `lib.schedule`'s answers change only with a deliberate bump of either. `lib.carriesHouseholdTag` and
+  `lib.tagFreeJson` give it core's tag guard for a task's name and body and for what a bot reads back.
 - **Scheduled turns** (`app/turns.ts`, `infra/scheduled-turns.ts`, `infra/turn-targets.ts`, `infra/after-commit.ts`;
   p5-design.md §3.4): what core keeps of a scheduled turn whoever schedules it. `AfterCommit` is the connection's queue
   of work that waits for a commit: status changes, deletions, scheduled turns and every plugin's
@@ -1198,6 +1236,12 @@ turned on, before it counts as on; each deletion followed by a WAL checkpoint), 
   the drain of deleted bots' data and before the origin's release and registration, under the activation's time (a
   throw fails the plugin, the hold kept). `target`, `adopt` and `schedule` refuse from disable step 1. A bot's deletion
   removes its targets (`forgetBot`, of the deleted incarnation), and the start sweeps those of incarnations no longer live (dormant ones kept).
+  What the agents do with a scheduled turn while no one listens for its origin (its plugin off, failed, not on yet) is
+  kept, bounded and cut as a `TurnEvent` carries it, in plugin-host's `turn_events_kept` (and, while some wait to be
+  told, new ones behind them), each told and taken out in one transaction (a listener that throws stops the replay,
+  that event and the rest kept, and fails the activation, its origin held, so nothing waits behind them while it runs),
+  and told to the plugin as it
+  comes on, after its drain and before its `turns.afterDrain` (`ScheduledTurns.replay`).
   `ctx.household.timezone()` and `onTimezone` (no grant) give the applied zone, told once per change
   (`PluginHost.timezoneChanged` at each reload).
 - **Sideworkers** (`app/sideworkers.ts`): bots a bot starts, kept in the database rather than household.yaml (they

@@ -298,6 +298,8 @@ async function endpointDaemon() {
   const daemon = await startDaemon({
     paths, config, agents: new Map([...knownAgents(), [FAKE_HARNESS, fakeHarness()]]), host: { cpus: 8, memoryMiB: 16384 }, network: services.network(), revocations: services.revocations, pets: services.pets,
     events, messages: store, records: store, sessions: store, history: { search: async () => ({ records: [], more: false }) },
+    // Scheduled turns' core side, as runDaemon gives it (the bundled scheduled tasks plugin stands on it).
+    turns: { store: store.turns, targets: store.turnTargets, commits: store.commits },
     // Core's real openChannels, over the plugins' messengers: the endpoint opens as runDaemon opens it.
     openChannels: openChannels({ events, messengers: registry.messengers, needs: registry.needs, reservedPorts: () => ports.reserved }),
     channels: registry, channelChecks: new Map(),

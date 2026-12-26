@@ -7,6 +7,7 @@ import { pluginLib } from "../../src/app/plugin-host";
 import { HouseholdError } from "../../src/core/errors";
 import { DEFAULT_LIFECYCLE, lifecycleCron, type PetLifecycle } from "../../src/core/lifecycle";
 import { scheduleLocal, scheduleNext } from "../../src/infra/schedule";
+import { cronRows } from "../cron-rows";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 
 /*
@@ -72,15 +73,15 @@ test("Lifecycles read a schedule as lib.schedule does: the same instant, the sam
   expect(() => nextRestart(DEFAULT_LIFECYCLE, "Mars/Olympus", AFTER)).toThrow("Invalid cron schedule or IANA timezone (e.g. Europe/Madrid)");
 });
 
-test("core's scheduled tasks read a schedule with the same two functions", () => {
+test("scheduled tasks (the plugin, through lib.schedule) read a schedule with the same two functions", () => {
   const store = new SqliteStore(":memory:");
   try {
-    store.crons.setTimezone("Europe/Madrid", AFTER);
-    const repeating = store.crons.create("work", "a", { name: "Morning", body: "Review.", cron: "0 9 * * 1-5" }, AFTER);
+    const crons = cronRows(store, { timezone: "Europe/Madrid" });
+    const repeating = crons.create("work", "a", { name: "Morning", body: "Review.", cron: "0 9 * * 1-5" }, AFTER);
     expect(repeating.at).toBe(scheduleNext("0 9 * * 1-5", "Europe/Madrid", AFTER));
-    const once = store.crons.create("work", "a", { name: "Once", body: "Check.", at: "2026-11-06T09:00" }, AFTER);
+    const once = crons.create("work", "a", { name: "Once", body: "Check.", at: "2026-11-06T09:00" }, AFTER);
     expect(once.at).toBe(scheduleLocal("2026-11-06T09:00", "Europe/Madrid"));
-    expect(() => store.crons.create("work", "a", { name: "Bad", body: "x", cron: "H 9 * * *" }, AFTER)).toThrow("cron must have five fields");
+    expect(() => crons.create("work", "a", { name: "Bad", body: "x", cron: "H 9 * * *" }, AFTER)).toThrow("cron must have five fields");
   } finally { store.close(); }
 });
 
