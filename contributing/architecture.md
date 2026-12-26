@@ -1033,9 +1033,14 @@ workspace (its id the installation's), kept with its private key in `p_github_ap
 60 s back, 9 minutes long (`jwt.ts`); tokens are minted narrowed to the account's repositories and permissions,
 published for the refs naming the account, renewed at 50 minutes (`renewing` while under way), and on failure kept
 until they expire while the account's `trouble` says why and a retry comes every 5 minutes (`source.ts`). The key is
-marked whole, per line and as one line; every JWT and token in its own slot. Its manifest's `data.holdsSecrets` marks
-its entry in an archive's plugin list once it has data there (`archivedPlugins`), and export and import say so
-(`holdsSecretsNote`). `test/plugins/github-app-kit.ts` runs it in a real host over a fake GitHub with the test's clock.
+marked whole, per line and as one line; every JWT and token in its own slot. Its manifest's `data.holdsSecrets` puts it
+in an archive's top-level `pluginsHoldingSecrets` once it has data there (`secretHolders`; never a member of the strict
+`plugins` entries, which 0.22 and 0.23 would refuse: `test/fixtures/backup-readers/v023.ts` is their reader), and
+export and import say so (`holdsSecretsNote`). A removed workspace's accounts: core keeps which workspaces each source
+has accounts in (owner `source-host`, `source_houses`); at a reload a workspace gone has them deleted through the
+plugin's `disconnect` (at once while it runs, else when it is next turned on, before it counts as on), and until then
+`SourceAccounts.hidden` keeps them from a workspace of that name: not listed, added to or served (`SourceValues`).
+`household.db` runs with `secure_delete` on, so a deleted key leaves no copy in the file's free space. `test/plugins/github-app-kit.ts` runs it in a real host over a fake GitHub with the test's clock.
 
 ## Other subsystems
 

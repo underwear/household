@@ -213,11 +213,12 @@ async function exportHeld(
       throw new HouseholdError(`this backup would be ${Math.ceil(total / 1024 ** 3)} GiB, more than a restore takes (${MAX_UNPACKED_BYTES / 1024 ** 3} GiB)${largest.length ? `; the largest homes: ${largest.map(({ name, bytes }) => `${name} ${Math.ceil(bytes / 1024 ** 3)} GiB`).join(", ")}` : ""}: nothing was written`);
     }
     const locals = (id: string) => localManifest(paths.stateDir, id);
-    const plugins = archivedPlugins(join(staging, BACKUP.database), bundled, locals);
+    const plugins = archivedPlugins(join(staging, BACKUP.database), bundled);
     if (plugins.length) log(`plugins: ${plugins.map((plugin) => `${plugin.id} ${plugin.version} (${plugin.source}, data version ${plugin.dataVersion})`).join(", ")}; a local plugin's code is never in a backup`);
-    const holding = holdsSecretsNote(plugins, (id) => pluginLabel(bundled, id) ?? locals(id)?.label);
+    const holders = secretHolders(plugins, bundled, locals);
+    const holding = holdsSecretsNote(holders, (id) => pluginLabel(bundled, id) ?? locals(id)?.label);
     if (holding) log(holding);
-    const manifest: Manifest = { format: BACKUP.format, created: created.toISOString(), household: await householdVersion(), schema, data, excluded, parked, plugins };
+    const manifest: Manifest = { format: BACKUP.format, created: created.toISOString(), household: await householdVersion(), schema, data, excluded, parked, plugins, ...(holders.length ? { pluginsHoldingSecrets: holders } : {}) };
     // Read back as an import reads it: a backup this Household's own import would refuse is none.
     try { parseManifest(JSON.stringify(manifest)); } catch (error) {
       throw new HouseholdError(`this Household made a backup its own import would refuse (${(error as Error).message}): nothing was written`);
@@ -266,7 +267,7 @@ async function saveHome(runtime: BackupDeps["runtime"], copier: Copier, house: s
  * snapshot records as added (one added over a bundled one of its id, `--override`, stands for it), with its data's
  * version as the snapshot has it (0 for none). Their data is in the database; a local plugin's code is never archived.
  */
-export function archivedPlugins(database: string, bundled: readonly { manifest: unknown }[], local: (id: string) => { holdsSecrets?: boolean } | undefined = () => undefined): ManifestPlugin[] {
+export function archivedPlugins(database: string, bundled: readonly { manifest: unknown }[]): ManifestPlugin[] {
   const db = new Database(database, { readonly: true });
   try {
     const has = (table: string) => !!db.query<{ name: string }, [string]>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
@@ -279,17 +280,20 @@ export function archivedPlugins(database: string, bundled: readonly { manifest: 
     }
     const locals = has("plugins") ? db.query<{ id: string; version: string }, []>("SELECT id, version FROM plugins WHERE removed_at IS NULL ORDER BY id").all() : [];
     for (const { id, version } of locals) if (PLUGIN_ID.test(id)) listed.set(id, { id, version, source: "local", dataVersion: versions.get(id) ?? 0 });
-    // Its data holds secret material, and it has data here: said (p4-design.md §7.5). Not said for one that never kept
-    // any, so a backup of a Household that never used it reads in an older one as before.
-    for (const plugin of listed.values()) {
-      const holds = plugin.source === "bundled" ? bundledHolds(bundled, plugin.id) : local(plugin.id)?.holdsSecrets === true;
-      if (holds && plugin.dataVersion > 0) plugin.holdsSecrets = true;
-    }
     // What a manifest takes (`parseManifest`): a version it would refuse is said as unknown, never left to fail the export.
     return [...listed.values()].sort((a, b) => a.id.localeCompare(b.id)).map((plugin) => (/^[\w.:+-]{1,64}$/.test(plugin.version) ? plugin : { ...plugin, version: "unknown" }));
   } finally {
     db.close();
   }
+}
+
+/**
+ * The plugins of `plugins` (an archive's list) whose data holds secret material (their manifest's `data.holdsSecrets`:
+ * a bundled one's as it ships, a local one's as its copy here says) and that have data in it (`dataVersion` above 0):
+ * the archive's `pluginsHoldingSecrets` (p4-design.md §7.5).
+ */
+export function secretHolders(plugins: readonly ManifestPlugin[], bundled: readonly { manifest: unknown }[], local: (id: string) => { holdsSecrets?: boolean } | undefined = () => undefined): string[] {
+  return plugins.filter((plugin) => plugin.dataVersion > 0 && (plugin.source === "bundled" ? bundledHolds(bundled, plugin.id) : local(plugin.id)?.holdsSecrets === true)).map((plugin) => plugin.id);
 }
 
 /** Whether bundled plugin `id`'s manifest says its data holds secrets. */

@@ -60,15 +60,7 @@ export interface ManifestExcluded { id: string; label: string; why: string }
  * A plugin of the Household that made it (p4-design.md §7.5): its id, version, whether it shipped with Household or was
  * added, and its data's version (its owner's, 0 for none). Its data is in the database; its code never is in a backup.
  */
-export interface ManifestPlugin {
-  id: string; version: string; source: "bundled" | "local"; dataVersion: number;
-  /**
-   * Its data in this backup holds secret material (its manifest's `data.holdsSecrets`: a GitHub App's private keys),
-   * said only when it has data here (`dataVersion` above 0): export and import say to keep the archive as safely as the
-   * secrets it already holds (p4-design.md §5.3, §7.5).
-   */
-  holdsSecrets?: true;
-}
+export interface ManifestPlugin { id: string; version: string; source: "bundled" | "local"; dataVersion: number }
 
 export interface Manifest {
   format: 3 | 4 | typeof BACKUP.format;
@@ -89,6 +81,13 @@ export interface Manifest {
    * so an older Household reads past it).
    */
   plugins?: ManifestPlugin[];
+  /**
+   * The plugins whose data in this backup holds secret material (their manifest's `data.holdsSecrets`: a GitHub App's
+   * private keys), listed only when they have data here: export and import say to keep the archive as safely as the
+   * secrets it already holds (p4-design.md §5.3, §7.5). A top-level key of its own, never a member of the strict entries
+   * of `plugins`: Household 0.22 and 0.23 read past an unknown top-level key, and would refuse an unknown member there.
+   */
+  pluginsHoldingSecrets?: string[];
 }
 
 /** Where a volume's tar is in the archive. */
@@ -104,8 +103,8 @@ const formatFive = z.object({
   parked: z.array(segment).max(10_000).refine(distinctOnDisk),
   plugins: z.array(z.object({
     id: z.string().regex(PLUGIN_ID), version: z.string().regex(SAFE), source: z.enum(["bundled", "local"]), dataVersion: z.number().int().min(0).max(1_000_000),
-    holdsSecrets: z.literal(true).optional(),
   }).strict()).max(256).optional(),
+  pluginsHoldingSecrets: z.array(z.string().regex(PLUGIN_ID)).max(256).optional(),
 });
 
 /** What of contributor `contributor`'s declaration a manifest would not take (its import would refuse it); none: undefined. */
@@ -183,11 +182,11 @@ export function sizeOf(dir: string): number {
 }
 
 /**
- * What export and import say of the plugins whose data in a backup holds secret material (`ManifestPlugin.holdsSecrets`),
+ * What export and import say of the plugins whose data in a backup holds secret material (`Manifest.pluginsHoldingSecrets`),
  * by `label` (its name for the owner, else its id): one line, or none.
  */
-export function holdsSecretsNote(plugins: readonly ManifestPlugin[], label: (id: string) => string | undefined = () => undefined): string | undefined {
-  const holding = plugins.filter((plugin) => plugin.holdsSecrets).map((plugin) => { const name = label(plugin.id); return name && name !== plugin.id ? `${name} (${plugin.id})` : plugin.id; });
+export function holdsSecretsNote(ids: readonly string[], label: (id: string) => string | undefined = () => undefined): string | undefined {
+  const holding = ids.map((id) => { const name = label(id); return name && name !== id ? `${name} (${id})` : id; });
   if (!holding.length) return undefined;
   return `this backup holds the secrets of plugin${holding.length === 1 ? "" : "s"} ${holding.join(", ")} (a GitHub App's private key, say): keep it as safely as the secrets it already holds`;
 }

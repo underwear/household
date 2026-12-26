@@ -329,7 +329,7 @@ async function importHeld(
     // with the database, unread until they are added (p4-design.md §7.5).
     for (const plugin of lackedPlugins(manifest.plugins ?? [], bundled, paths.stateDir)) log(`plugin ${plugin.id} ${plugin.version}: this Household lacks it: its data is kept, unread, until you add it`);
     // Its data holds secret material (a GitHub App's private keys): the archive is to be kept as its secrets are.
-    const holding = holdsSecretsNote(manifest.plugins ?? [], (id) => pluginLabel(bundled, id));
+    const holding = holdsSecretsNote(manifest.pluginsHoldingSecrets ?? [], (id) => pluginLabel(bundled, id));
     if (holding) log(holding);
     const config = entry(BACKUP.config);
     const database = entry(BACKUP.database);
