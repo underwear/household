@@ -95,7 +95,10 @@ their settings.
   anew at the update, as at any update that changes its image or what is mounted in it (this one mounts the built-in
   skills from a new place): its home and its Docker disk are kept across that. If an older Household's
   household.yaml turned off a local plugin that had the id `claude-code`, Claude Code stays off, and status, `house
-  doctor` and **Settings → Plugins** say why until you turn it on or off yourself. Its
+  doctor` and **Settings → Plugins** say why until you turn it on or off yourself; that plugin's settings stay in the
+  file for the older Household and are not read. While such a local copy is still installed, Claude Code can't be
+  turned on (the older Household would then run that copy after you went back to it): remove it first with
+  `house plugin remove claude-code`. Its
   bots' keys go only to Anthropic's hosts (`api.anthropic.com`, and `mcp-proxy.anthropic.com` for the account's
   claude.ai connectors). Turned off, its bots, their sideworkers and scout runs stop and are kept (see
   [Turning a plugin off](#turning-a-plugin-off)); your Claude keys and sign-ins stay listed, and you can still sign in,

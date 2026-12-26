@@ -56,6 +56,7 @@ import type { HarnessDriver } from "../core/plugin";
 import type { InstalledHarness } from "./agents";
 import { composeHarness, type DriverBounds } from "./plugin-harnesses";
 import { harnessImageOf } from "./harness-images";
+import type { InheritedNow } from "./plugin-inherited";
 import { ownAddresses, systemResolve } from "../infra/public-resolve";
 
 /*
@@ -564,10 +565,10 @@ export interface PluginHostDeps {
   /** A release (a compiled Household): its harness images are its lock's, by name, never a folder's. `COMPILED` unless a test says. */
   compiled?: boolean;
   /**
-   * Why bundled plugin `id` (`label`) is off when its section (`sections`) was left by an older Household for a local
-   * plugin of its id (app/plugin-inherited.ts); undefined when it isn't. None: never.
+   * What an older Household left in bundled plugin `id`'s section (`sections`) for a local plugin of its id
+   * (app/plugin-inherited.ts): why it is off, and whether its settings are that plugin's (not read). None: nothing.
    */
-  inherited?(id: string, label: string, sections: Readonly<Record<string, unknown>> | undefined): string | undefined;
+  inherited?: { of(id: string, label: string, sections: Readonly<Record<string, unknown>> | undefined): InheritedNow };
   legacy?: Readonly<Record<string, LegacyGrant>>;
   /** The local plugins' records; refusing (its tables could not be made) leaves local plugins unknown this start. */
   records: PluginRecords;
@@ -1618,13 +1619,14 @@ export class PluginHost {
   private wants(entry: Entry, sections: Readonly<Record<string, unknown>> | undefined): { on: boolean; settings?: unknown; problem?: string } {
     const raw = sections && Object.hasOwn(sections, entry.id) ? sections[entry.id] : undefined;
     this.noteSection(entry, sectionWarning(raw));
-    const inherited = entry.source === "bundled" ? this.deps.inherited?.(entry.id, entry.label, sections) : undefined;
-    if (inherited !== undefined && inherited !== entry.inherited) this.deps.log.warn(`plugin ${entry.label}: ${inherited}`);
-    if (inherited === undefined) delete entry.inherited;
-    else entry.inherited = inherited;
+    const legacy: InheritedNow = entry.source === "bundled" ? this.deps.inherited?.of(entry.id, entry.label, sections) ?? { ignoreSettings: false } : { ignoreSettings: false };
+    if (legacy.words !== undefined && legacy.words !== entry.inherited) this.deps.log.warn(`plugin ${entry.label}: ${legacy.words}`);
+    if (legacy.words === undefined) delete entry.inherited;
+    else entry.inherited = legacy.words;
     try {
       const section = pluginSection(raw);
-      return { on: section.enabled ?? entry.manifest?.defaultEnabled ?? false, ...(section.settings === undefined ? {} : { settings: section.settings }) };
+      // Settings an older Household's local plugin of its id left: kept in the file, never read for this one.
+      return { on: section.enabled ?? entry.manifest?.defaultEnabled ?? false, ...(section.settings === undefined || legacy.ignoreSettings ? {} : { settings: section.settings }) };
     } catch (error) {
       return { on: false, problem: (error as Error).message };
     }
@@ -4036,6 +4038,20 @@ export class PluginHost {
 
   /** Whether `id` is wanted on by the config as last reconciled. */
   isWanted(id: string): boolean { return !!this.entries.get(id)?.wanted; }
+
+  /**
+   * Why bundled plugin `id` may not be turned on now: a local plugin of its id is still installed, not in place of it
+   * (an older Household's). Turning this one on would write `plugins.<id>.enabled: true`, which that older Household,
+   * after a rollback, would read as that local copy's and run it. Undefined when nothing stands in the way.
+   */
+  shadowedBy(id: string): string | undefined {
+    const entry = this.entries.get(id);
+    if (entry?.source !== "bundled") return undefined;
+    let records: PluginRecord[] = [];
+    try { records = this.deps.records.list(); } catch { return undefined; }
+    if (!records.some((record) => record.id === id && !record.override)) return undefined;
+    return `a local plugin of the same id is still installed (an older Household's, not added in place of Household's own ${entry.label}): turning ${entry.label} on would turn that copy on too for an older Household after a rollback. Remove the local copy first (\`house plugin remove ${id}\`), then turn it on; nothing was changed`;
+  }
 
   /** Whether `id` is a bundled plugin. */
   isBundled(id: string): boolean { return this.deps.bundled.some((each) => PluginHost.idOf(each.manifest) === id); }

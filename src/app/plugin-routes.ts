@@ -118,7 +118,7 @@ const settingsBody = z.strictObject({ settings: z.record(z.string().max(100), z.
 const finishBody = z.strictObject({ withoutArchive: z.literal(true), rows: z.array(z.number().int().positive()).min(1).max(1000) });
 
 export interface PluginRoutesDeps {
-  host: Pick<PluginHost, "list" | "retry" | "label" | "knows" | "unknownLocal" | "manifestOf" | "pending" | "pendingDecided" | "isOn">;
+  host: Pick<PluginHost, "list" | "retry" | "label" | "knows" | "unknownLocal" | "manifestOf" | "pending" | "pendingDecided" | "isOn"> & Partial<Pick<PluginHost, "shadowedBy">>;
   installs: Pick<PluginInstalls, "preview" | "confirm" | "remove">;
   /** A plugin's connector kinds' connections of removed workspaces still to forget (none: it has none). */
   connectorPending?(plugin: string): ConnectorPendingView[];
@@ -257,6 +257,9 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         return json({ plugin: viewOf(id)!, fields, values, written: wanted, ...(dropped.length ? { dropped: dropped.map((name) => name.slice(0, 40)) } : {}), ...state } satisfies PluginSettingsView);
       }
       if (action === "enable") {
+        // A bundled plugin with a local copy of its id still installed (an older Household's): refused, nothing written.
+        const shadow = deps.host.shadowedBy?.(id);
+        if (shadow) return json({ error: `plugin ${deps.host.label(id)} is not turned on: ${shadow}` }, 409);
         // On a plugin that failed (the breaker's, or its start's), turning it on means trying it again.
         const failed = viewOf(id)?.state === "failed";
         const breaker = deps.host.retry(id);

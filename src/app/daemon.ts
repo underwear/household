@@ -164,7 +164,7 @@ import { pluginOwnerApi, pluginRoutes } from "./plugin-routes";
 import { memberChats, messengerSetupRoutes, onboardingSetups } from "./messenger-setup-routes";
 import { bundledHarnesses, bundledManifest, bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
 import { harnessImageOf, type UtilityImage } from "./harness-images";
-import { inheritedWords, noteInheritedSections, settleInherited } from "./plugin-inherited";
+import { InheritedSections } from "./plugin-inherited";
 import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
 import { markerPath, pluginOfStack, QUICK_STOP_MS, START_LOOP_WORDS, StartMarker } from "./plugin-breaker";
 import { outboundOriginsText, pluginHostEnv, pluginOfFailure, pluginsDir } from "./plugin-host";
@@ -1358,11 +1358,14 @@ export async function startDaemon(deps: DaemonDeps) {
   /** Core's own tools' full names: no plugin tool may have one. */
   let coreToolNames: string[] = [];
   const pluginRecords = deps.plugins?.records ?? NO_PLUGIN_RECORDS;
+  /** What older Households left in bundled plugins' sections for local plugins of their ids (app/plugin-inherited.ts). */
+  const inherited = new InheritedSections(records);
   const plugins = new PluginHost({
     stateDir: paths.stateDir, version: VERSION, bundled: deps.plugins?.bundled ?? bundledPlugins(), legacy: deps.plugins?.legacy ?? LEGACY_GRANTS,
     ...(deps.plugins?.compiled === undefined ? {} : { compiled: deps.plugins.compiled }),
-    // A bundled plugin kept off by a section an older Household left for a local plugin of its id: said, never turned on.
-    inherited: (id, label, sections) => inheritedWords(records, id, label, sections),
+    // What an older Household left in a bundled plugin's section for a local plugin of its id: said, never turned on,
+    // its old settings kept and not read.
+    inherited,
     records: pluginRecords,
     log: { info: (line) => events.info(line), warn: (line) => events.warn(line), error: (line) => events.error(line), infoAsync: (line) => events.infoAsync(line), errorAsync: (line) => events.errorAsync(line) },
     redact: (text) => redactSecrets(text, loggedSecrets()),
@@ -1512,7 +1515,7 @@ export async function startDaemon(deps: DaemonDeps) {
     ],
   });
   const pluginRouter = pluginRoutes({
-    settled: (id) => settleInherited(records, id), host: plugins, installs: pluginInstalls, config, apply: () => reload(), log: (line) => events.info(`plugins: ${line}`), records: pluginRecords,
+    settled: (id) => inherited.settle(id), host: plugins, installs: pluginInstalls, config, apply: () => reload(), log: (line) => events.info(`plugins: ${line}`), records: pluginRecords,
     queued: (job) => enqueue(job),
     connectorPending: (plugin) => plugins.connectorKinds().filter((each) => each.plugin === plugin).flatMap((each) => connectorBindings.pendingForgets(each.kind).map((row) => ({ kind: each.kind, house: row.house, connection: row.connection, since: row.createdAt }))),
   });
@@ -3307,7 +3310,7 @@ export async function startDaemon(deps: DaemonDeps) {
       plugins.discover();
       // A bundled plugin new since an older Household whose section that one wrote for a local plugin of its id: noted
       // before its own start reads the section (app/plugin-inherited.ts).
-      noteInheritedSections(records, (deps.plugins?.bundled ?? bundledPlugins()).flatMap((plugin) => { const id = bundledManifest(plugin)?.id; return id ? [{ id, ...(plugin.since ? { since: plugin.since } : {}) }] : []; }), loaded.plugins, (() => {
+      inherited.note((deps.plugins?.bundled ?? bundledPlugins()).flatMap((plugin) => { const id = bundledManifest(plugin)?.id; return id ? [{ id, ...(plugin.since ? { since: plugin.since } : {}) }] : []; }), loaded.plugins, (() => {
         try { return { installed: pluginRecords.list(), removed: pluginRecords.removedRecords?.() ?? [] }; } catch { return { installed: [], removed: [] }; }
       })());
       await plugins.prepare(loaded.plugins);
