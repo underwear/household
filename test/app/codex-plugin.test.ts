@@ -28,6 +28,7 @@ import { knownChannelKinds } from "../../src/app/kinds";
 import { ConfigStore } from "../../src/infra/config-store";
 import { tempDir } from "../helpers";
 import { DIALOG_LIMITS, MCP_SERVER } from "../../src/plugins/codex/household";
+import { codexModelOptions } from "../../src/plugins/codex/image/models";
 import { waitFor } from "../helpers";
 import { CODEX_MANIFEST, codexAppServer, codexBundled, codexRun } from "../plugins/codex-kit";
 import { fixtureDatabase, FIXTURE, householdFixture } from "./household-fixture";
@@ -371,4 +372,29 @@ test("core decides the apps variable before its driver is asked; the driver's se
   // As decided: on for a bot that turned it on, on a sign-in.
   const on = await launchWith(codexAppServer, { settings: { chatgptApps: "true" } }, signin);
   expect(typeof on === "string" ? on : on.HOUSEHOLD_CODEX_APPS).toBe("true");
+});
+
+test("a mixed catalog through both stages (the bridge's reading, then the driver's): every visible model survives, its words made plain", async () => {
+  const row = (model: string, displayName: string, description: string) => ({ id: `rec-${model}`, model, displayName, description, hidden: false });
+  const bridged = codexModelOptions([
+    row("gpt-6-plain", "Plain", "A plain one."),
+    row("gpt-6-lines", "Lines", "First line\u2028second line\u2029third."),
+    row("gpt-6-emoji", "Team 👩\u200d💻", "Joined emoji."),
+    row("gpt-6-soft", "Soft", "co\u00adoperative"),
+    row("gpt-6-long", "Long", "d".repeat(401)),
+    row("gpt-6-blank", "\u200b\u200d", "\u00ad\u2060"),
+    { id: "x", model: "gpt-6-hidden", displayName: "Hidden", hidden: true },
+  ]);
+  // The bridge keeps every visible one (it strips only controls).
+  expect(bridged.map((each) => each.id)).toEqual(["gpt-6-plain", "gpt-6-lines", "gpt-6-emoji", "gpt-6-soft", "gpt-6-long", "gpt-6-blank"]);
+  const models = await catalogOf(bridged);
+  expect(models).toEqual([
+    { id: "gpt-6-plain", label: "Plain", description: "A plain one." },
+    { id: "gpt-6-lines", label: "Lines", description: "First line second line third." },
+    { id: "gpt-6-emoji", label: "Team 👩💻", description: "Joined emoji." },
+    { id: "gpt-6-soft", label: "Soft", description: "cooperative" },
+    { id: "gpt-6-long", label: "Long", description: "d".repeat(400) },
+    // A label left empty is its id; a description left empty goes.
+    { id: "gpt-6-blank", label: "gpt-6-blank" },
+  ]);
 });

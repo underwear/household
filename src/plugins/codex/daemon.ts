@@ -53,6 +53,11 @@ const CONTROL = ["bun", "/etc/household/control.ts"];
  * dropping a model for its metadata.
  */
 export const MODEL_LIMITS = { models: 200, label: 160, description: 400, efforts: 16, effortDescription: 400 } as const;
+/**
+ * `text` as the contract reads a model's words (no control or format character, no line or paragraph separator):
+ * separators and controls become spaces, format characters (a soft hyphen, a joiner) go, runs of spaces become one.
+ */
+const plain = (text: string): string => text.replace(/[\p{Cc}\u2028\u2029]/gu, " ").replace(/\p{Cf}/gu, "").replace(/ {2,}/g, " ").trim();
 /** `text` cut to at most `max` UTF-16 units, never inside a character. */
 const clip = (text: string, max: number): string => {
   if (text.length <= max) return text;
@@ -62,18 +67,20 @@ const clip = (text: string, max: number): string => {
 };
 type CatalogModel = { id: string; label: string; description?: string | undefined; supportedReasoningEfforts?: { reasoningEffort: string; description: string }[] | undefined; defaultReasoningEffort?: string | undefined };
 /**
- * The bridge's catalog within `MODEL_LIMITS`: the first 200 models, each label, description and effort description
- * shortened, at most 16 efforts (its default effort kept among them, in the last place if it came later).
+ * The bridge's catalog within the contract: its words made plain first (`plain`), then within `MODEL_LIMITS` (the first
+ * 200 models, each label, description and effort description shortened, at most 16 efforts, its default effort kept
+ * among them, in the last place if it came later). A label left empty is the model's id; a description left empty goes.
  */
 export function boundedModels(models: readonly CatalogModel[]) {
   return models.slice(0, MODEL_LIMITS.models).map(({ id, label, description, supportedReasoningEfforts, defaultReasoningEffort }) => {
     let efforts = supportedReasoningEfforts?.slice(0, MODEL_LIMITS.efforts);
     const fallback = supportedReasoningEfforts?.find((option) => option.reasoningEffort === defaultReasoningEffort);
     if (efforts && fallback && !efforts.includes(fallback)) efforts = [...efforts.slice(0, MODEL_LIMITS.efforts - 1), fallback];
+    const shown = description === undefined ? "" : clip(plain(description), MODEL_LIMITS.description);
     return {
-      id, label: clip(label, MODEL_LIMITS.label) || id,
-      ...(description === undefined ? {} : { description: clip(description, MODEL_LIMITS.description) }),
-      ...(efforts === undefined ? {} : { supportedReasoningEfforts: efforts.map((option) => ({ reasoningEffort: option.reasoningEffort, description: clip(option.description, MODEL_LIMITS.effortDescription) })) }),
+      id, label: clip(plain(label), MODEL_LIMITS.label) || id,
+      ...(shown ? { description: shown } : {}),
+      ...(efforts === undefined ? {} : { supportedReasoningEfforts: efforts.map((option) => ({ reasoningEffort: option.reasoningEffort, description: clip(plain(option.description), MODEL_LIMITS.effortDescription) })) }),
       ...(defaultReasoningEffort === undefined ? {} : { defaultReasoningEffort }),
     };
   });
