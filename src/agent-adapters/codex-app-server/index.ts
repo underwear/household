@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { AgentAdapter, Exec, ExecMark } from "../../core/agent";
+import { keyProblemOf, type AgentAdapter, type Exec, type ExecMark, type KeyKindSpec, type SourceUse } from "../../core/agent";
 import { acceptsCodexModel, acceptsCodexReasoningEffort, codexFallbackModel } from "./models";
 import { createPlaceholderJwt, isPlaceholderJwt, SUBSCRIPTION_MARKER } from "./auth";
 import { answerFor, askOf } from "./dialogs";
@@ -9,6 +9,14 @@ import { CODEX_MODES } from "./modes";
 const CHATGPT = { host: "chatgpt.com", port: 443 };
 const OPENAI_API = { host: "api.openai.com", port: 443 };
 export const PLACEHOLDER_API_KEY = "sk-household-codex-placeholder-not-a-real-key";
+/** An OpenAI API key: its placeholder, and the entrypoint told to log in with one (`HOUSEHOLD_CODEX_AUTH`, a fixed literal). */
+const KEY_KINDS: KeyKindSpec[] = [{ provider: "openai", kind: "API key", match: { prefix: "sk-", minLength: 11 }, env: { HOUSEHOLD_CODEX_AUTH: "apiKey", HOUSEHOLD_CODEX_TOKEN: PLACEHOLDER_API_KEY }, wire: [{ target: OPENAI_API, header: "authorization", prefix: "Bearer " }], help: "an OpenAI API key" }];
+/** A ChatGPT subscription signed in through Household (`codex-chatgpt:`): its account and a placeholder token naming it. */
+const SUBSCRIPTION_USE: SourceUse = {
+  source: "codex-chatgpt", marker: SUBSCRIPTION_MARKER, kind: "subscription", accountConnectors: true, withoutToken: "refuse",
+  env: (account) => ({ HOUSEHOLD_CODEX_ACCOUNT: account, HOUSEHOLD_CODEX_TOKEN: createPlaceholderJwt(account) }),
+  wire: [{ target: CHATGPT, header: "authorization", prefix: "Bearer " }],
+};
 const CONTROL = ["bun", "/etc/household/control.ts"];
 /** The bridge's control replies. One that doesn't match its schema is read as no reply, as one that is not JSON. */
 const statusReply = z.object({ ready: z.boolean(), busy: z.boolean().optional(), dialog: z.boolean().optional(), failure: z.string().optional() });
@@ -72,13 +80,9 @@ export const codexAppServer: AgentAdapter = {
   defaultModel: "gpt-6.1-terra",
   modes: CODEX_MODES,
   providers: ["openai"],
-  keys: [{ provider: "openai", kind: "API key", match: { prefix: "sk-", minLength: 11 }, env: { HOUSEHOLD_CODEX_AUTH: "apiKey", HOUSEHOLD_CODEX_TOKEN: PLACEHOLDER_API_KEY }, wire: [{ target: OPENAI_API, header: "authorization", prefix: "Bearer " }] }],
-  accepts: [{
-    source: "codex-chatgpt", marker: SUBSCRIPTION_MARKER, kind: "subscription", accountConnectors: true, withoutToken: "refuse",
-    env: (account) => ({ HOUSEHOLD_CODEX_ACCOUNT: account, HOUSEHOLD_CODEX_TOKEN: createPlaceholderJwt(account) }),
-    wire: [{ target: CHATGPT, header: "authorization", prefix: "Bearer " }],
-  }],
-  keyProblem: "not an OpenAI key: an OpenAI API key (sk-…), or a ChatGPT subscription signed in through Household (`house key signin codex-chatgpt <name>`, or Sign in on the admin's Keys page)",
+  keys: KEY_KINDS,
+  accepts: [SUBSCRIPTION_USE],
+  keyProblem: keyProblemOf({ label: "Codex", keys: KEY_KINDS }, [{ source: SUBSCRIPTION_USE.source, label: SUBSCRIPTION_MARKER.label }]),
   reservedEnv: ["OPENAI_", "CODEX_"],
   // A subscription's placeholder names its account, so it is no value its key kinds take: told apart by its signature.
   isPlaceholder: isPlaceholderJwt,
