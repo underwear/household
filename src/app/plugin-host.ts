@@ -464,14 +464,14 @@ export interface LegacyGrant {
 }
 
 /**
- * What a manifest of an id is checked with of its legacy grant (`ManifestContext`'s `legacy…`): its tables, switches,
- * context tag and variables; and, with `registry` (the bundled plugin of the id, or a local one added over a bundled
- * one), its registry grants, origins and owner-request kinds (D17).
+ * What a manifest of an id is checked with of its legacy grant (`ManifestContext`'s `legacy…`): its tables, context tag
+ * and variables; and, with `registry` (the bundled plugin of the id, or a local one added over a bundled one), the
+ * switches it keeps, the one that gates its tools, its registry grants, origins and owner-request kinds (D17).
  */
 export function legacyContext(legacy: LegacyGrant | undefined, registry: boolean) {
   return {
-    ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}), ...(legacy?.env ? { legacyEnv: legacy.env } : {}),
-    ...(legacy?.toolSwitch ? { legacyToolSwitch: legacy.toolSwitch } : {}),
+    ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}), ...(legacy?.env ? { legacyEnv: legacy.env } : {}),
+    ...(registry && legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(registry && legacy?.toolSwitch ? { legacyToolSwitch: legacy.toolSwitch } : {}),
     ...(registry && legacy?.grants ? { legacyGrants: legacy.grants } : {}), ...(registry && legacy?.origins ? { legacyOrigins: legacy.origins } : {}), ...(registry && legacy?.ownerRequests ? { legacyOwnerRequests: legacy.ownerRequests } : {}),
   };
 }
@@ -1217,8 +1217,16 @@ export class PluginHost {
    */
   originsOf(id: string): readonly string[] {
     const entry = this.entries.get(id);
-    if (!entry || !(entry.source === "bundled" || (entry.record?.override === true && this.isBundled(id)))) return [];
-    return this.deps.legacy?.[id]?.origins ?? [];
+    return (entry && this.registryOf(entry)?.origins) ?? [];
+  }
+
+  /**
+   * `entry`'s legacy grant as far as it decides what the plugin does in Household's name or under Household's switches
+   * (its registry grants, origins, kept switches, the switch gating its tools): the bundled plugin's, or a local one's
+   * added over a plugin that is bundled now; never an override record's whose id no plugin of Household's own has any more.
+   */
+  private registryOf(entry: Entry): LegacyGrant | undefined {
+    return entry.source === "bundled" || (entry.record?.override === true && this.isBundled(entry.id)) ? this.deps.legacy?.[entry.id] : undefined;
   }
 
   /** Validates a manifest for this host (bundled or local), with its id's legacy grants. */
@@ -2504,7 +2512,7 @@ export class PluginHost {
       if (!activation?.gen.alive || !activation.contributions.tools) return [];
       // A switch kept from before it was a plugin gates its tools when the registry says so (`toolSwitch`), with
       // Household's own switches' rule; else its own switch, if it has one.
-      const kept = this.legacyOf(entry)?.toolSwitch;
+      const kept = this.registryOf(entry)?.toolSwitch;
       const feature = kept !== undefined ? (isHouseFeature(kept) ? kept : pluginSwitch(kept)) : entry.manifest?.provides.switch ? pluginSwitch(entry.id) : undefined;
       activation.provider ??= {
         id: `plugin:${entry.id}`,

@@ -101,6 +101,9 @@ web (own package) ──► /api of the daemon; types from src/
   `PluginHost.vouch`, which refuses anything else (a copy, an earlier call's, another generation's or plugin's, one built
   from arguments) and checks again that the caller is still placed and admitted (`Revocations`) and that the incarnation
   the member binds (the agent's, or its bot's) is still live; `recheck` does that again later (at an owner's press).
+  A scout run has no incarnation (its name, a run's id, is never reused), so its handle's `agentIncarnation` and
+  `botIncarnation` are undefined (`ToolCaller.agentIncarnation` is optional, unlike p5-design.md's shape): it may bind
+  its own agent, never a bot; any other caller without an incarnation binds nothing.
   `PluginTool.for: "bot"` narrows a tool to a workspace's bots within what each profile allows, and
   `LegacyGrant.toolSwitch` gates a plugin's tools by a switch it keeps from before (Household's own rule: bots only).
   Names a plugin claims (D15): connector kinds and credential sources are refused at add and at every load when core

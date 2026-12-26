@@ -183,3 +183,31 @@ describe("a switch the registry keeps for a plugin's tools (§3.2)", () => {
     expect((await installs.preview(source("diary", ownSwitch))).manifest.id).toBe("diary");
   });
 });
+
+describe("an --override record whose id no plugin of Household's own has any more", () => {
+  const QUIET = "export const activate = () => undefined;\n";
+  const TOOLS = "export const activate = () => ({ tools: { tools: () => [{ name: 'feeds_keep', description: 'x', inputSchema: { type: 'object' }, call: async () => 'kept' }] } });\n";
+  const legacy: Record<string, LegacyGrant> = { tasks: { origins: ["cron"] }, feeds: { features: ["feedsOn"], toolSwitch: "inboxes", origins: ["inbox"] } };
+
+  test("gets no origins, no kept switches and no switch gating its tools; added over a bundled plugin of the id, it gets them", async () => {
+    const stateDir = tempDir();
+    const records = new MemoryRecords();
+    addLocal(stateDir, records, "tasks", QUIET, {}, true);
+    addLocal(stateDir, records, "feeds", TOOLS, { provides: { switch: { label: "Feeds", description: "Reads feeds.", default: true } } }, true);
+    addLocal(stateDir, records, "lister", QUIET, { provides: { features: ["feedsOn"] } }, true);
+    const { host } = setup({ stateDir, records, legacy: { ...legacy, lister: { features: ["feedsOn"] } } });
+    await start(host, on("tasks", "feeds"));
+    expect(view(host, "tasks").state).toBe("active");
+    expect([host.originsOf("tasks"), host.originsOf("feeds")]).toEqual([[], []]);
+    // Its own switch is taken (no kept one refuses it), and gates its tools: never the registry's.
+    expect(view(host, "feeds").state).toBe("active");
+    expect(host.toolProviders().map((provider): string | undefined => provider.feature)).toEqual(["feeds"]);
+    expect(view(host, "lister")).toMatchObject({ state: "failed", reason: "the feature feedsOn is not one this plugin may bring (only its own switch, provides.switch)" });
+
+    // The same records over bundled plugins of those ids: the registry's part is theirs.
+    const second = setup({ stateDir, records, legacy: { ...legacy, lister: { features: ["feedsOn"] } }, bundled: [bundled("tasks", { activate: () => undefined }), bundled("lister", { activate: () => undefined })] });
+    await start(second.host, {});
+    expect(second.host.originsOf("tasks")).toEqual(["cron"]);
+    expect(view(second.host, "lister").state).toBe("disabled");
+  });
+});
