@@ -140,9 +140,10 @@ test("pet logs print the text as read, byte for byte; house logs -n 0 prints no 
 });
 
 test("workspace commands use the existing API routes", async () => {
-  const { paths, calls, said } = await daemon();
+  const { paths, calls, said } = await daemon({ "GET /api/houses/work/source-accounts": { body: { house: "work", revision: "r 1", consent: "c1", sources: [], unknown: [] } } });
   expect(await runMore(paths, "workspace", ["delete", "work"], { "delete-files": true })).toBe(true);
-  expect(calls).toEqual([{ method: "DELETE", path: "/api/houses/work?files=delete" }]);
+  // Bound to the workspace as its accounts' list read it (its revision).
+  expect(calls).toEqual([{ method: "GET", path: "/api/houses/work/source-accounts" }, { method: "DELETE", path: "/api/houses/work?files=delete&revision=r%201" }]);
   expect(said).toEqual(["workspace 'work' deleted"]);
 });
 

@@ -499,6 +499,8 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
   if (command === "workspace" && a === "budget" && args.length === 2) return budget(paths, b!, values).then(() => true);
   if (command === "delete" && args.length === 1) {
     if (values["remove-accounts"] && values["keep-accounts"]) throw new UsageError("--remove-accounts or --keep-accounts, not both");
+    // Asked first: nothing is asked of the daemon until the owner said what becomes of the files.
+    const files = await filesChoice(values, `its bots'`);
     // Its credential source accounts as they are now: the deletion is bound to this view (its revision), and removes
     // exactly these (its consent), or keeps them, as the owner says.
     const view = await api<WorkspaceAccountsView>(paths, "GET", `${housePath(a!)}/source-accounts`);
@@ -512,7 +514,6 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
       else throw new HouseholdError("nothing was deleted");
     }
     if (accounts === "remove" && view.sources.some((each) => each.accounts.length)) say(`removing ${accountsLine({ sources: view.sources.filter((each) => each.accounts.length), unknown: [] })}, then the workspace`);
-    const files = await filesChoice(values, `its bots'`);
     const query = [`files=${files}`, `revision=${enc(view.revision)}`, ...(accounts ? [`accounts=${accounts}`] : []), ...(accounts === "remove" ? [`consent=${enc(view.consent)}`] : [])].join("&");
     const answer = await api<WriteView>(paths, "DELETE", `${housePath(a!)}?${query}`);
     for (const line of removalLines(`workspace '${a}' deleted${accounts === "keep" && held ? " (its credential source accounts kept as orphans: house secret source prune deletes them)" : ""}`, a!, answer)) say(line);

@@ -280,14 +280,19 @@ test("write-only credentials: every route of the web API, every method, answers 
   await scan("GET", `${W}/secrets`, undefined, 200);
   // A credential source's account, added by its form (its secret field never answered), a secret from it, both removed.
   await scan("GET", `${W}/sources`, undefined, 200);
-  await scan("POST", `${W}/sources/vault/accounts`, { flow: "form", fields: { name: "acct-3", secret: SOURCE_SECRET } }, 201);
-  await scan("POST", `${W}/secrets`, { name: "vaulted", from: { source: "vault", account: "acct-3" }, env: "VAULTED_TOKEN" }, 201);
+  await scan("POST", `${W}/sources/vault/accounts`, { revision: "0", flow: "form", fields: { name: "acct-3", secret: SOURCE_SECRET } }, 201);
+  await scan("POST", `${W}/secrets`, { name: "vaulted", from: { source: "vault", revision: "0", account: "acct-3" }, env: "VAULTED_TOKEN" }, 201);
   await scan("GET", `${W}/secrets`, undefined, 200);
   await scan("DELETE", `${W}/secrets/vaulted`, undefined, 200);
   await scan("DELETE", `${W}/sources/vault/accounts/acct-3`, undefined, 200);
-  // Accounts of a workspace no longer in the config (none here), and their pruning.
-  await scan("GET", "/api/sources/orphans", undefined, 200);
-  await scan("DELETE", "/api/sources/orphans/gone-by-hand", undefined, 200);
+  // A workspace with an account, deleted keeping it (an orphan), the orphans listed and pruned on their consent.
+  await scan("POST", "/api/houses", { name: "lab" }, 201);
+  const lab = (await scan("GET", "/api/houses/lab/sources", undefined, 200)) as { revision: string }[];
+  await scan("POST", "/api/houses/lab/sources/vault/accounts", { revision: lab[0]!.revision, flow: "form", fields: { name: "acct-4", secret: SOURCE_SECRET } }, 201);
+  const view = (await scan("GET", "/api/houses/lab/source-accounts", undefined, 200)) as { revision: string };
+  await scan("DELETE", `/api/houses/lab?files=keep&accounts=keep&revision=${encodeURIComponent(view.revision)}`, undefined, 200);
+  const orphans = (await scan("GET", "/api/sources/orphans", undefined, 200)) as { house: string; consent: string }[];
+  await scan("DELETE", `/api/sources/orphans/lab?consent=${encodeURIComponent(orphans.find((each) => each.house === "lab")!.consent)}`, undefined, 200);
 
   // Channels of every kind with a token: an endpoint, a Slack DM; changed with their tokens left out.
   await scan("POST", `${W}/channels`, { kind: "http-endpoint", chat: "homepod", token: ENDPOINT, port: "8790", bindAddress: "127.0.0.1", authHeader: "Authorization", replyText: "Got it.", waitSeconds: "20", pets: [], owner: true }, 201);

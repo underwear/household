@@ -1140,7 +1140,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["DELETE", /^\/api\/sources\/orphans\/([^/]+)$/, async ({ request, params: [houseName] }) => {
       if (!deps.sources) throw new HouseholdError("this Household runs no credential sources");
       const consent = new URL(request.url).searchParams.get("consent");
-      if (!consent) throw new HouseholdError("say which accounts: ?consent= as the list of orphaned accounts gives it (GET /api/sources/orphans)");
+      if (!consent) throw new HouseholdError("say which accounts: ?consent= as the list of orphaned accounts gives it");
       const outcome = await deps.sources.prune(houseName!, consent, () => config.withCurrent((household, read) => ({ houses: household.houses.map(house => house.name), conclusive: read.conclusive })));
       events.info(`web: the source accounts of workspace ${houseName} (not in the config) pruned: ${outcome.removed.length} removed`);
       return json(outcome satisfies AccountsOutcome);
@@ -1206,7 +1206,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const accounts = query.get("accounts");
       if (accounts !== null && accounts !== "remove" && accounts !== "keep") throw new HouseholdError("accounts=remove (its credential source accounts removed first) or accounts=keep (kept as orphans)");
       const consent = query.get("consent");
-      if (accounts === "remove" && !consent) throw new HouseholdError("say which accounts: ?consent= as its accounts' list gives it (GET /api/houses/<workspace>/source-accounts)");
+      if (accounts === "remove" && !consent) throw new HouseholdError("say which accounts: ?consent= as the list of the workspace's credential source accounts gives it");
       const removal = () => (sources && revision !== undefined
         ? sources.exclusive(name!, (locked) => deleteWithAccounts(locked, sources, name!, revision, files, accounts === "remove" ? { remove: consent! } : accounts === "keep" ? { keep: true } : {}))
         : removeWorkspace({ config, ...deps.removal }, name!, files));
