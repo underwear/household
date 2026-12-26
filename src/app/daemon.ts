@@ -1309,6 +1309,10 @@ export async function startDaemon(deps: DaemonDeps) {
       const agent = placed.find((each) => each.house === caller.house && each.pet === caller.pet);
       return agent ? { bot: memoryOwnerIn(placed, caller.house, caller.pet), role: roleOf(agent) } : undefined;
     },
+    // What a plugin's caller handles bind and are checked against at each use (p5-design.md M6): the live incarnations,
+    // and the revocations every tool call is fenced by.
+    incarnationOf: (house, name) => records.incarnations.current(house, name)?.id,
+    gate: revocations,
     ...(deps.plugins?.timeouts ? { timeouts: (({ devicePoll: _, ...host }) => host)(deps.plugins.timeouts) } : {}),
     // A plugin turned on while its previous run was still finishing (p4-design.md §2.6 c): a reload turns it on.
     windowClosed: () => { void reload().catch((error: unknown) => logFailure(() => `plugins: the reload that turns a plugin on failed: ${loggable(error)}`)); },

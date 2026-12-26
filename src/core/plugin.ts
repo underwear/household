@@ -723,29 +723,63 @@ export interface PluginContext {
   readonly connectors?: PluginConnectors;
 }
 
-/** Who calls a plugin's tool, as core resolved it from the relay token (never from the tool's arguments). */
+/**
+ * Who calls a plugin's tool, as core resolved it from the relay token (never from the tool's arguments): a caller
+ * handle (p5-design.md §3.2). Frozen, and recognised by its identity, never by its shape: a member of `ctx` that acts
+ * for a caller takes it, and refuses anything core did not hand out for a call that is still running, in this
+ * activation. A copy, one kept from an earlier call or activation, or one built from arguments is refused; and the one
+ * core handed out is checked again at each use (its caller still placed and admitted, the incarnation it binds still
+ * live).
+ */
 export interface ToolCaller {
-  house: string;
+  readonly house: string;
   /** Whose bot-scoped data the agent uses: the bot, or a sideworker's parent. */
-  bot: string;
-  agent: string;
-  role: "bot" | "sideworker" | "scout";
-  signal: AbortSignal;
+  readonly bot: string;
+  readonly agent: string;
+  readonly role: "bot" | "sideworker" | "scout";
+  /**
+   * The agent's own incarnation as the relay vouched for it (a sideworker's its own, not its parent's): what a member
+   * binding the agent (a preview dials its VM) holds it to. None for a scout run, whose name is never reused.
+   */
+  readonly agentIncarnation: string | undefined;
+  /** The live incarnation of `bot`, whose data the call uses: what a member binding the bot (a turn target) holds it to. */
+  readonly botIncarnation: string | undefined;
+  readonly signal: AbortSignal;
 }
 
-/** A tool a plugin adds for bots: named `<id>_*`. Its answer is text; a `lib.userError` is told as it is, anything else by a ref. */
+/**
+ * A tool a plugin adds for bots: named `<id>_*`. Its answer is text; a `lib.userError` is told as it is, anything else by a ref.
+ * `for`: who may have it, within what each one's profile allows (core never widens that): `"bot"`, a workspace's bots
+ * only; `"bot-and-helpers"` (the default), their sideworkers and scout runs too.
+ */
 export interface PluginTool {
   name: string;
   description: string;
   inputSchema: { type: "object"; properties?: Record<string, unknown>; additionalProperties?: boolean; required?: string[] };
+  for?: "bot" | "bot-and-helpers";
   call(caller: ToolCaller, args: Record<string, unknown>): Promise<string>;
 }
 
-/** A route of the owner's API a plugin adds (grant `owner-api`), under its own path. */
+/**
+ * The bot a bot-scoped owner route is for (`/api/houses/:house/pets/:pet/plugins/<id>/…`), as core resolved it (a
+ * sideworker's path stands for its parent): a route bot handle (p5-design.md §3.2). Frozen and recognised by its
+ * identity, as a caller handle is, valid for that request only. The route's caller is the owner.
+ */
+export interface RouteBot {
+  readonly house: string;
+  readonly bot: string;
+  /** The bot's live incarnation as the request came in. */
+  readonly botIncarnation: string | undefined;
+}
+
+/**
+ * A route of the owner's API a plugin adds (grant `owner-api`), under its own path. A route under a bot's own path is
+ * handed that bot (`RouteBot`); any other route, nothing.
+ */
 export interface PluginRoute {
   method: "GET" | "POST" | "PUT" | "DELETE";
   path: string;
-  handle(request: Request, params: Record<string, string>): Promise<Response>;
+  handle(request: Request, params: Record<string, string>, bot?: RouteBot): Promise<Response>;
 }
 
 /** A person who wrote to a new bot first, as its messenger tells them: their id there (an owner's), their name, their handle. */

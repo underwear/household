@@ -92,6 +92,17 @@ web (own package) ──► /api of the daemon; types from src/
   no exemption); `stopAll` drains every plugin together within one bound, exempting nothing. A brand-carrying error
   passes a call as it is; brands and their fields are read as own data (`ownValue`), never through a getter.
   `LEGACY_GRANTS` apply only to the bundled plugin of the id, or a local one added over it with `--override`.
+  The grants that act in a bot's or an inbox's name (`REGISTRY_GRANTS`: `bot-turns`, `inbox-delivery`,
+  `owner-requests`) come only from there (`LegacyGrant.grants`, with the `origins` of messages an id owns and the
+  owner-request kinds it may ask for), for a bundled id or an `--override` of one: a manifest asking for one otherwise is
+  refused at add and at every load. A plugin's tool is handed a caller handle (`ToolCaller`) and a bot route a route bot
+  handle (`RouteBot`), each frozen and recorded in its activation generation for that call or request only
+  (`app/plugin-handles.ts`, emptied at the generation's end): a `ctx` member that acts for a caller takes one and asks
+  `PluginHost.vouch`, which refuses anything else (a copy, an earlier call's, another generation's or plugin's, one built
+  from arguments) and checks again that the caller is still placed and admitted (`Revocations`) and that the incarnation
+  the member binds (the agent's, or its bot's) is still live; `recheck` does that again later (at an owner's press).
+  `PluginTool.for: "bot"` narrows a tool to a workspace's bots within what each profile allows, and
+  `LegacyGrant.toolSwitch` gates a plugin's tools by a switch it keeps from before (Household's own rule: bots only).
   Names a plugin claims (D15): connector kinds and credential sources are refused at add and at every load when core
   has them, when Household keeps approvals or a list of the kind (`keptConnectorKinds`, owned by the plugin whose record
   names it, kept in its `grants` object; read at each check, claimed at add so one row alone names it, and no one's when
