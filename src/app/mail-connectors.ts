@@ -17,7 +17,7 @@ import { TokenBucket } from "./token-bucket";
 import type { CallerGate } from "./revocations";
 import { CONNECTOR_MARK, guardedConnectorList } from "../core/connector-lists";
 import { connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
-import { BINDINGS_UNAVAILABLE, type ConnectorBindings } from "./connector-host";
+import { BindingsUnavailable, type ConnectorBindings } from "./connector-host";
 
 const KEY = "house.connectors.mail.v1";
 const MAX_ATTACHMENT = 25 * 1024 * 1024, APPROVAL_MS = 10 * 60_000;
@@ -154,7 +154,7 @@ export class MailConnectors {
   /** Whether `caller` may use the connection `c` now (`core/connector-bindings.ts`). */
   private usable(caller: PetIdentity, c: Connection) { return !this.gate?.revoked(caller) && !this.stopped && c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), this.bots(c), caller.pet); }
   /** Household's records of who uses each connection read and taken in: else every bot's call is refused, saying why. */
-  private recordsReadable() { if (!this.bindings.usable()) throw new HouseholdError(BINDINGS_UNAVAILABLE); }
+  private recordsReadable() { if (!this.bindings.usable()) throw new BindingsUnavailable(); }
   accounts(caller: PetIdentity) {
     this.recordsReadable();
     return this.connections().filter(c => this.usable(caller, c)).map(c => { const grant = this.grantOf(c); return { id: c.id, title: c.title, email: c.email, sendPolicy: grant.sendPolicy, writePolicy: grant.writePolicy, allowManage: grant.allowManage, draftsFolder: c.draftsFolder, trashFolder: c.trashFolder }; });

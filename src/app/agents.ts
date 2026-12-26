@@ -346,8 +346,11 @@ export function readiness(placed: readonly PlacedPet[], keys: readonly AgentKey[
   return { ready: held.placed, unready: [...unready, ...held.unavailable] };
 }
 
-/** A sign-in key bots run on that has no token on this Household: they get no answers until it is signed in again. */
-export interface SignedOutKey { key: string; label: string; bots: string[] }
+/**
+ * A sign-in key bots run on that has no token on this Household: they get no answers until it is signed in again
+ * (`house key signin <source> <key>`). `ended`: its sign-in has ended (its keeper said so), not only missing here.
+ */
+export interface SignedOutKey { key: string; label: string; source: string; ended?: true; bots: string[] }
 
 /**
  * The sign-in keys `placed` bots run on with no live token now (`hasToken`): a harness that places its bots without one
@@ -355,13 +358,13 @@ export interface SignedOutKey { key: string; label: string; bots: string[] }
  * here. One that refuses has them unavailable instead (`readiness`) once its grace period is over: the daemon gives
  * those too, as they were placed, while they wait for the key.
  */
-export function signedOutKeys(placed: readonly PlacedPet[], keys: readonly AgentKey[], hasToken: (key: string) => boolean): SignedOutKey[] {
+export function signedOutKeys(placed: readonly PlacedPet[], keys: readonly AgentKey[], hasToken: (key: string) => boolean, ended: (key: string) => boolean = () => false): SignedOutKey[] {
   const out = new Map<string, SignedOutKey>();
   for (const pet of placed) {
     const value = keys.find((each) => each.name === pet.key)?.value;
     const signin = value === undefined ? undefined : sourceUseOf(pet.agent, value);
     if (!signin || hasToken(pet.key)) continue;
-    const entry = out.get(pet.key) ?? out.set(pet.key, { key: pet.key, label: signin.marker.label, bots: [] }).get(pet.key)!;
+    const entry = out.get(pet.key) ?? out.set(pet.key, { key: pet.key, label: signin.marker.label, source: signin.source, ...(ended(pet.key) ? { ended: true as const } : {}), bots: [] }).get(pet.key)!;
     entry.bots.push(`${pet.house}/${pet.pet}`);
   }
   return [...out.values()];
@@ -374,13 +377,16 @@ export function signedOutKeys(placed: readonly PlacedPet[], keys: readonly Agent
 export const lapseNoticeTargets = <T extends { house: string; scout?: unknown; sideworker?: unknown }>(waiting: readonly T[], paused: { has(house: string): boolean }): T[] =>
   waiting.filter((pet) => roleOf(pet) === "bot" && !paused.has(pet.house));
 
-/** What a bot's chat says, once, when it is held for want of its sign-in's token (`title`: the bot's name as shown). */
-export const signinLapsedNotice = (title: string, key: string, label: string) =>
-  `${html(title)} is unavailable: key <b>${html(key)}</b> (${html(label)}) is not signed in on this Household any more, so it would get no answers. Messages to it wait. It starts again by itself once the sign-in is renewed; if it isn't, sign in again in Settings → Keys in the admin.`;
+/** How a sign-in key `key` of source `source` is signed in again: the CLI's command and the admin's place. */
+const signInAgain = (source: string, key: string) => `house key signin ${source} ${key}, or Settings → Keys in the admin`;
 
-/** What status and `house doctor` say of such a key. */
-export const signedOutLine = ({ key, label, bots }: SignedOutKey) =>
-  `key ${key} (${label}): not signed in on this Household, so its bots (${bots.join(", ")}) get no answers until it is signed in again (Settings → Keys in the admin)`;
+/** What a bot's chat says, once, when it is held for want of its sign-in's token (`title`: the bot's name as shown). */
+export const signinLapsedNotice = (title: string, key: string, label: string, source?: string) =>
+  `${html(title)} is unavailable: key <b>${html(key)}</b> (${html(label)}) is not signed in on this Household any more, so it would get no answers. Messages to it wait. It starts again by itself once the sign-in is renewed; if it isn't, sign in again: ${source ? `<code>house key signin ${html(source)} ${html(key)}</code>, or ` : ""}Settings → Keys in the admin.`;
+
+/** What status and `house doctor` say of such a key: that its sign-in has ended when it has, and how to sign in again. */
+export const signedOutLine = ({ key, label, source, ended, bots }: SignedOutKey) =>
+  `key ${key} (${label}): ${ended ? "its sign-in has ended" : "not signed in on this Household"}, so its bots (${bots.join(", ")}) get no answers until it is signed in again: ${signInAgain(source, key)}`;
 
 /**
  * The pets placed; or, if any could not be, the config error that names each (one line each), before any container is
