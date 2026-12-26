@@ -1,3 +1,4 @@
+import { INBOX_HOST_MIGRATIONS } from "../../src/infra/inbox-host-store";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
@@ -142,11 +143,6 @@ const schemaOf = (db: Database) => db.query<SchemaRow, []>("SELECT type, name, t
 const ownerVersions = (db: Database) => db.query<{ owner: string; version: number }, []>("SELECT owner, version FROM owner_versions ORDER BY owner").all();
 const tables = (db: Database) => db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all().map(({ name }) => name);
 
-/** Core's seventh step's column on the history's `messages` (P5.5): left out where the history is compared, and checked apart. */
-const CORE_COLUMN = ", inbox_generation INTEGER)";
-const historyOnly = (rows: SchemaRow[]) => rows.map((row) => (row.type === "table" && row.name === "messages" && row.sql?.endsWith(CORE_COLUMN) ? { ...row, sql: `${row.sql.slice(0, -CORE_COLUMN.length)})` } : row));
-const historyRows = (rows: string[] | undefined) => (rows ?? []).map((row) => { const { inbox_generation: generation, ...rest } = JSON.parse(row) as Record<string, unknown>; expect(generation).toBeNull(); return JSON.stringify(rest); }).sort();
-
 /** Every row of every table, each table's rows in a stable order. */
 function contents(db: Database): Record<string, string[]> {
   return Object.fromEntries(tables(db).map((name) => [name, db.query<Record<string, unknown>, []>(`SELECT * FROM "${name}"`).all().map((row) => JSON.stringify(row, (_, value) => (value instanceof Uint8Array ? [...value] : value))).sort()]));
@@ -160,7 +156,7 @@ const registryOf = (core: readonly OwnerMigration[], ...owners: { owner: string;
  * Core's own tables after the frozen history: the agents' records (B15), the stored approvals and their request ids
  * (P2.2); and the plugin host's (P3.4, its turn targets P5.3b, the turn events it keeps P5.4) and the connectors' bindings (P4.4), optional owners'.
  */
-const CORE_TABLES = ["agents", "approvals", "approval_keys", "plugins", "plugin_pending", "turn_targets", "turn_events_kept", "connector_bindings", "connector_pending", "source_houses", "inbox_incarnations"];
+const CORE_TABLES = ["agents", "approvals", "approval_keys", "plugins", "plugin_pending", "turn_targets", "turn_events_kept", "connector_bindings", "connector_pending", "source_houses", "inbox_incarnations", "inbox_message_generations"];
 
 test("a database v0.15 left (user_version 24, with data) upgrades: nothing changes but owner_versions and core's own steps (B15: the agents' records, none here; P2.2: the approvals, none here)", () => {
   const path = join(tempDir(), "household.db");
@@ -180,17 +176,14 @@ test("a database v0.15 left (user_version 24, with data) upgrades: nothing chang
   store.close();
   const upgraded = new Database(path);
   expect(upgraded.query("PRAGMA user_version").get()).toEqual({ user_version: SCHEMA_VERSION });
-  expect(schemaOf(upgraded).find((row) => row.name === "messages")?.sql).toEndWith(CORE_COLUMN);
-  expect(historyOnly(schemaOf(upgraded).filter((row) => row.tbl_name !== "owner_versions" && !CORE_TABLES.includes(row.tbl_name)))).toEqual(schema);
-  const { owner_versions: versions, agents, approvals, approval_keys: keys, plugins, plugin_pending: pending, turn_targets: targets, turn_events_kept: kept, connector_bindings: bindings, connector_pending: forgets, source_houses: sourceHouses, inbox_incarnations: inboxes, ...rest } = contents(upgraded);
-  // Core's sixth step's AUTOINCREMENT counter (none handed out: 0) is the one new row of `sqlite_sequence`.
+  expect(schemaOf(upgraded).filter((row) => row.tbl_name !== "owner_versions" && !CORE_TABLES.includes(row.tbl_name))).toEqual(schema);
+  const { owner_versions: versions, agents, approvals, approval_keys: keys, plugins, plugin_pending: pending, turn_targets: targets, turn_events_kept: kept, connector_bindings: bindings, connector_pending: forgets, source_houses: sourceHouses, inbox_incarnations: inboxes, inbox_message_generations: generations, ...rest } = contents(upgraded);
+  // The inbox owner's AUTOINCREMENT counter (none handed out: 0) is the one new row of `sqlite_sequence`.
   expect(rest.sqlite_sequence).toContain(JSON.stringify({ name: "inbox_incarnations", seq: 0 }));
   rest.sqlite_sequence = rest.sqlite_sequence!.filter((row) => row !== JSON.stringify({ name: "inbox_incarnations", seq: 0 }));
-  // Each message as it was, with core's seventh step's column empty (no generation: queued before they were kept).
-  rest.messages = historyRows(rest.messages);
   expect(rest).toEqual(data);
-  expect([agents, approvals, keys, plugins, pending, targets, kept, bindings, forgets, sourceHouses, inboxes]).toEqual([[], [], [], [], [], [], [], [], [], [], []]);
-  expect(versions).toEqual([JSON.stringify({ owner: "connector-host", version: CONNECTOR_HOST_MIGRATIONS.length }), JSON.stringify({ owner: "core", version: CORE_MIGRATIONS.length }), JSON.stringify({ owner: "plugin-host", version: PLUGIN_HOST_MIGRATIONS.length }), JSON.stringify({ owner: "source-host", version: SOURCE_HOST_MIGRATIONS.length })]);
+  expect([agents, approvals, keys, plugins, pending, targets, kept, bindings, forgets, sourceHouses, inboxes, generations]).toEqual([[], [], [], [], [], [], [], [], [], [], [], []]);
+  expect(versions).toEqual([JSON.stringify({ owner: "connector-host", version: CONNECTOR_HOST_MIGRATIONS.length }), JSON.stringify({ owner: "core", version: CORE_MIGRATIONS.length }), JSON.stringify({ owner: "inbox-host", version: INBOX_HOST_MIGRATIONS.length }), JSON.stringify({ owner: "plugin-host", version: PLUGIN_HOST_MIGRATIONS.length }), JSON.stringify({ owner: "source-host", version: SOURCE_HOST_MIGRATIONS.length })]);
   upgraded.close();
 });
 
@@ -203,24 +196,21 @@ test("a fresh database's schema is v0.15's plus owner_versions and core's own st
   // v0.15's trigger moving a cron run with its message's status: core's second step (F4) dropped it.
   const cronTrigger = (row: SchemaRow) => row.type === "trigger" && row.name === "cron_message_status";
   expect(schemaOf(old).filter(cronTrigger)).toHaveLength(1);
-  expect(historyOnly(schemaOf(fresh).filter((row) => row.tbl_name !== "owner_versions" && !CORE_TABLES.includes(row.tbl_name)))).toEqual(schemaOf(old).filter((row) => !cronTrigger(row)));
+  expect(schemaOf(fresh).filter((row) => row.tbl_name !== "owner_versions" && !CORE_TABLES.includes(row.tbl_name))).toEqual(schemaOf(old).filter((row) => !cronTrigger(row)));
   expect(schemaOf(fresh).filter((row) => row.tbl_name === "owner_versions").map(({ type, name }) => [type, name])).toEqual([["index", "sqlite_autoindex_owner_versions_1"], ["table", "owner_versions"]]);
   expect(schemaOf(fresh).filter((row) => row.tbl_name === "agents").map(({ type, name }) => [type, name])).toEqual([["index", "agents_by_name"], ["index", "sqlite_autoindex_agents_1"], ["table", "agents"]]);
   expect(schemaOf(fresh).filter((row) => row.tbl_name === "approvals" || row.tbl_name === "approval_keys").map(({ type, name }) => [type, name])).toEqual([
     ["index", "approvals_agent"], ["index", "approvals_key"], ["index", "approvals_lock"], ["index", "approvals_open"],
     ["index", "sqlite_autoindex_approval_keys_1"], ["index", "sqlite_autoindex_approvals_1"], ["table", "approval_keys"], ["table", "approvals"],
   ]);
-  expect(ownerVersions(fresh)).toEqual([{ owner: "connector-host", version: CONNECTOR_HOST_MIGRATIONS.length }, { owner: "core", version: CORE_MIGRATIONS.length }, { owner: "plugin-host", version: PLUGIN_HOST_MIGRATIONS.length }, { owner: "source-host", version: SOURCE_HOST_MIGRATIONS.length }]);
+  expect(ownerVersions(fresh)).toEqual([{ owner: "connector-host", version: CONNECTOR_HOST_MIGRATIONS.length }, { owner: "core", version: CORE_MIGRATIONS.length }, { owner: "inbox-host", version: INBOX_HOST_MIGRATIONS.length }, { owner: "plugin-host", version: PLUGIN_HOST_MIGRATIONS.length }, { owner: "source-host", version: SOURCE_HOST_MIGRATIONS.length }]);
   expect(schemaOf(fresh).filter((row) => row.tbl_name === "source_houses").map(({ type, name }) => [type, name])).toEqual([["index", "sqlite_autoindex_source_houses_1"], ["table", "source_houses"]]);
   expect(schemaOf(fresh).filter((row) => row.tbl_name === "plugins" || row.tbl_name === "plugin_pending").map(({ type, name }) => [type, name])).toEqual([["index", "sqlite_autoindex_plugins_1"], ["table", "plugin_pending"], ["table", "plugins"]]);
   expect(schemaOf(fresh).filter((row) => row.tbl_name === "connector_bindings" || row.tbl_name === "connector_pending").map(({ type, name }) => [type, name])).toEqual([["index", "sqlite_autoindex_connector_bindings_1"], ["index", "sqlite_autoindex_connector_pending_1"], ["table", "connector_bindings"], ["table", "connector_pending"]]);
   // The bridge: core starts at 0 where the history ends; its first step (B15) made the agents' records, its second (F4)
   // dropped the cron trigger, its third (P2.2) made the stored approvals, its fourth (P2.5) their end's reason, its
-  // fifth (P2.7) moved the emails sent into them, its sixth (P5.5) made inboxes' incarnations, its seventh (P5.5) the
-  // generation a queued inbox event came from.
-  expect(schemaOf(fresh).filter((row) => row.tbl_name === "inbox_incarnations").map(({ type, name }) => [type, name])).toEqual([["index", "sqlite_autoindex_inbox_incarnations_1"], ["table", "inbox_incarnations"]]);
-  expect(schemaOf(fresh).find((row) => row.name === "messages")?.sql).toEndWith(CORE_COLUMN);
-  expect(CORE_MIGRATIONS.length).toBe(7);
+  // fifth (P2.7) moved the emails sent into them.
+  expect(CORE_MIGRATIONS.length).toBe(5);
   fresh.close();
   old.close();
 });
@@ -299,7 +289,7 @@ test("an owner the code no longer knows (a plugin taken out) keeps its version a
   expect(store.dataProblems).toEqual([]);
   store.close();
   const db = new Database(path);
-  expect(ownerVersions(db)).toEqual([{ owner: "connector-host", version: CONNECTOR_HOST_MIGRATIONS.length }, { owner: "core", version: CORE_MIGRATIONS.length }, { owner: "notes", version: 1 }, { owner: "plugin-host", version: PLUGIN_HOST_MIGRATIONS.length }, { owner: "source-host", version: SOURCE_HOST_MIGRATIONS.length }]);
+  expect(ownerVersions(db)).toEqual([{ owner: "connector-host", version: CONNECTOR_HOST_MIGRATIONS.length }, { owner: "core", version: CORE_MIGRATIONS.length }, { owner: "inbox-host", version: INBOX_HOST_MIGRATIONS.length }, { owner: "notes", version: 1 }, { owner: "plugin-host", version: PLUGIN_HOST_MIGRATIONS.length }, { owner: "source-host", version: SOURCE_HOST_MIGRATIONS.length }]);
   expect(tables(db)).toContain("p_notes");
   db.close();
 });
@@ -610,6 +600,7 @@ test("house migrate lists an owner's steps still to run, backs up for them, and 
     { id: PLUGIN_HOST_MIGRATIONS.length, store: "database", name: `database tables of plugin-host 0 → ${PLUGIN_HOST_MIGRATIONS.length}` },
     { id: CONNECTOR_HOST_MIGRATIONS.length, store: "database", name: `database tables of connector-host 0 → ${CONNECTOR_HOST_MIGRATIONS.length}` },
     { id: SOURCE_HOST_MIGRATIONS.length, store: "database", name: `database tables of source-host 0 → ${SOURCE_HOST_MIGRATIONS.length}` },
+    { id: INBOX_HOST_MIGRATIONS.length, store: "database", name: `database tables of inbox-host 0 → ${INBOX_HOST_MIGRATIONS.length}` },
   ]);
 
   const core = new Database(paths.database);

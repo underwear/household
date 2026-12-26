@@ -859,30 +859,7 @@ function mailSendsFromRecords(db: StepDatabase): undefined {
   return undefined;
 }
 
-/**
- * Core's step 6 (P5.5): each inbox's incarnation. What Household keeps for an inbox (its polling state: cursor, failures,
- * backoff) belongs to one incarnation of its id: a generation handed out once, never again (AUTOINCREMENT), when the
- * inbox is made through Household or first seen in a config with none live. Its state is written only while that very
- * generation is live, and goes with it. Every inbox with a polling state kept gets one now, in key order.
- */
-const inboxIncarnations = `CREATE TABLE inbox_incarnations (generation INTEGER PRIMARY KEY AUTOINCREMENT, house TEXT NOT NULL, inbox TEXT NOT NULL, UNIQUE (house, inbox));
-  INSERT OR IGNORE INTO inbox_incarnations (house, inbox)
-    SELECT substr(rest, 1, instr(rest, '/') - 1), substr(rest, instr(rest, '/') + 1)
-    FROM (SELECT substr(key, 18) AS rest FROM state WHERE substr(key, 1, 17) = 'house.inboxes.v1.' ORDER BY key)
-    WHERE instr(rest, '/') > 1 AND length(rest) > instr(rest, '/');`;
-
-/**
- * Core's step 7 (P5.5): the inbox generation an inbox event queued for a bot came from. NULL for every other message.
- * Each inbox event not finished yet (waiting, or given and not answered) takes its inbox's incarnation (step 6's, by
- * workspace and the inbox its ref names); one whose inbox has none stays NULL, judged as before.
- */
-const inboxMessageGeneration = `ALTER TABLE messages ADD COLUMN inbox_generation INTEGER;
-  UPDATE messages SET inbox_generation = (
-      SELECT generation FROM inbox_incarnations
-      WHERE inbox_incarnations.house = messages.house AND inbox_incarnations.inbox = substr(messages.ref, 13, instr(substr(messages.ref, 13), ':') - 1))
-    WHERE origin = 'inbox' AND status IN ('received', 'delivered') AND substr(ref, 1, 12) = 'house-inbox:' AND instr(substr(ref, 13), ':') > 1;`;
-
-export const CORE_MIGRATIONS: readonly OwnerMigration[] = [agentsFromRecords, cronTriggerDropped, approvalsFromRecords, approvalEndReason, mailSendsFromRecords, inboxIncarnations, inboxMessageGeneration];
+export const CORE_MIGRATIONS: readonly OwnerMigration[] = [agentsFromRecords, cronTriggerDropped, approvalsFromRecords, approvalEndReason, mailSendsFromRecords];
 
 /** Household's own owner: required (no database opens without it). */
 export const coreMigrations = (): OwnerMigrations => ({ owner: CORE_OWNER, migrations: CORE_MIGRATIONS, required: true });

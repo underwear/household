@@ -584,18 +584,77 @@ test("a cleanup keeps what the config as written now has, read under its lock: a
   await service.stop();
 });
 
-test("an item a check saw before event ids carried their generation stays seen: never delivered again (GPT round 9)", async () => {
+test("an inbox that goes on through the upgrade keeps the event ids it had, so an item it saw is never posted again even once gone from its recent list; one made since has its generation's (GPT round 10)", async () => {
   const { createHash } = await import("node:crypto");
   const { inboxFingerprint } = await import("../../src/app/house-inboxes");
-  const store = new SqliteStore(":memory:");
-  const delivered: string[] = [];
+  const { MigrationRegistry } = await import("../../src/infra/migration-registry");
+  const { coreMigrations } = await import("../../src/infra/sqlite-schema");
+  const path = `${tempDir()}/household.sqlite`;
   const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], initial: "latest", source: { kind: "rss", url: "https://feeds.example.com/rss" } });
-  const service = new HouseInboxes(store, { post: async (_h, _i, item) => { delivered.push(item.title); }, pet: () => {} }, async () => ({ items: [{ id: "1", title: "seen before", text: "x" }, { id: "2", title: "new", text: "y" }], cursor: "2" }), () => 1_000_000, undefined, KEY);
-  reloaded(service, [feed]);
   const fingerprint = inboxFingerprint(coreInboxKind("rss")!, feed.source);
-  const legacy = createHash("sha256").update(JSON.stringify([fingerprint, "1"])).digest("hex");
-  store.set("house.inboxes.v1.work/feed", JSON.stringify({ fingerprint, initialized: true, seen: [legacy], pending: [], recent: [], nextCheck: 0, failures: 0 }));
+  const legacy = (id: string) => createHash("sha256").update(JSON.stringify([fingerprint, id])).digest("hex");
+  // Its state as an older Household kept it (its ids the fingerprint and the source's id), before the inbox owner's steps.
+  const older = new SqliteStore(path, new MigrationRegistry([coreMigrations()]));
+  older.set("house.inboxes.v1.work/feed", JSON.stringify({ fingerprint, initialized: true, seen: [legacy("1")], pending: [], recent: [], nextCheck: 0, failures: 0 }));
+  older.close();
+  const store = new SqliteStore(path);
+  const generation = store.inboxGeneration("work", "feed")!;
+  expect(store.inboxLegacyIds(generation)).toBe(true);
+  const posted: string[] = [];
+  let items = [{ id: "1", title: "seen before", text: "x" }, { id: "2", title: "new", text: "y" }];
+  const service = new HouseInboxes(store, { post: async (_h, _i, item) => { posted.push(`${item.title}:${item.id}`); }, pet: () => {} }, async () => ({ items, cursor: "c" }), () => 1_000_000, undefined, KEY);
+  reloaded(service, [feed]);
   await service.run("work", "feed");
-  expect(delivered).toEqual(["new"]);
+  // The new item has the id it would always have had: the one its channel post and history know it by.
+  expect(posted).toEqual([`new:${legacy("2")}`]);
+  // Even gone from the state's seen list, the item seen before is the same id its post was made by: never a new one.
+  expect(JSON.parse(store.get("house.inboxes.v1.work/feed")!).seen).toContain(legacy("2"));
+  // Made again through Household: its generation's ids, never the removed one's.
+  service.created("work", "feed");
+  reloaded(service, [feed]);
+  items = [{ id: "2", title: "new", text: "y" }];
+  await service.run("work", "feed");
+  const fresh = store.inboxGeneration("work", "feed")!;
+  expect(store.inboxLegacyIds(fresh)).toBe(false);
+  expect(posted.at(-1)).toBe(`new:${createHash("sha256").update(JSON.stringify([fresh, fingerprint, "2"])).digest("hex")}`);
+  store.close();
+  await service.stop();
+});
+
+test("a start gives inbox events with no generation their inbox's live one only if its config has the inbox; one it has with none gets one, bound the same by that reload (round 10)", async () => {
+  const store = new SqliteStore(":memory:");
+  const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], source: { kind: "rss", url: "https://feeds.example.com/rss" } });
+  const fresh = { ...feed, name: "fresh", title: "Fresh" };
+  const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), () => 1_000_000, undefined, KEY);
+  const generation = store.ensureInboxGeneration("work", "feed");
+  store.ensureInboxGeneration("work", "gone");
+  const queued = (inbox: string) => store.add("work", "alice", { text: inbox, origin: "inbox", ref: `house-inbox:${inbox}:e1:alice` as never });
+  const [ofFeed, ofFresh, ofGone] = [queued("feed"), queued("fresh"), queued("gone")];
+  const read = service.readPoint();
+  service.adoptLegacy([work([feed, fresh])], read);
+  const freshGeneration = store.inboxGeneration("work", "fresh")!;
+  expect([store.messageInboxGeneration(ofFeed.id), store.messageInboxGeneration(ofFresh.id), store.messageInboxGeneration(ofGone.id)]).toEqual([generation, freshGeneration, undefined]);
+  // The generation the sweep gave is that reload's own: its entries bind it, so it is checked.
+  void service.applied([work([feed, fresh])], [work([feed, fresh])], read);
+  await service.run("work", "fresh");
+  await service.stop();
+});
+
+test("inboxes whose records could not be upgraded are unavailable, with words: nothing checked, polled, saved or retired (round 10)", async () => {
+  const { MigrationRegistry } = await import("../../src/infra/migration-registry");
+  const { coreMigrations } = await import("../../src/infra/sqlite-schema");
+  const { INBOX_HOST_OWNER } = await import("../../src/infra/inbox-host-store");
+  const store = new SqliteStore(":memory:", new MigrationRegistry([coreMigrations(), { owner: INBOX_HOST_OWNER, migrations: [() => { throw new Error("disk full"); }] }]));
+  let polls = 0;
+  const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], source: { kind: "rss", url: "https://feeds.example.com/rss" } });
+  const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => { polls++; return { items: [] }; }, () => 1_000_000, undefined, KEY);
+  await service.applied([work([feed])], [work([feed])], service.readPoint());
+  service.adoptLegacy([work([feed])], service.readPoint());
+  service.tick();
+  await Bun.sleep(20);
+  expect(polls).toBe(0);
+  await expect(service.run("work", "feed")).rejects.toThrow("Inboxes are unavailable");
+  await expect(service.edit("work", "feed", async () => {})).rejects.toThrow("Inboxes are unavailable");
+  expect(service.list("work")[0]!.status.error).toContain("Inboxes are unavailable");
   await service.stop();
 });

@@ -50,8 +50,8 @@ export function v22Database(path: string): ChatRecord[] {
   db.run("DROP TABLE connector_bindings"); // the connectors' bindings (P4.4), an optional owner
   db.run("DROP TABLE connector_pending");
   db.run("DROP TABLE source_houses"); // the credential sources' workspaces (G2), an optional owner
-  db.run("DROP TABLE inbox_incarnations"); // core's own (P5.5): inboxes' incarnations
-  db.run("ALTER TABLE messages DROP COLUMN inbox_generation"); // core's seventh step's (P5.5)
+  db.run("DROP TABLE inbox_incarnations"); // inboxes' incarnations (P5.5), an optional owner
+  db.run("DROP TABLE inbox_message_generations");
   db.run("DELETE FROM sqlite_sequence WHERE name = 'inbox_incarnations'");
   db.run("PRAGMA user_version = 22");
   db.close();

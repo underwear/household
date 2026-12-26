@@ -961,9 +961,17 @@ export async function startDaemon(deps: DaemonDeps) {
     incarnationOf: (house, pet) => records.incarnations.current(house, pet)?.id,
     // A refused message may be a harness gone from its VM: looked at now rather than at the next minute's look.
     refused: (house, pet) => harnessWatch?.nudge(house, pet),
-    // An inbox event of an incarnation no longer live (its inbox removed or made again since) is never given.
-    gone: (house, message) => queuedInboxGone(message, (inbox) => records.inboxGeneration(house, inbox)),
+    // An inbox event of an incarnation no longer live (its inbox removed or made again since) is never given again. While
+    // inboxes are unavailable (their records not upgraded) none is judged: their events are held (below), never guessed at.
+    generationGone: (house, message) => records.inboxesProblem() === undefined
+      && queuedInboxGone({ origin: message.origin, ref: message.ref, inboxGeneration: records.messageInboxGeneration(message.id) }, (inbox) => records.inboxGeneration(house, inbox)),
   });
+  // Inboxes unavailable: what they queued for bots waits (held), neither given nor withdrawn, until they are again.
+  const inboxesProblem = records.inboxesProblem();
+  if (inboxesProblem !== undefined) {
+    delivery.holdOrigin("inbox");
+    events.error(inboxesProblem);
+  }
   /** Each workspace's shared skills' lock: the admin's writes take it, and so does a backup's copy of them. */
   const skillLocks = new HomeLocks();
   if (deps.backup) {
@@ -1243,7 +1251,11 @@ export async function startDaemon(deps: DaemonDeps) {
     current: (work) => config.withCurrent((household) => work(household.houses)),
     // A generation ended: its events (and those queued before generations were kept) leave the bots' mailboxes now.
     withdrawn: (house, name, ended) => {
-      const count = delivery.withdrawAll(house, (message) => message.origin === "inbox" && inboxOfQueued(message.ref) === name && (message.inboxGeneration === undefined || message.inboxGeneration === ended));
+      const count = delivery.withdrawAll(house, (message) => {
+        if (message.origin !== "inbox" || inboxOfQueued(message.ref) !== name) return false;
+        const generation = records.messageInboxGeneration(message.id);
+        return generation === undefined || generation === ended;
+      });
       if (count) events.info(`workspace ${house}: ${count} queued event(s) of inbox ${name} withdrawn: it was removed or made again`);
     },
   });
@@ -2570,6 +2582,8 @@ export async function startDaemon(deps: DaemonDeps) {
    * job's own, set as it starts and read as it ends (jobs run one at a time on the queue). None outside a job.
    */
   let jobPreviewsClosed: Map<string, number> | undefined;
+  /** Whether this start's first reload gave inbox events with no generation their inbox's (`HouseInboxes.adoptLegacy`). */
+  let inboxLegacySwept = false;
   const reload = async (options: { unlessFailed?: boolean } = {}) => (await reloadReporting(options)).warnings;
   /** A reload, and what its own job did to previews: per workspace, how many it closed (none for a job skipped). */
   const reloadReporting = async (options: { unlessFailed?: boolean } = {}): Promise<{ warnings: string[]; previewsClosed: ReadonlyMap<string, number> }> => {
@@ -2812,6 +2826,12 @@ export async function startDaemon(deps: DaemonDeps) {
         // completes: one that fails leaves them unread, shown paused, and whatever was queued for its bots is kept,
         // nothing withdrawn by its config, until then.
         const settled = (list: House[]) => list.filter((house) => !recovering.has(house.name));
+        // Once a start, before any mailbox is opened: inbox events with no generation (queued before generations were
+        // kept, or by an older Household) take their inbox's live one, if this config has the inbox (`adoptLegacy`).
+        if (!inboxLegacySwept) {
+          houseInboxes.adoptLegacy(written.houses, inboxGenerationsRead);
+          inboxLegacySwept = true;
+        }
         houseInboxes.setHouses(settled(running(houses)).map((house) => {
           const before = appliedHousehold?.houses.find(({ name }) => name === house.name)?.inboxes ?? [];
           return { ...house, inboxes: (house.inboxes ?? []).filter((inbox) => before.some((old) => old.name === inbox.name && old.channel === inbox.channel)) };
@@ -2872,7 +2892,7 @@ export async function startDaemon(deps: DaemonDeps) {
         // A recovering workspace's bots keep theirs, unchecked, until this reload completes (judged at its end).
         if (recovering.has(house)) return true;
         const found = houses.find((each) => each.name === house);
-        return !!found && inboxStillFor(found, pet, message.ref) && !queuedInboxGone(message, (inbox) => records.inboxGeneration(house, inbox));
+        return !!found && inboxStillFor(found, pet, message.ref);
       } });
       // A paused workspace keeps its channels as configured, but only its web chat opens (built in, on this host): its
       // owner reads its history and writes there, what they write kept for its bots, which wait as any that can't run.

@@ -355,8 +355,8 @@ export class InboxSeam {
    * Delivers an event to `pet`, after core's checks: the inbox's as `postItem`'s, and the audience: `pet` subscribed
    * in the owner's config, not quiet, at its incarnation as the config was taken, still live (D-37). The sender, its
    * trust (`guest`), `relayed` and the frame are the delivery's (`Chat.deliverInbox`), never the consumer's.
+   * `generation`: the inbox's incarnation the item came from (core's consumer: its check's); none: the live one now.
    */
-  /** `generation`: the inbox's incarnation the item came from (core's consumer: its check's); none: the live one now. */
   deliverItem(house: string, name: string, pet: string, item: unknown, receivedAt?: string, delivery?: HouseInbox["delivery"], generation?: number): void {
     const inbox = this.readable(house, name);
     if (!inbox.pets.includes(pet) || inbox.quiet.includes(pet) || !this.admits(house, pet)) throw new HouseholdError(`${pet} is not an audience of this inbox now`);

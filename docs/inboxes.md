@@ -28,7 +28,9 @@ Each bot in the inbox's channel is **Receives** or **Silent**, and the inbox can
 
 With posting on, everyone in the channel sees each event, guests included: keep it off for mail and anything private.
 
-On its first check an inbox skips what is already there, unless you ask for the newest 50; the rest of the archive never comes. After that each check brings what is new, at most 50 at a time, oldest first. A new inbox made with the ID of a removed one starts clean: nothing of the old one carries over. Once Household has applied it (usually within seconds), a bot taken off an inbox, or an inbox paused or removed, gets nothing more of it, and its events already queued in the bot's mailbox are dropped; an inbox with no bots still posts in its channel until you pause it.
+On its first check an inbox skips what is already there, unless you ask for the newest 50; the rest of the archive never comes. After that each check brings what is new, at most 50 at a time, oldest first. A new inbox made with the ID of a removed one starts clean: its first check, its events and its deliveries are its own, and nothing still queued from the old one reaches a bot (the old one's history stays under the ID, as removing it says). Once Household has applied it (usually within seconds), a bot taken off an inbox, or an inbox paused or removed, gets nothing more of it, and its events already queued in the bot's mailbox are dropped; an event already being delivered at that moment finishes. An inbox with no bots still posts in its channel until you pause it.
+
+Taking an inbox out of household.yaml by hand removes it as removing it in Household does: at the next reload its progress (what it has already seen, its retry timing) and its events queued for bots are dropped, and putting it back later starts it fresh, with a first check again. Its history stays.
 
 ## Where an inbox may reach
 

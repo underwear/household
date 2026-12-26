@@ -91,9 +91,6 @@ export function backToV016(path: string): void {
       db.run("DELETE FROM sqlite_sequence WHERE name = 'agents'");
       db.run("DROP TABLE IF EXISTS approvals"); // core's third step's, made again with the others
       db.run("DROP TABLE IF EXISTS approval_keys");
-      db.run("DROP TABLE IF EXISTS inbox_incarnations"); // core's sixth step's (P5.5), made again with the others
-      db.run("DELETE FROM sqlite_sequence WHERE name = 'inbox_incarnations'");
-      db.run("ALTER TABLE messages DROP COLUMN inbox_generation"); // core's seventh step's (P5.5)
       db.run("UPDATE owner_versions SET version = 0 WHERE owner = 'core'");
     })();
   } finally { db.close(); }

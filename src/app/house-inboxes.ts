@@ -34,7 +34,6 @@ export interface InboxOptions {
   withdrawn?(house: string, name: string, ended: number | undefined): void;
 }
 
-/** One host poller per mailbox. Persist source progress and pending delivery before any chat/VM work. */
 /** An inbox's hold of its bot's lock: the source it holds it for; who it has waited a while for; its letting go once held. */
 interface Lease {
   source: string;
@@ -43,6 +42,7 @@ interface Lease {
   release?: () => void;
 }
 
+/** One host poller per mailbox. Persist source progress and pending delivery before any chat/VM work. */
 export class HouseInboxes {
   private houses: House[] = [];
   private timer?: ReturnType<typeof setInterval>;
@@ -148,6 +148,7 @@ export class HouseInboxes {
    * entries that read produces are bound by it (`setHouses`), and its end retires only what it could see (`applied`).
    */
   readPoint(): InboxRead {
+    if (this.unavailable() !== undefined) return { mark: 0, generations: new Map() };
     return { mark: this.store.inboxGenerationMark(), generations: new Map(this.store.inboxGenerations().map(({ house, inbox, generation }) => [stateKey(house, inbox), generation])) };
   }
   /**
@@ -160,6 +161,8 @@ export class HouseInboxes {
    */
   applied(houses: House[], configured: readonly House[], read: InboxRead): Promise<void> {
     this.setHouses(houses, read);
+    // Inboxes unavailable (their records not upgraded): nothing of them is retired on guesswork.
+    if (this.unavailable() !== undefined) return Promise.resolve();
     const has = (list: readonly House[], house: string, name: string) => list.some((each) => each.name === house && (each.inboxes ?? []).some((inbox) => inbox.name === name));
     const clean = (now: readonly House[]) => {
       for (const { house, inbox, generation } of this.store.inboxGenerations()) {
@@ -175,9 +178,29 @@ export class HouseInboxes {
     return this.current((now) => clean(now));
   }
   /**
-   * Inbox `name`'s incarnation retired, if it is at most `atMost`: its state and its events queued for bots with it (one
-   * transaction), its check under way stopped (what it would save then is no live generation's, so nothing is written),
-   * its destination's record gone, and the bots' mailboxes told (`withdrawn`).
+   * Once a start, before any mailbox is opened (the daemon's first reload): each inbox event with no generation (queued
+   * before generations were kept, or by an older Household this database went back to) takes its inbox's live
+   * generation, if `houses` (the config this reload applies) has the inbox; one it has with none live gets one now,
+   * recorded on `read` (`setHouses` binds it the same). Any other stays as it was, judged as before.
+   */
+  adoptLegacy(houses: readonly House[], read: InboxRead): void {
+    if (this.unavailable() !== undefined) return;
+    for (const house of houses) for (const inbox of house.inboxes ?? []) {
+      const key = stateKey(house.name, inbox.name);
+      let generation = this.store.inboxGeneration(house.name, inbox.name);
+      if (generation === undefined) {
+        generation = this.store.ensureInboxGeneration(house.name, inbox.name);
+        read.generations.set(key, generation);
+      }
+      this.store.adoptLegacyInboxEvents(house.name, inbox.name, generation);
+    }
+  }
+  /** Why inboxes are unavailable now (`InboxIncarnationStore.inboxesProblem`); none: usable. */
+  unavailable(): string | undefined { return this.store.inboxesProblem(); }
+  /**
+   * Inbox `name`'s incarnation retired, if it is at most `atMost`: its state with it (one transaction), its check under
+   * way stopped (what it would save then is no live generation's, so nothing is written), its destination's record
+   * gone, and the bots' mailboxes told (`withdrawn`): what is queued of it leaves them; one being given finishes.
    */
   private retire(house: string, name: string, atMost: number): void {
     const ended = this.store.retireInbox(house, name, atMost);
@@ -222,7 +245,8 @@ export class HouseInboxes {
    */
   setHouses(houses: House[], read: InboxRead = this.readPoint()) {
     this.houses = houses;
-    this.bound = new Map(houses.flatMap((house) => (house.inboxes ?? []).map((inbox) => {
+    // Inboxes unavailable: no entry is bound, so none is checked (`boundLive`).
+    this.bound = this.unavailable() !== undefined ? new Map() : new Map(houses.flatMap((house) => (house.inboxes ?? []).map((inbox) => {
       const key = stateKey(house.name, inbox.name);
       const seen = read.generations.get(key);
       if (seen !== undefined) return [key, seen] as const;
@@ -327,6 +351,8 @@ export class HouseInboxes {
   list(house: string): InboxView[] {
     const paused = this.pausedReason(house);
     const inboxes = paused === undefined ? this.houses.find(h => h.name === house)?.inboxes ?? [] : this.pausedHouses.get(house)!.inboxes;
+    // Inboxes unavailable (their records not upgraded): each says why, as its error.
+    const problem = this.unavailable();
     return inboxes.map(inbox => {
       // Served as kept: masked once, as it came in (`redact`).
       const { cursor, seen, pending, fingerprint, notifications, ...status } = this.state(house, inbox);
@@ -338,7 +364,7 @@ export class HouseInboxes {
         target: inboxTarget(source) ?? null,
         urlHidden: "url" in source && inboxUrlView(source.url).hidden,
         credentials: Object.fromEntries(sourceCredentials(source, this.seam.described(source.kind)).map(({ at, value, token }) => [at, describeCredential(value, token ? "token" : "opaque")])),
-        status: { ...status, pendingCount: pending.length, running: this.active.has(stateKey(house, inbox.name)), ...this.waiting(stateKey(house, inbox.name)), ...(paused === undefined ? {} : { paused }) },
+        status: { ...status, ...(problem === undefined ? {} : { error: problem }), pendingCount: pending.length, running: this.active.has(stateKey(house, inbox.name)), ...this.waiting(stateKey(house, inbox.name)), ...(paused === undefined ? {} : { paused }) },
       };
     });
   }
@@ -353,6 +379,8 @@ export class HouseInboxes {
     return renames.find(each => each.house === house && each.from === name)?.to ?? name;
   }
   async edit<T>(house: string, name: string, action: () => Promise<T>): Promise<T> {
+    const problem = this.unavailable();
+    if (problem !== undefined) throw new HouseholdError(problem);
     const key = stateKey(house, name);
     if (this.blocked.has(key)) throw new HouseholdError("Inbox settings are being saved");
     this.blocked.add(key);
@@ -428,7 +456,7 @@ export class HouseInboxes {
     this.leases.clear();
   }
   tick() {
-    if (this.stopped) return;
+    if (this.stopped || this.unavailable() !== undefined) return;
     // A workspace with inboxes off keeps their settings and pending events; nothing is checked or delivered.
     for (const house of this.houses.filter(h => houseFeatures(h).inboxes)) for (const inbox of house.inboxes ?? []) {
       if (this.active.size >= 4) return;
@@ -440,6 +468,8 @@ export class HouseInboxes {
   }
   async run(house: string, name: string) {
     if (this.stopped) throw new HouseholdError("Household is stopping"); // nothing is admitted once it is
+    const problem = this.unavailable();
+    if (problem !== undefined) throw new HouseholdError(problem);
     const paused = this.pausedReason(house);
     if (paused !== undefined) throw new HouseholdError(`This workspace ${pausedWords(paused)}`);
     const inbox = this.config(house, name);
@@ -493,12 +523,13 @@ export class HouseInboxes {
       current();
       const baseline = !state.initialized && inbox.initial === "new" && !result.baselineHandled;
       const seen = new Set(state.seen);
+      const legacyIds = this.store.inboxLegacyIds(generation);
       for (const raw of result.items) {
         // Its id is its incarnation's (the generation, its source's fingerprint, the source's own id): what a removed
-        // inbox of the same id posted, queued or withdrew is never taken for it. One seen before ids were so (the
-        // fingerprint and the source's id alone) stays seen.
-        const id = hash([generation, state.fingerprint, raw.id]);
-        if (seen.has(id) || seen.has(hash([state.fingerprint, raw.id]))) continue;
+        // inbox of the same id posted, queued or withdrew is never taken for it. A generation the upgrade gave an inbox
+        // that went on keeps the ids it had (the fingerprint and the source's id alone): never one posted again.
+        const id = legacyIds ? hash([state.fingerprint, raw.id]) : hash([generation, state.fingerprint, raw.id]);
+        if (seen.has(id)) continue;
         seen.add(id);
         if (baseline) continue;
         // Masked as the seam took it in: masking it here again would change nothing.

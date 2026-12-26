@@ -1267,27 +1267,32 @@ turned on, before it counts as on; each deletion followed by a WAL checkpoint), 
     only its own kinds' enabled inboxes' destinations, and a "Test connection" draft's only within that call (carried in
     `CallRecord.ownedDraft`). Mail's helper is screened before it runs but still connects by name until `ctx.process`
     (P5.8) pins it.
-  - **Incarnations** (`inbox_incarnations`, core's SQLite step 6; `InboxIncarnationStore`): an inbox's polling state
-    (cursor, failures, backoff, queue) belongs to one generation of its id, handed out once (AUTOINCREMENT) when the
-    owner makes it (`HouseInboxes.created`, inside the locked edit), when the owner saves one that has none (`saved`, in
-    an edit's or a resume's locked edit, before its pin), or when a config read names it with none live. A reload takes
-    a read point just before it reads the config (`readPoint`: the mark and every live generation); each running entry
-    it produces is bound to the generation that read could see (`setHouses`; one the reload gave itself is recorded on
-    its read and holds across its passes), and a check goes by that binding alone:
-    an entry whose generation is no longer live (removed, made again since) is not checked, and a check saves only to
-    its own generation (`saveInboxState`, one conditional statement). Inbox events queued for bots carry the generation
-    they came from (`messages.inbox_generation`, core's step 7, which gives the unfinished ones queued before it their
-    inbox's step-6 generation; an inbox's first generation takes those of its id still without one), and event ids
-    hash the generation too, so no post, history row or queued event of one incarnation is a repeat of another's
-    (ids seen before stay seen). Retiring a generation rejects its queued events in the same transaction as its state,
-    the mailboxes are told (`withdrawn` → `Delivery.withdrawAll`), and Delivery never gives an inbox event whose
-    generation is no longer live, or that has none while its inbox has one (`gone`: at its turn, in the submission
-    guard the harness asks right before it writes, and as a queue is taken up); a refused send of one withdrawn
-    meanwhile leaves the queue, and one already typed is kept `delivered`. A removal through Household retires at once (under the
-    config's lock); every completed reload, the first after a restart too, retires the generations its config no longer
-    names, only those at or below its mark, and sweeps destination records no generation stands for, but first reads
-    the config as written now under its lock (`current`): an id it has now keeps everything. Nothing of it is kept in
-    memory beyond the bindings, and no create is ever refused for a removal still applying.
+  - **Incarnations** (`inbox_incarnations`, optional owner `inbox-host`, `infra/inbox-host-store.ts`; an older Household
+    leaves its tables alone and still opens the database): an inbox's polling state (cursor, failures, backoff, queue)
+    belongs to one generation of its id, handed out once (AUTOINCREMENT) when the owner makes it (`HouseInboxes.created`,
+    inside the locked edit), when the owner saves one that has none (`saved`, before its pin), or when a config read
+    names it with none live. A reload takes a read point just before it reads the config (`readPoint`: the mark and
+    every live generation); each running entry it produces is bound to the generation that read could see
+    (`setHouses`; one the reload gave itself is recorded on its read and holds across its passes), and a check goes by
+    that binding alone and saves only to its own generation (`saveInboxState`, one conditional statement). Inbox
+    events queued for bots record their generation in a side table (`inbox_message_generations`, keyed by message:
+    core's `messages` is not altered); event ids hash the generation too, except a generation the upgrade seeded for an
+    inbox that goes on (`legacy_ids`: the old ids, so nothing is posted again). A removal through Household retires at
+    once (under the config's lock); every completed reload, the first after a restart too, retires the generations its
+    config no longer names, only those at or below its mark, and sweeps destination records no generation stands for,
+    but first reads the config as written now under its lock (`current`). Retiring touches no message: the mailboxes
+    are told (`withdrawn` → `Delivery.withdrawAll`), and Delivery's one check `withdrawnNow` (generation not live,
+    `rejected` in the store, or not for the bot by the config it was placed by: paused, unsubscribed, off) runs wherever a
+    message (re)enters a queue: at the pick, when a refused send goes back to waiting, as a queue is taken up and after
+    a VM restart. A message handed to the harness finishes and is kept as what happened. Events with no generation
+    (queued before, or by an older Household after a downgrade) take their inbox's live one at a start whose config has
+    the inbox (`adoptLegacy`, before any mailbox opens); a create through Household withdraws its id's unfinished ones.
+    If the owner's steps fail, inboxes are unavailable with words (`inboxesProblem`): nothing is checked, saved or
+    retired, and their queued events are held (`Delivery.holdOrigin("inbox")`), never judged.
+  - **P5.6 must carry** (the inbox consumer moving out to a plugin): `InboxEnvelope` and `ctx.inbox.deliver` carry the
+    generation (today a plugin's delivery is stamped with the live one); the plugin's `ctx.kv` writes under
+    `house.inboxes.v1.*` are generation-checked as `saveInboxState` is; and inboxes whose plugin is off stay in the parsed
+    config (opaque), or `applied()` retires them and their queued events at the next reload.
 - **Scheduled tasks** are the bundled plugin `src/plugins/cron/` (P5.4, p5-design.md §4.2), on by default: its store
   over `ctx.storage` (`cron_jobs`, `cron_runs`, `cron_events`, adopted in place by its step 1 with the exact DDL of core's
   history, the dropped trigger never made again; step 2 adds `cron_jobs.target`), its scheduler on `ctx.timers` (a tick a
