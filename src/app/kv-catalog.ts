@@ -41,6 +41,7 @@ export const KV_CATALOG: readonly KvEntry[] = [
   { prefix: "connectors.unreadable.v1", scope: "workspace", forget: kept("connector lists an older Household left that re-adoption could not read, kept verbatim for the owner: house doctor says so; no bot reads it") },
   { prefix: "credentials.", scope: "global", forget: kept("when keys and tokens changed, and which Household made: no bot's") },
   { prefix: "cron.timezone", scope: "global", forget: kept("the scheduled tasks' timezone") },
+  { prefix: "destinations.v1.", scope: "workspace", forget: kept("the class of each address the owner typed for an inbox or a connection, fixed when the owner saved it: no bot's") },
   { prefix: "deletions.", scope: "global", forget: kept("the deletions themselves: each ends with what it deletes") },
   { prefix: "homes.attributed.v1", scope: "global", forget: kept("whether the homes from before owners were recorded were attributed (D-38): no bot's") },
   { prefix: "house.connectors.", scope: "workspace", forget: forgets("connector bindings") },

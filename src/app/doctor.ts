@@ -280,7 +280,7 @@ export async function doctor({ paths, config, agents, run, images = async () => 
       }
       findings.push(...vmFindings(status), ...placementFindings(status, findings), ...degradedFindings(status), ...channelProblemFindings(status), ...signedOutFindings(status), ...pluginFindings(status), ...paused);
       if (status.strayErrors) findings.push({ ok: true, warning: true, text: strayErrorsLine(status.strayErrors) });
-      findings.push(...outboundFindings(status), ...connectorRecordFindings(status));
+      findings.push(...outboundFindings(status), ...connectorRecordFindings(status), ...destinationFindings(status));
     }
   } catch (error) {
     findings.push({ ok: false, text: `daemon: does not answer properly (${(error as Error).message})` });
@@ -348,6 +348,10 @@ export const connectorRecordFindings = (status: Pick<StatusReport, "connectorRec
 /** A warning while `HOUSEHOLD_OUTBOUND_ORIGINS` sends plugins' named hosts to local test servers (`StatusReport.outboundOverrides`). */
 export const outboundFindings = (status: Pick<StatusReport, "outboundOverrides">): Finding[] =>
   status.outboundOverrides?.length ? [{ ok: true, warning: true, text: outboundOverridesLine(status.outboundOverrides) }] : [];
+
+/** The owner destinations to look at (`StatusReport.destinations`): a warning each, in status's words. */
+export const destinationFindings = (status: Pick<StatusReport, "destinations">): Finding[] =>
+  (status.destinations ?? []).map((text): Finding => ({ ok: true, warning: true, text }));
 
 /** The plugins not working: failed (a problem) or degraded (a warning), each with why (`StatusReport.plugins`). */
 export const pluginFindings = (status: Pick<StatusReport, "plugins">): Finding[] =>

@@ -429,6 +429,11 @@ export interface StatusReport {
   unreadableAgents?: number;
   /** How many unexpected errors were logged since the start, each under a ref (`house doctor`); none when there were none. */
   strayErrors?: number;
+  /**
+   * The owner destinations to look at (`OwnerDestinations.notes`), one line each: a `local` one classified at the upgrade,
+   * an unavailable one, a `local` name that now resolves elsewhere.
+   */
+  destinations?: string[];
   /** The hosts `HOUSEHOLD_OUTBOUND_ORIGINS` sends to local test servers (plugins' `ctx.net`): doctor and status warn while there are any. */
   outboundOverrides?: string[];
   /** Workspace secrets' and capability keys' variables a harness sets itself, one line each (`variableClashWarning`). */
