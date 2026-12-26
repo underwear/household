@@ -280,6 +280,10 @@ export function describedHarnessProblem(value: unknown, manifest: ManifestHarnes
   if (unlisted) return say("its manifest's placeholders.values leave out a placeholder of its key kinds (provides.harnesses[].placeholders)");
   const suffix = manifest.placeholders?.suffix;
   if (suffix !== undefined && (rules.kinds.some((kind) => fitsKeyShape(kind, suffix)) || rules.markers.some((prefix) => suffix.startsWith(prefix)))) return say("its manifest's placeholders.suffix looks like a key or a sign-in's reference, so it could refuse a real one");
+  // Whether the account's connectors are on is core's variable (its manifest's `accountConnectors.env`): never one of its
+  // keys' or sign-ins' (their env comes after it in a launch and would replace core's decision), nor its driver's.
+  const connectorVariable = manifest.accountConnectors?.env;
+  if (connectorVariable !== undefined && declared.names.has(connectorVariable)) return say(`its manifest's accountConnectors.env names ${connectorVariable}, a variable of one of its keys or sign-ins: whether the account's connectors are on is Household's to say`);
   // What its driver sets is its manifest's (`envNames`): never a variable of its keys, which Household sets itself.
   const keyVariable = (manifest.envNames ?? []).find((name) => declared.names.has(name));
   if (keyVariable) return say(`its manifest's envNames names ${keyVariable}, a variable of one of its keys (a placeholder or a fixed literal), which Household sets itself`);

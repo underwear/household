@@ -15,7 +15,12 @@ import { SUBSCRIPTION_MARKER } from "../../src/agent-adapters/codex-app-server/a
 import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
 import { CLAUDE_CODE } from "../../src/plugins/claude-code/daemon";
 import { activate, CODEX, codexDriver, createPlaceholderJwt, describe, MODEL_LIMITS, PLACEHOLDER_SUFFIX } from "../../src/plugins/codex/daemon";
-import { connectorEnv } from "../../src/core/agent";
+import { connectorEnv, type AgentAdapter } from "../../src/core/agent";
+import type { Household, Pet } from "../../src/core/household";
+import type { AgentKey } from "../../src/core/keys";
+import { PetPlane } from "../../src/app/pet-plane";
+import { HouseSkills } from "../../src/infra/house-skills";
+import { FakeRuntime } from "./fake-runtime";
 import { composeHarness } from "../../src/app/plugin-harnesses";
 import { AgentModels } from "../../src/app/agent-models";
 import { knownCredentialSources, placePets } from "../../src/app/agents";
@@ -312,3 +317,49 @@ test("a Codex bot on an API key with its apps setting on, and a scout of a signe
     await daemon.stop();
   }
 }, 30_000);
+
+test("the apps variable is reserved against every name set: its driver's (envNames), its key kinds' and its sign-ins' env", () => {
+  const sources = knownCredentialSources();
+  const known = { kinds: CLAUDE_CODE.keys.map((kind) => kind.match), markers: [...sources.map((source) => source.marker.prefix), SOURCE_MARKER] };
+  const reaches = new Map(sources.map((source) => [source.id, source.harness]));
+  const check = (described: typeof CODEX) => describedHarnessProblem(described, CODEX_MANIFEST, reaches, declaredKeyEnv(), known);
+  expect(check(CODEX)).toBeUndefined();
+  const words = "its harness codex-app-server: its manifest's accountConnectors.env names HOUSEHOLD_CODEX_APPS, a variable of one of its keys or sign-ins: whether the account's connectors are on is Household's to say";
+  // A key kind's env, and a sign-in's (a source use's), naming it: refused at describe.
+  expect(check({ ...CODEX, keys: [{ ...CODEX.keys[0]!, env: { ...CODEX.keys[0]!.env, HOUSEHOLD_CODEX_APPS: "true" } }] })).toBe(words);
+  expect(check({ ...CODEX, accepts: [{ ...CODEX.accepts![0]!, env: (account) => ({ ...CODEX.accepts![0]!.env(account), HOUSEHOLD_CODEX_APPS: "true" }) }] })).toBe(words);
+  // Its driver's: the manifest refuses it among envNames (above), and a driver that sets it fails (above).
+});
+
+/** A Codex bot `pet` launched by a fresh plane with `agent` for Codex: its VM's environment, or the launch's refusal. */
+async function launchWith(agent: AgentAdapter, fields: Partial<Pet>, key: AgentKey, seen: { settings?: unknown } = {}): Promise<Record<string, string> | string> {
+  const runtime = new FakeRuntime();
+  runtime.output = () => "{}";
+  const plane = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, { host: "h", proxyPort: 1, relayPort: 2, tokenFor: () => "t" }, new HouseSkills(tempDir()));
+  const agents = new Map([[agent.name, agent]]);
+  const household = { keys: [key], houses: [{ name: "work", pets: [{ name: "coder", title: "Coder", agent: agent.name, key: key.name, ...fields } as Pet], channels: [], people: { owners: [] }, network: { allow: [] }, secrets: [] }] } as unknown as Household;
+  const { placed } = placePets(agents as never, household);
+  seen.settings = (placed[0] as { settings?: unknown } | undefined)?.settings;
+  try { await plane.reconcile({ wanted: placed as never }); } catch (error) { return (error as Error).message; }
+  const spec = runtime.specs.find((each) => each.labels?.["household.pet"] === "coder");
+  return spec ? spec.env! : "no launch";
+}
+
+test("core decides the apps variable before its driver is asked; the driver's settings are a copy; a launch whose final value differs is refused", async () => {
+  const signin: AgentKey = { name: "chatgpt", provider: "openai", value: "codex-chatgpt:acct-1" };
+  // A driver that turns the setting on in what it is given: core's decision (off) stands, the owner's settings untouched.
+  const settings = { chatgptApps: "false" };
+  const meddling: AgentAdapter = { ...codexAppServer, env: (context) => { if (context.settings) (context.settings as Record<string, string>).chatgptApps = "true"; return codexAppServer.env(context); } };
+  const seen: { settings?: unknown } = {};
+  const env = await launchWith(meddling, { settings }, signin, seen);
+  expect(typeof env === "string" ? env : env.HOUSEHOLD_CODEX_APPS).toBe("false");
+  // What core placed (and reads again at the next launch) is untouched.
+  expect(seen.settings).toEqual({ chatgptApps: "false" });
+  // One whose key env would replace it (what the describe check refuses, slipped past): no launch.
+  const replacing: AgentAdapter = { ...codexAppServer, accepts: codexAppServer.accepts!.map((use) => ({ ...use, env: (account: string) => ({ ...use.env(account), HOUSEHOLD_CODEX_APPS: "true" }) })) };
+  const refused = await launchWith(replacing, { settings: { chatgptApps: "false" } }, signin);
+  expect(typeof refused === "string" ? refused : refused.HOUSEHOLD_CODEX_APPS).toMatch(/no launch|would launch work\/coder with HOUSEHOLD_CODEX_APPS other than Household decided/);
+  // As decided: on for a bot that turned it on, on a sign-in.
+  const on = await launchWith(codexAppServer, { settings: { chatgptApps: "true" } }, signin);
+  expect(typeof on === "string" ? on : on.HOUSEHOLD_CODEX_APPS).toBe("true");
+});
