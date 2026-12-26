@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, ApiError, type ConnectorPendingView, type PluginSettingsView, type PluginView } from "../api";
+import { api, ApiError, type ConnectorPendingView, type OrphanedSourceAccounts, type PluginSettingsView, type PluginView } from "../api";
 import { checkSettings, issueWords, settingFromText, type SettingField } from "../../src/core/plugin-settings";
 import { outboundWords } from "../../src/core/plugin";
 import { useDialog } from "./dialog";
@@ -292,8 +292,41 @@ export function PluginsSection({ notify }: { notify: (text: string, warning?: bo
         {plugins?.map((plugin) => <PluginRow key={plugin.id} plugin={plugin} onToggle={(on) => toggle(plugin, on)} onFinish={() => finish(plugin)} notify={notify} />)}
       </ul>
       {unknownLocal && <p className="error">Local plugins are unknown now: {unknownLocal}</p>}
+      <SourceOrphans notify={notify} confirm={dialog.open} />
       <p className="muted">To add a local plugin, run <code>house plugin add &lt;folder&gt;</code> on this computer: its folder is copied once and shown before you confirm.</p>
       {dialog.element}
     </Section>
+  );
+}
+
+/**
+ * The accounts of credential sources (a GitHub App's) in workspaces that left household.yaml by hand: Household never
+ * deletes them on a config read, so they are listed here, each to delete on the owner's word.
+ */
+export function SourceOrphans({ notify, confirm }: { notify: (text: string, warning?: boolean) => void; confirm: ReturnType<typeof useDialog>["open"] }) {
+  const [orphans, setOrphans] = useState<OrphanedSourceAccounts[]>([]);
+  const load = useCallback(() => api.sourceOrphans().then(setOrphans, () => setOrphans([])), []);
+  useEffect(() => void load(), [load]);
+  if (!orphans.length) return null;
+  const prune = (house: string) => confirm({
+    title: `Delete the accounts of workspace ${house}?`,
+    body: `Workspace ${house} is no longer in household.yaml. What its plugins keep for its accounts (a private key, say) is deleted at once.`,
+    confirmLabel: "Delete",
+    danger: true,
+    onConfirm: async () => { await api.pruneSourceOrphans(house); notify(`The accounts of workspace ${house} were deleted`); await load(); },
+  });
+  return (
+    <div className="stack gap-2">
+      <p className="hint danger">Accounts of workspaces removed by hand, not through Household:</p>
+      <ul className="stack gap-2">
+        {[...new Set(orphans.map((each) => each.house))].map((house) => (
+          <li key={house}>
+            <span className="strong">{house}</span>{" "}
+            <span className="muted">{orphans.filter((each) => each.house === house).map((each) => `${each.label}${each.accounts ? `: ${each.accounts.join(", ")}` : ""}`).join("; ")}</span>{" "}
+            <button type="button" className="text-btn plain text-link danger" onClick={() => prune(house)}>Delete</button>
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }

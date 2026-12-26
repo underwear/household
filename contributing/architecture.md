@@ -1135,15 +1135,20 @@ until they expire while the account's `trouble` says why and a retry comes every
 marked whole, per line and as one line; every JWT and token in its own slot. Its manifest's `data.holdsSecrets` puts it
 in an archive's top-level `pluginsHoldingSecrets` once it has data there (`secretHolders`; never a member of the strict
 `plugins` entries, which 0.22 and 0.23 would refuse: `test/fixtures/backup-readers/v023.ts` is their reader), and
-export and import say so (`holdsSecretsNote`). A removed workspace's accounts: core keeps which workspaces each source
-has accounts in (owner `source-host`, `source_houses`, written before the plugin's `submit`). A workspace is gone only
-by the config as written (`ConfigStore.onWrite`) or as read (each reload's `refreshWritten` and `loadWithDigest`, a
-record added in this run since the read began left to the next look, by an in-memory count, never a record's time),
-never by a reload's snapshot (`noteConfig`); an account whose workspace left while the plugin kept it is let go at once
-and its add fails (the workspace confirmed under the config's lock after `submit`); it is marked
-pending at once, and its accounts deleted through the plugin's `disconnect` (at once while it runs, else when it is next
-turned on, before it counts as on; each deletion followed by a WAL checkpoint), and until then
-`SourceAccounts.hidden` keeps them from a workspace of that name: not listed, added to or served (`SourceValues`).
+export and import say so (`holdsSecretsNote`). Deleting accounts: never inferred from what a config read says (a blank, missing or truncated household.yaml reads as
+no workspaces). Source accounts are deleted only on the owner's word: one removed; a workspace deleted through
+Household (the `DELETE /api/houses/<ws>` route that the admin and `house workspace delete` use deletes its accounts in
+the same request, once the deletion committed; queued while their plugin is off, deleted before its sources next count
+as on, hidden meanwhile); or the accounts of a workspace that left household.yaml by hand, listed as orphans
+(`StatusReport.orphanedSourceAccounts`, doctor, the admin's Plugins section, `GET /api/sources/orphans`) and deleted by
+`house secret source prune <ws>` or the admin (`DELETE /api/sources/orphans/<ws>`, refused for a workspace the config
+has). Core keeps which workspaces each source has accounts in (owner `source-host`, `source_houses`, written before the
+plugin's `submit`); a pending row is a queued deletion. Everything that changes a workspace's accounts, or adds a secret
+from one, runs alone for that workspace (`SourceAccounts.exclusive`, one turn after another) and is bound to the
+workspace's instance in this run (bumped by its deletion): an add checks the workspace is in the config (under the
+config's lock) within its turn, a plugin call that outlives its deadline is waited for before the turn ends (what it
+made late is let go), and while a deletion is queued the name gets no new account of that source, so the queue only
+ever holds the deleted workspace's. Each deletion is followed by a WAL checkpoint.
 `household.db` runs with `secure_delete` on, so a deleted key leaves no copy in the file's free space. `test/plugins/github-app-kit.ts` runs it in a real host over a fake GitHub with the test's clock.
 
 ## Other subsystems

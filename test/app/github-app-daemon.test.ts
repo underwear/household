@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createPublicKey } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SecretView } from "../../src/app/web-views";
 import type { SourceSummary } from "../../src/core/secret-sources";
@@ -12,6 +12,9 @@ import { waitFor } from "../helpers";
 import { APP_ID, appKey, GitHubFake, githubAppBundled, INSTALLATION } from "../plugins/github-app-kit";
 import { FIXTURE, householdFixture } from "./household-fixture";
 import { householdConfig } from "../../src/app/kinds";
+import { callControl } from "../../src/infra/control-socket";
+import type { StatusReport } from "../../src/app/daemon";
+import { orphanedSourceFindings } from "../../src/app/doctor";
 
 /*
  * The GitHub App plugin through the daemon (p4-design.md §5.3, D-77), GitHub a fake in memory under `ctx.net`'s rules:
@@ -120,7 +123,7 @@ test("the daemon: the GitHub App off by default, then a secret from one of its i
   for (const part of [pem, ...keyParts(pem), ...jwts, ...tokens]) for (const text of written) expect(text).not.toContain(part);
 }, 90_000);
 
-test("the daemon: a removed workspace's App accounts and keys are deleted (at once while the plugin is on, else when it is next on), and a workspace made again under its name never sees them", async () => {
+test("the daemon: a workspace deleted through Household has its App accounts and keys deleted (at once while the plugin is on, else when it is next on), and one made again under its name never sees them", async () => {
   const github = new GitHubFake();
   const { pem } = appKey();
   github.installations.set(INSTALLATION, { appId: APP_ID, publicKey: createPublicKey(pem), login: "acme" });
@@ -145,7 +148,8 @@ test("the daemon: a removed workspace's App accounts and keys are deleted (at on
     await ok("POST", "/api/houses/lab/sources/github-app/accounts", { fields: form });
     expect(rows("lab")).toBe(1);
     await ok("DELETE", "/api/houses/lab?files=keep");
-    await waitFor(() => rows("lab") === 0, 10_000);
+    // Deleted with it, in the same request.
+    expect(rows("lab")).toBe(0);
     await ok("POST", "/api/houses", { name: "lab" });
     expect(await accounts("lab")).toEqual([]);
     // Off: removed, kept to delete; made again meanwhile, it sees none of them; on again, they are deleted first.
@@ -160,7 +164,7 @@ test("the daemon: a removed workspace's App accounts and keys are deleted (at on
     await waitFor(() => rows("den") === 0, 10_000);
     // Deleted as it was turned on, before it counted as on (not left to the reload after).
     const after = f.lines.slice(before);
-    const deleted = after.findIndex((line) => line.includes("the accounts of removed workspace den were deleted"));
+    const deleted = after.findIndex((line) => line.includes("the accounts of deleted workspace den were deleted"));
     const on = after.findIndex((line) => line.includes(`plugin ${PLUGIN} (github-app 1.0.0) is on`));
     expect(deleted).toBeGreaterThanOrEqual(0);
     expect(on).toBeGreaterThan(deleted);
@@ -203,122 +207,121 @@ async function appOn() {
 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-test("the daemon: an account added to a new workspace while a slow reload that read the config before it runs is kept: gone is never decided from that reload's snapshot", async () => {
+test("the daemon: no config read deletes an account: a blank, missing or truncated household.yaml, and a slow reload that read it before a new workspace, leave every account; once restored, all are there", async () => {
   const { f, daemon, ok, rows, accounts, form } = await appOn();
   const gateway = f.gateway as unknown as { reconcile: (...args: unknown[]) => Promise<unknown> };
   const reconcile = gateway.reconcile.bind(f.gateway);
   try {
-    // The next reload stalls in the gateway's apply, after it has read the config.
+    await ok("POST", "/api/houses", { name: "lab" });
+    await ok("POST", "/api/houses/lab/sources/github-app/accounts", { fields: form });
+    const good = readFileSync(f.paths.configFile, "utf8");
+    for (const broken of ["", undefined, "houses:\n", good.slice(0, Math.floor(good.length / 3))]) {
+      if (broken === undefined) rmSync(f.paths.configFile); else writeFileSync(f.paths.configFile, broken);
+      await f.reload().catch(() => undefined); // a config that can't be read: the reload says so, and decides nothing
+      await pause(100);
+      expect(rows("lab")).toBe(1);
+    }
+    writeFileSync(f.paths.configFile, good);
+    await f.reload();
+    expect(await accounts("lab")).toEqual([INSTALLATION]);
+    // A reload stalled after its read while a workspace and its account are made: the account stays.
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     let stalled = false;
     gateway.reconcile = async (...args: unknown[]) => { if (!stalled) { stalled = true; await gate; } return reconcile(...args); };
     const slow = f.reload();
     await waitFor(() => stalled, 10_000);
-    await f.config.createHouse("fresh");
+    await ok("POST", "/api/houses", { name: "fresh" });
     await ok("POST", "/api/houses/fresh/sources/github-app/accounts", { fields: form });
-    expect(rows("fresh")).toBe(1);
     release();
     await slow;
-    await pause(300);
+    await pause(200);
     expect(rows("fresh")).toBe(1);
-    expect(await accounts("fresh")).toEqual([INSTALLATION]);
-    expect(f.lines.some((line) => line.includes("removed workspace fresh"))).toBe(false);
+    expect(f.lines.some((line) => line.includes("deleted workspace"))).toBe(false);
   } finally {
     gateway.reconcile = reconcile;
     await daemon.stop();
   }
-}, 60_000);
+}, 90_000);
 
-test("the daemon: a workspace removed and made again under its name before any reload sees none of the earlier one's accounts (marked as the config is written)", async () => {
-  const { f, daemon, ok, rows, accounts, form } = await appOn();
-  try {
-    await ok("POST", "/api/houses", { name: "lab" });
-    await ok("POST", "/api/houses/lab/sources/github-app/accounts", { fields: form });
-    // Two writes of the config, no reload between them (the CLI's edit in the daemon's process, a script).
-    await f.config.deleteHouse("lab");
-    await f.config.createHouse("lab");
-    expect(await accounts("lab")).toEqual([]);
-    await waitFor(() => rows("lab") === 0, 10_000);
-    await f.reload();
-    expect(await accounts("lab")).toEqual([]);
-  } finally { await daemon.stop(); }
-}, 60_000);
-
-test("the daemon: a workspace removed by a write outside its store (another process, a hand edit) is noted at the next reload, and its accounts deleted", async () => {
+test("the daemon: a workspace removed from household.yaml by hand keeps its accounts, listed as orphans (status, doctor, the admin's list), and deleted only when pruned", async () => {
   const { f, daemon, ok, rows, form } = await appOn();
   try {
     await ok("POST", "/api/houses", { name: "lab" });
     await ok("POST", "/api/houses/lab/sources/github-app/accounts", { fields: form });
     await householdConfig(f.paths.configFile).deleteHouse("lab");
-    expect(rows("lab")).toBe(1);
     await f.reload();
-    await waitFor(() => rows("lab") === 0, 10_000);
+    expect(rows("lab")).toBe(1);
+    const status = await callControl<StatusReport>(f.paths.socket, "/status");
+    expect(status!.orphanedSourceAccounts).toEqual([`workspace lab is no longer in the config, but ${PLUGIN} still has account ${INSTALLATION} of it (kept: removed by hand, not through Household): delete them with house secret source prune lab`]);
+    expect(orphanedSourceFindings(status!)).toHaveLength(1);
+    expect(await ok("GET", "/api/sources/orphans")).toEqual([{ source: "github-app", label: PLUGIN, house: "lab", accounts: [INSTALLATION] }]);
+    // Made again by hand before it is pruned: the documented gap (it can't be told apart), so nothing is pruned for it.
+    await householdConfig(f.paths.configFile).createHouse("lab");
+    await f.reload();
+    const refused = (await f.api("DELETE", "/api/sources/orphans/lab"))!;
+    expect([refused.status, JSON.stringify(refused.body)]).toEqual([400, expect.stringContaining("workspace lab is in the config")]);
+    expect(rows("lab")).toBe(1);
+    // Removed again, then pruned: deleted.
+    await householdConfig(f.paths.configFile).deleteHouse("lab");
+    await f.reload();
+    expect(await ok("DELETE", "/api/sources/orphans/lab")).toEqual({ pruned: 1 });
+    expect(rows("lab")).toBe(0);
+    expect(await ok("GET", "/api/sources/orphans")).toEqual([]);
   } finally { await daemon.stop(); }
 }, 60_000);
 
-test("the daemon, a known gap pinned: removed and made again under its name by a write outside its store with no reload between, the workspace keeps its accounts (docs/github-app.md says to remove them first)", async () => {
-  const { f, daemon, ok, rows, accounts, form } = await appOn();
+test("the daemon: a workspace deleted through Household while an account is being added waits for the add, then deletes it with the rest; one made again under its name keeps its new accounts", async () => {
+  const { f, daemon, ok, rows, accounts, form, github } = await appOn();
   try {
     await ok("POST", "/api/houses", { name: "lab" });
-    await ok("POST", "/api/houses/lab/sources/github-app/accounts", { fields: form });
-    const other = householdConfig(f.paths.configFile);
-    await other.deleteHouse("lab");
-    await other.createHouse("lab");
-    await f.reload();
-    await pause(300);
-    // Today's behaviour, not a promise: Household can't tell this workspace from the one it was.
-    expect(rows("lab")).toBe(1);
-    expect(await accounts("lab")).toEqual([INSTALLATION]);
-  } finally { await daemon.stop(); }
-}, 60_000);
-
-test("the daemon: an account whose workspace is removed while it is being added is never kept, and the add says so", async () => {
-  const { f, daemon, ok, rows, form, github } = await appOn();
-  try {
-    await ok("POST", "/api/houses", { name: "lab" });
-    // GitHub holds its answers: the account is being added when the workspace is removed.
     let release!: () => void;
     github.gate = new Promise<void>((resolve) => { release = resolve; });
     const dialed = github.dialed;
     const adding = f.api("POST", "/api/houses/lab/sources/github-app/accounts", { fields: form });
     await waitFor(() => github.dialed > dialed, 10_000);
-    await ok("DELETE", "/api/houses/lab?files=keep");
+    const deleting = f.api("DELETE", "/api/houses/lab?files=keep");
+    await pause(200);
     release();
     github.gate = undefined;
-    const answer = (await adding)!;
-    expect([answer.status, JSON.stringify(answer.body)]).toEqual([400, expect.stringContaining("workspace lab was removed while the GitHub App account was being added: nothing was kept")]);
-    await waitFor(() => rows("lab") === 0, 10_000);
-    const db = new Database(f.paths.database, { readonly: true });
-    try { expect(db.query<{ n: number }, []>("SELECT count(*) AS n FROM source_houses").get()!.n).toBe(0); } finally { db.close(); }
+    expect((await adding)!.status).toBe(201);
+    expect((await deleting)!.status).toBe(200);
+    expect(rows("lab")).toBe(0);
+    // Made again: a new account stays, whatever the old work did.
+    await ok("POST", "/api/houses", { name: "lab" });
+    await ok("POST", "/api/houses/lab/sources/github-app/accounts", { fields: form });
+    await f.reload();
+    expect(await accounts("lab")).toEqual([INSTALLATION]);
+    // An add asked once the workspace is gone: nothing added.
+    await ok("DELETE", "/api/houses/lab?files=keep");
+    const late = (await f.api("POST", "/api/houses/lab/sources/github-app/accounts", { fields: form }))!;
+    expect(late.status).toBe(404);
+    expect(rows("lab")).toBe(0);
   } finally { await daemon.stop(); }
 }, 60_000);
 
-test("the daemon: a config that can't be read while an account is being added deletes nothing: the workspace's accounts stay, the new one with them once the config reads again", async () => {
+test("the daemon: a config that can't be read while an account is being added deletes nothing", async () => {
   const { f, daemon, ok, rows, form, github } = await appOn();
   try {
     await ok("POST", "/api/houses", { name: "lab" });
     await ok("POST", "/api/houses/lab/sources/github-app/accounts", { fields: form });
-    // A second installation of the same App.
     github.installations.set("2000003", { ...github.installations.get(INSTALLATION)!, login: "acme" });
     let release!: () => void;
     github.gate = new Promise<void>((resolve) => { release = resolve; });
     const dialed = github.dialed;
     const adding = f.api("POST", "/api/houses/lab/sources/github-app/accounts", { fields: { ...form, installationId: "2000003" } });
     await waitFor(() => github.dialed > dialed, 10_000);
-    // The owner's half-saved edit: the config can't be read.
     const good = readFileSync(f.paths.configFile, "utf8");
     writeFileSync(f.paths.configFile, `${good}\n  broken: [`);
     release();
     github.gate = undefined;
-    const answer = (await adding)!;
-    expect([answer.status, JSON.stringify(answer.body)]).toEqual([400, expect.stringContaining("Household couldn't confirm that workspace lab is still in its config")]);
+    expect((await adding)!.status).toBe(201);
+    await f.reload().catch(() => undefined);
     expect(rows("lab")).toBe(2);
-    // Fixed: checked again, and kept.
     writeFileSync(f.paths.configFile, good);
-    await waitFor(() => f.lines.some((line) => line.includes("workspace lab is in the config: account 2000003 is kept")), 20_000);
+    await f.reload();
     expect(rows("lab")).toBe(2);
-    expect(f.lines.some((line) => line.includes("removed workspace lab"))).toBe(false);
+    expect(f.lines.some((line) => line.includes("deleted workspace lab"))).toBe(false);
   } finally { await daemon.stop(); }
 }, 60_000);
 
@@ -350,6 +353,12 @@ test("the daemon: a secret that can't be saved never changes the installation it
     release();
     github.gate = undefined;
     const answer = (await adding)!;
-    expect([answer.status, JSON.stringify(answer.body)]).toEqual([400, expect.stringContaining(`GitHub App account ${INSTALLATION} (acme (installation ${INSTALLATION})) was added or changed, but secret late was not saved: secret 'late' already exists. Add only the secret now, from that account: house secret add ${FIXTURE.house} late --from github-app --account ${INSTALLATION}`)]);
+    // Said first, with the account as data and a command that has everything the secret asked for.
+    expect(answer.status).toBe(409);
+    expect(answer.body).toEqual({ error: expect.stringContaining(`GitHub App account ${INSTALLATION} (acme (installation ${INSTALLATION})) was added or changed, but secret late was not saved: secret 'late' already exists. Add only the secret now, from that account: house secret add ${FIXTURE.house} late --from github-app --account ${INSTALLATION} --env LATE_TOKEN`), account: { account: INSTALLATION, label: `acme (installation ${INSTALLATION})` } });
+    // The retry the admin makes from it (another name): the secret alone, no new mint.
+    const mintsNow = github.mints().length;
+    expect((await f.api("POST", `${at}/secrets`, { name: "late2", env: "LATE_TOKEN", from: { source: "github-app", account: INSTALLATION } }))!.status).toBe(201);
+    expect(github.mints().length).toBe(mintsNow);
   } finally { await daemon.stop(); }
 }, 60_000);

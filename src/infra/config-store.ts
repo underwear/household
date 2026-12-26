@@ -95,6 +95,9 @@ export interface KeyFields {
 }
 
 /** An owner's secret as a form or the CLI gives it (core/secrets.ts); null removes an optional field. */
+/** Why a secret may not take variable `env` because of a harness, in plain words naming it (`harnessVariableWords`), or undefined. */
+export type VariableProblem = (env: string) => string | undefined;
+
 export interface SecretFields {
   onlyForCapabilities?: string[] | null;
   value?: string;
@@ -697,9 +700,12 @@ export class ConfigStore {
    * `TYPED_SOURCE_MARKER`), or comes from a source's account (`from`, checked by the caller against the accounts that
    * source has in this workspace): then the value is that account's marker, and none may be typed.
    */
-  async addSecret(houseName: string, name: string, fields: SecretFields, { from, dryRun = false }: { from?: { source: string; account: string }; dryRun?: boolean } = {}): Promise<Household> {
+  async addSecret(houseName: string, name: string, fields: SecretFields, { from, dryRun = false, variableProblem }: { from?: { source: string; account: string }; dryRun?: boolean; variableProblem?: VariableProblem } = {}): Promise<Household> {
     return this.edit((doc, household) => {
       assertName("secret", name);
+      // A variable a harness sets or keeps, said in its own words (naming the harness) before the config's check.
+      const clash = fields.env?.trim() ? variableProblem?.(fields.env.trim()) : undefined;
+      if (clash) throw new HouseholdError(`${clash}: choose another variable`);
       if ((knownHouse(household, houseName).secrets ?? []).some((secret) => secret.name === name)) throw new HouseholdError(`secret '${name}' already exists`);
       if (from && fields.value !== undefined) throw new HouseholdError("a secret from a credential source takes no value: its source gives it");
       const typed = typedSourceProblem(fields.value);
@@ -717,11 +723,16 @@ export class ConfigStore {
    * value again, unless the owner saw the new destination and kept the value (`keptFor`: an owner card in chat, or
    * `--keep-value` at the command line). Checked and written under one lock, against the config as it is.
    */
-  async updateSecret(houseName: string, name: string, fields: SecretFields, { expected, keptFor }: { expected?: Secret; keptFor?: "owner card" | "command line" } = {}): Promise<Household> {
+  async updateSecret(houseName: string, name: string, fields: SecretFields, { expected, keptFor, variableProblem }: { expected?: Secret; keptFor?: "owner card" | "command line"; variableProblem?: VariableProblem } = {}): Promise<Household> {
     return this.edit((doc, household) => {
       const current = (knownHouse(household, houseName).secrets ?? []).find((secret) => secret.name === name);
       if (expected && JSON.stringify(current) !== JSON.stringify(expected)) throw new HouseholdError("Secret changed while awaiting approval");
       if (!current) throw new NotFoundError(`unknown secret '${name}'`);
+      // Said in its own words only when this edit brings the clash: the saved variable, as it is under this lock, is
+      // judged as it always was (a secret grandfathered on one can still be edited and rotated).
+      const env = fields.env?.trim();
+      const clash = env && env !== current.env ? variableProblem?.(env) : undefined;
+      if (clash) throw new HouseholdError(`${clash}: choose another variable`);
       const value = fields.value?.trim() || undefined;
       const typed = typedSourceProblem(value);
       if (typed) throw new HouseholdError(typed);

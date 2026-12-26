@@ -11,6 +11,8 @@ import type { FormField } from "../src/core/plugin";
 export type { FormField };
 import type { SecretSourceView, SourceAccountView, SourceSummary } from "../src/core/secret-sources";
 export type { SecretSourceView, SourceAccountView, SourceSummary };
+import type { OrphanedSourceAccounts } from "../src/app/source-accounts";
+export type { OrphanedSourceAccounts };
 import type { HouseInbox as WorkspaceInbox, InboxView } from "../src/core/house-inboxes";
 export type { WorkspaceInbox, InboxView };
 export interface PreviewView { id: string; house: string; pet: string; port: number; title: string; status: "pending" | "opening" | "active"; url?: string; expires_at?: string; requested_at: string }
@@ -370,6 +372,9 @@ export const api = {
   secrets: (house: string) => call<SecretView[]>("GET", `/api/houses/${encodeURIComponent(house)}/secrets`),
   /** The plugins' credential sources, with their accounts in the workspace (a GitHub App's installations). */
   secretSources: (house: string) => call<SourceSummary[]>("GET", `/api/houses/${encodeURIComponent(house)}/sources`),
+  /** The accounts of credential sources in workspaces no longer in household.yaml (removed by hand), and their deletion. */
+  sourceOrphans: () => call<OrphanedSourceAccounts[]>("GET", "/api/sources/orphans"),
+  pruneSourceOrphans: (house: string) => call<{ pruned: number }>("DELETE", `/api/sources/orphans/${encodeURIComponent(house)}`),
   removeSourceAccount: (house: string, source: string, account: string) => call<{ removed: boolean }>("DELETE", `/api/houses/${encodeURIComponent(house)}/sources/${encodeURIComponent(source)}/accounts/${encodeURIComponent(account)}`),
   addSecret: (house: string, name: string, secret: SecretFields) => call<{ secrets: SecretView[]; paused?: string }>("POST", `/api/houses/${encodeURIComponent(house)}/secrets`, { name, ...secret }),
   updateSecret: (house: string, name: string, secret: Partial<SecretFields>) => call<{ secrets: SecretView[]; paused?: string }>("PATCH", `/api/houses/${encodeURIComponent(house)}/secrets/${encodeURIComponent(name)}`, secret),

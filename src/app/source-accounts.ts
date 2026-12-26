@@ -19,13 +19,19 @@ import type { SourceHouseStore } from "../infra/source-house-store";
  *   it makes checked. Several of one source at once are capped.
  * - Listing: a source's accounts in a workspace as the plugin keeps them (`accounts`, synchronous), with only the
  *   non-secret fields of its form, and which secrets name each; while its plugin is off, none, and why.
- * - Removing: the plugin's `disconnect` (what it kept for the account deleted at once), refused while a secret names it
- *   or its plugin is off (its data is kept then).
- * - A secret added from a source names an account the source has in that same workspace, checked when it is added.
+ * - Removing: only ever on the owner's word, never inferred from what a config read says: an account removed (refused
+ *   while a secret names it or its plugin is off), a workspace deleted through Household (`deleteWorkspace`: its accounts
+ *   deleted with it, or queued while its plugin is off and deleted before it next counts as on), or the accounts of a
+ *   workspace that left household.yaml by hand, listed as orphans and pruned (`prune`).
+ * - Everything that changes a workspace's accounts or its secrets from them runs alone for that workspace
+ *   (`exclusive`), bound to the workspace's instance that started it: a deletion bumps it, so old work never lands on
+ *   a workspace made again under its name.
  */
 
 /** The most flows of one source under way at once. */
 export const SOURCE_FLOWS_MAX = 4;
+/** How long a plugin's call that outlived its deadline is still waited for, holding its workspace, before going on. */
+export const LATE_CALL_MAX_MS = 5 * 60_000;
 
 export interface SourceAccountsDeps {
   /** Every credential source of every installed plugin, live (`PluginHost.credentialSources`). */
@@ -40,26 +46,37 @@ export interface SourceAccountsDeps {
   log(line: string): void;
   /** Shorter deadlines of calls into plugins (tests). */
   deadlineMs?: number;
+  /** How long a late plugin call is waited for (tests). */
+  lateMs?: number;
+  /**
+   * Whether workspace `house` is in the config now, read under its lock: asked within the workspace's turn before an
+   * account is added, so none is ever added to a workspace whose deletion committed. Only ever refuses an add: never
+   * deletes anything. None: always (tests of other things).
+   */
+  houseExists?(house: string): Promise<boolean>;
   /** After an account is deleted (a private key with it): the database's log moved into its file and emptied, so no copy lingers there. */
   checkpoint?(): void;
   /**
-   * Whether workspace `house` is in the config as it is now, read under its lock: asked once an account was added, so
-   * one whose workspace was removed meanwhile is never kept. None: always (tests of other things).
-   */
-  houseExists?(house: string): Promise<boolean>;
-  /**
-   * How long to wait before each locked read of a just-added account's workspace (`houseExists`) once a read could not
-   * be had, and between later checks (doubling, at most `max`): tests make them short.
-   */
-  confirmMs?: { reads: readonly number[]; base: number; max: number };
-  /**
-   * Which workspaces each source has accounts in (owner `source-host`): a removed workspace's accounts are deleted through
-   * their plugin, and never shown or used for a workspace of that name until they are. None: no workspace is ever hidden
-   * (tests of other things).
+   * Which workspaces each source has accounts in (owner `source-host`), and which workspaces' accounts are queued for
+   * deletion (pending: hidden meanwhile). None: nothing is queued or hidden (tests of other things).
    */
   houses?: SourceHouseStore;
   now?: () => number;
 }
+
+/** What `exclusive` hands its work: the operations on that workspace, run within its turn (never waiting for it again). */
+export interface LockedSourceAccounts {
+  /** The workspace's instance as this turn found it. */
+  readonly instance: number;
+  connect(source: string, input: unknown): Promise<{ account: string; label: string }>;
+  remove(source: string, account: string, users: readonly string[]): Promise<void>;
+  check(source: string, account: string): { hosts: readonly string[]; label: string };
+  /** The workspace was deleted through Household (committed): its accounts deleted, or queued while their plugin is off. */
+  deleteWorkspace(): Promise<void>;
+}
+
+/** An account of a workspace that left household.yaml by hand: its source, and what the plugin lists (unknown while it is off). */
+export interface OrphanedSourceAccounts { source: string; label: string; house: string; accounts?: string[] }
 
 /** Strings of a plugin's as core shows them: one line, cut short. */
 const shown = (value: unknown, max = 200) => (typeof value === "string" ? value.replace(/[\p{Cc}\p{Cf}]+/gu, " ").trim().slice(0, max) : "");
@@ -78,9 +95,17 @@ export function sourceUnavailable(provider: SourceProvider | undefined, source: 
   return `not available: needs plugin ${provider.pluginLabel} (off)${kept}`;
 }
 
+/** Orphaned accounts as status and doctor say them, one line each, with how to delete them. */
+export const orphanLines = (orphans: readonly OrphanedSourceAccounts[]): string[] => orphans.map((each) =>
+  `workspace ${each.house} is no longer in the config, but ${each.label} still has ${each.accounts ? `account${each.accounts.length === 1 ? "" : "s"} ${each.accounts.join(", ")}` : "accounts"} of it (kept: removed by hand, not through Household): delete them with house secret source prune ${each.house}`);
+
 export class SourceAccounts {
   /** By source, its flows under way. */
   private readonly underway = new Map<string, number>();
+  /** By workspace, the turn under way (`exclusive`). */
+  private readonly turns = new Map<string, Promise<unknown>>();
+  /** By workspace, its instance in this run: bumped each time it is deleted through Household. */
+  private readonly instances = new Map<string, number>();
 
   constructor(private readonly deps: SourceAccountsDeps) {}
 
@@ -148,12 +173,62 @@ export class SourceAccounts {
     return secrets.flatMap((secret) => { const marker = sourceMarker(secret.value); return marker?.source === source && marker.account === account ? [secret.name] : []; });
   }
 
+  /** Workspace `house`'s instance now: what work started for it is bound to. */
+  instance(house: string): number { return this.instances.get(house) ?? 0; }
+
+  /**
+   * `work` alone for workspace `house`: after whatever runs for it now (an add, a removal, a secret from one of its
+   * accounts, its deletion), and before whatever comes next. Handed the operations to run within this turn.
+   */
+  exclusive<T>(house: string, work: (locked: LockedSourceAccounts) => Promise<T>): Promise<T> {
+    const instance = this.instance(house);
+    const locked: LockedSourceAccounts = {
+      instance,
+      connect: (source, input) => this.connectNow(source, house, input, instance),
+      remove: (source, account, users) => this.removeNow(source, house, account, users, instance),
+      check: (source, account) => this.check(source, house, account),
+      deleteWorkspace: () => this.deleteNow(house, instance),
+    };
+    const turn = (this.turns.get(house) ?? Promise.resolve()).then(() => work(locked));
+    const settled = turn.then(() => undefined, () => undefined);
+    this.turns.set(house, settled);
+    void settled.then(() => { if (this.turns.get(house) === settled) this.turns.delete(house); });
+    return turn;
+  }
+
+  /** The workspace `instance` no longer is the one it was (deleted through Household since): refused in words. */
+  private stillThere(house: string, instance: number): void {
+    if (this.instance(house) !== instance) throw new HouseholdError(`workspace ${house} was deleted meanwhile: nothing was done`);
+  }
+
+  /**
+   * A call into a plugin within its deadline. One that outlives it is still waited for (up to `LATE_CALL_MAX_MS`) before
+   * the workspace's turn ends, so it never lands on whatever runs next for the workspace; what it gave late is returned.
+   */
+  private async callPlugin<T>(provider: SourceProvider, what: string, call: () => Promise<T>, ms: number): Promise<{ ok: T } | { error: unknown; late?: T }> {
+    let underlying: Promise<T> | undefined;
+    try {
+      return { ok: await provider.run(what, () => (underlying = call()), ms) };
+    } catch (error) {
+      if (!underlying) return { error };
+      let late: T | undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([underlying.then((value) => { late = value; }, () => undefined), new Promise((resolve) => { timer = setTimeout(resolve, this.deps.lateMs ?? LATE_CALL_MAX_MS); })]).finally(() => clearTimeout(timer));
+      return late === undefined ? { error } : { error, late };
+    }
+  }
+
   /**
    * An account added to workspace `house` through a form of source `source` (`{flow: "form", fields}`): its fields
-   * checked, its secret ones redacted before the plugin is handed them, once; the account it makes checked. The account,
-   * as the list shows it.
+   * checked, its secret ones redacted before the plugin is handed them, once; the account it makes checked. Alone for
+   * the workspace (`exclusive`), bound to its instance now.
    */
-  async connect(source: string, house: string, input: unknown): Promise<{ account: string; label: string }> {
+  connect(source: string, house: string, input: unknown): Promise<{ account: string; label: string }> {
+    return this.exclusive(house, (locked) => locked.connect(source, input));
+  }
+
+  private async connectNow(source: string, house: string, input: unknown, instance: number): Promise<{ account: string; label: string }> {
+    this.stillThere(house, instance);
     const provider = this.running(source);
     const label = provider.label;
     const body = input && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : {};
@@ -181,30 +256,35 @@ export class SourceAccounts {
     }
     const controller = new AbortController();
     try {
-      // Known before the plugin keeps anything: when the workspace goes, its accounts go with it (`noteConfig`). A
-      // record that can't be written fails the add, so no account is ever kept that its workspace's removal would miss.
+      // Known before the plugin keeps anything: the workspace's deletion finds its accounts by it. A record that can't be
+      // written fails the add.
+      // The workspace in the config now, within its turn (its deletion runs in a turn of its own): else nothing is added.
+      if (this.deps.houseExists) {
+        let there: boolean;
+        try { there = await this.deps.houseExists(house); } catch { throw new HouseholdError(`workspace ${house} can't be confirmed in the config now (it can't be read): nothing was added`); }
+        if (!there) throw new HouseholdError(`no workspace ${house} in the config: nothing was added`);
+        this.stillThere(house, instance);
+      }
       try { this.deps.houses?.seen(source, house, this.now()); } catch { throw new HouseholdError(`Household's records of ${label} accounts can't be written now; nothing was added`); }
-      this.added.set(`${source}\n${house}`, ++this.addedCount);
       const submit = provider.contribution.flows.form?.submit;
       if (typeof submit !== "function") throw new HouseholdError(`${label}'s accounts can't be added here`);
-      const made: unknown = await provider.run("form flow's submit", () => submit({ house, fields: { ...fields.data }, signal: controller.signal }), this.deps.deadlineMs ?? CONNECTOR_DEADLINES_MS.flow);
-      const checked = checkedNewConnection(made);
+      const result = await this.callPlugin(provider, "form flow's submit", () => submit({ house, fields: { ...fields.data }, signal: controller.signal }), this.deps.deadlineMs ?? CONNECTOR_DEADLINES_MS.flow);
+      if ("error" in result) {
+        // Late, after its deadline: an account it made then is let go, since the owner was told it failed.
+        const late = result.late === undefined ? undefined : checkedNewConnection(result.late);
+        if (late && !("refused" in late)) await this.disconnectQuietly(provider, house, late.connection);
+        throw result.error;
+      }
+      const checked = checkedNewConnection(result.ok);
       if ("refused" in checked) {
         this.deps.trouble(provider.plugin, `its account's result was refused: ${checked.refused}`);
         throw new HouseholdError(`${label}'s account was refused: plugin ${provider.pluginLabel}'s ${checked.refused}`);
       }
-      // Its workspace still there (under the config's lock), and not an earlier one's of its name being deleted. Only a
-      // confirmed removal lets anything go (the new account, then the workspace's); a read that can't be had decides
-      // nothing: the new account is kept, checked again later, and the add says so. Existing accounts are never touched.
-      const verdict = await this.confirmHouse(house);
-      const pending = this.pendingState(source, house);
-      if (verdict === "removed" || pending === "pending") {
-        await this.letGo(source, house, checked.connection, controller.signal);
-        throw new HouseholdError(`workspace ${house} was removed while the ${label} account was being added: nothing was kept`);
-      }
-      if (verdict === "unknown" || pending === "unknown") {
-        this.recheckLater(source, house, checked.connection, 0);
-        throw new HouseholdError(`Household couldn't confirm that workspace ${house} is still in its config (it can't be read now): ${label} account ${checked.connection} is kept and checked again, and deleted only if the workspace turns out to be gone. Fix the config, then add the secret with --account ${checked.connection}`);
+      // Bound to the instance that started it: a workspace deleted meanwhile (never, within this turn; said all the same)
+      // keeps nothing of it.
+      if (this.instance(house) !== instance) {
+        await this.disconnectQuietly(provider, house, checked.connection);
+        throw new HouseholdError(`workspace ${house} was deleted while the ${label} account was being added: nothing was kept`);
       }
       this.deps.log(`credential source ${label}: an account was added in workspace ${house}`);
       return { account: checked.connection, label: checked.account };
@@ -218,12 +298,26 @@ export class SourceAccounts {
     }
   }
 
+  /** Account `account` of `house` let go through its plugin, whatever comes of it (an add that failed late). */
+  private async disconnectQuietly(provider: SourceProvider, house: string, account: string): Promise<void> {
+    const disconnect = provider.contribution?.disconnect;
+    if (typeof disconnect !== "function") return;
+    const controller = new AbortController();
+    try { await this.callPlugin(provider, "disconnect", () => disconnect(house, account, controller.signal), this.deps.deadlineMs ?? CONNECTOR_DEADLINES_MS.disconnect); } finally { controller.abort(); }
+    this.checkpoint();
+  }
+
   /**
    * Account `account` of source `source` removed from workspace `house` by the owner: its plugin deletes what it kept
-   * for it (a private key, its tokens) at once. Refused while a secret names it (`users`), while its plugin is off (its
-   * data is kept then), and for an account the workspace doesn't have.
+   * for it (a private key, its tokens) at once. Refused while a secret names it (`users`, read within the turn), while
+   * its plugin is off (its data is kept then), and for an account the workspace doesn't have.
    */
-  async remove(source: string, house: string, account: string, users: readonly string[]): Promise<void> {
+  remove(source: string, house: string, account: string, users: readonly string[]): Promise<void> {
+    return this.exclusive(house, (locked) => locked.remove(source, account, users));
+  }
+
+  private async removeNow(source: string, house: string, account: string, users: readonly string[], instance: number): Promise<void> {
+    this.stillThere(house, instance);
     const provider = this.running(source);
     const label = provider.label;
     if (users.length) throw new HouseholdError(`${label} account ${account} is used by secret${users.length === 1 ? "" : "s"} ${users.join(", ")}: remove ${users.length === 1 ? "it" : "them"} first, or add ${users.length === 1 ? "it" : "them"} again from another account`);
@@ -234,7 +328,8 @@ export class SourceAccounts {
     if (typeof disconnect !== "function") throw new HouseholdError(`plugin ${provider.pluginLabel} can't remove its accounts`);
     const controller = new AbortController();
     try {
-      await provider.run("disconnect", () => disconnect(house, account, controller.signal), this.deps.deadlineMs ?? CONNECTOR_DEADLINES_MS.disconnect);
+      const result = await this.callPlugin(provider, "disconnect", () => disconnect(house, account, controller.signal), this.deps.deadlineMs ?? CONNECTOR_DEADLINES_MS.disconnect);
+      if ("error" in result) throw result.error;
     } catch (error) {
       throw new HouseholdError(error instanceof HouseholdError ? this.deps.redact(error.message).slice(0, 500) : `The ${label} account could not be removed`);
     } finally { controller.abort(); }
@@ -260,83 +355,13 @@ export class SourceAccounts {
 
   private now(): number { return this.deps.now?.() ?? Date.now(); }
 
-  /** By `<source>\n<workspace>\n<account>`, the next check of a just-added account whose workspace could not be confirmed. */
-  private readonly unconfirmed = new Map<string, ReturnType<typeof setTimeout>>();
-  private stopped = false;
-
-  /**
-   * Whether workspace `house` is in the config now, by its locked read: `present`, `removed` (confirmed), or `unknown`
-   * when no read could be had (each tried after its wait): never taken as gone.
-   */
-  private async confirmHouse(house: string): Promise<"present" | "removed" | "unknown"> {
-    const ask = this.deps.houseExists;
-    if (!ask) return "present";
-    for (const wait of this.deps.confirmMs?.reads ?? [0, 250, 1000]) {
-      if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
-      try { return (await ask(house)) ? "present" : "removed"; } catch { /* inconclusive: read again */ }
-    }
-    return "unknown";
-  }
-
-  /** Whether source `source`'s accounts in `house` are pending deletion (`pending`), not (`clear`), or can't be told (`unknown`). */
-  private pendingState(source: string, house: string): "pending" | "clear" | "unknown" {
-    const store = this.deps.houses;
-    if (!store) return "clear";
-    try { return !store.readable() ? "unknown" : store.list().some((row) => row.source === source && row.house === house && row.pending) ? "pending" : "clear"; } catch { return "unknown"; }
-  }
-
-  /** A just-added account of a workspace confirmed gone let go through its plugin, and the workspace's others with it (`follow`). */
-  private async letGo(source: string, house: string, account: string, signal: AbortSignal): Promise<void> {
-    const provider = this.provider(source);
-    const disconnect = provider?.contribution?.disconnect;
-    try { if (provider && typeof disconnect === "function") await provider.run("disconnect", () => disconnect(house, account, signal), this.deps.deadlineMs ?? CONNECTOR_DEADLINES_MS.disconnect); } catch { /* the workspace's record still has it deleted */ }
-    try { this.deps.houses?.markPending(source, house); } catch { /* hidden() reads it fail-closed */ }
-    this.checkpoint();
-    void this.follow();
-  }
-
-  /**
-   * A just-added account whose workspace could not be confirmed, checked again (doubling waits, at most five minutes):
-   * kept once the workspace is confirmed there; let go once it is confirmed gone; nothing done while it can't be told.
-   */
-  private recheckLater(source: string, house: string, account: string, attempt: number): void {
-    if (this.stopped) return;
-    const key = `${source}\n${house}\n${account}`;
-    const timing = this.deps.confirmMs ?? { reads: [0, 250, 1000], base: 5000, max: 300_000 };
-    clearTimeout(this.unconfirmed.get(key));
-    const timer = setTimeout(() => {
-      void (async () => {
-        if (this.stopped) return;
-        const verdict = await this.confirmHouse(house);
-        const pending = this.pendingState(source, house);
-        if (verdict === "removed" || pending === "pending") {
-          this.unconfirmed.delete(key);
-          await this.letGo(source, house, account, AbortSignal.timeout(this.deps.deadlineMs ?? CONNECTOR_DEADLINES_MS.disconnect));
-          this.deps.log(`credential source ${source}: workspace ${house} is gone: account ${account}, added as it went, was deleted`);
-        } else if (verdict === "present" && pending === "clear") {
-          this.unconfirmed.delete(key);
-          this.deps.log(`credential source ${source}: workspace ${house} is in the config: account ${account} is kept`);
-        } else this.recheckLater(source, house, account, attempt + 1);
-      })();
-    }, Math.min(timing.max, timing.base * 2 ** attempt));
-    timer.unref?.();
-    this.unconfirmed.set(key, timer);
-  }
-
-  /** Household stops: no check of an unconfirmed account runs any more. */
-  stop(): void {
-    this.stopped = true;
-    for (const timer of this.unconfirmed.values()) clearTimeout(timer);
-    this.unconfirmed.clear();
-  }
-
   private checkpoint(): void {
     try { this.deps.checkpoint?.(); } catch { /* the next checkpoint moves it; never the deletion's failure */ }
   }
 
   /**
-   * Whether source `source`'s accounts in `house` are an earlier workspace's of that name, still to be deleted (pending):
-   * never shown, added to or used then. Fail-closed: when the records can't be read, every workspace is.
+   * Whether source `source`'s accounts in `house` are a deleted workspace's, queued for deletion (pending): never shown,
+   * added to or used then. Fail-closed: when the records can't be read, every workspace is.
    */
   hidden(source: string, house: string): boolean {
     const store = this.deps.houses;
@@ -345,84 +370,84 @@ export class SourceAccounts {
   }
 
   /**
-   * The workspaces of the config as it is now (`houses`), told from where it is written or read, never a snapshot an
-   * older reload holds: a workspace a source has accounts in that is not among them has left, and is marked pending at
-   * once (hidden from a workspace of that name), then its accounts are deleted (`follow`). `readAt`: `readMark()` as the
-   * read that gave `houses` began (none: they are the config being written now): an account added in this run since then
-   * may be for a workspace made since, so it is judged at the next look, never by this one. A count kept in memory, not a
-   * time: a record's own time (another run's, a clock moved) never decides.
+   * Workspace `house` was deleted through Household (the deletion committed), within its turn: its instance bumped, so
+   * old work never lands on one made again under its name; each source it has accounts in marked pending first (hidden),
+   * then its accounts deleted through the plugin while it runs; left queued while it is off or the deletion fails, and
+   * deleted before its sources next count as on (`registered`) or at a later reload (`follow`). While queued, the name
+   * can get no account of that source, so the queue only ever holds the deleted workspace's.
    */
-  noteConfig(houses: readonly string[], readAt?: number): void {
-    const store = this.deps.houses;
-    if (!store) return;
-    let marked = false;
-    try {
-      if (!store.readable()) return;
-      for (const row of store.list()) {
-        // Added in this run after the read began (an in-process count, never a clock: a record's time may be anything).
-        const added = this.added.get(`${row.source}\n${row.house}`);
-        if (row.pending || houses.includes(row.house) || (readAt !== undefined && added !== undefined && added > readAt)) continue;
-        store.markPending(row.source, row.house);
-        marked = true;
-      }
-    } catch { return; }
-    if (marked) void this.follow();
-  }
-
-  /** The follows under way, one after another: two never delete the same workspace's accounts at once. */
-  private following: Promise<void> = Promise.resolve();
-  /** A count of accounts added in this run, and by `<source>\n<workspace>` the count when one was last added there. */
-  private addedCount = 0;
-  private readonly added = new Map<string, number>();
-
-  /** The count of accounts added so far in this run: what a read of the config that begins now is told (`noteConfig`'s `readAt`). */
-  readMark(): number { return this.addedCount; }
-
-  /** `work` after every deletion already under way (`follow`, `registered`): one after another. */
-  private chained(work: () => Promise<void>): Promise<void> {
-    const next = this.following.then(work);
-    this.following = next.catch(() => undefined);
-    return next;
-  }
-
-  /**
-   * The accounts of removed workspaces (pending) of every source running now deleted through its plugin. Decides
-   * nothing about which workspaces are gone (`noteConfig` does, from the config as written or read). Resolves once
-   * those it tried are done (a failure waits for the next one).
-   */
-  follow(): Promise<void> {
-    return this.chained(() => this.forgetPending());
-  }
-
-  private async forgetPending(): Promise<void> {
+  private async deleteNow(house: string, instance: number): Promise<void> {
+    if (this.instance(house) === instance) this.instances.set(house, instance + 1);
     const store = this.deps.houses;
     if (!store) return;
     let rows: ReturnType<SourceHouseStore["list"]>;
-    try { if (!store.readable()) return; rows = store.list().filter((row) => row.pending); } catch { return; }
-    const providers = this.providers();
-    for (const row of rows) {
-      const provider = providers.find((each) => each.id === row.source);
-      if (provider?.active && provider.contribution) await this.forgetHouse(provider, row.house);
+    try { if (!store.readable()) return; rows = store.list().filter((row) => row.house === house); } catch { return; }
+    const sources = new Set(rows.map((row) => row.source));
+    // A source running that lists accounts there without a record (made before records were kept): queued too.
+    for (const provider of this.providers()) if (!sources.has(provider.id) && (this.accountsOf(provider, house)?.length ?? 0) > 0) { store.seen(provider.id, house, this.now()); sources.add(provider.id); }
+    for (const source of sources) store.markPending(source, house);
+    for (const source of sources) {
+      const provider = this.provider(source);
+      if (provider?.active && provider.contribution) await this.forgetHouse(provider, house);
+    }
+  }
+
+  /** The workspaces of the config as read now: the records of sources' accounts in a workspace not among them (orphans). */
+  orphans(houses: readonly string[]): OrphanedSourceAccounts[] {
+    const store = this.deps.houses;
+    if (!store) return [];
+    let rows: ReturnType<SourceHouseStore["list"]>;
+    try { if (!store.readable()) return []; rows = store.list().filter((row) => !row.pending && !houses.includes(row.house)); } catch { return []; }
+    return rows.flatMap((row) => {
+      const provider = this.provider(row.source);
+      const listed = provider ? this.accountsOf(provider, row.house) : undefined;
+      if (listed && listed.length === 0) return [];
+      return [{ source: row.source, label: provider?.label ?? row.source, house: row.house, ...(listed ? { accounts: listed.map((each) => each.id) } : {}) }];
+    });
+  }
+
+  /**
+   * The accounts of workspace `house`, which left household.yaml by hand (`houses`: the config as read now), deleted on
+   * the owner's word: as a deletion through Household would (queued while a plugin is off). Refused for a workspace the
+   * config has. How many sources it had accounts of.
+   */
+  prune(house: string, houses: readonly string[]): Promise<number> {
+    return this.exclusive(house, async (locked) => {
+      if (houses.includes(house)) throw new HouseholdError(`workspace ${house} is in the config: remove its accounts one by one, or delete the workspace`);
+      const before = this.orphans(houses).filter((each) => each.house === house).length;
+      await locked.deleteWorkspace();
+      this.deps.log(`credential source accounts of workspace ${house} (no longer in the config) pruned on the owner's word`);
+      return before;
+    });
+  }
+
+  /** The deletions queued (pending) of every source running now, each in its workspace's turn: a retry, deciding nothing. */
+  async follow(): Promise<void> {
+    for (const row of this.pendingRows()) {
+      const provider = this.provider(row.source);
+      if (provider?.active && provider.contribution) await this.exclusive(row.house, async () => { if (this.pendingRows().some((each) => each.source === row.source && each.house === row.house)) await this.forgetHouse(provider, row.house); });
     }
   }
 
   /**
-   * Plugin `plugin`'s sources are being turned on (before they count as on): the accounts of removed workspaces they
-   * still have are deleted first. A failure is said and waits for the next reload (they stay hidden).
+   * Plugin `plugin`'s sources are being turned on (before they count as on): the accounts queued for deletion are
+   * deleted first, each in its workspace's turn. A failure is said and waits for the next reload (they stay hidden).
    */
-  registered(plugin: string): Promise<void> {
-    return this.chained(async () => {
-      const store = this.deps.houses;
-      if (!store) return;
-      let rows: ReturnType<SourceHouseStore["list"]>;
-      try { if (!store.readable()) return; rows = store.list().filter((row) => row.pending); } catch { return; }
-      for (const provider of this.providers().filter((each) => each.plugin === plugin && each.contribution)) {
-        for (const row of rows.filter((each) => each.source === provider.id)) await this.forgetHouse(provider, row.house);
+  async registered(plugin: string): Promise<void> {
+    for (const provider of this.providers().filter((each) => each.plugin === plugin && each.contribution)) {
+      for (const row of this.pendingRows().filter((each) => each.source === provider.id)) {
+        await this.exclusive(row.house, async () => { if (this.pendingRows().some((each) => each.source === row.source && each.house === row.house)) await this.forgetHouse(provider, row.house); });
       }
-    });
+    }
   }
 
-  /** Every account of `provider` in removed workspace `house` deleted through its plugin, then its record; said either way. */
+  private pendingRows(): ReturnType<SourceHouseStore["list"]> {
+    const store = this.deps.houses;
+    if (!store) return [];
+    try { return store.readable() ? store.list().filter((row) => row.pending) : []; } catch { return []; }
+  }
+
+  /** Every account of `provider` in deleted workspace `house` deleted through its plugin, then its record; said either way. */
   private async forgetHouse(provider: SourceProvider, house: string): Promise<void> {
     const contribution = provider.contribution!;
     const label = provider.label;
@@ -437,15 +462,18 @@ export class SourceAccounts {
         if (typeof disconnect !== "function") throw new HouseholdError(`plugin ${provider.pluginLabel} can't remove its accounts`);
         for (const id of ids) {
           const controller = new AbortController();
-          try { await provider.run("disconnect", () => disconnect(house, id, controller.signal), this.deps.deadlineMs ?? CONNECTOR_DEADLINES_MS.disconnect); } finally { controller.abort(); }
+          try {
+            const result = await this.callPlugin(provider, "disconnect", () => disconnect(house, id, controller.signal), this.deps.deadlineMs ?? CONNECTOR_DEADLINES_MS.disconnect);
+            if ("error" in result) throw result.error;
+          } finally { controller.abort(); }
         }
         if (listed().length) throw new HouseholdError(`plugin ${provider.pluginLabel} still lists them`);
       }
       this.deps.houses?.delete(provider.id, house);
       if (ids.length) this.checkpoint();
-      if (ids.length) this.deps.log(`credential source ${label}: the accounts of removed workspace ${house} were deleted`);
+      if (ids.length) this.deps.log(`credential source ${label}: the accounts of deleted workspace ${house} were deleted`);
     } catch (error) {
-      this.deps.log(`credential source ${label}: the accounts of removed workspace ${house} could not be deleted (${error instanceof HouseholdError ? this.deps.redact(error.message).slice(0, 300) : "an error"}): tried again at the next reload; a workspace of that name never sees them meanwhile`);
+      this.deps.log(`credential source ${label}: the accounts of deleted workspace ${house} could not be deleted (${error instanceof HouseholdError ? this.deps.redact(error.message).slice(0, 300) : "an error"}): tried again at the next reload; a workspace of that name gets none of them, and no new one of ${label}, meanwhile`);
     }
   }
 

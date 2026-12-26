@@ -496,13 +496,10 @@ async function main(argv: string[]): Promise<void> {
     return;
   }
   if (command === "secret" && args[0] === "source" && await runSecretSources(paths, args.slice(1))) return;
-  // A variable a harness sets itself, or under a prefix one keeps: refused in the words bots get, naming the harness.
-  if (command === "secret" && (args[0] === "add" || args[0] === "set") && values.env) {
-    const words = harnessVariableWords(await facts(), values.env.trim());
-    if (words) throw new HouseholdError(`${words}: choose another variable`);
-  }
   if (command === "secret" && args[0] === "add" && args.length === 3 && values.host && values.env) {
-    await config.addSecret(args[1]!, args[2]!, { value: await keyValue(values.value), hosts: listOf(values.host)!, env: values.env, header: values.header, note: values.note });
+    // A variable a harness sets itself, or under a prefix one keeps: refused in the words bots get, naming the harness.
+    const harnesses = await facts();
+    await config.addSecret(args[1]!, args[2]!, { value: await keyValue(values.value), hosts: listOf(values.host)!, env: values.env, header: values.header, note: values.note }, { variableProblem: (env) => harnessVariableWords(harnesses, env) });
     say(`secret '${args[1]}/${args[2]}' added: bots get a placeholder in ${values.env} from their next VM`);
     return notifyDaemon(paths);
   }
@@ -519,7 +516,8 @@ async function main(argv: string[]): Promise<void> {
       if (!value) throw new HouseholdError("nothing to change: no option given and no value on stdin; nothing saved");
     }
     // A host added takes the value again (--value), or the owner's word that the saved one goes there too (--keep-value).
-    await config.updateSecret(args[1]!, args[2]!, { value, hosts: listOf(values.host), env: values.env, header: blank(values.header), note: blank(values.note) }, values["keep-value"] ? { keptFor: "command line" } : {});
+    const harnesses = await facts();
+    await config.updateSecret(args[1]!, args[2]!, { value, hosts: listOf(values.host), env: values.env, header: blank(values.header), note: blank(values.note) }, { ...(values["keep-value"] ? { keptFor: "command line" as const } : {}), variableProblem: (env) => harnessVariableWords(harnesses, env) });
     say(`secret '${args[1]}/${args[2]}' changed`);
     return notifyDaemon(paths);
   }

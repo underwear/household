@@ -83,6 +83,10 @@ test("house secret add --from: refused while its plugin is off (and how to turn 
   for (const name of ["gh", "gh2", "gh3"]) expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/secrets/${name}`))!.status).toBe(200);
   await runSecretSources(f.paths, ["rm", FIXTURE.house, "github-app", INSTALLATION]);
   expect(said.at(-1)).toBe(`account ${INSTALLATION} of github-app removed from workspace '${FIXTURE.house}': what it kept for it is deleted`);
+  // A workspace no longer in the config: pruned on the owner's word (none left here); one the config has: refused.
+  await runSecretSources(f.paths, ["prune", "gone-by-hand"]);
+  expect(said.at(-1)).toBe("workspace 'gone-by-hand' had no source accounts left");
+  await expect(runSecretSources(f.paths, ["prune", FIXTURE.house])).rejects.toThrow(`workspace ${FIXTURE.house} is in the config`);
   // Nothing the CLI said or was answered carries the key.
   for (const part of keyParts(pem)) {
     expect([...said, ...lines].join("\n")).not.toContain(part);

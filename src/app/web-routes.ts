@@ -99,7 +99,7 @@ export interface WebRoutesDeps {
    * The accounts of plugins' credential sources (app/source-accounts.ts): listed, added by a source's form, removed;
    * what a secret added from one may go to; where each secret from one gets its value. None: no source is offered.
    */
-  sources?: Pick<SourceAccounts, "summaries" | "connect" | "remove" | "check" | "hostsOf" | "usersOf" | "secretSource">;
+  sources?: Pick<SourceAccounts, "summaries" | "connect" | "remove" | "check" | "hostsOf" | "usersOf" | "secretSource" | "exclusive" | "orphans" | "prune">;
   /** Every kind of connector and its accounts in a workspace, in the same words (the CLI's list, the admin's). */
   connectorSummaries?: (house: string) => ConnectorSummary[];
   scoutRoutes?: (request:Request)=>Promise<Response|undefined>;
@@ -571,13 +571,10 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   };
 
   /**
-   * A secret's variable one a harness sets itself, or under a prefix one keeps: refused in the words bots get (naming the
-   * harness), before the config's own check says only that it is reserved.
+   * A secret's variable one a harness sets itself, or under a prefix one keeps, in the words bots get (naming the
+   * harness): the config store asks it under its lock, only for a variable an edit brings.
    */
-  const harnessVariable = (env: string | undefined) => {
-    const words = env?.trim() ? harnessVariableWords(deps.agents, env.trim()) : undefined;
-    if (words) throw new HouseholdError(`${words}: choose another variable`);
-  };
+  const variableProblem = (env: string) => harnessVariableWords(deps.agents, env);
 
   /** After a write to the secrets: the reload, and the secrets as written (never their values in the log). */
   const secretsWritten = async (household: Household, houseName: string, what: string, status = 200, extra: Record<string, unknown> = {}): Promise<Response> => {
@@ -1058,33 +1055,46 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     ["POST", /^\/api\/houses\/([^/]+)\/secrets$/, async ({ request, params: [houseName] }) => {
       const { name, from, ...fields } = await bodyOf(request, newSecretBody);
-      harnessVariable(fields.env);
-      if (!from) return secretsWritten(await config.addSecret(houseName!, name, fields), houseName!, `${houseName}/${name} added`, 201);
+      if (!from) return secretsWritten(await config.addSecret(houseName!, name, fields, { variableProblem }), houseName!, `${houseName}/${name} added`, 201);
       // From a source's account: one it has in this very workspace, checked now (and at every reload); its hosts the
-      // source's unless the owner names some (a value goes only to those both name).
+      // source's unless the owner names some (a value goes only to those both name). In the workspace's turn: an account
+      // removed meanwhile is not there to name, and one removed after waits for this secret (then refuses).
       if (!deps.sources) throw new HouseholdError("this Household runs no credential sources");
+      const sources = deps.sources;
       if (!(await config.load()).houses.some(house => house.name === houseName)) throw new NotFoundError(`unknown workspace '${houseName}'`);
-      if (from.account !== undefined) {
-        const { hosts } = deps.sources.check(from.source, houseName!, from.account);
-        const added = await config.addSecret(houseName!, name, { ...fields, hosts: fields.hosts?.length ? fields.hosts : [...hosts] }, { from: { source: from.source, account: from.account } });
-        return secretsWritten(added, houseName!, `${houseName}/${name} added from credential source ${from.source}`, 201);
-      }
-      // A new account by the source's form, and the secret from it, as one: the secret checked whole first, as it would
-      // be saved (its name free, its variable, header and hosts), so a secret that can't be saved never changes an
-      // installation in use; only then the account.
-      const { hosts, label } = deps.sources.hostsOf(from.source);
-      const secret = { ...fields, hosts: fields.hosts?.length ? fields.hosts : [...hosts] };
-      await config.addSecret(houseName!, name, secret, { from: { source: from.source, account: "unsaved" }, dryRun: true });
-      const made = await deps.sources.connect(from.source, houseName!, { flow: "form", fields: from.fields });
-      let added: Household;
-      try {
-        added = await config.addSecret(houseName!, name, secret, { from: { source: from.source, account: made.account } });
-      } catch (error) {
-        // The account is in (added, or an installation's replaced): said first, with how to add only the secret.
-        const why = error instanceof Error ? error.message : "it could not be saved";
-        throw new HouseholdError(`${label} account ${made.account} (${made.label}) was added or changed, but secret ${name} was not saved: ${why}. Add only the secret now, from that account: house secret add ${houseName} ${name} --from ${from.source} --account ${made.account} (or Secrets → Add from ${label}, choosing it)`);
-      }
-      return secretsWritten(added, houseName!, `${houseName}/${name} added from credential source ${from.source}, account ${made.account}`, 201, { account: made });
+      return sources.exclusive(houseName!, async (locked) => {
+        if (from.account !== undefined) {
+          const { hosts } = locked.check(from.source, from.account);
+          const added = await config.addSecret(houseName!, name, { ...fields, hosts: fields.hosts?.length ? fields.hosts : [...hosts] }, { from: { source: from.source, account: from.account }, variableProblem });
+          return secretsWritten(added, houseName!, `${houseName}/${name} added from credential source ${from.source}`, 201);
+        }
+        // A new account by the source's form, and the secret from it, as one: the secret checked whole first, as it would
+        // be saved (its name free, its variable, header and hosts), so a secret that can't be saved never changes an
+        // installation in use; only then the account.
+        const { hosts, label } = sources.hostsOf(from.source);
+        const secret = { ...fields, hosts: fields.hosts?.length ? fields.hosts : [...hosts] };
+        await config.addSecret(houseName!, name, secret, { from: { source: from.source, account: "unsaved" }, dryRun: true, variableProblem });
+        const made = await locked.connect(from.source, { flow: "form", fields: from.fields });
+        try {
+          const added = await config.addSecret(houseName!, name, secret, { from: { source: from.source, account: made.account }, variableProblem });
+          return await secretsWritten(added, houseName!, `${houseName}/${name} added from credential source ${from.source}, account ${made.account}`, 201, { account: made });
+        } catch (error) {
+          // The account is in (added, or an installation's replaced): said first, with how to add only the secret, and
+          // the account as data, so the admin retries from it (no second mint).
+          const why = error instanceof Error ? error.message : "it could not be saved";
+          const command = [`house secret add ${houseName} ${name} --from ${from.source} --account ${made.account}`, `--env ${fields.env ?? "VAR"}`, ...(fields.hosts?.length ? [`--hosts ${fields.hosts.join(",")}`] : []), ...(fields.header ? [`--header ${fields.header}`] : [])].join(" ");
+          return json({ error: `${label} account ${made.account} (${made.label}) was added or changed, but secret ${name} was not saved: ${why}. Add only the secret now, from that account: ${command} (or Secrets → Add from ${label}, choosing it)`, account: made }, 409);
+        }
+      });
+    }],
+    // The accounts of sources in workspaces that left household.yaml by hand (kept: no config read deletes them), and
+    // their pruning on the owner's word.
+    ["GET", /^\/api\/sources\/orphans$/, async () => json(deps.sources?.orphans((await config.load()).houses.map(house => house.name)) ?? [])],
+    ["DELETE", /^\/api\/sources\/orphans\/([^/]+)$/, async ({ params: [houseName] }) => {
+      if (!deps.sources) throw new HouseholdError("this Household runs no credential sources");
+      const pruned = await deps.sources.prune(houseName!, (await config.load()).houses.map(house => house.name));
+      events.info(`web: the source accounts of workspace ${houseName} (not in the config) pruned`);
+      return json({ pruned });
     }],
     ["GET", /^\/api\/houses\/([^/]+)\/sources$/, async ({ params: [houseName] }) => {
       const house = (await config.load()).houses.find(each => each.name === houseName);
@@ -1102,17 +1112,20 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     ["DELETE", /^\/api\/houses\/([^/]+)\/sources\/([a-z0-9-]{1,40})\/accounts\/([^/]+)$/, async ({ params: [houseName, source, account] }) => {
       if (!deps.sources) throw new HouseholdError("this Household runs no credential sources");
-      const house = (await config.load()).houses.find(each => each.name === houseName);
-      if (!house) throw new NotFoundError(`unknown workspace '${houseName}'`);
-      await deps.sources.remove(source!, houseName!, account!, deps.sources.usersOf(house.secrets ?? [], source!, account!));
+      const sources = deps.sources;
+      // In the workspace's turn: the secrets that name it read within it, so a secret saved meanwhile is counted.
+      await sources.exclusive(houseName!, async (locked) => {
+        const house = (await config.load()).houses.find(each => each.name === houseName);
+        if (!house) throw new NotFoundError(`unknown workspace '${houseName}'`);
+        await locked.remove(source!, account!, sources.usersOf(house.secrets ?? [], source!, account!));
+      });
       events.info(`web: ${source} account ${account} removed from workspace ${houseName}`);
       return json({ removed: true });
     }],
     ["PATCH", /^\/api\/houses\/([^/]+)\/secrets\/([^/]+)$/, async ({ request, params: [houseName, name] }) => {
       // Write-only: a value kept (none given) goes only where it went; the config's update refuses a host added without it.
       const fields = await bodyOf(request, secretBody);
-      harnessVariable(fields.env);
-      return secretsWritten(await config.updateSecret(houseName!, name!, fields), houseName!, `${houseName}/${name} changed`);
+      return secretsWritten(await config.updateSecret(houseName!, name!, fields, { variableProblem }), houseName!, `${houseName}/${name} changed`);
     }],
     ["DELETE", /^\/api\/houses\/([^/]+)\/secrets\/([^/]+)$/, async ({ params: [houseName, name] }) => secretsWritten(await config.removeSecret(houseName!, name!), houseName!, `${houseName}/${name} removed`)],
     ["POST", /^\/api\/houses$/, async ({ request }) => {
@@ -1125,7 +1138,13 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     ["DELETE", /^\/api\/houses\/([^/]+)$/, async ({ request, params: [name] }) => {
       const files = filesChoice(request, "workspace");
-      return removed(() => removeWorkspace({ config, ...deps.removal }, name!, files), name!, `deleted (its bots' files ${files === "keep" ? "archived" : "deleted"})`);
+      // In the workspace's turn for its sources' accounts: once the deletion is committed, its accounts are deleted (or
+      // queued while their plugin is off), and no add or removal under way for it lands on one made again under its name.
+      const sources = deps.sources;
+      const removal = () => (sources
+        ? sources.exclusive(name!, async (locked) => { const done = await removeWorkspace({ config, ...deps.removal }, name!, files); await locked.deleteWorkspace(); return done; })
+        : removeWorkspace({ config, ...deps.removal }, name!, files));
+      return removed(removal, name!, `deleted (its bots' files ${files === "keep" ? "archived" : "deleted"})`);
     }],
     // The VMs of this Household kept, stopped, since their bots left the config by hand, and what is left of those being
     // deleted: each to delete (the route below) or put back.

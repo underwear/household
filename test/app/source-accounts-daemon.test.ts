@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SourceSummary } from "../../src/core/secret-sources";
 import type { SecretView } from "../../src/app/web-views";
@@ -94,5 +94,57 @@ test("the API: a secret's variable under a harness's prefix is refused in the wo
     expect((await f.api("POST", `/api/houses/${FIXTURE.house}/secrets`, { name: "z", value: "ghp_x-0123456789", hosts: ["api.example.com"], env: "Z_TOKEN" }))!.status).toBe(201);
     const changed = (await f.api("PATCH", `/api/houses/${FIXTURE.house}/secrets/z`, { env: "CLAUDE_Z" }))!;
     expect([changed.status, JSON.stringify(changed.body)]).toEqual([400, expect.stringContaining("which harness")]);
+  } finally { await daemon.stop(); }
+}, 60_000);
+
+test("the API: an account's removal and a secret from it run one after another, in either order: a saved secret is counted, a removed account is not there to name", async () => {
+  const service = new VaultService();
+  const f = await householdFixture();
+  const daemon = await f.start({ plugins: { bundled: [vaultBundled(service)] } });
+  const at = `/api/houses/${FIXTURE.house}`;
+  try {
+    // The secret first (its account added in the same request, held in the plugin); the removal asked meanwhile waits,
+    // then finds the secret and refuses.
+    let release!: () => void;
+    service.hold = new Promise<void>((resolve) => { release = resolve; });
+    const adding = f.api("POST", `${at}/secrets`, { name: "gh", from: { source: "vault", fields: { name: "acct-3", secret: KEY } }, env: "GH_TOKEN" });
+    await waitFor(() => service.submitted.length === 1, 10_000);
+    const removing = f.api("DELETE", `${at}/sources/vault/accounts/acct-3`);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    release();
+    service.hold = undefined;
+    expect((await adding)!.status).toBe(201);
+    const refused = (await removing)!;
+    expect([refused.status, JSON.stringify(refused.body)]).toEqual([400, expect.stringContaining("Vault account acct-3 is used by secret gh")]);
+    expect(service.accounts.get(FIXTURE.house)).toContain("acct-3");
+    // The removal first (its disconnect held); the secret asked meanwhile waits, then finds no account and refuses.
+    let letGo!: () => void;
+    service.disconnectHold = new Promise<void>((resolve) => { letGo = resolve; });
+    const removing2 = f.api("DELETE", `${at}/sources/vault/accounts/acct-2`);
+    await waitFor(() => service.disconnects.includes(`${FIXTURE.house}/acct-2`), 10_000);
+    const naming = f.api("POST", `${at}/secrets`, { name: "gh2", from: { source: "vault", account: "acct-2" }, env: "GH2_TOKEN" });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    letGo();
+    service.disconnectHold = undefined;
+    expect((await removing2)!.status).toBe(200);
+    const late = (await naming)!;
+    expect([late.status, JSON.stringify(late.body)]).toEqual([400, expect.stringContaining("no Vault account acct-2 in workspace work")]);
+    expect(((await f.api("GET", `${at}/secrets`))!.body as SecretView[]).map((each) => each.name)).not.toContain("gh2");
+  } finally { await daemon.stop(); }
+}, 60_000);
+
+test("the API: a secret saved long ago on a variable a harness sets can still be edited and rotated; only an edit that brings such a variable is refused, naming the harness", async () => {
+  const f = await householdFixture();
+  const daemon = await f.start({ plugins: { bundled: [] } });
+  try {
+    // As household.yaml has it from before the rule (written by hand).
+    const text = readFileSync(f.paths.configFile, "utf8").replace(/\n  work:\n/, "\n  work:\n    secrets:\n      telemetry: {value: ghp_old-value-0123456789, hosts: [api.example.com], env: DISABLE_TELEMETRY}\n");
+    writeFileSync(f.paths.configFile, text);
+    await f.reload();
+    const at = `/api/houses/${FIXTURE.house}/secrets/telemetry`;
+    expect((await f.api("PATCH", at, { note: "kept", env: "DISABLE_TELEMETRY" }))!.status).toBe(200);
+    expect((await f.api("PATCH", at, { value: "ghp_new-value-0123456789", env: "DISABLE_TELEMETRY" }))!.status).toBe(200);
+    const moved = (await f.api("PATCH", at, { env: "CLAUDE_TELEMETRY" }))!;
+    expect([moved.status, JSON.stringify(moved.body)]).toEqual([400, expect.stringContaining("which harness")]);
   } finally { await daemon.stop(); }
 }, 60_000);

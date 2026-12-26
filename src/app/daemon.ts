@@ -126,7 +126,7 @@ import { ChatWatches } from "./chat-watches";
 import { BotReservations, followWrittenConfig, WrittenBots } from "./bot-reservations";
 import { SubscriptionKeys } from "./subscription-keys";
 import { SourceValues } from "./source-values";
-import { SourceAccounts } from "./source-accounts";
+import { orphanLines, SourceAccounts } from "./source-accounts";
 import type { SourceHouseStore } from "../infra/source-house-store";
 import { coalesced } from "./coalesced";
 import { configKeys, forgetSignin, keepersOf, signinFlows, signinInfo, startCredentialSources, UTILITY_SUBJECT, utilitySubject } from "./credential-sources";
@@ -451,6 +451,11 @@ export interface StatusReport {
   destinations?: string[];
   /** What the last reload found wrong with the workspace secrets plugins' credential sources keep, one line each (`house doctor`). */
   sourceSecrets?: string[];
+  /**
+   * Accounts of plugins' credential sources in workspaces that left household.yaml by hand, one line each: kept (no
+   * config read deletes an account), pruned on the owner's word (`house secret source prune`).
+   */
+  orphanedSourceAccounts?: string[];
   /** The hosts `HOUSEHOLD_OUTBOUND_ORIGINS` sends to local test servers (plugins' `ctx.net`): doctor and status warn while there are any. */
   outboundOverrides?: string[];
   /** Workspace secrets' and capability keys' variables a harness sets itself, one line each (`variableClashWarning`). */
@@ -1096,9 +1101,7 @@ export async function startDaemon(deps: DaemonDeps) {
    * it are told in order): `WrittenBots` set from it, and a reader for a while of such a bot stopped at once. For what
    * the daemon's own store did not write (the CLI's in-process edits, a hand edit), at every reload request.
    */
-  const refreshWritten = (readAt = sourceAccounts.readMark()) => config.withCurrent((household) => {
-    // The workspaces as written now (a hand edit, the CLI's in-process one): one that left marks its sources' accounts gone.
-    sourceAccounts.noteConfig(household.houses.map(({ name }) => name), readAt);
+  const refreshWritten = () => config.withCurrent((household) => {
     writtenBots.set(household.houses);
     for (const bot of writtenBots.bots()) reservations.stopShort(bot, "a channel or inbox of this bot is in the config now");
   }).catch(() => undefined); // a config that cannot be read: the reload says so
@@ -1304,6 +1307,7 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(() => { const count = deps.strayErrors?.() ?? 0; return count ? { strayErrors: count } : {}; })(),
       ...(() => { const lines = connectorRecordLines(connectorBindings, (provider) => allConnectors().find((each) => each.provider === provider)?.label ?? provider); return lines.problem || lines.warnings.length || lines.notes.length ? { connectorRecords: lines } : {}; })(),
       ...(() => { const lines = sourceValues.warnings(); return lines.length ? { sourceSecrets: lines } : {}; })(),
+      ...(() => { const lines = orphanLines(sourceAccounts.orphans((appliedHousehold?.houses ?? []).map(({ name }) => name))); return lines.length ? { orphanedSourceAccounts: lines } : {}; })(),
       ...(deps.outbound?.origins?.size ? { outboundOverrides: [...deps.outbound.origins.keys()].map((key) => key.replace(/:443$/, "")) } : {}),
       // Secrets' and keys' variables a harness sets itself: launched as ever (the harness's value wins), said here.
       ...(() => { const lines = [...harnessVariableClashes(agents, appliedHousehold?.houses ?? []).map(variableClashWarning), ...reservedVariableClashes(agents, appliedHousehold?.houses ?? []).map(reservedVariableWarning)]; return lines.length ? { variableClashes: lines } : {}; })(),
@@ -1472,11 +1476,9 @@ export async function startDaemon(deps: DaemonDeps) {
     log: (line) => events.info(line),
     ...(records.sourceHouses ? { houses: records.sourceHouses } : {}),
     ...(records.checkpoint ? { checkpoint: () => records.checkpoint?.() } : {}),
+    // Asked only to refuse an add to a workspace not in the config: never to delete anything.
     houseExists: (house) => config.withCurrent((household) => household.houses.some(({ name }) => name === house)),
   });
-  // Every config this daemon's store writes, as it is written: a workspace that left marks its sources' accounts gone at
-  // once, so one made again under its name before any reload never sees them.
-  config.onWrite((household) => sourceAccounts.noteConfig(household.houses.map(({ name }) => name)));
   pluginRedact = (text) => plugins.redactMarked(text);
   events.redactWith((text) => pluginRedact(text));
   // The workspace switches there are: Household's own, and those of the plugins on (`provides.switch`), at once.
@@ -1808,9 +1810,8 @@ export async function startDaemon(deps: DaemonDeps) {
     // connector meanwhile all the same (`revocations`).
     for (const connector of connectors) connector.setHouses(live);
     pluginConnectors?.setHouses(live);
-    // A removed workspace's accounts of plugins' credential sources (a GitHub App's keys) are deleted through their
-    // plugin: those already marked gone, by the config as written or read (`noteConfig`), never by this reload's
-    // snapshot, which a write made since it was read may have passed.
+    // The accounts of workspaces deleted through Household whose deletion is still queued (their plugin failed to, or was
+    // off) tried again. Nothing here decides a workspace is gone: no config read ever deletes an account.
     void sourceAccounts.follow().catch(() => undefined);
     // The tool providers that failed asked again: a connector made or working again since offers its tools at once.
     agentHandle?.retry();
@@ -2507,11 +2508,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // before that name was put back, so the name gets a new VM (`heldForDeletion`). The config is read here, in the job.
       const before = new Set(deletions.active().map((intent) => intent.id));
       readCount++;
-      const readAt = sourceAccounts.readMark();
       let { household: written, digest } = await config.loadWithDigest();
-      // The workspaces as read now: one gone since the last look marks its sources' accounts gone (an account added
-      // since the read began is judged at the next look).
-      sourceAccounts.noteConfig(written.houses.map(({ name }) => name), readAt);
       lastRead = written;
       seeConfig(written);
       // What this build keeps as written and does not use (an owner on a platform it does not have, a key of a provider
@@ -3369,7 +3366,7 @@ export async function startDaemon(deps: DaemonDeps) {
     await volumeRequests.stop();
     await previews.stop();
     subscriptionKeys.stop();
-    sourceValues.stop(); sourceAccounts.stop();
+    sourceValues.stop();
     stopLapses();
     await stopSignins();
     await network.stop();
@@ -3525,7 +3522,7 @@ export async function startDaemon(deps: DaemonDeps) {
       sourceSignins.stopAll();
       await plugins.stopAll(); // each plugin's disable protocol: its servers and timers closed
       subscriptionKeys.stop();
-      sourceValues.stop(); sourceAccounts.stop();
+      sourceValues.stop();
       stopLapses();
       await stopSignins();
       await chat.stop();

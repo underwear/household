@@ -285,6 +285,9 @@ test("write-only credentials: every route of the web API, every method, answers 
   await scan("GET", `${W}/secrets`, undefined, 200);
   await scan("DELETE", `${W}/secrets/vaulted`, undefined, 200);
   await scan("DELETE", `${W}/sources/vault/accounts/acct-3`, undefined, 200);
+  // Accounts of a workspace no longer in the config (none here), and their pruning.
+  await scan("GET", "/api/sources/orphans", undefined, 200);
+  await scan("DELETE", "/api/sources/orphans/gone-by-hand", undefined, 200);
 
   // Channels of every kind with a token: an endpoint, a Slack DM; changed with their tokens left out.
   await scan("POST", `${W}/channels`, { kind: "http-endpoint", chat: "homepod", token: ENDPOINT, port: "8790", bindAddress: "127.0.0.1", authHeader: "Authorization", replyText: "Got it.", waitSeconds: "20", pets: [], owner: true }, 201);

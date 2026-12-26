@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { SourceSummary } from "./api";
 import { FlowField } from "./components/connect-flow";
-import { SourceAccountsSection, SourceLine, SourceSecretDialog } from "./components/source-secrets";
+import { committedAccount, SourceAccountsSection, SourceLine, SourceSecretDialog } from "./components/source-secrets";
+import { ApiError } from "./api";
 
 /*
  * Secrets → Add from <source> (G2): a secret whose value a plugin's credential source gives, from an account the
@@ -59,4 +60,10 @@ test("a secret from a source says where its value comes from, or why it gets non
 test("a connect form's multiline field is a text area; a secret one is masked and never filled from what a connection says", () => {
   expect(renderToStaticMarkup(<FlowField field={FIELDS[1]!} value="" onChange={() => {}} />)).toMatch(/<textarea[^>]*masked/);
   expect(renderToStaticMarkup(<FlowField field={{ key: "notes", label: "Notes", type: "string", multiline: true }} value="a" onChange={() => {}} />)).toMatch(/<textarea[^>]*class="control"[^>]*>a<\/textarea>/);
+});
+
+test("an add whose account went in but whose secret did not: the account is read from the answer, so the retry adds only the secret", () => {
+  expect(committedAccount(new ApiError("added, not saved", 409, { error: "added, not saved", account: { account: "2000002", label: "acme" } }))).toBe("2000002");
+  expect(committedAccount(new ApiError("refused", 400, { error: "refused" }))).toBeUndefined();
+  expect(committedAccount(new Error("other"))).toBeUndefined();
 });
