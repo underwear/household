@@ -60,7 +60,9 @@ web (own package) ──► /api of the daemon; types from src/
   and no heap limit is set on the shared connection; core never writes a table a plugin owns, or a trigger the plugin
   hangs on it would run unjudged inside core's statement. The one place it does is `LegacyGrant.botRows`: it deletes a
   deleted bot's rows of tables an older Household reads by name (scheduled tasks'). No trigger may hang on those: the
-  guard refuses `CREATE TRIGGER … ON` them, and a plugin whose database holds one fails as it comes on. The guard is for
+  guard refuses `CREATE TRIGGER … ON` them, a plugin whose database holds one fails as it comes on, and the deletion
+  itself refuses (in the records' transaction, nothing deleted, left pending) while one is there. Catalog names are
+  matched as SQLite resolves them, case-insensitively. The guard is for
   a trusted plugin's honest mistakes.
   A plugin's own outbound traffic is `ctx.net.fetch` and `ctx.net.socket` (grant `outbound`, `app/plugin-net.ts`):
   only to `household.outbound.hosts` (canonical, `core/outbound.ts`; a wildcard never over a public suffix, by
@@ -1221,7 +1223,8 @@ turned on, before it counts as on; each deletion followed by a WAL checkpoint), 
   What the agents do with a scheduled turn while no one listens for its origin (its plugin off, failed, not on yet) is
   kept, bounded and cut as a `TurnEvent` carries it, in plugin-host's `turn_events_kept` (and, while some wait to be
   told, new ones behind them), each told and taken out in one transaction (a listener that throws stops the replay,
-  that event and the rest kept), and told to the plugin as it
+  that event and the rest kept, and fails the activation, its origin held, so nothing waits behind them while it runs),
+  and told to the plugin as it
   comes on, after its drain and before its `turns.afterDrain` (`ScheduledTurns.replay`).
   `ctx.household.timezone()` and `onTimezone` (no grant) give the applied zone, told once per change
   (`PluginHost.timezoneChanged` at each reload).

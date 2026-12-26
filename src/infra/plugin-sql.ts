@@ -881,7 +881,8 @@ export class SqlitePluginStorage implements PluginStorage {
   countIn(table: string, column: string, values: readonly string[]): number {
     const plain = /^[a-z_][a-z0-9_]*$/;
     if (!plain.test(table) || !plain.test(column) || values.length === 0) return 0;
-    if (this.db.query<{ one: number }, [string]>("SELECT 1 AS one FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) === null) return 0;
+    // Matched as SQLite resolves names: ASCII case-insensitively (the catalog keeps the declared spelling, M12).
+    if (this.db.query<{ one: number }, [string]>("SELECT 1 AS one FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE").get(table) === null) return 0;
     return this.db.query<{ n: number }, string[]>(`SELECT count(*) AS n FROM ${table} WHERE ${column} IN (${values.map(() => "?").join(",")})`).get(...values)!.n;
   }
 

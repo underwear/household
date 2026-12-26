@@ -25,8 +25,13 @@ export interface LegacyBotRows {
 const IDENTIFIER = /^[a-z_][a-z0-9_]*$/;
 const plain = (name: unknown): name is string => typeof name === "string" && IDENTIFIER.test(name);
 
-/** The tables there are now. */
-const tablesOf = (db: Database) => new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name));
+/**
+ * The tables there are now, by name in lower case: SQLite matches names case-insensitively (ASCII), while its catalog
+ * keeps each as it was declared (`CRON_JOBS`), so every lookup here compares lower case (P5.4 re-review, M12).
+ */
+const tablesOf = (db: Database) => new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name.toLowerCase()));
+/** Whether `tables` (lower case) holds `name`, as SQLite resolves it (a registry's names are lower case: `plain`). */
+const has = (tables: ReadonlySet<string>, name: string) => tables.has(name);
 
 /**
  * `rows` whose own table is there, its names plain identifiers (they are put in SQL text): what is counted, whatever
@@ -35,7 +40,7 @@ const tablesOf = (db: Database) => new Set(db.query<{ name: string }, []>("SELEC
  */
 function parents(db: Database, rows: readonly LegacyBotRows[]): LegacyBotRows[] {
   const tables = tablesOf(db);
-  return rows.filter((each) => plain(each.table) && plain(each.house) && plain(each.bot) && tables.has(each.table));
+  return rows.filter((each) => plain(each.table) && plain(each.house) && plain(each.bot) && has(tables, each.table));
 }
 
 /** The bot names of `house` with rows in the legacy tables. */
@@ -58,12 +63,19 @@ export function forgetLegacyBotRows(db: Database, rows: readonly LegacyBotRows[]
   const tables = tablesOf(db);
   for (const each of parents(db, rows)) {
     const dependents = each.dependents ?? [];
-    const missing = dependents.filter((dependent) => !plain(dependent.table) || !plain(dependent.column) || !tables.has(dependent.table)).map((dependent) => String(dependent.table));
+    const missing = dependents.filter((dependent) => !plain(dependent.table) || !plain(dependent.column) || !has(tables, dependent.table)).map((dependent) => String(dependent.table));
     const keyless = dependents.length > 0 && !plain(each.key);
     if (missing.length || keyless) {
       // Nothing of the bot's there: nothing to delete, nothing left behind.
       if (db.query<{ one: number }, [string, string]>(`SELECT 1 AS one FROM ${each.table} WHERE ${each.house} = ? AND ${each.bot} = ? LIMIT 1`).get(house, bot) === null) continue;
       throw new HouseholdError(`${each.table} holds rows of ${house}/${bot}, but ${missing.length ? `the table${missing.length === 1 ? "" : "s"} ${missing.join(", ")} that go${missing.length === 1 ? "es" : ""} with it ${missing.length === 1 ? "is" : "are"} missing` : "it names no key for the rows that go with it"}: the deletion waits, nothing of it deleted, until the database is repaired (restore a backup, or ask for help)`);
+    }
+    // A trigger on any of them would run inside this deletion, judged by no guard: refused, nothing deleted, the deletion
+    // left waiting until it is dropped (P5.4 re-review, M9). Only when the bot has rows to delete (a trigger fires per row).
+    const named = new Set([each.table, ...dependents.map((dependent) => dependent.table)].map((table) => table.toLowerCase()));
+    const triggers = db.query<{ name: string; tbl: string }, []>("SELECT name, tbl_name AS tbl FROM sqlite_master WHERE type = 'trigger'").all().filter((row) => named.has(row.tbl.toLowerCase())).map((row) => row.name);
+    if (triggers.length && db.query<{ one: number }, [string, string]>(`SELECT 1 AS one FROM ${each.table} WHERE ${each.house} = ? AND ${each.bot} = ? LIMIT 1`).get(house, bot) !== null) {
+      throw new HouseholdError(`${each.table} holds rows of ${house}/${bot}, and the trigger${triggers.length === 1 ? "" : "s"} ${triggers.join(", ")} hang${triggers.length === 1 ? "s" : ""} on its tables: Household does not delete them past a trigger it can't judge; the deletion waits, nothing of it deleted, until ${triggers.length === 1 ? "it is" : "they are"} dropped`);
     }
     for (const dependent of dependents) {
       db.run(`DELETE FROM ${dependent.table} WHERE ${dependent.column} IN (SELECT ${each.key} FROM ${each.table} WHERE ${each.house} = ? AND ${each.bot} = ?)`, [house, bot]);

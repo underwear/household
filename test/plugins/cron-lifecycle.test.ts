@@ -463,3 +463,32 @@ for (const removed of [false, true]) {
     expect(run).toMatchObject({ status: "delivered", result: "again done." });
   });
 }
+
+for (const state of ["off", "failed"] as const) {
+  test(`a trigger on its tables, the plugin ${state}: a bot's deletion refused inside the records' transaction, rolled back whole, nothing of the trigger run; dropped, the deletion goes (P5.4 re-review M9)`, async () => {
+    const path = join(tempDir(), "household.db");
+    const first = cronKit({ path });
+    await first.start();
+    await create(first, "a", ONCE);
+    first.tick(60_000);
+    if (state === "off") await first.set(false);
+    await first.host.stopAll();
+    first.store.close();
+    new Database(path).run("CREATE TABLE audit (what TEXT); CREATE TRIGGER audited AFTER DELETE ON cron_runs BEGIN INSERT INTO audit VALUES ('run gone'); END");
+    const kit = cronKit({ path });
+    if (state === "off") await kit.start({ cron: { enabled: false } });
+    else await kit.start();
+    expect(kit.host.list().find((each) => each.id === "cron")!.state).toBe(state === "off" ? "disabled" : "failed");
+    const counts = () => ["cron_jobs", "cron_runs", "audit"].map((table) => raw(kit).query<{ n: number }, []>(`SELECT count(*) AS n FROM ${table}`).get()!.n);
+    const queued = () => kit.store.unfinished(HOUSE, "a").map((message) => message.status);
+    expect(counts()).toEqual([1, 1, 0]);
+    expect(() => kit.store.forgetBot(HOUSE, "a", "inc-a-1")).toThrow("the trigger audited hangs on its tables");
+    // Rolled back whole: the tasks, the run, the queued turn as they were; the trigger never ran.
+    expect(counts()).toEqual([1, 1, 0]);
+    expect(queued()).toEqual(["received"]);
+    raw(kit).run("DROP TRIGGER audited");
+    kit.store.forgetBot(HOUSE, "a", "inc-a-1");
+    expect(counts()).toEqual([0, 0, 0]);
+    expect(queued()).toEqual([]);
+  });
+}
