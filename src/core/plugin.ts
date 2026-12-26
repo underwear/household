@@ -172,6 +172,8 @@ export interface Described {
   connectors?: DescribedConnector[];
   /** Its harnesses (grant `harness`, @unstable), one per `provides.harnesses` entry (p6-design.md §2.2). */
   harnesses?: DescribedHarness[];
+  /** Its credential sources (grant `credential-source`), one per `provides.credentialSources` entry (p4-design.md §5.2). */
+  credentialSources?: DescribedCredentialSource[];
 }
 
 // ---- harnesses (p6-design.md §2) ----------------------------------------------------------------------------------
@@ -439,6 +441,65 @@ export interface PluginConnectors {
   removed(house: string, kind: string, connection: string, how?: "disconnected" | "reconnected"): void;
   /** A connection's account as its owner knows it, renamed. */
   relabel(house: string, kind: string, connection: string, account: string): void;
+}
+
+// ---- credential sources (p4-design.md §5.2) ------------------------------------------------------------------------
+
+/**
+ * A credential source as `describe` gives it (grant `credential-source`): static, known without activation. A workspace
+ * secret whose value is `household-source:<id>:<account>` takes its value from it (a token it mints, say) instead of a
+ * stored string; the gateway puts that value in where the secret's placeholder stands, only on the hosts both the secret
+ * and the manifest (`provides.credentialSources[].hosts`) name, and refuses the placeholder on the secret's others. The
+ * value never reaches a VM.
+ */
+export interface DescribedCredentialSource {
+  /** In `provides.credentialSources`. */
+  id: string;
+  /** Its name for the owner ("GitHub App"). */
+  label: string;
+  /** What its values fill: a workspace's secrets (step 6 adds agents' keys). */
+  target: "secret";
+  /** How an account of it is connected in a workspace (§3.3): at most four flows, none if its accounts come otherwise. */
+  connect: ConnectFlowSpec[];
+}
+
+/**
+ * One secret a source is asked to keep a value for: a workspace's secret naming one of the source's accounts of that
+ * workspace. Core hands these over (`keep`); a publication for any other is ignored.
+ */
+export interface SourceRef {
+  target: "secret";
+  house: string;
+  secret: string;
+  account: string;
+}
+
+/**
+ * Where a source publishes, for one generation of what it keeps (`keep`): bound to it, so a call on one a later reload
+ * replaced, after the plugin's run ended, or for a ref it was not handed is ignored (and logged once).
+ */
+export interface SourceOut {
+  /** `ref`'s value now (a token: printable, no spaces, 8 characters to 16 KiB), until `expiresAt` (ms since the epoch) if given. Redacted from then on. */
+  publish(ref: SourceRef, value: string, expiresAt?: number): void;
+  /** `ref` has no value now: requests that carry its placeholder are refused until one comes. */
+  withdraw(ref: SourceRef): void;
+  /** A new value for `ref` is under way until `underway` settles (none: no longer): a request needing it waits a moment for it. */
+  renewing(ref: SourceRef, underway: Promise<void> | undefined): void;
+}
+
+/** A credential source as `activate` gives it (grant `credential-source`): its accounts, its flows, and what it keeps. */
+export interface CredentialSourceContribution {
+  id: string;
+  /** The handlers of the flows it described (`DescribedCredentialSource.connect`). */
+  flows: Partial<Record<ConnectFlowKind, ConnectHandlers>>;
+  /** Its accounts in a workspace, from its own data: synchronous, no IO. A secret may name only these. */
+  accounts(house: string): ConnectionView[];
+  /**
+   * What to keep values for from now on (`refs`, every one there is: a ref no longer listed needs none), at each reload,
+   * with a new `generation` and its `out`. Synchronous: it publishes what it has (`out.publish`) and starts what it
+   * needs, never waiting on the network here.
+   */
+  keep(generation: number, refs: readonly SourceRef[], out: SourceOut): void;
 }
 
 /** A plugin's log: prefixed with its id, and redacted of every secret Household knows before it is written. */
@@ -850,6 +911,8 @@ export interface Contributions {
   connectors?: ConnectorContribution[];
   /** Its harnesses' drivers (grant `harness`, @unstable), one per harness it describes. */
   harnesses?: HarnessDriver[];
+  /** Its credential sources (grant `credential-source`), one per source it describes (`CredentialSourceContribution`). */
+  credentialSources?: CredentialSourceContribution[];
 }
 
 /** A plugin's daemon entry: `describe` and `activate` are each optional, but it has at least one (§2). */

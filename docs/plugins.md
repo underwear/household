@@ -172,6 +172,26 @@ given only what it needs to talk to its service: a sign-in's code, a form's fiel
 which bots you picked. Its kinds, and the names of their tools, are its own: it can't take a kind Household runs
 itself, keeps accounts or waiting changes of, or that another plugin brings.
 
+### A plugin that provides secret values (a credential source)
+
+A plugin may be where a [workspace secret](../network/)'s value comes from: instead of a token you paste once, a
+token it mints for one of its accounts and renews before it runs out. You see, before you add it, the hosts its values
+go to ("provides secret values for bots' requests to: api.example.org"). Such a secret's value names the plugin's
+source and the account (`household-source:<source>:<account>`) rather than holding a token, and everything else about
+it stays as for any secret: bots hold only its placeholder, and Household fills in the value on the way out.
+
+What stays Household's is where the value goes. It is filled in only on the hosts both the secret and the plugin name,
+only in the `Authorization` or `X-API-Key` header, and only for an account the plugin has in that same workspace. On a
+host the secret names but the plugin doesn't, a request that carries the placeholder is refused rather than sent on
+without the value; a secret naming another workspace's account gets nothing either. `house doctor` says which. The
+value never enters a VM, never appears in the log, and is never stored in Household's records. While a new one is on
+its way, a request waits a few seconds for it, then is told to try again shortly. When you turn the plugin off, or it
+stops working, its values are withdrawn at once: requests that carry such a placeholder are refused until it is on
+again.
+
+A secret you saved with a literal value, such as a personal access token, has nothing to do with any of this: it works
+exactly as before, whether a credential source plugin is on, off, not working or removed.
+
 ### A plugin that runs bots (a harness)
 
 A plugin may bring a [harness](../bots/): what runs a bot's agent in its VM. In this version only a plugin that ships

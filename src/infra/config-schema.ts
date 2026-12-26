@@ -13,6 +13,7 @@ import { lifecycleSchema } from "../core/lifecycle";
 import { OwnerError } from "../core/errors";
 import type { Household, Owner } from "../core/household";
 import { DEFAULT_SECRET_HEADER, envProblem, secretHost } from "../core/secrets";
+import { sourceHeaderProblem } from "../core/secret-sources";
 import { botReference, NAME_PATTERN, PET_NAME_HINT, PET_NAME_PATTERN } from "../core/names";
 import { allowEntryError, parseAllowEntry, parseEndpoint } from "../core/network-policy";
 import { volumeFieldsSchema, volumePathProblem } from "../core/volumes";
@@ -307,6 +308,10 @@ export function configSchemas(reservedEnv: readonly string[]) {
     env: z.string().superRefine((text, ctx) => { const problem = envProblem(text, reservedEnv); if (problem) ctx.addIssue({ code: "custom", message: problem }); }),
     onlyForCapabilities: z.array(name).optional(),
     note,
+  }).superRefine((secret, ctx) => {
+    // A value a credential source gives goes only in a header that carries it to the secret's hosts (p4-design.md §5.2).
+    const problem = sourceHeaderProblem(secret.value, secret.header ?? DEFAULT_SECRET_HEADER);
+    if (problem) ctx.addIssue({ code: "custom", path: ["header"], message: problem });
   });
   // A secret written for v1 scouts (onlyForScouts) stays restricted, to no capability, until its owner picks some.
   const secretInput = z.preprocess((raw) => {

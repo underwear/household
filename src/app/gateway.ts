@@ -15,6 +15,14 @@ export const keySecret = (name: string) => `key.${name}`;
 export const keyOfSecret = (secret: string): string | undefined => (secret.startsWith("key.") ? secret.slice("key.".length) : undefined);
 /** The gateway's file of an owner's secret. */
 export const ownSecret = (house: string, name: string) => `secret.${house}.${name}`;
+/**
+ * The file the rules of an owner's secret a credential source keeps name on its hosts that source gives no values for
+ * (p4-design.md §5.2): never written (nothing else is named so, and the apply prunes what it doesn't write), and said
+ * ended (`SourceValues.outlook`), so a request carrying its placeholder there is refused, never sent on unfilled.
+ */
+export const unfilledSecret = (house: string, name: string) => `unfilled.${house}.${name}`;
+/** Whether `secret` is such a file (`unfilledSecret`). */
+export const isUnfilledSecret = (secret: string): boolean => secret.startsWith("unfilled.");
 
 /** The daemon's agent API, as the gateway reaches it and with the secret the gateway must present. */
 export interface AgentApiAccess {
