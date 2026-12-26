@@ -36,6 +36,7 @@ export const OPTIONS = {
   cron: { type: "string" },
   text: { type: "string" },
   grep: { type: "string" },
+  close: { type: "string" },
   deleted: { type: "boolean" },
   source: { type: "string" },
   lines: { type: "string", short: "n" },

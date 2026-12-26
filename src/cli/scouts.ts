@@ -245,7 +245,13 @@ async function features(paths: Paths, args: string[], values: ScoutValues): Prom
   const [name, ...changes] = args;
   if (!name) return false;
   const view = await api<{ features: Record<string, boolean>; preview: unknown; pets?: { state: string }[] }>(paths, "GET", house(name));
-  if (changes.length === 0) return out(values, view.features, () => Object.entries(view.features).forEach(([feature, on]) => say(`${feature.padEnd(12)} ${on ? "on" : "off"}`)));
+  if (changes.length === 0) {
+    if (values.json) return out(values, view.features, () => {});
+    // A switch Household keeps reading while the plugin that brings it is off says so (the features list's `off`).
+    const listed = await api<unknown>(paths, "GET", "/api/features");
+    const offs = new Map((Array.isArray(listed) ? listed as { name: string; off?: string }[] : []).filter((feature) => feature.off).map((feature) => [feature.name, feature.off!]));
+    return out(values, view.features, () => Object.entries(view.features).forEach(([feature, on]) => say(`${feature.padEnd(12)} ${on ? "on" : "off"}${offs.has(feature) ? `  (${offs.get(feature)})` : ""}`)));
+  }
   const wanted = { ...view.features };
   for (const change of changes) {
     const [feature, state] = change.split("=");

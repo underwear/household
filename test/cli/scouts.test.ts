@@ -262,3 +262,14 @@ test("--json prints what the daemon answered", async () => {
   expect(JSON.parse(said.join("\n"))).toEqual(runs);
   expect(await runScouts(paths, "pet", ["ls"], {})).toBe(false); // not ours
 });
+
+test("features listed: a switch Household keeps reading while its plugin is off says so, and stays one to set", async () => {
+  const { paths, calls, said } = await daemon({
+    "GET /api/houses/work": { body: { features: { scouts: false, sideworkers: true, preview: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } } },
+    "GET /api/features": { body: [{ name: "scouts" }, { name: "sideworkers" }, { name: "preview", plugin: "preview", off: "plugin HTTP previews is off" }] },
+  });
+  await runScouts(paths, "features", ["work"], {});
+  expect(said).toEqual(["scouts       off", "sideworkers  on", "preview      on  (plugin HTTP previews is off)"]);
+  await runScouts(paths, "features", ["work", "preview=off"], {});
+  expect(calls.at(-1)).toEqual({ method: "PUT", path: "/api/houses/work/features", body: { features: { scouts: false, sideworkers: true, preview: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } } });
+});
