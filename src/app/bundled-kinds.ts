@@ -1,5 +1,6 @@
 import type { MessengerDescription } from "../core/messenger";
-import { pluginSection, validateManifest, type ManifestHarness, type PluginManifest } from "../core/plugin-manifest";
+import { validateManifest, type ManifestHarness, type PluginManifest } from "../core/plugin-manifest";
+import { bundledWanted } from "./harness-images";
 import type { Described, DescribedHarness, DescribedKind, HouseholdPlugin } from "../core/plugin";
 import type { HarnessFacts } from "../core/agent";
 import { declaredKeyEnv, describedHarnessProblem } from "../core/harness-contract";
@@ -46,9 +47,10 @@ export interface BundledRead {
 
 /**
  * Reads the bundled plugins against the config's `plugins` sections. `blocked`: those that can't start whatever their
- * section says, with why (`legacyBlocks`, as the daemon decides): not working, their section not read.
+ * section says, with why (`legacyBlocks`, as the daemon decides): not working, their section not read. `settings` false:
+ * their settings not judged (`bundledWanted`: a running Household's state says).
  */
-export async function readBundled(sections: Readonly<Record<string, unknown>> | undefined, bundled: readonly BundledPlugin[] = bundledPlugins(), blocked: ReadonlyMap<string, string> = new Map()): Promise<BundledRead[]> {
+export async function readBundled(sections: Readonly<Record<string, unknown>> | undefined, bundled: readonly BundledPlugin[] = bundledPlugins(), blocked: ReadonlyMap<string, string> = new Map(), settings = true): Promise<BundledRead[]> {
   const out: BundledRead[] = [];
   for (const each of bundled) {
     let manifest: PluginManifest;
@@ -60,12 +62,9 @@ export async function readBundled(sections: Readonly<Record<string, unknown>> | 
       // switch read as none this Household has.
       manifest = validateManifest(each.manifest, { version: VERSION, reservedIds: new Set(), bundled: true, ...legacyContext(legacy, true) });
     } catch { continue; }
-    let on = false;
-    let problem = blocked.get(manifest.id);
-    // A section that cannot be read fails the plugin (the daemon's rule, plugin-host `wants`): not working, never off.
-    if (problem === undefined) {
-      try { on = pluginSection(sections && Object.hasOwn(sections, manifest.id) ? sections[manifest.id] : undefined).enabled ?? manifest.defaultEnabled; } catch (error) { on = false; problem = (error as Error).message; }
-    }
+    // A section that cannot be read, or settings its manifest refuses, fail the plugin (the daemon's rule): not working,
+    // never off.
+    const { on, problem } = bundledWanted(sections && Object.hasOwn(sections, manifest.id) ? sections[manifest.id] : undefined, manifest, blocked.get(manifest.id), settings);
     const provides = manifest.provides;
     const read: BundledRead = {
       id: manifest.id, label: manifest.label, on,
@@ -234,5 +233,5 @@ export class HarnessHolder {
  */
 export function harnessWantedIn(sections: Readonly<Record<string, unknown>> | undefined, name: string, bundled: readonly BundledPlugin[] = bundledPlugins()): boolean {
   const plugin = bundledHarnesses(bundled).find((each) => each.name === name)?.plugin;
-  return plugin === undefined || pluginWantedOn(sections, bundled, bundledManifest)(plugin);
+  return plugin === undefined || pluginWantedOn(sections, bundled, bundledManifest)(plugin) === true;
 }

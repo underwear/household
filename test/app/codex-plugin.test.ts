@@ -231,7 +231,7 @@ async function codexOffline(f: HouseholdFixture) {
   const household = await f.config.load();
   const facts = describedHarnesses(await readBundled(household.plugins, bundled, blocked), bundled);
   const bot = placePets(facts, household).unavailable.find((each) => each.pet === "coder")?.state.reason;
-  const image = harnessImagesOf([], bundled, bundledManifest, pluginWantedOn(household.plugins, bundled, bundledManifest, new Set(blocked.keys()))).find((each) => each.image === "household-agent-codex-app-server")!.harness;
+  const image = harnessImagesOf([], bundled, bundledManifest, pluginWantedOn(household.plugins, bundled, bundledManifest, blocked)).find((each) => each.image === "household-agent-codex-app-server")!.harness;
   expect(readFileSync(f.paths.database).equals(before)).toBe(true);
   return { blocked: blocked.get("codex"), harness: facts.has("codex-app-server"), bot, image };
 }
@@ -256,7 +256,7 @@ test("upgrade with a real local `codex` copy installed: Codex not started (faile
     await daemon.stop();
   }
   // Household stopped: the CLI, doctor and house images decide as the daemon did, the database untouched.
-  expect(await codexOffline(f)).toEqual({ blocked: CODEX_BLOCKED, harness: false, bot: daemonBot, image: "codex-app-server (plugin off)" });
+  expect(await codexOffline(f)).toEqual({ blocked: CODEX_BLOCKED, harness: false, bot: daemonBot, image: "codex-app-server (plugin failed)" });
   await expect(runPlugins(f.paths, f.config, "plugin", ["disable", "codex"], {})).rejects.toThrow(CODEX_BLOCKED);
   const healthy = async () => ({ ok: true, stdout: "", stderr: "" });
   expect(await doctor({ paths: f.paths, config: f.config, run: healthy, msb: healthy })).toContainEqual({ ok: false, text: `plugin Codex: failed: ${CODEX_BLOCKED}` });

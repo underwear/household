@@ -1,0 +1,24 @@
+{
+  "name": "household-plugin-cron",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "household": {
+    "id": "cron",
+    "label": "Scheduled tasks",
+    "description": "Bots schedule tasks for themselves, once or on a repeat, in the household's timezone: each arrives as a turn of the bot's own when it is due.",
+    "defaultEnabled": true,
+    "entry": { "daemon": "./daemon.ts" },
+    "grants": ["storage", "bot-tools", "bot-context", "owner-api", "bot-turns", "guest-skills"],
+    "provides": {
+      "switch": {
+        "label": "Scheduled tasks",
+        "description": "Bots schedule tasks for themselves. Off takes their task tools away and their tasks wait without firing; the tasks are kept, and you can still see and edit them. Turned on again, each task that fell due meanwhile fires once, marked late.",
+        "default": true
+      }
+    },
+    "guest": { "skills": ["./skills/household-schedule"] },
+    "data": { "tables": ["cron_jobs", "cron_runs", "cron_events"], "backup": { "kind": "database" }, "keeps": "each bot's list of scheduled tasks" }
+  }
+}

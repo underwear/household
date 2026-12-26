@@ -1,6 +1,7 @@
 import { realpathSync } from "node:fs";
 import { join, sep } from "node:path";
 import { pluginSection, type ManifestHarness, type PluginManifest } from "../core/plugin-manifest";
+import { pluginSettings } from "../core/plugin-settings";
 import { COMPILED } from "../infra/release";
 import type { BundledPlugin } from "./plugins";
 
@@ -84,16 +85,34 @@ export function bundledHarnessImage(name: string, bundled: readonly BundledPlugi
 export interface HarnessImage { harness: string; image: string; context?: string }
 
 /**
- * Whether the config (`sections`: its `plugins`) has bundled plugin `id` on: its section's `enabled`, else its
- * manifest's default; one whose section can't be read is not on. No sections (no config to read): every one is.
- * `blocked`: the plugins that can't start now, whatever their section says (an older Household's local copy of their
- * id installed, app/plugin-inherited.ts): not on.
+ * What the daemon makes of bundled plugin `manifest` from its section (`section`, as household.yaml has it), before any
+ * of its code runs (plugin-host `wants` and its start): `blocked` (why it can't start: an older Household's local copy
+ * of its id, app/plugin-inherited.ts), a section that can't be read and, wanted on, settings its manifest refuses fail
+ * it, with why in its words; else on as its `enabled`, else its manifest's default. `settings` false: its settings are
+ * not judged (a running Household's plugin keeps the ones it had when an edit is refused: its own state says).
  */
-export function pluginWantedOn(sections: Readonly<Record<string, unknown>> | undefined, bundled: readonly BundledPlugin[], manifestOf: ManifestOf, blocked: ReadonlySet<string> = new Set()): (id: string) => boolean {
+export function bundledWanted(section: unknown, manifest: Pick<PluginManifest, "defaultEnabled" | "settings">, blocked?: string, settings = true): { on: boolean; problem?: string } {
+  if (blocked !== undefined) return { on: false, problem: blocked };
+  let wanted: ReturnType<typeof pluginSection>;
+  try { wanted = pluginSection(section); } catch (error) { return { on: false, problem: (error as Error).message }; }
+  if (!(wanted.enabled ?? manifest.defaultEnabled) || !settings) return { on: wanted.enabled ?? manifest.defaultEnabled };
+  try { pluginSettings(manifest, wanted.settings); } catch (error) { return { on: false, problem: `its settings in household.yaml: ${(error as Error).message}` }; }
+  return { on: true };
+}
+
+/**
+ * Whether the config (`sections`: its `plugins`) has bundled plugin `id` on, or failed (`bundledWanted`). No sections
+ * (no config to read): every one is on, but one that can't start (`blocked`, app/plugin-inherited.ts). `settings` as
+ * `bundledWanted` has it.
+ */
+export function pluginWantedOn(sections: Readonly<Record<string, unknown>> | undefined, bundled: readonly BundledPlugin[], manifestOf: ManifestOf, blocked: ReadonlyMap<string, string> = new Map(), settings = true): (id: string) => boolean | "failed" {
   return (id) => {
-    if (blocked.has(id)) return false;
+    const manifest = bundled.map(manifestOf).find((each) => each?.id === id);
+    if (blocked.has(id)) return "failed";
     if (!sections) return true;
-    try { return pluginSection(Object.hasOwn(sections, id) ? sections[id] : undefined).enabled ?? bundled.map(manifestOf).find((manifest) => manifest?.id === id)?.defaultEnabled ?? false; } catch { return false; }
+    if (!manifest) return false;
+    const wanted = bundledWanted(Object.hasOwn(sections, id) ? sections[id] : undefined, manifest, undefined, settings);
+    return wanted.problem !== undefined ? "failed" : wanted.on;
   };
 }
 
@@ -103,7 +122,7 @@ export function pluginWantedOn(sections: Readonly<Record<string, unknown>> | und
  * A.2.6). `on`: whether the config has a plugin on; one off is marked "(plugin off)". A plugin whose folder Household doesn't know has no context
  * (a release's images are pinned by name: `imageSources` says "no image context" where it would build).
  */
-export function harnessImages(core: Iterable<{ name: string; imageContext?: string | undefined }>, bundled: readonly BundledPlugin[], manifestOf: ManifestOf, on: (plugin: string) => boolean = () => true): HarnessImage[] {
+export function harnessImages(core: Iterable<{ name: string; imageContext?: string | undefined }>, bundled: readonly BundledPlugin[], manifestOf: ManifestOf, on: (plugin: string) => boolean | "failed" = () => true): HarnessImage[] {
   const out: HarnessImage[] = [...core].map((agent) => ({ harness: agent.name, image: harnessImageName(agent.name), ...(agent.imageContext === undefined ? {} : { context: agent.imageContext }) }));
   for (const plugin of bundled) {
     const manifest = manifestOf(plugin);
@@ -114,7 +133,8 @@ export function harnessImages(core: Iterable<{ name: string; imageContext?: stri
       const folder = plugin.folder?.();
       const found = folder ? bundledHarnessImage(harness.name, [plugin], manifestOf) : undefined;
       const context = typeof found === "string" ? found : folder ? join(folder, harness.image.context.replace(/^\.\//, "")) : undefined;
-      out.push({ harness: on(manifest!.id) ? harness.name : `${harness.name} (plugin off)`, image: harnessImageName(harness.name), ...(context === undefined ? {} : { context }) });
+      const state = on(manifest!.id);
+      out.push({ harness: state === true ? harness.name : `${harness.name} (plugin ${state === "failed" ? "failed" : "off"})`, image: harnessImageName(harness.name), ...(context === undefined ? {} : { context }) });
     }
   }
   return out.sort((a, b) => (a.image < b.image ? -1 : a.image > b.image ? 1 : 0));

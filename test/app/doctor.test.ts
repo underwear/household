@@ -439,6 +439,7 @@ test("a plugin not working is said so, with its problem, never 'off' with the en
   chmodSync(paths.configFile, 0o600);
   const broken = "its enabled in household.yaml must be true or false";
   expect(await lines()).toEqual([
+    `plugin HTTP channel: failed: ${broken}`,
     `workspace work: owner 1 is on platform 'http' of plugin HTTP channel, which is not working (${broken}): it is kept as written, and makes nobody an owner until the plugin is on`,
     `channel HomePod of workspace work: unavailable: it needs plugin HTTP channel, which is not working (${broken}); it stays in the config as it is, its history kept, and opens once the plugin is on`,
   ]);

@@ -102,6 +102,16 @@ export class TurnTargetStore {
     }
   }
 
+  /** Every (workspace, bot) pair that still has scheduled rows without a target in `from` (read, never written). */
+  targetlessPairs(from: AdoptFrom): { house: string; bot: string }[] {
+    if (![from.table, from.house, from.bot, from.target].every((name) => typeof name === "string" && IDENTIFIER.test(name))) return [];
+    try {
+      return this.db.query<{ workspace: string; bot: string }, []>(`SELECT DISTINCT [${from.house}] AS workspace, [${from.bot}] AS bot FROM [${from.table}] WHERE [${from.target}] IS NULL AND state = 'scheduled' ORDER BY 1, 2`).all().map((row) => ({ house: row.workspace, bot: row.bot }));
+    } catch {
+      return [];
+    }
+  }
+
   /** How many rows there are for `bot` of `house` (tests, doctor). */
   countOf(house: string, bot: string): number {
     if (!this.present()) return 0;

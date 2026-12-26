@@ -15,7 +15,11 @@ import { FakeRuntime } from "./fake-runtime";
  * for each way a Codex bot's launch differs (an API key, a ChatGPT sign-in with and without its apps, model, effort,
  * every mode and the old aliases, a scout, a sideworker), its VM's environment, labels (the launch and env hashes, its
  * placement) and mounts equal the fixture, which was written from the release before the move, when Codex was core's
- * own adapter. Nothing real: a fake runtime, no VM booted, nothing sent to OpenAI.
+ * own adapter. Recorded again once P5.4 moved the instructions' Schedules section into the cron plugin (its prompt,
+ * given through the plugin host, which this plane alone doesn't run): the seven bots' Schedules section, and the
+ * launch, env and placement hashes that cover it, were the only difference (the sideworker and the two scouts equal
+ * throughout; every other variable, its order, the image and the mounts equal). Nothing real: a fake runtime, no VM
+ * booted, nothing sent to OpenAI.
  */
 
 const FIXTURE = join(import.meta.dir, "..", "fixtures", "codex-launch.json");

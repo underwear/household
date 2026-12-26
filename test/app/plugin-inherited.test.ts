@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseDocument } from "yaml";
 import { placePets } from "../../src/app/agents";
@@ -8,14 +8,14 @@ import { describedHarnesses, readBundled } from "../../src/app/bundled-kinds";
 import type { StatusReport } from "../../src/app/daemon";
 import { doctor, pluginFindings } from "../../src/app/doctor";
 import { harnessImages, pluginWantedOn } from "../../src/app/harness-images";
-import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
+import { localOnAtStart, markerPath, StartMarker } from "../../src/app/plugin-breaker";
 import { pluginLine, pluginsDir, type PluginView } from "../../src/app/plugin-host";
 import { legacyBlocks } from "../../src/app/plugin-inherited";
 import { bundledManifest, bundledPlugins } from "../../src/app/plugins";
 import { runPlugins } from "../../src/cli/plugins";
 import { CONFIG_VERSION } from "../../src/infra/config-migrations";
 import { ConfigStore } from "../../src/infra/config-store";
-import { callControl } from "../../src/infra/control-socket";
+import { callControl, serveControl } from "../../src/infra/control-socket";
 import { resolvePaths, type Paths } from "../../src/infra/paths";
 import { digestPluginFolder } from "../../src/infra/plugin-sources";
 import { SqliteStore } from "../../src/infra/sqlite-store";
@@ -32,7 +32,7 @@ import { fixtureDatabase, FIXTURE, householdFixture, type HouseholdFixture } fro
  */
 
 const WORDS = "Household's own Claude Code can't start while a local plugin named claude-code from an older Household is installed: remove it (`house plugin remove claude-code`)";
-const UNREADABLE = "Household's own Claude Code can't start while Household can't read its local plugins' records to tell whether a local plugin named claude-code from an older Household is installed";
+const UNREADABLE = "Household's own Claude Code can't start while Household can't read its local plugins' records to tell whether a local plugin named claude-code from an older Household is installed: make its database readable again (Household's log says what failed), then, if such a plugin is installed, remove it (`house plugin remove claude-code`)";
 
 /** A section as an older Household may have left it: any shape. */
 type Section = Record<string, unknown>;
@@ -46,10 +46,10 @@ function writeSection(file: string, section: Section | undefined) {
 }
 
 /** A v0.24.0 local plugin `claude-code`: its real folder, digest and record (`removed`: its code removed since). */
-function localCopy(stateDir: string, store: SqliteStore, removed: boolean) {
+function localCopy(stateDir: string, store: SqliteStore, removed: boolean, provides: Record<string, unknown> = {}) {
   const folder = join(pluginsDir(stateDir), "claude-code");
   mkdirSync(folder, { recursive: true });
-  writeFileSync(join(folder, "package.json"), JSON.stringify({ name: "household-plugin-claude-code", version: "0.1.0", type: "module", engines: { household: ">=0.24.0 <0.25.0" }, household: { id: "claude-code", label: "My notes", description: "Notes.", entry: { daemon: "./daemon.ts" }, grants: [] } }));
+  writeFileSync(join(folder, "package.json"), JSON.stringify({ name: "household-plugin-claude-code", version: "0.1.0", type: "module", engines: { household: ">=0.24.0 <0.25.0" }, household: { id: "claude-code", label: "My notes", description: "Notes.", entry: { daemon: "./daemon.ts" }, grants: [], provides } }));
   writeFileSync(join(folder, "daemon.ts"), "export const activate = () => undefined;\n");
   store.plugins.put({ id: "claude-code", version: "0.1.0", digest: digestPluginFolder(folder), grants: [], override: false, addedAt: 1 });
   if (removed) store.plugins.markRemoved("claude-code", 2);
@@ -87,7 +87,7 @@ async function offline(paths: Pick<Paths, "database">, config: Pick<ConfigStore,
   const read = await readBundled(household.plugins, bundled, blocked);
   const facts = describedHarnesses(read, bundled);
   const bot = placePets(facts, household).unavailable.find((each) => each.pet === "claude")?.state.reason;
-  const image = harnessImages([], bundled, bundledManifest, pluginWantedOn(household.plugins, bundled, bundledManifest, new Set(blocked.keys()))).find((each) => each.image === "household-agent-claude-code-tmux")!.harness;
+  const image = harnessImages([], bundled, bundledManifest, pluginWantedOn(household.plugins, bundled, bundledManifest, blocked)).find((each) => each.image === "household-agent-claude-code-tmux")!.harness;
   expect(readFileSync(paths.database).equals(before)).toBe(true);
   return { blocked: blocked.get("claude-code"), harness: facts.has("claude-code-tmux"), bot, image };
 }
@@ -124,7 +124,7 @@ test("offline, a local copy still installed: the CLI's harnesses, doctor's place
   let daemonBot: string | undefined;
   try { daemonBot = botProblem(await status(f)); } finally { await daemon.stop(); }
   const seen = await offline(f.paths, f.config);
-  expect(seen).toEqual({ blocked: WORDS, harness: false, bot: daemonBot, image: "claude-code-tmux (plugin off)" });
+  expect(seen).toEqual({ blocked: WORDS, harness: false, bot: daemonBot, image: "claude-code-tmux (plugin failed)" });
   await expect(runPlugins(f.paths, f.config, "plugin", ["disable", "claude-code"], {})).rejects.toThrow(WORDS);
   expect(await sectionNow(f)).toEqual({ enabled: true });
 });
@@ -140,7 +140,7 @@ test("house doctor with Household stopped says Claude Code can't start, in the d
   expect(findings).toContainEqual({ ok: false, text: `plugin Claude Code: failed: ${WORDS}` });
   // Its section not read, as the daemon has it: nothing said of what it holds.
   expect(findings.filter(({ text }) => text.includes("colour"))).toEqual([]);
-  expect(findings.map(({ text }) => text).find((text) => text.startsWith("images built here"))).toContain("claude-code-tmux (plugin off)");
+  expect(findings.map(({ text }) => text).find((text) => text.startsWith("images built here"))).toContain("claude-code-tmux (plugin failed)");
   expect(readFileSync(paths.database).equals(before)).toBe(true);
 });
 
@@ -205,11 +205,17 @@ test("words its section holds that Claude Code doesn't read, left by the removed
   expect(await offline(f.paths, f.config)).toEqual({ blocked: undefined, harness: true, bot: undefined, image: "claude-code-tmux" });
 }, 30_000);
 
+const SETTINGS = "its settings in household.yaml: it has no setting \"theme\"";
+
 test("a setting Claude Code doesn't have, left by the removed copy: the generic rule (its settings refused, said why), and the owner's settings write is the way out", async () => {
   const f = await v0240("removed", { settings: { theme: "blue" } });
   const daemon = await f.start();
   try {
-    expect(await claudeView(f)).toMatchObject({ state: "failed", reason: "its settings in household.yaml: it has no setting \"theme\"" });
+    expect(await claudeView(f)).toMatchObject({ state: "failed", reason: SETTINGS });
+    // Offline, the same: not working, with the same words, the bot's problem the daemon's, the image marked failed.
+    const daemonBot = botProblem(await status(f));
+    expect(daemonBot).toContain(SETTINGS);
+    expect(await offline(f.paths, f.config)).toEqual({ blocked: undefined, harness: false, bot: daemonBot, image: "claude-code-tmux (plugin failed)" });
     expect((await f.api("PUT", "/api/plugins/claude-code/settings", { settings: {} }))!.status).toBe(200);
     expect((await claudeView(f)).state).toBe("active");
     await waitFor(() => launched(f), 10_000);
@@ -242,4 +248,203 @@ test("the offline check never migrates: an empty database, one of an older schem
     expect(readFileSync(path).equals(before)).toBe(true);
   }
   expect(legacyBlocks(join(dir, "none.db"), bundledPlugins(), bundledManifest).size).toBe(0);
+});
+
+test("house doctor with Household stopped says why Claude Code's settings fail it, with no bot at all", async () => {
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+  writeFileSync(paths.configFile, `version: ${CONFIG_VERSION}\nkeys: {}\nplugins:\n  claude-code: {settings: {theme: blue}}\n`);
+  const healthy = async () => ({ ok: true, stdout: "", stderr: "" });
+  const findings = await doctor({ paths, config: new ConfigStore(paths.configFile, withBundledKinds, []), run: healthy, msb: healthy });
+  expect(findings).toContainEqual({ ok: false, text: `plugin Claude Code: failed: ${SETTINGS}` });
+  expect(findings.map(({ text }) => text).find((text) => text.startsWith("images built here"))).toContain("claude-code-tmux (plugin failed)");
+});
+
+test("a setting that refers to itself through an alias: Claude Code fails for it alone, the daemon starts; read again it stays failed, corrected it starts", async () => {
+  const f = await v0240("none", undefined);
+  writeFileSync(f.paths.configFile, `${readFileSync(f.paths.configFile, "utf8")}plugins:\n  claude-code:\n    settings: &prefs {theme: *prefs}\n`);
+  const daemon = await f.start();
+  try {
+    expect(await claudeView(f)).toMatchObject({ state: "failed", reason: SETTINGS });
+    await f.reload();
+    expect(await claudeView(f)).toMatchObject({ state: "failed", reason: SETTINGS });
+    const doc = parseDocument(readFileSync(f.paths.configFile, "utf8"));
+    doc.setIn(["plugins", "claude-code"], { settings: {} });
+    writeFileSync(f.paths.configFile, doc.toString());
+    await f.reload();
+    expect((await claudeView(f)).state).toBe("active");
+    await waitFor(() => launched(f), 10_000);
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
+
+test("offline, records that can't be told are unknown, never none: a state folder that can't be searched, the records' table gone under its owner's version; an override flag that isn't 1 is no override, as the daemon reads it", async () => {
+  const f = await v0240("installed", { enabled: true });
+  const blocks = () => legacyBlocks(f.paths.database, bundledPlugins(), bundledManifest).get("claude-code");
+  chmodSync(f.paths.stateDir, 0o000);
+  try {
+    expect(blocks()).toBe(UNREADABLE);
+    await expect(runPlugins(f.paths, f.config, "plugin", ["disable", "claude-code"], {})).rejects.toThrow(UNREADABLE);
+  } finally { chmodSync(f.paths.stateDir, 0o700); }
+  expect(await sectionNow(f)).toEqual({ enabled: true });
+  const raw = (sql: string) => { const db = new Database(f.paths.database); try { db.run(sql); } finally { db.close(); } };
+  raw("UPDATE plugins SET override = 2 WHERE id = 'claude-code'");
+  expect(blocks()).toBe(WORDS);
+  const daemon = await f.start();
+  try { expect(await claudeView(f)).toMatchObject({ state: "failed", reason: WORDS }); } finally { await daemon.stop(); }
+  raw("DROP TABLE plugins");
+  expect(blocks()).toBe(UNREADABLE);
+  await expect(runPlugins(f.paths, f.config, "plugin", ["disable", "claude-code"], {})).rejects.toThrow(UNREADABLE);
+  expect(await sectionNow(f)).toEqual({ enabled: true });
+}, 30_000);
+
+test("a start's local plugins that could run leave out a copy of a bundled plugin's id not added in place of it: interrupted starts never lay deaths to it", () => {
+  const sections = { "claude-code": { enabled: true }, notes: { enabled: true }, telegram: { enabled: true }, idle: { enabled: false } };
+  const bundled = new Set(["claude-code", "telegram"]);
+  expect(localOnAtStart([{ id: "claude-code", override: false }, { id: "notes", override: false }, { id: "telegram", override: true }, { id: "idle", override: false }], sections, bundled)).toEqual(["notes", "telegram"]);
+});
+
+test("house doctor leaves the blocking copy's names out: a workspace feature only it provided is warned as the daemon warns it", async () => {
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+  writeFileSync(paths.configFile, `version: ${CONFIG_VERSION}\nkeys: {}\nplugins:\n  claude-code: {enabled: true}\n`);
+  const config = new ConfigStore(paths.configFile, withBundledKinds, []);
+  await config.createHouse("work");
+  await config.setHouseFeatures("work", { features: { "claude-code": true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } }, ["claude-code"]);
+  const store = new SqliteStore(paths.database);
+  try { localCopy(paths.stateDir, store, false, { switch: { label: "Notes", description: "Notes", default: true } }); } finally { store.close(); }
+  const healthy = async () => ({ ok: true, stdout: "", stderr: "" });
+  const findings = await doctor({ paths, config, run: healthy, msb: healthy });
+  expect(findings.filter((finding) => finding.text.includes("feature")).map(({ text }) => text)).toEqual(["workspace work: feature 'claude-code' is none this Household has (one removed, or the config is from a newer Household): it is kept as written, and ignored"]);
+});
+
+test("a copy found while Claude Code is off (records unreadable at a reload): failed with the refusal, not off with a way to turn it on", async () => {
+  const f = await v0240("none", { enabled: false });
+  const store = new SqliteStore(fixtureDatabase(f.paths.stateDir));
+  let failing = false;
+  const records = new Proxy(store.plugins, { get: (target, name, receiver) => (name === "list" ? () => { if (failing) throw new Error("database is locked"); return target.list(); } : Reflect.get(target, name, receiver)) });
+  const daemon = await f.start({ plugins: { records } });
+  try {
+    expect((await claudeView(f)).state).toBe("disabled");
+    writeSection(f.paths.configFile, { enabled: true });
+    failing = true;
+    await f.reload();
+    expect(await claudeView(f)).toMatchObject({ state: "failed", reason: UNREADABLE });
+    expect(botProblem(await status(f))).toContain(UNREADABLE);
+    expect((await f.api("POST", "/api/plugins/claude-code/enable", {}))!).toMatchObject({ status: 409, body: { error: UNREADABLE } });
+    failing = false;
+    await f.reload();
+    expect((await claudeView(f)).state).toBe("active");
+  } finally {
+    await daemon.stop();
+    store.close();
+  }
+}, 30_000);
+
+test("house doctor with Household running: a settings edit it refused leaves the plugin and its bot as they run, said apart as a problem for the next start", async () => {
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+  writeFileSync(paths.configFile, `version: ${CONFIG_VERSION}\nkeys: {}\nplugins:\n  claude-code: {settings: {theme: blue}}\n`);
+  const config = new ConfigStore(paths.configFile, withBundledKinds, []);
+  await config.addKey("claude", { provider: "anthropic", value: "sk-ant-oat01-doctor-test" });
+  await config.createHouse("work");
+  await config.addPet("work", "claude", { title: "Claude", agent: "claude-code-tmux", key: "claude" });
+  const healthy = async () => ({ ok: true, stdout: "", stderr: "" });
+  const control = await serveControl(paths.socket, { "/status": async () => ({ state: "running", subjects: [], pets: [{ house: "work", pet: "claude", agent: "claude-code-tmux", container: "household.work.claude", state: "running" }], plugins: [] }) });
+  try {
+    const texts = (await doctor({ paths, config, run: healthy, msb: healthy })).map(({ text }) => text);
+    expect(texts.find((text) => text.startsWith("images built here"))).toContain("claude-code-tmux,");
+    expect(texts.find((text) => text.startsWith("config: valid"))).toContain("bots: 1 (");
+    expect(texts).toContain(`plugin Claude Code: ${SETTINGS}: it runs on as it was, and fails at Household's next start until this is fixed`);
+    expect(texts.filter((text) => text.includes("failed: its settings"))).toEqual([]);
+  } finally { await control.stop(); }
+});
+
+test("settings that are a number JSON can't write (.inf): failed for them; the owner's empty replacement through the API starts it", async () => {
+  const f = await v0240("none", undefined);
+  writeFileSync(f.paths.configFile, `${readFileSync(f.paths.configFile, "utf8")}plugins:\n  claude-code:\n    settings: .inf\n`);
+  const daemon = await f.start();
+  try {
+    expect((await claudeView(f)).state).toBe("failed");
+    expect((await f.api("PUT", "/api/plugins/claude-code/settings", { settings: {} }))!.status).toBe(200);
+    expect((await claudeView(f)).state).toBe("active");
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
+
+test("settings that refer to themselves: the settings view answers, cut where they refer back, with what is wrong", async () => {
+  const f = await v0240("none", undefined);
+  writeFileSync(f.paths.configFile, `${readFileSync(f.paths.configFile, "utf8")}plugins:\n  claude-code:\n    settings: &prefs {theme: *prefs}\n`);
+  const daemon = await f.start();
+  try {
+    const view = (await f.api("GET", "/api/plugins/claude-code/settings"))!;
+    expect(view.status).toBe(200);
+    expect(view.body).toMatchObject({ written: { theme: { theme: "(refers back to itself)" } }, problem: expect.stringContaining("theme") });
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
+
+test("turned off while running as the records can't be read: failed with the refusal at that reload, never off with a way to turn it on", async () => {
+  const f = await v0240("none", undefined);
+  const store = new SqliteStore(fixtureDatabase(f.paths.stateDir));
+  let failing = false;
+  const records = new Proxy(store.plugins, { get: (target, name, receiver) => (name === "list" ? () => { if (failing) throw new Error("database is locked"); return target.list(); } : Reflect.get(target, name, receiver)) });
+  const daemon = await f.start({ plugins: { records } });
+  try {
+    expect((await claudeView(f)).state).toBe("active");
+    failing = true;
+    writeSection(f.paths.configFile, { enabled: false });
+    await f.reload();
+    expect(await claudeView(f)).toMatchObject({ state: "failed", reason: UNREADABLE });
+    expect(botProblem(await status(f))).toContain(UNREADABLE);
+  } finally {
+    await daemon.stop();
+    store.close();
+  }
+}, 30_000);
+
+test("a block that clears on a plugin the breaker stopped: the stop's reason again, the stop kept; while blocked, no retry advice the guard refuses", async () => {
+  const f = await v0240("none", undefined);
+  const marker = new StartMarker(markerPath(f.paths.stateDir));
+  marker.died("claude-code");
+  marker.died("claude-code");
+  const reason = marker.stopped("claude-code")!.reason;
+  const store = new SqliteStore(fixtureDatabase(f.paths.stateDir));
+  let failing = false;
+  const records = new Proxy(store.plugins, { get: (target, name, receiver) => (name === "list" ? () => { if (failing) throw new Error("database is locked"); return target.list(); } : Reflect.get(target, name, receiver)) });
+  const daemon = await f.start({ plugins: { records } });
+  try {
+    expect(await claudeView(f)).toMatchObject({ state: "failed", reason, breaker: true });
+    failing = true;
+    await f.reload();
+    const blocked = await claudeView(f);
+    expect({ reason: blocked.reason, breaker: blocked.breaker }).toEqual({ reason: UNREADABLE, breaker: undefined });
+    expect(pluginLine(blocked)).not.toContain("plugin enable");
+    failing = false;
+    await f.reload();
+    expect(await claudeView(f)).toMatchObject({ state: "failed", reason, breaker: true });
+    expect(marker.stopped("claude-code")).toBeDefined();
+  } finally {
+    await daemon.stop();
+    store.close();
+  }
+}, 30_000);
+
+test("house doctor never reads the blocking copy's manifest, whatever id it names; a folder whose manifest names another id counts for nothing, as the daemon has it", async () => {
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+  writeFileSync(paths.configFile, `version: ${CONFIG_VERSION}\nkeys: {}\n`);
+  const config = new ConfigStore(paths.configFile, withBundledKinds, []);
+  await config.createHouse("work");
+  await config.setHouseFeatures("work", { features: { notes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } }, ["notes"]);
+  const store = new SqliteStore(paths.database);
+  try { localCopy(paths.stateDir, store, false); } finally { store.close(); }
+  const notes = (folder: string) => {
+    mkdirSync(join(pluginsDir(paths.stateDir), folder), { recursive: true });
+    writeFileSync(join(pluginsDir(paths.stateDir), folder, "package.json"), JSON.stringify({ name: "household-plugin-notes", version: "1.0.0", type: "module", engines: { household: ">=0.0.0" }, household: { id: "notes", label: "Notes", description: "Notes", entry: { daemon: "./daemon.ts" }, grants: [], provides: { switch: { label: "Notes", description: "Notes", default: true } } } }));
+  };
+  notes("claude-code");
+  notes("stray");
+  const healthy = async () => ({ ok: true, stdout: "", stderr: "" });
+  const findings = await doctor({ paths, config, run: healthy, msb: healthy });
+  expect(findings.filter((finding) => finding.text.includes("feature")).map(({ text }) => text)).toEqual(["workspace work: feature 'notes' is none this Household has (one removed, or the config is from a newer Household): it is kept as written, and ignored"]);
 });

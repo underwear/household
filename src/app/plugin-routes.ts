@@ -218,7 +218,10 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         const fields = settingFields(manifest);
         if (request.method === "GET") {
           const raw = writtenSettings((await deps.config.load()).plugins?.[id]);
-          return json({ plugin: viewOf(id)!, fields, ...shownSettings(fields, raw), written: plainMap(raw) } satisfies PluginSettingsView);
+          // As JSON can carry them: settings that refer back to themselves through household.yaml's aliases are shown
+          // cut there, with what is wrong with them, never a failed answer.
+          const shown = shownSettings(fields, raw);
+          return json({ plugin: viewOf(id)!, fields, ...shown, values: jsonSafe(shown.values), written: jsonSafe(plainMap(raw)) } satisfies PluginSettingsView);
         }
         const body = settingsBody.safeParse(await request.json().catch(() => undefined));
         if (!body.success) return json({ error: "give the settings as a map of names to values" }, 400);
@@ -299,6 +302,18 @@ class SettingsRefused extends Error {
 const writtenSettings = (section: unknown): unknown => (section && typeof section === "object" && !Array.isArray(section) ? (section as { settings?: unknown }).settings : undefined);
 
 /** A map as written (anything else: none), copied. */
+/** `value` as JSON can carry it: a map or list met again inside itself (an alias's cycle) is written as words there. */
+function jsonSafe<T>(value: T): T {
+  const up: object[] = [];
+  const copy = (each: unknown): unknown => {
+    if (!each || typeof each !== "object" || each instanceof Date) return each;
+    if (up.includes(each)) return "(refers back to itself)";
+    up.push(each);
+    try { return Array.isArray(each) ? each.map(copy) : Object.fromEntries(Object.entries(each).map(([name, inner]) => [name, copy(inner)])); } finally { up.pop(); }
+  };
+  return copy(value) as T;
+}
+
 const plainMap = (raw: unknown): Record<string, unknown> => (raw && typeof raw === "object" && !Array.isArray(raw) ? { ...(raw as Record<string, unknown>) } : {});
 
 class NotFound extends Error {
@@ -306,7 +321,7 @@ class NotFound extends Error {
 }
 
 export interface PluginOwnerApiDeps {
-  host: Pick<PluginHost, "ownerRoutes" | "label" | "keptWords">;
+  host: Pick<PluginHost, "ownerRoutes" | "label" | "keptWords"> & Partial<Pick<PluginHost, "botIncarnation">>;
   config: Pick<ConfigStore, "load">;
   /**
    * Whose bot-scoped data the agent `pet` of `house` uses when it is no bot of the config: a sideworker's parent (as
@@ -357,19 +372,35 @@ export function pluginOwnerApi(deps: PluginOwnerApiDeps) {
     const kept = keeps ? `${keeps} is kept; ` : "";
     if (routes === "off") return json({ error: `plugin ${deps.host.label(place.id)} is off: ${kept}turn it on first (Settings → Plugins, or \`house plugin enable ${place.id}\`)` }, 409);
     if (routes === "failed") return json({ error: `plugin ${deps.host.label(place.id)} failed: ${kept}\`house plugin ls\` says why` }, 409);
-    let bot: string | undefined;
+    // The path's bot as it is when the request is recognised, before any await (the config's read waits on its lock):
+    // a bot deleted and made again under the name meanwhile is another bot (P5.4 re-review, M6).
+    const early = place.house !== undefined && deps.host.botIncarnation ? deps.host.botIncarnation(place.house, place.pet!) : undefined;
+    const replaced = () => json({ error: `bot ${place.pet} of workspace ${place.house} was deleted or made again while this request came in; nothing was done` }, 409);
+    let exact: string | undefined;
+    let parent: string | undefined;
     if (place.house !== undefined) {
       const house = (await deps.config.load()).houses.find((each) => each.name === place.house);
       if (!house) return json({ error: `unknown workspace '${place.house}'` }, 404);
       const configured = (name: string | undefined) => name !== undefined && house.pets.some((pet) => pet.name === name);
-      bot = configured(place.pet) ? place.pet : deps.helperOf?.(place.house, place.pet!);
-      if (!configured(bot)) return json({ error: `workspace '${place.house}' has no bot '${place.pet}'` }, 404);
+      exact = configured(place.pet) ? place.pet : undefined;
+      const helper = exact === undefined ? deps.helperOf?.(place.house, place.pet!) : undefined;
+      parent = configured(helper) ? helper : undefined;
+      if (exact === undefined && parent === undefined) return json({ error: `workspace '${place.house}' has no bot '${place.pet}'` }, 404);
     }
     url.pathname = pathname; // a legacy path is handed on as the plugin's
-    const matching = routes.flatMap((route) => { const params = matchSegments(route.segments, pathname); return params ? [{ route, params: bot === undefined ? params : { ...params, pet: bot } }] : []; });
+    const matching = routes.flatMap((route) => { const params = matchSegments(route.segments, pathname); return params ? [{ route, params }] : []; });
     if (matching.length === 0) return json({ error: "not found" }, 404);
-    const found = matching.find(({ route }) => route.method === request.method);
-    if (!found) return json({ error: "method not allowed" }, 405);
+    const chosen = matching.find(({ route }) => route.method === request.method);
+    if (!chosen) return json({ error: "method not allowed" }, 405);
+    // A sideworker's path stands for its parent only on a route that shares their data (`helpers: "parent"`, memory's);
+    // any other answers a bot of the workspace's own path alone (P5.4 review, M5: a worker's tasks are no one's).
+    const bot = exact ?? (chosen.route.helpers === "parent" ? parent : undefined);
+    if (place.house !== undefined && bot === undefined) return json({ error: `workspace '${place.house}' has no bot '${place.pet}'` }, 404);
+    const found = { route: chosen.route, params: bot === undefined ? chosen.params : { ...chosen.params, pet: bot } };
+    // The bot's incarnation as bound when the request came in (its own path's), checked again now the config is read and
+    // once more at dispatch, after the body (M6); a sideworker's parent's (memory's routes), as it is now.
+    if (exact !== undefined && early !== undefined && deps.host.botIncarnation!(place.house!, exact) !== early) return replaced();
+    const incarnation = place.house !== undefined && bot !== undefined && deps.host.botIncarnation ? (bot === exact ? early : deps.host.botIncarnation(place.house, bot)) : undefined;
     const headers = new Headers(request.headers);
     for (const name of WITHHELD_HEADERS) headers.delete(name);
     // A body with every method that may carry one: a DELETE names what it deletes in it too (memory's did, before it was a plugin).
@@ -377,7 +408,7 @@ export function pluginOwnerApi(deps: PluginOwnerApiDeps) {
     const handed = new Request(url.href, { method: request.method, headers, ...(body === undefined ? {} : { body }) });
     try {
       // A bot's route is handed its bot as core resolved it (a route bot handle, made by the host for this request).
-      const answer: unknown = await found.route.handle(handed, found.params, place.house !== undefined && bot !== undefined ? { house: place.house, bot } : undefined);
+      const answer: unknown = await found.route.handle(handed, found.params, place.house !== undefined && bot !== undefined ? { house: place.house, bot, ...(incarnation !== undefined ? { incarnation } : {}) } : undefined);
       if (!(answer instanceof Response)) return json({ error: `plugin ${deps.host.label(place.id)}: its route gave no answer` }, 500);
       return answer;
     } catch (error) {

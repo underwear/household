@@ -241,5 +241,5 @@ export function useDialog() {
   const close = useCallback(() => setOpened(null), []);
   const open = useCallback((spec: DialogSpec) => setOpened((last) => ({ spec, key: (last?.key ?? 0) + 1 })), []);
   const element = opened && <Dialog key={opened.key} spec={opened.spec} onClose={close} />;
-  return { element, open };
+  return { element, open, close };
 }

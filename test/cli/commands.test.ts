@@ -78,14 +78,14 @@ test("environment scripts and instructions from a file; an empty script removes 
 test("tasks are changed and removed at their current revision; the API's errors are the command's", async () => {
   const job = { id: "j1", name: "Digest", body: "Summarize", at: "2026-11-07T08:00:00.000Z", localAt: "2026-11-07T09:00", cron: "0 9 * * *", revision: 4, state: "scheduled" };
   const { paths, calls } = await daemon({
-    "GET /api/houses/work/pets/sibling/crons": { body: { timezone: "Europe/Madrid", jobs: [job], runs: [] } },
+    "GET /api/houses/work/pets/sibling/plugins/cron/tasks": { body: { timezone: "Europe/Madrid", jobs: [job], runs: [] } },
     "PUT /api/timezone": { status: 400, body: { error: "Expected an IANA timezone" } },
   });
   await runMore(paths, "pet", ["tasks", "set", "work", "sibling", "j1"], { text: "Summarize the day" });
   await runMore(paths, "pet", ["tasks", "rm", "work", "sibling", "j1"], {});
   expect(calls.filter((call) => call.method !== "GET")).toEqual([
-    { method: "PUT", path: "/api/houses/work/pets/sibling/crons/j1", body: { name: "Digest", body: "Summarize the day", cron: "0 9 * * *", revision: 4 } },
-    { method: "DELETE", path: "/api/houses/work/pets/sibling/crons/j1", body: { revision: 4 } },
+    { method: "PUT", path: "/api/houses/work/pets/sibling/plugins/cron/tasks/j1", body: { name: "Digest", body: "Summarize the day", cron: "0 9 * * *", revision: 4 } },
+    { method: "DELETE", path: "/api/houses/work/pets/sibling/plugins/cron/tasks/j1", body: { revision: 4 } },
   ]);
   await expect(runMore(paths, "timezone", ["Mars/Base"], {})).rejects.toThrow("Expected an IANA timezone");
   await expect(runMore(paths, "pet", ["tasks", "rm", "work", "sibling", "nope"], {})).rejects.toThrow("no task 'nope'");
@@ -218,10 +218,18 @@ test("house bot show says the room left in the home only of the VM's current boo
 
 test("a task's recent runs are in the timezone their header names", async () => {
   const { paths, said } = await daemon({
-    "GET /api/houses/work/pets/sibling/crons": { body: { timezone: "Europe/Madrid", jobs: [], runs: [{ id: 1, job: "j1", name: "Digest", body: "", scheduled: "2026-12-19T00:04:00.000Z", queued: "2026-12-19T00:04:00.450Z", message: 3, status: "answered", started: null, delivered: null, error: null }, { id: 2, job: "j1", name: "Digest", body: "", scheduled: "2026-12-18T00:04:00.000Z", queued: "2026-12-18T00:04:00.450Z", message: 2, status: "answered", started: null, delivered: null, error: "household.reply failed" }] } },
+    "GET /api/houses/work/pets/sibling/plugins/cron/tasks": { body: { timezone: "Europe/Madrid", jobs: [], runs: [{ id: 1, job: "j1", name: "Digest", body: "", scheduled: "2026-12-19T00:04:00.000Z", queued: "2026-12-19T00:04:00.450Z", message: 3, status: "answered", started: null, delivered: null, error: null, outcome: { label: "Done", tone: "idle" } }, { id: 2, job: "j1", name: "Digest", body: "", scheduled: "2026-12-18T00:04:00.000Z", queued: "2026-12-18T00:04:00.450Z", message: 2, status: "answered", started: null, delivered: null, error: "household.reply failed", outcome: { label: "Done, a step failed", tone: "danger" } }] } },
   });
   await runMore(paths, "bot", ["tasks", "work", "sibling"], {});
   expect(said).toEqual(["no scheduled tasks", "\nrecent runs (Europe/Madrid):", "  2026-12-19 01:04  Done                 Digest", "  2026-12-18 01:04  Done, a step failed  Digest  (household.reply failed)"]);
+});
+
+test("tasks of a workspace with Scheduled tasks switched off: said first (Opus minor 2)", async () => {
+  const { paths, said } = await daemon({
+    "GET /api/houses/work/pets/sibling/plugins/cron/tasks": { body: { timezone: "UTC", paused: "switch", jobs: [], runs: [] } },
+  });
+  await runMore(paths, "bot", ["tasks", "work", "sibling"], {});
+  expect(said).toEqual(["Scheduled tasks are off in workspace work: these tasks wait, and each one due fires once, late, when it is on again (house features work cron=on)", "no scheduled tasks"]);
 });
 
 test("house channel chats: the groups a channel's bot sees, from the daemon's one route, the list ended once printed", async () => {
