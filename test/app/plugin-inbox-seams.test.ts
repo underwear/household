@@ -52,7 +52,7 @@ const HOUSE: House = { name: "work", network: { kind: "allowlist", allow: [] }, 
 /** Captured by the fixtures as they activate. */
 interface Seen { consumer?: PluginContext; provider?: PluginContext; polls: unknown[][]; tests: unknown[][]; later?: Promise<string>; released?: number }
 
-function fixtures(seen: Seen, poll?: InboxSourceContribution["poll"]): BundledPlugin[] {
+function fixtures(seen: Seen, poll?: InboxSourceContribution["poll"], testHook?: (ctx: PluginContext) => InboxSourceContribution["test"]): BundledPlugin[] {
   const consumer: BundledPlugin = { manifest: manifest("feeds", { grants: ["inbox-delivery"] }), load: async () => ({ activate: (ctx: PluginContext) => { seen.consumer = ctx; return {}; } }) };
   const provider: BundledPlugin = {
     manifest: manifest("notesrc", { grants: ["inbox-source", "owner-outbound"], provides: { inboxSources: ["notes"] } }),
@@ -64,7 +64,7 @@ function fixtures(seen: Seen, poll?: InboxSourceContribution["poll"]): BundledPl
           kind: "notes",
           poll: poll ?? (async (...args: unknown[]) => { seen.polls.push(args); return { items: [{ id: "n1", title: "note", text: "echo notes-token-1234 and https://notes.example.com/api/list" }] }; }),
           lease: async () => () => { seen.released = (seen.released ?? 0) + 1; },
-          test: async (...args: unknown[]) => {
+          test: testHook ? testHook(ctx) : async (...args: unknown[]) => {
             seen.tests.push(args);
             const response = await ctx.net!.fetchOwned!("https://draft.example.com/check");
             // What it leaves running past its call (a timer, a continuation): the draft is no longer its to reach.
@@ -78,7 +78,7 @@ function fixtures(seen: Seen, poll?: InboxSourceContribution["poll"]): BundledPl
   return [consumer, provider];
 }
 
-function setup(options: { poll?: InboxSourceContribution["poll"]; table?: Record<string, string[]> } = {}) {
+function setup(options: { poll?: InboxSourceContribution["poll"]; table?: Record<string, string[]>; test?: (ctx: PluginContext) => InboxSourceContribution["test"] } = {}) {
   const seen: Seen = { polls: [], tests: [] };
   const stateDir = tempDir();
   const table = options.table ?? { "notes.example.com": ["93.184.215.20"], "feeds.example.com": ["93.184.215.21"], "draft.example.com": ["93.184.215.22"], "other.example.com": ["93.184.215.23"], "imap.example.com": ["93.184.215.24"] };
@@ -96,7 +96,7 @@ function setup(options: { poll?: InboxSourceContribution["poll"]; table?: Record
   seam.setHouses([HOUSE]);
   const legacy: Record<string, LegacyGrant> = { feeds: { grants: ["inbox-delivery"], origins: ["inbox"] } };
   const host = new PluginHost({
-    stateDir, version: VERSION, bundled: fixtures(seen, options.poll), records: new MemoryRecords(), legacy,
+    stateDir, version: VERSION, bundled: fixtures(seen, options.poll, options.test), records: new MemoryRecords(), legacy,
     log: { info() {}, warn() {}, error() {} }, redact: (text) => text, reservedIds: () => [],
     coreNames: () => ({ kinds: [], platforms: [] }),
     houses: () => [HOUSE],
@@ -196,6 +196,29 @@ describe("owner destinations through fetchOwned (§3.6)", () => {
     expect(await s.seen.later).toContain("may not reach");
     await expect(s.seen.provider!.net!.fetchOwned!("https://draft.example.com/check")).rejects.toThrow("may not reach");
     expect(s.owner.state({ resource: "inbox:work/notes", host: "draft.example.com", port: 443 })).toEqual({ state: "unclassified" });
+  });
+});
+
+describe("a test that never settles (review H1b)", () => {
+  test("the owner gets an answer at the abort, and the draft is no longer reachable from what the test left running", async () => {
+    const outcomes: string[] = [];
+    const s = setup({
+      test: (ctx) => () => {
+        const loop = setInterval(() => { ctx.net!.fetchOwned!("https://draft.example.com/x").then(() => outcomes.push("dialed"), () => outcomes.push("refused")); }, 10);
+        setTimeout(() => clearInterval(loop), 400);
+        return new Promise(() => {});
+      },
+    });
+    await start(s.host);
+    const draft = { ...notes, source: { kind: "notes", url: "https://draft.example.com/x", token: "draft-token-5678" } } as unknown as HouseInbox;
+    const started = Date.now();
+    const answered = Promise.race([s.seam.test("work", draft, AbortSignal.timeout(150)), Bun.sleep(1500).then(() => { throw new Error("no answer for the owner"); })]);
+    await expect(answered).rejects.toThrow("The test took too long");
+    expect(Date.now() - started).toBeLessThan(1000);
+    const dialsAtAbort = s.dialed.length;
+    await Bun.sleep(300);
+    expect(s.dialed.length).toBe(dialsAtAbort);
+    expect(outcomes.slice(-3)).toEqual(["refused", "refused", "refused"]);
   });
 });
 

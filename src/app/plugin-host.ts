@@ -2442,7 +2442,14 @@ export class PluginHost {
         owner: entry.id,
         described,
         poll: (fields, cursor, initial, signal, title, scope) => this.call(entry.id, gen, `its inbox source ${source.kind}'s poll`, () => source.poll(fields, cursor, initial, signalOf(signal), title, scope)),
-        ...(test ? { test: (fields, signal, _title, _get, draft) => this.call(entry.id, gen, `its inbox source ${source.kind}'s test`, () => test(fields, signalOf(signal)), { record: (record) => { if (draft) record.ownedDraft = draft; } }) } : {}),
+        // The draft rides in the call's record while the call runs, and goes when its signal aborts too: a test that
+        // never settles (its owner's request answered, too long) reaches the draft no more.
+        ...(test ? { test: (fields, signal, _title, _get, draft) => this.call(entry.id, gen, `its inbox source ${source.kind}'s test`, () => test(fields, signalOf(signal)), { record: (record) => {
+          if (!draft) return;
+          record.ownedDraft = draft;
+          const drop = () => { delete record.ownedDraft; };
+          if (signal.aborted) drop(); else signal.addEventListener("abort", drop, { once: true });
+        } }) } : {}),
         ...(lease ? {
           lease: (fields, signal, waiting) => {
             const taking = this.call(entry.id, gen, `its inbox source ${source.kind}'s lease`, () => lease(fields, signalOf(signal), (holder: string) => { try { waiting(String(holder).slice(0, 200)); } catch { /* the consumer's own */ } }));

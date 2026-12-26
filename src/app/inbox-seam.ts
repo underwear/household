@@ -41,6 +41,16 @@ export class InboxDestinationError extends InboxPollError {
   readonly botWords = "Its address can't be reached as it was saved; the owner sees why in the workspace's Inboxes.";
 }
 
+/** `promise`, or a rejection with `words` as soon as `signal` aborts (what it would give is then not waited for). */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal, words: string): Promise<T> {
+  if (signal.aborted) { promise.catch(() => {}); return Promise.reject(new InboxPollError(words)); }
+  return new Promise<T>((resolve, reject) => {
+    const cut = () => { promise.catch(() => {}); reject(new InboxPollError(words)); };
+    signal.addEventListener("abort", cut, { once: true });
+    promise.then((value) => { signal.removeEventListener("abort", cut); resolve(value); }, (error: unknown) => { signal.removeEventListener("abort", cut); reject(error); });
+  });
+}
+
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
 /**
@@ -269,7 +279,8 @@ export class InboxSeam {
     }
     // No test of its own: unsupported, never a poll in its place (a poll may acknowledge what it reads at the source).
     if (!provider.test) throw new InboxPollError("This kind of source can't be tested before it is saved: save it, and its first check says how it went");
-    const raw = await provider.test(source, signal, draft.title, get, targets);
+    // Answered within its time whatever the provider does: one that never settles is let go of at the abort.
+    const raw = await untilAborted(provider.test(source, signal, draft.title, get, targets), signal, "The test took too long");
     const result = pollResultSchema.parse(raw);
     return { ...result, items: result.items.map((item) => ingestItem(item, masks)) };
   }
