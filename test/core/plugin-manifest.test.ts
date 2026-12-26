@@ -170,6 +170,16 @@ test("memory's id, the name of a tag of Household's own, only with its legacy gr
   expect(CORE_TAGS).toContain("household-memory"); // the tag itself stays Household's own, refused in what bots send
 });
 
+test("a local plugin's id may not fall under a core tool's first word (its tools would pass for Household's own); a bundled one's may; another word is fine", () => {
+  const prefixes = { ...context, coreToolPrefixes: new Set(["household", "cron"]) };
+  expect(refusal(manifest({ id: "household-connectors-google" }), prefixes)).toBe("the id household-connectors-google would name its tools as Household's own (household_…); choose an id that does not start with household-");
+  expect(refusal(manifest({ id: "cron-extra" }), prefixes)).toBe("the id cron-extra would name its tools as Household's own (cron_…); choose an id that does not start with cron-");
+  // Without the run time's list, Household's own first words still hold.
+  expect(refusal(manifest({ id: "house-tools" }))).toContain("would name its tools as Household's own (house_…)");
+  expect(validateManifest(manifest({ id: "household-connectors-google" }), { ...prefixes, bundled: true }).id).toBe("household-connectors-google");
+  expect(validateManifest(manifest({ id: "crony" }), prefixes).id).toBe("crony");
+});
+
 test("what a plugin keeps is named in the owner's words (data.keeps): short printable text on one line", () => {
   expect(validateManifest(manifest({ grants: ["storage"], data: { tables: ["p_notes__items"], keeps: "the bots' notes" } }), context).data).toEqual({ tables: ["p_notes__items"], keeps: "the bots' notes" });
   expect(refusal(manifest({ grants: ["storage"], data: { keeps: "notes\u202e" } }))).toContain("data.keeps: must be printable text on one line");

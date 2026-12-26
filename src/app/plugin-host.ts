@@ -467,6 +467,8 @@ export interface PluginHostDeps {
   redact(text: string): string;
   /** Ids reserved at run time: the features registry's names, core tools' prefixes. */
   reservedIds(): Iterable<string>;
+  /** The first word of each of Household's own tools' names: no local plugin's id may start with one and a dash. */
+  coreToolPrefixes?(): Iterable<string>;
   /**
    * The names core has: channel kinds and platforms (no plugin may describe one), connector kinds it implements, and
    * credential sources (its sign-ins' ids and their markers' names), none of which a plugin may provide (D15).
@@ -1085,7 +1087,7 @@ export class PluginHost {
     // What an id kept from before it was a plugin is the bundled plugin's, or a local one's added explicitly over it
     // (`--override`): never a local plugin's that merely took the id.
     const legacy = id && (bundled || override) ? this.deps.legacy?.[id] : undefined;
-    return { version: this.deps.version, reservedIds: new Set(this.deps.reservedIds()), bundled, ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}), ...(legacy?.env ? { legacyEnv: legacy.env } : {}) };
+    return { version: this.deps.version, reservedIds: new Set(this.deps.reservedIds()), ...(this.deps.coreToolPrefixes ? { coreToolPrefixes: new Set(this.deps.coreToolPrefixes()) } : {}), bundled, ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}), ...(legacy?.env ? { legacyEnv: legacy.env } : {}) };
   }
 
   /** A manifest's `household.id` before it is validated (for the legacy grants of its id). */
