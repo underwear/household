@@ -93,3 +93,50 @@ test("a manifest's list is checked as the rest: an id that is none, an odd versi
     expect(() => parseManifest(JSON.stringify({ ...base, plugins: [plugin] }))).toThrow("not a Household backup");
   }
 });
+
+test("a plugin whose data holds secrets (a GitHub App's private keys): marked in the list once it has data, and export and import say to keep the archive as safely as its secrets; one that never kept any is not marked", async () => {
+  const keeping = [...bundled, { manifest: { name: "household-plugin-keys", version: "1.0.0", household: { id: "keys", label: "Key keeper", data: { holdsSecrets: true } } } }];
+  const exported = async (dataVersion: number | undefined, local?: { id: string; holdsSecrets: boolean }) => {
+    const { paths, deps, lines } = blank();
+    await new ConfigStore(paths.configFile, knownChannelKinds, []).createHouse("work");
+    const store = new SqliteStore(paths.database);
+    if (local) store.plugins.put({ id: local.id, version: "0.1.0", digest: "sha256:x", grants: ["storage"], override: false, addedAt: 1 });
+    store.close();
+    if (local) {
+      mkdirSync(join(pluginsDir(paths.stateDir), local.id), { recursive: true });
+      writeFileSync(join(pluginsDir(paths.stateDir), local.id, "package.json"), JSON.stringify({ name: `household-plugin-${local.id}`, version: "0.1.0", household: { id: local.id, label: "Vault copy", data: { holdsSecrets: local.holdsSecrets } } }));
+    }
+    const raw = new (await import("bun:sqlite")).Database(paths.database);
+    for (const owner of ["keys", local?.id].filter(Boolean)) if (dataVersion !== undefined) raw.run(`INSERT INTO owner_versions (owner, version) VALUES ('${owner}', ${dataVersion}) ON CONFLICT (owner) DO UPDATE SET version = ${dataVersion}`);
+    raw.close();
+    const file = join(tempDir(), "backup.tar.gz");
+    await exportHousehold({ ...deps, bundled: keeping }, file);
+    const dir = tempDir();
+    await unpackFile(file, dir, 1e9);
+    return { file, lines, manifest: parseManifest(readFileSync(join(dir, BACKUP.manifest), "utf8")) };
+  };
+  const note = "this backup holds the secrets of plugin Key keeper (keys) (a GitHub App's private key, say): keep it as safely as the secrets it already holds";
+  // Never turned on: no data of it, not marked, nothing said (an older Household reads the list as before).
+  const never = await exported(undefined);
+  expect(never.manifest.plugins!.find((plugin) => plugin.id === "keys")).toEqual({ id: "keys", version: "1.0.0", source: "bundled", dataVersion: 0 });
+  expect(never.lines.join("\n")).not.toContain("holds the secrets");
+  // With its data: marked, and said at export and at import.
+  const kept = await exported(1);
+  expect(kept.manifest.plugins!.find((plugin) => plugin.id === "keys")).toEqual({ id: "keys", version: "1.0.0", source: "bundled", dataVersion: 1, holdsSecrets: true });
+  expect(kept.lines).toContain(note);
+  const target = blank();
+  await importHousehold({ ...target.deps, bundled: keeping }, kept.file);
+  expect(target.lines).toContain(note);
+  // A Household without the plugin says so by its id, and that its data comes back unread.
+  const other = blank();
+  await importHousehold({ ...other.deps, bundled }, kept.file);
+  expect(other.lines).toContain("plugin keys 1.0.0: this Household lacks it: its data is kept, unread, until you add it");
+  expect(other.lines).toContain("this backup holds the secrets of plugin keys (a GitHub App's private key, say): keep it as safely as the secrets it already holds");
+  // A local plugin: by what its copy here says.
+  const local = await exported(2, { id: "vaultcopy", holdsSecrets: true });
+  expect(local.manifest.plugins!.find((plugin) => plugin.id === "vaultcopy")).toMatchObject({ source: "local", holdsSecrets: true });
+  expect(local.lines).toContain("this backup holds the secrets of plugins Key keeper (keys), Vault copy (vaultcopy) (a GitHub App's private key, say): keep it as safely as the secrets it already holds");
+  // Only `true` is a mark: anything else refuses the archive, as the rest of the list.
+  const text = JSON.stringify({ ...kept.manifest, plugins: [{ id: "keys", version: "1.0.0", source: "bundled", dataVersion: 1, holdsSecrets: false }] });
+  expect(() => parseManifest(text)).toThrow();
+});

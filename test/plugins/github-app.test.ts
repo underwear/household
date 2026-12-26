@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { grantNamesOf, validateManifest } from "../../src/core/plugin-manifest";
 import type { SourceSummary } from "../../src/core/secret-sources";
 import { snapshotDatabase } from "../../src/infra/db-snapshot";
+import { archivedPlugins } from "../../src/app/export";
+import { bundledPlugins } from "../../src/app/plugins";
 import manifest from "../../src/plugins/github-app/package.json" with { type: "json" };
 import { JWT_BACKDATE_S, JWT_LIFETIME_S, keyParts, privateKeyProblem } from "../../src/plugins/github-app/jwt.ts";
 import { RENEW_AFTER_MS, RETRY_AFTER_MS } from "../../src/plugins/github-app/source.ts";
@@ -248,4 +250,20 @@ test("its accounts are per workspace: one of another workspace is never minted f
   expect(kit.github.mints().at(-1)!.body).toEqual({ repositories: ["docs"] });
   const db = new Database(kit.database, { readonly: true });
   try { expect(db.query<{ key: string }, []>(`SELECT private_key AS key FROM ${TABLE}`).all().map((row) => row.key)).toEqual([second.pem.trim()]); } finally { db.close(); }
+});
+
+test("a backup of a Household that used it marks its entry as holding secrets (its data is the private keys); one where it never ran does not", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  await kit.add("work", form(pem));
+  const copy = join(tempDir(), "copy.db");
+  snapshotDatabase(kit.database, copy);
+  expect(archivedPlugins(copy, bundledPlugins()).find((plugin) => plugin.id === "github-app")).toEqual({ id: "github-app", version: "1.0.0", source: "bundled", dataVersion: 1, holdsSecrets: true });
+  // Its key travels in the copy, as household.yaml's secrets travel in the archive.
+  expect(readFileSync(copy).toString("latin1")).toContain(keyParts(pem)[2]!);
+  await kit.stop();
+  kit = await githubKit({ enabled: false });
+  const unused = join(tempDir(), "unused.db");
+  snapshotDatabase(kit.database, unused);
+  expect(archivedPlugins(unused, bundledPlugins()).find((plugin) => plugin.id === "github-app")).toEqual({ id: "github-app", version: "1.0.0", source: "bundled", dataVersion: 0 });
 });

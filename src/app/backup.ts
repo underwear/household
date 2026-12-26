@@ -60,7 +60,15 @@ export interface ManifestExcluded { id: string; label: string; why: string }
  * A plugin of the Household that made it (p4-design.md §7.5): its id, version, whether it shipped with Household or was
  * added, and its data's version (its owner's, 0 for none). Its data is in the database; its code never is in a backup.
  */
-export interface ManifestPlugin { id: string; version: string; source: "bundled" | "local"; dataVersion: number }
+export interface ManifestPlugin {
+  id: string; version: string; source: "bundled" | "local"; dataVersion: number;
+  /**
+   * Its data in this backup holds secret material (its manifest's `data.holdsSecrets`: a GitHub App's private keys),
+   * said only when it has data here (`dataVersion` above 0): export and import say to keep the archive as safely as the
+   * secrets it already holds (p4-design.md §5.3, §7.5).
+   */
+  holdsSecrets?: true;
+}
 
 export interface Manifest {
   format: 3 | 4 | typeof BACKUP.format;
@@ -96,6 +104,7 @@ const formatFive = z.object({
   parked: z.array(segment).max(10_000).refine(distinctOnDisk),
   plugins: z.array(z.object({
     id: z.string().regex(PLUGIN_ID), version: z.string().regex(SAFE), source: z.enum(["bundled", "local"]), dataVersion: z.number().int().min(0).max(1_000_000),
+    holdsSecrets: z.literal(true).optional(),
   }).strict()).max(256).optional(),
 });
 
@@ -172,3 +181,20 @@ export function sizeOf(dir: string): number {
   }
   return total;
 }
+
+/**
+ * What export and import say of the plugins whose data in a backup holds secret material (`ManifestPlugin.holdsSecrets`),
+ * by `label` (its name for the owner, else its id): one line, or none.
+ */
+export function holdsSecretsNote(plugins: readonly ManifestPlugin[], label: (id: string) => string | undefined = () => undefined): string | undefined {
+  const holding = plugins.filter((plugin) => plugin.holdsSecrets).map((plugin) => { const name = label(plugin.id); return name && name !== plugin.id ? `${name} (${plugin.id})` : plugin.id; });
+  if (!holding.length) return undefined;
+  return `this backup holds the secrets of plugin${holding.length === 1 ? "" : "s"} ${holding.join(", ")} (a GitHub App's private key, say): keep it as safely as the secrets it already holds`;
+}
+
+/** The household field of bundled plugin `id`'s manifest, as it ships (unchecked: read for what a backup tells). */
+export const bundledHousehold = (bundled: readonly { manifest: unknown }[], id: string): { id?: unknown; label?: unknown; data?: unknown } | undefined =>
+  bundled.map(({ manifest }) => (manifest as { household?: { id?: unknown; label?: unknown; data?: unknown } } | undefined)?.household).find((household) => household?.id === id);
+
+/** Bundled plugin `id`'s name for the owner, if it ships one. */
+export const pluginLabel = (bundled: readonly { manifest: unknown }[], id: string): string | undefined => { const label = bundledHousehold(bundled, id)?.label; return typeof label === "string" ? label : undefined; };
