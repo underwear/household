@@ -165,12 +165,11 @@ test("HouseInboxes reads through the seam: a destination refused stops the poll 
   await service.stop();
 });
 
-test("a connection that fails is the source's own failure, said without the address; a rebinding between the screen and the request is the destination's", async () => {
+test("a connection that fails is the source's own failure, said without the address; a rebinding at the request is the destination's", async () => {
   const { pollInbox } = await import("../../src/infra/inbox-pollers");
   const store = new SqliteStore(":memory:");
   const table: Record<string, string[]> = { "feeds.example.com": ["93.184.215.14"] };
-  let answers = 0;
-  const owner = new OwnerDestinations({ kv: store, resolve: async (host) => { answers++; return table[host]!; }, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
+  const owner = new OwnerDestinations({ kv: store, resolve: async (host) => table[host]!, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
   const dialer: OutboundDialer = { fetch: async () => { throw Object.assign(new Error("connect ECONNREFUSED feeds.example.com"), { code: "ECONNREFUSED" }); }, socket: () => { throw new Error("no"); } };
   const destinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer });
   const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], source: { kind: "rss", url: "https://feeds.example.com/rss" } });
@@ -179,11 +178,8 @@ test("a connection that fails is the source's own failure, said without the addr
   service.setHouses([work([feed])]);
   const failed = await service.run("work", "feed");
   expect(failed.status.error).toBe("Poll failed. Check connection, credentials and source format.");
-  // The name answers public at the screen, then this computer at the request: refused with the owner's words.
-  const rebinding = { before: ["93.184.215.14"], after: ["127.0.0.1"] };
-  answers = 0;
-  table["feeds.example.com"] = rebinding.before;
-  const rebound = new OwnerDestinations({ kv: store, resolve: async () => (answers++ === 0 ? rebinding.before : rebinding.after), own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
+  // The name, saved public, now answers this computer: refused at its request, with the owner's words.
+  const rebound = new OwnerDestinations({ kv: store, resolve: async () => ["127.0.0.1"], own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
   const again = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, pollInbox, () => Date.now() + 10 ** 9, undefined, KEY, undefined, undefined, { destinations: new InboxDestinations({ owner: rebound, kind: coreInboxKind, dialer }) });
   again.setHouses([work([feed])]);
   const view = await again.run("work", "feed");
@@ -220,5 +216,47 @@ test("an inbox whose kind's provider is off is never checked, and what it kept s
   providers.set("notes", provider);
   await service.run("work", "notes");
   expect(cursors).toEqual([undefined, "kept-cursor"]);
+  await service.stop();
+});
+
+test("a name that fails to resolve for one check of a classified health check is a failed check: down, then back, with no dial (review GPT 3)", async () => {
+  const { pollInbox } = await import("../../src/infra/inbox-pollers");
+  const store = new SqliteStore(":memory:");
+  let resolving = true, lookups = 0;
+  const owner = new OwnerDestinations({ kv: store, resolve: async () => { lookups++; if (!resolving) throw new Error("queryA ETIMEOUT"); return ["93.184.215.14"]; }, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
+  let dials = 0;
+  const dialer: OutboundDialer = { fetch: async () => { dials++; return new Response(null, { status: 200 }); }, socket: () => { throw new Error("no"); } };
+  const destinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer });
+  const monitor = houseInboxSchema.parse({ name: "site", title: "Site", channel: "1", pets: ["alice"], intervalSeconds: 60, source: { kind: "health", url: "https://status.example.com/health", failures: 1 } });
+  await destinations.save("work", monitor);
+  const posted: string[] = [];
+  let now = 1_000_000;
+  const service = new HouseInboxes(store, { post: async (_h, _i, item) => { posted.push(item.title); }, pet: () => {} }, pollInbox, () => now, undefined, KEY, undefined, undefined, { destinations });
+  service.setHouses([work([monitor])]);
+  lookups = 0;
+  await service.run("work", "site");
+  expect([posted, dials]).toEqual([[], 1]);
+  // One lookup a check, at its request (within the check's own time and latency), none before it.
+  expect(lookups).toBe(1);
+  resolving = false;
+  now += 60_000;
+  const down = await service.run("work", "site");
+  expect(down.status.error).toBeUndefined();
+  expect(posted).toEqual(["Health check «Site» is down (no answer)"]);
+  expect(dials).toBe(1);
+  // Checked again at its own interval, not a retry backoff.
+  expect(down.status.nextCheck).toBe(now + 60_000);
+  resolving = true;
+  now += 60_000;
+  await service.run("work", "site");
+  expect(posted).toEqual(["Health check «Site» is down (no answer)", "Health check «Site» is back"]);
+  expect(dials).toBe(2);
+  // Its name moved onto this computer: a refusal, not a site down: the owner's words, no event for the bots.
+  const moved = new OwnerDestinations({ kv: store, resolve: async () => ["127.0.0.1"], own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
+  const watching = new HouseInboxes(store, { post: async (_h, _i, item) => { posted.push(item.title); }, pet: () => {} }, pollInbox, () => now + 60_000, undefined, KEY, undefined, undefined, { destinations: new InboxDestinations({ owner: moved, kind: coreInboxKind, dialer }) });
+  watching.setHouses([work([monitor])]);
+  expect((await watching.run("work", "site")).status.error).toBe("status.example.com now resolves to an address outside the internet: save the inbox again to check it");
+  expect(posted).toHaveLength(2);
+  await watching.stop();
   await service.stop();
 });

@@ -58,26 +58,8 @@ export async function ownedFetch(dialer: OutboundDialer, targets: readonly Owned
   const target = targets.find((each) => each.scheme === url.protocol && each.port === destination.port && hostKey(each.host) === hostKey(destination.host));
   if (!target) return refuse(`may not reach ${host}${url.port ? `:${url.port}` : ""}: it is not an address entered for an inbox it reads`);
   const { timeoutMs, maxBytes } = fetchBounds(init);
-  const method = typeof init.method === "string" ? init.method.toUpperCase() : "GET";
-  if (!METHOD.test(method) || NEVER_SENT.has(method)) return refuse(`may not send a ${method.slice(0, 20)} request`);
-  let headers: Headers;
-  try { headers = new Headers(init.headers); } catch { return refuse("gave headers that are no headers"); }
-  for (const name of HOP_HEADERS) headers.delete(name);
-  let body: Uint8Array<ArrayBuffer> | ReadableStream<Uint8Array> | null = null;
-  if (init.body !== undefined && init.body !== null) {
-    if (method === "GET" || method === "HEAD") return refuse("may not send a body with a GET or HEAD request");
-    if (init.body instanceof ReadableStream) body = init.body;
-    else {
-      const probe = new Request("https://body.invalid/", { method: "POST", body: init.body });
-      const type = probe.headers.get("content-type") ?? (typeof init.body === "string" ? "text/plain;charset=UTF-8" : null);
-      if (type && !headers.has("content-type")) headers.set("content-type", type);
-      body = new Uint8Array(await probe.arrayBuffer());
-    }
-  }
-  const authority = `${bracketed(host)}${url.port ? `:${url.port}` : ""}`;
-  const screened = await target.screen();
-  if ("refused" in screened) return refuse(screened.refused.includes(host) ? screened.refused : `${host}: ${screened.refused}`);
-  const pinned: PinnedTarget = { address: screened.address, port: destination.port, scheme: url.protocol === "https:" ? "https" : "http", serverName: host, authority };
+  // One deadline from the start: screening (the name's lookup), the dial and the body all within it, and the caller's
+  // abort cuts any of them short, a lookup under way included (its answer is then not waited for).
   const controller = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
@@ -86,19 +68,61 @@ export async function ownedFetch(dialer: OutboundDialer, targets: readonly Owned
   init.signal?.addEventListener("abort", onAbort, { once: true });
   const done = () => { clearTimeout(timer); init.signal?.removeEventListener("abort", onAbort); };
   if (init.signal?.aborted) { done(); throw init.signal.reason; }
-  const request: DialRequest = { method, path: `${url.pathname}${url.search}`, headers, body, signal: controller.signal };
-  ledger?.dispatched();
-  let response: Response;
+  const tooLong = (where: string) => new HouseholdError(`could not reach ${where}: the request took longer than ${timeoutMs / 1000} s`);
   try {
-    response = await dialer.fetch(pinned, request);
+    const method = typeof init.method === "string" ? init.method.toUpperCase() : "GET";
+    if (!METHOD.test(method) || NEVER_SENT.has(method)) return refuse(`may not send a ${method.slice(0, 20)} request`);
+    let headers: Headers;
+    try { headers = new Headers(init.headers); } catch { return refuse("gave headers that are no headers"); }
+    for (const name of HOP_HEADERS) headers.delete(name);
+    let body: Uint8Array<ArrayBuffer> | ReadableStream<Uint8Array> | null = null;
+    if (init.body !== undefined && init.body !== null) {
+      if (method === "GET" || method === "HEAD") return refuse("may not send a body with a GET or HEAD request");
+      if (init.body instanceof ReadableStream) body = init.body;
+      else {
+        const probe = new Request("https://body.invalid/", { method: "POST", body: init.body });
+        const type = probe.headers.get("content-type") ?? (typeof init.body === "string" ? "text/plain;charset=UTF-8" : null);
+        if (type && !headers.has("content-type")) headers.set("content-type", type);
+        body = new Uint8Array(await probe.arrayBuffer());
+      }
+    }
+    const authority = `${bracketed(host)}${url.port ? `:${url.port}` : ""}`;
+    const screened = await cutShort(target.screen(), controller.signal);
+    if (screened === CUT) {
+      if (init.signal?.aborted) throw init.signal.reason;
+      throw tooLong(authority);
+    }
+    // A name that did not resolve just now is the source's failure (a request that could not be made), not a refusal.
+    if ("refused" in screened && screened.transient) { ledger?.refused(); throw new HouseholdError(`could not reach ${authority}: its name does not resolve now`); }
+    if ("refused" in screened) return refuse(screened.refused.includes(host) ? screened.refused : `${host}: ${screened.refused}`);
+    const pinned: PinnedTarget = { address: screened.address, port: destination.port, scheme: url.protocol === "https:" ? "https" : "http", serverName: host, authority };
+    const request: DialRequest = { method, path: `${url.pathname}${url.search}`, headers, body, signal: controller.signal };
+    ledger?.dispatched();
+    let response: Response;
+    try {
+      response = await dialer.fetch(pinned, request);
+    } catch (error) {
+      if (init.signal?.aborted) throw init.signal.reason;
+      if (timedOut) throw tooLong(authority);
+      const code = (error as { code?: unknown } | null)?.code;
+      throw new HouseholdError(`could not reach ${authority}${typeof code === "string" && /^[A-Z0-9_]{1,40}$/.test(code) ? ` (${code})` : ""}`);
+    }
+    return bounded(response, maxBytes, authority, done, controller);
   } catch (error) {
     done();
-    if (init.signal?.aborted) throw init.signal.reason;
-    if (timedOut) throw new HouseholdError(`could not reach ${authority}: the request took longer than ${timeoutMs / 1000} s`);
-    const code = (error as { code?: unknown } | null)?.code;
-    throw new HouseholdError(`could not reach ${authority}${typeof code === "string" && /^[A-Z0-9_]{1,40}$/.test(code) ? ` (${code})` : ""}`);
+    throw error;
   }
-  return bounded(response, maxBytes, authority, done, controller);
+}
+
+const CUT = Symbol("cut");
+/** `promise`, or `CUT` as soon as `signal` aborts (what it would give is then not waited for). */
+function cutShort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | typeof CUT> {
+  if (signal.aborted) { promise.catch(() => {}); return Promise.resolve(CUT); }
+  return new Promise((resolve, reject) => {
+    const cut = () => resolve(CUT);
+    signal.addEventListener("abort", cut, { once: true });
+    promise.then((value) => { signal.removeEventListener("abort", cut); resolve(value); }, (error: unknown) => { signal.removeEventListener("abort", cut); reject(error); });
+  });
 }
 
 /** The response with its body read through a bound: past `maxBytes` (decompressed) it fails, naming the host alone. */

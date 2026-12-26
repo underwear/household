@@ -190,8 +190,9 @@ export class InboxSeam {
   }
 
   /**
-   * The fetch a core kind's source makes for this inbox (its owner destination, screened and pinned), checked first:
-   * one unavailable, moved or still waiting for its address is refused with the owner's words before anything runs.
+   * The fetch a core kind's source makes for this inbox (its owner destination, screened and pinned at each request),
+   * checked first: one unavailable or still waiting for its address (or a mailbox's that moved) is refused with the
+   * owner's words before anything runs.
    * Undefined: no destinations here (a unit test), or a kind that reaches no owner address.
    */
   private async fetchOf(house: string, inbox: HouseInbox, draft: boolean): Promise<SourceFetch | undefined> {
@@ -200,8 +201,9 @@ export class InboxSeam {
     const targets = draft ? await destinations.draft(house, inbox) : destinations.targets(house, inbox);
     if ("refused" in targets) throw new InboxDestinationError(targets.refused);
     if (targets.length === 0) return undefined;
-    const screened = await targets[0]!.screen();
-    if ("refused" in screened) throw new InboxDestinationError(screened.refused);
+    // Classified and not unavailable (a draft was classified just now); the request itself is screened, once.
+    const refused = draft ? undefined : await destinations.ready(house, inbox);
+    if (refused !== undefined) throw new InboxDestinationError(refused);
     const get = destinations.fetchFor(targets);
     // A refusal by the screen reaches the owner in its words (they name the host only, which bots never get: their
     // notice says only that it can't be reached as saved). A connection that failed stays the source's own failure,

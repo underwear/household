@@ -152,6 +152,29 @@ export class InboxDestinations {
   }
 
   /**
+   * Whether a saved inbox's source may run now (before it does), or the owner's words why not: its destination
+   * classified (one still waiting is adopted first: a poll attempt where its name resolves) and not unavailable. A
+   * mailbox's, whose helper connects by itself, is screened now too, so a rebinding is refused before it runs; a URL's is
+   * screened once, at its request, within its deadline. A name that fails to resolve just now is no refusal: the
+   * source's own failure (a health check counts it as one failed check).
+   */
+  async ready(house: string, inbox: { name: string; source: SourceFields }): Promise<string | undefined> {
+    const reach = this.reach(house, inbox);
+    if (!reach) return undefined;
+    if ("refused" in reach) return `unavailable: ${reach.refused}`;
+    const { destination } = reach;
+    let state = this.deps.owner.state(destination);
+    if (state.state === "unclassified") state = await this.deps.owner.adopt(destination);
+    if (state.state === "unclassified") return `${destination.host}: waiting for its address`;
+    if (state.state === "unavailable") return `unavailable: ${state.reason}`;
+    if (reach.scheme === undefined) {
+      const screened = await this.deps.owner.screen(destination);
+      if ("refused" in screened && !screened.transient) return screened.refused;
+    }
+    return undefined;
+  }
+
+  /**
    * The targets of an unsaved draft for the owner's "Test connection": its destination classified now, for that call
    * alone (nothing kept, nothing anyone else may use). Refused or not resolving: the words.
    */

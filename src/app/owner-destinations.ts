@@ -188,7 +188,7 @@ export class OwnerDestinations {
       const name = ownerHost(record.host);
       if (!("name" in name)) return { refused: `${record.host}: ${WAITING}` };
       const resolved = await resolveWithin(name.name, this.deps.resolve, this.deps.resolveTimeoutMs);
-      if ("failed" in resolved) return { refused: resolved.failed };
+      if ("failed" in resolved) return { refused: resolved.failed, transient: true };
       answers = resolved.addresses;
     }
     const screened = screenClassified(record, answers, this.deps.own(), this.deps.ports());

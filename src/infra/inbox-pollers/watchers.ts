@@ -41,7 +41,12 @@ export async function pollHealth(source: Source<"health">, cursor: string | unde
     healthy = response.status === source.expectedStatus;
     detail = `HTTP ${response.status}; expected ${source.expectedStatus}; ${Date.now() - start} ms`;
     await response.body?.cancel();
-  } catch { if (signal.aborted) throw new InboxPollError("Poll cancelled"); }
+  } catch (error) {
+    if (signal.aborted) throw new InboxPollError("Poll cancelled");
+    // Its address refused by Household (unavailable, moved): no observation of the site, said as it is. Anything else
+    // (no answer, a name that did not resolve now) is a failed check.
+    if (error instanceof InboxPollError) throw error;
+  }
   const old = cursor ? JSON.parse(cursor) as { state: "up" | "down"; failures: number; generation: number } : undefined;
   const failures = healthy ? 0 : Math.min(source.failures, (old?.failures ?? 0) + 1);
   // Default baseline is up: a site already down on setup must still alert after the threshold.

@@ -21,7 +21,11 @@ export interface Classified {
 export type Classification = Classified | { refused: string } | { unresolved: string };
 
 /** Where a request to a destination may connect now: the address checked (and all it resolved to), or why not. */
-export type Screen = { address: string; addresses: string[] } | { refused: string };
+/**
+ * Where a request to a destination may connect now: the address checked (and all it resolved to), or why not.
+ * `transient`: its name did not resolve just now (a DNS outage), no rule refused it: a source's failure, not its class.
+ */
+export type Screen = { address: string; addresses: string[] } | { refused: string; transient?: true };
 
 export const THIS_COMPUTER = "use 127.0.0.1 or localhost for this computer";
 export const UNREACHABLE = "that address isn't reachable from Household";
@@ -176,7 +180,7 @@ export function screenClassified(record: { resource: string; host: string; port:
     return { address: pick(record.addresses), addresses: [...record.addresses] };
   }
   const addresses = [...new Set((answers ?? []).map(canonicalAddress))];
-  if (addresses.length === 0) return { refused: `cannot resolve ${host}` };
+  if (addresses.length === 0) return { refused: `cannot resolve ${host}`, transient: true };
   const categories = addresses.map((address) => addressCategory(address, own));
   if (record.class === "public") {
     if (categories.some((category) => category !== "public")) return { refused: `${host} now resolves to an address outside the internet: save the ${saved(record.resource)} again to check it` };

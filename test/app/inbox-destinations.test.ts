@@ -242,3 +242,18 @@ test("HTTP(S)_PROXY is never read: a sink proxy gets nothing, the screened addre
     source.stop(true);
   }
 });
+
+test("one deadline from the start: a slow lookup counts against the request's time, and an abort cuts the lookup short (review GPT 4)", async () => {
+  let dials = 0;
+  const dialer: OutboundDialer = { fetch: async () => { dials++; return new Response("ok"); }, socket: () => { throw new Error("no"); } };
+  const slow = [{ scheme: "https:" as const, host: "slow.example.com", port: 443, screen: () => new Promise<{ address: string; addresses: string[] }>((resolve) => setTimeout(() => resolve({ address: "93.184.215.14", addresses: ["93.184.215.14"] }), 2000)) }];
+  const started = Date.now();
+  await expect(ownedFetch(dialer, slow, "https://slow.example.com/x", { timeoutMs: 200 })).rejects.toThrow("could not reach slow.example.com: the request took longer than 0.2 s");
+  expect(Date.now() - started).toBeLessThan(1000);
+  const abort = new AbortController();
+  setTimeout(() => abort.abort(new Error("caller gave up")), 50);
+  const aborted = Date.now();
+  await expect(ownedFetch(dialer, slow, "https://slow.example.com/x", { signal: abort.signal })).rejects.toThrow("caller gave up");
+  expect(Date.now() - aborted).toBeLessThan(1000);
+  expect(dials).toBe(0);
+});
