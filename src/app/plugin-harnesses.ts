@@ -184,6 +184,8 @@ export function harnessFacts(described: DescribedHarness, manifest: ManifestHarn
     // A typed key that is its own placeholder (`typedKeyProblem`): the declared fixed end, matched by core.
     ...(described.placeholderSuffix === undefined ? {} : { isPlaceholder: placeholderOf(described.placeholderSuffix) }),
     credentialHeaders: declared.credentialHeaders,
+    // Its account connectors are its manifest's (an override's equal the bundled one's): core places by them alone.
+    ...(manifest.accountConnectors ? { accountConnectors: { setting: manifest.accountConnectors.setting, hosts: manifest.accountConnectors.hosts.map(harnessTarget) } } : {}),
     envNames: [...manifest.envNames],
   };
 }

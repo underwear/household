@@ -113,13 +113,19 @@ export function keyEnvProblem(env: unknown, rules: KeyEnvRules, account?: string
 }
 
 /** Why `wire` (a key kind's, source use's or connector's) is not one, every target in the manifest's `wire`; or undefined. */
-function wireProblem(wire: unknown, hosts: ReadonlySet<string>, optional = false): string | undefined {
+/**
+ * `wire`'s problem: each place one of `hosts`. `connector`: the hosts its manifest keeps for the account's connectors,
+ * which only a source use's `connectorWire` goes to (`hosts` is then exactly them).
+ */
+function wireProblem(wire: unknown, hosts: ReadonlySet<string>, optional = false, connector: { hosts: ReadonlySet<string>; only: boolean } = { hosts: new Set(), only: false }): string | undefined {
   if (wire === undefined && optional) return undefined;
   if (!isList(wire, 8) || (!optional && wire.length === 0)) return "its wire names 1 to 8 places";
   for (const each of wire) {
     if (!isRecord(each)) return "a place of its wire is not one";
     const target = targetOf(each.target);
-    if (!target || !hosts.has(formatTarget(target))) return `its wire goes to ${JSON.stringify(String(each.target).slice(0, 80))}, which is not among its manifest's hosts (provides.harnesses[].wire)`;
+    const host = target ? formatTarget(target) : undefined;
+    if (host !== undefined && !connector.only && connector.hosts.has(host)) return `its wire goes to ${host}, which its manifest keeps for the account's connectors (provides.harnesses[].accountConnectors.hosts): only a source use's connectorWire goes there`;
+    if (host === undefined || !hosts.has(host)) return connector.only ? `its connectorWire goes to ${JSON.stringify(String(each.target).slice(0, 80))}, which is not among its manifest's account connectors' hosts (provides.harnesses[].accountConnectors.hosts)` : `its wire goes to ${JSON.stringify(String(each.target).slice(0, 80))}, which is not among its manifest's hosts (provides.harnesses[].wire)`;
     if (each.header !== "authorization" && each.header !== "x-api-key") return "its wire's header is authorization or x-api-key";
     if (typeof each.prefix !== "string" || each.prefix.length > 40 || UNPRINTABLE.test(each.prefix)) return "its wire's prefix is printable text of at most 40 characters";
   }
@@ -156,6 +162,10 @@ export function describedHarnessProblem(value: unknown, manifest: ManifestHarnes
   if (!isRecord(value)) return say("is not described");
   const harness = value as unknown as DescribedHarness;
   const hosts = new Set(manifest.wire);
+  // The hosts only the account's connectors reach, and the setting that turns them on: its manifest's (what an override
+  // must keep as the plugin it replaces has it), never what its describe says.
+  const connectorHosts = new Set(manifest.accountConnectors?.hosts ?? []);
+  const plain = { hosts: connectorHosts, only: false }, connectorOnly = { hosts: connectorHosts, only: true };
   if (!isText(harness.label, 60)) return say("its label is printable text of at most 60 characters");
   // Its label and its kinds' names go into a key's problem (`keyProblemOf`), which can reach a chat as text.
   const labelWords = plainWordsProblem(harness.label, { code: false });
@@ -188,9 +198,12 @@ export function describedHarnessProblem(value: unknown, manifest: ManifestHarnes
       keys.add(setting.key);
       if (!isText(setting.label, 60) || !isOptionalText(setting.description, 300) || !isText(setting.defaultLabel, 60)) return say(`its setting ${setting.key} has a label, a default's words and at most a line of description`);
       for (const flag of ["checkbox", "petOnly", "needsAccountConnectors"] as const) if (setting[flag] !== undefined && typeof setting[flag] !== "boolean") return say(`its setting ${setting.key}'s ${flag} is true or false`);
+      if (setting.needsAccountConnectors === true && setting.key !== manifest.accountConnectors?.setting) return say(`its setting ${setting.key} turns the account's connectors on, which its manifest doesn't say (provides.harnesses[].accountConnectors.setting)`);
       if (!isList(setting.options, 64) || setting.options.length === 0 || !setting.options.every((option) => isRecord(option) && typeof option.id === "string" && OPTION_ID.test(option.id) && isText(option.label, 60) && isOptionalText(option.description, 300))) return say(`its setting ${setting.key} has 1 to 64 options, each an id (letters, digits, . _ : -) and a label`);
     }
   }
+  const connectorSetting = manifest.accountConnectors?.setting;
+  if (connectorSetting !== undefined && !((harness.settings ?? []) as readonly Record<string, unknown>[]).some((setting) => isRecord(setting) && setting.key === connectorSetting && setting.needsAccountConnectors === true)) return say(`its manifest turns the account's connectors on by setting ${connectorSetting}, which it describes as no such setting (needsAccountConnectors)`);
   if (!isList(harness.keys, 16)) return say("it has at most 16 key kinds");
   // Its kinds' shapes first: a literal of any of its kinds or uses may fit none of them (nor another harness's).
   for (const [index, kind] of (harness.keys as unknown[]).entries()) {
@@ -213,7 +226,7 @@ export function describedHarnessProblem(value: unknown, manifest: ManifestHarnes
   }
   const rules: KeyEnvRules = { prefixes: manifest.reservedEnv ?? [], kinds: [...known.kinds, ...(harness.keys as readonly { match: KeyKindSpec["match"] }[]).map((kind) => kind.match)], markers: known.markers };
   for (const [index, kind] of (harness.keys as unknown as Record<string, unknown>[]).entries()) {
-    const problem = keyEnvProblem(kind.env, rules) ?? wireProblem(kind.wire, hosts);
+    const problem = keyEnvProblem(kind.env, rules) ?? wireProblem(kind.wire, hosts, false, plain);
     if (problem) return say(`its key kind ${index + 1}: ${problem}`);
     for (const name of Object.keys(kind.env as object)) declared.names.add(name);
   }
@@ -238,7 +251,7 @@ export function describedHarnessProblem(value: unknown, manifest: ManifestHarnes
       const given: unknown = (use.env as (account: string) => unknown)(PROBE_ACCOUNT);
       const probed = envSnapshot(given);
       const literals = new Map<string, string>();
-      const problem = keyEnvProblem(probed, rules, PROBE_ACCOUNT, literals) ?? wireProblem(use.wire, hosts) ?? wireProblem(use.connectorWire, hosts, true);
+      const problem = keyEnvProblem(probed, rules, PROBE_ACCOUNT, literals) ?? wireProblem(use.wire, hosts, false, plain) ?? wireProblem(use.connectorWire, connectorHosts, true, connectorOnly);
       if (problem) return say(`${at}: ${problem}`);
       for (const name of Object.keys(probed as object)) declared.names.add(name);
       declared.literals.set(use.source, literals);

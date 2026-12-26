@@ -18,6 +18,7 @@
         "wire": ["chatgpt.com", "api.openai.com"],
         "image": { "context": "./image", "shared": ["models.ts", "modes.ts"] },
         "reservedEnv": ["OPENAI_", "CODEX_"],
+        "accountConnectors": { "setting": "chatgptApps", "hosts": [] },
         "envNames": [
           "HOUSEHOLD_CODEX_APPS", "HOME", "HOUSEHOLD_WORKSPACE", "CODEX_CA_CERTIFICATE", "NODE_EXTRA_CA_CERTS", "HOUSEHOLD_EVENTS_URL",
           "HOUSEHOLD_MCP_URL", "HOUSEHOLD_INSTRUCTIONS", "HOUSEHOLD_MODEL", "HOUSEHOLD_REASONING_EFFORT", "HOUSEHOLD_PERMISSION_MODE"

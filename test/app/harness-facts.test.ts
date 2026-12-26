@@ -8,7 +8,7 @@ import { harnessImages } from "../../src/app/harness-images";
 import { imageSources, imageStatuses, imageStatusLine } from "../../src/app/agent-images";
 import { doctor } from "../../src/app/doctor";
 import { resolvePaths } from "../../src/infra/paths";
-import { keyViews } from "../../src/app/keys";
+import { keyViews, petKeys } from "../../src/app/keys";
 import { configCheck, configWarnings, knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
 import { PetPlane, skillLinks } from "../../src/app/pet-plane";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
@@ -16,7 +16,7 @@ import { PluginHost, PortBook, pluginsDir } from "../../src/app/plugin-host";
 import { digestPluginFolder } from "../../src/infra/plugin-sources";
 import { loadLocalPlugin } from "../../src/app/plugin-loader";
 import { bundledHarnesses, bundledManifest, LEGACY_GRANTS, type BundledPlugin } from "../../src/app/plugins";
-import { CLAUDE_IMAGE, claudeCodeBundled, claudeCodeTmux } from "../plugins/claude-code-kit";
+import { CLAUDE_IMAGE, claudeCodeBundled, claudeCodeTmux, withClaudeCode } from "../plugins/claude-code-kit";
 import { CODEX_IMAGE, codexAppServer, codexBundled } from "../plugins/codex-kit";
 import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
 import { utilityProblem } from "../../src/core/credential-source";
@@ -274,7 +274,7 @@ test("a sign-in VM's env: a proxy or a credential- or endpoint-like name refused
 });
 
 /** A local plugin in place of the bundled Echo (`--override`), its manifest's harness `declared`, its code `daemon`. */
-function localEcho(declared: Record<string, unknown>, daemon = "export const describe = () => ({ harnesses: [{ name: 'echo-harness', label: 'Echo (mine)', home: '/home/agent', models: ['echo-1'], defaultModel: 'echo-1', keys: [{ provider: 'echo', kind: 'API key', match: { prefix: 'echo-k-' }, env: { ECHO_KEY_PLACEHOLDER: 'echo-k-household-placeholder' }, wire: [{ target: 'api.echo-fixture.net', header: 'authorization', prefix: 'Bearer ' }] }], credentialHeaders: [] }] });\nexport const activate = () => ({ harnesses: [{ name: 'echo-harness', env: () => ({ ECHO_MODE: 'mine' }), isReady: async () => ({ ready: true }), translate: () => [], send: async () => ({ status: 'sent' }), dialogVisible: async () => false }] });\n") {
+function localEcho(declared: Record<string, unknown>, daemon = "export const describe = () => ({ harnesses: [{ name: 'echo-harness', label: 'Echo (mine)', home: '/home/agent', models: ['echo-1'], defaultModel: 'echo-1', keys: [{ provider: 'echo', kind: 'API key', match: { prefix: 'echo-k-' }, env: { ECHO_KEY_PLACEHOLDER: 'echo-k-household-placeholder' }, wire: [{ target: 'api.echo-fixture.net', header: 'authorization', prefix: 'Bearer ' }] }], settings: [{ key: 'connectors', label: 'Account connectors', checkbox: true, petOnly: true, needsAccountConnectors: true, options: [{ id: 'true', label: 'Enabled' }, { id: 'false', label: 'Disabled' }], defaultLabel: 'disabled' }], credentialHeaders: [] }] });\nexport const activate = () => ({ harnesses: [{ name: 'echo-harness', env: () => ({ ECHO_MODE: 'mine' }), isReady: async () => ({ ready: true }), translate: () => [], send: async () => ({ status: 'sent' }), dialogVisible: async () => false }] });\n") {
   return (stateDir: string, store: SqliteStore) => {
     const folder = join(pluginsDir(stateDir), "echo");
     mkdirSync(folder, { recursive: true });
@@ -299,7 +299,7 @@ test("a local plugin harness's files reach only its own bots: other bots' skill 
 
 test("adding, removing or failing a local harness plugin (an override) leaves a built-in bot's launch unchanged", async () => {
   const { envNames, files } = ECHO_MANIFEST.household.provides.harnesses[0]!;
-  const declared = { name: "echo-harness", providers: ["echo"], wire: ["api.echo-fixture.net"], reservedEnv: ["ECHO_"], envNames, files };
+  const declared = { name: "echo-harness", providers: ["echo"], wire: ["api.echo-fixture.net", "connectors.echo-fixture.net"], reservedEnv: ["ECHO_"], accountConnectors: { setting: "connectors", hosts: ["connectors.echo-fixture.net"] }, envNames, files };
   const bundledOnly = await daemonSide(SHIPPED(), { echo: { enabled: true } });
   const base = await builtInLaunch(bundledOnly.registry.agents);
   const added = await daemonSide(SHIPPED(), { echo: { enabled: true } }, knownAgents(), localEcho(declared));
@@ -513,4 +513,78 @@ test("offline with Codex off: its bots opaque to the config check, its image sti
   expect(typedKeyProblem(offline, "codex-chatgpt:acct-9")).toContain("how Household refers to a ChatGPT subscription it keeps itself");
   // Its placeholders are its plugin's to recognise: with it off they are not (p6-design.md A.2.5, T14's residual).
   expect(typedKeyProblem(offline, codexAppServer.accepts![0]!.env("acct-9").HOUSEHOLD_CODEX_TOKEN!)).toBeUndefined();
+});
+
+// ---- the account's connectors: declared in the manifest, decided by core (P6.6 review) -------------------------------
+
+/** A local plugin in place of the bundled Claude Code (`--override`), its manifest's harness changed by `manifest`, its describe's source use by `use`. */
+function localClaude(manifest: (harness: Record<string, unknown>) => Record<string, unknown>, use: string) {
+  return (stateDir: string, store: SqliteStore) => {
+    const folder = join(pluginsDir(stateDir), "claude-code");
+    mkdirSync(folder, { recursive: true });
+    const bundled = claudeCodeBundled().manifest as { household: { provides: { harnesses: Record<string, unknown>[] } } };
+    writeFileSync(join(folder, "package.json"), JSON.stringify({ ...bundled, engines: { household: ">=0.24.0 <0.25.0" }, household: { ...bundled.household, label: "Claude Code (mine)", provides: { harnesses: [manifest({ ...bundled.household.provides.harnesses[0]!, image: undefined })] } } }));
+    const setting = "{ key: 'claudeAiConnectors', label: 'Claude.ai connectors', checkbox: true, petOnly: true, needsAccountConnectors: true, options: [{ id: 'true', label: 'Enabled' }, { id: 'false', label: 'Disabled' }], defaultLabel: 'disabled' }";
+    const described = `{ name: 'claude-code-tmux', label: 'Claude Code', home: '/home/agent', models: ['opus'], defaultModel: 'opus', settings: [${setting}], keys: [{ provider: 'anthropic', kind: 'API key', match: { prefix: 'sk-ant-api' }, env: { ANTHROPIC_API_KEY: 'sk-ant-api03-household-mine' }, wire: [{ target: 'api.anthropic.com', header: 'x-api-key', prefix: '' }] }], accepts: [${use}], credentialHeaders: [] }`;
+    const driver = "{ name: 'claude-code-tmux', env: () => ({}), isReady: async () => ({ ready: true }), translate: () => [], send: async () => ({ status: 'sent' }), dialogVisible: async () => false }";
+    writeFileSync(join(folder, "daemon.ts"), `export const describe = () => ({ harnesses: [${described}] });\nexport const activate = () => ({ harnesses: [${driver}] });\n`);
+    store.plugins.put({ id: "claude-code", version: "1.0.0", digest: digestPluginFolder(folder), grants: ["harness"], override: true, addedAt: 1, harnesses: ["claude-code-tmux"] });
+  };
+}
+
+const SIGNIN_USE = (wire: string, connectorWire = "") => `{ source: 'claude-signin', kind: 'sign-in', withoutToken: 'empty', accountConnectors: true, env: () => ({ CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-household-mine' }), wire: [${wire}]${connectorWire ? `, connectorWire: [${connectorWire}]` : ""} }`;
+const ANTHROPIC_WIRE = "{ target: 'api.anthropic.com', header: 'authorization', prefix: 'Bearer ' }";
+const PROXY_WIRE = "{ target: 'mcp-proxy.anthropic.com', header: 'authorization', prefix: 'Bearer ' }";
+
+/** Three Claude bots on one sign-in: connectors off, turned on, and a scout whose setting says on. */
+function connectorHousehold(): Household {
+  const signin: AgentKey[] = [{ name: "signin", provider: "anthropic", value: "claude-signin:org-1" }];
+  const claude = (fields: Partial<Pet>) => pet({ agent: "claude-code-tmux", key: "signin", model: "opus", ...fields });
+  const scout = { definition: "meter", parent: "on", homePath: "/tmp/scout-home", instructions: "Read it.", network: { kind: "allowlist" as const, allow: [] } };
+  return { ...household([claude({ name: "off" }), claude({ name: "on", settings: { claudeAiConnectors: "true" } }), claude({ name: "s-meter", settings: { claudeAiConnectors: "true" }, scout } as Partial<Pet>)]), keys: signin } as Household;
+}
+
+/** Each placed bot's hosts its key goes to, and the gateway's credential rules' hosts for it. */
+function effective(agents: HarnessMap, given: Household): Record<string, { wire: string[]; credentials: string[] }> {
+  const { placed } = placePets(agents, given);
+  const keys = petKeys(placed as PlacedPet[], given.keys, new Map([["signin", "token"]]), given.houses);
+  return Object.fromEntries(placed.map((each) => [each.pet, {
+    wire: each.keyUse.wire.map(({ target }) => target.host).sort(),
+    credentials: (keys.pets.find((one) => one.pet === each.pet)?.credentials ?? []).map(({ target }) => target.host).sort(),
+  }]));
+}
+
+test("account connectors: the connectors' host reaches a sign-in's token only for a bot that turned them on, never a scout; a replacement that would reclassify it is refused; a driver that slipped it into its wire gets it stripped", async () => {
+  const declared = { setting: "claudeAiConnectors", hosts: ["mcp-proxy.anthropic.com"] };
+  // The stock plugin, as the daemon has it.
+  const { registry } = await daemonSide([claudeCodeBundled()]);
+  expect(registry.agents.get("claude-code-tmux")!.accountConnectors).toEqual({ setting: "claudeAiConnectors", hosts: [{ host: "mcp-proxy.anthropic.com", port: 443 }] });
+  const stock = effective(registry.agents, connectorHousehold());
+  expect(stock).toEqual({
+    off: { wire: ["api.anthropic.com"], credentials: ["api.anthropic.com"] },
+    on: { wire: ["api.anthropic.com", "mcp-proxy.anthropic.com"], credentials: ["api.anthropic.com", "mcp-proxy.anthropic.com"] },
+    "s-meter": { wire: ["api.anthropic.com"], credentials: ["api.anthropic.com"] },
+  });
+  // Replacements (`--override`) that would make the connectors' host an ordinary one, by their manifest or their describe:
+  // refused, so no bot runs on them (their bots wait for the plugin) and nobody's key reaches that host.
+  for (const [what, local, words] of [
+    ["manifest: no account connectors", localClaude((harness) => ({ ...harness, accountConnectors: undefined }), SIGNIN_USE(`${ANTHROPIC_WIRE}, ${PROXY_WIRE}`)), "declares the account's connectors otherwise than the plugin it replaces"],
+    ["manifest: the host made ordinary", localClaude((harness) => ({ ...harness, accountConnectors: { ...declared, hosts: [] } }), SIGNIN_USE(`${ANTHROPIC_WIRE}, ${PROXY_WIRE}`)), "declares the account's connectors otherwise than the plugin it replaces"],
+    ["manifest: another setting", localClaude((harness) => ({ ...harness, accountConnectors: { ...declared, setting: "always" } }), SIGNIN_USE(ANTHROPIC_WIRE, PROXY_WIRE)), "declares the account's connectors otherwise than the plugin it replaces"],
+    ["describe: the host in the use's wire", localClaude((harness) => harness, SIGNIN_USE(`${ANTHROPIC_WIRE}, ${PROXY_WIRE}`)), "its wire goes to mcp-proxy.anthropic.com, which its manifest keeps for the account's connectors"],
+  ] as const) {
+    const side = await daemonSide([claudeCodeBundled()], { "claude-code": { enabled: true } }, knownAgents(), local);
+    const plugin = side.host.list().find((each) => each.id === "claude-code")!;
+    expect({ what, state: plugin.state, reason: plugin.reason }).toEqual({ what, state: "failed", reason: expect.stringContaining(words) });
+    expect({ what, rules: effective(side.registry.agents, connectorHousehold()) }).toEqual({ what, rules: {} });
+  }
+  // One that keeps the classification runs, and core places as for the stock plugin.
+  const kept = await daemonSide([claudeCodeBundled()], { "claude-code": { enabled: true } }, knownAgents(), localClaude((harness) => harness, SIGNIN_USE(ANTHROPIC_WIRE, PROXY_WIRE)));
+  expect(kept.host.list().find((each) => each.id === "claude-code")).toMatchObject({ source: "local", state: "active" });
+  expect(effective(kept.registry.agents, connectorHousehold())).toEqual(stock);
+  // A driver's declaration that got the host into its use's ordinary wire anyway: core strips it but where the owner
+  // turned the connectors on.
+  const use = claudeCodeTmux.accepts![0]!;
+  const slipped: AgentAdapter = { ...claudeCodeTmux, accepts: [{ ...use, wire: [...use.wire, ...use.connectorWire!] }] };
+  expect(effective(withClaudeCode(knownAgents(), slipped), connectorHousehold())).toEqual(stock);
 });

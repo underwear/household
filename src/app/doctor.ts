@@ -370,7 +370,9 @@ export const destinationFindings = (status: Pick<StatusReport, "destinations">):
 /** The plugins not working: failed (a problem) or degraded (a warning), each with why (`StatusReport.plugins`). */
 export const pluginFindings = (status: Pick<StatusReport, "plugins">): Finding[] =>
   // A section's unread words are said from the config itself (above), not twice.
-  (status.plugins ?? []).filter((plugin) => plugin.state === "failed" || plugin.state === "degraded").map(({ warning: _warning, ...plugin }): Finding => (plugin.state === "failed" ? { ok: false, text: pluginLine(plugin) } : { ok: true, warning: true, text: pluginLine(plugin) }));
+  [...(status.plugins ?? []).filter((plugin) => plugin.state === "failed" || plugin.state === "degraded").map(({ warning: _warning, inherited: _inherited, ...plugin }): Finding => (plugin.state === "failed" ? { ok: false, text: pluginLine(plugin) } : { ok: true, warning: true, text: pluginLine(plugin) })),
+    // One kept off by a section an older Household left for a local plugin of its id: a warning, with the way out.
+    ...(status.plugins ?? []).filter((plugin) => plugin.inherited).map((plugin): Finding => ({ ok: true, warning: true, text: `plugin ${plugin.label}: ${plugin.inherited}` }))];
 
 export function degradedFindings(status: Pick<StatusReport, "degraded">): Finding[] {
   return (status.degraded ?? []).map((trouble): Finding => ({ ok: false, text: `${troubleLine(trouble)} (the daemon's log says what failed; house reload tries again)` }));

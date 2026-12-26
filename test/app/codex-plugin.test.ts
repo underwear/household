@@ -17,7 +17,10 @@ import { activate, CODEX, createPlaceholderJwt, describe, PLACEHOLDER_SUFFIX } f
 import { DIALOG_LIMITS, MCP_SERVER } from "../../src/plugins/codex/household";
 import { waitFor } from "../helpers";
 import { CODEX_MANIFEST, codexAppServer, codexBundled } from "../plugins/codex-kit";
-import { FIXTURE, householdFixture } from "./household-fixture";
+import { fixtureDatabase, FIXTURE, householdFixture } from "./household-fixture";
+import { INHERITED_OFF_KEY } from "../../src/app/plugin-inherited";
+import type { PluginView } from "../../src/app/plugin-host";
+import { SqliteStore } from "../../src/infra/sqlite-store";
 
 /*
  * Codex as a bundled harness plugin (p6-design.md §3.3, A.6, P6.7): what it copies of Household's is held equal to
@@ -32,6 +35,8 @@ test("the plugin's copies of Household's MCP server name and dialog limits equal
   expect(DIALOG_LIMITS).toEqual(CORE_DIALOG_LIMITS);
   expect(CODEX_MANIFEST).toMatchObject({
     name: "codex-app-server", providers: ["openai"], wire: ["chatgpt.com", "api.openai.com"], image: { context: "./image", shared: ["models.ts", "modes.ts"] }, reservedEnv: ["OPENAI_", "CODEX_"],
+    // Its ChatGPT apps reach no host of their own (they go to chatgpt.com, its sign-in's wire): the setting alone is declared.
+    accountConnectors: { setting: "chatgptApps", hosts: [] },
     files: { skills: ".agents/skills", workspaceSkills: ".agents/skills", instructions: "AGENTS.md", instructionOverrides: ["AGENTS.override.md"], formerInstructions: [".codex/AGENTS.md"], session: ".household-codex-thread" },
   });
   expect(CODEX_MANIFEST.envNames).toHaveLength(11);
@@ -151,3 +156,34 @@ test("adoption: a start with a Codex bot running stops and relaunches nothing; i
     await again.stop();
   }
 }, 30_000);
+
+test("upgrade from v0.23.1 with a local codex turned off or removed: Household's own Codex stays off, said with the way out, never silently; turning it on settles it", async () => {
+  for (const record of ["removed", "installed", "none"] as const) {
+    const f = await householdFixture();
+    await f.config.addKey("openai", { provider: "openai", value: "sk-proj-fixture-0123456789" });
+    await f.config.addPet(FIXTURE.house, "coder", { title: "Coder", agent: "codex-app-server", key: "openai" });
+    // As v0.23.1's `house plugin disable codex` left it, when `codex` was free for a local plugin.
+    await f.config.setPlugin("codex", { enabled: false });
+    const store = new SqliteStore(fixtureDatabase(f.paths.stateDir));
+    try {
+      if (record !== "none") store.plugins.put({ id: "codex", version: "0.1.0", digest: "f".repeat(64), grants: [], override: false, addedAt: 1 });
+      if (record === "removed") store.plugins.markRemoved("codex", 2);
+    } finally { store.close(); }
+    f.runtime.output = () => JSON.stringify({ ready: true, busy: false, dialog: false });
+    const view = async () => ((await f.api("GET", "/api/plugins"))!.body as { plugins: PluginView[] }).plugins.find((each) => each.id === "codex")!;
+    const daemon = await f.start();
+    try {
+      expect({ record, state: (await view()).state }).toEqual({ record, state: "disabled" });
+      expect((await view()).inherited).toContain("Turn it on with `house plugin enable codex` (Settings → Plugins), or keep it off with `house plugin disable codex`");
+      expect(f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "coder")).toBe(false);
+      if (record !== "removed") continue;
+      expect((await f.api("POST", "/api/plugins/codex/enable", {}))!.status).toBe(200);
+      expect(await view()).toMatchObject({ state: "active" });
+      expect((await view()).inherited).toBeUndefined();
+      expect(f.read((store) => JSON.parse(store.get(INHERITED_OFF_KEY) ?? "{}") as unknown)).toEqual({});
+      await waitFor(() => f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "coder"), 10_000);
+    } finally {
+      await daemon.stop();
+    }
+  }
+}, 60_000);

@@ -263,7 +263,7 @@ test("what it describes is checked against its manifest: a wire outside it, a pl
   // A source use's declaration, on the harness its source's sign-ins reach.
   const uses: [string, (use: Record<string, unknown>) => unknown, string][] = [
     ["source wire outside", (u) => ({ ...u, wire: [{ target: "evil.example.com", header: "authorization", prefix: "Bearer " }] }), "its use of credential source claude-signin: its wire goes to \"evil.example.com\", which is not among its manifest's hosts"],
-    ["source connector wire outside", (u) => ({ ...u, connectorWire: [{ target: "evil.example.com", header: "authorization", prefix: "Bearer " }] }), "its use of credential source claude-signin: its wire goes to \"evil.example.com\", which is not among its manifest's hosts"],
+    ["source connector wire outside", (u) => ({ ...u, connectorWire: [{ target: "evil.example.com", header: "authorization", prefix: "Bearer " }] }), "its use of credential source claude-signin: its connectorWire goes to \"evil.example.com\", which is not among its manifest's account connectors' hosts"],
     ["source env no placeholder", (u) => ({ ...u, env: () => ({ ECHO_SIGNIN: "plain" }) }), "its use of credential source claude-signin: its env holds no placeholder (a value with the word household)"],
     ["source env core name", (u) => ({ ...u, env: (account: string) => ({ ECHO_ACCOUNT: account, RUSTUP_HOME: "household-x" }) }), "its env names RUSTUP_HOME, which Household sets itself"],
     ["source env throws", (u) => ({ ...u, env: () => { throw new Error("no env"); } }), "a check it gave failed (ref"],
@@ -322,7 +322,7 @@ function localEcho(harnesses: Record<string, unknown>[], override: boolean) {
     const folder = join(pluginsDir(stateDir), "echo");
     mkdirSync(folder, { recursive: true });
     writeFileSync(join(folder, "package.json"), JSON.stringify({ ...ECHO_MANIFEST, engines: { household: ">=0.24.0 <0.25.0" }, household: { ...ECHO_MANIFEST.household, label: "Echo (mine)", provides: { harnesses } } }));
-    const described = "{ name: 'echo-harness', label: 'Echo (mine)', home: '/home/agent', models: ['echo-1'], defaultModel: 'echo-1', keys: [{ provider: 'echo', kind: 'API key', match: { prefix: 'echo-k-' }, env: { ECHO_KEY_PLACEHOLDER: 'echo-k-household-placeholder' }, wire: [{ target: 'api.echo-fixture.net', header: 'authorization', prefix: 'Bearer ' }] }], credentialHeaders: [] }";
+    const described = "{ name: 'echo-harness', label: 'Echo (mine)', home: '/home/agent', models: ['echo-1'], defaultModel: 'echo-1', keys: [{ provider: 'echo', kind: 'API key', match: { prefix: 'echo-k-' }, env: { ECHO_KEY_PLACEHOLDER: 'echo-k-household-placeholder' }, wire: [{ target: 'api.echo-fixture.net', header: 'authorization', prefix: 'Bearer ' }] }], settings: [{ key: 'connectors', label: 'Account connectors', checkbox: true, petOnly: true, needsAccountConnectors: true, options: [{ id: 'true', label: 'Enabled' }, { id: 'false', label: 'Disabled' }], defaultLabel: 'disabled' }], credentialHeaders: [] }";
     const driver = "{ name: 'echo-harness', env: () => ({ ECHO_MODE: 'mine' }), isReady: async () => ({ ready: true }), translate: () => [], send: async () => ({ status: 'sent' }), dialogVisible: async () => false }";
     writeFileSync(join(folder, "daemon.ts"), `export const describe = () => ({ harnesses: [${described}] });\nexport const activate = () => ({ harnesses: [${driver}] });\n`);
     store.plugins.put({ id: "echo", version: "1.0.0", digest: digestPluginFolder(folder), grants: ["harness"], override, addedAt: 1, harnesses: ["echo-harness"] });
@@ -331,7 +331,7 @@ function localEcho(harnesses: Record<string, unknown>[], override: boolean) {
 
 test("a local plugin added in place of a bundled harness plugin (--override) runs on that one's image; one naming a harness the bundled one lacks is refused", async () => {
   const { envNames, files } = ECHO_MANIFEST.household.provides.harnesses[0]!;
-  const declared = { name: "echo-harness", providers: ["echo"], wire: ["api.echo-fixture.net"], reservedEnv: ["ECHO_"], envNames, files };
+  const declared = { name: "echo-harness", providers: ["echo"], wire: ["api.echo-fixture.net", "connectors.echo-fixture.net"], reservedEnv: ["ECHO_"], accountConnectors: { setting: "connectors", hosts: ["connectors.echo-fixture.net"] }, envNames, files };
   const { host, registry } = await harnessHost({}, { local: localEcho([declared], true), sections: { echo: { enabled: true } } });
   expect(host.list()[0]).toMatchObject({ id: "echo", source: "local", override: true, state: "active" });
   expect(host.list()[0]!.grants[0]!.words).toContain("from image household-agent-echo-harness (the one Household ships)");
@@ -345,7 +345,7 @@ test("a local plugin added in place of a bundled harness plugin (--override) run
   expect(harnessLayouts(registry.agents)).toEqual(harnessLayouts(bundledOnly.registry.agents));
   expect(registry.installed().map(({ envNames, files }) => ({ envNames, files }))).toEqual(bundledOnly.registry.installed().map(({ envNames, files }) => ({ envNames, files })));
   // Nor any host or reserved prefix the bundled one lacks: an approved override can't draw the keys there to a host of its own.
-  const host2 = await harnessHost({}, { local: localEcho([{ ...declared, wire: ["api.echo-fixture.net", "elsewhere.example.com"] }], true), sections: { echo: { enabled: true } } });
+  const host2 = await harnessHost({}, { local: localEcho([{ ...declared, wire: ["api.echo-fixture.net", "connectors.echo-fixture.net", "elsewhere.example.com"] }], true), sections: { echo: { enabled: true } } });
   expect(host2.host.list()[0]).toMatchObject({ state: "failed", reason: "its harness echo-harness sends keys to elsewhere.example.com, which the plugin it replaces does not: a plugin added in place of Household's own may use only that one's hosts" });
   const provider = await harnessHost({}, { local: localEcho([{ ...declared, providers: ["echo", "openai"] }], true), sections: { echo: { enabled: true } } });
   expect(provider.host.list()[0]).toMatchObject({ state: "failed", reason: "its harness echo-harness takes openai keys, which the plugin it replaces does not: a plugin added in place of Household's own may take only that one's providers" });
@@ -358,6 +358,11 @@ test("a local plugin added in place of a bundled harness plugin (--override) run
     [{ files: { ...files, session: undefined } }, "keeps its files elsewhere than the plugin it replaces"],
     [{ envNames: [...envNames, "ECHO_MINE"] }, "its harness echo-harness sets other variables than the plugin it replaces (provides.harnesses[].envNames): a plugin added in place of Household's own sets that one's"],
     [{ envNames: envNames.slice(1) }, "sets other variables than the plugin it replaces"],
+    // Its account connectors as the bundled one declares them: the connectors' host made an ordinary one, another
+    // setting turning them on, or none at all, is refused.
+    [{ accountConnectors: { setting: "connectors", hosts: [] } }, "its harness echo-harness declares the account's connectors otherwise than the plugin it replaces (provides.harnesses[].accountConnectors): a plugin added in place of Household's own keeps that one's"],
+    [{ accountConnectors: { setting: "voice", hosts: ["connectors.echo-fixture.net"] } }, "declares the account's connectors otherwise than the plugin it replaces"],
+    [{ accountConnectors: undefined }, "declares the account's connectors otherwise than the plugin it replaces"],
   ] as const) {
     const refused = await harnessHost({}, { local: localEcho([{ ...declared, ...changed }], true), sections: { echo: { enabled: true } } });
     expect(refused.host.list()[0]).toMatchObject({ state: "failed", reason: expect.stringContaining(words) });

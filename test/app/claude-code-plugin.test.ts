@@ -11,8 +11,16 @@ import { readAnthropicAllowance } from "../../src/plugins/claude-code/allowance"
 import { activate, CLAUDE_CODE, describe, SIGNIN_SCOPES } from "../../src/plugins/claude-code/daemon";
 import { DIALOG_LIMITS, MCP_SERVER } from "../../src/plugins/claude-code/household";
 import { waitFor } from "../helpers";
-import { CLAUDE_CODE_MANIFEST, claudeCodeBundled } from "../plugins/claude-code-kit";
-import { FIXTURE, householdFixture } from "./household-fixture";
+import { CLAUDE_CODE_MANIFEST, claudeCodeBundled, withClaudeCode } from "../plugins/claude-code-kit";
+import { fixtureDatabase, FIXTURE, householdFixture, type HouseholdFixture } from "./household-fixture";
+import { BUNDLED_SEEN_KEY, INHERITED_OFF_KEY } from "../../src/app/plugin-inherited";
+import { pluginFindings } from "../../src/app/doctor";
+import type { StatusReport } from "../../src/app/daemon";
+import { pluginLine, type PluginView } from "../../src/app/plugin-host";
+import { callControl } from "../../src/infra/control-socket";
+import { SqliteStore } from "../../src/infra/sqlite-store";
+import { BUILTIN_SKILLS } from "../../src/infra/house-skills";
+import { placePets } from "../../src/app/agents";
 
 /*
  * Claude Code as a bundled harness plugin (p6-design.md §3.3, A.5, A.6, P6.6): what it copies of Household's is held
@@ -35,8 +43,10 @@ test("the plugin's copies of Household's MCP server name and dialog limits equal
 
 test("the allowance shim: core's plain record read as the Headers Claude Code's reading takes, the same answer", () => {
   const headers = { "anthropic-ratelimit-unified-5h-utilization": "0.25", "anthropic-ratelimit-unified-5h-reset": "1767225600", "anthropic-ratelimit-unified-5h-status": "allowed", "anthropic-ratelimit-unified-7d-utilization": "0.5", "anthropic-ratelimit-unified-7d-reset": "1767830400" };
-  expect(CLAUDE_CODE.allowance!.read(headers)).toEqual(readAnthropicAllowance(new Headers(headers)));
-  expect(CLAUDE_CODE.allowance!.read(headers)).toBeDefined();
+  // Read once, and compared at the same instant (each reading is stamped with its own clock).
+  const shimmed = CLAUDE_CODE.allowance!.read(headers);
+  expect(shimmed).toBeDefined();
+  expect(shimmed).toEqual(readAnthropicAllowance(new Headers(headers), shimmed!.at));
   expect(CLAUDE_CODE.allowance!.read({})).toBeUndefined();
 });
 
@@ -146,5 +156,105 @@ test("adoption (A.5): a start with a Claude bot running stops and relaunches not
     expect(f.runtime.containers.get(container)!.env).toEqual(before.env);
   } finally {
     await again.stop();
+  }
+}, 30_000);
+
+/** A Household from v0.23.1 whose `claude-code` was a local plugin's id: its section says off; its record as `record` says. */
+async function inheritedFixture(record: "removed" | "installed" | "none", seen = false) {
+  const f = await householdFixture();
+  await f.config.addPet(FIXTURE.house, "claude", { title: "Claude", agent: "claude-code-tmux", key: "fake" });
+  // As v0.23.1's `house plugin disable claude-code` left it (its plugin-routes wrote this section for the local plugin).
+  await f.config.setPlugin("claude-code", { enabled: false });
+  const store = new SqliteStore(fixtureDatabase(f.paths.stateDir));
+  try {
+    if (record !== "none") store.plugins.put({ id: "claude-code", version: "0.1.0", digest: "f".repeat(64), grants: [], override: false, addedAt: 1 });
+    if (record === "removed") store.plugins.markRemoved("claude-code", 2);
+    // A Household that ran this release already, and whose owner turned Claude Code off themselves.
+    if (seen) store.set(BUNDLED_SEEN_KEY, JSON.stringify(bundledPlugins().map((plugin) => bundledManifest(plugin)!.id).sort()));
+  } finally { store.close(); }
+  f.runtime.output = () => "READY";
+  return f;
+}
+const claudeView = async (f: HouseholdFixture) => ((await f.api("GET", "/api/plugins"))!.body as { plugins: PluginView[] }).plugins.find((each) => each.id === "claude-code")!;
+
+test("upgrade from v0.23.1 with a local claude-code turned off or removed: Household's own Claude Code stays off, said in status, doctor and the admin with the way out; the owner's own choice settles it", async () => {
+  for (const [record, words] of [["removed", "a local plugin of the same id an older Household ran, since removed"], ["installed", "which is still installed but does not replace Household's own"], ["none", "an older Household, when this id was a local plugin's"]] as const) {
+    const f = await inheritedFixture(record);
+    const daemon = await f.start();
+    try {
+      // Not silently turned on: off, its bot waiting for it.
+      const view = await claudeView(f);
+      expect({ record, state: view.state, enabled: view.enabled }).toEqual({ record, state: "disabled", enabled: false });
+      expect(view.inherited).toContain(words);
+      expect(view.inherited).toContain("Turn it on with `house plugin enable claude-code` (Settings → Plugins), or keep it off with `house plugin disable claude-code`");
+      expect(f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "claude")).toBe(false);
+      const status = (await callControl<StatusReport>(f.paths.socket, "/status"))!;
+      const line = status.plugins!.find((each) => each.id === "claude-code")!;
+      expect(pluginLine(line)).toBe(`plugin Claude Code: ${view.inherited}`);
+      expect(pluginFindings(status)).toContainEqual({ ok: true, warning: true, text: `plugin Claude Code: ${view.inherited}` });
+    } finally {
+      await daemon.stop();
+    }
+    if (record !== "removed") continue;
+    // Said again at the next start, until the owner decides.
+    const again = await f.start();
+    try {
+      expect((await claudeView(f)).inherited).toContain(words);
+      // The owner turns it on: on, nothing more said; turned off afterwards, it is their choice: nothing said either.
+      expect((await f.api("POST", "/api/plugins/claude-code/enable", {}))!.status).toBe(200);
+      expect(await claudeView(f)).toMatchObject({ state: "active" });
+      expect((await claudeView(f)).inherited).toBeUndefined();
+      // Settled by the owner's turning it on: a later off, even one written with Household stopped, is theirs.
+      expect(f.read((store) => JSON.parse(store.get(INHERITED_OFF_KEY) ?? "{}") as unknown)).toEqual({});
+      expect((await f.api("POST", "/api/plugins/claude-code/disable", {}))!.status).toBe(200);
+      expect((await claudeView(f)).inherited).toBeUndefined();
+    } finally {
+      await again.stop();
+    }
+  }
+}, 60_000);
+
+test("a Household that ran Claude Code as its own already: an owner's enabled: false is theirs, nothing said", async () => {
+  const f = await inheritedFixture("removed", true);
+  const daemon = await f.start();
+  try {
+    const view = await claudeView(f);
+    expect({ state: view.state, inherited: view.inherited }).toEqual({ state: "disabled", inherited: undefined });
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
+
+test("upgrade from v0.23.1, whose VMs mounted the release's built-in skills directly: the Claude bot's VM is recreated for the new mount, its home and its Docker disk kept", async () => {
+  const f = await householdFixture({ houseSkills: true });
+  await f.config.addPet(FIXTURE.house, "claude", { title: "Claude", agent: "claude-code-tmux", key: "fake" });
+  f.runtime.output = () => "READY";
+  const container = `household.${FIXTURE.house}.claude`;
+  // The VM as v0.23.1 launched it: the built-in skills mounted from the release's own folder (not the assembled one).
+  const household = await f.config.load();
+  const placed = placePets(withClaudeCode(), household).placed.filter((each) => each.pet === "claude");
+  expect(placed).toHaveLength(1);
+  f.pets.builtinSkillsFrom(() => BUILTIN_SKILLS);
+  await f.pets.reconcile({ wanted: placed });
+  const before = f.runtime.specs.find((each) => each.name === container)!;
+  expect(before.mounts!.find((mount) => mount.target === "/opt/household/builtin-skills")!.source).toBe(BUILTIN_SKILLS);
+  const homeOf = (spec: typeof before) => spec.mounts!.find((mount) => mount.target === "/home/agent");
+  f.runtime.calls = [];
+  const daemon = await f.start();
+  try {
+    await waitFor(() => f.runtime.specs.filter((each) => each.name === container).length === 2, 10_000);
+    const after = f.runtime.specs.filter((each) => each.name === container).at(-1)!;
+    // Recreated: the skills mount is the assembled folder now, so its identity is another.
+    expect(after.mounts!.find((mount) => mount.target === "/opt/household/builtin-skills")!.source).not.toBe(BUILTIN_SKILLS);
+    expect(after.labels?.["household.identity"]).not.toBe(before.labels?.["household.identity"]);
+    // Kept: its home (the same volume) and its Docker disk (the same disk, never removed).
+    expect(homeOf(after)).toEqual(homeOf(before));
+    expect(homeOf(after)!.source).toBe(`household.${FIXTURE.house}.claude.home`);
+    expect(after.labels?.["household.disk"]).toBe(before.labels?.["household.disk"]);
+    expect(after.mounts!.find((mount) => mount.source === before.labels?.["household.disk"])).toBeDefined();
+    expect(f.runtime.calls.filter((call) => call.startsWith("rm disk"))).toEqual([]);
+    expect(f.runtime.containers.get(container)?.state).toBe("running");
+  } finally {
+    await daemon.stop();
   }
 }, 30_000);

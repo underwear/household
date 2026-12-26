@@ -66,6 +66,12 @@ export interface BundledPlugin {
    * release's copy of them (`share/plugins/<id>/`, scripts/build-release.ts) in a release (a mount needs real files).
    */
   guestRoot?: () => string;
+  /**
+   * The release it first shipped in, when its id was free for local plugins before (Claude Code's: 0.24.0): a
+   * `plugins.<id>` section from an older Household was a local plugin's, never a choice about this one
+   * (app/plugin-inherited.ts).
+   */
+  since?: string;
 }
 
 /**
@@ -85,8 +91,9 @@ export const bundledPlugins = (): readonly BundledPlugin[] => [
   { manifest: githubApp, load: () => import("../plugins/github-app/daemon.ts"), files: () => bundledFiles("github-app"), guestRoot: () => bundledGuestRoot("github-app") },
   // A harness: its image's folder in a checkout (built there, or checked against the release tag); a release pulls it
   // by the lock's digest, by its name, with no folder at all (app/harness-images.ts `harnessImageOf`).
-  { manifest: claudeCode, load: () => import("../plugins/claude-code/daemon.ts"), files: () => bundledFiles("claude-code"), guestRoot: () => bundledGuestRoot("claude-code"), ...withFolder("claude-code") },
-  { manifest: codex, load: () => import("../plugins/codex/daemon.ts"), files: () => bundledFiles("codex"), guestRoot: () => bundledGuestRoot("codex"), ...withFolder("codex") },
+  { manifest: claudeCode, load: () => import("../plugins/claude-code/daemon.ts"), files: () => bundledFiles("claude-code"), guestRoot: () => bundledGuestRoot("claude-code"), since: "0.24.0", ...withFolder("claude-code") },
+  // Plugin `codex` from the same release: a v0.23.1 local plugin of that id left its section behind (`since`).
+  { manifest: codex, load: () => import("../plugins/codex/daemon.ts"), files: () => bundledFiles("codex"), guestRoot: () => bundledGuestRoot("codex"), since: "0.24.0", ...withFolder("codex") },
 ];
 
 /** `folder` of bundled plugin `id`, when this Household has its folder (a checkout). */

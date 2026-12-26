@@ -90,8 +90,12 @@ their settings.
 
 - **Claude Code** is the [harness](../bots/) your Claude bots run on: Anthropic's agent, in each bot's VM, on a Claude
   sign-in, a subscription token or an Anthropic API key. It is on by default, so a household whose bots ran Claude Code
-  before keeps them exactly as they were, with nothing to change: the same keys, models, modes, settings, homes and
-  sessions, and the same VMs (a bot restarts only when its image changes with a new release, as it always has). Its
+  before keeps them as they were configured, with nothing to change: the same keys and sign-ins, models, modes,
+  settings, homes and sessions, and what Claude Code is started with in them is the same. A bot's VM may still be made
+  anew at the update, as at any update that changes its image or what is mounted in it (this one mounts the built-in
+  skills from a new place): its home and its Docker disk are kept across that. If an older Household's
+  household.yaml turned off a local plugin that had the id `claude-code`, Claude Code stays off, and status, `house
+  doctor` and **Settings → Plugins** say why until you turn it on or off yourself. Its
   bots' keys go only to Anthropic's hosts (`api.anthropic.com`, and `mcp-proxy.anthropic.com` for the account's
   claude.ai connectors). Turned off, its bots, their sideworkers and scout runs stop and are kept (see
   [Turning a plugin off](#turning-a-plugin-off)); your Claude keys and sign-ins stay listed, and you can still sign in,
@@ -101,14 +105,17 @@ their settings.
   Household then. No other plugin may take its harness's name (`claude-code-tmux`) while it is installed, on or off.
 
 - **Codex** is the harness your Codex bots run on: OpenAI's agent, in each bot's VM, on a ChatGPT sign-in or an OpenAI
-  API key. Like Claude Code it is on by default, and a household whose bots ran Codex before keeps them exactly as they
-  were: the same keys, models, reasoning efforts, modes, ChatGPT apps setting, homes and threads, and the same VMs. Its
-  bots' keys go only to OpenAI's hosts (`chatgpt.com` for a ChatGPT sign-in, `api.openai.com` for an API key). Turned
-  off, its bots, their sideworkers and scout runs stop and are kept; your OpenAI keys and ChatGPT sign-ins stay listed,
-  and you can still sign in to ChatGPT, since Household's own Codex on this computer does that whether the plugin is on
-  or off. A ChatGPT sign-in is renewed only while a bot runs on it. Going back to a Household from before Codex was a
-  plugin, its bots run there whatever you set here. No other plugin may take its harness's name (`codex-app-server`)
-  while it is installed, on or off.
+  API key. Like Claude Code it is on by default, so a household whose bots ran Codex before keeps them as they were
+  configured: the same keys and sign-ins, models, reasoning efforts, modes, ChatGPT apps setting, homes and threads, and
+  what Codex is started with in them is the same (a VM may still be made anew at the update, its home and Docker disk
+  kept, as for Claude Code). If an older Household's household.yaml turned off a local plugin that had the id `codex`,
+  Codex stays off, and status, `house doctor` and **Settings → Plugins** say why until you turn it on or off yourself.
+  Its bots' keys go only to OpenAI's hosts (`chatgpt.com` for a ChatGPT sign-in, `api.openai.com` for an API key).
+  Turned off, its bots, their sideworkers and scout runs stop and are kept; your OpenAI keys and ChatGPT sign-ins stay
+  listed, and you can still sign in to ChatGPT, since Household's own Codex on this computer does that whether the
+  plugin is on or off. A ChatGPT sign-in is renewed only while a bot runs on it. Going back to a Household from before
+  Codex was a plugin, its bots run there whatever you set here. No other plugin may take its harness's name
+  (`codex-app-server`) while it is installed, on or off.
 
 ## What Household checks, and what it can't
 
@@ -232,7 +239,9 @@ A plugin may bring a [harness](../bots/): what runs a bot's agent in its VM. In 
 with Household may be one (or a local plugin you add in place of one with `--override`, which runs on that one's
 image): an image is a large trust step, and a harness from anywhere else waits for a later Household. You see, before
 it runs, the harnesses it brings, the image each runs from, the hosts their keys go to, the variables each sets in its
-bots and where each keeps its files in them ("runs bots on echo in VMs from image household-agent-echo; their keys go
+bots and where each keeps its files in them, and which of its hosts serve only the account's connectors (a sign-in's
+claude.ai connectors, say): Household sends a key there only for a bot you turned them on for, never for a scout, and a
+plugin you add in place of a built-in one must keep them as that one has them ("runs bots on echo in VMs from image household-agent-echo; their keys go
 to: api.example.org; it sets in them: ECHO_MODE; it keeps in them: user skills in ~/.echo/skills").
 
 What stays Household's is everything that guards your keys and your bots: the VM and its image (pinned, in a release,

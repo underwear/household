@@ -86,7 +86,11 @@ function asPlugin(agent: AgentAdapter): { described: DescribedHarness; manifest:
   const wire = [...new Set([...targets, ...(agent.allowance ? [hostOf(agent.allowance.target)] : []), ...(agent.expectedMisses ?? []).map((miss) => miss.host)])];
   // Its files and the variables its driver sets are its manifest's (p6-design.md A.2.1).
   const files = Object.fromEntries(Object.entries({ skills: agent.skillsDirectory, workspaceSkills: agent.workspaceSkillsDirectory, instructions: agent.workspaceInstructionsFile, instructionOverrides: agent.instructionOverrides && [...agent.instructionOverrides], formerInstructions: agent.formerInstructionsFiles && [...agent.formerInstructionsFiles], session: agent.sessionFile }).filter(([, value]) => value !== undefined));
-  return { described, manifest: { name: agent.name, providers: [...agent.providers], wire, image: { context: "./image" }, reservedEnv: [...(agent.reservedEnv ?? [])], envNames: [...agent.envNames], files } };
+  // Its account connectors: the setting that turns them on, and the hosts only its uses' connectorWire reach.
+  const setting = agent.settings?.find((each) => each.needsAccountConnectors)?.key;
+  const connectorHosts = [...new Set(accepts.flatMap((use) => (use.connectorWire ?? []).map(({ target }) => hostOf(target))))].sort();
+  const accountConnectors = setting === undefined ? {} : { accountConnectors: { setting, hosts: connectorHosts } };
+  return { described, manifest: { name: agent.name, providers: [...agent.providers], wire, image: { context: "./image" }, reservedEnv: [...(agent.reservedEnv ?? [])], ...accountConnectors, envNames: [...agent.envNames], files } };
 }
 
 test("both built-in harnesses, written as plugin declarations, pass the describe check, and core's reading of their keys matches the same as they do", () => {
