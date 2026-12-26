@@ -38,7 +38,7 @@ web (own package) ──► /api of the daemon; types from src/
   `node:url`).
 - **infra**: IO behind narrow interfaces: config file (`config-store.ts`, `config-schema.ts`), SQLite
   (`sqlite-schema.ts`, `sqlite-store.ts`, other `*-store.ts`), the gateway (`proxy-server.ts`, `mitm-server.ts`,
-  `relay-server.ts`), the microVM runtime, provider clients (`slack/`, `microsoft/`, `mail/`,
+  `relay-server.ts`), the microVM runtime, provider clients (`slack/`, `mail/`,
   `whatsapp/`), inbox pollers, the web and control servers, the event log. It does not import `app`.
 - **agent-adapters / channel-adapters**: one folder per harness or messenger, implementing a core contract.
   They do their own IO towards their service and may use npm packages for it, but of the repository they import
@@ -901,6 +901,19 @@ call into the plugin through its `run`, async ones under a deadline):
   session it opened, a sent draft's revision check and deletion), which `test/plugins/connector-execute.test.ts` checks
   at the wire for every write of every bundled connector plugin; `test/app/google-upgrade.test.ts` starts from a
   database and blobs main's own code left (`test/fixtures/google-upgrade`).
+- **Microsoft To Do** is a bundled connector plugin too (`src/plugins/microsoft/`, P4.9), the first with a `device`
+  flow: its descriptors and operations are the code that ran in core (`operations.ts` and `client.ts` moved with
+  `git mv`; the schemas made from `lib`), its connections stay in `house.connectors.microsoft.v1` (`store.ts`), and its
+  legacy grant gives it that key and `HOUSEHOLD_MICROSOFT_CLIENT_ID` (no lock prefix: none of its changes holds one).
+  Its `start` keeps the device code and hands core an opaque handle (the code never leaves the plugin; it is marked for
+  redaction); core shows the owner the user code and Microsoft's page (checked against its manifest's `browserHosts`)
+  and polls on its own timer, while `poll` keeps Microsoft's pace itself (`interval`, `slow_down`, `Retry-After`: a
+  poll before then answers "pending" without asking Microsoft). A connection has one service, `tasks`, writable only
+  when Microsoft granted `Tasks.ReadWrite`, so core's write checks (at the ask, before the claim and before `execute`)
+  cover it; `execute` also refuses when a refresh just took the write grant away. Graph's next-page links reach a bot
+  only as opaque page tokens, checked to select the same collection on Graph's origin. A rotating refresh is shared per
+  connection, on `ctx.signal`, its pair written in one `ctx.kv.set`. `test/app/microsoft-upgrade.test.ts` starts from
+  what main's own code left (`test/fixtures/microsoft-upgrade`).
 
 ## Other subsystems
 
