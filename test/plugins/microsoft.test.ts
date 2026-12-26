@@ -19,7 +19,7 @@ import { DEVICE_URL, HOME, MICROSOFT, microsoftKit, TOKEN_URL, type MicrosoftKit
  * Microsoft To Do as a bundled plugin (P4.9): the suite of its connector from before it was a plugin, ported onto the
  * plugin in core's frame, with Microsoft faked under `ctx.net` (test/plugins/microsoft-kit.ts). What is Microsoft's own
  * is here: its device sign-in's provider steps (the code, the pace Microsoft sets, its scopes), its reads (Graph's pages
- * as opaque tokens), its changes and the outcomes Microsoft's answers mean, its tokens (refreshed once, rotated, kept
+ * as checked page tokens), its changes and the outcomes Microsoft's answers mean, its tokens (refreshed once, rotated, kept
  * fail-closed in its list), and that nothing it keeps ever holds a token or a device code. The frame around it (bindings,
  * the pipeline, the cards, the pins, the device flow's frame) is core's, tested on its own
  * (test/app/plugin-connectors.test.ts); what is checked of it here is that Microsoft To Do, through it, does what it did.
@@ -292,7 +292,7 @@ test("task lifecycle uses fixed Graph URLs and exact JSON fields, including opti
   expect(JSON.parse(k.microsoft.calls.at(-1)!.text)).toEqual({ status: "completed" });
 });
 
-test("reads follow Graph's pages through opaque tokens on the same collection, never a URL of a bot's", async () => {
+test("reads follow Graph's pages through checked page tokens on the same collection, never a URL of a bot's", async () => {
   const k = await setup();
   const id = await k.connect();
   const next = "https://graph.microsoft.com/v1.0/me/todo/lists/l/tasks?$top=20&$skiptoken=abc%2Bdef";

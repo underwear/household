@@ -26,7 +26,7 @@ interface Operation extends OperationInfo {
   request: (input: unknown) => { params: Args; path: string; query?: Record<string, string>; body?: { json: unknown } };
 }
 
-/** An opaque continuation can select only the same collection, on the fixed Graph origin. */
+/** A page token (Graph's next link, base64url), checked: it selects only the same collection, on the fixed Graph origin. */
 function continuation(value: string, path: string): URL {
   const url = new URL(Buffer.from(value, "base64url").toString("utf8"));
   const canonical = (value: string) => value.split("/").map(segment => encodeURIComponent(decodeURIComponent(segment))).join("/");
@@ -39,7 +39,7 @@ function continuation(value: string, path: string): URL {
   if (top === null) url.searchParams.set("$top", "20");
   return url;
 }
-/** Graph's answer, with the link to its next page, when there is one, given out as an opaque page token. */
+/** Graph's answer, with the link to its next page, when there is one, given out as a page token (checked again when it comes back). */
 export function microsoftPage(data: unknown, url: URL): unknown {
   if (data && typeof data === "object" && !Array.isArray(data) && "@odata.nextLink" in data && typeof data["@odata.nextLink"] === "string") {
     const token = Buffer.from(data["@odata.nextLink"]).toString("base64url");

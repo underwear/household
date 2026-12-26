@@ -917,19 +917,22 @@ call into the plugin through its `run`, async ones under a deadline):
   new pair in one `ctx.kv.set`, so draining and the refresh exemption keep it at a disable (tested in
   `test/plugins/slack-connector.test.ts`). `test/app/slack-upgrade.test.ts` starts from what main's own code left
   (`test/fixtures/slack-upgrade`).
-- **Microsoft To Do** is the third (`src/plugins/microsoft/`, P4.9), the first connector plugin with a `device`
-  flow: its descriptors and operations are the code that ran in core (`operations.ts` and `client.ts` moved with
-  `git mv`; the schemas made from `lib`), its connections stay in `house.connectors.microsoft.v1` (`store.ts`), and its
-  legacy grant gives it that key and `HOUSEHOLD_MICROSOFT_CLIENT_ID` (no lock prefix: none of its changes holds one).
-  Its `start` keeps the device code and hands core an opaque handle (the code never leaves the plugin; it is marked for
-  redaction); core shows the owner the user code and Microsoft's page (checked against its manifest's `browserHosts`)
-  and polls on its own timer, while `poll` keeps Microsoft's pace itself (`interval`, `slow_down`, `Retry-After`: a
-  poll before then answers "pending" without asking Microsoft). A connection has one service, `tasks`, writable only
-  when Microsoft granted `Tasks.ReadWrite`, so core's write checks (at the ask, before the claim and before `execute`)
-  cover it; `execute` also refuses when a refresh just took the write grant away. Graph's next-page links reach a bot
-  only as opaque page tokens, checked to select the same collection on Graph's origin. A rotating refresh is shared per
-  connection, on `ctx.signal`, its pair written in one `ctx.kv.set`. `test/app/microsoft-upgrade.test.ts` starts from
-  what main's own code left (`test/fixtures/microsoft-upgrade`).
+- **Microsoft To Do** is the third (`src/plugins/microsoft/`, P4.9), the first connector plugin with a `device` flow:
+  its descriptors and operations are the code that ran in core (`operations.ts` and `client.ts` moved with `git mv`;
+  the schemas made from `lib`), its connections stay in `house.connectors.microsoft.v1` (`store.ts`), and its legacy
+  grant gives it that key and `HOUSEHOLD_MICROSOFT_CLIENT_ID` (no lock prefix: none of its changes holds one). Its
+  `start` keeps the device code and hands core an opaque handle (the code never leaves the plugin; it is marked for
+  redaction, and let go when the sign-in ends); core shows the owner the user code and Microsoft's page (checked
+  against its manifest's `browserHosts`) and polls on its own timer, while `poll` keeps Microsoft's pace itself
+  (`interval`, `slow_down`, `Retry-After`: a poll before then answers "pending" without asking Microsoft). A connection
+  has one service, `tasks`, writable only when Microsoft granted `Tasks.ReadWrite`, so core's write checks (at the ask,
+  before the claim and before `execute`) cover it, and the admin says when a sign-in allows no changes
+  (`signInReadOnly`); `execute` also refuses when a refresh just took the write grant away, and `read` refuses a write
+  operation outright (a change never goes out but through its approval). Graph's next-page links reach a bot only as
+  checked page tokens (the link, base64url): one is taken back only if it selects the same collection on Graph's
+  origin, with no parameters but Graph's own. A rotating refresh is shared per connection, on `ctx.signal`, its pair
+  written in one `ctx.kv.set`. `test/app/microsoft-upgrade.test.ts` starts from what main's own code left
+  (`test/fixtures/microsoft-upgrade`).
 
 ## Other subsystems
 
