@@ -398,3 +398,25 @@ test("a mixed catalog through both stages (the bridge's reading, then the driver
     { id: "gpt-6-blank", label: "gpt-6-blank" },
   ]);
 });
+
+test("an override of Codex whose copy is missing at the start: Codex fails, its bots kept, and its placeholders are still refused as typed keys (the bundled rule)", async () => {
+  const f = await householdFixture();
+  // An override recorded, its folder gone: the host has no manifest for it this start.
+  const store = new SqliteStore(fixtureDatabase(f.paths.stateDir));
+  try { store.plugins.put({ id: "codex", version: "1.0.0", digest: "f".repeat(64), grants: ["harness"], override: true, addedAt: 1, harnesses: ["codex-app-server"] }); } finally { store.close(); }
+  const daemon = await f.start();
+  try {
+    const view = ((await f.api("GET", "/api/plugins"))!.body as { plugins: PluginView[] }).plugins.find((each) => each.id === "codex")!;
+    expect(view.state).toBe("failed");
+    expect(((await f.api("GET", "/api/me"))!.body as { agents: { name: string }[] }).agents.map((each) => each.name)).not.toContain("codex-app-server");
+    const words = "that value is the placeholder Household gives bots in place of a key, not a key: give the key itself";
+    const posted = (await f.api("POST", "/api/keys", { name: "typed", provider: "openai", value: "sk-household-codex-placeholder-not-a-real-key" }))!;
+    expect({ status: posted.status, body: posted.body }).toEqual({ status: 400, body: { error: words } });
+    const patched = (await f.api("PATCH", "/api/keys/fake", { value: createPlaceholderJwt("acct-1") }))!;
+    expect({ status: patched.status, body: patched.body }).toEqual({ status: 400, body: { error: words } });
+    // A plausible key is still taken.
+    expect((await f.api("POST", "/api/keys", { name: "real", provider: "openai", value: "sk-proj-real-0123456789" }))!.status).toBe(201);
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);

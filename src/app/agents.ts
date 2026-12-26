@@ -608,13 +608,14 @@ export function subscriptionOf<A extends HarnessFacts>(agents: HarnessMap<A>, ke
  * harnesses of `agents` say). Either is refused as it is
  * typed, never left to fail once a bot runs on it.
  */
-export function typedKeyProblem(agents: HarnessMap, value: string, sources: readonly CredentialSource[] = knownCredentialSources()): string | undefined {
+export function typedKeyProblem(agents: HarnessMap, value: string, sources: readonly CredentialSource[] = knownCredentialSources(), bundled: readonly InstalledHarness[] = bundledHarnesses()): string | undefined {
   const typed = value.trim();
   const marked = markerSource(typed, sources);
   if (marked) return `that value is how Household refers to a ${marked.marker.label} it keeps itself, not a key: sign in through Household instead (on the Keys page of the admin, or with the sign-in command \`house help\` lists)`;
   const placeholder = "that value is the placeholder Household gives bots in place of a key, not a key: give the key itself";
-  // Every installed harness's, as its manifest declares them, its plugin on, off or failed.
-  for (const each of agents.installed?.() ?? []) {
+  // Every installed harness's, as its manifest declares them, its plugin on, off or failed; and every bundled one's,
+  // whatever became of it this start (an override of it whose copy is missing reads as no manifest at all).
+  for (const each of [...(agents.installed?.() ?? []), ...bundled]) {
     if (each.placeholders?.values.includes(typed) || placeholderMatches(each.placeholders, typed)) return placeholder;
   }
   for (const agent of agents.values()) {
