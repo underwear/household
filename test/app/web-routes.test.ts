@@ -1701,6 +1701,29 @@ test("setup makes a bot only on a harness that runs bots now: a key of one whose
   expect((await call("POST", "/api/onboarding/setup", setupOf(null))).status).toBe(201);
 });
 
+test("setup asks again whether the harness runs: Codex going off during the messenger's checks, or while the workspace is written, makes no bot and leaves nothing", async () => {
+  for (const when of ["messenger", "writes"] as const) {
+    const agents = withClaudeCode() as unknown as Agents & Map<string, unknown>;
+    let storeRef: ConfigStore | undefined;
+    const { call, signIn, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf(), undefined, (_api, made) => {
+      storeRef = made;
+      return { agents, setup: () => setupCatalogOf(agents), ...(when === "messenger" ? { kindRefusal: () => { agents.delete("codex-app-server"); return undefined; } } : {}) };
+    });
+    await signIn();
+    await store.addKey("openai", { provider: "openai", value: "sk-proj-saved-0123456789" });
+    if (when === "writes") {
+      const write = storeRef!.setWorkspaceResources.bind(storeRef);
+      storeRef!.setWorkspaceResources = async (...args: Parameters<ConfigStore["setWorkspaceResources"]>) => { agents.delete("codex-app-server"); return write(...args); };
+    }
+    const listen = await (await call("POST", "/api/onboarding/telegram", { house: "lab", kind: "telegram-dm", token: OTHER_BOT })).json() as { id: string };
+    const refused = await call("POST", "/api/onboarding/setup", setupOf({ telegram: { listen: listen.id, owner: "555" } }, { key: "openai" }));
+    expect({ when, status: refused.status, body: await refused.json() }).toEqual({ when, status: 400, body: { error: "Codex does not run bots now: turn it on in Settings → Plugins (`house plugin enable codex`), then set up the bot." } });
+    // Nothing of it stays: no workspace (setup's rollback after a write), no bot, the saved key as it was.
+    const after = await store.load();
+    expect({ when, houses: after.houses.map((house) => house.name), keys: after.keys.map((key) => key.name) }).toEqual({ when, houses: ["work"], keys: ["claude", "openai"] });
+  }
+});
+
 test("setup: a pasted Codex placeholder (a ChatGPT sign-in's, made for its account) is refused as typed, and nothing is written", async () => {
   const { call, signIn, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf());
   await signIn();

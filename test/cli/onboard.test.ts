@@ -5,7 +5,7 @@ import { HouseholdError } from "../../src/core/errors";
 import { knownAgents, setupCatalogOf } from "../../src/app/agents";
 import { configCheck } from "../../src/app/kinds";
 import { withBundledKinds, withBundledPlatforms } from "../plugins/http-channel-kit";
-import { onboard, type OnboardDeps } from "../../src/cli/onboard";
+import { onboard, runnableNow, type OnboardDeps } from "../../src/cli/onboard";
 import type { Terminal } from "../../src/cli/terminal";
 import { houseFeatures } from "../../src/core/house-features";
 import { ConfigStore } from "../../src/infra/config-store";
@@ -322,6 +322,33 @@ test("onboarding offers only harnesses that run bots now: an off one's saved key
   const off = setup({ setup: setupCatalogOf(knownAgents()), agents: knownAgents() });
   await expect(off.run([])).rejects.toThrow("No harness runs bots now: turn Claude Code or Codex on in Settings → Plugins (`house plugin enable claude-code` or `house plugin enable codex`) first.");
   expect((await off.config.load()).houses).toEqual([]);
+});
+
+test("Codex turned off in household.yaml while onboarding asks for the workspace: asked afresh before the workspace is made, nothing made; with the daemon up, its registry is asked", async () => {
+  const both = withClaudeCode();
+  const { config, run, paths } = setup({ setup: setupCatalogOf(both), agents: both });
+  await config.addKey("openai", { provider: "openai", value: "sk-proj-saved-0123456789" });
+  const runnable = runnableNow({ daemonUp: async () => false, liveHarnesses: async () => [], sections: async () => (await new ConfigStore(paths.configFile, withBundledKinds, []).load()).plugins });
+  expect(await runnable("codex-app-server")).toBe(true);
+  // At the workspace's name, Codex is turned off (another terminal's `house plugin disable codex`, Household stopped).
+  const wrap = (terminal: Terminal): Terminal => ({ ...terminal, ask: async (question, signal) => {
+    if (question.includes("Name")) await config.setPlugin("codex", { enabled: false });
+    return terminal.ask(question, signal);
+  } });
+  await expect(run(["", ...FIRST.slice(3)], { runnable }, wrap)).rejects.toThrow("Codex does not run bots now: turn it on in Settings → Plugins (`house plugin enable codex`), then set up the bot.");
+  expect((await config.load()).houses).toEqual([]);
+  // Turned off once the workspace is made (at the channel's question): asked afresh again before the bot, no bot.
+  await config.setPlugin("codex", { enabled: true });
+  let asked = 0;
+  const later = (terminal: Terminal): Terminal => ({ ...terminal, ask: async (question, signal) => {
+    if (++asked === 5) await config.setPlugin("codex", { enabled: false });
+    return terminal.ask(question, signal);
+  } });
+  await expect(run(["", ...FIRST.slice(3)], { runnable }, later)).rejects.toThrow("Codex does not run bots now");
+  expect((await config.load()).houses.map((house) => [house.name, house.pets.length])).toEqual([["home", 0]]);
+  // With the daemon up: what its registry runs now, not the config.
+  const live = runnableNow({ daemonUp: async () => true, liveHarnesses: async () => ["claude-code-tmux"], sections: async () => ({}) });
+  expect([await live("codex-app-server"), await live("claude-code-tmux")]).toEqual([false, true]);
 });
 
 test("a pasted Codex placeholder (an API key's, or a ChatGPT sign-in's made for its account) is refused, and asked for again", async () => {
