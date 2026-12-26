@@ -675,8 +675,8 @@ export async function startDaemon(deps: DaemonDeps) {
   let pluginRedact: (text: string) => string = (text) => text;
   /**
    * What the owner's log redacts a failure with: every secret Household holds now (the config's, the live sign-in tokens,
-   * the values credential sources keep, the connectors', every scout run's, the bots' relay tokens) and every one it has seen since the start. Throws when one
-   * of them cannot be read.
+   * the values credential sources keep, the connectors', every scout run's, the bots' relay tokens) and every one it has
+   * seen since the start. Throws when one of them cannot be read.
    */
   const loggedSecrets = () => secretsSeen.with([
     ...savedSecrets(), ...liveSubscriptionTokens(), ...liveSourceValues(), ...connectorSecrets(), ...scouts.allSecretValues(), ...deps.petTokens?.() ?? [],
