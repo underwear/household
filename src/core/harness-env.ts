@@ -47,6 +47,9 @@ export function envSnapshot(env: unknown): Record<string, unknown> | undefined {
   return isPlainMap(env) ? Object.fromEntries(Object.entries(env)) : undefined;
 }
 
+/** Whether `name` is a variable core sets itself or that steers traffic (a proxy, the relay's token, its launch names). */
+export const coreVariable = (name: string): boolean => PROXY.test(name) || name === RELAY_TOKEN_VARIABLE || CORE_LAUNCH_NAMES.has(name);
+
 /** What a harness's environment is checked against: the names core sets itself, and the key placeholders' names. */
 export interface HarnessEnvRules {
   /** The names core sets in every launch beside the harness (its tools' and skills' variables): never the harness's. */

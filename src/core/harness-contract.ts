@@ -4,7 +4,7 @@ import type { AgentEvent } from "./agent-events";
 import type { Allowance } from "./allowance";
 import { DIALOG_LIMITS, type DialogQuestion } from "./dialog";
 import { HouseholdError } from "./errors";
-import { HARNESS_ENV_NAME } from "./harness-env";
+import { coreVariable, HARNESS_ENV_NAME } from "./harness-env";
 import type { Endpoint } from "./network-policy";
 import { parseOutboundEntry } from "./outbound";
 import type { DescribedHarness, HarnessWire } from "./plugin";
@@ -52,7 +52,8 @@ export function placeholdersProblem(env: unknown, account?: string): string | un
   const entries = Object.entries(env);
   if (entries.length === 0 || entries.length > 8) return "its env names 1 to 8 variables";
   for (const [name, value] of entries) {
-    if (!HARNESS_ENV_NAME.test(name)) return `its env names ${JSON.stringify(name.slice(0, 64))}, which is no variable's name`;
+    if (!HARNESS_ENV_NAME.test(name)) return "its env names a variable whose name is none";
+    if (coreVariable(name)) return `its env names ${name}, which Household sets itself (or which steers its bots' traffic)`;
     if (typeof value !== "string" || value.length === 0 || value.length > 4096 || UNPRINTABLE.test(value)) return `its env's ${name} is not printable text of at most 4096 characters`;
     // A placeholder says whose it is; one of a source use may be the account itself (no secret).
     if (!/household/i.test(value) && !(account !== undefined && value.includes(account))) return `its env's ${name} is no placeholder: each holds the word household (a key's value never goes into a bot)`;
@@ -207,6 +208,9 @@ export function harnessKeys(harness: DescribedHarness, keyNames: ReadonlySet<str
       const given: unknown = use.env(account);
       const problem = placeholdersProblem(given, account);
       if (problem) throw new HouseholdError(`${harness.label}'s placeholders for this sign-in: ${problem}`);
+      // Only the variables its check saw (the probe's): an account can't bring a proxy, core's own names or another's.
+      const extra = Object.keys(given as object).find((name) => !keyNames.has(name));
+      if (extra !== undefined) throw new HouseholdError(`${harness.label}'s placeholders for this sign-in set a variable its declaration does not have`);
       return Object.fromEntries(Object.entries(given as Record<string, string>));
     },
     wire: wireOf(use.wire), ...(use.connectorWire ? { connectorWire: wireOf(use.connectorWire) } : {}),
