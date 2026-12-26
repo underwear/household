@@ -1172,16 +1172,18 @@ export async function startDaemon(deps: DaemonDeps) {
   });
   /**
    * Whether a bot may get a scheduled turn (p5-design.md §3.4 `ready`), one predicate for core's scheduled tasks and
-   * plugins' turns: its tasks are its own while it is configured with them, unavailable too (else `gone`); they fire only
+   * plugins' turns: its tasks are its own while household.yaml configures it with them (as applied, or as last read, or
+   * as the start read it: plugins come on, and adopt, before the first reload places anyone), else `gone`; they fire only
    * while it is placed, enabled, not suspended or held (a reload making it unavailable holds it before it is no longer
-   * placed), and its name is active (else `waiting`).
+   * placed), and its name is active (else `waiting`: so too every bot before the first reload).
    */
   const turnBot = (house: string, pet: string): TurnReadiness => {
-    const configured = placed.some((item) => item.house === house && item.pet === pet && profileOf(item).crons)
-      || unavailable.some((item) => item.house === house && item.pet === pet && profileOf(appliedHousehold?.houses.find((each) => each.name === house)?.pets.find((each) => each.name === pet) ?? {}).crons);
-    if (!configured) return "gone";
+    const configured = (appliedHousehold ?? lastRead ?? startRead)?.houses.find((each) => each.name === house)?.pets.find((each) => each.name === pet);
+    if (!configured || !profileOf(configured).crons) return "gone";
     return placed.some(item => item.house === house && item.pet === pet && item.enabled !== false) && !delivery.isSuspended(house, pet) && !delivery.isHeld(house, pet) && active.name(house, pet) ? "ready" : "waiting";
   };
+  /** The household's timezone as applied, or as the config was last read (or read at the start) before any reload applied it. */
+  const timezoneNow = () => (appliedHousehold ? timezone : householdTimezone((lastRead ?? startRead)?.timezone));
   const crons = deps.crons ? new Crons(deps.crons, delivery, (house, pet) => turnBot(house, pet) !== "gone",
     (message) => events.info(message), undefined, (house, pet) => turnBot(house, pet) === "ready") : undefined;
   // Plugins' scheduled turns (`ctx.turns`), on the same predicate, the household's timezone and the mailboxes.
@@ -1189,7 +1191,7 @@ export async function startDaemon(deps: DaemonDeps) {
     store: deps.turns.store, targets: deps.turns.targets, bot: turnBot,
     originHeld: (origin) => delivery.isOriginHeld(origin),
     admit: (house, pet, message) => delivery.acceptScheduled(house, pet, message),
-    timezone: () => timezone,
+    timezone: () => timezoneNow(),
     incarnationOf: (house, pet) => records.incarnations.current(house, pet)?.id,
     ensureIncarnation: (house, pet) => records.incarnations.ensure(house, pet, "bot")?.id,
   }) : undefined;
@@ -1340,7 +1342,7 @@ export async function startDaemon(deps: DaemonDeps) {
     // Bots' scheduled turns for a plugin with the registry grant `bot-turns` (p5-design.md §3.4), and the household's
     // timezone (as applied, or as the start read it before the first reload applies it).
     ...(turns ? { turns } : {}),
-    timezone: () => (appliedHousehold ? timezone : householdTimezone((lastRead ?? startRead)?.timezone)),
+    timezone: () => timezoneNow(),
     // The harness names bots and agents run on (the config's, the live agent records'): each stays its provider's.
     keptHarnessNames: () => keptHarnessNames((appliedHousehold ?? lastRead ?? startRead)?.houses ?? [], records.agentRecords.list()),
     // The sign-ins a plugin harness may run on: core's sources, each with its keys' marker.

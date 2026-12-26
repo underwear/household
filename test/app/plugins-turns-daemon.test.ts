@@ -66,3 +66,40 @@ for (const fail of [false, true]) {
     }
   }, 30_000);
 }
+
+test("at the start, before the first reload places anyone: afterDrain adopts for a configured bot with rows from before, which waits (review M2)", async () => {
+  const f = await householdFixture();
+  const { Database } = await import("bun:sqlite");
+  const { join } = await import("node:path");
+  const db = new Database(join(f.paths.stateDir, "household.db"));
+  db.run("CREATE TABLE p_tasks__jobs (house TEXT, pet TEXT, target TEXT, state TEXT)");
+  db.run("INSERT INTO p_tasks__jobs VALUES (?, ?, NULL, 'scheduled'), ('work', 'ghost', NULL, 'scheduled')", [FIXTURE.house, FIXTURE.bot]);
+  db.close();
+  // The household's zone as household.yaml has it: what the plugins see before the first reload applies it.
+  const { readFileSync, writeFileSync } = await import("node:fs");
+  writeFileSync(f.paths.configFile, `timezone: Europe/Madrid\n${readFileSync(f.paths.configFile, "utf8")}`);
+  const seen: { adopted?: string; ready?: string; ghost?: string; timezone?: string } = {};
+  const plugin: BundledPlugin = {
+    manifest: { name: "household-plugin-tasks", version: "1.0.0", type: "module", engines: { household: ">=0.0.0" },
+      household: { id: "tasks", label: "Tasks", description: "Owns the scheduled turns.", entry: { daemon: "./daemon.ts" }, defaultEnabled: true, grants: ["bot-turns"] } },
+    load: async () => ({ activate: (ctx: PluginContext) => ({ turns: { afterDrain: () => {
+      const target = ctx.turns!.adopt(FIXTURE.house, FIXTURE.bot);
+      seen.adopted = target?.id;
+      seen.ready = target ? ctx.turns!.ready(target) : undefined;
+      seen.ghost = ctx.turns!.adopt(FIXTURE.house, "ghost")?.id ?? "none";
+      seen.timezone = ctx.household.timezone();
+    } } }) }),
+  };
+  const adopting = { ...LEGACY_GRANTS, tasks: { grants: ["bot-turns" as const], origins: ["cron"], adoptFrom: { table: "p_tasks__jobs", house: "house", bot: "pet", target: "target" } } };
+  const daemon = await f.start({ plugins: { bundled: [plugin], legacy: adopting } });
+  try {
+    await waitFor(() => seen.adopted !== undefined || seen.ghost !== undefined, 10_000);
+    expect(seen.adopted).toMatch(/^tt_/);
+    // Not placed yet (and its origin still held): it waits; it is not gone. A name no workspace configures gets none.
+    expect([seen.ready, seen.ghost, seen.timezone]).toEqual(["waiting", "none", "Europe/Madrid"]);
+    const live = f.read((store) => store.incarnations.current(FIXTURE.house, FIXTURE.bot)?.id);
+    expect(f.read((store) => store.turnTargets.get(seen.adopted!))).toMatchObject({ plugin: "tasks", bot: FIXTURE.bot, incarnation: live });
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
