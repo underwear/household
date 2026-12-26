@@ -1,6 +1,13 @@
-import { SlackReadError, slackRead, slackSend, slackWrite, slackWriteRequest, type SlackFetch, type SlackWire } from "./client";
-import { inboxFileName } from "../../core/attachment";
+import { SlackReadError, slackRead, slackSend, slackWrite, slackWriteRequest, type SlackFetch, type SlackWire } from "./client.ts";
 
+/*
+ * Slack's files: a download into a bot's inbox (its metadata, then its bytes from Slack's file hosts, each hop checked
+ * before the token or a byte goes), and an upload in Slack's external flow (an upload URL asked for, the bytes sent to
+ * it without the token, the upload completed). Every request through `ctx.net.fetch`, to Slack's declared hosts only.
+ */
+
+/** How long a whole file's transfer may take, and its most bytes. */
+const TRANSFER_MS = 120_000;
 export const SLACK_FILE_MAX_BYTES = 50 * 1024 * 1024;
 const authenticatedHosts = new Set(["files.slack.com", "files-origin.slack.com"]);
 const downloadHosts = new Set([...authenticatedHosts, "downloads.slack-edge.com"]);
@@ -40,15 +47,20 @@ async function fileBytes(response: Response, signal: AbortSignal) {
     return Buffer.concat(chunks);
   } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
 }
+/**
+ * A file's bytes, its name as Household saves it (its id before Slack's name for it: the inbox makes it a name it takes)
+ * and its type.
+ */
 export async function slackDownload(fetcher: SlackFetch, token: string, file: string, signal: AbortSignal) {
-  signal = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
+  signal = AbortSignal.any([signal, AbortSignal.timeout(TRANSFER_MS)]);
   const { data } = await slackRead(fetcher, token, "files.info", { file }, signal);
   signal.throwIfAborted();
   if (data.file?.size > SLACK_FILE_MAX_BYTES) throw new SlackReadError("file_too_large");
   let url = fileURL(data.file?.url_private_download ?? data.file?.url_private);
   for (let hops = 0; ; hops++) {
     signal.throwIfAborted();
-    const response = await fetcher(url, { headers: authenticatedHosts.has(url.hostname) ? { authorization: `Bearer ${token}` } : {}, redirect: "manual", signal });
+    // A redirect is given back (never followed by the host): each hop is checked here, the token only for Slack's own.
+    const response = await fetcher(url, { headers: authenticatedHosts.has(url.hostname) ? { authorization: `Bearer ${token}` } : {}, signal, timeoutMs: TRANSFER_MS, maxBytes: SLACK_FILE_MAX_BYTES + 1 });
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       await response.body?.cancel();
       if (hops >= 5) throw new SlackReadError("too_many_redirects");
@@ -60,7 +72,8 @@ export async function slackDownload(fetcher: SlackFetch, token: string, file: st
     }
     const bytes = await fileBytes(response, signal);
     const contentType = typeof data.file?.mimetype === "string" ? data.file.mimetype : response.headers.get("content-type") ?? "application/octet-stream";
-    const filename = inboxFileName(file, { kind: "document", name: typeof data.file?.name === "string" ? data.file.name : file, mime: contentType });
+    const named = typeof data.file?.name === "string" ? (data.file.name as string).split(/[/\\]/).pop()!.trim() : "";
+    const filename = `${file}-${named || "file"}`;
     return { bytes, filename, contentType };
   }
 }
@@ -79,14 +92,14 @@ export function slackUploadRequest(params: SlackUploadParams, length: number): S
 }
 export async function slackUpload(fetcher: SlackFetch, token: string, request: SlackUploadWire, bytes: Uint8Array, signal: AbortSignal) {
   if (!bytes.length || bytes.length > SLACK_FILE_MAX_BYTES) throw new SlackReadError("invalid_file_size");
-  signal = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
+  signal = AbortSignal.any([signal, AbortSignal.timeout(TRANSFER_MS)]);
   signal.throwIfAborted();
   const { data } = await slackSend(fetcher, token, request.start, signal);
   signal.throwIfAborted();
   const url = fileURL(data.upload_url, true);
   if (typeof data.file_id !== "string" || !/^F[A-Z0-9]+$/.test(data.file_id)) throw new SlackReadError("invalid_response");
   // The upload URL itself is authorized. Never attach the OAuth token or follow a POST redirect.
-  const response = await fetcher(url, { method: "POST", headers: { "content-type": "application/octet-stream" }, body: new Blob([bytes as BlobPart]), redirect: "error", signal });
+  const response = await fetcher(url, { method: "POST", headers: { "content-type": "application/octet-stream" }, body: bytes as Uint8Array<ArrayBuffer>, signal, timeoutMs: TRANSFER_MS });
   await checkStatus(response);
   await response.body?.cancel();
   signal.throwIfAborted();

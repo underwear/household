@@ -24,7 +24,10 @@ export const CONNECTOR_USAGE = `  house connector ls <workspace>  its connectors
                                  page's address. --flow picks how, when a kind has several; --reconnect signs in to an
                                  account again, asking for what it shares now unless the settings say otherwise. Google's
                                  settings are {"services": [...]} (gmail, drive, calendar): {} shares all three unless you
-                                 choose otherwise, and none is refused. Some kinds are connected in the admin only (a QR code)
+                                 choose otherwise, and none is refused. Slack signs in through Household's Slack app
+                                 (--flow paste: it asks for the address its page ends on), or takes a user token of your
+                                 own app as {"token": "xoxp-..."} (--flow form). Some kinds are connected in the admin
+                                 only (a QR code)
   house connector access <workspace> <kind> <id> [--bots a,b|none] [--access read|ask|full]
                                  change which bots use an account and what they may do (what you leave out stays);
                                  work under way through it stops. A connector not working can only lose bots or access

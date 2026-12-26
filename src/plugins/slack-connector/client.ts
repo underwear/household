@@ -1,4 +1,14 @@
-export type SlackFetch = (url: string | URL, init?: RequestInit) => Promise<Response>;
+import type { PluginFetchInit } from "../../plugin-api/index.ts";
+
+/*
+ * Slack's Web API as the connector calls it: every request through `ctx.net.fetch` (to Slack's declared hosts only, each
+ * address screened; no redirect followed: one is an error, as any other answer that is not 2xx), within 30 s, its answer
+ * read up to 512 KiB. Slack's own words never leave here: an error it names is kept by its name, any other is
+ * `request_failed`.
+ */
+
+/** A request to Slack: `ctx.net.fetch`. */
+export type SlackFetch = (url: string | URL, init?: PluginFetchInit) => Promise<Response>;
 export class SlackReadError extends Error {
   constructor(readonly reason: string, readonly retryAfter?: number) {
     super(reason === "ratelimited" ? `Slack rate limit; retry after ${retryAfter ?? 60} seconds` : reason === "response_too_large" ? "Slack response too large (over 512 KiB); ask for fewer items with a smaller limit or count" : `Slack request failed (${reason})`);
@@ -7,7 +17,7 @@ export class SlackReadError extends Error {
 export async function slackRead(fetcher: SlackFetch, token: string, method: string, params: Record<string, string | number | boolean> = {}, signal?: AbortSignal) {
   const url = new URL(`https://slack.com/api/${method}`);
   for (const [key, value] of Object.entries(params)) if (value !== undefined) url.searchParams.set(key, String(value));
-  const response = await fetcher(url, { headers: { authorization: `Bearer ${token}` }, redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(30_000), ...(signal ? [signal] : [])]) });
+  const response = await fetcher(url, { headers: { authorization: `Bearer ${token}` }, timeoutMs: 30_000, ...(signal ? { signal } : {}) });
   return slackResponse(response);
 }
 /** A Slack write as it goes out, all but its token: what an approved change is rebuilt to (and pinned as), never stored. */
@@ -23,13 +33,14 @@ export function slackWriteRequest(method: string, params: Record<string, unknown
 }
 /** Sends a write as built (`slackWriteRequest`), with the token. */
 export async function slackSend(fetcher: SlackFetch, token: string, request: SlackWire, signal?: AbortSignal) {
-  return slackResponse(await fetcher(request.url, { method: request.method, headers: { authorization: `Bearer ${token}`, ...request.headers }, body: request.body, redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(30_000), ...(signal ? [signal] : [])]) }));
+  return slackResponse(await fetcher(request.url, { method: request.method, headers: { authorization: `Bearer ${token}`, ...request.headers }, body: request.body, timeoutMs: 30_000, ...(signal ? { signal } : {}) }));
 }
 export async function slackWrite(fetcher: SlackFetch, token: string, method: string, params: Record<string, unknown>, signal?: AbortSignal) {
   return slackSend(fetcher, token, slackWriteRequest(method, params), signal);
 }
-export async function slackOAuth(fetcher: SlackFetch, params: Record<string, string>) {
-  return slackResponse(await fetcher("https://slack.com/api/oauth.v2.access", { method: "POST", body: new URLSearchParams(params), redirect: "error", signal: AbortSignal.timeout(30_000) }));
+/** Slack's OAuth endpoint (a sign-in's code, a rotating token's refresh): no client secret, PKCE or the refresh token instead. */
+export async function slackOAuth(fetcher: SlackFetch, params: Record<string, string>, signal?: AbortSignal) {
+  return slackResponse(await fetcher("https://slack.com/api/oauth.v2.access", { method: "POST", body: new URLSearchParams(params), timeoutMs: 30_000, ...(signal ? { signal } : {}) }));
 }
 /**
  * The errors Slack answers a method with (`ok: false`) that Household names: each a refusal, the method not carried

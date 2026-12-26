@@ -5,8 +5,7 @@ import type { MailConnectionView } from "../api";
 import { MicrosoftSetup, microsoftAccessWords, useMicrosoftConnections } from "./microsoft-connectors";
 import type { MicrosoftConnectionView } from "../api";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { api, type ConnectorSummary, type SlackConnectionView, type WorkspaceView } from "../api";
-import { SlackSetup, slackAccessWords, useSlackConnections } from "./slack-connectors";
+import { api, type ConnectorSummary, type WorkspaceView } from "../api";
 import { WhatsAppSettings, WhatsAppSetup, whatsappAccessWords, whatsappLinkWords, useWhatsAppConnections } from "./whatsapp-connectors";
 import type { WhatsAppConnectionView } from "../api";
 import { workspacePath, redirect } from "../router";
@@ -19,7 +18,7 @@ import { ConnectFlow } from "./connect-flow";
 import type { ConnectorAccount } from "../../src/core/connectors";
 
 /** What can be connected: the first step of Add connector, and an account's mark and name in the list. */
-export const CONNECTOR_TYPES = [{ id: "mail", label: "Email", description: "Any mailbox over IMAP and SMTP: read, organize and send with your OK.", mark: "@" }, { id: "slack", label: "Slack", description: "Search and read conversations, as you.", mark: "S" }, { id: "microsoft", label: "Microsoft To Do", description: "Lists, tasks and checklists.", mark: "M" }, { id: "whatsapp", label: "WhatsApp", description: "Read chats and send messages, as a linked device. Pair with a QR code.", mark: "W" }] as const;
+export const CONNECTOR_TYPES = [{ id: "mail", label: "Email", description: "Any mailbox over IMAP and SMTP: read, organize and send with your OK.", mark: "@" }, { id: "microsoft", label: "Microsoft To Do", description: "Lists, tasks and checklists.", mark: "M" }, { id: "whatsapp", label: "WhatsApp", description: "Read chats and send messages, as a linked device. Pair with a QR code.", mark: "W" }] as const;
 type ConnectorType = (typeof CONNECTOR_TYPES)[number]["id"];
 const toggle = <T extends string>(values: T[], value: T) => (values.includes(value) ? values.filter((v) => v !== value) : [...values, value]);
 
@@ -49,9 +48,9 @@ export function ConnectorTrouble({ kinds }: { kinds: readonly ConnectorSummary[]
 }
 
 /**
- * A workspace's Connectors page: the outside accounts its bots may read (mailboxes, Slack users, plugins' kinds such as
- * Google), one list, each
- * with its own bot access. Adding one is a dialog: the type, then the provider's own steps.
+ * A workspace's Connectors page: the outside accounts its bots may read (mailboxes, Microsoft To Do, WhatsApp, and the
+ * plugins' kinds such as Google and Slack), one list, each with its own bot access. Adding one is a dialog: the type,
+ * then the provider's own steps.
  */
 export function WorkspaceConnectors({ house, notify }: { house: WorkspaceView; notify: (text: string, warning?: boolean) => void }) {
   /** The kinds of connector not working now, each with why: failed on its own, the others carry on. */
@@ -67,12 +66,11 @@ export function WorkspaceConnectors({ house, notify }: { house: WorkspaceView; n
       setPlugins(kinds.filter((kind) => kind.connect === "flows"));
     } catch { setTroubled([]); }
   }, [house.name]);
-  const slack = useSlackConnections(house.name);
   const microsoft = useMicrosoftConnections(house.name);
   const mail = useMailConnections(house.name);
   const whatsapp = useWhatsAppConnections(house.name);
-  const [setup, setSetup] = useState<{ type?: ConnectorType; slack?: SlackConnectionView; microsoft?: MicrosoftConnectionView; mail?: MailConnectionView; whatsapp?: WhatsAppConnectionView }>();
-  const [access, setAccess] = useState<{ slack: SlackConnectionView } | { microsoft: MicrosoftConnectionView } | { mail: MailConnectionView } | { whatsapp: WhatsAppConnectionView }>();
+  const [setup, setSetup] = useState<{ type?: ConnectorType; microsoft?: MicrosoftConnectionView; mail?: MailConnectionView; whatsapp?: WhatsAppConnectionView }>();
+  const [access, setAccess] = useState<{ microsoft: MicrosoftConnectionView } | { mail: MailConnectionView } | { whatsapp: WhatsAppConnectionView }>();
   const dialog = useDialog();
   useEffect(() => {
     // Which kinds are not working, and the plugins' kinds with their accounts: Household's own show their own views.
@@ -87,20 +85,7 @@ export function WorkspaceConnectors({ house, notify }: { house: WorkspaceView; n
       redirect(workspacePath(house.name, "connectors"));
     }
   }, [house.name, notify]);
-  const loaded = slack.connections !== undefined && microsoft.connections !== undefined && mail.connections !== undefined && (whatsapp.connections !== undefined || !!whatsapp.error);
-  const disconnectSlack = (c: SlackConnectionView) =>
-    dialog.open({
-      title: `Disconnect ${c.team}?`,
-      body: "Its bots lose access right away, reads in progress included. What they already read stays in their history and backups.",
-      children: <p className="hint">The token is removed from this host and revoked at Slack.</p>,
-      confirmLabel: "Disconnect",
-      danger: true,
-      onConfirm: async () => {
-        await api.disconnectSlack(house.name, c.id);
-        await slack.refresh();
-        notify(`Slack ${c.team} disconnected`);
-      },
-    });
+  const loaded = microsoft.connections !== undefined && mail.connections !== undefined && (whatsapp.connections !== undefined || !!whatsapp.error);
   const disconnectMicrosoft = (c: MicrosoftConnectionView) => dialog.open({
     title: `Disconnect ${c.account}?`,
     body: "Its bots lose access right away. The credentials are removed from this host. What bots already read stays in their history and backups. This does not revoke Microsoft's account-wide app consent.",
@@ -127,7 +112,7 @@ export function WorkspaceConnectors({ house, notify }: { house: WorkspaceView; n
   });
   const botTitle = (name: string) => house.pets.find((p) => p.name === name)?.title ?? name;
   const waiting = (c: MailConnectionView) => (mail.sends ?? []).filter((s) => s.connection === c.id && s.state === "pending").length;
-  const failed = [mail.error && { what: "Mail", message: mail.error, retry: mail.refresh },microsoft.error && { what: "Microsoft", message: microsoft.error, retry: microsoft.refresh }, slack.error && { what: "Slack", message: slack.error, retry: slack.refresh }, whatsapp.error && { what: "WhatsApp", message: whatsapp.error, retry: whatsapp.refresh }].filter(Boolean) as { what: string; message: string; retry: () => Promise<void> }[];
+  const failed = [mail.error && { what: "Mail", message: mail.error, retry: mail.refresh },microsoft.error && { what: "Microsoft", message: microsoft.error, retry: microsoft.refresh }, whatsapp.error && { what: "WhatsApp", message: whatsapp.error, retry: whatsapp.refresh }].filter(Boolean) as { what: string; message: string; retry: () => Promise<void> }[];
   return (
     <Page
       title="Connectors"
@@ -164,19 +149,6 @@ export function WorkspaceConnectors({ house, notify }: { house: WorkspaceView; n
               sub={`Microsoft To Do · ${microsoftAccessWords(c)}`} connection={c}
               onAccess={() => setAccess({ microsoft: c })} onEdit={() => setSetup({ type: "microsoft", microsoft: c })} onDisconnect={() => disconnectMicrosoft(c)} />
           ))}
-          {(slack.connections ?? []).map((c) => (
-            <ConnectionRow
-              key={c.id}
-              house={house}
-              type="slack"
-              title={<span className="strong ellipsis">{c.team} <span className="muted">· {c.user}</span></span>}
-              sub={`Slack · ${slackAccessWords(c)}`}
-              connection={c}
-              onAccess={() => setAccess({ slack: c })}
-              onEdit={() => setSetup({ type: "slack", slack: c })}
-              onDisconnect={() => disconnectSlack(c)}
-            />
-          ))}
           {plugins.flatMap((kind) => kind.accounts.map((account) => (
             <ConnectionRow key={`${kind.kind}/${account.id}`} house={house} mark={pluginMark(kind)} title={<span className="strong connector-email">{account.account}</span>}
               sub={`${kind.label} · ${connectorAccessWords(account.access)}${kind.needsPlugin ? ` · ${kind.needsPlugin}` : ""}`} connection={{ pets: account.bots, needsReconnect: account.needsReconnect }}
@@ -199,7 +171,7 @@ export function WorkspaceConnectors({ house, notify }: { house: WorkspaceView; n
         saved={async () => { await whatsapp.refresh(); notify(setup.whatsapp ? "WhatsApp paired again" : "WhatsApp connected"); }} />}
       {access && "whatsapp" in access && <WhatsAppSettings key={access.whatsapp.id} house={house.name} connection={access.whatsapp} options={sharable(house)} onClose={() => setAccess(undefined)}
         saved={async () => { await whatsapp.refresh(); notify("WhatsApp settings saved"); }} />}
-      {setup && setup.type !== "mail" && setup.type !== "slack" && setup.type !== "microsoft" && setup.type !== "whatsapp" && <ConnectorSetup onWhatsApp={() => setSetup({ type: "whatsapp" })} onMail={() => setSetup({ type: "mail" })} onMicrosoft={() => setSetup({ type: "microsoft" })} onSlack={() => setSetup({ type: "slack" })} plugins={plugins.filter((kind) => kind.ready)} onPlugin={(kind) => { setSetup(undefined); setFlowSetup({ kind }); }} onClose={() => setSetup(undefined)} />}
+      {setup && setup.type !== "mail" && setup.type !== "microsoft" && setup.type !== "whatsapp" && <ConnectorSetup onWhatsApp={() => setSetup({ type: "whatsapp" })} onMail={() => setSetup({ type: "mail" })} onMicrosoft={() => setSetup({ type: "microsoft" })} plugins={plugins.filter((kind) => kind.ready)} onPlugin={(kind) => { setSetup(undefined); setFlowSetup({ kind }); }} onClose={() => setSetup(undefined)} />}
       {flowSetup && <ConnectFlow key={`${flowSetup.kind.kind}/${flowSetup.existing?.id ?? "new"}`} house={house} kind={flowSetup.kind}
         existing={flowSetup.existing && { id: flowSetup.existing.id, account: flowSetup.existing.account, services: [], writable: [], bots: flowSetup.existing.bots, access: flowSetup.existing.access, needsReconnect: flowSetup.existing.needsReconnect, ...(flowSetup.existing.fields ? { fields: flowSetup.existing.fields } : {}) }}
         onClose={() => setFlowSetup(undefined)} saved={async (account) => { await refreshSummaries(); notify(`${account} connected`); }} />}
@@ -209,41 +181,12 @@ export function WorkspaceConnectors({ house, notify }: { house: WorkspaceView; n
       {setup?.type === "microsoft" && <MicrosoftSetup key={setup.microsoft?.id ?? "new"} house={house.name} ready={!!microsoft.ready} existing={setup.microsoft}
         options={sharable(house, setup.microsoft?.pets)} back={setup.microsoft ? undefined : () => setSetup({})} onClose={() => setSetup(undefined)}
         saved={async () => { await microsoft.refresh(); notify("Microsoft To Do connected"); }} />}
-      {setup?.type === "slack" && (
-        <SlackSetup
-          key={setup.slack?.id ?? "new"}
-          house={house.name}
-          existing={setup.slack}
-          options={sharable(house)}
-          back={setup.slack ? undefined : () => setSetup({})}
-          onClose={() => setSetup(undefined)}
-          saved={async () => {
-            await slack.refresh();
-            notify(setup.slack ? `Slack ${setup.slack.team} reconnected` : "Slack connected");
-          }}
-        />
-      )}
       {access && "mail" in access && <BotAccess key={access.mail.id} house={house} title={access.mail.email} pets={access.mail.pets} policy={mailWritePolicy(access.mail)}
         body={`Mail, ${mailAccessWords(access.mail)}. Saving checks the connection again${waiting(access.mail) ? " and cancels emails waiting for your approval" : ""}.`} onClose={() => setAccess(undefined)}
         save={async (pets, writePolicy) => { await api.saveMail(house.name, { ...mailInput(access.mail, pets), ...mailPermissions(access.mail, writePolicy, !!access.mail.smtp) }, access.mail.id); await mail.refresh(); notify("Bot access saved"); }} />}
       {access && "microsoft" in access && <BotAccess house={house} title={access.microsoft.account} pets={access.microsoft.pets} policy={connectorWritePolicy(access.microsoft.writePolicy, access.microsoft.writable)}
         body={`Microsoft To Do, ${microsoftAccessWords(access.microsoft)}. Changes apply right away.`} onClose={() => setAccess(undefined)}
         save={async (pets, writePolicy) => { await api.shareMicrosoft(house.name, access.microsoft.id, pets, writePolicy); await microsoft.refresh(); notify("Bot access saved"); }} />}
-      {access && "slack" in access && (
-        <BotAccess
-          key={access.slack.id}
-          house={house}
-          title={`Slack ${access.slack.team}`}
-          body={`${access.slack.user}, ${slackAccessWords(access.slack)}. Changes apply right away; a bot losing access stops reading at once.`}
-          pets={access.slack.pets} policy={connectorWritePolicy(access.slack.writePolicy, access.slack.allowWrite === true)}
-          onClose={() => setAccess(undefined)}
-          save={async (names, writePolicy) => {
-            await api.shareSlack(house.name, access.slack.id, names, writePolicy);
-            await slack.refresh();
-            notify("Bot access saved");
-          }}
-        />
-      )}
       {dialog.element}
     </Page>
   );
@@ -319,7 +262,7 @@ function ConnectionRow({ house, type, mark, title, sub, connection: c, notices =
  * Add connector: what to connect. A kind of Household's own then shows its own steps; a plugin's kind goes to the one
  * connect dialog (its flows).
  */
-export function ConnectorSetup({ onClose, onSlack, onMicrosoft, onMail, onWhatsApp, plugins = [], onPlugin }: { onWhatsApp: () => void; onMail: () => void; onMicrosoft: () => void; /** Slack chosen: its own steps take over. */ onSlack: () => void; onClose: () => void;
+export function ConnectorSetup({ onClose, onMicrosoft, onMail, onWhatsApp, plugins = [], onPlugin }: { onWhatsApp: () => void; onMail: () => void; onMicrosoft: () => void; onClose: () => void;
   /** The plugins' kinds that can be connected now; one chosen goes to the one connect dialog (`onPlugin`). */
   plugins?: readonly ConnectorSummary[]; onPlugin?: (kind: ConnectorSummary) => void }) {
   const [type, setType] = useState<string>(plugins[0]?.kind ?? CONNECTOR_TYPES[0].id);
@@ -334,7 +277,6 @@ export function ConnectorSetup({ onClose, onSlack, onMicrosoft, onMail, onWhatsA
           const plugin = plugins.find((kind) => kind.kind === type);
           if (plugin) { onPlugin?.(plugin); return "stay"; }
           if (type === "mail") { onMail(); return "stay"; }
-          if (type === "slack") { onSlack(); return "stay"; }
           if (type === "microsoft") { onMicrosoft(); return "stay"; }
           if (type === "whatsapp") { onWhatsApp(); return "stay"; }
           return "stay";

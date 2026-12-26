@@ -5,7 +5,7 @@ import { approvalCards } from "../../src/app/approval-cards";
 import { approvalCard, oneLine, type ApprovalPreview } from "../../src/core/approvals";
 import { decodeMail, draftMessage, googleApprovalPreview, googleOperations } from "../../src/plugins/google/operations.ts";
 import { createHash } from "node:crypto";
-import { SLACK_OPERATIONS, slackApprovalPreview } from "../../src/infra/slack/operations";
+import { slackApprovalPreview, slackOperations } from "../../src/plugins/slack-connector/operations.ts";
 import { MICROSOFT_OPERATIONS, microsoftApprovalPreview } from "../../src/infra/microsoft/operations";
 import { MAIL_OPERATIONS, mailApprovalPreview } from "../../src/infra/mail/operations";
 import { whatsappApprovalPreview } from "../../src/infra/whatsapp/operations";
@@ -17,6 +17,7 @@ import { splitFormatted, telegramHtml } from "../../src/plugins/telegram/html.ts
 import { HouseholdError } from "../../src/core/errors";
 
 const { composeDraft, GOOGLE_OPERATIONS } = googleOperations(pluginLib());
+const { SLACK_OPERATIONS } = slackOperations(pluginLib());
 
 const caller = { house: "home", pet: "alice" };
 const AT = new Date("2026-12-20T08:41:00Z");

@@ -1,6 +1,6 @@
 // The step-2 gate (p2-design.md, P2.9): changes waiting for the owner's approval kept across restarts, through the
 // fixture's daemon (household-fixture.ts) and its real chat over a fake messenger, each connector's outside end faked
-// at its transport (Google's and Slack's fetchers, the SMTP submission). What the outside receives is checked byte for
+// at its transport (Google and Slack under the plugins' `ctx.net`, the SMTP submission). What the outside receives is checked byte for
 // byte against what its approval pinned, and that it receives it once: never again after a restart, a connector or
 // messenger gone and back, or a press on any card from before.
 import { expect, test } from "bun:test";
@@ -10,20 +10,16 @@ import { connector, connectorKinds, type ConnectorKind, type ConnectorOptions } 
 import { MailConnectors } from "../../src/app/mail-connectors";
 import { mailConnectorRoutes } from "../../src/app/mail-connector-routes";
 import { mailConnectorTools } from "../../src/app/mail-connector-tools";
-import { SlackConnectors } from "../../src/app/slack-connectors";
-import { slackConnectorRoutes } from "../../src/app/slack-connector-routes";
-import { slackConnectorTools } from "../../src/app/slack-connector-tools";
 import { mailConnectionSchema } from "../../src/core/mail-connectors";
-import { SLACK_READ_SCOPES, SLACK_WRITE_SCOPES } from "../../src/core/slack-connectors";
 import { callControl } from "../../src/infra/control-socket";
 import type { StoredApproval } from "../../src/infra/approval-store";
 import { boundaryOf } from "../../src/plugins/google/operations.ts";
 import { bundledPlugins } from "../../src/app/plugins";
 import { CLIENT_ENV, GoogleFake } from "../plugins/google-kit";
+import { ALL_SCOPES as SLACK_SCOPES, SlackFake } from "../plugins/slack-connector-kit";
 import { telegramOrigins } from "../plugins/telegram-kit";
 import { mailDriver, type MailDriver } from "../../src/infra/mail/client";
 import { MAIL_APPROVAL_OPERATIONS, type MailSendWire } from "../../src/infra/mail/operations";
-import type { SlackFetch } from "../../src/infra/slack/client";
 import { waitFor } from "../helpers";
 import { GOOGLE_SAMPLES, sampleSeed, SLACK_WRITE_SAMPLES } from "../infra/connector-operation-samples";
 import pinned from "../infra/fixtures/approval-requests.json";
@@ -272,17 +268,26 @@ test("an email across a restart, through the real chat: a fresh card where the f
   } finally { await daemon.stop(); }
 }, 30_000);
 
-/** The real kinds of connector, Slack's over a fetcher that answers its token's check and records the rest in `received`. */
+/**
+ * The Slack connector's plugin (bundled, as every daemon has it) with Slack faked under `ctx.net`: its token's check
+ * answered, every other request recorded in `received` as it went on the wire; Telegram's host still where nothing answers.
+ */
 function withSlack(received: Received[]) {
-  const fetcher: SlackFetch = async (url, init) => {
-    if (new URL(url).pathname === "/api/auth.test") return Response.json({ ok: true, team_id: "T123", team: "Personal", user_id: "U123", user: "owner" }, { headers: { "x-oauth-scopes": [...SLACK_READ_SCOPES, ...SLACK_WRITE_SCOPES].join(",") } });
-    received.push({ url: String(url), method: init?.method, headers: init?.headers, body: init?.body });
+  const slack = new SlackFake();
+  slack.scopes = [...SLACK_SCOPES];
+  slack.api = (request) => {
+    received.push({ url: request.url, method: request.method, headers: request.headers, body: request.text });
     return Response.json({ ok: true, channel: "C123", ts: "1700000000.000200" });
   };
-  return (options: ConnectorOptions): ConnectorKind[] => connectorKinds(options).map((kind) => kind.provider !== "slack" ? kind : {
-    ...kind,
-    build: (gate) => connector(new SlackConnectors(options.store, { fetcher, files: options.files(), writes: options.writes, incarnation: options.incarnation, gate, bindings: options.bindings }), slackConnectorRoutes, slackConnectorTools),
-  });
+  return { plugins: { bundled: bundledPlugins() }, outbound: { ...slack.outbound(), origins: telegramOrigins("http://127.0.0.1:1") } };
+}
+
+/** A user token connected in the admin (the Slack connector's form flow), Ask me first: its connection's id. */
+async function slackConnected(f: HouseholdFixture) {
+  const flow = await f.api("POST", `/api/houses/${FIXTURE.house}/connectors/slack/flows`, { flow: "form", fields: { token: SLACK_TOKEN }, pets: [FIXTURE.bot], writePolicy: "approval" });
+  expect(flow!.status).toBe(200);
+  expect((flow!.body as { status: string }).status).toBe("connected");
+  return (flow!.body as { connection: string }).connection;
 }
 
 test("a Slack message across a restart, through the real chat: a fresh card where the first was; one press posts the pinned request byte for byte, once; no press on any card from before posts it again", async () => {
@@ -290,11 +295,10 @@ test("a Slack message across a restart, through the real chat: a fresh card wher
   f.runtime.output = () => "READY";
   const received: Received[] = [];
   const kinds = withSlack(received);
-  let daemon = await f.start({ connectorKinds: kinds });
+  let daemon = await f.start(kinds);
   try {
-    const connected = await f.api("POST", `/api/houses/${FIXTURE.house}/connectors/slack/connect`, { token: SLACK_TOKEN, pets: [FIXTURE.bot], writePolicy: "approval" });
-    expect(connected!.status).toBe(200);
-    const connection = (connected!.body as { id: string }).id;
+    await waitFor(() => f.lines.some((line) => line.includes("plugin Slack connector (slack-connector 1.0.0) is on")), WAIT);
+    const connection = await slackConnected(f);
     await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), WAIT);
     const call = botCalls(f, "household_connectors_slack_request", { connection, operation: "chat.postMessage", clientRequestId: "gate-slack-1", params: SLACK_WRITE_SAMPLES["chat.postMessage"]![1] });
     await waitFor(() => records(f).some((each) => each.state === "pending" && each.cards.length === 1), WAIT);
@@ -308,7 +312,7 @@ test("a Slack message across a restart, through the real chat: a fresh card wher
     expect(call.text).toBe(`Household is stopping; your request is still waiting for approval (${asked!.id}).`);
     const before = f.channel!.calls.length;
 
-    daemon = await f.start({ connectorKinds: kinds });
+    daemon = await f.start(kinds);
     await waitFor(() => record(f, asked!.id).cards.length === 2 && record(f, asked!.id).cards[0]!.closed === true, WAIT);
     await checked(f, asked!.id);
     const fresh = record(f, asked!.id).cards[1]!;
@@ -327,7 +331,7 @@ test("a Slack message across a restart, through the real chat: a fresh card wher
 
     for (const ref of [first.ref, fresh.ref]) expect(await f.channel!.press(ref, 0, "Send")).toBe("Already answered");
     await daemon.stop();
-    daemon = await f.start({ connectorKinds: kinds });
+    daemon = await f.start(kinds);
     await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), WAIT);
     for (const ref of [first.ref, fresh.ref]) expect(await f.channel!.press(ref, 0, "Send")).toBe("Already answered");
     await Bun.sleep(100);
@@ -342,10 +346,10 @@ test("a Slack change whose connection was disconnected while Household was stopp
   f.runtime.output = () => "READY";
   const received: Received[] = [];
   const kinds = withSlack(received);
-  let daemon = await f.start({ connectorKinds: kinds });
+  let daemon = await f.start(kinds);
   try {
-    const connected = await f.api("POST", `/api/houses/${FIXTURE.house}/connectors/slack/connect`, { token: SLACK_TOKEN, pets: [FIXTURE.bot], writePolicy: "approval" });
-    const connection = (connected!.body as { id: string }).id;
+    await waitFor(() => f.lines.some((line) => line.includes("plugin Slack connector (slack-connector 1.0.0) is on")), WAIT);
+    const connection = await slackConnected(f);
     await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), WAIT);
     void botCalls(f, "household_connectors_slack_request", { connection, operation: "chat.postMessage", clientRequestId: "gate-slack-gone", params: SLACK_WRITE_SAMPLES["chat.postMessage"]![1] });
     await waitFor(() => records(f).some((each) => each.state === "pending" && each.cards.length === 1), WAIT);
@@ -355,7 +359,7 @@ test("a Slack change whose connection was disconnected while Household was stopp
     // Its connection dropped from the store while Household is stopped.
     f.read((store) => store.set("house.connectors.slack.v1", JSON.stringify((JSON.parse(store.get("house.connectors.slack.v1")!) as { id: string }[]).filter((each) => each.id !== connection))));
     const before = f.channel!.calls.length;
-    daemon = await f.start({ connectorKinds: kinds });
+    daemon = await f.start(kinds);
     await waitFor(() => record(f, asked!.id).cards[0]!.closed === true, WAIT);
     expect(record(f, asked!.id)).toMatchObject({ state: "cancelled", detail: GONE });
     expect(record(f, asked!.id).cards).toHaveLength(1);

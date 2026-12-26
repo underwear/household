@@ -1,17 +1,23 @@
 import { expect, test } from "bun:test";
-import { slackDownload, slackUpload, slackUploadRequest, SLACK_FILE_MAX_BYTES } from "../../src/infra/slack/files";
+import { slackDownload, slackUpload, slackUploadRequest, SLACK_FILE_MAX_BYTES } from "../../src/plugins/slack-connector/files.ts";
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tempDir } from "../helpers";
-import { PetInboxFiles } from "../../src/infra/pet-inbox";
-import type { SlackFetch } from "../../src/infra/slack/client";
+import { PetInboxFiles, storableName } from "../../src/infra/pet-inbox";
+import type { SlackFetch } from "../../src/plugins/slack-connector/client.ts";
 import type { HomeVolume } from "../../src/core/names";
 
+/*
+ * The Slack connector plugin's files (src/plugins/slack-connector/files.ts), against a fetcher standing for `ctx.net.fetch`
+ * (which follows no redirect unless told: a 3xx comes back, and each hop is checked here).
+ */
+
 const signal = () => new AbortController().signal;
+type Init = Parameters<SlackFetch>[1];
 const metadata = (url = "https://files.slack.com/files-pri/F123", extra = {}) => Response.json({ ok: true, file: { name: "photo.png", mimetype: "image/png", url_private_download: url, ...extra } });
 
 test("downloads follow relative and CDN redirects without forwarding the bearer token to CDN", async () => {
-  const calls: { url: string; init?: RequestInit }[] = [];
+  const calls: { url: string; init?: Init }[] = [];
   const fetcher: SlackFetch = async (url, init) => {
     calls.push({ url: String(url), init });
     if (calls.length === 1) return metadata();
@@ -22,7 +28,8 @@ test("downloads follow relative and CDN redirects without forwarding the bearer 
   const result = await slackDownload(fetcher, "secret", "F123", signal());
   expect(result.bytes).toEqual(Buffer.from([0, 255, 7]));
   expect(calls[2]!.url).toBe("https://files.slack.com/redirected");
-  for (const call of calls.slice(1)) expect(call.init?.redirect).toBe("manual");
+  // The host follows none of them (a 3xx comes back): each hop is checked here first.
+  for (const call of calls.slice(1)) expect(call.init?.follow).toBeUndefined();
   expect(new Headers(calls[2]!.init?.headers).get("authorization")).toBe("Bearer secret");
   expect(new Headers(calls[3]!.init?.headers).has("authorization")).toBe(false);
 });
@@ -74,7 +81,7 @@ test("upload refuses an untrusted URL and never retries failed byte POST or comp
       calls++;
       if (calls === 1) return Response.json({ ok: true, file_id: "F123", upload_url: failure === "url" ? "https://evil.test/upload" : "https://files.slack.com/upload/v1/test" });
       if (calls === 2) {
-        expect(init?.redirect).toBe("error");
+        expect(init?.follow).toBeUndefined();
         expect(new Headers(init?.headers).has("authorization")).toBe(false);
         if (failure === "post") return new Response("sensitive upstream text", { status: 500 });
         return new Response("OK");
@@ -108,15 +115,18 @@ test("downloads stop before following redirects after cancellation", async () =>
   expect(calls).toBe(2);
 });
 
-test("download filenames, including hidden and multibyte names, work with the real inbox storage", async () => {
+test("download filenames, including hidden and multibyte names, work with the real inbox storage (Household makes them storable)", async () => {
   const homes = tempDir(), volume = "household.home.alice.home";
   mkdirSync(join(homes, volume));
   const files = new PetInboxFiles(homes);
   for (const name of [".env", "𝒜".repeat(100) + ".png"]) {
     let calls = 0;
     const downloaded = await slackDownload(async () => ++calls === 1 ? metadata(undefined, { name }) : new Response("file content"), "secret", "F123", signal());
-    const path = await files.save(volume as HomeVolume, "2026-11-14", downloaded.filename, downloaded.bytes);
+    // As core's `OperationCall.files.save` names it.
+    const stored = storableName(downloaded.filename);
+    const path = await files.save(volume as HomeVolume, "2026-11-14", stored, downloaded.bytes);
     expect(readFileSync(join(homes, volume, path), "utf8")).toBe("file content");
-    expect(Buffer.byteLength(downloaded.filename)).toBeLessThanOrEqual(200);
+    expect(Buffer.byteLength(stored)).toBeLessThanOrEqual(200);
+    expect(stored.startsWith("F123-")).toBe(true);
   }
 });
