@@ -76,6 +76,63 @@ export function hiddenLine(question: string): Promise<string> {
   });
 }
 
+/**
+ * What a hidden block has read so far (`hiddenBlock`), fed what the terminal sends: it ends at a line `-----END …-----`
+ * (a PEM's last), at an empty line after some text, or at Ctrl-D (`done`); Ctrl-C quits (`quit`). A pasted CRLF is one
+ * line break; bracketed-paste markers are dropped.
+ */
+export function blockReader(): { feed(chunk: string): "more" | "done" | "quit"; text(): string } {
+  let text = "";
+  let previous = "";
+  return {
+    feed(chunk) {
+      for (const char of chunk.replace(/\x1b\[20[01]~/g, "")) {
+        if (char === "\x03") return "quit";
+        if (char === "\x04") return "done";
+        const after = previous;
+        previous = char;
+        if (char === "\n" && after === "\r") continue;
+        if (char === "\r" || char === "\n") {
+          const last = text.slice(text.lastIndexOf("\n") + 1).trim();
+          if (/^-----END [A-Z0-9 ]+-----$/.test(last) || (last === "" && text.trim() !== "")) return "done";
+          if (text) text += "\n";
+          continue;
+        }
+        if (char === "\x7f" || char === "\b") text = text.slice(0, -1);
+        else if (char >= " ") text += char;
+      }
+      return "more";
+    },
+    text: () => text.trim(),
+  };
+}
+
+/** Several lines read in raw mode, nothing echoed (a private key pasted whole), as `blockReader` reads them; only how many characters came is shown. */
+export function hiddenBlock(question: string): Promise<string> {
+  process.stdout.write(question);
+  const stdin = process.stdin;
+  stdin.setRawMode(true);
+  stdin.resume();
+  const reader = blockReader();
+  return new Promise((resolve) => {
+    const done = (exit?: number) => {
+      stdin.off("data", onData);
+      stdin.setRawMode(false);
+      stdin.pause();
+      const text = reader.text();
+      process.stdout.write(text ? dim(` (${text.length} characters)\n`) : "\n");
+      if (exit !== undefined) process.exit(exit);
+      resolve(text);
+    };
+    const onData = (chunk: Buffer) => {
+      const state = reader.feed(chunk.toString("utf8"));
+      if (state === "quit") done(130);
+      else if (state === "done") done();
+    };
+    stdin.on("data", onData);
+  });
+}
+
 /** A question with a default shown in brackets; Enter takes it. */
 export async function askOr(terminal: Terminal, question: string, fallback: string): Promise<string> {
   return (await terminal.ask(`${question} ${dim(`[${fallback}]`)} `)) || fallback;
