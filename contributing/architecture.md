@@ -386,8 +386,21 @@ neutral `AgentEvent`s, sending a prompt, interrupting, and reading or answering 
 
 What a harness knows of keys is declared, never computed from a value: its key kinds (`KeyKindSpec`: a provider, what
 people call the kind, the value's prefix and length, the placeholders its bot holds and where the gateway puts the
-value) and its uses of credential sources (`SourceUse`: the source's marker, the placeholders for an account, the wire,
-what its bots do without a token). Core's `matchKey` turns a key into its `KeyUse` from these; no harness code sees a
+value, and a few words of `help` on where such a key comes from) and its uses of credential sources (`SourceUse`: the
+source's marker, the placeholders for an account, the wire, what its bots do without a token). Beside its placeholders a
+kind or a use may hold fixed literals that say which kind of key the placeholder stands for (Claude's sign-in scopes,
+Codex's `HOUSEHOLD_CODEX_AUTH=apiKey`). A key's problem is always core's words (`keyProblemOf`): each source it accepts
+with `house key signin <source> <name>`, each kind with its prefix and help.
+
+Threat note (T4, key env): the literal guards (no key-, token- or host-like literal) catch mistakes, not a plugin
+written to evade them: any value holding the word `household` counts as a placeholder and skips them. What holds
+regardless is that a key's value never reaches harness code (D4), that the gateway swaps a value only on the declared
+wire targets, and that no key-env name may say where requests go, placeholder or not (nor any key-env value hold
+`://`), so key env can't point a bot elsewhere.
+
+For harness authors: a harness's label and its kinds' names are refused when a word in them reads as a host, so a
+product name with a dot ("Node.js", "Claude.ai") is refused there. Name it without the dot in a label or a kind, and
+put the dotted name in a kind's `help`, inside a code span (`` `Claude.ai` ``), where hosts are allowed. Core's `matchKey` turns a key into its `KeyUse` from these; no harness code sees a
 key's value, and model discovery (`listModels`) is told only the key's provider, kind and account. Other harness
 specifics are declared the same way rather than branched on in core: the environment variable prefixes it keeps for
 itself (`reservedEnv`, which no workspace secret may take), its own transport envelope around an accepted prompt
@@ -401,7 +414,13 @@ A bundled plugin may provide harnesses too (grant `harness`, p6-design.md §2; P
 (`provides.harnesses`: its providers, the exact hosts its keys go to, its image folder with the files the daemon shares,
 its `reservedEnv`); `describe` gives the static half (`DescribedHarness`, `core/plugin.ts`: what the config check and
 placement read), `activate` the driver (`HarnessDriver`). The plugin host checks both (`core/harness-contract.ts`:
-every wire target in the manifest, placeholders holding `household`, setup words printable with https links only) and
+every wire target in the manifest; each key-env value a placeholder holding `household`, or a fixed literal under a name
+that reads as no key or token, short ASCII and shaped like no key, marker, token, address or host, at least one
+placeholder per kind and use, a source use's literal the same for every account; no key-env name that says where
+requests go (`…_URL`, `…_HOST`, `…_BASE`, `…_ENDPOINT`), placeholder or not; every key-env name under the harness's own
+`reservedEnv` prefixes or `HOUSEHOLD_`; setup prefixes of 3 characters at least overlapping a kind's; its label, kinds'
+names and prefixes plain words, and `help` plain words with inline code, no host or mention outside it; setup words
+printable with https links only) and
 composes them into an `AgentAdapter` (`app/plugin-harnesses.ts`): each call runs as the plugin's code under its
 activation, every `Exec` it is given is bound to that activation (fenced once it ends), what it gives back is shaped
 before core reads it, and its `env` is checked (`core/harness-env.ts`: no proxy variable, no name core sets, no key
@@ -417,7 +436,9 @@ is the live map placement and the config check read: core's adapters and those o
 plugin is off reads as `needs: "plugin"` and its fields are not judged meanwhile (`offHarness`); its names, providers
 and reserved prefixes keep counting while it is installed. Harness names are reserved: core's, those a legacy grant
 keeps for a bundled id (`claude-code-tmux` for `claude-code`), the config's and live agents' (`keptHarnessNames`), and
-other plugins'. The `plugin-image` repo rule keeps daemon code out of a harness's image folder. The contract suite is
+other plugins'. The `plugin-image` repo rule keeps daemon code out of a harness's image folder and every `FROM` of its
+Dockerfiles pinned by digest (directly, or through a global `ARG` with a digest-pinned default that `images.yml` never
+overrides with a build argument). The contract suite is
 `test/plugins/harness-contract.ts`; the fixture harness plugin is `test/plugins/fixture-harness.ts`.
 
 Decisions that hold for every adapter:
@@ -983,6 +1004,51 @@ call into the plugin through its `run`, async ones under a deadline):
   origin, with no parameters but Graph's own. A rotating refresh is shared per connection, on `ctx.signal`, its pair
   written in one `ctx.kv.set`. `test/app/microsoft-upgrade.test.ts` starts from what main's own code left
   (`test/fixtures/microsoft-upgrade`).
+
+### Plugins' credential sources (p4-design.md §5.2)
+
+A plugin with the grant `credential-source` gives values for workspace secrets: a secret whose value is
+`household-source:<source id>:<account>` takes its value from that source (a token it mints) instead of a stored string.
+Only a value with that prefix is a source's: a literal secret (a personal token) is never parsed, staged or withdrawn,
+and is placed byte for byte as before. The source describes itself statically (`DescribedCredentialSource` in
+`core/plugin.ts`: its id from `provides.credentialSources`, a label, `target: "secret"`, up to four connect flows) and
+contributes `accounts(house)` (synchronous, from its own data), `keep(generation, refs, out)` and its flows' handlers
+(`CredentialSourceContribution`); `core/secret-sources.ts` holds the static rules, the marker and the header restriction
+(a source's secret goes in `authorization` or `x-api-key` only, refused on parse). Core's frame is `app/source-values.ts`
+(`SourceValues`, the `SubscriptionKeys` pattern), reading the sources live (`PluginHost.credentialSources`, each call
+through its `run`):
+
+- **Prepare** (every placement, `applyPlacement`): each source's secret is resolved in its own workspace: its account
+  must be one the source's `accounts` lists for that workspace (another workspace's is never served, and doctor says
+  so: `StatusReport.sourceSecrets`), and it is filled on the hosts its manifest names too (the rest refused, and said).
+  Each source that is on is told what to keep with a new generation and that generation's `out`.
+- **Publications** are checked against the `out` (superseded from the next reload's prepare on, committed or not; its
+  plugin's run ended; a ref it was not handed: ignored, said once), the value checked (`sourceValueProblem`: a token a
+  header can carry), marked for redaction in the plugin's own slot with its expiry, and staged: the latest per ref. The
+  values staged now (`values()`) are masked in the bots' events and the web chat beside the sign-ins' live tokens. A
+  value with an expiry goes when it runs out. One between reloads writes its own file at once (synchronously, so no
+  apply interleaves).
+- **The apply** (`petKeys`, given the stage) takes the staged value, never the marker; with none, the file is absent and
+  the rule is built all the same, `managed`, on every host of the secret's. On a host its source's manifest doesn't
+  name, the rule names a file that is never written (`unfilledSecret`, which `SourceValues.outlook` says is ended), so
+  the gateway refuses the placeholder there (403), as for a secret its source can't fill now (its real file, never
+  written). The commit writes what is staged as of the commit (N4), after the gateway's files were written and pruned:
+  it is the first thing once `network.reconcile` resolves, so a failure later in the reload never leaves a file the
+  gateway has that a withdrawal can't find.
+- **The gateway** (`infra/mitm-server.ts`): an owned rule with `managed`, where the request carries its placeholder,
+  asks `tokenComing` before it reads the file (the daemon routes `secret.*` and `unfilled.*` files to
+  `SourceValues.outlook`), so what the frame holds in memory wins over a file whose deletion failed. Its source not
+  available (off, failed, not installed, another workspace's account): 403 `SOURCE_UNAVAILABLE`, asked again after a
+  hold too; a host its source gives no values for (`elsewhere`): 403 `SOURCE_NOT_FOR_HOST`. Nothing staged for it now,
+  or a managed file the rules in force don't name as a source's (`none`): the file is not used; held while a renewal is
+  under way (`HOLD_MS`), then 503 `SOURCE_VALUE_UNAVAILABLE` with `retry-after: 10`. A request without the placeholder
+  passes untouched.
+- **Withdrawal** (`PluginHostDeps.credentialSources.ended`, at the start of the host's disable or failure, before anything
+  drains: N3): its staged values dropped and its files deleted at once; its `out`s ignored from then on; registered again
+  (`register`) when it is next on. A scout's key inside its VM is never a source's secret (`scoutVmSecret`).
+
+Connect flows for a source's accounts are declared and checked here; routes and rendering for them come with the first
+source that needs them (G2).
 
 ## Other subsystems
 

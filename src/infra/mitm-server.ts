@@ -58,8 +58,9 @@ export interface InterceptorOptions {
   /** Told every answer's headers from `target` for the pet (what the host says of the key's allowance). */
   observe?: (pet: PetIdentity, target: Endpoint, headers: Headers) => void;
   /**
-   * Asked of a managed key's secret (`CredentialRule.managed`) with no value now: whether a token is coming. None
-   * given: one may be (503).
+   * Asked of a managed credential's secret (`CredentialRule.managed`): a sign-in's key with no value now, whether one is
+   * coming; an owner's secret a credential source keeps, before its file is read at all, whether its keeper has a value
+   * for it now (what it holds in memory wins over a file left behind). None given: one may be (503).
    */
   tokenComing?: (secret: string, signal: AbortSignal) => TokenOutlook;
   /** The longest a request is held for a renewal under way (default 5 s). */
@@ -70,14 +71,25 @@ export interface InterceptorOptions {
  * Whether a managed key without a token now gets one again: `ended`, its sign-in ended (none comes until it is signed
  * in again), refused at once (403); else one may come: with `renewal` while one is under way (settling once it has its
  * outcome, or `signal` given to `tokenComing` aborts), the request is held until then, never past `holdMs`, then read
- * again; still none, 503 with when to try again.
+ * again; still none, 503 with when to try again. `none`: whoever keeps it has no value for it now, so a file of it the
+ * gateway still finds (one whose deletion failed) is not used. `elsewhere` (with `ended`): an owner's secret whose source
+ * gives no value for this host at all, refused with its own words.
  */
-export type TokenOutlook = { ended: true } | { renewal?: Promise<void> };
+export type TokenOutlook = { ended: true; elsewhere?: true } | { renewal?: Promise<void>; none?: true };
 
 /** What a request on a managed key without a token now is told (503), fixed: it names no key, file or secret. */
 export const TOKEN_UNAVAILABLE = "the key's sign-in has no token right now (it is being renewed); try again shortly";
 /** What one on a sign-in that ended is told (403), fixed. */
 export const SIGNIN_ENDED = "the key's sign-in has ended: it gets no token until it is signed in again";
+/**
+ * What a request carrying the placeholder of an owner's secret a credential source keeps is told while the source has
+ * no value for it (503), fixed: it names no secret, source or file.
+ */
+export const SOURCE_VALUE_UNAVAILABLE = "the secret's value from its source isn't here right now (it may be being renewed); try again shortly";
+/** What one is told when its source isn't available: off, not working, or not this workspace's account (403), fixed. */
+export const SOURCE_UNAVAILABLE = "the secret's source isn't available";
+/** What one is told on a host the secret names that its source gives no values for (403), fixed: no secret, source or file. */
+export const SOURCE_NOT_FOR_HOST = "the secret's source gives no value for this host";
 /** When a client told so may try again, in seconds. */
 export const TOKEN_RETRY_AFTER_S = 10;
 const HOLD_MS = 5_000;
@@ -95,13 +107,20 @@ const DROPPED_RESPONSE_HEADERS = ["content-encoding", "content-length", "transfe
  * credentials in place of whatever credential headers it sent; fails closed: a request whose pet has none, whose
  * secret is missing, or that sent no credential header, is refused here (a sign-in's key between tokens with a 503
  * and when to try again, after holding it briefly while its renewal is under way; one whose sign-in ended, 403). An owner's secret is filled in only
- * where its placeholder stands; the request goes to the tunnel's host whatever its Host header says.
+ * where its placeholder stands (one a credential source keeps, between values, as a sign-in's key is: held, then 503;
+ * its source not available, 403); the request goes to the tunnel's host whatever its Host header says.
  * Bodies stream back untouched (SSE included); a request to upgrade the connection (a WebSocket) is refused with
  * 426, so the client uses plain HTTP. It knows headers and secrets, not agents.
  * Keep-alive works (requests on one connection one after another); pipelined HTTP/1.1 is not supported.
  */
 export function startInterceptor(options: InterceptorOptions): Interceptor {
   const sessions = new Map<number, InterceptSession>();
+  /** Waits for `renewals` to settle, or for `hold` to be called off, never past the hold's bound; calls it off after. */
+  const held = async (renewals: Promise<void>[], hold: AbortController) => {
+    const timer = setTimeout(() => hold.abort(), options.holdMs ?? HOLD_MS);
+    try { await Promise.race([Promise.all(renewals), new Promise<void>((done) => hold.signal.addEventListener("abort", () => done(), { once: true }))]); }
+    finally { clearTimeout(timer); hold.abort(); }
+  };
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -161,11 +180,10 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
             if (outlooks.some((outlook) => "ended" in outlook)) { hold.abort(); return refuse(SIGNIN_ENDED); }
             const renewals = outlooks.flatMap((outlook) => ("renewal" in outlook && outlook.renewal ? [outlook.renewal] : []));
             if (renewals.length > 0) {
-              const timer = setTimeout(() => hold.abort(), options.holdMs ?? HOLD_MS);
-              try { await Promise.race([Promise.all(renewals), new Promise<void>((done) => hold.signal.addEventListener("abort", () => done(), { once: true }))]); }
-              finally { clearTimeout(timer); hold.abort(); }
+              await held(renewals, hold);
               secrets = read();
             }
+            hold.abort();
             if (missing().length > 0) return refuse(TOKEN_UNAVAILABLE, 503, { "retry-after": String(TOKEN_RETRY_AFTER_S) });
           }
           // Every credential header of the host goes; exactly the pet's key's is set. None sent: nothing to replace.
@@ -179,11 +197,30 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
         // An owner's secret: its value only where its own placeholder stands; anything else passes untouched.
         for (const credential of owned) {
           const sent = request.headers.get(credential.header);
-          if (sent === null || !credential.match) continue;
-          const value = options.readSecret(credential.secret);
-          if (value === undefined) {
-            if (fillPlaceholder(sent, credential.match, "") !== undefined) return refuse("the secret is not available on the gateway");
-            continue;
+          // Its placeholder not carried: the header passes untouched, whatever the gateway has of the secret.
+          if (sent === null || !credential.match || fillPlaceholder(sent, credential.match, "") === undefined) continue;
+          let value: string | undefined;
+          if (!credential.managed) {
+            value = options.readSecret(credential.secret);
+            if (value === undefined) return refuse("the secret is not available on the gateway");
+          } else {
+            // One a credential source keeps: its keeper is asked first, so a value it withdrew (its source off, failed,
+            // not this workspace's) is never read from a file left behind: 403 at once. Between values: held while a new
+            // one is under way (bounded), then asked and read once more; still none, 503 with when to try again. Never
+            // sent with the placeholder, never with anything else in its place.
+            const hold = new AbortController();
+            const outlook = options.tokenComing?.(credential.secret, hold.signal) ?? {};
+            const ended = (said: TokenOutlook) => refuse("elsewhere" in said && said.elsewhere ? SOURCE_NOT_FOR_HOST : SOURCE_UNAVAILABLE);
+            if ("ended" in outlook) { hold.abort(); return ended(outlook); }
+            value = outlook.none ? undefined : options.readSecret(credential.secret);
+            if (value === undefined && outlook.renewal) {
+              await held([outlook.renewal], hold);
+              const after = options.tokenComing?.(credential.secret, hold.signal) ?? {};
+              if ("ended" in after) return ended(after);
+              value = after.none ? undefined : options.readSecret(credential.secret);
+            }
+            hold.abort();
+            if (value === undefined) return refuse(SOURCE_VALUE_UNAVAILABLE, 503, { "retry-after": String(TOKEN_RETRY_AFTER_S) });
           }
           const filled = fillPlaceholder(sent, credential.match, value);
           if (filled === undefined) continue;

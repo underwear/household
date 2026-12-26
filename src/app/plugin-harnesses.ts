@@ -1,7 +1,7 @@
-import { sendRecord, type AgentAdapter, type AgentModel, type CallRecord, type Exec, type SourceUse, type SubscriptionMarker } from "../core/agent";
+import { keyProblemOf, sendRecord, type AgentAdapter, type AgentModel, type CallRecord, type Exec, type SourceUse, type SubscriptionMarker } from "../core/agent";
 import { probeContexts } from "./agents";
 import { HouseholdError } from "../core/errors";
-import { allowanceOf, choiceDecided, dialogOf, eventsOf, harnessKeys, harnessTarget, interruptCut, interruptDecided, interruptOf, modelsOf, readyOf, screenChoiceOf, screenDialogOf, sendCut, sendDecided, sendResultOf } from "../core/harness-contract";
+import { allowanceOf, choiceDecided, dialogOf, eventsOf, harnessKeys, type DeclaredKeyEnv, harnessTarget, interruptCut, interruptDecided, interruptOf, modelsOf, readyOf, screenChoiceOf, screenDialogOf, sendCut, sendDecided, sendResultOf } from "../core/harness-contract";
 import { CORE_LAUNCH_NAMES, envSnapshot, harnessEnvProblem } from "../core/harness-env";
 import type { DescribedHarness, HarnessDriver } from "../core/plugin";
 import type { ManifestHarness } from "../core/plugin-manifest";
@@ -129,9 +129,10 @@ function quietly<T>(fn: () => T, fallback: T): T {
  * The agent adapter of plugin harness `described` (checked against `manifest`), its driver `driver`. `imageContext`:
  * the build context of its image (the plugin's `image.context`, or the bundled one's for an override). `marker`: the
  * marker of a credential source Household has, by id (a source use names its source; core resolves its marker).
+ * `keyEnv`: what its key env declares, as its describe check found it.
  */
-export function composeHarness(described: DescribedHarness, driver: HarnessDriver, manifest: ManifestHarness, run: HarnessRun, imageContext: string, marker: (source: string) => SubscriptionMarker | undefined, keyNames: ReadonlySet<string>): AgentAdapter {
-  const declared = harnessKeys(described, keyNames);
+export function composeHarness(described: DescribedHarness, driver: HarnessDriver, manifest: ManifestHarness, run: HarnessRun, imageContext: string, marker: (source: string) => SubscriptionMarker | undefined, keyEnv: DeclaredKeyEnv): AgentAdapter {
+  const declared = harnessKeys(described, keyEnv);
   const accepts: SourceUse[] = declared.accepts.flatMap((use) => { const found = marker(use.source); return found ? [{ ...use, marker: found }] : []; });
   const call = <T>(what: string, fn: () => T): T => run.run(what, fn);
   const bounds = { ...DRIVER_BOUNDS, ...run.bounds };
@@ -158,7 +159,6 @@ export function composeHarness(described: DescribedHarness, driver: HarnessDrive
   let judgeFailures = 0;
   const judging = <T>(fn: () => T, fallback: T): T => { try { return fn(); } catch { judgeFailures++; return fallback; } };
   const acceptsModel = (id: string) => described.models.includes(id) || judging(() => described.acceptsModel?.(id) === true, false);
-  const kinds = described.keys.map((kind) => `${kind.kind} (${kind.match.prefix}…)`);
   const rules = { coreNames: CORE_LAUNCH_NAMES, keyNames: declared.keyNames };
   const files = described.files;
   const adapter: AgentAdapter = {
@@ -189,8 +189,8 @@ export function composeHarness(described: DescribedHarness, driver: HarnessDrive
     providers: manifest.providers,
     keys: declared.keys,
     ...(accepts.length ? { accepts } : {}),
-    // Core's words, from what it declares: never a value, never text of the plugin's.
-    keyProblem: `not a key ${described.label} runs on${kinds.length ? `: ${kinds.join(", ")}` : ""}`,
+    // Core's words, from what it declares (its kinds' `help` checked at describe): never a value.
+    keyProblem: keyProblemOf({ label: described.label, keys: declared.keys }, accepts.map((use) => ({ source: use.source, label: use.marker.label }))),
     reservedEnv: manifest.reservedEnv ?? [],
     ...(described.sameSubmission ? { sameSubmission: (typed: string, accepted: string) => quietly(() => described.sameSubmission!(typed, accepted) === true, false) } : {}),
     ...(described.expectedMisses === undefined ? {} : { expectedMisses: described.expectedMisses.map((miss) => ({ ...miss })) }),

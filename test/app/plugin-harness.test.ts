@@ -43,6 +43,7 @@ async function harnessHost(behaviour: EchoBehaviour = {}, { kept = [], sections 
     marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
     keptHarnessNames: () => kept,
     harnessSources: () => new Map(knownCredentialSources().map((source) => [source.id, source.marker])),
+    coreKeyShapes: () => [...knownAgents().values()].flatMap((agent) => agent.keys.map((kind) => kind.match)),
     ...(bounds ? { harnessBounds: bounds } : {}), ...(now ? { now } : {}), ...(inFlight === undefined ? {} : { timeouts: { inFlight } }),
   });
   const registry = new HarnessRegistry(knownAgents(), bundled);
@@ -75,7 +76,7 @@ test("a bundled harness plugin's harness runs through the registry while it is o
   expect(agentOf(registry.agents, pet({ mode: "careful" }), KEYS, "home")).toMatchObject({ mode: "ask" });
   // A value of no kind of it is told with its kinds, never the value.
   const wrong = agentOf(registry.agents, pet(), [{ name: "e", provider: "echo", value: "nope-0123456789" }], "home");
-  expect(wrong).toEqual({ needs: "key", problem: "key 'e': not a key Echo runs on: API key (echo-k-…)" });
+  expect(wrong).toEqual({ needs: "key", problem: "key 'e': not a key Echo runs on: Claude sign-in (sign in through Household: `house key signin claude-signin <name>`, or Sign in on the admin's Keys page) or API key (echo-k-…)" });
   expect(reservedEnvOf(registry.agents)).toContain("ECHO_");
   expect(takenProviders(registry.agents)).toContain("echo");
 });
@@ -142,7 +143,7 @@ test("its environment is checked: a proxy, the relay's token, a key's placeholde
     ["HOUSEHOLD_PET_TOKEN", "which Household sets itself"],
     ["HOUSEHOLD_SKILLS_LINKS", "which Household sets itself"],
     ["PLAYWRIGHT_BROWSERS_PATH", "which Household sets itself"],
-    ["ECHO_KEY_PLACEHOLDER", "the placeholder of one of its keys"],
+    ["ECHO_KEY_PLACEHOLDER", "a variable of one of its keys"],
     ["ECHO_API_KEY", "reads as a key, a token or where requests go"],
     ["ECHO_BASE_URL", "reads as a key, a token or where requests go"],
     ["GITHUB_TOKEN", "reads as a key, a token or where requests go"],
@@ -208,12 +209,12 @@ test("what it describes is checked against its manifest: a wire outside it, a pl
     ["credential header no key's", (d) => ({ ...d, credentialHeaders: [{ target: "api.echo-fixture.net", headers: ["cookie"] }] }), "its credentialHeaders name the headers that carry a key there: authorization, x-api-key or both"],
     ["source wire outside", (d) => ({ ...d, accepts: [{ ...(d.accepts as Record<string, unknown>[])[0], wire: [{ target: "evil.example.com", header: "authorization", prefix: "Bearer " }] }] }), "its use of credential source claude-signin: its wire goes to \"evil.example.com\", which is not among its manifest's hosts"],
     ["source connector wire outside", (d) => ({ ...d, accepts: [{ ...(d.accepts as Record<string, unknown>[])[0], connectorWire: [{ target: "evil.example.com", header: "authorization", prefix: "Bearer " }] }] }), "its use of credential source claude-signin: its wire goes to \"evil.example.com\", which is not among its manifest's hosts"],
-    ["source env no placeholder", (d) => ({ ...d, accepts: [{ ...(d.accepts as Record<string, unknown>[])[0], env: () => ({ ECHO_SIGNIN: "plain" }) }] }), "its use of credential source claude-signin: its env's ECHO_SIGNIN is no placeholder"],
+    ["source env no placeholder", (d) => ({ ...d, accepts: [{ ...(d.accepts as Record<string, unknown>[])[0], env: () => ({ ECHO_SIGNIN: "plain" }) }] }), "its use of credential source claude-signin: its env holds no placeholder (a value with the word household)"],
     ["source env core name", (d) => ({ ...d, accepts: [{ ...(d.accepts as Record<string, unknown>[])[0], env: (account: string) => ({ ECHO_ACCOUNT: account, RUSTUP_HOME: "household-x" }) }] }), "its env names RUSTUP_HOME, which Household sets itself"],
     ["key env proxy", (d) => ({ ...d, keys: [{ ...(d.keys as object[])[0], env: { HTTPS_PROXY: "household-proxy" } }] }), "its env names HTTPS_PROXY, which Household sets itself"],
     ["source env throws", (d) => ({ ...d, accepts: [{ ...(d.accepts as Record<string, unknown>[])[0], env: () => { throw new Error("no env"); } }] }), "a check it gave failed (ref"],
     ["header", (d) => ({ ...d, keys: [{ ...(d.keys as object[])[0], wire: [{ target: "api.echo-fixture.net", header: "cookie", prefix: "" }] }] }), "its wire's header is authorization or x-api-key"],
-    ["placeholder", (d) => ({ ...d, keys: [{ ...(d.keys as object[])[0], env: { ECHO_KEY: "plain" } }] }), "each holds the word household"],
+    ["placeholder", (d) => ({ ...d, keys: [{ ...(d.keys as object[])[0], env: { ECHO_KEY: "plain" } }] }), "its env's ECHO_KEY reads as a key, a token or where requests go, so it holds a placeholder (the word household)"],
     ["short prefix", (d) => ({ ...d, keys: [{ ...(d.keys as object[])[0], match: { prefix: "e" } }] }), "a prefix of 3 to 40 printable characters"],
     ["provider", (d) => ({ ...d, keys: [{ ...(d.keys as object[])[0], provider: "openai" }] }), "a provider its manifest does not take"],
     ["setup link", (d) => ({ ...d, setup: [{ ...(d.setup as Record<string, unknown>[])[0], keys: [{ ...((d.setup as Record<string, unknown>[])[0]!.keys as object[])[0], steps: ["Open [the console](http://console.echo-fixture.net) now."] }] }] }), "may link only to https pages"],
@@ -333,17 +334,22 @@ test("a source use of a core sign-in: core resolves the marker, builds the use f
   expect(placedKeyUse(found.use, found.agent, undefined, false).wire.map(({ target }) => target.host)).toEqual(["api.echo-fixture.net"]);
   // Its placeholders' names are core's to set: its own environment may not.
   const env = await harnessHost({ extraEnv: { ECHO_SIGNIN_PLACEHOLDER: "x" } });
-  expect(() => env.registry.agents.get("echo-harness")!.env(context())).toThrow("the placeholder of one of its keys");
+  expect(() => env.registry.agents.get("echo-harness")!.env(context())).toThrow("a variable of one of its keys");
 });
 
 test("a source use's placeholders that throw, or are none, for a real account are that key's problem alone: core harnesses, the config check and other bots go on", async () => {
   for (const [env, words] of [
-    [(account: string) => { if (account !== PROBE_ACCOUNT) throw new Error("not for this one"); return { ECHO_ACCOUNT: account }; }, /^key 's': echo-harness could not make the placeholders of this Claude sign-in \(plugin Echo: a check it gave failed\)$/],
-    [(account: string) => (account === PROBE_ACCOUNT ? { ECHO_ACCOUNT: account } : { ECHO_ACCOUNT: "plain" }), /^key 's': echo-harness could not make the placeholders of this Claude sign-in \(Echo's placeholders for this sign-in: its env's ECHO_ACCOUNT is no placeholder/],
+    [(account: string) => { if (account !== PROBE_ACCOUNT) throw new Error("not for this one"); return { ECHO_ACCOUNT: account, ECHO_SIGNIN_PLACEHOLDER: "echo-household-x" }; }, /^key 's': echo-harness could not make the placeholders of this Claude sign-in \(plugin Echo: a check it gave failed\)$/],
+    [(account: string) => (account === PROBE_ACCOUNT ? { ECHO_ACCOUNT: account, ECHO_SIGNIN_PLACEHOLDER: "echo-household-x" } : { ECHO_ACCOUNT: "plain", ECHO_SIGNIN_PLACEHOLDER: "echo-household-x" }), /^key 's': echo-harness could not make the placeholders of this Claude sign-in \(Echo's placeholders for this sign-in: its env's ECHO_ACCOUNT is no placeholder/],
     // A real account's answer may name only the variables the check saw: no proxy, none of core's, none new.
-    [(account: string) => (account === PROBE_ACCOUNT ? { ECHO_ACCOUNT: account } : { ECHO_ACCOUNT: account, HTTPS_PROXY: "household-elsewhere" }), /^key 's': echo-harness could not make the placeholders of this Claude sign-in \(Echo's placeholders for this sign-in: its env names HTTPS_PROXY, which Household sets itself/],
-    [(account: string) => (account === PROBE_ACCOUNT ? { ECHO_ACCOUNT: account } : { ECHO_ACCOUNT: account, ECHO_EXTRA: "household-x" }), /^key 's': echo-harness could not make the placeholders of this Claude sign-in \(Echo's placeholders for this sign-in set a variable its declaration does not have\)$/],
-    [(account: string) => (account === PROBE_ACCOUNT ? { ECHO_ACCOUNT: account } : { ECHO_ACCOUNT: account, PLAYWRIGHT_BROWSERS_PATH: "household-x" }), /its env names PLAYWRIGHT_BROWSERS_PATH, which Household sets itself/],
+    [(account: string) => (account === PROBE_ACCOUNT ? { ECHO_ACCOUNT: account, ECHO_SIGNIN_PLACEHOLDER: "echo-household-x" } : { ECHO_ACCOUNT: account, ECHO_SIGNIN_PLACEHOLDER: "echo-household-x", HTTPS_PROXY: "household-elsewhere" }), /^key 's': echo-harness could not make the placeholders of this Claude sign-in \(Echo's placeholders for this sign-in: its env names HTTPS_PROXY, which Household sets itself/],
+    [(account: string) => (account === PROBE_ACCOUNT ? { ECHO_ACCOUNT: account, ECHO_SIGNIN_PLACEHOLDER: "echo-household-x" } : { ECHO_ACCOUNT: account, ECHO_SIGNIN_PLACEHOLDER: "echo-household-x", ECHO_EXTRA: "household-x" }), /^key 's': echo-harness could not make the placeholders of this Claude sign-in \(Echo's placeholders for this sign-in set a variable its declaration does not have\)$/],
+    [(account: string) => (account === PROBE_ACCOUNT ? { ECHO_ACCOUNT: account, ECHO_SIGNIN_PLACEHOLDER: "echo-household-x" } : { ECHO_ACCOUNT: account, ECHO_SIGNIN_PLACEHOLDER: "echo-household-x", PLAYWRIGHT_BROWSERS_PATH: "household-x" }), /its env names PLAYWRIGHT_BROWSERS_PATH, which Household sets itself/],
+    // A literal at the check gives that literal for every account: another one, the account or a placeholder is refused.
+    ...["user:other", "account", "household-scopes"].map((real) => [
+      (account: string) => ({ ECHO_ACCOUNT: account, ECHO_SIGNIN_PLACEHOLDER: "echo-household-x", ECHO_SCOPES: account === PROBE_ACCOUNT ? "user:inference" : real === "account" ? account : real }),
+      /^key 's': echo-harness could not make the placeholders of this Claude sign-in \(Echo's placeholders for this sign-in: its env's ECHO_SCOPES is a fixed literal of its declaration, and gives something else for this account\)$/,
+    ] as const),
   ] as const) {
     const { host, registry } = await harnessHost({ describe: (described) => ({ ...described, accepts: [{ ...described.accepts![0]!, env }] }) });
     expect(host.list()[0]!.state).not.toBe("failed");
@@ -542,4 +548,25 @@ test("a late stray error of a harness plugin that is off leaves it off, never fa
   expect(await host.strayError("echo", "late")).toBeUndefined();
   expect(host.list().find((each) => each.id === "echo")?.state).toBe("disabled");
   expect(lines.some((line) => line.includes("from a run of it that is over; it stays as it is"))).toBe(true);
+});
+
+test("a fixed literal of a key kind goes into its bots' env with the placeholder; one named like a variable its driver sets makes that env refused, never hidden", async () => {
+  const literal = { ECHO_KEY_PLACEHOLDER: "echo-k-household-placeholder", ECHO_AUTH_MODE: "apiKey" };
+  const { registry } = await harnessHost({ describe: (described) => ({ ...described, keys: [{ ...described.keys[0]!, env: literal }] }) });
+  expect(agentOf(registry.agents, pet(), KEYS, "home")).toMatchObject({ use: { kind: "API key", env: literal } });
+  // The driver sets ECHO_MODE itself: a kind literal of that name is its key's, and its env is refused for setting it.
+  const clash = await harnessHost({ describe: (described) => ({ ...described, keys: [{ ...described.keys[0]!, env: { ...literal, ECHO_MODE: "fixed" } }] }) });
+  expect(() => clash.registry.agents.get("echo-harness")!.env(context())).toThrow("its environment sets ECHO_MODE, a variable of one of its keys");
+  expect(clash.host.list().find((each) => each.id === "echo")!.state).toBe("degraded");
+});
+
+test("a fixed literal that looks like a key of any installed harness is refused at describe: a built-in's, or another plugin's described now", async () => {
+  const builtin = await harnessHost({ describe: (described) => ({ ...described, keys: [{ ...described.keys[0]!, env: { ECHO_KEY_PLACEHOLDER: "echo-k-household-placeholder", ECHO_MODE_X: "sk-ant-oat01-abc" } }] }) });
+  expect(builtin.host.list().find((each) => each.id === "echo")).toMatchObject({ state: "failed", reason: expect.stringContaining("its env's ECHO_MODE_X looks like a key or a token") });
+  // A second harness plugin whose literal has the shape of Echo's key kind (echo-k-, at least 12).
+  const twoManifest = { ...ECHO_MANIFEST, name: "household-plugin-echo-two", household: { ...ECHO_MANIFEST.household, id: "echo-two", label: "Echo two", provides: { harnesses: [{ ...ECHO_MANIFEST.household.provides.harnesses[0]!, name: "echo-two-harness", providers: ["echo"], reservedEnv: ["ECHOTWO_"] }] } } };
+  const two = echoBundled({ describe: (described) => ({ ...described, name: "echo-two-harness", accepts: [], setup: undefined, keys: [{ ...described.keys[0]!, match: { prefix: "echo-two-" }, env: { ECHOTWO_PLACEHOLDER: "household-two", ECHOTWO_MODE: "echo-k-0123456789" } }] }), driver: (driver) => ({ ...driver, name: "echo-two-harness" }) }, twoManifest);
+  const { host } = await harnessHost({}, { bundled: [echoBundled(), two] });
+  expect(host.list().find((each) => each.id === "echo")!.state).toBe("active");
+  expect(host.list().find((each) => each.id === "echo-two")).toMatchObject({ state: "failed", reason: expect.stringContaining("its env's ECHOTWO_MODE looks like a key or a token") });
 });
