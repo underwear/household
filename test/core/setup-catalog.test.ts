@@ -52,19 +52,23 @@ test("the catalog from the built-in harnesses and sources: main's providers and 
   for (const method of methods) expect(method.steps.length).toBeGreaterThan(1);
 });
 
-test("the catalog is only what is declared: a provider once (its first harness), sign-ins of sources the harness accepts, a help link only over https", () => {
+test("the catalog is only what is declared: a provider once (its first harness), sign-ins of sources the harness accepts first, every other source's after it, a help link only over https", () => {
   const harnesses: SetupHarness[] = [
     { name: "h1", label: "One", accepts: [{ source: "s1" }, { source: "s-other" }], setup: [{ provider: "p", label: "P", description: "d", keys: [] }] },
     { name: "h2", label: "Two", setup: [{ provider: "p", label: "P again", description: "d2", keys: [] }, { provider: "q", label: "Q", description: "dq", keys: [] }] },
     { name: "h3", label: "Three" },
   ];
   const sources: SetupSource[] = [
-    { id: "s1", provider: "p", service: "S", connect: "device", setup: { keyName: "s", description: "x", help: "javascript:alert(1)" } },
-    { id: "s-other", provider: "q", service: "Other", connect: "code", setup: { keyName: "o", description: "y" } }, // another provider
-    { id: "s-unused", provider: "p", service: "U", connect: "code", setup: { keyName: "u", description: "z" } }, // not accepted
+    { id: "s1", harness: "h1", provider: "p", service: "S", connect: "device", setup: { keyName: "s", description: "x", help: "javascript:alert(1)" } },
+    { id: "s-other", harness: "h1", provider: "q", service: "Other", connect: "code", setup: { keyName: "o", description: "y" } }, // another provider
+    { id: "s-unused", harness: "h4", provider: "p", service: "U", connect: "code", setup: { keyName: "u", description: "z" } }, // not accepted
+    { id: "s-alone", harness: "h5", provider: "r", service: "Alone", connect: "code", setup: { keyName: "a", description: "w" } }, // of a provider no harness offers
   ];
-  const { providers, methods } = setupCatalog(harnesses, sources);
-  expect(providers.map(({ id, harness }) => [id, harness])).toEqual([["p", "h1"], ["q", "h2"]]);
-  expect(methods.map((method) => method.id)).toEqual(["s1"]);
+  const { providers, methods } = setupCatalog(harnesses, sources, (harness) => `${harness} (off)`);
+  // Every source's sign-in is offered whatever harness is on (p6-design.md A.2.5): one of a provider no harness offers
+  // brings its provider, as its service, its harness named by its label.
+  expect(providers.map(({ id, harness, harnessLabel }) => [id, harness, harnessLabel])).toEqual([["p", "h1", "One"], ["q", "h2", "Two"], ["r", "h5", "h5 (off)"]]);
+  expect(methods.map((method) => [method.id, method.provider])).toEqual([["s1", "p"], ["s-other", "q"], ["s-unused", "p"], ["s-alone", "r"]]);
+  expect(methods.find((method) => method.id === "s-alone")!.steps[0]).toBe("Household starts h5 (off)'s own sign-in for you and shows its link.");
   expect(methods[0]!.steps[1]).toBe("Open the link, sign in to S and enter the code.");
 });

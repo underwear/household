@@ -101,6 +101,8 @@ export interface SetupHarness {
 /** What a credential source declares for setup (`CredentialSource`). */
 export interface SetupSource {
   readonly id: string;
+  /** The harness its sign-ins reach. */
+  readonly harness: string;
   readonly provider: Provider;
   readonly service: string;
   readonly connect?: "code" | "device";
@@ -127,24 +129,28 @@ function signinSteps(flow: "code" | "device", service: string, harness: string, 
 /**
  * What setup offers, from the declarations: each harness's providers (the first harness of a provider runs its keys),
  * and for each, the sign-ins of the sources the harness accepts (recommended first, as declared), then its pasted keys.
+ * Every other source's sign-in comes after, whatever harness is on (p6-design.md A.2.5), under its provider (offered as
+ * its source's service when no harness given offers it), its steps naming its harness by `label`.
  */
-export function setupCatalog(harnesses: Iterable<SetupHarness>, sources: readonly SetupSource[]): SetupCatalog {
+export function setupCatalog(harnesses: Iterable<SetupHarness>, sources: readonly SetupSource[], label: (harness: string) => string = (harness) => harness): SetupCatalog {
   const providers: ProviderOption[] = [];
   const methods: KeyMethod[] = [];
+  const signin = (source: SetupSource & { setup: SigninSetup; connect: "code" | "device" }, harnessLabel: string): KeyMethod => ({
+    id: source.id, provider: source.provider, name: source.setup.keyName,
+    label: `Sign in to ${source.service}`, description: source.setup.description,
+    steps: signinSteps(source.connect, source.service, harnessLabel, source.setup.help),
+    input: { kind: "signin", source: source.id, service: source.service, flow: source.connect, ...(source.setup.connectors ? { connectors: source.setup.connectors } : {}) },
+    ...(source.setup.recommended ? { recommended: true as const } : {}),
+  });
+  const offersSignin = (source: SetupSource): source is SetupSource & { setup: SigninSetup; connect: "code" | "device" } => !!source.setup && !!source.connect;
   for (const harness of harnesses) {
     for (const offered of harness.setup ?? []) {
       if (providers.some((each) => each.id === offered.provider)) continue;
       providers.push({ id: offered.provider, label: offered.label, description: offered.description, harness: harness.name, harnessLabel: harness.label });
       for (const use of harness.accepts ?? []) {
         const source = sources.find((each) => each.id === use.source);
-        if (!source?.setup || !source.connect || source.provider !== offered.provider) continue;
-        methods.push({
-          id: source.id, provider: source.provider, name: source.setup.keyName,
-          label: `Sign in to ${source.service}`, description: source.setup.description,
-          steps: signinSteps(source.connect, source.service, harness.label, source.setup.help),
-          input: { kind: "signin", source: source.id, service: source.service, flow: source.connect, ...(source.setup.connectors ? { connectors: source.setup.connectors } : {}) },
-          ...(source.setup.recommended ? { recommended: true as const } : {}),
-        });
+        if (!source || !offersSignin(source) || source.provider !== offered.provider) continue;
+        methods.push(signin(source, harness.label));
       }
       for (const key of offered.keys) {
         methods.push({
@@ -153,6 +159,11 @@ export function setupCatalog(harnesses: Iterable<SetupHarness>, sources: readonl
         });
       }
     }
+  }
+  for (const source of sources) {
+    if (!offersSignin(source) || methods.some((method) => method.id === source.id)) continue;
+    if (!providers.some((each) => each.id === source.provider)) providers.push({ id: source.provider, label: source.service, description: source.setup.description, harness: source.harness, harnessLabel: label(source.harness) });
+    methods.push(signin(source, label(source.harness)));
   }
   return { providers, methods };
 }

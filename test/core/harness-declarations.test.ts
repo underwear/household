@@ -88,7 +88,7 @@ function asPlugin(agent: AgentAdapter): { described: DescribedHarness; manifest:
 }
 
 test("both built-in harnesses, written as plugin declarations, pass the describe check, and core's reading of their keys matches the same as they do", () => {
-  const sources = knownCredentialSources(agents);
+  const sources = knownCredentialSources();
   const known = { kinds: [...agents.values()].flatMap((agent) => agent.keys.map((kind) => kind.match)), markers: sources.map((source) => source.marker.prefix) };
   for (const agent of agents.values()) {
     const { described, manifest } = asPlugin(agent);
@@ -106,5 +106,5 @@ test("both built-in harnesses, written as plugin declarations, pass the describe
       expect({ provider, value, use: JSON.stringify(keyUse(asCore, provider, value)) }).toEqual({ provider, value, use: JSON.stringify(keyUse(agent, provider, value)) });
     }
   }
-  expect(knownCredentialSources(agents).length).toBe(2);
+  expect(knownCredentialSources().length).toBe(2);
 });

@@ -1008,7 +1008,7 @@ export async function startDaemon(deps: DaemonDeps) {
     }
   };
   const credentialKeys = configKeys(config);
-  const sources = startCredentialSources(knownCredentialSources(agents), paths.configFile, (source) => ({
+  const sources = startCredentialSources(knownCredentialSources(), paths.configFile, (source) => ({
     keys: credentialKeys,
     ...(source.vmHosts ? { launch: launchSigninVm(source) } : {}),
     // A key a sign-in saved takes effect.
@@ -2808,9 +2808,9 @@ export async function startDaemon(deps: DaemonDeps) {
       const handle = webRoutes({
         ...(deps.host ? { host: deps.host } : {}),
         parked: {
-          list: () => listParked(paths.stateDir, backupContributors(knownCredentialSources(deps.agents))),
+          list: () => listParked(paths.stateDir, backupContributors(knownCredentialSources())),
           restore: async (id) => {
-            const written = await restoreParked(paths.stateDir, paths.configFile, id, (await config.load()).keys, backupContributors(knownCredentialSources(deps.agents)));
+            const written = await restoreParked(paths.stateDir, paths.configFile, id, (await config.load()).keys, backupContributors(knownCredentialSources()));
             askReload(); // the source takes up what it keeps again
             return written;
           },
