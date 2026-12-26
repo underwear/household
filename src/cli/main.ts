@@ -47,10 +47,12 @@ import { holdInstanceLock } from "../infra/instance-lock";
 import { VOLUME_USAGE, runVolumes } from "./volumes";
 import { ENDPOINT_USAGE, runEndpoints } from "./endpoints";
 import { CONNECTOR_USAGE, runConnectors } from "./connectors";
+import { addSecretFrom, runSecretSources, SOURCE_USAGE } from "./sources";
 import { APPROVALS_USAGE, runApprovals } from "./approvals";
 import { addPluginChannel, PLUGIN_USAGE, runPlugins } from "./plugins";
 import { INBOX_USAGE, runInboxes } from "./inboxes";
-import { formatHosts } from "../core/secrets";
+import { formatHosts, isSourceManaged } from "../core/secrets";
+import { sourceMarker } from "../core/secret-sources";
 import { credentialWords } from "../core/credentials";
 import { describeCredential, keyCredentialKind } from "../app/credentials";
 import { DEFAULT_LIFECYCLE } from "../core/lifecycle";
@@ -101,6 +103,7 @@ const COMMANDS = `  house --version                Household's version (and the 
                                  one there too; removing a host, or any other change, keeps it. With no option, the
                                  new value from stdin (piped in; nothing piped: nothing changes)
   house secret rm <workspace> <name>         remove a secret
+${SOURCE_USAGE}
   house workspace create <workspace>           add a workspace
   house workspace allow|disallow <workspace> <host>
                                  add or remove an allowlist entry: host, host:port (443 when left out),
@@ -342,7 +345,9 @@ async function list(paths: Paths, registry: ChannelRegistry, agents: HarnessMap)
     const usable = taken.has(key.provider);
     say(`key ${key.name}  ${usable ? key.provider : shownName(key.provider, "provider")}  ${keyKind(agents, key) ?? "unknown kind"}  ${credentialWords(describeCredential(key.value, usable ? keyCredentialKind(key.value) : "opaque"))}${dated(`key:${key.name}`)}${key.houses ? `  workspaces: ${key.houses.join(", ")}` : ""}${key.note ? `  (${key.note})` : ""}${usable ? "" : "  ! no harness of this Household takes its provider: no bot runs on it"}`);
   }
-  for (const house of household.houses) for (const secret of house.secrets ?? []) say(`secret ${house.name}/${secret.name}  ${secret.env}  ${formatHosts(secret.hosts).join(", ")}${secret.header === "authorization" ? "" : `  header ${secret.header}`}  ${credentialWords(describeCredential(secret.value, "opaque"))}${dated(`secret:${house.name}/${secret.name}`)}${secret.note ? `  (${secret.note})` : ""}`);
+  // A source's secret: which source and account give its value (its marker is no credential to describe).
+  const valueWords = (value: string) => { const marker = sourceMarker(value); return marker ? `from ${marker.source} account ${marker.account}` : isSourceManaged(value) ? "from a credential source (unreadable)" : credentialWords(describeCredential(value, "opaque")); };
+  for (const house of household.houses) for (const secret of house.secrets ?? []) say(`secret ${house.name}/${secret.name}  ${secret.env}  ${formatHosts(secret.hosts).join(", ")}${secret.header === "authorization" ? "" : `  header ${secret.header}`}  ${valueWords(secret.value)}${dated(`secret:${house.name}/${secret.name}`)}${secret.note ? `  (${secret.note})` : ""}`);
   if (houses.length === 0) say("no workspaces");
   for (const house of houses) {
     const allow = house.network.allow.map((entry) => `${formatEndpoint(entry)}${entry.reach ? " (granted in chat)" : ""}`).join(", ");
@@ -452,7 +457,7 @@ async function main(argv: string[]): Promise<void> {
   // A bot that cannot run holds up nothing else: the daemon's reload says which, and why (its warnings).
   if (command === "reload" && args.length === 0) return notifyDaemon(paths);
   // The old secret files: an agent's key and a bot's token moved into household.yaml.
-  if (command === "secret" && args.length > 0 && !["add", "set", "rm"].includes(args[0]!)) throw new UsageError("`house secret add|set|rm` is for your own secrets; a harness's key is `house key add`, a bot's token goes with `house channel add`");
+  if (command === "secret" && args.length > 0 && !["add", "set", "rm", "source"].includes(args[0]!)) throw new UsageError("`house secret add|set|rm` is for your own secrets; a harness's key is `house key add`, a bot's token goes with `house channel add`");
   if (command === "key" && args[0] === "add" && args.length === 2 && values.provider) {
     const houses = keyWorkspaces(values.houses);
     const value = await keyValue(values.value);
@@ -485,6 +490,12 @@ async function main(argv: string[]): Promise<void> {
     return notifyDaemon(paths);
   }
   if (command === "secret" && values.houses !== undefined) throw new UsageError("Secrets belong to one workspace: use house secret add|set|rm <workspace> <name>, without --workspaces");
+  // From a plugin's credential source (a GitHub App): through the daemon's routes, which reload by themselves.
+  if (command === "secret" && args[0] === "add" && args.length === 3 && values.from !== undefined) {
+    for (const line of await addSecretFrom(paths, args[1]!, args[2]!, { from: values.from, account: values.account, hosts: values.hosts ?? values.host, env: values.env, header: values.header, note: values.note, value: values.value, set: values.set })) say(line);
+    return;
+  }
+  if (command === "secret" && args[0] === "source" && await runSecretSources(paths, args.slice(1))) return;
   if (command === "secret" && args[0] === "add" && args.length === 3 && values.host && values.env) {
     await config.addSecret(args[1]!, args[2]!, { value: await keyValue(values.value), hosts: listOf(values.host)!, env: values.env, header: values.header, note: values.note });
     say(`secret '${args[1]}/${args[2]}' added: bots get a placeholder in ${values.env} from their next VM`);

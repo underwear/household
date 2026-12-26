@@ -1,0 +1,93 @@
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { createPublicKey } from "node:crypto";
+import { addSecretFrom, runSecretSources, type FormIo } from "../../src/cli/sources";
+import { blockReader } from "../../src/cli/terminal";
+import { keyParts } from "../../src/plugins/github-app/jwt.ts";
+import { waitFor } from "../helpers";
+import { APP_ID, appKey, GitHubFake, githubAppBundled, INSTALLATION } from "../plugins/github-app-kit";
+import { FIXTURE, householdFixture } from "../app/household-fixture";
+
+/*
+ * `house secret add … --from <source>` and `house secret source ls|rm` (G2): the daemon's routes, as the admin calls
+ * them, here against a real daemon with the GitHub App plugin and GitHub a fake. A form's plain fields by --set, its
+ * secret one (the private key) never: asked hidden or piped in; nothing the CLI prints carries the key.
+ */
+
+const stops: (() => Promise<void>)[] = [];
+afterEach(async () => { for (const stop of stops.splice(0)) await stop(); });
+
+/** What a terminal (or a pipe) gives the form: the key for its secret field, nothing asked unless `interactive`. */
+const piped = (pem: string, interactive = false, asked: string[] = []): FormIo => ({ secret: async () => pem, interactive, ask: async (question) => { asked.push(question); return ""; } });
+
+async function running() {
+  const github = new GitHubFake();
+  const { pem } = appKey();
+  github.installations.set(INSTALLATION, { appId: APP_ID, publicKey: createPublicKey(pem), login: "acme" });
+  const f = await householdFixture();
+  const daemon = await f.start({ plugins: { bundled: [githubAppBundled()] }, outbound: github.outbound() });
+  stops.push(() => daemon.stop());
+  const said: string[] = [];
+  const log = spyOn(console, "log").mockImplementation((text: string) => void said.push(text));
+  stops.push(async () => log.mockRestore());
+  return { f, github, pem, said };
+}
+
+test("house secret add --from: refused while its plugin is off (and how to turn it on); a secret field never from the command line; the form's fields by --set, the key piped in; then a second secret by --account", async () => {
+  const { f, pem, said } = await running();
+  const add = (name: string, values: Parameters<typeof addSecretFrom>[3], io: FormIo = piped(pem)) => addSecretFrom(f.paths, FIXTURE.house, name, values, io);
+  await expect(add("gh", { from: "github-app", env: "GH_TOKEN" })).rejects.toThrow("GitHub App can't be used now: not available: needs plugin GitHub App (off); its accounts' data (private keys included) is kept (house plugin enable github-app)");
+  expect((await f.api("POST", "/api/plugins/github-app/enable", {}))!.status).toBe(200);
+  await waitFor(() => f.lines.some((line) => line.includes("plugin GitHub App (github-app 1.0.0) is on")), 10_000);
+  // The key on the command line: refused, and the refusal does not quote it.
+  const onLine = await add("gh", { from: "github-app", env: "GH_TOKEN", set: [`appId=${APP_ID}`, `privateKey=${pem}`] }).then(() => new Error("added"), (error: unknown) => error as Error);
+  expect(onLine.message).toBe("Private key is a secret: it never goes on the command line, where the shell's history and the process list keep it: leave it out, and paste it when asked (hidden) or pipe it in");
+  await expect(add("gh", { from: "github-app", env: "GH_TOKEN", value: "x" })).rejects.toThrow("a secret from a credential source takes no --value: its source gives it");
+  await expect(add("gh", { from: "github-app" })).rejects.toThrow("say the variable bots find its placeholder in: --env VAR");
+  // Piped in, with no --set: the plain fields can't be asked.
+  await expect(add("gh", { from: "github-app", env: "GH_TOKEN" })).rejects.toThrow("give GitHub App's form's fields with --set: appId, installationId, repositories, permissions");
+  await expect(add("gh", { from: "github-app", env: "GH_TOKEN", set: ["nothing=1"] })).rejects.toThrow("the form has no field nothing: its fields are appId, installationId, privateKey, repositories, permissions");
+  // Its fields by --set, the key piped in: the account, then the secret from it.
+  const lines = await add("gh", { from: "github-app", env: "GH_TOKEN", set: [`appId=${APP_ID}`, `installationId=${INSTALLATION}`, "repositories=web", "permissions=contents:read"] });
+  expect(lines).toEqual([
+    `GitHub App account ${INSTALLATION} (acme (installation ${INSTALLATION})) added to workspace '${FIXTURE.house}'`,
+    `secret '${FIXTURE.house}/gh' added: its value from GitHub App account ${INSTALLATION}; bots get a placeholder in GH_TOKEN from their next VM`,
+  ]);
+  // At a terminal, what --set leaves out is asked (the key hidden, by its own reader).
+  const asked: string[] = [];
+  await add("gh2", { from: "github-app", env: "GH2_TOKEN", set: [`appId=${APP_ID}`, `installationId=${INSTALLATION}`] }, piped(pem, true, asked));
+  expect(asked).toEqual(["Repositories (Names, comma-separated (owner/ optional): tokens reach only these. Empty: every repository the installation has.): ", "Permissions (name:read or name:write, comma-separated (contents:write, pull_requests:write): tokens get only these. Empty: all the installation was granted.): "]);
+  // A second secret from the same account, by --account: no form, no key asked.
+  const noKey: FormIo = { secret: async () => { throw new Error("asked for the key"); }, interactive: false, ask: async () => "" };
+  expect(await add("gh3", { from: "github-app", account: INSTALLATION, env: "GH3_TOKEN", hosts: "api.github.com" }, noKey)).toEqual([`secret '${FIXTURE.house}/gh3' added: its value from GitHub App account ${INSTALLATION}; bots get a placeholder in GH3_TOKEN from their next VM`]);
+  await expect(add("gh4", { from: "github-app", account: "9999", env: "GH4_TOKEN" }, noKey)).rejects.toThrow(`no GitHub App account 9999 in workspace ${FIXTURE.house}: add it first (its form), then the secret`);
+  // Listed, then removed only once no secret uses it.
+  await runSecretSources(f.paths, ["ls", FIXTURE.house]);
+  expect(said).toEqual([
+    `GitHub App (github-app)  add: house secret add ${FIXTURE.house} <name> --from github-app --env VAR`,
+    `  ${INSTALLATION}  acme (installation ${INSTALLATION})  secrets: gh, gh2, gh3`,
+  ]);
+  await expect(runSecretSources(f.paths, ["rm", FIXTURE.house, "github-app", INSTALLATION])).rejects.toThrow(`GitHub App account ${INSTALLATION} is used by secrets gh, gh2, gh3: remove them first`);
+  for (const name of ["gh", "gh2", "gh3"]) expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/secrets/${name}`))!.status).toBe(200);
+  await runSecretSources(f.paths, ["rm", FIXTURE.house, "github-app", INSTALLATION]);
+  expect(said.at(-1)).toBe(`account ${INSTALLATION} of github-app removed from workspace '${FIXTURE.house}': what it kept for it is deleted`);
+  // Nothing the CLI said or was answered carries the key.
+  for (const part of keyParts(pem)) {
+    expect([...said, ...lines].join("\n")).not.toContain(part);
+    expect(f.lines.join("\n")).not.toContain(part);
+  }
+}, 60_000);
+
+test("a hidden block: a key pasted whole ends at its END line (CRLF or not), at an empty line, or at Ctrl-D; Ctrl-C quits", () => {
+  const { pem } = appKey();
+  const read = (chunks: string[]) => {
+    const reader = blockReader();
+    let state: string = "more";
+    for (const chunk of chunks) { state = reader.feed(chunk); if (state !== "more") break; }
+    return { state, text: reader.text() };
+  };
+  expect(read([`\x1b[200~${pem}\x1b[201~`, "\r"])).toEqual({ state: "done", text: pem.trim() });
+  expect(read([pem.trim().replace(/\n/g, "\r\n"), "\r\n"])).toEqual({ state: "done", text: pem.trim() });
+  expect(read(["abcdefgh\r", "ijkl\r", "\r"])).toEqual({ state: "done", text: "abcdefgh\nijkl" });
+  expect(read(["abc\x7fd", "\x04"])).toEqual({ state: "done", text: "abd" });
+  expect(read(["abc", "\x03"]).state).toBe("quit");
+});

@@ -1,0 +1,350 @@
+import { afterEach, expect, test } from "bun:test";
+import { createPublicKey, generateKeyPairSync } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { join } from "node:path";
+import { grantNamesOf, validateManifest } from "../../src/core/plugin-manifest";
+import type { SourceSummary } from "../../src/core/secret-sources";
+import { snapshotDatabase } from "../../src/infra/db-snapshot";
+import { archivedPlugins, secretHolders } from "../../src/app/export";
+import { bundledPlugins } from "../../src/app/plugins";
+import manifest from "../../src/plugins/github-app/package.json" with { type: "json" };
+import { JWT_BACKDATE_S, JWT_LIFETIME_S, keyParts, privateKeyProblem } from "../../src/plugins/github-app/jwt.ts";
+import { TABLE } from "../../src/plugins/github-app/store.ts";
+import { tempDir } from "../helpers";
+import { APP_ID, appKey, GitHubFake, githubKit, INSTALLATION, settle, type GitHubKit } from "./github-app-kit";
+
+/*
+ * The GitHub App plugin (p4-design.md §5.3): its manifest (off by default, its grants and hosts, its data holding
+ * secrets), an installation added by its form (the key checked with node:crypto, a token minted as proof, narrowed as
+ * the form says), the JWT it signs (RS256, iat 60 s back, 9 minutes), tokens kept for the secrets that name an account
+ * (renewed at 50 minutes, `renewing` while under way; a failure said on the account, retried every 5 minutes, the old
+ * token kept until it expires), and an account removed with its key. The key, every JWT and every token redacted, and
+ * never in what the frame shows.
+ */
+
+/** As p4-design.md §5.3 decides them, not read from the plugin: renewed at 50 minutes, retried every 5. */
+const RENEW_AFTER_MS = 50 * 60_000;
+const RETRY_AFTER_MS = 5 * 60_000;
+
+let kit: GitHubKit | undefined;
+afterEach(async () => { await kit?.stop(); kit = undefined; });
+
+/** The fields of the form for the kit's installation. */
+const form = (pem: string, more: Record<string, unknown> = {}) => ({ appId: APP_ID, installationId: INSTALLATION, privateKey: pem, repositories: "acme/web, api", permissions: "contents:write, pull_requests:read", ...more });
+
+/** A secret `name` of `house` from the kit's installation, saved as Household's own path saves it. */
+async function secretFrom(k: GitHubKit, house: string, name: string, account = INSTALLATION, hosts = ["api.github.com", "github.com"]) {
+  await k.config.addSecret(house, name, { hosts, env: `${name.toUpperCase()}_TOKEN` }, { from: { source: "github-app", account } });
+}
+
+test("its manifest: bundled, off by default, its grants, api.github.com its only outbound host, GitHub's four hosts its values go to, its data holding secrets", () => {
+  const checked = validateManifest(manifest, { version: "0.24.0", reservedIds: new Set(), bundled: true });
+  expect(checked.id).toBe("github-app");
+  expect(manifest.household.defaultEnabled).toBe(false);
+  expect(checked.grants).toEqual(["credential-source", "outbound", "storage"]);
+  expect(grantNamesOf(checked).outbound).toEqual(["api.github.com"]);
+  expect(checked.provides.credentialSources).toEqual([{ id: "github-app", hosts: ["api.github.com", "github.com", "uploads.github.com", "codeload.github.com"] }]);
+  expect(checked.data).toEqual({ keeps: "its accounts' data (private keys included)", holdsSecrets: true });
+});
+
+test("a private key is checked with node:crypto, never quoted: an RSA key of 2048 bits or more, unencrypted, as GitHub's .pem", () => {
+  const { pem } = appKey();
+  expect(privateKeyProblem(pem)).toBeUndefined();
+  // PKCS#8 as well, and CRLF line breaks.
+  const pkcs8 = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  expect(privateKeyProblem(pkcs8.replace(/\n/g, "\r\n"))).toBeUndefined();
+  const small = generateKeyPairSync("rsa", { modulusLength: 1024 }).privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+  const ec = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  const encrypted = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem", cipher: "aes-256-cbc", passphrase: "a passphrase" }).toString();
+  const damaged = pem.replace(/\n[A-Za-z0-9+/]{20}/, "\nAAAAAAAAAAAAAAAAAAAA");
+  const cases: [unknown, string][] = [
+    [small, "the private key is shorter than 2048 bits"],
+    [ec, "the private key is not an RSA key, as a GitHub App's is"],
+    [encrypted, "the private key is not the .pem file GitHub gave (-----BEGIN RSA PRIVATE KEY----- … -----END RSA PRIVATE KEY-----)"],
+    [damaged, "the private key can't be read: it is damaged, or protected by a passphrase"],
+    ["ghp_not-a-key", "the private key is not the .pem file GitHub gave (-----BEGIN RSA PRIVATE KEY----- … -----END RSA PRIVATE KEY-----)"],
+    ["", "the private key is missing"],
+  ];
+  for (const [given, words] of cases) {
+    expect(privateKeyProblem(given)).toBe(words);
+    for (const part of typeof given === "string" && given ? keyParts(given) : []) expect(words).not.toContain(part);
+  }
+});
+
+test("an installation added by its form: a token minted as proof with an RS256 JWT (iat 60 s back, 9 minutes, its App as issuer, signed by its key), narrowed to its repositories and permissions; kept with its key, which is never shown", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  const made = await kit.add("work", form(pem));
+  expect(made).toEqual({ account: INSTALLATION, label: `acme (installation ${INSTALLATION})` });
+  // The JWT: as GitHub reads it.
+  const now = Math.floor(kit.clock.now() / 1000);
+  expect(kit.github.jwts[0]).toEqual({ header: { alg: "RS256", typ: "JWT" }, payload: { iat: now - JWT_BACKDATE_S, exp: now + JWT_LIFETIME_S, iss: APP_ID }, verified: true });
+  expect(JWT_BACKDATE_S).toBe(60);
+  expect(JWT_LIFETIME_S).toBe(540);
+  // Narrowed: only these repositories (by name) and these permissions.
+  expect(kit.github.mints()).toEqual([{ installation: INSTALLATION, body: { repositories: ["web", "api"], permissions: { contents: "write", pull_requests: "read" } } }]);
+  // Only to api.github.com, as GitHub's API asks to be called; the key itself in no request.
+  expect(kit.github.received.map((each) => `${each.method} ${each.url}`)).toEqual([`GET https://api.github.com/app/installations/${INSTALLATION}`, `POST https://api.github.com/app/installations/${INSTALLATION}/access_tokens`]);
+  for (const request of kit.github.received) for (const part of keyParts(pem)) expect(JSON.stringify(request)).not.toContain(part);
+  // Kept in its own table; listed with its form's non-secret fields only.
+  const db = new Database(kit.database, { readonly: true });
+  try { expect(db.query<{ n: number }, []>(`SELECT count(*) AS n FROM ${TABLE} WHERE private_key LIKE '-----BEGIN RSA PRIVATE KEY-----%'`).get()!.n).toBe(1); } finally { db.close(); }
+  const [summary] = kit.accounts.summaries("work", []) as SourceSummary[];
+  expect(summary!.accounts).toEqual([{ id: INSTALLATION, account: `acme (installation ${INSTALLATION})`, fields: { appId: APP_ID, installationId: INSTALLATION, repositories: "web, api", permissions: "contents:write, pull_requests:read" }, secrets: [] }]);
+  expect(summary!.flows[0]!.fields.find((field) => field.key === "privateKey")).toMatchObject({ type: "string", secret: true, multiline: true });
+  for (const part of [pem, ...keyParts(pem)]) expect(JSON.stringify(summary)).not.toContain(part);
+  // Redacted wherever Household writes: the key whole, each of its lines, its body on one line, the JWT, the token.
+  const jwt = kit.github.received[1]!.headers.authorization!.slice("Bearer ".length);
+  const redact = (text: string) => kit!.host.redactMarked(text);
+  expect(redact(`key: ${pem}`)).toBe("key: [redacted]");
+  expect(redact(JSON.stringify({ key: pem }))).not.toContain(keyParts(pem)[3]!);
+  expect(redact(`one line: ${keyParts(pem).at(-1)!}`)).toBe("one line: [redacted]");
+  expect(redact(`jwt ${jwt}`)).toBe("jwt [redacted]");
+  expect(redact(`token ${GitHubFake.token(1)}`)).toBe("token [redacted]");
+  // Nothing of it in the lines Household wrote.
+  for (const part of [...keyParts(pem), jwt, GitHubFake.token(1)]) expect(kit.lines.join("\n")).not.toContain(part);
+});
+
+test("a form GitHub refuses keeps nothing, and says why in GitHub's words without the key; a bad id, key or narrowing is refused before anything is sent", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  kit.github.refuse = { status: 422, message: "The permissions requested are not granted to this installation." };
+  await expect(kit.add("work", form(pem))).rejects.toThrow(`GitHub refused a token for installation ${INSTALLATION}: HTTP 422 (The permissions requested are not granted to this installation.)`);
+  expect(kit.accounts.summaries("work", [])[0]!.accounts).toEqual([]);
+  kit.github.refuse = undefined;
+  // Another App's key: GitHub can't verify the JWT.
+  await expect(kit.add("work", form(appKey().pem))).rejects.toThrow(`GitHub refused installation ${INSTALLATION}: HTTP 401 (A JSON web token could not be decoded)`);
+  // A repository of another owner than the installation's account: refused in words, before any token is asked for.
+  const mintsBefore = kit.github.mints().length;
+  await expect(kit.add("work", form(pem, { repositories: "acme/web, someone-else/api" }))).rejects.toThrow(`installation ${INSTALLATION} is on acme, not someone-else: its tokens reach only acme's repositories`);
+  expect(kit.github.mints().length).toBe(mintsBefore);
+  // The installation's own account, in any case: taken.
+  expect((await kit.add("work", form(pem, { repositories: "ACME/web" }))).account).toBe(INSTALLATION);
+  await kit.accounts.remove("github-app", "work", INSTALLATION, []);
+  const sent = kit.github.received.length;
+  for (const [fields, words] of [
+    [form(pem, { appId: "12a" }), "the App ID is a number GitHub shows (digits only)"],
+    [form(pem, { installationId: "" }), "the installation ID is a number GitHub shows (digits only)"],
+    [form("not a key"), "the private key is not the .pem file GitHub gave"],
+    [form(pem, { repositories: "a/b/c" }), "a repository is named as on GitHub (name, or owner/name): a/b/c is not"],
+    [form(pem, { permissions: "contents:everything" }), "a permission is name:read, name:write or name:admin: contents:everything is not"],
+  ] as const) {
+    const error = await kit.add("work", fields).then(() => new Error("added"), (caught: unknown) => caught as Error);
+    expect(error.message).toContain(words);
+    for (const part of keyParts(pem)) expect(error.message).not.toContain(part);
+  }
+  expect(kit.github.received.length).toBe(sent);
+  expect(kit.accounts.summaries("work", [])[0]!.accounts).toEqual([]);
+});
+
+test("tokens for the secrets that name an account: published at once, renewed at 50 minutes, the old one in use while the new one is under way, each new one redacted", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  await kit.add("work", form(pem));
+  await secretFrom(kit, "work", "gh");
+  await kit.apply();
+  // The token minted as proof is the first value, until its own expiry: no second mint needed.
+  expect(kit.file("secret.work.gh")).toBe(GitHubFake.token(1));
+  expect(kit.github.mints()).toHaveLength(1);
+  expect(kit.marks.find((each) => each.value === GitHubFake.token(1))).toMatchObject({ expiresAt: kit.clock.now() + 60 * 60_000 });
+  // Nothing before 50 minutes.
+  await kit.clock.advance(RENEW_AFTER_MS - 1000);
+  expect(kit.github.mints()).toHaveLength(1);
+  // At 50 minutes a new one is asked for; while GitHub has not answered, the old one is what the gateway fills in.
+  let release!: () => void;
+  kit.github.gate = new Promise<void>((resolve) => { release = resolve; });
+  await kit.clock.advance(1000);
+  expect(kit.file("secret.work.gh")).toBe(GitHubFake.token(1));
+  expect(kit.values.outlook("secret.work.gh")).toEqual({});
+  release();
+  kit.github.gate = undefined;
+  await settle();
+  expect(kit.github.mints()).toHaveLength(2);
+  expect(kit.file("secret.work.gh")).toBe(GitHubFake.token(2));
+  expect(kit.host.redactMarked(`now ${GitHubFake.token(2)}`)).toBe("now [redacted]");
+  // The next at 50 minutes again.
+  expect(kit.clock.pending()).toEqual([RENEW_AFTER_MS]);
+});
+
+test("renewing: with no token yet (Household started again), a request needing the value is held while the mint is under way, then the new one is filled in", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  await kit.add("work", form(pem));
+  await secretFrom(kit, "work", "gh");
+  await kit.apply();
+  // Turned off (its values withdrawn at once) and on again: its new run has no token in memory.
+  await kit.host.disable("github-app");
+  expect(kit.file("secret.work.gh")).toBeUndefined();
+  await kit.host.reconcile({ "github-app": { enabled: true } });
+  let release!: () => void;
+  kit.github.gate = new Promise<void>((resolve) => { release = resolve; });
+  await kit.apply();
+  // The first keep mints, and tells the gateway it is renewing: a request is held for it, not refused.
+  const outlook = kit.values.outlook("secret.work.gh", new AbortController().signal) as { none?: true; renewal?: Promise<void> };
+  expect(outlook.none).toBe(true);
+  expect(outlook.renewal).toBeInstanceOf(Promise);
+  let over = false;
+  void outlook.renewal!.then(() => { over = true; });
+  await settle();
+  expect(over).toBe(false);
+  release();
+  kit.github.gate = undefined;
+  await settle();
+  expect(over).toBe(true);
+  expect(kit.file("secret.work.gh")).toBe(GitHubFake.token(2));
+  expect(kit.values.outlook("secret.work.gh")).toEqual({});
+});
+
+test("a failed renewal: said on the account, tried again every 5 minutes, the token it has kept until it expires; then a new one, the trouble gone", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  await kit.add("work", form(pem));
+  await secretFrom(kit, "work", "gh");
+  await kit.apply();
+  expect(kit.file("secret.work.gh")).toBe(GitHubFake.token(1));
+  kit.github.refuse = { status: 500, message: "Server Error" };
+  await kit.clock.advance(RENEW_AFTER_MS);
+  expect(kit.github.mints()).toHaveLength(2);
+  // Said on the account (the list and the secret's view), the old token still the gateway's.
+  const trouble = `GitHub refused a token for installation ${INSTALLATION}: HTTP 500 (Server Error); trying again every 5 minutes, using the token it has until it expires`;
+  expect(kit.accounts.summaries("work", [])[0]!.accounts[0]!.trouble).toBe(trouble);
+  expect(kit.accounts.secretSource("work", `household-source:github-app:${INSTALLATION}`)).toMatchObject({ trouble });
+  expect(kit.file("secret.work.gh")).toBe(GitHubFake.token(1));
+  expect(kit.values.values()).toEqual([GitHubFake.token(1)]);
+  expect(kit.lines.some((line) => line.includes(`installation ${INSTALLATION} in workspace work: no new token`))).toBe(true);
+  // Not again before 5 minutes; then again.
+  await kit.clock.advance(RETRY_AFTER_MS - 1000);
+  expect(kit.github.mints()).toHaveLength(2);
+  await kit.clock.advance(1000);
+  expect(kit.github.mints()).toHaveLength(3);
+  expect(kit.file("secret.work.gh")).toBe(GitHubFake.token(1));
+  // GitHub answers again: the new token, the trouble gone.
+  kit.github.refuse = undefined;
+  await kit.clock.advance(RETRY_AFTER_MS);
+  expect(kit.github.mints()).toHaveLength(4);
+  expect(kit.file("secret.work.gh")).toBe(GitHubFake.token(2));
+  expect(kit.accounts.summaries("work", [])[0]!.accounts[0]!.trouble).toBeUndefined();
+});
+
+test("removing an account deletes its key at once: no row, no key in a backup made after, its token withdrawn from the gateway", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  await kit.add("work", form(pem));
+  await secretFrom(kit, "work", "gh");
+  await kit.apply();
+  expect(kit.file("secret.work.gh")).toBe(GitHubFake.token(1));
+  await kit.accounts.remove("github-app", "work", INSTALLATION, []);
+  expect(kit.file("secret.work.gh")).toBeUndefined();
+  expect(kit.values.values()).toEqual([]);
+  const db = new Database(kit.database, { readonly: true });
+  try { expect(db.query<{ n: number }, []>(`SELECT count(*) AS n FROM ${TABLE}`).get()!.n).toBe(0); } finally { db.close(); }
+  // A backup's copy of the database (VACUUM INTO, as `house export` makes it) holds no trace of the key.
+  const copy = join(tempDir(), "copy.db");
+  snapshotDatabase(kit.database, copy);
+  const bytes = readFileSync(copy).toString("latin1");
+  for (const part of keyParts(pem)) expect(bytes).not.toContain(part);
+  // Renewed no more.
+  expect(kit.clock.pending()).toEqual([]);
+});
+
+test("its accounts are per workspace: one of another workspace is never minted for, and an account replaced takes its new key and narrowing", async () => {
+  kit = await githubKit();
+  const first = kit.installation();
+  await kit.add("work", form(first.pem));
+  expect(kit.accounts.summaries("play", [])[0]!.accounts).toEqual([]);
+  // Added again in the same workspace (a new key, other repositories): replaced, one account.
+  const second = kit.installation();
+  await kit.add("work", form(second.pem, { repositories: "docs", permissions: "" }));
+  expect(kit.accounts.summaries("work", [])[0]!.accounts.map((each) => each.fields)).toEqual([{ appId: APP_ID, installationId: INSTALLATION, repositories: "docs", permissions: "" }]);
+  expect(kit.github.mints().at(-1)!.body).toEqual({ repositories: ["docs"] });
+  const db = new Database(kit.database, { readonly: true });
+  try { expect(db.query<{ key: string }, []>(`SELECT private_key AS key FROM ${TABLE}`).all().map((row) => row.key)).toEqual([second.pem.trim()]); } finally { db.close(); }
+});
+
+test("a backup of a Household that used it lists it as holding secrets (its data is the private keys); one where it never ran does not", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  await kit.add("work", form(pem));
+  const copy = join(tempDir(), "copy.db");
+  snapshotDatabase(kit.database, copy);
+  expect(archivedPlugins(copy, bundledPlugins()).find((plugin) => plugin.id === "github-app")).toEqual({ id: "github-app", version: "1.0.0", source: "bundled", dataVersion: 1 });
+  expect(secretHolders(archivedPlugins(copy, bundledPlugins()), bundledPlugins())).toEqual(["github-app"]);
+  // Its key travels in the copy, as household.yaml's secrets travel in the archive.
+  expect(readFileSync(copy).toString("latin1")).toContain(keyParts(pem)[2]!);
+  await kit.stop();
+  kit = await githubKit({ enabled: false });
+  const unused = join(tempDir(), "unused.db");
+  snapshotDatabase(kit.database, unused);
+  expect(archivedPlugins(unused, bundledPlugins()).find((plugin) => plugin.id === "github-app")).toEqual({ id: "github-app", version: "1.0.0", source: "bundled", dataVersion: 0 });
+  expect(secretHolders(archivedPlugins(unused, bundledPlugins()), bundledPlugins())).toEqual([]);
+});
+
+test("a broken account is not minted for at every reload: only its 5-minute retry asks GitHub again", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  await kit.add("work", form(pem));
+  await secretFrom(kit, "work", "gh");
+  await kit.apply();
+  kit.github.refuse = { status: 500, message: "Server Error" };
+  // Failing at 50 and 55 minutes; at 59.5 the token it has is too close to its end to be handed out.
+  await kit.clock.advance(RENEW_AFTER_MS + RETRY_AFTER_MS + 4.5 * 60_000);
+  const after = kit.github.mints().length;
+  expect(after).toBe(3);
+  // Reloads meanwhile: no new mint for it (its retry at 60 minutes is the next).
+  for (let n = 0; n < 3; n++) await kit.apply();
+  expect(kit.github.mints().length).toBe(after);
+  await kit.clock.advance(30_000);
+  expect(kit.github.mints().length).toBe(after + 1);
+});
+
+test("a token close to its end is never handed out: a new one is minted first", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  // GitHub gives tokens that run out within the minute.
+  kit.github.lifetime = 30_000;
+  await kit.add("work", form(pem));
+  await secretFrom(kit, "work", "gh");
+  kit.github.lifetime = 60 * 60_000;
+  await kit.apply();
+  expect(kit.github.mints()).toHaveLength(2);
+  expect(kit.file("secret.work.gh")).toBe(GitHubFake.token(2));
+  expect(kit.marks.some((each) => each.slot.startsWith("source/") && each.value === GitHubFake.token(1))).toBe(false);
+});
+
+test("an account's key replaced, alone or by two forms at once: what is stored stays redacted, the key it replaced lapses an hour later", async () => {
+  kit = await githubKit({ hostClock: true });
+  const first = kit.installation();
+  await kit.add("work", form(first.pem));
+  const second = kit.installation();
+  await kit.add("work", form(second.pem));
+  await kit.clock.advance(2 * 60 * 60_000);
+  const part = (pem: string) => keyParts(pem)[4]!;
+  expect(kit.host.redactMarked(part(second.pem))).toBe("[redacted]");
+  expect(kit.host.redactMarked(part(first.pem))).toBe(part(first.pem));
+  // Two forms for the same installation at once (the App has both keys), GitHub answering both together: the last one
+  // stored is the one marked; the other lapses.
+  const a = appKey(), b = appKey();
+  kit.github.installations.set(INSTALLATION, { appId: APP_ID, publicKey: createPublicKey(a.pem), login: "acme", alsoKeys: [createPublicKey(b.pem)] });
+  let release!: () => void;
+  kit.github.gate = new Promise<void>((resolve) => { release = resolve; });
+  const dialed = kit.github.dialed;
+  const both = [kit.add("work", form(a.pem)).catch((error: Error) => error), kit.add("work", form(b.pem)).catch((error: Error) => error)];
+  await settle();
+  // One at a time: the second form asks GitHub nothing until the first is done.
+  expect(kit.github.dialed - dialed).toBe(1);
+  release();
+  kit.github.gate = undefined;
+  await Promise.all(both);
+  const db = new Database(kit.database, { readonly: true });
+  let stored: string;
+  try { stored = db.query<{ key: string }, []>(`SELECT private_key AS key FROM ${TABLE}`).get()!.key; } finally { db.close(); }
+  const other = stored === a.pem.trim() ? b.pem : a.pem;
+  await kit.clock.advance(2 * 60 * 60_000);
+  expect(kit.host.redactMarked(part(stored))).toBe("[redacted]");
+  expect(kit.host.redactMarked(part(other))).toBe(part(other));
+  // A form GitHub refuses while another's key is stored: the stored one stays marked.
+  await expect(kit.add("work", form(appKey().pem))).rejects.toThrow("HTTP 401");
+  await kit.clock.advance(2 * 60 * 60_000);
+  expect(kit.host.redactMarked(part(stored))).toBe("[redacted]");
+});

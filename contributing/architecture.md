@@ -1111,8 +1111,39 @@ through its `run`):
   drains: N3): its staged values dropped and its files deleted at once; its `out`s ignored from then on; registered again
   (`register`) when it is next on. A scout's key inside its VM is never a source's secret (`scoutVmSecret`).
 
-Connect flows for a source's accounts are declared and checked here; routes and rendering for them come with the first
-source that needs them (G2).
+**Accounts (G2, `app/source-accounts.ts`).** A source's accounts are binding-free: each belongs to one workspace and is
+named by that workspace's secrets, never bound to bots, so a source's flow has no bots-and-access step. Only `form`
+flows are framed for sources so far: the fields checked against the spec by key (never echoing a value), the secret
+fields marked in a flow slot before the plugin is handed them and released after, the result checked
+(`checkedNewConnection`), several at once capped. The list shows only the form's non-secret fields of a
+`ConnectionView` (a secret field never, whatever the plugin says) and redacts a plugin's strings before making them one
+line, so a multi-line secret is still found. Removal goes through the contribution's optional `disconnect` and is
+refused while a secret names the account or the plugin is off. Routes: `GET /api/houses/<ws>/sources`,
+`POST …/sources/<id>/accounts`, `DELETE …/sources/<id>/accounts/<account>`; `POST …/secrets` with `from: {source,
+account}` checks the account against that workspace's and writes the marker through `ConfigStore.addSecret`'s `from`.
+Every other writer of a secret (the admin's form, `house secret add|set`, a chat `/secret`, a capability's key) is
+refused a typed marker by the config store (`TYPED_SOURCE_MARKER`); a source's secret's hosts change without its value.
+`SecretView.source` says where a secret's value comes from and why it gets none. The CLI side is `cli/sources.ts`, the
+admin's `web/components/source-secrets.tsx`.
+
+**The GitHub App (`src/plugins/github-app/`).** The first source: an account is one installation of one App in one
+workspace (its id the installation's), kept with its private key in `p_github_app__accounts`. Its JWTs are RS256, `iat`
+60 s back, 9 minutes long (`jwt.ts`); tokens are minted narrowed to the account's repositories and permissions,
+published for the refs naming the account, renewed at 50 minutes (`renewing` while under way), and on failure kept
+until they expire while the account's `trouble` says why and a retry comes every 5 minutes (`source.ts`). The key is
+marked whole, per line and as one line; every JWT and token in its own slot. Its manifest's `data.holdsSecrets` puts it
+in an archive's top-level `pluginsHoldingSecrets` once it has data there (`secretHolders`; never a member of the strict
+`plugins` entries, which 0.22 and 0.23 would refuse: `test/fixtures/backup-readers/v023.ts` is their reader), and
+export and import say so (`holdsSecretsNote`). A removed workspace's accounts: core keeps which workspaces each source
+has accounts in (owner `source-host`, `source_houses`, written before the plugin's `submit`). A workspace is gone only
+by the config as written (`ConfigStore.onWrite`) or as read (each reload's `refreshWritten` and `loadWithDigest`, a
+record added in this run since the read began left to the next look, by an in-memory count, never a record's time),
+never by a reload's snapshot (`noteConfig`); an account whose workspace left while the plugin kept it is let go at once
+and its add fails (the workspace confirmed under the config's lock after `submit`); it is marked
+pending at once, and its accounts deleted through the plugin's `disconnect` (at once while it runs, else when it is next
+turned on, before it counts as on; each deletion followed by a WAL checkpoint), and until then
+`SourceAccounts.hidden` keeps them from a workspace of that name: not listed, added to or served (`SourceValues`).
+`household.db` runs with `secure_delete` on, so a deleted key leaves no copy in the file's free space. `test/plugins/github-app-kit.ts` runs it in a real host over a fake GitHub with the test's clock.
 
 ## Other subsystems
 

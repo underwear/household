@@ -7,6 +7,7 @@ import type { PetKeys } from "./gateway";
 import type { KeyView, SecretView, SigninView } from "./web-views";
 import { formatHosts, isSourceManaged, secretPlaceholder } from "../core/secrets";
 import type { SourcedSecrets } from "./source-values";
+import { sourceMarker, type SecretSourceView } from "../core/secret-sources";
 import { shownName } from "../core/names";
 import { keyKind, knownCredentialSources, takenProviders, type HarnessMap, type PlacedPet } from "./agents";
 import { keyUse, sourceUseOf } from "../core/agent";
@@ -117,10 +118,12 @@ function keyUseOf(agents: HarnessMap, key: AgentKey) {
 }
 
 /** The owner's secrets as the web UI and the API show them: never a value, only its description. */
-export function secretViews(house: House, times: CredentialTimesOf = noTimes): SecretView[] {
+export function secretViews(house: House, times: CredentialTimesOf = noTimes, sourced?: (value: string) => SecretSourceView | undefined): SecretView[] {
   return (house.secrets ?? []).map((secret) => ({
     name: secret.name,
-    credential: describeCredential(secret.value, "opaque"), // may be a password, or go inside Basic credentials
+    // A credential source's: where it comes from, and whether it gets a value now; its marker is no credential to describe.
+    ...(isSourceManaged(secret.value) ? { source: sourced?.(secret.value) ?? unreadSource(secret.value) } : {}),
+    credential: isSourceManaged(secret.value) ? { last4: null, length: null, fingerprint: null } : describeCredential(secret.value, "opaque"), // may be a password, or go inside Basic credentials
     ...times(secretScope(house.name, secret.name)),
     hosts: formatHosts(secret.hosts),
     header: secret.header,
@@ -129,4 +132,10 @@ export function secretViews(house: House, times: CredentialTimesOf = noTimes): S
     ...(secret.onlyForCapabilities ? { onlyForCapabilities: secret.onlyForCapabilities } : {}),
     note: secret.note ?? null,
   }));
+}
+
+/** Where a secret from a credential source gets its value, when no daemon runs the sources: its marker read alone. */
+function unreadSource(value: string): SecretSourceView {
+  const marker = sourceMarker(value);
+  return marker ? { source: marker.source, label: marker.source, account: marker.account, unavailable: "not available: Household isn't running its credential sources" } : { source: "", label: "a credential source", account: "", unavailable: "its value names a credential source in a form Household can't read (household-source:<source>:<account>)" };
 }

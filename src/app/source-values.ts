@@ -1,7 +1,7 @@
 import type { House } from "../core/household";
 import { timerMs } from "../core/clock";
 import { sameEndpoint, type Endpoint } from "../core/network-policy";
-import type { CredentialSourceContribution, SourceOut, SourceRef } from "../core/plugin";
+import type { CredentialSourceContribution, DescribedCredentialSource, PluginState, SourceOut, SourceRef } from "../core/plugin";
 import { refKey, sourceMarker, sourceRefOf, sourceValueProblem } from "../core/secret-sources";
 import { formatHosts, isSourceManaged, secretHost, type Secret } from "../core/secrets";
 import { removeSecret, writeSecrets } from "../infra/secrets";
@@ -31,6 +31,12 @@ export interface SourceProvider {
   label: string;
   /** The hosts its manifest names for its values (`provides.credentialSources[].hosts`): `host`, or `host:port` when not 443. */
   hosts: readonly string[];
+  /** Its plugin's state (on and working, degraded, failed, off): what the owner is told of its secrets. */
+  state?: PluginState;
+  /** What its plugin keeps while it is off, in the owner's words ("<keeps> is kept"): its manifest's `data.keeps`. */
+  keeps?: string;
+  /** What it describes while its plugin is on: its connect flows. */
+  described?: DescribedCredentialSource;
   /** On now: its contribution registered, its plugin's run not ended. */
   active: boolean;
   /** Its plugin's activation now, while on. */
@@ -49,6 +55,8 @@ export interface SourceValuesDeps {
   log: { info(text: string): void; warn(text: string): void };
   /** A value plugin `plugin`'s source published, redacted from then on (until `expiresAt`, or an hour after it is replaced). */
   mark(plugin: string, slot: string, value: string, expiresAt?: number): void;
+  /** Whether source `source`'s accounts in `house` are an earlier workspace's of that name, still to be deleted: never served (G2). */
+  hidden?(source: string, house: string): boolean;
   /** Told each value as it comes: the owner's log keeps it out of its lines once it has rotated too. */
   seen?(value: string): void;
   now?(): number;
@@ -194,6 +202,10 @@ export class SourceValues {
     const provider = providers.find((each) => each.id === marker.source);
     if (!provider) return refused(`it comes from credential source ${marker.source}, which no plugin installed provides`);
     if (!this.usable(provider)) return refused(`it comes from plugin ${provider.pluginLabel}, which is not on`, provider);
+    // An earlier workspace of this name's accounts, still to be deleted: never this one's, whatever the source lists.
+    let hidden = true;
+    try { hidden = this.deps.hidden?.(provider.id, house) ?? false; } catch { hidden = true; }
+    if (hidden) return refused(`${provider.label} still has to delete the accounts of an earlier workspace of this name`, provider);
     const ids = accountsOf(provider, house);
     if (ids === undefined) return refused(`plugin ${provider.pluginLabel} could not list its accounts`, provider);
     // An account of another workspace's (or none): never served here, whatever the source would give.

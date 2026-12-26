@@ -15,7 +15,7 @@ It does not hold:
 - **[Local plugins'](../plugins/) code.** What they keep in Household's database and their settings are in it, and the backup lists every plugin it was made with; after a restore, a local plugin that was on shows "code missing" until you add it again with `house plugin add <folder>`, and a plugin this Household lacks is named, its data kept until you add it.
 - **Changes waiting for approval.** A change or an email that waits for your decision is never carried: in the backup it is cancelled, without what it would send. Chat history is carried as it is, though, and an approval card posted in a chat is part of it: what a card showed (an email's recipients and text, a message to send) is in the backup with the rest of the chat.
 
-⚠️ **A backup contains your keys and tokens in plain form**, on purpose: the admin never shows them, and a restore needs them. Anyone who gets the file gets your keys. Household writes it readable by you only; keep it like a password file, or encrypt it before it leaves this computer.
+⚠️ **A backup contains your keys and tokens in plain form**, on purpose: the admin never shows them, and a restore needs them. Anyone who gets the file gets your keys. Household writes it readable by you only; keep it like a password file, or encrypt it before it leaves this computer. A plugin whose data holds secrets of its own, such as the [GitHub App](../github-app/#the-private-key)'s private keys, is named in the backup, and `house export` and `house import` say so; Household 0.22 and 0.23 still restore such a backup.
 
 ## Make a backup
 

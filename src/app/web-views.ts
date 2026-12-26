@@ -1,5 +1,6 @@
 import type { FeatureSwitches, PreviewSettings, RegisteredFeature } from "../core/house-features";
 // The JSON the web UI gets from the daemon's API: types only, so web/ can import them without bundling any code.
+import type { SecretSourceView } from "../core/secret-sources";
 import type { AgentModel } from "../core/agent";
 import type { ChannelKindSpec, PlatformSpec } from "../core/channels";
 import type { Owner, SideworkerProfile } from "../core/household";
@@ -181,8 +182,10 @@ export interface KeysView {
 export interface SecretView {
   onlyForCapabilities?: string[];
   name: string;
-  /** Its value described: last four, length, fingerprint. */
+  /** Its value described: last four, length, fingerprint (nothing, for one a credential source gives). */
   credential: CredentialView;
+  /** Where its value comes from when a plugin's credential source gives it ("from GitHub App"), and whether it gets one now. */
+  source?: SecretSourceView;
   /** When it was added and its value last replaced (epoch ms); null where Household cannot tell. */
   createdAt: number | null;
   updatedAt: number | null;

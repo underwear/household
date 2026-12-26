@@ -88,4 +88,8 @@ export const OPTIONS = {
   reset: { type: "boolean" },
   flow: { type: "string" },
   reconnect: { type: "string" },
+  from: { type: "string" },
+  account: { type: "string" },
+  hosts: { type: "string" },
+  set: { type: "string", multiple: true },
 } as const;

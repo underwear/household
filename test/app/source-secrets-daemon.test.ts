@@ -28,7 +28,8 @@ test("the daemon: a source's secret filled from its plugin, withdrawn when it is
   const service = new VaultService();
   const f = await householdFixture();
   const daemon = await f.start({ plugins: { bundled: [vaultBundled(service)] } });
-  const secret = (name: string, value: string, hosts: string[]) => f.api("POST", `/api/houses/${FIXTURE.house}/secrets`, { name, value, hosts, env: `${name.toUpperCase()}_TOKEN` });
+  // A source's secret through its own path (`from`): a marker typed as a value is refused (only Household writes one).
+  const secret = (name: string, value: string, hosts: string[]) => f.api("POST", `/api/houses/${FIXTURE.house}/secrets`, { name, ...(value.startsWith("household-source:vault:") ? { from: { source: "vault", account: value.slice("household-source:vault:".length) } } : { value }), hosts, env: `${name.toUpperCase()}_TOKEN` });
   const dir = f.paths.gatewaySecretsDir;
   const file = (name: string) => (existsSync(join(dir, name)) ? readFileSync(join(dir, name), "utf8") : undefined);
   const rules = () => f.gateway.policy.keys?.find((each) => each.house === FIXTURE.house && each.pet === FIXTURE.bot)?.credentials ?? [];
@@ -40,10 +41,16 @@ test("the daemon: a source's secret filled from its plugin, withdrawn when it is
     // The owner's secrets, as the API adds them: one from the source, one naming another workspace's account (play's),
     // a literal personal token.
     expect((await secret("gh", "household-source:vault:acct-1", ["api.vault-fixture.com", "github.com"]))!.status).toBe(201);
-    expect((await secret("stolen", "household-source:vault:acct-9", ["api.vault-fixture.com"]))!.status).toBe(201);
+    // Another workspace's account is refused on the way in; one saved in household.yaml by hand is still never served.
+    const refused = await secret("stolen", "household-source:vault:acct-9", ["api.vault-fixture.com"]);
+    expect([refused!.status, JSON.stringify(refused!.body)]).toEqual([400, expect.stringContaining("no Vault account acct-9 in workspace work")]);
+    const typed = await f.api("POST", `/api/houses/${FIXTURE.house}/secrets`, { name: "typed", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"], env: "TYPED_TOKEN" });
+    expect([typed!.status, JSON.stringify(typed!.body)]).toEqual([400, expect.stringContaining("only Household writes one")]);
+    await f.config.addSecret(FIXTURE.house, "stolen", { hosts: ["api.vault-fixture.com"], env: "STOLEN_TOKEN" }, { from: { source: "vault", account: "acct-9" } });
+    await f.reload();
     expect((await secret("github", LITERAL, ["api.github.com"]))!.status).toBe(201);
     // A source's value goes only in authorization or x-api-key: refused in any other header.
-    const cookie = await f.api("POST", `/api/houses/${FIXTURE.house}/secrets`, { name: "jar", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"], env: "JAR_TOKEN", header: "cookie" });
+    const cookie = await f.api("POST", `/api/houses/${FIXTURE.house}/secrets`, { name: "jar", from: { source: "vault", account: "acct-1" }, hosts: ["api.vault-fixture.com"], env: "JAR_TOKEN", header: "cookie" });
     expect([cookie!.status, JSON.stringify(cookie!.body)]).toEqual([400, expect.stringContaining("a secret whose value comes from a credential source goes in authorization or x-api-key only")]);
     await waitFor(() => file(GH)?.startsWith("vault-token-acct-1-") === true, 10_000);
     const first = file(GH)!;
@@ -120,7 +127,7 @@ test("the daemon: the sources' files follow the gateway from the moment it appli
   const daemon = await f.start({ plugins: { bundled: [vaultBundled(service)] } });
   const dir = f.paths.gatewaySecretsDir;
   const file = (name: string) => (existsSync(join(dir, name)) ? readFileSync(join(dir, name), "utf8") : undefined);
-  const secret = (name: string) => f.api("POST", `/api/houses/${FIXTURE.house}/secrets`, { name, value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"], env: `${name.toUpperCase()}_TOKEN` });
+  const secret = (name: string) => f.api("POST", `/api/houses/${FIXTURE.house}/secrets`, { name, from: { source: "vault", account: "acct-1" }, hosts: ["api.vault-fixture.com"], env: `${name.toUpperCase()}_TOKEN` });
   const gateway = f.gateway;
   const reconcile = gateway.reconcile.bind(gateway);
   try {
@@ -166,7 +173,7 @@ test("the daemon: a bot's words that echo a source's value are masked in its eve
   const dir = f.paths.gatewaySecretsDir;
   const file = (name: string) => (existsSync(join(dir, name)) ? readFileSync(join(dir, name), "utf8") : undefined);
   try {
-    expect((await f.api("POST", `/api/houses/${FIXTURE.house}/secrets`, { name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"], env: "GH_TOKEN" }))!.status).toBe(201);
+    expect((await f.api("POST", `/api/houses/${FIXTURE.house}/secrets`, { name: "gh", from: { source: "vault", account: "acct-1" }, hosts: ["api.vault-fixture.com"], env: "GH_TOKEN" }))!.status).toBe(201);
     await waitFor(() => file(GH)?.startsWith("vault-token-acct-1-") === true, 10_000);
     const value = file(GH)!;
     const secret = readFileSync(join(dir, "household-agent-api"), "utf8");

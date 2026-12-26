@@ -91,6 +91,8 @@ button.tab:disabled { padding: 0; background: none; border: 0; border-bottom: 2p
   font: 400 var(--control-font)/1.25 var(--font-sans); outline: none; appearance: none;
 }
 textarea.control { height: auto; min-height: 12em; padding-block: var(--space-3); resize: vertical; }
+/* A write-only text of several lines (a private key): drawn as dots where the browser can, never echoed back. */
+textarea.control.masked { -webkit-text-security: disc; }
 .control.mono { font: 400 var(--control-font-mono)/1.25 var(--font-mono); }
 .control::placeholder { color: var(--faint); opacity: 1; }
 .control:focus { border-color: var(--muted); box-shadow: 0 0 0 3px var(--ring); }

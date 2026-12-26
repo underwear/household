@@ -1,0 +1,162 @@
+import { useState } from "react";
+import { ArrowRightLeft, ChevronRight, TriangleAlert } from "lucide-react";
+import { api, type AllowView, type SecretSourceView, type SourceSummary } from "../api";
+import { DEFAULT_SECRET_HEADER, envProblem, secretPlaceholder } from "../../src/core/secrets";
+import { Dialog } from "./dialog";
+import { FlowField, initialFields } from "./connect-flow";
+import { ChoiceList, TextField } from "./fields";
+import { Cell, FormGrid, List, ListRow, Section } from "./layout";
+import { blockedHosts } from "./secrets";
+
+/*
+ * Secrets whose value a plugin's credential source gives (a GitHub App's installation tokens, p4-design.md §5.3): added
+ * from one of the workspace's accounts of that source, or from a new one added by the source's own form; the accounts
+ * listed with the secrets that use them, removed with what their plugin keeps for them (a private key). A secret field of
+ * a form is write-only: sent once, never shown again. Nothing here is a source's own UI: its form's fields are its own.
+ */
+
+/** "From GitHub App · acme (installation 7)", or why it gets no value now: a source's secret as its row says it. */
+export function SourceLine({ source }: { source: SecretSourceView }) {
+  return (
+    <>
+      <span className="muted ellipsis" title={`${source.label}, account ${source.account}`}>From {source.label} · {source.accountLabel ?? source.account}</span>
+      {(source.unavailable || source.trouble) && (
+        <span className="hint danger secret-blocked">
+          <TriangleAlert size={13} strokeWidth={2} aria-hidden />
+          {source.unavailable ?? source.trouble}
+        </span>
+      )}
+    </>
+  );
+}
+
+const NEW = "";
+const hostsOf = (text: string) => text.split(/[\s,]+/).map((host) => host.trim()).filter(Boolean);
+
+/**
+ * A secret from source `source`: which account (one the workspace has, or a new one by the source's form), then the
+ * secret's name, variable, hosts (the source's unless fewer), note and header. A new account is added first; if the
+ * secret then can't be saved, the account stays chosen.
+ */
+export function SourceSecretDialog({ house, source, allow, taken = [], noteMax, reservedEnv = [], onClose, saved }: {
+  house: string;
+  source: SourceSummary;
+  allow?: AllowView[];
+  taken?: string[];
+  noteMax?: number;
+  reservedEnv?: readonly string[];
+  onClose: () => void;
+  /** After it is saved: the list is read again, and the owner told. */
+  saved: (name: string, warning?: string) => Promise<void>;
+}) {
+  const form = source.flows[0];
+  const [account, setAccount] = useState(source.accounts[0]?.id ?? NEW);
+  const [fields, setFields] = useState<Record<string, unknown>>(() => initialFields(form?.fields ?? []));
+  const [name, setName] = useState("");
+  const [env, setEnv] = useState("");
+  const [hosts, setHosts] = useState(source.hosts.join(", "));
+  const [header, setHeader] = useState(DEFAULT_SECRET_HEADER);
+  const [note, setNote] = useState("");
+  const envError = env && envProblem(env.trim(), reservedEnv);
+  const nameError = taken.includes(name.trim()) ? `${name.trim()} already exists in ${house}.` : undefined;
+  const hostList = hostsOf(hosts);
+  const outside = hostList.filter((host) => !source.hosts.includes(host));
+  const blocked = allow ? blockedHosts(hostList, allow) : [];
+  if (source.unavailable) return <Dialog onClose={onClose} spec={{ title: `Add from ${source.label}`, body: `${source.label} can't be used now: ${source.unavailable}.`, confirmLabel: "Close", onConfirm: async () => onClose() }} />;
+  return (
+    <Dialog
+      onClose={onClose}
+      spec={{
+        title: `Add from ${source.label}`,
+        wide: true,
+        step: account === NEW ? "source-new-account" : "source-account",
+        confirmLabel: account === NEW ? "Add account and secret" : "Add secret",
+        busyLabel: "Working…",
+        onConfirm: async () => {
+          if (!name.trim()) throw new Error("Name the secret.");
+          if (nameError) throw new Error(nameError);
+          if (!env.trim()) throw new Error("Name its variable.");
+          if (envError) throw new Error(`Variable: ${envError}`);
+          let chosen = account;
+          if (chosen === NEW) {
+            if (!form) throw new Error(`${source.label}'s accounts can't be added here.`);
+            const given = Object.fromEntries(Object.entries(fields).filter(([key, value]) => form.fields.some((field) => field.key === key) && value !== ""));
+            const made = await api.addSourceAccount(house, source.id, given);
+            chosen = made.account;
+            setAccount(made.account);
+            // The key is not kept here once it is sent: a retry of the secret alone never sends it again.
+            setFields(initialFields(form.fields));
+          }
+          const written = await api.addSecret(house, name.trim(), { from: { source: source.id, account: chosen }, hosts: hostList, env: env.trim(), header: header.trim() || null, note: note.trim() || null });
+          await saved(name.trim(), written.paused);
+          onClose();
+          return "stay";
+        },
+        children: (
+          <>
+            <ChoiceList
+              label="Account"
+              value={account}
+              onChange={setAccount}
+              options={[
+                ...source.accounts.map((each) => ({ value: each.id, label: each.account, description: each.trouble ?? (each.secrets.length ? `Used by ${each.secrets.join(", ")}` : undefined) })),
+                ...(form ? [{ value: NEW, label: form.label, description: "Its key stays on this computer and is never shown again." }] : []),
+              ]}
+            />
+            {account === NEW && form?.fields.map((field) => <FlowField key={field.key} field={field} value={fields[field.key]} onChange={(value) => setFields({ ...fields, [field.key]: value })} />)}
+            <FormGrid>
+              <TextField label="Name" mono value={name} onChange={setName} placeholder="github" error={nameError} />
+              <TextField label="Variable" mono value={env} onChange={setEnv} placeholder="GITHUB_TOKEN" error={envError || undefined} hint="Where bots find it." />
+            </FormGrid>
+            <TextField label="Hosts" mono value={hosts} onChange={setHosts} hint={`Exact hosts, comma-separated: ${source.label} gives values for ${source.hosts.join(", ")}.`}
+              warning={outside.length > 0 ? <>{source.label} gives no values for {outside.join(", ")}: requests there that carry it are refused.</> : blocked.length > 0 && <>Not allowed in Network: {blocked.join(", ")}.</>} />
+            <TextField label="Note" hint="Only you see this." value={note} onChange={setNote} maxLength={noteMax} />
+            <details className="field-help disclosure">
+              <summary>
+                <ChevronRight size={14} aria-hidden className="field-help-chevron" />
+                Advanced
+              </summary>
+              <TextField label="Header" mono value={header} onChange={setHeader} hint="authorization or x-api-key: a value from a source goes in no other header." />
+            </details>
+            <p className="check-note info">
+              <ArrowRightLeft size={14} strokeWidth={2} aria-hidden />
+              <span>
+                Bots get {env.trim() ? <code>{env.trim()}={secretPlaceholder(name.trim() || "name")}</code> : "a placeholder in its variable"}. {source.label} gives a short-lived token, renewed before it runs out; the gateway puts it in on the way out. A token you saved yourself as a secret is unaffected.
+              </span>
+            </p>
+          </>
+        ),
+      }}
+    />
+  );
+}
+
+/** The workspace's accounts of each source, with the secrets that use them; one removed with what its plugin keeps for it. */
+export function SourceAccountsSection({ sources, onRemove }: { sources: SourceSummary[]; onRemove: (source: SourceSummary, account: string, label: string) => void }) {
+  const listed = sources.filter((source) => source.accounts.length > 0);
+  if (!listed.length) return null;
+  return (
+    <>
+      {listed.map((source) => (
+        <Section key={source.id} title={`${source.label} accounts`} hint={`Secrets from ${source.label} name one of these. Removing one deletes what Household keeps for it (its private key) at once.`}>
+          <List columns="minmax(0, 1.4fr) minmax(0, 1fr) auto">
+            {source.accounts.map((account) => (
+              <ListRow key={account.id} actions={<button type="button" className="text-btn plain text-link danger" disabled={account.secrets.length > 0} title={account.secrets.length ? `Used by ${account.secrets.join(", ")}: remove those secrets first` : undefined} onClick={() => onRemove(source, account.id, account.account)}>Remove</button>}>
+                <Cell lines>
+                  <span className="strong ellipsis">{account.account}</span>
+                  <span className="faint mono">{account.id}</span>
+                  {account.trouble && (
+                    <span className="hint danger secret-blocked"><TriangleAlert size={13} strokeWidth={2} aria-hidden />{account.trouble}</span>
+                  )}
+                </Cell>
+                <Cell label="Secrets" lines>
+                  <span className="ellipsis">{account.secrets.join(", ") || "None"}</span>
+                </Cell>
+              </ListRow>
+            ))}
+          </List>
+        </Section>
+      ))}
+    </>
+  );
+}
