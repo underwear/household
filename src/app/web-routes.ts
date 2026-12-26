@@ -142,6 +142,12 @@ export interface WebRoutesDeps {
   houseInboxes?: HouseInboxes;
   /** Inboxes' owner destinations: classified as an inbox is saved, forgotten as it is removed (p5-design.md §3.6). */
   inboxDestinations?: InboxDestinations;
+  /**
+   * A workspace's inboxes were written (`household`, as written): what holds before the running config takes it, at
+   * once, whichever write it was. An inbox written paused is neither checked nor delivered from now, and the events
+   * already queued for bots that the written config no longer gives them are withdrawn; one written enabled is let go.
+   */
+  inboxesWritten?(house: string, household: Household): void;
   monitoring?: Pick<Monitoring, "history"> & Partial<Pick<Monitoring, "latest">>;
   /** Which boot a pet's VM is in now, as the host records it (`PetPlane.bootOf`); null, or none given, when not known. */
   currentBoot?(house: string, pet: string): Promise<string | null>;
@@ -1387,6 +1393,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
         // (a duplicate or a refused write keeps the record as it was). The answer shows how it is reached.
         const staged = await deps.inboxDestinations?.stage(house!, inbox);
         const household = await config.putInbox(house!, inbox, true);
+        deps.inboxesWritten?.(house!, household);
         const kept = staged?.commit();
         return withDestination(await written(household, house!, `added inbox ${inbox.name}`, 201), staged, kept);
       });
@@ -1412,6 +1419,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           deps.houseInboxes!.assertChange(house!, parsed.data);
           return parsed.data;
         } });
+        deps.inboxesWritten?.(house!, household);
         // Written: its class kept now, never for an edit refused under the lock (a pending event, a bad channel).
         const kept = staged?.commit();
         return withDestination(await written(household, house!, `updated inbox ${name}`), staged, kept);
@@ -1433,7 +1441,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           return { ...current, enabled };
         } });
         // Written: a pause holds from now, before the running config shows it (its reload may wait behind another).
-        deps.houseInboxes!.pauseNow(house!, name!, !enabled);
+        deps.inboxesWritten?.(house!, household);
         const kept = staged?.commit();
         return withDestination(await written(household, house!, `${enabled ? "resumed" : "paused"} inbox ${name}`), staged, kept);
       });
@@ -1441,13 +1449,18 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["PUT", at("/inboxes/([^/]+)/subscribers/([^/]+)"), async ({ request, params: [house, name, pet] }) => {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
       const subscriber = await bodyOf(request, inboxSubscriberSchema);
-      return deps.houseInboxes.edit(house!, name!, async () =>
-        written(await config.setInboxSubscriber(house!, name!, pet!, subscriber), house!, `${subscriber.subscribed ? "subscribed" : "unsubscribed"} ${pet} ${subscriber.subscribed ? "to" : "from"} inbox ${name}`));
+      return deps.houseInboxes.edit(house!, name!, async () => {
+        const household = await config.setInboxSubscriber(house!, name!, pet!, subscriber);
+        deps.inboxesWritten?.(house!, household);
+        return written(household, house!, `${subscriber.subscribed ? "subscribed" : "unsubscribed"} ${pet} ${subscriber.subscribed ? "to" : "from"} inbox ${name}`);
+      });
     }],
     ["DELETE", at("/inboxes/([^/]+)"), async ({ params: [house, name] }) => {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
       return deps.houseInboxes.edit(house!, name!, async () => {
-        const answer = await written(await config.removeInbox(house!, name!), house!, `removed inbox ${name}`);
+        const household = await config.removeInbox(house!, name!);
+        deps.inboxesWritten?.(house!, household);
+        const answer = await written(household, house!, `removed inbox ${name}`);
         deps.inboxDestinations?.forget(house!, name!);
         return answer;
       }, true);

@@ -2230,3 +2230,49 @@ test("a pause acknowledged while its reload waits behind another holds at once: 
     release();
   } finally { source.stop(true); }
 });
+
+test("one rule for an inbox's hold, whichever write sets enabled; a pause withdraws its queued events at once (P5.5 re-check 2)", async () => {
+  const { inboxStillFor } = await import("../../src/core/house-inboxes");
+  let requests = 0;
+  const source = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => { requests++; return Response.json({ version: 1, items: [] }); } });
+  // A bot's queue as Delivery holds it: an event of this inbox, and a chat message; withdrawn by the written config.
+  let queue = [{ origin: "inbox", ref: "house-inbox:feed:e1:sibling" }, { origin: "chat", ref: "chat-1" }];
+  let s!: ReturnType<typeof setup>;
+  try {
+    s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({
+      applyWaitMs: 50,
+      inboxesWritten: (house, household) => {
+        const written = household.houses.find((each) => each.name === house)!;
+        s.houseInboxes.written(written);
+        queue = queue.filter((message) => message.origin !== "inbox" || inboxStillFor(written, "sibling", message.ref));
+      },
+    }));
+    await s.signIn();
+    const path = "/api/houses/work/inboxes";
+    expect((await s.call("PUT", "/api/houses/work/features", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } })).status).toBe(200);
+    const body = { name: "feed", title: "Feed", channel: "100200300", pets: ["sibling"], source: { kind: "http", url: `http://127.0.0.1:${source.port}/events` } };
+    expect((await s.call("POST", path, body)).status).toBe(201);
+    s.houseInboxes.setHouses((await s.store.load()).houses);
+    let release!: () => void;
+    s.holdApply(new Promise<void>((resolve) => { release = resolve; }));
+    // A pause behind a held reload: its queued event withdrawn at once, the chat message kept.
+    expect((await s.call("PUT", `${path}/feed/enabled`, { enabled: false })).status).toBe(200);
+    expect(queue).toEqual([{ origin: "chat", ref: "chat-1" }]);
+    // Then a full edit enabling it, before any reload took the pause: let go; once applied, it runs.
+    const shown = (await (await s.call("GET", path)).json())[0].inbox;
+    expect((await s.call("PUT", `${path}/feed`, { ...shown, enabled: true })).status).toBe(200);
+    release();
+    await waitFor(() => s.applied.length >= 4);
+    s.houseInboxes.setHouses((await s.store.load()).houses);
+    expect((await s.call("POST", `${path}/feed/poll`)).status).toBe(200);
+    expect(requests).toBe(1);
+    // A full edit pausing it, behind a held reload: no tick starts a check while it applies.
+    s.holdApply(new Promise<void>((resolve) => { release = resolve; }));
+    expect((await s.call("PUT", `${path}/feed`, { ...shown, enabled: false })).status).toBe(200);
+    s.houseInboxes.tick();
+    await Bun.sleep(50);
+    expect((await s.call("POST", `${path}/feed/poll`)).status).toBe(400);
+    expect(requests).toBe(1);
+    release();
+  } finally { source.stop(true); }
+});

@@ -123,6 +123,13 @@ export class HouseInboxes {
    * The owner paused (`paused`) or resumed an inbox, as written: a pause holds at once, whatever the running config
    * still says, and anything checking it now is stopped; a resume lets the running config decide again.
    */
+  /** Every inbox of workspace `house` as written: each held or let go by its `enabled` (`pauseNow`). */
+  written(house: { name: string; inboxes?: readonly HouseInbox[] }): void {
+    const named = new Set((house.inboxes ?? []).map((inbox) => inbox.name));
+    for (const inbox of house.inboxes ?? []) this.pauseNow(house.name, inbox.name, !inbox.enabled);
+    // One removed: nothing of it holds here any more (the running config lets it go at its reload).
+    for (const key of [...this.pausing]) if (key.startsWith(stateKey(house.name, "")) && !named.has(key.slice(stateKey(house.name, "").length))) this.pausing.delete(key);
+  }
   pauseNow(house: string, name: string, paused: boolean): void {
     const key = stateKey(house, name);
     if (!paused) { this.pausing.delete(key); return; }

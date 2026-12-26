@@ -3037,6 +3037,14 @@ export async function startDaemon(deps: DaemonDeps) {
         crons,
         houseInboxes,
         inboxDestinations,
+        // An inbox write holds at once (p5-design.md §3.4, as reload would apply it): paused ones neither checked nor
+        // delivered, and the queued events the written config no longer gives a bot withdrawn.
+        inboxesWritten: (house, household) => {
+          const written = household.houses.find((each) => each.name === house);
+          if (!written) return;
+          houseInboxes.written(written);
+          withdrawInboxEvents([written]);
+        },
         instructions: adminHomes.instructions,
         // Its writes under each workspace's skills lock, which a backup's copy of them takes.
         skills: new HouseSkills(houseSkillsRoot(paths.stateDir), (house, work) => skillLocks.run(house, SKILLS_LOCK, work)),
