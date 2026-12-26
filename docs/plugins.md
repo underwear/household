@@ -217,6 +217,9 @@ still change them: nothing about them is judged until the plugin is on again (a 
 Keys of its providers stay listed. Turning it on again starts its bots on their VMs, and what waited for them is
 delivered.
 
+A harness plugin that fails is a different thing from one you turn off: only your own turning off stops its bots. See
+[When a plugin goes wrong](#when-a-plugin-goes-wrong).
+
 Work a plugin was already doing when you turned it off gets a few seconds to finish, so that what it was in the middle
 of (renewing an account's sign-in, say) is not lost halfway; nothing new starts. Code of it still running after that
 gets nothing from Household, and waits a second each time it asks. A plugin that keeps data in Household's records may
@@ -279,6 +282,21 @@ in the plugin's tables, and a new bot of the same name may see it once the plugi
 - **A plugin whose code throws where nothing catches it** is marked failed and stops running until Household starts
   again; Household goes on. It stays turned on in household.yaml, so the next start tries it again: one error is no
   reason to keep it off for good. If it keeps Household from running, the breaker below keeps it off.
+- **A harness plugin whose code throws where nothing catches it** is not turned off for it: what its code reads comes
+  from inside bots' VMs, so a bot could provoke such an error, and one error must not stop every bot on it. It is shown
+  as working with errors (`house plugin ls` says which), and its bots go on working as usual.
+- **After five such errors within ten minutes, a harness plugin is not working**, and its bots are kept exactly as they
+  are: a running VM goes on running and is neither restarted nor stopped, a stopped one stays stopped, and nothing
+  more is typed into them. Messages to them wait in their queues, and each bot's chat says once that it isn't answering
+  and why. A change you make to such a bot waits until its harness works again, except what stops it anyway: turning
+  it off, deleting it, or pausing its workspace. `house plugin enable <id>` (or the toggle in the admin) tries the
+  plugin again, as a restart of Household does. Once it works, its bots are picked up as they run; before anything that
+  waited is typed into one, Household looks at it: a dialog on its screen is for you to answer first, and a bot at work
+  finishes its turn first, so nothing is typed into the middle of something else.
+- **A harness that doesn't answer** (a message it was given, a stop) is not waited for forever: once it has been
+  quiet for a while with nothing of its own running in the VM, Household gives up on it, the plugin is shown as working
+  with errors, and that bot's queue goes on. Whatever happens, a message that may already be in the bot's input is never
+  typed again: it is marked as not delivered and you are told, and `house bot attach` shows what is there.
 - **A plugin whose timer throws** (one it set through Household) has the error logged, with a ref, and goes on
   running. After three such errors within ten minutes it is shown as not working fully.
 - **A plugin that keeps Household from starting** is caught by a breaker: after Household stopped twice while starting

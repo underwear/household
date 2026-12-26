@@ -83,7 +83,7 @@ export function BotsPage({ house, save, agents, keys = [], capacity }: SectionPr
                   </span>
                   <BotResourceSummary pet={pet} sample={samples[pet.name]} />
                   {pet.problem && <span className="error">{pet.problem}</span>}
-                  {availabilityText(pet) && <span className={pet.availability?.state === "unavailable" ? "error" : "caution"}>{availabilityText(pet)}</span>}
+                  {availabilityText(pet) && <span className={pet.availability?.state === "unavailable" || pet.availability?.state === "kept" ? "error" : "caution"}>{availabilityText(pet)}</span>}
                 </Link>
               </li>
             );

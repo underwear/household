@@ -177,6 +177,7 @@ test("a held workspace runs none of its agents: each is unavailable, needing its
     placed,
     unavailable: [{ house: "work", pet: "chair", state: { kind: "unavailable" as const, needs: "model" as const, reason: "unknown model" } }],
     onLast: [{ house: "work", pet: "sibling", state: { kind: "unavailable" as const, needs: "model" as const, reason: "typo" } }],
+    kept: [],
   };
   const held = withHeldWorkspaces(effective, new Map([["work", "an owner on telegram: wrong"]]));
   expect(held.placed).toEqual([{ house: "home", pet: "cat" }] as never[]);
@@ -204,4 +205,41 @@ test("a key of a provider no harness takes: its bots are unavailable, needing a 
   // A key of a provider a harness takes, but not this bot's, is said as before.
   expect(placeEffective(agents, household({ ...good, key: "openai" })).unavailable[0]!.state.reason).toBe("key 'openai' is of a provider no harness of this Household takes");
   expect(placeEffective(knownAgents(), household({ name: "x", key: "openai" })).unavailable[0]!.state.reason).toBe("key 'openai' is an openai key, and claude-code-tmux takes anthropic keys");
+});
+
+describe("kept as it is (p6-design.md §2.10)", () => {
+  // A harness of a plugin that failed: installed, not on, failed (its breaker tripped).
+  const failed: Agents = Object.assign(new Map([[fake.name, fake]]), {
+    installed: () => [{ name: "plug", plugin: "plug", pluginLabel: "Plug", on: false, failed: true, problem: "5 errors nothing handled came from its code", providers: ["anthropic"], reservedEnv: [] }],
+  });
+  const onPlug: Pet = { name: "plugged", agent: "plug", key: "claude", model: "anything" };
+
+  test("a bot whose harness's plugin failed is kept: neither placed nor unavailable, nothing of it judged; the bots on other harnesses, its helpers on them too, run on", () => {
+    const helper: Pet = { ...good, name: "helper", sideworker: { parent: "plugged", cwd: "/home/agent" } } as Pet;
+    const effective = placeEffective(failed, household(good, onPlug, helper));
+    expect(effective.placed.map(({ pet }) => pet)).toEqual(["good", "helper"]);
+    expect(effective.unavailable).toEqual([]);
+    expect(effective.kept).toEqual([{ house: "work", pet: "plugged", label: "Plug", state: { kind: "kept", reason: "its harness, Plug, is not working (5 errors nothing handled came from its code)" } }]);
+    // Turned off instead: unavailable, needing the plugin (its VM stopped), as before.
+    const off: Agents = Object.assign(new Map([[fake.name, fake]]), { installed: () => [{ name: "plug", plugin: "plug", pluginLabel: "Plug", on: false, providers: ["anthropic"], reservedEnv: [] }] });
+    const unplaced = placeEffective(off, household(good, onPlug));
+    expect(unplaced.kept).toEqual([]);
+    expect(unplaced.unavailable.map(({ pet, state }) => `${pet}: ${state.needs}`)).toEqual(["plugged: plugin"]);
+  });
+
+  test("a bot its harness's own judging threw on is kept, never unavailable; one it judges is placed", () => {
+    let throws = 0;
+    const judging: AgentAdapter = { ...fake, name: "judging", label: "Judging", models: ["small"], acceptsModel: (id) => { if (id === "odd") { throws++; return false; } return false; }, judgeFailures: () => throws };
+    const agents: Agents = new Map([[judging.name, judging]]);
+    const effective = placeEffective(agents, household({ ...good, agent: "judging" }, { ...good, name: "odd", agent: "judging", model: "odd" }, { ...good, name: "typo", agent: "judging", model: "typo" }));
+    expect(effective.placed.map(({ pet }) => pet)).toEqual(["good"]);
+    expect(effective.kept.map(({ pet, state }) => `${pet}: ${state.reason}`)).toEqual(["odd: its harness, Judging, is not working (what it describes failed as it judged this bot's settings)"]);
+    expect(effective.unavailable.map(({ pet, state }) => `${pet}: ${state.needs}`)).toEqual(["typo: model"]);
+  });
+
+  test("a kept bot of a paused workspace is unavailable for its workspace, as its other bots are", () => {
+    const held = withHeldWorkspaces(placeEffective(failed, household(good, onPlug)), new Map([["work", "an owner on telegram: wrong"]]));
+    expect(held.kept).toEqual([]);
+    expect(held.unavailable.map(({ pet, state }) => `${pet}: ${state.needs}`).sort()).toEqual(["good: workspace", "plugged: workspace"]);
+  });
 });

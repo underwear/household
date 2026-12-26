@@ -137,7 +137,10 @@ export function composeHarness(described: DescribedHarness, driver: HarnessDrive
   const answer = async <T>(fn: () => Promise<unknown>, shape: (value: unknown) => T): Promise<T | undefined> => {
     try { return shape(await fn()); } catch { return undefined; }
   };
-  const acceptsModel = (id: string) => described.models.includes(id) || quietly(() => described.acceptsModel?.(id) === true, false);
+  // What it described, judging a bot's settings: a throw is counted (placement keeps that bot as it is) and is no.
+  let judgeFailures = 0;
+  const judging = <T>(fn: () => T, fallback: T): T => { try { return fn(); } catch { judgeFailures++; return fallback; } };
+  const acceptsModel = (id: string) => described.models.includes(id) || judging(() => described.acceptsModel?.(id) === true, false);
   const kinds = described.keys.map((kind) => `${kind.kind} (${kind.match.prefix}…)`);
   const rules = { coreNames: CORE_LAUNCH_NAMES, keyNames: declared.keyNames };
   const files = described.files;
@@ -161,7 +164,8 @@ export function composeHarness(described: DescribedHarness, driver: HarnessDrive
     defaultModel: described.defaultModel,
     acceptsModel,
     ...(described.modelOptions ? { modelOptions: (model: string) => quietly(() => modelsOf([described.modelOptions!(model)], () => true)?.[0], undefined) ?? { id: model, label: model } } : {}),
-    ...(described.acceptsReasoningEffort ? { acceptsReasoningEffort: (model: string, effort: string) => quietly(() => described.acceptsReasoningEffort!(model, effort) === true, false) } : {}),
+    ...(described.acceptsReasoningEffort ? { acceptsReasoningEffort: (model: string, effort: string) => judging(() => described.acceptsReasoningEffort!(model, effort) === true, false) } : {}),
+    judgeFailures: () => judgeFailures,
     ...(described.modes === undefined ? {} : { modes: described.modes }),
     ...(described.settings === undefined ? {} : { settings: described.settings }),
     ...(described.allowance ? { allowance: { target: harnessTarget(described.allowance.target), read: (headers: Headers) => quietly(() => allowanceOf(described.allowance!.read(Object.fromEntries(headers.entries()))), undefined) } } : {}),

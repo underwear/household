@@ -76,9 +76,9 @@ test("an agent that may not run now (a backup's freeze, a paused workspace, held
 });
 
 test("whether it may be started: placed and active, and nothing holds, pauses, freezes or restarts it", () => {
-  const free: RecoverFacts = { placed: true, held: false, workspacePaused: false, backup: false, restarting: false, workerBusy: false, active: true, storageMoved: false };
+  const free: RecoverFacts = { placed: true, held: false, workspacePaused: false, backup: false, restarting: false, workerBusy: false, active: true, storageMoved: false, harnessActive: true };
   expect(harnessMayRecover(free)).toBe(true);
-  for (const [fact, blocks] of [["placed", false], ["active", false], ["held", true], ["workspacePaused", true], ["backup", true], ["restarting", true], ["workerBusy", true], ["storageMoved", true]] as const) {
+  for (const [fact, blocks] of [["placed", false], ["active", false], ["harnessActive", false], ["held", true], ["workspacePaused", true], ["backup", true], ["restarting", true], ["workerBusy", true], ["storageMoved", true]] as const) {
     expect(harnessMayRecover({ ...free, [fact]: blocks })).toBe(false);
   }
 });

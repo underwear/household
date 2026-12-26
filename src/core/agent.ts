@@ -317,6 +317,12 @@ export interface AgentAdapter {
    * run's is another driver (`sameDriver`). Absent for core's own.
    */
   readonly generation?: number;
+  /**
+   * A plugin's harness: how many times what it described threw as it judged a bot's settings (`acceptsModel`,
+   * `acceptsReasoningEffort`), so far. Placement reads it around its own judging: a bot judged so is kept as it is
+   * (p6-design.md §2.2), never unavailable for it. Absent for core's own.
+   */
+  judgeFailures?(): number;
   /** What it is in a line, beside its name where a harness is chosen: whose agent, the keys it runs on. */
   readonly description?: string;
   /** The providers setup offers for it, each with its keys pasted in (`core/onboarding.ts`); absent: setup offers none. */
