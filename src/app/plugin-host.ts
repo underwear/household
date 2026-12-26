@@ -668,6 +668,12 @@ export interface PluginHostDeps {
     register(plugin: string): void | Promise<void>;
     ended(plugin: string, how: "off" | "failed" | "stop"): void;
   };
+  /**
+   * Holds of the message origins plugins own (`LegacyGrant.origins`, p5-design.md §3.4): `hold` as the plugin that owns
+   * one is turned off or fails (disable step 2), and at the start for every one (`holdOwnedOrigins`); `release` once it
+   * is on (after its drain, before it registers). Idempotent both. None: nothing is held.
+   */
+  holds?: { hold(origin: string): void; release(origin: string): void };
 }
 
 /**
@@ -1126,6 +1132,8 @@ export class PluginHost {
   private fail(entry: Entry, reason: string): void {
     // What waits on its connector kinds learns it failed (before its executors are let go); its sources' values go.
     if (entry.activation?.gen.alive) { this.sourcesEnded(entry, "failed"); this.connectorsEnded(entry, "failed"); }
+    // Its messages wait, held, until it is on again (a failure is never the owner's decision about them).
+    this.markOrigins(entry, "hold");
     entry.activation?.gen.endAndRelease();
     entry.describeGen?.end();
     entry.state = "failed";
@@ -1270,6 +1278,20 @@ export class PluginHost {
   originsOf(id: string): readonly string[] {
     const entry = this.entries.get(id);
     return (entry && this.registryOf(entry)?.origins) ?? [];
+  }
+
+  /**
+   * The start, before `activateAll` (p5-design.md §3.4 Holds, step 8): every origin Household's registry gives a plugin
+   * is held, before any mailbox exists. Each is released as its plugin is turned on; one whose plugin stays off, fails,
+   * is kept off by the breaker or is not there at all stays held, and every mailbox starts masked.
+   */
+  holdOwnedOrigins(): void {
+    for (const grant of Object.values(this.deps.legacy ?? {})) for (const origin of grant.origins ?? []) this.deps.holds?.hold(origin);
+  }
+
+  /** The origins `entry` owns are held (it is turned off or failed) or released (it is on): what is of them waits, or goes. */
+  private markOrigins(entry: Entry, how: "hold" | "release"): void {
+    for (const origin of this.registryOf(entry)?.origins ?? []) this.deps.holds?.[how](origin);
   }
 
   /**
@@ -1912,6 +1934,7 @@ export class PluginHost {
       if (entry.described?.connectors?.length) { this.failRun(entry, "it describes connectors but exports no activate"); return; }
       if (entry.described?.harnesses?.length) { this.failRun(entry, "it describes harnesses but exports no activate"); return; }
       if (entry.described?.credentialSources?.length) { this.failRun(entry, "it describes credential sources but exports no activate"); return; }
+      this.markOrigins(entry, "release");
       this.registered(entry.id);
       return;
     }
@@ -1987,6 +2010,8 @@ export class PluginHost {
     delete entry.drainFailed;
     delete entry.drainFailing;
     delete entry.strays;
+    // On now, its drain done: the messages of its origins held meanwhile go (inbox events as one digest), before it registers.
+    this.markOrigins(entry, "release");
     this.registered(entry.id);
     this.deps.log.info(`plugin ${entry.label} (${entry.id} ${entry.manifest!.version}) is on`);
     if (activation.connectorsRegistered) { try { this.deps.connectors?.active?.(entry.id); } catch { /* what waits is carried over at its next activation */ } }
@@ -3608,6 +3633,8 @@ export class PluginHost {
     if (activation) { activation.gen.drainUntil = until; activation.gen.exempt = how === "off"; }
     activation?.gen.endDraining(endedAt);
     own.describeGen?.endDraining(endedAt);
+    // Step 2: the messages of the origins it owns are held from now on, kept queued and stored (never withdrawn).
+    this.markOrigins(own, "hold");
     if (hadActivation && how !== "failed") {
       // Draining: until every call that holds it open has settled (a request to its own server does not), or the deadline.
       const draining = (gen: Generation | undefined) => [...(gen?.records ?? [])].some((record) => record.drains && !record.settled);

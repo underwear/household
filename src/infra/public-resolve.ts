@@ -1,7 +1,7 @@
 import { lookup } from "node:dns/promises";
 import { networkInterfaces } from "node:os";
 import { isIpLiteral } from "../core/network-policy";
-import { canonicalAddress, inSubnet, isLanAddress, isPublicAddress } from "../core/private-address";
+import { canonicalAddress, inSubnet, isCloudMetadataAddress, isLanAddress, isPublicAddress, parseIpv6 } from "../core/private-address";
 
 /** Every address a host name resolves to. */
 export type Resolve = (host: string) => Promise<string[]>;
@@ -23,6 +23,14 @@ export function ownAddresses(interfaces: ReturnType<typeof networkInterfaces> = 
   return Object.entries(interfaces).flatMap(([name, list]) => (list ?? []).flatMap(({ address, cidr }) => (cidr && VIRTUAL_INTERFACE.test(name) ? [address, cidr] : [address])));
 }
 
+/** The IPv4 address an IPv4-mapped one carries (`::ffff:172.17.0.2`, `::ffff:ac11:2`, in any spelling), else the address. */
+function unwrapV4(address: string): string {
+  const groups = parseIpv6(address);
+  if (!groups || !groups.slice(0, 5).every((group) => group === 0) || groups[5] !== 0xffff) return address;
+  const [g, h] = [groups[6]!, groups[7]!];
+  return [g >>> 8, g & 255, h >>> 8, h & 255].join(".");
+}
+
 /** A host screened: every address it resolves to (canonical) and the one to connect to; or why not. */
 export type Screened = { address: string; addresses: string[]; /** One of them that is on the local network, when `lan` let it through. */ lan?: string } | { private: string } | { failed: string };
 
@@ -32,7 +40,7 @@ export type Screened = { address: string; addresses: string[]; /** One of them t
  * address to connect to (an IPv4 one when there is one), which is the one checked: connecting by name would resolve
  * again, and DNS may answer otherwise the second time (rebinding). With `lan`, addresses on the local network pass
  * too (what an owner approves, the address shown to them): still never this machine's own, one of its VMs' or
- * containers' (a subnet in `own`), loopback or a reserved range.
+ * containers' (a subnet in `own`), a cloud metadata service, loopback or a reserved range.
  */
 export async function screenHost(host: string, resolve: Resolve, own: () => string[], timeoutMs = 10_000, lan = false): Promise<Screened> {
   let addresses: string[];
@@ -50,10 +58,12 @@ export async function screenHost(host: string, resolve: Resolve, own: () => stri
   }
   if (addresses.length === 0) return { failed: `cannot resolve ${host}: no address` };
   const owned = own();
-  const mine = new Set(owned.filter((entry) => !entry.includes("/")).map(canonicalAddress));
+  const mine = new Set(owned.filter((entry) => !entry.includes("/")).map((entry) => unwrapV4(canonicalAddress(entry))));
   const subnets = owned.filter((entry) => entry.includes("/"));
+  // This machine, one of its VMs or containers: in every spelling, IPv4-mapped ones too (`::ffff:ac11:2`).
+  const ours = (address: string) => [address, unwrapV4(address)].some((form) => mine.has(form) || subnets.some((subnet) => inSubnet(form, subnet)));
   const local = (address: string) => lan && isLanAddress(address);
-  const refused = addresses.find((address) => (!isPublicAddress(address) && !local(address)) || mine.has(address) || subnets.some((subnet) => inSubnet(address, subnet)));
+  const refused = addresses.find((address) => (!isPublicAddress(address) && !local(address)) || isCloudMetadataAddress(address) || ours(address));
   if (refused !== undefined) return { private: refused };
   const onLan = addresses.find(local);
   return { address: addresses.find((address) => !address.includes(":")) ?? addresses[0]!, addresses: [...new Set(addresses)], ...(onLan === undefined ? {} : { lan: onLan }) };

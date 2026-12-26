@@ -1317,6 +1317,8 @@ export async function startDaemon(deps: DaemonDeps) {
     }),
     // A plugin turned off or failed: its skills leave the folder VMs mount (disable step 5).
     skillsGone: (plugin) => guestSkills.removeOf(plugin),
+    // A plugin that owns a message origin turned off or failed: its messages are held in the mailboxes, kept (p5-design.md §3.4).
+    holds: { hold: (origin) => delivery.holdOrigin(origin), release: (origin) => delivery.releaseOrigin(origin) },
     // The harness names bots and agents run on (the config's, the live agent records'): each stays its provider's.
     keptHarnessNames: () => keptHarnessNames((appliedHousehold ?? lastRead ?? startRead)?.houses ?? [], records.agentRecords.list()),
     // The sign-ins a plugin harness may run on: core's sources, each with its keys' marker.
@@ -3231,6 +3233,9 @@ export async function startDaemon(deps: DaemonDeps) {
       await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
       plugins.parsed();
       settlePluginApprovals();
+      // The origins plugins own are held before any of them activates and before any mailbox exists (the first reload
+      // makes them): each plugin turned on releases its own, so the mailboxes start masked only for those still off.
+      plugins.holdOwnedOrigins();
       await plugins.activateAll();
       agentHandle = agentRoutes({
         delivery,
