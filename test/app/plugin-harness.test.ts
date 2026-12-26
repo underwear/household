@@ -290,6 +290,8 @@ test("a local plugin added in place of a bundled harness plugin (--override) run
   // Nor any host or reserved prefix the bundled one lacks: an approved override can't draw the keys there to a host of its own.
   const host2 = await harnessHost({}, { local: localEcho([{ ...declared, wire: ["api.echo-fixture.net", "elsewhere.example.com"] }], true), sections: { echo: { enabled: true } } });
   expect(host2.host.list()[0]).toMatchObject({ state: "failed", reason: "its harness echo-harness sends keys to elsewhere.example.com, which the plugin it replaces does not: a plugin added in place of Household's own may use only that one's hosts" });
+  const provider = await harnessHost({}, { local: localEcho([{ ...declared, providers: ["echo", "openai"] }], true), sections: { echo: { enabled: true } } });
+  expect(provider.host.list()[0]).toMatchObject({ state: "failed", reason: "its harness echo-harness takes openai keys, which the plugin it replaces does not: a plugin added in place of Household's own may take only that one's providers" });
   const prefix = await harnessHost({}, { local: localEcho([{ ...declared, reservedEnv: ["ECHO_", "GIT_"] }], true), sections: { echo: { enabled: true } } });
   expect(prefix.host.list()[0]).toMatchObject({ state: "failed", reason: "its harness echo-harness keeps the variable names GIT_… for itself, which the plugin it replaces does not: a plugin added in place of Household's own keeps only that one's" });
   const other = await harnessHost({}, { local: localEcho([{ ...declared, name: "other-harness" }], true), sections: { echo: { enabled: true } } });

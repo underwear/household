@@ -1197,10 +1197,12 @@ export class PluginHost {
     const theirs = bundled ? PluginHost.names(bundled).harnesses : [];
     const extra = own.find((name) => !theirs.includes(name));
     if (extra) return `the harness ${extra} is not one of the plugin it replaces: a plugin added in place of Household's own runs on that one's image, so only its harnesses`;
-    // Nor more than that one's hosts and reserved names: an override approved for its code must not draw the keys
+    // Nor more than that one's providers, hosts and reserved names: an override approved for its code must not draw the keys
     // already there to a host of its own, nor take variable names workspace secrets may hold now.
     for (const harness of manifest.provides.harnesses ?? []) {
       const original = bundled!.provides.harnesses!.find((each) => each.name === harness.name)!;
+      const provider = harness.providers.find((each) => !original.providers.includes(each));
+      if (provider) return `its harness ${harness.name} takes ${provider} keys, which the plugin it replaces does not: a plugin added in place of Household's own may take only that one's providers`;
       const host = harness.wire.find((each) => !original.wire.includes(each));
       if (host) return `its harness ${harness.name} sends keys to ${host}, which the plugin it replaces does not: a plugin added in place of Household's own may use only that one's hosts`;
       const prefix = (harness.reservedEnv ?? []).find((each) => !(original.reservedEnv ?? []).includes(each));
