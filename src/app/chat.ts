@@ -1477,8 +1477,14 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       if (!first) return;
       const what = more.length === 0 ? quote(first.text) : `${quote(first.text)} and ${more.length} more`;
       const text =
-        update.kind === "silent"
+        update.kind === "silent" && update.harness === "waiting"
+          ? `${what} waits: the bot's harness works again, but the bot hasn't been seen idle with no dialog on its screen since. ${this.terminalHint(house, pet, "`house bot attach`")}`
+          : update.kind === "silent" && update.harness === "answering"
+          ? `The bot's harness stopped working while it was answering ${what}; no reply has come since it works again. If none comes, write again.`
+          : update.kind === "silent"
           ? `Household restarted while answering ${what}; no reply has come since. If none comes, write again.`
+          : update.why === "interrupted" && update.harness
+          ? `The bot's harness stopped working while it was answering ${what}. No reply will come: write again.`
           : update.why === "interrupted"
           ? `Household restarted while answering ${what}. No reply will come: write again.`
           : `${what} not sent: the agent seems to be in a dialog. ${this.terminalHint(house, pet, "`house bot attach`")}`;

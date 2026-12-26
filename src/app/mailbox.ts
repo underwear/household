@@ -51,6 +51,8 @@ export class Mailbox {
    * decides): followed only once it does; an answer meanwhile answers them all the same.
    */
   resumedUndecided = false;
+  /** What `resumed` holds was taken up as its harness came back from not working (it was kept), not after a restart. */
+  resumedByHarness = false;
   /** When the resumed messages were taken up for good (the clock's time): how long their turn has gone on since. */
   resumedAt = 0;
   resumedEpoch = 0;
