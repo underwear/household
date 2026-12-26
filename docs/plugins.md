@@ -255,11 +255,11 @@ plugin for what its scripts do. What Household guards is around them:
   that plugin's own settings (a mail server, say), and Household checks each as it checks inboxes (reached as it was
   when you saved it, never Household's own ports, this computer's other addresses or bots' VMs), then hands the script
   the one address to connect to. The plugin is trusted to connect only there and to check the server's certificate by
-  its name; Household's own scripts do. A run naming another plugin's account or an inbox is refused before anything
-  starts.
+  its name. A run naming another plugin's account or an inbox is refused before anything starts.
 - Runs are bounded: a minute unless the plugin says (three at most), a few at once for each program and 16 on this
-  computer. Turning the plugin off, or it stopping working, lets what it is doing finish for a short while (up to half a
-  minute for a change you approved), then stops its scripts; Household stopping stops them too. What a script writes as
+  computer. A plugin that stops working has its scripts stopped at once. Turning it off, or Household stopping, lets
+  what it is doing finish for a short while (up to half a minute for a change you approved), then stops its scripts.
+  What a script writes as
   errors is never shown or logged: only its size is counted, next to how many runs went and were stopped, in the
   plugin's entry in the admin and in `house plugin ls`.
 - Without `python3` on this computer the plugin works on, marked as not working fully, and says why.

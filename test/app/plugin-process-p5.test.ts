@@ -467,7 +467,7 @@ describe("budgets: per program and 16 host-wide, waited for within the deadline"
     const busy = ctx.process!.run("driver", { stdin: {} });
     await waitFor(() => io.running() === 1);
     const began = Date.now();
-    expect(await reason(ctx.process!.run("driver", { stdin: "x".repeat(16 * 1024 * 1024 - 100), timeoutMs: 3000 }))).toBe("its stdin is larger than 16 MiB");
+    expect(await reason(ctx.process!.run("driver", { stdin: "x".repeat(16 * 1024 * 1024 - Buffer.byteLength('{"input":"","household":{"connect":[]}}') + 1), timeoutMs: 3000 }))).toBe("its stdin is larger than 16 MiB");
     expect(Date.now() - began).toBeLessThan(1000);
     io.release();
     await busy;

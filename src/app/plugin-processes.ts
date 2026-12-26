@@ -29,8 +29,7 @@ export const PROCESS_STDOUT_MAX_BYTES = 64 * 1024 * 1024;
 export const PROCESS_DESTINATIONS_MAX = 8;
 
 export const NO_PYTHON = "python3 is not installed on this computer";
-/** The most a run's input may be around its destinations' envelope (checked before it waits), and the words past it. */
-const ENVELOPE_BYTES = 16 * 1024;
+/** The words for a run's stdin past its cap. */
 const TOO_LARGE = `its stdin is larger than ${PROCESS_STDIN_MAX_BYTES / 1024 / 1024} MiB`;
 
 /** Where a run's destination may be connected to, as the script is told it. */
@@ -79,17 +78,27 @@ export class Slots {
   }
 }
 
-/** Resolves `work`, or undefined once `deadline` passes or `signal` aborts first (what `work` does then is left to it). */
-function within<T>(work: Promise<T>, deadline: number, signal: AbortSignal, now: () => number): Promise<T | undefined> {
-  if (signal.aborted || now() >= deadline) return Promise.resolve(undefined);
+/**
+ * What `work()` resolves, or undefined once `deadline` passes or `signal` aborts first. `work` is started only when
+ * neither has happened yet, given what is left of the deadline; once started, its failure is always handled (a lookup
+ * left behind at the deadline rejects into nothing).
+ */
+function within<T>(work: (leftMs: number) => Promise<T>, deadline: number, signal: AbortSignal, now: () => number): Promise<T | undefined> {
+  const left = deadline - now();
+  if (signal.aborted || left <= 0) return Promise.resolve(undefined);
+  let started: Promise<T>;
+  try { started = work(left); } catch (error) { return Promise.reject(error); }
   return new Promise((resolve, reject) => {
     const end = () => { clearTimeout(timer); signal.removeEventListener("abort", stop); };
     const stop = () => { end(); resolve(undefined); };
     const timer = setTimeout(stop, Math.max(0, deadline - now()));
     signal.addEventListener("abort", stop, { once: true });
-    work.then((value) => { end(); resolve(value); }, (error: unknown) => { end(); reject(error); });
+    started.then((value) => { end(); resolve(value); }, (error: unknown) => { end(); reject(error); });
   });
 }
+
+/** The bytes of a run's stdin around its input with `destinations` destinations, at least (each with the shortest entry). */
+const envelopeBytes = (destinations: number) => Buffer.byteLength(`{"input":,"household":${JSON.stringify({ connect: Array.from({ length: destinations }, () => ({ host: "", port: 1, address: "" })) })}}`);
 
 export interface PluginProcessesDeps {
   /** The runs' folder (`<stateDir>/plugins/.run/`). */
@@ -193,8 +202,6 @@ export class PluginProcesses {
     let input: string | undefined;
     try { input = JSON.stringify(options.stdin ?? null); } catch { input = undefined; }
     if (input === undefined) return refuse("its stdin must be a JSON value");
-    // Its size before it waits for anything: the envelope around it (its destinations) is at most a few KiB.
-    if (Buffer.byteLength(input) > PROCESS_STDIN_MAX_BYTES - ENVELOPE_BYTES) return refuse(TOO_LARGE);
     // Its destinations, each the plugin's own, before it waits for anything (n7, T28).
     const named = options.destinations ?? [];
     if (!Array.isArray(named) || named.length > PROCESS_DESTINATIONS_MAX) return refuse(`destinations must be a list of at most ${PROCESS_DESTINATIONS_MAX} ({ resource })`);
@@ -205,6 +212,9 @@ export class PluginProcesses {
       const refusal = call.owns(parsed);
       if (refusal !== undefined) return refuse(refusal);
     }
+    // Its size before it waits for anything: its input in the envelope its destinations make at the least (exact with
+    // none); the whole stdin is checked again once their addresses are known.
+    if (Buffer.byteLength(input) + envelopeBytes(resources.length) > PROCESS_STDIN_MAX_BYTES) return refuse(TOO_LARGE);
     const deadline = this.now() + timeoutMs;
     const signal = given ? AbortSignal.any([call.signal, given]) : call.signal;
     const id = call.id;
@@ -221,8 +231,8 @@ export class PluginProcesses {
         // left of its deadline and its signal: past them, it stops before the next lookup and frees its slots.
         const connect: Connect[] = [];
         for (const resource of resources as string[]) {
-          const left = deadline - this.now();
-          const screened = this.deps.screen ? await within(this.deps.screen(resource, left), deadline, signal, this.now) : { refused: `${resource}: no destination can be reached` };
+          const screen = this.deps.screen;
+          const screened = screen ? await within((left) => screen(resource, left), deadline, signal, this.now) : { refused: `${resource}: no destination can be reached` };
           if (!screened) return unstarted("its destinations' addresses were being checked");
           if ("refused" in screened) return refuse(screened.refused);
           connect.push({ host: screened.host, port: screened.port, address: screened.address });
