@@ -240,6 +240,28 @@ Only Household's built-in plugins may ask for this, and a local plugin that repl
 (and then only for what that built-in plugin asks for). Any other local plugin that asks for it is refused: "Household
 doesn't open this to other plugins yet".
 
+### A plugin that runs programs on this computer
+
+A plugin may run small programs of its own on this computer ("runs these programs as you, with your files: python3
+driver.py"): Python scripts it ships, which Household runs for it with this computer's `python3`. This is no sandbox: a
+script runs as Household runs, and could read what Household can. What Household guards is the rest:
+
+- Only the scripts the plugin lists, at most four, each in its own folder and at most 512 KiB; a plugin may hold no
+  other Python file and import none. They are part of what `house plugin add` checks, so a new version shows them changed.
+- Each run starts in an empty folder of its own, removed afterwards, with none of Household's environment: no secrets,
+  no settings, no proxy or certificate variables.
+- A script reaches only servers you typed into that plugin's own settings (a mail server, say), checked as Household
+  checks them for inboxes: reached as they were when you saved them, never Household's own ports, this computer's other
+  addresses or bots' VMs. A run naming another plugin's account or inbox is refused before anything starts.
+- Runs are bounded: a minute unless the plugin says (three at most), at most a few at once for each program and 16 on
+  this computer, and stopped at once when the plugin is turned off, stops working, or Household stops. What a script
+  writes as errors is never shown or logged: only its size is counted, next to how many runs went and were stopped,
+  in the plugin's entry in the admin and in `house plugin ls`.
+- Without `python3` on this computer the plugin works on, marked as not working fully, and says why.
+
+For now only Household's built-in plugins may run programs, and a local plugin that replaces one of them with
+`--override`. Any other local plugin that asks for it is refused: "Household doesn't open this to other plugins yet".
+
 ### A plugin that connects accounts
 
 A plugin may bring a kind of [connector](../connectors/): it says which kinds, and you see them before you add it,

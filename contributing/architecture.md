@@ -125,6 +125,20 @@ web (own package) ──► /api of the daemon; types from src/
   before the disable returns. The switches core keeps reading though a plugin brings them (`KEPT_SWITCHES`: `preview`)
   have fixed readers (`previewSwitch`), and `FeatureRegistry` lists them while their plugin is off, writable, with
   `off` naming it (`offOwner`).
+  Programs (`ctx.process`, grant `process`, p5-design.md §3.8; in `REGISTRY_GRANTS` until P5.9 opens it): a manifest's
+  `household.processes` (at most 4, `python3` and a `.py` script, `concurrency` 1–4); the import scan allows a `.py`
+  file only as a declared script (≤ 512 KiB) and refuses importing one. Scripts are read once at activation: a bundled
+  plugin's from `BundledPlugin.scripts` (literal text-import thunks, so the binary carries them, never transpiled), a
+  local one's from its digest-checked copy. `app/plugin-processes.ts` checks the program, clamps the bounds, checks
+  each destination resource is the caller's (`connector:<kind>/…` of a kind it provides; no inbox is any plugin's
+  yet), waits for a slot (per program, `HOST_PROCESS_CAP` 16 host-wide) within the run's deadline, then screens and
+  pins each destination (`OwnerDestinations.screenResource`) and hands `{host, port, address}` to the script on stdin.
+  `infra/plugin-process.ts` runs `python3 -I -X utf8 <run>/script.py` in `<stateDir>/plugins/.run/<id>/<nonce>/` (0700,
+  links never followed) with `PATH`, `HOME`, `TMPDIR` only, kills with `SIGKILL` at the deadline, the signal, the
+  output cap and the generation's finish, and always awaits the child; stderr is counted, never kept. The activation
+  tracks each child and `disable` waits for their exits (`PROCESS_EXIT_WAIT_MS`); `discover` sweeps `.run/`. A run is
+  refused under `activate`'s or `turns.afterDrain`'s record, parks after the end like a request, and counts in the
+  call's ledger (`dispatched`).
   Names a plugin claims (D15): connector kinds and credential sources are refused at add and at every load when core
   has them, when Household keeps approvals or a list of the kind (`keptConnectorKinds`, owned by the plugin whose record
   names it, kept in its `grants` object; read at each check, claimed at add so one row alone names it, and no one's when
