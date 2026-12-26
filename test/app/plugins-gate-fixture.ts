@@ -228,9 +228,11 @@ export type Source = "bundled" | "local";
  * The seeded fixture, its daemon stopped: `start()` starts it (every bot ready); the helpers below reach it as a bot,
  * the owner, the endpoint's caller and the chat's guest would.
  */
-export async function gateFixture(options: { source?: Source } = {}) {
+export async function gateFixture(options: { source?: Source; houseSkills?: true } = {}) {
   const registry = new ChannelRegistry();
-  const f = await householdFixture({ database: FROM_MAIN, channels: registry, gatewayPorts: true });
+  // `houseSkills`: the workspaces' shared skills as the daemon has them, so a VM whose harness has a skills directory
+  // mounts the skills folder (the step-5 gate's guest-skills rows).
+  const f = await householdFixture({ database: FROM_MAIN, channels: registry, gatewayPorts: true, ...(options.houseSkills ? { houseSkills: true as const } : {}) });
   const port = quietPort();
   // Never one a listen(0) of the daemon's could be handed before the endpoint listens (`quietPort`).
   if (port >= 20_000) throw new Error(`the fixture's endpoint port ${port} is one the daemon's own servers could be given`);
