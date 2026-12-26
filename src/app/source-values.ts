@@ -365,6 +365,12 @@ export class SourceValues {
     };
   }
 
+  /**
+   * The values staged now, one per ref: what a bot's events and the web chat mask, beside the sign-ins' live tokens (the
+   * owner's log has every one it was told as well, `seen`).
+   */
+  values(): string[] { return [...this.staged.values()].map((each) => each.value); }
+
   /** What the last reload found wrong with the sources' secrets, one line each, for `house doctor`. */
   warnings(): string[] { return [...this.problems]; }
 

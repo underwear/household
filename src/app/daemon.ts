@@ -675,11 +675,11 @@ export async function startDaemon(deps: DaemonDeps) {
   let pluginRedact: (text: string) => string = (text) => text;
   /**
    * What the owner's log redacts a failure with: every secret Household holds now (the config's, the live sign-in tokens,
-   * the connectors', every scout run's, the bots' relay tokens) and every one it has seen since the start. Throws when one
+   * the values credential sources keep, the connectors', every scout run's, the bots' relay tokens) and every one it has seen since the start. Throws when one
    * of them cannot be read.
    */
   const loggedSecrets = () => secretsSeen.with([
-    ...savedSecrets(), ...liveSubscriptionTokens(), ...connectorSecrets(), ...scouts.allSecretValues(), ...deps.petTokens?.() ?? [],
+    ...savedSecrets(), ...liveSubscriptionTokens(), ...liveSourceValues(), ...connectorSecrets(), ...scouts.allSecretValues(), ...deps.petTokens?.() ?? [],
   ]);
   const failures = failureLog((text) => events.error(text), () => loggedSecrets());
   /**
@@ -889,6 +889,8 @@ export async function startDaemon(deps: DaemonDeps) {
   const inboxes = new PetInboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
   // The sign-ins' live tokens the gateway puts in (`SubscriptionKeys.tokens`), once the keepers exist below.
   let liveSubscriptionTokens: () => string[] = () => [];
+  // The values plugins' credential sources keep for workspace secrets now (`SourceValues.values`), once it exists below.
+  let liveSourceValues: () => string[] = () => [];
   /** The web chat's press key (`pressState`): this daemon's, made once at its start, never kept. */
   const chatStateKey = new Uint8Array(randomBytes(32));
   /** Starts a harness that stopped inside its running VM again (`HarnessWatch`); made once the services it asks are. */
@@ -914,7 +916,7 @@ export async function startDaemon(deps: DaemonDeps) {
       const scout = placed.find(p => p.house === house && p.pet === pet)?.scout;
       return scout ? scoutInbox(scout) : undefined; // home-paths: a scout run's own storage, no bot's home
     }, botError, (house, pet) => homeAccess.capture(house, pet)),
-    sanitizeEvent: (house, pet, event) => logSafeAgentEvent(event, text => scouts.redact(house, pet, text), () => [...savedSecrets(), ...scouts.secretValues(house, pet), ...liveSubscriptionTokens()]),
+    sanitizeEvent: (house, pet, event) => logSafeAgentEvent(event, text => scouts.redact(house, pet, text), () => [...savedSecrets(), ...scouts.secretValues(house, pet), ...liveSubscriptionTokens(), ...liveSourceValues()]),
     deliveryPolicy: (house, pet) => {
       const worker = sideworkers.worker(house, pet);
       // Checked again right before each submission: nothing goes to an agent being deleted.
@@ -1030,6 +1032,7 @@ export async function startDaemon(deps: DaemonDeps) {
     mark: (plugin, slot, value, expiresAt) => plugins.markFor(plugin, slot, value, expiresAt),
     seen: (value) => secretsSeen.remember([value]),
   });
+  liveSourceValues = () => sourceValues.values();
   /** Ends every source's sign-ins under way. */
   const stopSignins = async () => { for (const { live } of sources) await live.stop?.(); };
   // What each subscription key has left, read off the gateway; a used-up key's requests stop there (keys.<k>.allowOverage lets them go on).
@@ -2857,8 +2860,9 @@ export async function startDaemon(deps: DaemonDeps) {
           paused: (house) => heldHouses.get(house),
           endedRuns: (house) => scouts.list(house).filter((run) => ["done", "failed", "cancelled"].includes(run.status))
             .map((run) => ({ name: run.id, title: `${run.definition.title ?? run.scout}${run.number ? ` #${run.number}` : ""}`, emoji: run.definition.emoji ?? "🧭", parent: run.parent })),
-          // As the logs' redactor has them: the workspace's, its scout runs' (in their VMs), live sign-in tokens.
-          secrets: (house) => appliedHousehold ? chatSecrets(appliedHousehold, channelRegistry.kinds(), [...lastRead ? chatSecrets(lastRead, channelRegistry.kinds()) : [], ...scouts.list(house).flatMap((run) => scouts.secretValues(house, run.id)), ...liveSubscriptionTokens()]) : [],
+          // As the logs' redactor has them: the workspace's, its scout runs' (in their VMs), live sign-in tokens, the
+          // values credential sources keep now.
+          secrets: (house) => appliedHousehold ? chatSecrets(appliedHousehold, channelRegistry.kinds(), [...lastRead ? chatSecrets(lastRead, channelRegistry.kinds()) : [], ...scouts.list(house).flatMap((run) => scouts.secretValues(house, run.id)), ...liveSubscriptionTokens(), ...liveSourceValues()]) : [],
         }),
         scoutRoutes: scoutRoutes({config,storage:scoutStorage,scouts,capabilities,drafts:scoutDrafts,tests:capabilityTests,apply:applyConfig,applySecrets,
           vm:{log:async(house,id,source,read)=>placed.some(p=>p.house===house&&p.pet===id)?readPetLog(pets.exec(house,id),source,read):undefined,

@@ -2,13 +2,16 @@ import { expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { CHAT_MARKER } from "../../src/app/chat-mask";
 import type { StatusReport } from "../../src/app/daemon";
 import { sourceSecretFindings } from "../../src/app/doctor";
 import type { Meter } from "../../src/app/host-network-plane";
+import type { AgentEvent } from "../../src/core/agent-events";
+import type { ChatPageView } from "../../src/core/chat-view";
 import { callControl } from "../../src/infra/control-socket";
 import { waitFor } from "../helpers";
 import { vaultBundled, VaultService } from "../plugins/fixture-source";
-import { FIXTURE, householdFixture } from "./household-fixture";
+import { FAKE_HARNESS, FIXTURE, fakeHarness, householdFixture } from "./household-fixture";
 
 /*
  * A workspace secret whose value a plugin's credential source keeps, through the daemon (p4-design.md §5.2): the
@@ -144,4 +147,37 @@ test("the daemon: the sources' files follow the gateway from the moment it appli
     gateway.reconcile = reconcile;
     await daemon.stop();
   }
+}, 60_000);
+
+test("the daemon: a bot's words that echo a source's value are masked in its events and in the web chat, as a sign-in's token is", async () => {
+  const service = new VaultService();
+  const f = await householdFixture();
+  // The bot's harness hands its events on as they come (the fixture's own gives none).
+  f.agents.set(FAKE_HARNESS, { ...fakeHarness(), translate: (payload) => [payload as AgentEvent] });
+  const daemon = await f.start({ plugins: { bundled: [vaultBundled(service)] } });
+  const dir = f.paths.gatewaySecretsDir;
+  const file = (name: string) => (existsSync(join(dir, name)) ? readFileSync(join(dir, name), "utf8") : undefined);
+  try {
+    expect((await f.api("POST", `/api/houses/${FIXTURE.house}/secrets`, { name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"], env: "GH_TOKEN" }))!.status).toBe(201);
+    await waitFor(() => file(GH)?.startsWith("vault-token-acct-1-") === true, 10_000);
+    const value = file(GH)!;
+    const secret = readFileSync(join(dir, "household-agent-api"), "utf8");
+    const token = f.gateway.policy.tokens.find((entry) => entry.house === FIXTURE.house && entry.pet === FIXTURE.bot)!;
+    const headers = { "x-household-secret": secret, "x-household-house": FIXTURE.house, "x-household-pet": FIXTURE.bot, "x-household-placement": token.placement!, "x-household-generation": token.sha256, "content-type": "application/json" };
+    const report = async (event: object) => expect((await fetch(`${f.gateway.policy.agentApi}/events`, { method: "POST", headers, body: JSON.stringify(event) })).status).toBe(200);
+    // A turn failed with the provider's words quoting part of the value: not a word of it is kept (the exact value alone
+    // would be redacted by its mark; a part of it only when the bots' events know the value).
+    await report({ kind: "turn-failed", error: `HTTP 401: the token ${value.slice(0, 22)}*** is not valid`, scope: "session" });
+    await waitFor(() => f.lines.some((line) => line.includes("turn failed:")), 10_000);
+    const failed = f.lines.filter((line) => line.includes("turn failed:")).join("\n");
+    expect(failed).toContain("turn failed: The model provider refused the request (HTTP 401). Its message may have quoted part of a key, so it is not shown.");
+    expect(failed).not.toContain(value.slice(0, 22));
+    // Its words in the web chat quoting the value (a notification for its chat): the page shows them masked.
+    await report({ kind: "notification", audience: "chat", text: `the bot read ${value} from its env` });
+    const page = async () => ((await f.api("GET", `/api/houses/${FIXTURE.house}/pets/${FIXTURE.bot}/chat/messages`))!.body as ChatPageView).entries.filter((entry) => JSON.stringify(entry).includes("the bot read"));
+    await waitFor(() => f.channels.get(`${FIXTURE.house}/web:admin`)!.calls.some((call) => call.includes("the bot read")), 10_000);
+    const shown = JSON.stringify(await page());
+    expect(shown).toContain(`the bot read ${CHAT_MARKER} from its env`);
+    expect(shown).not.toContain(value);
+  } finally { await daemon.stop(); }
 }, 60_000);
