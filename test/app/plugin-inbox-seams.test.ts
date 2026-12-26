@@ -195,7 +195,8 @@ describe("refused from the plugin's end on (M4, §9 Draining)", () => {
   test("a poll parked across a disable: its deliver and post refused, the item stays the consumer's; lease refused; the provider's kind unavailable", async () => {
     let release!: () => void;
     const parked = new Promise<void>((resolve) => { release = resolve; });
-    const s = setup({ poll: async () => { await parked; return { items: [{ id: "p", title: "late", text: "x" }] }; } });
+    let gate = parked;
+    const s = setup({ poll: async () => { await gate; return { items: [{ id: "p", title: "late", text: "x" }] }; } });
     await start(s.host);
     const inbox = s.seen.consumer!.inbox!;
     const polling = inbox.poll("work", "notes", undefined, AbortSignal.timeout(5000));
@@ -212,8 +213,17 @@ describe("refused from the plugin's end on (M4, §9 Draining)", () => {
     expect(() => inbox.lease("work", "notes", AbortSignal.timeout(100), () => {})).toThrow("turned off");
     expect(s.posted).toHaveLength(0);
     expect(s.delivered).toHaveLength(0);
-    // The provider turned off: its kind is unavailable, never called.
-    await s.host.disable("notesrc");
+    // The provider turned off: its kind is unavailable from its end on (disable step 1), while a poll of it still drains.
+    let open!: () => void;
+    gate = new Promise<void>((resolve) => { open = resolve; });
+    const seamPoll = s.seam.poll("work", "notes", undefined, AbortSignal.timeout(5000)).catch(() => undefined);
+    await Bun.sleep(10);
+    const stopping = s.host.disable("notesrc");
+    expect(s.host.inboxProviders().size).toBe(0);
+    expect(s.seam.available(notes)).toBe(false);
+    open();
+    await seamPoll;
+    await stopping;
     expect(s.host.inboxProviders().size).toBe(0);
     expect(s.seam.available(notes)).toBe(false);
     await expect(s.seam.poll("work", "notes", undefined, AbortSignal.timeout(500))).rejects.toThrow("unavailable");

@@ -108,7 +108,8 @@ test("requests go to the screened address only, the name never resolved again by
   await expect(get(s.destinations, graf)("http://grafana.lan:3000/api", request)).rejects.toThrow("grafana.lan now resolves elsewhere; save the inbox again to accept the new address");
   expect(s.owner.notes([{ resource: "inbox:home/graf", host: "grafana.lan", port: 3000 }])).toEqual(["inbox home/graf: grafana.lan now resolves elsewhere; save the inbox again to accept the new address"]);
   expect(s.dialed).toHaveLength(2);
-  // Another origin, another scheme, another port: not the owner's destination.
+  // Another origin, another scheme, another port: not the owner's destination (its name public again, so only the origin refuses).
+  s.table["feeds.example.com"] = ["93.184.215.14"];
   for (const url of ["https://other.example.com/rss", "http://feeds.example.com/rss", "https://feeds.example.com:8443/rss", "https://user:pw@feeds.example.com/rss", "file:///etc/passwd"]) {
     await expect(get(s.destinations, feed)(url, request)).rejects.toThrow();
   }
