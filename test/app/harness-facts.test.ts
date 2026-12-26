@@ -325,3 +325,20 @@ test("a harness's skills folder may overlap no other installed harness's paths o
   expect(host.list().find((each) => each.id === "echo-two")).toMatchObject({ state: "failed", reason: expect.stringContaining("keeps its user skills at .echo/skills/two, which overlaps where harness echo-harness keeps its files") });
   expect((await daemonSide([echoWith({ skills: ".mine/skills", workspaceSkills: ".mine/skills" })])).host.list()[0]!.state).toBe("active");
 });
+
+test("a new secret under a prefix an installed harness keeps is refused at write, its plugin on or off, daemon and CLI alike; one already there is warned", async () => {
+  const path = join(tempDir(), "household.yaml");
+  writeFileSync(path, `version: ${CONFIG_VERSION}\nkeys: {}\n`);
+  // Saved before the plugin was installed (no check then).
+  const before = new ConfigStore(path, knownChannelKinds, []);
+  await before.createHouse("work");
+  await before.addSecret("work", "old", { hosts: ["tool.example.com"], env: "ECHO_OLD_SETTING", value: "a-secret-value-1234" });
+  const { registry } = await daemonSide();
+  for (const [where, agents] of [["daemon", registry.agents], ["CLI, on", await offlineSide()], ["CLI, off", await offlineSide([echoBundled()], { echo: { enabled: false } })]] as const) {
+    const checked = new ConfigStore(path, knownChannelKinds, [], configCheck(agents, undefined, knownPlatforms, knownChannelKinds));
+    await expect(checked.addSecret("work", "placeholder", { hosts: ["tool.example.com"], env: "ECHO_PLACEHOLDER", value: "a-secret-value-1234" }), where).rejects.toThrow("workspace work: secret placeholder: its variable ECHO_PLACEHOLDER starts with ECHO_, which harness Echo keeps for itself: give it another variable");
+    // The one already there holds up no other edit, and is warned of.
+    await checked.createHouse(`other-${where.length}`);
+    expect(configWarnings(knownPlatforms(), agents, await checked.load())).toContain("workspace work: secret old: its variable ECHO_OLD_SETTING starts with ECHO_, which harness Echo keeps for itself, so its bots may set it over the secret's placeholder: give it another variable");
+  }
+});

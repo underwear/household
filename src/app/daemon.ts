@@ -115,7 +115,7 @@ import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, too
 import { cronTools } from "./cron-tools";
 import { sourceUseOf, type AgentAdapter } from "../core/agent";
 import { HarnessRegistry } from "./harness-registry";
-import { DEFAULT_AGENT, harnessLayouts, harnessVariableClashes, keptFence, keptSecrets, keptHarnessNames, keptNotice, knownAgents, variableClashWarning, knownCredentialSources, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type KeptPet, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
+import { DEFAULT_AGENT, harnessLayouts, harnessVariableClashes, reservedVariableClashes, reservedVariableWarning, keptFence, keptSecrets, keptHarnessNames, keptNotice, knownAgents, variableClashWarning, knownCredentialSources, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type KeptPet, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
 import { openChannels, unavailableWords } from "./channels";
 import { channelChecks, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
@@ -1261,7 +1261,7 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(() => { const lines = sourceValues.warnings(); return lines.length ? { sourceSecrets: lines } : {}; })(),
       ...(deps.outbound?.origins?.size ? { outboundOverrides: [...deps.outbound.origins.keys()].map((key) => key.replace(/:443$/, "")) } : {}),
       // Secrets' and keys' variables a harness sets itself: launched as ever (the harness's value wins), said here.
-      ...(() => { const lines = harnessVariableClashes(agents, appliedHousehold?.houses ?? []).map(variableClashWarning); return lines.length ? { variableClashes: lines } : {}; })(),
+      ...(() => { const lines = [...harnessVariableClashes(agents, appliedHousehold?.houses ?? []).map(variableClashWarning), ...reservedVariableClashes(agents, appliedHousehold?.houses ?? []).map(reservedVariableWarning)]; return lines.length ? { variableClashes: lines } : {}; })(),
       ...(() => {
         const waiting = records.approvals.list().filter((record) => record.state === "pending").length;
         const unreadable = records.approvals.unreadable().length + unreadableApprovalCount(records);

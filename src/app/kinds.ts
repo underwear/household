@@ -7,7 +7,7 @@ import type { House, Household, Owner } from "../core/household";
 import { beyondHost, petResources, type HostCapacity, type ResourceAllocation } from "../core/resources";
 import { ConfigStore } from "../infra/config-store";
 import { hostCapacity } from "../infra/host";
-import { agentCheck, harnessVariableClashes, reservedEnvOf, takenProviders, variableClashProblem, variableClashWarning, type HarnessMap } from "./agents";
+import { agentCheck, harnessVariableClashes, reservedEnvOf, reservedVariableClashes, reservedVariableProblem, reservedVariableWarning, takenProviders, variableClashProblem, variableClashWarning, type HarnessMap } from "./agents";
 import { notWorking } from "../core/plugin-manifest";
 
 export type { ChannelKinds };
@@ -310,6 +310,7 @@ export function configWarnings(platforms: Pick<Platforms, "has"> & Partial<Pick<
   return [
     ...plugins(household.pluginSections).map((line) => `Household-wide ${line}`),
     ...harnessVariableClashes(agents, household.houses).map(variableClashWarning),
+    ...reservedVariableClashes(agents, household.houses).map(reservedVariableWarning),
     ...household.keys.filter((key) => !taken.has(key.provider)).map((key) => `key ${key.name}: no harness of this Household takes its provider '${shownName(key.provider, "provider")}' (one removed, or the config is from a newer Household): it is kept as written, and no bot runs on it`),
     ...household.houses.flatMap((house) => house.people.owners.flatMap((owner, index) => {
       const spec = platforms.get?.(owner.platform);
@@ -355,6 +356,9 @@ export const configCheck = (agents: HarnessMap, host: HostCapacity = hostCapacit
   // A secret's or capability key's variable a harness sets itself: refused when an edit adds one (one already there,
   // typed in or from before this check, is said by `configWarnings` and never holds up an edit).
   ...harnessVariableClashes(agents, household.houses).map(variableClashProblem),
+  // One under a prefix an installed harness keeps, on or off: refused when added, as the store's static check refuses
+  // core's own prefixes (a plugin installed later only warns of one already there).
+  ...reservedVariableClashes(agents, household.houses).map(reservedVariableProblem),
   ...hostProblems(host, household.houses),
   ...ownerProblems(platforms(), household.houses),
   ...botKeyProblems(household.houses, { kinds, platforms }),

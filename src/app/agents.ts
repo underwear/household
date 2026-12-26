@@ -657,6 +657,30 @@ export function harnessVariableClashes(agents: HarnessMap, houses: readonly Hous
   ].flatMap(({ what, variable }) => (setters.get(variable) ?? []).map((harness) => ({ house: house.name, what, variable, harness }))));
 }
 
+/**
+ * The secrets' and capability keys' variables of `houses` under a prefix an installed harness keeps for itself
+ * (`reservedEnv`: core's adapters', and every installed plugin's from its manifest, on or off), with the harness. A new
+ * one is refused at write (`configCheck`), so turning a plugin on never hides a secret behind its harness's names; one
+ * already there (saved before that plugin was installed) is said (`configWarnings`, status), never refused at launch.
+ */
+export function reservedVariableClashes(agents: HarnessMap, houses: readonly House[]): (VariableClash & { prefix: string })[] {
+  const owners = new Map<string, string>();
+  for (const agent of agents.values()) for (const prefix of agent.reservedEnv ?? []) if (!owners.has(prefix)) owners.set(prefix, agent.label);
+  for (const each of agents.installed?.() ?? []) for (const prefix of each.reservedEnv) if (!owners.has(prefix)) owners.set(prefix, each.pluginLabel);
+  return houses.flatMap((house) => [
+    ...(house.secrets ?? []).map((secret) => ({ what: `secret ${secret.name}`, variable: secret.env })),
+    ...(house.capabilities ?? []).flatMap((capability) => capability.keys.flatMap((key) => (key.via === "vm" ? [{ what: `capability ${capability.name}'s key ${key.secret}`, variable: key.env }] : []))),
+  ].flatMap(({ what, variable }) => [...owners].filter(([prefix]) => variable.startsWith(prefix)).slice(0, 1).map(([prefix, harness]) => ({ house: house.name, what, variable, prefix, harness }))));
+}
+
+/** What an edit that adds a variable under a harness's prefix is refused with (`configCheck`), naming the harness. */
+export const reservedVariableProblem = ({ house, what, variable, prefix, harness }: VariableClash & { prefix: string }) =>
+  `workspace ${house}: ${what}: its variable ${variable} starts with ${prefix}, which harness ${harness} keeps for itself: give it another variable`;
+
+/** What status and `house doctor` say of one already there: kept as it is, and why it should move. */
+export const reservedVariableWarning = ({ house, what, variable, prefix, harness }: VariableClash & { prefix: string }) =>
+  `workspace ${house}: ${what}: its variable ${variable} starts with ${prefix}, which harness ${harness} keeps for itself, so its bots may set it over the secret's placeholder: give it another variable`;
+
 /** What an edit that adds such a variable is refused with (`configCheck`), naming the harness, never a value. */
 export const variableClashProblem = ({ house, what, variable, harness }: VariableClash) =>
   `workspace ${house}: ${what}: its variable ${variable} is one harness ${harness} sets itself: give it another variable`;

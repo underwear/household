@@ -5,7 +5,7 @@ import { UTILITY_SUBJECT } from "../../src/app/credential-sources";
 import { bundledPlugins } from "../../src/app/plugins";
 import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
 import { waitFor } from "../helpers";
-import { signinEchoBundled } from "../plugins/fixture-harness";
+import { echoBundled, signinEchoBundled } from "../plugins/fixture-harness";
 import { householdFixture } from "./household-fixture";
 
 /*
@@ -48,6 +48,21 @@ test("sources without harnesses: with no claude-code-tmux among core's harnesses
     expect(asked).not.toContain("claude-code-tmux");
     expect(f.gateway.policy.tokens.some((entry) => entry.house === UTILITY_SUBJECT)).toBe(true);
     expect(claudeSignin.utility).toEqual({ image: "claude-code-tmux", home: "/home/agent", env: { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1" } });
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
+
+test("the admin is told every installed harness's reserved prefixes, its plugin on or off (/api/me)", async () => {
+  const f = await householdFixture();
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), echoBundled()] } });
+  try {
+    const me = (await f.api("GET", "/api/me"))!.body as { reservedEnv: string[] };
+    expect(me.reservedEnv).toEqual(expect.arrayContaining(["ANTHROPIC_", "CLAUDE_", "OPENAI_", "CODEX_", "ECHO_"]));
+    // (The refusal itself is the config check's, over this registry: harness-facts.test.ts; the fixture's store runs none.)
+    await f.config.setPlugin("echo", { enabled: false });
+    await f.reload();
+    expect(((await f.api("GET", "/api/me"))!.body as { reservedEnv: string[] }).reservedEnv).toContain("ECHO_");
   } finally {
     await daemon.stop();
   }
