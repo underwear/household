@@ -50,7 +50,7 @@ const notes = { ...houseInboxSchema.parse({ name: "notes", title: "Notes", chann
 const HOUSE: House = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling" }, { name: "chair" }], channels: [], people: { owners: [] }, features: { inboxes: true }, inboxes: [rss, imap, bot, notes] };
 
 /** Captured by the fixtures as they activate. */
-interface Seen { consumer?: PluginContext; provider?: PluginContext; polls: unknown[][]; tests: unknown[][] }
+interface Seen { consumer?: PluginContext; provider?: PluginContext; polls: unknown[][]; tests: unknown[][]; later?: Promise<string> }
 
 function fixtures(seen: Seen, poll?: InboxSourceContribution["poll"]): BundledPlugin[] {
   const consumer: BundledPlugin = { manifest: manifest("feeds", { grants: ["inbox-delivery"] }), load: async () => ({ activate: (ctx: PluginContext) => { seen.consumer = ctx; return {}; } }) };
@@ -63,7 +63,13 @@ function fixtures(seen: Seen, poll?: InboxSourceContribution["poll"]): BundledPl
         return { inboxSources: [{
           kind: "notes",
           poll: poll ?? (async (...args: unknown[]) => { seen.polls.push(args); return { items: [{ id: "n1", title: "note", text: "echo notes-token-1234 and https://notes.example.com/api/list" }] }; }),
-          test: async (...args: unknown[]) => { seen.tests.push(args); const response = await ctx.net!.fetchOwned!("https://draft.example.com/check"); return { items: [{ id: "t", title: `status ${response.status}`, text: "" }] }; },
+          test: async (...args: unknown[]) => {
+            seen.tests.push(args);
+            const response = await ctx.net!.fetchOwned!("https://draft.example.com/check");
+            // What it leaves running past its call (a timer, a continuation): the draft is no longer its to reach.
+            seen.later = new Promise((resolve) => { setTimeout(() => { ctx.net!.fetchOwned!("https://draft.example.com/later").then((r) => resolve(`ok ${r.status}`), (error: Error) => resolve(error.message)); }, 20); });
+            return { items: [{ id: "t", title: `status ${response.status}`, text: "" }] };
+          },
         }] };
       },
     }),
@@ -185,7 +191,8 @@ describe("owner destinations through fetchOwned (§3.6)", () => {
     const result = await s.seam.test("work", draft, AbortSignal.timeout(2000));
     expect(result.items[0]!.title).toBe("status 200");
     expect(s.dialed.map(({ target }) => target.address)).toEqual(["93.184.215.22"]);
-    // After the call, the draft is no one's.
+    // After the call, the draft is no one's: not even a timer the test call started reaches it (Opus H1).
+    expect(await s.seen.later).toContain("may not reach");
     await expect(s.seen.provider!.net!.fetchOwned!("https://draft.example.com/check")).rejects.toThrow("may not reach");
     expect(s.owner.state({ resource: "inbox:work/notes", host: "draft.example.com", port: 443 })).toEqual({ state: "unclassified" });
   });

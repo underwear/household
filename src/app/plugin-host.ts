@@ -1248,7 +1248,8 @@ export class PluginHost {
     // Its record goes with everything it starts (§2.6): settled once its answer has come, whatever it left running.
     const record: CallRecord = { plugin: id, generation: gen.id, entered: this.now(), settled: false, drains: options.drains ?? true, ledger: { dispatched: 0 }, ...(options.drainMs !== undefined ? { drainMs: options.drainMs } : {}) };
     options.record?.(record);
-    const settle = () => { record.settled = true; gen.records.delete(record); gen.inFlight--; };
+    // Settled, its draft destination is no one's (a continuation it left running keeps the record, never the draft).
+    const settle = () => { record.settled = true; delete record.ownedDraft; gen.records.delete(record); gen.inFlight--; };
     gen.records.add(record);
     gen.inFlight++;
     let async = false;
@@ -2619,7 +2620,8 @@ export class PluginHost {
       net.fetchOwned = async (url: string | URL, init?: PluginFetchInit) => {
         if (!this.admits(entry, gen, "net")) return this.park(new HouseholdError(offWords(entry.label)));
         const record = this.calls.getStore();
-        const draft = record?.plugin === entry.id && record.generation === gen.id ? record.ownedDraft ?? [] : [];
+        // A test's draft only while its call runs: a timer or continuation it started outlives the call, never the draft.
+        const draft = record?.plugin === entry.id && record.generation === gen.id && !record.settled ? record.ownedDraft ?? [] : [];
         const signal = init?.signal instanceof AbortSignal ? AbortSignal.any([init.signal, gen.controller.signal]) : gen.controller.signal;
         try {
           return await ownedFetch(this.outbound.dialer, [...seam.ownedTargets(kinds), ...draft], url, { ...init, signal }, {
