@@ -68,8 +68,11 @@ export interface GrantNames {
   /** Where its connect flows send the owner's browser, and the pages a pasted address may come from (`household.connect`). */
   browserHosts?: readonly string[];
   pasteRedirects?: readonly string[];
-  /** Its harnesses (`provides.harnesses`): their names, the image each runs from, the hosts their keys go to. */
-  harnesses?: readonly { name: string; image: string; wire: readonly string[] }[];
+  /**
+   * Its harnesses (`provides.harnesses`): their names, the image each runs from, the hosts their keys go to, the
+   * variables each sets in its bots (`envNames`) and where each keeps its files in them (`files`, in words).
+   */
+  harnesses?: readonly { name: string; image: string; wire: readonly string[]; envNames?: readonly string[]; files?: readonly string[] }[];
   /** The skills it gives bots (`household.guest.skills`), by name. */
   skills?: readonly string[];
   /** What it asks the owner's approval for (`household.ownerRequests`). */
@@ -91,7 +94,7 @@ export function grantWords(grant: PluginGrant, names: GrantNames = {}): string {
   if (grant === "guest-skills" && names.skills?.length) return `gives bots skills (instructions they read): ${names.skills.join(", ")}`;
   if (grant === "owner-requests" && names.ownerRequests?.length) return `asks your approval to ${names.ownerRequests.map((kind) => OWNER_REQUEST_WORDS[kind]).join(", or ")}`;
   if (grant === "harness" && names.harnesses?.length) {
-    return names.harnesses.map((harness) => `runs bots on ${harness.name} in VMs from image ${harness.image}; their keys go to: ${harness.wire.join(", ")}`).join("; ");
+    return names.harnesses.map((harness) => `runs bots on ${harness.name} in VMs from image ${harness.image}; their keys go to: ${harness.wire.join(", ")}${harness.envNames?.length ? `; it sets in them: ${harness.envNames.join(", ")}` : ""}${harness.files?.length ? `; it keeps in them: ${harness.files.join(", ")}` : ""}`).join("; ");
   }
   return GRANT_WORDS[grant];
 }

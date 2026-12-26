@@ -688,13 +688,23 @@ function guestOf(given: z.infer<typeof householdSchema>["guest"], grants: readon
   return { skills };
 }
 
+/** Where a harness keeps its files in its bots, as the owner is shown it (`files`): one phrase per path. */
+export const harnessFilesWords = (files: HarnessFiles): string[] => [
+  ...(files.skills === undefined ? [] : [`user skills in ~/${files.skills}`]),
+  ...(files.workspaceSkills === undefined ? [] : [`project skills in ~/work/${files.workspaceSkills}`]),
+  ...(files.instructions === undefined ? [] : [`instructions in ~/work/${files.instructions}`]),
+  ...(files.instructionOverrides ?? []).map((path) => `a file that would hide its instructions in ~/work/${path}`),
+  ...(files.formerInstructions ?? []).map((path) => `an old instructions link it retires in ~/${path}`),
+  ...(files.session === undefined ? [] : [`its session in ~/${files.session}`]),
+];
+
 /** The image a harness runs from, as the owner is shown it: built from the plugin's folder (pinned by the release), or Household's own. */
 export const harnessImageWords = (harness: Pick<ManifestHarness, "name" | "image">): string =>
   !harness.image ? `household-agent-${harness.name} (the one Household ships)` : "ref" in harness.image ? harness.image.ref : `household-agent-${harness.name}`;
 
 /** What a manifest names that its grants' words show (`grantWords`). */
 export const grantNamesOf = (manifest: Pick<PluginManifest, "outbound" | "provides" | "connect" | "guest" | "ownerRequests">): GrantNames => ({
-  harnesses: (manifest.provides.harnesses ?? []).map((harness) => ({ name: harness.name, image: harnessImageWords(harness), wire: harness.wire })),
+  harnesses: (manifest.provides.harnesses ?? []).map((harness) => ({ name: harness.name, image: harnessImageWords(harness), wire: harness.wire, envNames: harness.envNames, files: harnessFilesWords(harness.files) })),
   outbound: (manifest.outbound ?? []).map(formatOutboundEntry),
   connectors: manifest.provides.connectors ?? [],
   sourceHosts: [...new Set((manifest.provides.credentialSources ?? []).flatMap((source) => source.hosts))],

@@ -70,7 +70,7 @@ const context = (fields: Partial<PetContext> = {}): PetContext => ({ caCertPath:
 test("a bundled harness plugin's harness runs through the registry while it is on: its declarations, its key kinds matched by core", async () => {
   const { host, registry } = await harnessHost();
   expect(host.list().find((each) => each.id === "echo")).toMatchObject({ state: "active", provides: ["harness echo-harness"] });
-  expect(host.list().find((each) => each.id === "echo")!.grants).toEqual([{ grant: "harness", words: "runs bots on echo-harness in VMs from image household-agent-echo-harness; their keys go to: api.echo-fixture.net, connectors.echo-fixture.net" }]);
+  expect(host.list().find((each) => each.id === "echo")!.grants).toEqual([{ grant: "harness", words: `runs bots on echo-harness in VMs from image household-agent-echo-harness; their keys go to: api.echo-fixture.net, connectors.echo-fixture.net; it sets in them: ${ECHO_ENV_NAMES.join(", ")}; it keeps in them: user skills in ~/.echo/skills, project skills in ~/work/.echo/skills, instructions in ~/work/ECHO.md, its session in ~/.echo-session` }]);
   const agent = registry.agents.get("echo-harness")!;
   expect(agent).toMatchObject({ name: "echo-harness", label: "Echo", home: "/home/agent", skillsDirectory: ".echo/skills", workspaceInstructionsFile: "ECHO.md", sessionFile: ".echo-session", providers: ["echo", "anthropic"], reservedEnv: ["ECHO_"], dialogWaitMs: 300_000 });
   expect(agent.imageContext.endsWith("test/fixtures/echo-harness/image")).toBe(true);

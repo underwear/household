@@ -88,6 +88,8 @@ describe("a harness plugin's manifest", () => {
     const files = { skills: ".echo/skills", workspaceSkills: ".echo/skills", instructions: "ECHO.md", instructionOverrides: ["CLAUDE.md"], formerInstructions: [".echo/ECHO.md"], session: ".echo-session" };
     const valid = validateManifest(manifest({ provides: { harnesses: [harness({ envNames: ["ECHO_MODE", "HOME", "ECHO_MODE"], files })] } }), bundled);
     expect(valid.provides.harnesses?.[0]).toMatchObject({ envNames: ["ECHO_MODE", "HOME"], files });
+    // Shown before it is added (`house plugin add`, the admin's preview): what it sets in its bots and where it keeps its files.
+    expect(grantWords("harness", grantNamesOf(valid))).toBe("runs bots on echo-harness in VMs from image household-agent-echo-harness; their keys go to: api.echo-fixture.net; it sets in them: ECHO_MODE, HOME; it keeps in them: user skills in ~/.echo/skills, project skills in ~/work/.echo/skills, instructions in ~/work/ECHO.md, a file that would hide its instructions in ~/work/CLAUDE.md, an old instructions link it retires in ~/.echo/ECHO.md, its session in ~/.echo-session");
   });
 
   test.each([

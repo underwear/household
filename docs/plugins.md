@@ -197,8 +197,9 @@ exactly as before, whether a credential source plugin is on, off, not working or
 A plugin may bring a [harness](../bots/): what runs a bot's agent in its VM. In this version only a plugin that ships
 with Household may be one (or a local plugin you add in place of one with `--override`, which runs on that one's
 image): an image is a large trust step, and a harness from anywhere else waits for a later Household. You see, before
-it runs, the harnesses it brings, the image each runs from, and the hosts their keys go to ("runs bots on echo in VMs
-from image household-agent-echo; their keys go to: api.example.org").
+it runs, the harnesses it brings, the image each runs from, the hosts their keys go to, the variables each sets in its
+bots and where each keeps its files in them ("runs bots on echo in VMs from image household-agent-echo; their keys go
+to: api.example.org; it sets in them: ECHO_MODE; it keeps in them: user skills in ~/.echo/skills").
 
 What stays Household's is everything that guards your keys and your bots: the VM and its image (pinned, in a release,
 to what that release was built with), the bots' homes and shared folders, the gateway and its allowlist, the bots'
