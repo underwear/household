@@ -11,7 +11,7 @@ import { api } from "./commands";
 import { inline, say, sayJson, write } from "./print";
 import { noSuchForm, UsageError } from "./usage";
 import { hiddenLine } from "./terminal";
-import { InheritedSections } from "../app/plugin-inherited";
+import { legacyBlock, localCopyOf, seenIds } from "../app/plugin-inherited";
 import { SqliteStore } from "../infra/sqlite-store";
 import { bundledManifest, bundledPlugins } from "../app/plugins";
 
@@ -181,6 +181,23 @@ export async function addPluginChannel(paths: Paths, house: string, values: Plug
 }
 
 /** Runs one of these commands; false when `command` is none of them. */
+/**
+ * Why an offline write to bundled plugin `id`'s section is refused: its id was local plugins' before it shipped
+ * (`since`), and this release hasn't started yet (its marker lacks the id, or can't be read), or such a copy is
+ * installed (or the records can't tell). Throws with the words; nothing when the write may go.
+ */
+function offlineLegacyRefusal(paths: Paths, id: string): void {
+  if (!bundledPlugins().some((plugin) => plugin.since !== undefined && bundledManifest(plugin)?.id === id)) return;
+  const start = `Household is not running, and this release hasn't started yet, so plugin ${id}'s section in household.yaml may still be an older Household's: start Household first (\`house start\`), then \`house plugin disable ${id}\``;
+  let store: SqliteStore;
+  try { store = new SqliteStore(paths.database); } catch { throw new HouseholdError(start); }
+  try {
+    if (!seenIds(store).has(id)) throw new HouseholdError(start);
+    const blocked = legacyBlock(id, localCopyOf(id, () => store.plugins.list()));
+    if (blocked) throw new HouseholdError(`plugin ${id}: nothing was changed: ${blocked}`);
+  } finally { store.close(); }
+}
+
 export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlugin">, command: string | undefined, args: string[], values: { json?: boolean; yes?: boolean; override?: boolean; "finish-without-archive"?: boolean; reset?: boolean }, confirm: (question: string) => Promise<boolean> = askYes, request: <T>(method: "GET" | "POST" | "PUT", path: string, body?: unknown) => Promise<T> = (method, path, body) => api(paths, method, path, body)): Promise<boolean> {
   if (command !== "plugin") return false;
   const [verb, id, ...rest] = args;
@@ -218,15 +235,10 @@ export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlu
   }
   if ((verb === "enable" || verb === "disable") && id && rest.length === 0) {
     if (verb === "disable" && (await callControl(paths.socket, "/status").catch(() => undefined)) === undefined) {
-      // Household is stopped (maybe this plugin keeps it from starting): the config itself, under its lock. First the
-      // record that this is the owner's own choice, written by this release (a first start then reads the switch as it
-      // says, never as a section an older Household left): without it, nothing is written.
-      try {
-        const store = new SqliteStore(paths.database);
-        try { new InheritedSections(store).chosen(id, bundledPlugins().flatMap((plugin) => { const own = bundledManifest(plugin)?.id; return own ? [own] : []; }), [...store.plugins.list(), ...(store.plugins.removedRecords?.() ?? [])]); } finally { store.close(); }
-      } catch {
-        throw new HouseholdError(`Household is not running, and its records can't be written now, so turning plugin ${id} off here could be taken for an older Household's choice: start Household first (\`house start\`), then \`house plugin disable ${id}\``);
-      }
+      // Household is stopped (maybe this plugin keeps it from starting): the config itself, under its lock. Not for a
+      // bundled plugin whose id an older Household left to local plugins before this release first started (its first
+      // start decides what that section is), nor while such a local copy is installed (p6-design.md, SIMPLIFIED).
+      offlineLegacyRefusal(paths, id);
       await config.setPlugin(id, { enabled: false });
       say(`Household is not running: household.yaml now says plugins.${id}.enabled: false, so the plugin stays off when Household starts`);
       return true;

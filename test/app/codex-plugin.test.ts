@@ -190,48 +190,70 @@ test("adoption: a start with a Codex bot running stops and relaunches nothing; i
   }
 }, 30_000);
 
-test("upgrade from v0.23.1 with a real local `codex` plugin turned off: Codex runs, the section kept as it was with a notice; its enable refused while the copy is installed, so a rollback never runs the copy; removed, enabled", async () => {
+/** A Household as v0.23.1 left it: a Codex bot, a `plugins.codex` section, and a real local plugin `codex` (installed or removed). */
+async function v0231Codex(record: "installed" | "removed", section: Record<string, unknown>) {
   const f = await householdFixture();
   await f.config.addKey("openai", { provider: "openai", value: "sk-proj-fixture-0123456789" });
   await f.config.addPet(FIXTURE.house, "coder", { title: "Coder", agent: "codex-app-server", key: "openai" });
-  // As v0.23.1 left it: `codex` was an id free for local plugins; its copy installed, then turned off.
-  const section = { enabled: false, settings: { theme: "blue" } };
   await f.config.setPlugin("codex", section);
   const folder = join(pluginsDir(f.paths.stateDir), "codex");
   mkdirSync(folder, { recursive: true });
   writeFileSync(join(folder, "package.json"), JSON.stringify({ name: "household-plugin-codex", version: "0.1.0", type: "module", engines: { household: ">=0.23.0 <0.24.0" }, household: { id: "codex", label: "My codex notes", description: "Notes.", entry: { daemon: "./daemon.ts" }, grants: [], settings: { type: "object", properties: { theme: { type: "string", title: "Theme" } } } } }));
   writeFileSync(join(folder, "daemon.ts"), "export const activate = () => undefined;\n");
   const store = new SqliteStore(fixtureDatabase(f.paths.stateDir));
-  try { store.plugins.put({ id: "codex", version: "0.1.0", digest: digestPluginFolder(folder), grants: [], override: false, addedAt: 1 }); } finally { store.close(); }
+  try {
+    store.plugins.put({ id: "codex", version: "0.1.0", digest: digestPluginFolder(folder), grants: [], override: false, addedAt: 1 });
+    if (record === "removed") store.plugins.markRemoved("codex", 2);
+  } finally { store.close(); }
   f.runtime.output = () => JSON.stringify({ ready: true, busy: false, dialog: false });
+  return f;
+}
+const CODEX_BLOCKED = "a local plugin of this id from an older Household is still installed: remove it first (`house plugin remove codex`); until then its section in household.yaml is that copy's, not read or written";
+
+test("upgrade from v0.23.1 with a real local `codex` copy installed: Codex runs, the copy's section neither read nor written (every write refused, so a rollback reads it as it was); removed, the next start deletes it", async () => {
+  const section = { enabled: false, settings: { theme: "blue" } };
+  const f = await v0231Codex("installed", section);
   const view = async () => ((await f.api("GET", "/api/plugins"))!.body as { plugins: PluginView[] }).plugins.find((each) => each.id === "codex")!;
   const record = () => f.read((each) => [...each.plugins.list(), ...(each.plugins.removedRecords?.() ?? [])].find((one) => one.id === "codex"));
   const daemon = await f.start();
   try {
-    // Upgrade: Codex on, its bot launched; the section exactly as v0.23.1 left it; a neutral notice with the way out.
-    expect((await view()).state).toBe("active");
-    expect((await view()).inherited).toBe("household.yaml's plugins.codex section was there before this Household first ran its own Codex, so it doesn't apply to it: it is kept as it is (for an older Household) and not read; Codex runs as Household's own. Turn it off with `house plugin disable codex` (Settings → Plugins). A local plugin of the same id is installed: to turn Codex on once it is off, remove that copy first (`house plugin remove codex`)");
+    expect({ state: (await view()).state, inherited: (await view()).inherited }).toEqual({ state: "active", inherited: CODEX_BLOCKED });
     await waitFor(() => f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "coder"), 10_000);
-    expect((await f.config.load()).plugins?.codex).toEqual(section);
-    // Off: fine. On again: refused while the copy is installed, nothing written. A rollback to v0.23.1 reads the same
-    // section (enabled: false) and the same installed record: its copy stays off.
-    expect((await f.api("POST", "/api/plugins/codex/disable", {}))!.status).toBe(200);
-    const refused = (await f.api("POST", "/api/plugins/codex/enable", {}))!;
-    expect(refused.status).toBe(409);
-    expect((refused.body as { error: string }).error).toContain("a local plugin of the same id is still installed");
+    for (const [method, path, body] of [["POST", "enable", {}], ["POST", "disable", {}], ["PUT", "settings", { settings: {} }]] as const) {
+      const refused = (await f.api(method, `/api/plugins/codex/${path}`, body))!;
+      expect({ path, status: refused.status, error: (refused.body as { error: string }).error }).toEqual({ path, status: 409, error: `plugin Codex: nothing was changed: ${CODEX_BLOCKED}` });
+    }
+    // What v0.23.1 reads after a rollback is as it left it: the section, the installed record (its copy stays off).
     expect((await f.config.load()).plugins?.codex).toEqual(section);
     expect(record()).toMatchObject({ id: "codex", override: false });
     expect(record()!.removedAt).toBeUndefined();
-    // The copy removed (its record kept, removed: an older Household runs no removed copy), then Codex turned on.
     expect((await f.api("DELETE", "/api/plugins/codex"))!.status).toBe(200);
-    expect(record()!.removedAt).toBeDefined();
-    expect((await f.api("POST", "/api/plugins/codex/enable", {}))!.status).toBe(200);
-    expect((await view()).state).toBe("active");
-    expect((await f.config.load()).plugins?.codex).toEqual({ enabled: true, settings: { theme: "blue" } });
   } finally {
     await daemon.stop();
   }
+  const again = await f.start();
+  try {
+    expect((await f.config.load()).plugins?.codex).toBeUndefined();
+    expect((await view()).inherited).toContain("was deleted at this start");
+    expect((await f.api("POST", "/api/plugins/codex/disable", {}))!.status).toBe(200);
+    expect((await view()).state).toBe("disabled");
+  } finally {
+    await again.stop();
+  }
 }, 60_000);
+
+test("upgrade from v0.23.1 with a removed local `codex` and its section left: deleted at the first start, Codex on, its bot launched", async () => {
+  const f = await v0231Codex("removed", { enabled: false, settings: { theme: "blue" } });
+  const daemon = await f.start();
+  try {
+    expect((await f.config.load()).plugins?.codex).toBeUndefined();
+    const view = ((await f.api("GET", "/api/plugins"))!.body as { plugins: PluginView[] }).plugins.find((each) => each.id === "codex")!;
+    expect({ state: view.state, inherited: view.inherited }).toEqual({ state: "active", inherited: "household.yaml's plugins.codex section, a removed local plugin's of the same id from an older Household, was deleted at this start: Codex is Household's own from now on, and its section yours" });
+    await waitFor(() => f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "coder"), 10_000);
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
 
 /** The composed Codex adapter's catalog for a bridge whose models answer is `models` (account acct-1). */
 async function catalogOf(models: unknown[]) {

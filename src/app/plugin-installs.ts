@@ -150,8 +150,10 @@ export class PluginInstalls {
     const record = this.deps.records.get(id);
     if (!record) throw new HouseholdError(`no local plugin ${id}: \`house plugin ls\` lists them`);
     // On in household.yaml (running, or failed and tried again at each start): turned off first, so nothing asks for
-    // code that is gone. Said as it is: a failed one is not "on".
-    if (this.deps.host.isOn(id) || this.deps.host.isWanted(id)) {
+    // code that is gone. Said as it is: a failed one is not "on". A copy of a bundled plugin's id not added in place of
+    // it (an older Household's) never runs here: what is on is the bundled one, and the copy goes as it is.
+    const shadowed = !record.override && this.deps.host.isBundled(id);
+    if (!shadowed && (this.deps.host.isOn(id) || this.deps.host.isWanted(id))) {
       const failed = this.deps.host.list().find((each) => each.id === id)?.state === "failed";
       throw new HouseholdError(failed
         ? `plugin ${this.deps.host.label(id)} is failed (\`house plugin ls\` says why) but still turned on: turn it off first (\`house plugin disable ${id}\`), then remove it`

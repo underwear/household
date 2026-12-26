@@ -164,7 +164,7 @@ import { pluginOwnerApi, pluginRoutes } from "./plugin-routes";
 import { memberChats, messengerSetupRoutes, onboardingSetups } from "./messenger-setup-routes";
 import { bundledHarnesses, bundledManifest, bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "./plugins";
 import { harnessImageOf, type UtilityImage } from "./harness-images";
-import { InheritedSections } from "./plugin-inherited";
+import { localCopyOf, markSeen, seenIds } from "./plugin-inherited";
 import { loadLocalPlugin, type LocalLoad } from "./plugin-loader";
 import { markerPath, pluginOfStack, QUICK_STOP_MS, START_LOOP_WORDS, StartMarker } from "./plugin-breaker";
 import { outboundOriginsText, pluginHostEnv, pluginOfFailure, pluginsDir } from "./plugin-host";
@@ -373,7 +373,7 @@ interface Pausing {
  * paused, its agents unavailable (`needs: "workspace"`) and nothing of it opened, until its config is fixed.
  */
 /** A plugin as status and doctor name it: not working, with why; or one holding ports. */
-export interface PluginStatus { id: string; label: string; state: string; reason?: string; ports?: number[]; breaker?: true; /** Words its section holds that Household does not read: it works on. */ warning?: string; /** Its section is an older Household's local plugin's, no longer applying: said, with how to turn it off. */ inherited?: string }
+export interface PluginStatus { id: string; label: string; state: string; reason?: string; ports?: number[]; breaker?: true; /** Words its section holds that Household does not read: it works on. */ warning?: string; /** Its section is an older Household's local plugin's: not read while that copy is installed (the way out), or deleted at this start. */ inherited?: string }
 
 export interface HeldWorkspace {
   house: string;
@@ -1358,14 +1358,9 @@ export async function startDaemon(deps: DaemonDeps) {
   /** Core's own tools' full names: no plugin tool may have one. */
   let coreToolNames: string[] = [];
   const pluginRecords = deps.plugins?.records ?? NO_PLUGIN_RECORDS;
-  /** What older Households left in bundled plugins' sections for local plugins of their ids (app/plugin-inherited.ts). */
-  const inherited = new InheritedSections(records);
   const plugins = new PluginHost({
     stateDir: paths.stateDir, version: VERSION, bundled: deps.plugins?.bundled ?? bundledPlugins(), legacy: deps.plugins?.legacy ?? LEGACY_GRANTS,
     ...(deps.plugins?.compiled === undefined ? {} : { compiled: deps.plugins.compiled }),
-    // What an older Household left in a bundled plugin's section for a local plugin of its id: no longer applies, kept
-    // in the file as it is, said.
-    inherited,
     records: pluginRecords,
     log: { info: (line) => events.info(line), warn: (line) => events.warn(line), error: (line) => events.error(line), infoAsync: (line) => events.infoAsync(line), errorAsync: (line) => events.errorAsync(line) },
     redact: (text) => redactSecrets(text, loggedSecrets()),
@@ -1515,7 +1510,7 @@ export async function startDaemon(deps: DaemonDeps) {
     ],
   });
   const pluginRouter = pluginRoutes({
-    settled: (id) => inherited.settle(id), host: plugins, installs: pluginInstalls, config, apply: () => reload(), log: (line) => events.info(`plugins: ${line}`), records: pluginRecords,
+    host: plugins, installs: pluginInstalls, config, apply: () => reload(), log: (line) => events.info(`plugins: ${line}`), records: pluginRecords,
     queued: (job) => enqueue(job),
     connectorPending: (plugin) => plugins.connectorKinds().filter((each) => each.plugin === plugin).flatMap((each) => connectorBindings.pendingForgets(each.kind).map((row) => ({ kind: each.kind, house: row.house, connection: row.connection, since: row.createdAt }))),
   });
@@ -3308,14 +3303,37 @@ export async function startDaemon(deps: DaemonDeps) {
       // A plugin registered keeps its deaths until the start has finished: one that ends it later still counts.
       plugins.holdDeaths();
       plugins.discover();
-      // A bundled plugin new since an older Household whose section that one wrote for a local plugin of its id: noted
-      // before its own start reads the section (app/plugin-inherited.ts).
-      const seenAnew = inherited.note((deps.plugins?.bundled ?? bundledPlugins()).flatMap((plugin) => { const id = bundledManifest(plugin)?.id; return id ? [{ id, ...(plugin.since ? { since: plugin.since } : {}) }] : []; }), loaded.plugins, (() => {
-        try { return { installed: pluginRecords.list(), removed: pluginRecords.removedRecords?.() ?? [] }; } catch { return { installed: [], removed: [] }; }
-      })());
-      // A local plugin of that id ran before (an older Household): its failures, crash history included, are its own.
-      for (const id of seenAnew) { try { pluginMarker.forget(id); } catch { /* the marker cannot be written */ } }
-      await plugins.prepare(loaded.plugins);
+      // A bundled plugin whose id an older Household left to local plugins (`since`), before the plugins' own start
+      // reads its section (p6-design.md, SIMPLIFIED): with such a copy installed (or no telling), its section is that
+      // copy's (the host neither reads nor writes it); otherwise, seen for the first time, a section there was a removed
+      // local plugin's and goes. Either way that id's crash history is the old plugin's until this one is seen.
+      let sections = loaded.plugins;
+      for (const plugin of deps.plugins?.bundled ?? bundledPlugins()) {
+        const id = bundledManifest(plugin)?.id;
+        if (!id || plugin.since === undefined) continue;
+        const copy = localCopyOf(id, () => pluginRecords.list());
+        if (copy === false && seenIds(records).has(id)) continue;
+        try { pluginMarker.forget(id); } catch { /* the marker cannot be written */ }
+        if (copy !== false) continue;
+        if (sections && Object.hasOwn(sections, id)) {
+          try {
+            await config.removePlugin(id);
+            const { [id]: _gone, ...rest } = sections;
+            sections = rest;
+            const words = `household.yaml's plugins.${id} section, a removed local plugin's of the same id from an older Household, was deleted at this start: ${plugins.label(id)} is Household's own from now on, and its section yours`;
+            events.warn(`plugin ${plugins.label(id)}: ${words}`);
+            plugins.sectionRemoved(id, words);
+          } catch (error) {
+            // Not deleted: not seen either, so it is tried again at the next start; meanwhile not read.
+            events.error(`plugin ${plugins.label(id)}: household.yaml's plugins.${id} section, a removed local plugin's, could not be deleted (${(error as Error).message}); it is tried again at the next start`);
+            const { [id]: _kept, ...rest } = sections;
+            sections = rest;
+            continue;
+          }
+        }
+        try { markSeen(records, id); } catch { /* not marked: seen again at the next start (its section, if any, gone) */ }
+      }
+      await plugins.prepare(sections);
       // The config parsed with what the plugins described (§3.2 step 10), in its phase: a described callback that ends
       // the start here is its plugin's death, in parse. A moment is let pass in it too, so an error such a callback left
       // for later (a timer, a promise) is put down to its plugin there.

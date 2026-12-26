@@ -93,15 +93,14 @@ their settings.
   before keeps them as they were configured, with nothing to change: the same keys and sign-ins, models, modes,
   settings, homes and sessions, and what Claude Code is started with in them is the same. A bot's VM may still be made
   anew at the update, as at any update that changes its image or what is mounted in it (this one mounts the built-in
-  skills from a new place): its home and its Docker disk are kept across that. A `plugins.claude-code`
-  section an older Household wrote was a local plugin's of that id (Claude Code ran whatever it said), so it no longer
-  applies: Claude Code is on, the section stays in the file as it was (settings included) for the older Household, and
-  status, `house doctor` and **Settings → Plugins** say so, with how to turn Claude Code off. Once you turn it on or off
-  yourself (with Household stopped too: if it can't record that the choice is yours, it asks you to start Household
-  first), or edit that section, it is yours again; its old settings are never read, shown or erased by Household. A
-  crash history that local plugin left doesn't count against Claude Code. While such a local copy is still installed, Claude Code can't be
-  turned on again once off (the older Household would then run that copy after you went back to it): remove it first
-  with `house plugin remove claude-code`. Its
+  skills from a new place): its home and its Docker disk are kept across that. A `plugins.claude-code` section
+  an older Household wrote belonged to a local plugin of that id (Claude Code ran whatever it said). While such a local
+  copy is still installed, Claude Code runs as Household's own and that section is the copy's: Household neither reads
+  nor changes it, so turning Claude Code on or off, or its settings, waits until you remove the copy (`house plugin
+  remove claude-code`); status, `house doctor` and **Settings → Plugins** say so. With no copy installed, the first start
+  of this release deletes such a section (it says so once, and in the log), and from then on the section is yours like
+  any plugin's. Before that first start, `house plugin disable claude-code` with Household stopped asks you to start it
+  first. A crash history that local plugin left doesn't count against Claude Code. Its
   bots' keys go only to Anthropic's hosts (`api.anthropic.com`, and `mcp-proxy.anthropic.com` for the account's
   claude.ai connectors). Turned off, its bots, their sideworkers and scout runs stop and are kept (see
   [Turning a plugin off](#turning-a-plugin-off)); your Claude keys and sign-ins stay listed, and you can still sign in,
@@ -114,9 +113,9 @@ their settings.
   API key. Like Claude Code it is on by default, so a household whose bots ran Codex before keeps them as they were
   configured: the same keys and sign-ins, models, reasoning efforts, modes, ChatGPT apps setting, homes and threads, and
   what Codex is started with in them is the same (a VM may still be made anew at the update, its home and Docker disk
-  kept, as for Claude Code). A `plugins.codex` section an older Household wrote was a local plugin's of that id, so,
-  as for Claude Code, it no longer applies: Codex is on, the section stays as it was, a notice says so, and while such a
-  local copy is still installed Codex can't be turned on again once off (remove it with `house plugin remove codex`).
+  kept, as for Claude Code). A `plugins.codex` section an older Household wrote belonged to a local plugin of that id,
+  and is handled as Claude Code's: while such a copy is installed Codex runs and the section is neither read nor changed
+  (remove the copy with `house plugin remove codex` first); with none, the first start of this release deletes it.
   Its bots' keys go only to OpenAI's hosts (`chatgpt.com` for a ChatGPT sign-in, `api.openai.com` for an API key).
   Turned off, its bots, their sideworkers and scout runs stop and are kept; your OpenAI keys and ChatGPT sign-ins stay
   listed, and you can still sign in to ChatGPT, since Household's own Codex on this computer does that whether the
