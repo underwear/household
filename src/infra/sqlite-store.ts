@@ -20,6 +20,8 @@ import { connectorHostMigrations, SqliteConnectorBindingStore } from "./connecto
 import { SqlitePluginStorage } from "./plugin-sql";
 import { MessageStatusListeners } from "./message-status";
 import { TurnTargetStore } from "./turn-targets";
+import { AfterCommit } from "./after-commit";
+import { ScheduledTurns } from "./scheduled-turns";
 import { HouseholdError } from "../core/errors";
 
 export { SCHEMA_VERSION } from "./sqlite-schema";
@@ -353,6 +355,13 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   readonly incarnations: IncarnationStore;
   /** Which bot plugins' scheduled turns are for (owner `plugin-host`): issued, forgotten and swept by core alone. */
   readonly turnTargets: TurnTargetStore;
+  /**
+   * What waits for a transaction of this connection to commit (`AfterCommit`): every transaction here that may defer
+   * work (a status change, a deletion, a scheduled turn, a plugin's `ctx.storage.transaction`) runs through it.
+   */
+  readonly commits: AfterCommit;
+  /** Scheduled turns' core side: their messages written and framed by core, their statuses and events told after commit. */
+  readonly turns: ScheduledTurns;
   /** The spawned agents' records (core/agent-records.ts). */
   readonly agentRecords: AgentRecordStore;
   /** The stored approvals (core/approval-records.ts). */
@@ -386,6 +395,8 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     } finally {
       this.db.run(`PRAGMA busy_timeout = ${timeout}`);
     }
+    this.commits = new AfterCommit(this.db);
+    this.turns = new ScheduledTurns(this.db, this.commits, this.statuses);
     this.crons = new CronStore(this.db, this.statuses);
     this.inboxEvents = new InboxEventStore(this.db);
     this.whatsapp = new WhatsAppStore(this.db);
@@ -402,7 +413,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
    * handles. `copyAside`: copies the database aside before a plugin's data is upgraded, and says where.
    */
   pluginStorage(copyAside: (owner: string) => string): SqlitePluginStorage {
-    return new SqlitePluginStorage(this.db, copyAside);
+    return new SqlitePluginStorage(this.db, copyAside, this.commits);
   }
 
   /**
@@ -448,13 +459,14 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   setStatus(id: number, status: MessageStatus, expected?: MessageStatus): boolean {
     // The status read and written under one write lock (`BEGIN IMMEDIATE`, as the single UPDATE took it), with what
     // the listeners write: a change that rolls back takes theirs with it.
-    return this.db.transaction((): boolean => {
+    // Its origin's owner hears of it after commit (`commits`), unless it listens inside it (`statuses`).
+    return this.commits.run((): boolean => {
       const before = this.db.query<{ origin: Message["origin"]; status: MessageStatus }, [number]>("SELECT origin, status FROM messages WHERE id = ?").get(id);
       if (!before || (expected !== undefined && before.status !== expected)) return false;
       this.db.run("UPDATE messages SET status = ?, updated = strftime('%Y-%m-%dT%H:%M:%fZ') WHERE id = ?", [status, id]);
       if (before.status !== status) this.statuses.notify({ id, origin: before.origin, from: before.status, to: status });
       return true;
-    }).immediate();
+    });
   }
 
   setText(id: number, text: string): void {
@@ -492,7 +504,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   }
 
   forgetBot(house: string, pet: string): void {
-    this.db.transaction(() => {
+    this.commits.run(() => {
       const failing = this.db
         .query<{ id: number; origin: Message["origin"]; status: MessageStatus }, [string, string]>("SELECT id, origin, status FROM messages WHERE house = ? AND pet = ? AND status IN ('received', 'dispatching', 'delivered') ORDER BY id")
         .all(house, pet);
@@ -502,7 +514,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
       this.turnTargets.forget(house, pet);
       this.db.run("DELETE FROM chat_journal WHERE house = ? AND pet = ?", [house, pet]);
       this.db.run("DELETE FROM inbox_event_pets WHERE pet = ? AND event IN (SELECT id FROM inbox_events WHERE house = ?)", [pet, house]);
-    }).immediate();
+    });
   }
 
   /** Whether the records hold anything of the bot's (`BOT_TABLES`, but memory: its hook's), as a deleted bot that ran leaves until `forgetBot`. */
@@ -787,7 +799,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   }
 
   transaction<T>(work: () => T): T {
-    return this.db.transaction(work)();
+    return this.commits.run(work, "deferred");
   }
 
   /** The rows whose key starts with `prefix` (matched as text, never as a pattern), in key order, bounded (`KeyListing`). */
