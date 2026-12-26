@@ -37,8 +37,11 @@ import { MigrationRegistry, sqlTokens, type OwnerMigration, type OwnerProblem, t
  * Known limits, accepted (plugins are trusted code; the guard is for their honest mistakes):
  * - memory a statement makes from sizes computed as it runs (`printf('%.*c', 900000000, 'x')`, `replace`, a recursive
  *   CTE) is not bounded: no heap limit is set on the connection Household shares with its plugins;
- * - Household's core must never write a table a plugin owns (a legacy-granted one included): a trigger the plugin hangs
- *   on it would run inside core's statement, which neither layer judges.
+ * - Household's core never writes a table a plugin owns (a legacy-granted one included): a trigger the plugin hangs on
+ *   it would run inside core's statement, which neither layer judges. The one exception is `LegacyGrant.botRows`
+ *   (infra/legacy-bot-rows.ts): rows an older Household reads by name, which core deletes at a bot's deletion. So no
+ *   trigger may hang on those tables: refused here (`SqlScope.noTriggers`), and a plugin whose database holds one fails
+ *   as it is turned on (`PluginStorage.triggersOn`).
  */
 
 /** Whose schema objects a plugin's SQL may name. */
@@ -49,6 +52,8 @@ export interface SqlScope {
   prefix: string;
   /** Whether a schema object (its name in lower case) is the plugin's own. */
   own(name: string): boolean;
+  /** Tables no trigger of it may hang on (lower case): those core deletes rows of (`LegacyGrant.botRows`). */
+  noTriggers?: ReadonlySet<string>;
 }
 
 /** A plugin's SQL refused by the guard: what it named, never the statement (which may hold values). */
@@ -400,6 +405,8 @@ class StatementCheck {
       else if (depth === 0 && on >= 0 && this.word(k) === "BEGIN") { begin = k; break; }
     }
     if (on < 0 || begin < 0 || this.word(tokens.length - 1) !== "END") this.refuse("it is not clear which table the trigger is on, or where its body ends");
+    const table = this.qualified(on + 1)?.name;
+    if (table !== undefined && this.scope.noTriggers?.has(table)) this.refuse(`no trigger may hang on the table ${shown(table)}: Household deletes a bot's rows of it itself, as an older Household reads them`);
     this.target(on + 1, "the table");
     this.reads(0, begin);
     let body: Token[] = [];
@@ -845,6 +852,8 @@ export interface PluginStorage {
   reader(): SqlReader;
   /** A guarded handle for one plugin (`ctx.storage`). */
   open(scope: SqlScope, closed: () => string): GuardedSql;
+  /** The triggers that hang on any of `tables` (their names, lower case). */
+  triggersOn(tables: readonly string[]): string[];
 }
 
 /** Plugins' data in `household.db` (the daemon's own connection), with how a copy is taken aside. */
@@ -866,4 +875,11 @@ export class SqlitePluginStorage implements PluginStorage {
   reader(): SqlReader { return oneShot(this.db); }
 
   open(scope: SqlScope, closed: () => string): GuardedSql { return guardedSql(this.db, scope, closed, STATEMENT_CACHE, this.commits); }
+
+  triggersOn(tables: readonly string[]): string[] {
+    if (tables.length === 0) return [];
+    const wanted = new Set(tables.map((table) => table.toLowerCase()));
+    return this.db.query<{ name: string; table: string }, []>("SELECT name, tbl_name AS \"table\" FROM sqlite_master WHERE type = 'trigger'").all()
+      .filter((row) => wanted.has(row.table.toLowerCase())).map((row) => row.name.toLowerCase());
+  }
 }

@@ -294,3 +294,20 @@ test("adoption only for a live incarnation whose name the daemon's checks cleare
   await kit.host.adoptTargetless();
   expect(kit.lines.filter((line) => line.includes("are taken over")).length).toBe(2);
 });
+
+test("no trigger may hang on the tables Household deletes a bot's rows of: refused through ctx.storage; one already there fails the plugin as it comes on (P5.4 re-review M9)", async () => {
+  const path = join(tempDir(), "household.db");
+  const kit = cronKit({ path });
+  await kit.start();
+  for (const table of ["cron_jobs", "cron_runs", "cron_events"]) {
+    expect(() => kit.ctx!.storage!.run(`CREATE TRIGGER p_cron__t_${table} AFTER DELETE ON ${table} BEGIN SELECT 1; END`)).toThrow(`no trigger may hang on the table "${table}"`);
+  }
+  await kit.host.stopAll();
+  kit.store.close();
+  // One made behind its back (an older copy of an override, say): the plugin fails as it comes on, nothing of it runs.
+  new Database(path).run("CREATE TRIGGER sneaky AFTER DELETE ON cron_runs BEGIN SELECT 1; END");
+  const again = cronKit({ path });
+  await again.start();
+  expect(again.host.list().find((each) => each.id === "cron")).toMatchObject({ state: "failed", reason: expect.stringContaining("the trigger sneaky hangs on its tables from before") });
+  expect(again.toolOf("cron_list")).toBeUndefined();
+});

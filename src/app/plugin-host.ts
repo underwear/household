@@ -1988,7 +1988,25 @@ export class PluginHost {
     const grant = this.legacyOf(entry);
     const tables = (entry.manifest?.data?.tables ?? []).filter((table) => !table.startsWith(prefix) && grant?.tables?.includes(table));
     const legacy = tables.length ? [...tables, ...(grant?.objects ?? [])] : [];
-    return { label: entry.label, prefix, own: ownership(prefix, legacy) };
+    const rows = this.botRowTables(entry);
+    return { label: entry.label, prefix, own: ownership(prefix, legacy), ...(rows.length ? { noTriggers: new Set(rows) } : {}) };
+  }
+
+  /** The tables of `entry`'s legacy rows core deletes a bot's rows of (`LegacyGrant.botRows`, their dependents too). */
+  private botRowTables(entry: Entry): string[] {
+    return (this.legacyOf(entry)?.botRows ?? []).flatMap((rows) => [rows.table, ...(rows.dependents ?? []).map((dependent) => dependent.table)]).map((table) => table.toLowerCase());
+  }
+
+  /**
+   * A trigger on a table core deletes a bot's rows of (`botRows`): it would run inside core's deletion, which the storage
+   * guard never judges, so the plugin fails as it comes on, its data left as it is, until the trigger is dropped.
+   */
+  private triggerProblem(entry: Entry): string | undefined {
+    const tables = this.botRowTables(entry);
+    if (!tables.length || !this.deps.storage) return undefined;
+    let found: string[];
+    try { found = this.deps.storage.triggersOn(tables); } catch (error) { return this.failureWords(entry, "reading which triggers hang on its tables from before", error); }
+    return found.length ? `the trigger${found.length === 1 ? "" : "s"} ${found.join(", ")} hang${found.length === 1 ? "s" : ""} on its tables from before, which Household deletes a bot's rows of itself: drop ${found.length === 1 ? "it" : "them"} (an older copy of it may have made ${found.length === 1 ? "it" : "them"}), then turn it on again` : undefined;
   }
 
   /**
@@ -2010,7 +2028,11 @@ export class PluginHost {
       this.failRun(entry, this.failureWords(entry, "reading its data's version", error));
       return false;
     }
-    if (version === migrations.length) return true;
+    if (version === migrations.length) {
+      const triggers = this.triggerProblem(entry);
+      if (triggers) { this.failRun(entry, triggers); return false; }
+      return true;
+    }
     if (version < migrations.length) {
       try {
         const where = storage.snapshot(entry.id);
@@ -2029,6 +2051,8 @@ export class PluginHost {
     }
     if (problem) { this.failRun(entry, problem.kind === "newer" ? newerDataWords(problem) : problem.error.message); return false; }
     this.deps.log.info(`plugin ${entry.label}: its data upgraded to version ${migrations.length}`);
+    const triggers = this.triggerProblem(entry);
+    if (triggers) { this.failRun(entry, triggers); return false; }
     return true;
   }
 
