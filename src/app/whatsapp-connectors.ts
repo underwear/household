@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import QRCode from "qrcode";
 import type { ConnectorWritePolicy } from "../core/connector-write-policy";
 import { CONNECTOR_MARK, guardedConnectorList } from "../core/connector-lists";
-import { BINDINGS_UNAVAILABLE, type ConnectorBindings } from "./connector-host";
+import { BindingsUnavailable, type ConnectorBindings } from "./connector-host";
 import type { House } from "../core/household";
 import { HouseholdError } from "../core/errors";
 import { inboxFileName } from "../core/attachment";
@@ -352,7 +352,7 @@ export class WhatsAppConnectors {
   /** Whether `caller` may use the connection `c` now (`core/connector-bindings.ts`). */
   private usable(caller: PetIdentity, c: Connection) { return !this.gate?.revoked(caller) && c.house === caller.house && mayUse(workspacePets(this.houses, caller.house), this.bots(c), caller.pet); }
   /** Household's records of who uses each connection read and taken in: else every bot's call is refused, saying why. */
-  private recordsReadable() { if (!this.bindings.usable()) throw new HouseholdError(BINDINGS_UNAVAILABLE); }
+  private recordsReadable() { if (!this.bindings.usable()) throw new BindingsUnavailable(); }
   accounts(caller: PetIdentity) {
     this.recordsReadable();
     return this.read().filter(c => this.usable(caller, c)).map(c => {

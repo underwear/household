@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { approvalBlocks, approvalCard, oneLine, quoted, renderFacts, visible, type ApprovalFact, type ApprovalPreview } from "../../src/core/approvals";
+import { approvalBlocks, approvalCard, asSentence, oneLine, quoted, renderFacts, visible, type ApprovalFact, type ApprovalPreview } from "../../src/core/approvals";
 import { html } from "../../src/core/card";
 
 /**
@@ -102,4 +102,11 @@ test("no control a terminal acts on survives what an approval shows: shown as it
   const card = approvalCard({ kind: "change", where: `the calendar${STEERING}`, action: `Create${STEERING}`, facts: [{ label: `Title${STEERING}`, value: `Dentist${STEERING}` }, { label: "Notes", value: `bring${STEERING}\nthe card`, quote: true }], shown: [] }, { account: `me${STEERING}`, expiresAt: LATER, now: AT });
   expect(card.text).not.toMatch(TERMINAL_CONTROLS);
   expect(card.text).toContain("<blockquote>bring⟨U+001B⟩[2A");
+});
+
+test("a record's detail as a sentence of its own: capitalised, and closed with a full stop unless it has one", () => {
+  expect(asSentence("the plugin was turned off, so this change was cancelled; nothing was done")).toBe("The plugin was turned off, so this change was cancelled; nothing was done.");
+  expect(asSentence("Nothing was done; ask again.")).toBe("Nothing was done; ask again.");
+  expect(asSentence("is it done?")).toBe("Is it done?");
+  expect(asSentence("")).toBe("");
 });

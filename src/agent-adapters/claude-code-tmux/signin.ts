@@ -11,6 +11,7 @@
 
 import type { SubscriptionMarker } from "../../core/agent";
 import type { SigninVmExec } from "../../core/credential-source";
+import { HouseholdError } from "../../core/errors";
 
 /** A key's value for a sign-in Household holds: a reference, no credential (the tokens stay in Household's files). */
 export const SIGNIN_PREFIX = "claude-signin:";
@@ -101,7 +102,7 @@ const LINK = /https:\/\/claude\.(?:com|ai)\/[^\s"'<>]*oauth\/authorize\?[^\s"'<>
 /** The code the person brings back from Claude's page: `<code>#<state>`, nothing a shell or tmux would read. */
 export function checkCode(code: string): string {
   const trimmed = code.trim();
-  if (!/^[A-Za-z0-9_-]{8,512}(?:#[A-Za-z0-9_-]{8,512})?$/.test(trimmed)) throw new Error("That is not the code Claude's page shows (letters and digits, often with a # in the middle). Copy it again.");
+  if (!/^[A-Za-z0-9_-]{8,512}(?:#[A-Za-z0-9_-]{8,512})?$/.test(trimmed)) throw new HouseholdError("That is not the code Claude's page shows (letters and digits, often with a # in the middle). Copy it again.");
   return trimmed;
 }
 
@@ -114,17 +115,18 @@ export async function startLogin(exec: VmExec, poll = { tries: 60, everyMs: 500 
     if (link) return link;
     await sleep(poll.everyMs);
   }
-  throw new Error("Claude Code printed no sign-in link");
+  throw new HouseholdError("Claude Code printed no sign-in link: start the sign-in again");
 }
 
 /**
  * Types the person's code into the waiting `claude auth login`, then reads what Claude Code saved: the credentials
- * and whose they are. Claude Code's own refusal is said as it put it.
+ * and whose they are. Claude Code's own refusal is said as it put it; every failure is the person's to act on
+ * (`HouseholdError`, in plain words): start again.
  */
 export async function finishLogin(exec: VmExec, code: string, poll = { tries: 60, everyMs: 500 }): Promise<{ credentials: ClaudeCredentials; account: ClaudeAccount }> {
   const typed = checkCode(code);
   if (!(await exec(["tmux", "send-keys", "-t", LOGIN_SESSION, "-l", typed])).ok || !(await exec(["tmux", "send-keys", "-t", LOGIN_SESSION, "Enter"])).ok) {
-    throw new Error("The sign-in VM did not take the code; start the sign-in again");
+    throw new HouseholdError("The sign-in VM did not take the code: start the sign-in again");
   }
   for (let i = 0; i < poll.tries; i++) {
     await sleep(poll.everyMs);
@@ -132,16 +134,16 @@ export async function finishLogin(exec: VmExec, code: string, poll = { tries: 60
     if (saved.ok && saved.output.trim()) return { credentials: parseCredentials(saved.output), account: await status(exec, CONFIG) };
     const pane = await exec(["tmux", "capture-pane", "-p", "-J", "-t", LOGIN_SESSION]);
     const failed = pane.ok ? /(?:Login failed|OAuth error|Invalid code|failed)[^\n]*/i.exec(pane.output)?.[0] : undefined;
-    if (failed) throw new Error(`Claude did not take that code (${failed.trim().slice(0, 160)}). Start the sign-in again: each link works once.`);
+    if (failed) throw new HouseholdError(`Claude did not take that code (${failed.trim().slice(0, 160)}). Start the sign-in again: each link works once.`);
     if (!pane.ok && !saved.ok) break; // the session ended without saving
   }
-  throw new Error("Claude Code did not finish the sign-in; start it again");
+  throw new HouseholdError("Claude did not finish the sign-in with that code (mistyped, or used already?). Start the sign-in again: each link works once.");
 }
 
 async function status(exec: VmExec, dir: string): Promise<ClaudeAccount> {
   const result = await exec(["env", `CLAUDE_CONFIG_DIR=${dir}`, "claude", "auth", "status"], undefined, 30_000);
   const account = result.ok ? parseStatus(result.output) : undefined;
-  if (!account) throw new Error("Claude Code signed in, but not to a claude.ai account (an API key or Console login?). Sign in with your Claude subscription.");
+  if (!account) throw new HouseholdError("Claude Code signed in, but not to a claude.ai account (an API key or Console login?). Sign in with your Claude subscription.");
   return account;
 }
 

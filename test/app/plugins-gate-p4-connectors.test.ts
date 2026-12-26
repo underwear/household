@@ -1,6 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { cpSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { runConnectors } from "../../src/cli/connectors";
 import type { DashboardLink } from "../../src/app/daemon";
 import type { ConnectorBindingStore } from "../../src/infra/connector-binding-store";
@@ -20,6 +20,7 @@ import { CONNECTOR_MARK } from "../../src/core/connector-lists";
 import { connectorRecordFindings } from "../../src/app/doctor";
 import { BINDINGS_UNAVAILABLE } from "../../src/app/connector-host";
 import type { StatusReport } from "../../src/app/daemon";
+import type { ConnectorSummary } from "../../src/core/connectors";
 import { expectOlderReadersBindNoBot, unmarked } from "./connector-list-fixtures";
 import {
   A, B, DRAFT_LOCK, MAIL_CONNECTION, MICROSOFT_CONNECTION, SECOND, SLACK_CONNECTION, SLACK_TOKEN, WAITING, WHATSAPP_CONNECTION,
@@ -280,6 +281,37 @@ test("Connect flows: a reconnect onto another account is a new binding, its old 
   } finally { await daemon.stop(); }
 }, 30_000);
 
+test("Connect flows: a CLI reconnect without --bots or --access keeps the account's bots and access and asks what it asked before, as the admin's dialog does; given, they win", async () => {
+  const service = new LedgerService();
+  const { f, daemon, admin } = await started(service);
+  const said: string[] = [];
+  const log = spyOn(console, "log").mockImplementation((text: string) => void said.push(text));
+  try {
+    const first = await admin("POST", `${at}/flows`, { flow: "paste", pets: [FIXTURE.bot], writePolicy: "approval" });
+    const one = service.signIn(first.json.url, "acct-1");
+    expect((await admin("POST", `${at}/flows/${first.json.id}/paste`, { url: `https://pages.ledger-fixture.com/callback/?state=${one.state}&code=${one.code}` })).json).toMatchObject({ status: "connected" });
+    const [x] = bindings(f);
+    // The CLI's paste: the page it prints signed in to, its address typed back.
+    const pasteBack = async () => {
+      const page = said.flatMap((line) => line.split("\n")).filter((line) => line.startsWith("https://login.ledger-fixture.com/")).at(-1)!;
+      const signedIn = service.signIn(page, "acct-1");
+      return `https://pages.ledger-fixture.com/callback/?state=${signedIn.state}&code=${signedIn.code}`;
+    };
+    await runConnectors(f.paths, "connector", ["add", FIXTURE.house, "ledger"], { flow: "paste", reconnect: x!.connection }, async () => {}, pasteBack);
+    expect(service.scopes).toEqual(["entries:read entries:write", "entries:read entries:write"]);
+    const kept = bindings(f);
+    expect(kept.some((each) => each.connection === x!.connection)).toBe(false);
+    expect(kept).toMatchObject([{ accountId: "acct-1", writePolicy: "approval", pets: [{ name: FIXTURE.bot }] }]);
+    // Given, they win: read only, no bots, read scopes.
+    await runConnectors(f.paths, "connector", ["add", FIXTURE.house, "ledger"], { flow: "paste", reconnect: kept[0]!.connection, access: "read", pets: "" }, async () => {}, pasteBack);
+    expect(service.scopes.at(-1)).toBe("entries:read");
+    expect(bindings(f)).toMatchObject([{ accountId: "acct-1", writePolicy: "disabled", pets: [] }]);
+    // An account the workspace doesn't have: refused before any sign-in.
+    await expect(runConnectors(f.paths, "connector", ["add", FIXTURE.house, "ledger"], { flow: "paste", reconnect: "no-such-connection" }, async () => {}, pasteBack)).rejects.toThrow("no Ledger account no-such-connection");
+    expect(service.scopes).toHaveLength(3);
+  } finally { log.mockRestore(); await daemon.stop(); }
+}, 30_000);
+
 test("Connect flows: a fresh sign-in to an account already connected, its old connection dropped by the plugin: the old binding goes at once, what waited on it is cancelled", async () => {
   const service = new LedgerService();
   const { f, daemon } = await started(service);
@@ -316,6 +348,35 @@ test("Connect flows: device: core shows the code, polls at its pace, binds once 
     expect(wrong.status).toBe(400);
     expect(JSON.stringify(wrong.body)).not.toContain("not-a-key-but-long-enough");
   } finally { await daemon.stop(); }
+}, 30_000);
+
+test("Connect flows: Ctrl-C at the CLI's device code ends the sign-in, as the admin's cancel does: no poll after it, and the code entered later connects nothing", async () => {
+  const service = new LedgerService();
+  const { f, daemon } = await started(service);
+  const cli = join(REPO, "src", "cli", "main.ts");
+  const child = Bun.spawn([process.execPath, cli, "connector", "add", FIXTURE.house, "ledger", "--flow", "device", "--bots", FIXTURE.bot, "--access", "ask"], {
+    env: { ...process.env, HOUSEHOLD_CONFIG_DIR: dirname(f.paths.configFile), HOUSEHOLD_STATE_DIR: f.paths.stateDir, NO_COLOR: "1" },
+    stdin: "pipe", stdout: "pipe", stderr: "pipe",
+  });
+  try {
+    let out = "";
+    const reading = (async () => { for await (const chunk of child.stdout) out += new TextDecoder().decode(chunk); })();
+    await waitFor(() => out.includes("enter the code LEDG-1234"), 15_000);
+    await waitFor(() => [...service.devices.values()].some((device) => device.polls >= 2), WAIT);
+    child.kill("SIGINT");
+    expect(await child.exited).toBe(130);
+    await reading;
+    const polls = [...service.devices.values()].map((device) => device.polls);
+    // The code entered afterwards: the daemon polls no more (its poll is every 50 ms here), and nothing is bound.
+    for (const device of service.devices.values()) device.account = "acct-1";
+    await Bun.sleep(500);
+    expect([...service.devices.values()].map((device) => device.polls)).toEqual(polls);
+    expect(bindings(f)).toEqual([]);
+    expect(f.lines.join("\n")).not.toContain("an account was connected");
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await daemon.stop();
+  }
 }, 30_000);
 
 test("Connect flows: a form's secret quoted by the plugin's failure reaches neither the answer, the CLI's output nor the log", async () => {
@@ -1074,7 +1135,7 @@ test("Redaction over uptime: 20 000 token rotations across 50 connections, never
   await daemon.stop();
 }, 60_000);
 
-test("connector-host failed: its migration forced to fail, Household runs; every connector refuses its bots with doctor's words, plugin kinds and Email alike; reloads succeed; the start after the fix takes the lists in", async () => {
+test("connector-host failed: its migration forced to fail, Household runs; every connector refuses its bots with doctor's words, plugin kinds, Email and WhatsApp alike, their tools still listed and none marked not working; reloads succeed; the start after the fix takes the lists in", async () => {
   const g = await connectorGate();
   const block = (on: boolean) => asOlder(g.f, (db) => {
     if (on) { db.run("DROP TABLE connector_bindings"); db.run("DROP TABLE connector_pending"); db.run("DELETE FROM owner_versions WHERE owner = 'connector-host'"); db.run("CREATE TABLE connector_pending (x TEXT)"); }
@@ -1091,6 +1152,12 @@ test("connector-host failed: its migration forced to fail, Household runs; every
   expect(status.state).toBe("running");
   expect(status.connectorRecords?.problem).toBe(words);
   expect(connectorRecordFindings(status).map((finding) => finding.text)).toContainEqual(expect.stringContaining(words));
+  // A bot lists its tools (what asks every connector for the bot's accounts): Email's and WhatsApp's stay listed, as the
+  // plugins' kinds' do, and none of them is marked not working for records that are doctor's to report.
+  for (const [pet, kinds] of [[A, ["google", "microsoft", "whatsapp"]], [B, ["slack", "mail"]]] as const) {
+    const listed = ((await g.f.mcp(pet, { method: "tools/list" })).result.tools as { name: string }[]).map((tool) => tool.name);
+    for (const kind of kinds) expect([pet, kind, listed.includes(`household_connectors_${kind}_accounts`)]).toEqual([pet, kind, true]);
+  }
   // Each connector's bots are told why, in doctor's words (never as if they were not bound): the plugins' kinds, Email's and
   // WhatsApp's alike; nothing is asked of any provider.
   for (const [pet, kind, connection, operation, params] of [[A, "google", FIXTURE_CONNECTION, "gmail.messages.list", {}], [B, "slack", SLACK_CONNECTION, "search.messages", { query: "hi" }], [A, "microsoft", MICROSOFT_CONNECTION, "todo.lists.list", {}]] as const) {
@@ -1101,6 +1168,14 @@ test("connector-host failed: its migration forced to fail, Household runs; every
   expect((await g.call(B, "household_connectors_mail_send_message", { connection: MAIL_CONNECTION, clientRequestId: "records-down", to: ["ann@example.test"], subject: "x", text: "x" })).text).toContain(BINDINGS_UNAVAILABLE);
   expect((await g.call(A, "household_connectors_whatsapp_accounts", {})).text).toContain(BINDINGS_UNAVAILABLE);
   expect((await g.call(A, "household_connectors_whatsapp_request", { connection: WHATSAPP_CONNECTION, operation: "chats.list", params: {} })).text).toContain(BINDINGS_UNAVAILABLE);
+  // Before any reload (which would clear a mark): nothing was marked not working, in the log, status (doctor's source),
+  // the admin's summary, or Email's and WhatsApp's own admin routes.
+  expect(g.lines.filter((line) => line.includes("is not working"))).toEqual([]);
+  const after = (await callControl<StatusReport>(g.f.paths.socket, "/status"))!;
+  expect((after.degraded ?? []).filter((each) => /Email|WhatsApp/.test(JSON.stringify(each)))).toEqual([]);
+  const summary = (await g.f.api("GET", `/api/houses/${FIXTURE.house}/connectors`))!.body as ConnectorSummary[];
+  for (const kind of ["mail", "whatsapp"]) expect([kind, summary.find((each) => each.kind === kind)?.trouble]).toEqual([kind, undefined]);
+  for (const kind of ["mail", "whatsapp"]) expect([kind, (await g.f.api("GET", `/api/houses/${FIXTURE.house}/connectors/${kind}`))!.status]).toEqual([kind, 200]);
   expect(g.mail.asked).toEqual([]);
   expect(g.providers.google.calls.concat(g.providers.slack.calls, g.providers.microsoft.calls).filter((call) => !call.url.includes("token"))).toEqual([]);
   // Reloads succeed (Email's and WhatsApp's among them, none of them failing on a list it may not write), the lists
