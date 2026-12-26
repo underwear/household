@@ -14,13 +14,13 @@ import { SideworkerProfiles } from "./sideworker-profiles";
 import { SkillsPage } from "./skills";
 import { NETWORK_PRESETS, type NetworkPreset } from "../../src/core/network-presets";
 import { useEffect, useState, type ReactNode } from "react";
-import { api, outOfDate, OUT_OF_DATE, type WorkspaceView, type KeyView, type MeView, type WriteView, type WorkspaceAccountsView } from "../api";
+import { api, ApiError, outOfDate, OUT_OF_DATE, type WorkspaceView, type KeyView, type MeView, type WriteView, type WorkspaceAccountsView } from "../api";
 import { workspacePath, navigate, type WorkspaceTab } from "../router";
 import { ChannelsPage } from "./channels";
 import { ChatPage } from "./chat";
 import { useDialog, type DialogSpec } from "./dialog";
 import { ChoiceList, SelectField, TextField } from "./fields";
-import { accountsLine } from "../../src/core/secret-sources";
+import { accountsLine, outcomeLines, type AccountsOutcome } from "../../src/core/secret-sources";
 import { Cluster, Page, Panel, Section, Stack } from "./layout";
 import { BotsPage, type Capacity } from "./bots";
 import { WorkspaceOverviewPage } from "./workspace-overview";
@@ -315,15 +315,18 @@ function DeleteSection({ house, refresh, notify }: DeleteProps) {
  * once its accounts were read for the very workspace this page shows (its revision), and the deletion is bound to it.
  */
 export function DeleteWorkspaceDialog({ house, onClose, onDeleted }: { house: WorkspaceView; onClose: () => void; onDeleted: (warning: string | undefined) => Promise<void> }) {
-  const evicted = house.pets.map((pet) => pet.display);
+  // The workspace as the dialog opened on it (its name, its revision, its bots): fixed; a page refreshed meanwhile for
+  // another workspace of the name ends the dialog rather than move what it deletes.
+  const [pinned] = useState(() => ({ name: house.name, revision: house.revision, pets: house.pets.map((pet) => pet.display) }));
+  const evicted = pinned.pets;
   const [view, setView] = useState<WorkspaceAccountsView | undefined>();
   const [failed, setFailed] = useState<string>();
   const [accounts, setAccounts] = useState<"" | "remove" | "keep">("");
-  useEffect(() => { void api.workspaceAccounts(house.name).then(setView, (error: Error) => setFailed(error.message)); }, [house.name]);
-  const { blocked, more, choice } = deleteWorkspaceState(house, view, failed, accounts, setAccounts);
+  useEffect(() => { void api.workspaceAccounts(pinned.name).then(setView, (error: Error) => setFailed(error.message)); }, [pinned.name]);
+  const { blocked, more, choice } = deleteWorkspaceState(pinned, view, failed, accounts, setAccounts, house);
   return <DeleteWithFilesDialog
     plural
-    title={`Delete workspace ${house.name}?`}
+    title={`Delete workspace ${pinned.name}?`}
     body={`${evicted.length > 0 ? `Deletes ${evicted.join(", ")}: their` : "Its bots'"} VMs and Docker disks, memory, scheduled tasks, queued messages and pending approvals go, so bots added later under their names start empty.`}
     confirmLabel="Delete workspace"
     more={more}
@@ -331,7 +334,14 @@ export function DeleteWorkspaceDialog({ house, onClose, onDeleted }: { house: Wo
     onClose={onClose}
     onConfirm={async (files) => {
       if (blocked || !view) throw new Error("Its credential source accounts are not read yet.");
-      return onDeleted(await written(api.deleteWorkspace(house.name, files, view, choice)));
+      try {
+        return await onDeleted(await written(api.deleteWorkspace(pinned.name, files, view, choice)));
+      } catch (error) {
+        // What a refusal after its accounts' removal began did, exactly (`AccountsOutcome`), beside its words.
+        const outcome = error instanceof ApiError ? (error.data as { outcome?: AccountsOutcome } | undefined)?.outcome : undefined;
+        if (outcome && (outcome.removed.length || outcome.failed || outcome.uncertain?.length)) throw new Error(`${outcomeLines(outcome).join("; ")}. ${error instanceof Error ? error.message : ""}`);
+        throw error;
+      }
     }}
   />;
 }
@@ -341,7 +351,8 @@ export function DeleteWorkspaceDialog({ house, onClose, onDeleted }: { house: Wo
  * while it loads, failed, or was read for another workspace of the name than the page's (another revision); with
  * accounts, blocked until the owner chose what becomes of them (with sources that can't be listed, only keeping them).
  */
-export function deleteWorkspaceState(house: Pick<WorkspaceView, "name" | "revision">, view: WorkspaceAccountsView | undefined, failed: string | undefined, accounts: "" | "remove" | "keep", choose: (value: "" | "remove" | "keep") => void): { blocked: boolean; more: ReactNode; choice?: "remove" | "keep" } {
+export function deleteWorkspaceState(house: Pick<WorkspaceView, "name" | "revision">, view: WorkspaceAccountsView | undefined, failed: string | undefined, accounts: "" | "remove" | "keep", choose: (value: "" | "remove" | "keep") => void, now: Pick<WorkspaceView, "name" | "revision"> = house): { blocked: boolean; more: ReactNode; choice?: "remove" | "keep" } {
+  if (now.name !== house.name || now.revision !== house.revision) return { blocked: true, more: <p className="error" role="alert">Workspace {house.name} changed while this dialog was open (deleted or made again): close it, and look again.</p> };
   if (failed) return { blocked: true, more: <p className="error" role="alert">Its credential source accounts could not be read: {failed}. Nothing can be deleted until they are.</p> };
   if (!view) return { blocked: true, more: <p className="hint">Reading its credential source accounts…</p> };
   if (house.revision === undefined || view.revision !== house.revision) return { blocked: true, more: <p className="error" role="alert">Workspace {house.name} was deleted or made again since this page was loaded: reload the page, and look again.</p> };

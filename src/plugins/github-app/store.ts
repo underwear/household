@@ -65,7 +65,7 @@ export class Accounts {
     return row ? accountOf(row) : undefined;
   }
 
-  /** Added, or replaced whole (its key, its narrowing, its label) when the workspace has it already. */
+  /** Added, or (its update) its narrowing changed in place, within the plugin's call. */
   put(account: Account, added: string): void {
     this.db.run(`INSERT INTO ${TABLE}(workspace,id,app_id,installation_id,private_key,repositories,permissions,label,added) VALUES(?,?,?,?,?,?,?,?,?)
       ON CONFLICT(workspace,id) DO UPDATE SET app_id=excluded.app_id, installation_id=excluded.installation_id, private_key=excluded.private_key,

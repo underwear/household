@@ -1165,16 +1165,23 @@ removed; the accounts a consent names, removed before the workspace is deleted; 
 workspace deletion and no plugin's activation deletes anything. Safety across workspaces of one name comes from
 refusals:
 
-- **Records** (owner `source-host`, `infra/source-house-store.ts`): `source_houses (owner, source, house, revision)` is
-  written before every call that may change a source's accounts in a name (`submit`, `disconnect`), its mutation
-  revision replaced each time (a write that fails refuses the call), bound to the plugin that keeps the accounts as well
+- **No replacement.** An add only adds: an account the workspace has is refused by the form (the contract on `submit`;
+  core degrades a plugin that replaces one anyway). A change is its own request (`PATCH …/accounts/<id>`,
+  `SourceAccounts.update`, the contribution's optional `update`, only the fields `DescribedCredentialSource.updatable`
+  names), bound to the account's version.
+- **Records** (owner `source-host`, `infra/source-house-store.ts`; steps 2–5 rewritten before release, a development
+  build's database is not upgraded): `source_houses (owner, source, house, revision)` is written before every call that
+  may change a source's accounts in a name (`submit`, `update`, `disconnect`), its mutation revision replaced each time
+  (a write that fails refuses the call), bound to the plugin that keeps the accounts as well
   as the source's id, and cleared only by that same plugin's whole, valid, empty list inside the workspace's turn
   (`SourceAccounts.strictly`: an invalid entry, a throw, an off plugin or another plugin claiming the id keeps it).
 - **Workspace deletion** (`DELETE /api/houses/<ws>`, `deleteWithAccounts` in `web-routes.ts`): refused while a source
   lists accounts there or a record's plugin can't list them. `accounts=remove&consent=…` removes exactly the accounts
   of `GET /api/houses/<ws>/source-accounts` (`WorkspaceAccountsView.consent`: a hash of this run's boot token, the
-  workspace's revision, each source's mutation revision and account ids, and the unknown sources), one by one, each
-  checked gone, then deletes only if none is left. Every exit once removal began is answered by one builder
+  workspace's revision, each source's mutation revision, each account's id and own revision, and the unknown sources),
+  one by one, each read back from its plugin's whole list once its call settled (gone though the call failed: removed;
+  past its deadline or the list unreadable: `uncertain`), then deletes only if none is left. Behind a reload under way the
+  route answers what was removed before it queues the workspace's deletion (202 with `accounts`). Every exit once removal began is answered by one builder
   (`deleteWithAccounts`' `refusal`: 409 with `AccountsOutcome`: what was removed, what failed, what is left, the secrets
   whose markers broke, or that household.yaml couldn't be read to tell), said line by line by both clients
   (`outcomeLines`). `accounts=keep` records every source listed with accounts (`keepRecords`), then deletes it and keeps
@@ -1191,8 +1198,12 @@ refusals:
   (`SourceSummary.revision` for a form, pinned when it opens: a list read again for another revision ends the form;
   `HouseView.revision`; the CLI fetches it before prompting) or, for a deletion without one, takes it at route entry before
   any await; it is checked in the turn (`locked.expect`) and again in the config edit it makes (`stillGuard` on the
-  marker's `addSecret`, `deleteGuard`). Removing one account requires its `SourceAccountView.version` (boot, workspace
-  revision, the source's mutation revision, the account) beside the revision, checked in the turn before `disconnect`.
+  marker's `addSecret`, `deleteGuard`). Removing or changing one account, and a secret from an existing one, require its
+  `SourceAccountView.version` (boot, workspace revision, the account and its own revision in `source_account_revisions`,
+  replaced before a call changes it and again once it settled; never by a sibling's) beside the revision, checked in the
+  turn. What hands out versions or consent (`summaries`, `inventory`, `orphans`) is read in the workspace's turn, so
+  never during a change: waited for `READ_WAIT_MS`, then busy. `HouseView.revision` is read with the config under its
+  lock (`snapshot`) before the bots' states; the delete dialog pins the name and revision it opened on.
 - **Orphans**: names not in the config with records, `GET /api/sources/orphans` (each a `WorkspaceAccountsView`; records
   that can't be read are an error, never an empty list), status and doctor (against household.yaml as it is now, with a
   line when they can't be listed); `DELETE /api/sources/orphans/<ws>?consent=…` removes exactly those, refused for a name in the config and on a
@@ -1203,10 +1214,12 @@ refusals:
   (`SourceProvider.finished`, the host's `gen.onFinish`: its storage closed); what it gives after that is ignored. A call
   holding a turn for over a minute is said in status and doctor (`SourceAccounts.held`: turn the plugin off and on).
 - **Gateway bindings (G1)**: a managed rule carries `binding` (`SourceAccounts.binding`: the workspace's revision, the
-  plugin, the account, the source's mutation revision, the secret). `SourceValues.outlook` ends a rule of another binding (a waiter
+  plugin, the account and its own revision, the secret: stable across a sibling's change; one whose settled revision
+  can't be written is served nothing until the next). `SourceValues.outlook` ends a rule of another binding (a waiter
   held across a rebind or a remade workspace), a value staged for another binding is never taken by an apply or written,
-  and the disk fallback serves an earlier file only of the same binding and epoch (`changing`, at each add or
-  replacement, so a narrowing whose write failed never serves the broader file). `applySecrets` never merges the
+  and the disk fallback serves an earlier file only of the same binding and epoch (`changing`, when a change of an account
+  settles: a value republished while it was pending carries neither the settled binding nor the new epoch, so a
+  narrowing whose write failed never serves the broader file). `applySecrets` never merges the
   secrets of a workspace whose revision moved since the last full reload into its namesake's still-placed bots.
 
 Limits, documented in `docs/github-app.md`: hand edits (removing and adding a name in household.yaml) and running an

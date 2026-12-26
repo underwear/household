@@ -138,7 +138,7 @@ export interface SecretFields {
    * A new secret whose value comes from a plugin's credential source (no value then): one of its accounts the workspace
    * has, or a new one by its form (`fields`), added only once the secret checks.
    */
-  from?: { source: string; revision: string; account: string } | { source: string; revision: string; fields: Record<string, unknown> };
+  from?: { source: string; revision: string; account: string; version: string } | { source: string; revision: string; fields: Record<string, unknown> };
 }
 
 /** The session is gone (expired, signed out elsewhere, never was). */
@@ -383,6 +383,8 @@ export const api = {
   sourceOrphans: () => call<WorkspaceAccountsView[]>("GET", "/api/sources/orphans"),
   /** Exactly the accounts `orphan` lists (its consent): refused once they changed. */
   pruneSourceOrphans: (orphan: WorkspaceAccountsView) => call<AccountsOutcome>("DELETE", `/api/sources/orphans/${encodeURIComponent(orphan.house)}?consent=${encodeURIComponent(orphan.consent)}`),
+  /** Changes the account the owner chose (only what its source lets change), as they saw it (revision and version). */
+  changeSourceAccount: (house: string, source: string, account: string, seen: { revision: string; version: string }, fields: Record<string, unknown>) => call<{ account: string; applying?: true }>("PATCH", `/api/houses/${encodeURIComponent(house)}/sources/${encodeURIComponent(source)}/accounts/${encodeURIComponent(account)}`, { revision: seen.revision, version: seen.version, fields }),
   /** Removes the account the owner chose, as they saw it: the workspace's revision and the account's version, as listed. */
   removeSourceAccount: (house: string, source: string, account: string, seen: { revision: string; version: string }) => call<{ removed: boolean }>("DELETE", `/api/houses/${encodeURIComponent(house)}/sources/${encodeURIComponent(source)}/accounts/${encodeURIComponent(account)}?revision=${encodeURIComponent(seen.revision)}&version=${encodeURIComponent(seen.version)}`),
   addSecret: (house: string, name: string, secret: SecretFields) => call<{ secrets: SecretView[]; paused?: string }>("POST", `/api/houses/${encodeURIComponent(house)}/secrets`, { name, ...secret }),

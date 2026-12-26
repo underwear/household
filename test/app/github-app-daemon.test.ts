@@ -70,7 +70,8 @@ test("the daemon: the GitHub App off by default, then a secret from one of its i
     const revision = ((await call("GET", `${at}/sources`)).body as SourceSummary[])[0]!.revision;
     const added = await call("POST", `${at}/sources/github-app/accounts`, { revision, flow: "form", fields: { appId: APP_ID, installationId: INSTALLATION, privateKey: pem, repositories: "web", permissions: "contents:read" } });
     expect([added.status, added.body]).toEqual([201, { account: INSTALLATION, label: `acme (installation ${INSTALLATION})` }]);
-    const secret = await call("POST", `${at}/secrets`, { name: "gh", from: { source: "github-app", revision, account: INSTALLATION }, env: "GH_TOKEN" });
+    const version = ((await call("GET", `${at}/sources`)).body as SourceSummary[])[0]!.accounts[0]!.version;
+    const secret = await call("POST", `${at}/secrets`, { name: "gh", from: { source: "github-app", revision, account: INSTALLATION, version }, env: "GH_TOKEN" });
     expect(secret.status).toBe(201);
     expect((secret.body as { secrets: SecretView[] }).secrets.find((each) => each.name === "gh")!.source).toEqual({ source: "github-app", label: PLUGIN, account: INSTALLATION, accountLabel: `acme (installation ${INSTALLATION})` });
     await waitFor(() => file("secret.work.gh") === GitHubFake.token(1), 10_000);
@@ -131,7 +132,7 @@ async function appOn() {
   github.installations.set(INSTALLATION, { appId: APP_ID, publicKey: createPublicKey(pem), login: "acme" });
   const f = await householdFixture();
   const daemon = await f.start({ plugins: { bundled: [githubAppBundled()] }, outbound: github.outbound() });
-  const ok = async (method: "GET" | "POST" | "DELETE", path: string, body?: unknown) => {
+  const ok = async (method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown) => {
     const answer = (await f.api(method, path, body ?? (method === "POST" ? {} : undefined)))!;
     if (answer.status >= 300) throw new Error(`${method} ${path}: ${answer.status} ${JSON.stringify(answer.body)}`);
     return answer.body;
@@ -146,9 +147,13 @@ async function appOn() {
   const form = { appId: APP_ID, installationId: INSTALLATION, privateKey: pem };
   /** An installation added to `house` as the admin adds it (its revision from the form's list). */
   const add = async (house: string, fields: Record<string, unknown> = form) => ok("POST", `/api/houses/${house}/sources/github-app/accounts`, { revision: await rev(house), fields });
+  /** The version of `house`'s installation `account`, as the list shows it now. */
+  const version = async (house: string, account = INSTALLATION) => ((await ok("GET", `/api/houses/${house}/sources`)) as SourceSummary[])[0]!.accounts.find((each) => each.id === account)!.version;
+  /** An installation's narrowing changed, as the admin changes it (its version as listed now). */
+  const change = async (house: string, fields: Record<string, unknown>, account = INSTALLATION) => ok("PATCH", `/api/houses/${house}/sources/github-app/accounts/${account}`, { revision: await rev(house), version: await version(house, account), fields });
   await ok("POST", "/api/plugins/github-app/enable");
   await waitFor(() => f.lines.some((line) => line.includes(`plugin ${PLUGIN} (github-app 1.0.0) is on`)), 10_000);
-  return { f, daemon, ok, rows, accounts, rev, add, github, pem, form };
+  return { f, daemon, ok, rows, accounts, rev, add, change, version, github, pem, form };
 }
 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -245,7 +250,7 @@ test("the daemon: a workspace removed from household.yaml by hand keeps its acco
 }, 60_000);
 
 test("the daemon: a workspace with App accounts is never deleted as it is: removed first on their exact consent (keys and all), or kept as orphans, which keep its name from being made again until pruned", async () => {
-  const { f, daemon, ok, rows, accounts, add, pem } = await appOn();
+  const { f, daemon, ok, rows, accounts, add, change, rev, form, pem } = await appOn();
   const view = async (house: string) => await ok("GET", `/api/houses/${house}/source-accounts`) as WorkspaceAccountsView;
   try {
     await ok("POST", "/api/houses", { name: "lab" });
@@ -255,10 +260,12 @@ test("the daemon: a workspace with App accounts is never deleted as it is: remov
     expect(plain.status).toBe(409);
     expect((plain.body as { error: string }).error).toBe(`workspace lab still has credential source accounts (${PLUGIN}: account ${INSTALLATION}): remove them first (house workspace delete lab --remove-accounts, or the delete dialog), or delete it keeping them as orphans (--keep-accounts): nothing was deleted`);
     expect(rows("lab")).toBe(1);
-    // Reviewed, then replaced (the same installation added again) before the removal: refused, nothing removed.
+    // Reviewed, then changed (its narrowing) before the removal: refused, nothing removed. Added again: refused.
     const reviewed = await view("lab");
     expect(reviewed.sources).toEqual([{ source: "github-app", label: PLUGIN, plugin: "github-app", accounts: [{ id: INSTALLATION, account: `acme (installation ${INSTALLATION})` }] }]);
-    await add("lab");
+    const readded = (await f.api("POST", "/api/houses/lab/sources/github-app/accounts", { revision: await rev("lab"), fields: form }))!;
+    expect([readded.status, JSON.stringify(readded.body)]).toEqual([400, expect.stringContaining("is already connected in workspace lab: change it, or remove it first")]);
+    await change("lab", { repositories: "web" });
     const stale = (await f.api("DELETE", `/api/houses/lab?files=keep&accounts=remove&revision=${encodeURIComponent(reviewed.revision)}&consent=${encodeURIComponent(reviewed.consent)}`))!;
     expect([stale.status, (stale.body as { outcome: unknown }).outcome]).toEqual([409, { removed: [] }]);
     expect(rows("lab")).toBe(1);
@@ -300,7 +307,7 @@ test("the daemon: a workspace with App accounts is never deleted as it is: remov
 }, 90_000);
 
 test("the daemon: requests bound to the workspace as the owner saw it: a form opened before a deletion and a creation of its name, a DELETE queued behind another, an old revision: refused, nothing done to what the name is now", async () => {
-  const { f, daemon, ok, rows, rev, add, form, github } = await appOn();
+  const { f, daemon, ok, rows, rev, add, change, form, github } = await appOn();
   try {
     await ok("POST", "/api/houses", { name: "lab" });
     // A form opened (its revision), then the workspace deleted (empty) and made again under its name.
@@ -317,11 +324,17 @@ test("the daemon: requests bound to the workspace as the owner saw it: a form op
     }
     expect(github.mints().length).toBe(mints);
     expect(rows("lab")).toBe(0);
-    // H10: a Remove confirmation open across a same-id replacement, and across a remade workspace: refused, nothing removed.
+    // H10: a Remove confirmation open across a change of the account, and across a remade workspace: refused, nothing removed.
     await add("lab");
     const listed = ((await ok("GET", "/api/houses/lab/sources")) as SourceSummary[])[0]!;
     const chosen = `?revision=${encodeURIComponent(listed.revision)}&version=${encodeURIComponent(listed.accounts[0]!.version)}`;
-    await add("lab");
+    await change("lab", { repositories: "web" });
+    // A secret from the account as chosen before its change (M19): refused, nothing saved.
+    const staleSecret = (await f.api("POST", "/api/houses/lab/secrets", { name: "gh", env: "GH_TOKEN", from: { source: "github-app", revision: listed.revision, account: INSTALLATION, version: listed.accounts[0]!.version } }))!;
+    expect([staleSecret.status, JSON.stringify(staleSecret.body)]).toEqual([409, expect.stringContaining("changed since you looked")]);
+    // A change bound to the version seen before it: refused too.
+    const stale = (await f.api("PATCH", `/api/houses/lab/sources/github-app/accounts/${INSTALLATION}`, { revision: listed.revision, version: listed.accounts[0]!.version, fields: { repositories: "api" } }))!;
+    expect([stale.status, JSON.stringify(stale.body)]).toEqual([409, expect.stringContaining("changed since you looked")]);
     const replaced = (await f.api("DELETE", `/api/houses/lab/sources/github-app/accounts/${INSTALLATION}${chosen}`))!;
     expect([replaced.status, JSON.stringify(replaced.body)]).toEqual([409, expect.stringContaining("changed since you looked")]);
     const current = ((await ok("GET", "/api/houses/lab/sources")) as SourceSummary[])[0]!;
@@ -384,9 +397,11 @@ test("the daemon: a config that can't be read while an account is being added de
 }, 60_000);
 
 test("the daemon: a secret that can't be saved never changes the installation it would come from; one that fails after the account went in says so, and how to add only the secret", async () => {
-  const { f, daemon, ok, form, github, rev } = await appOn();
+  const { f, daemon, ok, form, github, rev, version } = await appOn();
   const at = `/api/houses/${FIXTURE.house}`;
   const revision = await rev(FIXTURE.house);
+  // More installations of the same App (its key the same), each added once.
+  for (const id of ["2000003", "2000004"]) github.installations.set(id, { ...github.installations.get(INSTALLATION)! });
   const narrowing = async () => ((await ok("GET", `${at}/sources`)) as SourceSummary[])[0]!.accounts[0]!.fields;
   try {
     // An installation in use: a secret from it, its tokens narrowed to one repository.
@@ -406,7 +421,7 @@ test("the daemon: a secret that can't be saved never changes the installation it
     let release!: () => void;
     github.gate = new Promise<void>((resolve) => { release = resolve; });
     const dialed = github.dialed;
-    const adding = f.api("POST", `${at}/secrets`, { name: "late", env: "LATE_TOKEN", from: { source: "github-app", revision, fields: { ...form, repositories: "web, api" } } });
+    const adding = f.api("POST", `${at}/secrets`, { name: "late", env: "LATE_TOKEN", from: { source: "github-app", revision, fields: { ...form, installationId: "2000003", repositories: "web, api" } } });
     await waitFor(() => github.dialed > dialed, 10_000);
     expect((await f.api("POST", `${at}/secrets`, { name: "late", value: "ghp_someone-elses-0123456789", hosts: ["api.github.com"], env: "OTHER_TOKEN" }))!.status).toBe(201);
     release();
@@ -414,17 +429,17 @@ test("the daemon: a secret that can't be saved never changes the installation it
     const answer = (await adding)!;
     // Said first, with the account as data and a command that has everything the secret asked for.
     expect(answer.status).toBe(409);
-    expect(answer.body).toEqual({ error: expect.stringContaining(`GitHub App account ${INSTALLATION} (acme (installation ${INSTALLATION})) was added or changed, but secret late was not saved: secret 'late' already exists. Add only the secret now, from that account: house secret add ${FIXTURE.house} <another name> --from github-app --account ${INSTALLATION} --env LATE_TOKEN`), account: { account: INSTALLATION, label: `acme (installation ${INSTALLATION})` } });
+    expect(answer.body).toEqual({ error: expect.stringContaining(`GitHub App account 2000003 (acme (installation 2000003)) was added or changed, but secret late was not saved: secret 'late' already exists. Add only the secret now, from that account: house secret add ${FIXTURE.house} <another name> --from github-app --account 2000003 --env LATE_TOKEN`), account: { account: "2000003", label: "acme (installation 2000003)" } });
     // The retry the admin makes from it (another name): the secret alone, no new mint.
     const mintsNow = github.mints().length;
-    expect((await f.api("POST", `${at}/secrets`, { name: "late2", env: "LATE_TOKEN", from: { source: "github-app", revision, account: INSTALLATION } }))!.status).toBe(201);
+    expect((await f.api("POST", `${at}/secrets`, { name: "late2", env: "LATE_TOKEN", from: { source: "github-app", revision, account: "2000003", version: await version(FIXTURE.house, "2000003") } }))!.status).toBe(201);
     expect(github.mints().length).toBe(mintsNow);
     // M11: saved, then its apply refused: the saved secret's failure to apply, never "not saved" (nor a retry asked).
     const gateway = f.gateway as unknown as { reconcile: (...args: unknown[]) => Promise<unknown> };
     const reconcile = gateway.reconcile.bind(f.gateway);
     gateway.reconcile = async () => { throw new Error("the gateway is not reachable"); };
     try {
-      const unapplied = (await f.api("POST", `${at}/secrets`, { name: "late3", env: "LATE3_TOKEN", from: { source: "github-app", revision, fields: { ...form, repositories: "web, api" } } }))!;
+      const unapplied = (await f.api("POST", `${at}/secrets`, { name: "late3", env: "LATE3_TOKEN", from: { source: "github-app", revision, fields: { ...form, installationId: "2000004", repositories: "web, api" } } }))!;
       expect([unapplied.status, JSON.stringify(unapplied.body)]).toEqual([500, expect.stringContaining("saved in household.yaml, but the daemon could not apply it")]);
       expect(JSON.stringify(unapplied.body)).not.toContain("was not saved");
     } finally { gateway.reconcile = reconcile; }

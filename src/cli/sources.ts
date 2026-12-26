@@ -27,6 +27,9 @@ export const SOURCE_USAGE = `  house secret add <workspace> <name> --from <sourc
   house secret source ls <workspace>
                                  the credential sources, whether each can be used, and each account the workspace has
                                  with the secrets that use it
+  house secret source set <workspace> <source> <account> --set <field>=<value>...
+                                 change an account (a GitHub App installation's repositories and permissions): only what
+                                 its source lets change; anything else, remove it and add it again
   house secret source rm <workspace> <source> <account>
                                  remove an account: what its plugin keeps for it (a private key) is deleted at once;
                                  refused while a secret uses it
@@ -135,7 +138,10 @@ export async function addSecretFrom(paths: Paths, house: string, name: string, v
   const secret = { name, env: values.env, ...(hosts?.length ? { hosts } : {}), ...(values.header ? { header: values.header } : {}), ...(values.note ? { note: values.note } : {}) };
   if (values.account !== undefined) {
     if (values.set?.length) throw new UsageError("--set is for a new account's form: leave out --account to add one");
-    await api<{ secrets: SecretView[] }>(paths, "POST", `/api/houses/${enc(house)}/secrets`, { ...secret, from: { source: source.id, revision: source.revision, account: values.account } });
+    // The account as listed when fetched (its version): one changed, or removed and added again, since is refused.
+    const chosen = source.accounts.find((each) => each.id === values.account);
+    if (!chosen) throw new HouseholdError(`no ${inline(source.label)} account ${inline(values.account)} in workspace '${inline(house)}': add it first (its form), then the secret`);
+    await api<{ secrets: SecretView[] }>(paths, "POST", `/api/houses/${enc(house)}/secrets`, { ...secret, from: { source: source.id, revision: source.revision, account: values.account, version: chosen.version } });
     return [`secret '${house}/${name}' added: its value from ${source.label} account ${values.account}; bots get a placeholder in ${values.env} from their next VM`, ...warning];
   }
   const form = source.flows[0];
@@ -154,8 +160,8 @@ export async function addSecretFrom(paths: Paths, house: string, name: string, v
   ];
 }
 
-/** `house secret source ls|rm`; false when `args` is none of them. */
-export async function runSecretSources(paths: Paths, args: readonly string[]): Promise<boolean> {
+/** `house secret source ls|rm|set|prune`; false when `args` is none of them. `set`: an update's `--set` pairs. */
+export async function runSecretSources(paths: Paths, args: readonly string[], set: readonly string[] = []): Promise<boolean> {
   const [verb, house, source, account] = args;
   if (verb === "ls" && house && args.length === 2) {
     const sources = await api<SourceSummary[]>(paths, "GET", `/api/houses/${enc(house)}/sources`);
@@ -177,11 +183,34 @@ export async function runSecretSources(paths: Paths, args: readonly string[]): P
   }
   if (verb === "rm" && house && source && account && args.length === 4) {
     // The account as the daemon lists it now (the workspace's revision, the account's version): its removal carries both.
-    const listed = (await api<SourceSummary[]>(paths, "GET", `/api/houses/${enc(house)}/sources`)).find((each) => each.id === source);
-    const chosen = listed?.accounts.find((each) => each.id === account);
-    if (!listed || !chosen) throw new HouseholdError(`no ${inline(source)} account ${inline(account)} in workspace '${inline(house)}' (house secret source ls ${house})`);
+    // Its plugin off: said so (the account is kept), never "no such account".
+    const listed = await sourceOf(paths, house, source);
+    const chosen = listed.accounts.find((each) => each.id === account);
+    if (!chosen) throw new HouseholdError(`no ${inline(listed.label)} account ${inline(account)} in workspace '${inline(house)}' (house secret source ls ${house})`);
     await api(paths, "DELETE", `/api/houses/${enc(house)}/sources/${enc(source)}/accounts/${enc(account)}?revision=${enc(listed.revision)}&version=${enc(chosen.version)}`);
     say(`account ${account} of ${source} removed from workspace '${house}': what it kept for it is deleted`);
+    return true;
+  }
+  if (verb === "set" && house && source && account && args.length === 4) {
+    // An account changed: only the fields its source lets change, as `--set <field>=<value>`; bound to it as listed now.
+    const listed = await sourceOf(paths, house, source);
+    const chosen = listed.accounts.find((each) => each.id === account);
+    if (!chosen) throw new HouseholdError(`no ${inline(listed.label)} account ${inline(account)} in workspace '${inline(house)}' (house secret source ls ${house})`);
+    const updatable = listed.updatable ?? [];
+    if (!updatable.length) throw new HouseholdError(`${inline(listed.label)}'s accounts can't be changed: remove one (house secret source rm) and add it again`);
+    const formFields = listed.flows[0]?.fields ?? [];
+    const fields: Record<string, unknown> = {};
+    for (const pair of set) {
+      const at = pair.indexOf("=");
+      if (at <= 0) throw new UsageError("a field is --set <field>=<value>");
+      const key = pair.slice(0, at);
+      const field = formFields.find((each) => each.key === key);
+      if (!field || !updatable.includes(key)) throw new UsageError(`${inline(listed.label)} changes only ${updatable.join(", ")}: for anything else, remove the account and add it again`);
+      fields[key] = fieldValue(field, pair.slice(at + 1));
+    }
+    if (!Object.keys(fields).length) throw new UsageError(`say what changes: --set <field>=<value> (${updatable.join(", ")})`);
+    await api(paths, "PATCH", `/api/houses/${enc(house)}/sources/${enc(source)}/accounts/${enc(account)}`, { revision: listed.revision, version: chosen.version, fields });
+    say(`account ${account} of ${source} changed in workspace '${house}': its secrets get tokens as it is now`);
     return true;
   }
   return false;

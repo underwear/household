@@ -483,6 +483,12 @@ export interface DescribedCredentialSource {
   target: "secret";
   /** How an account of it is connected in a workspace (§3.3): at most four flows, none if its accounts come otherwise. */
   connect: ConnectFlowSpec[];
+  /**
+   * The fields of its form an account's `update` changes (G2 v4.1: an account is never replaced through its form; a
+   * change of these is its own, explicit request): non-secret keys of its first form. None: accounts are removed and
+   * added again to change.
+   */
+  updatable?: string[];
 }
 
 /**
@@ -517,7 +523,8 @@ export interface SourceOut {
  * or a continuation after it. Household holds the workspace's turn until the call settles (or the plugin's activation
  * finished, its storage closed), and keeps a record of the workspace before the call begins: a write after that would
  * land on whatever runs next, unseen. A `submit` checks its `signal` right before it commits (it fires at Household's
- * deadline, once the owner was told the account may have been added), and keeps nothing once it has fired.
+ * deadline, once the owner was told the account may have been added), and keeps nothing once it has fired. A `submit`
+ * only ever adds: an account the workspace has already is refused there (it is changed by `update`, or removed first).
  */
 export interface CredentialSourceContribution {
   id: string;
@@ -537,6 +544,12 @@ export interface CredentialSourceContribution {
    * from Household. Added in G2 (p4-design.md §5.3), optional.
    */
   disconnect?(house: string, account: string, signal: AbortSignal): Promise<void>;
+  /**
+   * Account `account` of workspace `house` changed by the owner: `fields` holds only keys it declared `updatable`,
+   * checked against its form. Every write within this call, before it resolves; its `signal` checked right before it
+   * commits. Optional (with `updatable`).
+   */
+  update?(house: string, account: string, fields: Record<string, unknown>, signal: AbortSignal): Promise<void>;
 }
 
 /** A plugin's log: prefixed with its id, and redacted of every secret Household knows before it is written. */

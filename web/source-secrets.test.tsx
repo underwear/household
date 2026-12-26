@@ -116,3 +116,15 @@ test("M15: a source's form opened on one workspace ends, sending nothing, once i
   expect(stale).toContain("Workspace work was deleted or made again since this form opened");
   expect(stale).not.toContain("Add an installation of your GitHub App");
 });
+
+test("H14: the delete dialog stays bound to the workspace it opened on: a page refreshed for another of the name (another revision) ends it", () => {
+  const view = { house: "work", revision: "r1", consent: "c1", sources: [], unknown: [] };
+  const choose = () => {};
+  expect(deleteWorkspaceState({ name: "work", revision: "r1" }, view, undefined, "", choose, { name: "work", revision: "r1" }).blocked).toBe(false);
+  const moved = deleteWorkspaceState({ name: "work", revision: "r1" }, { ...view, revision: "r2" }, undefined, "", choose, { name: "work", revision: "r2" });
+  expect([moved.blocked, renderToStaticMarkup(<>{moved.more}</>)]).toEqual([true, expect.stringContaining("changed while this dialog was open")]);
+});
+
+test("an account changed sends only what its source lets change, with the workspace's revision and the account's version as they were when the dialog opened", async () => {
+  expect(await sent(() => api.changeSourceAccount("work", "github-app", "2000002", { revision: "r1", version: "v2" }, { repositories: "web" }))).toEqual([{ method: "PATCH", url: "/api/houses/work/sources/github-app/accounts/2000002" }]);
+});

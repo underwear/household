@@ -79,7 +79,13 @@ export function describedSourceProblem(raw: unknown, connect: ConnectHosts): str
   if (!line(source.label, 80)) return `${of} needs a label of one short line`;
   if (source.target !== "secret") return `${of}'s target is "secret": its values fill workspace secrets`;
   if (!Array.isArray(source.connect) || source.connect.length > 4) return `${of} has at most four ways to connect an account (connect), in a list`;
-  return connectFlowsProblem(of, source.connect, connect);
+  const flows = connectFlowsProblem(of, source.connect, connect);
+  if (flows) return flows;
+  if (source.updatable !== undefined) {
+    const fields = (source.connect[0] as { fields?: { key: string; secret?: boolean }[] } | undefined)?.fields ?? [];
+    if (!Array.isArray(source.updatable) || source.updatable.some((key) => typeof key !== "string" || !fields.some((field) => field.key === key && field.secret !== true))) return `${of}'s updatable fields are non-secret keys of its first form`;
+  }
+  return undefined;
 }
 
 /** Why what `activate` gave for its credential sources does not match what it described, or undefined. */
@@ -95,6 +101,8 @@ export function sourceContributionsProblem(raw: unknown, described: readonly Des
     ids.add(id);
     for (const name of ["accounts", "keep"] as const) if (typeof each[name] !== "function") return `its credential source ${id} needs ${name}()`;
     if (each.disconnect !== undefined && typeof each.disconnect !== "function") return `its credential source ${id}'s disconnect is not a function`;
+    if (each.update !== undefined && typeof each.update !== "function") return `its credential source ${id}'s update is not a function`;
+    if (spec.updatable?.length && typeof each.update !== "function") return `its credential source ${id} declares updatable fields but gives no update()`;
     const flowProblem = flowHandlersProblem(`its credential source ${id}`, each.flows, spec.connect);
     if (flowProblem) return flowProblem;
   }
@@ -145,6 +153,8 @@ export interface SourceSummary {
   flows: { kind: "form"; label: string; fields: FormField[] }[];
   /** Its accounts in this workspace (none while its plugin is off: they are kept, unread). */
   accounts: SourceAccountView[];
+  /** The fields of its form an account's change takes (`DescribedCredentialSource.updatable`); none: remove, add again. */
+  updatable?: string[];
   /**
    * The workspace's revision as this list was read (G2 v4.1): a request made from it (an account added, a secret from
    * one) carries it back, and is refused once the workspace was deleted or made again under its name since.
@@ -187,6 +197,8 @@ export interface AccountsOutcome {
   removed: { source: string; account: string }[];
   /** The account whose removal failed, and why (in the owner's words): nothing after it was tried. */
   failed?: { source: string; account: string; why: string };
+  /** The accounts whose removal can't be told (outlived its deadline, or the list can't be read): nothing after was tried. */
+  uncertain?: { source: string; account: string; why: string }[];
   /** What is still there: listed accounts, and sources that can't be listed. */
   left?: { sources: SourceAccountsListed[]; unknown: SourceAccountsUnknown[] };
   /** The workspace's secrets that name an account removed: broken while the workspace stays (its deletion failed). */
@@ -203,6 +215,7 @@ export function outcomeLines(outcome: AccountsOutcome): string[] {
   return [
     outcome.removed.length ? `removed ${outcome.removed.map((one) => `${one.source} ${one.account}`).join(", ")}` : "no account was removed",
     ...(outcome.failed ? [`${outcome.failed.source} ${outcome.failed.account} could not be removed: ${outcome.failed.why}`] : []),
+    ...(outcome.uncertain ?? []).map((one) => `${one.source} ${one.account} may or may not have been removed: ${one.why}`),
     ...(outcome.left && (outcome.left.sources.length || outcome.left.unknown.length) ? [`left: ${accountsLine(outcome.left)}`] : []),
     ...(outcome.broken?.length ? [`secret${outcome.broken.length === 1 ? "" : "s"} ${outcome.broken.join(", ")} now name${outcome.broken.length === 1 ? "s" : ""} an account that is gone`] : []),
     ...(outcome.configUnreadable ? ["which secrets name a removed account can't be told now: household.yaml could not be read"] : []),

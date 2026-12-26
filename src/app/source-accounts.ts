@@ -66,6 +66,8 @@ export interface SourceAccountsDeps {
   changing?(plugin: string, source: string, house: string): void;
   /** Household's records (owner `source-host`). None: held in memory (tests of other things). */
   houses?: SourceHouseStore;
+  /** How long a read the owner acts on waits for its workspace's turn (tests). */
+  readWaitMs?: number;
   /** This run of Household, which consent is bound to (tests). */
   boot?: string;
   now?: () => number;
@@ -73,8 +75,12 @@ export interface SourceAccountsDeps {
 
 /** What `exclusive` hands its work: the operations on that workspace, run within its turn (never waiting for it again). */
 export interface LockedSourceAccounts {
+  /** This turn (what its plugin calls hold). */
+  readonly turn: Turn;
   /** Refused unless the workspace's revision is still `revision`. */
   expect(revision: string): void;
+  /** Refused unless account `account` of `source` is still at `version` (as the owner chose it). */
+  expectVersion(source: string, account: string, version: string): void;
   connect(source: string, input: unknown): Promise<{ account: string; label: string }>;
   remove(source: string, account: string, users: readonly string[], version: string): Promise<void>;
   check(source: string, account: string): { hosts: readonly string[]; label: string };
@@ -102,6 +108,14 @@ export class SourceAccountsRefusal extends HouseholdError {
 /** A request bound to a workspace that is no longer the one it was (deleted, or made again under its name). */
 export class StaleWorkspaceError extends HouseholdError {}
 
+/** A removal through a plugin that did not remove the account (`failed`), or of which it can't be told (`uncertain`). */
+export class DisconnectFailure extends HouseholdError {
+  constructor(message: string, readonly state: "failed" | "uncertain") { super(message); }
+}
+
+/** How long a read the owner acts on waits for a change of the workspace's accounts under way, before it answers busy. */
+export const READ_WAIT_MS = 5_000;
+
 /** Strings of a plugin's as core shows them: one line, cut short. */
 const shown = (value: unknown, max = 200) => (typeof value === "string" ? value.replace(/[\p{Cc}\p{Cf}]+/gu, " ").trim().slice(0, max) : "");
 
@@ -124,13 +138,15 @@ export const orphanLines = (orphans: readonly WorkspaceAccountsView[]): string[]
   `workspace ${each.house} is no longer in the config, but credential sources keep ${accountsLine(each)}: delete them with house secret source prune ${each.house} (a workspace of that name can't be created through Household meanwhile; add it back by hand to keep them)`);
 
 /** By turn, the plugin calls it waits for before the next turn of its workspace starts. */
-interface Turn { holds: Promise<unknown>[] }
+export interface Turn { holds: Promise<unknown>[] }
 
 export class SourceAccounts {
   /** By source, its flows under way. */
   private readonly underway = new Map<string, number>();
   /** By workspace, the turn under way (`exclusive`). */
   private readonly turns = new Map<string, Promise<unknown>>();
+  /** The accounts whose settled revision could not be written: nothing is bound to them meanwhile (`settled`). */
+  private readonly unsettled = new Set<string>();
   /** The plugin calls past their deadline that still hold a turn (`held`). */
   private readonly late = new Set<{ house: string; plugin: string; what: string; since: number }>();
   private readonly store: SourceHouseStore;
@@ -248,10 +264,11 @@ export class SourceAccounts {
     }
     const revision = store.revision(house);
     const hash = createHash("sha256").update(JSON.stringify({ boot: this.boot, house, revision }));
-    // Each source's mutation revision (replaced before every add, replacement and removal there) and its accounts' ids.
+    // Each source's mutation revision (replaced before every add, update and removal there), and each account's id and
+    // own revision.
     const mutation = (plugin: string, source: string) => tracks.find((row) => row.owner === plugin && row.source === source)?.revision ?? INITIAL_REVISION;
     for (const each of [...sources].sort((a, b) => `${a.plugin}\n${a.source}`.localeCompare(`${b.plugin}\n${b.source}`))) {
-      hash.update(JSON.stringify([each.plugin, each.source, mutation(each.plugin, each.source), each.accounts.map((one) => one.id).sort()]));
+      hash.update(JSON.stringify([each.plugin, each.source, mutation(each.plugin, each.source), each.accounts.map((one) => [one.id, store.accountRevision(each.plugin, each.source, house, one.id)]).sort()]));
     }
     for (const each of [...unknown].sort((a, b) => `${a.plugin}\n${a.source}`.localeCompare(`${b.plugin}\n${b.source}`))) hash.update(JSON.stringify(["unknown", each.plugin, each.source]));
     return { house, revision, consent: hash.digest("base64url").slice(0, 32), sources, unknown };
@@ -262,11 +279,39 @@ export class SourceAccounts {
     return this.records().revisions();
   }
 
-  /** `house`'s accounts across every source, read now (`GET /api/houses/<workspace>/source-accounts`). */
-  inventory(house: string): WorkspaceAccountsView { return this.inventoryOf(house); }
+  /**
+   * `house`'s accounts across every source, read in its turn (`GET /api/houses/<workspace>/source-accounts`): never
+   * while a change of them is pending (waited for, a moment at most: busy then).
+   */
+  inventory(house: string): Promise<WorkspaceAccountsView> { return this.read(house, () => this.inventoryOf(house)); }
 
-  /** Every source, with its accounts in `house` and which of `secrets` (the workspace's) name each. */
-  summaries(house: string, secrets: readonly Pick<Secret, "name" | "value">[]): SourceSummary[] {
+  /** The same, read at once (within a turn, and tests). */
+  inventoryNow(house: string): WorkspaceAccountsView { return this.inventoryOf(house); }
+
+  /**
+   * Every source with its accounts in `house` (their versions included), read in its turn: what the admin and the CLI
+   * choose an account from (`GET /api/houses/<workspace>/sources`).
+   */
+  summaries(house: string, secrets: readonly Pick<Secret, "name" | "value">[]): Promise<SourceSummary[]> {
+    return this.read(house, () => this.summariesNow(house, secrets));
+  }
+
+  /**
+   * `work` in workspace `house`'s turn, for a read whose answer the owner acts on (versions, consent): it never sees a
+   * change half-done. Waited for `READ_WAIT_MS` at most: past it, busy (the change under way goes on).
+   */
+  private read<T>(house: string, work: () => T): Promise<T> {
+    let gaveUp = false;
+    const busy = () => new HouseholdError(`Household is still changing the credential source accounts of workspace ${house}: try again in a moment`);
+    const turn = this.exclusive(house, async () => { if (gaveUp) throw busy(); return work(); });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const waited = new Promise<never>((_resolve, reject) => { timer = setTimeout(() => { gaveUp = true; reject(busy()); }, this.deps.readWaitMs ?? READ_WAIT_MS); });
+    turn.catch(() => undefined);
+    return Promise.race([turn, waited]).finally(() => clearTimeout(timer));
+  }
+
+  /** Every source, with its accounts in `house` and which of `secrets` (the workspace's) name each, read at once. */
+  summariesNow(house: string, secrets: readonly Pick<Secret, "name" | "value">[]): SourceSummary[] {
     const revision = this.revision(house);
     return this.providers().map((provider) => {
       const unavailable = sourceUnavailable(provider, provider.id);
@@ -275,6 +320,7 @@ export class SourceAccounts {
         id: provider.id, label: provider.label, plugin: provider.plugin, pluginLabel: provider.pluginLabel, hosts: [...provider.hosts],
         ...(unavailable ? { unavailable } : {}),
         flows: formsOf(provider).map((flow) => ({ kind: "form" as const, label: flow.label, fields: (flow.fields ?? []).map((field) => ({ ...field })) })),
+        ...(provider.described?.updatable?.length ? { updatable: [...provider.described.updatable] } : {}),
         accounts, revision,
       };
     });
@@ -282,13 +328,39 @@ export class SourceAccounts {
 
   /**
    * Account `account` of `provider` in `house` as it is now, opaque (`SourceAccountView.version`): this run of Household,
-   * the workspace's revision, the plugin, the source's mutation revision there (replaced before every add, replacement and
-   * removal) and the account. A removal carries the one the owner saw, and is refused once it is another.
+   * the workspace's revision, the plugin, the account and its own revision (replaced before and after every change of it,
+   * never by a sibling's). A removal or an update carries the one the owner saw, and is refused once it is another.
    */
   private version(provider: Pick<SourceProvider, "plugin" | "id">, house: string, account: string): string {
     const store = this.records();
-    const mutation = store.tracks().find((row) => row.owner === provider.plugin && row.source === provider.id && row.house === house)?.revision ?? INITIAL_REVISION;
-    return createHash("sha256").update(JSON.stringify([this.boot, store.revision(house), provider.plugin, provider.id, mutation, account])).digest("base64url").slice(0, 24);
+    // An account whose settled revision could not be written is still chosen (to change it again, or remove it).
+    const own = this.unsettled.has(`${provider.plugin}\n${provider.id}\n${house}\n${account}`) ? "unsettled" : store.accountRevision(provider.plugin, provider.id, house, account);
+    return createHash("sha256").update(JSON.stringify([this.boot, store.revision(house), provider.plugin, provider.id, account, own])).digest("base64url").slice(0, 24);
+  }
+
+  /** Account `account`'s own revision; refused while its settled revision could not be written (`unsettled`). */
+  private accountRevision(provider: Pick<SourceProvider, "plugin" | "id">, house: string, account: string): string {
+    if (this.unsettled.has(`${provider.plugin}\n${provider.id}\n${house}\n${account}`)) throw new HouseholdError(`Household's records of account ${account} could not be written after it changed: its secrets get nothing until it is changed or removed again`);
+    return this.records().accountRevision(provider.plugin, provider.id, house, account);
+  }
+
+  /**
+   * A change of account `account` settled (added, updated, removed): its revision replaced, so nothing published or kept
+   * while the change was pending carries the settled one; its gateway files of an earlier value never served in place of
+   * a newer one (`changing`). One that can't be written leaves the account unsettled (nothing served) until the next.
+   */
+  private settled(provider: Pick<SourceProvider, "plugin" | "id">, house: string, account: string): void {
+    const key = `${provider.plugin}\n${provider.id}\n${house}\n${account}`;
+    try { this.store.bumpAccount(provider.plugin, provider.id, house, account); this.unsettled.delete(key); } catch { this.unsettled.add(key); }
+    try { this.deps.changing?.(provider.plugin, provider.id, house); } catch { /* the binding moved already */ }
+  }
+
+  /** Account `account`'s revision replaced before a call changes it: a refusal when it can't be. */
+  private pending(provider: SourceProvider, house: string, account: string, what: string): void {
+    try {
+      this.records().track(provider.plugin, provider.id, house, this.now());
+      this.records().bumpAccount(provider.plugin, provider.id, house, account);
+    } catch { throw new HouseholdError(`Household's records of ${provider.label} accounts can't be written now; nothing was ${what}`); }
   }
 
   /** The names of `secrets` whose value comes from account `account` of source `source`. */
@@ -305,7 +377,12 @@ export class SourceAccounts {
   exclusive<T>(house: string, work: (locked: LockedSourceAccounts) => Promise<T>): Promise<T> {
     const turn: Turn = { holds: [] };
     const locked: LockedSourceAccounts = {
+      turn,
       expect: (revision) => this.expect(house, revision),
+      expectVersion: (source, account, version) => {
+        const provider = this.running(source);
+        if (this.version(provider, house, account) !== version) throw new StaleWorkspaceError(`${provider.label} account ${account} changed since you looked (changed, removed and added again, or Household restarted): nothing was done; look again`);
+      },
       connect: (source, input) => this.connectNow(turn, source, house, input),
       remove: (source, account, users, version) => this.removeNow(turn, source, house, account, users, version),
       check: (source, account) => this.check(source, house, account),
@@ -411,7 +488,8 @@ export class SourceAccounts {
       try { this.records().track(provider.plugin, source, house, this.now()); } catch { throw new HouseholdError(`Household's records of ${label} accounts can't be written now; nothing was added`); }
       const submit = provider.contribution.flows.form?.submit;
       if (typeof submit !== "function") throw new HouseholdError(`${label}'s accounts can't be added here`);
-      try { this.deps.changing?.(provider.plugin, source, house); } catch { /* never the add's failure */ }
+      // What it has now: an add never replaces one of these (an account is changed by its update, or removed first).
+      const before = this.strictly(provider, source, house);
       const result = await this.callPlugin(turn, house, provider, "form flow's submit", (signal) => submit({ house, fields: { ...fields.data }, signal }), this.deps.deadlineMs ?? CONNECTOR_DEADLINES_MS.flow);
       if ("error" in result) {
         if (result.late) {
@@ -421,7 +499,9 @@ export class SourceAccounts {
             if (!late) return;
             const checked = checkedNewConnection(late.value);
             if ("refused" in checked) return;
-            this.deps.log(`credential source ${label}: an account was added or changed in workspace ${house} after its deadline`);
+            // Still within the turn (it waits for this): the account's revision settled before anything reads it.
+            this.settled(provider, house, checked.connection);
+            this.deps.log(`credential source ${label}: an account was added in workspace ${house} after its deadline`);
           }, () => undefined);
           throw new HouseholdError(`${label} did not answer in time: the account may have been added or changed; look again (refresh) before trying again`);
         }
@@ -431,6 +511,12 @@ export class SourceAccounts {
       if ("refused" in checked) {
         this.deps.trouble(provider.plugin, `its account's result was refused: ${checked.refused}`);
         throw new HouseholdError(`${label}'s account was refused: plugin ${provider.pluginLabel}'s ${checked.refused}`);
+      }
+      this.settled(provider, house, checked.connection);
+      // One it had already: replaced through its form, which the contract forbids (said, the plugin degraded).
+      if (!("why" in before) && before.accounts.some((each) => each.id === checked.connection)) {
+        this.deps.trouble(provider.plugin, "its form replaced an account the workspace had");
+        throw new HouseholdError(`${label} account ${checked.connection} was there already, and plugin ${provider.pluginLabel} replaced it through its form: look again (refresh)`);
       }
       this.deps.log(`credential source ${label}: an account was added in workspace ${house}`);
       return { account: checked.connection, label: checked.account };
@@ -460,64 +546,76 @@ export class SourceAccounts {
     const listed = this.accountsOf(provider, house);
     if (!listed) throw new HouseholdError(`${label}'s accounts can't be read now: plugin ${provider.pluginLabel} isn't working`);
     if (!listed.some((each) => each.id === account)) throw new NotFoundError(`no ${label} account ${account} in workspace ${house}`);
-    // The account the owner chose, as it was then (`version`): one replaced, or added again, since is another account.
-    if (this.version(provider, house, account) !== version) throw new StaleWorkspaceError(`${label} account ${account} changed since you looked (added again, replaced, or Household restarted): nothing was removed; look again`);
+    // The account the owner chose, as it was then (`version`): one changed, or removed and added again, since is another.
+    if (this.version(provider, house, account) !== version) throw new StaleWorkspaceError(`${label} account ${account} changed since you looked (changed, removed and added again, or Household restarted): nothing was removed; look again`);
     await this.disconnect(turn, provider, house, account);
     this.deps.log(`credential source ${label}: account ${account} was removed from workspace ${house}`);
   }
 
   /**
-   * Account `account` of `provider` in `house` deleted through its plugin, then checked gone by its whole list; its
-   * revision forgotten, and the record cleared once that list is empty. Throws in the owner's words.
+   * Account `account` of `provider` in `house` deleted through its plugin; once the call settled (however it ended), what
+   * it did is read from the plugin's whole list: gone (removed, even if the call failed after), still there (failed), or
+   * can't be told (the call outlived its deadline, or the list can't be read). The record cleared once that list is empty.
+   * Throws `DisconnectFailure` in the owner's words.
    */
   private async disconnect(turn: Turn, provider: SourceProvider, house: string, account: string): Promise<void> {
     const label = provider.label;
     const disconnect = provider.contribution?.disconnect;
-    if (typeof disconnect !== "function") throw new HouseholdError(`plugin ${provider.pluginLabel} can't remove its accounts`);
-    // Its mutation revision replaced first (the record kept, or made for an account kept without one): a refusal if it can't be.
-    try { this.records().track(provider.plugin, provider.id, house, this.now()); } catch { throw new HouseholdError(`Household's records of ${label} accounts can't be written now; nothing was removed`); }
+    if (typeof disconnect !== "function") throw new DisconnectFailure(`plugin ${provider.pluginLabel} can't remove its accounts`, "failed");
+    // Its revisions replaced first (the record kept, or made for an account kept without one): a refusal if they can't be.
+    this.pending(provider, house, account, "removed");
+    let why: string | undefined;
     try {
       const result = await this.callPlugin(turn, house, provider, "disconnect", (signal) => disconnect(house, account, signal), this.deps.deadlineMs ?? CONNECTOR_DEADLINES_MS.disconnect);
       if ("error" in result) {
-        if (result.late) throw new HouseholdError(`${label} did not answer in time: account ${account} may have been removed; look again (refresh)`);
-        throw result.error;
+        if (result.late) {
+          void result.late.then((late) => { if (late) this.settled(provider, house, account); }, () => undefined);
+          throw new DisconnectFailure(`${label} did not answer in time: account ${account} may have been removed; look again (refresh)`, "uncertain");
+        }
+        why = result.error instanceof HouseholdError ? this.deps.redact(result.error.message).slice(0, 500) : `The ${label} account could not be removed`;
       }
     } catch (error) {
-      throw new HouseholdError(error instanceof HouseholdError ? this.deps.redact(error.message).slice(0, 500) : `The ${label} account could not be removed`);
+      if (error instanceof DisconnectFailure) throw error;
+      why = error instanceof HouseholdError ? this.deps.redact(error.message).slice(0, 500) : `The ${label} account could not be removed`;
     }
+    // Settled: what it did, as its whole list says now.
+    this.settled(provider, house, account);
     const after = this.strictly(provider, provider.id, house);
-    if ("why" in after) throw new HouseholdError(`The ${label} account may not have been removed: ${after.why}`);
+    if ("why" in after) throw new DisconnectFailure(`whether ${label} account ${account} was removed can't be told: ${after.why}`, "uncertain");
     if (after.accounts.some((each) => each.id === account)) {
-      this.deps.trouble(provider.plugin, "an account it was told to remove is still listed");
-      throw new HouseholdError(`The ${label} account could not be removed: plugin ${provider.pluginLabel} still lists it`);
+      if (why === undefined) this.deps.trouble(provider.plugin, "an account it was told to remove is still listed");
+      throw new DisconnectFailure(why ?? `The ${label} account could not be removed: plugin ${provider.pluginLabel} still lists it`, "failed");
     }
+    if (why !== undefined) this.deps.log(`credential source ${label}: account ${account} of workspace ${house} is gone, though its removal said it failed`);
     if (after.accounts.length === 0) { try { this.store.untrack(provider.plugin, provider.id, house); } catch { /* kept: cleared by the next whole, empty list */ } }
     this.checkpoint();
   }
 
   /**
-   * The accounts `consent` names in `house`, removed one by one through their plugins, each checked gone; refused,
-   * nothing done, when the accounts are not exactly those any more. Stops at the first failure: what was removed, what
-   * failed and what is left, said exactly (`SourceAccountsRefusal`).
+   * The accounts `consent` names in `house`, removed one by one through their plugins, each read back from its whole
+   * list; refused, nothing done, when the accounts are not exactly those any more. Stops at the first that failed or
+   * can't be told: what was removed, what failed or is uncertain, and what is left, said exactly (`SourceAccountsRefusal`).
    */
   private async removeAllNow(turn: Turn, house: string, consent: string): Promise<AccountsOutcome> {
     const view = this.inventoryOf(house);
-    if (view.consent !== consent) throw new SourceAccountsRefusal(`the accounts of ${house} changed since you looked (one added, replaced or removed, or Household restarted): nothing was removed; look again`, { removed: [] });
+    if (view.consent !== consent) throw new SourceAccountsRefusal(`the accounts of ${house} changed since you looked (one added, changed or removed, or Household restarted): nothing was removed; look again`, { removed: [] });
     const removed: { source: string; account: string }[] = [];
     for (const each of view.sources) {
       const provider = this.providers().find((one) => one.id === each.source && one.plugin === each.plugin);
       for (const account of each.accounts) {
         try {
-          if (!provider) throw new HouseholdError(`${each.label} can't be used now`);
+          if (!provider) throw new DisconnectFailure(`${each.label} can't be used now`, "failed");
           await this.disconnect(turn, provider, house, account.id);
           removed.push({ source: each.source, account: account.id });
           this.deps.log(`credential source ${each.label}: account ${account.id} was removed from workspace ${house} (the owner's removal of its accounts)`);
         } catch (error) {
           const why = error instanceof HouseholdError ? error.message : "it could not be removed";
+          const uncertain = error instanceof DisconnectFailure && error.state === "uncertain";
           // What is left, if it can be read now (what was removed is said all the same).
           let left: WorkspaceAccountsView | undefined;
           try { left = this.inventoryOf(house); } catch { left = undefined; }
-          throw new SourceAccountsRefusal(`${removed.length ? `removed ${removed.map((one) => `${one.source} ${one.account}`).join(", ")}; then ` : ""}${each.label} account ${account.id} could not be removed: ${why}`, { removed, failed: { source: each.source, account: account.id, why }, ...(left ? { left: { sources: left.sources, unknown: left.unknown } } : {}) });
+          const one = { source: each.source, account: account.id, why };
+          throw new SourceAccountsRefusal(`${removed.length ? `removed ${removed.map((done) => `${done.source} ${done.account}`).join(", ")}; then ` : ""}${each.label} account ${account.id} ${uncertain ? "may or may not have been removed" : "could not be removed"}: ${why}`, { removed, ...(uncertain ? { uncertain: [one] } : { failed: one }), ...(left ? { left: { sources: left.sources, unknown: left.unknown } } : {}) });
         }
       }
       // A record with no accounts (a first add that failed): cleared on that plugin's whole, empty list.
@@ -527,6 +625,47 @@ export class SourceAccounts {
       }
     }
     return { removed };
+  }
+
+  /**
+   * Account `account` of source `source` in `house` changed by the owner (`{fields}`: only those its source declares
+   * `updatable`, never a secret one), bound to the workspace's `revision` and the account's `version` as the owner saw
+   * them; through the contribution's `update`, its revisions replaced before and once it settled.
+   */
+  update(source: string, house: string, account: string, input: unknown, revision: string, version: string): Promise<{ account: string }> {
+    return this.exclusive(house, async (locked) => { locked.expect(revision); return this.updateNow(locked.turn, source, house, account, input, version); });
+  }
+
+  private async updateNow(turn: Turn, source: string, house: string, account: string, input: unknown, version: string): Promise<{ account: string }> {
+    const provider = this.running(source);
+    const label = provider.label;
+    const listed = this.accountsOf(provider, house);
+    if (!listed) throw new HouseholdError(`${label}'s accounts can't be read now: plugin ${provider.pluginLabel} isn't working`);
+    if (!listed.some((each) => each.id === account)) throw new NotFoundError(`no ${label} account ${account} in workspace ${house}`);
+    if (this.version(provider, house, account) !== version) throw new StaleWorkspaceError(`${label} account ${account} changed since you looked (changed, removed and added again, or Household restarted): nothing was changed; look again`);
+    const update = provider.contribution.update;
+    const updatable = provider.described?.updatable ?? [];
+    if (typeof update !== "function" || !updatable.length) throw new HouseholdError(`${label}'s accounts can't be changed here: remove one and add it again`);
+    const body = input && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : {};
+    const given = body.fields && typeof body.fields === "object" && !Array.isArray(body.fields) ? (body.fields as Record<string, unknown>) : {};
+    const outside = Object.keys(given).filter((key) => !updatable.includes(key));
+    if (outside.length) throw new HouseholdError(`Check the ${label} change: only ${updatable.join(", ")} can be changed (not ${outside.join(", ")}): for anything else, remove the account and add it again`);
+    const fields = formsOf(provider).flatMap((flow) => flow.fields ?? []).filter((field) => Object.hasOwn(given, field.key));
+    const checked = flowFieldsSchema(fields).safeParse(given);
+    if (!checked.success) throw new HouseholdError(`Check the ${label} change: ${checked.error.issues.map((issue) => `${issue.path.join(".") || "its fields"}: ${issue.message}`).join("; ").slice(0, 500)}`);
+    this.pending(provider, house, account, "changed");
+    const result = await this.callPlugin(turn, house, provider, "update", (signal) => update(house, account, { ...checked.data }, signal), this.deps.deadlineMs ?? CONNECTOR_DEADLINES_MS.flow);
+    if ("error" in result) {
+      if (result.late) {
+        void result.late.then((late) => { if (late) this.settled(provider, house, account); }, () => undefined);
+        throw new HouseholdError(`${label} did not answer in time: account ${account} may have been changed; look again (refresh) before trying again`);
+      }
+      this.settled(provider, house, account);
+      throw new HouseholdError(result.error instanceof HouseholdError ? this.deps.redact(result.error.message).slice(0, 500) : `The ${label} account could not be changed`);
+    }
+    this.settled(provider, house, account);
+    this.deps.log(`credential source ${label}: account ${account} was changed in workspace ${house}`);
+    return { account };
   }
 
   /** The records of `view` whose plugin, on, listed no account (whole, valid) in `house`: cleared, within the turn. */
@@ -611,10 +750,18 @@ export class SourceAccounts {
    * The workspaces of the config as read now: every name not among them with a record of accounts (an orphan), as
    * its sources list them now, with its revision and consent (what a prune carries back).
    */
-  orphans(houses: readonly string[]): WorkspaceAccountsView[] {
+  orphansNow(houses: readonly string[]): WorkspaceAccountsView[] {
     // Records that can't be read: unavailable, said so (never "none": creating any name is refused meanwhile).
     const tracks = this.records().tracks();
     return [...new Set(tracks.map((row) => row.house))].filter((house) => !houses.includes(house)).map((house) => this.inventoryOf(house));
+  }
+
+  /** The same, each name read in its turn (what a prune carries back: its consent): `GET /api/sources/orphans`. */
+  async orphans(houses: readonly string[]): Promise<WorkspaceAccountsView[]> {
+    const names = [...new Set(this.records().tracks().map((row) => row.house))].filter((house) => !houses.includes(house));
+    const views: WorkspaceAccountsView[] = [];
+    for (const house of names) views.push(await this.read(house, () => this.inventoryOf(house)));
+    return views.filter((view) => view.sources.length || view.unknown.length);
   }
 
   /**
@@ -639,7 +786,8 @@ export class SourceAccounts {
       if (!config.conclusive) throw new HouseholdError("household.yaml has no workspaces section now (missing or blank): Household won't prune on a read that can't tell; nothing was pruned");
       if (config.houses.includes(house)) throw new HouseholdError(`workspace ${house} is in the config: remove its accounts one by one, or delete the workspace`);
       const outcome = await locked.removeAll(consent);
-      const left = locked.inventory();
+      let left: WorkspaceAccountsView;
+      try { left = locked.inventory(); } catch { return outcome; }
       this.deps.log(`credential source accounts of workspace ${house} (no longer in the config) pruned on the owner's word`);
       return { ...outcome, ...(left.sources.length || left.unknown.length ? { left: { sources: left.sources, unknown: left.unknown } } : {}) };
     });
@@ -647,13 +795,12 @@ export class SourceAccounts {
 
   /**
    * The binding of a gateway rule for secret `secret` of `house` from account `account` of `provider` (G1 v4.1): the
-   * workspace's revision, the plugin that keeps the account, the account, the source's mutation revision there (replaced
-   * before every add, replacement and removal), and the secret. A waiter, a publication or a file of another binding is never served for it.
+   * workspace's revision, the plugin that keeps the account, the account and its own revision (replaced before and once
+   * any change of it settled; never by a sibling's), and the secret. A waiter, a publication or a file of another binding is never served for it.
    */
   binding(provider: Pick<SourceProvider, "plugin" | "id">, house: string, secret: string, account: string): string {
     const store = this.records();
-    const mutation = store.tracks().find((row) => row.owner === provider.plugin && row.source === provider.id && row.house === house)?.revision ?? INITIAL_REVISION;
-    return createHash("sha256").update(JSON.stringify([store.revision(house), provider.plugin, provider.id, account, mutation, secret])).digest("base64url").slice(0, 24);
+    return createHash("sha256").update(JSON.stringify([store.revision(house), provider.plugin, provider.id, account, this.accountRevision(provider, house, account), secret])).digest("base64url").slice(0, 24);
   }
 
   /** The hosts source `source`'s values may go to, while it is on (refused otherwise, in the owner's words). */

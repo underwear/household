@@ -99,7 +99,7 @@ export interface WebRoutesDeps {
    * The accounts of plugins' credential sources (app/source-accounts.ts): listed, added by a source's form, removed;
    * what a secret added from one may go to; where each secret from one gets its value. None: no source is offered.
    */
-  sources?: Pick<SourceAccounts, "summaries" | "connect" | "remove" | "check" | "hostsOf" | "usersOf" | "secretSource" | "exclusive" | "orphans" | "prune" | "revision" | "inventory" | "createGuard" | "deleteGuard" | "stillGuard">;
+  sources?: Pick<SourceAccounts, "summaries" | "connect" | "remove" | "update" | "check" | "hostsOf" | "usersOf" | "secretSource" | "exclusive" | "orphans" | "prune" | "revision" | "inventory" | "createGuard" | "deleteGuard" | "stillGuard">;
   /** Every kind of connector and its accounts in a workspace, in the same words (the CLI's list, the admin's). */
   connectorSummaries?: (house: string) => ConnectorSummary[];
   scoutRoutes?: (request:Request)=>Promise<Response|undefined>;
@@ -285,9 +285,12 @@ const secretFields = { onlyForCapabilities: z.array(z.string()).nullish(), value
 const newSecretBody = z.strictObject({
   name: z.string(), ...secretFields,
   // `revision`: the workspace's as the owner saw it (`SourceSummary.revision`), when the form opened.
-  from: z.strictObject({ source: z.string().max(40), revision: z.string().min(1).max(64), account: z.string().max(200).optional(), fields: z.record(z.string(), z.unknown()).optional() })
-    .refine((from) => (from.account === undefined) !== (from.fields === undefined), "an account of the source, or a new one's form (fields): one of the two").optional(),
+  // `version`: the chosen account's, as listed when it was chosen (`SourceAccountView.version`): refused once it changed.
+  from: z.strictObject({ source: z.string().max(40), revision: z.string().min(1).max(64), account: z.string().max(200).optional(), version: z.string().min(1).max(64).optional(), fields: z.record(z.string(), z.unknown()).optional() })
+    .refine((from) => (from.account === undefined) !== (from.fields === undefined), "an account of the source, or a new one's form (fields): one of the two")
+    .refine((from) => (from.account === undefined) === (from.version === undefined), "an account of the source is chosen with its version, as the list of its accounts gives it").optional(),
 });
+const sourceAccountChange = z.strictObject({ revision: z.string().min(1).max(64), version: z.string().min(1).max(64), fields: z.record(z.string(), z.unknown()) });
 const sourceAccountBody = z.strictObject({ revision: z.string().min(1).max(64), flow: z.literal("form").optional(), fields: z.record(z.string(), z.unknown()).optional() });
 const secretBody = z.strictObject(secretFields);
 // `channels`: the chats of the house's channels it joins as it is added.
@@ -446,12 +449,23 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     for (const field of [spec.chat, ...spec.fields]) if (!(field === spec.chat ? added.chat : own[field.key])?.trim()) throw new HouseholdError(`${field.label} is required`);
   };
 
-  /** `idOf`: each channel's id, by its place (`ConfigStore.channelRef`, of the config `house` was read from). */
-  const houseView = (house: House, states: PetStatus[], keys: Household["keys"], idOf: (index: number) => string, ownerRefOf: (index: number) => string): HouseView => {
+  /**
+   * The config and every workspace's revision, read together under the config's lock (revisions move only in its locked
+   * edits): a view made of them pairs a workspace with its own revision, however long its runtime status takes after.
+   */
+  const snapshot = (): Promise<{ household: Household; revisions: ReadonlyMap<string, string> }> => config.withCurrent((household) => {
+    const revisions = new Map<string, string>();
+    if (deps.sources) for (const house of household.houses) { try { revisions.set(house.name, deps.sources.revision(house.name)); } catch { /* none: its deletion can't be confirmed */ } }
+    return { household, revisions };
+  });
+  /**
+   * `idOf`: each channel's id, by its place (`ConfigStore.channelRef`, of the config `house` was read from). `revisions`:
+   * read with that config (`snapshot`); none: the view has no revision (its deletion can't be confirmed from it).
+   */
+  const houseView = (house: House, states: PetStatus[], keys: Household["keys"], idOf: (index: number) => string, ownerRefOf: (index: number) => string, revisions?: ReadonlyMap<string, string>): HouseView => {
     const own = house.network.allow;
     const implied = agentHosts(deps.agents, house, keys).filter((host) => !own.some((entry) => sameEndpoint(entry, host)));
-    let revision: string | undefined;
-    try { revision = deps.sources?.revision(house.name); } catch { revision = undefined; }
+    const revision = revisions?.get(house.name);
     return {
       name: house.name,
       ...(revision === undefined ? {} : { revision }),
@@ -534,10 +548,20 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       }),
     };
   };
-  const viewOf = async (household: Household, name: string) => {
+  /**
+   * Workspace `name` of `household` as the API shows it, with its revision when the config read with it (`snapshot`) still
+   * has it exactly so (a write's answer, a read's), so a view never pairs one workspace with another's revision.
+   */
+  const viewOf = async (household: Household, name: string, revisions?: ReadonlyMap<string, string>) => {
     const effective = deps.sideworkers?.expanded(household) ?? household;
     const house = findHouse(effective, name);
-    return house && houseView(house, await deps.petStates(), household.keys, (index) => config.channelRef(household, name, index), (index) => config.ownerRef(household, name, index));
+    if (!house) return undefined;
+    let paired = revisions;
+    if (!paired && deps.sources) {
+      const now = await snapshot().catch(() => undefined);
+      paired = now && JSON.stringify(findHouse(now.household, name)) === JSON.stringify(findHouse(household, name)) ? now.revisions : undefined;
+    }
+    return houseView(house, await deps.petStates(), household.keys, (index) => config.channelRef(household, name, index), (index) => config.ownerRef(household, name, index), paired);
   };
 
   /**
@@ -603,7 +627,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
    * After a removal: as `written`, and the bots whose VMs it could not delete yet (`deleting`), once the reload is
    * done: each reload tries again, and Household's log says why.
    */
-  const removed = async (removal: () => Promise<Removal & { accounts?: AccountsOutcome }>, name: string, what: string): Promise<Response> => {
+  const removed = async (removal: () => Promise<Removal & { accounts?: AccountsOutcome }>, name: string, what: string, accountsDone?: Promise<AccountsOutcome | undefined>): Promise<Response> => {
     // Behind a reload under way (a bot starting holds it for minutes): past the wait, said so rather than hanging. It goes
     // on; a failure of it is the log's, and `house kept` shows how its deletions go. Asked before the removal queues
     // itself (it would count then).
@@ -611,12 +635,15 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     const running = removal();
     if (behind) {
       running.catch(() => undefined);
+      // Its accounts' removal comes before the reload queue: always answered as it went (a refusal, or what was removed),
+      // never hidden behind "queued".
+      const accounts = accountsDone ? await accountsDone : undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const waited = await Promise.race([running.then(() => false, () => false), new Promise<true>((resolve) => { timer = setTimeout(() => resolve(true), deps.applyWaitMs ?? 5000); })]).finally(() => clearTimeout(timer));
       if (waited) {
         void running.then(async () => { events.info(`web: workspace ${name} ${what}`); await deps.apply(); })
           .catch((error: unknown) => events.error(`web: workspace ${name}: ${what} failed after waiting for a reload: ${error instanceof HouseholdError ? error.message : "see the log"}`));
-        return json({ queued: true } satisfies WriteView, 202);
+        return json({ queued: true, ...(accounts ? { accounts } : {}) } satisfies WriteView, 202);
       }
     }
     const { household, deleting, intents = [], unconfirmed = [], accounts } = await running;
@@ -638,7 +665,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
    * by one, then deleted only if none is left) or `keep` (deleted, its accounts kept as orphans). What was removed is
    * said exactly, the deletion's failure after it included.
    */
-  const deleteWithAccounts = async (locked: LockedSourceAccounts, sources: NonNullable<WebRoutesDeps["sources"]>, name: string, revision: string, files: FilesChoice, choice: { remove?: string; keep?: true }): Promise<Removal & { accounts?: AccountsOutcome }> => {
+  const deleteWithAccounts = async (locked: LockedSourceAccounts, sources: NonNullable<WebRoutesDeps["sources"]>, name: string, revision: string, files: FilesChoice, choice: { remove?: string; keep?: true }, accountsDone?: (outcome: AccountsOutcome | undefined) => void): Promise<Removal & { accounts?: AccountsOutcome }> => {
     locked.expect(revision);
     // Still that workspace in the config, read under its lock: a workspace gone already has only leftovers to delete, and
     // its accounts (orphans) are never touched here.
@@ -676,6 +703,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }
     // Kept: each source with accounts recorded, so they are orphans; else the records whose plugin lists none cleared.
     if (choice.keep) locked.keepRecords(left); else locked.clearEmpty(left);
+    // The accounts' part is over: said now, whatever the reload queue makes the deletion wait for.
+    accountsDone?.(choice.remove !== undefined ? { removed } : undefined);
     try {
       const done = await removeWorkspace({ config, ...deps.removal }, name, files, sources.deleteGuard(name, revision, choice.keep === true));
       return { ...done, ...(choice.remove !== undefined ? { accounts: { removed } } : {}) };
@@ -1092,9 +1121,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       return json(await deps.modelCatalog.list(agent!, key));
     }],
     ["GET", /^\/api\/houses$/, async () => {
-      const [read, states] = await Promise.all([config.load(), deps.petStates()]);
+      // The config and its revisions first, together; then the bots' states (however long they take).
+      const { household: read, revisions } = await snapshot();
+      const states = await deps.petStates();
       const household = deps.sideworkers?.expanded(read) ?? read;
-      return json(household.houses.map((house) => houseView(house, states, household.keys, (index) => config.channelRef(read, house.name, index), (index) => config.ownerRef(read, house.name, index))));
+      return json(household.houses.map((house) => houseView(house, states, household.keys, (index) => config.channelRef(read, house.name, index), (index) => config.ownerRef(read, house.name, index), revisions)));
     }],
     // The keys, a bare list (`house key signin` reads it too: cli/signin.ts).
     ["GET", /^\/api\/keys$/, async () => json(keysOf(await config.load()) satisfies KeyView[])],
@@ -1149,6 +1180,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
         locked.expect(from.revision);
         if (from.account !== undefined) {
           const { hosts } = locked.check(from.source, from.account);
+          locked.expectVersion(from.source, from.account, from.version!);
           return { added: await config.addSecret(houseName!, name, { ...fields, hosts: fields.hosts?.length ? fields.hosts : [...hosts] }, { from: { source: from.source, account: from.account }, variableProblem, edit: still }) };
         }
         // A new account by the source's form, and the secret from it, as one: the secret checked whole first, as it would
@@ -1177,7 +1209,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     // removed by hand): kept, as no config read deletes anything; each name with its consent, which its pruning (on the
     // owner's word, exactly those accounts) carries back.
     // Records that can't be read are refused (unavailable, never an empty list).
-    ["GET", /^\/api\/sources\/orphans$/, async () => json((deps.sources?.orphans((await config.load()).houses.map(house => house.name)) ?? []) satisfies WorkspaceAccountsView[])],
+    ["GET", /^\/api\/sources\/orphans$/, async () => json((await deps.sources?.orphans((await config.load()).houses.map(house => house.name)) ?? []) satisfies WorkspaceAccountsView[])],
     ["DELETE", /^\/api\/sources\/orphans\/([^/]+)$/, async ({ request, params: [houseName] }) => {
       if (!deps.sources) throw new HouseholdError("this Household runs no credential sources");
       const consent = new URL(request.url).searchParams.get("consent");
@@ -1191,12 +1223,12 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["GET", /^\/api\/houses\/([^/]+)\/source-accounts$/, async ({ params: [houseName] }) => {
       if (!(await config.load()).houses.some(house => house.name === houseName)) throw new NotFoundError(`unknown workspace '${houseName}'`);
       if (!deps.sources) throw new HouseholdError("this Household runs no credential sources");
-      return json(deps.sources.inventory(houseName!) satisfies WorkspaceAccountsView);
+      return json((await deps.sources.inventory(houseName!)) satisfies WorkspaceAccountsView);
     }],
     ["GET", /^\/api\/houses\/([^/]+)\/sources$/, async ({ params: [houseName] }) => {
       const house = (await config.load()).houses.find(each => each.name === houseName);
       if (!house) throw new NotFoundError(`unknown workspace '${houseName}'`);
-      return json(deps.sources?.summaries(houseName!, house.secrets ?? []) ?? []);
+      return json((await deps.sources?.summaries(houseName!, house.secrets ?? [])) ?? []);
     }],
     ["POST", /^\/api\/houses\/([^/]+)\/sources\/([a-z0-9-]{1,40})\/accounts$/, async ({ request, params: [houseName, source] }) => {
       if (!deps.sources) throw new HouseholdError("this Household runs no credential sources");
@@ -1206,6 +1238,19 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // Never the form's fields in the log: which source, which workspace, which account.
       events.info(`web: ${source} account ${made.account} added to workspace ${houseName}`);
       return json(made, 201);
+    }],
+    // An account changed (only the fields its source declares updatable), as the owner saw it: the workspace's revision
+    // and the account's version, compared in the turn (an add never replaces an account).
+    ["PATCH", /^\/api\/houses\/([^/]+)\/sources\/([a-z0-9-]{1,40})\/accounts\/([^/]+)$/, async ({ request, params: [houseName, source, account] }) => {
+      if (!deps.sources) throw new HouseholdError("this Household runs no credential sources");
+      if (!(await config.load()).houses.some(house => house.name === houseName)) throw new NotFoundError(`unknown workspace '${houseName}'`);
+      const { revision, version, fields } = await bodyOf(request, sourceAccountChange);
+      const changed = await deps.sources.update(source!, houseName!, account!, { fields }, revision, version);
+      // Never the fields in the log: which source, which workspace, which account.
+      events.info(`web: ${source} account ${account} changed in workspace ${houseName}`);
+      // Its secrets follow at once: their gateway rules bound to the account as it is now.
+      const state = await applied(deps.applySecrets ?? deps.apply);
+      return json({ ...changed, ...state });
     }],
     ["DELETE", /^\/api\/houses\/([^/]+)\/sources\/([a-z0-9-]{1,40})\/accounts\/([^/]+)$/, async ({ request, params: [houseName, source, account] }) => {
       if (!deps.sources) throw new HouseholdError("this Household runs no credential sources");
@@ -1237,7 +1282,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       return written(await guardedEdit(deps.sources?.createGuard(name), (options) => config.createHouse(name, options)), name, "created", 201);
     }],
     ["GET", /^\/api\/houses\/([^/]+)$/, async ({ params: [name] }) => {
-      const view = await viewOf(await config.load(), name!);
+      const { household, revisions } = await snapshot();
+      const view = await viewOf(household, name!, revisions);
       return view ? json(view) : failure(404, `unknown workspace '${name}'`);
     }],
     ["DELETE", /^\/api\/houses\/([^/]+)$/, async ({ request, params: [name] }) => {
@@ -1251,10 +1297,16 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (accounts !== null && accounts !== "remove" && accounts !== "keep") throw new HouseholdError("accounts=remove (its credential source accounts removed first) or accounts=keep (kept as orphans)");
       const consent = query.get("consent");
       if (accounts === "remove" && !consent) throw new HouseholdError("say which accounts: ?consent= as the list of the workspace's credential source accounts gives it");
-      const removal = () => (sources && revision !== undefined
-        ? sources.exclusive(name!, (locked) => deleteWithAccounts(locked, sources, name!, revision, files, accounts === "remove" ? { remove: consent! } : accounts === "keep" ? { keep: true } : {}))
-        : removeWorkspace({ config, ...deps.removal }, name!, files));
-      return removed(removal, name!, `deleted (its bots' files ${files === "keep" ? "archived" : "deleted"})`);
+      const phase = Promise.withResolvers<AccountsOutcome | undefined>();
+      phase.promise.catch(() => undefined);
+      const removal = () => {
+        const running = sources && revision !== undefined
+          ? sources.exclusive(name!, (locked) => deleteWithAccounts(locked, sources, name!, revision, files, accounts === "remove" ? { remove: consent! } : accounts === "keep" ? { keep: true } : {}, phase.resolve))
+          : removeWorkspace({ config, ...deps.removal }, name!, files);
+        running.then(() => phase.resolve(undefined), (error: unknown) => phase.reject(error));
+        return running;
+      };
+      return removed(removal, name!, `deleted (its bots' files ${files === "keep" ? "archived" : "deleted"})`, phase.promise);
     }],
     // The VMs of this Household kept, stopped, since their bots left the config by hand, and what is left of those being
     // deleted: each to delete (the route below) or put back.

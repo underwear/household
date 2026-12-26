@@ -20,6 +20,8 @@ export function describe(): Described {
       label: "GitHub App",
       target: "secret",
       connect: [{ kind: "form", label: "Add an installation of your GitHub App", fields: FIELDS }],
+      // What an installation's change takes: its narrowing (its key is changed by removing it and adding it again).
+      updatable: ["repositories", "permissions"],
     }],
   };
 }

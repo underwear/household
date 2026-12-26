@@ -19,11 +19,18 @@ import type { OwnerMigrations } from "./migration-registry";
  *   Household, so a request bound to one never lands on a workspace made again under its name. A name never created or
  *   deleted through Household is at `INITIAL_REVISION` (nothing written for it). A bump whose edit was not written is
  *   taken back (`restore`, only while nothing replaced it since), so a refused edit moves nothing.
+ * - Account revisions (`source_account_revisions`): per account, a random token replaced before a call changes that very
+ *   account (an update, a removal) and again once it settled, and once one is added: what its version and its gateway
+ *   bindings are made of, so a sibling's change never touches them, and nothing published while the change was pending
+ *   carries the settled one.
  */
 
 export const SOURCE_HOST_OWNER = "source-host";
 
-/** The owner's steps: append only. Steps 2–4: the unreleased first table (with its queue of deletions) dropped, v4.1's made. */
+/**
+ * The owner's steps: append only. Steps 2–5: the unreleased first table (with its queue of deletions) dropped, v4.1's
+ * made (rewritten before release: a development build's database is not upgraded).
+ */
 export const SOURCE_HOST_MIGRATIONS: readonly string[] = [
   `CREATE TABLE source_houses (
     source TEXT NOT NULL, house TEXT NOT NULL,
@@ -34,6 +41,9 @@ export const SOURCE_HOST_MIGRATIONS: readonly string[] = [
     owner TEXT NOT NULL, source TEXT NOT NULL, house TEXT NOT NULL, created_at INTEGER NOT NULL, revision TEXT NOT NULL,
     PRIMARY KEY (owner, source, house))`,
   "CREATE TABLE source_revisions (house TEXT PRIMARY KEY, revision TEXT NOT NULL)",
+  `CREATE TABLE source_account_revisions (
+    owner TEXT NOT NULL, source TEXT NOT NULL, house TEXT NOT NULL, account TEXT NOT NULL, revision TEXT NOT NULL,
+    PRIMARY KEY (owner, source, house, account))`,
 ];
 
 export const sourceHostMigrations = (): OwnerMigrations => ({ owner: SOURCE_HOST_OWNER, migrations: SOURCE_HOST_MIGRATIONS });
@@ -60,6 +70,10 @@ export interface SourceHouseStore {
   bump(house: string): string;
   /** `house`'s revision back to `to` (`INITIAL_REVISION`: none), only while it is still `from` (a bump not written). */
   restore(house: string, from: string, to: string): void;
+  /** Account `account`'s revision now (`INITIAL_REVISION` while it never had one). Writes nothing. */
+  accountRevision(owner: string, source: string, house: string, account: string): string;
+  /** A new revision for the account. */
+  bumpAccount(owner: string, source: string, house: string, account: string): void;
 }
 
 /** The revision of a name or an account Household never created, deleted, added or removed: never one a bump makes. */
@@ -114,6 +128,14 @@ export class SqliteSourceHouseStore implements SourceHouseStore {
     if (to === INITIAL_REVISION) this.db.run("DELETE FROM source_revisions WHERE house = ? AND revision = ?", [house, from]);
     else this.db.run("UPDATE source_revisions SET revision = ? WHERE house = ? AND revision = ?", [to, house, from]);
   }
+
+  accountRevision(owner: string, source: string, house: string, account: string): string {
+    return this.db.query<{ revision: string }, [string, string, string, string]>("SELECT revision FROM source_account_revisions WHERE owner = ? AND source = ? AND house = ? AND account = ?").get(owner, source, house, account)?.revision ?? INITIAL_REVISION;
+  }
+
+  bumpAccount(owner: string, source: string, house: string, account: string): void {
+    this.db.run("INSERT INTO source_account_revisions (owner, source, house, account, revision) VALUES (?, ?, ?, ?, ?) ON CONFLICT (owner, source, house, account) DO UPDATE SET revision = excluded.revision", [owner, source, house, account, newRevision()]);
+  }
 }
 
 /** The same records held in memory (tests, and a Household with no database). */
@@ -136,6 +158,9 @@ export class MemorySourceHouseStore implements SourceHouseStore {
     if (this.names.get(house) !== from) return;
     if (to === INITIAL_REVISION) this.names.delete(house); else this.names.set(house, to);
   }
+  private readonly accounts = new Map<string, string>();
+  accountRevision(owner: string, source: string, house: string, account: string): string { return this.accounts.get(`${owner}\n${source}\n${house}\n${account}`) ?? INITIAL_REVISION; }
+  bumpAccount(owner: string, source: string, house: string, account: string): void { this.accounts.set(`${owner}\n${source}\n${house}\n${account}`, newRevision()); }
 }
 
 /**

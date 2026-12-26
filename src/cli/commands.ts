@@ -153,9 +153,9 @@ export async function filesChoice(flags: Pick<MoreValues, "keep-files" | "delete
  * then each VM's and disk's outcome; waiting behind a reload, only that.
  */
 export function removalLines(done: string, house: string, answer: Pick<WriteView, "queued" | "applying" | "outcomes" | "deleting" | "later" | "laterPlugins" | "accounts">): string[] {
-  if (answer.queued) return ["waiting for the reload under way: the removal runs right after it (`house kept` and `house logs` say how it went)"];
-  // Its credential source accounts removed first: exactly which.
+  // Its credential source accounts removed first (done, whatever waits): exactly which.
   if (answer.accounts?.removed.length) return [`credential source accounts removed: ${answer.accounts.removed.map((one) => `${one.source} ${one.account}`).join(", ")}`, ...removalLines(done, house, { ...answer, accounts: undefined })];
+  if (answer.queued) return ["waiting for the reload under way: the removal runs right after it (`house kept` and `house logs` say how it went)"];
   const later = answer.laterPlugins?.length ? laterLines(answer.laterPlugins) : answer.later?.length ? [laterLine(answer.later.map((label) => ({ label })))] : [];
   if (answer.outcomes?.length) return [done, ...answer.outcomes.map((outcome) => outcomeLine(house, outcome)), ...later];
   if (answer.applying) return [done, "its VM and Docker disk are being deleted (`house kept` says how it goes)", ...later];

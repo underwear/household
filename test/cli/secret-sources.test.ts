@@ -60,9 +60,12 @@ test("house secret add --from: refused while its plugin is off (and how to turn 
   const mints = github.mints().length;
   await expect(add("gh", { from: "github-app", env: "GH_TOKEN", set: [`appId=${APP_ID}`, `installationId=${INSTALLATION}`, "repositories=web,api"] })).rejects.toThrow("secret 'gh' already exists");
   expect(github.mints().length).toBe(mints);
-  // At a terminal, what --set leaves out is asked (the key hidden, by its own reader).
+  // The same installation added again, by another secret's form: refused (changed by `secret source set`, or removed first).
+  await expect(add("gh9", { from: "github-app", env: "GH9_TOKEN", set: [`appId=${APP_ID}`, `installationId=${INSTALLATION}`, "repositories=web"] })).rejects.toThrow(`installation ${INSTALLATION} is already connected in workspace ${FIXTURE.house}: change it, or remove it first`);
+  // At a terminal, what --set leaves out is asked (the key hidden, by its own reader): another installation of the App.
+  github.installations.set("2000003", { ...github.installations.get(INSTALLATION)! });
   const asked: string[] = [];
-  await add("gh2", { from: "github-app", env: "GH2_TOKEN", set: [`appId=${APP_ID}`, `installationId=${INSTALLATION}`] }, piped(pem, true, asked));
+  await add("gh2", { from: "github-app", env: "GH2_TOKEN", set: [`appId=${APP_ID}`, "installationId=2000003"] }, piped(pem, true, asked));
   expect(asked).toEqual(["Repositories (Names, comma-separated (owner/ optional): tokens reach only these. Empty: every repository the installation has.): ", "Permissions (name:read or name:write, comma-separated (contents:write, pull_requests:write): tokens get only these. Empty: all the installation was granted.): "]);
   // A second secret from the same account, by --account: no form, no key asked.
   const noKey: FormIo = { secret: async () => { throw new Error("asked for the key"); }, interactive: false, ask: async () => "" };
@@ -73,17 +76,27 @@ test("house secret add --from: refused while its plugin is off (and how to turn 
     "warning: GitHub App gives values only for api.github.com, github.com, uploads.github.com, codeload.github.com: requests to raw.githubusercontent.com that carry this secret are refused, never filled",
   ]);
   expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/secrets/gh5`))!.status).toBe(200);
-  await expect(add("gh4", { from: "github-app", account: "9999", env: "GH4_TOKEN" }, noKey)).rejects.toThrow(`no GitHub App account 9999 in workspace ${FIXTURE.house}: add it first (its form), then the secret`);
+  await expect(add("gh4", { from: "github-app", account: "9999", env: "GH4_TOKEN" }, noKey)).rejects.toThrow(`no GitHub App account 9999 in workspace '${FIXTURE.house}': add it first (its form), then the secret`);
   // Listed, then removed only once no secret uses it.
   await runSecretSources(f.paths, ["ls", FIXTURE.house]);
   expect(said).toEqual([
     `GitHub App (github-app)  add: house secret add ${FIXTURE.house} <name> --from github-app --env VAR`,
-    `  ${INSTALLATION}  acme (installation ${INSTALLATION})  secrets: gh, gh2, gh3`,
+    `  ${INSTALLATION}  acme (installation ${INSTALLATION})  secrets: gh, gh3`,
+    "  2000003  acme (installation 2000003)  secrets: gh2",
   ]);
-  await expect(runSecretSources(f.paths, ["rm", FIXTURE.house, "github-app", INSTALLATION])).rejects.toThrow(`GitHub App account ${INSTALLATION} is used by secrets gh, gh2, gh3: remove them first`);
-  for (const name of ["gh", "gh2", "gh3"]) expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/secrets/${name}`))!.status).toBe(200);
+  // Changed: only what the source lets change, bound to it as listed now.
+  await expect(runSecretSources(f.paths, ["set", FIXTURE.house, "github-app", INSTALLATION], ["appId=1"])).rejects.toThrow("GitHub App changes only repositories, permissions");
+  await runSecretSources(f.paths, ["set", FIXTURE.house, "github-app", INSTALLATION], ["repositories=docs"]);
+  expect(said.at(-1)).toBe(`account ${INSTALLATION} of github-app changed in workspace '${FIXTURE.house}': its secrets get tokens as it is now`);
+  // Its repositories changed, its permissions as they were.
+  expect(github.mints().at(-1)!.body).toMatchObject({ repositories: ["docs"] });
+  await expect(runSecretSources(f.paths, ["rm", FIXTURE.house, "github-app", INSTALLATION])).rejects.toThrow(`GitHub App account ${INSTALLATION} is used by secrets gh, gh3: remove them first`);
+  for (const name of ["gh", "gh3"]) expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/secrets/${name}`))!.status).toBe(200);
   await runSecretSources(f.paths, ["rm", FIXTURE.house, "github-app", INSTALLATION]);
   expect(said.at(-1)).toBe(`account ${INSTALLATION} of github-app removed from workspace '${FIXTURE.house}': what it kept for it is deleted`);
+  // m8: its plugin off, a removal says so (the account kept), never "no such account".
+  expect((await f.api("POST", "/api/plugins/github-app/disable", {}))!.status).toBe(200);
+  await expect(runSecretSources(f.paths, ["rm", FIXTURE.house, "github-app", "2000003"])).rejects.toThrow("GitHub App can't be used now: not available: needs plugin GitHub App (off); its accounts' data (private keys included) is kept (house plugin enable github-app)");
   // A name with no orphaned accounts (none, or a workspace the config has): nothing pruned, said.
   for (const name of ["gone-by-hand", FIXTURE.house]) {
     await runSecretSources(f.paths, ["prune", name]);

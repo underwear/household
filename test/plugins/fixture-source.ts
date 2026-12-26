@@ -41,6 +41,15 @@ export class VaultService {
   /** Its disconnect waits for this while set; each one asked, as `<workspace>/<account>`. */
   disconnectHold?: Promise<void>;
   readonly disconnects: string[] = [];
+  /** Its form replaces an account the workspace has (a plugin breaking the contract) while set. */
+  replaces = false;
+  /** By `<workspace>/<account>`, the scope its update last set; each update asked, in order. */
+  readonly scopes = new Map<string, string>();
+  readonly updates: string[] = [];
+  /** Its update waits for this while set. */
+  updateHold?: Promise<void>;
+  /** Its disconnect of this account (`<workspace>/<account>`) fails after it deleted it, while set. */
+  failAfterDisconnect?: string;
   /** Its disconnect of this account (`<workspace>/<account>`) fails while set. */
   failDisconnect?: string;
 
@@ -77,7 +86,7 @@ export interface VaultOptions {
 export function vaultPlugin(service: VaultService, options: VaultOptions = {}): HouseholdPlugin {
   return {
     describe(lib: PluginLib) {
-      const right = { id: "vault", label: "Vault", target: "secret", connect: [{ kind: "form", label: "Add a vault account", fields: [{ key: "name", label: "Account", type: "string", maxLength: 40 }, { key: "secret", label: "Its secret", type: "string", secret: true, multiline: true }] }] };
+      const right = { id: "vault", label: "Vault", target: "secret", connect: [{ kind: "form", label: "Add a vault account", fields: [{ key: "name", label: "Account", type: "string", maxLength: 40 }, { key: "secret", label: "Its secret", type: "string", secret: true, multiline: true }, { key: "scope", label: "Scope", type: "string", maxLength: 40 }] }], updatable: ["scope"] };
       return { credentialSources: [(options.described?.(lib) ?? right) as never] };
     },
     activate(ctx: PluginContext) {
@@ -91,6 +100,8 @@ export function vaultPlugin(service: VaultService, options: VaultOptions = {}): 
           if (service.failSubmit) throw service.failSubmit(a.fields);
           const name = String(a.fields.name);
           const list = service.accounts.get(a.house) ?? [];
+          // An add only adds (the contract): one the workspace has is changed by its update, or removed first.
+          if (list.includes(name) && !service.replaces) throw new Error(`${name} is already connected`);
           if (!list.includes(name)) service.accounts.set(a.house, [...list, name]);
           if (typeof a.fields.secret === "string") service.kept.set(`${a.house}/${name}`, a.fields.secret);
           return { connection: name, account: `Vault ${name}`, accountId: name };
@@ -99,6 +110,12 @@ export function vaultPlugin(service: VaultService, options: VaultOptions = {}): 
           if (service.failAccounts) throw new Error("the vault's account list can't be read");
           return (service.accounts.get(house) ?? []).map((id) => ({ id, account: `Vault ${id}`, accountId: id, services: [], writable: [], ...service.view(house, id) }));
         },
+        update: async (house: string, account: string, fields: Record<string, unknown>) => {
+          service.updates.push(`${house}/${account}`);
+          if (service.updateHold) await service.updateHold;
+          if (!(service.accounts.get(house) ?? []).includes(account)) throw new Error(`no ${account}`);
+          service.scopes.set(`${house}/${account}`, String(fields.scope ?? ""));
+        },
         ...(service.noDisconnect ? {} : {
           disconnect: async (house: string, account: string) => {
             service.disconnects.push(`${house}/${account}`);
@@ -106,6 +123,7 @@ export function vaultPlugin(service: VaultService, options: VaultOptions = {}): 
             if (service.failDisconnect === `${house}/${account}`) throw new Error("the vault would not let it go");
             service.accounts.set(house, (service.accounts.get(house) ?? []).filter((id) => id !== account));
             service.kept.delete(`${house}/${account}`);
+            if (service.failAfterDisconnect === `${house}/${account}`) throw new Error("the vault answered badly after letting it go");
           },
         }),
         keep: (generation: number, refs: readonly SourceRef[], out: SourceOut) => {

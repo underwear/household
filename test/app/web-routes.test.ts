@@ -1744,6 +1744,30 @@ test("setup (G2 v4.1): refused for a name with orphaned credential source accoun
   expect(await houses()).toEqual(["work"]);
 });
 
+test("H14: a workspace's view pairs it with its own revision, read with the config before its bots' states: a status that stalls across a deletion and a creation of its name never hands out the successor's revision", async () => {
+  const sources = new SourceAccounts({ sources: () => [], mark: () => {}, unmark: () => {}, trouble: () => {}, redact: (text) => text, log: () => {} });
+  let stall: Promise<void> | undefined;
+  const { call, signIn, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ sources, petStates: async () => { if (stall) await stall; return []; } }));
+  await signIn();
+  const before = sources.revision("work");
+  for (const path of ["/api/houses", "/api/houses/work"]) {
+    let release!: () => void;
+    stall = new Promise<void>((resolve) => { release = resolve; });
+    const reading = call("GET", path);
+    await Bun.sleep(20);
+    // Meanwhile: deleted and made again under its name (both guarded, as the routes do).
+    await store.deleteHouse("work", { beforeWrite: sources.deleteGuard("work", sources.revision("work"), true).beforeWrite });
+    await store.createHouse("work", { beforeWrite: sources.createGuard("work").beforeWrite });
+    release();
+    stall = undefined;
+    const body = await (await reading).json() as { revision?: string } | { name: string; revision?: string }[];
+    const view = Array.isArray(body) ? body.find((each) => each.name === "work")! : body;
+    // The earlier workspace's revision (its deletion refused now), never the successor's.
+    expect(view.revision).not.toBe(sources.revision("work"));
+  }
+  expect(before).not.toBe(sources.revision("work"));
+});
+
 test("setup: a bot Household runs already is not listened to (its updates are the daemon's)", async () => {
   const { call, signIn, telegram, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf());
   await signIn();

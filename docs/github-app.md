@@ -27,7 +27,9 @@ An **account** is one installation of your App in one workspace: its App ID, the
 key, and what its tokens are narrowed to (some repositories, some permissions; left empty, everything the installation
 was granted). When you add one, Household signs a request with the key and asks GitHub for a token as a proof: if GitHub
 refuses (a wrong key, an installation that doesn't have those repositories), nothing is kept and you are told GitHub's
-reason. Adding the same installation again in a workspace replaces its key and narrowing.
+reason. An installation a workspace has already can't be added there again: change its repositories and permissions
+(the account's **Change** in the Secrets list, or `house secret source set <workspace> github-app <installation> --set
+repositories=…`), or, for a new key, remove it and add it again.
 
 A **secret from the App** names one account of its own workspace, instead of holding a token. Everything else about it
 is as for any secret: bots get a placeholder in its variable, and Household's gateway puts the current token in its
@@ -83,7 +85,7 @@ A workspace whose GitHub App accounts are still there isn't deleted as it is: yo
 
 - **Remove its accounts, then delete.** The admin's delete dialog lists them; in the terminal,
   `house workspace delete <workspace> --remove-accounts`. Exactly the accounts you saw are removed, keys and all, then
-  the workspace goes. If one was added, replaced or removed meanwhile, nothing happens and you are asked to look
+  the workspace goes. If one was added, changed or removed meanwhile, nothing happens and you are asked to look
   again; if a removal fails half-way, you are told exactly which were removed and what is left.
 - **Delete anyway, keep them.** `--keep-accounts` (or the dialog's second choice): the workspace goes, its accounts
   stay as **orphans**. While the plugin is off, this is the only way, since its accounts can't be listed: or turn it on
@@ -95,8 +97,9 @@ refuses to create a workspace of that name (in the admin, setup, `house workspac
 starts with accounts it didn't add. To keep them on purpose, add the workspace back to household.yaml by hand.
 
 Every change Household makes to a workspace's accounts or secrets is bound to the workspace as you saw it: a form or
-a confirmation opened before a workspace of that name was deleted and made again, or before an account was added again
-or replaced, is refused, never applied to what is there now. Look again, and choose again. If GitHub
+a confirmation opened before a workspace of that name was deleted and made again, or before the account was changed, is
+refused, never applied to what is there now. Look again, and choose again. While a change of a workspace's accounts is
+under way, its lists wait for it; past a moment, Household answers that it is busy: try again shortly. If GitHub
 is slow, the answer may say the account "may have been added or changed": look again before trying again.
 
 **What this does not cover.** Editing household.yaml by hand is deliberate: a workspace removed and added back under

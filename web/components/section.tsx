@@ -51,8 +51,10 @@ function laterText(view: WriteView): string {
 function writeText(view: WriteView): string | undefined {
   // Saved; the reload is still going (a bot starting holds it): not a failure, but not done yet either.
   if (view.applying) return "Saved. Household is still applying it (a bot is starting): give it a minute.";
+  // Its credential source accounts removed first (already done, whatever waits): exactly which.
+  const accounts = view.accounts?.removed.length ? `Credential source accounts removed: ${view.accounts.removed.map((one) => `${one.source} ${one.account}`).join(", ")}. ` : "";
   // Behind a reload under way: the removal runs after it.
-  if (view.queued) return "Waiting for the reload under way: the removal runs right after it. Kept VMs, on the Workspaces page, shows how it goes.";
+  if (view.queued) return `${accounts}Waiting for the reload under way: the removal runs right after it. Kept VMs, on the Workspaces page, shows how it goes.`;
   // Removed: what became of each VM and disk, said as it is when not both are gone.
   const partial = (view.outcomes ?? []).filter((outcome) => outcome.vm !== "deleted" || outcome.disk !== "deleted" || outcome.files === "pending");
   const later = laterText(view);
