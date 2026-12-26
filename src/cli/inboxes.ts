@@ -74,19 +74,24 @@ export async function runInboxes(paths: Paths, command: string | undefined, args
     const answer = await api<WriteView>(paths, "POST", inboxes(house), sent(fields));
     // Its name and id as made, when none were given (by its kind): read back as the admin shows them.
     const added = (await api<InboxView[]>(paths, "GET", inboxes(house))).find((view) => !before.has(view.inbox.name))?.inbox;
-    say(`inbox ${added ? `${added.name} ("${added.title}") ` : ""}added to workspace '${house}'${answer.destination ? `; ${destinationWords(answer.destination)}` : ""}`);
+    say(`inbox ${added ? `${added.name} ("${added.title}") ` : ""}added to workspace '${house}'${answer.destination ? `; ${destinationWords(answer.destination)}` : ""}${answer.applying ? " (saved; Household is still applying it)" : ""}`);
+    if (answer.destinationProblem) say(answer.destinationProblem);
     return true;
   }
   if (verb === "set" && house && id && args.length <= 4) {
     const fields = await form(file);
     if (fields.name !== undefined && fields.name !== id) throw new UsageError("an inbox's id cannot be changed: leave name out, or give its own");
     const answer = await api<WriteView>(paths, "PUT", `${inboxes(house)}/${enc(id)}`, sent({ ...fields, name: id }));
-    say(`inbox ${id} of workspace '${house}' changed${answer.destination ? `; ${destinationWords(answer.destination)}` : ""}`);
+    say(`inbox ${id} of workspace '${house}' changed${answer.destination ? `; ${destinationWords(answer.destination)}` : ""}${answer.applying ? " (saved; Household is still applying it)" : ""}`);
+    if (answer.destinationProblem) say(answer.destinationProblem);
     return true;
   }
   if ((verb === "pause" || verb === "resume") && house && id && args.length === 3) {
     const answer = await api<WriteView>(paths, "PUT", `${inboxes(house)}/${enc(id)}/enabled`, { enabled: verb === "resume" });
-    say(verb === "pause" ? `inbox ${id} of workspace '${house}' paused: nothing is checked or delivered until it is resumed` : `inbox ${id} of workspace '${house}' resumed${answer.destination ? `; ${destinationWords(answer.destination)}` : ""}`);
+    const pending = answer.applying ? " (saved; Household is still applying it: house status shows when it is done)" : "";
+    if (verb === "pause") say(`inbox ${id} of workspace '${house}' paused: nothing is checked or delivered until it is resumed${pending}`);
+    else say(`inbox ${id} of workspace '${house}' resumed${answer.destination ? `; ${destinationWords(answer.destination)}` : ""}${pending}`);
+    if (answer.destinationProblem) say(answer.destinationProblem);
     return true;
   }
   if (verb === "rm" && house && id && args.length === 3) {

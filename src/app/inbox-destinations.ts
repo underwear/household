@@ -54,7 +54,7 @@ export class InboxDestinations {
    * `commit`, which the route calls only once the config is written: a save refused or failed after this leaves the
    * record (and what the inbox's page shows) as it was.
    */
-  async stage(house: string, inbox: { name: string; source: SourceFields }): Promise<{ view: InboxDestinationView; commit(): void } | undefined> {
+  async stage(house: string, inbox: { name: string; source: SourceFields }): Promise<{ view: InboxDestinationView; commit(): boolean } | undefined> {
     const reach = this.reach(house, inbox);
     if (!reach) return undefined;
     if ("refused" in reach) throw new HouseholdError(`The inbox's address can't be used: ${reach.refused}`);
@@ -67,16 +67,23 @@ export class InboxDestinations {
     }
     return {
       view: { state: "classified", class: classified.class, addresses: classified.addresses },
-      // Written already: a record that can't be kept now leaves it unclassified (never reached), classified again by the
-      // next adoption, as after a hand edit.
-      commit: () => { try { this.deps.owner.commit(reach.destination, classified); } catch (error) { this.deps.log?.(`${resourceLabel(reach.destination.resource)}: its class could not be kept (${error instanceof Error ? error.message : "error"})`); } },
+      // Written already: true once its class is kept. One that can't be kept now is no confirmed address: the record
+      // it had goes too (it may still match the host and port, with addresses no longer the ones resolved now), so the
+      // inbox is unclassified, never reached, until the owner saves again or an adoption classifies it.
+      commit: () => {
+        try { this.deps.owner.commit(reach.destination, classified); return true; } catch (error) {
+          this.deps.log?.(`${resourceLabel(reach.destination.resource)}: its class could not be kept (${error instanceof Error ? error.message : "error"})`);
+          try { this.deps.owner.forget(reach.destination.resource); } catch { /* nothing kept either way: its record no longer stands for a save */ }
+          return false;
+        }
+      },
     };
   }
 
   /** `stage` and `commit` at once (a save with nothing else to write). */
   async save(house: string, inbox: { name: string; source: SourceFields }): Promise<InboxDestinationView | undefined> {
     const staged = await this.stage(house, inbox);
-    staged?.commit();
+    if (staged && !staged.commit()) throw new HouseholdError("How the inbox's address is reached could not be kept: save it again");
     return staged?.view;
   }
 

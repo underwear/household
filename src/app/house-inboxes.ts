@@ -43,6 +43,11 @@ export class HouseInboxes {
   private readonly noBot = new Map<string, string>();
   /** Set first by `stop`: nothing is checked, admitted or locked any more. */
   private stopped = false;
+  /**
+   * Inboxes the owner paused whose pause the running config may not show yet (its reload still under way): neither
+   * checked nor delivered from the moment the pause was written (`pauseNow`), until a config taken shows it paused.
+   */
+  private readonly pausing = new Set<string>();
 
   constructor(
     private readonly store: KeyValueStore,
@@ -114,8 +119,23 @@ export class HouseInboxes {
   pausedReason(house: string): string | undefined {
     return this.houses.some(h => h.name === house) ? undefined : this.pausedHouses.get(house)?.reason;
   }
+  /**
+   * The owner paused (`paused`) or resumed an inbox, as written: a pause holds at once, whatever the running config
+   * still says, and anything checking it now is stopped; a resume lets the running config decide again.
+   */
+  pauseNow(house: string, name: string, paused: boolean): void {
+    const key = stateKey(house, name);
+    if (!paused) { this.pausing.delete(key); return; }
+    this.pausing.add(key);
+    this.active.get(key)?.abort();
+  }
   setHouses(houses: House[]) {
     this.houses = houses;
+    // A pause the config taken now shows: no longer held here.
+    for (const key of this.pausing) {
+      const found = houses.flatMap((h) => (h.inboxes ?? []).map((i) => ({ key: stateKey(h.name, i.name), inbox: i }))).find((each) => each.key === key);
+      if (!found || !found.inbox.enabled) this.pausing.delete(key);
+    }
     // Bound to who they are now. A bot held back (its name's earlier deletion still under way) has no incarnation yet:
     // what is polled meanwhile is not delivered to it (it gets the events that come after it is placed).
     this.seam.setHouses(houses);
@@ -311,7 +331,7 @@ export class HouseInboxes {
       if (this.active.size >= 4) return;
       // One waiting for its bot (another reader holds it) is not checked meanwhile: no error, no backoff.
       // One whose kind's provider is off is not checked meanwhile either: its state and pending events wait for it.
-      if (!this.blocked.has(stateKey(house.name, inbox.name)) && inbox.enabled && this.seam.available(inbox) && this.mayRead(stateKey(house.name, inbox.name), inbox.source) && this.state(house.name, inbox).nextCheck <= this.now() && !this.active.has(stateKey(house.name, inbox.name))) void this.run(house.name, inbox.name).catch(() => {});
+      if (!this.blocked.has(stateKey(house.name, inbox.name)) && inbox.enabled && !this.pausing.has(stateKey(house.name, inbox.name)) && this.seam.available(inbox) && this.mayRead(stateKey(house.name, inbox.name), inbox.source) && this.state(house.name, inbox).nextCheck <= this.now() && !this.active.has(stateKey(house.name, inbox.name))) void this.run(house.name, inbox.name).catch(() => {});
     }
   }
   async run(house: string, name: string) {
@@ -320,7 +340,7 @@ export class HouseInboxes {
     if (paused !== undefined) throw new HouseholdError(`This workspace ${pausedWords(paused)}`);
     const inbox = this.config(house, name);
     if (!houseFeatures(this.houses.find(h => h.name === house)!).inboxes) throw new HouseholdError("Inboxes are off in this workspace. Turn them on in Settings.");
-    if (!inbox.enabled) throw new HouseholdError("Resume this inbox before polling");
+    if (!inbox.enabled || this.pausing.has(stateKey(house, name))) throw new HouseholdError("Resume this inbox before polling");
     if (!this.seam.available(inbox)) throw new HouseholdError(`This inbox's source (${inbox.source.kind}) is unavailable now: its settings and events are kept`);
     const key = stateKey(house, name);
     if (this.blocked.has(key)) throw new HouseholdError("Inbox settings are being saved");

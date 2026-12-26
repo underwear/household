@@ -2168,3 +2168,65 @@ test("pausing an inbox changes only that and asks nothing of its address: it wor
   expect((await resumed.json()).destination).toEqual({ state: "classified", class: "public", addresses: ["93.184.215.14"] });
   expect((await s.store.load()).houses.find((house) => house.name === "work")!.inboxes![0]!.enabled).toBe(true);
 });
+
+test("a destination that can't be kept after the inbox is written: said so, no address confirmed, and no stale record reached (P5.5 re-check)", async () => {
+  const { InboxDestinations } = await import("../../src/app/inbox-destinations");
+  const { OwnerDestinations, householdPorts } = await import("../../src/app/owner-destinations");
+  const { PortBook } = await import("../../src/app/plugin-host");
+  const { coreInboxKind } = await import("../../src/core/inbox-kinds");
+  const store = new SqliteStore(":memory:");
+  let failing = false;
+  const kv = { get: (key: string) => store.get(key), delete: (key: string) => store.delete(key), keysWithPrefix: (prefix: string) => store.keysWithPrefix(prefix), set: (key: string, value: string) => { if (failing) throw new Error("disk full"); store.set(key, value); } };
+  const table: Record<string, string[]> = { "grafana.lan": ["192.168.1.20"], "grafana2.lan": ["192.168.1.30"] };
+  const owner = new OwnerDestinations({ kv, resolve: async (host) => { const found = table[host]; if (!found) throw new Error("ENOTFOUND"); return found; }, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: { now: () => 0, after: () => () => {} } as never });
+  const inboxDestinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
+  const s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ inboxDestinations }));
+  await s.signIn();
+  const path = "/api/houses/work/inboxes";
+  const body = { name: "graf", title: "Graf", channel: "100200300", pets: ["sibling"], source: { kind: "rss", url: "http://grafana.lan:3000/feed" } };
+  expect((await s.call("POST", path, body)).status).toBe(201);
+  const view = async () => { s.houseInboxes.setHouses((await s.store.load()).houses); return (await (await s.call("GET", path)).json())[0].destination; };
+  // The service moved; saved again with the same host while the store fails: written, said so, no address confirmed.
+  table["grafana.lan"] = ["192.168.1.21"];
+  failing = true;
+  const same = await s.call("PUT", `${path}/graf`, { ...body, intervalSeconds: 600 });
+  expect(same.status).toBe(200);
+  const answer = await same.json() as WriteView;
+  expect(answer.destination).toBeUndefined();
+  expect(answer.destinationProblem).toContain("could not be kept");
+  // The old record (same host and port, the old address) is no longer reached: waiting, never 192.168.1.20.
+  expect(await view()).toEqual({ state: "waiting" });
+  // A changed host the same way.
+  const moved = await (await s.call("PUT", `${path}/graf`, { ...body, source: { kind: "rss", url: "http://grafana2.lan:3000/feed" } })).json() as WriteView;
+  expect([moved.destination, typeof moved.destinationProblem]).toEqual([undefined, "string"]);
+  expect(await view()).toEqual({ state: "waiting" });
+  // The store back: the next adoption classifies it as it resolves now.
+  failing = false;
+  await inboxDestinations.adopt((await s.store.load()).houses);
+  expect(await view()).toEqual({ state: "classified", class: "local", addresses: ["192.168.1.30"], adopted: true });
+});
+
+test("a pause acknowledged while its reload waits behind another holds at once: no check starts; the answer says it is still applying (P5.5 re-check)", async () => {
+  let requests = 0;
+  const source = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => { requests++; return Response.json({ version: 1, items: [] }); } });
+  try {
+    const s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ applyWaitMs: 50 }));
+    await s.signIn();
+    const path = "/api/houses/work/inboxes";
+    expect((await s.call("PUT", "/api/houses/work/features", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } })).status).toBe(200);
+    expect((await s.call("POST", path, { name: "feed", title: "Feed", channel: "100200300", pets: ["sibling"], source: { kind: "http", url: `http://127.0.0.1:${source.port}/events` } })).status).toBe(201);
+    s.houseInboxes.setHouses((await s.store.load()).houses);
+    let release!: () => void;
+    s.holdApply(new Promise<void>((resolve) => { release = resolve; }));
+    const paused = await s.call("PUT", `${path}/feed/enabled`, { enabled: false });
+    expect(paused.status).toBe(200);
+    expect((await paused.json() as WriteView).applying).toBe(true);
+    // The running config still says enabled: no check starts, a manual one is refused.
+    s.houseInboxes.tick();
+    await Bun.sleep(50);
+    expect(requests).toBe(0);
+    expect((await s.call("POST", `${path}/feed/poll`)).status).toBe(400);
+    expect(requests).toBe(0);
+    release();
+  } finally { source.stop(true); }
+});

@@ -1387,8 +1387,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
         // (a duplicate or a refused write keeps the record as it was). The answer shows how it is reached.
         const staged = await deps.inboxDestinations?.stage(house!, inbox);
         const household = await config.putInbox(house!, inbox, true);
-        staged?.commit();
-        return withDestination(await written(household, house!, `added inbox ${inbox.name}`, 201), staged?.view);
+        const kept = staged?.commit();
+        return withDestination(await written(household, house!, `added inbox ${inbox.name}`, 201), staged, kept);
       });
     }],
     ["PUT", at("/inboxes/([^/]+)"), async ({ request, params: [house, name] }) => {
@@ -1413,8 +1413,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           return parsed.data;
         } });
         // Written: its class kept now, never for an edit refused under the lock (a pending event, a bad channel).
-        staged?.commit();
-        return withDestination(await written(household, house!, `updated inbox ${name}`), staged?.view);
+        const kept = staged?.commit();
+        return withDestination(await written(household, house!, `updated inbox ${name}`), staged, kept);
       });
     }],
     ["PUT", at("/inboxes/([^/]+)/enabled"), async ({ request, params: [house, name] }) => {
@@ -1432,8 +1432,10 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           if (enabled && deps.inboxDestinations && !deps.inboxDestinations.sameReach(house!, saved, current)) throw new HouseholdError("This inbox changed while it was saved: save it again");
           return { ...current, enabled };
         } });
-        staged?.commit();
-        return withDestination(await written(household, house!, `${enabled ? "resumed" : "paused"} inbox ${name}`), staged?.view);
+        // Written: a pause holds from now, before the running config shows it (its reload may wait behind another).
+        deps.houseInboxes!.pauseNow(house!, name!, !enabled);
+        const kept = staged?.commit();
+        return withDestination(await written(household, house!, `${enabled ? "resumed" : "paused"} inbox ${name}`), staged, kept);
       });
     }],
     ["PUT", at("/inboxes/([^/]+)/subscribers/([^/]+)"), async ({ request, params: [house, name, pet] }) => {
@@ -1608,12 +1610,19 @@ function assertHome(household: Household, kinds: ChannelKinds, house: string, pe
   throw new HouseholdError(`${pet} is not in ${channelName(kinds, twoWay[0]!)}: add it there first, or choose another home`);
 }
 
-/** A write's answer with where the inbox it saved is reached (`WriteView.destination`), as this save classified it. */
-async function withDestination(answer: Response, destination: InboxDestinationView | undefined): Promise<Response> {
-  if (!destination) return answer;
+/**
+ * A write's answer with where the inbox it saved is reached (`WriteView.destination`), as this save classified it and
+ * kept it; written, but its class not kept (`kept` false): said so (`destinationProblem`), and no address confirmed.
+ */
+async function withDestination(answer: Response, staged: { view: InboxDestinationView } | undefined, kept: boolean | undefined): Promise<Response> {
+  if (!staged) return answer;
   const body = await answer.json() as WriteView;
-  return json({ ...body, destination } satisfies WriteView, answer.status);
+  if (!kept) return json({ ...body, destinationProblem: INBOX_DESTINATION_NOT_KEPT } satisfies WriteView, answer.status);
+  return json({ ...body, destination: staged.view } satisfies WriteView, answer.status);
 }
+
+/** What a write says when the inbox was written but how its address is reached could not be kept. */
+export const INBOX_DESTINATION_NOT_KEPT = "The inbox was saved, but how its address is reached could not be kept: it is not checked until you save it again (or Household classifies it at its next check)";
 
 /**
  * An inbox's name never carries its address: bots see the name (`namesAddress`). The API refuses it; a hand edit of

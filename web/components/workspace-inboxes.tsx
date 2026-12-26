@@ -176,7 +176,12 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
                     <button className="text-btn plain" disabled={working} onClick={() => setEditing(view)}>
                       Edit
                     </button>
-                    <button className="text-btn plain" disabled={working} onClick={() => void action(inbox.name, () => written(api.setInboxEnabled(house.name, inbox.name, !inbox.enabled)))}>
+                    <button className="text-btn plain" disabled={working} onClick={() => void action(inbox.name, async () => {
+                      // Its warning said where the owner looks (still applying, an address not kept), never dropped.
+                      let problem: string | undefined;
+                      const warning = await written(api.setInboxEnabled(house.name, inbox.name, !inbox.enabled).then((answer) => { problem = answer.destinationProblem; return answer; }));
+                      if (warning ?? problem) notify([warning, problem].filter(Boolean).join(" "), true);
+                    })}>
                       {inbox.enabled ? "Pause" : "Resume"}
                     </button>
                     <button
@@ -303,12 +308,13 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
           taken={(items ?? []).map(({ inbox }) => inbox.title)}
           onClose={() => setEditing(undefined)}
           save={async (inbox) => {
-            let destination: InboxDestinationView | undefined;
-            const saving = (editing === "new" ? api.addInbox(house.name, inbox) : api.updateInbox(house.name, inbox)).then((answer) => { destination = answer.destination; return answer; });
+            let destination: InboxDestinationView | undefined, problem: string | undefined;
+            const saving = (editing === "new" ? api.addInbox(house.name, inbox) : api.updateInbox(house.name, inbox)).then((answer) => { destination = answer.destination; problem = answer.destinationProblem; return answer; });
             const warning = await written(saving);
             await refresh();
-            // How its address is reached now, as this save classified it (p5-design.md §3.6).
-            notify(warning ?? `${inbox.title} saved${destination ? `: ${destinationWords(destination)}` : ""}`, warning !== undefined);
+            // How its address is reached now, as this save classified and kept it (p5-design.md §3.6); or why it isn't.
+            const said = [warning, problem].filter(Boolean).join(" ");
+            notify(said || `${inbox.title} saved${destination ? `: ${destinationWords(destination)}` : ""}`, said !== "");
           }}
         />
       )}
