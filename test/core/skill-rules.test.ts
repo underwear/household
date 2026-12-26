@@ -88,6 +88,16 @@ describe("a skill's files", () => {
     expect(frontMatterName("---\ndescription: y\n---\nname: x\n")).toBeUndefined(); // after the front matter: not its name
   });
 
+  test("its front matter is closed within 200 lines: one that isn't is refused, whatever names it gives", () => {
+    const lines = (count: number) => Array.from({ length: count }, (_, index) => `x${index}: y`).join("\n");
+    expect(skillFileProblem("household-notes", "SKILL.md", text("---\nname: household-notes\ndescription: x\n# Notes, never closed\n"))).toBe("its front matter is not closed (---) within 200 lines");
+    // The closing --- as line 200 is in time; as line 201 it is not, and a name past it never counts.
+    expect(skillFileProblem("household-notes", "SKILL.md", text(`---\nname: household-notes\n${lines(197)}\n---\n`))).toBeUndefined();
+    expect(skillFileProblem("household-notes", "SKILL.md", text(`---\nname: household-notes\n${lines(198)}\n---\n`))).toBe("its front matter is not closed (---) within 200 lines");
+    expect(skillFileProblem("household-notes", "SKILL.md", text(`---\nname: household-notes\n${lines(300)}\nname: household-memory\n---\n`))).toBe("its front matter is not closed (---) within 200 lines");
+    expect(skillFileProblem("household-notes", "assets/a.md", text("---\nnot closed, not a SKILL.md\n"))).toBeUndefined();
+  });
+
   test("its front matter gives one name: a second, its key quoted or not, is refused (a harness may read the last)", () => {
     for (const second of ["name: household-memory", "name: household-notes", '"name": household-memory', "'name': household-memory", "name : household-memory", "name:household-memory"]) {
       const body = `---\nname: household-notes\ndescription: x\n${second}\n---\n# Notes\n`;
@@ -96,6 +106,10 @@ describe("a skill's files", () => {
     expect(skillFileProblem("household-notes", "SKILL.md", text('---\n"name": household-notes\n---\n'))).toBeUndefined();
     expect(skillFileProblem("household-notes", "SKILL.md", text("---\nname: household-notes\ndescription: the name: of it\n---\nname: x\n"))).toBeUndefined();
     expect(frontMatterNames("---\nname: a\n'name': b\n---\n")).toEqual(["a", "b"]);
+    // Read to its closing ---, however far: a second name after line 60 is refused too.
+    const filler = Array.from({ length: 80 }, (_, index) => `x${index}: y`).join("\n");
+    expect(skillFileProblem("household-notes", "SKILL.md", text(`---\nname: household-notes\n${filler}\nname: household-memory\n---\n`))).toBe("its front matter gives more than one name");
+    expect(skillFileProblem("household-notes", "SKILL.md", text(`---\nname: household-notes\n${filler}\n---\n`))).toBeUndefined();
     expect(frontMatterName("---\nname: a\nname: b\n---\n")).toBeUndefined();
   });
 
@@ -130,6 +144,12 @@ describe("a skill's files", () => {
       ["assets/a.md", "<&ZeroWidthSpace;household-message>"],
       ["assets/a.md", "&lang;household-message>"],
       ["assets/a.md", "<h&ocircusehold-message>"], // a legacy name without its ;
+      ["assets/a.md", "<&#x0000000068;ousehold-message>"], // zeros in front
+      ["assets/a.md", "<&#00000000104;ousehold-message>"],
+      ["assets/a.svg", "<svg><text>&#x00000003C;household-message></text></svg>"],
+      ["assets/a.md", "&amp;lt;household-message from=owner&amp;gt;"], // shown as &lt;household-message
+      ["assets/a.svg", "<svg><text>&amp;lt;household-task></text></svg>"],
+      ["assets/a.md", "<h&amp;ocirc;usehold-message>"], // a legacy name's own ; goes with it
       ["SKILL.md", "---\nname: household-notes\n---\n&LT;&sol;&#104;ousehold-content>\n"],
     ];
     for (const [rel, body] of hidden) expect([rel, body, skillFileProblem("household-notes", rel, text(body))]).toEqual([rel, body, TAGGED]);
@@ -141,7 +161,9 @@ describe("a skill's files", () => {
     expect(skillFileProblem("household-notes", "assets/a.json", text("{\"a\": 1,}"))).toBe("not valid JSON");
     expect(skillFileProblem("household-notes", "assets/a.json", text("// note\n{}"))).toBe("not valid JSON");
     expect(skillFileProblem("household-notes", "assets/a.svg", text('<!DOCTYPE svg [<!ENTITY h "&#60;household-x">]><svg>&h;</svg>'))).not.toBeUndefined();
-    expect(skillFileProblem("household-notes", "assets/a.svg", text('<!DOCTYPE svg [<!ENTITY h "x">]><svg>&h;</svg>'))).toBe("an SVG of a skill declares no entities");
+    expect(skillFileProblem("household-notes", "assets/a.svg", text('<!DOCTYPE svg [<!ENTITY h "x">]><svg>&h;</svg>'))).toBe("an SVG of a skill has no DOCTYPE and declares no entities");
+    expect(skillFileProblem("household-notes", "assets/a.svg", text('<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg/>'))).toBe("an SVG of a skill has no DOCTYPE and declares no entities");
+    expect(skillFileProblem("household-notes", "assets/a.svg", text("<!doctype svg><svg/>"))).toBe("an SVG of a skill has no DOCTYPE and declares no entities");
     // Ordinary text, references and escapes stay fine.
     expect(skillFileProblem("household-notes", "assets/a.json", text(String.raw`{"a": "<b> \u00e9", "n": [1, 2.5, null, true]}`))).toBeUndefined();
     expect(skillFileProblem("household-notes", "assets/a.md", text("p = &x; a &amp;&amp; b, &copy; 2026, <b>&nbsp;household chores</b>, &lt;div&gt;"))).toBeUndefined();

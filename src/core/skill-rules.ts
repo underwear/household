@@ -70,21 +70,28 @@ export function skillEntryProblem(rel: string, directory: boolean): string | und
   return undefined;
 }
 
+/** The most lines a SKILL.md's front matter runs to, its closing `---` included: one not closed by then is refused. */
+export const FRONT_MATTER_MAX_LINES = 200;
+
 /**
- * Each `name` its front matter gives (`---` lines at the top of a SKILL.md), in order, its key quoted or not
- * (`name:`, `"name":`, `'name' :`): more than one is refused, since a harness may read the last where Household read the first.
+ * A SKILL.md's front matter (`---` lines at its top), read to its closing `---`: each `name` it gives, in order, its key
+ * quoted or not (`name:`, `"name":`, `'name' :`), and whether it is closed within `FRONT_MATTER_MAX_LINES`. Undefined
+ * when the text has none. More than one name is refused, since a harness may read the last where Household read the first.
  */
-export function frontMatterNames(text: string): string[] {
-  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
-  if (lines[0] !== "---") return [];
+function readFrontMatter(text: string): { names: string[]; closed: boolean } | undefined {
+  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/, FRONT_MATTER_MAX_LINES);
+  if (lines[0] !== "---") return undefined;
   const names: string[] = [];
-  for (const line of lines.slice(1, 60)) {
-    if (line === "---") break;
+  for (const line of lines.slice(1)) {
+    if (line === "---") return { names, closed: true };
     const match = /^(?:name|"name"|'name')\s*:\s*(.*?)\s*$/.exec(line);
     if (match) names.push(match[1]!.replace(/^(["'])(.*)\1$/, "$2"));
   }
-  return names;
+  return { names, closed: false };
 }
+
+/** Each `name` a SKILL.md's front matter gives, in order (`readFrontMatter`). */
+export const frontMatterNames = (text: string): string[] => readFrontMatter(text)?.names ?? [];
 
 /** The one `name` its front matter gives, or undefined when it gives none or more than one. */
 export function frontMatterName(text: string): string | undefined {
@@ -111,21 +118,23 @@ const NAMED_REFERENCES: ReadonlyMap<string, string> = new Map([
 ]);
 /** A named reference to a letter with an accent or in another style (`&ocirc;`, `&hopf;`, `&Uuml;`): that letter. */
 const LETTER_REFERENCE = /^([A-Za-z])(?:acute|grave|circ|uml|tilde|ring|caron|cedil|macr|ogon|dblac|breve|dot|opf|scr|fr|strok)$/;
-/** Named references HTML reads without their `;` too (`&lt`, `&ocirc`): the ones the guard cares about. */
-const LEGACY_REFERENCE = /&(lt|LT|gt|GT|amp|AMP|quot|QUOT|ordm|[A-Za-z](?:acute|grave|circ|uml|tilde|ring|cedil))/g;
+/** Named references HTML reads without their `;` too (`&lt`, `&ocirc`), the ones the guard cares about; a `;` after one is its own. */
+const LEGACY_REFERENCE = /&(lt|LT|gt|GT|amp|AMP|quot|QUOT|ordm|[A-Za-z](?:acute|grave|circ|uml|tilde|ring|cedil));?/g;
 
 const fromCodePoint = (code: number) => (Number.isInteger(code) && code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff) ? String.fromCodePoint(code) : "");
 const namedReference = (name: string) => NAMED_REFERENCES.get(name) ?? LETTER_REFERENCE.exec(name)?.[1] ?? "";
 
 /**
- * `text` with its XML and HTML character references decoded as a page or a picture shows them: decimal and hex
- * (`&#104;`, `&#x68`), and named (`&lt;`, `&hopf;`), for the guard to look at. Unknown named ones are dropped.
+ * `text` read with its XML and HTML character references decoded, for the guard to look at each reading: once with its
+ * decimal and hex references (`&#104;`, `&#x68`, zeros in front included) and its named ones (`&lt;`, `&hopf;`) decoded,
+ * as a page or a picture shows it, so `&amp;lt;` reads `&lt;`; then with the named ones HTML reads without a `;` too.
+ * Unknown named references are dropped.
  */
-export function decodeCharacterReferences(text: string): string {
-  return text
-    .replace(/&#(?:[xX]([0-9a-fA-F]{1,8})|([0-9]{1,10}));?/g, (_, hex: string | undefined, decimal: string | undefined) => fromCodePoint(hex ? Number.parseInt(hex, 16) : Number(decimal)))
-    .replace(/&([A-Za-z][A-Za-z0-9]{0,31});/g, (_, name: string) => namedReference(name))
-    .replace(LEGACY_REFERENCE, (_, name: string) => namedReference(name));
+export function characterReferenceReadings(text: string): [string, string] {
+  const decoded = text
+    .replace(/&#(?:[xX]0*([0-9a-fA-F]{1,8})|0*([0-9]{1,10}));?/g, (_, hex: string | undefined, decimal: string | undefined) => fromCodePoint(hex ? Number.parseInt(hex, 16) : Number(decimal)))
+    .replace(/&([A-Za-z][A-Za-z0-9]{0,31});/g, (_, name: string) => namedReference(name));
+  return [decoded, decoded.replace(LEGACY_REFERENCE, (_, name: string) => namedReference(name))];
 }
 
 /** `text` with JSON's `\uXXXX` escapes decoded, as a reader of the file sees them (a key JSON.parse drops included). */
@@ -144,7 +153,7 @@ const TAGGED = "it carries a Household tag (<household…>), which a skill may n
  * Why the file at `rel` of skill `name`, with these bytes, may not be given to bots, or undefined. Text is UTF-8 that
  * carries no Household tag (`carriesAnyHouseholdTag`: any `<household…>`, not only today's), also when its encoding
  * hides one: a JSON file is valid JSON whose strings carry none either, and Markdown and SVG carry none once their
- * character references are decoded (an SVG declares no entities of its own). An image starts as one and carries no tag
+ * character references are decoded (an SVG has no DOCTYPE, so no entities of its own). An image starts as one and carries no tag
  * in its bytes. The SKILL.md's front matter names the skill as its folder does.
  */
 export function skillFileProblem(name: string, rel: string, bytes: Uint8Array): string | undefined {
@@ -162,9 +171,11 @@ export function skillFileProblem(name: string, rel: string, bytes: Uint8Array): 
     try { value = JSON.parse(text); } catch { return "not valid JSON"; }
     if (carriesAnyHouseholdTag(value) || carriesAnyHouseholdTag(decodeJsonEscapes(text))) return TAGGED;
   }
-  if (extension === ".svg" && /<!ENTITY/i.test(text)) return "an SVG of a skill declares no entities";
-  if ((extension === ".md" || extension === ".svg") && carriesAnyHouseholdTag(decodeCharacterReferences(text))) return TAGGED;
-  if (rel === SKILL_FILE && frontMatterNames(text).length > 1) return "its front matter gives more than one name";
+  if (extension === ".svg" && /<!(?:DOCTYPE|ENTITY)/i.test(text)) return "an SVG of a skill has no DOCTYPE and declares no entities";
+  if ((extension === ".md" || extension === ".svg") && carriesAnyHouseholdTag(characterReferenceReadings(text))) return TAGGED;
+  const front = rel === SKILL_FILE ? readFrontMatter(text) : undefined;
+  if (front && !front.closed) return `its front matter is not closed (---) within ${FRONT_MATTER_MAX_LINES} lines`;
+  if (front && front.names.length > 1) return "its front matter gives more than one name";
   if (rel === SKILL_FILE && frontMatterName(text) !== name) return `its front matter must name it ${name} (name: ${name})`;
   return undefined;
 }
