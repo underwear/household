@@ -3,6 +3,7 @@
  * literal JSON import of its manifest and a literal `import()` thunk of its daemon entry: a plugin turned off never
  * has its top-level code run, and the bundler sees every file. Only this module imports a plugin (AGENTS.md, Layers).
  */
+import cron from "../plugins/cron/package.json" with { type: "json" };
 import githubApp from "../plugins/github-app/package.json" with { type: "json" };
 import google from "../plugins/google/package.json" with { type: "json" };
 import httpChannel from "../plugins/http-channel/package.json" with { type: "json" };
@@ -18,6 +19,7 @@ import { validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import { digestPluginFolder } from "../infra/plugin-sources";
 import { COMPILED, releaseShare } from "../infra/release";
 import type { InstalledHarness } from "./agents";
+import type { LegacyBotRows } from "../infra/legacy-bot-rows";
 import { legacyContext, type LegacyGrant } from "./plugin-host";
 import { VERSION } from "./version";
 
@@ -73,6 +75,7 @@ export const bundledPlugins = (): readonly BundledPlugin[] => [
   { manifest: google, load: () => import("../plugins/google/daemon.ts"), files: () => bundledFiles("google"), guestRoot: () => bundledGuestRoot("google") },
   { manifest: microsoft, load: () => import("../plugins/microsoft/daemon.ts"), files: () => bundledFiles("microsoft"), guestRoot: () => bundledGuestRoot("microsoft") },
   { manifest: memory, load: () => import("../plugins/memory/daemon.ts"), files: () => bundledFiles("memory"), guestRoot: () => bundledGuestRoot("memory") },
+  { manifest: cron, load: () => import("../plugins/cron/daemon.ts"), files: () => bundledFiles("cron"), guestRoot: () => bundledGuestRoot("cron") },
   { manifest: slackConnector, load: () => import("../plugins/slack-connector/daemon.ts"), files: () => bundledFiles("slack-connector"), guestRoot: () => bundledGuestRoot("slack-connector") },
   { manifest: preview, load: () => import("../plugins/preview/daemon.ts"), files: () => bundledFiles("preview"), guestRoot: () => bundledGuestRoot("preview") },
   // Off by default (p4-design.md §5.3): its accounts hold GitHub App private keys, so it is the owner's to turn on.
@@ -98,6 +101,30 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
     // TODO(v0.22.0): drop this alias of the old /memory paths: they answer for the one release memory became a plugin
     // in (v0.21.0, p3-design.md §12), the web and the CLI using the plugin's paths already.
     botRoutes: [{ from: "memory", to: "plugins/memory/entries" }],
+  },
+  // Scheduled tasks, as Household kept them before they were a plugin (p5-design.md §4.2, §5.2): their tables (their names
+  // kept) with their indexes, the household's timezone they were last planned in, their skill's name, the origin of the
+  // turns they start (`cron`: held while the plugin is off, and the scheduled turns it may start, registry grant
+  // `bot-turns`), where their rows from before turn targets are (`adoptFrom`), and the owner's API paths they had,
+  // answered by its routes for one more release.
+  cron: {
+    tables: ["cron_jobs", "cron_runs", "cron_events"],
+    objects: ["cron_due", "cron_pet", "cron_runs_job", "cron_events_job"],
+    kv: { keys: ["cron.timezone"] },
+    skills: ["household-schedule"],
+    origins: ["cron"],
+    grants: ["bot-turns"],
+    adoptFrom: { table: "cron_jobs", house: "house", bot: "pet", target: "target" },
+    // A bot's tasks with their runs and events: releases through v0.24.0 read them by name, so core deletes them at the
+    // bot's deletion, the plugin on or off, and counts them among what a deletion leaves (P5.4 review, H1, H2).
+    botRows: [{ table: "cron_jobs", house: "house", bot: "pet", key: "id", dependents: [{ table: "cron_runs", column: "job" }, { table: "cron_events", column: "job" }] }],
+    // Runs releases through v0.24.0 take as still running. Only an active plugin brings them in line (as it is turned
+    // off, and at a stop); one whose message ended while it was off or failed stays unfinished, so while it is not on,
+    // status and doctor say to turn it on, and check it activated, before a downgrade (re-review M7).
+    unfinished: { table: "cron_runs", column: "status", values: ["received", "dispatching", "delivered"] },
+    // TODO(v0.26.0): drop this alias of the old /crons paths: they answer for the one release scheduled tasks became a
+    // plugin in (v0.25.0), the web and the CLI using the plugin's paths already.
+    botRoutes: [{ from: "crons", to: "plugins/cron/tasks" }],
   },
   // Telegram, as Household kept it before it was a plugin (p4-design.md §4.10, §7.1): its records of each bot's offset
   // and each chat's threads, topics and widgets (`telegram.<bot>.…`), adopted in place.
@@ -154,6 +181,9 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
     ownerRequests: ["preview"],
   },
 };
+
+/** Every plugin's legacy bot rows Household's registry names (`LegacyGrant.botRows`): what the records delete and count. */
+export const legacyBotRows = (grants: Readonly<Record<string, LegacyGrant>> = LEGACY_GRANTS): LegacyBotRows[] => Object.values(grants).flatMap((grant) => grant.botRows ?? []);
 
 /**
  * The bundled plugins' harnesses as their manifests name them, off (no code of theirs runs here): what the CLI and a

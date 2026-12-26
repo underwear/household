@@ -3,6 +3,7 @@ import type { AgentEvent } from "../core/agent-events";
 import { taskPrompt } from "../core/cron";
 import type { Message, MessageOrigin, MessageStatus } from "../core/message";
 import type { TurnEvent, TurnTask } from "../core/plugin";
+import { HouseholdError } from "../core/errors";
 import type { AfterCommit } from "./after-commit";
 import type { MessageStatusListeners } from "./message-status";
 
@@ -27,6 +28,10 @@ const ERROR_MAX = 4000;
 const TOOL_MAX = 200;
 
 type Listener = { hear(event: TurnEvent): void; failed?(error: unknown): void };
+/** The most agent events kept for an origin no one listens to (`turn_events_kept`): the oldest go first past it. */
+const KEPT_MAX = 10_000;
+/** The origins of scheduled turns, whose agents' events are kept while no one listens: core's (`cron`). */
+const TURN_ORIGINS: readonly MessageOrigin[] = ["cron"];
 
 export class ScheduledTurns {
   private readonly listeners = new Map<MessageOrigin, Set<Listener>>();
@@ -38,6 +43,8 @@ export class ScheduledTurns {
     private readonly commits: AfterCommit,
     private readonly statuses: MessageStatusListeners,
     private readonly now: () => number = Date.now,
+    /** The origins of scheduled turns: their agents' events are kept while no one listens (`replay`). */
+    private readonly origins: readonly MessageOrigin[] = TURN_ORIGINS,
   ) {}
 
   /**
@@ -77,6 +84,10 @@ export class ScheduledTurns {
     const set = this.listeners.get(origin) ?? new Set<Listener>();
     set.add(listener);
     this.listeners.set(origin, set);
+    // Events kept while no one listened come first (`replay`): until they are told, new ones are kept behind them, so
+    // the order holds (P5.4 re-review, m4). None kept: nothing to wait for.
+    if (this.keeps() && this.db.query<{ one: number }, [string]>("SELECT 1 AS one FROM turn_events_kept WHERE origin = ? LIMIT 1").get(origin) !== null) this.replaying.add(origin);
+    else this.replaying.delete(origin);
     return () => { set.delete(listener); };
   }
 
@@ -91,18 +102,82 @@ export class ScheduledTurns {
     const origins = this.originsOf(ids);
     for (const id of ids) {
       const origin = origins.get(id);
-      if (origin === undefined || !this.listeners.get(origin)?.size) continue;
-      const turn = { message: id, at, ...told } as TurnEvent;
-      this.commits.defer(() => this.emit(origin, turn));
+      if (origin === undefined) continue;
+      const turn = { message: id, at, ...told };
+      // No one listening (the origin's plugin off, failed, not on yet), or events kept before still to be told: kept
+      // for it, bounded, behind those, until it is told them.
+      if (!this.listeners.get(origin)?.size || this.replaying.has(origin)) {
+        if (this.origins.includes(origin)) this.keep(origin, turn);
+        continue;
+      }
+      this.commits.defer(() => this.emit(origin, turn as TurnEvent));
     }
   }
+
+  /**
+   * Whether the table of kept events is there (plugin-host's, an optional owner: its step may have failed or be newer):
+   * without it nothing is kept, and nothing of a delivery or a deletion fails for it.
+   */
+  private keeps(): boolean {
+    this.keepsTable ??= this.db.query<{ one: number }, []>("SELECT 1 AS one FROM sqlite_master WHERE type = 'table' AND name = 'turn_events_kept'").get() !== null;
+    return this.keepsTable;
+  }
+  private keepsTable?: boolean;
+  /** The origins whose kept events are still to be told (`replay`): new ones are kept behind them meanwhile. */
+  private readonly replaying = new Set<MessageOrigin>();
+
+  /** The events kept of `bot` of `house`'s turns gone (its deletion, inside the records' transaction). */
+  forgetKept(house: string, bot: string): void {
+    if (this.keeps()) this.db.run("DELETE FROM turn_events_kept WHERE message IN (SELECT id FROM messages WHERE house = ? AND pet = ?)", [house, bot]);
+  }
+
+  private keep(origin: MessageOrigin, event: { message: number; kind: "started" | "finished" | "failed" | "tool-failed"; text?: string; at: string }): void {
+    if (!this.keeps()) return;
+    this.commits.run(() => {
+      this.db.run("INSERT INTO turn_events_kept (origin, message, kind, text, at) VALUES (?, ?, ?, ?, ?)", [origin, event.message, event.kind, event.text ?? null, event.at]);
+      this.db.run("DELETE FROM turn_events_kept WHERE origin = ?1 AND id <= (SELECT id FROM turn_events_kept WHERE origin = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)", [origin, KEPT_MAX]);
+    });
+  }
+
+  /**
+   * The agents' events of `origin`'s turns kept while no one listened, told now to its listeners in the order they came,
+   * each told and taken out together (one transaction, which a listener's own writes join), so none is lost or told
+   * twice (P5.4 re-review, M8). A listener that throws stops it there and throws on: that event and the rest stay kept,
+   * nothing more waits behind them in this run (M11: its owner's activation fails, its origin still held, and the next one
+   * tells them all, in order). Kept still when no one listens yet. How many were told.
+   */
+  replay(origin: MessageOrigin): number {
+    if (!this.listeners.get(origin)?.size || !this.keeps()) return 0;
+    let told = 0;
+    for (;;) {
+      const row = this.db.query<{ id: number; message: number; kind: string; text: string | null; at: string }, [string]>("SELECT id, message, kind, text, at FROM turn_events_kept WHERE origin = ? ORDER BY id LIMIT 1").get(origin);
+      if (!row) break;
+      const kind = row.kind as "started" | "finished" | "failed" | "tool-failed";
+      const event: TurnEvent = { message: row.message, kind, ...(row.text === null ? {} : { text: row.text }), at: row.at };
+      try {
+        this.commits.run(() => {
+          for (const listener of [...(this.listeners.get(origin) ?? [])]) listener.hear(event);
+          this.db.run("DELETE FROM turn_events_kept WHERE id = ?", [row.id]);
+        });
+      } catch (error) {
+        this.replaying.delete(origin);
+        const left = this.db.query<{ n: number }, [string]>("SELECT count(*) AS n FROM turn_events_kept WHERE origin = ?").get(origin)!.n;
+        throw new HouseholdError(`${left} of its turns' events kept while it was off could not be told (${error instanceof Error ? error.message : String(error)}): they stay kept, told when it is next turned on`);
+      }
+      told++;
+    }
+    this.replaying.delete(origin);
+    return told;
+  }
+
 
   /** The status changes of `origin`'s messages, followed once: each told after its transaction commits. */
   private follow(origin: MessageOrigin): void {
     if (this.followed.has(origin)) return;
     this.followed.add(origin);
     this.statuses.on(origin, ({ id, to }) => {
-      if (!this.listeners.get(origin)?.size) return undefined;
+      // A status change while kept events wait to be told is not told (the reconcile after them catches the run up).
+      if (!this.listeners.get(origin)?.size || this.replaying.has(origin)) return undefined;
       const event: TurnEvent = { message: id, kind: "status", to, at: new Date(this.now()).toISOString() };
       this.commits.defer(() => this.emit(origin, event));
       return undefined;

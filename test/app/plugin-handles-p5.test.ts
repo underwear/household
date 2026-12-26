@@ -291,13 +291,12 @@ describe("route bot handles (§3.2)", () => {
     release();
     expect((await request)!.status).toBe(200);
     expect(() => host.vouch("tasks", handed, "bot")).toThrow(NOT_GIVEN);
-    // A sideworker's path stands for its parent: the handle names the parent.
-    expect((await api(new Request(`http://admin/api/houses/${HOUSE}/pets/sw-one/plugins/tasks/jobs`)))!.status).toBe(200);
-    expect(fixture.bots[1]).toEqual({ house: HOUSE, bot: "sibling", botIncarnation: "inc-sibling-1" });
+    // A sideworker's path is no bot's for a route that does not share its data with helpers (P5.4 review M5): 404.
+    expect((await api(new Request(`http://admin/api/houses/${HOUSE}/pets/sw-one/plugins/tasks/jobs`)))!.status).toBe(404);
     // A route under its own path only: no bot.
     expect((await api(new Request("http://admin/api/plugins/tasks/status")))!.status).toBe(200);
-    expect(fixture.bots[2]).toBeUndefined();
-    expect(fixture.bots).toHaveLength(3);
+    expect(fixture.bots[1]).toBeUndefined();
+    expect(fixture.bots).toHaveLength(2);
   });
 });
 

@@ -247,21 +247,19 @@ test("oversized task fails before creating a VM; failed cleanup remains tracked 
   f.store.close();
 });
 
-test("sideworker route hides and refuses all cron CRUD even when called by name", async () => {
+test("sideworker route hides and refuses all cron CRUD even when called by name (the scheduled tasks plugin's tools, a bot's only)", async () => {
   const { agentRoutes, chatTools } = await import("../../src/app/agent-routes");
-  const { Crons } = await import("../../src/app/crons");
-  const { cronTools } = await import("../../src/app/cron-tools");
-  const store = new SqliteStore(":memory:");
-  const crons = new Crons(store.crons, { acceptScheduled: () => {} }, () => true, () => {});
-  const routes = agentRoutes({ delivery: { onPayload: async () => ({}) }, profileOfCaller: caller => caller.pet === "sw-test" ? PROFILES.sideworker : PROFILES.bot,
-    providers: [{ id: "chat", tools: () => chatTools({ reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) }, { find: async () => ({ messages: [], more: false }) }) }, { id: "crons", tools: () => cronTools(crons) }] });
-  const rpc = async (pet: string, method: string, params?: unknown) => (await routes({ house: "home", pet }, new Request("http://test/mcp", { method: "POST", body: JSON.stringify({ id: 1, method, params }) }))).json() as any;
-  const parentList = (await rpc("parent", "tools/list")).result.tools.map((tool: any) => tool.name);
-  const workerList = (await rpc("sw-test", "tools/list")).result.tools.map((tool: any) => tool.name);
+  const { cronKit } = await import("../plugins/cron-kit");
+  const kit = cronKit();
+  await kit.start();
+  const routes = agentRoutes({ delivery: { onPayload: async () => ({}) }, featureEnabled: () => true, profileOfCaller: caller => caller.pet === "sw" ? PROFILES.sideworker : PROFILES.bot,
+    providers: [{ id: "chat", tools: () => chatTools({ reply: async () => ({ id: "m1", channel: "c1" }), react: async () => ({ id: "m1", reaction: null }) }, { find: async () => ({ messages: [], more: false }) }) }, ...kit.host.toolProviders()] });
+  const rpc = async (pet: string, method: string, params?: unknown) => (await routes({ house: "work", pet, incarnation: kit.world.incarnations.get(`work/${pet}`) }, new Request("http://test/mcp", { method: "POST", body: JSON.stringify({ id: 1, method, params }) }))).json() as any;
+  const parentList = (await rpc("a", "tools/list")).result.tools.map((tool: any) => tool.name);
+  const workerList = (await rpc("sw", "tools/list")).result.tools.map((tool: any) => tool.name);
   expect(parentList).toContain("cron_create");
   expect(workerList.some((name: string) => name.startsWith("cron_"))).toBe(false);
-  for (const name of ["cron_create", "cron_list", "cron_get", "cron_update", "cron_delete"]) expect((await rpc("sw-test", "tools/call", { name, arguments: {} })).error.code).toBe(-32602);
-  store.close();
+  for (const name of ["cron_create", "cron_list", "cron_get", "cron_update", "cron_delete"]) expect((await rpc("sw", "tools/call", { name, arguments: {} })).error.code).toBe(-32602);
 });
 
 test("house profiles allow cross-harness selection, snapshot resolved key/model/mode, and never expose credentials", async () => {

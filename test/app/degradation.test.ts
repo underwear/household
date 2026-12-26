@@ -25,6 +25,7 @@ import { ApprovalBlobStore, approvalBlobsFile } from "../../src/infra/approval-b
 import { slackOperations } from "../../src/plugins/slack-connector/operations.ts";
 import { pluginLib } from "../../src/app/plugin-host";
 import { FAKE_HARNESS, FIXTURE, FIXTURE_CHANNEL, FIXTURE_CONNECTION, fakeHarness, householdFixture, type HouseholdFixture } from "./household-fixture";
+import { cronsOf } from "../cron-rows";
 
 const VM = `household.${FIXTURE.house}.${FIXTURE.bot}`;
 const LAST_PLACE = `chat.last-place.${FIXTURE.house}/${FIXTURE.bot}`;
@@ -41,7 +42,7 @@ async function owned(f: HouseholdFixture) {
     // Google's accounts as core's frame lists a plugin's kind: each with its bots.
     bindings: (google!.body as { connections: { id: string; bots: string[] }[] }).connections.map(({ id, bots }) => ({ id, pets: bots })),
     lastPlace: f.read((store) => store.get(LAST_PLACE)),
-    crons: f.read((store) => store.crons.view(FIXTURE.house, FIXTURE.bot).jobs.map(({ name, state }) => ({ name, state }))),
+    crons: f.read((store) => cronsOf(store).view(FIXTURE.house, FIXTURE.bot).jobs.map(({ name, state }) => ({ name, state }))),
   };
 }
 
@@ -167,15 +168,15 @@ test("without its harness, at a reload and across a restart, the daemon runs; th
     // meanwhile, and one of the cousin's at the same time.
     await daemon.stop();
     const due = new Date(Date.now() + 1500).toISOString().slice(0, -1);
-    f.read((store) => store.crons.create(FIXTURE.house, FIXTURE.bot, { name: "Probe", body: "Read your notes silently.", at: due }, Date.now()));
-    f.read((store) => store.crons.create(FIXTURE.house, COUSIN, { name: "Cousin's probe", body: "Count the meters.", at: due }, Date.now()));
+    f.read((store) => cronsOf(store).create(FIXTURE.house, FIXTURE.bot, { name: "Probe", body: "Read your notes silently.", at: due }, Date.now(), null));
+    f.read((store) => cronsOf(store).create(FIXTURE.house, COUSIN, { name: "Cousin's probe", body: "Count the meters.", at: due }, Date.now(), null));
     daemon = await f.start();
     await gone(before, [{ name: "Probe", state: "scheduled" }]);
     expect(f.runtime.calls.filter((call) => call === `run ${VM}`)).toHaveLength(1);
     // Unavailable since this start: what is sent to it now is kept too.
     expect(await send(FIXTURE.bot, "while still gone")).toMatchObject({ waiting: true });
     // The tick that fires the cousin's task, due with the bot's, leaves the bot's: it waits, scheduled, with the messages.
-    await waitFor(() => f.read((store) => store.crons.view(FIXTURE.house, COUSIN).jobs.some(({ state }) => state === "fired")), 5000);
+    await waitFor(() => f.read((store) => cronsOf(store).view(FIXTURE.house, COUSIN).jobs.some(({ state }) => state === "fired")), 5000);
     expect(sent("Read your notes silently.")).toBe(0);
     expect(queue(f)).toEqual([{ text: "when you are back", status: "received" }, { text: "while still gone", status: "received" }]);
     expect((await owned(f)).crons).toEqual([{ name: "Probe", state: "scheduled" }, ...before.crons]);
