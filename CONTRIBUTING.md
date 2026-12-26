@@ -21,7 +21,7 @@ opt in:
 | Test | Enable with | Needs |
 |---|---|---|
 | `test/microvm-e2e.test.ts` | `E2E_MICROVM=1` | microsandbox, Docker to build images, `openssl`, hardware virtualization |
-| `test/agent-adapters/claude-tmux-native.test.ts` | `E2E_CLAUDE_TMUX=1` and `CLAUDE_QA_IMAGE=<tag>` | Docker and the pinned image: `docker build --tag household-qa-claude:ci src/agent-adapters/claude-code-tmux` |
+| `test/agent-adapters/claude-tmux-native.test.ts` | `E2E_CLAUDE_TMUX=1` and `CLAUDE_QA_IMAGE=<tag>` | Docker and the pinned image: `docker build --tag household-qa-claude:ci src/plugins/claude-code/image` |
 | the native adapter smoke tests | `HOUSEHOLD_NATIVE_ADAPTER_SMOKE=1` | `claude` installed locally |
 
 `test/helpers.ts`, preloaded for every test, removes `HOUSEHOLD_*` and proxy variables from the environment so the
@@ -110,7 +110,8 @@ said in the log.
 | `src/core` | domain types, schemas and pure logic (no IO) |
 | `src/infra` | IO: config, SQLite, the network gateway, the VM runtime, provider clients |
 | `src/app` | services, the daemon (`daemon.ts`), web API routes, bot tools |
-| `src/agent-adapters` | one folder per harness |
+| `src/agent-adapters` | one folder per harness still in core (Codex), and the Claude sign-in |
+| `src/plugins` | the bundled plugins: messengers, connectors, memory, the Claude Code harness |
 | `src/channel-adapters` | one folder per messenger |
 | `src/cli` | the `house` command |
 | `src/builtin-skills`, `src/builtin-capabilities` | skills every bot gets; scout capability templates |
