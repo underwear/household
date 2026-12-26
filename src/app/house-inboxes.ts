@@ -410,7 +410,7 @@ export class HouseInboxes {
       // By the inbox's name, never its address.
       title: status === "failed" ? `«${inbox.title}» needs attention` : `«${inbox.title}» recovered`,
       text: status === "failed"
-        ? `${state.failures} consecutive checks failed. New data may be delayed. ${state.error} Automatic retries continue; review this inbox in the workspace's Inboxes.`
+        ? `${state.failures} consecutive checks failed. New data may be delayed. ${state.error ? `${state.error.replace(/\.?$/, ".")} ` : ""}Automatic retries continue; review this inbox in the workspace's Inboxes.`
         : "Checks and event delivery are working again. Polling has resumed normally.",
       occurredAt: at,
       metadata: { kind: "poller_status", status, consecutiveFailures: state.failures, problemSince: state.problemSince ?? at },
