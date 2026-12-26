@@ -122,23 +122,25 @@ export async function addSecretFrom(paths: Paths, house: string, name: string, v
   if (values.value !== undefined) throw new UsageError("a secret from a credential source takes no --value: its source gives it");
   if (!values.env) throw new UsageError("say the variable bots find its placeholder in: --env VAR");
   const source = await sourceOf(paths, house, values.from);
-  const said: string[] = [];
-  let account = values.account;
-  if (account === undefined) {
-    const form = source.flows[0];
-    if (!form) throw new HouseholdError(`${inline(source.label)}'s accounts can't be added here`);
-    if (!values.set?.length && !io.interactive && form.fields.some((field) => !isSecret(field))) throw new UsageError(`give ${inline(source.label)}'s form's fields with --set: ${form.fields.filter((field) => !isSecret(field)).map((field) => field.key).join(", ")}`);
-    const fields = await formFields(form.fields, values.set ?? [], io);
-    const made = await api<{ account: string; label: string }>(paths, "POST", `/api/houses/${enc(house)}/sources/${enc(source.id)}/accounts`, { flow: "form", fields });
-    account = made.account;
-    said.push(`${source.label} account ${made.account} (${made.label}) added to workspace '${house}'`);
-  } else if (values.set?.length) throw new UsageError("--set is for a new account's form: leave out --account to add one");
   const hosts = listOf(values.hosts);
-  await api<{ secrets: SecretView[] }>(paths, "POST", `/api/houses/${enc(house)}/secrets`, {
-    name, from: { source: source.id, account }, env: values.env, ...(hosts?.length ? { hosts } : {}), ...(values.header ? { header: values.header } : {}), ...(values.note ? { note: values.note } : {}),
-  });
-  said.push(`secret '${house}/${name}' added: its value from ${source.label} account ${account}; bots get a placeholder in ${values.env} from their next VM`);
-  return said;
+  const secret = { name, env: values.env, ...(hosts?.length ? { hosts } : {}), ...(values.header ? { header: values.header } : {}), ...(values.note ? { note: values.note } : {}) };
+  if (values.account !== undefined) {
+    if (values.set?.length) throw new UsageError("--set is for a new account's form: leave out --account to add one");
+    await api<{ secrets: SecretView[] }>(paths, "POST", `/api/houses/${enc(house)}/secrets`, { ...secret, from: { source: source.id, account: values.account } });
+    return [`secret '${house}/${name}' added: its value from ${source.label} account ${values.account}; bots get a placeholder in ${values.env} from their next VM`];
+  }
+  const form = source.flows[0];
+  if (!form) throw new HouseholdError(`${inline(source.label)}'s accounts can't be added here`);
+  if (!values.set?.length && !io.interactive && form.fields.some((field) => !isSecret(field))) throw new UsageError(`give ${inline(source.label)}'s form's fields with --set: ${form.fields.filter((field) => !isSecret(field)).map((field) => field.key).join(", ")}`);
+  const fields = await formFields(form.fields, values.set ?? [], io);
+  // One request: the daemon checks the secret before it adds or changes the account, and says so if the account went in
+  // but the secret did not (with how to add only the secret).
+  const answer = await api<{ secrets: SecretView[]; account?: { account: string; label: string } }>(paths, "POST", `/api/houses/${enc(house)}/secrets`, { ...secret, from: { source: source.id, fields } });
+  const made = answer.account;
+  return [
+    ...(made ? [`${source.label} account ${made.account} (${made.label}) added to workspace '${house}'`] : []),
+    `secret '${house}/${name}' added: its value from ${source.label}${made ? ` account ${made.account}` : ""}; bots get a placeholder in ${values.env} from their next VM`,
+  ];
 }
 
 /** `house secret source ls|rm`; false when `args` is none of them. */

@@ -449,6 +449,12 @@ export class SourceAccounts {
     }
   }
 
+  /** The hosts source `source`'s values may go to, while it is on (refused otherwise, in the owner's words). */
+  hostsOf(source: string): { hosts: readonly string[]; label: string } {
+    const provider = this.running(source);
+    return { hosts: provider.hosts, label: provider.label };
+  }
+
   /** Where a secret of `house` whose value is `value` gets it (Secrets: "from …"), or undefined for a literal value. */
   secretSource(house: string, value: string): SecretSourceView | undefined {
     const marker = sourceMarker(value);

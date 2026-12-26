@@ -134,8 +134,11 @@ export interface SecretFields {
   header: string | null;
   env: string;
   note: string | null;
-  /** A new secret whose value comes from an account of a plugin's credential source (no value then). */
-  from?: { source: string; account: string };
+  /**
+   * A new secret whose value comes from a plugin's credential source (no value then): one of its accounts the workspace
+   * has, or a new one by its form (`fields`), added only once the secret checks.
+   */
+  from?: { source: string; account: string } | { source: string; fields: Record<string, unknown> };
 }
 
 /** The session is gone (expired, signed out elsewhere, never was). */
@@ -367,7 +370,6 @@ export const api = {
   secrets: (house: string) => call<SecretView[]>("GET", `/api/houses/${encodeURIComponent(house)}/secrets`),
   /** The plugins' credential sources, with their accounts in the workspace (a GitHub App's installations). */
   secretSources: (house: string) => call<SourceSummary[]>("GET", `/api/houses/${encodeURIComponent(house)}/sources`),
-  addSourceAccount: (house: string, source: string, fields: Record<string, unknown>) => call<{ account: string; label: string }>("POST", `/api/houses/${encodeURIComponent(house)}/sources/${encodeURIComponent(source)}/accounts`, { flow: "form", fields }),
   removeSourceAccount: (house: string, source: string, account: string) => call<{ removed: boolean }>("DELETE", `/api/houses/${encodeURIComponent(house)}/sources/${encodeURIComponent(source)}/accounts/${encodeURIComponent(account)}`),
   addSecret: (house: string, name: string, secret: SecretFields) => call<{ secrets: SecretView[]; paused?: string }>("POST", `/api/houses/${encodeURIComponent(house)}/secrets`, { name, ...secret }),
   updateSecret: (house: string, name: string, secret: Partial<SecretFields>) => call<{ secrets: SecretView[]; paused?: string }>("PATCH", `/api/houses/${encodeURIComponent(house)}/secrets/${encodeURIComponent(name)}`, secret),

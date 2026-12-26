@@ -99,7 +99,7 @@ export interface WebRoutesDeps {
    * The accounts of plugins' credential sources (app/source-accounts.ts): listed, added by a source's form, removed;
    * what a secret added from one may go to; where each secret from one gets its value. None: no source is offered.
    */
-  sources?: Pick<SourceAccounts, "summaries" | "connect" | "remove" | "check" | "usersOf" | "secretSource">;
+  sources?: Pick<SourceAccounts, "summaries" | "connect" | "remove" | "check" | "hostsOf" | "usersOf" | "secretSource">;
   /** Every kind of connector and its accounts in a workspace, in the same words (the CLI's list, the admin's). */
   connectorSummaries?: (house: string) => ConnectorSummary[];
   scoutRoutes?: (request:Request)=>Promise<Response|undefined>;
@@ -281,8 +281,13 @@ const petFields = { cpus: petCpuSchema.nullish(), memoryMiB: petMemorySchema.nul
 const newKeyBody = z.strictObject({ name: z.string(), provider: z.string(), value: z.string(), note: optional, houses: z.array(z.string()).nullish(), allowOverage: z.boolean().nullish() });
 const keyBody = z.strictObject({ provider: z.string().optional(), value: z.string().optional(), note: optional, houses: z.array(z.string()).nullish(), allowOverage: z.boolean().nullish() });
 const secretFields = { onlyForCapabilities: z.array(z.string()).nullish(), value: z.string().optional(), hosts: z.array(z.string()).max(20).optional(), header: optional, env: z.string().optional(), note: optional };
-// `from`: a secret whose value comes from an account of a plugin's credential source (no value typed, then).
-const newSecretBody = z.strictObject({ name: z.string(), ...secretFields, from: z.strictObject({ source: z.string().max(40), account: z.string().max(200) }).optional() });
+// `from`: a secret whose value comes from an account of a plugin's credential source (no value typed, then): one the
+// workspace has (`account`), or a new one by the source's form (`fields`), added only once the secret checks.
+const newSecretBody = z.strictObject({
+  name: z.string(), ...secretFields,
+  from: z.strictObject({ source: z.string().max(40), account: z.string().max(200).optional(), fields: z.record(z.string(), z.unknown()).optional() })
+    .refine((from) => (from.account === undefined) !== (from.fields === undefined), "an account of the source, or a new one's form (fields): one of the two").optional(),
+});
 const sourceAccountBody = z.strictObject({ flow: z.literal("form").optional(), fields: z.record(z.string(), z.unknown()).optional() });
 const secretBody = z.strictObject(secretFields);
 // `channels`: the chats of the house's channels it joins as it is added.
@@ -566,11 +571,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   };
 
   /** After a write to the secrets: the reload, and the secrets as written (never their values in the log). */
-  const secretsWritten = async (household: Household, houseName: string, what: string, status = 200): Promise<Response> => {
+  const secretsWritten = async (household: Household, houseName: string, what: string, status = 200, extra: Record<string, unknown> = {}): Promise<Response> => {
     events.info(`web: secret ${what}`);
     await applied(deps.applySecrets ?? deps.apply);
     // Saved into a workspace that stays paused: said, with why, as any write's answer (`WriteView.paused`).
-    return json({ secrets: secretsOf(household, houseName), ...pausedAfter(household, houseName) }, status);
+    return json({ secrets: secretsOf(household, houseName), ...pausedAfter(household, houseName), ...extra }, status);
   };
 
   /** After a write: the reload, and the answer with the house as written (none for a delete). */
@@ -1049,9 +1054,27 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // source's unless the owner names some (a value goes only to those both name).
       if (!deps.sources) throw new HouseholdError("this Household runs no credential sources");
       if (!(await config.load()).houses.some(house => house.name === houseName)) throw new NotFoundError(`unknown workspace '${houseName}'`);
-      const { hosts } = deps.sources.check(from.source, houseName!, from.account);
-      const added = await config.addSecret(houseName!, name, { ...fields, hosts: fields.hosts?.length ? fields.hosts : [...hosts] }, { from });
-      return secretsWritten(added, houseName!, `${houseName}/${name} added from credential source ${from.source}`, 201);
+      if (from.account !== undefined) {
+        const { hosts } = deps.sources.check(from.source, houseName!, from.account);
+        const added = await config.addSecret(houseName!, name, { ...fields, hosts: fields.hosts?.length ? fields.hosts : [...hosts] }, { from: { source: from.source, account: from.account } });
+        return secretsWritten(added, houseName!, `${houseName}/${name} added from credential source ${from.source}`, 201);
+      }
+      // A new account by the source's form, and the secret from it, as one: the secret checked whole first, as it would
+      // be saved (its name free, its variable, header and hosts), so a secret that can't be saved never changes an
+      // installation in use; only then the account.
+      const { hosts, label } = deps.sources.hostsOf(from.source);
+      const secret = { ...fields, hosts: fields.hosts?.length ? fields.hosts : [...hosts] };
+      await config.addSecret(houseName!, name, secret, { from: { source: from.source, account: "unsaved" }, dryRun: true });
+      const made = await deps.sources.connect(from.source, houseName!, { flow: "form", fields: from.fields });
+      let added: Household;
+      try {
+        added = await config.addSecret(houseName!, name, secret, { from: { source: from.source, account: made.account } });
+      } catch (error) {
+        // The account is in (added, or an installation's replaced): said first, with how to add only the secret.
+        const why = error instanceof Error ? error.message : "it could not be saved";
+        throw new HouseholdError(`${label} account ${made.account} (${made.label}) was added or changed, but secret ${name} was not saved: ${why}. Add only the secret now, from that account: house secret add ${houseName} ${name} --from ${from.source} --account ${made.account} (or Secrets → Add from ${label}, choosing it)`);
+      }
+      return secretsWritten(added, houseName!, `${houseName}/${name} added from credential source ${from.source}, account ${made.account}`, 201, { account: made });
     }],
     ["GET", /^\/api\/houses\/([^/]+)\/sources$/, async ({ params: [houseName] }) => {
       const house = (await config.load()).houses.find(each => each.name === houseName);

@@ -33,7 +33,7 @@ async function running() {
 }
 
 test("house secret add --from: refused while its plugin is off (and how to turn it on); a secret field never from the command line; the form's fields by --set, the key piped in; then a second secret by --account", async () => {
-  const { f, pem, said } = await running();
+  const { f, pem, said, github } = await running();
   const add = (name: string, values: Parameters<typeof addSecretFrom>[3], io: FormIo = piped(pem)) => addSecretFrom(f.paths, FIXTURE.house, name, values, io);
   await expect(add("gh", { from: "github-app", env: "GH_TOKEN" })).rejects.toThrow("GitHub App can't be used now: not available: needs plugin GitHub App (off); its accounts' data (private keys included) is kept (house plugin enable github-app)");
   expect((await f.api("POST", "/api/plugins/github-app/enable", {}))!.status).toBe(200);
@@ -52,6 +52,11 @@ test("house secret add --from: refused while its plugin is off (and how to turn 
     `GitHub App account ${INSTALLATION} (acme (installation ${INSTALLATION})) added to workspace '${FIXTURE.house}'`,
     `secret '${FIXTURE.house}/gh' added: its value from GitHub App account ${INSTALLATION}; bots get a placeholder in GH_TOKEN from their next VM`,
   ]);
+  // Run again with the same name and other repositories: refused before the installation is touched (no request to
+  // GitHub), in the daemon's words.
+  const mints = github.mints().length;
+  await expect(add("gh", { from: "github-app", env: "GH_TOKEN", set: [`appId=${APP_ID}`, `installationId=${INSTALLATION}`, "repositories=web,api"] })).rejects.toThrow("secret 'gh' already exists");
+  expect(github.mints().length).toBe(mints);
   // At a terminal, what --set leaves out is asked (the key hidden, by its own reader).
   const asked: string[] = [];
   await add("gh2", { from: "github-app", env: "GH2_TOKEN", set: [`appId=${APP_ID}`, `installationId=${INSTALLATION}`] }, piped(pem, true, asked));

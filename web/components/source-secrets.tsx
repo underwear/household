@@ -38,7 +38,7 @@ const hostsOf = (text: string) => text.split(/[\s,]+/).map((host) => host.trim()
  * secret's name, variable, hosts (the source's unless fewer), note and header. A new account is added first; if the
  * secret then can't be saved, the account stays chosen.
  */
-export function SourceSecretDialog({ house, source, allow, taken = [], noteMax, reservedEnv = [], onClose, saved }: {
+export function SourceSecretDialog({ house, source, allow, taken = [], noteMax, reservedEnv = [], onClose, reloadSources, saved }: {
   house: string;
   source: SourceSummary;
   allow?: AllowView[];
@@ -46,6 +46,8 @@ export function SourceSecretDialog({ house, source, allow, taken = [], noteMax, 
   noteMax?: number;
   reservedEnv?: readonly string[];
   onClose: () => void;
+  /** The sources' accounts read again (a new account went in, but its secret did not). */
+  reloadSources?: () => Promise<void>;
   /** After it is saved: the list is read again, and the owner told. */
   saved: (name: string, warning?: string) => Promise<void>;
 }) {
@@ -77,17 +79,24 @@ export function SourceSecretDialog({ house, source, allow, taken = [], noteMax, 
           if (nameError) throw new Error(nameError);
           if (!env.trim()) throw new Error("Name its variable.");
           if (envError) throw new Error(`Variable: ${envError}`);
-          let chosen = account;
-          if (chosen === NEW) {
+          const secret = { hosts: hostList, env: env.trim(), header: header.trim() || null, note: note.trim() || null };
+          let written: { paused?: string };
+          if (account === NEW) {
             if (!form) throw new Error(`${source.label}'s accounts can't be added here.`);
             const given = Object.fromEntries(Object.entries(fields).filter(([key, value]) => form.fields.some((field) => field.key === key) && value !== ""));
-            const made = await api.addSourceAccount(house, source.id, given);
-            chosen = made.account;
-            setAccount(made.account);
-            // The key is not kept here once it is sent: a retry of the secret alone never sends it again.
+            // One request: Household checks the secret before it adds or changes the account. If the account went in but
+            // the secret did not, its words say so; the list is read again, so the secret alone can be added from it.
+            try {
+              written = await api.addSecret(house, name.trim(), { ...secret, from: { source: source.id, fields: given } });
+            } catch (error) {
+              await reloadSources?.();
+              throw error;
+            }
+            // The key is not kept here once it is sent.
             setFields(initialFields(form.fields));
+          } else {
+            written = await api.addSecret(house, name.trim(), { ...secret, from: { source: source.id, account } });
           }
-          const written = await api.addSecret(house, name.trim(), { from: { source: source.id, account: chosen }, hosts: hostList, env: env.trim(), header: header.trim() || null, note: note.trim() || null });
           await saved(name.trim(), written.paused);
           onClose();
           return "stay";

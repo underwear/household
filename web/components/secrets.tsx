@@ -166,7 +166,8 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
       {fromSource && (
         <SourceSecretDialog
           house={house}
-          source={fromSource}
+          source={sources.find((each) => each.id === fromSource.id) ?? fromSource}
+          reloadSources={async () => { await api.secretSources(house).then(setSources, () => undefined); }}
           allow={allow}
           taken={(secrets ?? []).map(({ name }) => name)}
           noteMax={noteMax}

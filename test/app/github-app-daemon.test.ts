@@ -321,3 +321,35 @@ test("the daemon: a config that can't be read while an account is being added de
     expect(f.lines.some((line) => line.includes("removed workspace lab"))).toBe(false);
   } finally { await daemon.stop(); }
 }, 60_000);
+
+test("the daemon: a secret that can't be saved never changes the installation it would come from; one that fails after the account went in says so, and how to add only the secret", async () => {
+  const { f, daemon, ok, form, github } = await appOn();
+  const at = `/api/houses/${FIXTURE.house}`;
+  const narrowing = async () => ((await ok("GET", `${at}/sources`)) as SourceSummary[])[0]!.accounts[0]!.fields;
+  try {
+    // An installation in use: a secret from it, its tokens narrowed to one repository.
+    expect((await f.api("POST", `${at}/secrets`, { name: "gh", from: { source: "github-app", fields: { ...form, repositories: "web" } }, env: "GH_TOKEN" }))!.status).toBe(201);
+    const before = await narrowing();
+    const mints = github.mints().length;
+    // Again with the same name (the CLI's rerun), and with a header no source's value may go in (the admin's form):
+    // refused before anything is sent to GitHub; the installation as it was.
+    for (const body of [{ name: "gh", env: "GH2_TOKEN" }, { name: "jar", env: "JAR_TOKEN", header: "cookie" }]) {
+      const answer = (await f.api("POST", `${at}/secrets`, { ...body, from: { source: "github-app", fields: { ...form, repositories: "web, api" } } }))!;
+      expect(answer.status).toBe(400);
+      expect(JSON.stringify(answer.body)).not.toContain("was added or changed");
+    }
+    expect(github.mints().length).toBe(mints);
+    expect(await narrowing()).toEqual(before);
+    // A secret of that name saved while the account is being added: the account is in, and the answer says so first.
+    let release!: () => void;
+    github.gate = new Promise<void>((resolve) => { release = resolve; });
+    const dialed = github.dialed;
+    const adding = f.api("POST", `${at}/secrets`, { name: "late", env: "LATE_TOKEN", from: { source: "github-app", fields: { ...form, repositories: "web, api" } } });
+    await waitFor(() => github.dialed > dialed, 10_000);
+    expect((await f.api("POST", `${at}/secrets`, { name: "late", value: "ghp_someone-elses-0123456789", hosts: ["api.github.com"], env: "OTHER_TOKEN" }))!.status).toBe(201);
+    release();
+    github.gate = undefined;
+    const answer = (await adding)!;
+    expect([answer.status, JSON.stringify(answer.body)]).toEqual([400, expect.stringContaining(`GitHub App account ${INSTALLATION} (acme (installation ${INSTALLATION})) was added or changed, but secret late was not saved: secret 'late' already exists. Add only the secret now, from that account: house secret add ${FIXTURE.house} late --from github-app --account ${INSTALLATION}`)]);
+  } finally { await daemon.stop(); }
+}, 60_000);

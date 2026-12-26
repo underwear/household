@@ -697,7 +697,7 @@ export class ConfigStore {
    * `TYPED_SOURCE_MARKER`), or comes from a source's account (`from`, checked by the caller against the accounts that
    * source has in this workspace): then the value is that account's marker, and none may be typed.
    */
-  async addSecret(houseName: string, name: string, fields: SecretFields, { from }: { from?: { source: string; account: string } } = {}): Promise<Household> {
+  async addSecret(houseName: string, name: string, fields: SecretFields, { from, dryRun = false }: { from?: { source: string; account: string }; dryRun?: boolean } = {}): Promise<Household> {
     return this.edit((doc, household) => {
       assertName("secret", name);
       if ((knownHouse(household, houseName).secrets ?? []).some((secret) => secret.name === name)) throw new HouseholdError(`secret '${name}' already exists`);
@@ -708,7 +708,7 @@ export class ConfigStore {
       if (!value || !fields.hosts?.length || !fields.env) throw new HouseholdError("a secret needs a value, at least one host and a variable");
       setIn(doc, ["houses", houseName, "secrets", name], doc.createNode({ value, hosts: fields.hosts.map((host) => host.trim()), env: fields.env.trim() }));
       setFields(doc, ["houses", houseName, "secrets", name], { header: fields.header?.trim().toLowerCase() === DEFAULT_SECRET_HEADER ? null : fields.header, note: fields.note, onlyForCapabilities: fields.onlyForCapabilities });
-    });
+    }, dryRun);
   }
 
   /**
