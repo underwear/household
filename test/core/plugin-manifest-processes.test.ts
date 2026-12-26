@@ -24,13 +24,15 @@ const refusal = (raw: unknown, own: ManifestContext = registry) => {
 };
 
 describe("household.processes", () => {
-  test("the grant is the registry's until P5.9: a local plugin, or a bundled one without it, is refused with the words", () => {
+  test("the grant is the registry's until P5.9: every local plugin (an --override included), or a bundled one without it, is refused with the words", () => {
     const words = "it asks for the grant process, which Household doesn't open to other plugins yet";
     expect(refusal(manifest(), { version: VERSION, reservedIds: new Set(), bundled: false })).toBe(words);
     expect(refusal(manifest(), { version: VERSION, reservedIds: new Set(), bundled: true })).toBe(words);
     expect(refusal(manifest(), { version: VERSION, reservedIds: new Set(), bundled: false, override: true, legacyGrants: ["owner-requests"] })).toBe(words);
-    // With the registry's grant (a bundled id, or a local --override of one: the host passes it only then): accepted.
-    expect(validateManifest(manifest(), { ...registry, bundled: false, override: true }).processes).toEqual([{ id: "driver", run: "python3", script: "./driver.py", concurrency: 2 }]);
+    // A local --override of a bundled id the registry gives the grant: refused all the same until P5.9 (n8 c).
+    expect(refusal(manifest(), { ...registry, bundled: false, override: true })).toBe(words);
+    // The bundled id with the registry's grant: accepted.
+    expect(validateManifest(manifest(), registry).processes).toEqual([{ id: "driver", run: "python3", script: "./driver.py", concurrency: 2 }]);
   });
 
   test("accepted: ids, scripts and concurrency as declared, 2 by default; shown to the owner as its programs", () => {

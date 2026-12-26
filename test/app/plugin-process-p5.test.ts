@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import type { House } from "../../src/core/household";
@@ -15,6 +15,9 @@ import { digestPluginFolder } from "../../src/infra/plugin-sources";
 import type { PluginRecord, PluginRecords } from "../../src/infra/plugin-store";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { fakeClock, tempDir, waitFor } from "../helpers";
+import { PluginInstalls } from "../../src/app/plugin-installs";
+import { pluginLines } from "../../src/cli/plugins";
+import { bundledPlugins, LEGACY_GRANTS } from "../../src/app/plugins";
 import { LedgerService, ledgerBundled } from "../plugins/fixture-connector";
 
 /*
@@ -64,6 +67,7 @@ interface Options {
   python?: string | null;
   run?: PluginProcessesDeps["run"];
   resolve?: (host: string) => Promise<string[]>;
+  screen?: PluginProcessesDeps["screen"];
   extra?: Partial<PluginHostDeps>;
 }
 
@@ -77,7 +81,7 @@ function setup(options: Options = {}) {
   const spawned: RunSpec[] = [];
   const processes = new PluginProcesses({
     root: runsDir(pluginsDir(stateDir)), python: options.python === null ? undefined : options.python ?? PYTHON ?? undefined,
-    screen: (resource) => destinations.screenResource(resource),
+    screen: options.screen ?? ((resource, within) => destinations.screenResource(resource, within)),
     run: (spec) => { spawned.push(spec); return (options.run ?? runScript)(spec); },
   });
   const host = new PluginHost({
@@ -118,7 +122,7 @@ describe.if(!!PYTHON)("ctx.process (P5.8)", () => {
     expect(decoded(await ctx.process!.run("driver", { stdin: { text: "héllo", code: 0 } }))).toEqual({ code: 0, out: { input: { text: "héllo", code: 0 }, household: { connect: [] } } });
     expect((await ctx.process!.run("driver", { stdin: { code: 4 } })).code).toBe(4);
     expect(await reason(ctx.process!.run("nope", { stdin: null }))).toBe('it declares no program "nope" (household.processes)');
-    expect(view(host, "runner").processes).toEqual({ runs: 2, stopped: 0, refused: 1, stderrBytes: 0 });
+    expect(view(host, "runner").processes).toEqual({ runs: 2, stopped: 0, refused: 1, stderrBytes: 0, leftovers: 0 });
   });
 
   test("refused in activate (and its continuations): a run belongs to a call, a timer or a route", async () => {
@@ -132,28 +136,57 @@ describe.if(!!PYTHON)("ctx.process (P5.8)", () => {
     expect(view(host, "runner").state).toBe("active");
   });
 
-  test("the grant: refused for a local plugin at load, accepted for a local --override of a bundled id the registry gives it (its script read from its copy); a fifth id refused", async () => {
+  test("the grant: refused for every local plugin until P5.9, a local --override of a bundled id the registry gives it included, at load and at add; a bundled one with it runs; a fifth id refused", async () => {
     const stateDir = tempDir();
     const records = new MemoryRecords();
+    const asking = { processes: [{ id: "driver", run: "python3", script: "./driver.py" }] };
+    const files = (id: string) => ({ "package.json": JSON.stringify(manifest(id, asking)), "daemon.ts": "export const activate = () => undefined;\n", "driver.py": ECHO });
     const addLocal = (id: string, override: boolean) => {
       const folder = join(pluginsDir(stateDir), id);
-      const files = { "package.json": JSON.stringify(manifest(id, { processes: [{ id: "driver", run: "python3", script: "./driver.py" }] })), "daemon.ts": "export const activate = (ctx) => { globalThis.__p58ctx = ctx; return undefined; };\n", "driver.py": ECHO };
-      for (const [path, text] of Object.entries(files)) { mkdirSync(dirname(join(folder, path)), { recursive: true }); writeFileSync(join(folder, path), text); }
+      for (const [path, text] of Object.entries(files(id))) { mkdirSync(dirname(join(folder, path)), { recursive: true }); writeFileSync(join(folder, path), text); }
       records.put({ id, version: "1.0.0", digest: digestPluginFolder(folder), grants: [], override, addedAt: 1 });
     };
     addLocal("squat", false);
     addLocal("runner", true);
     const fixture: Fixture = { contexts: [] };
-    const five = { ...runner("fiver", { a: ECHO, b: ECHO, c: ECHO, d: ECHO, e: ECHO }, fixture) };
-    const { host } = setup({ stateDir, records, bundled: [runner("runner", { driver: "print('bundled')\n" }, fixture), five], legacy: { runner: { grants: ["process"] }, fiver: { grants: ["process"] } } });
-    await start(host, on("squat", "runner", "fiver"));
+    const five = runner("fiver", { a: ECHO, b: ECHO, c: ECHO, d: ECHO, e: ECHO }, fixture);
+    const { host } = setup({ stateDir, records, bundled: [runner("runner", { driver: ECHO }, fixture), runner("bundled", { driver: ECHO }, fixture), five], legacy: { runner: { grants: ["process"] }, bundled: { grants: ["process"] }, fiver: { grants: ["process"] } } });
+    await start(host, on("squat", "runner", "fiver", "bundled"));
     expect(view(host, "squat")).toMatchObject({ state: "failed", reason: REFUSED });
+    // The registry gives the bundled id the grant: its local replacement gets nothing of it by replacing it.
+    expect(view(host, "runner")).toMatchObject({ state: "failed", reason: REFUSED, source: "local", override: true });
     expect(view(host, "fiver")).toMatchObject({ state: "failed" });
     expect(view(host, "fiver").reason).toContain("at most 4 programs");
-    expect(view(host, "runner")).toMatchObject({ state: "active", source: "local", override: true });
-    const ctx = (globalThis as { __p58ctx?: PluginContext }).__p58ctx!;
-    expect(decoded(await ctx.process!.run("driver", { stdin: { code: 0 } })).out).toEqual({ input: { code: 0 }, household: { connect: [] } });
-    delete (globalThis as { __p58ctx?: PluginContext }).__p58ctx;
+    expect(view(host, "bundled").state).toBe("active");
+    expect(decoded(await fixture.contexts[0]!.process!.run("driver", { stdin: { code: 0 } })).out).toEqual({ input: { code: 0 }, household: { connect: [] } });
+    // At add, with or without --override.
+    const installs = new PluginInstalls({ stateDir, host, records: records as never, guarded: async () => [] });
+    const source = (id: string) => {
+      const root = join(tempDir(), "src");
+      for (const [path, text] of Object.entries(files(id))) { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text); }
+      return root;
+    };
+    await expect(installs.preview(source("other"))).rejects.toThrow(REFUSED);
+    await expect(installs.preview(source("bundled"), true)).rejects.toThrow(REFUSED);
+  });
+
+  test("the production registry: no built-in plugin's id lets a local --override run programs, even were the registry to give that id the grant", () => {
+    const ids = bundledPlugins().map((each) => (each.manifest as { household: { id: string } }).household.id);
+    expect(ids.length).toBeGreaterThan(5);
+    for (const legacy of [LEGACY_GRANTS, Object.fromEntries(ids.map((id) => [id, { ...LEGACY_GRANTS[id], grants: [...(LEGACY_GRANTS[id]?.grants ?? []), "process" as const] }]))]) {
+      const { host } = setup({ bundled: bundledPlugins().map((each) => ({ ...each, load: async () => ({}) })), legacy });
+      let checked = 0;
+      for (const id of ids) {
+        // An id a local manifest can't take at all for other reasons (memory's reserved tag name, say) says nothing here.
+        try { host.validate(manifest(id, { grants: [] }), false, true); } catch { continue; }
+        checked++;
+        const raw = manifest(id, { processes: [{ id: "driver", run: "python3", script: "./driver.py" }] });
+        expect(() => host.validate(raw, false, true)).toThrow(REFUSED);
+        // Without --override: refused too (for this grant, or for the id itself).
+        expect(() => host.validate(raw, false)).toThrow();
+      }
+      expect(checked).toBeGreaterThan(5);
+    }
   });
 
   test("another plugin's connection, or an inbox, is refused before anything starts; its own connection is screened, pinned and handed over; a name rebinding onto this computer is refused, nothing started", async () => {
@@ -225,6 +258,103 @@ describe.if(!!PYTHON)("ctx.process (P5.8)", () => {
     expect(view(host, "runner").processes?.stopped).toBe(4);
   });
 
+  /** The ledger fixture (a connector) with a program `driver` running `script` one at a time. */
+  function ledgerWith(script: string, options: Options = {}) {
+    const service = new LedgerService();
+    const contexts: PluginContext[] = [];
+    const ledger = { ...ledgerBundled(service, { contexts }, { grants: ["connector", "storage", "process"], processes: [{ id: "driver", run: "python3", script: "./driver.py", concurrency: 1 }] }), scripts: { driver: async () => ({ default: script }) } };
+    const made = setup({
+      bundled: [ledger], legacy: { ledger: { grants: ["process"] } }, ...options,
+      extra: { connectors: { register: async () => () => {}, removed: () => {}, relabel: () => {} }, timeouts: { describe: 2000, activate: 2000, deactivate: 500, inFlight: 300, executeDrain: 500 }, ...options.extra },
+    });
+    return { ...made, contexts, kind: () => made.host.connectorKinds().find((each) => each.kind === "ledger")! };
+  }
+
+  test("a run that never started is no run and nothing dispatched: cut off while waiting for a slot, or no interpreter to start; one that ran is dispatched (what a connector's cut-off outcome reads)", async () => {
+    const { host, contexts, kind } = ledgerWith(SLEEPER);
+    await start(host, on("ledger"));
+    const ctx = contexts[0]!;
+    // Its one slot held by a sleeping run.
+    const pid = join(tempDir(), "pid");
+    const sleeping = ctx.process!.run("driver", { stdin: { pid } });
+    sleeping.catch(() => {});
+    await waitFor(() => existsSync(pid) && readFileSync(pid, "utf8").length > 0, 10_000);
+    // A claimed change's execute whose run waits for that slot, then its plugin is turned off: cut off, nothing started.
+    const executing = kind().execute(() => ctx.process!.run("driver", { stdin: { pid: join(tempDir(), "never") } }), 10_000);
+    if ("off" in executing) throw new Error("off");
+    executing.promise.catch(() => {});
+    await Bun.sleep(100);
+    const off = host.reconcile({ ledger: { enabled: false } });
+    expect(await executing.cut).toBe("off");
+    await off;
+    expect(executing.dispatched()).toBe(0);
+    expect(await reason(executing.promise)).toBe("its program driver was stopped before it started");
+    expect(await reason(sleeping)).toBe("its program driver was stopped");
+    expect(view(host, "ledger").processes).toMatchObject({ runs: 1, stopped: 1, refused: 1 });
+    // One that ran inside an execute: dispatched.
+    await host.reconcile(on("ledger"));
+    const echoing = ledgerWith(ECHO);
+    await start(echoing.host, on("ledger"));
+    const ran = echoing.kind().execute(() => echoing.contexts[0]!.process!.run("driver", { stdin: { code: 0 } }), 10_000);
+    if ("off" in ran) throw new Error("off");
+    expect((await ran.promise).code).toBe(0);
+    expect(ran.dispatched()).toBe(1);
+    expect(view(echoing.host, "ledger").processes).toMatchObject({ runs: 1, refused: 0 });
+    // No interpreter at the spawn: refused, no run, nothing dispatched.
+    const missing = ledgerWith(ECHO, { python: "/nonexistent/python3" });
+    await start(missing.host, on("ledger"));
+    const failed = missing.kind().execute(() => missing.contexts[0]!.process!.run("driver", { stdin: {} }), 10_000);
+    if ("off" in failed) throw new Error("off");
+    expect(await reason(failed.promise)).toBe("python3 could not be started");
+    expect(failed.dispatched()).toBe(0);
+    expect(view(missing.host, "ledger").processes).toMatchObject({ runs: 0, refused: 1 });
+  });
+
+  test("a destination's lookup honours the run's deadline and signal: a queued successor starts promptly after a cancelled or expired caller, which never started", async () => {
+    const hung = new Promise<never>(() => {});
+    const withins: number[] = [];
+    const { host, contexts, destinations } = ledgerWith(ECHO, { screen: (resource, within) => { withins.push(within); return resource.endsWith("/slow") ? hung : destinations.screenResource(resource, within); } });
+    await start(host, on("ledger"));
+    const ctx = contexts[0]!;
+    for (const how of ["cancelled", "expired"] as const) {
+      const controller = new AbortController();
+      const first = ctx.process!.run("driver", { stdin: {}, destinations: [{ resource: "connector:ledger/work/slow" }], ...(how === "expired" ? { timeoutMs: 300 } : { signal: controller.signal }) });
+      first.catch(() => {});
+      await Bun.sleep(20);
+      const began = Date.now();
+      const successor = ctx.process!.run("driver", { stdin: { code: 0 } });
+      if (how === "cancelled") setTimeout(() => controller.abort(), 150);
+      expect((await successor).code).toBe(0);
+      expect(Date.now() - began).toBeLessThan(2000);
+      expect(await reason(first)).toBe(how === "cancelled" ? "its program driver was stopped before it started" : "its program driver didn't start within 0.3 s (its destinations' addresses were being checked)");
+    }
+    // The lookup is given what is left of the deadline, never more.
+    expect(withins[1]!).toBeLessThanOrEqual(300);
+    expect(view(host, "ledger").processes).toMatchObject({ runs: 2, refused: 2 });
+  });
+
+  // Root removes a folder whatever its mode: nothing to see there.
+  test.skipIf(process.getuid?.() === 0)("run folders that can't be removed are said, never their paths: a run's in the ledger, the start's sweep in one warning", async () => {
+    const stateDir = tempDir();
+    const fixture: Fixture = { contexts: [] };
+    const { host, lines } = setup({ stateDir, bundled: [runner("runner", { driver: "import os\nos.chmod('.', 0o500)\nprint('{}')\n" }, fixture)], legacy: { runner: { grants: ["process"] } } });
+    const folders = join(runsDir(pluginsDir(stateDir)), "runner");
+    try {
+      await start(host, on("runner"));
+      expect(lines.some((line) => line.includes("could not be removed"))).toBe(false);
+      expect((await fixture.contexts[0]!.process!.run("driver", { stdin: {} })).code).toBe(0);
+      expect(view(host, "runner").processes).toMatchObject({ runs: 1, leftovers: 1 });
+      expect(pluginLines(view(host, "runner")).join("\n")).toContain("1 run's folder could not be removed");
+      // The next start: its sweep can't empty them, and says so once, without a path.
+      const again = setup({ stateDir });
+      again.host.discover();
+      const said = again.lines.filter((line) => line.includes("could not be removed"));
+      expect(said).toEqual(["plugins: the folders of programs' runs left from before could not be removed; they are tried again at the next start"]);
+    } finally {
+      for (const name of existsSync(folders) ? readdirSync(folders) : []) chmodSync(join(folders, name), 0o700);
+    }
+  });
+
   test("its standard error, a password in it, never reaches the log", async () => {
     const fixture: Fixture = { contexts: [] };
     const { host, lines } = setup({ bundled: [runner("runner", { driver: "import sys\nsys.stderr.write('Traceback: password hunter2-very-secret\\n')\nsys.exit(1)\n" }, fixture)], legacy: { runner: { grants: ["process"] } } });
@@ -262,10 +392,12 @@ describe("budgets: per program and 16 host-wide, waited for within the deadline"
     let running = 0, most = 0;
     const run = async (spec: RunSpec): Promise<RunOutcome> => {
       running++; most = Math.max(most, running);
+      const exited = Promise.withResolvers<void>();
+      spec.started?.(exited.promise);
       try {
         await Promise.race([release.promise, new Promise((resolve) => { spec.signal.addEventListener("abort", resolve, { once: true }); })]);
         return spec.signal.aborted ? { ended: "stopped", why: "signal", stderrBytes: 0 } : { ended: "exited", code: 0, stdout: new Uint8Array(), stderrBytes: 0 };
-      } finally { running--; }
+      } finally { running--; exited.resolve(); }
     };
     return { run, release: () => release.resolve(), running: () => running, most: () => most };
   }
@@ -279,7 +411,7 @@ describe("budgets: per program and 16 host-wide, waited for within the deadline"
     const runs = Object.keys(four).flatMap((id) => Array.from({ length: 4 }, () => a.contexts[0]!.process!.run(id, { stdin: {} })));
     await waitFor(() => io.running() === HOST_PROCESS_CAP);
     const started = Date.now();
-    expect(await reason(b.contexts[0]!.process!.run("p1", { stdin: {}, timeoutMs: 400 }))).toBe(`its program p1 found no free slot within 0.4 s (at most ${HOST_PROCESS_CAP} programs run at once on this computer)`);
+    expect(await reason(b.contexts[0]!.process!.run("p1", { stdin: {}, timeoutMs: 400 }))).toBe(`its program p1 didn't start within 0.4 s (no free slot: at most ${HOST_PROCESS_CAP} programs run at once on this computer)`);
     expect(Date.now() - started).toBeGreaterThanOrEqual(350);
     const waiting = b.contexts[0]!.process!.run("p1", { stdin: {}, timeoutMs: 5000 });
     await Bun.sleep(100);
@@ -311,6 +443,35 @@ describe("budgets: per program and 16 host-wide, waited for within the deadline"
     io.release();
     await Promise.all([...polls, call]);
     expect(spawned).toHaveLength(3);
+  });
+
+  test("a deadline or signal that ends a run before its spawn is a refusal (didn't start), never a run stopped", async () => {
+    const f: Fixture = { contexts: [] };
+    let why: "timeout" | "signal" = "timeout";
+    const { host } = setup({ python: "/usr/bin/python3", run: async () => ({ ended: "unstarted", why, reason: "never" }), bundled: [runner("runner", { driver: ECHO }, f)], legacy: { runner: { grants: ["process"] } } });
+    await start(host, on("runner"));
+    expect(await reason(f.contexts[0]!.process!.run("driver", { stdin: {}, timeoutMs: 2000 }))).toBe("its program driver didn't start within 2 s (before it started)");
+    why = "signal";
+    const controller = new AbortController();
+    const run = f.contexts[0]!.process!.run("driver", { stdin: {}, signal: controller.signal });
+    expect(await reason(run)).toBe("its program driver didn't start within 60 s (before it started)");
+    expect(view(host, "runner").processes).toMatchObject({ runs: 0, stopped: 0, refused: 2 });
+  });
+
+  test("an input past 16 MiB is refused before it waits for a slot", async () => {
+    const io = held();
+    const f: Fixture = { contexts: [] };
+    const { host, spawned } = setup({ python: "/usr/bin/python3", run: io.run, bundled: [runner("runner", { driver: ECHO }, f, { driver: 1 })], legacy: { runner: { grants: ["process"] } } });
+    await start(host, on("runner"));
+    const ctx = f.contexts[0]!;
+    const busy = ctx.process!.run("driver", { stdin: {} });
+    await waitFor(() => io.running() === 1);
+    const began = Date.now();
+    expect(await reason(ctx.process!.run("driver", { stdin: "x".repeat(16 * 1024 * 1024 - 100), timeoutMs: 3000 }))).toBe("its stdin is larger than 16 MiB");
+    expect(Date.now() - began).toBeLessThan(1000);
+    io.release();
+    await busy;
+    expect(spawned).toHaveLength(1);
   });
 
   test("bounds: a timeout past 180 s and an output cap past 64 MiB are clamped; a bad one or an input that is no JSON or past 16 MiB is refused before anything starts", async () => {

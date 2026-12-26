@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { RUN_PATH, runArgv, runEnvironment, runScript, runsDir, sweepRuns, type RunOutcome, type RunSpec } from "../../src/infra/plugin-process";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
+import { RUN_PATH, runArgv, runEnvironment, runScript, runsDir, runsRoot, sweepRuns, type RunOutcome, type RunSpec } from "../../src/infra/plugin-process";
 import { tempDir, waitFor } from "../helpers";
 
 /*
@@ -108,6 +108,49 @@ describe.if(!!PYTHON)("a run of a plugin's program", () => {
     expect(Date.now() - started).toBeLessThan(4000);
   });
 
+  test("4 MiB of standard error, then exit 0: read to its end, counted whole, an exit at once (Linux's pipe holds 64 KiB)", async () => {
+    const started = Date.now();
+    const outcome = await run({ script: "import sys\nsys.stderr.write('e' * (4 * 1024 * 1024))\nsys.stderr.flush()\nprint('result')\n", deadline: Date.now() + 10_000 });
+    expect(outcome).toEqual({ ended: "exited", code: 0, stdout: new TextEncoder().encode("result\n"), stderrBytes: 4 * 1024 * 1024 });
+    expect(Date.now() - started).toBeLessThan(5000);
+  });
+
+  test("a relative runs' folder: made absolute once, so the script's path holds from inside its run folder", async () => {
+    const root = relative(process.cwd(), runsDir(join(tempDir(), "plugins")));
+    expect(root.startsWith("/")).toBe(false);
+    const outcome = await run({ root, script: "import os, sys\nprint(os.path.isabs(sys.argv[0]), os.environ['HOME'] == os.environ['TMPDIR'], os.path.isabs(os.environ['HOME']))\n" });
+    expect(text(outcome).trim()).toBe("True True True");
+    expect(readdirSync(join(resolve(root), "runner"))).toEqual([]);
+    expect(runsRoot(root)).toBe(resolve(root));
+  });
+
+  test("never started: its signal aborted or its deadline passed before the spawn, or no interpreter; nothing is told started", async () => {
+    let told = 0;
+    const controller = new AbortController();
+    controller.abort();
+    expect(await run({ script: "print(1)\n", signal: controller.signal, started: () => { told++; } })).toMatchObject({ ended: "unstarted", why: "signal" });
+    expect(await run({ script: "print(1)\n", deadline: Date.now() - 1, started: () => { told++; } })).toMatchObject({ ended: "unstarted", why: "timeout" });
+    expect(await run({ script: "print(1)\n", python: "/nonexistent/python3", started: () => { told++; } })).toMatchObject({ ended: "unstarted", why: "failed", reason: "python3 could not be started" });
+    expect(told).toBe(0);
+    expect((await run({ script: "print(1)\n", started: () => { told++; } })).ended).toBe("exited");
+    expect(told).toBe(1);
+  });
+
+  // Root removes a folder whatever its mode: nothing to see there.
+  test.skipIf(process.getuid?.() === 0)("a run folder that can't be removed (its script took its write access away) is said: leftover", async () => {
+    const root = runsDir(join(tempDir(), "plugins"));
+    try {
+      const outcome = await run({ root, script: "import os\nos.chmod('.', 0o500)\nprint('done')\n" });
+      expect(outcome).toMatchObject({ ended: "exited", code: 0, leftover: true });
+      // The next start's sweep can't remove it either: it says so (false), never throws.
+      expect(sweepRuns(root)).toBe(false);
+    } finally {
+      for (const name of existsSync(join(root, "runner")) ? readdirSync(join(root, "runner")) : []) chmodSync(join(root, "runner", name), 0o700);
+    }
+    expect(sweepRuns(root)).toBe(true);
+    expect(existsSync(root)).toBe(false);
+  });
+
   test("output past its cap: killed, a stop", async () => {
     const outcome = await run({ script: "import sys\nsys.stdout.write('x' * (4 * 1024 * 1024))\nsys.stdout.flush()\nimport time\ntime.sleep(30)\n", maxStdout: 1024 * 1024 });
     expect(outcome).toMatchObject({ ended: "stopped", why: "output" });
@@ -134,8 +177,8 @@ describe.if(!!PYTHON)("a run of a plugin's program", () => {
     const root = runsDir(join(tempDir(), "plugins"));
     mkdirSync(join(root, "runner", "0123"), { recursive: true });
     writeFileSync(join(root, "runner", "0123", "script.py"), "print(1)\n");
-    sweepRuns(root);
+    expect(sweepRuns(root)).toBe(true);
     expect(existsSync(root)).toBe(false);
-    sweepRuns(root);
+    expect(sweepRuns(root)).toBe(true);
   });
 });

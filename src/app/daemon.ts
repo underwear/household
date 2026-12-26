@@ -1390,7 +1390,7 @@ export async function startDaemon(deps: DaemonDeps) {
   const pluginProcesses = new PluginProcesses({
     root: runsDir(pluginsDir(paths.stateDir)), python: deps.plugins?.python,
     ...(deps.plugins?.processCap ? { hostCap: deps.plugins.processCap } : {}),
-    screen: (resource) => ownerDestinations.screenResource(resource),
+    screen: (resource, withinMs) => ownerDestinations.screenResource(resource, withinMs),
   });
   const plugins = new PluginHost({
     stateDir: paths.stateDir, version: VERSION, bundled: deps.plugins?.bundled ?? bundledPlugins(), legacy: deps.plugins?.legacy ?? LEGACY_GRANTS,

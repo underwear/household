@@ -125,7 +125,8 @@ web (own package) ──► /api of the daemon; types from src/
   before the disable returns. The switches core keeps reading though a plugin brings them (`KEPT_SWITCHES`: `preview`)
   have fixed readers (`previewSwitch`), and `FeatureRegistry` lists them while their plugin is off, writable, with
   `off` naming it (`offOwner`).
-  Programs (`ctx.process`, grant `process`, p5-design.md §3.8; in `REGISTRY_GRANTS` until P5.9 opens it): a manifest's
+  Programs (`ctx.process`, grant `process`, p5-design.md §3.8; in `REGISTRY_GRANTS` until P5.9 opens it, and refused for
+  every local plugin, `--override` included, at the shared manifest check): a manifest's
   `household.processes` (at most 4, `python3` and a `.py` script, `concurrency` 1–4); the import scan allows a `.py`
   file only as a declared script (≤ 512 KiB) and refuses importing one. Scripts are read once at activation: a bundled
   plugin's from `BundledPlugin.scripts` (literal text-import thunks, so the binary carries them, never transpiled), a
@@ -135,7 +136,13 @@ web (own package) ──► /api of the daemon; types from src/
   pins each destination (`OwnerDestinations.screenResource`) and hands `{host, port, address}` to the script on stdin.
   `infra/plugin-process.ts` runs `python3 -I -X utf8 <run>/script.py` in `<stateDir>/plugins/.run/<id>/<nonce>/` (0700,
   links never followed) with `PATH`, `HOME`, `TMPDIR` only, kills with `SIGKILL` at the deadline, the signal, the
-  output cap and the generation's finish, and always awaits the child; stderr is counted, never kept. The activation
+  output cap and the generation's finish, and always awaits the child; stderr is read to its end and counted, never kept.
+  The runs' root is made absolute once (a relative state dir). A run that never spawned (its deadline or signal during
+  the slot wait or a destination's lookup, both bounded by them) is a refusal and counts nothing as dispatched: the
+  run and `dispatched` are counted in the synchronous `started` callback only. A run folder or `.run/` that can't be
+  removed shows in the ledger (`leftovers`) or one warning at the start, with no path. Children share the daemon's
+  process group: a dev daemon killed uncleanly leaves a running script to end by itself (launchd and systemd clean up
+  the job's processes in production; the sweep takes the folders). The activation
   tracks each child and `disable` waits for their exits (`PROCESS_EXIT_WAIT_MS`); `discover` sweeps `.run/`. A run is
   refused under `activate`'s or `turns.afterDrain`'s record, parks after the end like a request, and counts in the
   call's ledger (`dispatched`).

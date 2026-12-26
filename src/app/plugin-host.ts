@@ -1685,7 +1685,7 @@ export class PluginHost {
    */
   discover(): void {
     // What runs of plugins' programs a killed daemon left behind goes, before any plugin activates (p5-design.md §3.8, n7).
-    this.deps.processes?.sweep();
+    if (this.deps.processes && !this.deps.processes.sweep()) this.deps.log.warn("plugins: the folders of programs' runs left from before could not be removed; they are tried again at the next start");
     for (const bundled of this.deps.bundled) {
       const id = PluginHost.idOf(bundled.manifest) ?? "unknown";
       const entry = this.blank(id, "bundled");

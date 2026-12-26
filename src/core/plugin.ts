@@ -66,18 +66,20 @@ export const outboundWords = (ledger: { dispatched: number; refused: number }) =
 /**
  * What a plugin's programs did since Household started (grant `process`, `ctx.process`): runs started, those stopped
  * (its call's signal, the timeout, an output past its cap, its plugin turned off, failed or Household stopping), runs
- * refused before anything started, and the bytes of error output they wrote, which is never shown, logged or returned.
+ * refused before anything started, the bytes of error output they wrote, which is never shown, logged or returned, and
+ * the runs whose folder could not be removed after them (left for the next start's sweep).
  */
 export interface ProcessLedger {
   runs: number;
   stopped: number;
   refused: number;
   stderrBytes: number;
+  leftovers: number;
 }
 
 /** What `house plugin ls` and the admin say of a plugin's programs since Household started (its ledger). */
 export const processWords = (ledger: ProcessLedger) =>
-  `since Household started: ${ledger.runs} ${ledger.runs === 1 ? "run" : "runs"}${ledger.stopped ? ` (${ledger.stopped} stopped)` : ""}, ${ledger.refused} refused; ${ledger.stderrBytes} bytes of error output, never shown`;
+  `since Household started: ${ledger.runs} ${ledger.runs === 1 ? "run" : "runs"}${ledger.stopped ? ` (${ledger.stopped} stopped)` : ""}, ${ledger.refused} refused; ${ledger.stderrBytes} bytes of error output, never shown${ledger.leftovers ? `; ${ledger.leftovers} ${ledger.leftovers === 1 ? "run's folder" : "runs' folders"} could not be removed` : ""}`;
 
 /** What a manifest names that its grants' words show: its outbound hosts, its connector kinds, its sources' hosts. */
 export interface GrantNames {

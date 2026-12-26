@@ -2,7 +2,7 @@ import { HouseholdError } from "../core/errors";
 import { PROCESS_STDIN_MAX_BYTES, type ProcessLedger } from "../core/plugin";
 import type { ManifestProcess } from "../core/plugin-manifest";
 import { parseResource } from "../core/owner-destinations";
-import { runScript, sweepRuns, type RunOutcome, type RunSpec } from "../infra/plugin-process";
+import { runScript, runsRoot, sweepRuns, type RunOutcome, type RunSpec } from "../infra/plugin-process";
 
 /*
  * Plugins' programs, core's side (p5-design.md §3.8, M9, n7): what a run of `ctx.process` goes through before and around
@@ -29,6 +29,9 @@ export const PROCESS_STDOUT_MAX_BYTES = 64 * 1024 * 1024;
 export const PROCESS_DESTINATIONS_MAX = 8;
 
 export const NO_PYTHON = "python3 is not installed on this computer";
+/** The most a run's input may be around its destinations' envelope (checked before it waits), and the words past it. */
+const ENVELOPE_BYTES = 16 * 1024;
+const TOO_LARGE = `its stdin is larger than ${PROCESS_STDIN_MAX_BYTES / 1024 / 1024} MiB`;
 
 /** Where a run's destination may be connected to, as the script is told it. */
 export interface Connect {
@@ -37,23 +40,27 @@ export interface Connect {
   address: string;
 }
 
-/** A pool of slots, given in the order asked; a wait gives up at its deadline or its signal. */
-class Slots {
+/** A pool of slots, given in the order asked; a wait gives up at its deadline or its signal, and expired work is never handed one. */
+export class Slots {
   private used = 0;
-  private readonly waiting: (() => void)[] = [];
-  constructor(readonly size: number) {}
+  private readonly waiting: { grant(): void; expired(): boolean; giveUp(): void }[] = [];
+  constructor(readonly size: number, private readonly now: () => number) {}
 
   /** A slot (resolves what frees it), or undefined once `deadline` passes or `signal` aborts first. */
-  take(deadline: number, signal: AbortSignal, now: () => number): Promise<(() => void) | undefined> {
-    if (signal.aborted) return Promise.resolve(undefined);
+  take(deadline: number, signal: AbortSignal): Promise<(() => void) | undefined> {
+    if (signal.aborted || this.now() >= deadline) return Promise.resolve(undefined);
     if (this.used < this.size && this.waiting.length === 0) { this.used++; return Promise.resolve(this.freer()); }
     return new Promise((resolve) => {
-      const grant = () => { done(); this.used++; resolve(this.freer()); };
-      const giveUp = () => { done(); const at = this.waiting.indexOf(grant); if (at >= 0) this.waiting.splice(at, 1); resolve(undefined); };
-      const timer = setTimeout(giveUp, Math.max(0, deadline - now()));
-      const done = () => { clearTimeout(timer); signal.removeEventListener("abort", giveUp); };
-      signal.addEventListener("abort", giveUp, { once: true });
-      this.waiting.push(grant);
+      const waiter = {
+        grant: () => { done(); this.used++; resolve(this.freer()); },
+        // Its deadline or signal, checked as a slot is handed over too: a timer that fires late never admits it.
+        expired: () => signal.aborted || this.now() >= deadline,
+        giveUp: () => { done(); const at = this.waiting.indexOf(waiter); if (at >= 0) this.waiting.splice(at, 1); resolve(undefined); },
+      };
+      const timer = setTimeout(waiter.giveUp, Math.max(0, deadline - this.now()));
+      const done = () => { clearTimeout(timer); signal.removeEventListener("abort", waiter.giveUp); };
+      signal.addEventListener("abort", waiter.giveUp, { once: true });
+      this.waiting.push(waiter);
     });
   }
 
@@ -63,9 +70,25 @@ class Slots {
       if (freed) return;
       freed = true;
       this.used--;
-      while (this.used < this.size && this.waiting.length) this.waiting.shift()!();
+      while (this.used < this.size && this.waiting.length) {
+        const next = this.waiting.shift()!;
+        if (next.expired()) next.giveUp();
+        else next.grant();
+      }
     };
   }
+}
+
+/** Resolves `work`, or undefined once `deadline` passes or `signal` aborts first (what `work` does then is left to it). */
+function within<T>(work: Promise<T>, deadline: number, signal: AbortSignal, now: () => number): Promise<T | undefined> {
+  if (signal.aborted || now() >= deadline) return Promise.resolve(undefined);
+  return new Promise((resolve, reject) => {
+    const end = () => { clearTimeout(timer); signal.removeEventListener("abort", stop); };
+    const stop = () => { end(); resolve(undefined); };
+    const timer = setTimeout(stop, Math.max(0, deadline - now()));
+    signal.addEventListener("abort", stop, { once: true });
+    work.then((value) => { end(); resolve(value); }, (error: unknown) => { end(); reject(error); });
+  });
 }
 
 export interface PluginProcessesDeps {
@@ -73,8 +96,11 @@ export interface PluginProcessesDeps {
   root: string;
   /** python3 as resolved once at the host's start (an absolute path); none: not installed. */
   python: string | undefined;
-  /** A destination screened and pinned by its resource (`OwnerDestinations.screenResource`). None: every destination refused. */
-  screen?(resource: string): Promise<Connect | { refused: string }>;
+  /**
+   * A destination screened and pinned by its resource (`OwnerDestinations.screenResource`), its name resolved within
+   * `withinMs` at most (what is left of the run's deadline). None: every destination refused.
+   */
+  screen?(resource: string, withinMs: number): Promise<Connect | { refused: string }>;
   now?: () => number;
   /** The host-wide cap (`HOST_PROCESS_CAP`; tests may lower it). */
   hostCap?: number;
@@ -96,9 +122,9 @@ export interface ProcessCall {
   owns(resource: { kind: "inbox"; house: string; name: string } | { kind: "connector"; connector: string; house: string; connection: string }): string | undefined;
   /** The plugin's end (its generation's signal): stops the wait and the run. */
   signal: AbortSignal;
-  /** Told the child's exit as soon as it is started: what its generation awaits at its stop. */
+  /** Told the child's exit as soon as it is spawned: what its generation awaits at its stop. */
   started(exited: Promise<unknown>): void;
-  /** Told once it is about to start (the call's ledger: something may have happened from here on). */
+  /** Told once it is spawned, and only then (the call's ledger: something may have happened from here on). */
   dispatched(): void;
 }
 
@@ -113,26 +139,29 @@ export class PluginProcesses {
   private readonly programs = new Map<string, Slots>();
   private readonly ledgers = new Map<string, ProcessLedger>();
   private readonly now: () => number;
+  /** The runs' folder, absolute: resolved once, against the daemon's working folder. */
+  private readonly root: string;
 
   constructor(private readonly deps: PluginProcessesDeps) {
-    this.host = new Slots(deps.hostCap ?? HOST_PROCESS_CAP);
     this.now = deps.now ?? Date.now;
+    this.host = new Slots(deps.hostCap ?? HOST_PROCESS_CAP, this.now);
+    this.root = runsRoot(deps.root);
   }
 
   /** Whether python3 is installed (resolved at the host's start): a plugin with programs is degraded without it. */
   get python(): string | undefined { return this.deps.python; }
 
-  /** Empties the runs' folder: at the host's start, before any plugin activates (n7). */
-  sweep(): void { sweepRuns(this.deps.root); }
+  /** Empties the runs' folder: at the host's start, before any plugin activates (n7). False when it could not be. */
+  sweep(): boolean { return sweepRuns(this.root); }
 
   /** Plugin `plugin`'s ledger since Household started. */
   ledger(plugin: string): ProcessLedger {
-    return { ...(this.ledgers.get(plugin) ?? { runs: 0, stopped: 0, refused: 0, stderrBytes: 0 }) };
+    return { ...(this.ledgers.get(plugin) ?? { runs: 0, stopped: 0, refused: 0, stderrBytes: 0, leftovers: 0 }) };
   }
 
   private count(plugin: string): ProcessLedger {
     let ledger = this.ledgers.get(plugin);
-    if (!ledger) this.ledgers.set(plugin, ledger = { runs: 0, stopped: 0, refused: 0, stderrBytes: 0 });
+    if (!ledger) this.ledgers.set(plugin, ledger = { runs: 0, stopped: 0, refused: 0, stderrBytes: 0, leftovers: 0 });
     return ledger;
   }
 
@@ -140,7 +169,7 @@ export class PluginProcesses {
     const key = `${plugin}\0${program.id}`;
     let slots = this.programs.get(key);
     // A new version of it with another concurrency: a new pool (what runs on the old one frees its own).
-    if (!slots || slots.size !== program.concurrency) this.programs.set(key, slots = new Slots(program.concurrency));
+    if (!slots || slots.size !== program.concurrency) this.programs.set(key, slots = new Slots(program.concurrency, this.now));
     return slots;
   }
 
@@ -164,6 +193,8 @@ export class PluginProcesses {
     let input: string | undefined;
     try { input = JSON.stringify(options.stdin ?? null); } catch { input = undefined; }
     if (input === undefined) return refuse("its stdin must be a JSON value");
+    // Its size before it waits for anything: the envelope around it (its destinations) is at most a few KiB.
+    if (Buffer.byteLength(input) > PROCESS_STDIN_MAX_BYTES - ENVELOPE_BYTES) return refuse(TOO_LARGE);
     // Its destinations, each the plugin's own, before it waits for anything (n7, T28).
     const named = options.destinations ?? [];
     if (!Array.isArray(named) || named.length > PROCESS_DESTINATIONS_MAX) return refuse(`destinations must be a list of at most ${PROCESS_DESTINATIONS_MAX} ({ resource })`);
@@ -176,34 +207,43 @@ export class PluginProcesses {
     }
     const deadline = this.now() + timeoutMs;
     const signal = given ? AbortSignal.any([call.signal, given]) : call.signal;
-    const waited = (what: string) => (signal.aborted ? `its program ${call.id} was stopped before it started` : `its program ${call.id} found no free slot within ${timeoutMs / 1000} s (${what})`);
-    const own = await this.slotsOf(call.plugin, call.program).take(deadline, signal, this.now);
-    if (!own) return refuse(waited(`at most ${call.program.concurrency} of it run at once`));
+    const id = call.id;
+    // Never started (its deadline, its signal, waiting for a slot or for a destination's address): a refusal, never a
+    // run, nothing dispatched.
+    const unstarted = (what: string) => refuse(signal.aborted ? `its program ${id} was stopped before it started` : `its program ${id} didn't start within ${timeoutMs / 1000} s (${what})`);
+    const own = await this.slotsOf(call.plugin, call.program).take(deadline, signal);
+    if (!own) return unstarted(`no free slot: at most ${call.program.concurrency} of it run at once`);
     try {
-      const slot = await this.host.take(deadline, signal, this.now);
-      if (!slot) return refuse(waited(`at most ${this.host.size} programs run at once on this computer`));
+      const slot = await this.host.take(deadline, signal);
+      if (!slot) return unstarted(`no free slot: at most ${this.host.size} programs run at once on this computer`);
       try {
-        // Screened and pinned just before it starts: an address checked is the one it connects to.
+        // Screened and pinned just before it starts (an address checked is the one it connects to), each within what is
+        // left of its deadline and its signal: past them, it stops before the next lookup and frees its slots.
         const connect: Connect[] = [];
         for (const resource of resources as string[]) {
-          const screened = this.deps.screen ? await this.deps.screen(resource) : { refused: `${resource}: no destination can be reached` };
+          const left = deadline - this.now();
+          const screened = this.deps.screen ? await within(this.deps.screen(resource, left), deadline, signal, this.now) : { refused: `${resource}: no destination can be reached` };
+          if (!screened) return unstarted("its destinations' addresses were being checked");
           if ("refused" in screened) return refuse(screened.refused);
           connect.push({ host: screened.host, port: screened.port, address: screened.address });
         }
         const stdin = `{"input":${input},"household":${JSON.stringify({ connect })}}`;
-        if (Buffer.byteLength(stdin) > PROCESS_STDIN_MAX_BYTES) return refuse(`its stdin is larger than ${PROCESS_STDIN_MAX_BYTES / 1024 / 1024} MiB`);
-        if (signal.aborted) return refuse(waited(""));
-        call.dispatched();
-        ledger.runs++;
-        const outcome = await (this.deps.run ?? runScript)({ python, root: this.deps.root, plugin: call.plugin, script: call.script, stdin, deadline, maxStdout, signal, now: this.now, started: (exited) => call.started(exited) });
-        if (outcome.ended === "unstarted") { ledger.runs--; return refuse(outcome.reason); }
+        if (Buffer.byteLength(stdin) > PROCESS_STDIN_MAX_BYTES) return refuse(TOO_LARGE);
+        if (signal.aborted || this.now() >= deadline) return unstarted("before it started");
+        const outcome = await (this.deps.run ?? runScript)({
+          python, root: this.root, plugin: call.plugin, script: call.script, stdin, deadline, maxStdout, signal, now: this.now,
+          // Spawned: a run from here on, and something may have happened (the call's ledger). Never before.
+          started: (exited) => { ledger.runs++; call.dispatched(); call.started(exited); },
+        });
+        if (outcome.leftover) ledger.leftovers++;
+        if (outcome.ended === "unstarted") return outcome.why === "failed" ? refuse(outcome.reason) : unstarted("before it started");
         ledger.stderrBytes += outcome.stderrBytes;
         if (outcome.ended === "exited") return { code: outcome.code, stdout: outcome.stdout };
         ledger.stopped++;
         throw new HouseholdError(
-          outcome.why === "timeout" ? `its program ${call.id} did not finish within ${timeoutMs / 1000} s, and was stopped`
-          : outcome.why === "output" ? `its program ${call.id} wrote more than ${maxStdout} bytes of output, and was stopped`
-          : `its program ${call.id} was stopped`,
+          outcome.why === "timeout" ? `its program ${id} did not finish within ${timeoutMs / 1000} s, and was stopped`
+          : outcome.why === "output" ? `its program ${id} wrote more than ${maxStdout} bytes of output, and was stopped`
+          : `its program ${id} was stopped`,
         );
       } finally { slot(); }
     } finally { own(); }
