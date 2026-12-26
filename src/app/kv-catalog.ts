@@ -38,7 +38,7 @@ export const KV_CATALOG: readonly KvEntry[] = [
   { prefix: "capabilities.tests.v2.", scope: "workspace", forget: kept("a capability's test results: no bot's") },
   { prefix: "chat.last-place.", scope: "bot", forget: forgets("chat places") },
   { prefix: "plugins.bundled-seen.v1", scope: "global", forget: kept("the bundled plugins this Household has started with (app/plugin-inherited.ts): no bot's") },
-  { prefix: "plugins.inherited.v1", scope: "global", forget: kept("what an older Household left in bundled plugins' sections for local plugins of their ids (off, settings), until it no longer holds: no bot's") },
+  { prefix: "plugins.inherited.v1", scope: "global", forget: kept("what of bundled plugins' sections an older Household left for local plugins of their ids (no longer applying), until the owner changes it: no bot's") },
   { prefix: "chat.message-floor.", scope: "workspace", forget: kept("where a workspace's message ids start: no bot's") },
   { prefix: "connectors.unreadable.v1", scope: "workspace", forget: kept("connector lists an older Household left that re-adoption could not read, kept verbatim for the owner: house doctor says so; no bot reads it") },
   { prefix: "credentials.", scope: "global", forget: kept("when keys and tokens changed, and which Household made: no bot's") },

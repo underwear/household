@@ -371,7 +371,7 @@ export const destinationFindings = (status: Pick<StatusReport, "destinations">):
 export const pluginFindings = (status: Pick<StatusReport, "plugins">): Finding[] =>
   // A section's unread words are said from the config itself (above), not twice.
   [...(status.plugins ?? []).filter((plugin) => plugin.state === "failed" || plugin.state === "degraded").map(({ warning: _warning, inherited: _inherited, ...plugin }): Finding => (plugin.state === "failed" ? { ok: false, text: pluginLine(plugin) } : { ok: true, warning: true, text: pluginLine(plugin) })),
-    // One kept off by a section an older Household left for a local plugin of its id: a warning, with the way out.
+    // One whose section an older Household left for a local plugin of its id: no longer applies, said with how to turn it off.
     ...(status.plugins ?? []).filter((plugin) => plugin.inherited).map((plugin): Finding => ({ ok: true, warning: true, text: `plugin ${plugin.label}: ${plugin.inherited}` }))];
 
 export function degradedFindings(status: Pick<StatusReport, "degraded">): Finding[] {

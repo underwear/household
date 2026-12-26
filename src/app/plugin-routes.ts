@@ -259,6 +259,8 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
       if (action === "enable") {
         // A bundled plugin with a local copy of its id still installed (an older Household's): refused, nothing written.
         const shadow = deps.host.shadowedBy?.(id);
+        // Already on (its default): nothing to write, and nothing written.
+        if (shadow && deps.host.isOn(id)) return json({ plugin: viewOf(id)!, done: "turned on" } satisfies PluginToggleView);
         if (shadow) return json({ error: `plugin ${deps.host.label(id)} is not turned on: ${shadow}` }, 409);
         // On a plugin that failed (the breaker's, or its start's), turning it on means trying it again.
         const failed = viewOf(id)?.state === "failed";

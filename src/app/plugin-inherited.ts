@@ -1,20 +1,20 @@
 import { z } from "zod";
-import { pluginSection } from "../core/plugin-manifest";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import type { PluginRecord } from "../infra/plugin-store";
 
 /*
  * A bundled plugin whose id an older Household left to local plugins (`BundledPlugin.since`: Claude Code's
- * `claude-code`, bundled since v0.24.0). What household.yaml's `plugins.<id>` says from before belongs to such a local
- * plugin, not to Household's own: an `enabled: false` (one turned off, removed, or never added in place of Household's
- * own), and its `settings`. Household never silently turns the bundled one on: it keeps it off and says why, with the
- * way out, until the owner turns it on or off themselves; and it keeps the old settings as they are (an older Household
- * reads them again after a rollback) without reading them for its own plugin.
+ * `claude-code`, bundled since v0.24.0). What household.yaml's `plugins.<id>` held then was such a local plugin's,
+ * never a choice about Household's own (Claude Code ran as core's then, whatever that section said). So that section
+ * no longer applies: the bundled plugin runs as its manifest's default says (on), as before; the section is left in the
+ * file exactly as it was, settings included, for an older Household after a rollback; and a neutral notice says so in
+ * status, doctor and the admin, with how to turn the plugin off.
  *
  * Noted when a bundled plugin is seen for the first time, or when a local record of its id appears that was not seen
- * before (a downgrade that added one, then an upgrade). Each note is reconciled with the section at every read: a
- * section no longer off, or with no settings, drops that part. Both records are validated as they are read: a record
- * that doesn't fit is treated as one that notes nothing new, never as a reason not to start.
+ * before (a downgrade that added one, then an upgrade). The note holds what the section said then (its `enabled`, its
+ * settings): the section is the owner's again, and read, once it says otherwise (an edit), or once the owner turns the
+ * plugin on or off themselves (settled; its old settings stay unread until they change). Both records are validated as
+ * they are read: one that doesn't fit notes nothing new, never stopping a start.
  */
 
 /** The bundled plugins' ids this Household has started with, and the local records of each id it has seen (`addedAt`). */
@@ -27,9 +27,13 @@ export type InheritedLocal = "installed" | "removed" | "unknown";
 
 const seenSchema = z.strictObject({ ids: z.array(z.string().max(64)).max(256), locals: z.record(z.string().max(64), z.array(z.number()).max(256)) });
 type Seen = z.infer<typeof seenSchema>;
-const noteSchema = z.strictObject({ local: z.enum(["installed", "removed", "unknown"]), off: z.literal(true).optional(), settings: z.literal(true).optional() });
+/**
+ * `enabledFrom`: the section's `enabled` as noted (`"none"`: it had none), present while it is not read; `settingsFrom`:
+ * its settings as noted (JSON), present while they are not read.
+ */
+const noteSchema = z.strictObject({ local: z.enum(["installed", "removed", "unknown"]), enabledFrom: z.enum(["true", "false", "none"]).optional(), settingsFrom: z.string().max(65_536).optional() });
 const notesSchema = z.record(z.string().max(64), noteSchema);
-type Notes = z.infer<typeof notesSchema>;
+type Note = z.infer<typeof noteSchema>;
 
 /** A record read as `schema` says, or undefined when it is missing, unreadable or of another shape. */
 function read<T>(kv: KeyValueStore, key: string, schema: z.ZodType<T>): T | undefined {
@@ -42,23 +46,26 @@ function read<T>(kv: KeyValueStore, key: string, schema: z.ZodType<T>): T | unde
 }
 
 const raw = (sections: Readonly<Record<string, unknown>> | undefined, id: string): unknown => (sections && Object.hasOwn(sections, id) ? sections[id] : undefined);
-/** Whether the section says `enabled: false` (an unreadable one is the host's to say). */
-const sectionOff = (section: unknown): boolean => { try { return pluginSection(section).enabled === false; } catch { return false; } };
-/** Whether the section holds settings (as a plugin's section holds them: an object with at least one). */
-const sectionSettings = (section: unknown): boolean => {
-  const settings = section && typeof section === "object" ? (section as { settings?: unknown }).settings : undefined;
-  return !!settings && typeof settings === "object" && Object.keys(settings).length > 0;
+const field = (section: unknown, key: string): unknown => (section && typeof section === "object" ? (section as Record<string, unknown>)[key] : undefined);
+/** A section's `enabled` as a note holds it. */
+const enabledOf = (section: unknown): "true" | "false" | "none" => { const value = field(section, "enabled"); return value === true ? "true" : value === false ? "false" : "none"; };
+/** A section's settings as a note holds them (none: it has none). */
+const settingsOf = (section: unknown): string | undefined => {
+  const settings = field(section, "settings");
+  if (!settings || typeof settings !== "object" || Object.keys(settings).length === 0) return undefined;
+  try { return JSON.stringify(settings); } catch { return undefined; }
 };
 
-/** What a bundled plugin's view and the host take of a note: why it is off (or what of its section isn't read), and whether to read its settings. */
-export interface InheritedNow { words?: string; ignoreSettings: boolean }
+/** What a bundled plugin's view and the host take of a note: a notice, and which parts of its section not to read. */
+export interface InheritedNow { words?: string; ignoreEnabled: boolean; ignoreSettings: boolean }
+const NOTHING: InheritedNow = { ignoreEnabled: false, ignoreSettings: false };
 
 export class InheritedSections {
   constructor(private readonly kv: KeyValueStore) {}
 
   /**
    * At a start, before the plugins' own: each bundled plugin with a `since`, seen for the first time or with a local
-   * record of its id not seen before, whose section says it off or holds settings, is noted (with what the records
+   * record of its id not seen before, that has a section (its `enabled` or settings) is noted (with what the records
    * tell); then every bundled id and local record is seen. A Household from before these records (an upgrade) sees
    * them all for the first time; only a plugin new since then has a section an older one wrote for a local plugin.
    * A seen record that can't be read notes nothing new (and is written again). Never throws.
@@ -78,9 +85,10 @@ export class InheritedSections {
         const known = new Set(seen.locals[plugin.id] ?? []);
         const fresh = !seen.ids.includes(plugin.id) || locals.some((record) => !known.has(record.addedAt));
         const section = raw(sections, plugin.id);
-        if (!fresh || !(sectionOff(section) || sectionSettings(section))) continue;
+        const settingsFrom = settingsOf(section);
+        if (!fresh || (enabledOf(section) === "none" && settingsFrom === undefined)) continue;
         const local: InheritedLocal = locals.some((record) => record.removedAt === undefined) ? "installed" : locals.length ? "removed" : "unknown";
-        notes[plugin.id] = { local, ...(sectionOff(section) ? { off: true as const } : {}), ...(sectionSettings(section) ? { settings: true as const } : {}) };
+        notes[plugin.id] = { local, enabledFrom: enabledOf(section), ...(settingsFrom === undefined ? {} : { settingsFrom }) };
         changed = true;
       }
       if (changed) this.kv.set(INHERITED_KEY, JSON.stringify(notes));
@@ -89,45 +97,47 @@ export class InheritedSections {
     } catch { /* the records can't be read or written: nothing noted */ }
   }
 
-  /** The owner turned plugin `id` on or off themselves: its section's `enabled` is theirs now (its old settings stay noted). */
+  /** The owner turned plugin `id` on or off themselves: its section's `enabled` is theirs now (old settings stay unread). */
   settle(id: string): void {
-    this.update(id, (note) => { const { off: _off, ...rest } = note; return rest; });
+    this.update(id, (note) => { const { enabledFrom: _was, ...rest } = note; return rest; });
   }
 
   /**
    * What is noted of bundled plugin `id` (`label`) now, reconciled with its section (`sections`): a part the section no
-   * longer holds (no longer off, no settings) is dropped for good. Never throws.
+   * longer holds as it did (an `enabled` or settings changed since) is the owner's again, and dropped for good. Never
+   * throws.
    */
   of(id: string, label: string, sections: Readonly<Record<string, unknown>> | undefined): InheritedNow {
-    const notes = read(this.kv, INHERITED_KEY, notesSchema);
-    const note = notes?.[id];
-    if (!note) return { ignoreSettings: false };
+    const note = read(this.kv, INHERITED_KEY, notesSchema)?.[id];
+    if (!note) return NOTHING;
     const section = raw(sections, id);
-    const off = !!note.off && sectionOff(section), settings = !!note.settings && sectionSettings(section);
-    if (off !== !!note.off || settings !== !!note.settings) this.update(id, () => ({ local: note.local, ...(off ? { off: true as const } : {}), ...(settings ? { settings: true as const } : {}) }));
-    const words = [
-      ...(off ? [offWords(id, label, note.local)] : []),
-      ...(settings ? [`the settings under plugins.${id} in household.yaml are ${note.local === "unknown" ? "from before Household shipped its own" : "the old local plugin's"}: kept as they are, and not read for Household's own`] : []),
-    ];
-    return { ...(words.length ? { words: words.join("; ") } : {}), ignoreSettings: settings };
+    const ignoreEnabled = note.enabledFrom !== undefined && enabledOf(section) === note.enabledFrom;
+    const ignoreSettings = note.settingsFrom !== undefined && settingsOf(section) === note.settingsFrom;
+    if (ignoreEnabled !== (note.enabledFrom !== undefined) || ignoreSettings !== (note.settingsFrom !== undefined)) {
+      this.update(id, () => ({ local: note.local, ...(ignoreEnabled ? { enabledFrom: note.enabledFrom } : {}), ...(ignoreSettings ? { settingsFrom: note.settingsFrom } : {}) }));
+    }
+    if (!ignoreEnabled && !ignoreSettings) return NOTHING;
+    return { words: noticeWords(id, label, note.local, ignoreEnabled), ignoreEnabled, ignoreSettings };
   }
 
-  private update(id: string, change: (note: Notes[string]) => Notes[string]): void {
+  private update(id: string, change: (note: Note) => Note): void {
     try {
       const notes = read(this.kv, INHERITED_KEY, notesSchema) ?? {};
       const note = notes[id];
       if (!note) return;
       const next = change(note);
-      if (next.off || next.settings) notes[id] = next;
+      if (next.enabledFrom !== undefined || next.settingsFrom !== undefined) notes[id] = next;
       else delete notes[id];
       this.kv.set(INHERITED_KEY, JSON.stringify(notes));
     } catch { /* kept as it was: reconciled again at the next read */ }
   }
 }
 
-/** Why it is off, with the way out; neutral where the records tell nothing of a local plugin of its id. */
-function offWords(id: string, label: string, local: InheritedLocal): string {
-  if (local === "installed") return `off because household.yaml's plugins.${id}.enabled: false is a local plugin's of the same id, still installed but not replacing Household's own ${label}; anything that runs on it waits. Remove the local copy first (\`house plugin remove ${id}\`), then turn it on (\`house plugin enable ${id}\`, or Settings → Plugins); or keep it off with \`house plugin disable ${id}\``;
-  const from = local === "removed" ? `left from a local plugin of the same id an older Household ran, since removed` : `from before Household shipped its own ${label}, when the id could be a local plugin's`;
-  return `off because household.yaml's plugins.${id}.enabled: false is ${from}; anything that runs on it waits. Turn it on with \`house plugin enable ${id}\` (Settings → Plugins), or keep it off with \`house plugin disable ${id}\``;
+/** The neutral notice: what of the section no longer applies, that it is kept as it was, and how to turn the plugin off. */
+function noticeWords(id: string, label: string, local: InheritedLocal, enabled: boolean): string {
+  const what = enabled ? `household.yaml's plugins.${id} section` : `the settings under plugins.${id} in household.yaml`;
+  const whose = local === "unknown" ? `from before Household shipped its own ${label}` : `a local plugin's of the same id that an older Household ran${local === "removed" ? " (since removed)" : ""}`;
+  const off = enabled ? `; ${label} runs as Household's own. Turn it off with \`house plugin disable ${id}\` (Settings → Plugins)` : "";
+  const copy = local === "installed" ? `. That local copy is still installed: to turn ${label} on again once it is off, remove the copy first (\`house plugin remove ${id}\`)` : "";
+  return enabled ? `${what} is ${whose}: it no longer applies, and is kept as it is for an older Household${off}${copy}` : `${what} are ${whose}: they no longer apply, and are kept as they are for an older Household${copy}`;
 }

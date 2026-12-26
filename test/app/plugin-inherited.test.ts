@@ -10,13 +10,15 @@ import { runPlugins } from "../../src/cli/plugins";
 import { callControl } from "../../src/infra/control-socket";
 import { digestPluginFolder } from "../../src/infra/plugin-sources";
 import { SqliteStore } from "../../src/infra/sqlite-store";
+import { waitFor } from "../helpers";
 import { fixtureDatabase, FIXTURE, householdFixture, type HouseholdFixture } from "./household-fixture";
 
 /*
  * Upgrading from v0.23.1, where `claude-code` was an id free for local plugins (p6-design.md P6.6, review rounds 2 and
- * 3): what household.yaml's `plugins.claude-code` holds from then is such a plugin's. Household's own Claude Code is
- * never turned on silently by it, nor read with that plugin's settings, and turning it on never makes an older Household
- * run a local copy after a rollback. Nothing real: a fake runtime, no VM booted.
+ * 3, and the owner's rule): what household.yaml's `plugins.claude-code` holds from then was such a plugin's, while
+ * Claude Code ran as core's whatever it said. So it no longer applies: Claude Code runs (its default), the section stays
+ * as it was for a rollback, a neutral notice says so; and turning Claude Code on never makes an older Household run a
+ * local copy after a rollback. Nothing real: a fake runtime, no VM booted.
  */
 
 type Section = { enabled?: boolean; settings?: Record<string, unknown> };
@@ -52,19 +54,25 @@ const stateOf = (view: PluginView) => ({ state: view.state, inherited: view.inhe
 const sectionNow = async (f: HouseholdFixture) => (await f.config.load()).plugins?.["claude-code"];
 const recordNow = (f: HouseholdFixture) => f.read((store) => [...store.plugins.list(), ...(store.plugins.removedRecords?.() ?? [])].find((record) => record.id === "claude-code"));
 
-test("off from v0.23.1: kept off and said in status, doctor and the admin with the way out; neutral where nothing is known of a local plugin", async () => {
-  for (const [record, words] of [
-    ["removed", "left from a local plugin of the same id an older Household ran, since removed"],
-    ["installed", "is a local plugin's of the same id, still installed but not replacing Household's own Claude Code; anything that runs on it waits. Remove the local copy first (`house plugin remove claude-code`), then turn it on"],
-    ["none", "is from before Household shipped its own Claude Code, when the id could be a local plugin's"],
+const launched = (f: HouseholdFixture) => f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "claude");
+
+test("a v0.23.1 section no longer applies: Claude Code on, its bot launched, the section as it was, a neutral notice in status, doctor and the admin", async () => {
+  for (const [record, section, whose] of [
+    ["removed", { enabled: false }, "a local plugin's of the same id that an older Household ran (since removed)"],
+    ["installed", { enabled: false, settings: { theme: "blue" } }, "a local plugin's of the same id that an older Household ran"],
+    ["none", { enabled: false }, "from before Household shipped its own Claude Code"],
+    ["removed", { enabled: true, settings: { theme: "blue" } }, "a local plugin's of the same id that an older Household ran (since removed)"],
   ] as const) {
-    const f = await v0231(record, { enabled: false });
+    const f = await v0231(record, section);
     const daemon = await f.start();
     try {
       const view = await claudeView(f);
-      expect({ record, state: view.state, enabled: view.enabled }).toEqual({ record, state: "disabled", enabled: false });
-      expect(view.inherited).toContain(words);
-      expect(f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "claude")).toBe(false);
+      expect({ record, section, state: view.state }).toEqual({ record, section, state: "active" });
+      expect(view.inherited).toStartWith(`household.yaml's plugins.claude-code section is ${whose}: it no longer applies, and is kept as it is for an older Household; Claude Code runs as Household's own. Turn it off with \`house plugin disable claude-code\` (Settings → Plugins)`);
+      if (record === "installed") expect(view.inherited).toEndWith("That local copy is still installed: to turn Claude Code on again once it is off, remove the copy first (`house plugin remove claude-code`)");
+      await waitFor(() => launched(f), 10_000);
+      // Left exactly as it was, settings included, for an older Household after a rollback.
+      expect(await sectionNow(f)).toEqual(section);
       const status = (await callControl<StatusReport>(f.paths.socket, "/status"))!;
       expect(pluginLine(status.plugins!.find((each) => each.id === "claude-code")!)).toBe(`plugin Claude Code: ${view.inherited}`);
       expect(pluginFindings(status)).toContainEqual({ ok: true, warning: true, text: `plugin Claude Code: ${view.inherited}` });
@@ -74,126 +82,115 @@ test("off from v0.23.1: kept off and said in status, doctor and the admin with t
   }
 }, 60_000);
 
-test("a local copy still installed: turning Household's own on is refused and nothing is written (an older Household would run that copy); once it is removed, turned on", async () => {
+test("a local copy still installed: turning Claude Code off is fine, turning it on again is refused with nothing written (an older Household would run that copy); once removed, turned on", async () => {
   const f = await v0231("installed", { enabled: false, settings: { theme: "blue" } });
   const daemon = await f.start();
   try {
+    expect((await claudeView(f)).state).toBe("active");
+    // Asked to turn on while on: nothing to write, nothing written.
+    expect((await f.api("POST", "/api/plugins/claude-code/enable", {}))!.status).toBe(200);
+    expect(await sectionNow(f)).toEqual({ enabled: false, settings: { theme: "blue" } });
+    // Off: the owner's choice, written; the old settings kept and still unread.
+    expect((await f.api("POST", "/api/plugins/claude-code/disable", {}))!.status).toBe(200);
+    expect(stateOf(await claudeView(f))).toEqual({ state: "disabled", inherited: "the settings under plugins.claude-code in household.yaml are a local plugin's of the same id that an older Household ran: they no longer apply, and are kept as they are for an older Household. That local copy is still installed: to turn Claude Code on again once it is off, remove the copy first (`house plugin remove claude-code`)" });
+    // On again: refused while the copy is installed, nothing written; what v0.23.1 would read stays as it was.
     const refused = (await f.api("POST", "/api/plugins/claude-code/enable", {}))!;
     expect(refused.status).toBe(409);
     expect((refused.body as { error: string }).error).toBe("plugin Claude Code is not turned on: a local plugin of the same id is still installed (an older Household's, not added in place of Household's own Claude Code): turning Claude Code on would turn that copy on too for an older Household after a rollback. Remove the local copy first (`house plugin remove claude-code`), then turn it on; nothing was changed");
-    // What v0.23.1 would read after a rollback: its copy installed, still off, its settings as they were.
     expect(await sectionNow(f)).toEqual({ enabled: false, settings: { theme: "blue" } });
     expect(recordNow(f)).toMatchObject({ override: false, digest: expect.any(String) });
     expect(recordNow(f)!.removedAt).toBeUndefined();
-    expect((await claudeView(f)).state).toBe("disabled");
-    // The owner removes the copy (its record kept, removed), then turns Household's own on.
+    // Removed (its record kept, removed), then turned on: its old settings still unread, so it works.
     expect((await f.api("DELETE", "/api/plugins/claude-code"))!.status).toBe(200);
     expect(recordNow(f)!.removedAt).toBeDefined();
-    const enabled = (await f.api("POST", "/api/plugins/claude-code/enable", {}))!;
-    expect(enabled.status).toBe(200);
-    expect(await claudeView(f)).toMatchObject({ state: "active" });
-    // Its settings stay the old plugin's, kept for an older Household, not read: Claude Code works without them.
+    expect((await f.api("POST", "/api/plugins/claude-code/enable", {}))!.status).toBe(200);
+    expect((await claudeView(f)).state).toBe("active");
     expect(await sectionNow(f)).toEqual({ enabled: true, settings: { theme: "blue" } });
-    expect((await claudeView(f)).inherited).toContain("the settings under plugins.claude-code in household.yaml are the old local plugin's: kept as they are, and not read for Household's own");
   } finally {
     await daemon.stop();
   }
 }, 30_000);
 
-test("an old section's settings are kept and never read for Household's own: off (removed copy) then turned on, and an old section already on at the first start", async () => {
-  // Off, its copy removed, with settings: said; turned on, it works (not failed for a setting it doesn't have).
-  const off = await v0231("removed", { enabled: false, settings: { theme: "blue" } });
-  let daemon = await off.start();
+test("the owner's own: turning it off settles the section's enabled (online, or with Household stopped); an edit makes the section theirs again", async () => {
+  // Online off, then a restart: off, nothing said.
+  const online = await v0231("none", { enabled: false });
+  let daemon = await online.start();
   try {
-    expect((await claudeView(off)).inherited).toContain("left from a local plugin of the same id an older Household ran, since removed");
-    expect((await claudeView(off)).inherited).toContain("the settings under plugins.claude-code in household.yaml are the old local plugin's");
-    expect((await off.api("POST", "/api/plugins/claude-code/enable", {}))!.status).toBe(200);
-    expect(await claudeView(off)).toMatchObject({ state: "active" });
-    expect(await sectionNow(off)).toEqual({ enabled: true, settings: { theme: "blue" } });
-  } finally {
-    await daemon.stop();
-  }
-  // Already on in v0.23.1 (its copy removed since), with settings: Household's own runs at the first start, the settings unread.
-  for (const record of ["removed", "none"] as const) {
-    const on = await v0231(record, { enabled: true, settings: { theme: "blue" } });
-    daemon = await on.start();
-    try {
-      const view = await claudeView(on);
-      expect({ record, state: view.state }).toEqual({ record, state: "active" });
-      expect(view.inherited).toContain("the settings under plugins.claude-code in household.yaml are");
-      expect(view.inherited).not.toContain("off because");
-      expect(await sectionNow(on)).toEqual({ enabled: true, settings: { theme: "blue" } });
-    } finally {
-      await daemon.stop();
-    }
-  }
-}, 60_000);
-
-test("reconciled with the section: a YAML enable drops the note for good (a later YAML disable is the owner's); an offline house plugin disable settles it; the owner's choice online too", async () => {
-  // A YAML edit to enabled: true, then back to false: nothing said after.
-  const yaml = await v0231("removed", { enabled: false });
-  let daemon = await yaml.start();
-  try {
-    expect((await claudeView(yaml)).inherited).toBeDefined();
-    await yaml.config.setPlugin("claude-code", { enabled: true });
-    await yaml.reload();
-    expect(stateOf(await claudeView(yaml))).toEqual({ state: "active", inherited: undefined });
-    await yaml.config.setPlugin("claude-code", { enabled: false });
-    await yaml.reload();
-    expect(stateOf(await claudeView(yaml))).toEqual({ state: "disabled", inherited: undefined });
-  } finally {
-    await daemon.stop();
-  }
-  // Household stopped: `house plugin disable claude-code` is the owner's choice; nothing said at the next start.
+    expect((await claudeView(online)).state).toBe("active");
+    expect((await online.api("POST", "/api/plugins/claude-code/disable", {}))!.status).toBe(200);
+    expect(stateOf(await claudeView(online))).toEqual({ state: "disabled", inherited: undefined });
+  } finally { await daemon.stop(); }
+  daemon = await online.start();
+  try { expect(stateOf(await claudeView(online))).toEqual({ state: "disabled", inherited: undefined }); } finally { await daemon.stop(); }
+  // With Household stopped, `house plugin disable claude-code` (the section already said off): settled all the same.
   const offline = await v0231("none", { enabled: false });
   daemon = await offline.start();
-  try { expect((await claudeView(offline)).inherited).toBeDefined(); } finally { await daemon.stop(); }
+  try { expect((await claudeView(offline)).state).toBe("active"); } finally { await daemon.stop(); }
   expect(await runPlugins(offline.paths, offline.config, "plugin", ["disable", "claude-code"], {})).toBe(true);
   daemon = await offline.start();
   try { expect(stateOf(await claudeView(offline))).toEqual({ state: "disabled", inherited: undefined }); } finally { await daemon.stop(); }
-  // Online: turned off through Household, the same.
-  const online = await v0231("none", { enabled: false });
-  daemon = await online.start();
+  // An edit of the section in household.yaml: theirs again, read as it says.
+  const edited = await v0231("removed", { enabled: true });
+  daemon = await edited.start();
   try {
-    expect((await online.api("POST", "/api/plugins/claude-code/disable", {}))!.status).toBe(200);
-    expect((await claudeView(online)).inherited).toBeUndefined();
+    expect((await claudeView(edited)).inherited).toBeDefined();
+    await edited.config.setPlugin("claude-code", { enabled: false });
+    await edited.reload();
+    expect(stateOf(await claudeView(edited))).toEqual({ state: "disabled", inherited: undefined });
+  } finally { await daemon.stop(); }
+}, 60_000);
+
+test("old settings are kept and never read for Household's own until they change: through the owner's off and on, they stay unread", async () => {
+  const f = await v0231("removed", { enabled: true, settings: { theme: "blue" } });
+  const daemon = await f.start();
+  try {
+    expect((await claudeView(f)).state).toBe("active");
+    expect((await f.api("POST", "/api/plugins/claude-code/disable", {}))!.status).toBe(200);
+    expect((await f.api("POST", "/api/plugins/claude-code/enable", {}))!.status).toBe(200);
+    // Not failed for a setting it doesn't have: the old plugin's, kept for an older Household, said.
+    const view = await claudeView(f);
+    expect(view.state).toBe("active");
+    expect(view.inherited).toBe("the settings under plugins.claude-code in household.yaml are a local plugin's of the same id that an older Household ran (since removed): they no longer apply, and are kept as they are for an older Household");
+    expect(await sectionNow(f)).toEqual({ enabled: true, settings: { theme: "blue" } });
   } finally {
     await daemon.stop();
   }
-}, 60_000);
+}, 30_000);
 
-test("this release ran already: an owner's enabled: false is theirs; but a downgrade that added a local copy, then an upgrade, is said again", async () => {
+test("this release ran already: an owner's enabled: false is theirs; a downgrade that added a local copy, then an upgrade, is noted again", async () => {
   const f = await v0231("none", { enabled: false }, true);
   let daemon = await f.start();
   try { expect(stateOf(await claudeView(f))).toEqual({ state: "disabled", inherited: undefined }); } finally { await daemon.stop(); }
-  // Back on v0.23.1 the owner added a local `claude-code` and turned it off; then upgraded again.
+  // Back on v0.23.1 the owner added a local `claude-code` (its section still says off); then upgraded again.
   const folder = join(pluginsDir(f.paths.stateDir), "claude-code");
   mkdirSync(folder, { recursive: true });
   writeFileSync(join(folder, "package.json"), JSON.stringify({ name: "household-plugin-claude-code", version: "0.2.0", type: "module", engines: { household: ">=0.23.0 <0.24.0" }, household: { id: "claude-code", label: "Mine", description: "Mine.", entry: { daemon: "./daemon.ts" }, grants: [] } }));
   writeFileSync(join(folder, "daemon.ts"), "export const activate = () => undefined;\n");
   f.read((store) => store.plugins.put({ id: "claude-code", version: "0.2.0", digest: digestPluginFolder(folder), grants: [], override: false, addedAt: 5 }));
   daemon = await f.start();
-  try { expect((await claudeView(f)).inherited).toContain("still installed but not replacing Household's own Claude Code"); } finally { await daemon.stop(); }
+  try {
+    const view = await claudeView(f);
+    expect(view.state).toBe("active");
+    expect(view.inherited).toContain("That local copy is still installed");
+  } finally { await daemon.stop(); }
 }, 60_000);
 
-test("a record of these notes that doesn't fit never stops a start: read as noting nothing new, written again", async () => {
+test("a record of these notes that doesn't fit never stops a start: read as noting nothing new (the section read as it says), written again", async () => {
   for (const [seen, notes] of [["null", "null"], ["[1,2", "{\"claude-code\": 3}"], ["{\"ids\": 5}", "{\"claude-code\": {\"local\": \"elsewhere\"}}"]] as const) {
-    const f = await v0231("removed", { enabled: false, settings: { theme: "blue" } });
+    const f = await v0231("removed", { enabled: false });
     f.read((store) => { store.set(BUNDLED_SEEN_KEY, seen); store.set(INHERITED_KEY, notes); });
     const daemon = await f.start();
     try {
-      const view = await claudeView(f);
-      // Nothing new noted from a record it can't read: off as the section says, nothing claimed of its provenance.
-      expect({ seen, state: view.state, inherited: view.inherited }).toEqual({ seen, state: "disabled", inherited: undefined });
+      expect({ seen, ...stateOf(await claudeView(f)) }).toEqual({ seen, state: "disabled", inherited: undefined });
       expect(() => JSON.parse(f.read((store) => store.get(BUNDLED_SEEN_KEY))!)).not.toThrow();
     } finally {
       await daemon.stop();
     }
   }
-  // And the class itself, over a store whose reads throw.
+  // And the class itself, over a store whose reads and writes throw.
   const broken = { get: () => { throw new Error("locked"); }, set: () => { throw new Error("locked"); }, delete: () => {} };
   const sections = new InheritedSections(broken);
   expect(() => sections.note([{ id: "claude-code", since: "0.24.0" }], { "claude-code": { enabled: false } }, { installed: [], removed: [] })).not.toThrow();
-  expect(sections.of("claude-code", "Claude Code", { "claude-code": { enabled: false } })).toEqual({ ignoreSettings: false });
+  expect(sections.of("claude-code", "Claude Code", { "claude-code": { enabled: false } })).toEqual({ ignoreEnabled: false, ignoreSettings: false });
   expect(() => sections.settle("claude-code")).not.toThrow();
 }, 60_000);

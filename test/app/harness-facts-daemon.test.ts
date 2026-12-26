@@ -33,7 +33,6 @@ for (const variant of ["off", "failed"] as const) {
     const f = await householdFixture();
     expect(f.agents.has("claude-code-tmux")).toBe(false);
     f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?code=true&state=fixture" : "READY");
-    if (variant === "off") await f.config.setPlugin("claude-code", { enabled: false });
     const contexts = new Map<string, string | undefined>();
     const prepare = f.runtime.prepareImage.bind(f.runtime);
     Object.assign(f.runtime, { prepareImage: async (tag: string, context?: string) => { contexts.set(tag, context); return prepare(tag); } });
@@ -43,6 +42,8 @@ for (const variant of ["off", "failed"] as const) {
     f.agents.get = (name: string) => { asked.push(name); return get(name); };
     const daemon = await f.start({ plugins: { bundled: variant === "off" ? bundledPlugins() : claudeFailing() } });
     try {
+      // Off by the owner (a section from before this release would not apply to it: test/app/plugin-inherited.test.ts).
+      if (variant === "off") expect((await f.api("POST", "/api/plugins/claude-code/disable", {}))!.status).toBe(200);
       const plugin = ((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string }[] }).plugins.find((each) => each.id === "claude-code")!;
       expect(plugin.state).toBe(variant === "off" ? "disabled" : "failed");
       asked.length = 0;

@@ -250,8 +250,8 @@ export interface PluginView {
   /** Words its section in household.yaml holds that Household does not read (`sectionWarning`): it works on. */
   warning?: string;
   /**
-   * A bundled plugin kept off by a section an older Household left for a local plugin of its id: why, and the way out
-   * (app/plugin-inherited.ts). It stays off until the owner turns it on or off.
+   * A bundled plugin whose section an older Household left for a local plugin of its id: that it no longer applies, is
+   * kept for that Household, and how to turn this one off (app/plugin-inherited.ts).
    */
   inherited?: string;
   /** A local plugin that replaces a bundled one of its id. */
@@ -358,7 +358,7 @@ interface Entry {
   sectionProblem?: true;
   /** Words its section holds that Household does not read (`sectionWarning`): said, the plugin working on. */
   sectionWarning?: string;
-  /** Off by a section an older Household left for a local plugin of its id (`PluginView.inherited`). */
+  /** Its section an older Household left for a local plugin of its id (`PluginView.inherited`). */
   inherited?: string;
   /** Its connector operations' parameters as JSON Schema, by kind and operation, made as `describe`'s copy was. */
   connectorSchemas?: Map<string, Map<string, unknown>>;
@@ -566,7 +566,8 @@ export interface PluginHostDeps {
   compiled?: boolean;
   /**
    * What an older Household left in bundled plugin `id`'s section (`sections`) for a local plugin of its id
-   * (app/plugin-inherited.ts): why it is off, and whether its settings are that plugin's (not read). None: nothing.
+   * (app/plugin-inherited.ts): a notice, and which parts (its `enabled`, its settings) are that plugin's, not read.
+   * None: nothing.
    */
   inherited?: { of(id: string, label: string, sections: Readonly<Record<string, unknown>> | undefined): InheritedNow };
   legacy?: Readonly<Record<string, LegacyGrant>>;
@@ -1619,14 +1620,16 @@ export class PluginHost {
   private wants(entry: Entry, sections: Readonly<Record<string, unknown>> | undefined): { on: boolean; settings?: unknown; problem?: string } {
     const raw = sections && Object.hasOwn(sections, entry.id) ? sections[entry.id] : undefined;
     this.noteSection(entry, sectionWarning(raw));
-    const legacy: InheritedNow = entry.source === "bundled" ? this.deps.inherited?.of(entry.id, entry.label, sections) ?? { ignoreSettings: false } : { ignoreSettings: false };
+    const none: InheritedNow = { ignoreEnabled: false, ignoreSettings: false };
+    const legacy: InheritedNow = entry.source === "bundled" ? this.deps.inherited?.of(entry.id, entry.label, sections) ?? none : none;
     if (legacy.words !== undefined && legacy.words !== entry.inherited) this.deps.log.warn(`plugin ${entry.label}: ${legacy.words}`);
     if (legacy.words === undefined) delete entry.inherited;
     else entry.inherited = legacy.words;
     try {
       const section = pluginSection(raw);
-      // Settings an older Household's local plugin of its id left: kept in the file, never read for this one.
-      return { on: section.enabled ?? entry.manifest?.defaultEnabled ?? false, ...(section.settings === undefined || legacy.ignoreSettings ? {} : { settings: section.settings }) };
+      // What of it an older Household's local plugin of its id left (its `enabled`, its settings): kept in the file, not read.
+      const on = legacy.ignoreEnabled ? entry.manifest?.defaultEnabled ?? false : section.enabled ?? entry.manifest?.defaultEnabled ?? false;
+      return { on, ...(section.settings === undefined || legacy.ignoreSettings ? {} : { settings: section.settings }) };
     } catch (error) {
       return { on: false, problem: (error as Error).message };
     }

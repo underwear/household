@@ -93,12 +93,13 @@ their settings.
   before keeps them as they were configured, with nothing to change: the same keys and sign-ins, models, modes,
   settings, homes and sessions, and what Claude Code is started with in them is the same. A bot's VM may still be made
   anew at the update, as at any update that changes its image or what is mounted in it (this one mounts the built-in
-  skills from a new place): its home and its Docker disk are kept across that. If an older Household's
-  household.yaml turned off a local plugin that had the id `claude-code`, Claude Code stays off, and status, `house
-  doctor` and **Settings → Plugins** say why until you turn it on or off yourself; that plugin's settings stay in the
-  file for the older Household and are not read. While such a local copy is still installed, Claude Code can't be
-  turned on (the older Household would then run that copy after you went back to it): remove it first with
-  `house plugin remove claude-code`. Its
+  skills from a new place): its home and its Docker disk are kept across that. A `plugins.claude-code`
+  section an older Household wrote was a local plugin's of that id (Claude Code ran whatever it said), so it no longer
+  applies: Claude Code is on, the section stays in the file as it was (settings included) for the older Household, and
+  status, `house doctor` and **Settings → Plugins** say so, with how to turn Claude Code off. Once you turn it on or off
+  yourself, or edit that section, it is yours again. While such a local copy is still installed, Claude Code can't be
+  turned on again once off (the older Household would then run that copy after you went back to it): remove it first
+  with `house plugin remove claude-code`. Its
   bots' keys go only to Anthropic's hosts (`api.anthropic.com`, and `mcp-proxy.anthropic.com` for the account's
   claude.ai connectors). Turned off, its bots, their sideworkers and scout runs stop and are kept (see
   [Turning a plugin off](#turning-a-plugin-off)); your Claude keys and sign-ins stay listed, and you can still sign in,

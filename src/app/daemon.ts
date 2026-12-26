@@ -373,7 +373,7 @@ interface Pausing {
  * paused, its agents unavailable (`needs: "workspace"`) and nothing of it opened, until its config is fixed.
  */
 /** A plugin as status and doctor name it: not working, with why; or one holding ports. */
-export interface PluginStatus { id: string; label: string; state: string; reason?: string; ports?: number[]; breaker?: true; /** Words its section holds that Household does not read: it works on. */ warning?: string; /** Kept off by a section an older Household left for a local plugin of its id: why, and the way out. */ inherited?: string }
+export interface PluginStatus { id: string; label: string; state: string; reason?: string; ports?: number[]; breaker?: true; /** Words its section holds that Household does not read: it works on. */ warning?: string; /** Its section is an older Household's local plugin's, no longer applying: said, with how to turn it off. */ inherited?: string }
 
 export interface HeldWorkspace {
   house: string;
@@ -1363,8 +1363,8 @@ export async function startDaemon(deps: DaemonDeps) {
   const plugins = new PluginHost({
     stateDir: paths.stateDir, version: VERSION, bundled: deps.plugins?.bundled ?? bundledPlugins(), legacy: deps.plugins?.legacy ?? LEGACY_GRANTS,
     ...(deps.plugins?.compiled === undefined ? {} : { compiled: deps.plugins.compiled }),
-    // What an older Household left in a bundled plugin's section for a local plugin of its id: said, never turned on,
-    // its old settings kept and not read.
+    // What an older Household left in a bundled plugin's section for a local plugin of its id: no longer applies, kept
+    // in the file as it is, said.
     inherited,
     records: pluginRecords,
     log: { info: (line) => events.info(line), warn: (line) => events.warn(line), error: (line) => events.error(line), infoAsync: (line) => events.infoAsync(line), errorAsync: (line) => events.errorAsync(line) },

@@ -441,8 +441,9 @@ when the bot's settings no longer turn them on (`withdrawnKeyUse`, from the same
 widening waits for a working harness. The grant's words name those hosts apart, with the setting that turns them on.
 A bundled plugin whose id an older Household left to local plugins declares the
 release it shipped in (`BundledPlugin.since`); `InheritedSections` (`app/plugin-inherited.ts`) notes what that
-Household left in its section (an `enabled: false`, settings), keeps it off and says why, never reads those settings,
-and reconciles the note with the section at every read. Turning it on is refused while a local copy of its id is
+Household left in its section (its `enabled`, its settings): it no longer applies (the plugin runs as its default says,
+the settings unread), stays in the file as it was, and is said, until the owner turns the plugin on or off or edits the
+section (reconciled at every read). Turning it on is refused while a local copy of its id is
 still installed (`PluginHost.shadowedBy`): the shared `enabled: true` would run that copy after a rollback. The plugin host checks both (`core/harness-contract.ts`:
 every wire target in the manifest; each key-env value a placeholder holding `household`, or a fixed literal under a name
 that reads as no key or token, short ASCII and shaped like no key, marker, token, address or host, at least one
