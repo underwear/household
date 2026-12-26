@@ -53,15 +53,20 @@ import {
  *   Zero plugins                            "Zero plugins: …" (as v1: plugins-gate-rows.ts "zero plugins …")
  *   Draining (the connectors')              "Draining: a Slack refresh …", "Draining: an approved Slack change cut off …"
  *                                           (the host's: plugins-gate-p4-messengers.test.ts "Draining: …")
- *   Narrowing (M3)                          "Narrowing (M3): a Google read …", "Narrowing (M3): a workspace removed …"
+ *   Narrowing (M3)                          "Narrowing (M3): a Google read …", "Narrowing (M3): a workspace removed …";
+ *                                           a deletion revokes the bot before the frame forgets it (daemon.ts, the
+ *                                           deletions' "their access first"), so its read is cut off by either
  *   Connect flows                           "Connect flows: …" (Ledger, below)
  *   Pins: update rows                       "Pins: update rows, through a local override of Google: …";
  *                                           plugins-gate-p4-pins.test.ts "Carry-over: …"
  *   Determinism heuristic                   "Determinism heuristic: …"
  *   Execute harness                         connector-execute.test.ts (every bundled write, in a real plugin host and
  *                                           core's frame)
- *   Lifecycle states (M9)                   plugins-gate-p4-pins.test.ts "Lifecycle: …"; approvals-gate.test.ts (cards
- *                                           closed at the start once their messenger is active)
+ *   Lifecycle states (M9)                   plugins-gate-p4-pins.test.ts "Lifecycle: …" (turned off while deciding,
+ *                                           activation failing, the breaker across starts, off in the config);
+ *                                           approvals.test.ts "deferred at the start's adopt …" (they expire at their
+ *                                           time); approvals-gate.test.ts (cards closed at the start once their
+ *                                           messenger is active)
  *   Lock keys                               "Lock keys: …"
  *   Policy, binding, result cap             "Policy, binding, result cap: …"
  *   Redaction over uptime                   "Redaction over uptime: …" (the fake clock's: plugin-secrets-p4.test.ts)
@@ -639,7 +644,7 @@ test("N1: every writer guarded: every binding made in this version (each kind's 
   // A plugin writing its legacy list with a bot's name: refused, nothing written.
   const before = rawListOf(g.f, "google");
   const ctx = g.contexts.get("google")!.at(-1)!;
-  expect(() => ctx.kv!.set("house.connectors.google.v1", JSON.stringify(listOf(g.f, "google").map((entry) => ({ ...entry, pets: [A] }))))).toThrow();
+  expect(() => ctx.kv!.set("house.connectors.google.v1", JSON.stringify(listOf(g.f, "google").map((entry) => ({ ...entry, pets: [A] }))))).toThrow("plugin Google tried to store a connection's bots or access; those are Household's");
   expect(rawListOf(g.f, "google")).toBe(before);
   await daemon.stop();
 }, 90_000);
@@ -899,6 +904,8 @@ test("Narrowing (M3): a Google read under way is cut off, its request cancelled,
   await g.f.reload();
   await waitFor(() => g.f.gateway.policy.tokens.some((entry) => entry.pet === A), GATE_WAIT);
 
+  // A deletion always takes the bot's access away first (unplaced and revoked, before anything of it is deleted), so
+  // its call is cut off by that, and by the connector frame forgetting it after: either alone cuts it off.
   read = await googleReadUnderWay(g, FIXTURE_CONNECTION);
   expect((await g.f.api("DELETE", `/api/houses/${FIXTURE.house}/pets/${A}?files=keep`))!.status).toBe(200);
   await cutOff(read, "deleted");
@@ -1020,6 +1027,7 @@ test("Policy, binding, result cap: read only refuses a change before anything is
   expect(g.providers.microsoft.calls.some((call) => call.method === "POST" && call.url === "https://graph.microsoft.com/v1.0/me/todo/lists")).toBe(true);
   // Not bound: B on To Do, A on Slack.
   expect((await g.request(B, "microsoft", MICROSOFT_CONNECTION, "todo.lists.list")).text).toContain("unavailable");
+  expect((await g.request(A, "slack", SLACK_CONNECTION, "search.messages", { query: "hi" })).text).toContain("unavailable");
   // Ask me first (Google's): a change waits for the owner.
   void g.request(A, "google", FIXTURE_CONNECTION, "gmail.messages.send", { to: ["ann@example.org"], text: "hi" }, "policy-wait");
   await waitFor(() => g.f.read((store) => store.approvals.list().some((each) => each.provider === "connector:google" && each.state === "pending")), GATE_WAIT);
@@ -1110,7 +1118,7 @@ test("Release build: the compiled binary loads Household's bundled Google, Slack
   const ids = ["google", "slack-connector", "microsoft"];
   const pluginFiles = Object.fromEntries(ids.map((id) => [id, bundledFiles(id)]));
   const argv = releaseBuildArgv({ target: "bun", googleSecret: "", outfile: binary, entry: "test/fixtures/plugin-release/connectors.ts", pluginFiles });
-  const built = Bun.spawnSync(argv, { cwd: REPO, env: { ...process.env, ...RELEASE_BUILD_ENV }, stdout: "pipe", stderr: "pipe" });
+  const built = Bun.spawnSync(argv, { cwd: REPO, env: { ...process.env, ...RELEASE_BUILD_ENV }, stdout: "pipe", stderr: "pipe", timeout: 120_000 });
   expect({ code: built.exitCode, stderr: built.exitCode === 0 ? "" : built.stderr.toString() }).toEqual({ code: 0, stderr: "" });
   // Local copies, as an owner adds them with --override: the same files, their manifests saying which Household they run on.
   const copy = (id: string) => {
