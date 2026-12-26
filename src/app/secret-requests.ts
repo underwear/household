@@ -44,8 +44,17 @@ export interface SecretRequestOptions {
   choose?(house: string, pet: string, card: OwnerCard<SecretDecision>, signal: AbortSignal): Promise<SecretDecision | undefined>;
   notify(house: string, pet: string, text: string): void;
   log(text: string): void;
-  /** The environment variable name prefixes the harnesses keep for themselves (`envProblem`): the config store's. */
-  reservedEnv: readonly string[];
+  /**
+   * The environment variable name prefixes the harnesses keep for themselves (`envProblem`): every installed harness's,
+   * on or off, read at each request (a getter), or a fixed list.
+   */
+  reservedEnv: readonly string[] | (() => readonly string[]);
+  /**
+   * Why a secret may not take variable `env` because of a harness, in plain words (one it sets itself, or one under a
+   * prefix it keeps), or undefined: asked before any card, so the bot is told and the owner is never asked for a secret
+   * the config would refuse at write.
+   */
+  variableProblem?(env: string): string | undefined;
   clock?: Clock;
   waitMs?: number;
 }
@@ -111,6 +120,15 @@ export class SecretRequests {
 
   constructor(private readonly options: SecretRequestOptions) { this.clock = options.clock ?? CLOCK; }
 
+  /** The reserved prefixes as they are now. */
+  private reserved(): readonly string[] { const given = this.options.reservedEnv; return typeof given === "function" ? given() : given; }
+
+  /** Refuses, in plain words, a variable a harness sets or keeps (before any card: the config would refuse it at write). */
+  private harnessVariable(env: unknown): void {
+    const problem = typeof env === "string" ? this.options.variableProblem?.(env) : undefined;
+    if (problem) throw new HouseholdError(`env ${problem}: choose another variable`);
+  }
+
   async request(house: string, pet: string, args: { name: unknown; env?: unknown; domains?: unknown; reason: unknown; header?: unknown; action?: unknown }) {
     if (!validName(args.name)) throw new HouseholdError("name must start with a–z and contain only a–z, 0–9 or hyphens, up to 31 characters");
     if (typeof args.reason !== "string" || !args.reason.trim() || args.reason.length > 600 || /[\p{Cc}\p{Cf}]/u.test(args.reason) || carriesAnyHouseholdTag(args.reason))
@@ -120,7 +138,8 @@ export class SecretRequests {
     if (args.header !== undefined && (typeof args.header !== "string" || !/^[a-z0-9-]{1,64}$/i.test(args.header))) throw new HouseholdError("header must be a header name: 1–64 letters, digits or hyphens");
     if (action !== "create") return this.change(house, pet, args, action as "update" | "delete");
     const header = typeof args.header === "string" ? args.header.toLowerCase() : DEFAULT_SECRET_HEADER;
-    if (typeof args.env !== "string" || envProblem(args.env, this.options.reservedEnv)) throw new HouseholdError("env must be a non-reserved uppercase environment variable name (A–Z, 0–9, _; up to 64 characters)");
+    this.harnessVariable(args.env);
+    if (typeof args.env !== "string" || envProblem(args.env, this.reserved())) throw new HouseholdError("env must be a non-reserved uppercase environment variable name (A–Z, 0–9, _; up to 64 characters)");
     if (!Array.isArray(args.domains) || args.domains.length < 1 || args.domains.length > 16 || args.domains.some(domain => typeof domain !== "string" || domain.length > 253 || "problem" in secretHost(domain))) throw new HouseholdError("domains must contain 1–16 exact hostnames, optionally with ports");
     const hosts = [...new Set(args.domains.map(domain => formatHosts([secretHost(domain) as { host: string; port: number }])[0]!))];
     const env = args.env;
@@ -178,7 +197,8 @@ export class SecretRequests {
     if (action === "delete" && [args.header, args.env, args.domains].some(v => v !== undefined)) throw new HouseholdError("delete only accepts name and reason");
     if (args.header !== undefined) fields.header = (args.header as string).toLowerCase();
     if (args.env !== undefined) {
-      if (typeof args.env !== "string" || envProblem(args.env, this.options.reservedEnv)) throw new HouseholdError("env must be a non-reserved uppercase environment variable name");
+      this.harnessVariable(args.env);
+      if (typeof args.env !== "string" || envProblem(args.env, this.reserved())) throw new HouseholdError("env must be a non-reserved uppercase environment variable name");
       fields.env = args.env;
       if (this.options.secrets(house).some(s => s.name !== existing.name && s.env === fields.env)) return { status: "refused", message: "That env is already used." };
     }
@@ -393,7 +413,15 @@ export class SecretRequests {
       await notice(`✅ Secret ${name} saved for ${hosts.join(", ")}.`);
       if (pet) this.notify(house, pet, `Secret ${name} is available. Use ${secretPlaceholder(name)} in the ${header} header. Domains: ${hosts.join(", ")}. Network access is separate: if a host is blocked, request network_request. It works now; Household does not restart you for it. $${env} is empty in this session and is set when your VM next starts for its own reasons: until then write the placeholder literally, or set it in the command that uses it (${env}=${secretPlaceholder(name)} <command>).`);
       this.options.log(`secret saved: ${house}${pet ? `/${pet}` : ""} ${name} hosts=${hosts.join(",")}`);
-    } catch {
+    } catch (error) {
+      // Refused at write (the config's own check, say): told as refused, with why (its words name no value).
+      if (error instanceof HouseholdError) {
+        const why = error.message.replace(/\s+/g, " ").trim().slice(0, 300);
+        await notice(`Secret ${name} was refused and not saved: ${why}`).catch(() => {});
+        if (pet) this.notify(house, pet, `Secret ${name} was refused and not saved: ${why}. No value is available.`);
+        this.options.log(`secret refused at write: ${house}${pet ? `/${pet}` : ""} ${name}`);
+        return;
+      }
       await notice("Could not confirm secret activation. Check the admin secrets page before retrying.").catch(() => {});
       if (pet) this.notify(house, pet, `Could not confirm activation of secret ${name}. Ask your owner to check the admin secrets page.`);
       this.options.log(`secret activation unconfirmed: ${house}${pet ? `/${pet}` : ""} ${name}`);

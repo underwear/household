@@ -2,7 +2,7 @@ import { normalizeCommand } from "./terminology";
 import { readFileSync } from "node:fs";
 import type { ApiAnswer, ApiCall } from "../app/daemon";
 import { formatLogLine, formatLogTime, LOG_KINDS, readLog, type LogFilter, type LogKind, type LogPage } from "../app/household-log";
-import { expectedMissesOf, knownAgents } from "../app/agents";
+import { expectedMissesOf, knownAgents, type HarnessMap } from "../app/agents";
 import { isPetLogSource, PET_LOG_SOURCES, type PetLogView } from "../app/pet-logs";
 import type { ChatWatchStartView, ChatWatchView, HouseView, KeyView, SecretView } from "../app/web-views";
 import { keptVmLine, outcomeLine, type KeptVm } from "../app/deletions";
@@ -380,7 +380,7 @@ async function memoryEntry(paths: Paths, house: string, pet: string, key: string
   }
 }
 
-async function showLog(paths: Paths, values: MoreValues): Promise<void> {
+async function showLog(paths: Paths, values: MoreValues, harnesses: () => Promise<HarnessMap>): Promise<void> {
   const kinds = values.kind?.split(",").map((kind) => (kind.trim() === "harness" ? "agent" : kind.trim())).filter(Boolean);
   if (kinds?.some((kind) => !LOG_KINDS.includes(kind as LogKind))) throw new UsageError(`--kind: ${LOG_KINDS.join(", ")}`);
   const filter: LogFilter = { house: values.house, pet: values.pet, kinds: kinds as LogKind[] | undefined, problems: values.problems, query: values.grep };
@@ -389,7 +389,7 @@ async function showLog(paths: Paths, values: MoreValues): Promise<void> {
     for (const line of page.lines) say(formatLogLine(line, !values.follow));
     return page.cursor;
   };
-  const expected = expectedMissesOf(knownAgents());
+  const expected = expectedMissesOf(await harnesses());
   const first = readLog(paths.eventLog, { limit: lineCount(values.lines, 50), filter, expected });
   if (first.searchedFrom) note(`searched back to ${formatLogTime(first.searchedFrom, true)}: older lines were not looked at`);
   const cursor = print(first);
@@ -465,10 +465,10 @@ async function channelChats(paths: Paths, house: string, chat: string | undefine
 }
 
 /** Runs one of these commands; false when `command` and `args` are none of them. */
-export async function runMore(paths: Paths, command: string | undefined, args: string[], values: MoreValues, secret: SecretReader = stdinSecret): Promise<boolean> {
+export async function runMore(paths: Paths, command: string | undefined, args: string[], values: MoreValues, secret: SecretReader = stdinSecret, harnesses: () => Promise<HarnessMap> = async () => knownAgents()): Promise<boolean> {
   ({ command, args } = normalizeCommand(command, args));
   const [a, b, c, d] = args;
-  if (command === "logs" && args.length === 0) return showLog(paths, values).then(() => true);
+  if (command === "logs" && args.length === 0) return showLog(paths, values, harnesses).then(() => true);
   if (command === "kept" && args.length === 0) {
     const kept = await api<KeptVm[]>(paths, "GET", "/api/kept-vms");
     if (kept.length === 0) say("no kept VMs");

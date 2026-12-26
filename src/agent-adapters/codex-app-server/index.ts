@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { keyProblemOf, type AgentAdapter, type Exec, type ExecMark, type KeyKindSpec, type SourceUse } from "../../core/agent";
+import { keyProblemOf, withEnvNames, type AgentAdapter, type Exec, type ExecMark, type KeyKindSpec, type SourceUse } from "../../core/agent";
 import { acceptsCodexModel, acceptsCodexReasoningEffort, codexFallbackModel } from "./models";
 import { createPlaceholderJwt, isPlaceholderJwt, SUBSCRIPTION_MARKER } from "./auth";
 import { answerFor, askOf } from "./dialogs";
@@ -38,7 +38,7 @@ async function control<T extends z.ZodType>(exec: Exec, action: string, schema: 
   return result.ok ? reply(result.output, schema) : undefined;
 }
 
-export const codexAppServer: AgentAdapter = {
+export const codexAppServer: AgentAdapter = withEnvNames<Omit<AgentAdapter, "envNames">>({
   name: "codex-app-server",
   label: "Codex",
   description: "OpenAI's agent. Runs on a ChatGPT subscription or an OpenAI API key.",
@@ -133,4 +133,4 @@ export const codexAppServer: AgentAdapter = {
     return { status: result?.status === "stopped" ? "stopped" : result?.status === "idle" ? "idle" : "failed" };
   },
   async dialogVisible(exec) { const state = await control(exec, "status", statusReply); return !state || state.failure !== undefined ? undefined : state.dialog === true; },
-};
+});

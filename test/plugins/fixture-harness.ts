@@ -58,8 +58,10 @@ export class EchoVm {
 
 /** What the fixture's driver does beyond the contract, as a test sets it (its environment, a throw in its code). */
 export interface EchoBehaviour {
-  /** Variables its `env` adds (a test's reserved or credential name, say). */
+  /** Variables its `env` adds in every context, the probe's at its activation too (a test's reserved or credential name, say). */
   extraEnv?: Record<string, string>;
+  /** Variables its `env` adds only at a launch (a context with instructions), never in the probe's at its activation. */
+  launchEnv?: Record<string, string>;
   /** Its `env` throws. */
   envThrows?: boolean;
   /** What its `translate` saw. */
@@ -90,7 +92,6 @@ export function echoDescribed(lib: PluginLib): DescribedHarness {
     description: "A test harness that answers what it is told.",
     setup: [{ provider: "echo", label: "Echo", description: "Your bots run Echo, on an Echo key.", keys: [{ id: "echo-key", label: "Echo key", description: "A key from Echo's console.", name: "echo", steps: ["Open [Echo's console](https://console.echo-fixture.net/keys) and make a key.", "Paste it here."], field: "Echo key", placeholder: "echo-k-…", prefix: "echo-k-", wrong: "That is not an Echo key: it starts with echo-k-." }] }],
     home: "/home/agent",
-    files: { skills: ".echo/skills", workspaceSkills: ".echo/skills", instructions: "ECHO.md", session: ".echo-session" },
     attach: ["echo", "attach"],
     terminalSnapshot: ["echo", "snapshot"],
     models: ["echo-1", "echo-2"],
@@ -103,14 +104,6 @@ export function echoDescribed(lib: PluginLib): DescribedHarness {
       { key: "connectors", label: "Account connectors", checkbox: true, petOnly: true, needsAccountConnectors: true, options: [{ id: "true", label: "Enabled" }, { id: "false", label: "Disabled" }], defaultLabel: "disabled" },
     ],
     keys: [{ provider: "echo", kind: "API key", match: { prefix: "echo-k-", minLength: 12 }, env: { ECHO_KEY_PLACEHOLDER: "echo-k-household-placeholder" }, wire: [{ target: "api.echo-fixture.net", header: "authorization", prefix: "Bearer " }] }],
-    // It runs on Household's Claude sign-ins too (a core source): the account in its placeholders, its connectors' host
-    // joined only for a bot that turns them on.
-    accepts: [{
-      source: "claude-signin", kind: "sign-in", withoutToken: "empty", accountConnectors: true,
-      env: (account: string) => ({ ECHO_ACCOUNT: account, ECHO_SIGNIN_PLACEHOLDER: `echo-household-signin-${account}` }),
-      wire: [{ target: "api.echo-fixture.net", header: "authorization", prefix: "Bearer " }],
-      connectorWire: [{ target: "connectors.echo-fixture.net", header: "authorization", prefix: "Bearer " }],
-    }],
     credentialHeaders: [{ target: "api.echo-fixture.net", headers: ["authorization", "x-api-key"] }, { target: "connectors.echo-fixture.net", headers: ["authorization"] }],
     expectedMisses: [{ status: 404, method: "GET", host: "api.echo-fixture.net", path: "/v1/settings" }],
     dialogWaitMs: 300_000,
@@ -134,6 +127,7 @@ export function echoDriver(behaviour: EchoBehaviour = {}): HarnessDriver {
         ...(context.settings?.voice ? { ECHO_VOICE: context.settings.voice } : {}),
         ...(context.home ? { HOME: context.home } : {}),
         ...behaviour.extraEnv,
+        ...(context.instructions ? behaviour.launchEnv : {}),
       };
     },
     async isReady(exec) {
@@ -209,15 +203,50 @@ export function echoPlugin(behaviour: EchoBehaviour = {}): HouseholdPlugin {
   };
 }
 
+/** Every variable the Echo driver sets (its manifest's `envNames`). */
+export const ECHO_ENV_NAMES = ["NODE_EXTRA_CA_CERTS", "HOUSEHOLD_EVENTS_URL", "HOUSEHOLD_MCP_URL", "HOUSEHOLD_INSTRUCTIONS", "HOUSEHOLD_MODEL", "ECHO_MODE", "ECHO_EFFORT", "ECHO_VOICE", "HOME"];
+
 /** The Echo plugin's manifest (package.json's value), bundled: id `echo`, its harness `echo-harness`. */
 export const ECHO_MANIFEST = {
   name: "household-plugin-echo", version: "1.0.0", type: "module", private: true,
   household: {
     id: "echo", label: "Echo", description: "Bots run Echo in their VMs.", defaultEnabled: true,
     entry: { daemon: "./daemon.ts" }, grants: ["harness"],
-    provides: { harnesses: [{ name: "echo-harness", providers: ["echo", "anthropic"], wire: ["api.echo-fixture.net", "connectors.echo-fixture.net"], image: { context: "./image" }, reservedEnv: ["ECHO_"] }] },
+    provides: { harnesses: [{
+      name: "echo-harness", providers: ["echo", "anthropic"], wire: ["api.echo-fixture.net", "connectors.echo-fixture.net"], image: { context: "./image" }, reservedEnv: ["ECHO_"],
+      envNames: ECHO_ENV_NAMES, files: { skills: ".echo/skills", workspaceSkills: ".echo/skills", instructions: "ECHO.md", session: ".echo-session" },
+    }] },
   },
 };
+
+/**
+ * Echo as the harness a credential source's sign-ins reach (`CredentialSource.harness`): plugin `claude-code`, its
+ * harness named `claude-code-tmux` (as the Claude Code plugin's is), running on Household's Claude sign-ins too, the
+ * account in its placeholders, its connectors' host joined only for a bot that turns them on. For a host whose core
+ * harnesses lack `claude-code-tmux` (P6.6's).
+ */
+export const SIGNIN_ECHO_MANIFEST = {
+  ...ECHO_MANIFEST, name: "household-plugin-claude-code",
+  household: { ...ECHO_MANIFEST.household, id: "claude-code", provides: { harnesses: [{ ...ECHO_MANIFEST.household.provides.harnesses[0]!, name: "claude-code-tmux" }] } },
+};
+export const signinEcho = (behaviour: EchoBehaviour = {}): EchoBehaviour => ({
+  ...behaviour,
+  describe: (described) => {
+    const signin: DescribedHarness = {
+      ...described, name: "claude-code-tmux",
+      accepts: [{
+        source: "claude-signin", kind: "sign-in", withoutToken: "empty", accountConnectors: true,
+        env: (account: string) => ({ ECHO_ACCOUNT: account, ECHO_SIGNIN_PLACEHOLDER: `echo-household-signin-${account}` }),
+        wire: [{ target: "api.echo-fixture.net", header: "authorization", prefix: "Bearer " }],
+        connectorWire: [{ target: "connectors.echo-fixture.net", header: "authorization", prefix: "Bearer " }],
+      }],
+    };
+    return behaviour.describe ? behaviour.describe(signin) : signin;
+  },
+  driver: (driver) => { const named = { ...driver, name: "claude-code-tmux" }; return behaviour.driver ? behaviour.driver(named) : named; },
+});
+/** That plugin as Household would ship it. */
+export const signinEchoBundled = (behaviour: EchoBehaviour = {}): BundledPlugin => echoBundled(signinEcho(behaviour), SIGNIN_ECHO_MANIFEST);
 
 /** The Echo plugin as Household ships its own: its manifest, its module, its folder (its image's context). */
 export function echoBundled(behaviour: EchoBehaviour = {}, manifest: unknown = ECHO_MANIFEST): BundledPlugin {

@@ -1,6 +1,6 @@
 import type { House, Household } from "../core/household";
 import type { AgentKey } from "../core/keys";
-import type { SigninInfo } from "../core/credential-source";
+import { namesSource, type CredentialSource, type SigninInfo } from "../core/credential-source";
 import type { Allowance } from "../core/allowance";
 import { sameEndpoint } from "../core/network-policy";
 import type { PetKeys } from "./gateway";
@@ -9,7 +9,7 @@ import { formatHosts, isSourceManaged, secretPlaceholder } from "../core/secrets
 import type { SourcedSecrets } from "./source-values";
 import { sourceMarker, type SecretSourceView } from "../core/secret-sources";
 import { shownName } from "../core/names";
-import { keyKind, subscriptionOf, type Agents, type PlacedPet } from "./agents";
+import { keyKind, knownCredentialSources, takenProviders, type HarnessMap, type PlacedPet } from "./agents";
 import { keyUse, sourceUseOf } from "../core/agent";
 import { keySecret, ownSecret, unfilledSecret } from "./gateway";
 import type { CredentialRule } from "../core/egress";
@@ -74,17 +74,20 @@ export function petKeys(placed: PlacedPet[], keys: AgentKey[], resolved: Readonl
 export type KeySignin = SigninInfo;
 
 /** The keys as the web UI and the API show them, with the pets that name each: never a value, only its description. */
-export function keyViews(agents: Agents, household: Household, allowances?: (key: string) => Allowance | undefined, signins?: (key: string) => KeySignin | undefined, times: CredentialTimesOf = noTimes): KeyView[] {
+export function keyViews(agents: HarnessMap, household: Household, allowances?: (key: string) => Allowance | undefined, signins?: (key: string) => KeySignin | undefined, times: CredentialTimesOf = noTimes, sources: readonly CredentialSource[] = knownCredentialSources()): KeyView[] {
   const users = new Map<string, string[]>();
   for (const house of household.houses) {
     for (const pet of house.pets) if (pet.key !== undefined) users.set(pet.key, [...(users.get(pet.key) ?? []), `${house.name}/${pet.name}`]);
   }
-  const taken = new Set([...agents.values()].flatMap((agent) => agent.providers));
+  // A provider some installed harness takes, on or off; a sign-in found in the sources' table by its marker, whatever
+  // harness runs (p6-design.md A.2.5): with its harness off, a sign-in key still shows its source and details.
+  const taken = new Set(takenProviders(agents));
+  const sourceOf = (key: AgentKey) => sources.find((source) => namesSource(source, key));
   return household.keys.map((key) => ({
     name: key.name,
     // A provider no harness takes: kept as written, its key of no use, and nothing of its value described.
     provider: taken.has(key.provider) ? key.provider : shownName(key.provider, "provider"),
-    kind: keyKind(agents, key) ?? null,
+    kind: keyKind(agents, key, sources) ?? null,
     credential: describeCredential(key.value, taken.has(key.provider) ? keyCredentialKind(key.value) : "opaque"),
     ...times(keyScope(key.name)),
     note: key.note ?? null,
@@ -93,8 +96,8 @@ export function keyViews(agents: Agents, household: Household, allowances?: (key
     allowOverage: key.allowOverage === true,
     allowance: allowances?.(key.name) ?? null,
     accountConnectors: keyUseOf(agents, key)?.accountConnectors === true,
-    signin: signinView(subscriptionOf(agents, key) ? signins?.(key.name) : undefined),
-    source: sourceOf(agents, key) ?? null,
+    signin: signinView(sourceOf(key) ? signins?.(key.name) : undefined),
+    source: sourceOf(key)?.id ?? null,
     ...(taken.has(key.provider) ? {} : { problem: UNKNOWN_PROVIDER_KEY }),
   }));
 }
@@ -104,14 +107,8 @@ function signinView(info: KeySignin | undefined): SigninView | null {
   return { email: info.email ?? null, orgName: info.orgName ?? null, subscriptionType: info.subscriptionType ?? null, expiresAt: info.expiresAt, endsAt: info.endsAt ?? null, renewedAt: info.renewedAt ?? null };
 }
 
-/** The credential source whose sign-in `key` is (a harness of its provider accepts its marker), if it is one. */
-function sourceOf(agents: Agents, key: AgentKey): string | undefined {
-  const found = subscriptionOf(agents, key);
-  return found && sourceUseOf(found.agent, key.value)?.source;
-}
-
 /** How the first agent of its provider that takes it runs on `key`. */
-function keyUseOf(agents: Agents, key: AgentKey) {
+function keyUseOf(agents: HarnessMap, key: AgentKey) {
   for (const agent of agents.values()) {
     if (!agent.providers.includes(key.provider)) continue;
     const use = keyUse(agent, key.provider, key.value);

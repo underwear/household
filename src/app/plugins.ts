@@ -13,7 +13,7 @@ import slackConnector from "../plugins/slack-connector/package.json" with { type
 import telegram from "../plugins/telegram/package.json" with { type: "json" };
 
 import { join } from "node:path";
-import { validateManifest } from "../core/plugin-manifest";
+import { validateManifest, type PluginManifest } from "../core/plugin-manifest";
 import { digestPluginFolder } from "../infra/plugin-sources";
 import { COMPILED, releaseShare } from "../infra/release";
 import type { InstalledHarness } from "./agents";
@@ -149,11 +149,14 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
  */
 export function bundledHarnesses(bundled: readonly BundledPlugin[] = bundledPlugins()): InstalledHarness[] {
   return bundled.flatMap((each) => {
-    const id = (each.manifest as { household?: { id?: unknown } } | undefined)?.household?.id;
-    const legacy = typeof id === "string" && Object.hasOwn(LEGACY_GRANTS, id) ? LEGACY_GRANTS[id] : undefined;
-    try {
-      const manifest = validateManifest(each.manifest, { version: VERSION, reservedIds: new Set(), bundled: true, ...legacyContext(legacy, true) });
-      return (manifest.provides.harnesses ?? []).map((harness) => ({ name: harness.name, plugin: manifest.id, pluginLabel: manifest.label, on: false, providers: harness.providers, reservedEnv: harness.reservedEnv ?? [] }));
-    } catch { return []; }
+    const manifest = bundledManifest(each);
+    return (manifest?.provides.harnesses ?? []).map((harness) => ({ name: harness.name, plugin: manifest!.id, pluginLabel: manifest!.label, on: false, providers: harness.providers, reservedEnv: harness.reservedEnv ?? [], envNames: harness.envNames, files: harness.files }));
   });
+}
+
+/** Bundled plugin `each`'s manifest, validated as the host validates it (with what it keeps from before); undefined when it fails. */
+export function bundledManifest(each: BundledPlugin): PluginManifest | undefined {
+  const id = (each.manifest as { household?: { id?: unknown } } | undefined)?.household?.id;
+  const legacy = typeof id === "string" && Object.hasOwn(LEGACY_GRANTS, id) ? LEGACY_GRANTS[id] : undefined;
+  try { return validateManifest(each.manifest, { version: VERSION, reservedIds: new Set(), bundled: true, ...legacyContext(legacy, true) }); } catch { return undefined; }
 }

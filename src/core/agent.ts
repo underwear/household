@@ -4,6 +4,7 @@ import type { DialogAnswer, DialogQuestion } from "./dialog";
 import type { Provider } from "./keys";
 import type { Endpoint } from "./network-policy";
 import type { ProviderSetup } from "./onboarding";
+import type { HarnessFiles } from "./plugin-manifest";
 
 /** Runs a command inside the pet's container. A command that hangs counts as failed (`ok: false`). */
 /**
@@ -329,6 +330,20 @@ export interface SubmissionWait {
   recoverIdle(probe: () => Promise<boolean>): Promise<void>;
 }
 
+/**
+ * What core knows of a harness without running its driver (p6-design.md A.2.2): its static half, the same for a
+ * built-in adapter and for what a plugin's harness describes plus its manifest. Daemonless code (the CLI's config check,
+ * key matching, setup, expected misses, attach) reads only this, so it can neither launch nor talk to a bot: the type
+ * says so. `envNames`: every variable its driver sets (a plugin's manifest's; a built-in's found once from its pure `env`).
+ */
+export type HarnessFacts = Pick<AgentAdapter,
+  "name" | "label" | "description" | "setup" | "home" | "skillsDirectory" | "workspaceSkillsDirectory"
+  | "workspaceInstructionsFile" | "instructionOverrides" | "formerInstructionsFiles" | "sessionFile"
+  | "attach" | "terminalSnapshot" | "models" | "defaultModel" | "acceptsModel" | "modelOptions"
+  | "acceptsReasoningEffort" | "judgeFailures" | "modes" | "settings" | "allowance" | "providers" | "keys" | "accepts"
+  | "keyProblem" | "reservedEnv" | "sameSubmission" | "expectedMisses" | "dialogWaitMs" | "isPlaceholder"
+  | "credentialHeaders"> & { readonly envNames: readonly string[] };
+
 export interface AgentAdapter {
   readonly name: string;
   /** What people call it: «Claude Code». */
@@ -370,10 +385,10 @@ export interface AgentAdapter {
   /** Agent-specific environment: CA trust, Household's URLs and instructions, the model (the key's placeholders are its kind's). */
   env(context: PetContext): Record<string, string>;
   /**
-   * The variables its `env` sets, as found once (a plugin's harness, as it was turned on); absent: core finds them by
-   * asking `env` (a built-in harness's is pure). What a workspace secret's variable is checked against.
+   * Every variable its `env` sets: a plugin's harness's manifest's (`provides.harnesses[].envNames`, its `env` held to
+   * it), a built-in's found once from its pure `env` (`withEnvNames`). What a workspace secret's variable is checked against.
    */
-  readonly envNames?: readonly string[];
+  readonly envNames: readonly string[];
   /** Picker seeds (also the strict allowed ids when acceptsModel is absent), and the default model. */
   readonly models: readonly string[];
   readonly defaultModel: string;
@@ -563,3 +578,36 @@ export const dialogLimit = (agent: Pick<AgentAdapter, "dialogWaitMs">): number |
 
 /** The harness of a bot whose config names none (the claude-code-tmux adapter's name). */
 export const DEFAULT_HARNESS = "claude-code-tmux";
+
+/** The contexts a harness's environment is asked with to find the variables it sets: every way a launch differs. */
+export function probeContexts(agent: Pick<AgentAdapter, "defaultModel" | "home" | "settings" | "modelOptions" | "modes">): PetContext[] {
+  const base: PetContext = { caCertPath: "/ca", eventsUrl: "http://relay/events", mcpUrl: "http://relay/mcp", instructions: "", model: agent.defaultModel };
+  const settings = (agent.settings ?? []).flatMap((setting) => setting.options.map((option) => ({ [setting.key]: option.id })));
+  const efforts = agent.modelOptions?.(agent.defaultModel).supportedReasoningEfforts?.map(({ reasoningEffort }) => reasoningEffort) ?? [];
+  return [
+    base,
+    { ...base, scout: true, home: agent.home, workspace: "/work" },
+    { ...base, home: `${agent.home}/sideworker`, workspace: "/work/repo" },
+    ...settings.map((each) => ({ ...base, settings: each })),
+    ...(agent.modes?.options ?? []).map((option) => ({ ...base, mode: option.id })),
+    ...efforts.map((reasoningEffort) => ({ ...base, reasoningEffort })),
+  ];
+}
+
+/**
+ * A built-in adapter with the variables its `env` sets (`AgentAdapter.envNames`), found once by asking its `env` (pure)
+ * in every probe context: what daemonless code knows of them without its driver.
+ */
+export function withEnvNames<A extends Omit<AgentAdapter, "envNames">>(agent: A): A & { readonly envNames: readonly string[] } {
+  const names = new Set<string>();
+  for (const context of probeContexts(agent)) {
+    try { for (const name of Object.keys(agent.env(context))) names.add(name); } catch { /* one context it can't make: the others say */ }
+  }
+  return { ...agent, envNames: [...names] };
+}
+
+/** Where a harness keeps its files in the guest: what skill and instruction links are made and retired for. */
+export type HarnessLayout = Pick<HarnessFacts, "name" | "skillsDirectory" | "workspaceSkillsDirectory" | "workspaceInstructionsFile" | "formerInstructionsFiles">;
+
+/** Harness `name`'s layout from its manifest's `files`. */
+export const layoutOfFiles = (name: string, files: HarnessFiles): HarnessLayout => ({ name, ...(files.skills === undefined ? {} : { skillsDirectory: files.skills }), ...(files.workspaceSkills === undefined ? {} : { workspaceSkillsDirectory: files.workspaceSkills }), ...(files.instructions === undefined ? {} : { workspaceInstructionsFile: files.instructions }), ...(files.formerInstructions === undefined ? {} : { formerInstructionsFiles: files.formerInstructions }) });

@@ -7,6 +7,7 @@ import { OWNER_REQUEST_KINDS, PLUGIN_GRANTS, REGISTRY_GRANTS, type GrantNames, t
 import { settingZod } from "./plugin-settings";
 import { GUEST_SKILLS_MAX, pluginSkillNameProblem } from "./skill-rules";
 import { CORE_TAGS } from "./tags";
+import { coreVariable, credentialOrEndpointName, HARNESS_ENV_NAME } from "./harness-env";
 
 /*
  * A plugin's manifest (`package.json` with a `household` field, p3-design.md §2), validated as untrusted input: a local
@@ -167,6 +168,9 @@ export const HARNESSES_MAX = 4;
 export const HARNESS_WIRE_MAX = 16;
 const IMAGE_SHARED_MAX = 8;
 const RESERVED_ENV_MAX = 8;
+/** The most variables a harness's driver may set (`provides.harnesses[].envNames`), and paths in one of its `files` lists. */
+export const HARNESS_ENV_NAMES_MAX = 64;
+const HARNESS_FILES_LIST_MAX = 8;
 /** A prefix of environment variable names a harness keeps for itself (`ANTHROPIC_`): upper case, ending in `_`. */
 const RESERVED_ENV_PREFIX = /^[A-Z][A-Z0-9]{1,30}(?:_[A-Z0-9]+)*_$/;
 /** Prefixes that are Household's already, or every TLS setting's: no harness keeps them (core/secrets.ts reserves them anyway). */
@@ -180,7 +184,27 @@ const harnessSchema = z.strictObject({
   // A folder of the plugin's (`context`, with the files its daemon shares, `shared`), or an image by its digest (`ref`).
   image: z.strictObject({ context: z.string().max(200).optional(), shared: z.array(z.string().max(200)).max(IMAGE_SHARED_MAX, `at most ${IMAGE_SHARED_MAX} shared files`).optional(), ref: z.string().max(400).optional() }).optional(),
   reservedEnv: z.array(z.string().max(40)).max(RESERVED_ENV_MAX).optional(),
+  // Every variable its driver's `env()` may set, and where it keeps its files in the guest (p6-design.md A.2.1): read
+  // with the plugin on or off, by what runs no code of it.
+  envNames: z.array(z.string().max(64)).max(HARNESS_ENV_NAMES_MAX, `at most ${HARNESS_ENV_NAMES_MAX} variables`).optional(),
+  files: z.strictObject({
+    skills: z.string().max(200).optional(), workspaceSkills: z.string().max(200).optional(), instructions: z.string().max(200).optional(), session: z.string().max(200).optional(),
+    instructionOverrides: z.array(z.string().max(200)).max(HARNESS_FILES_LIST_MAX, `at most ${HARNESS_FILES_LIST_MAX} paths`).optional(),
+    formerInstructions: z.array(z.string().max(200)).max(HARNESS_FILES_LIST_MAX, `at most ${HARNESS_FILES_LIST_MAX} paths`).optional(),
+  }).optional(),
 });
+/**
+ * Where a harness keeps its files in the guest (`provides.harnesses[].files`): user skills relative to its home, project
+ * skills and instructions relative to its working directory (`~/work`), its resume pointer relative to its home.
+ */
+export interface HarnessFiles {
+  skills?: string;
+  workspaceSkills?: string;
+  instructions?: string;
+  instructionOverrides?: string[];
+  formerInstructions?: string[];
+  session?: string;
+}
 /** A harness its manifest provides (`provides.harnesses`), checked and canonical. */
 export interface ManifestHarness {
   name: string;
@@ -190,6 +214,9 @@ export interface ManifestHarness {
   /** None: a local plugin in place of a bundled one, on that one's image. */
   image?: { context: string; shared?: string[] } | { ref: string };
   reservedEnv?: string[];
+  /** Every variable its driver sets (its `env()` is held to it, at activation and at every launch). */
+  envNames: string[];
+  files: HarnessFiles;
 }
 /** The grants no harness plugin may have (p6-design.md §2.1): it talks to its provider only from inside the VM, through the gateway. */
 export const HARNESS_REFUSED_GRANTS: readonly PluginGrant[] = ["bot-tools", "connector", "messenger", "outbound", "listen"];
@@ -393,8 +420,45 @@ function harnessesOf(list: readonly z.infer<typeof harnessSchema>[], context: Ma
       if (!RESERVED_ENV_PREFIX.test(prefix) || prefix.length < 4) throw new ManifestError(`${at}.reservedEnv: ${JSON.stringify(prefix.slice(0, 40))} is not a prefix of variable names (upper-case letters, digits and _, ending in _, at least 4 characters)`);
       if (CORE_ENV_PREFIXES.some((core) => prefix.startsWith(core) || core.startsWith(prefix))) throw new ManifestError(`${at}.reservedEnv: ${prefix} is Household's own`);
     }
-    return { name: harness.name, providers: [...harness.providers], wire, ...(image ? { image: "context" in image ? { context: image.context, ...(image.shared ? { shared: [...image.shared] } : {}) } : image } : {}), ...(harness.reservedEnv ? { reservedEnv: [...new Set(harness.reservedEnv)] } : {}) };
+    const envNames = [...new Set(harness.envNames ?? [])];
+    for (const name of envNames) {
+      if (!HARNESS_ENV_NAME.test(name)) throw new ManifestError(`${at}.envNames: ${JSON.stringify(name.slice(0, 64))} is not a variable's name (letters, digits and _, not starting with a digit)`);
+      if (coreVariable(name)) throw new ManifestError(`${at}.envNames: ${name} is one Household sets itself (or one that steers its bots' traffic)`);
+      if (credentialOrEndpointName(name)) throw new ManifestError(`${at}.envNames: ${name} reads as a key, a token or where requests go, which a harness never sets`);
+    }
+    return { name: harness.name, providers: [...harness.providers], wire, ...(image ? { image: "context" in image ? { context: image.context, ...(image.shared ? { shared: [...image.shared] } : {}) } : image } : {}), ...(harness.reservedEnv ? { reservedEnv: [...new Set(harness.reservedEnv)] } : {}), envNames, files: harnessFilesOf(harness.files ?? {}, `${at}.files`) };
   });
+}
+
+/** A path in the guest as a harness names one: relative, and staying inside (no `.`, `..` or empty part). */
+const GUEST_PATH = /^[A-Za-z0-9._@-][A-Za-z0-9._@/-]*$/;
+const guestPath = (path: string) => path.length > 0 && path.length <= 200 && GUEST_PATH.test(path) && !path.split("/").some((part) => part === ".." || part === "." || part === "");
+
+/**
+ * A harness's `files`, checked (p6-design.md A.2.1): each a relative path that stays inside, lists of at most 8. Guest
+ * skills setup moves aside what is at a skills path and links it to the workspace's shared skills, in every bot of every
+ * harness, so no skills path is the home itself, under the working directory (`work`) or under Household's own folder
+ * (`.household`).
+ */
+function harnessFilesOf(files: NonNullable<z.infer<typeof harnessSchema>["files"]>, at: string): HarnessFiles {
+  for (const key of ["skills", "workspaceSkills", "instructions", "session"] as const) {
+    const path = files[key];
+    if (path === undefined) continue;
+    if (!guestPath(path)) throw new ManifestError(`${at}.${key} is a relative path that stays inside (no ., .. or empty part)`);
+    const first = path.split("/")[0];
+    if (key === "skills" && first === "work") throw new ManifestError(`${at}.skills is under work, the working directory: a user skills folder is in the home, beside it`);
+    if ((key === "skills" || key === "workspaceSkills") && first === ".household") throw new ManifestError(`${at}.${key} is under .household, Household's own folder`);
+  }
+  for (const key of ["instructionOverrides", "formerInstructions"] as const) {
+    if (files[key] !== undefined && !files[key].every(guestPath)) throw new ManifestError(`${at}.${key} is a list of relative paths that stay inside (no ., .. or empty part)`);
+  }
+  return {
+    ...(files.skills === undefined ? {} : { skills: files.skills }), ...(files.workspaceSkills === undefined ? {} : { workspaceSkills: files.workspaceSkills }),
+    ...(files.instructions === undefined ? {} : { instructions: files.instructions }),
+    ...(files.instructionOverrides === undefined ? {} : { instructionOverrides: [...files.instructionOverrides] }),
+    ...(files.formerInstructions === undefined ? {} : { formerInstructions: [...files.formerInstructions] }),
+    ...(files.session === undefined ? {} : { session: files.session }),
+  };
 }
 
 /** `provides` as parsed, without its harnesses (they are kept as `harnessesOf` made them canonical). */
@@ -626,13 +690,23 @@ function guestOf(given: z.infer<typeof householdSchema>["guest"], grants: readon
   return { skills };
 }
 
+/** Where a harness keeps its files in its bots, as the owner is shown it (`files`): one phrase per path. */
+export const harnessFilesWords = (files: HarnessFiles): string[] => [
+  ...(files.skills === undefined ? [] : [`user skills in ~/${files.skills}`]),
+  ...(files.workspaceSkills === undefined ? [] : [`project skills in ~/work/${files.workspaceSkills}`]),
+  ...(files.instructions === undefined ? [] : [`instructions in ~/work/${files.instructions}`]),
+  ...(files.instructionOverrides ?? []).map((path) => `a file that would hide its instructions in ~/work/${path}`),
+  ...(files.formerInstructions ?? []).map((path) => `an old instructions link it retires in ~/${path}`),
+  ...(files.session === undefined ? [] : [`its session in ~/${files.session}`]),
+];
+
 /** The image a harness runs from, as the owner is shown it: built from the plugin's folder (pinned by the release), or Household's own. */
 export const harnessImageWords = (harness: Pick<ManifestHarness, "name" | "image">): string =>
   !harness.image ? `household-agent-${harness.name} (the one Household ships)` : "ref" in harness.image ? harness.image.ref : `household-agent-${harness.name}`;
 
 /** What a manifest names that its grants' words show (`grantWords`). */
 export const grantNamesOf = (manifest: Pick<PluginManifest, "outbound" | "provides" | "connect" | "guest" | "ownerRequests">): GrantNames => ({
-  harnesses: (manifest.provides.harnesses ?? []).map((harness) => ({ name: harness.name, image: harnessImageWords(harness), wire: harness.wire })),
+  harnesses: (manifest.provides.harnesses ?? []).map((harness) => ({ name: harness.name, image: harnessImageWords(harness), wire: harness.wire, envNames: harness.envNames, files: harnessFilesWords(harness.files) })),
   outbound: (manifest.outbound ?? []).map(formatOutboundEntry),
   connectors: manifest.provides.connectors ?? [],
   sourceHosts: [...new Set((manifest.provides.credentialSources ?? []).flatMap((source) => source.hosts))],

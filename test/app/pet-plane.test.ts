@@ -10,7 +10,7 @@ import { existsSync, readlinkSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import type { HomeVolume } from "../../src/core/names";
 
-const agent: AgentAdapter = {
+const agent: AgentAdapter = { envNames: [],
   name: "fake-agent",
   label: "Fake agent",
   imageContext: "/adapters/fake",

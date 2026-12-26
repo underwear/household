@@ -1,5 +1,4 @@
-import { keyProblemOf, sendRecord, type AgentAdapter, type AgentModel, type CallRecord, type Exec, type SourceUse, type SubscriptionMarker } from "../core/agent";
-import { probeContexts } from "./agents";
+import { keyProblemOf, probeContexts, sendRecord, type AgentAdapter, type AgentModel, type CallRecord, type Exec, type HarnessFacts, type SourceUse, type SubscriptionMarker } from "../core/agent";
 import { HouseholdError } from "../core/errors";
 import { allowanceOf, choiceDecided, dialogOf, eventsOf, harnessKeys, type DeclaredKeyEnv, harnessTarget, interruptCut, interruptDecided, interruptOf, modelsOf, readyOf, screenChoiceOf, screenDialogOf, sendCut, sendDecided, sendResultOf } from "../core/harness-contract";
 import { CORE_LAUNCH_NAMES, envSnapshot, harnessEnvProblem } from "../core/harness-env";
@@ -126,14 +125,66 @@ function quietly<T>(fn: () => T, fallback: T): T {
 }
 
 /**
- * The agent adapter of plugin harness `described` (checked against `manifest`), its driver `driver`. `imageContext`:
- * the build context of its image (the plugin's `image.context`, or the bundled one's for an override). `marker`: the
- * marker of a credential source Household has, by id (a source use names its source; core resolves its marker).
- * `keyEnv`: what its key env declares, as its describe check found it.
+ * What core knows of plugin harness `described` (checked against `manifest`) without its driver (p6-design.md A.2.2):
+ * its static half, the one maker for the daemon's composed adapter (`composeHarness`) and for daemonless code
+ * (`describedHarnesses`), so both judge from the same code. Its files and the variables its driver sets are its
+ * manifest's. `marker`: the marker of a credential source Household has, by id (a source use names its source; core
+ * resolves its marker). `keyEnv`: what its key env declares, as its describe check found it. What it described that
+ * judges a bot's settings and throws is counted (`judgeFailures`: placement keeps that bot as it is) and is no; any
+ * other function of it that throws gives core's default.
  */
-export function composeHarness(described: DescribedHarness, driver: HarnessDriver, manifest: ManifestHarness, run: HarnessRun, imageContext: string, marker: (source: string) => SubscriptionMarker | undefined, keyEnv: DeclaredKeyEnv): AgentAdapter {
+export function harnessFacts(described: DescribedHarness, manifest: ManifestHarness, marker: (source: string) => SubscriptionMarker | undefined, keyEnv: DeclaredKeyEnv): HarnessFacts {
   const declared = harnessKeys(described, keyEnv);
   const accepts: SourceUse[] = declared.accepts.flatMap((use) => { const found = marker(use.source); return found ? [{ ...use, marker: found }] : []; });
+  // What it described, judging a bot's settings: a throw is counted (placement keeps that bot as it is) and is no.
+  let judgeFailures = 0;
+  const judging = <T>(fn: () => T, fallback: T): T => { try { return fn(); } catch { judgeFailures++; return fallback; } };
+  const files = manifest.files;
+  return {
+    name: described.name,
+    label: described.label,
+    ...(described.description === undefined ? {} : { description: described.description }),
+    ...(described.setup === undefined ? {} : { setup: described.setup }),
+    home: described.home,
+    ...(files.skills === undefined ? {} : { skillsDirectory: files.skills }),
+    ...(files.workspaceSkills === undefined ? {} : { workspaceSkillsDirectory: files.workspaceSkills }),
+    ...(files.instructions === undefined ? {} : { workspaceInstructionsFile: files.instructions }),
+    ...(files.instructionOverrides === undefined ? {} : { instructionOverrides: files.instructionOverrides }),
+    ...(files.formerInstructions === undefined ? {} : { formerInstructionsFiles: files.formerInstructions }),
+    ...(files.session === undefined ? {} : { sessionFile: files.session }),
+    ...(described.attach === undefined ? {} : { attach: [...described.attach] }),
+    ...(described.terminalSnapshot === undefined ? {} : { terminalSnapshot: described.terminalSnapshot }),
+    models: described.models,
+    defaultModel: described.defaultModel,
+    acceptsModel: (id: string) => described.models.includes(id) || judging(() => described.acceptsModel?.(id) === true, false),
+    ...(described.modelOptions ? { modelOptions: (model: string) => quietly(() => modelsOf([described.modelOptions!(model)], () => true)?.[0], undefined) ?? { id: model, label: model } } : {}),
+    ...(described.acceptsReasoningEffort ? { acceptsReasoningEffort: (model: string, effort: string) => judging(() => described.acceptsReasoningEffort!(model, effort) === true, false) } : {}),
+    judgeFailures: () => judgeFailures,
+    ...(described.modes === undefined ? {} : { modes: described.modes }),
+    ...(described.settings === undefined ? {} : { settings: described.settings }),
+    ...(described.allowance ? { allowance: { target: harnessTarget(described.allowance.target), read: (headers: Headers) => quietly(() => allowanceOf(described.allowance!.read(Object.fromEntries(headers.entries()))), undefined) } } : {}),
+    providers: manifest.providers,
+    keys: declared.keys,
+    ...(accepts.length ? { accepts } : {}),
+    // Core's words, from what it declares (its kinds' `help` checked at describe): never a value.
+    keyProblem: keyProblemOf({ label: described.label, keys: declared.keys }, accepts.map((use) => ({ source: use.source, label: use.marker.label }))),
+    reservedEnv: manifest.reservedEnv ?? [],
+    ...(described.sameSubmission ? { sameSubmission: (typed: string, accepted: string) => quietly(() => described.sameSubmission!(typed, accepted) === true, false) } : {}),
+    ...(described.expectedMisses === undefined ? {} : { expectedMisses: described.expectedMisses.map((miss) => ({ ...miss })) }),
+    ...(described.dialogWaitMs === undefined ? {} : { dialogWaitMs: described.dialogWaitMs }),
+    credentialHeaders: declared.credentialHeaders,
+    envNames: [...manifest.envNames],
+  };
+}
+
+/**
+ * The agent adapter of plugin harness `described` (checked against `manifest`), its driver `driver`: its facts
+ * (`harnessFacts`) and the driver half. `imageContext`: the build context of its image (the plugin's `image.context`,
+ * or the bundled one's for an override). Its driver's `env` must set only what its manifest lists (`envNames`): asked
+ * in every probe context now, a name outside fails the activation; at every launch, one outside is refused.
+ */
+export function composeHarness(described: DescribedHarness, driver: HarnessDriver, manifest: ManifestHarness, run: HarnessRun, imageContext: string, marker: (source: string) => SubscriptionMarker | undefined, keyEnv: DeclaredKeyEnv): AgentAdapter {
+  const facts = harnessFacts(described, manifest, marker, keyEnv);
   const call = <T>(what: string, fn: () => T): T => run.run(what, fn);
   const bounds = { ...DRIVER_BOUNDS, ...run.bounds };
   // The calls under way, each told once as the activation ends (one registration for them all: nothing kept per call).
@@ -155,48 +206,13 @@ export function composeHarness(described: DescribedHarness, driver: HarnessDrive
   const answer = async <T>(fn: () => Promise<unknown>, shape: (value: unknown) => T): Promise<T | undefined> => {
     try { return shape(await fn()); } catch { return undefined; }
   };
-  // What it described, judging a bot's settings: a throw is counted (placement keeps that bot as it is) and is no.
-  let judgeFailures = 0;
-  const judging = <T>(fn: () => T, fallback: T): T => { try { return fn(); } catch { judgeFailures++; return fallback; } };
-  const acceptsModel = (id: string) => described.models.includes(id) || judging(() => described.acceptsModel?.(id) === true, false);
-  const rules = { coreNames: CORE_LAUNCH_NAMES, keyNames: declared.keyNames };
-  const files = described.files;
+  const acceptsModel = facts.acceptsModel!;
+  const rules = { coreNames: CORE_LAUNCH_NAMES, keyNames: new Set(keyEnv.names), declared: new Set(manifest.envNames) };
   const adapter: AgentAdapter = {
-    name: described.name,
-    label: described.label,
+    ...facts,
     generation: run.generation,
-    ...(described.description === undefined ? {} : { description: described.description }),
-    ...(described.setup === undefined ? {} : { setup: described.setup }),
     imageContext,
-    home: described.home,
-    ...(files.skills === undefined ? {} : { skillsDirectory: files.skills }),
-    ...(files.workspaceSkills === undefined ? {} : { workspaceSkillsDirectory: files.workspaceSkills }),
-    ...(files.instructions === undefined ? {} : { workspaceInstructionsFile: files.instructions }),
-    ...(files.instructionOverrides === undefined ? {} : { instructionOverrides: files.instructionOverrides }),
-    ...(files.formerInstructions === undefined ? {} : { formerInstructionsFiles: files.formerInstructions }),
-    ...(files.session === undefined ? {} : { sessionFile: files.session }),
-    ...(described.attach === undefined ? {} : { attach: [...described.attach] }),
-    ...(described.terminalSnapshot === undefined ? {} : { terminalSnapshot: described.terminalSnapshot }),
-    models: described.models,
-    defaultModel: described.defaultModel,
-    acceptsModel,
-    ...(described.modelOptions ? { modelOptions: (model: string) => quietly(() => modelsOf([described.modelOptions!(model)], () => true)?.[0], undefined) ?? { id: model, label: model } } : {}),
-    ...(described.acceptsReasoningEffort ? { acceptsReasoningEffort: (model: string, effort: string) => judging(() => described.acceptsReasoningEffort!(model, effort) === true, false) } : {}),
-    judgeFailures: () => judgeFailures,
-    ...(described.modes === undefined ? {} : { modes: described.modes }),
-    ...(described.settings === undefined ? {} : { settings: described.settings }),
-    ...(described.allowance ? { allowance: { target: harnessTarget(described.allowance.target), read: (headers: Headers) => quietly(() => allowanceOf(described.allowance!.read(Object.fromEntries(headers.entries()))), undefined) } } : {}),
-    providers: manifest.providers,
-    keys: declared.keys,
-    ...(accepts.length ? { accepts } : {}),
-    // Core's words, from what it declares (its kinds' `help` checked at describe): never a value.
-    keyProblem: keyProblemOf({ label: described.label, keys: declared.keys }, accepts.map((use) => ({ source: use.source, label: use.marker.label }))),
-    reservedEnv: manifest.reservedEnv ?? [],
-    ...(described.sameSubmission ? { sameSubmission: (typed: string, accepted: string) => quietly(() => described.sameSubmission!(typed, accepted) === true, false) } : {}),
-    ...(described.expectedMisses === undefined ? {} : { expectedMisses: described.expectedMisses.map((miss) => ({ ...miss })) }),
-    ...(described.dialogWaitMs === undefined ? {} : { dialogWaitMs: described.dialogWaitMs }),
-    credentialHeaders: declared.credentialHeaders,
-    env(context) {
+  env(context) {
       let given: unknown;
       try { given = call("its env", () => driver.env(context)); }
       catch (error) {
@@ -246,11 +262,14 @@ export function composeHarness(described: DescribedHarness, driver: HarnessDrive
       return models;
     } } : {}),
   };
-  // The variables it sets, found once now (asked with every way a launch differs, its own checks aside): what a
-  // workspace secret's variable is checked against, without asking its code again at each edit.
-  const envNames = new Set<string>();
+  // What its driver sets, asked now with every way a launch differs (its own checks aside): a name its manifest doesn't
+  // list is a fixed property of its code, like a describe problem, and fails its activation (p6-design.md A.2.4).
+  const listed = new Set(manifest.envNames);
   for (const context of probeContexts(adapter)) {
-    try { for (const name of Object.keys(envSnapshot(call("its env", () => driver.env(context))) ?? {})) envNames.add(name); } catch { /* that context it can't make: the others say */ }
+    let names: string[];
+    try { names = Object.keys(envSnapshot(call("its env", () => driver.env(context))) ?? {}); } catch { continue; /* that context it can't make: the launch says */ }
+    const unlisted = names.find((name) => !listed.has(name));
+    if (unlisted) throw new HouseholdError(`its harness ${described.name}: its env sets ${unlisted}, which its manifest doesn't list (provides.harnesses[].envNames)`);
   }
-  return { ...adapter, envNames: [...envNames] };
+  return adapter;
 }

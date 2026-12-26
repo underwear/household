@@ -3,6 +3,8 @@ import type { BackupData } from "./backup-data";
 import type { AgentKey, Provider } from "./keys";
 import type { Endpoint } from "./network-policy";
 import type { SigninSetup } from "./onboarding";
+import { absolutePath } from "./harness-contract";
+import { coreVariable, credentialOrEndpointName, HARNESS_ENV_NAME } from "./harness-env";
 
 /*
  * Credential sources: where the value behind a harness's sign-in keys comes from. Such a key's value is a marker
@@ -160,7 +162,10 @@ export interface LiveCredentialSource {
 export interface CredentialSource {
   /** Its name, and its records' (`<id>.reminded.v1.<key>`): never changes. */
   readonly id: string;
-  /** The harness whose keys it keeps. */
+  /**
+   * The harness whose keys it keeps: its keepers are found by it (`keepersOf`), and until P6.2 keeps sign-ins by source,
+   * only that harness may declare a use of it. It chooses no image (`utility` does) and no list (core lists every source).
+   */
   readonly harness: string;
   /** Its keys' marker: the one its harness's use of it names (`SourceUse.marker`). */
   readonly marker: SubscriptionMarker;
@@ -172,6 +177,12 @@ export interface CredentialSource {
   readonly folder: string;
   /** What a sign-in VM of its harness may reach (tunnelled, never intercepted); absent: it boots none. */
   readonly vmHosts?: readonly Endpoint[];
+  /**
+   * The VM a sign-in or renewal boots (p6-design.md A.3, D21): the bundled, locked image of harness `image`, whatever
+   * that harness's plugin's state; its user's `home`; `env` beside core's (core's `HOME`, proxy variables and
+   * `HOUSEHOLD_UTILITY` come after it). Checked before any boots (`utilityProblem`).
+   */
+  readonly utility?: SourceUtility;
   /**
    * How a new sign-in is made (its started `mint`'s kind), read without starting it: `code`, a link out and a code
    * typed back; `device`, a code entered at a link. Absent: no sign-in is made through it.
@@ -192,6 +203,34 @@ export interface CredentialSource {
    */
   readonly backup: BackupData;
   start(deps: CredentialSourceDeps): LiveCredentialSource;
+}
+
+/** The VM a credential source's sign-ins and renewals boot (`CredentialSource.utility`). */
+export interface SourceUtility {
+  /** The harness whose image it boots (`household-agent-<image>`): a bundled plugin's from its manifest, or core's. */
+  readonly image: string;
+  /** Its user's home in the guest: an absolute path. */
+  readonly home: string;
+  /** What it is told beside core's: names that are no proxy, none of core's, none reading as a key or an endpoint. */
+  readonly env: Readonly<Record<string, string>>;
+}
+
+/**
+ * Why a source's `utility` may not boot, or undefined (p6-design.md A.3): its home an absolute path; each of its `env`'s
+ * names a variable's, none Household sets itself or that steers traffic (a proxy), none reading as a key, a token or
+ * where requests go; each value printable text. Never a value in the words.
+ */
+export function utilityProblem(utility: SourceUtility): string | undefined {
+  if (!absolutePath(utility.home)) return "its sign-in VM's home is an absolute path in the guest, without ..";
+  const entries = Object.entries(utility.env);
+  if (entries.length > 16) return "its sign-in VM's env names at most 16 variables";
+  for (const [name, value] of entries) {
+    if (!HARNESS_ENV_NAME.test(name)) return "its sign-in VM's env names a variable whose name is none";
+    if (coreVariable(name)) return `its sign-in VM's env names ${name}, which Household sets itself (or which steers its traffic)`;
+    if (credentialOrEndpointName(name)) return `its sign-in VM's env names ${name}, which reads as a key, a token or where requests go`;
+    if (typeof value !== "string" || value.length > 4096 || /[\0-\x1f\x7f]/.test(value)) return `its sign-in VM's env's ${name} is not printable text of at most 4096 characters`;
+  }
+  return undefined;
 }
 
 /** Whether `key` names one of `source`'s sign-ins: a key of its provider whose value is its marker. */
