@@ -6,6 +6,8 @@ import type { SecretView } from "../../src/app/web-views";
 import type { SourceSummary } from "../../src/core/secret-sources";
 import { scoutVmSecret } from "../../src/core/secrets";
 import { keyParts } from "../../src/plugins/github-app/jwt.ts";
+import { TABLE } from "../../src/plugins/github-app/store.ts";
+import { Database } from "bun:sqlite";
 import { waitFor } from "../helpers";
 import { APP_ID, appKey, GitHubFake, githubAppBundled, INSTALLATION } from "../plugins/github-app-kit";
 import { FIXTURE, householdFixture } from "./household-fixture";
@@ -104,6 +106,9 @@ test("the daemon: the GitHub App off by default, then a secret from one of its i
     expect(file("secret.work.gh")).toBeUndefined();
     expect(rules().filter((rule) => rule.match === "household-secret-gh").every((rule) => rule.managed === true)).toBe(true);
     expect(((await call("GET", `${at}/secrets`)).body as SecretView[]).find((each) => each.name === "gh")!.source!.unavailable).toBe("not available: no plugin installed provides github-app");
+    // Its data kept, unread: the account and its key still in its table.
+    const db = new Database(f.paths.database, { readonly: true });
+    try { expect(db.query<{ n: number }, []>(`SELECT count(*) AS n FROM ${TABLE}`).get()!.n).toBe(1); } finally { db.close(); }
   } finally { await without.stop(); }
   // The gate: the key (whole, each line, its body on one line), every JWT and every token GitHub gave are in no API
   // answer, no line Household wrote, and not in its event log.
