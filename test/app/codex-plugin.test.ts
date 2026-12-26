@@ -11,11 +11,13 @@ import { legacyContext } from "../../src/app/plugin-host";
 import { VERSION } from "../../src/app/version";
 import { MCP_SERVER as CORE_MCP_SERVER } from "../../src/core/instructions";
 import { SOURCE_MARKER } from "../../src/core/secrets";
-import type { Exec, PluginContext } from "../../src/plugin-api";
+import type { Exec, HarnessDriver, PluginContext } from "../../src/plugin-api";
 import { SUBSCRIPTION_MARKER } from "../../src/agent-adapters/codex-app-server/auth";
 import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
 import { CLAUDE_CODE } from "../../src/plugins/claude-code/daemon";
-import { activate, CODEX, createPlaceholderJwt, describe, MODEL_LIMITS, PLACEHOLDER_SUFFIX } from "../../src/plugins/codex/daemon";
+import { activate, CODEX, codexDriver, createPlaceholderJwt, describe, MODEL_LIMITS, PLACEHOLDER_SUFFIX } from "../../src/plugins/codex/daemon";
+import { connectorEnv } from "../../src/core/agent";
+import { composeHarness } from "../../src/app/plugin-harnesses";
 import { AgentModels } from "../../src/app/agent-models";
 import { knownCredentialSources, placePets } from "../../src/app/agents";
 import { knownChannelKinds } from "../../src/app/kinds";
@@ -23,7 +25,7 @@ import { ConfigStore } from "../../src/infra/config-store";
 import { tempDir } from "../helpers";
 import { DIALOG_LIMITS, MCP_SERVER } from "../../src/plugins/codex/household";
 import { waitFor } from "../helpers";
-import { CODEX_MANIFEST, codexAppServer, codexBundled } from "../plugins/codex-kit";
+import { CODEX_MANIFEST, codexAppServer, codexBundled, codexRun } from "../plugins/codex-kit";
 import { fixtureDatabase, FIXTURE, householdFixture } from "./household-fixture";
 import { INHERITED_OFF_KEY } from "../../src/app/plugin-inherited";
 import type { PluginView } from "../../src/app/plugin-host";
@@ -43,10 +45,12 @@ test("the plugin's copies of Household's MCP server name and dialog limits equal
   expect(CODEX_MANIFEST).toMatchObject({
     name: "codex-app-server", providers: ["openai"], wire: ["chatgpt.com", "api.openai.com"], image: { context: "./image", shared: ["models.ts", "modes.ts"] }, reservedEnv: ["OPENAI_", "CODEX_"],
     // Its ChatGPT apps reach no host of their own (they go to chatgpt.com, its sign-in's wire): the setting alone is declared.
-    accountConnectors: { setting: "chatgptApps", hosts: [] },
+    accountConnectors: { setting: "chatgptApps", hosts: [], env: "HOUSEHOLD_CODEX_APPS" },
     files: { skills: ".agents/skills", workspaceSkills: ".agents/skills", instructions: "AGENTS.md", instructionOverrides: ["AGENTS.override.md"], formerInstructions: [".codex/AGENTS.md"], session: ".household-codex-thread" },
   });
-  expect(CODEX_MANIFEST.envNames).toHaveLength(11);
+  // Its driver sets 10; whether its ChatGPT apps are on (HOUSEHOLD_CODEX_APPS) is Household's to set.
+  expect(CODEX_MANIFEST.envNames).toHaveLength(10);
+  expect(CODEX_MANIFEST.envNames).not.toContain("HOUSEHOLD_CODEX_APPS");
   // Its key kind: the login's fixed literal beside the placeholder (A.1), and its help in core's words of the problem.
   expect(CODEX.keys).toMatchObject([{ provider: "openai", kind: "API key", match: { prefix: "sk-", minLength: 11 }, env: { HOUSEHOLD_CODEX_AUTH: "apiKey", HOUSEHOLD_CODEX_TOKEN: "sk-household-codex-placeholder-not-a-real-key" }, help: "an OpenAI API key" }]);
   expect(codexAppServer.keyProblem).toBe("not a key Codex runs on: ChatGPT subscription (sign in through Household: `house key signin codex-chatgpt <name>`, or Sign in on the admin's Keys page) or API key (sk-…, an OpenAI API key)");
@@ -258,3 +262,41 @@ test("a catalog none of whose models core can read is refused, so the picker kee
   answer = [model({ id: "not a model" })];
   expect(await service.list("codex-app-server", "one")).toMatchObject({ source: "cache", models: [{ id: "gpt-6-astra", label: "Astra" }] });
 });
+
+test("ChatGPT apps: core sets HOUSEHOLD_CODEX_APPS from the declared setting, the key and the role; a driver that sets it is refused", () => {
+  const signin = { accountConnectors: true }, api = {};
+  expect(connectorEnv(codexAppServer, { chatgptApps: "true" }, signin, false)).toEqual({ HOUSEHOLD_CODEX_APPS: "true" });
+  expect(connectorEnv(codexAppServer, { chatgptApps: "true" }, signin, true)).toEqual({ HOUSEHOLD_CODEX_APPS: "false" });
+  expect(connectorEnv(codexAppServer, { chatgptApps: "false" }, signin, false)).toEqual({ HOUSEHOLD_CODEX_APPS: "false" });
+  expect(connectorEnv(codexAppServer, undefined, signin, false)).toEqual({ HOUSEHOLD_CODEX_APPS: "false" });
+  // An API key brings no account's apps: off whatever the setting says.
+  expect(connectorEnv(codexAppServer, { chatgptApps: "true" }, api, false)).toEqual({ HOUSEHOLD_CODEX_APPS: "false" });
+  expect(connectorEnv({}, { chatgptApps: "true" }, signin, false)).toEqual({});
+  // A driver (a replacement's, say) that sets it anyway: its activation fails, as for any variable its manifest doesn't list.
+  const base = codexDriver(z);
+  const setsApps: HarnessDriver = { ...base, env: (context) => ({ ...base.env(context), HOUSEHOLD_CODEX_APPS: "true" }) };
+  const sources = knownCredentialSources();
+  expect(() => composeHarness(CODEX, setsApps, CODEX_MANIFEST, codexRun(), undefined, (id) => sources.find((source) => source.id === id)?.marker, declaredKeyEnv())).toThrow("HOUSEHOLD_CODEX_APPS");
+  // Its declaration, at the manifest's validation: a name of its own, never one its driver sets.
+  const raw = codexBundled().manifest as { household: { provides: { harnesses: Record<string, unknown>[] } } };
+  const harness = raw.household.provides.harnesses[0]!;
+  const withConnectors = (accountConnectors: unknown, envNames = harness.envNames) => validateManifest({ ...raw, household: { ...raw.household, provides: { harnesses: [{ ...harness, accountConnectors, envNames }] } } }, { version: VERSION, reservedIds: new Set(), bundled: true, ...legacyContext(LEGACY_GRANTS.codex, true) });
+  expect(() => withConnectors({ setting: "chatgptApps", hosts: [], env: "HOUSEHOLD_CODEX_APPS" }, [...(harness.envNames as string[]), "HOUSEHOLD_CODEX_APPS"])).toThrow("accountConnectors.env is among its envNames: whether the account's connectors are on is Household's to say, never its driver's");
+  expect(() => withConnectors({ setting: "chatgptApps", hosts: [], env: "APPS_ON" })).toThrow("accountConnectors.env starts with none of its reservedEnv prefixes nor HOUSEHOLD_");
+  expect(() => withConnectors({ setting: "chatgptApps", hosts: [], env: "HOUSEHOLD_APPS_TOKEN" })).toThrow("accountConnectors.env is a variable's name, none of Household's own, reading as no key, token or address");
+  expect(() => withConnectors({ setting: "chatgptApps", hosts: [], env: "HTTPS_PROXY" })).toThrow("accountConnectors.env is a variable's name");
+});
+
+test("a Codex bot on an API key with its apps setting on, and a scout of a signed-in one, get HOUSEHOLD_CODEX_APPS false from core", async () => {
+  const f = await householdFixture();
+  await f.config.addKey("openai", { provider: "openai", value: "sk-proj-fixture-0123456789" });
+  await f.config.addPet(FIXTURE.house, "coder", { title: "Coder", agent: "codex-app-server", key: "openai", settings: { chatgptApps: "true" } });
+  f.runtime.output = () => JSON.stringify({ ready: true, busy: false, dialog: false });
+  const daemon = await f.start();
+  try {
+    await waitFor(() => f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "coder"), 10_000);
+    expect(f.runtime.specs.find((spec) => spec.labels?.["household.pet"] === "coder")!.env!.HOUSEHOLD_CODEX_APPS).toBe("false");
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);

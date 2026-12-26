@@ -417,7 +417,7 @@ export interface AgentAdapter {
    * value goes (`placedKeyUse`). Absent (a built-in's): its setting with `needsAccountConnectors`, and its source uses'
    * `connectorWire`, as before.
    */
-  readonly accountConnectors?: { readonly setting: string; readonly hosts: readonly Endpoint[] };
+  readonly accountConnectors?: { readonly setting: string; readonly hosts: readonly Endpoint[]; readonly env?: string };
   /** How its provider reports a subscription's allowance; absent: it cannot be metered (nothing is refused). */
   readonly allowance?: AllowanceReader;
   /** The providers whose keys it runs on (a pet of it runs on one key of one of them). */
@@ -544,6 +544,17 @@ export function placedKeyUse(use: KeyUse, agent: Pick<AgentAdapter, "settings" |
   const on = !scout && settings?.[declared.setting] === "true";
   const wire = [...rest.wire.filter((each) => !connector(each.target)), ...(on ? (connectorWire ?? []).filter((each) => connector(each.target)) : [])];
   return { ...rest, wire };
+}
+
+/**
+ * The variable a harness declares for its account connectors (`accountConnectors.env`), as core sets it in a bot's
+ * environment: "true" only for a bot that turned the declared setting on, on a key whose account brings its connectors,
+ * and no scout; "false" otherwise. None when it declares none. Its driver never sets it.
+ */
+export function connectorEnv(agent: Pick<AgentAdapter, "accountConnectors">, settings: Record<string, string> | undefined, keyUse: Pick<KeyUse, "accountConnectors">, scout: boolean): Record<string, string> {
+  const declared = agent.accountConnectors;
+  if (!declared?.env) return {};
+  return { [declared.env]: !scout && keyUse.accountConnectors === true && settings?.[declared.setting] === "true" ? "true" : "false" };
 }
 
 export type SendResult =

@@ -505,7 +505,7 @@ test("Codex off, on, failed: a Claude bot's launch is unchanged (its skill links
 test("offline with Codex off: its bots opaque to the config check, its image still listed, a typed ChatGPT sign-in refused with no harness accepting it", async () => {
   const offline = await offlineSide(HARNESSES(), { codex: { enabled: false } });
   expect([...offline.keys()]).toEqual(["claude-code-tmux"]);
-  expect(offline.installed!().find((each) => each.plugin === "codex")).toMatchObject({ name: "codex-app-server", on: false, providers: ["openai"], envNames: expect.arrayContaining(["HOUSEHOLD_CODEX_APPS"]), files: { skills: ".agents/skills", session: ".household-codex-thread" } });
+  expect(offline.installed!().find((each) => each.plugin === "codex")).toMatchObject({ name: "codex-app-server", on: false, providers: ["openai"], envNames: expect.arrayContaining(["HOUSEHOLD_PERMISSION_MODE"]), files: { skills: ".agents/skills", session: ".household-codex-thread" } });
   const bot = pet({ agent: "codex-app-server", key: "openai", model: "nope model" });
   expect(agentOf(offline, bot, KEYS, "home")).toMatchObject({ needs: "plugin" });
   expect(agentCheck(offline)(household([bot]))).toEqual([]);

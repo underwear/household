@@ -453,9 +453,19 @@ and the hosts of its `wire` only they reach, Claude Code's `mcp-proxy.anthropic.
 the bundled one has them. The describe check holds describe to it (only that setting flags `needsAccountConnectors`;
 those hosts only in a source use's `connectorWire`), and core places by the manifest alone (`placedKeyUse`: a connector
 host joins a bot's wire, and so its network and credential rules, only when that setting is on and the bot is no scout;
-one found in an ordinary wire is stripped). Codex declares its ChatGPT apps setting with no hosts: they go to
-`chatgpt.com`, its sign-in's own wire, so the host can't tell their calls from its others and turning them on for a bot
-(never a scout) is its driver's `HOUSEHOLD_CODEX_APPS`, as before. The plugin host checks both (`core/harness-contract.ts`:
+one found in an ordinary wire is stripped). A harness may also declare the variable that tells its
+guest whether they are on (`accountConnectors.env`): core sets it (`connectorEnv`: "true" only for a bot that turned the
+setting on, on a key whose account brings its connectors, never a scout; "false" otherwise), and it is never among
+`envNames`, so a driver, a replacement's included, that sets it is refused. Codex declares its ChatGPT apps that way
+(`chatgptApps`, `HOUSEHOLD_CODEX_APPS`) with no hosts of their own: they go to `chatgpt.com`, its sign-in's own wire.
+
+Threat note (account apps on a shared host): the host can't tell a ChatGPT app's call from any other call to
+`chatgpt.com`, which carries the sign-in's token, so it can't block app traffic there. Core's flag decides what
+Household's Codex does, not what an untrusted guest can do: a bot or a scout on a ChatGPT sign-in that calls the apps'
+endpoints itself reaches them as that account, as on main. Household never turns them on for scouts, and the setting
+and docs say only that. Closing it needs routes the gateway can tell apart by path (a follow-up in the backlog).
+
+The plugin host checks both (`core/harness-contract.ts`:
 every wire target in the manifest; each key-env value a placeholder holding `household`, or a fixed literal under a name
 that reads as no key or token, short ASCII and shaped like no key, marker, token, address or host, at least one
 placeholder per kind and use, a source use's literal the same for every account; no key-env name that says where

@@ -185,7 +185,7 @@ export function harnessFacts(described: DescribedHarness, manifest: ManifestHarn
     ...(manifest.placeholders?.suffix === undefined ? {} : { isPlaceholder: placeholderOf(manifest.placeholders.suffix) }),
     credentialHeaders: declared.credentialHeaders,
     // Its account connectors are its manifest's (an override's equal the bundled one's): core places by them alone.
-    ...(manifest.accountConnectors ? { accountConnectors: { setting: manifest.accountConnectors.setting, hosts: manifest.accountConnectors.hosts.map(harnessTarget) } } : {}),
+    ...(manifest.accountConnectors ? { accountConnectors: { setting: manifest.accountConnectors.setting, hosts: manifest.accountConnectors.hosts.map(harnessTarget), ...(manifest.accountConnectors.env === undefined ? {} : { env: manifest.accountConnectors.env }) } } : {}),
     envNames: [...manifest.envNames],
   };
 }

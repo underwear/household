@@ -187,7 +187,7 @@ const harnessSchema = z.strictObject({
   // The account's connectors (a sign-in's claude.ai connectors, say): the setting by which an owner turns them on for a
   // bot, and the hosts of its `wire` only they reach. Core places a key's value there only for a bot that turned that
   // setting on, never for a scout, whatever its driver says.
-  accountConnectors: z.strictObject({ setting: z.string().max(40), hosts: z.array(z.string().max(300)).max(HARNESS_WIRE_MAX, `at most ${HARNESS_WIRE_MAX} hosts`) }).optional(),
+  accountConnectors: z.strictObject({ setting: z.string().max(40), hosts: z.array(z.string().max(300)).max(HARNESS_WIRE_MAX, `at most ${HARNESS_WIRE_MAX} hosts`), env: z.string().max(64).optional() }).optional(),
   // How a typed key is told to be one of its bots' placeholders, read with the plugin on or off: its key kinds' fixed
   // placeholders, and the fixed end of a placeholder its sign-ins make per account.
   placeholders: z.strictObject({ values: z.array(z.string().max(512)).max(16, "at most 16 placeholders").optional(), suffix: z.string().max(200).optional() }).optional(),
@@ -225,7 +225,15 @@ export interface ManifestHarness {
    * The account's connectors: the setting that turns them on for a bot, and the hosts of `wire` (canonical, sorted)
    * that only they reach. None: it has none, and no setting of it turns any on.
    */
-  accountConnectors?: { setting: string; hosts: string[] };
+  accountConnectors?: {
+    setting: string; hosts: string[];
+    /**
+     * The variable that tells its guest whether they are on: core's to set ("true" only for a bot that turned the setting
+     * on, on a key whose account brings its connectors, never a scout; else "false"), never its driver's (not among
+     * `envNames`, so a driver that sets it is refused).
+     */
+    env?: string;
+  };
   /**
    * How a typed key is told to be one of its bots' placeholders, with the plugin on or off (`typedKeyProblem`): `values`,
    * every fixed placeholder of its key kinds among them (each holding `household`); `suffix`, the fixed end of every
@@ -450,7 +458,13 @@ function harnessesOf(list: readonly z.infer<typeof harnessSchema>[], context: Ma
       }))].sort();
       const stray = canonical.find((host) => !wire.includes(host));
       if (stray) throw new ManifestError(`${at}.accountConnectors.hosts names ${stray}, which is not among its hosts (provides.harnesses[].wire)`);
-      accountConnectors = { setting, hosts: canonical };
+      const env = harness.accountConnectors.env;
+      if (env !== undefined) {
+        if (!HARNESS_ENV_NAME.test(env) || coreVariable(env) || credentialOrEndpointName(env)) throw new ManifestError(`${at}.accountConnectors.env is a variable's name, none of Household's own, reading as no key, token or address`);
+        if (!env.startsWith("HOUSEHOLD_") && !(harness.reservedEnv ?? []).some((prefix) => env.startsWith(prefix))) throw new ManifestError(`${at}.accountConnectors.env starts with none of its reservedEnv prefixes nor HOUSEHOLD_: a workspace secret could take that name`);
+        if ((harness.envNames ?? []).includes(env)) throw new ManifestError(`${at}.accountConnectors.env is among its envNames: whether the account's connectors are on is Household's to say, never its driver's`);
+      }
+      accountConnectors = { setting, hosts: canonical, ...(env === undefined ? {} : { env }) };
     }
     let placeholders: ManifestHarness["placeholders"];
     if (harness.placeholders) {

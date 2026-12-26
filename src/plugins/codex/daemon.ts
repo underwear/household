@@ -113,7 +113,7 @@ export const CODEX: DescribedHarness = {
   settings: [{
     key: "chatgptApps",
     label: "ChatGPT apps",
-    description: "The bot and its sideworkers use the apps connected in the ChatGPT account its key signed in to (Drive, GitHub…), as that account. Scouts never do.",
+    description: "The bot and its sideworkers use the apps connected in the ChatGPT account its key signed in to (Drive, GitHub…), as that account. Household never turns them on for scouts.",
     checkbox: true,
     petOnly: true,
     needsAccountConnectors: true,
@@ -146,8 +146,9 @@ export function codexDriver(z: PluginLib["z"]): HarnessDriver {
   const dialogs = codexDialogs(z);
   return {
     name: "codex-app-server",
-    env: ({ caCertPath, eventsUrl, mcpUrl, instructions, model, mode, reasoningEffort, settings, home, workspace, scout }) => ({
-      HOUSEHOLD_CODEX_APPS: !scout && settings?.chatgptApps === "true" ? "true" : "false",
+    // Whether its ChatGPT apps are on (HOUSEHOLD_CODEX_APPS) is Household's to set, never the driver's: its manifest's
+    // accountConnectors.env.
+    env: ({ caCertPath, eventsUrl, mcpUrl, instructions, model, mode, reasoningEffort, home, workspace }) => ({
       ...(home === undefined ? {} : { HOME: home }),
       ...(workspace === undefined ? {} : { HOUSEHOLD_WORKSPACE: workspace }), CODEX_CA_CERTIFICATE: caCertPath, NODE_EXTRA_CA_CERTS: caCertPath,
       HOUSEHOLD_EVENTS_URL: eventsUrl, HOUSEHOLD_MCP_URL: mcpUrl, HOUSEHOLD_INSTRUCTIONS: instructions, HOUSEHOLD_MODEL: model, ...(reasoningEffort === undefined ? {} : { HOUSEHOLD_REASONING_EFFORT: reasoningEffort }), HOUSEHOLD_PERMISSION_MODE: mode ?? CODEX_MODES.default }),

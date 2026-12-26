@@ -11,7 +11,7 @@ import { HouseSkills, GUEST_SKILLS, BUILTIN_SKILLS, GUEST_BUILTIN_SKILLS, PERSON
 import { harnessLayouts, knownAgents, withOwnLayout, type HarnessLayout } from "./agents";
 import { harnessImageName, type UtilityImage } from "./harness-images";
 import { createHash, randomBytes } from "node:crypto";
-import type { AgentAdapter, Exec } from "../core/agent";
+import { connectorEnv, type AgentAdapter, type Exec } from "../core/agent";
 import { Lapsed, type CommitGuard, type ContainerInfo, type ContainerRuntime, type ContainerSpec, type Mount, type PetRuntime } from "../infra/runtime";
 import type { PlacedPet } from "./agents";
 import { VOLUMES_ROOT, volumeTarget, type Volume } from "../core/volumes";
@@ -1240,6 +1240,8 @@ export class PetPlane {
       ...Object.fromEntries(secrets.map(({ env, placeholder }) => [env, placeholder])),
       // Where root's installs of per-user tools went (Playwright's browsers, rustup's toolchains).
       ...AGENT_TOOL_ENV,
+      // Whether the account's connectors are on, core's to say (its manifest's `accountConnectors.env`), never its driver's.
+      ...connectorEnv(agent, settings, keyUse, roleOf(placed) === "scout"),
       ...harnessEnv,
       ...keyUse.env,
       ...(skillsPath ? skillLinks(agent.skillsDirectory!, roleOf(placed) === "bot", withOwnLayout(this.layouts(), agent)) : {}),
