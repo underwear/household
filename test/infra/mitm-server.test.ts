@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { petCredentials } from "../../src/app/gateway";
 import type { SubjectRule } from "../../src/core/egress";
 import { ensureCertificates } from "../../src/infra/certificates";
-import { SIGNIN_ENDED, startInterceptor, TOKEN_UNAVAILABLE, WEBSOCKET_REFUSED, type Interceptor, type TokenOutlook } from "../../src/infra/mitm-server";
+import { SIGNIN_ENDED, SOURCE_UNAVAILABLE, SOURCE_VALUE_UNAVAILABLE, startInterceptor, TOKEN_UNAVAILABLE, WEBSOCKET_REFUSED, type Interceptor, type TokenOutlook } from "../../src/infra/mitm-server";
 import type { GatewayPolicy } from "../../src/infra/gateway-policy";
 import { startProxy, type ProxyLogEntry } from "../../src/infra/proxy-server";
 import { tempDir } from "../helpers";
@@ -19,6 +19,7 @@ const REAL = "REAL-SECRET-VALUE";
 const OTHER = "OTHER-PETS-KEY";
 const OWN = "ghp_REAL-OWN-SECRET";
 const PLACEHOLDER = "household-secret-github";
+const SOURCED = "household-secret-vault";
 const secrets: Record<string, string> = { "key.one": REAL, "key.two": OTHER, "secret.github": OWN };
 let policy: GatewayPolicy;
 /** Who the identity seam says is calling (in production: the pet's token). */
@@ -86,6 +87,8 @@ beforeAll(async () => {
       { house: "work", pet: "coder", credentials: [{ target, header: "authorization", prefix: "", secret: "secret.github", strip: [], match: PLACEHOLDER }] },
       // On a sign-in its credential source keeps: its token comes and goes.
       { house: "work", pet: "signed", credentials: [{ ...wire, secret: "key.sub", managed: true }] },
+      // An owner's secret a plugin's credential source keeps (p4-design.md §5.2): its value comes and goes too.
+      { house: "work", pet: "sourced", credentials: [{ target, header: "authorization", prefix: "", secret: "secret.work.vault", strip: [], match: SOURCED, managed: true }] },
     ],
   };
   at("sibling");
@@ -434,4 +437,54 @@ test("a request to upgrade the connection (a WebSocket) is told 426 at once and 
   expect(answer).toContain(`Household gateway: ${WEBSOCKET_REFUSED}`);
   expect(seen).toHaveLength(before);
   expect(logs.at(-1)).toMatchObject({ kind: "request", method: "GET", target: `localhost:${upstream.port}/ws`, status: 426, swapped: false });
+});
+
+test("an owner's secret a credential source keeps: held while a value is under way, 503 without one, 403 when its source isn't available; only where its placeholder stands", async () => {
+  seen.length = 0;
+  logs.length = 0;
+  const asked: string[] = [];
+  const answer = async (authorization?: string) => {
+    const response = await call("/repos", authorization === undefined ? {} : { authorization });
+    return { status: response.status, retryAfter: response.headers.get("retry-after"), body: await response.text() };
+  };
+  const unavailable = { status: 503, retryAfter: "10", body: `Household gateway: ${SOURCE_VALUE_UNAVAILABLE}\n` };
+  try {
+    at("sourced");
+    // No value, nothing under way: 503 with when to try again, never sent (not even the placeholder).
+    expect(await answer(`token ${SOURCED}`)).toEqual(unavailable);
+    // A renewal that does not end in time: held no longer than the bound, its wait called off, then the same.
+    let calledOff = false;
+    coming = (secret, signal) => { asked.push(secret); signal.addEventListener("abort", () => { calledOff = true; }); return { renewal: new Promise<void>(() => {}) }; };
+    const started = Date.now();
+    expect(await answer(`token ${SOURCED}`)).toEqual(unavailable);
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect([asked, calledOff]).toEqual([["secret.work.vault"], true]);
+    // Its source isn't available (off, failed, another workspace's account): 403 at once.
+    coming = () => ({ ended: true });
+    expect(await answer(`Bearer ${SOURCED}`)).toEqual({ status: 403, retryAfter: null, body: `Household gateway: ${SOURCE_UNAVAILABLE}\n` });
+    expect(seen).toEqual([]);
+    // A request that does not carry its placeholder passes untouched, whatever its source's state: nothing asked.
+    asked.length = 0;
+    coming = (secret) => { asked.push(secret); return { ended: true }; };
+    expect((await answer("Bearer the-bots-own-token")).status).toBe(200);
+    expect((await answer()).status).toBe(200);
+    expect(asked).toEqual([]);
+    expect(seen.map(({ headers }) => headers.authorization)).toEqual(["Bearer the-bots-own-token", undefined]);
+    // A renewal that brings a value while the request waits: it goes out with that value, in Basic credentials too.
+    seen.length = 0;
+    coming = () => ({ renewal: new Promise<void>((done) => setTimeout(() => { secrets["secret.work.vault"] = "ghs_MINTED-BY-SOURCE"; done(); }, 50)) });
+    expect((await answer(basic(`x-access-token:${SOURCED}`))).status).toBe(200);
+    expect((await answer(`token ${SOURCED}`)).status).toBe(200);
+    expect(seen.map(({ headers }) => headers.authorization)).toEqual([basic("x-access-token:ghs_MINTED-BY-SOURCE"), "token ghs_MINTED-BY-SOURCE"]);
+  } finally {
+    coming = undefined;
+    delete secrets["secret.work.vault"];
+    at("sibling");
+  }
+  const requests = logs.filter((e) => e.kind === "request");
+  expect(requests.map((e) => e.status)).toEqual([503, 503, 403, 200, 200, 200, 200]);
+  expect(requests.map((e) => (e as { swapped: boolean }).swapped)).toEqual([false, false, false, false, false, true, true]);
+  // The log never names the value, the secret's file or its source.
+  expect(JSON.stringify(logs)).not.toContain("MINTED");
+  expect(JSON.stringify(logs)).not.toContain("secret.work.vault");
 });
