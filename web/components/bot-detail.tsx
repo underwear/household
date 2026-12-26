@@ -203,7 +203,7 @@ export function BotDetailPage({ house, pet, tab = "overview", agents, keys, capa
               </p>
             )}
             {availabilityText(pet) && (
-              <p className={pet.availability?.state === "unavailable" ? "error" : "caution"} role="status">
+              <p className={pet.availability?.state === "unavailable" || pet.availability?.state === "kept" ? "error" : "caution"} role="status">
                 {availabilityText(pet)}
               </p>
             )}

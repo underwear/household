@@ -182,7 +182,9 @@ export async function householdFixture(options: { database?: string; blobs?: str
       // drain tests' to keep (they give their own `refreshWindow`).
       const plugins = { records: store.plugins, storage: store.pluginStorage(() => "aside"), ...extra.plugins, timeouts: { refreshWindow: 0, ...extra.plugins?.timeouts } };
       const daemon = await startDaemon({ ...deps(store), network: gateway, ...extra, plugins }).catch((error: unknown) => { live = undefined; store.close(); throw error; });
-      return { stop: async () => { try { await daemon.stop(); } finally { live = undefined; store.close(); } }, botScopes: () => daemon.botScopes(), context: (house: string, pet: string) => daemon.context(house, pet), redact: (text: string) => daemon.redact(text) };
+      return { stop: async () => { try { await daemon.stop(); } finally { live = undefined; store.close(); } }, botScopes: () => daemon.botScopes(), context: (house: string, pet: string) => daemon.context(house, pet), redact: (text: string) => daemon.redact(text),
+        /** An error nothing handled, attributed to plugin `id`'s code, as the process's guard hands it to the daemon (app/stray-errors.ts). */
+        strayError: (id: string, ref?: string) => daemon.plugins.strayError(id, ref) };
     },
     /** What the database holds now, read on a connection of its own. */
     read: <T>(look: (store: SqliteStore) => T): T => {

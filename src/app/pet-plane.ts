@@ -601,11 +601,11 @@ export class PetPlane {
    * whose VMs it stopped and kept now, and the kept VMs it could not stop (not its failure: they have no token).
    */
   async reconcile(
-    plan: { wanted: PlacedPet[]; inventory?: readonly ContainerInfo[] },
+    plan: { wanted: PlacedPet[]; inventory?: readonly ContainerInfo[]; spared?: readonly { house: string; pet: string }[] },
     onStopped: (pet: { house: string; pet: string }) => Promise<void> = async () => {},
   ) {
     const inventory = plan.inventory ?? await this.progress.run("reading VM inventory", () => this.inventory());
-    try { return await this.reconcileVms(plan.wanted, inventory, onStopped); }
+    try { return await this.reconcileVms(plan.wanted, inventory, onStopped, new Set((plan.spared ?? []).map(({ house, pet }) => petContainer(house, pet)))); }
     finally { await this.progress.run("refreshing VM inventory", () => this.refreshResources()); }
   }
 
@@ -613,6 +613,7 @@ export class PetPlane {
     pets: PlacedPet[],
     inventory: readonly ContainerInfo[],
     onStopped: (pet: { house: string; pet: string }) => Promise<void>,
+    spared: ReadonlySet<string>,
   ): Promise<{ started: PlacedPet[]; stopped: { house: string; pet: string }[]; failed: { house: string; pet: string; what: "stop" | "place"; error: unknown }[]; deferred: { house: string; pet: string; changed?: string[] }[] }> {
     const existing = new Map(inventory.map((info) => [info.name, info]));
     const deferred: { house: string; pet: string; changed?: string[] }[] = [];
@@ -632,10 +633,11 @@ export class PetPlane {
     }
     // Not placed (a bot taken out of the config by hand, one being deleted): stopped, its VM and disk kept for its owner
     // to delete or put back. It has no gateway token any more. One paused (a backup reading its home) is left to finish.
+    // One `spared` (kept as it is while its harness is not working, with no placement to keep it on) is left as it is.
     const stopped: { house: string; pet: string }[] = [];
     const failed: { house: string; pet: string; what: "stop" | "place"; error: unknown }[] = [];
     for (const [name, info] of existing) {
-      if (wanted.has(name) || info.state === "stopped" || info.state === "paused") continue;
+      if (wanted.has(name) || spared.has(name) || info.state === "stopped" || info.state === "paused") continue;
       const house = info.labels[LABEL.house], pet = info.labels[LABEL.pet];
       const subject = house && pet ? { house, pet } : undefined;
       try {

@@ -5,6 +5,8 @@
  * - `configured`: in the config; whether it can run is not known yet.
  * - `runnable`: what it runs on resolves (its harness, model, key and the rest): it can be placed.
  * - `unavailable`: it cannot run until what it `needs` is put right; `reason` says what is wrong, naming what would do.
+ * - `kept`: what it runs on is not working (its harness's plugin failed): it is kept exactly as it was last placed, its
+ *   VM neither started, stopped nor relaunched, what reaches it waiting, until that works again (p6-design.md §2.10).
  * - `deleted`: its owner deleted it.
  *
  * A reload places the rest: an unavailable bot is stopped with its data, session and queue kept, and status, the web
@@ -14,7 +16,17 @@ export type ResourceState =
   | { kind: "configured" }
   | { kind: "runnable" }
   | Unavailable
+  | Kept
   | { kind: "deleted" };
+
+/** A resource kept as it was while what it runs on is not working, and why (in the owner's words). */
+export interface Kept {
+  kind: "kept";
+  reason: string;
+}
+
+/** A resource kept as it is for `reason`. */
+export const kept = (reason: string): Kept => ({ kind: "kept", reason });
 
 /** A resource that cannot run, and why. */
 export interface Unavailable {

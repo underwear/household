@@ -36,6 +36,11 @@ export class PetInbox {
     return this.waiting.length;
   }
 
+  /** What waits now, in order (a copy). */
+  queued(): readonly Message[] {
+    return [...this.waiting];
+  }
+
   /**
    * Updates the activity; false when the event changes nothing worth recording: a dialog closing while none
    * is open (adapters close on every turn end), or opening while one already is (agents may report it twice).

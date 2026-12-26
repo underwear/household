@@ -31,11 +31,16 @@ export interface RecoverFacts {
   active: boolean;
   /** The runtime's storage moved since the start: no VM step runs. */
   storageMoved: boolean;
+  /**
+   * Its harness is active: core's own, or its plugin's on, the very run its placement was made with (p6-design.md §2.8).
+   * Not between a plugin's end (turned off, failed) and the reload that places its bots anew.
+   */
+  harnessActive: boolean;
 }
 
-/** Whether a bot's harness may be started again now: placed and active, and nothing holds, pauses or restarts it. */
+/** Whether a bot's harness may be started again now: placed, active and its harness too, and nothing holds, pauses or restarts it. */
 export const harnessMayRecover = (facts: RecoverFacts): boolean =>
-  facts.placed && facts.active && !facts.held && !facts.workspacePaused && !facts.backup && !facts.restarting && !facts.workerBusy && !facts.storageMoved;
+  facts.placed && facts.active && facts.harnessActive && !facts.held && !facts.workspacePaused && !facts.backup && !facts.restarting && !facts.workerBusy && !facts.storageMoved;
 
 /** What came of a start (`HarnessWatchOptions.recover`): started, or why not (for the log, already safe to write). */
 export type Recovery = { started: true } | { started: false; why: string };

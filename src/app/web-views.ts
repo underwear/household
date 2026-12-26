@@ -196,7 +196,8 @@ export interface SecretView {
 
 /** A bot that does not run as configured: what it needs, and why, as its owner is told. */
 export interface PetAvailability {
-  state: "unavailable" | "last-working";
+  /** `kept`: what it runs on is not working, and it is kept exactly as it was (its VM left as it is, its messages waiting). */
+  state: "unavailable" | "last-working" | "kept";
   /** What it needs: its harness, model, reasoning effort, permission mode, settings, key, or its bot (a sideworker's). */
   needs: string;
   reason: string;

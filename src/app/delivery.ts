@@ -3,7 +3,7 @@ import { parsePlaceKey } from "../core/channels";
 import { effectivePetHome } from "../core/household";
 import { fetched } from "../core/attachment";
 import { block, CLOCK_TAG, tagFreeJson } from "../core/tags";
-import { dialogLimit, sameSubmission, sendOutcome, sendRecord, type Exec, type ScreenDialog, type SendResult } from "../core/agent";
+import { dialogLimit, sameDriver, sameSubmission, sendOutcome, sendRecord, type Exec, type ScreenDialog, type SendResult } from "../core/agent";
 import type { AgentEvent, DialogKind, TurnProgress } from "../core/agent-events";
 import type { DialogAnswer, DialogQuestion } from "../core/dialog";
 import { HouseholdError } from "../core/errors";
@@ -33,11 +33,16 @@ import { botErrors as botErrorsOf, failureLog, type BotErrors } from "./bot-erro
  */
 export type DeliveryUpdate =
   | { kind: "delivered"; house: string; pet: string; messages: Message[] }
-  | { kind: "failed"; house: string; pet: string; messages: Message[]; why: "stuck" | "interrupted" }
+  /** `harness`: interrupted as its harness stopped working (it was kept), not as Household restarted. */
+  | { kind: "failed"; house: string; pet: string; messages: Message[]; why: "stuck" | "interrupted"; harness?: true }
   /** What a turn from before the restart had (its VM ran on): it goes on, answering them; nothing is shown for it. */
   | { kind: "turn-resumed"; house: string; pet: string; messages: Message[] }
   /** A resumed turn has answered nothing for long, and its agent was never seen idle: the person is told it may not come. */
-  | { kind: "silent"; house: string; pet: string; messages: Message[] }
+  /**
+   * `harness`: after its harness stopped working and works again (it was kept): `answering`, what it had been given;
+   * `waiting`, what waits for it while it is never seen idle with no dialog on screen.
+   */
+  | { kind: "silent"; house: string; pet: string; messages: Message[]; harness?: "answering" | "waiting" }
   | { kind: "turn-started"; house: string; pet: string; turn?: string; messages: Message[] }
   | { kind: "progress"; house: string; pet: string; event: TurnProgress }
   | { kind: "notification"; house: string; pet: string; text: string }
@@ -135,6 +140,18 @@ export class Delivery {
    * stored, and the mailbox a reload makes once they are placed takes it up from the store.
    */
   private readonly waiting = new Set<string>();
+  /**
+   * Held bots kept as they are while their harness is not working (`setPets`' `runsOn`): their harness's run is over, so
+   * nothing asks it anything (their dialog watch, a screen dialog's read). Any other held bot is still followed.
+   */
+  private readonly keptAsIs = new Set<string>();
+  /**
+   * Bots whose harness works again after it did not (kept, p6-design.md §2.10), each with when: their agent's hook
+   * events were dropped meanwhile, so what their mailbox knows of it is stale. Nothing is typed to one until it is seen
+   * with no dialog on screen (`dialogVisible`, unknown counting as one) and idle (`isIdle`; a harness that cannot say:
+   * its next turn's end, or `CRON_QUIET_MS` quiet), as after a restart that its session ran on through.
+   */
+  private readonly probing = new Map<string, { since: number; looking: boolean; said: boolean; next?: () => void }>();
   private readonly restarting = new Map<string, (event: AgentEvent) => void>();
   /** How each restart notice's wait (`prepareRestart`) ends at once, by bot. */
   private readonly noticeEnds = new Map<string, () => void>();
@@ -254,15 +271,16 @@ export class Delivery {
    * worse than asking the person to repeat): they fail as interrupted. Retained inboxes use the pet's current
    * adapter, including when a reload changes its agent.
    *
-   * `held`: the bots of the config that cannot run now (unavailable). Each keeps its mailbox, paused (`hold`), its
-   * queue with it; one with no mailbox yet gets one, paused, on the adapter given (none: what reaches it is only stored
-   * until it is placed). A bot placed again resumes on its own mailbox, once its restart lets it (`resume`); queued inbox
+   * `held`: the bots of the config that cannot run now (unavailable, or kept as they are: `runsOn`, its VM left running),
+   * each with why (`fence`, as an answer meant for it is refused). Each keeps its mailbox, paused (`hold`), its queue
+   * with it; one with no mailbox yet gets one, paused, on the adapter given (none: what reaches it is only stored until
+   * it is placed). A bot placed again resumes on its own mailbox, once its restart lets it (`resume`); queued inbox
    * events no longer `eligible` for it are taken out first, never given to it (and only then: a held bot's are kept).
    * `frozen`: the paused workspaces, whose mailboxes all stay, held, whatever the config lists. `flush: false` makes the mailboxes
    * without sending anything yet (`retry` starts each), nor failing and telling what was interrupted: each mailbox made so,
    * held ones too, defers that to `tellInterrupted`. A reload makes them before the chat routes to them.
    */
-  setPets(pets: PlacedPet[], held: readonly { house: string; pet: string; agent?: PlacedPet["agent"] }[] = [], options: { flush?: boolean; eligible?: (house: string, pet: string, message: Message) => boolean; frozen?: ReadonlySet<string> } = {}): void {
+  setPets(pets: PlacedPet[], held: readonly { house: string; pet: string; agent?: PlacedPet["agent"]; fence?: string; runsOn?: true }[] = [], options: { flush?: boolean; eligible?: (house: string, pet: string, message: Message) => boolean; frozen?: ReadonlySet<string> } = {}): void {
     const flush = options.flush !== false;
     for (const pet of pets) if (pet.enabled === false) this.suspended.add(key(pet.house, pet.pet));
     const wanted = new Map(pets.map((pet) => [key(pet.house, pet.pet), pet]));
@@ -271,19 +289,22 @@ export class Delivery {
     for (const [name, box] of this.boxes) {
       if (wanted.has(name) || kept.has(name)) continue;
       // A paused workspace's (`frozen`): kept as it is, held, whatever its config lists now.
-      if (frozen(name)) { this.held.add(name); this.fences.set(name, PAUSED_FENCE); this.suspended.add(name); continue; }
+      if (frozen(name)) { this.held.add(name); this.fences.set(name, PAUSED_FENCE); this.suspended.add(name); this.keptAsIs.delete(name); continue; }
       box.close();
       this.boxes.delete(name);
       this.suspended.delete(name);
       this.held.delete(name);
       this.fences.delete(name);
+      this.keptAsIs.delete(name);
     }
     // A paused workspace's bot with no mailbox yet stays as it is too: what reaches it is still stored.
     for (const name of this.waiting) if ((!kept.has(name) && !frozen(name)) || this.boxes.has(name)) this.waiting.delete(name);
     for (const [name, each] of kept) {
       this.held.add(name);
-      this.fences.set(name, frozen(name) ? PAUSED_FENCE : HELD_FENCE);
-      this.suspended.add(name);
+      this.fences.set(name, frozen(name) ? PAUSED_FENCE : each.fence ?? HELD_FENCE);
+      // One kept as it is (`runsOn`): its VM is not stopped, so its session is not to be resumed after a restart either.
+      if (!each.runsOn || frozen(name)) this.suspended.add(name);
+      if (each.runsOn && !frozen(name)) this.keptAsIs.add(name); else this.keptAsIs.delete(name);
       if (this.boxes.has(name)) continue;
       if (!each.agent) { this.waiting.add(name); continue; }
       this.waiting.delete(name);
@@ -295,6 +316,7 @@ export class Delivery {
       const { house, pet, agent } = placed;
       const home = effectivePetHome(placed, agent.home);
       this.waiting.delete(name);
+      this.keptAsIs.delete(name);
       const existing = this.boxes.get(name);
       if (existing) {
         existing.agent = agent;
@@ -377,6 +399,124 @@ export class Delivery {
     return this.held.has(name) ? this.fences.get(name) ?? HELD_FENCE : undefined;
   }
 
+  /**
+   * The bot's harness works again after it was kept as it was (p6-design.md §2.10): its box is taken up as after a
+   * restart its session ran on through (what it had been given waits for its turn's answer, a scheduled task's run is
+   * failed), and it is looked at before anything is typed to it (`probing`), whatever its queue holds.
+   */
+  probeFirst(house: string, pet: string): void {
+    const name = key(house, pet);
+    this.probing.get(name)?.next?.();
+    this.probing.set(name, { since: this.clock.now(), looking: false, said: false });
+    const box = this.boxes.get(name);
+    if (box) this.takeUpKept(house, pet, box);
+    this.lookAgain(house, pet, 0);
+  }
+
+  /**
+   * A box back from being kept: its agent's events were dropped meanwhile. A scheduled task's run it was in is failed
+   * (it is never run again), its owner told; what else it had been given waits for its turn's answer as after a
+   * restart (`resumed`): answered, or failed as interrupted and told once it is seen idle without having answered it,
+   * or said to be late after `RESUMED_SILENT_MS`.
+   */
+  private takeUpKept(house: string, pet: string, box: Mailbox): void {
+    const error = "its harness stopped working during this scheduled task; it is not run again";
+    for (const message of box.awaiting.filter((each) => each.origin === "cron")) {
+      const turn = box.cronTurns.get(message.id);
+      this.store.cronEvent?.([message.id], { kind: "turn-failed", error, ...(turn !== undefined ? { turn } : {}) });
+      this.mark(message, "failed");
+      this.report({ kind: "turn-lost", house, pet, why: "failed", ...(turn !== undefined ? { turn } : {}) });
+      this.events.error(`bot ${house}/${pet}: a scheduled task's run failed: ${error}`);
+    }
+    box.awaiting = box.awaiting.filter((each) => each.origin !== "cron");
+    box.cronTurns.clear();
+    const given = box.awaiting;
+    for (const message of given) box.resumed.add(message.id);
+    box.resumedByHarness = true;
+    if (given.length === 0) return;
+    box.resumedAt = this.clock.now();
+    box.resumedUndecided = false;
+    box.inbox.resumed();
+    this.events.info(`bot ${house}/${pet}: its harness works again: ${given.length} message(s) it had been given wait for its turn to answer them`);
+    this.watchResumed(house, pet, box);
+  }
+
+  /** Looks at a bot back from being kept (`probe`) in `ms`. */
+  private lookAgain(house: string, pet: string, ms: number): void {
+    const state = this.probing.get(key(house, pet));
+    if (!state) return;
+    state.next?.();
+    state.next = this.clock.after(ms, () => { state.next = undefined; const box = this.boxes.get(key(house, pet)); if (box) void this.probe(house, pet, box); });
+  }
+
+  /**
+   * Looks at a bot back from being kept (`probing`): no dialog on its screen (unknown counts as one), and idle (or, for
+   * a harness that cannot say, its turn's end or a quiet `CRON_QUIET_MS`). Then its box is as after a restart its
+   * session ran on through, seen idle: no dialog open, waiting for input, what it had been given and not answered lost
+   * (failed, told); and delivery goes on. Else it is looked at again `watchMs` later; one never seen so within
+   * `RESUMED_SILENT_MS` is said, once. Never while it is held, suspended or frozen: looked at once that is over.
+   */
+  private async probe(house: string, pet: string, box: Mailbox): Promise<void> {
+    const name = key(house, pet);
+    const state = this.probing.get(name);
+    if (!state || state.looking || this.boxes.get(name) !== box) return;
+    if (this.paused(name) || this.restarting.has(name)) return this.lookAgain(house, pet, this.timing.watchMs);
+    state.looking = true;
+    try {
+      const later = (ms = this.timing.watchMs) => {
+        this.lateProbe(house, pet, box, state);
+        this.lookAgain(house, pet, ms);
+      };
+      const gone = () => this.boxes.get(name) !== box || this.probing.get(name) !== state;
+      let visible: boolean | undefined;
+      try { visible = await box.agent.dialogVisible(this.execIn(house, pet)); } catch { /* unknown: blocked */ }
+      if (gone()) return;
+      if (this.paused(name)) return this.lookAgain(house, pet, this.timing.watchMs);
+      if (visible !== false) {
+        // One on screen is its person's to answer (as `adopt` finds one): asked in the chat, nothing typed meanwhile.
+        if (visible === true && box.inbox.activity !== "dialog") this.record(house, pet, box, { kind: "dialog-opened", dialog: "unknown", summary: "on screen as its harness came back" });
+        return later();
+      }
+      if (box.agent.isIdle) {
+        let idle = false;
+        try { idle = await box.agent.isIdle(this.execIn(house, pet)); } catch { /* unknown: not idle */ }
+        if (gone()) return;
+        if (!idle || this.paused(name)) return later();
+      } else {
+        const quiet = CRON_QUIET_MS - (this.clock.now() - Math.max(state.since, box.lastEventAt));
+        if (quiet > 0) return later(Math.min(quiet, this.timing.watchMs));
+      }
+      this.settleProbe(house, pet, box);
+      this.events.info(`bot ${house}/${pet}: its harness works again; seen idle with no dialog on screen, so what waited for it goes now`);
+    } finally {
+      state.looking = false;
+    }
+  }
+
+  /** Seen idle with no dialog, back from being kept: its box as after a restart, and delivery goes on. */
+  private settleProbe(house: string, pet: string, box: Mailbox): void {
+    const name = key(house, pet);
+    this.probing.get(name)?.next?.();
+    this.probing.delete(name);
+    for (const asking of box.asking) asking.controller.abort();
+    box.dialogState.clear();
+    box.dialogHint = undefined;
+    box.screenDialog = undefined;
+    box.inbox.stopped();
+    this.loseResumed(house, pet, box);
+    box.resumedByHarness = false;
+    void this.flush(house, pet);
+  }
+
+  /** A bot back from being kept and never seen idle with no dialog for `RESUMED_SILENT_MS`: said once, its looks going on. */
+  private lateProbe(house: string, pet: string, box: Mailbox, state: { since: number; said: boolean }): void {
+    if (state.said || this.clock.now() - state.since < RESUMED_SILENT_MS) return;
+    state.said = true;
+    this.events.error(`bot ${house}/${pet}: its harness works again, but it has not been seen idle with no dialog on its screen for ${RESUMED_SILENT_MS / 60_000} min; ${box.inbox.size} message(s) wait for it (see \`house bot attach\`)`);
+    const waiting = box.inbox.queued();
+    if (waiting.length) this.report({ kind: "silent", house, pet, messages: [...waiting], harness: "waiting" });
+  }
+
   /** Whether the bot is held as unavailable (`hold`). */
   isHeld(house: string, pet: string): boolean {
     return this.held.has(key(house, pet)) || this.waiting.has(key(house, pet));
@@ -389,6 +529,7 @@ export class Delivery {
   release(house: string, pet: string): void {
     const name = key(house, pet);
     if (!this.held.delete(name)) return;
+    this.keptAsIs.delete(name);
     if (!this.paused(name)) void this.flush(house, pet);
   }
 
@@ -706,7 +847,7 @@ export class Delivery {
     try { idle = await agent.isIdle?.(this.execIn(house, pet)) ?? false; } catch { /* unknown: keep waiting */ }
     // Any event while the agent was looked at invalidates that look.
     if (!current()) return;
-    if (blocked() || box.agent !== agent) return this.watchResumed(house, pet, box);
+    if (blocked() || !sameDriver(box.agent, agent)) return this.watchResumed(house, pet, box);
     if (!idle) {
       // Counted from its last sign of life: one that works visibly (its tools' events) is never said to be late.
       if (this.clock.now() - Math.max(box.resumedAt, box.lastEventAt) < RESUMED_SILENT_MS) return this.watchResumed(house, pet, box);
@@ -716,7 +857,7 @@ export class Delivery {
       box.resumed.clear();
       this.watchResumed(house, pet, box);
       this.events.info(`bot ${house}/${pet}: nothing answered for ${RESUMED_SILENT_MS / 60_000} min of what it had been given before the restart, and never seen idle`);
-      if (waiting.length > 0) this.report({ kind: "silent", house, pet, messages: waiting });
+      if (waiting.length > 0) this.report({ kind: "silent", house, pet, messages: waiting, ...(box.resumedByHarness ? { harness: "answering" as const } : {}) });
       return;
     }
     this.events.info(`bot ${house}/${pet}: idle without answering what it had been given before the restart`);
@@ -738,7 +879,7 @@ export class Delivery {
     }
     // Its turn is over: it waits for input.
     box.inbox.stopped();
-    this.fail(house, pet, lost, "interrupted");
+    this.fail(house, pet, lost, "interrupted", box.resumedByHarness);
   }
 
   /** Reconsider queued messages after a startup policy changes, without changing suspension state. */
@@ -790,6 +931,9 @@ export class Delivery {
     this.held.delete(name);
     this.fences.delete(name);
     this.waiting.delete(name);
+    this.keptAsIs.delete(name);
+    this.probing.get(name)?.next?.();
+    this.probing.delete(name);
   }
 
   stop(): void {
@@ -799,6 +943,9 @@ export class Delivery {
     this.held.clear();
     this.fences.clear();
     this.waiting.clear();
+    this.keptAsIs.clear();
+    for (const state of this.probing.values()) state.next?.();
+    this.probing.clear();
   }
 
   /** What the bot is doing as its events tell (idle, busy, dialog); undefined for one Household delivers nothing to. */
@@ -980,10 +1127,10 @@ export class Delivery {
     return true;
   }
 
-  private fail(house: string, pet: string, messages: Message[], why: "stuck" | "interrupted"): void {
+  private fail(house: string, pet: string, messages: Message[], why: "stuck" | "interrupted", harness = false): void {
     if (messages.length === 0) return;
     for (const message of messages) this.mark(message, "failed");
-    this.report({ kind: "failed", house, pet, messages, why });
+    this.report({ kind: "failed", house, pet, messages, why, ...(harness ? { harness: true as const } : {}) });
   }
 
   private record(house: string, pet: string, box: Mailbox, event: AgentEvent): OpenDialog | undefined {
@@ -1038,6 +1185,13 @@ export class Delivery {
         box.cronTurns.delete(message.id);
       }
       box.awaiting = box.awaiting.filter(message => !completed.includes(message));
+    }
+    // A harness that cannot say it is idle: its turn's end says it, back from being kept (`probing`).
+    const settling = (event.kind === "turn-finished" || event.kind === "turn-failed") && !box.agent.isIdle && this.probing.has(key(house, pet));
+    if (settling) {
+      // A harness that cannot say it is idle: its turn's end says it, back from being kept (`probing`).
+      this.events.info(`bot ${house}/${pet}: its harness works again, and its turn ended, so what waited for it goes now`);
+      queueMicrotask(() => { if (this.probing.has(key(house, pet)) && this.boxes.get(key(house, pet)) === box) this.settleProbe(house, pet, box); });
     }
     if (event.kind === "turn-finished") {
       this.answered(house, pet);
@@ -1119,6 +1273,8 @@ export class Delivery {
     const open = () => this.boxes.get(key(house, pet)) === box && box.dialogState.open.includes(opened);
     box.screenAsked = opened;
     try {
+      // Kept as it is (its harness's run over): its screen is not read; it stays in the terminal. Any other held bot's is.
+      if (this.keptAsIs.has(key(house, pet))) return void this.report({ kind: "dialog", house, pet, dialog: "unknown" });
       // A VM frozen for a backup shows nothing: its screen is read once it is resumed.
       if (!(await this.thawed(house, pet))) return void this.report({ kind: "dialog", house, pet, dialog: "unknown" });
       let read: ScreenDialog | undefined;
@@ -1226,7 +1382,7 @@ export class Delivery {
     try { idle = await agent.isIdle?.(this.execIn(house, pet)) ?? false; } catch { /* unknown: keep waiting */ }
     // Any event while the terminal was being inspected invalidates that observation.
     if (!current()) return;
-    if (!idle || blocked() || box.agent !== agent) return this.watchCron(house, pet, box);
+    if (!idle || blocked() || !sameDriver(box.agent, agent)) return this.watchCron(house, pet, box);
     const stale = box.awaiting.filter(message => message.origin === "cron");
     const error = "Scheduled turn accounting lost: agent is idle without a correlated completion; task will not be replayed";
     for (const message of stale) {
@@ -1253,9 +1409,11 @@ export class Delivery {
     // A main dialog can still be dismissed in the terminal: first observe it drawn, then gone.
     const only = box.dialogState.open.length === 1 ? box.dialogState.open[0] : undefined;
     if (box.asking.length && (!only || only.agent !== undefined)) return box.watch.schedule(() => void this.watchDialog(house, pet, box));
-    // Frozen for a backup: its screen says nothing now; looked at again later, never taken as dismissed.
-    if (this.backup.has(key(house, pet))) return box.watch.schedule(() => void this.watchDialog(house, pet, box));
-    const visible = await box.agent.dialogVisible(this.execIn(house, pet));
+    // Frozen for a backup, or kept as it is (its harness's run over): its screen is not asked now; looked at again
+    // later, never taken as dismissed. Any other held bot is followed to the end of its turn, its dialogs with it.
+    if (this.backup.has(key(house, pet)) || this.keptAsIs.has(key(house, pet))) return box.watch.schedule(() => void this.watchDialog(house, pet, box));
+    // A harness that fails to say is unknown, never an error nothing handles.
+    const visible = await box.agent.dialogVisible(this.execIn(house, pet)).catch(() => undefined);
     if (!this.current(house, pet, box, seen) || box.inbox.activity !== "dialog") return;
     if (visible === undefined) return box.watch.schedule(() => void this.watchDialog(house, pet, box));
     if (visible) {
@@ -1309,6 +1467,8 @@ export class Delivery {
    */
   private async flush(house: string, pet: string): Promise<void> {
     const box = this.boxes.get(key(house, pet));
+    // Back from being kept as it was: looked at first (`probing`), whatever its queue holds; nothing typed meanwhile.
+    if (box && this.probing.has(key(house, pet))) return void this.probe(house, pet, box);
     if (!box || box.flushing || this.paused(key(house, pet)) || this.restarting.has(key(house, pet)) || this.heldForRelaunch(key(house, pet)) || this.deliveryPolicy?.(house, pet).blocked) return;
     const firstRef = this.deliveryPolicy?.(house, pet).firstRef;
     if (firstRef) box.inbox.prioritize(firstRef);
@@ -1318,6 +1478,7 @@ export class Delivery {
     try {
       for (let next = box.inbox.next(this.timing.batchMax); next.messages.length > 0; next = box.inbox.next(this.timing.batchMax)) {
         if (this.paused(key(house, pet)) || this.restarting.has(key(house, pet)) || this.heldForRelaunch(key(house, pet)) || this.deliveryPolicy?.(house, pet).blocked) return;
+
         if (next.messages[0]?.origin === "cron" && box.awaiting.some(message => message.origin === "cron")) return;
         if (next.messages[0]?.origin === "inbox" && box.awaiting.some(message => message.origin === "inbox")) { box.inbox.markInboxCatchup(); return; }
         // A fresh mailbox cannot know whether the surviving VM is still working. Probe before
@@ -1359,7 +1520,7 @@ export class Delivery {
           const agent = box.agent;
           const sessionEpoch = box.sessionEpoch;
           const needsIdle = scheduled.length > 0 || messages.some(m => m.origin === "inbox");
-          const active = () => this.boxes.get(key(house, pet)) === box && box.agent === agent && box.sessionEpoch === sessionEpoch &&
+          const active = () => this.boxes.get(key(house, pet)) === box && sameDriver(box.agent, agent) && box.sessionEpoch === sessionEpoch &&
             !this.paused(key(house, pet)) && !this.restarting.has(key(house, pet)) && !this.heldForRelaunch(key(house, pet)) && !this.deliveryPolicy?.(house, pet).blocked;
           const canWait = () => active() && box.inbox.activity !== "dialog";
           record = sendRecord(this.execIn(house, pet));

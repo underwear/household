@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { knownAgents, placedOrRefused, placeEffective, placePets, readiness, subscriptionOf, withHeldWorkspaces, type Agents, type LastGood } from "../../src/app/agents";
+import { keptSecrets, knownAgents, placedOrRefused, placeEffective, placePets, readiness, subscriptionOf, withHeldWorkspaces, type Agents, type LastGood } from "../../src/app/agents";
 import { petKeys } from "../../src/app/keys";
 import type { AgentAdapter } from "../../src/core/agent";
 import type { AgentKey } from "../../src/core/keys";
@@ -177,6 +177,7 @@ test("a held workspace runs none of its agents: each is unavailable, needing its
     placed,
     unavailable: [{ house: "work", pet: "chair", state: { kind: "unavailable" as const, needs: "model" as const, reason: "unknown model" } }],
     onLast: [{ house: "work", pet: "sibling", state: { kind: "unavailable" as const, needs: "model" as const, reason: "typo" } }],
+    kept: [],
   };
   const held = withHeldWorkspaces(effective, new Map([["work", "an owner on telegram: wrong"]]));
   expect(held.placed).toEqual([{ house: "home", pet: "cat" }] as never[]);
@@ -204,4 +205,53 @@ test("a key of a provider no harness takes: its bots are unavailable, needing a 
   // A key of a provider a harness takes, but not this bot's, is said as before.
   expect(placeEffective(agents, household({ ...good, key: "openai" })).unavailable[0]!.state.reason).toBe("key 'openai' is of a provider no harness of this Household takes");
   expect(placeEffective(knownAgents(), household({ name: "x", key: "openai" })).unavailable[0]!.state.reason).toBe("key 'openai' is an openai key, and claude-code-tmux takes anthropic keys");
+});
+
+describe("kept as it is (p6-design.md §2.10)", () => {
+  // A harness of a plugin that failed: installed, not on, failed (its breaker tripped).
+  const failed: Agents = Object.assign(new Map([[fake.name, fake]]), {
+    installed: () => [{ name: "plug", plugin: "plug", pluginLabel: "Plug", on: false, failed: true, problem: "5 errors nothing handled came from its code", providers: ["anthropic"], reservedEnv: [] }],
+  });
+  const onPlug: Pet = { name: "plugged", agent: "plug", key: "claude", model: "anything" };
+
+  test("a bot whose harness's plugin failed is kept: neither placed nor unavailable, nothing of it judged; the bots on other harnesses, its helpers on them too, run on", () => {
+    const helper: Pet = { ...good, name: "helper", sideworker: { parent: "plugged", cwd: "/home/agent" } } as Pet;
+    const effective = placeEffective(failed, household(good, onPlug, helper));
+    expect(effective.placed.map(({ pet }) => pet)).toEqual(["good", "helper"]);
+    expect(effective.unavailable).toEqual([]);
+    expect(effective.kept).toEqual([{ house: "work", pet: "plugged", label: "Plug", state: { kind: "kept", reason: "its harness, Plug, is not working (5 errors nothing handled came from its code)" } }]);
+    // Turned off instead: unavailable, needing the plugin (its VM stopped), as before.
+    const off: Agents = Object.assign(new Map([[fake.name, fake]]), { installed: () => [{ name: "plug", plugin: "plug", pluginLabel: "Plug", on: false, providers: ["anthropic"], reservedEnv: [] }] });
+    const unplaced = placeEffective(off, household(good, onPlug));
+    expect(unplaced.kept).toEqual([]);
+    expect(unplaced.unavailable.map(({ pet, state }) => `${pet}: ${state.needs}`)).toEqual(["plugged: plugin"]);
+  });
+
+  test("a bot its harness's own judging threw on is kept, never unavailable; one it judges is placed", () => {
+    let throws = 0;
+    const judging: AgentAdapter = { ...fake, name: "judging", label: "Judging", models: ["small"], acceptsModel: (id) => { if (id === "odd") { throws++; return false; } return false; }, judgeFailures: () => throws };
+    const agents: Agents = new Map([[judging.name, judging]]);
+    const effective = placeEffective(agents, household({ ...good, agent: "judging" }, { ...good, name: "odd", agent: "judging", model: "odd" }, { ...good, name: "typo", agent: "judging", model: "typo" }));
+    expect(effective.placed.map(({ pet }) => pet)).toEqual(["good"]);
+    expect(effective.kept.map(({ pet, state }) => `${pet}: ${state.reason}`)).toEqual(["odd: its harness, Judging, is not working (what it describes failed as it judged this bot's settings)"]);
+    expect(effective.unavailable.map(({ pet, state }) => `${pet}: ${state.needs}`)).toEqual(["typo: model"]);
+  });
+
+  test("a kept bot of a paused workspace is unavailable for its workspace, as its other bots are", () => {
+    const held = withHeldWorkspaces(placeEffective(failed, household(good, onPlug)), new Map([["work", "an owner on telegram: wrong"]]));
+    expect(held.kept).toEqual([]);
+    expect(held.unavailable.map(({ pet, state }) => `${pet}: ${state.needs}`).sort()).toEqual(["good: workspace", "plugged: workspace"]);
+  });
+});
+
+test("a kept bot keeps of its workspace secrets only those its config still gives it as they were: never one restricted to capabilities; a scout run only its capabilities'", () => {
+  const placed = (secrets: { name: string; hosts?: unknown }[]) => secrets.map((each) => ({ name: each.name, hosts: [{ host: "api.example.com", port: 443 }], header: "authorization", env: `${each.name.toUpperCase()}_TOKEN`, placeholder: `household-${each.name}` }));
+  const configured = (name: string, extra: Record<string, unknown> = {}) => ({ name, value: "v", hosts: [{ host: "api.example.com", port: 443 }], header: "authorization", env: `${name.toUpperCase()}_TOKEN`, ...extra });
+  const last = { house: "work", pet: "kept", agent: fake, model: "small", key: "claude", keyUse: { kind: "API key", env: {}, wire: [] }, secrets: placed([{ name: "same" }, { name: "gone" }, { name: "moved" }, { name: "restricted" }]) } as unknown as Parameters<typeof keptSecrets>[0];
+  const house = { secrets: [configured("same"), configured("moved", { hosts: [{ host: "elsewhere.example.com", port: 443 }] }), configured("restricted", { onlyForCapabilities: ["meter"] })] } as unknown as Parameters<typeof keptSecrets>[1];
+  expect(keptSecrets(last, house).map(({ name }) => name)).toEqual(["same"]);
+  expect(keptSecrets(last, undefined)).toEqual([]);
+  // A scout run of capability meter: only the secrets restricted to it.
+  const scout = { ...last, scout: { capabilities: ["meter"] } } as unknown as Parameters<typeof keptSecrets>[0];
+  expect(keptSecrets(scout, house).map(({ name }) => name)).toEqual(["restricted"]);
 });

@@ -43,14 +43,16 @@ export function storageLines(report: { storageMoved?: string }): string[] {
 
 /**
  * What `house status` says of the bots that do not run as configured: one unavailable (stopped, everything of it kept)
- * with what it needs and why, and one on its last working settings with what is wrong.
+ * with what it needs and why, one on its last working settings with what is wrong, and one kept as it is while its
+ * harness is not working.
  */
-export function placementLines(report: { unavailable?: PlacementProblem[]; onLast?: PlacementProblem[]; workspacesHeld?: HeldWorkspace[] }): string[] {
+export function placementLines(report: { unavailable?: PlacementProblem[]; onLast?: PlacementProblem[]; keptBots?: { house: string; pet: string; reason: string }[]; workspacesHeld?: HeldWorkspace[] }): string[] {
   return [
     ...(report.workspacesHeld ?? []).map(({ house, reason }) => `workspace ${house} ${pausedWords(reason)}`),
     // A workspace's agents unavailable for their workspace: said once, for the workspace, above.
     ...(report.unavailable ?? []).filter(({ needs }) => needs !== "workspace").map(({ house, pet, needs, reason }) => `bot ${house}/${pet}: unavailable: needs its ${needs}: ${reason} (stopped; its messages, memory and grants are kept until this is fixed)`),
     ...(report.onLast ?? []).map(({ house, pet, needs, reason }) => `bot ${house}/${pet}: runs on its last working settings: its ${needs} as configured is wrong: ${reason}`),
+    ...(report.keptBots ?? []).map(({ house, pet, reason }) => `bot ${house}/${pet}: kept as it is: ${reason} (its VM is left alone, and its messages wait until that works again)`),
   ];
 }
 

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { AgentAdapter, Exec, ExecResult, ModelsKey, PetContext } from "../../src/core/agent";
+import { sendOutcome, sendRecord, type AgentAdapter, type Exec, type ExecResult, type ModelsKey, type PetContext, type ScreenDialog } from "../../src/core/agent";
 import { eventsOf } from "../../src/core/harness-contract";
 import { CORE_LAUNCH_NAMES, harnessEnvProblem } from "../../src/core/harness-env";
 
@@ -8,7 +8,10 @@ import { CORE_LAUNCH_NAMES, harnessEnvProblem } from "../../src/core/harness-env
  * over a fake of its agent (a screen, a bridge) that knows which commands change it. P6.5a's rows: readiness, sending
  * (refused while a dialog shows, `stuck` and never submitted once one opens mid-send), stopping (never a key after its
  * guard refuses), `translate` tolerant of junk, an environment free of what a harness may not set, model discovery
- * refusing another account's key. The failure rows (a fence or a freeze at each exec index, unmarked writers) are P6.5b's.
+ * refusing another account's key. P6.5b's failure rows (§2.8, N1): a fence or a backup's freeze at each command of a send,
+ * a stop and a dialog's answer (and, for a plugin's harness, its activation ending there): before anything that writes
+ * was spawned, refused (`fenced`) with nothing typed; once something was, never refused, never typed twice, `sent` only
+ * when its agent took it; and every command that changes what its agent shows or holds marked as writing.
  */
 
 /** A fake of one bot's agent, as the suite drives it. */
@@ -38,6 +41,53 @@ export interface HarnessKit {
   models?: { own: ModelsKey; other: ModelsKey; answering(fake: FakeAgent): void };
   /** Payloads it takes that the suite should see make events (each at least one). */
   payloads?: unknown[];
+  /** Core decides what came of its sends, stops and answers from their commands (a plugin's harness, p6-design.md §2.8). */
+  decided?: true;
+  /** Puts a dialog it answers from the chat on the fake's screen (`screenDialog`), and gives it. */
+  choosing?: (fake: FakeAgent) => ScreenDialog;
+  /** A plugin's harness: a fresh adapter of it, and how to end its activation (its plugin turned off). */
+  ending?: () => Promise<{ agent: AgentAdapter; end(): Promise<unknown> }>;
+}
+
+/** How a command is refused or cut short: fenced before it runs, frozen before it runs (a backup), or run across a freeze. */
+const FAULTS = ["fenced", "frozen", "across"] as const;
+type Fault = (typeof FAULTS)[number];
+
+/** `exec` with its `at`th command (from 0) met by `fault` (`before`: run first, as a plugin's end would come). */
+function faulty(exec: Exec, at: number, fault: Fault | "before", before?: () => void): Exec {
+  let index = 0;
+  return async (command, stdin, still, mark) => {
+    const mine = index++ === at;
+    if (mine && fault === "before") { before?.(); return exec(command, stdin, still, mark); }
+    if (!mine) return exec(command, stdin, still, mark);
+    if (fault === "fenced") return { ok: false, output: "", fenced: true };
+    if (fault === "frozen") return { ok: false, output: "", frozen: true, unrun: true };
+    await exec(command, stdin, still, mark);
+    return { ok: false, output: "", frozen: true };
+  };
+}
+
+/** The commands a fake was given that change what its agent shows or holds, and that the driver did not mark as writing. */
+export async function unmarkedWriters(agent: AgentAdapter, fake: () => FakeAgent, choosing?: (fake: FakeAgent) => ScreenDialog): Promise<string[][]> {
+  const unmarked: string[][] = [];
+  const watched = (each: FakeAgent): Exec => async (command, stdin, still, mark) => {
+    if (each.isWriter(command) && mark?.writes !== true) unmarked.push(command);
+    return each.exec(command, stdin, still, mark);
+  };
+  const sending = fake();
+  sending.ready();
+  await agent.send(watched(sending), "hello there", () => true);
+  if (agent.interrupt) {
+    const stopping = fake();
+    stopping.busy();
+    await agent.interrupt(watched(stopping), () => true);
+  }
+  if (choosing && agent.screenDialog) {
+    const answering = fake();
+    const dialog = choosing(answering);
+    await agent.screenDialog.choose(watched(answering), dialog, dialog.options[0]!.key, () => true);
+  }
+  return unmarked;
 }
 
 /** Junk a bot may post to its events endpoint: none of it may make a harness throw or give a malformed event. */
@@ -158,5 +208,101 @@ export function harnessContract(name: string, kit: HarnessKit): void {
       expect((await agent.listModels!(fake.exec, models.own)).length).toBeGreaterThan(0);
       await expect(agent.listModels!(fake.exec, models.other)).rejects.toThrow();
     });
+  }
+
+  test(`${name}: every command that changes what its agent shows or holds is marked as writing input`, async () => {
+    expect(await unmarkedWriters(await kit.agent(), kit.fake, kit.choosing)).toEqual([]);
+  });
+
+  test(`${name}: a fence or a freeze at each command of a send: refused with nothing typed before anything that writes; after, never refused, never typed twice, sent only when taken`, async () => {
+    const agent = await kit.agent();
+    const probe = kit.fake();
+    probe.ready();
+    await agent.send(probe.exec, "hello there", yes);
+    const count = probe.calls().length;
+    expect(count).toBeGreaterThan(0);
+    for (let at = 0; at < count; at++) for (const fault of FAULTS) {
+      const fake = kit.fake();
+      fake.ready();
+      // As delivery sends: the commands recorded, its outcome decided from them (P-6).
+      const record = sendRecord(faulty(fake.exec, at, fault));
+      const result = sendOutcome(await agent.send(record.exec, "hello there", yes), record);
+      const written = fake.calls().filter((command) => fake.isWriter(command)).length > 0;
+      const row = { at, fault, written, status: result.status };
+      expect(row).toEqual({ ...row, status: written ? (result.status === "sent" ? "sent" : "stuck") : "refused" });
+      if (result.status === "sent") expect(fake.submitted()).toEqual(["hello there"]);
+      if (result.status !== "refused") continue;
+      // Kept and tried again: typed once.
+      expect(await agent.send(fake.exec, "hello there", yes)).toEqual({ status: "sent" });
+      expect(fake.submitted()).toEqual(["hello there"]);
+    }
+  }, 60_000);
+
+  test(`${name}: a fence or a freeze at each command of a stop: fenced only while no key went${kit.decided ? ", and fenced whenever none did" : ""}`, async () => {
+    const agent = await kit.agent();
+    if (!agent.interrupt) return;
+    const probe = kit.fake();
+    probe.busy();
+    await agent.interrupt(probe.exec, yes);
+    const count = probe.calls().length;
+    expect(count).toBeGreaterThan(0);
+    for (let at = 0; at < count; at++) for (const fault of FAULTS) {
+      const fake = kit.fake();
+      fake.busy();
+      const result = await agent.interrupt(faulty(fake.exec, at, fault), yes);
+      const pressed = fake.calls().filter((command) => fake.isWriter(command)).length > 0;
+      const row = { at, fault, pressed, status: result.status };
+      if (pressed) expect(row.status).not.toBe("fenced");
+      else if (kit.decided) expect(row).toEqual({ ...row, status: "fenced" });
+    }
+  }, 60_000);
+
+  if (kit.choosing) {
+    const choosing = kit.choosing;
+    test(`${name}: a fence or a freeze at each command of a dialog's answer: fenced while no key went; never once one did`, async () => {
+      const agent = await kit.agent();
+      expect(agent.screenDialog).toBeDefined();
+      const probe = kit.fake();
+      const shown = choosing(probe);
+      expect(await agent.screenDialog!.choose(probe.exec, shown, shown.options[0]!.key, yes)).toBe("taken");
+      const count = probe.calls().length;
+      expect(count).toBeGreaterThan(0);
+      for (let at = 0; at < count; at++) for (const fault of FAULTS) {
+        const fake = kit.fake();
+        const dialog = choosing(fake);
+        const result = await agent.screenDialog!.choose(faulty(fake.exec, at, fault), dialog, dialog.options[0]!.key, yes).catch(() => "unknown" as const);
+        const pressed = fake.calls().filter((command) => fake.isWriter(command)).length > 0;
+        const row = { at, fault, pressed, result };
+        if (pressed) expect(row.result).not.toBe("fenced");
+        else if (kit.decided) expect(row).toEqual({ ...row, result: "fenced" });
+      }
+    }, 60_000);
+  }
+
+  if (kit.ending) {
+    const ending = kit.ending;
+    test(`${name}: its plugin turned off at each command of a send: refused with nothing typed before anything that writes went; stuck after, never typed again`, async () => {
+      const probe = kit.fake();
+      probe.ready();
+      const first = await ending();
+      await first.agent.send(probe.exec, "hello there", yes);
+      await first.end();
+      const count = probe.calls().length;
+      expect(count).toBeGreaterThan(0);
+      for (let at = 0; at < count; at++) {
+        const { agent, end } = await ending();
+        const fake = kit.fake();
+        fake.ready();
+        let off: Promise<unknown> | undefined;
+        // Turned off right before the command is handed to the runtime: its guard (asked as it spawns) refuses it.
+        const record = sendRecord(faulty(fake.exec, at, "before", () => { off = end(); }));
+        const result = sendOutcome(await agent.send(record.exec, "hello there", yes), record);
+        await off;
+        const written = fake.calls().filter((command) => fake.isWriter(command)).length > 0;
+        const row = { at, written, status: result.status };
+        expect(row).toEqual({ ...row, status: written ? "stuck" : "refused" });
+        expect(fake.submitted().length).toBeLessThanOrEqual(written ? 1 : 0);
+      }
+    }, 60_000);
   }
 }

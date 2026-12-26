@@ -32,9 +32,10 @@ export const workerCount = (n: number) => (n === 0 ? undefined : `${n} sideworke
  * or on its last working settings, with what it needs. Its reason too when its page shows no problem of its own (a
  * sign-in with no token, its bot unavailable). Nothing for one that runs as configured.
  */
-export function availabilityText(pet: { problem: string | null; availability?: { state: "unavailable" | "last-working"; needs: string; reason: string } | null }): string | undefined {
+export function availabilityText(pet: { problem: string | null; availability?: { state: "unavailable" | "last-working" | "kept"; needs: string; reason: string } | null }): string | undefined {
   const { availability } = pet;
   if (!availability) return undefined;
+  if (availability.state === "kept") return `Kept as it is: ${availability.reason}. Its VM is left alone, and its messages wait until its harness works again.`;
   const why = pet.problem ? "" : `: ${availability.reason}`;
   return availability.state === "unavailable"
     ? `Unavailable: needs its ${availability.needs}${why}. It is stopped; its messages, memory and grants are kept, and it starts again once this is fixed.`

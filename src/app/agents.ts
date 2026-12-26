@@ -19,7 +19,7 @@ import type { AgentSubject } from "../core/egress";
 import { sameEndpoint, type Endpoint } from "../core/network-policy";
 import { houseSecrets, type PlacedSecret } from "../core/secrets";
 import { volumesOf, type Volume } from "../core/volumes";
-import { unavailable as unavailableState, type ResourceNeed, type Unavailable } from "../core/resource-state";
+import { kept as keptState, unavailable as unavailableState, type Kept, type ResourceNeed, type Unavailable } from "../core/resource-state";
 import { notWorking } from "../core/plugin-manifest";
 import { bundledHarnesses } from "./plugins";
 
@@ -207,6 +207,31 @@ export interface Effective extends Placement {
    * config's problem, as their owner is shown it. Every other value is the config's.
    */
   onLast: UnplacedPet[];
+  /**
+   * Bots kept as they are (in neither list): what they run on is not working (`AgentProblem.kept`). The reload keeps each
+   * on its last committed placement, with no lifecycle call and its delivery held (p6-design.md §2.10).
+   */
+  kept: KeptPet[];
+}
+
+/**
+ * Of the workspace secrets a kept bot was placed with (`last`), those its workspace's config (`house`) still gives it as
+ * they were: a bot's or sideworker's only those for every agent (`houseSecrets`: none restricted to capabilities); a
+ * scout run's only those of its capabilities. A secret removed, changed or restricted since goes at once.
+ */
+export function keptSecrets(last: PlacedPet, house: Pick<House, "secrets"> | undefined): PlacedSecret[] {
+  const configured = house?.secrets ?? [];
+  const scout = last.scout;
+  const allowed = scout ? configured.filter((secret) => !!secret.onlyForCapabilities?.some((capability) => scout.capabilities?.includes(capability))) : houseSecrets(configured);
+  return (last.secrets ?? []).filter((secret) => allowed.some((now) => now.name === secret.name && JSON.stringify([now.hosts, now.header, now.env]) === JSON.stringify([secret.hosts, secret.header, secret.env])));
+}
+
+/** A bot of the config kept as it is, and why; `label`: its harness's, as people know it. */
+export interface KeptPet {
+  house: string;
+  pet: string;
+  state: Kept;
+  label: string;
 }
 
 /**
@@ -219,22 +244,27 @@ export interface Effective extends Placement {
 export function placeEffective(agents: Agents, { houses, keys }: Pick<Household, "houses" | "keys">, kinds: ChannelKinds = new Map(), last: (house: string, pet: string) => LastGood | undefined = () => undefined, sections: PromptSections = NO_SECTIONS): Effective {
   const unavailable: UnplacedPet[] = [];
   const onLast: UnplacedPet[] = [];
+  const kept: KeptPet[] = [];
   const placed = houses.flatMap((house) =>
     house.pets.flatMap((pet) => {
       const found = agentOf(agents, pet, keys, house.name);
       if (!("problem" in found)) return [placedOf(house, pet, found, kinds, sections)];
+      if (found.kept) {
+        kept.push({ house: house.name, pet: pet.name, state: keptState(found.problem), label: found.kept });
+        return [];
+      }
       const state = unavailableState(found.needs, found.problem);
-      const kept = lastWorking(agents, pet, keys, house.name, found, last(house.name, pet.name));
-      if (kept) {
+      const working = lastWorking(agents, pet, keys, house.name, found, last(house.name, pet.name));
+      if (working) {
         onLast.push({ house: house.name, pet: pet.name, state });
-        return [placedOf(house, pet, kept, kinds, sections)];
+        return [placedOf(house, pet, working, kinds, sections)];
       }
       unavailable.push({ house: house.name, pet: pet.name, state });
       return [];
     }),
   );
   const held = withoutHelpersOf(placed, unavailable);
-  return { placed: held.placed, unavailable: [...unavailable, ...held.unavailable], onLast };
+  return { placed: held.placed, unavailable: [...unavailable, ...held.unavailable], onLast, kept };
 }
 
 /**
@@ -289,9 +319,10 @@ export function withHeldWorkspaces(effective: Effective, held: ReadonlyMap<strin
   return {
     placed: effective.placed.filter((pet) => !isHeld(pet)),
     onLast: effective.onLast.filter((pet) => !isHeld(pet)),
+    kept: effective.kept.filter((pet) => !isHeld(pet)),
     unavailable: [
       ...effective.unavailable.filter((each) => !isHeld(each)),
-      ...[...effective.placed, ...effective.unavailable].filter(isHeld).map(({ house, pet }) => off(house, pet)),
+      ...[...effective.placed, ...effective.unavailable, ...effective.kept].filter(isHeld).map(({ house, pet }) => off(house, pet)),
     ],
   };
 }
@@ -364,7 +395,22 @@ export function placedOrRefused({ placed, unavailable }: Placement): PlacedPet[]
 export interface AgentProblem {
   problem: string;
   needs: ResourceNeed;
+  /**
+   * Not the config's problem: what it runs on is not working (its harness's plugin failed, or what that plugin described
+   * threw as it judged the bot), by its label. Placement keeps the bot as it was last placed (p6-design.md §2.10); never
+   * refused for.
+   */
+  kept?: string;
 }
+
+/** Why a bot is kept as it is, its harness's plugin `label` not working (`problem`: why, when known). */
+export const keptReason = (label: string, problem?: string) => `its harness, ${label}, is ${notWorking(problem)}`;
+
+/** What an answer meant for a kept bot is refused with (`Delivery.fenced`): `reason`, as `keptReason` says it. */
+export const keptFence = (reason: string) => `The bot isn't answering: ${reason}. Nothing reaches it until that works again.`;
+
+/** What a bot's chat says, once, as it is kept (`title`: the bot's name as shown; `label`: its harness's). */
+export const keptNotice = (title: string, label: string) => `${html(title)} isn't answering: its harness, <b>${html(label)}</b>, is not working. Messages to it wait.`;
 
 /** A pet's agent, model, mode and key as they resolve, the defaults resolved. */
 export interface Resolved { agent: AgentAdapter; model: string; reasoningEffort?: string; mode?: string; settings?: Record<string, string>; key: AgentKey; use: KeyUse }
@@ -376,14 +422,22 @@ export function agentOf(agents: Agents, pet: Pet, keys: AgentKey[], house?: stri
   if (!agent) {
     // A plugin's harness while the plugin is not on (p6-design.md §2.7): it needs that plugin, and nothing else of it is
     // judged meanwhile (its model, mode, settings and key are opaque until it is on again).
+    // One whose plugin failed is kept as it is, not made unavailable (that would stop its VM): §2.10.
     const off = offHarness(agents, name);
-    if (off) return { needs: "plugin", problem: off.failed ? `harness ${name} is plugin ${off.pluginLabel}'s, which is ${notWorking(off.problem)}` : `harness ${name} is plugin ${off.pluginLabel}'s, which is off: turn it on (Settings → Plugins, or \`house plugin enable ${off.plugin}\`)` };
+    if (off?.failed) return { needs: "plugin", problem: keptReason(off.pluginLabel, off.problem), kept: off.pluginLabel };
+    if (off) return { needs: "plugin", problem: `harness ${name} is plugin ${off.pluginLabel}'s, which is off: turn it on (Settings → Plugins, or \`house plugin enable ${off.plugin}\`)` };
     return { needs: "harness", problem: `unknown harness '${name}' (known harnesses: ${[...agents.keys()].join(", ")})` };
   }
   const model = pet.model ?? agent.defaultModel;
-  if (!agent.models.includes(model) && !agent.acceptsModel?.(model)) return { needs: "model", problem: `unknown model '${model}' for harness ${name} (its models: ${agent.models.join(", ")})` };
+  // What a plugin's harness described may throw as it judges (its plugin degraded): the bot is then kept as it is,
+  // never unavailable for it (§2.2).
+  const threw = agent.judgeFailures?.() ?? 0;
+  const failedJudging = (): AgentProblem | undefined => (agent.judgeFailures?.() ?? 0) > threw ? { needs: "plugin", problem: keptReason(agent.label, "what it describes failed as it judged this bot's settings"), kept: agent.label } : undefined;
+  if (!agent.models.includes(model) && !agent.acceptsModel?.(model)) return failedJudging() ?? { needs: "model", problem: `unknown model '${model}' for harness ${name} (its models: ${agent.models.join(", ")})` };
   const reasoningEffort = pet.reasoningEffort;
   if (reasoningEffort !== undefined && !agent.acceptsReasoningEffort?.(model, reasoningEffort)) {
+    const failed = failedJudging();
+    if (failed) return failed;
     const options = agent.modelOptions?.(model)?.supportedReasoningEfforts?.map(({ reasoningEffort }) => reasoningEffort) ?? [];
     return { needs: "reasoning effort", problem: `unsupported reasoning effort '${reasoningEffort}' for model '${model}' of harness ${name}${options.length ? ` (its efforts: ${options.join(", ")})` : ": leave reasoningEffort out"}` };
   }

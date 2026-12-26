@@ -50,6 +50,12 @@ export class HarnessRegistry {
   /** The adapter of harness `name` while it can run (core's, or its plugin on); undefined otherwise. */
   described(name: string): AgentAdapter | undefined { return this.merged().get(name); }
 
+  /**
+   * Whether `agent`, as a placement holds it, is the harness running now (`RecoverFacts.harnessActive`): core's own
+   * always; a plugin's only while the very run it was made by is on (not after its end, nor a later run's).
+   */
+  active(agent: AgentAdapter): boolean { return this.described(agent.name) === agent; }
+
   /** The plugin `name` is a harness of, installed on or off; undefined for core's or nobody's. */
   owner(name: string): InstalledHarness | undefined { return this.installed().find((each) => each.name === name); }
 }
