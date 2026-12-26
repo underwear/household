@@ -23,7 +23,7 @@ import { HouseSkills } from "../../src/infra/house-skills";
 import { FakeRuntime } from "./fake-runtime";
 import { composeHarness } from "../../src/app/plugin-harnesses";
 import { AgentModels } from "../../src/app/agent-models";
-import { knownCredentialSources, placePets } from "../../src/app/agents";
+import { knownCredentialSources, placePets, typedKeyProblem } from "../../src/app/agents";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { ConfigStore } from "../../src/infra/config-store";
 import { tempDir } from "../helpers";
@@ -73,10 +73,17 @@ test("a sign-in's placeholder is told by its declared suffix as it was by its si
     expect(isPlaceholder(token)).toBe(true);
   }
   for (const value of ["sk-proj-real-0123456789", "household-not-a-real-signature", "a.b.household-not-a-real-signature-x", "eyJ.eyJ.real-signature", "codex-chatgpt:acct-1"]) expect({ value, placeholder: isPlaceholder(value) }).toEqual({ value, placeholder: false });
+  // Exactly the old predicate (three parts, the last the signature): two or four parts ending so are no placeholder,
+  // with the plugin on (its facts) or off (its manifest, read by typed-key checks).
+  const old = (value: string) => { const parts = value.split("."); return parts.length === 3 && parts[2] === "household-not-a-real-signature"; };
+  const offline = Object.assign(new Map(), { installed: () => [{ name: "codex-app-server", plugin: "codex", pluginLabel: "Codex", on: false, providers: ["openai"], reservedEnv: [], envNames: [], files: {}, placeholders: CODEX_MANIFEST.placeholders }] });
+  for (const value of [createPlaceholderJwt("acct-1"), "x.household-not-a-real-signature", "a.b.c.household-not-a-real-signature", ".household-not-a-real-signature", "a..household-not-a-real-signature", "a.b.household-not-a-real-signatur"]) {
+    expect({ value, on: isPlaceholder(value), off: typedKeyProblem(offline as never, value) !== undefined }).toEqual({ value, on: old(value), off: old(value) });
+  }
 });
 
 test("its placeholders are its manifest's, checked: every fixed one of its kinds among them, a suffix of 8 to 128 printable characters shaped like no key nor marker", () => {
-  expect(CODEX_MANIFEST.placeholders).toEqual({ values: ["sk-household-codex-placeholder-not-a-real-key"], suffix: PLACEHOLDER_SUFFIX });
+  expect(CODEX_MANIFEST.placeholders).toEqual({ values: ["sk-household-codex-placeholder-not-a-real-key"], suffix: PLACEHOLDER_SUFFIX, segments: 3 });
   const sources = knownCredentialSources();
   const known = { kinds: CLAUDE_CODE.keys.map((kind) => kind.match), markers: [...sources.map((source) => source.marker.prefix), SOURCE_MARKER] };
   const reaches = new Map(sources.map((source) => [source.id, source.harness]));
@@ -99,6 +106,8 @@ test("its placeholders are its manifest's, checked: every fixed one of its kinds
   expect(() => withPlaceholders({ values: [], suffix: "x".repeat(129) })).toThrow("placeholders.suffix is 8 to 128 printable characters, no space");
   expect(() => withPlaceholders({ values: ["sk-real-looking-0123"] })).toThrow("is no placeholder (printable, no space, holding the word household)");
   expect(withPlaceholders({ values: ["x-household-y"], suffix: "x".repeat(128) }).provides.harnesses![0]!.placeholders).toEqual({ values: ["x-household-y"], suffix: "x".repeat(128) });
+  for (const segments of [1, 17, 2.5]) expect(() => withPlaceholders({ values: [], suffix: ".household-x-y", segments })).toThrow("placeholders.segments is a whole number from 2 to 16, beside a suffix");
+  expect(() => withPlaceholders({ values: [], segments: 3 })).toThrow("placeholders.segments is a whole number from 2 to 16, beside a suffix");
 });
 
 test("its driver reads with the zod its activation hands it; its describe gives its declaration", async () => {

@@ -431,8 +431,9 @@ the two files its manifest shares with the daemon (`image.shared`: `models.ts`, 
 How a typed key is told to be a bot's placeholder is an installation fact, in the manifest (`placeholders`): `values`,
 every fixed placeholder of its key kinds (the describe check holds them to it), and `suffix`, the fixed end of the
 placeholders its sign-ins make per account (Codex's ChatGPT one names its account, so no key kind matches it; 8 to 128
-printable characters, no space, shaped like no installed key kind and starting with no marker). Core refuses a typed
-key that is one, or ends with the suffix, wherever a typed key comes in (`typedKeyProblem`, from every installed
+printable characters, no space, shaped like no installed key kind and starting with no marker), with `segments`, how many
+dot-separated parts they have (Codex's 3, its old predicate exactly). Core refuses a typed key that is one, or matches
+that rule (`placeholderMatches`, the one matcher), wherever a typed key comes in (`typedKeyProblem`, from every installed
 harness's manifest: its plugin on, off or failed), and an override keeps the bundled one's. The ChatGPT sign-in
 source stays core's, in `src/agent-adapters/codex-app-server/` (`credential-source.ts`, `host-auth.ts`, `host-codex.ts`,
 `auth.ts`), until P6.9; it runs on the host's Codex, so no harness plugin's state matters to it. Tests use the plugin

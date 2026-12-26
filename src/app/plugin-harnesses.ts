@@ -1,4 +1,4 @@
-import { keyProblemOf, probeContexts, sendRecord, type AgentAdapter, type AgentModel, type CallRecord, type Exec, type HarnessFacts, type SourceUse, type SubscriptionMarker } from "../core/agent";
+import { keyProblemOf, placeholderMatches, probeContexts, sendRecord, type AgentAdapter, type AgentModel, type CallRecord, type Exec, type HarnessFacts, type SourceUse, type SubscriptionMarker } from "../core/agent";
 import { HouseholdError } from "../core/errors";
 import { allowanceOf, choiceDecided, dialogOf, eventsOf, harnessKeys, type DeclaredKeyEnv, harnessTarget, interruptCut, interruptDecided, interruptOf, modelsOf, readyOf, screenChoiceOf, screenDialogOf, sendCut, sendDecided, sendResultOf } from "../core/harness-contract";
 import { CORE_LAUNCH_NAMES, envSnapshot, harnessEnvProblem } from "../core/harness-env";
@@ -130,8 +130,8 @@ function quietly<T>(fn: () => T, fallback: T): T {
   try { return fn(); } catch { return fallback; }
 }
 
-/** Whether a value is one of a harness's per-account placeholders, by their declared fixed end (its manifest's `placeholders.suffix`). */
-const placeholderOf = (suffix: string) => (value: string): boolean => value.endsWith(suffix);
+/** Whether a value is one of a harness's per-account placeholders, by its manifest's rule (`placeholderMatches`). */
+const placeholderOf = (rule: NonNullable<ManifestHarness["placeholders"]>) => (value: string): boolean => placeholderMatches(rule, value);
 
 /**
  * What core knows of plugin harness `described` (checked against `manifest`) without its driver (p6-design.md A.2.2):
@@ -182,7 +182,7 @@ export function harnessFacts(described: DescribedHarness, manifest: ManifestHarn
     ...(described.expectedMisses === undefined ? {} : { expectedMisses: described.expectedMisses.map((miss) => ({ ...miss })) }),
     ...(described.dialogWaitMs === undefined ? {} : { dialogWaitMs: described.dialogWaitMs }),
     // A typed key that is its own placeholder (`typedKeyProblem`): the declared fixed end, matched by core.
-    ...(manifest.placeholders?.suffix === undefined ? {} : { isPlaceholder: placeholderOf(manifest.placeholders.suffix) }),
+    ...(manifest.placeholders?.suffix === undefined ? {} : { isPlaceholder: placeholderOf(manifest.placeholders) }),
     credentialHeaders: declared.credentialHeaders,
     // Its account connectors are its manifest's (an override's equal the bundled one's): core places by them alone.
     ...(manifest.accountConnectors ? { accountConnectors: { setting: manifest.accountConnectors.setting, hosts: manifest.accountConnectors.hosts.map(harnessTarget), ...(manifest.accountConnectors.env === undefined ? {} : { env: manifest.accountConnectors.env }) } } : {}),

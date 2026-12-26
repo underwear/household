@@ -5,7 +5,7 @@ import { setupCatalog, type SetupCatalog } from "../core/onboarding";
 import { systemPrompt, type ContributedSection, type PromptRole } from "../core/prompts";
 import { codexSubscription } from "../agent-adapters/codex-app-server/credential-source";
 import { claudeSignin } from "../agent-adapters/claude-code-tmux/credential-source";
-import { DEFAULT_HARNESS, keyUse, layoutOfFiles, type HarnessLayout, placedKeyUse, sourceUseOf, type AgentAdapter, type ExpectedMiss, type HarnessFacts, type KeyUse, type SubscriptionMarker } from "../core/agent";
+import { DEFAULT_HARNESS, keyUse, placeholderMatches, layoutOfFiles, type HarnessLayout, placedKeyUse, sourceUseOf, type AgentAdapter, type ExpectedMiss, type HarnessFacts, type KeyUse, type SubscriptionMarker } from "../core/agent";
 import { namesSource, type CredentialSource } from "../core/credential-source";
 import type { PetEnvironment } from "../core/environment";
 import { HouseholdError } from "../core/errors";
@@ -40,7 +40,7 @@ export interface InstalledHarness {
   /** Where it keeps its files in the guest (its manifest's `files`): skill and instruction links are made for them, on or off. */
   files: HarnessFiles;
   /** How its bots' placeholders are told (its manifest's `placeholders`): a typed one is refused, its plugin on, off or failed. */
-  placeholders?: { readonly values: readonly string[]; readonly suffix?: string };
+  placeholders?: { readonly values: readonly string[]; readonly suffix?: string; readonly segments?: number };
 }
 
 /**
@@ -615,7 +615,7 @@ export function typedKeyProblem(agents: HarnessMap, value: string, sources: read
   const placeholder = "that value is the placeholder Household gives bots in place of a key, not a key: give the key itself";
   // Every installed harness's, as its manifest declares them, its plugin on, off or failed.
   for (const each of agents.installed?.() ?? []) {
-    if (each.placeholders?.values.includes(typed) || (each.placeholders?.suffix !== undefined && typed.endsWith(each.placeholders.suffix))) return placeholder;
+    if (each.placeholders?.values.includes(typed) || placeholderMatches(each.placeholders, typed)) return placeholder;
   }
   for (const agent of agents.values()) {
     // One made per account is no value the harness takes as a key: asked before its acceptance is.

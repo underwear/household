@@ -570,6 +570,15 @@ export function withdrawnKeyUse(use: KeyUse, agent: Pick<AgentAdapter, "accountC
   return { ...use, wire: use.wire.filter((each) => !connector(each.target)) };
 }
 
+/**
+ * Whether `value` is one of a harness's per-account placeholders, by its manifest's rule (`placeholders`): it ends with
+ * `suffix` and, when declared, has exactly `segments` dot-separated parts. The one matcher of typed keys, on or off.
+ */
+export function placeholderMatches(rule: { readonly suffix?: string; readonly segments?: number } | undefined, value: string): boolean {
+  if (rule?.suffix === undefined || !value.endsWith(rule.suffix)) return false;
+  return rule.segments === undefined || value.split(".").length === rule.segments;
+}
+
 export type SendResult =
   | { status: "sent" }
   /** Nothing was typed: the caller may try again later. */

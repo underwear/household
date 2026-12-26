@@ -190,7 +190,7 @@ const harnessSchema = z.strictObject({
   accountConnectors: z.strictObject({ setting: z.string().max(40), hosts: z.array(z.string().max(300)).max(HARNESS_WIRE_MAX, `at most ${HARNESS_WIRE_MAX} hosts`), env: z.string().max(64).optional() }).optional(),
   // How a typed key is told to be one of its bots' placeholders, read with the plugin on or off: its key kinds' fixed
   // placeholders, and the fixed end of a placeholder its sign-ins make per account.
-  placeholders: z.strictObject({ values: z.array(z.string().max(512)).max(16, "at most 16 placeholders").optional(), suffix: z.string().max(200).optional() }).optional(),
+  placeholders: z.strictObject({ values: z.array(z.string().max(512)).max(16, "at most 16 placeholders").optional(), suffix: z.string().max(200).optional(), segments: z.number().optional() }).optional(),
   // Every variable its driver's `env()` may set, and where it keeps its files in the guest (p6-design.md A.2.1): read
   // with the plugin on or off, by what runs no code of it.
   envNames: z.array(z.string().max(64)).max(HARNESS_ENV_NAMES_MAX, `at most ${HARNESS_ENV_NAMES_MAX} variables`).optional(),
@@ -237,10 +237,10 @@ export interface ManifestHarness {
   /**
    * How a typed key is told to be one of its bots' placeholders, with the plugin on or off (`typedKeyProblem`): `values`,
    * every fixed placeholder of its key kinds among them (each holding `household`); `suffix`, the fixed end of every
-   * placeholder its source uses make per account (8 to 128 printable characters, no space). An override keeps the
-   * bundled one's.
+   * placeholder its source uses make per account (8 to 128 printable characters, no space), and `segments`, how many
+   * dot-separated parts such a placeholder has (2 to 16; with a suffix only). An override keeps the bundled one's.
    */
-  placeholders?: { values: string[]; suffix?: string };
+  placeholders?: { values: string[]; suffix?: string; segments?: number };
   /** Every variable its driver sets (its `env()` is held to it, at activation and at every launch). */
   envNames: string[];
   files: HarnessFiles;
@@ -473,7 +473,9 @@ function harnessesOf(list: readonly z.infer<typeof harnessSchema>[], context: Ma
       if (bad !== undefined) throw new ManifestError(`${at}.placeholders.values: ${JSON.stringify(bad.slice(0, 60))} is no placeholder (printable, no space, holding the word household)`);
       const suffix = harness.placeholders.suffix;
       if (suffix !== undefined && !/^[\x21-\x7e]{8,128}$/.test(suffix)) throw new ManifestError(`${at}.placeholders.suffix is 8 to 128 printable characters, no space`);
-      placeholders = { values, ...(suffix === undefined ? {} : { suffix }) };
+      const segments = harness.placeholders.segments;
+      if (segments !== undefined && (!Number.isInteger(segments) || segments < 2 || segments > 16 || suffix === undefined)) throw new ManifestError(`${at}.placeholders.segments is a whole number from 2 to 16, beside a suffix`);
+      placeholders = { values, ...(suffix === undefined ? {} : { suffix }), ...(segments === undefined ? {} : { segments }) };
     }
     const envNames = [...new Set(harness.envNames ?? [])];
     for (const name of envNames) {
