@@ -24,7 +24,10 @@ export const CONNECTOR_USAGE = `  house connector ls <workspace>  its connectors
                                  page's address. --flow picks how, when a kind has several; --reconnect signs in to an
                                  account again, asking for what it shares now unless the settings say otherwise. Google's
                                  settings are {"services": [...]} (gmail, drive, calendar): {} shares all three unless you
-                                 choose otherwise, and none is refused. Some kinds are connected in the admin only (a QR code)
+                                 choose otherwise, and none is refused. Slack signs in through Household's Slack app
+                                 (--flow paste: it asks for the address its page ends on), or takes a user token of your
+                                 own app as {"token": "xoxp-..."} (--flow form). Some kinds are connected in the admin
+                                 only (a QR code)
   house connector access <workspace> <kind> <id> [--bots a,b|none] [--access read|ask|full]
                                  change which bots use an account and what they may do (what you leave out stays);
                                  work under way through it stops. A connector not working can only lose bots or access
@@ -39,6 +42,8 @@ export interface ConnectorValues {
 
 
 const enc = encodeURIComponent;
+/** What an account whose sign-in allows no changes needs, though its access allows them. */
+const SIGN_IN_READ_ONLY = "connect it again allowing changes";
 const ACCESS: Record<string, ConnectorWritePolicy> = { read: "disabled", ask: "approval", full: "auto" };
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -100,7 +105,7 @@ export async function runConnectors(paths: Paths, command: string | undefined, a
       const how = each.trouble ? `not working: ${each.trouble}` : each.needsPlugin ? `not available: ${each.needsPlugin}` : !each.ready ? "not set up on this computer" : each.connect === "admin" ? "connect in the admin" : `connect: house connector add ${house} ${each.kind}`;
       say(`${each.label} (${each.kind})  ${how}`);
       if (each.accounts.length === 0 && !each.trouble) say("  no accounts");
-      for (const account of each.accounts) say(`  ${account.id}  ${account.account}  bots: ${account.bots.join(", ") || "-"}  ${connectorAccessWords(account.access)}${account.needsReconnect ? "  ! connect again" : ""}`);
+      for (const account of each.accounts) say(`  ${account.id}  ${account.account}  bots: ${account.bots.join(", ") || "-"}  ${connectorAccessWords(account.access)}${account.signInReadOnly && account.access !== "disabled" ? ` (its sign-in allows no changes: ${SIGN_IN_READ_ONLY})` : ""}${account.needsReconnect ? "  ! connect again" : ""}`);
     }
     return true;
   }
@@ -127,23 +132,7 @@ export async function runConnectors(paths: Paths, command: string | undefined, a
       say(`${found.label} connected to workspace '${house}': ${saved.id}`);
       return true;
     }
-    if (rest !== undefined) throw new UsageError(`${found.label} takes no settings file: it signs in with a code`);
-    // A device code: shown here, entered on the provider's site; this waits for it, as the admin's dialog does.
-    const policy = access ?? "disabled";
-    const started = await api<{ id: string; userCode: string; verificationUri: string; expiresAt: string; interval: number }>(paths, "POST", `${at}/authorize`, { pets: pets ?? [], write: policy !== "disabled", writePolicy: policy });
-    say(`open ${started.verificationUri} and enter the code ${started.userCode} (until ${new Date(started.expiresAt).toLocaleTimeString()})`);
-    let interval = started.interval;
-    while (Date.now() < Date.parse(started.expiresAt)) {
-      await wait(interval * 1000);
-      const poll = await api<{ status: "pending"; interval: number } | { status: "connected" }>(paths, "POST", `${at}/poll`, { id: started.id });
-      if (poll.status === "connected") {
-        say(`${found.label} connected to workspace '${house}'`);
-        return true;
-      }
-      interval = poll.interval;
-    }
-    await api(paths, "POST", `${at}/cancel`, { id: started.id }).catch(() => undefined);
-    throw new HouseholdError("the code was not entered in time: run it again for a new one");
+    throw new HouseholdError(`${found.label} can't be connected from here: see the admin's Connectors page`);
   }
   if (verb === "access" && house && kind && rest && args.length === 4) {
     const found = await kindOf(paths, house, kind);

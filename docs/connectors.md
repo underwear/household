@@ -90,6 +90,38 @@ can connect several accounts, each with its own access and bots. You sign in on 
 
 Google lets an app reach your Gmail, Drive and Calendar only through a sign-in client Google has reviewed. Household's comes with its official releases; a copy built from source has none, so it can't connect Google accounts: its connect dialog says so. Install a release to connect Google.
 
+## Slack
+
+The Slack connector comes as a [built-in plugin](../plugins/#built-in-plugins), on by default: bots search and read
+your Slack workspace as you (messages, threads, files, people), and post, react or share a file as you when their
+access allows it. It is not a chat channel: nobody talks to the bots through it. To talk to your bots in Slack, use a
+[Slack DM](../channels/#slack), a separate plugin. Connect several Slack users, or workspaces, each with its own access
+and bots.
+
+- **Two ways to connect.** Sign in through Household's Slack app: Slack's page ends on a Household page showing an
+  address, which you paste back into the connect dialog (or into `house connector add <workspace> slack`). This works
+  when Household runs on a server too, and the code in that address is useless without the key your Household kept.
+  Or paste a user token of a Slack app of your own (`xoxp-…`), if you'd rather not use Household's app; give it the
+  user token scopes listed below, and keep token rotation off.
+- **What Slack lets it change** depends on the access you choose: **Read only** asks Slack for reading alone; **Ask me
+  first** and **Full access** ask to post, react, upload and mark conversations read too. A change needs its own
+  permission on the account: one the account lacks is refused before anyone is asked; reconnect the account to grant it.
+  An account whose sign-in allows no changes at all (one connected **Read only**, or a token without those permissions)
+  says so in the admin and in `house connector ls` whatever access you give it: its bots change nothing through it until
+  you reconnect it allowing changes.
+- **A file shared** is read once from the bot's outbox when it asks: the card shows its size and checksum, and those
+  exact bytes are what Slack receives, even if the file changes before you answer.
+- **Sign-ins through Household's app renew themselves.** Slack hands out a new pair of keys from time to time; Household
+  keeps the new pair at once, even if you turn the plugin off at that moment, so the account stays connected.
+- **Turning it off** takes its tools from your bots at once and cancels changes waiting for your approval; its accounts,
+  with their bots and access, stay as they are for when it is on again.
+
+The scopes a token of your own app needs: to read, `search:read`, `channels:read`, `channels:history`, `groups:read`,
+`groups:history`, `im:read`, `im:history`, `mpim:read`, `mpim:history`, `users:read`, `users:read.email`, `files:read`,
+`reactions:read`, `usergroups:read`; to change things too, `chat:write`, `files:write`, `reactions:write`, `im:write`,
+`mpim:write`, `channels:write`, `groups:write`. A token with any other scope is refused: give the connector a token of
+its own.
+
 ## WhatsApp
 
 WhatsApp has no sign-in for apps, so Household joins your account as a **linked device**, like WhatsApp Web: **Add connector → WhatsApp**, give it a name, choose access and bots, then scan the QR code (WhatsApp → Settings → Linked devices → Link a device) or ask for a pairing code to type on the phone. Connect several numbers the same way; each has its own name, access and bots.
@@ -101,6 +133,28 @@ WhatsApp has no sign-in for apps, so Household joins your account as a **linked 
 - **Sent means sent from this device.** A message you approve counts as sent once Household's linked device has sent it; WhatsApp's delivery isn't awaited, and the card says so.
 - ⚠️ **This is not an official WhatsApp app.** WhatsApp may block numbers that send like robots. Keep bots to **Read only** or **Ask me first** unless sending is their job.
 
+## Microsoft To Do
+
+Microsoft To Do comes as a [built-in plugin](../plugins/#built-in-plugins), on by default: bots read and keep your
+lists, tasks and their checklists (To Do itself, not Planner or the My Day view). You can connect several Microsoft
+accounts, personal or work, each with its own access and bots.
+
+- **You sign in with a code.** Household shows you a short code and Microsoft's page; you enter the code there, from any
+  device, and sign in as usual. Only you see the code, in the connect dialog or in the terminal (`house connector add
+  <workspace> microsoft`), and it is good for ten minutes. A work account may need its administrator's approval first,
+  or may not allow signing in with a code.
+- **What Microsoft lets it change** depends on the access you choose: **Read only** asks Microsoft for reading alone;
+  **Ask me first** and **Full access** ask to change tasks too. An account signed in for reading stays read only
+  whatever access you pick later: reconnect it to allow changes.
+- **A change can be made only if nothing changed meanwhile**: a bot that read a task can ask to edit it only if it is
+  still as it read it, so an edit someone made in between is not overwritten. If the outcome of a change is unclear,
+  Household says so and never repeats it.
+- **Turning it off** takes its tools from your bots at once and cancels changes waiting for your approval; its accounts,
+  with their bots and access, stay as they are for when it is on again.
+
+Disconnecting removes the sign-in from Household; the app's permission stays on your Microsoft account until you remove
+it there, in your account's app permissions.
+
 ## Disconnect
 
-Disconnecting cuts the bots off at once, cancels changes waiting for approval and deletes the stored sign-in (for WhatsApp, also the kept chats, and the device is unlinked from the phone); what bots already read stays in their history. To revoke fully, also remove Household's access at the provider: its connected apps (for Google, [your Google Account's connections](https://myaccount.google.com/connections), which covers every Household signed in to that account), or the app password you made for it.
+Disconnecting cuts the bots off at once, cancels changes waiting for approval and deletes the stored sign-in (for Slack, its token is also revoked at Slack; for WhatsApp, also the kept chats, and the device is unlinked from the phone); what bots already read stays in their history. To revoke fully, also remove Household's access at the provider: its connected apps (for Google, [your Google Account's connections](https://myaccount.google.com/connections), which covers every Household signed in to that account), or the app password you made for it.

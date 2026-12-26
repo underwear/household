@@ -5,8 +5,8 @@ import { approvalCards } from "../../src/app/approval-cards";
 import { approvalCard, oneLine, type ApprovalPreview } from "../../src/core/approvals";
 import { decodeMail, draftMessage, googleApprovalPreview, googleOperations } from "../../src/plugins/google/operations.ts";
 import { createHash } from "node:crypto";
-import { SLACK_OPERATIONS, slackApprovalPreview } from "../../src/infra/slack/operations";
-import { MICROSOFT_OPERATIONS, microsoftApprovalPreview } from "../../src/infra/microsoft/operations";
+import { slackApprovalPreview, slackOperations } from "../../src/plugins/slack-connector/operations.ts";
+import { microsoftApprovalPreview, microsoftOperations } from "../../src/plugins/microsoft/operations.ts";
 import { MAIL_OPERATIONS, mailApprovalPreview } from "../../src/infra/mail/operations";
 import { whatsappApprovalPreview } from "../../src/infra/whatsapp/operations";
 import { SqliteStore } from "../../src/infra/sqlite-store";
@@ -17,6 +17,7 @@ import { splitFormatted, telegramHtml } from "../../src/plugins/telegram/html.ts
 import { HouseholdError } from "../../src/core/errors";
 
 const { composeDraft, GOOGLE_OPERATIONS } = googleOperations(pluginLib());
+const { SLACK_OPERATIONS } = slackOperations(pluginLib());
 
 const caller = { house: "home", pet: "alice" };
 const AT = new Date("2026-12-20T08:41:00Z");
@@ -114,6 +115,7 @@ function composed(payload: object, threadId?: string): Record<string, unknown> {
 }
 const refusal = (payload: object) => { const draft = draftMessage(decodeMail({ id: "m1", payload })); return "why" in draft ? draft.why : undefined; };
 const data = (text: string | Buffer) => Buffer.from(text).toString("base64url");
+const { MICROSOFT_OPERATIONS } = microsoftOperations(pluginLib());
 
 test("every write a connector can ask for renders every field it sends (assertRendered), or is on the list of those rendered generically", () => {
   /** Operations whose card is the generic one, on purpose: none now. */

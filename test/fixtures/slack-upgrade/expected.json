@@ -1,0 +1,65 @@
+[
+  {
+    "id": "30a5c2b4-1a0f-4e08-aad4-e59b769a2a31",
+    "operation": "chat.postMessage",
+    "clientRequestId": "f3d1c1783421b72fc726847d1ebac4a3dc9727908f3580eca7b01087ef383165",
+    "lockKey": null,
+    "request": {
+      "method": "POST",
+      "url": "https://slack.com/api/chat.postMessage",
+      "headers": {
+        "content-type": "application/json; charset=utf-8"
+      },
+      "body": "{\"channel\":\"C123\",\"text\":\"Привет \\\"всем\\\"\\nline two\",\"thread_ts\":\"1700000000.000100\",\"unfurl_links\":false,\"unfurl_media\":false}"
+    }
+  },
+  {
+    "id": "3e8ffb27-2c2c-4b04-a1f8-1476253f9c46",
+    "operation": "files.upload",
+    "clientRequestId": "13b1d302a406512fabd3a8af20d864a2989f9e32c19e0b0359672efddafac403",
+    "lockKey": null,
+    "request": {
+      "start": {
+        "method": "POST",
+        "url": "https://slack.com/api/files.getUploadURLExternal",
+        "headers": {
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "filename=%D0%94%D0%B5%D0%BC%D0%BE.mp4&length=10&alt_txt=A+clip"
+      },
+      "complete": {
+        "title": "Демо.mp4",
+        "channel_id": "C123",
+        "initial_comment": "The clip"
+      }
+    }
+  },
+  {
+    "id": "4ad3bafd-73b1-4170-b544-30132178ea27",
+    "operation": "reactions.add",
+    "clientRequestId": "ad91f05bfb9028fcc13b19dd10093e796e0c6d1d70c8e748ba8e17292aa1e9b7",
+    "lockKey": null,
+    "request": {
+      "method": "POST",
+      "url": "https://slack.com/api/reactions.add",
+      "headers": {
+        "content-type": "application/json; charset=utf-8"
+      },
+      "body": "{\"channel\":\"C456\",\"timestamp\":\"1700000000.000200\",\"name\":\"thumbsup\"}"
+    }
+  },
+  {
+    "id": "524ba3ea-3f11-4839-b257-1b88970b4d26",
+    "operation": "conversations.open",
+    "clientRequestId": "e0616a7f5270278924f650e3f572c5d78ccf73a6dc21c63c211ebcef7148cf8b",
+    "lockKey": null,
+    "request": {
+      "method": "POST",
+      "url": "https://slack.com/api/conversations.open",
+      "headers": {
+        "content-type": "application/json; charset=utf-8"
+      },
+      "body": "{\"users\":\"U123,W456\",\"return_im\":true}"
+    }
+  }
+]

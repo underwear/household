@@ -2,14 +2,9 @@ import { expect, test } from "bun:test";
 import { ConnectorWrites } from "../../src/app/connector-writes";
 import { MailConnectors } from "../../src/app/mail-connectors";
 import { MAIL_CONNECTOR_ROUTES, mailConnectorRoutes } from "../../src/app/mail-connector-routes";
-import { MicrosoftConnectors } from "../../src/app/microsoft-connectors";
-import { MICROSOFT_CONNECTOR_ROUTES, microsoftConnectorRoutes } from "../../src/app/microsoft-connector-routes";
-import { SlackConnectors, SLACK_REDIRECT } from "../../src/app/slack-connectors";
-import { SLACK_CONNECTOR_ROUTES, slackConnectorRoutes } from "../../src/app/slack-connector-routes";
 import { WhatsAppConnectors } from "../../src/app/whatsapp-connectors";
 import { WHATSAPP_CONNECTOR_ROUTES, whatsappConnectorRoutes } from "../../src/app/whatsapp-connector-routes";
 import type { RouteEntry, Router } from "../../src/app/route-table";
-import { SLACK_READ_SCOPES } from "../../src/core/slack-connectors";
 import type { House } from "../../src/core/household";
 import type { MailDriver } from "../../src/infra/mail/client";
 import type { WhatsAppClient, WhatsAppClientOptions } from "../../src/infra/whatsapp/client";
@@ -18,6 +13,8 @@ import { waitFor } from "../helpers";
 import { ConnectorBindings } from "../../src/app/connector-host";
 import { PLUGIN_CONNECTOR_ROUTES } from "../../src/app/plugin-connectors";
 import { ALL_SCOPES, googleKit } from "../plugins/google-kit";
+import { microsoftKit } from "../plugins/microsoft-kit";
+import { SLACK_REDIRECT, slackKit } from "../plugins/slack-connector-kit";
 
 /**
  * Write-only credentials, connector routers: every route each router answers (its own table, `tabled`) is driven to a
@@ -101,52 +98,60 @@ test("Google's connector routes (its plugin's, through core's frame): each answe
   } finally { await k.stop(); }
 });
 
-test("Microsoft's connector routes: each answered, none ever carries a token or the device code", async () => {
+test("Microsoft To Do's connector routes (its plugin's, through core's frame): a device sign-in's answers carry its code for the owner, never a token or the device code", async () => {
   const values = ["ms-private-access", "ms-private-refresh", "ms-private-device"];
-  let now = 1_000_000;
-  const service = new MicrosoftConnectors(new SqliteStore(":memory:"), { bindings: ConnectorBindings.alone((house, name) => `${house}/${name}`), client: { id: "client-id" }, fetcher: async (url) => {
-    if (String(url).endsWith("/devicecode")) return Response.json({ device_code: "ms-private-device", user_code: "ABCD-EFGH", verification_uri: "https://login.microsoft.com/device", expires_in: 900, interval: 5 });
-    if (String(url).endsWith("/token")) return Response.json({ access_token: "ms-private-access", refresh_token: "ms-private-refresh", expires_in: 3600, scope: "User.Read Tasks.ReadWrite" });
-    if (String(url).includes("/me?$select=")) return Response.json({ id: "account-1", mail: "me@example.com", displayName: "Owner" });
-    return Response.json({ value: [] });
-  }, now: () => now });
-  service.setHouses([house]);
-  const router = microsoftConnectorRoutes(service);
-  expect(router.routes).toBe(MICROSOFT_CONNECTOR_ROUTES);
-  const { call, answers } = driver(router, ORIGIN, () => values);
-  const base = "/api/houses/home/connectors/microsoft";
-  const first = (await call("POST", `${base}/authorize`, { pets: ["alice"], write: true })).json();
-  now += 5000;
-  expect((await call("POST", `${base}/poll`, { id: first.id })).status).toBe(200);
-  const second = (await call("POST", `${base}/authorize`, { pets: ["alice"] })).json();
-  expect((await call("POST", `${base}/cancel`, { id: second.id })).status).toBe(200);
-  const id = (await call("GET", base)).json().connections[0].id;
-  expect((await call("PATCH", `${base}/${id}`, { pets: ["bob"] })).status).toBe(200);
-  expect((await call("DELETE", `${base}/${id}`)).status).toBe(200);
-  covered(router.routes, answers);
+  const k = await microsoftKit();
+  try {
+    k.microsoft.device = () => Response.json({ device_code: "ms-private-device", user_code: "ABCD-EFGH", verification_uri: "https://login.microsoft.com/device", expires_in: 900, interval: 5 });
+    k.microsoft.entered = () => Response.json({ access_token: "ms-private-access", refresh_token: "ms-private-refresh", expires_in: 3600, scope: "User.Read Tasks.ReadWrite" });
+    const { call } = driver(k.frame.routes, ORIGIN, () => values);
+    const base = "/api/houses/home/connectors/microsoft";
+    const started = await call("POST", `${base}/flows`, { flow: "device", fields: {}, pets: ["alice"], writePolicy: "approval" });
+    expect([started.status, started.json().userCode]).toEqual([200, "ABCD-EFGH"]);
+    await waitFor(() => k.frame.connectionsIn("microsoft", "home").length === 1);
+    expect((await call("GET", `${base}/flows/${started.json().id}`)).json().status).toBe("connected");
+    const id = (await call("GET", base)).json().connections[0].id;
+    k.microsoft.entered = () => Response.json({ error: "authorization_pending", error_description: "ms-private-device" }, { status: 400 });
+    const other = (await call("POST", `${base}/flows`, { flow: "device", fields: {}, pets: [], writePolicy: "disabled" })).json();
+    expect((await call("GET", `${base}/flows/${other.id}`)).status).toBe(200);
+    expect((await call("DELETE", `${base}/flows/${other.id}`)).status).toBe(200);
+    expect((await call("DELETE", `${base}/${id}`)).status).toBe(200);
+    expect((await call("GET", base)).json().connections).toEqual([]);
+  } finally { await k.stop(); }
 });
 
-test("Slack's connector routes: each answered, none ever carries a user token, a code or a refresh token", async () => {
+test("the Slack connector's routes (its plugin's, through core's frame): each answered, none ever carries a user token, a code or a refresh token", async () => {
   const values = ["xoxp-scan-private-token", "slack-oauth-access", "slack-oauth-refresh", "slack-private-code"];
-  const service = new SlackConnectors(new SqliteStore(":memory:"), { bindings: ConnectorBindings.alone((house, name) => `${house}/${name}`), fetcher: async (url, init) => {
-    if (String(url).endsWith("oauth.v2.access")) return Response.json({ ok: true, team: { id: "T123" }, authed_user: { id: "U123", token_type: "user", access_token: "slack-oauth-access", refresh_token: "slack-oauth-refresh", expires_in: 3600 } });
-    if (new URL(url).pathname.endsWith("auth.test")) return Response.json({ ok: true, team_id: "T123", user_id: "U123", team: "Team", user: "Igor" }, { headers: { "x-oauth-scopes": SLACK_READ_SCOPES.join(",") } });
-    void init;
-    return Response.json({ ok: true, messages: [] });
-  }, clientId: "123.456" });
-  service.setHouses([house]);
-  const router = slackConnectorRoutes(service);
-  expect(router.routes).toBe(SLACK_CONNECTOR_ROUTES);
-  const { call, answers } = driver(router, ORIGIN, () => values);
-  const base = "/api/houses/home/connectors/slack";
-  const start = new URL((await call("POST", `${base}/authorize`, { pets: ["alice"] })).json().url);
-  expect((await call("POST", `${base}/complete`, { url: `${SLACK_REDIRECT}?state=${start.searchParams.get("state")}&code=slack-private-code` })).status).toBe(200);
-  expect((await call("POST", `${base}/connect`, { token: "xoxp-scan-private-token", pets: ["alice"] })).status).toBe(200);
-  expect((await call("POST", `${base}/connect`, { token: "xoxb-not-a-user-token", pets: [] })).status).toBeGreaterThanOrEqual(400); // refused: scanned too
-  const ids = (await call("GET", base)).json().connections.map((c: { id: string }) => c.id);
-  expect((await call("PATCH", `${base}/${ids[0]}`, { pets: ["bob"], writePolicy: "disabled" })).status).toBe(200);
-  for (const id of ids) expect((await call("DELETE", `${base}/${id}`)).status).toBe(200);
-  covered(router.routes, answers);
+  const k = await slackKit();
+  try {
+    k.slack.oauth = () => Response.json({ ok: true, team: { id: "T123" }, authed_user: { id: "U123", token_type: "user", access_token: "slack-oauth-access", refresh_token: "slack-oauth-refresh", expires_in: 3600 } });
+    const session = "household_session_7777=session";
+    const routed = (request: Request) => k.frame.routes(new Request(request, { headers: { ...Object.fromEntries(request.headers), cookie: session } }));
+    const { call, answers } = driver(routed, ORIGIN, () => values);
+    const base = "/api/houses/home/connectors/slack";
+    // Signed in through Household's Slack app: its address pasted back with Slack's code.
+    const started = await call("POST", `${base}/flows`, { flow: "paste", fields: {}, pets: ["alice"], writePolicy: "approval" });
+    expect(started.status).toBe(200);
+    const flow = started.json();
+    expect((await call("GET", `${base}/flows/${flow.id}`)).status).toBe(200);
+    const start = new URL(flow.url);
+    expect((await call("POST", `${base}/flows/${flow.id}/paste`, { url: `${SLACK_REDIRECT}?state=${start.searchParams.get("state")}&code=slack-private-code` })).status).toBe(200);
+    expect((await call("POST", `${base}/flows/${flow.id}/paste`, { url: `${SLACK_REDIRECT}?state=${start.searchParams.get("state")}&code=slack-private-code` })).status).toBe(400); // replayed: scanned too
+    // A user token of the owner's own app (another Slack user), and one that is a bot's (refused: scanned too).
+    k.slack.identity = { ok: true, team_id: "T123", user_id: "U456", team: "Team", user: "Other" };
+    expect((await call("POST", `${base}/flows`, { flow: "form", fields: { token: "xoxp-scan-private-token" }, pets: ["alice"], writePolicy: "disabled" })).status).toBe(200);
+    expect((await call("POST", `${base}/flows`, { flow: "form", fields: { token: "xoxb-not-a-user-token" }, pets: [], writePolicy: "disabled" })).status).toBeGreaterThanOrEqual(400);
+    const other = (await call("POST", `${base}/flows`, { flow: "paste", fields: {}, pets: [], writePolicy: "disabled" })).json();
+    expect((await call("DELETE", `${base}/flows/${other.id}`)).status).toBe(200);
+    const ids = (await call("GET", base)).json().connections.map((c: { id: string }) => c.id);
+    expect(ids).toHaveLength(2);
+    for (const id of ids) expect((await call("DELETE", `${base}/${id}`)).status).toBe(200);
+    expect((await call("GET", base)).json().connections).toEqual([]);
+    covered(PLUGIN_CONNECTOR_ROUTES, answers, undefined, {
+      [`GET ${PLUGIN_CONNECTOR_ROUTES[6]!.pattern.source}`]: "a callback: Slack's sign-in ends on Household's page, whose address is pasted back (paste)",
+      [`GET ${PLUGIN_CONNECTOR_ROUTES[7]!.pattern.source}`]: "the CLI's link to a sign-in page in the browser: a paste flow shows its address instead",
+    });
+  } finally { await k.stop(); }
 });
 
 test("mail's connector routes: each answered, none ever carries an IMAP or SMTP password", async () => {

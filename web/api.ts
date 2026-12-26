@@ -1,12 +1,8 @@
 import type { ConnectorWritePolicy } from "../src/core/connector-write-policy";
 import type { MailConnectionInput, MailConnectionView, MailConnectorsView } from "../src/core/mail-connectors";
 export type { MailConnectionInput, MailConnectionView, MailConnectorsView, MailSendView, MailEndpoint, MailSendPolicy } from "../src/core/mail-connectors";
-import type { MicrosoftConnectionView, MicrosoftConnectorsView, MicrosoftAuthorizationView, MicrosoftPollView } from "../src/core/microsoft-connectors";
-export type { MicrosoftConnectionView, MicrosoftConnectorsView, MicrosoftAuthorizationView, MicrosoftPollView };
 import type { WhatsAppConnectionView, WhatsAppConnectorsView, WhatsAppPairingView, WhatsAppPollView } from "../src/core/whatsapp-connectors";
 export type { WhatsAppConnectionView, WhatsAppConnectorsView, WhatsAppPairingView, WhatsAppPollView };
-import type { SlackConnectionView, SlackConnectorsView } from "../src/core/slack-connectors";
-export type { SlackConnectionView, SlackConnectorsView };
 import type { ConnectorSummary } from "../src/core/connectors";
 export type { ConnectorSummary };
 import type { ConnectFlowView, FlowView, PluginConnectionView } from "../src/core/connect-flows";
@@ -304,7 +300,6 @@ export const api = {
   allowHosts: (name: string, hosts: readonly string[]) => call<WriteView>("POST", `${housePath(name)}/allow/bulk`, { hosts }),
   disallowHost: (name: string, host: string) => call<WriteView>("DELETE", `${housePath(name)}/allow/${encodeURIComponent(host)}`),
   revokeTemporary: (name: string, pet: string, domain: string, port = 443) => call<WriteView>("DELETE", `${housePath(name)}/temporary/${encodeURIComponent(domain)}?port=${port}&pet=${encodeURIComponent(pet)}`),
-  authorizeSlack: (house: string, pets: string[], allowWrite = false, writePolicy?: ConnectorWritePolicy, connection?: string) => call<{ url: string }>("POST", `${housePath(house)}/connectors/slack/authorize`, { pets, allowWrite, writePolicy, connection }),
   /** Every kind of connector, each with its accounts, and why it is not working when it is not (`trouble`). */
   connectorSummaries: (house: string) => call<ConnectorSummary[]>("GET", `${housePath(house)}/connectors`),
   /** A plugin's kind (core's frame, p4-design.md §3.3): its connections, a flow begun and followed, a pasted address. */
@@ -316,21 +311,10 @@ export const api = {
   /** Any connection's bots and access (the one access route), and a plugin's kind's connection disconnected. */
   shareConnection: (house: string, kind: string, id: string, pets: string[], writePolicy?: ConnectorWritePolicy) => call<unknown>("PATCH", `${housePath(house)}/connectors/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/access`, { pets, writePolicy }),
   disconnectConnection: (house: string, kind: string, id: string) => call<{ ok: boolean }>("DELETE", `${housePath(house)}/connectors/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`),
-  slackConnections: (house: string) => call<SlackConnectorsView>("GET", `${housePath(house)}/connectors/slack`),
-  completeSlack: (house: string, url: string) => call<{ ok: boolean }>("POST", `${housePath(house)}/connectors/slack/complete`, { url }),
-  connectSlack: (house: string, token: string, pets: string[], allowWrite = false, writePolicy?: ConnectorWritePolicy, connection?: string) => call<SlackConnectionView>("POST", `${housePath(house)}/connectors/slack/connect`, { token, pets, allowWrite, writePolicy, connection }),
-  shareSlack: (house: string, id: string, pets: string[], writePolicy?: ConnectorWritePolicy) => call<unknown>("PATCH", `${housePath(house)}/connectors/slack/${encodeURIComponent(id)}/access`, { pets, writePolicy }),
-  disconnectSlack: (house: string, id: string) => call<{ ok: boolean }>("DELETE", `${housePath(house)}/connectors/slack/${encodeURIComponent(id)}`),
   mailConnections: (house: string) => call<MailConnectorsView>("GET", `${housePath(house)}/connectors/mail`),
   testMail: (house: string, config: MailConnectionInput, id?: string) => call<{ ok: boolean; message: string }>("POST", `${housePath(house)}/connectors/mail/test`, { config, id }),
   saveMail: (house: string, config: MailConnectionInput, id?: string) => call<MailConnectionView>(id ? "PUT" : "POST", `${housePath(house)}/connectors/mail${id ? `/${encodeURIComponent(id)}` : ""}`, config),
   disconnectMail: (house: string, id: string) => call<{ ok: boolean }>("DELETE", `${housePath(house)}/connectors/mail/${encodeURIComponent(id)}`),
-  microsoftConnections: (house: string) => call<MicrosoftConnectorsView>("GET", `${housePath(house)}/connectors/microsoft`),
-  authorizeMicrosoft: (house: string, pets: string[], write: boolean, writePolicy?: ConnectorWritePolicy, connection?: string) => call<MicrosoftAuthorizationView>("POST", `${housePath(house)}/connectors/microsoft/authorize`, { pets, write, writePolicy, connection }),
-  pollMicrosoft: (house: string, id: string) => call<MicrosoftPollView>("POST", `${housePath(house)}/connectors/microsoft/poll`, { id }),
-  cancelMicrosoft: (house: string, id: string) => call<{ ok: boolean }>("POST", `${housePath(house)}/connectors/microsoft/cancel`, { id }),
-  shareMicrosoft: (house: string, id: string, pets: string[], writePolicy?: ConnectorWritePolicy) => call<unknown>("PATCH", `${housePath(house)}/connectors/microsoft/${encodeURIComponent(id)}/access`, { pets, writePolicy }),
-  disconnectMicrosoft: (house: string, id: string) => call<{ ok: boolean }>("DELETE", `${housePath(house)}/connectors/microsoft/${encodeURIComponent(id)}`),
   whatsappConnections: (house: string) => call<WhatsAppConnectorsView>("GET", `${housePath(house)}/connectors/whatsapp`),
   pairWhatsApp: (house: string, input: { name?: string; pets: string[]; writePolicy: ConnectorWritePolicy; phone?: string; connection?: string }) => call<WhatsAppPairingView>("POST", `${housePath(house)}/connectors/whatsapp/pair`, input),
   pollWhatsApp: (house: string, id: string) => call<WhatsAppPollView>("POST", `${housePath(house)}/connectors/whatsapp/poll`, { id }),

@@ -38,7 +38,7 @@ web (own package) ──► /api of the daemon; types from src/
   `node:url`).
 - **infra**: IO behind narrow interfaces: config file (`config-store.ts`, `config-schema.ts`), SQLite
   (`sqlite-schema.ts`, `sqlite-store.ts`, other `*-store.ts`), the gateway (`proxy-server.ts`, `mitm-server.ts`,
-  `relay-server.ts`), the microVM runtime, provider clients (`slack/`, `microsoft/`, `mail/`,
+  `relay-server.ts`), the microVM runtime, provider clients (`mail/`,
   `whatsapp/`), inbox pollers, the web and control servers, the event log. It does not import `app`.
 - **agent-adapters / channel-adapters**: one folder per harness or messenger, implementing a core contract.
   They do their own IO towards their service and may use npm packages for it, but of the repository they import
@@ -538,8 +538,8 @@ Web API, files and Socket Mode, with ping/pong liveness) reaches Slack only thro
 `transport.ts`), to exactly `slack.com`, `files.slack.com`, `wss-primary.slack.com` and `wss-backup.slack.com`, its timers
 are the activation's, and its threads, cards, reactions and events seen stay in Household's key-value records as before
 (`slack.*`, a legacy prefix grant). It holds no bot lock (Slack's sockets share an app's events; no inbox reads a Slack
-bot). The Slack connector (`app/slack-connectors.ts`, `infra/slack/`) is not part of it: it keeps its own user tokens in
-its own record (`house.connectors.slack.v1`), until P4.8. The web chat's messenger is core's, in `app/channels.ts`.
+bot). The Slack connector is not part of it: it is a plugin of its own (`src/plugins/slack-connector/`, D12), keeping its
+users' tokens in its own record (`house.connectors.slack.v1`). The web chat's messenger is core's, in `app/channels.ts`.
 Messengers' kinds and platforms are offered in the registry's order: the bundled plugins' first (in their registry's
 order, Telegram's first), then core's. A plugin's messenger is told less than core's: each
 channel's own config (a copy) and name, and of its workspace only its name, switches, bots (each with whether people see
@@ -924,6 +924,38 @@ call into the plugin through its `run`, async ones under a deadline):
   session it opened, a sent draft's revision check and deletion), which `test/plugins/connector-execute.test.ts` checks
   at the wire for every write of every bundled connector plugin; `test/app/google-upgrade.test.ts` starts from a
   database and blobs main's own code left (`test/fixtures/google-upgrade`).
+- **The Slack connector** is the second (`src/plugins/slack-connector/`, P4.8), a plugin apart from the Slack messenger
+  (D12: users' tokens there, an app's here; either runs alone). Its descriptors and operations are the code that ran in
+  core (`operations.ts`, `client.ts`, `files.ts` moved with `git mv`; the schemas made from `lib`), its connections stay
+  in `house.connectors.slack.v1` (`store.ts`), and its legacy grant gives it that key and `HOUSEHOLD_SLACK_CLIENT_ID`
+  (no lock prefix: none of its changes holds one). It connects by `paste` (Household's Slack app; the page it ends on is
+  its manifest's `pasteRedirects` entry, and core checks the pasted address) and by `form` (a user token, a secret
+  field). It declares exactly four hosts: `slack.com` (the Web API and OAuth), `files.slack.com` (file downloads and the
+  upload URLs Slack hands out), `files-origin.slack.com` (Slack's other authenticated file host, which a download may
+  start on or be redirected to: it gets the token, as `files.slack.com` does) and `downloads.slack-edge.com` (the CDN a
+  download is redirected to: never given the token, `files.ts` checks each hop). Its one service, `conversations`, is
+  writable only when the token has a scope that changes anything, so core refuses a read-only token's changes and the
+  admin says so (`ConnectorAccount.signInReadOnly`); each change's own scope is checked in `write.validate`. A rotating token's refresh
+  is shared per connection, runs on `ctx.signal` (a call that ends stops waiting, the refresh goes on), and writes the
+  new pair in one `ctx.kv.set`, so draining and the refresh exemption keep it at a disable (tested in
+  `test/plugins/slack-connector.test.ts`). `test/app/slack-upgrade.test.ts` starts from what main's own code left
+  (`test/fixtures/slack-upgrade`).
+- **Microsoft To Do** is the third (`src/plugins/microsoft/`, P4.9), the first connector plugin with a `device` flow:
+  its descriptors and operations are the code that ran in core (`operations.ts` and `client.ts` moved with `git mv`;
+  the schemas made from `lib`), its connections stay in `house.connectors.microsoft.v1` (`store.ts`), and its legacy
+  grant gives it that key and `HOUSEHOLD_MICROSOFT_CLIENT_ID` (no lock prefix: none of its changes holds one). Its
+  `start` keeps the device code and hands core an opaque handle (the code never leaves the plugin; it is marked for
+  redaction, and let go when the sign-in ends); core shows the owner the user code and Microsoft's page (checked
+  against its manifest's `browserHosts`) and polls on its own timer, while `poll` keeps Microsoft's pace itself
+  (`interval`, `slow_down`, `Retry-After`: a poll before then answers "pending" without asking Microsoft). A connection
+  has one service, `tasks`, writable only when Microsoft granted `Tasks.ReadWrite`, so core's write checks (at the ask,
+  before the claim and before `execute`) cover it, and the admin says when a sign-in allows no changes
+  (`signInReadOnly`); `execute` also refuses when a refresh just took the write grant away, and `read` refuses a write
+  operation outright (a change never goes out but through its approval). Graph's next-page links reach a bot only as
+  checked page tokens (the link, base64url): one is taken back only if it selects the same collection on Graph's
+  origin, with no parameters but Graph's own. A rotating refresh is shared per connection, on `ctx.signal`, its pair
+  written in one `ctx.kv.set`. `test/app/microsoft-upgrade.test.ts` starts from what main's own code left
+  (`test/fixtures/microsoft-upgrade`).
 
 ## Other subsystems
 

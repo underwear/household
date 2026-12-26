@@ -1,11 +1,10 @@
 import { expect, test } from "bun:test";
 import { draftAttachments, googleOperations } from "../../src/plugins/google/operations.ts";
 import { pluginLib } from "../../src/app/plugin-host";
-import { MICROSOFT_APPROVAL_OPERATIONS, MICROSOFT_OPERATIONS } from "../../src/infra/microsoft/operations";
+import { MICROSOFT_APPROVAL_OPERATIONS, MICROSOFT_OPERATIONS } from "./connector-operation-samples";
 import { MAIL_APPROVAL_OPERATIONS, MAIL_OPERATIONS } from "../../src/infra/mail/operations";
-import { SLACK_APPROVAL_OPERATIONS, SLACK_OPERATIONS } from "../../src/infra/slack/operations";
 import { WHATSAPP_APPROVAL_OPERATIONS, WHATSAPP_OPERATIONS } from "../../src/infra/whatsapp/operations";
-import { APPROVAL_SAMPLES, captureApprovalRequests, captureRequests, GOOGLE_SAMPLES, MICROSOFT_SAMPLES, sampleSeed, SLACK_WRITE_SAMPLES } from "./connector-operation-samples";
+import { APPROVAL_SAMPLES, captureApprovalRequests, captureRequests, GOOGLE_SAMPLES, MICROSOFT_SAMPLES, sampleSeed, SLACK_APPROVAL_OPERATIONS, SLACK_OPERATIONS, SLACK_WRITE_SAMPLES } from "./connector-operation-samples";
 import pinned from "./fixtures/connector-requests.json";
 import pinnedApprovals from "./fixtures/approval-requests.json";
 

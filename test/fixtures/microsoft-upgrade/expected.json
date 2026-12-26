@@ -1,0 +1,60 @@
+[
+  {
+    "id": "5a176499-17d5-46c6-85ae-d75711eb6e8b",
+    "operation": "todo.tasks.create",
+    "connection": "0d3b1c2a-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+    "clientRequestId": "affdff8dbb38b4d6cfda448ac7c9611cf8bf179e3e09fa51d115e33fd69b333f",
+    "lockKey": null,
+    "request": {
+      "method": "POST",
+      "url": "https://graph.microsoft.com/v1.0/me/todo/lists/AQMkAD%3D/tasks",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": "{\"title\":\"Позвонить \\\"маме\\\"\",\"body\":{\"contentType\":\"html\",\"content\":\"<div>Line &lt;one&gt;<br>line &amp; two</div>\"},\"importance\":\"high\",\"dueDateTime\":{\"dateTime\":\"2026-03-01T10:00:00\",\"timeZone\":\"Europe/Madrid\"},\"recurrence\":{\"pattern\":{\"type\":\"weekly\",\"interval\":1,\"daysOfWeek\":[\"monday\"]},\"range\":{\"type\":\"noEnd\",\"startDate\":\"2026-03-02\"}}}"
+    }
+  },
+  {
+    "id": "1633b1d5-2ecc-4e4f-8099-1f2be4b97e94",
+    "operation": "todo.lists.update",
+    "connection": "0d3b1c2a-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+    "clientRequestId": "27df2fe7898d5f2b2ed45ed994cbbb0f4e2efc93143c0b540fa6f548c930f1b8",
+    "lockKey": null,
+    "request": {
+      "method": "PATCH",
+      "url": "https://graph.microsoft.com/v1.0/me/todo/lists/AQMkAD%3D",
+      "headers": {
+        "if-match": "W/\"etag-1\"",
+        "content-type": "application/json"
+      },
+      "body": "{\"displayName\":\"Дом\"}"
+    }
+  },
+  {
+    "id": "f2a817cc-1faa-44d1-8670-d888c1d3987d",
+    "operation": "todo.checklistItems.update",
+    "connection": "46027b9e-203f-42ea-8ba8-dc7cd51adb1f",
+    "clientRequestId": "eb2a92eb3751e4b96bc965fc66738209c312d112d15a75e3fca094c0825ed33a",
+    "lockKey": null,
+    "request": {
+      "method": "PATCH",
+      "url": "https://graph.microsoft.com/v1.0/me/todo/lists/work-list/tasks/task-9/checklistItems/item-3",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": "{\"isChecked\":true}"
+    }
+  },
+  {
+    "id": "62e7c169-dd6a-46d8-b52d-2c8f93572bee",
+    "operation": "todo.tasks.delete",
+    "connection": "46027b9e-203f-42ea-8ba8-dc7cd51adb1f",
+    "clientRequestId": "690066b2ff21c24644828550524b16446d1c34302f4fa2c5d163fd66306c302d",
+    "lockKey": null,
+    "request": {
+      "method": "DELETE",
+      "url": "https://graph.microsoft.com/v1.0/me/todo/lists/work-list/tasks/task-10",
+      "headers": {}
+    }
+  }
+]

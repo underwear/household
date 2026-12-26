@@ -1,9 +1,16 @@
-/** Public client metadata is distributable; user credentials are never bundled. */
-export function microsoftClient(env: Record<string, string | undefined> = process.env) {
+import type { PluginFetchInit } from "../../plugin-api/index.ts";
+
+/**
+ * Household's OAuth client (a public client: its metadata is distributable; user credentials are never bundled): its
+ * own, unless the daemon's environment names another (`ctx.hostEnv`, the variable it read before it was a plugin,
+ * legacy-granted).
+ */
+export function microsoftClient(env: Readonly<Record<string, string | undefined>> = {}) {
   return { id: env.HOUSEHOLD_MICROSOFT_CLIENT_ID ?? "db38d3fa-318d-4940-910f-56e7cf1506be" };
 }
 export const MICROSOFT_AUTHORITY = "https://login.microsoftonline.com/common/oauth2/v2.0";
-export type MicrosoftFetch = (url: string | URL, init?: RequestInit) => Promise<Response>;
+/** A request to Microsoft: `ctx.net.fetch` (to its declared hosts only, each address screened; no redirect followed). */
+export type MicrosoftFetch = (url: string | URL, init?: PluginFetchInit) => Promise<Response>;
 export class MicrosoftHttpError extends Error {
   constructor(readonly status: number, readonly reason?: string, readonly retryAfter?: string) { super(`Microsoft request failed (${status})`); }
 }
@@ -22,8 +29,12 @@ export async function microsoftText(response: Response, max = 256 * 1024): Promi
   } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
   return Buffer.concat(chunks).toString("utf8");
 }
-export async function microsoftJson(fetcher: MicrosoftFetch, url: string | URL, init: RequestInit = {}) {
-  const response = await fetcher(url, { ...init, redirect: "error", signal: init.signal ?? AbortSignal.timeout(30_000) });
+/**
+ * A JSON answer of Microsoft's, within 30 s (a redirect is not followed: it is an error, as any other non-2xx), of at
+ * most 256 KiB; an empty one is `{ done: true }`.
+ */
+export async function microsoftJson(fetcher: MicrosoftFetch, url: string | URL, init: PluginFetchInit = {}) {
+  const response = await fetcher(url, { timeoutMs: 30_000, ...init });
   const raw = await microsoftText(response);
   if (!response.ok) {
     let reason: string | undefined;

@@ -336,14 +336,14 @@ function vendorOfPackage(pkg: string): string | undefined {
 
 /**
  * Where a vendor's name may appear: anywhere in the adapters and the registries, and in modules named after the
- * vendor: a folder (`infra/slack/`), a file (`infra/inbox-pollers/telegram.ts`) or `<vendor>-connector…`
- * (`app/slack-connectors.ts`, `core/whatsapp-connectors.ts`).
+ * vendor: a folder (`infra/slack/`), a file (`infra/inbox-pollers/telegram.ts`) or `<vendor>-connector…`, a file
+ * (`app/slack-connectors.ts`, `core/whatsapp-connectors.ts`) or a folder (a connector plugin's, `plugins/slack-connector/`).
  */
 export function vendorHome(file: string, vendor: string): boolean {
   if (isAdapterPath(file) || REGISTRIES.has(file)) return true;
   const segments = file.split("/");
   const base = segments.pop()!.replace(/\.tsx?$/, "");
-  return segments.includes(vendor) || base === vendor || base.startsWith(`${vendor}-connector`);
+  return segments.some((segment) => segment === vendor || segment.startsWith(`${vendor}-connector`)) || base === vendor || base.startsWith(`${vendor}-connector`);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

@@ -10,13 +10,11 @@ import { ApprovalLocked, basisPreview, type ApprovalStore, type StoredApproval }
 import { ApprovalBlobStore } from "../infra/approval-blob-store";
 import type { Admission, OwnerCard, PostedCard } from "./chat";
 import type { CallerGate } from "./revocations";
-import { SLACK_OPERATIONS } from "../infra/slack/operations";
-import { MICROSOFT_OPERATIONS } from "../infra/microsoft/operations";
 import { MAIL_OPERATIONS } from "../infra/mail/operations";
 import { WHATSAPP_OPERATIONS } from "../infra/whatsapp/operations";
 
 /** The connector kinds core runs itself, until each moves into a plugin (p4-design.md §3.10). */
-export type CoreConnectorProvider = "slack" | "microsoft" | "mail" | "whatsapp";
+export type CoreConnectorProvider = "mail" | "whatsapp";
 /** A connector's kind: one of core's, or a plugin's (`provides.connectors`). */
 export type ConnectorProvider = string;
 export interface ConnectorWriteView {
@@ -156,7 +154,7 @@ export function paramFacts(params: unknown, keys?: readonly string[]): ApprovalF
  * of its own, a parameter its preview does not show): the operation's own first sentence, then every parameter.
  */
 function genericPreview(write: ConnectorWriteView, words?: OperationWords): ApprovalPreview {
-  const registry: Record<string, { description: string }> | undefined = ({ slack: SLACK_OPERATIONS, microsoft: MICROSOFT_OPERATIONS, mail: MAIL_OPERATIONS, whatsapp: WHATSAPP_OPERATIONS } as Record<string, Record<string, { description: string }>>)[write.provider];
+  const registry: Record<string, { description: string }> | undefined = ({ mail: MAIL_OPERATIONS, whatsapp: WHATSAPP_OPERATIONS } as Record<string, Record<string, { description: string }>>)[write.provider];
   const description = registry?.[write.operation]?.description ?? words?.(write.provider, write.operation);
   const action = description?.split(/\.\s/)[0] ?? write.operation;
   return { kind: "change", where: write.label ?? write.account, action, facts: paramFacts(write.params), shown: Object.keys((write.params ?? {}) as object) };
