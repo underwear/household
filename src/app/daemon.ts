@@ -2803,7 +2803,7 @@ export async function startDaemon(deps: DaemonDeps) {
         petStates: async () => [...(await pets.status(placed)).map(asShown), ...unavailableStates()],
         allowances: (key) => allowances.of(key),
         sourceSignins,
-        setup: setupCatalogOf(agents),
+        setup: () => setupCatalogOf(agents),
         // Whose each sign-in is, from the first source that holds one of that name.
         signins: (key) => signinInfo(sources, key),
         forgetSignin: (key) => forgetSignin(sources, key),
