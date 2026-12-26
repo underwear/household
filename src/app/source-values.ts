@@ -60,6 +60,10 @@ export interface SourceValuesDeps {
   /** Told each value as it comes: the owner's log keeps it out of its lines once it has rotated too. */
   seen?(value: string): void;
   now?(): number;
+  /** Its timers (tests: a controlled clock's). */
+  timers?: { set(fn: () => void, ms: number): unknown; clear(handle: unknown): void };
+  /** The waits before a gateway file that could not be written is tried again: doubling from `base`, at most `max` (ms). */
+  writeRetryMs?: { base: number; max: number };
 }
 
 /** What the apply takes for a source's secret (`petKeys`): its value staged now (none: no file), and the hosts it may go to. */
@@ -87,7 +91,7 @@ interface Resolved {
   hosts: readonly Endpoint[];
 }
 
-interface Staged { value: string; plugin: string; label: string; at: string; timer?: ReturnType<typeof setTimeout> }
+interface Staged { value: string; plugin: string; label: string; at: string; timer?: unknown }
 
 /** What a request on a secret a source keeps is told once that value has gone, fixed (never the value). */
 export const sourceValueWithdrawn = (at: string, label: string) => `secret ${at}: its value from ${label} was withdrawn: requests that carry it are answered without it until a new one comes`;
@@ -263,17 +267,38 @@ export class SourceValues {
     });
   }
 
+  private setTimer(fn: () => void, ms: number): unknown {
+    if (this.deps.timers) return this.deps.timers.set(fn, ms);
+    const timer = setTimeout(fn, ms);
+    timer.unref?.();
+    return timer;
+  }
+
+  private clearTimer(handle: unknown): void {
+    if (handle === undefined) return;
+    if (this.deps.timers) this.deps.timers.clear(handle);
+    else clearTimeout(handle as ReturnType<typeof setTimeout>);
+  }
+
+  /**
+   * `entry`'s expiry (`until`, absolute) watched: when its timer fires and it is still `key`'s value, the clock is read
+   * again, and it is dropped only once `until` has passed; else watched again for what is left (a timer waits at most
+   * about 24.8 days: a value published for longer stays in use until its own expiry).
+   */
+  private watchExpiry(key: string, entry: Staged, until: number): void {
+    entry.timer = this.setTimer(() => {
+      if (this.staged.get(key) !== entry || this.stopped) return;
+      if (until > this.now()) { this.watchExpiry(key, entry, until); return; }
+      this.drop(key, (at, label) => `secret ${at}: its value from ${label} expired: requests that carry it are answered without it until a new one comes`);
+    }, timerMs(until - this.now()));
+  }
+
   /** `staged` as ref `key`'s value now, until `until` if given; its file written at once where the rules in force name it. */
   private stage(key: string, staged: Staged, until?: number): void {
     const before = this.staged.get(key);
-    if (before?.timer) clearTimeout(before.timer);
+    this.clearTimer(before?.timer);
     const entry: Staged = { ...staged };
-    if (until !== undefined) {
-      entry.timer = setTimeout(() => {
-        if (this.staged.get(key) === entry) this.drop(key, (at, label) => `secret ${at}: its value from ${label} expired: requests that carry it are answered without it until a new one comes`);
-      }, timerMs(until - this.now()));
-      entry.timer.unref?.();
-    }
+    if (until !== undefined) this.watchExpiry(key, entry, until);
     this.staged.set(key, entry);
     this.settle(key, false);
     this.write(key);
@@ -282,7 +307,7 @@ export class SourceValues {
   /** Ref `key`'s value gone: its file deleted at once, said (`words`) when it had one. */
   private drop(key: string, words?: (at: string, label: string) => string): void {
     const staged = this.staged.get(key);
-    if (staged?.timer) clearTimeout(staged.timer);
+    this.clearTimer(staged?.timer);
     this.staged.delete(key);
     this.write(key);
     if (staged && words) { try { this.deps.log.warn(words(staged.at, staged.label)); } catch { /* never the withdrawal's failure */ } }
@@ -293,15 +318,52 @@ export class SourceValues {
     for (const entry of this.live.values()) if (entry.key === key) this.follow(entry);
   }
 
-  /** One file as what is staged for its secret now (never the marker): written, or deleted. */
+  /**
+   * One file as what is staged for its secret now (never the marker): written, or deleted. What is staged and what is on
+   * disk are apart: a write (or deletion) that fails is tried again on its own, with doubling waits, as what is staged for
+   * the file's live entry then; said (`warnings`) until it succeeds; let go once the file is no longer live.
+   */
   private follow(entry: Resolved): void {
     const value = entry.key !== undefined && entry.plugin !== undefined && !this.withdrawn.has(entry.plugin) ? this.staged.get(entry.key)?.value : undefined;
     try {
       if (value === undefined) removeSecret(this.deps.directory, entry.file);
       else writeSecrets(this.deps.directory, { [entry.file]: value });
+      this.written(entry.file);
     } catch {
-      this.once(`secret ${entry.at}: the gateway's copy of its value could not be ${value === undefined ? "removed" : "written"}`);
+      const line = `secret ${entry.at}: the gateway's copy of its value could not be ${value === undefined ? "removed" : "written"}: tried again until it can`;
+      this.writeProblems.set(entry.file, line);
+      this.once(line);
+      this.retryWrite(entry.file);
     }
+  }
+
+  /** By gateway file, its write tried again later (a timer while one waits), and how many times so far. */
+  private readonly writeRetries = new Map<string, { handle?: unknown; attempt: number }>();
+  /** By gateway file, what is wrong with it on disk now (`warnings`). */
+  private readonly writeProblems = new Map<string, string>();
+
+  /** `file` is as it should be on disk: no retry of it waits, nothing is said of it. */
+  private written(file: string): void {
+    const retry = this.writeRetries.get(file);
+    if (retry) this.clearTimer(retry.handle);
+    this.writeRetries.delete(file);
+    this.writeProblems.delete(file);
+  }
+
+  private retryWrite(file: string): void {
+    if (this.stopped) return;
+    const retry = this.writeRetries.get(file) ?? { attempt: 0 };
+    if (retry.handle !== undefined) return;
+    const { base, max } = this.deps.writeRetryMs ?? { base: 1000, max: 60_000 };
+    retry.handle = this.setTimer(() => {
+      retry.handle = undefined;
+      const entry = this.live.get(file);
+      // No longer live (its secret gone, its rule replaced): nothing of it to write.
+      if (!entry || this.stopped) { this.written(file); return; }
+      this.follow(entry);
+    }, Math.min(max, base * 2 ** retry.attempt));
+    retry.attempt += 1;
+    this.writeRetries.set(file, retry);
   }
 
   /** Whoever waits on ref `key`'s renewal hears it is over; `forget`: none is under way any more. */
@@ -318,6 +380,8 @@ export class SourceValues {
     this.committed = generation;
     const named = new Set(published.pets.flatMap((pet) => pet.credentials.filter((rule) => rule.managed && rule.match !== undefined).map((rule) => rule.secret)));
     this.live = new Map([...resolved.values()].filter((entry) => named.has(entry.file)).map((entry) => [entry.file, entry]));
+    // A file no longer live: no retry of its write waits (the apply's prune has it).
+    for (const file of [...this.writeRetries.keys(), ...this.writeProblems.keys()]) if (!this.live.has(file)) this.written(file);
     // A ref no secret names now (gone, its account changed) keeps no value.
     const kept = new Set([...resolved.values()].flatMap((entry) => (entry.key === undefined ? [] : [entry.key])));
     for (const key of [...this.staged.keys()]) if (!kept.has(key)) this.drop(key);
@@ -391,12 +455,14 @@ export class SourceValues {
   values(): string[] { return [...this.staged.values()].map((each) => each.value); }
 
   /** What the last reload found wrong with the sources' secrets, one line each, for `house doctor`. */
-  warnings(): string[] { return [...this.problems]; }
+  warnings(): string[] { return [...this.problems, ...this.writeProblems.values()]; }
 
   /** Household stops: no publication counts any more, its timers cleared, whoever waits let go. */
   stop(): void {
     this.stopped = true;
-    for (const staged of this.staged.values()) if (staged.timer) clearTimeout(staged.timer);
+    for (const staged of this.staged.values()) this.clearTimer(staged.timer);
+    for (const retry of this.writeRetries.values()) this.clearTimer(retry.handle);
+    this.writeRetries.clear();
     for (const key of [...this.renewals.keys()]) this.settle(key, true);
   }
 }

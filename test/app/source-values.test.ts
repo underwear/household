@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownAgents, placePets } from "../../src/app/agents";
 import { configCheck } from "../../src/app/kinds";
 import { petKeys } from "../../src/app/keys";
-import { SourceValues, type SourceProvider } from "../../src/app/source-values";
+import { SourceValues, type SourceProvider, type SourceValuesDeps } from "../../src/app/source-values";
 import type { CredentialSourceContribution, SourceOut, SourceRef } from "../../src/core/plugin";
 import type { Household } from "../../src/core/household";
 import { ConfigStore } from "../../src/infra/config-store";
@@ -42,7 +42,7 @@ async function household(secrets: { house: string; name: string; value: string; 
 }
 
 /** A source "vault" of plugin "vault" (its accounts by workspace), and the frame over it. */
-function frame(options: { accounts?: Map<string, string[]>; hidden?: (source: string, house: string) => boolean } = {}) {
+function frame(options: { accounts?: Map<string, string[]>; hidden?: (source: string, house: string) => boolean; timers?: SourceValuesDeps["timers"]; writeRetryMs?: { base: number; max: number } } = {}) {
   const directory = tempDir();
   const lines: string[] = [];
   const marks: { plugin: string; slot: string; value: string; expiresAt?: number }[] = [];
@@ -61,6 +61,8 @@ function frame(options: { accounts?: Map<string, string[]>; hidden?: (source: st
     mark: (plugin, slot, value, expiresAt) => marks.push({ plugin, slot, value, ...(expiresAt === undefined ? {} : { expiresAt }) }),
     now: () => now,
     ...(options.hidden ? { hidden: options.hidden } : {}),
+    ...(options.timers ? { timers: options.timers } : {}),
+    ...(options.writeRetryMs ? { writeRetryMs: options.writeRetryMs } : {}),
   });
   /** One apply as the daemon does it: prepare, the credentials, the gateway's files written and pruned, then the commit. */
   const apply = (config: Household, between?: () => void) => {
@@ -277,7 +279,7 @@ test("a file whose deletion failed is never what the gateway goes by: its keeper
     out.withdraw(REF);
     expect(f.file(GH)).toBe("vault-token-stuck-0123456");
     expect(f.values.outlook(GH)).toEqual({ none: true });
-    expect(f.lines).toContain("warn: secret work/gh: the gateway's copy of its value could not be removed");
+    expect(f.lines).toContain("warn: secret work/gh: the gateway's copy of its value could not be removed: tried again until it can");
     // Its plugin turned off: the file still there, the gateway told its source isn't available.
     f.values.ended("vault", "off");
     expect(f.file(GH)).toBe("vault-token-stuck-0123456");
@@ -318,6 +320,8 @@ test("renewing and expiry: a request waits while a new value is under way (until
   // A value with an expiry goes when it runs out: its file deleted, said in fixed words.
   out.publish(REF, "short-lived-token-012345", 1_000_000 + 30);
   expect(f.file(GH)).toBe("short-lived-token-012345");
+  // Its timer fires, the clock is read again: it goes once its expiry has passed.
+  f.tick(31);
   await Bun.sleep(80);
   expect(f.file(GH)).toBeUndefined();
   expect(f.lines.at(-1)).toBe("warn: secret work/gh: its value from Vault expired: requests that carry it are answered without it until a new one comes");
@@ -383,4 +387,60 @@ test("an earlier workspace's accounts of the same name, still to be deleted (hid
   const g = frame({ hidden: () => { throw new Error("unreadable"); } });
   g.apply(config);
   expect(g.keeps[0]!.refs).toEqual([]);
+});
+
+test("a gateway file that could not be written after the commit is written again on its own once it can: no reload, no new value; said until then", async () => {
+  const config = await household([{ house: "work", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"] }]);
+  const f = frame({ writeRetryMs: { base: 5, max: 20 } });
+  f.apply(config);
+  const out = f.keeps[0]!.out;
+  const keeps = f.keeps.length;
+  // The disk won't take the file for now (its temporary name is taken by a folder).
+  const blocker = join(f.directory, `.${GH}.tmp`);
+  mkdirSync(blocker, { recursive: true });
+  try {
+    // The value comes after the commit (an asynchronous mint): staged, but its file can't be written now.
+    out.publish(REF, "vault-token-late-0123456789");
+    expect(f.file(GH)).toBeUndefined();
+    expect(f.values.outlook(GH)).toEqual({});
+    expect(f.values.warnings()).toContain("secret work/gh: the gateway's copy of its value could not be written: tried again until it can");
+    await Bun.sleep(30);
+    expect(f.file(GH)).toBeUndefined();
+  } finally { rmSync(blocker, { recursive: true, force: true }); }
+  // The disk takes it again: written on its own, the warning gone, nothing asked of the source.
+  await Bun.sleep(60);
+  expect(f.file(GH)).toBe("vault-token-late-0123456789");
+  expect(f.values.warnings()).toEqual([]);
+  expect(f.keeps.length).toBe(keeps);
+  // A retry for a file no longer live is let go (its secret gone).
+  mkdirSync(blocker, { recursive: true });
+  try {
+    out.publish(REF, "vault-token-again-0123456789");
+    expect(f.values.warnings()).toHaveLength(1);
+    f.apply(await household([]));
+  } finally { rmSync(blocker, { recursive: true, force: true }); }
+  expect(f.values.warnings()).toEqual([]);
+  f.values.stop();
+});
+
+test("a value published for longer than a timer can wait stays in use until its own expiry: the timer's end is checked against the clock and rearmed", async () => {
+  const fired: { fn: () => void; ms: number }[] = [];
+  const timers = { set: (fn: () => void, ms: number) => { const timer = { fn, ms }; fired.push(timer); return timer; }, clear: (handle: unknown) => { const at = fired.indexOf(handle as never); if (at >= 0) fired.splice(at, 1); } };
+  const config = await household([{ house: "work", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"] }]);
+  const f = frame({ timers });
+  f.apply(config);
+  const day = 24 * 3600_000;
+  f.keeps[0]!.out.publish(REF, "vault-token-thirty-days-0123", 1_000_000 + 30 * day);
+  const cap = 2_147_483_647;
+  expect(fired.map((each) => each.ms)).toEqual([cap]);
+  // The timer's longest wait passes: still in use, watched again for what is left.
+  f.tick(cap);
+  fired.shift()!.fn();
+  expect(f.file(GH)).toBe("vault-token-thirty-days-0123");
+  expect(fired.map((each) => each.ms)).toEqual([30 * day - cap]);
+  // Its own expiry: gone.
+  f.tick(30 * day - cap);
+  fired.shift()!.fn();
+  expect(f.file(GH)).toBeUndefined();
+  expect(f.lines.at(-1)).toBe("warn: secret work/gh: its value from Vault expired: requests that carry it are answered without it until a new one comes");
 });
