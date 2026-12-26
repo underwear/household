@@ -92,6 +92,7 @@ export const BOT_TABLES_KEPT: Readonly<Record<string, string>> = {
   approvals: "the owner's record of what bots asked to do outside: a deletion withdraws those still waiting (`ConnectorWrites.forgetBot`) and keeps the rest under the deleted incarnation, so a bot made again under the name never sees or replays them",
   plugin_pending: "a deleted bot's data a plugin that was off still holds (P3.5): the row is that deletion's own record, by incarnation, drained when the plugin is next on",
   connector_bindings: "which bots use each connection, each by its incarnation (P4.4): not the records' own to clear; a deletion takes the bot off every connection through the scope `connector bindings` (each connector's `forgetBot`, `ConnectorBindings.forget`), and a bot made again under its name never matches its incarnation",
+  inbox_message_generations: "the inbox generation each inbox event queued for a bot came from, by message (owner inbox-host, P5.5): a deletion fails the bot's queue, so a kept row names a message no bot is ever given again",
 };
 
 /**
