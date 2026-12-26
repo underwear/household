@@ -38,6 +38,7 @@ Native-тест добавлен в CI как отдельная задача `c
 bun test
 bun run typecheck
 
+# (0.9.3's path; Claude Code's image folder is src/plugins/claude-code/image since P6.6)
 docker build -t household-qa-claude:0.9.3 src/agent-adapters/claude-code-tmux
 E2E_CLAUDE_TMUX=1 bun test test/agent-adapters/claude-tmux-native.test.ts
 E2E_MICROVM=1 HOUSEHOLD_QA_BASE_IMAGE=household-qa-claude:0.9.3 bun test test/microvm-e2e.test.ts

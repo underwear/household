@@ -76,7 +76,7 @@ export interface GrantNames {
    * Its harnesses (`provides.harnesses`): their names, the image each runs from, the hosts their keys go to, the
    * variables each sets in its bots (`envNames`) and where each keeps its files in them (`files`, in words).
    */
-  harnesses?: readonly { name: string; image: string; wire: readonly string[]; envNames?: readonly string[]; files?: readonly string[] }[];
+  harnesses?: readonly { name: string; image: string; wire: readonly string[]; envNames?: readonly string[]; files?: readonly string[]; accountConnectors?: { setting: string; hosts: readonly string[] } }[];
   /** The skills it gives bots (`household.guest.skills`), by name. */
   skills?: readonly string[];
   /** What it asks the owner's approval for (`household.ownerRequests`). */
@@ -101,9 +101,20 @@ export function grantWords(grant: PluginGrant, names: GrantNames = {}): string {
   if (grant === "inbox-source" && names.inboxSources?.length) return `reads sources for inboxes (${names.inboxSources.join(", ")})`;
   if (grant === "owner-requests" && names.ownerRequests?.length) return `asks your approval to ${names.ownerRequests.map((kind) => OWNER_REQUEST_WORDS[kind]).join(", or ")}`;
   if (grant === "harness" && names.harnesses?.length) {
-    return names.harnesses.map((harness) => `runs bots on ${harness.name} in VMs from image ${harness.image}; their keys go to: ${harness.wire.join(", ")}${harness.envNames?.length ? `; it sets in them: ${harness.envNames.join(", ")}` : ""}${harness.files?.length ? `; it keeps in them: ${harness.files.join(", ")}` : ""}`).join("; ");
+    return names.harnesses.map((harness) => `runs bots on ${harness.name} in VMs from image ${harness.image}; their keys go to: ${keyHostsWords(harness.wire, harness.accountConnectors)}${harness.envNames?.length ? `; it sets in them: ${harness.envNames.join(", ")}` : ""}${harness.files?.length ? `; it keeps in them: ${harness.files.join(", ")}` : ""}`).join("; ");
   }
   return GRANT_WORDS[grant];
+}
+
+/**
+ * Where a harness's keys go, in words: its hosts, those only the account's connectors reach said apart, with the setting
+ * that turns them on for a bot (never a scout).
+ */
+function keyHostsWords(wire: readonly string[], connectors: { setting: string; hosts: readonly string[] } | undefined): string {
+  const only = connectors?.hosts ?? [];
+  const always = wire.filter((host) => !only.includes(host));
+  if (!only.length) return wire.join(", ");
+  return `${always.join(", ")}${always.length ? ", and " : ""}${only.join(", ")} only for bots whose owner turns on the account's connectors (setting ${connectors!.setting}), never a scout`;
 }
 
 /** What a plugin is now, as status, the admin and `house plugin ls` say it. */

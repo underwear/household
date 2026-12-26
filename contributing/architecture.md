@@ -426,8 +426,22 @@ itself (`reservedEnv`, which no workspace secret may take), its own transport en
 (`sameSubmission`), the answers the log treats as expected (`expectedMisses`, exact host and path) and its own limit on
 a dialog's wait (`dialogWaitMs`, which Household's wait stays below).
 
-Registered in `knownAgents()` (`app/agents.ts`). Today: `claude-code-tmux` (interactive Claude Code in tmux, hooks
-posted to the relay) and `codex-app-server` (Codex's app-server over JSON-RPC).
+Core's are registered in `knownAgents()` (`app/agents.ts`): today `codex-app-server` (Codex's app-server over
+JSON-RPC), until it moves too (P6.7). `claude-code-tmux` (interactive Claude Code in tmux, hooks posted to the relay) is
+the bundled plugin `claude-code` (`src/plugins/claude-code/`, P6.6), the first real harness plugin: the §3.3 layout,
+its driver's modules in the plugin's folder (`daemon.ts` gives `describe`, its declaration `CLAUDE_CODE`, and
+`activate`, its driver `claudeDriver`, whose waits go through `ctx.timers.sleep`), its guest files in `image/` (no
+shared files: nothing of the daemon imports from there; the Dockerfile's first line is the sentinel
+`# household-image:claude-code`, which the release-build test finds absent from the compiled `house`). It imports no
+value of Household's: the MCP server's name and the dialog limits are copies in `household.ts`, held equal to core's by
+`test/app/claude-code-plugin.test.ts`; the sign-in's scopes are a fixed literal of its source use (A.1); its allowance
+reading takes core's plain record as `Headers`. The Claude sign-in source stays core's, in
+`src/agent-adapters/claude-code-tmux/` (`credential-source.ts`, `signin.ts`), until P6.8. Tests use the plugin as the
+daemon composes it, through `test/plugins/claude-code-kit.ts` (`claudeCodeTmux`, `withClaudeCode()`), or through a
+plugin host. A bundled harness plugin's folder is a vendor home for the repo rules, as an adapter's folder was.
+
+Harnesses are listed by name wherever they are offered (`byHarnessName`: the live registry, `describedHarnesses`,
+`harnessImages`), so Claude Code comes before Codex in setup and the admin whichever of them a plugin provides.
 
 A bundled plugin may provide harnesses too (grant `harness`, p6-design.md §2; P6.5a). Its manifest names each harness
 (`provides.harnesses`: its providers, the exact hosts its keys go to, its image folder with the files the daemon shares,
@@ -436,7 +450,23 @@ and project skills, instructions, its session pointer; relative paths that stay 
 `.household`)); `describe` gives the static half (`DescribedHarness`, `core/plugin.ts`: what the config check and
 placement read; a describe that still gives `files` fails), `activate` the driver (`HarnessDriver`). An `--override`'s
 `files` and `envNames` must equal the bundled plugin's: it runs on the bundled image, and adding or removing it changes
-no bot's launch. The plugin host checks both (`core/harness-contract.ts`:
+no bot's launch. Its manifest also declares its account connectors (`accountConnectors`: the setting that turns them on
+and the hosts of its `wire` only they reach, Claude Code's `mcp-proxy.anthropic.com`), which an override must keep as
+the bundled one has them. The describe check holds describe to it (only that setting flags `needsAccountConnectors`;
+those hosts only in a source use's `connectorWire`), and core places by the manifest alone (`placedKeyUse`: a connector
+host joins a bot's wire, and so its network and credential rules, only when that setting is on and the bot is no scout;
+one found in an ordinary wire is stripped). A kept placement (its harness failed, the bot placed as it last was) has them withdrawn at once
+when the bot's settings no longer turn them on (`withdrawnKeyUse`, from the same manifest facts, no driver asked); a
+widening waits for a working harness. The grant's words name those hosts apart, with the setting that turns them on.
+A bundled plugin whose id an older Household left to local plugins declares the release it shipped in
+(`BundledPlugin.since`; p6-design.md, "legacy section, FINAL", `app/plugin-inherited.ts`). It is an ordinary bundled
+plugin, its `plugins.<id>` section read as its own, except while a non-override local record of its id is installed or
+the records can't be read: then it is not started (`PluginHost.legacyBlocked`, failed with words that name the way out,
+`house plugin remove <id>`), every write to its section is refused with the same words, and nothing is written or
+cleared (no marker, no breaker reset). The CLI's offline reads and writes, `house doctor` and `house images` decide alike
+(`legacyBlocks`, which reads the records read-only and never migrates the database; only a database known to be
+missing, or one from before the records, counts as no copy, anything it can't tell as unreadable).
+The plugin host checks both (`core/harness-contract.ts`:
 every wire target in the manifest; each key-env value a placeholder holding `household`, or a fixed literal under a name
 that reads as no key or token, short ASCII and shaped like no key, marker, token, address or host, at least one
 placeholder per kind and use, a source use's literal the same for every account; no key-env name that says where
@@ -491,7 +521,14 @@ harness's `reservedEnv` prefix, on or off (`reservedVariableClashes` in `configC
 and `/api/me` gives the admin the same prefixes. Sorted, the built-ins' string
 is the one registry order gave, and turning a harness's plugin off or on changes no other bot's launch. `house images`
 and `house doctor` list every harness's image (`harnessImages` in `app/harness-images.ts`): core's adapters' and every
-bundled manifest's harness, on or off, by name (`household-agent-<harness>`, what the image lock pins). A harness whose
+bundled manifest's harness, on or off, by name (`household-agent-<harness>`, what the image lock pins). Where a bundled
+harness's image comes from is `harnessImageOf`: in a release (compiled) lock first, whatever folder a plugin names (a
+release's bundled plugins have none: `bundledFolder` gives `folder()` only in a checkout), so the composed adapter's
+`imageContext` and a sign-in VM's `UtilityImage.context` are absent and `imageSources` pins the image by its name from
+the embedded lock; in a checkout its folder's `image.context`, contained by realpath. `prepareImage` with no context
+pulls a pin and never builds. The release build (`scripts/build-release.ts`) checks the lock against every harness's
+image (`harnessImages`, core's and bundled), and `images.yml` builds each from its own folder (its matrix `context`:
+`src/plugins/claude-code/image` for Claude Code), as a checkout builds it. A harness whose
 plugin is off reads as `needs: "plugin"` and its fields are not judged meanwhile (`offHarness`); its names, providers
 and reserved prefixes keep counting while it is installed. Harness names are reserved: core's, those a legacy grant
 keeps for a bundled id (`claude-code-tmux` for `claude-code`), the config's and live agents' (`keptHarnessNames`), and

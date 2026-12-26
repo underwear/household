@@ -6,6 +6,7 @@ import { bundledManifest, bundledPlugins } from "../app/plugins";
 import { askDaemonMicrosandbox, microvmRuntime } from "../app/runtime-services";
 import type { Paths } from "../infra/paths";
 import { inline, say } from "./print";
+import { legacyBlocks } from "../app/plugin-inherited";
 
 /**
  * `house images [pull]`: each harness's image (pinned by digest in a release) and whether microsandbox holds it,
@@ -20,7 +21,9 @@ export async function images(paths: Paths, pull: boolean): Promise<void> {
   // one the config has off is marked so. A config that can't be read marks none.
   const sections = await householdConfig(paths.configFile).load().then((household) => household.plugins, () => undefined);
   const bundled = bundledPlugins();
-  const harnesses = harnessImages(knownAgents().values(), bundled, bundledManifest, pluginWantedOn(sections, bundled, bundledManifest));
+  // One an older Household's local copy of its id keeps from starting is not on (read-only, as the daemon decides).
+  const blocked = legacyBlocks(paths.database, bundled, bundledManifest);
+  const harnesses = harnessImages(knownAgents().values(), bundled, bundledManifest, pluginWantedOn(sections, bundled, bundledManifest, blocked));
   const statuses = await imageStatuses(harnesses, imageSources(), (ref) => runtime.invoke(["image", "inspect", ref, "--format", "json"]));
   let failed = false;
   for (const status of statuses) {
@@ -38,5 +41,6 @@ export async function images(paths: Paths, pull: boolean): Promise<void> {
     say(`${ok ? "✓" : "✗"} ${text}`);
     if (!ok) failed = true;
   }
+  for (const words of blocked.values()) say(`! ${words}`);
   process.exitCode = failed ? 1 : 0;
 }

@@ -63,7 +63,8 @@ import { InboxDestinationError, type InboxSeam, type SourceProvider as InboxSour
 import { ownedFetch, type OwnedTarget } from "./owned-fetch";
 import type { InstalledHarness } from "./agents";
 import { composeHarness, type DriverBounds } from "./plugin-harnesses";
-import { bundledHarnessImage } from "./harness-images";
+import { harnessImageOf } from "./harness-images";
+import { legacyBlock } from "./plugin-inherited";
 import { ownAddresses, systemResolve } from "../infra/public-resolve";
 
 /*
@@ -231,8 +232,27 @@ export class PluginFailure extends HouseholdError {
 /** The plugin whose code `error` is the failure of (a `PluginFailure` naming it), if any. */
 export const pluginOfFailure = (error: unknown): string | undefined => (error instanceof PluginFailure ? error.plugin : undefined);
 
-/** Settings as household.yaml has them, compared across reloads. */
-const settingsKey = (raw: unknown) => JSON.stringify(raw ?? null);
+/**
+ * Settings as household.yaml has them, compared across reloads: any value the config holds, a cycle through its aliases
+ * included (a reference back to an enclosing map or list is written as how far up it is). One that still can't be
+ * written (a getter that throws) is one key: a corrected value is another, and so is tried again.
+ */
+function settingsKey(raw: unknown): string {
+  const up: object[] = [];
+  const write = (value: unknown): string => {
+    if (value === null || value === undefined) return "null";
+    // A number JSON can't write (`.inf`, `.nan`) is told apart from none at all.
+    if (typeof value === "number" && !Number.isFinite(value)) return String(value);
+    if (typeof value !== "object") return typeof value === "bigint" ? `${value}n` : JSON.stringify(value) ?? `"${typeof value}"`;
+    const back = up.lastIndexOf(value);
+    if (back !== -1) return `^${up.length - back}`;
+    up.push(value);
+    try {
+      return Array.isArray(value) ? `[${value.map(write).join(",")}]` : value instanceof Date ? JSON.stringify(value.toISOString()) : `{${Object.keys(value).map((name) => `${JSON.stringify(name)}:${write((value as Record<string, unknown>)[name])}`).join(",")}}`;
+    } finally { up.pop(); }
+  };
+  try { return write(raw); } catch { return "(settings that can't be written)"; }
+}
 
 /** Why a plugin failed, for its state: a failure's own words (without its label), or the error's message. */
 const reasonOf = (error: unknown) => (error instanceof PluginFailure ? error.reason : error instanceof Error ? error.message : String(error));
@@ -370,6 +390,8 @@ interface Entry {
   sectionProblem?: true;
   /** Words its section holds that Household does not read (`sectionWarning`): said, the plugin working on. */
   sectionWarning?: string;
+  /** Why it can't start (`legacyBlocked`), as last said in the log. */
+  blocked?: string;
   /** Its connector operations' parameters as JSON Schema, by kind and operation, made as `describe`'s copy was. */
   connectorSchemas?: Map<string, Map<string, unknown>>;
   /** Each harness's key env (its names, its source uses' literals) as its describe's check found it (a source use's `env` is asked once, there). */
@@ -594,6 +616,8 @@ export interface PluginHostDeps {
   stateDir: string;
   version: string;
   bundled: readonly BundledPlugin[];
+  /** A release (a compiled Household): its harness images are its lock's, by name, never a folder's. `COMPILED` unless a test says. */
+  compiled?: boolean;
   legacy?: Readonly<Record<string, LegacyGrant>>;
   /** The local plugins' records; refusing (its tables could not be made) leaves local plugins unknown this start. */
   records: PluginRecords;
@@ -1535,6 +1559,9 @@ export class PluginHost {
       if (provider) return `its harness ${harness.name} takes ${provider} keys, which the plugin it replaces does not: a plugin added in place of Household's own may take only that one's providers`;
       const host = harness.wire.find((each) => !original.wire.includes(each));
       if (host) return `its harness ${harness.name} sends keys to ${host}, which the plugin it replaces does not: a plugin added in place of Household's own may use only that one's hosts`;
+      // Its account connectors as that one has them: the same setting, the same hosts only they reach. Else a host the
+      // bundled one keeps for bots that turn them on could be one every bot's key goes to, a scout's too.
+      if (JSON.stringify(harness.accountConnectors ?? null) !== JSON.stringify(original.accountConnectors ?? null)) return `its harness ${harness.name} declares the account's connectors otherwise than the plugin it replaces (provides.harnesses[].accountConnectors): a plugin added in place of Household's own keeps that one's`;
       const prefix = (harness.reservedEnv ?? []).find((each) => !(original.reservedEnv ?? []).includes(each));
       if (prefix) return `its harness ${harness.name} keeps the variable names ${prefix}… for itself, which the plugin it replaces does not: a plugin added in place of Household's own keeps only that one's`;
       // It runs on the bundled one's image, so its layout and its variables are that one's: adding or removing it
@@ -1706,6 +1733,18 @@ export class PluginHost {
   /** Whether the config's sections want `entry` on: `plugins.<id>.enabled`, else its manifest's default (bundled only). */
   private wants(entry: Entry, sections: Readonly<Record<string, unknown>> | undefined): { on: boolean; settings?: unknown; problem?: string } {
     const raw = sections && Object.hasOwn(sections, entry.id) ? sections[entry.id] : undefined;
+    // A bundled plugin whose id an older Household left to local plugins, with such a copy installed (or no telling): not
+    // started, as a section problem is (tried again at the reload that finds the copy gone), its section not read. One
+    // running goes on: no copy can be added meanwhile (only in place of it), so only a read that failed would say so.
+    const blocked = entry.describeGen?.alive ? undefined : this.legacyBlocked(entry.id);
+    if (blocked !== undefined && blocked !== entry.blocked) this.deps.log.warn(`plugin ${entry.label}: ${blocked}`);
+    if (blocked !== undefined) { entry.blocked = blocked; this.noteSection(entry, undefined); return { on: false, problem: blocked }; }
+    if (entry.blocked !== undefined) {
+      delete entry.blocked;
+      // One the breaker stopped before: its stop says why again (the stop kept: only the owner's retry clears it).
+      const stopped = entry.breaker && entry.state === "failed" ? this.deps.marker.stopped(entry.id) : undefined;
+      if (stopped) entry.reason = stopped.reason;
+    }
     this.noteSection(entry, sectionWarning(raw));
     try {
       const section = pluginSection(raw);
@@ -3758,12 +3797,13 @@ export class PluginHost {
   // ---- harnesses (p6-design.md §2) ---------------------------------------------------------------------------------
 
   /**
-   * The folder harness `name` of `entry` builds its image from: its bundled plugin's folder and the manifest's
-   * `image.context`; for a local plugin in place of a bundled one (which declares no image), the bundled one's.
+   * Where harness `name` of `entry` has its image from: its bundled plugin's folder and the manifest's `image.context`
+   * in a checkout, the release's lock by name in a release (`context` none); for a local plugin in place of a bundled
+   * one (which declares no image), the bundled one's.
    */
-  private imageContextOf(entry: Entry, name: string): string | { problem: string } {
+  private imageContextOf(entry: Entry, name: string): { context?: string } | { problem: string } {
     // The bundled plugin of its id, read as this host reads it (an override's is the bundled one's).
-    return bundledHarnessImage(name, this.deps.bundled, (plugin) => (PluginHost.idOf(plugin.manifest) === entry.id ? (entry.source === "bundled" ? entry.manifest : this.bundledManifest(entry.id)) : undefined), entry.id);
+    return harnessImageOf(name, this.deps.bundled, (plugin) => (PluginHost.idOf(plugin.manifest) === entry.id ? (entry.source === "bundled" ? entry.manifest : this.bundledManifest(entry.id)) : undefined), entry.id, this.deps.compiled);
   }
 
   /**
@@ -3781,8 +3821,8 @@ export class PluginHost {
       const keyEnv = entry.harnessKeyEnv?.get(described.name);
       if (!driver) return { problem: `its harness ${described.name} has no driver` };
       if (!declared || !keyEnv) return { problem: `its harness ${described.name} is not declared in its manifest` };
-      const context = this.imageContextOf(entry, described.name);
-      if (typeof context !== "string") return context;
+      const image = this.imageContextOf(entry, described.name);
+      if ("problem" in image) return image;
       try {
         made.set(described.name, composeHarness(described, driver, declared, {
           plugin: entry.id, label: entry.label,
@@ -3793,7 +3833,7 @@ export class PluginHost {
           onEnd: (fn) => gen.onEnd(fn),
           generation: gen.id,
           ...(this.deps.harnessBounds ? { bounds: this.deps.harnessBounds } : {}),
-        }, context, (source) => markers.get(source)?.marker, keyEnv));
+        }, image.context, (source) => markers.get(source)?.marker, keyEnv));
       } catch (error) {
         return { problem: error instanceof HouseholdError ? error.message : this.failureWords(entry, `making its harness ${described.name}`, error) };
       }
@@ -4146,7 +4186,9 @@ export class PluginHost {
       const running = !!entry.describeGen?.alive;
       // A broken section of its own (`plugins.<id>`) is a failure, never the owner turning it off: what waits on it
       // waits (p4-design.md §3.7), until the section is fixed.
-      if (wanted.problem && (running || was || entry.sectionProblem)) {
+      // One an older Household's local copy of its id keeps from starting is failed with why, off or not: never shown as
+      // off with a way to turn it on that would be refused.
+      if (wanted.problem && (running || was || entry.sectionProblem || entry.blocked !== undefined)) {
         if (running) await this.disable(entry, "failed");
         this.fail(entry, wanted.problem);
         entry.sectionProblem = true;
@@ -4157,6 +4199,15 @@ export class PluginHost {
       if (!wanted.problem) delete entry.sectionProblem;
       if (running && !wanted.on) {
         await this.disable(entry);
+        // Stopped now, it is judged as one not running: an older Household's copy of its id (or no telling) keeps it
+        // from starting again, said so, never as off with a way to turn it on that would be refused.
+        const blocked = this.legacyBlocked(entry.id);
+        if (blocked !== undefined) {
+          if (blocked !== entry.blocked) this.deps.log.warn(`plugin ${entry.label}: ${blocked}`);
+          entry.blocked = blocked;
+          this.fail(entry, blocked);
+          entry.sectionProblem = true;
+        }
         done.push(`plugin ${entry.label} turned off`);
         continue;
       }
@@ -4456,7 +4507,7 @@ export class PluginHost {
         grants: (manifest?.grants ?? []).map((grant) => ({ grant, words: grantWords(grant, manifest ? grantNamesOf(manifest) : {}) })),
         // A contract not frozen yet matters to a local plugin (made for one minor version); a bundled one ships with it.
         unstable: entry.source === "local" && (manifest?.unstable ?? false),
-        ports: this.deps.ports.heldBy(entry.id), ...(entry.sectionWarning ? { warning: entry.sectionWarning } : {}), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker ? { breaker: true as const } : {}), provides,
+        ports: this.deps.ports.heldBy(entry.id), ...(entry.sectionWarning ? { warning: entry.sectionWarning } : {}), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker && entry.blocked === undefined ? { breaker: true as const } : {}), provides,
         ...(Object.keys(manifest?.settings?.properties ?? {}).length ? { hasSettings: true as const } : {}),
         ...(pending.length ? { pending } : {}),
         ...(manifest?.grants.includes("outbound") || manifest?.grants.includes("owner-outbound") ? { outbound: this.outboundLedger(entry.id) } : {}),
@@ -4512,6 +4563,18 @@ export class PluginHost {
 
   /** Whether `id` is wanted on by the config as last reconciled. */
   isWanted(id: string): boolean { return !!this.entries.get(id)?.wanted; }
+
+  /**
+   * Why bundled plugin `id` can't start and every write to its section is refused (p6-design.md, "legacy section,
+   * FINAL"): its id was local plugins' before it shipped (`since`), and such a copy is installed, or the records can't
+   * tell (app/plugin-inherited.ts). Undefined when nothing stands in the way.
+   */
+  legacyBlocked(id: string): string | undefined {
+    if (!this.deps.bundled.some((each) => PluginHost.idOf(each.manifest) === id && each.since !== undefined)) return undefined;
+    let copy: boolean | undefined;
+    try { copy = this.deps.records.list().some((record) => record.id === id && !record.override); } catch { copy = undefined; }
+    return legacyBlock(id, this.label(id), copy);
+  }
 
   /** Whether `id` is a bundled plugin. */
   isBundled(id: string): boolean { return this.deps.bundled.some((each) => PluginHost.idOf(each.manifest) === id); }

@@ -11,6 +11,8 @@ import { api } from "./commands";
 import { inline, say, sayJson, write } from "./print";
 import { noSuchForm, UsageError } from "./usage";
 import { hiddenLine } from "./terminal";
+import { legacyBlocks } from "../app/plugin-inherited";
+import { bundledManifest, bundledPlugins } from "../app/plugins";
 
 /*
  * `house plugin …` (p3-design.md §8): through the daemon's own routes (`/api/plugins…`, over the control socket). Adding
@@ -215,7 +217,10 @@ export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlu
   }
   if ((verb === "enable" || verb === "disable") && id && rest.length === 0) {
     if (verb === "disable" && (await callControl(paths.socket, "/status").catch(() => undefined)) === undefined) {
-      // Household is stopped (maybe this plugin keeps it from starting): the config itself, under its lock.
+      // Household is stopped (maybe this plugin keeps it from starting): the config itself, under its lock. Not for a
+      // bundled plugin an older Household's local copy of its id keeps from starting, as the daemon refuses it (read-only).
+      const blocked = legacyBlocks(paths.database, bundledPlugins(), bundledManifest).get(id);
+      if (blocked) throw new HouseholdError(blocked);
       await config.setPlugin(id, { enabled: false });
       say(`Household is not running: household.yaml now says plugins.${id}.enabled: false, so the plugin stays off when Household starts`);
       return true;

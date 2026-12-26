@@ -2,9 +2,12 @@ import { expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse } from "yaml";
+import { relative } from "node:path";
 import { knownAgents } from "../../src/app/agents";
-import { agentImage } from "../../src/app/pet-plane";
+import { harnessImages } from "../../src/app/harness-images";
+import { bundledManifest, bundledPlugins } from "../../src/app/plugins";
 import { LOCK_ASSET } from "../../src/app/agent-images";
+import { releaseImageNames } from "../../scripts/release-build-flags";
 
 const WORKFLOWS = join(import.meta.dir, "../../.github/workflows");
 type Step = { name?: string; uses?: string; run?: string; with?: Record<string, unknown>; env?: Record<string, string>; if?: string; id?: string; "continue-on-error"?: boolean };
@@ -79,10 +82,18 @@ test("images.yml: the tag and commit checked first; the commit checked out witho
 test("images.yml: an existing tag is adopted only through image-lock.ts; legs keep only their own pushes, attest, and hand their digests on; the merge keeps only this run's legs", () => {
   const { yaml } = read("images.yml");
   const { check, build, merge, lock } = yaml.jobs as Record<string, Job>;
-  // The images it builds and locks are the harnesses Household knows, in each place they are named.
-  const images = [...knownAgents().values()].map(agentImage).sort();
+  // The images it builds and locks are the harnesses Household knows (core's and every bundled harness plugin's, on or
+  // off), in each place they are named; each built from the folder a checkout builds it from.
+  const harnesses = harnessImages(knownAgents().values(), bundledPlugins(), bundledManifest);
+  const images = harnesses.map((each) => each.image).sort();
+  expect(images).toEqual(["household-agent-claude-code-tmux", "household-agent-codex-app-server"]);
   expect(yaml.env!.IMAGES!.split(/\s+/).sort()).toEqual(images);
+  // The release's lock is checked against the same list (scripts/build-release.ts).
+  expect(releaseImageNames().sort()).toEqual(yaml.env!.IMAGES!.split(/\s+/).sort());
   for (const job of [build!, merge!]) expect((job.strategy!.matrix!.agent as string[]).map((agent) => `household-agent-${agent}`).sort()).toEqual(images);
+  const contexts = (build!.strategy!.matrix!.include as { agent: string; context: string }[]).map(({ agent, context }) => [`household-agent-${agent}`, context]);
+  expect(Object.fromEntries(contexts)).toEqual(Object.fromEntries(harnesses.map((each) => [each.image, relative(join(import.meta.dir, "../.."), each.context!)])));
+  expect(Object.fromEntries(contexts)["household-agent-claude-code-tmux"]).toBe("src/plugins/claude-code/image");
   expect(runs(check!)).toContain('bun scripts/image-lock.ts check "$REGISTRY" "$TAG" "$COMMIT" --digests digests "${released[@]}" $IMAGES');
   expect(step(check!, (each) => each.name === "The release's lock, for a dispatch on a released tag").if).toBe("github.event_name == 'workflow_dispatch'");
   expect(check!.outputs).toEqual({ published: "${{ steps.published.outputs.published }}" });
@@ -94,6 +105,7 @@ test("images.yml: an existing tag is adopted only through image-lock.ts; legs ke
   expect(leg.env).toEqual({ GH_TOKEN: "${{ github.token }}" });
   const push = step(build!, uses("docker/build-push-action"));
   expect(push.if).toBe("steps.leg.outputs.skip != 'true'");
+  expect(push.with!.context).toBe("${{ matrix.context }}");
   expect(push.with!.provenance).toBe(false);
   expect(String(push.with!.labels)).toContain("org.opencontainers.image.revision=${{ env.COMMIT }}");
   const attest = step(build!, uses("actions/attest-build-provenance"));

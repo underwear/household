@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { claudeCodeTmux } from "../../src/agent-adapters/claude-code-tmux";
+import { CLAUDE_IMAGE, claudeCodeTmux } from "../plugins/claude-code-kit";
 
 // Real pinned CLI and hook dispatch, with a local synthetic provider and no credentials.
 // Malformed classifier answers deliberately exercise native fail-closed denial. This
@@ -36,7 +36,7 @@ test.skipIf(process.env.HOUSEHOLD_NATIVE_ADAPTER_SMOKE !== "1" || !Bun.which("cl
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     writeFileSync(join(home, "fixture.txt"), "Public synthetic fixture only");
-    const settings = JSON.parse(readFileSync(join(claudeCodeTmux.imageContext, "claude-settings.json"), "utf8"));
+    const settings = JSON.parse(readFileSync(join(CLAUDE_IMAGE, "claude-settings.json"), "utf8"));
     for (const [, entries] of Object.entries(settings.hooks) as [string, any[]][]) {
       // Keep production matchers/timeouts, replace only its network transport with capture.
       for (const entry of entries) for (const hook of entry.hooks) hook.command = `cat >> '${home}/hooks.jsonl'; printf '\\n' >> '${home}/hooks.jsonl'`;

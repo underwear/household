@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import type { AgentEvent, DialogIdentity } from "../../core/agent-events";
-import { actionOf, isHouseholdTool, short as cut } from "./actions";
+import type { AgentEvent, DialogIdentity } from "../../plugin-api/index.ts";
+import { actionOf, isHouseholdTool, short as cut } from "./actions.ts";
 
 // Claude Code hook payloads → agent-neutral events. Payload shapes: test/agent-adapters/fixtures/.
 // Unknown hooks and malformed payloads give no events.

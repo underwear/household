@@ -12,7 +12,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { claudeCodeTmux } from "../src/agent-adapters/claude-code-tmux";
+import { CLAUDE_IMAGE, claudeCodeTmux } from "./plugins/claude-code-kit";
 import { backupRuntime } from "../src/app/backup-runtime";
 import { startDaemon, type DaemonDeps } from "../src/app/daemon";
 import { exportHousehold } from "../src/app/export";
@@ -87,7 +87,7 @@ beforeAll(async () => {
   const context = join(root, "image");
   mkdirSync(context);
   const baseImage = process.env.HOUSEHOLD_QA_BASE_IMAGE ?? "household-agent-claude-code-tmux";
-  if (!process.env.HOUSEHOLD_QA_BASE_IMAGE) await new DockerCli().buildImage(baseImage, claudeCodeTmux.imageContext);
+  if (!process.env.HOUSEHOLD_QA_BASE_IMAGE) await new DockerCli().buildImage(baseImage, CLAUDE_IMAGE);
   const workload = `printf '%s\\n' '${house}' > /tmp/ready; echo $$ > /tmp/main.pid; exec sleep infinity`;
   writeFileSync(join(context, "Dockerfile"), `FROM ${baseImage}\nENTRYPOINT ${JSON.stringify(["sh", "-c", workload])}\n`);
   runtime = new MicrosandboxRuntime({ msb: resolveMsbExecutable() ?? null, builder: new DockerCli(), homesDir: homesRoot(paths), proxyPort: proxyPort!, relayPort: relayPort! });

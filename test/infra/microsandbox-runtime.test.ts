@@ -648,6 +648,22 @@ test("a checkout's pinned image that cannot be pulled is built here; one with no
   expect(local.pulls()).toBe(0);
 });
 
+test("an image Household has no folder for (a release's bundled harness plugin's): pulled by its pin and nothing else; never built, and said why", async () => {
+  const env = pulling([{ ok: true }]);
+  let built = 0;
+  env.builder.buildImage = async () => { built++; return "sha256:new"; };
+  expect(await env.runtime.prepareImage("house-agent:test", undefined)).toEqual({ ref: PIN.ref, id: PIN.config });
+  expect(env.pulled()).toEqual([PIN.ref]);
+  // Nothing pinned for it: nothing to build from, nothing built.
+  const local = pulling([], { source: { kind: "build" } });
+  local.builder.buildImage = async () => { built++; return "sha256:new"; };
+  await expect(local.runtime.prepareImage("house-agent:test", undefined)).rejects.toThrow("no image context: Household doesn't know where the folder of house-agent:test is, so it can't build it here");
+  const failing = pulling([], { source: { kind: "pinned", pin: PIN, buildable: true } });
+  failing.builder.buildImage = async () => { built++; return "sha256:new"; };
+  await expect(failing.runtime.prepareImage("house-agent:test", undefined)).rejects.toThrow("building it here failed too: no image context");
+  expect(built).toBe(0);
+});
+
 test("when neither the pull nor the build works in a checkout, the error says both", async () => {
   const env = pulling([{ ok: false, stderr: "denied\nmore" }, { ok: false, stderr: "denied" }, { ok: false, stderr: "denied" }], { source: { kind: "pinned", pin: PIN, buildable: true } });
   env.builder.buildImage = async () => { throw new Error("docker build  failed: no docker"); };
