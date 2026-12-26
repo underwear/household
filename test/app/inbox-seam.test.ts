@@ -379,3 +379,27 @@ test("with pending events, a source change is refused while its kind's provider 
   expect(() => service.assertChange("work", { ...latest, title: "Notes 2" })).not.toThrow();
   await service.stop();
 });
+
+test("a draft's test: a mailbox at one of Household's ports refused before its helper runs; a plugin's draft cut at the abort, its hook never run (re-check 2)", async () => {
+  let helper = 0;
+  const owner = new OwnerDestinations({ kv: new SqliteStore(":memory:"), resolve: async () => { await Bun.sleep(200); return ["93.184.215.24"]; }, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(new Set([7080])), () => []), clock: fakeClock() });
+  const destinations = new InboxDestinations({ owner, kind: (kind) => coreInboxKind(kind) ?? (kind === "notes" ? hosted.described : undefined), dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
+  let hooks = 0;
+  const hosted: SourceProvider = {
+    owner: "fixture",
+    described: { kind: "notes", label: "Notes", schema: z.strictObject({ host: z.string(), port: z.number(), token: z.string() }), credentials: ["token"], destination: { host: "host", port: "port" }, identity: { omit: ["token"] } },
+    poll: async () => ({ items: [] }),
+    test: async () => { hooks++; return { items: [] }; },
+  };
+  const s = new InboxSeam({ core: coreProviders(Object.assign(async () => { helper++; return { items: [] }; }, { test: async () => { helper++; return { items: [] }; } })), plugins: () => new Map([["notes", hosted]]), destinations, key: KEY, deliver: { post: async () => {}, pet: () => {} } });
+  s.setHouses([work([])]);
+  const bridge = houseInboxSchema.parse({ name: "bridge", title: "Bridge", channel: "1", pets: [], source: { kind: "imap", host: "127.0.0.1", port: 7080, username: "me", password: "pw" } });
+  await expect(s.test("work", bridge, AbortSignal.timeout(2000))).rejects.toThrow("port 7080 on this computer is Household's own");
+  expect(helper).toBe(0);
+  const draft = { ...bridge, name: "n", source: { kind: "notes", host: "notes.example.com", port: 993, token: "t" } } as unknown as HouseInbox;
+  const started = Date.now();
+  await expect(s.test("work", draft, AbortSignal.timeout(25))).rejects.toThrow("The test took too long");
+  expect(Date.now() - started).toBeLessThan(150);
+  await Bun.sleep(300);
+  expect(hooks).toBe(0);
+});

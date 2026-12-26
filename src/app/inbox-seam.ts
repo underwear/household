@@ -213,6 +213,14 @@ export class InboxSeam {
     if ("refused" in targets) throw new InboxDestinationError(targets.refused);
     if (targets.length === 0) return undefined;
     // Not unavailable (a URL's is classified and screened at its request, once); a draft's is checked at its request.
+    // A mailbox's draft (its helper connects by itself, and no request of it is screened): screened now, ports included.
+    if (draft && !("refused" in targets) && targets.length > 0) {
+      const reach = destinations.reach(house, inbox);
+      if (reach && "destination" in reach && reach.scheme === undefined) {
+        const screened = await untilAborted(targets[0]!.screen(), signal, "Poll cancelled");
+        if ("refused" in screened) throw new InboxDestinationError(screened.refused);
+      }
+    }
     const refused = draft ? undefined : await untilAborted(destinations.ready(house, inbox), signal, "Poll cancelled");
     if (typeof refused === "object") throw new InboxPollError(refused.transient);
     if (refused !== undefined) throw new InboxDestinationError(refused);
@@ -275,10 +283,12 @@ export class InboxSeam {
     // A plugin's kind: its draft's destination classified for this call alone, carried in the call (its fetchOwned's).
     let targets: readonly OwnedTarget[] | undefined;
     if (provider.owner !== "core" && house !== undefined && this.deps.destinations) {
-      const classified = await this.deps.destinations.draft(house, draft);
+      // Its preparation (a host and port resolved now) is cut short by the signal; the provider never runs after it.
+      const classified = await untilAborted(this.deps.destinations.draft(house, draft), signal, "The test took too long");
       if ("refused" in classified) throw new InboxDestinationError(classified.refused);
       targets = classified;
     }
+    if (signal.aborted) throw new InboxPollError("The test took too long");
     // No test of its own: unsupported, never a poll in its place (a poll may acknowledge what it reads at the source).
     if (!provider.test) throw new InboxPollError("This kind of source can't be tested before it is saved: save it, and its first check says how it went");
     // Answered within its time whatever the provider does: one that never settles is let go of at the abort.
