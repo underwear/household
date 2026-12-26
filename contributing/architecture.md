@@ -412,8 +412,12 @@ posted to the relay) and `codex-app-server` (Codex's app-server over JSON-RPC).
 
 A bundled plugin may provide harnesses too (grant `harness`, p6-design.md §2; P6.5a). Its manifest names each harness
 (`provides.harnesses`: its providers, the exact hosts its keys go to, its image folder with the files the daemon shares,
-its `reservedEnv`); `describe` gives the static half (`DescribedHarness`, `core/plugin.ts`: what the config check and
-placement read), `activate` the driver (`HarnessDriver`). The plugin host checks both (`core/harness-contract.ts`:
+its `reservedEnv`, every variable its driver sets (`envNames`) and where it keeps its files in the guest (`files`: user
+and project skills, instructions, its session pointer; relative paths that stay inside, no skills path under `work` or
+`.household`)); `describe` gives the static half (`DescribedHarness`, `core/plugin.ts`: what the config check and
+placement read; a describe that still gives `files` fails), `activate` the driver (`HarnessDriver`). An `--override`'s
+`files` and `envNames` must equal the bundled plugin's: it runs on the bundled image, and adding or removing it changes
+no bot's launch. The plugin host checks both (`core/harness-contract.ts`:
 every wire target in the manifest; each key-env value a placeholder holding `household`, or a fixed literal under a name
 that reads as no key or token, short ASCII and shaped like no key, marker, token, address or host, at least one
 placeholder per kind and use, a source use's literal the same for every account; no key-env name that says where
@@ -425,14 +429,42 @@ composes them into an `AgentAdapter` (`app/plugin-harnesses.ts`): each call runs
 activation, every `Exec` it is given is bound to that activation (fenced once it ends), what it gives back is shaped
 before core reads it, and its `env` is checked (`core/harness-env.ts`: no proxy variable, no name core sets, no key
 placeholder, nothing that reads as a key, token or base URL, at most 256 variables and 512 KiB, read once into a
-snapshot that is what is launched). The rule on names that read as a credential or an endpoint (`…_API_KEY`, `…_TOKEN`,
+snapshot that is what is launched; every name within the manifest's `envNames`: its probe at activation, over every way
+a launch differs, fails the activation for a name outside, and a launch's snapshot naming one is refused, the plugin
+degraded and the bot kept). The rule on names that read as a credential or an endpoint (`…_API_KEY`, `…_TOKEN`,
 `…_SECRET`, `…_BASE_URL`, `…_ENDPOINT` and the like) is a deliberate addition to the design's list (which names only
 core's own names): a harness's keys reach its bots only as core's placeholders through the kinds it declares, so it has
 no reason to set such a name, and one that did would be the start of going around the gateway's swap. A workspace
-secret's or capability key's variable that a harness sets (`harnessVariables`: its declared `envNames`, else what its
-`env` gives over every launch variation) is refused when an edit adds it (`configCheck`); one already there launches
-with today's precedence (the harness's value wins) and is said by status and doctor (`harnessVariableClashes`). Exec handles live only while the call they were given to does. `HarnessRegistry` (`app/harness-registry.ts`)
-is the live map placement and the config check read: core's adapters and those of the plugins on. A harness whose
+secret's or capability key's variable that a harness sets (`harnessVariables`: its `envNames`, a plugin's from its
+manifest, a built-in's found once from its pure `env` by `withEnvNames`), or that an installed harness whose plugin is
+off lists, is refused when an edit adds it (`configCheck`), naming the harness; one already there launches with
+today's precedence (the harness's value wins) and is said by status and doctor (`harnessVariableClashes`). Exec handles live only while the call they were given to does. `HarnessRegistry` (`app/harness-registry.ts`)
+is the live map placement and the config check read: core's adapters and those of the plugins on.
+
+What core knows of a harness comes in three tiers (p6-design.md A.2.1). Its manifest (name, providers, wire, image,
+`reservedEnv`, `envNames`, `files`) is read for every installed harness, on, off or failed, with no plugin code run:
+names reserved, providers taken, reserved and clashing variables, skill and instruction links, images. Its describe
+(the static half) is read by the daemon for the plugins on and, with no daemon, for the bundled plugins the config
+wants on. Its driver runs only in the daemon. `HarnessFacts` (`core/agent.ts`) is the static half of `AgentAdapter`,
+with no driver and no `env`: one maker, `harnessFacts` (`app/plugin-harnesses.ts`), makes it from describe plus the
+manifest, both for the composed adapter (`composeHarness` spreads it) and for daemonless code, so the daemon and the
+CLI judge from the same code. Daemonless functions (`agentOf`, `placePets`, `agentCheck`, `configCheck`,
+`configWarnings`, `keyKind`, `typedKeyProblem`, `setupCatalogOf`, `expectedMissesOf`, `reservedEnvOf`,
+`harnessVariableClashes`) take a `HarnessMap<A extends HarnessFacts>`; launch code keeps `AgentAdapter`, so a daemonless
+caller that tried `env` or `send` would not compile. `describedHarnesses` (`app/bundled-kinds.ts`) is that map with no
+daemon: core's built-ins, and each bundled plugin on, checked as the daemon checks it (one failing reads as failed,
+with the words), its markers resolved by source id; `installed()` lists every bundled harness from its manifest. It
+can't see the daemon's breaker, nor a local plugin's harness (an override reads as the bundled one). The CLI reads the
+config's `plugins` sections once per process (`withPlugins` in `cli/main.ts`): it attaches the channel registry and
+fills a `HarnessHolder`; every config edit awaits that read first (`ConfigStore`'s `prepare`), and reading the holder
+before it is filled throws.
+
+Every installed harness's layout (`harnessLayouts` in `app/agents.ts`: core's adapters and each installed plugin's
+manifest `files`, each once, sorted by name) is what a launch links skills for (`HOUSEHOLD_SKILLS_LINKS`) and what a
+bot's retired instruction links are; the daemon hands it to `PetPlane` (`useLayouts`). Sorted, the built-ins' string
+is the one registry order gave, and turning a harness's plugin off or on changes no other bot's launch. `house images`
+and `house doctor` list every harness's image (`harnessImages` in `app/harness-images.ts`): core's adapters' and every
+bundled manifest's harness, on or off, by name (`household-agent-<harness>`, what the image lock pins). A harness whose
 plugin is off reads as `needs: "plugin"` and its fields are not judged meanwhile (`offHarness`); its names, providers
 and reserved prefixes keep counting while it is installed. Harness names are reserved: core's, those a legacy grant
 keeps for a bundled id (`claude-code-tmux` for `claude-code`), the config's and live agents' (`keptHarnessNames`), and
@@ -498,7 +530,16 @@ Three checks, each in its own place:
 - **Model keys** stay on the host. The adapter declares where its key goes (`KeyUse.wire`); the VM gets a placeholder
   and the MITM substitutes the real credential. Subscription sign-ins (Claude, ChatGPT) are credential sources
   (`core/credential-source.ts`): a harness with one declares it in its adapter folder and `app/agents.ts` registers it
-  (`knownCredentialSources`). A source mints and refreshes its accounts' tokens on the host (or in a throwaway sign-in
+  (`knownCredentialSources`, every source whatever harnesses run: a source keeps tokens only for keys placed bots run
+  on). A harness's use of a source names it by id, and core resolves its marker from the sources' table; until P6.2
+  keeps sign-ins by source, a use is accepted only from the harness named by `source.harness` (its keepers are keyed by
+  it). A typed key that is a marker is refused from the sources' table (`typedKeyProblem`), and the Keys page
+  (`keyViews`) and setup's catalog find a sign-in's source by its marker, so they work with its harness off. A source's
+  sign-in VM boots the image its `utility` names (`image`, `home`, `env`, checked by `utilityProblem`): the bundled
+  plugin's folder for that harness from its manifest (`bundledHarnessImage`, contained by realpath; the plugin host's
+  image folder is the same), else core's built-in adapter's, never the live registry, so a sign-in or renewal works
+  whatever the harness plugin's state. `PetPlane.runUtility` takes that `UtilityImage` and the source's `env`; core's
+  `HOME`, proxy variables and `HOUSEHOLD_UTILITY` come after it. A source mints and refreshes its accounts' tokens on the host (or in a throwaway sign-in
   VM that reaches only its sign-in hosts) and declares what of its data a backup carries. App code finds sources in
   the registry by what they declare, never by name. A sign-in key that no source keeps never gets a token, so its hosts
   stay closed. New sign-ins are made only in the daemon (`app/source-signins.ts`), found by source id, behind
