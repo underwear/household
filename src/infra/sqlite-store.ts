@@ -28,7 +28,8 @@ export { SCHEMA_VERSION } from "./sqlite-schema";
 
 /** Messages to pets and their statuses; Delivery is its only user. */
 export interface MessageStore {
-  cronEvent?(ids: number[], event: AgentEvent): void;
+  /** What a bot's agent did with scheduled turns `ids` (`ScheduledTurns.agentEvent`): told to their origin's owner. */
+  turnEvent?(ids: number[], event: AgentEvent): void;
   /** A new message, `received` unless said otherwise (a rejected one is kept as `rejected`). */
   add(house: string, pet: string, draft: MessageDraft, status?: MessageStatus): Message;
   /**
@@ -397,7 +398,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     }
     this.commits = new AfterCommit(this.db);
     this.turns = new ScheduledTurns(this.db, this.commits, this.statuses);
-    this.crons = new CronStore(this.db, this.statuses);
+    this.crons = new CronStore(this.db, this.turns, this.commits);
     this.inboxEvents = new InboxEventStore(this.db);
     this.whatsapp = new WhatsAppStore(this.db);
     this.incarnations = new IncarnationStore(this.db);
@@ -444,7 +445,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     }
   }
 
-  cronEvent(ids: number[], event: AgentEvent) { this.crons.event(ids,event); }
+  turnEvent(ids: number[], event: AgentEvent) { this.turns.agentEvent(ids, event); }
 
   add(house: string, pet: string, { text, origin, ref, edits, header, place, facts, attachments }: MessageDraft, status: MessageStatus = "received"): Message {
     // The header is kept in the column `meta`, so a redelivered message has the same one.

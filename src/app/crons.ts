@@ -3,10 +3,18 @@ import { CronError } from "../core/cron";
 import type { CronStore } from "../infra/cron-store";
 import type { Delivery } from "./delivery";
 
-/** One host scheduler. Offline deadlines are caught up once; a dispatched task is never automatically rerun. */
+/** How often unfinished runs are caught up with their messages' statuses (`CronStore.reconcile`). */
+const RECONCILE_MS = 60_000;
+
+/**
+ * One host scheduler. Offline deadlines are caught up once; a dispatched task is never automatically rerun. A fired
+ * task's message is admitted to its bot's mailbox once its transaction committed (scheduled turns' core side), and its
+ * runs are caught up with their messages' statuses once a minute, so a missed event never wedges a task.
+ */
 export class Crons {
   private cancel?: () => void;
   private running = false;
+  private reconciled?: number;
   constructor(
     private readonly store: CronStore,
     private readonly delivery: Pick<Delivery, "acceptScheduled">,
@@ -58,12 +66,17 @@ export class Crons {
     this.cancel?.();
   }
   tick() {
+    const now = this.clock.now();
+    if (this.reconciled === undefined || now - this.reconciled >= RECONCILE_MS) {
+      this.reconciled = now;
+      const caught = this.store.reconcile();
+      if (caught > 0) this.log(`cron: ${caught} run${caught === 1 ? "" : "s"} caught up with ${caught === 1 ? "its message" : "their messages"}`);
+    }
     for (const job of this.store.due(this.clock.now())) {
       if (!this.exists(job.house, job.pet) || !this.enabled(job.house, job.pet)) continue;
-      const message = this.store.fire(job, this.clock.now());
+      const message = this.store.fire(job, this.clock.now(), (fired) => this.delivery.acceptScheduled(job.house, job.pet, fired));
       if (!message) continue;
       this.log(`cron ${job.id}: queued for ${job.house}/${job.pet}`);
-      this.delivery.acceptScheduled(job.house, job.pet, message);
     }
   }
   private poll() {
