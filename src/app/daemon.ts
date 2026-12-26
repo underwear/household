@@ -1511,7 +1511,9 @@ export async function startDaemon(deps: DaemonDeps) {
   const sourceAccountLines = (): string[] => {
     let orphans: string[];
     try {
-      const names = config.loadSync().houses.map(({ name }) => name);
+      // Its names only, unparsed: status never runs a plugin's schema (a channel kind's) on the config.
+      const names = config.houseNamesSync();
+      if (!names) throw new HouseholdError("household.yaml has no workspaces section now");
       orphans = orphanLines(sourceAccounts.orphans(names));
     } catch (error) {
       orphans = [`credential source accounts of workspaces not in household.yaml can't be listed now (${error instanceof HouseholdError ? error.message : "it can't be read"}); a workspace can't be created or deleted through Household meanwhile`];

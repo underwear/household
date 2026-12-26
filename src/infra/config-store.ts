@@ -308,6 +308,19 @@ export class ConfigStore {
   }
 
   /**
+   * The workspaces' names household.yaml has now, read at once without the lock and without parsing them (no plugin's
+   * code runs): for what only names them (status's orphaned accounts). Undefined when it can't tell (no file, blank,
+   * invalid YAML, no workspaces section).
+   */
+  houseNamesSync(): string[] | undefined {
+    const text = existsSync(this.path) ? readFileSync(this.path, "utf8") : "";
+    if (!text.trim()) return undefined;
+    const doc = parseDocument(text);
+    const houses = doc.errors.length ? undefined : doc.get("houses", true);
+    return isMap(houses) ? houses.items.map((pair) => String(isScalar(pair.key) ? pair.key.value : pair.key)) : undefined;
+  }
+
+  /**
    * The config, read at once without the lock: an edit is written whole (a temp file renamed over it), so this never
    * sees half of one. For a check that cannot await (right before a process starts).
    */
