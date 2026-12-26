@@ -1,5 +1,4 @@
 import type { AgentEvent } from "../core/agent-events";
-import { CronExpressionParser, CronDate } from "cron-parser";
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
@@ -13,6 +12,7 @@ import {
 } from "../core/cron";
 import type { Message } from "../core/message";
 import type { MessageStatusChange, MessageStatusListeners } from "./message-status";
+import { scheduleLocal, scheduleNext } from "./schedule";
 
 /**
  * Uses the daemon's SQLite connection: firing and its durable inbox entry are one transaction. A run follows its
@@ -39,7 +39,7 @@ export class CronStore {
       for (const job of jobs) {
         const at = job.cron
           ? this.next(job.cron, timezone, now)
-          : new CronDate(job.localAt!, timezone).toISOString()!;
+          : scheduleLocal(job.localAt!, timezone);
         this.db.run(
           "UPDATE cron_jobs SET at=?,revision=revision+1,updated=? WHERE id=?",
           [at, new Date(now).toISOString(), job.id],
@@ -108,12 +108,7 @@ export class CronStore {
       };
     }
     if (!at) throw new CronError("Use either at or cron");
-    let date: number;
-    try {
-      date = new CronDate(at, this.timezone).getTime();
-    } catch {
-      throw new CronError("Invalid local date");
-    }
+    const date = Date.parse(scheduleLocal(at, this.timezone));
     if (!Number.isFinite(date) || date <= now)
       throw new CronError("at must be in the future");
     return {
@@ -124,24 +119,9 @@ export class CronStore {
       localAt: at,
     };
   }
+  /** The task's next due time after `now` (`scheduleNext`: Household's one reading of a schedule, `lib.schedule`'s too). */
   private next(cron: string, timezone: string, now: number): string {
-    if (cron.includes("H") || cron.trim().split(/\s+/).length !== 5)
-      throw new CronError(
-        "cron must have five fields: minute hour day-of-month month day-of-week",
-      );
-    try {
-      new Intl.DateTimeFormat("en", { timeZone: timezone }).format();
-      return CronExpressionParser.parse(cron, {
-        tz: timezone,
-        currentDate: now,
-      })
-        .next()
-        .toISOString()!;
-    } catch {
-      throw new CronError(
-        "Invalid cron schedule or IANA timezone (e.g. Europe/Madrid)",
-      );
-    }
+    return scheduleNext(cron, timezone, now);
   }
 
   /**

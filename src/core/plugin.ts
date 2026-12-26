@@ -121,6 +121,13 @@ export interface PluginLib {
   sanitizeDescription(text: string, max?: number): string;
   /** `text` with each of `values` (and their encoded forms) taken out. Household redacts what it knows anyway (`ctx.secrets.mark`). */
   redact(text: string, values: Iterable<string>): string;
+  /**
+   * Household's one reading of a schedule (p5-design.md §3.5), as its own scheduled tasks and restarts read it: `next`, the
+   * first instant after `after` (ms since the epoch) that a five-field cron expression names in `timezone` (no `H`);
+   * `local`, the instant a local datetime (`2026-11-06T09:00`) names there. Each as an ISO 8601 string in UTC; a refusal
+   * is a `lib.userError` in the words scheduled tasks use. Its behaviour is part of the plugin API (cron-parser, pinned).
+   */
+  schedule: { next(cron: string, timezone: string, after: number): string; local(localAt: string, timezone: string): string };
   /** The errors core reads by their brand (never by `instanceof`): a channel's refusals, an executor's outcomes. */
   RateLimited: typeof RateLimited;
   StatusGone: typeof StatusGone;

@@ -42,6 +42,7 @@ import type { LocalLoad } from "./plugin-loader";
 import type { StartMarker } from "./plugin-breaker";
 import { pluginSwitch, type ToolProvider } from "./agent-routes";
 import { handleProblem, HandleSet, type Binds, type HandleChecks, type Vouched } from "./plugin-handles";
+import { scheduleLocal, scheduleNext } from "../infra/schedule";
 import type { CallerGate } from "./revocations";
 import type { BotDataHook } from "./bot-data";
 import type { BotReservations } from "./bot-reservations";
@@ -740,6 +741,7 @@ export const pluginLib = (): PluginLib => {
   timerMs,
   sanitizeDescription,
   redact: (text: string, values: Iterable<string>) => redactValues(String(text), [...values].filter((value) => typeof value === "string")),
+  schedule: Object.freeze({ next: (cron: string, timezone: string, after: number) => scheduleNext(cron, timezone, after), local: (localAt: string, timezone: string) => scheduleLocal(localAt, timezone) }),
   RateLimited, StatusGone, DownloadRefused, NotDone, MayHaveHappened, DoneThen,
   });
 };
