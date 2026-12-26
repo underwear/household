@@ -536,7 +536,7 @@ test("H15: a reload while an installation's change is pending keeps its old toke
     release();
     kit.github.gate = undefined;
     await changing;
-    await kit.apply();
+    // Under the rules in force (no reload since): the broader file is never served.
     expect(kit.file("secret.work.gh") === broad && JSON.stringify(kit.outlook("secret.work.gh")) === "{}").toBe(false);
     expect(kit.outlook("secret.work.gh")).not.toEqual({});
   } finally { rmSync(blocker, { recursive: true, force: true }); }

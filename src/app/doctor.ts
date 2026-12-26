@@ -12,7 +12,8 @@ import { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import { knownAgents, placePets, reservedEnvOf, signedOutLine, type Agents, type PlacedPet } from "./agents";
-import { harnessImages, pluginWantedOn } from "./harness-images";
+import { bundledWanted, harnessImages, pluginWantedOn } from "./harness-images";
+import { legacyBlocks } from "./plugin-inherited";
 import type { HarnessFacts } from "../core/agent";
 import { unavailableWords } from "./channels";
 import { ChannelRegistry, configWarnings, workspaceOwnerProblems } from "./kinds";
@@ -94,16 +95,18 @@ export function serviceStopFindings(services: readonly ServiceStop[]): Finding[]
  * switches (their own, by id, and those kept from before, `provides.features`), kinds and platforms. What `house doctor`,
  * with no daemon to ask, knows of a name that is none of Household's own.
  */
-function installedLocal(stateDir: string, sections: Readonly<Record<string, unknown>> | undefined): BundledRead[] {
+function installedLocal(stateDir: string, sections: Readonly<Record<string, unknown>> | undefined, skipped: ReadonlyMap<string, unknown> = new Map()): BundledRead[] {
   const out: BundledRead[] = [];
   const dir = pluginsDir(stateDir);
   for (const name of existsSync(dir) ? readdirSync(dir) : []) {
-    if (!PLUGIN_ID.test(name)) continue;
+    // A copy that keeps a bundled plugin of its id from starting never runs: its manifest is not even read.
+    if (!PLUGIN_ID.test(name) || skipped.has(name)) continue;
     try {
       const own = (parseManifestText(readPluginManifest(join(dir, name))) as { household?: unknown }).household;
       if (!own || typeof own !== "object") continue;
       const { id, label, provides } = own as { id?: unknown; label?: unknown; provides?: { switch?: unknown; features?: unknown; channelKinds?: unknown; platforms?: unknown } };
-      if (typeof id !== "string" || !PLUGIN_ID.test(id)) continue;
+      // One whose manifest names another id than its folder's is refused by the daemon (`checkLocal`): none of its names.
+      if (typeof id !== "string" || id !== name) continue;
       const names = (value: unknown) => (Array.isArray(value) ? value.filter((each): each is string => typeof each === "string") : []);
       let wanted: boolean | undefined;
       let problem: string | undefined;
@@ -127,7 +130,14 @@ export async function doctor({ paths, config, agents = knownAgents(), run, image
   // Every harness's image, a bundled plugin's on or off (one the config has off marked so: a config that can't be read
   // marks none, and says why below).
   const sections = await config.load().then((household) => household.plugins, () => undefined);
-  const statuses = await imageStatuses(harnessImages(agents.values(), bundled, bundledManifest, pluginWantedOn(sections, bundled, bundledManifest)), images, (ref) => msb(["image", "inspect", ref, "--format", "json"]));
+  // The bundled plugins an older Household's local copy of their id keeps from starting, as the daemon decides (read-only).
+  const blocked = legacyBlocks(paths.database, bundled, bundledManifest);
+  // What the running daemon says of its plugins, if one runs (read again below for its own lines): what works now is its
+  // state, never what this read would make of the config at a start (a settings edit it refused leaves the ones it had).
+  const running = await callControl<StatusReport>(paths.socket, "/status").catch(() => undefined);
+  const failedThere = new Map((running?.plugins ?? []).filter((plugin) => plugin.state === "failed").map((plugin) => [plugin.id, plugin.reason]));
+  const wantedOn = pluginWantedOn(sections, bundled, bundledManifest, blocked, !running);
+  const statuses = await imageStatuses(harnessImages(agents.values(), bundled, bundledManifest, (id) => (failedThere.has(id) ? "failed" : wantedOn(id))), images, (ref) => msb(["image", "inspect", ref, "--format", "json"]));
   findings.push(...statuses.filter((status) => status.source.kind !== "build").map(imageStatusLine));
   const built = statuses.filter((status) => status.source.kind === "build").map((status) => status.harness);
   if (built.length) {
@@ -165,23 +175,37 @@ export async function doctor({ paths, config, agents = knownAgents(), run, image
   const mode = (statSync(paths.configFile, { throwIfNoEntry: false })?.mode ?? 0) & 0o777;
   if (mode & 0o077) findings.push({ ok: false, text: `config: others can read it (mode ${mode.toString(8)}), and it holds keys and bot tokens; chmod 600 ${paths.configFile}` });
   let household: Household | undefined;
-  // What the running daemon says of its plugins, if one runs (read again below for its own lines).
-  const running = await callControl<StatusReport>(paths.socket, "/status").catch(() => undefined);
+  // With no daemon to say so (its status does, below), a bundled plugin that can't start is said here, in its words.
+  if (!running) for (const [id, words] of blocked) findings.push({ ok: false, text: pluginLine({ id, label: bundled.map(bundledManifest).find((manifest) => manifest?.id === id)?.label ?? id, state: "failed", reason: words }) });
   /** By workspace: why its config cannot apply, each line with the workspace a shared bot's problem would go to instead. */
   const cannot = new Map<string, { reason: string; instead?: string }[]>();
   try {
     household = await config.load();
     // The kinds and platforms the daemon would read it with: core's, and those of the bundled plugins it wants on; one
     // the running daemon has failed is not working here too, with its problem (not off: its section wants it on).
-    const failedThere = new Map((running?.plugins ?? []).filter((plugin) => plugin.state === "failed").map((plugin) => [plugin.id, plugin.reason]));
     const asThere = (read: BundledRead): BundledRead => {
       if (!failedThere.has(read.id)) return read;
       const { described: _described, ...rest } = read;
       const problem = failedThere.get(read.id) ?? read.problem;
       return { ...rest, on: false, failed: true, ...(problem === undefined ? {} : { problem }) };
     };
-    const bundledRead = (await readBundled(household.plugins, bundled)).map(asThere);
-    const installed = [...bundledRead, ...installedLocal(paths.stateDir, household.plugins).map(asThere)];
+    // With a daemon running, its plugins' state (`asThere`), their settings not judged here; with none, this read's.
+    const bundledRead = (await readBundled(household.plugins, bundled, blocked, !running)).map(asThere);
+    // With no daemon to say so, a bundled plugin this read finds failed (its settings refused, say) is said, bots or none.
+    if (!running) {
+      for (const read of bundledRead) if (read.failed && !blocked.has(read.id)) findings.push({ ok: false, text: pluginLine({ id: read.id, label: read.label, state: "failed", ...(read.problem === undefined ? {} : { reason: read.problem }) }) });
+    } else {
+      // With one, settings its manifest refuses that it runs on without (an edit it kept the ones it had for): a problem
+      // for its next start, said apart.
+      for (const plugin of bundled) {
+        const manifest = bundledManifest(plugin);
+        if (!manifest || blocked.has(manifest.id) || failedThere.has(manifest.id)) continue;
+        const next = bundledWanted(household.plugins && Object.hasOwn(household.plugins, manifest.id) ? household.plugins[manifest.id] : undefined, manifest);
+        if (next.problem) findings.push({ ok: true, warning: true, text: `plugin ${manifest.label}: ${next.problem}: it runs on as it was, and fails at Household's next start until this is fixed` });
+      }
+    }
+    // A local copy that keeps a bundled plugin of its id from starting never runs either: none of its names counts.
+    const installed = [...bundledRead, ...installedLocal(paths.stateDir, household.plugins, blocked).map(asThere)];
     const registry = new ChannelRegistry();
     const describedHere = describedMessengers(bundledRead);
     registry.attach({ described: () => describedHere, messengers: () => new Map(), needs: (kind) => offBundled(installed, "kind", kind) });
@@ -221,6 +245,8 @@ export async function doctor({ paths, config, agents = knownAgents(), run, image
     for (const text of configWarnings(known, facts, { ...household, pluginSections: sections }, features)) findings.push({ ok: true, warning: true, text });
     // Words a plugin's own section holds that Household does not read (a typo, a newer release's): the plugin works on.
     for (const each of installed) {
+      // One that can't start has its section not read: nothing said of it.
+      if (blocked.has(each.id)) continue;
       const warning = sectionWarning(household.plugins && Object.hasOwn(household.plugins, each.id) ? household.plugins[each.id] : undefined);
       if (warning) findings.push({ ok: true, warning: true, text: `plugin ${each.label}: ${warning}` });
     }

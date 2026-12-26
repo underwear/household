@@ -5,6 +5,7 @@ import type { SourceSummary } from "../../src/core/secret-sources";
 import type { SecretView } from "../../src/app/web-views";
 import { waitFor } from "../helpers";
 import { vaultBundled, VaultService } from "../plugins/fixture-source";
+import { claudeCodeBundled } from "../plugins/claude-code-kit";
 import { FIXTURE, householdFixture } from "./household-fixture";
 
 /*
@@ -93,7 +94,7 @@ test("the API: a source's accounts added by its form and removed through it; sec
 
 test("the API: a secret's variable under a harness's prefix is refused in the words bots get, naming the harness", async () => {
   const f = await householdFixture();
-  const daemon = await f.start({ plugins: { bundled: [] } });
+  const daemon = await f.start({ plugins: { bundled: [claudeCodeBundled()] } });
   try {
     for (const [method, path, body] of [
       ["POST", `/api/houses/${FIXTURE.house}/secrets`, { name: "x", value: "ghp_x-0123456789", hosts: ["api.example.com"], env: "CLAUDE_X" }],
@@ -158,7 +159,7 @@ test("the API: an account's removal and a secret from it run one after another, 
 
 test("the API: a secret saved long ago on a variable a harness sets can still be edited and rotated; only an edit that brings such a variable is refused, naming the harness", async () => {
   const f = await householdFixture();
-  const daemon = await f.start({ plugins: { bundled: [] } });
+  const daemon = await f.start({ plugins: { bundled: [claudeCodeBundled()] } });
   try {
     // As household.yaml has it from before the rule (written by hand).
     const text = readFileSync(f.paths.configFile, "utf8").replace(/\n  work:\n/, "\n  work:\n    secrets:\n      telemetry: {value: ghp_old-value-0123456789, hosts: [api.example.com], env: DISABLE_TELEMETRY}\n");

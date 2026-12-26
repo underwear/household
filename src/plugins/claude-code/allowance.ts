@@ -1,4 +1,4 @@
-import type { Allowance, AllowanceWindow } from "../../core/allowance";
+import type { Allowance, AllowanceWindow } from "../../plugin-api/index.ts";
 
 /*
  * What is left of a Claude subscription, as api.anthropic.com says on every answer to a subscription token (a

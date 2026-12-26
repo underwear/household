@@ -1,10 +1,11 @@
 import { knownChannelKinds } from "../../src/app/kinds";
+import { withClaudeCode } from "../plugins/claude-code-kit";
 import { expect, test } from "bun:test";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { codexAppServer } from "../../src/agent-adapters/codex-app-server";
 import { AgentModels } from "../../src/app/agent-models";
-import { agentOf, knownAgents, placePets } from "../../src/app/agents";
+import { agentOf, placePets } from "../../src/app/agents";
 import type { AgentModel } from "../../src/core/agent";
 import type { Household } from "../../src/core/household";
 import { ConfigStore } from "../../src/infra/config-store";
@@ -79,7 +80,7 @@ test("a key changed during native lookup returns a benign retry error instead of
 });
 
 test("offline explicit Codex ids survive restarts and CLI validation while other agents retain strict model lists", () => {
-  const agents = knownAgents(), keys = [{ name: "codex", provider: "openai" as const, value: "codex-chatgpt:account-one" }];
+  const agents = withClaudeCode(), keys = [{ name: "codex", provider: "openai" as const, value: "codex-chatgpt:account-one" }];
   for (const model of ["gpt-6-astra", "gpt-6-luna", "gpt-5.6-sol", "gpt-7.2-future", "o3", "codex-mini-latest"]) {
     const found = agentOf(agents, { name: "pet", agent: codexAppServer.name, key: "codex", model }, keys);
     expect("problem" in found).toBe(false);
@@ -123,7 +124,7 @@ test("a key of a provider the harness doesn't take: its models aren't listed, sa
   const path = join(dir, "household.yaml");
   await Bun.write(path, "keys:\n  gem:\n    provider: \"gemini\\nx\"\n    value: g-not-a-real-key\n");
   const config = new ConfigStore(path, knownChannelKinds, []);
-  const service = new AgentModels({ agents: knownAgents(), configured: () => config.load(), applied: () => ({ keys: [], pets: [] }), exec: () => async () => ({ ok: true, output: "" }), cacheFile: join(dir, "catalog.json") });
+  const service = new AgentModels({ agents: withClaudeCode(), configured: () => config.load(), applied: () => ({ keys: [], pets: [] }), exec: () => async () => ({ ok: true, output: "" }), cacheFile: join(dir, "catalog.json") });
   await expect(service.list("claude-code-tmux", "gem")).rejects.toThrow("key 'gem' is not of a provider harness claude-code-tmux takes");
   await expect(service.list("claude-code-tmux", "gem").catch((error: Error) => error.message)).resolves.not.toContain("gemini");
 });

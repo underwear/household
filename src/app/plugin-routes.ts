@@ -118,7 +118,7 @@ const settingsBody = z.strictObject({ settings: z.record(z.string().max(100), z.
 const finishBody = z.strictObject({ withoutArchive: z.literal(true), rows: z.array(z.number().int().positive()).min(1).max(1000) });
 
 export interface PluginRoutesDeps {
-  host: Pick<PluginHost, "list" | "retry" | "label" | "knows" | "unknownLocal" | "manifestOf" | "pending" | "pendingDecided" | "isOn">;
+  host: Pick<PluginHost, "list" | "retry" | "label" | "knows" | "unknownLocal" | "manifestOf" | "pending" | "pendingDecided" | "isOn"> & Partial<Pick<PluginHost, "legacyBlocked">>;
   installs: Pick<PluginInstalls, "preview" | "confirm" | "remove">;
   /** A plugin's connector kinds' connections of removed workspaces still to forget (none: it has none). */
   connectorPending?(plugin: string): ConnectorPendingView[];
@@ -170,9 +170,11 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
       const id = known(rawId);
       if (request.method === "DELETE") {
         if (surface !== "cli") return json({ error: `a plugin's code is removed on this computer, with \`house plugin remove ${id}\`` }, 403);
+        // An older Household's copy of a bundled plugin's id kept that one from starting: tried at once, by a reload.
+        const blocked = deps.host.legacyBlocked?.(id);
         deps.installs.remove(id);
         deps.log(`plugin ${id}: its code removed (its data and record kept)`);
-        return json({ removed: id });
+        return json({ removed: id, ...(blocked ? await applied() : {}) });
       }
       if (action === "pending") {
         if (request.method === "GET") return json({ plugin: viewOf(id)!, pending: deps.host.pending(id), connectors: deps.connectorPending?.(id) ?? [] } satisfies PluginPendingView);
@@ -206,13 +208,20 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         const state = await applied();
         return json({ plugin: viewOf(id)!, recorded, pending: deps.host.pending(id), ...(unclearable ? { forgotten: true as const } : {}), ...state } satisfies PluginFinishView);
       }
+      // A bundled plugin an older Household's local copy of its id keeps from starting (still installed, or no telling):
+      // nothing written to its section until that copy is removed (p6-design.md, "legacy section, FINAL").
+      const blocked = deps.host.legacyBlocked?.(id);
+      if (blocked && (action === "enable" || action === "disable" || (action === "settings" && request.method !== "GET"))) return json({ error: blocked }, 409);
       if (action === "settings") {
         const manifest: PluginManifest | undefined = deps.host.manifestOf(id);
         if (!manifest) return json({ error: `plugin ${deps.host.label(id)} cannot be read: see why in \`house plugin ls\`` }, 409);
         const fields = settingFields(manifest);
         if (request.method === "GET") {
           const raw = writtenSettings((await deps.config.load()).plugins?.[id]);
-          return json({ plugin: viewOf(id)!, fields, ...shownSettings(fields, raw), written: plainMap(raw) } satisfies PluginSettingsView);
+          // As JSON can carry them: settings that refer back to themselves through household.yaml's aliases are shown
+          // cut there, with what is wrong with them, never a failed answer.
+          const shown = shownSettings(fields, raw);
+          return json({ plugin: viewOf(id)!, fields, ...shown, values: jsonSafe(shown.values), written: jsonSafe(plainMap(raw)) } satisfies PluginSettingsView);
         }
         const body = settingsBody.safeParse(await request.json().catch(() => undefined));
         if (!body.success) return json({ error: "give the settings as a map of names to values" }, 400);
@@ -293,6 +302,18 @@ class SettingsRefused extends Error {
 const writtenSettings = (section: unknown): unknown => (section && typeof section === "object" && !Array.isArray(section) ? (section as { settings?: unknown }).settings : undefined);
 
 /** A map as written (anything else: none), copied. */
+/** `value` as JSON can carry it: a map or list met again inside itself (an alias's cycle) is written as words there. */
+function jsonSafe<T>(value: T): T {
+  const up: object[] = [];
+  const copy = (each: unknown): unknown => {
+    if (!each || typeof each !== "object" || each instanceof Date) return each;
+    if (up.includes(each)) return "(refers back to itself)";
+    up.push(each);
+    try { return Array.isArray(each) ? each.map(copy) : Object.fromEntries(Object.entries(each).map(([name, inner]) => [name, copy(inner)])); } finally { up.pop(); }
+  };
+  return copy(value) as T;
+}
+
 const plainMap = (raw: unknown): Record<string, unknown> => (raw && typeof raw === "object" && !Array.isArray(raw) ? { ...(raw as Record<string, unknown>) } : {});
 
 class NotFound extends Error {

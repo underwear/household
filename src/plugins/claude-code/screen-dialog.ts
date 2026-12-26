@@ -1,5 +1,5 @@
-import type { ScreenDialog } from "../../core/agent";
-import { DIALOG_LIMITS } from "../../core/dialog";
+import type { ScreenDialog } from "../../plugin-api/index.ts";
+import { DIALOG_LIMITS } from "./household.ts";
 
 // Claude Code's own dialogs as drawn at the bottom of its screen (permission prompts no hook brought, the plan
 // prompt, …): a rule, what it is about, a question, then numbered options, the chosen one marked `❯`, and a

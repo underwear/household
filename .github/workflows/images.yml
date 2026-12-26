@@ -125,6 +125,12 @@ jobs:
       matrix:
         agent: [claude-code-tmux, codex-app-server]
         arch: [amd64, arm64]
+        # Each agent's image folder: a harness plugin's `image/` (p6-design.md §3.3), or a built-in adapter's folder.
+        include:
+          - agent: claude-code-tmux
+            context: src/plugins/claude-code/image
+          - agent: codex-app-server
+            context: src/agent-adapters/codex-app-server
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     env:
       IMAGE: household-agent-${{ matrix.agent }}
@@ -165,7 +171,7 @@ jobs:
         if: steps.leg.outputs.skip != 'true'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
-          context: src/agent-adapters/${{ matrix.agent }}
+          context: ${{ matrix.context }}
           platforms: linux/${{ matrix.arch }}
           provenance: false
           sbom: false

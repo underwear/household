@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { withClaudeCode } from "../test/plugins/claude-code-kit";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -13,7 +14,7 @@ import type { SetupCatalog } from "../src/core/onboarding";
  * name, its flow kind, what signing in means); the calls go to the generic `/api/sources/…` routes only.
  */
 
-const SETUP = setupCatalogOf();
+const SETUP = setupCatalogOf(withClaudeCode());
 const key = (fields: Partial<KeyView>): KeyView => ({
   name: "k", provider: "anthropic", kind: "sign-in", credential: { last4: null, length: "under 16", fingerprint: null }, createdAt: null, updatedAt: null,
   note: null, pets: [], houses: null, allowOverage: false, allowance: null, accountConnectors: true, signin: null, source: null, ...fields,

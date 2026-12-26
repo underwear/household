@@ -60,7 +60,7 @@ test("the lifecycle tick cancels a run when its house feature is disabled", asyn
 });
 
 test("Claude Household tool activity never records secret arguments, regardless of argument order", async () => {
-  const { actionOf } = await import("../../src/agent-adapters/claude-code-tmux/actions");
+  const { actionOf } = await import("../../src/plugins/claude-code/actions");
   const action = actionOf("mcp__household__scout_secret", { value: "synthetic-secret", id: "scout-test", key: "token" });
   expect(action.summary).toBe("scout_secret"); expect(JSON.stringify(action)).not.toContain("synthetic-secret");
 });

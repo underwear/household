@@ -63,6 +63,15 @@ export const QUICK_STOPS_NAMED = "Household stopped twice soon after starting, f
 /** The marker file of a state dir. */
 export const markerPath = (stateDir: string) => join(stateDir, "plugins", "starting.json");
 
+/**
+ * The local plugins that could run as a start begins (`StartMarker.beginStart`): the records (`records`, those
+ * installed) whose section turns them on (`sections`: household.yaml's `plugins`), but a copy of a bundled plugin's id
+ * not added in place of it (an older Household's, `bundled`): never run, so never one an exit could be laid to.
+ */
+export function localOnAtStart(records: readonly { id: string; override: boolean }[], sections: Readonly<Record<string, unknown>>, bundled: ReadonlySet<string>): string[] {
+  return records.filter((record) => (record.override || !bundled.has(record.id)) && (sections[record.id] as { enabled?: unknown } | undefined)?.enabled === true).map((record) => record.id);
+}
+
 export class StartMarker {
   private readonly boot: number;
 

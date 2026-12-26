@@ -184,6 +184,10 @@ const harnessSchema = z.strictObject({
   // A folder of the plugin's (`context`, with the files its daemon shares, `shared`), or an image by its digest (`ref`).
   image: z.strictObject({ context: z.string().max(200).optional(), shared: z.array(z.string().max(200)).max(IMAGE_SHARED_MAX, `at most ${IMAGE_SHARED_MAX} shared files`).optional(), ref: z.string().max(400).optional() }).optional(),
   reservedEnv: z.array(z.string().max(40)).max(RESERVED_ENV_MAX).optional(),
+  // The account's connectors (a sign-in's claude.ai connectors, say): the setting by which an owner turns them on for a
+  // bot, and the hosts of its `wire` only they reach. Core places a key's value there only for a bot that turned that
+  // setting on, never for a scout, whatever its driver says.
+  accountConnectors: z.strictObject({ setting: z.string().max(40), hosts: z.array(z.string().max(300)).max(HARNESS_WIRE_MAX, `at most ${HARNESS_WIRE_MAX} hosts`) }).optional(),
   // Every variable its driver's `env()` may set, and where it keeps its files in the guest (p6-design.md A.2.1): read
   // with the plugin on or off, by what runs no code of it.
   envNames: z.array(z.string().max(64)).max(HARNESS_ENV_NAMES_MAX, `at most ${HARNESS_ENV_NAMES_MAX} variables`).optional(),
@@ -214,6 +218,11 @@ export interface ManifestHarness {
   /** None: a local plugin in place of a bundled one, on that one's image. */
   image?: { context: string; shared?: string[] } | { ref: string };
   reservedEnv?: string[];
+  /**
+   * The account's connectors: the setting that turns them on for a bot, and the hosts of `wire` (canonical, sorted)
+   * that only they reach. None: it has none, and no setting of it turns any on.
+   */
+  accountConnectors?: { setting: string; hosts: string[] };
   /** Every variable its driver sets (its `env()` is held to it, at activation and at every launch). */
   envNames: string[];
   files: HarnessFiles;
@@ -420,13 +429,26 @@ function harnessesOf(list: readonly z.infer<typeof harnessSchema>[], context: Ma
       if (!RESERVED_ENV_PREFIX.test(prefix) || prefix.length < 4) throw new ManifestError(`${at}.reservedEnv: ${JSON.stringify(prefix.slice(0, 40))} is not a prefix of variable names (upper-case letters, digits and _, ending in _, at least 4 characters)`);
       if (CORE_ENV_PREFIXES.some((core) => prefix.startsWith(core) || core.startsWith(prefix))) throw new ManifestError(`${at}.reservedEnv: ${prefix} is Household's own`);
     }
+    let accountConnectors: ManifestHarness["accountConnectors"];
+    if (harness.accountConnectors) {
+      const { setting, hosts } = harness.accountConnectors;
+      if (!/^[a-z][a-zA-Z0-9]{0,39}$/.test(setting)) throw new ManifestError(`${at}.accountConnectors.setting is a setting's key (letters and digits, starting with a lower-case letter)`);
+      const canonical = [...new Set(hosts.map((text) => {
+        const entry = parseOutboundEntry(text, { wildcards: false });
+        if ("refused" in entry) throw new ManifestError(entry.refused.replace("household.outbound.hosts", `${at}.accountConnectors.hosts`));
+        return formatOutboundEntry(entry);
+      }))].sort();
+      const stray = canonical.find((host) => !wire.includes(host));
+      if (stray) throw new ManifestError(`${at}.accountConnectors.hosts names ${stray}, which is not among its hosts (provides.harnesses[].wire)`);
+      accountConnectors = { setting, hosts: canonical };
+    }
     const envNames = [...new Set(harness.envNames ?? [])];
     for (const name of envNames) {
       if (!HARNESS_ENV_NAME.test(name)) throw new ManifestError(`${at}.envNames: ${JSON.stringify(name.slice(0, 64))} is not a variable's name (letters, digits and _, not starting with a digit)`);
       if (coreVariable(name)) throw new ManifestError(`${at}.envNames: ${name} is one Household sets itself (or one that steers its bots' traffic)`);
       if (credentialOrEndpointName(name)) throw new ManifestError(`${at}.envNames: ${name} reads as a key, a token or where requests go, which a harness never sets`);
     }
-    return { name: harness.name, providers: [...harness.providers], wire, ...(image ? { image: "context" in image ? { context: image.context, ...(image.shared ? { shared: [...image.shared] } : {}) } : image } : {}), ...(harness.reservedEnv ? { reservedEnv: [...new Set(harness.reservedEnv)] } : {}), envNames, files: harnessFilesOf(harness.files ?? {}, `${at}.files`) };
+    return { name: harness.name, providers: [...harness.providers], wire, ...(image ? { image: "context" in image ? { context: image.context, ...(image.shared ? { shared: [...image.shared] } : {}) } : image } : {}), ...(harness.reservedEnv ? { reservedEnv: [...new Set(harness.reservedEnv)] } : {}), ...(accountConnectors ? { accountConnectors } : {}), envNames, files: harnessFilesOf(harness.files ?? {}, `${at}.files`) };
   });
 }
 
@@ -706,7 +728,7 @@ export const harnessImageWords = (harness: Pick<ManifestHarness, "name" | "image
 
 /** What a manifest names that its grants' words show (`grantWords`). */
 export const grantNamesOf = (manifest: Pick<PluginManifest, "outbound" | "provides" | "connect" | "guest" | "ownerRequests">): GrantNames => ({
-  harnesses: (manifest.provides.harnesses ?? []).map((harness) => ({ name: harness.name, image: harnessImageWords(harness), wire: harness.wire, envNames: harness.envNames, files: harnessFilesWords(harness.files) })),
+  harnesses: (manifest.provides.harnesses ?? []).map((harness) => ({ name: harness.name, image: harnessImageWords(harness), wire: harness.wire, ...(harness.accountConnectors ? { accountConnectors: harness.accountConnectors } : {}), envNames: harness.envNames, files: harnessFilesWords(harness.files) })),
   outbound: (manifest.outbound ?? []).map(formatOutboundEntry),
   connectors: manifest.provides.connectors ?? [],
   sourceHosts: [...new Set((manifest.provides.credentialSources ?? []).flatMap((source) => source.hosts))],
