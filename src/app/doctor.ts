@@ -5,7 +5,7 @@ import { isHouseFeature } from "../core/house-features";
 import { outboundOverridesLine } from "../core/outbound";
 import { parseManifestText, PLUGIN_ID, pluginSection, sectionWarning } from "../core/plugin-manifest";
 import { readPluginManifest } from "../infra/plugin-sources";
-import { bundledManifest, bundledPlugins, type BundledPlugin } from "./plugins";
+import { bundledIds, bundledManifest, bundledPlugins, type BundledPlugin } from "./plugins";
 import { channelName, channelProblemLine } from "../core/channels";
 import type { Household } from "../core/household";
 import { ConfigStore } from "../infra/config-store";
@@ -13,6 +13,7 @@ import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import { knownAgents, placePets, reservedEnvOf, signedOutLine, type Agents, type PlacedPet } from "./agents";
 import { harnessImages, pluginWantedOn } from "./harness-images";
+import { inheritedEnabled } from "./plugin-inherited";
 import type { HarnessFacts } from "../core/agent";
 import { unavailableWords } from "./channels";
 import { ChannelRegistry, configWarnings, workspaceOwnerProblems } from "./kinds";
@@ -127,7 +128,7 @@ export async function doctor({ paths, config, agents = knownAgents(), run, image
   // Every harness's image, a bundled plugin's on or off (one the config has off marked so: a config that can't be read
   // marks none, and says why below).
   const sections = await config.load().then((household) => household.plugins, () => undefined);
-  const statuses = await imageStatuses(harnessImages(agents.values(), bundled, bundledManifest, pluginWantedOn(sections, bundled, bundledManifest)), images, (ref) => msb(["image", "inspect", ref, "--format", "json"]));
+  const statuses = await imageStatuses(harnessImages(agents.values(), bundled, bundledManifest, pluginWantedOn(sections, bundled, bundledManifest, inheritedEnabled(paths.database, bundledIds(bundled), sections))), images, (ref) => msb(["image", "inspect", ref, "--format", "json"]));
   findings.push(...statuses.filter((status) => status.source.kind !== "build").map(imageStatusLine));
   const built = statuses.filter((status) => status.source.kind === "build").map((status) => status.harness);
   if (built.length) {

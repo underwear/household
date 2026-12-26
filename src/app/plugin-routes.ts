@@ -118,7 +118,7 @@ const settingsBody = z.strictObject({ settings: z.record(z.string().max(100), z.
 const finishBody = z.strictObject({ withoutArchive: z.literal(true), rows: z.array(z.number().int().positive()).min(1).max(1000) });
 
 export interface PluginRoutesDeps {
-  host: Pick<PluginHost, "list" | "retry" | "label" | "knows" | "unknownLocal" | "manifestOf" | "pending" | "pendingDecided" | "isOn"> & Partial<Pick<PluginHost, "shadowedBy">>;
+  host: Pick<PluginHost, "list" | "retry" | "label" | "knows" | "unknownLocal" | "manifestOf" | "pending" | "pendingDecided" | "isOn"> & Partial<Pick<PluginHost, "shadowedBy" | "legacySettings">>;
   installs: Pick<PluginInstalls, "preview" | "confirm" | "remove">;
   /** A plugin's connector kinds' connections of removed workspaces still to forget (none: it has none). */
   connectorPending?(plugin: string): ConnectorPendingView[];
@@ -212,8 +212,13 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         const manifest: PluginManifest | undefined = deps.host.manifestOf(id);
         if (!manifest) return json({ error: `plugin ${deps.host.label(id)} cannot be read: see why in \`house plugin ls\`` }, 409);
         const fields = settingFields(manifest);
+        // Settings that were there before this Household first ran it (an older one's local plugin of its id): never
+        // read, returned or erased here; a save writes only its own.
+        const legacy = deps.host.legacySettings?.(id) ?? [];
+        const legacyName = (name: string) => legacy === "whole" || legacy.includes(name);
+        const own = (written: unknown) => (legacy === "whole" ? {} : Object.fromEntries(Object.entries(plainMap(written)).filter(([name]) => !legacyName(name))));
         if (request.method === "GET") {
-          const raw = writtenSettings((await deps.config.load()).plugins?.[id]);
+          const raw = own(writtenSettings((await deps.config.load()).plugins?.[id]));
           return json({ plugin: viewOf(id)!, fields, ...shownSettings(fields, raw), written: plainMap(raw) } satisfies PluginSettingsView);
         }
         const body = settingsBody.safeParse(await request.json().catch(() => undefined));
@@ -227,14 +232,17 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         let wanted: Record<string, unknown> = {};
         let values: Record<string, unknown> = {};
         try {
+          if (legacy === "whole" && Object.keys(given).length) return json({ error: `plugin ${manifest.label}: the settings under plugins.${id} in household.yaml were there before this Household first ran it, and are kept as they are: change them in household.yaml if you mean to` } satisfies PluginSettingsRefusal, 409);
           await deps.config.setPlugin(id, {
             settings: (raw) => {
-              const written = plainMap(raw);
+              const kept = legacy === "whole" ? {} : Object.fromEntries(Object.entries(plainMap(raw)).filter(([name]) => legacyName(name)));
+              const written = own(raw);
               // Merging, a name written there that the plugin does not take (any more) is dropped, and said so.
               dropped = body.data.merge ? Object.keys(written).filter((name) => !declared.has(name) && !Object.hasOwn(given, name)) : [];
               // Built as a map: a name like __proto__ stays a name, never the object's prototype.
               const next = new Map(body.data.merge ? Object.entries(written).filter(([name]) => declared.has(name)) : []);
               for (const [name, value] of Object.entries(given)) {
+                if (legacyName(name)) continue;
                 if (value === null) next.delete(name);
                 else next.set(name, value);
               }
@@ -242,7 +250,8 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
               const checked = checkSettings(fields, wanted);
               if ("issue" in checked) throw new SettingsRefused(checked.issue);
               values = checked.values;
-              return wanted;
+              // Its own settings, and the earlier ones as they were.
+              return { ...kept, ...wanted };
             },
           });
         } catch (error) {

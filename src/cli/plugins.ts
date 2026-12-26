@@ -13,6 +13,7 @@ import { noSuchForm, UsageError } from "./usage";
 import { hiddenLine } from "./terminal";
 import { InheritedSections } from "../app/plugin-inherited";
 import { SqliteStore } from "../infra/sqlite-store";
+import { bundledManifest, bundledPlugins } from "../app/plugins";
 
 /*
  * `house plugin …` (p3-design.md §8): through the daemon's own routes (`/api/plugins…`, over the control socket). Adding
@@ -217,10 +218,16 @@ export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlu
   }
   if ((verb === "enable" || verb === "disable") && id && rest.length === 0) {
     if (verb === "disable" && (await callControl(paths.socket, "/status").catch(() => undefined)) === undefined) {
-      // Household is stopped (maybe this plugin keeps it from starting): the config itself, under its lock.
+      // Household is stopped (maybe this plugin keeps it from starting): the config itself, under its lock. First the
+      // record that this is the owner's own choice, written by this release (a first start then reads the switch as it
+      // says, never as a section an older Household left): without it, nothing is written.
+      try {
+        const store = new SqliteStore(paths.database);
+        try { new InheritedSections(store).chosen(id, bundledPlugins().flatMap((plugin) => { const own = bundledManifest(plugin)?.id; return own ? [own] : []; }), [...store.plugins.list(), ...(store.plugins.removedRecords?.() ?? [])]); } finally { store.close(); }
+      } catch {
+        throw new HouseholdError(`Household is not running, and its records can't be written now, so turning plugin ${id} off here could be taken for an older Household's choice: start Household first (\`house start\`), then \`house plugin disable ${id}\``);
+      }
       await config.setPlugin(id, { enabled: false });
-      // The owner's own choice now: what an older Household left in that section is settled (said no more).
-      try { const store = new SqliteStore(paths.database); try { new InheritedSections(store).settle(id); } finally { store.close(); } } catch { /* its database can't be opened: said again at the start, until settled there */ }
       say(`Household is not running: household.yaml now says plugins.${id}.enabled: false, so the plugin stays off when Household starts`);
       return true;
     }

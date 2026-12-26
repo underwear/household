@@ -444,7 +444,12 @@ release it shipped in (`BundledPlugin.since`); `InheritedSections` (`app/plugin-
 Household left in its section (its `enabled`, its settings): it no longer applies (the plugin runs as its default says,
 the settings unread), stays in the file as it was, and is said, until the owner turns the plugin on or off or edits the
 section (reconciled at every read). Turning it on is refused while a local copy of its id is
-still installed (`PluginHost.shadowedBy`): the shared `enabled: true` would run that copy after a rollback. The plugin host checks both (`core/harness-contract.ts`:
+still installed, or while the records can't tell (`PluginHost.shadowedBy`, fail closed): the shared `enabled: true` would
+run that copy after a rollback. Notes hold digests (bounded, any shape) per part and per setting, never values; the
+host reads the section without those parts (`readablePart`), the settings route never reads, returns or erases them,
+first sight forgets the old plugin's crash history (`StartMarker.forget`), an offline `house plugin disable` records
+the owner's choice in the same records (or is refused), and `house images`/`house doctor` decide as the daemon does
+(`inheritedEnabled`). The plugin host checks both (`core/harness-contract.ts`:
 every wire target in the manifest; each key-env value a placeholder holding `household`, or a fixed literal under a name
 that reads as no key or token, short ASCII and shaped like no key, marker, token, address or host, at least one
 placeholder per kind and use, a source use's literal the same for every account; no key-env name that says where

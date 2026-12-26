@@ -246,6 +246,19 @@ export class StartMarker {
     this.change((marker) => { delete marker.plugins[id]; });
   }
 
+  /**
+   * `id` is another plugin's from now on (a bundled one first seen, where a local plugin of its id ran before): what the
+   * marker kept of it (its deaths, its phase, its share in exits soon after a start) is that plugin's, and goes.
+   */
+  forget(id: string): void {
+    this.change((marker) => {
+      delete marker.plugins[id];
+      marker.exits = marker.exits.map((exit) => ({ ...exit, attributed: exit.attributed.filter((each) => each !== id), local: exit.local.filter((each) => each !== id) }));
+      if (marker.start) marker.start = { ...marker.start, local: marker.start.local.filter((each) => each !== id) };
+      if (marker.running) marker.running = { ...marker.running, local: marker.running.local.filter((each) => each !== id) };
+    });
+  }
+
   /** The owner turned it on again (or off): whatever the marker kept of it goes. */
   clear(id: string): void {
     this.registered(id);

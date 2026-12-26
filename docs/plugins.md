@@ -97,7 +97,9 @@ their settings.
   section an older Household wrote was a local plugin's of that id (Claude Code ran whatever it said), so it no longer
   applies: Claude Code is on, the section stays in the file as it was (settings included) for the older Household, and
   status, `house doctor` and **Settings → Plugins** say so, with how to turn Claude Code off. Once you turn it on or off
-  yourself, or edit that section, it is yours again. While such a local copy is still installed, Claude Code can't be
+  yourself (with Household stopped too: if it can't record that the choice is yours, it asks you to start Household
+  first), or edit that section, it is yours again; its old settings are never read, shown or erased by Household. A
+  crash history that local plugin left doesn't count against Claude Code. While such a local copy is still installed, Claude Code can't be
   turned on again once off (the older Household would then run that copy after you went back to it): remove it first
   with `house plugin remove claude-code`. Its
   bots' keys go only to Anthropic's hosts (`api.anthropic.com`, and `mcp-proxy.anthropic.com` for the account's

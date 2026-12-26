@@ -3310,9 +3310,11 @@ export async function startDaemon(deps: DaemonDeps) {
       plugins.discover();
       // A bundled plugin new since an older Household whose section that one wrote for a local plugin of its id: noted
       // before its own start reads the section (app/plugin-inherited.ts).
-      inherited.note((deps.plugins?.bundled ?? bundledPlugins()).flatMap((plugin) => { const id = bundledManifest(plugin)?.id; return id ? [{ id, ...(plugin.since ? { since: plugin.since } : {}) }] : []; }), loaded.plugins, (() => {
+      const seenAnew = inherited.note((deps.plugins?.bundled ?? bundledPlugins()).flatMap((plugin) => { const id = bundledManifest(plugin)?.id; return id ? [{ id, ...(plugin.since ? { since: plugin.since } : {}) }] : []; }), loaded.plugins, (() => {
         try { return { installed: pluginRecords.list(), removed: pluginRecords.removedRecords?.() ?? [] }; } catch { return { installed: [], removed: [] }; }
       })());
+      // A local plugin of that id ran before (an older Household): its failures, crash history included, are its own.
+      for (const id of seenAnew) { try { pluginMarker.forget(id); } catch { /* the marker cannot be written */ } }
       await plugins.prepare(loaded.plugins);
       // The config parsed with what the plugins described (§3.2 step 10), in its phase: a described callback that ends
       // the start here is its plugin's death, in parse. A moment is let pass in it too, so an error such a callback left
