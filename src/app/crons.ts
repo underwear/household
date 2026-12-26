@@ -22,7 +22,10 @@ export class Crons {
     private readonly log: (message: string) => void,
     private readonly clock: Clock = CLOCK,
     private readonly enabled: (house: string, pet: string) => boolean = () => true,
-  ) {}
+  ) {
+    // A run that could not follow its message is said, as the scheduler's other errors are; reconcile catches it up.
+    store.reportFailures((error) => this.log(`cron scheduler error: ${error instanceof Error ? error.message : String(error)}`));
+  }
   private check(house: string, pet: string) {
     if (!this.exists(house, pet))
       throw new CronError("Bot is not configured", 404);
@@ -69,7 +72,7 @@ export class Crons {
     const now = this.clock.now();
     if (this.reconciled === undefined || now - this.reconciled >= RECONCILE_MS) {
       this.reconciled = now;
-      const caught = this.store.reconcile();
+      const caught = this.store.reconcile(undefined, now);
       if (caught > 0) this.log(`cron: ${caught} run${caught === 1 ? "" : "s"} caught up with ${caught === 1 ? "its message" : "their messages"}`);
     }
     for (const job of this.store.due(this.clock.now())) {

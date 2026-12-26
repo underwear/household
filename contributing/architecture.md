@@ -1064,7 +1064,9 @@ source that needs them (G2).
   `status()` once a minute and before the one-unfinished-run check: a listener that failed never wedges a job. No
   trigger and no in-transaction listener couples the tables (core's step 2 dropped `cron_message_status`).
   Schedules are read by `infra/schedule.ts` only (cron-parser, pinned exactly): `CronStore`, `Lifecycles` and plugins'
-  `lib.schedule` (p5-design.md §3.5).
+  `lib.schedule` (p5-design.md §3.5). cron-parser asks for its zone maths, `luxon`, under a range (`^3.7.2`); the
+  root `package.json` holds it to one exact version with `overrides` (in `bun.lock` too), so `lib.schedule`'s answers
+  change only with a deliberate bump of either.
 - **Scheduled turns** (`app/turns.ts`, `infra/scheduled-turns.ts`, `infra/turn-targets.ts`, `infra/after-commit.ts`;
   p5-design.md §3.4): what core keeps of a scheduled turn whoever schedules it. `AfterCommit` is the connection's queue
   of work that waits for a commit: status changes, deletions, scheduled turns and every plugin's
@@ -1074,17 +1076,19 @@ source that needs them (G2).
   caller's transaction, admits it after commit, and tells the origin's listeners each status change and agent event
   (Delivery's `turnEvent`) after commit, a listener's throw never rolling a change back; `status()` is the truth.
   `Turns` adds who may get one: `ready` is the daemon's one predicate (`turnBot`: configured with scheduled tasks,
-  placed, enabled, not suspended or held, its name active) and `waiting` while the origin is held. For plugins
+  placed, enabled, not suspended or held, its name active; "configured" read from household.yaml, so before the first
+  reload a configured bot is `waiting`, not `gone`) and `waiting` while the origin is held. A task id must be plain
+  (`[A-Za-z0-9_.:-]{1,200}`), and `block` escapes every attribute value core-wide, so nothing ends the frame's tag. For plugins
   (registry grant `bot-turns`, the registry's origin), `ctx.turns` (`PluginHost.turnsOf`) issues **turn targets**:
   opaque rows of `turn_targets` (owner `plugin-host`, one per plugin, bot and incarnation, idempotent by its unique
   index), made only from a bot's caller handle or a route bot handle through `vouch`; `ready`, `schedule` and `status`
   take a target issued in this activation (by identity) or its id, and a row of another plugin, a bot without
   scheduled tasks or an incarnation no longer live is `gone`. `adopt` (rows from before targets, named by
-  `LegacyGrant.adoptFrom`, read only) works inside the plugin's `turns.afterDrain` call alone (its call record, which
+  `LegacyGrant.adoptFrom`, read only, scheduled rows only) works inside the plugin's `turns.afterDrain` call alone (its call record, which
   its continuations carry: not a timer firing while it awaits); the host calls that after
   the drain of deleted bots' data and before the origin's release and registration, under the activation's time (a
   throw fails the plugin, the hold kept). `target`, `adopt` and `schedule` refuse from disable step 1. A bot's deletion
-  removes its targets (`forgetBot`), and the start sweeps those of incarnations no longer live (dormant ones kept).
+  removes its targets (`forgetBot`, of the deleted incarnation), and the start sweeps those of incarnations no longer live (dormant ones kept).
   `ctx.household.timezone()` and `onTimezone` (no grant) give the applied zone, told once per change
   (`PluginHost.timezoneChanged` at each reload).
 - **Sideworkers** (`app/sideworkers.ts`): bots a bot starts, kept in the database rather than household.yaml (they

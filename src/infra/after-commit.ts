@@ -8,7 +8,8 @@ import type { Database } from "bun:sqlite";
  * at most once; a transaction that rolls back drops what it deferred (a savepoint rolled back and caught, its part only).
  *
  * Nothing outlives the call that committed: what is deferred runs before that call returns. A failure of one deferred
- * function is `failed`'s, never the committed transaction's caller's, and the rest still run. A transaction opened
+ * function is reported (`reportFailures`: the daemon's log), never the committed transaction's caller's, and the rest
+ * still run. A transaction opened
  * outside this queue on the same connection is not followed: what is deferred inside it runs as the queue's own step
  * returns (core opens none around these).
  */
@@ -18,8 +19,15 @@ export class AfterCommit {
   /** What committed and is still to run, in order. */
   private readonly pending: (() => void)[] = [];
   private flushing = false;
+  /** Who hears a deferred function's failure (`reportFailures`): the daemon's event log; none until it is told. */
+  private failed: (error: unknown) => void = () => {};
 
-  constructor(private readonly db: Database, private readonly failed: (error: unknown) => void = () => {}) {}
+  constructor(private readonly db: Database) {}
+
+  /** A deferred function's failure goes to `failed` from now on (the daemon's log), never to the committed caller. */
+  reportFailures(failed: (error: unknown) => void): void {
+    this.failed = failed;
+  }
 
   /**
    * `work` in a transaction: `immediate` (the write lock at once) or `deferred`, outermost; a savepoint when nested. What
@@ -70,7 +78,7 @@ export class AfterCommit {
         try {
           fn();
         } catch (error) {
-          this.failed(error);
+          try { this.failed(error); } catch { /* its report failing too: the rest still run */ }
         }
       }
     } finally {

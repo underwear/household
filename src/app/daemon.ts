@@ -56,6 +56,7 @@ import { Crons } from "./crons";
 import { Turns, type TurnReadiness } from "./turns";
 import type { ScheduledTurns } from "../infra/scheduled-turns";
 import type { TurnTargetStore } from "../infra/turn-targets";
+import type { AfterCommit } from "../infra/after-commit";
 import type { CronStore } from "../infra/cron-store";
 import { PetSkills, HouseSkills, houseSkillsRoot, PERSONAL_SKILLS, BUILTIN_SKILLS, guestSkillsRoot } from "../infra/house-skills";
 import { SkillsAssembly } from "./skills-assembly";
@@ -195,7 +196,7 @@ export interface DaemonDeps {
    * Scheduled turns' core side in the database (`SqliteStore.turns`, `turnTargets`): what plugins' `ctx.turns` stands on.
    * None: no plugin starts scheduled turns (one with `bot-turns` fails as it is turned on).
    */
-  turns?: { store: ScheduledTurns; targets: TurnTargetStore };
+  turns?: { store: ScheduledTurns; targets: TurnTargetStore; commits?: Pick<AfterCommit, "reportFailures"> };
   inboxEvents?: InboxEventStore;
   /** What checks the inboxes' sources (`pollInbox` unless given). */
   inboxPoller?: Poller;
@@ -1186,6 +1187,9 @@ export async function startDaemon(deps: DaemonDeps) {
   const timezoneNow = () => (appliedHousehold ? timezone : householdTimezone((lastRead ?? startRead)?.timezone));
   const crons = deps.crons ? new Crons(deps.crons, delivery, (house, pet) => turnBot(house, pet) !== "gone",
     (message) => events.info(message), undefined, (house, pet) => turnBot(house, pet) === "ready") : undefined;
+  // What runs after a database commit (a scheduled turn's admission, a status told to its origin's owner) and fails is
+  // said in the log, never thrown at the step that committed.
+  deps.turns?.commits?.reportFailures((error) => events.error(`a step after a database commit failed: ${loggable(error)}`));
   // Plugins' scheduled turns (`ctx.turns`), on the same predicate, the household's timezone and the mailboxes.
   const turns = deps.turns ? new Turns({
     store: deps.turns.store, targets: deps.turns.targets, bot: turnBot,
@@ -2136,7 +2140,7 @@ export async function startDaemon(deps: DaemonDeps) {
     const list = sideworkers.worker(house, pet) ? "" : scoutsBlock(appliedHousehold?.houses.find((each) => each.name === house) ?? {}, pet);
     return joinContext([...plugins.contextBlocks(house, memoryOwner(house, pet)), { revision: String(Bun.hash(list)), text: list }]);
   };
-  const botScopes = new BotScopes({ scope: "records", forgetBot: (house, pet) => records.forgetBot(house, pet) }, [
+  const botScopes = new BotScopes({ scope: "records", forgetBot: (house, pet, incarnation) => records.forgetBot(house, pet, incarnation) }, [
     { scope: "mailbox", forgetBot: (house, pet) => delivery.forget(house, pet) },
     { scope: "chat places", forgetBot: (house, pet) => chat.forget(house, pet) },
     // Its own, and its sideworkers' (whose threads name it as their parent).
@@ -3635,7 +3639,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       events,
       messages: store,
       crons: store.crons,
-      turns: { store: store.turns, targets: store.turnTargets },
+      turns: { store: store.turns, targets: store.turnTargets, commits: store.commits },
       inboxEvents: store.inboxEvents,
       whatsapp: store.whatsapp,
       records: store,

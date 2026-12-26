@@ -203,3 +203,21 @@ test("a task id or schedule that would end the frame's tag is refused; block esc
     expect(block("household-batch", [], { count: 2, id: "m12", amp: "a&b\r" }).split("\n")[0]).toBe(`<household-batch count="2" id="m12" amp="a&amp;b&#13;">`);
   } finally { store.close(); }
 });
+
+test("a deferred step that fails is reported (the daemon's log), never thrown at the committed caller; a failing report changes nothing", () => {
+  const store = new SqliteStore(":memory:");
+  try {
+    const reported: string[] = [];
+    store.commits.reportFailures((error) => { reported.push((error as Error).message); });
+    const message = store.turns.schedule("cron", "work", "a", TASK, () => { throw new Error("its mailbox is gone"); });
+    expect(store.unfinished("work", "a").map((each) => each.id)).toEqual([message.id]);
+    expect(reported).toEqual(["its mailbox is gone"]);
+    store.commits.reportFailures(() => { throw new Error("the log is full"); });
+    const admitted: number[] = [];
+    store.commits.run(() => {
+      store.commits.defer(() => { throw new Error("first"); });
+      store.commits.defer(() => { admitted.push(1); });
+    });
+    expect(admitted).toEqual([1]);
+  } finally { store.close(); }
+});

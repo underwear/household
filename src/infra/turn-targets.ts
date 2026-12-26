@@ -67,9 +67,14 @@ export class TurnTargetStore {
     return row ? { id: row.id, plugin: row.plugin, house: row.house, bot: row.bot, incarnation: row.incarnation, createdAt: row.created_at } : undefined;
   }
 
-  /** A bot's deletion: every plugin's targets for it gone (core's deletion, in its transaction). Nothing without the table. */
-  forget(house: string, bot: string): void {
-    if (this.present()) this.db.run("DELETE FROM turn_targets WHERE house = ? AND bot = ?", [house, bot]);
+  /**
+   * A bot's deletion: every plugin's targets for it gone (core's deletion, in its transaction), of the incarnation the
+   * deletion is for when it names one (as the other bot scopes), else of the name. Nothing without the table.
+   */
+  forget(house: string, bot: string, incarnation?: string): void {
+    if (!this.present()) return;
+    if (incarnation === undefined) this.db.run("DELETE FROM turn_targets WHERE house = ? AND bot = ?", [house, bot]);
+    else this.db.run("DELETE FROM turn_targets WHERE house = ? AND bot = ? AND incarnation = ?", [house, bot, incarnation]);
   }
 
   /**

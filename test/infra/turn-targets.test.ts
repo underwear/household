@@ -98,3 +98,30 @@ test("the step itself: the table, its indexes, nothing else; an existing databas
     expect(db.query("SELECT version FROM owner_versions WHERE owner = 'plugin-host'").get()).toEqual({ version: PLUGIN_HOST_MIGRATIONS.length });
   } finally { db.close(); }
 });
+
+test("a deletion naming its incarnation removes that incarnation's targets only; the rest wait for the start's sweep", () => {
+  const store = new SqliteStore(":memory:");
+  try {
+    const old = store.turnTargets.issue("tasks", "work", "a", "inc-old");
+    const now = store.turnTargets.issue("tasks", "work", "a", "inc-now");
+    store.forgetBot("work", "a", "inc-now");
+    expect([store.turnTargets.get(old)?.id, store.turnTargets.get(now)]).toEqual([old, undefined]);
+  } finally { store.close(); }
+});
+
+test("only a scheduled row without a target is one to adopt: done, deleted, paused or targeted rows are not", () => {
+  const store = new SqliteStore(":memory:");
+  try {
+    const db = (store as unknown as { db: Database }).db;
+    db.run("CREATE TABLE p_tasks__jobs (id TEXT, house TEXT, pet TEXT, target TEXT, state TEXT)");
+    const from = { table: "p_tasks__jobs", house: "house", bot: "pet", target: "target" };
+    const rows: [string, string | null, string][] = [["done", null, "fired"], ["gone", null, "deleted"], ["paused", null, "paused"], ["mine", "tt_x", "scheduled"]];
+    for (const [pet, target, state] of rows) db.run("INSERT INTO p_tasks__jobs VALUES (?, 'work', ?, ?, ?)", [pet, pet, target, state]);
+    db.run("INSERT INTO p_tasks__jobs VALUES ('due', 'work', 'due', NULL, 'scheduled')");
+    for (const [pet] of rows) expect([pet, store.turnTargets.targetless(from, "work", pet)]).toEqual([pet, false]);
+    expect(store.turnTargets.targetless(from, "work", "due")).toBe(true);
+    // A name that is no plain identifier, or a column that is not there: nothing adopted.
+    expect(store.turnTargets.targetless({ ...from, target: "target; DROP TABLE p_tasks__jobs" }, "work", "due")).toBe(false);
+    expect(store.turnTargets.targetless({ ...from, target: "nope" }, "work", "due")).toBe(false);
+  } finally { store.close(); }
+});

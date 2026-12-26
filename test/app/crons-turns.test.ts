@@ -118,3 +118,23 @@ test("core's scheduled tasks write no message themselves and listen inside no tr
   expect(source).not.toMatch(/INSERT\s+INTO\s+messages/i);
   expect(source).not.toContain("MessageStatusListeners");
 });
+
+test("a run that cannot follow its message is said in the scheduler's log; caught up straight to answered, it is stamped delivered too, at the scheduler's time", () => {
+  const { store, clock, admitted, breakEvents } = setup();
+  try {
+    const log: string[] = [];
+    const crons = new Crons(store.crons, { acceptScheduled: (house, pet, message) => { admitted.push({ house, pet, message, stored: true }); } }, () => true, (line) => { log.push(line); }, clock);
+    store.crons.create("work", "a", ONCE, START);
+    clock.tick(60_000);
+    crons.tick();
+    const id = admitted[0]!.message.id;
+    const heal = breakEvents();
+    store.setStatus(id, "answered");
+    heal();
+    expect(log.filter((line) => line.startsWith("cron scheduler error:"))).toEqual(["cron scheduler error: disk full"]);
+    clock.tick(60_000);
+    crons.tick();
+    const at = new Date(clock.now()).toISOString();
+    expect(store.crons.view("work", "a").runs[0]).toMatchObject({ status: "answered", delivered: at, finished: at });
+  } finally { store.close(); }
+});

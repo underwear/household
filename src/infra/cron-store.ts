@@ -26,8 +26,10 @@ const UNFINISHED = "('received','dispatching','delivered')";
  */
 export class CronStore {
   private timezone: string;
+  /** Who hears a run that could not follow its message (`reportFailures`): the scheduler's log; none until told. */
+  private failed: (error: unknown) => void = () => {};
   constructor(private readonly db: Database, private readonly turns: Pick<ScheduledTurns, "schedule" | "status" | "on">, private readonly commits: Pick<AfterCommit, "run">) {
-    turns.on("cron", (event) => this.turnEvent(event));
+    turns.on("cron", (event) => this.turnEvent(event), (error) => { try { this.failed(error); } catch { /* its report failing too */ } });
     this.timezone =
       db
         .query<{ value: string }, [string]>(
@@ -130,18 +132,24 @@ export class CronStore {
     return scheduleNext(cron, timezone, now);
   }
 
+  /** A run that could not follow its message (its write failed) is told to `failed` (the scheduler's log); `reconcile` catches it up. */
+  reportFailures(failed: (error: unknown) => void): void {
+    this.failed = failed;
+  }
+
   /**
    * Its message's new status, on the run, as of `at`: `delivered` and `finished` stamped as it reaches delivered,
    * answered or failed, and an event (`detail`). What the trigger `cron_message_status` did until core's step 2 dropped
    * it, and the store's in-transaction listener after it, now after commit.
    */
-  private moved(message: number, to: MessageStatus, at: string, detail: string): void {
+  private moved(message: number, to: MessageStatus, at: string, detail: string, caughtUp = false): void {
+    // Caught up straight to answered (its delivered missed): it was delivered too, by then at the latest.
     this.db.run(
       `UPDATE cron_runs SET status=?1,
-        delivered=CASE WHEN ?1='delivered' THEN ?3 ELSE delivered END,
+        delivered=CASE WHEN ?1='delivered' OR (?4=1 AND ?1='answered' AND delivered IS NULL) THEN ?3 ELSE delivered END,
         finished=CASE WHEN ?1 IN ('answered','failed') THEN ?3 ELSE finished END
         WHERE message=?2`,
-      [to, message, at],
+      [to, message, at, caughtUp ? 1 : 0],
     );
     this.db.run(
       "INSERT INTO cron_events (job,at,kind,detail) SELECT job,?3,?1,?4 FROM cron_runs WHERE message=?2",
@@ -175,18 +183,18 @@ export class CronStore {
 
   /**
    * Unfinished runs caught up with their messages' statuses (`ScheduledTurns.status`, the truth): a status change whose
-   * event was missed (its listener failed) is written now, said so. Of one job, or of every job. How many moved.
+   * event was missed (its listener failed) is written now, said so, as of `now`. Of one job, or of every job. How many moved.
    */
-  reconcile(job?: string): number {
+  reconcile(job?: string, now: number = Date.now()): number {
     const runs = job === undefined
       ? this.db.query<{ message: number; status: MessageStatus }, []>(`SELECT message, status FROM cron_runs WHERE status IN ${UNFINISHED}`).all()
       : this.db.query<{ message: number; status: MessageStatus }, [string]>(`SELECT message, status FROM cron_runs WHERE job=? AND status IN ${UNFINISHED}`).all(job);
     if (runs.length === 0) return 0;
-    const now = this.turns.status("cron", runs.map((run) => run.message));
-    const behind = runs.filter((run) => now[run.message] !== undefined && now[run.message] !== run.status);
+    const statuses = this.turns.status("cron", runs.map((run) => run.message));
+    const behind = runs.filter((run) => statuses[run.message] !== undefined && statuses[run.message] !== run.status);
     if (behind.length === 0) return 0;
-    const at = new Date().toISOString();
-    this.commits.run(() => { for (const run of behind) this.moved(run.message, now[run.message]!, at, `Message ${run.message} (caught up)`); });
+    const at = new Date(now).toISOString();
+    this.commits.run(() => { for (const run of behind) this.moved(run.message, statuses[run.message]!, at, `Message ${run.message} (caught up)`, true); });
     return behind.length;
   }
 
@@ -319,7 +327,7 @@ export class CronStore {
         : undefined;
       // Keep at most one unfinished run of a recurring task. Missed occurrences are coalesced. Its runs caught up with
       // their messages first: one finished whose event was missed does not hold the task up.
-      if (next) this.reconcile(job.id);
+      if (next) this.reconcile(job.id, now);
       const active = this.db
         .query<{ n: number }, [string]>(
           "SELECT count(*) AS n FROM cron_runs WHERE job=? AND status IN ('received','dispatching','delivered')",

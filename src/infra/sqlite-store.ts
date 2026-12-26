@@ -61,7 +61,8 @@ export interface MessageStore {
  * (`BOT_TABLES_KEPT`: other bots' journals and the owner's chat hold them).
  */
 export interface BotRecords {
-  forgetBot(house: string, pet: string): void;
+  /** `incarnation`: the deleted one, when the deletion names it (what of the records is bound to one: its turn targets). */
+  forgetBot(house: string, pet: string, incarnation?: string): void;
   hasBotRecords(house: string, pet: string): boolean;
   /** The names of the workspace that have something of a bot's in the records (`hasBotRecords`). */
   botsWithRecords(house: string): string[];
@@ -504,7 +505,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
       .map(({ id }) => id);
   }
 
-  forgetBot(house: string, pet: string): void {
+  forgetBot(house: string, pet: string, incarnation?: string): void {
     this.commits.run(() => {
       const failing = this.db
         .query<{ id: number; origin: Message["origin"]; status: MessageStatus }, [string, string]>("SELECT id, origin, status FROM messages WHERE house = ? AND pet = ? AND status IN ('received', 'dispatching', 'delivered') ORDER BY id")
@@ -512,7 +513,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
       this.db.run("UPDATE messages SET status = 'failed', updated = strftime('%Y-%m-%dT%H:%M:%fZ') WHERE house = ? AND pet = ? AND status IN ('received', 'dispatching', 'delivered')", [house, pet]);
       for (const { id, origin, status } of failing) this.statuses.notify({ id, origin, from: status, to: "failed" });
       this.crons.purge(house, pet);
-      this.turnTargets.forget(house, pet);
+      this.turnTargets.forget(house, pet, incarnation);
       this.db.run("DELETE FROM chat_journal WHERE house = ? AND pet = ?", [house, pet]);
       this.db.run("DELETE FROM inbox_event_pets WHERE pet = ? AND event IN (SELECT id FROM inbox_events WHERE house = ?)", [pet, house]);
     });

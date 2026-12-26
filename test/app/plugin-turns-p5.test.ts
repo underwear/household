@@ -214,6 +214,10 @@ describe("the activation's order (N2; P5.3a review: the release after turns.afte
     const none = setup({ bundled: [bundled("tasks", plugin("tasks", {}).module)], withTurns: false });
     await start(none.host, on("tasks"));
     expect(view(none.host, "tasks")).toMatchObject({ state: "failed", reason: "it contributes turns, and this Household runs no scheduled turns for it" });
+    // An origin that is not scheduled turns' (an inbox's): no ctx.turns, and its turns contribution has nothing to stand on.
+    const inboxOrigin = setup({ bundled: [bundled("tasks", plugin("tasks", { activate: (ctx) => { if (ctx.turns) throw new Error("given ctx.turns"); } }).module)], legacy: { tasks: { grants: ["bot-turns"], origins: ["inbox"] } } });
+    await start(inboxOrigin.host, on("tasks"));
+    expect(view(inboxOrigin.host, "tasks")).toMatchObject({ state: "failed", reason: "it contributes turns, and this Household runs no scheduled turns for it" });
     const originless = setup({ bundled: [bundled("tasks", plugin("tasks", {}).module)], legacy: { tasks: { grants: ["bot-turns"] } } });
     await start(originless.host, on("tasks"));
     expect(view(originless.host, "tasks")).toMatchObject({ state: "failed", reason: "its manifest: it asks for the grant bot-turns, and Household's registry gives it no origin of messages" });
@@ -406,7 +410,7 @@ describe("schedule, status, on (D7, M7): joined to the plugin's transaction, adm
     expect(unfinished(store)).toEqual([message]);
     expect(admitted).toHaveLength(1);
     // A task in no shape core frames: refused, nothing written.
-    expect(caught(() => ctx.turns!.schedule(id, { ...TASK, scheduled: "soon" }))).toContain("needs id, name, body, scheduled");
+    expect(caught(() => ctx.turns!.schedule(id, { ...TASK, scheduled: "soon" }))).toContain("a scheduled turn's task needs id");
     expect(unfinished(store)).toEqual([message]);
   });
 

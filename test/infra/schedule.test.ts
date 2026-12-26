@@ -84,7 +84,7 @@ test("core's scheduled tasks read a schedule with the same two functions", () =>
   } finally { store.close(); }
 });
 
-test("cron-parser is imported in one place only, and pinned exactly", () => {
+test("cron-parser is imported in one place only, and pinned exactly, its luxon too", () => {
   const importers: string[] = [];
   const walk = (dir: string) => {
     for (const name of readdirSync(dir)) {
@@ -97,6 +97,8 @@ test("cron-parser is imported in one place only, and pinned exactly", () => {
   walk(join(import.meta.dir, "../../src"));
   walk(join(import.meta.dir, "../../web"));
   expect(importers.map((path) => path.slice(path.lastIndexOf("/src/") + 1))).toEqual(["src/infra/schedule.ts"]);
-  const manifest = JSON.parse(readFileSync(join(import.meta.dir, "../../package.json"), "utf8")) as { dependencies: Record<string, string> };
+  const manifest = JSON.parse(readFileSync(join(import.meta.dir, "../../package.json"), "utf8")) as { dependencies: Record<string, string>; overrides?: Record<string, string> };
   expect(manifest.dependencies["cron-parser"]).toMatch(/^\d+\.\d+\.\d+$/);
+  // And its zone maths (luxon, which it asks for under a range), held to one exact version.
+  expect(manifest.overrides?.luxon).toMatch(/^\d+\.\d+\.\d+$/);
 });

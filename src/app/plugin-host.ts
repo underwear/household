@@ -2519,10 +2519,12 @@ export class PluginHost {
     }
   }
 
-  /** The origin of the scheduled turns `entry` starts: the first Household's registry gives it, when it is one of messages'. */
-  private turnOriginOf(entry: Entry): "cron" | "inbox" | undefined {
-    const origin = this.registryOf(entry)?.origins?.[0];
-    return origin === "cron" || origin === "inbox" ? origin : undefined;
+  /**
+   * The origin of the scheduled turns `entry` starts: `cron`, when Household's registry gives it that one. No other
+   * origin's messages are scheduled turns (an inbox's are deliveries, with their own seam).
+   */
+  private turnOriginOf(entry: Entry): "cron" | undefined {
+    return this.registryOf(entry)?.origins?.includes("cron") ? "cron" : undefined;
   }
 
   /**

@@ -24,6 +24,9 @@
     "yaml": "^2.9.1",
     "zod": "^4.6.7"
   },
+  "overrides": {
+    "luxon": "3.7.2"
+  },
   "devDependencies": {
     "@types/bun": "^1.4.4",
     "@types/qrcode": "^1.5.6",
