@@ -185,3 +185,7 @@ export function bundledManifest(each: BundledPlugin): PluginManifest | undefined
   const legacy = typeof id === "string" && Object.hasOwn(LEGACY_GRANTS, id) ? LEGACY_GRANTS[id] : undefined;
   try { return validateManifest(each.manifest, { version: VERSION, reservedIds: new Set(), bundled: true, ...legacyContext(legacy, true) }); } catch { return undefined; }
 }
+
+/** The bundled plugins' ids, labels and the release each first shipped in (`since`), as their manifests say. */
+export const bundledIds = (bundled: readonly BundledPlugin[] = bundledPlugins()): { id: string; label: string; since?: string }[] =>
+  bundled.flatMap((plugin) => { const manifest = bundledManifest(plugin); return manifest ? [{ id: manifest.id, label: manifest.label, ...(plugin.since ? { since: plugin.since } : {}) }] : []; });

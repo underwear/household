@@ -56,7 +56,7 @@ import type { DescribedHarness, HarnessDriver } from "../core/plugin";
 import type { InstalledHarness } from "./agents";
 import { composeHarness, type DriverBounds } from "./plugin-harnesses";
 import { harnessImageOf } from "./harness-images";
-import type { InheritedNow } from "./plugin-inherited";
+import { readablePart, type InheritedNow } from "./plugin-inherited";
 import { ownAddresses, systemResolve } from "../infra/public-resolve";
 
 /*
@@ -360,6 +360,8 @@ interface Entry {
   sectionWarning?: string;
   /** Its section an older Household left for a local plugin of its id (`PluginView.inherited`). */
   inherited?: string;
+  /** Its section's settings that were there before this Household first ran it: kept, never read, returned or erased. */
+  legacySettings?: "whole" | readonly string[];
   /** Its connector operations' parameters as JSON Schema, by kind and operation, made as `describe`'s copy was. */
   connectorSchemas?: Map<string, Map<string, unknown>>;
   /** Each harness's key env (its names, its source uses' literals) as its describe's check found it (a source use's `env` is asked once, there). */
@@ -571,7 +573,7 @@ export interface PluginHostDeps {
    * (app/plugin-inherited.ts): a notice, and which parts (its `enabled`, its settings) are that plugin's, not read.
    * None: nothing.
    */
-  inherited?: { of(id: string, label: string, sections: Readonly<Record<string, unknown>> | undefined): InheritedNow };
+  inherited?: { of(id: string, label: string, sections: Readonly<Record<string, unknown>> | undefined, installed: boolean): InheritedNow };
   legacy?: Readonly<Record<string, LegacyGrant>>;
   /** The local plugins' records; refusing (its tables could not be made) leaves local plugins unknown this start. */
   records: PluginRecords;
@@ -1622,18 +1624,20 @@ export class PluginHost {
 
   /** Whether the config's sections want `entry` on: `plugins.<id>.enabled`, else its manifest's default (bundled only). */
   private wants(entry: Entry, sections: Readonly<Record<string, unknown>> | undefined): { on: boolean; settings?: unknown; problem?: string } {
-    const raw = sections && Object.hasOwn(sections, entry.id) ? sections[entry.id] : undefined;
-    this.noteSection(entry, sectionWarning(raw));
-    const none: InheritedNow = { ignoreEnabled: false, ignoreSettings: false };
-    const legacy: InheritedNow = entry.source === "bundled" ? this.deps.inherited?.of(entry.id, entry.label, sections) ?? none : none;
+    const given = sections && Object.hasOwn(sections, entry.id) ? sections[entry.id] : undefined;
+    const none: InheritedNow = { ignoreEnabled: false, ignoreSettings: [] };
+    const legacy: InheritedNow = entry.source === "bundled" ? this.deps.inherited?.of(entry.id, entry.label, sections, this.localCopy(entry.id) === true) ?? none : none;
     if (legacy.words !== undefined && legacy.words !== entry.inherited) this.deps.log.warn(`plugin ${entry.label}: ${legacy.words}`);
     if (legacy.words === undefined) delete entry.inherited;
     else entry.inherited = legacy.words;
+    entry.legacySettings = legacy.ignoreSettings;
+    // What of it was there before this Household first ran this plugin (its `enabled`, its settings, whatever their
+    // shape) is kept in the file and never read: only the rest is checked and read.
+    const raw = readablePart(given, legacy);
+    this.noteSection(entry, sectionWarning(raw));
     try {
       const section = pluginSection(raw);
-      // What of it an older Household's local plugin of its id left (its `enabled`, its settings): kept in the file, not read.
-      const on = legacy.ignoreEnabled ? entry.manifest?.defaultEnabled ?? false : section.enabled ?? entry.manifest?.defaultEnabled ?? false;
-      return { on, ...(section.settings === undefined || legacy.ignoreSettings ? {} : { settings: section.settings }) };
+      return { on: section.enabled ?? entry.manifest?.defaultEnabled ?? false, ...(section.settings === undefined ? {} : { settings: section.settings }) };
     } catch (error) {
       return { on: false, problem: (error as Error).message };
     }
@@ -4098,11 +4102,23 @@ export class PluginHost {
   shadowedBy(id: string): string | undefined {
     const entry = this.entries.get(id);
     if (entry?.source !== "bundled") return undefined;
-    let records: PluginRecord[] = [];
-    try { records = this.deps.records.list(); } catch { return undefined; }
-    if (!records.some((record) => record.id === id && !record.override)) return undefined;
+    const copy = this.localCopy(id);
+    // Fail closed: for a plugin whose id local plugins had before it shipped, records it can't read are no proof of none.
+    if (copy === undefined && this.deps.bundled.some((each) => PluginHost.idOf(each.manifest) === id && each.since !== undefined)) return `Household can't read its local plugins' records now, so it can't tell whether a local plugin of the same id is installed (which an older Household would then run after a rollback): try again once they can be read (\`house doctor\` says why); nothing was changed`;
+    if (!copy) return undefined;
     return `a local plugin of the same id is still installed (an older Household's, not added in place of Household's own ${entry.label}): turning ${entry.label} on would turn that copy on too for an older Household after a rollback. Remove the local copy first (\`house plugin remove ${id}\`), then turn it on; nothing was changed`;
   }
+
+  /**
+   * Whether a local plugin of bundled `id`'s id is installed, not in place of it (an older Household's); undefined when
+   * the records can't be read.
+   */
+  private localCopy(id: string): boolean | undefined {
+    try { return this.deps.records.list().some((record) => record.id === id && !record.override); } catch { return undefined; }
+  }
+
+  /** Its section's settings that were there before this Household first ran bundled plugin `id`: never read, returned or erased. */
+  legacySettings(id: string): "whole" | readonly string[] { return this.entries.get(id)?.legacySettings ?? []; }
 
   /** Whether `id` is a bundled plugin. */
   isBundled(id: string): boolean { return this.deps.bundled.some((each) => PluginHost.idOf(each.manifest) === id); }

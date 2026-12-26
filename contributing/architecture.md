@@ -462,10 +462,17 @@ release it shipped in (`BundledPlugin.since`); `InheritedSections` (`app/plugin-
 Household left in its section (its `enabled`, its settings): it no longer applies (the plugin runs as its default says,
 the settings unread), stays in the file as it was, and is said, until the owner turns the plugin on or off or edits the
 section (reconciled at every read). Turning it on is refused while a local copy of its id is
-still installed (`PluginHost.shadowedBy`): the shared `enabled: true` would run that copy after a rollback.
+still installed, or while the records can't tell (`PluginHost.shadowedBy`, fail closed): the shared `enabled: true` would
+run that copy after a rollback. Notes hold digests (bounded, any shape) per part and per setting, never values; the
+host reads the section without those parts (`readablePart`), the settings route never reads, returns or erases them,
+first sight forgets the old plugin's crash history (`StartMarker.forget`), an offline `house plugin disable` records
+the owner's choice in the same records (or is refused), and `house images`/`house doctor` decide as the daemon does
+(`inheritedEnabled`).
 A harness may also declare the variable that tells its guest whether they are on (`accountConnectors.env`): core sets it (`connectorEnv`: "true" only for a bot that turned the
 setting on, on a key whose account brings its connectors, never a scout; "false" otherwise), and it is never among
-`envNames`, so a driver, a replacement's included, that sets it is refused. Codex declares its ChatGPT apps that way
+`envNames` nor among its key kinds' or sign-ins' env names, so a driver, a replacement's included, that sets it is
+refused. Core decides it before the driver is asked (which gets a copy of the settings) and refuses a launch whose final
+value differs. Codex declares its ChatGPT apps that way
 (`chatgptApps`, `HOUSEHOLD_CODEX_APPS`) with no hosts of their own: they go to `chatgpt.com`, its sign-in's own wire.
 
 Threat note (account apps on a shared host): the host can't tell a ChatGPT app's call from any other call to

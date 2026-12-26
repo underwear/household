@@ -210,8 +210,7 @@ test("upgrade from v0.23.1 with a real local `codex` plugin turned off: Codex ru
   try {
     // Upgrade: Codex on, its bot launched; the section exactly as v0.23.1 left it; a neutral notice with the way out.
     expect((await view()).state).toBe("active");
-    expect((await view()).inherited).toStartWith("household.yaml's plugins.codex section is a local plugin's of the same id that an older Household ran: it no longer applies, and is kept as it is for an older Household; Codex runs as Household's own. Turn it off with `house plugin disable codex` (Settings → Plugins)");
-    expect((await view()).inherited).toEndWith("That local copy is still installed: to turn Codex on again once it is off, remove the copy first (`house plugin remove codex`)");
+    expect((await view()).inherited).toBe("household.yaml's plugins.codex section was there before this Household first ran its own Codex, so it doesn't apply to it: it is kept as it is (for an older Household) and not read; Codex runs as Household's own. Turn it off with `house plugin disable codex` (Settings → Plugins). A local plugin of the same id is installed: to turn Codex on once it is off, remove that copy first (`house plugin remove codex`)");
     await waitFor(() => f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "coder"), 10_000);
     expect((await f.config.load()).plugins?.codex).toEqual(section);
     // Off: fine. On again: refused while the copy is installed, nothing written. A rollback to v0.23.1 reads the same
