@@ -28,11 +28,13 @@ import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, ownTablePrefix, PLU
 import { pluginSettings } from "../core/plugin-settings";
 import { errorRef, type McpTool } from "../infra/mcp-server";
 import { digestPluginFolder, readPluginManifest, scanLine, scanPluginFolder } from "../infra/plugin-sources";
+import { pluginSkillsProblem } from "../infra/skill-copy";
 import type { PendingRow, PluginRecord, PluginRecords } from "../infra/plugin-store";
 import { guardedSteps, ownership, type PluginStorage, type SqlScope } from "../infra/plugin-sql";
 import type { OwnerProblem } from "../infra/migration-registry";
 import { parseManifestText } from "../core/plugin-manifest";
 import type { BundledPlugin } from "./plugins";
+import type { PluginSkills } from "./skills-assembly";
 import type { LocalLoad } from "./plugin-loader";
 import type { StartMarker } from "./plugin-breaker";
 import { pluginSwitch, type ToolProvider } from "./agent-routes";
@@ -436,6 +438,11 @@ export interface LegacyGrant {
    * plugin added in its place with `--override` may), while core still does too.
    */
   harnesses?: readonly string[];
+  /**
+   * The skill names it keeps from before it was a plugin (`household-schedule`): its skills may be named so, and no other
+   * id's may (p5-design.md §3.1).
+   */
+  skills?: readonly string[];
 }
 
 /**
@@ -493,7 +500,12 @@ export interface PluginHostDeps {
    * The names core has: channel kinds and platforms (no plugin may describe one), connector kinds it implements, and
    * credential sources (its sign-ins' ids and their markers' names), none of which a plugin may provide (D15).
    */
-  coreNames(): { kinds: Iterable<string>; platforms: Iterable<string>; connectors?: Iterable<string>; credentialSources?: Iterable<string>; harnesses?: Iterable<string> };
+  coreNames(): { kinds: Iterable<string>; platforms: Iterable<string>; connectors?: Iterable<string>; credentialSources?: Iterable<string>; harnesses?: Iterable<string>; skills?: Iterable<string> };
+  /**
+   * A plugin's skills leave the folder bots' VMs mount (app/skills-assembly.ts): it was turned off or failed (disable
+   * step 5). Never throws into the protocol.
+   */
+  skillsGone?(plugin: string): void;
   /**
    * The harness names Household keeps something of, read at each check: the config's `agent` fields and the live agent
    * records' launches (p6-design.md §2.1). Each stays reserved for the plugin that provides it (a bundled one, else the
@@ -1138,7 +1150,7 @@ export class PluginHost {
     // What an id kept from before it was a plugin is the bundled plugin's, or a local one's added explicitly over it
     // (`--override`): never a local plugin's that merely took the id.
     const legacy = id && (bundled || override) ? this.deps.legacy?.[id] : undefined;
-    return { version: this.deps.version, reservedIds: new Set(this.deps.reservedIds()), bundled, ...(override ? { override } : {}), ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}), ...(legacy?.env ? { legacyEnv: legacy.env } : {}) };
+    return { version: this.deps.version, reservedIds: new Set(this.deps.reservedIds()), bundled, ...(override ? { override } : {}), ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}), ...(legacy?.env ? { legacyEnv: legacy.env } : {}), ...(legacy?.skills ? { legacySkills: legacy.skills } : {}) };
   }
 
   /** A manifest's `household.id` before it is validated (for the legacy grants of its id). */
@@ -1162,8 +1174,8 @@ export class PluginHost {
   }
 
   /** The names a manifest provides, each reserved for its id while it is installed (H1, D15). */
-  static names(manifest: PluginManifest): { kinds: string[]; platforms: string[]; connectors: string[]; sources: string[]; harnesses: string[] } {
-    return { kinds: manifest.provides.channelKinds ?? [], platforms: manifest.provides.platforms ?? [], connectors: manifest.provides.connectors ?? [], sources: (manifest.provides.credentialSources ?? []).map((source) => source.id), harnesses: (manifest.provides.harnesses ?? []).map((harness) => harness.name) };
+  static names(manifest: PluginManifest): { kinds: string[]; platforms: string[]; connectors: string[]; sources: string[]; harnesses: string[]; skills: string[] } {
+    return { kinds: manifest.provides.channelKinds ?? [], platforms: manifest.provides.platforms ?? [], connectors: manifest.provides.connectors ?? [], sources: (manifest.provides.credentialSources ?? []).map((source) => source.id), harnesses: (manifest.provides.harnesses ?? []).map((harness) => harness.name), skills: (manifest.guest?.skills ?? []).map((skill) => skill.name) };
   }
 
   /**
@@ -1267,6 +1279,13 @@ export class PluginHost {
       if (owner !== manifest.id) return `the connector kind ${kind} is ${owner ? `plugin ${this.label(owner)}'s` : "taken"}: Household keeps its accounts or waiting changes${owner ? "" : ", and no one plugin (installed or removed) is theirs"}`;
     }
     for (const source of own.sources) if (coreSources.has(source)) return `the credential source ${source} is Household's own`;
+    // Skills (p5-design.md §3.1): Household's own names are never anyone's; a legacy name is its id's alone.
+    const coreSkills = new Set(core.skills ?? []);
+    for (const skill of own.skills) {
+      if (coreSkills.has(skill)) return `the skill ${skill} is Household's own`;
+      const keeper = Object.entries(this.deps.legacy ?? {}).find(([, grant]) => grant.skills?.includes(skill))?.[0];
+      if (keeper !== undefined && keeper !== manifest.id) return `the skill ${skill} is reserved for plugin ${keeper}`;
+    }
     const harness = this.harnessClash(manifest);
     if (harness) return harness;
     for (const other of others) {
@@ -1282,6 +1301,8 @@ export class PluginHost {
       if (source) return `the credential source ${source} is plugin ${other.label}'s (installed, on or off)`;
       const named = own.harnesses.find((name) => theirs.harnesses.includes(name));
       if (named) return `the harness ${named} is plugin ${other.label}'s (installed, on or off)`;
+      const skill = own.skills.find((name) => theirs.skills.includes(name));
+      if (skill) return `the skill ${skill} is plugin ${other.label}'s (installed, on or off)`;
       // Tools are named `<id>_…` (dashes as underscores): one id's start may not be another's (`a_` and `a_b_`), or a
       // tool of one could take a name the other's would have.
       if (manifest.grants.includes("bot-tools") && other.grants.includes("bot-tools")) {
@@ -1352,6 +1373,9 @@ export class PluginHost {
       if (problems.length) throw new HouseholdError(`${scanLine(problems[0]!)}${problems.length > 1 ? ` (and ${problems.length - 1} more)` : ""}`);
       entry.manifest = this.validate(parseManifestText(readPluginManifest(folder)), false, record.override);
       if (entry.manifest.id !== entry.id) throw new ManifestError(`its manifest says it is ${entry.manifest.id}`);
+      // Its skills' files, as data (never transpiled, never imported): what they may hold, checked on the copy.
+      const skills = pluginSkillsProblem(folder, entry.manifest.guest?.skills ?? []);
+      if (skills) throw new ManifestError(skills);
       entry.label = entry.manifest.label;
       if (entry.state === "failed") { entry.state = "disabled"; delete entry.reason; delete entry.clashed; }
     } catch (error) {
@@ -2838,6 +2862,21 @@ export class PluginHost {
   }
 
   /** The context tag of every plugin installed, on or off (H1): what the tag guard refuses besides Household's own. */
+  /**
+   * The skills of the plugins on now (p5-design.md §3.1), each with the folder its skills' paths are inside: a local
+   * plugin's digest-checked copy in the state folder, a bundled one's folder (the release's share in a release). Read by
+   * core's build of the folder bots' VMs mount (app/skills-assembly.ts).
+   */
+  guestSkills(): PluginSkills[] {
+    return this.sorted().flatMap((entry) => {
+      const skills = entry.manifest?.guest?.skills;
+      if (!skills?.length || !entry.describeGen?.alive || (entry.state !== "active" && entry.state !== "degraded")) return [];
+      if (typeof entry.module?.activate === "function" && !entry.activation?.gen.alive) return [];
+      const root = entry.source === "local" ? join(pluginsDir(this.deps.stateDir), entry.id) : entry.bundled?.guestRoot?.();
+      return root ? [{ id: entry.id, label: entry.label, root, skills }] : [];
+    });
+  }
+
   contextTags(): string[] {
     return this.sorted().flatMap((entry) => (entry.manifest?.provides.contextTag ? [entry.manifest.provides.contextTag] : []));
   }
@@ -3306,6 +3345,9 @@ export class PluginHost {
       const deadline = () => (executing(activation?.gen) ? Math.max(until, endedAt + this.timeout("executeDrain")) : until);
       while ((draining(activation?.gen) || draining(own.describeGen)) && this.now() < deadline()) await Bun.sleep(20);
     }
+    // Step 5: what its grants gave is taken back. Its skills leave the folder bots' VMs mount (a VM sees that at its
+    // next start).
+    if (own.manifest?.guest?.skills.length) { try { this.deps.skillsGone?.(own.id); } catch { /* the next reload's build removes them */ } }
     // Step 6: its signal fires (and each pending call's), everything still open closes (requests, sockets, sleeps).
     own.describeGen?.finish();
     activation?.gen.finish();

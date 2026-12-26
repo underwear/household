@@ -54,7 +54,8 @@ import { diskStatusTool } from "./storage-tools";
 import type { InboxEventStore } from "../infra/inbox-event-store";
 import { Crons } from "./crons";
 import type { CronStore } from "../infra/cron-store";
-import { PetSkills, HouseSkills, houseSkillsRoot, PERSONAL_SKILLS } from "../infra/house-skills";
+import { PetSkills, HouseSkills, houseSkillsRoot, PERSONAL_SKILLS, BUILTIN_SKILLS, guestSkillsRoot } from "../infra/house-skills";
+import { SkillsAssembly } from "./skills-assembly";
 import { petEnvironment } from "./environment";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -1061,6 +1062,16 @@ export async function startDaemon(deps: DaemonDeps) {
   const connectorWrites = new ConnectorWrites(records, approvals.connector, Date.now, undefined, incarnationOf, revocations, approvalService);
   /** The connectors and sources of bots' tools that failed on their own, with why: status, doctor and the admin show them. */
   const providerHealth = new ProviderHealth();
+  /**
+   * The skills bots' VMs get from Household (p5-design.md §3.1): its own and its active plugins', copied into one folder
+   * in the state folder, built at each reload before placement; what can't be built is marked here, never fatal.
+   */
+  const guestSkills = new SkillsAssembly({
+    root: guestSkillsRoot(paths.stateDir), core: BUILTIN_SKILLS,
+    plugins: () => plugins.guestSkills(),
+    log: { info: (line) => events.info(line), warn: (line) => events.warn(line) },
+    trouble: providerHealth,
+  });
   /** The connector lists older Households keep, and how each kind's is read and closed again. */
   const legacyLists = { shapes: LEGACY_CONNECTOR_LISTS, adopted: LEGACY_CONNECTOR_ADOPTION, revisions: LEGACY_CONNECTOR_REVISIONS };
   /**
@@ -1274,7 +1285,11 @@ export async function startDaemon(deps: DaemonDeps) {
       credentialSources: knownCredentialSources().flatMap((source) => [source.id, source.marker.prefix.replace(/:+$/, "")]),
       // Its own harnesses (p6-design.md §2.1): no plugin provides one while core does.
       harnesses: deps.agents.keys(),
+      // Its own skills' names (p5-design.md §3.1): never a plugin's.
+      skills: guestSkills.coreNames(),
     }),
+    // A plugin turned off or failed: its skills leave the folder VMs mount (disable step 5).
+    skillsGone: (plugin) => guestSkills.removeOf(plugin),
     // The harness names bots and agents run on (the config's, the live agent records'): each stays its provider's.
     keptHarnessNames: () => keptHarnessNames((appliedHousehold ?? lastRead ?? startRead)?.houses ?? [], records.agentRecords.list()),
     // The sign-ins a plugin harness may run on: core's sources, each with its keys' marker.
@@ -1785,6 +1800,7 @@ export async function startDaemon(deps: DaemonDeps) {
     for (const { house, pet } of targets) void chat.notice(house, pet, text, "notice", "home").catch(() => {});
   });
   pets.onLog({ info: (text) => events.info(text), error: (text) => events.error(text) });
+  pets.builtinSkillsFrom(() => guestSkills.source());
   // A reload that restarts a bot says why: what in its launch changed (names only), or a new image or mounts.
   pets.onRelaunch((house, pet, why) => events.info(`bot ${house}/${pet}: restarting to apply ${why.kind === "recreate" ? "a new image or mounts" : launchWords(why.changed)}`));
   /**
@@ -2373,6 +2389,9 @@ export async function startDaemon(deps: DaemonDeps) {
         lastRead = written;
         seeConfig(written);
       }
+      // The skills VMs mount, as the plugins on now give them: built before anything below places a VM, so one made
+      // now (recreated by an upgrade, say) links what is there from its first start. Never fails the reload.
+      guestSkills.build();
       const unused = [...configWarnings(channelRegistry.platforms(), agents, { ...written, pluginSections: written.pluginSections?.filter((id) => !plugins.knows(id)) }, { known: (name) => features.has(name), switchOf: (name) => plugins.switchOf(name), platformOf: (name) => plugins.offOwner("platform", name) }), ...ports.problems(written.daemon, (id) => plugins.label(id)).map((problem) => `${problem}; the port in use stays until Household restarts`)];
       for (const warning of unused) if (!keptUnused.has(warning)) events.warn(warning);
       keptUnused = new Set(unused);
@@ -2850,6 +2869,7 @@ export async function startDaemon(deps: DaemonDeps) {
         // Its writes under each workspace's skills lock, which a backup's copy of them takes.
         skills: new HouseSkills(houseSkillsRoot(paths.stateDir), (house, work) => skillLocks.run(house, SKILLS_LOCK, work)),
         petSkills: adminHomes.skills,
+        builtinSkills: () => guestSkills.list(),
         // An agent lists its skills when its session starts: one made since is announced, so it is not missed.
         skillAdded: (house, pet, name) => {
           for (const each of placed.filter((item) => item.house === house && item.enabled !== false && (pet === undefined ? true : item.pet === pet))) {

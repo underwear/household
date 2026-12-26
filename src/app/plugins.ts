@@ -14,6 +14,7 @@ import telegram from "../plugins/telegram/package.json" with { type: "json" };
 import { join } from "node:path";
 import { validateManifest } from "../core/plugin-manifest";
 import { digestPluginFolder } from "../infra/plugin-sources";
+import { COMPILED, releaseShare } from "../infra/release";
 import type { InstalledHarness } from "./agents";
 import type { LegacyGrant } from "./plugin-host";
 import { VERSION } from "./version";
@@ -34,6 +35,9 @@ export function bundledFiles(id: string): string {
   try { return digestPluginFolder(join(import.meta.dir, "..", "plugins", id)); } catch { return "unknown"; }
 }
 
+/** Where bundled plugin `id`'s skills' paths are read from (`BundledPlugin.guestRoot`): the release's share, or its folder here. */
+export const bundledGuestRoot = (id: string, compiled = COMPILED): string => (compiled ? join(releaseShare(), "plugins", id) : join(import.meta.dir, "..", "plugins", id));
+
 /** A plugin Household ships: its manifest (package.json's value) and how to load its daemon entry. */
 export interface BundledPlugin {
   manifest: unknown;
@@ -48,6 +52,11 @@ export interface BundledPlugin {
    * checkout builds the image there, a release pulls it by the digest its lock pins. None: it has no harness.
    */
   folder?: () => string;
+  /**
+   * The folder its skills' paths (`household.guest.skills`) are inside: its own (`src/plugins/<id>/`) in a checkout, the
+   * release's copy of them (`share/plugins/<id>/`, scripts/build-release.ts) in a release (a mount needs real files).
+   */
+  guestRoot?: () => string;
 }
 
 /**
@@ -56,13 +65,13 @@ export interface BundledPlugin {
  * default to Telegram's); the rest by id.
  */
 export const bundledPlugins = (): readonly BundledPlugin[] => [
-  { manifest: telegram, load: () => import("../plugins/telegram/daemon.ts"), files: () => bundledFiles("telegram") },
-  { manifest: httpChannel, load: () => import("../plugins/http-channel/daemon.ts"), files: () => bundledFiles("http-channel") },
-  { manifest: slack, load: () => import("../plugins/slack/daemon.ts"), files: () => bundledFiles("slack") },
-  { manifest: google, load: () => import("../plugins/google/daemon.ts"), files: () => bundledFiles("google") },
-  { manifest: microsoft, load: () => import("../plugins/microsoft/daemon.ts"), files: () => bundledFiles("microsoft") },
-  { manifest: memory, load: () => import("../plugins/memory/daemon.ts"), files: () => bundledFiles("memory") },
-  { manifest: slackConnector, load: () => import("../plugins/slack-connector/daemon.ts"), files: () => bundledFiles("slack-connector") },
+  { manifest: telegram, load: () => import("../plugins/telegram/daemon.ts"), files: () => bundledFiles("telegram"), guestRoot: () => bundledGuestRoot("telegram") },
+  { manifest: httpChannel, load: () => import("../plugins/http-channel/daemon.ts"), files: () => bundledFiles("http-channel"), guestRoot: () => bundledGuestRoot("http-channel") },
+  { manifest: slack, load: () => import("../plugins/slack/daemon.ts"), files: () => bundledFiles("slack"), guestRoot: () => bundledGuestRoot("slack") },
+  { manifest: google, load: () => import("../plugins/google/daemon.ts"), files: () => bundledFiles("google"), guestRoot: () => bundledGuestRoot("google") },
+  { manifest: microsoft, load: () => import("../plugins/microsoft/daemon.ts"), files: () => bundledFiles("microsoft"), guestRoot: () => bundledGuestRoot("microsoft") },
+  { manifest: memory, load: () => import("../plugins/memory/daemon.ts"), files: () => bundledFiles("memory"), guestRoot: () => bundledGuestRoot("memory") },
+  { manifest: slackConnector, load: () => import("../plugins/slack-connector/daemon.ts"), files: () => bundledFiles("slack-connector"), guestRoot: () => bundledGuestRoot("slack-connector") },
 ];
 
 /**
