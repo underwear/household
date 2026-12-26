@@ -27,11 +27,11 @@ import { A, B, QUEUED_THROUGH_ENDPOINT, S, bundledBut, configSnapshot, gateFixtu
  *   bot, and a retry loop would ask again and again) and has a skills directory (its VM mounts the skills folder).
  *
  * Time: core frames a scheduled turn late by the wall clock (more than two minutes after it was due), so the tasks sit
- * an hour or more in the past (`T0`, an hour's start, so the ghost's hourly task is due an hour after it, whatever the
- * time of day); the plugin's own clock (`clock.now`) starts at T0 + 5 s, and its
- * scheduler ticks only when a row says so (`tick`): Scheduled tasks as Household ships them (its manifest, its module,
- * its skill), activated with a clock and no timer of its own (`activateWith`, src/plugins/cron/daemon.ts), and wrapped
- * so a row can see what Household gave it (`CronHooks`), as the step-3 gate spies on its pilots.
+ * an hour or more in the past (`T0`, an hour's start: the ghost's hourly task falls due an hour after it, never inside a
+ * row, whatever the time of day). The plugin's own clock (`clock.now`) starts at T0 + 5 s, and its scheduler ticks only
+ * when a row says so (`tick`): Scheduled tasks as Household ships it (its manifest, its module, its skill), activated
+ * with a clock and no timer of its own (`activateWith`, src/plugins/cron/daemon.ts), and wrapped so a row can see what
+ * Household gave it (`CronHooks`), as the step-3 gate spies on its pilots.
  *
  * The tasks (v0.23.1's), relative to T0:
  * - A's one-off "Pay the rent", due at T0 + 30 s, and A's "Look at the meters", every minute (T0 + 60 s first): bot-made;
@@ -41,7 +41,6 @@ import { A, B, QUEUED_THROUGH_ENDPOINT, S, bundledBut, configSnapshot, gateFixtu
  */
 
 export const W1 = FIXTURE.house, W2 = "home", C = "keeper", GHOST = "ghost";
-export const VM_C = `household.${W2}.${C}`;
 export const VM_OF = (pet: string, house = W1) => `household.${house}.${pet}`;
 /** What a Scheduled tasks tool is called (`cron_*`), in the order the plugin gives them. */
 export const CRON_TOOLS = ["cron_list", "cron_get", "cron_create", "cron_update", "cron_delete"];
