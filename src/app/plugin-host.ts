@@ -301,8 +301,13 @@ export const drainWords = (id: string, why: string) =>
 export interface OwnerRoute {
   method: string;
   segments: RouteSegment[];
-  /** `bot`: the bot a route under a bot's own path is for, as core resolved it (handed to the plugin as a `RouteBot`). */
-  handle(request: Request, params: Record<string, string>, bot?: { house: string; bot: string }): Promise<Response>;
+  /** "parent": answered for a sideworker's path too, as its parent's (the route's data is theirs to share, memory's). */
+  helpers?: "parent";
+  /**
+   * `bot`: the bot a route under a bot's own path is for, as core resolved it (handed to the plugin as a `RouteBot`), and
+   * its incarnation as bound when the request came in (`null`: none): refused when the name is another bot's by now.
+   */
+  handle(request: Request, params: Record<string, string>, bot?: { house: string; bot: string; incarnation?: string | null }): Promise<Response>;
 }
 
 /** One plugin the host knows. */
@@ -888,7 +893,7 @@ function copyContributions(raw: unknown): Contributions {
       const lines = (field: unknown) => (typeof field === "string" ? field.replace(/\r\n?/g, "\n") : field);
       out.prompt = Object.freeze({ title: lines(bound(value, "title")), for: bound(value, "for"), text: lines(bound(value, "text")) });
     }
-    else if (key === "routes") out.routes = Array.isArray(value) ? [...value].map((route) => Object.freeze({ method: bound(route, "method"), path: bound(route, "path"), handle: bound(route, "handle") })) : value;
+    else if (key === "routes") out.routes = Array.isArray(value) ? [...value].map((route) => Object.freeze({ method: bound(route, "method"), path: bound(route, "path"), handle: bound(route, "handle"), ...(bound(route, "helpers") === "parent" ? { helpers: "parent" as const } : {}) })) : value;
     else if (key === "connectors") out.connectors = Array.isArray(value) ? [...value].map(copyConnector) : value;
     else if (key === "harnesses") out.harnesses = Array.isArray(value) ? [...value].map(copyDriver) : value;
     else if (key === "credentialSources") out.credentialSources = Array.isArray(value) ? [...value].map(copySource) : value;
@@ -2568,6 +2573,11 @@ export class PluginHost {
     });
   }
 
+  /** The live incarnation of `bot` of `house` (`null`: none), as the owner API binds a bot route's request to it (M6). */
+  botIncarnation(house: string, bot: string): string | null {
+    return this.deps.incarnationOf?.(house, bot) ?? null;
+  }
+
   /** The household's timezone as applied now (UTC when the daemon gives none). */
   private timezoneNow(): string {
     try { return this.deps.timezone?.() ?? "UTC"; } catch { return "UTC"; }
@@ -3615,10 +3625,15 @@ export class PluginHost {
     return (activation.contributions.routes ?? []).map((route) => ({
       method: route.method,
       segments: routeSegments(entry.id, route.path) as RouteSegment[],
+      ...(route.helpers === "parent" ? { helpers: "parent" as const } : {}),
       handle: async (request, params, bot) => {
         if (!bot) return this.call(entry.id, activation.gen, `its route ${route.method} ${route.path}`, () => route.handle(request, params));
+        // Bound as the request came in, before its body was read (P5.4 review, M6): a bot deleted and made again under the
+        // name meanwhile is another bot, never handed the old request.
+        const live = this.deps.incarnationOf?.(bot.house, bot.bot);
+        if (bot.incarnation !== undefined && bot.incarnation !== (live ?? null)) throw Object.assign(new HouseholdError(`bot ${bot.bot} of workspace ${bot.house} was deleted or made again while this request came in; nothing was done`), { status: 409 });
         // A bot route's bot handle (§3.2): frozen, recorded in this generation for this request only.
-        const handed = activation.gen.handles.routeBot({ house: bot.house, bot: bot.bot, botIncarnation: this.deps.incarnationOf?.(bot.house, bot.bot) });
+        const handed = activation.gen.handles.routeBot({ house: bot.house, bot: bot.bot, botIncarnation: live });
         try {
           return await this.call(entry.id, activation.gen, `its route ${route.method} ${route.path}`, () => route.handle(request, params, handed));
         } finally {

@@ -951,6 +951,11 @@ export interface RouteBot {
 export interface PluginRoute {
   method: "GET" | "POST" | "PUT" | "DELETE";
   path: string;
+  /**
+   * A bot route's: "parent", answered for a sideworker's path too, handed its parent (data they share, as memory's).
+   * Without it, only a bot of the workspace's own path is answered (a sideworker's is 404).
+   */
+  helpers?: "parent";
   handle(request: Request, params: Record<string, string>, bot?: RouteBot): Promise<Response>;
 }
 

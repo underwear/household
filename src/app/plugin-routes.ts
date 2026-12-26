@@ -300,7 +300,7 @@ class NotFound extends Error {
 }
 
 export interface PluginOwnerApiDeps {
-  host: Pick<PluginHost, "ownerRoutes" | "label" | "keptWords">;
+  host: Pick<PluginHost, "ownerRoutes" | "label" | "keptWords"> & Partial<Pick<PluginHost, "botIncarnation">>;
   config: Pick<ConfigStore, "load">;
   /**
    * Whose bot-scoped data the agent `pet` of `house` uses when it is no bot of the config: a sideworker's parent (as
@@ -351,19 +351,29 @@ export function pluginOwnerApi(deps: PluginOwnerApiDeps) {
     const kept = keeps ? `${keeps} is kept; ` : "";
     if (routes === "off") return json({ error: `plugin ${deps.host.label(place.id)} is off: ${kept}turn it on first (Settings → Plugins, or \`house plugin enable ${place.id}\`)` }, 409);
     if (routes === "failed") return json({ error: `plugin ${deps.host.label(place.id)} failed: ${kept}\`house plugin ls\` says why` }, 409);
-    let bot: string | undefined;
+    let exact: string | undefined;
+    let parent: string | undefined;
     if (place.house !== undefined) {
       const house = (await deps.config.load()).houses.find((each) => each.name === place.house);
       if (!house) return json({ error: `unknown workspace '${place.house}'` }, 404);
       const configured = (name: string | undefined) => name !== undefined && house.pets.some((pet) => pet.name === name);
-      bot = configured(place.pet) ? place.pet : deps.helperOf?.(place.house, place.pet!);
-      if (!configured(bot)) return json({ error: `workspace '${place.house}' has no bot '${place.pet}'` }, 404);
+      exact = configured(place.pet) ? place.pet : undefined;
+      const helper = exact === undefined ? deps.helperOf?.(place.house, place.pet!) : undefined;
+      parent = configured(helper) ? helper : undefined;
+      if (exact === undefined && parent === undefined) return json({ error: `workspace '${place.house}' has no bot '${place.pet}'` }, 404);
     }
     url.pathname = pathname; // a legacy path is handed on as the plugin's
-    const matching = routes.flatMap((route) => { const params = matchSegments(route.segments, pathname); return params ? [{ route, params: bot === undefined ? params : { ...params, pet: bot } }] : []; });
+    const matching = routes.flatMap((route) => { const params = matchSegments(route.segments, pathname); return params ? [{ route, params }] : []; });
     if (matching.length === 0) return json({ error: "not found" }, 404);
-    const found = matching.find(({ route }) => route.method === request.method);
-    if (!found) return json({ error: "method not allowed" }, 405);
+    const chosen = matching.find(({ route }) => route.method === request.method);
+    if (!chosen) return json({ error: "method not allowed" }, 405);
+    // A sideworker's path stands for its parent only on a route that shares their data (`helpers: "parent"`, memory's);
+    // any other answers a bot of the workspace's own path alone (P5.4 review, M5: a worker's tasks are no one's).
+    const bot = exact ?? (chosen.route.helpers === "parent" ? parent : undefined);
+    if (place.house !== undefined && bot === undefined) return json({ error: `workspace '${place.house}' has no bot '${place.pet}'` }, 404);
+    const found = { route: chosen.route, params: bot === undefined ? chosen.params : { ...chosen.params, pet: bot } };
+    // The bot's incarnation bound now, before the body is read (M6): a bot made again under the name meanwhile is refused.
+    const incarnation = place.house !== undefined && bot !== undefined && deps.host.botIncarnation ? deps.host.botIncarnation(place.house, bot) : undefined;
     const headers = new Headers(request.headers);
     for (const name of WITHHELD_HEADERS) headers.delete(name);
     // A body with every method that may carry one: a DELETE names what it deletes in it too (memory's did, before it was a plugin).
@@ -371,7 +381,7 @@ export function pluginOwnerApi(deps: PluginOwnerApiDeps) {
     const handed = new Request(url.href, { method: request.method, headers, ...(body === undefined ? {} : { body }) });
     try {
       // A bot's route is handed its bot as core resolved it (a route bot handle, made by the host for this request).
-      const answer: unknown = await found.route.handle(handed, found.params, place.house !== undefined && bot !== undefined ? { house: place.house, bot } : undefined);
+      const answer: unknown = await found.route.handle(handed, found.params, place.house !== undefined && bot !== undefined ? { house: place.house, bot, ...(incarnation !== undefined ? { incarnation } : {}) } : undefined);
       if (!(answer instanceof Response)) return json({ error: `plugin ${deps.host.label(place.id)}: its route gave no answer` }, 500);
       return answer;
     } catch (error) {

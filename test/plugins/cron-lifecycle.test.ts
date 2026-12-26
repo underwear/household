@@ -211,3 +211,20 @@ test("a new household timezone keeps a task already due as it is: the catch-up f
   expect(header(fired(kit, "Review the day.")[0]!.message.text).late).toBe(true);
   expect(rows().get(daily.id)).toBe("2026-11-08T08:00:00.000Z");
 });
+
+test("an owner's request whose body comes slowly, the bot deleted and made again meanwhile: refused, nothing made for the new bot (P5.4 review M6)", async () => {
+  const kit = cronKit();
+  await kit.start();
+  let send: (chunk: Uint8Array) => void = () => {};
+  let close: () => void = () => {};
+  const body = new ReadableStream<Uint8Array>({ start(controller) { send = (chunk) => controller.enqueue(chunk); close = () => controller.close(); } });
+  const answering = kit.owner(new Request(`http://admin${tasksAt("a")}`, { method: "POST", body, headers: { "content-type": "application/json" }, duplex: "half" } as RequestInit));
+  await Bun.sleep(20);
+  kit.world.remade("a");
+  send(new TextEncoder().encode(JSON.stringify(ONCE)));
+  close();
+  const answer = (await answering)!;
+  expect(answer.status).toBe(409);
+  expect(((await answer.json()) as { error: string }).error).toContain("was deleted or made again while this request came in");
+  expect(raw(kit).query<{ n: number }, []>("SELECT count(*) AS n FROM cron_jobs").get()!.n).toBe(0);
+});

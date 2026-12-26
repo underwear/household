@@ -129,3 +129,20 @@ test("a bot put back in household.yaml gets its tasks from before targets at tha
     await daemon.stop();
   }
 }, 40_000);
+
+test("a sideworker's path is no bot's for scheduled tasks, by the plugin's paths and the old ones; memory's still answers it as its parent's (P5.4 review M5)", async () => {
+  const { f } = await fixture();
+  const daemon = await f.start();
+  try {
+    await waitFor(() => f.lines.some((line) => line.includes("reconciled: ")), 10_000);
+    const worker = `/api/houses/${FIXTURE.house}/pets/${FIXTURE.worker}`;
+    for (const path of [`${worker}/plugins/cron/tasks`, `${worker}/crons`]) {
+      expect((await f.api("GET", path))!.status).toBe(404);
+      expect((await f.api("POST", path, { name: "Probe", body: "Count the meters.", cron: "0 9 * * *" }))!.status).toBe(404);
+    }
+    expect((await f.api("GET", `${worker}/plugins/memory/entries`))!.status).toBe(200);
+    expect((await f.api("GET", tasksAt))!.status).toBe(200);
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
