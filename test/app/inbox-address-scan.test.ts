@@ -113,6 +113,9 @@ test("no inbox address reaches a bot: not its URL, its host and path, its path w
     expect(everything).toContain("Health check «Health check 1» is down");
     expect(everything).toContain("Health check «Health check 1» is back");
     expect(everything).toContain("needs attention");
+    // The failure's own words end their sentence before the next one starts.
+    expect(everything).toContain("Automatic retries continue");
+    expect(everything).not.toMatch(/[^.!?] Automatic retries continue/);
     expect(everything).toContain("https://news.example.org/posts/1.html"); // a relative link, against the feed's declared site
     for (const { url, bare, server } of sources) {
       const hostPath = bare.replace(/^http:\/\//, "").split("?")[0]!;

@@ -180,6 +180,9 @@ export class SubscriptionKeys {
     if (renewal.count === 0) this.renewals.delete(key);
   }
 
+  /** Whether sign-in `key`'s keeper said it has ended (until a renewal starts or a token comes): what status says of it. */
+  hasEnded(key: string): boolean { return this.ended.has(key); }
+
   /** Whether sign-in `key` has a live token now, as the gateway puts it in. */
   hasToken(key: string): boolean { return this.live.has(key); }
 

@@ -7,6 +7,7 @@ import { MailConnectors } from "../../src/app/mail-connectors";
 import { mailConnectorRoutes } from "../../src/app/mail-connector-routes";
 import { mailConnectorTools } from "../../src/app/mail-connector-tools";
 import { Revocations, type CallerGate } from "../../src/app/revocations";
+import { BINDINGS_UNAVAILABLE, BindingsUnavailable } from "../../src/app/connector-host";
 import type { ConnectorSummary } from "../../src/core/connectors";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { spyOn } from "bun:test";
@@ -114,6 +115,29 @@ test("a connector whose update fails is degraded and refuses its callers; the ot
   expect(bad.seen.gate!.revoked(ALICE)).toBe(false);
   expect(slack.accounts(ALICE)).toEqual([{ id: "slack-1" }]);
   expect(slack.routes.summary!("home")).not.toHaveProperty("trouble");
+});
+
+test("Household's connector records unreadable are not a connector's failure: never marked, its tools listed, no accounts for a bot, the records' words said to whoever asked", async () => {
+  const health = new ProviderHealth();
+  const logged: string[] = [];
+  const records = () => { throw new BindingsUnavailable(); };
+  const kind: ConnectorKind = {
+    provider: "mail", label: "Fake mail",
+    build: (): ConnectorService => ({
+      setHouses: records, accounts: records, boundBots: records, forgetBot: records,
+      tools: () => [{ name: "mail_read", description: "", inputSchema: { type: "object" }, call: async () => records() }],
+      routes: Object.assign(async () => undefined, { summary: (): ConnectorSummary => ({ kind: "mail", label: "Fake mail", ready: true, connect: "form", accounts: [] }) }),
+      secretValues: () => [], stop: () => {},
+    }),
+  };
+  const [mail] = buildConnectors({ ...options(false), health, failed: (text) => logged.push(text) }, [kind]);
+  mail!.setHouses([HOUSE]);
+  expect(mail!.accounts(ALICE)).toEqual([]);
+  expect(() => mail!.boundBots("home")).toThrow(BINDINGS_UNAVAILABLE);
+  expect(() => everyConnector([mail!], (connector) => connector.forgetBot("home", "alice"))).toThrow(BINDINGS_UNAVAILABLE);
+  expect(mail!.tools().map((tool) => tool.name)).toEqual(["mail_read"]);
+  expect([health.list(), logged]).toEqual([[], []]);
+  expect(mail!.routes.summary!("home")).not.toHaveProperty("trouble");
 });
 
 test("a revocation still reaches the degraded connector's callers: refused whatever its update did", () => {
