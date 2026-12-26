@@ -35,15 +35,23 @@ export interface TurnsDeps {
   now?(): number;
 }
 
+/**
+ * A task's id: what the frame's opening tag carries (`<household-task id="…">`) and the bot hands back to its tools.
+ * Plain characters only, so it can never end the tag, whatever `block` would escape anyway.
+ */
+const TASK_ID = /^[A-Za-z0-9_.:-]{1,200}$/;
+/** A repeating task's cron expression as its header shows it: the characters a schedule is written with, one line. */
+const TASK_REPEAT = /^[A-Za-z0-9 *,/?#-]{1,200}$/;
+
 /** A task as a plugin gives it: checked before core frames it. */
 function checkedTask(task: unknown): TurnTask {
   const given = task as Partial<Record<keyof TurnTask, unknown>> | null;
   const text = (value: unknown) => typeof value === "string" && value.length > 0;
-  if (!given || typeof given !== "object" || !text(given.id) || !text(given.name) || !text(given.body) || !text(given.scheduled)
-    || Number.isNaN(Date.parse(given.scheduled as string)) || !(given.repeat === null || typeof given.repeat === "string")) {
-    throw new HouseholdError("a scheduled turn's task needs id, name, body, scheduled (an ISO 8601 instant) and repeat (a cron expression, or null)");
+  if (!given || typeof given !== "object" || typeof given.id !== "string" || !TASK_ID.test(given.id) || !text(given.name) || !text(given.body) || !text(given.scheduled)
+    || Number.isNaN(Date.parse(given.scheduled as string)) || !(given.repeat === null || (typeof given.repeat === "string" && TASK_REPEAT.test(given.repeat)))) {
+    throw new HouseholdError("a scheduled turn's task needs id (1–200 letters, digits, _ . : -), name, body, scheduled (an ISO 8601 instant) and repeat (a cron expression, or null)");
   }
-  return { id: (given.id as string).slice(0, 200), name: given.name as string, body: given.body as string, scheduled: new Date(Date.parse(given.scheduled as string)).toISOString(), repeat: given.repeat === null ? null : (given.repeat as string).slice(0, 200) };
+  return { id: given.id, name: given.name as string, body: given.body as string, scheduled: new Date(Date.parse(given.scheduled as string)).toISOString(), repeat: given.repeat };
 }
 
 export class Turns {
