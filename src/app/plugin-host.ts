@@ -54,7 +54,7 @@ import { layoutOfFiles, type AgentAdapter, type HarnessLayout, type KeyKindSpec,
 import { declaredKeyEnv, describedHarnessProblem, type DeclaredKeyEnv } from "../core/harness-contract";
 import type { HarnessDriver, InboxSourceContribution, PluginFetchInit, PluginInboxes } from "../core/plugin";
 import { describedInboxProblem } from "../core/inbox-kinds";
-import type { InboxSeam, SourceProvider as InboxSourceProvider } from "./inbox-seam";
+import { InboxDestinationError, type InboxSeam, type SourceProvider as InboxSourceProvider } from "./inbox-seam";
 import { ownedFetch, type OwnedTarget } from "./owned-fetch";
 import type { InstalledHarness } from "./agents";
 import { composeHarness, type DriverBounds } from "./plugin-harnesses";
@@ -2376,6 +2376,13 @@ export class PluginHost {
       if (typeof value !== "string" || value.length === 0 || value.length > 200) throw new HouseholdError(`plugin ${entry.label}: ${what} is a name`);
       return value;
     };
+    // An event's id goes into core's refs (`house-inbox:<inbox>:<id>:<bot>`): one word, no colon, so no id of the
+    // consumer's can stand for another event's ref or another bot's delivery.
+    const refShaped = (item: unknown) => {
+      const id = item && typeof item === "object" ? (item as { id?: unknown }).id : undefined;
+      if (typeof id !== "string" || !/^[A-Za-z0-9._~-]{1,256}$/.test(id)) throw new HouseholdError(`plugin ${entry.label}: an inbox event's id is one word of letters, digits and . _ ~ - (no colon), at most 256 characters`);
+      return item;
+    };
     // Its own signal and its run's: a poll under way is cut when its run finishes (the drain's end).
     const signalOf = (signal: unknown) => (signal instanceof AbortSignal ? AbortSignal.any([signal, gen.controller.signal]) : gen.controller.signal);
     // The leases it took (a messenger bot's lock for an inbox): every one let go at its run's finish (disable, failure),
@@ -2391,10 +2398,17 @@ export class PluginHost {
     return Object.freeze({
       list: (house: string) => { live(); return seam.list(name(house, "a workspace")); },
       audience: (house: string, inbox: string) => { live(); return seam.audience(name(house, "a workspace"), name(inbox, "an inbox")); },
-      poll: (house: string, inbox: string, cursor: string | undefined, signal: AbortSignal) => {
+      poll: async (house: string, inbox: string, cursor: string | undefined, signal: AbortSignal) => {
         if (!gen.alive) return this.park(off());
         if (cursor !== undefined && typeof cursor !== "string") throw new HouseholdError(`plugin ${entry.label}: a cursor is text`);
-        return seam.poll(name(house, "a workspace"), name(inbox, "an inbox"), cursor, signalOf(signal));
+        try {
+          return await seam.poll(name(house, "a workspace"), name(inbox, "an inbox"), cursor, signalOf(signal));
+        } catch (error) {
+          // A destination refused: the consumer gets words that name no address (it keeps them for the bots); the owner
+          // reads why on the inbox's page, from core.
+          if (error instanceof InboxDestinationError) throw new HouseholdError(error.botWords);
+          throw error;
+        }
       },
       lease: (house: string, inbox: string, signal: AbortSignal, waiting: (holder: string) => void) => {
         strict();
@@ -2407,8 +2421,8 @@ export class PluginHost {
           return keep(release);
         });
       },
-      post: async (house: string, inbox: string, item: unknown) => { strict(); await seam.postItem(name(house, "a workspace"), name(inbox, "an inbox"), item); },
-      deliver: (house: string, inbox: string, bot: string, item: unknown, receivedAt?: string) => { strict(); seam.deliverItem(name(house, "a workspace"), name(inbox, "an inbox"), name(bot, "a bot"), item, receivedAt); },
+      post: async (house: string, inbox: string, item: unknown) => { strict(); await seam.postItem(name(house, "a workspace"), name(inbox, "an inbox"), refShaped(item)); },
+      deliver: (house: string, inbox: string, bot: string, item: unknown, receivedAt?: string) => { strict(); seam.deliverItem(name(house, "a workspace"), name(inbox, "an inbox"), name(bot, "a bot"), refShaped(item), receivedAt); },
     }) as PluginInboxes;
   }
 

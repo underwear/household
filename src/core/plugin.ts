@@ -268,8 +268,13 @@ export interface PluginInboxes {
   list(house: string): InboxEnvelope[];
   /** The subscribers admitted now: subscribed in the owner's config at the incarnation they had when it was applied. */
   audience(house: string, inbox: string): string[];
+  /**
+   * Its items masked. An inbox whose address Household refuses (unavailable, moved, waiting for it) rejects with words
+   * that name no address, fit for bots; the owner reads why on the inbox's page.
+   */
   poll(house: string, inbox: string, cursor: string | undefined, signal: AbortSignal): Promise<PollResult>;
   lease(house: string, inbox: string, signal: AbortSignal, waiting: (holder: string) => void): Promise<(() => void) | undefined> | null;
+  /** `item.id`: one word of letters, digits and `. _ ~ -`, no colon (it goes into core's refs). */
   post(house: string, inbox: string, item: InboxItem): Promise<void>;
   deliver(house: string, inbox: string, bot: string, item: InboxItem, receivedAt?: string): void;
 }

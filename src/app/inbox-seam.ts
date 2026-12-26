@@ -267,7 +267,9 @@ export class InboxSeam {
       if ("refused" in classified) throw new InboxDestinationError(classified.refused);
       targets = classified;
     }
-    const raw = provider.test ? await provider.test(source, signal, draft.title, get, targets) : await provider.poll(source, undefined, "new", signal, draft.title, "", get);
+    // No test of its own: unsupported, never a poll in its place (a poll may acknowledge what it reads at the source).
+    if (!provider.test) throw new InboxPollError("This kind of source can't be tested before it is saved: save it, and its first check says how it went");
+    const raw = await provider.test(source, signal, draft.title, get, targets);
     const result = pollResultSchema.parse(raw);
     return { ...result, items: result.items.map((item) => ingestItem(item, masks)) };
   }

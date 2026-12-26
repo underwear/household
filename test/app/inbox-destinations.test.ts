@@ -257,3 +257,13 @@ test("one deadline from the start: a slow lookup counts against the request's ti
   expect(Date.now() - aborted).toBeLessThan(1000);
   expect(dials).toBe(0);
 });
+
+test("the connection's own headers are never the caller's: host, connection, upgrade and the like are dropped (MN)", async () => {
+  const s = setup({ "feeds.example.com": ["93.184.215.14"] });
+  const feed = rss("https://feeds.example.com/rss");
+  await s.destinations.save("home", feed);
+  const targets = s.destinations.targets("home", feed);
+  if ("refused" in targets) throw new Error("refused");
+  await ownedFetch(s.dialer, targets, "https://feeds.example.com/rss", { headers: { Host: "evil.example.com", Connection: "upgrade", Upgrade: "websocket", "Transfer-Encoding": "chunked", "Proxy-Connection": "keep-alive", Accept: "text/xml" } });
+  expect(s.dialed[0]!.headers).toEqual({ accept: "text/xml" });
+});

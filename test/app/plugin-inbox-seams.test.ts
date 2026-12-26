@@ -274,3 +274,47 @@ describe("names and grants (§3.0, §5.4)", () => {
     expect(s.host.nameClash(mine, [theirs])).toBe("the inbox source kind notes is plugin Notesrc's (installed, on or off)");
   });
 });
+
+describe("review minors", () => {
+  test("fetchOwned: a paused inbox's address, or one in a workspace whose inboxes are off, is no one's (MJ, MK)", async () => {
+    const s = setup();
+    await start(s.host);
+    await s.destinations.save("work", notes);
+    const net = s.seen.provider!.net!;
+    await net.fetchOwned!("https://notes.example.com/api/list");
+    s.seam.setHouses([{ ...HOUSE, inboxes: [{ ...notes, enabled: false }] }]);
+    await expect(net.fetchOwned!("https://notes.example.com/api/list")).rejects.toThrow("may not reach");
+    s.seam.setHouses([{ ...HOUSE, features: { inboxes: false } }]);
+    await expect(net.fetchOwned!("https://notes.example.com/api/list")).rejects.toThrow("may not reach");
+    expect(s.dialed).toHaveLength(1);
+  });
+
+  test("an event's id from the consumer is ref-shaped: no colon, one word", async () => {
+    const s = setup();
+    await start(s.host);
+    const inbox = s.seen.consumer!.inbox!;
+    for (const id of ["e1:chair", "a b", "", "x".repeat(300)]) {
+      await expect(inbox.post("work", "notes", { id, title: "t", text: "x" })).rejects.toThrow("an inbox event's id is one word");
+      expect(() => inbox.deliver("work", "notes", "sibling", { id, title: "t", text: "x" })).toThrow("an inbox event's id is one word");
+    }
+    expect([s.posted, s.delivered]).toEqual([[], []]);
+  });
+
+  test("a refused address reaches the consumer in words that name no address", async () => {
+    const s = setup({ table: { "imap.example.com": ["93.184.215.24"] } });
+    await start(s.host);
+    // notes.example.com does not resolve: waiting for its address, the owner's words name it; the consumer's don't.
+    const error = await s.seen.consumer!.inbox!.poll("work", "feed", undefined, AbortSignal.timeout(2000)).then(() => undefined, (failure: Error) => failure);
+    expect(error?.message).toBe("Its address can't be reached as it was saved; the owner sees why in the workspace's Inboxes.");
+    expect(error?.message).not.toContain("feeds.example.com");
+  });
+
+  test("a provider without a test of its own: testing a draft is unsupported, never a poll in its place", async () => {
+    const polls: unknown[] = [];
+    const provider = { owner: "fixture", described: { kind: "notes", label: "Notes", schema: (await import("zod")).z.strictObject({ url: (await import("zod")).z.string(), token: (await import("zod")).z.string() }), credentials: ["token"], destination: { url: "url" }, identity: { omit: ["token"] } }, poll: async (...args: unknown[]) => { polls.push(args); return { items: [] }; } };
+    const seam = new InboxSeam({ core: coreProviders(async () => ({ items: [] })), plugins: () => new Map([["notes", provider]]), key: new Uint8Array(), deliver: { post: async () => {}, pet: () => {} } });
+    seam.setHouses([HOUSE]);
+    await expect(seam.test("work", notes, AbortSignal.timeout(1000))).rejects.toThrow("can't be tested before it is saved");
+    expect(polls).toHaveLength(0);
+  });
+});

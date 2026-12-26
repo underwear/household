@@ -168,7 +168,8 @@ own homes, or from Household's own folders.
 
 ### A plugin that reads sources for inboxes
 
-A plugin may bring a kind of [inbox](../inboxes/) source ("reads sources for inboxes (notes)"). Household keeps the
+A plugin may bring a kind of [inbox](../inboxes/) source ("reads sources for inboxes (notes)"). This is coming: in
+this version Household still reads every kind of inbox itself, and an inbox of a plugin's kind can't be set up yet. Household keeps the
 inbox itself: its name, its channel, its bots and how they get its events, the source's passwords and tokens (written
 once, never shown back) and who gets each event. The plugin's code reads the source and nothing else: Household hands
 it one inbox's own source settings at a time, never another inbox's, and masks what it returns before anyone reads it,

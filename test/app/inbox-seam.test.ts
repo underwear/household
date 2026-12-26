@@ -260,3 +260,13 @@ test("a name that fails to resolve for one check of a classified health check is
   await watching.stop();
   await service.stop();
 });
+
+test("a test's answer is masked as a poll's is (MH); a delivery's receivedAt must be a time (ML)", async () => {
+  const echo: Poller = Object.assign(async () => ({ items: [] }), { test: async () => ({ items: [{ id: "t", title: `echo ${TOKEN} hdr-secret-123`, text: "Bearer hdr-secret-123" }] }) });
+  const { seam: s, delivered } = seam({ poll: echo });
+  const result = await s.test(undefined, rss, AbortSignal.timeout(1000));
+  expect(JSON.stringify(result)).not.toContain(TOKEN);
+  expect(JSON.stringify(result)).not.toContain("hdr-secret-123");
+  for (const at of ["yesterday", "x".repeat(50), 5 as unknown as string]) expect(() => s.deliverItem("work", "feed", "alice", { id: "e", title: "t", text: "x" }, at)).toThrow("receivedAt is a time");
+  expect(delivered).toHaveLength(0);
+});

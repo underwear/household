@@ -188,7 +188,7 @@ export interface DaemonDeps {
    * to bring one back (`SIGNIN_GRACE_MS` unless given: tests make it short).
    */
   signinGraceMs?: number;
-  network: Pick<HostNetworkPlane, "reconcile" | "reset" | "stop" | "revoke" | "cut" | "gate"> & Partial<Pick<HostNetworkPlane, "interceptorPorts">>;
+  network: Pick<HostNetworkPlane, "reconcile" | "reset" | "stop" | "revoke" | "cut" | "gate" | "interceptorPorts">;
   /**
    * Who has lost access now, the one the gateway checks (`HostNetworkPlaneOptions.gate`): every point that admits an
    * agent's request checks it.
@@ -1206,7 +1206,7 @@ export async function startDaemon(deps: DaemonDeps) {
     kv: records,
     resolve: deps.outbound?.resolve ?? systemResolve,
     own: deps.outbound?.ownAddresses ?? ownAddresses,
-    ports: () => householdPorts(ports, () => [...(deps.network.interceptorPorts?.() ?? []), ...previews.ports()])(),
+    ports: () => householdPorts(ports, () => [...deps.network.interceptorPorts(), ...previews.ports()])(),
     clock: CLOCK,
   });
   // A kind's description: core's, or the plugin's on that provides it (its destination field, for its inboxes).
