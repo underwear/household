@@ -141,10 +141,21 @@ export async function runScript(spec: RunSpec): Promise<RunOutcome> {
     let code: number;
     try {
       code = await child.exited;
-      // Its pipes once it has exited: a child of its own may hold them open, so they are waited for until its deadline only.
+      clearTimeout(timer);
+      spec.signal.removeEventListener("abort", abort);
+      // Its pipes once it has exited: a child of its own may hold them open, so they are waited for until its deadline
+      // or its signal only; output cut short that way is no output (a stop).
       let wait: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([Promise.all([out, err]), new Promise((resolve) => { wait = setTimeout(resolve, Math.max(0, spec.deadline - now())); })]);
+      let stop: (() => void) | undefined;
+      const drained = await Promise.race([Promise.all([out, err]).then(() => true), new Promise<boolean>((resolve) => {
+        stop = () => resolve(false);
+        wait = setTimeout(stop, Math.max(0, spec.deadline - now()));
+        spec.signal.addEventListener("abort", stop, { once: true });
+        if (spec.signal.aborted) stop();
+      })]);
       clearTimeout(wait);
+      if (stop) spec.signal.removeEventListener("abort", stop);
+      if (!drained) why ??= spec.signal.aborted ? "signal" : "timeout";
     } finally {
       clearTimeout(timer);
       spec.signal.removeEventListener("abort", abort);

@@ -95,6 +95,19 @@ describe.if(!!PYTHON)("a run of a plugin's program", () => {
     }
   });
 
+  test("a child of its own holding its output open: the run ends at its deadline or its signal, a stop, never waiting on", async () => {
+    // The script's child keeps its standard output open and lives on: its author's (p5-design.md §3.8), not waited for.
+    const script = "import os, sys, time\nif os.fork() == 0:\n    time.sleep(5)\n    os._exit(0)\nprint('parent done')\n";
+    let started = Date.now();
+    expect(await run({ script, deadline: Date.now() + 1000 })).toMatchObject({ ended: "stopped", why: "timeout" });
+    expect(Date.now() - started).toBeLessThan(4000);
+    const controller = new AbortController();
+    started = Date.now();
+    setTimeout(() => controller.abort(), 300);
+    expect(await run({ script, signal: controller.signal })).toMatchObject({ ended: "stopped", why: "signal" });
+    expect(Date.now() - started).toBeLessThan(4000);
+  });
+
   test("output past its cap: killed, a stop", async () => {
     const outcome = await run({ script: "import sys\nsys.stdout.write('x' * (4 * 1024 * 1024))\nsys.stdout.flush()\nimport time\ntime.sleep(30)\n", maxStdout: 1024 * 1024 });
     expect(outcome).toMatchObject({ ended: "stopped", why: "output" });
