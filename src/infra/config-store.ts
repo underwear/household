@@ -19,7 +19,8 @@ import { channelKey, joining, kindPlatforms, ownerPlatformNames, type ChannelCon
 import { assertCanAddPet, assertCanCreateHouse, findHouse, sameOwner, type House, type Household, type Owner } from "../core/household";
 import { PROVIDERS, type AgentKey, type Provider } from "../core/keys";
 import { assertName } from "../core/names";
-import { DEFAULT_SECRET_HEADER, KEY_MOVED, SECRET_MOVED, secretMoves, type Secret } from "../core/secrets";
+import { DEFAULT_SECRET_HEADER, isSourceManaged, KEY_MOVED, SECRET_MOVED, secretMoves, type Secret } from "../core/secrets";
+import { sourceMarkerOf, typedSourceProblem } from "../core/secret-sources";
 import { allowEntryError, formatAllowEntry, parseAllowEntry, parseEndpoint, sameEndpoint, type AllowEntry } from "../core/network-policy";
 import { workspaceProblems } from "../core/workspace-problems";
 import { ConfigInvalid, issuesText, ownerIdOf, parseHousehold, problemsInvalid, unknownKindIssue, sideworkerProfilesSchema, scoutDefinitionSchema, scoutLimitsSchema, scoutAgentSchema, configSchemas, type ConfigSchemas } from "./config-schema";
@@ -691,12 +692,21 @@ export class ConfigStore {
   }
 
   /** Adds an owner's secret (`houses.<house>.secrets.<name>`); its pets get its placeholder from their next VM. */
-  async addSecret(houseName: string, name: string, fields: SecretFields): Promise<Household> {
+  /**
+   * Adds a secret. Its value is typed (`fields.value`), never a credential source's marker (only Household writes one:
+   * `TYPED_SOURCE_MARKER`), or comes from a source's account (`from`, checked by the caller against the accounts that
+   * source has in this workspace): then the value is that account's marker, and none may be typed.
+   */
+  async addSecret(houseName: string, name: string, fields: SecretFields, { from }: { from?: { source: string; account: string } } = {}): Promise<Household> {
     return this.edit((doc, household) => {
       assertName("secret", name);
       if ((knownHouse(household, houseName).secrets ?? []).some((secret) => secret.name === name)) throw new HouseholdError(`secret '${name}' already exists`);
-      if (!fields.value?.trim() || !fields.hosts?.length || !fields.env) throw new HouseholdError("a secret needs a value, at least one host and a variable");
-      setIn(doc, ["houses", houseName, "secrets", name], doc.createNode({ value: fields.value.trim(), hosts: fields.hosts.map((host) => host.trim()), env: fields.env.trim() }));
+      if (from && fields.value !== undefined) throw new HouseholdError("a secret from a credential source takes no value: its source gives it");
+      const typed = typedSourceProblem(fields.value);
+      if (typed) throw new HouseholdError(typed);
+      const value = from ? sourceMarkerOf(from.source, from.account) : fields.value?.trim();
+      if (!value || !fields.hosts?.length || !fields.env) throw new HouseholdError("a secret needs a value, at least one host and a variable");
+      setIn(doc, ["houses", houseName, "secrets", name], doc.createNode({ value, hosts: fields.hosts.map((host) => host.trim()), env: fields.env.trim() }));
       setFields(doc, ["houses", houseName, "secrets", name], { header: fields.header?.trim().toLowerCase() === DEFAULT_SECRET_HEADER ? null : fields.header, note: fields.note, onlyForCapabilities: fields.onlyForCapabilities });
     });
   }
@@ -713,8 +723,12 @@ export class ConfigStore {
       if (expected && JSON.stringify(current) !== JSON.stringify(expected)) throw new HouseholdError("Secret changed while awaiting approval");
       if (!current) throw new NotFoundError(`unknown secret '${name}'`);
       const value = fields.value?.trim() || undefined;
+      const typed = typedSourceProblem(value);
+      if (typed) throw new HouseholdError(typed);
       if (fields.hosts !== undefined && fields.hosts.length === 0) throw new HouseholdError("a secret needs at least one host");
-      if (value === undefined && keptFor === undefined && secretMoves(current.hosts, fields.hosts)) throw new HouseholdError(SECRET_MOVED);
+      // A kept value goes only where it went. A source's marker is no value anyone typed: its source's value goes only to
+      // the hosts both the secret and the source name, whatever the secret's hosts become.
+      if (value === undefined && keptFor === undefined && !isSourceManaged(current.value) && secretMoves(current.hosts, fields.hosts)) throw new HouseholdError(SECRET_MOVED);
       setFields(doc, ["houses", houseName, "secrets", name], {
         value,
         hosts: fields.hosts?.map((host) => host.trim()),

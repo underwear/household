@@ -9,6 +9,8 @@ import type { ConnectFlowView, FlowView, PluginConnectionView } from "../src/cor
 export type { ConnectFlowView, FlowView, PluginConnectionView };
 import type { FormField } from "../src/core/plugin";
 export type { FormField };
+import type { SecretSourceView, SourceAccountView, SourceSummary } from "../src/core/secret-sources";
+export type { SecretSourceView, SourceAccountView, SourceSummary };
 import type { HouseInbox as WorkspaceInbox, InboxView } from "../src/core/house-inboxes";
 export type { WorkspaceInbox, InboxView };
 export interface PreviewView { id: string; house: string; pet: string; port: number; title: string; status: "pending" | "opening" | "active"; url?: string; expires_at?: string; requested_at: string }
@@ -132,6 +134,8 @@ export interface SecretFields {
   header: string | null;
   env: string;
   note: string | null;
+  /** A new secret whose value comes from an account of a plugin's credential source (no value then). */
+  from?: { source: string; account: string };
 }
 
 /** The session is gone (expired, signed out elsewhere, never was). */
@@ -361,6 +365,10 @@ export const api = {
   updateVolume: (house: string, name: string, fields: VolumeFields) => call<WriteView>("PUT", under(house, "volumes", name), fields),
   removeVolume: (house: string, name: string) => call<WriteView>("DELETE", under(house, "volumes", name)),
   secrets: (house: string) => call<SecretView[]>("GET", `/api/houses/${encodeURIComponent(house)}/secrets`),
+  /** The plugins' credential sources, with their accounts in the workspace (a GitHub App's installations). */
+  secretSources: (house: string) => call<SourceSummary[]>("GET", `/api/houses/${encodeURIComponent(house)}/sources`),
+  addSourceAccount: (house: string, source: string, fields: Record<string, unknown>) => call<{ account: string; label: string }>("POST", `/api/houses/${encodeURIComponent(house)}/sources/${encodeURIComponent(source)}/accounts`, { flow: "form", fields }),
+  removeSourceAccount: (house: string, source: string, account: string) => call<{ removed: boolean }>("DELETE", `/api/houses/${encodeURIComponent(house)}/sources/${encodeURIComponent(source)}/accounts/${encodeURIComponent(account)}`),
   addSecret: (house: string, name: string, secret: SecretFields) => call<{ secrets: SecretView[]; paused?: string }>("POST", `/api/houses/${encodeURIComponent(house)}/secrets`, { name, ...secret }),
   updateSecret: (house: string, name: string, secret: Partial<SecretFields>) => call<{ secrets: SecretView[]; paused?: string }>("PATCH", `/api/houses/${encodeURIComponent(house)}/secrets/${encodeURIComponent(name)}`, secret),
   removeSecret: (house: string, name: string) => call<{ secrets: SecretView[]; paused?: string }>("DELETE", `/api/houses/${encodeURIComponent(house)}/secrets/${encodeURIComponent(name)}`),

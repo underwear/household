@@ -3,7 +3,7 @@ import { CONNECTOR_ACCESS_OPTIONS, type ConnectorWritePolicy } from "../../src/c
 import { api, type ConnectFlowView, type ConnectorSummary, type FlowView, type FormField, type PluginConnectionView, type WorkspaceView } from "../api";
 import { sharable } from "./connector-bots";
 import { Dialog } from "./dialog";
-import { ChoiceList, FormGroup, SwitchList, TextField } from "./fields";
+import { ChoiceList, FormGroup, SwitchList, TextAreaField, TextField } from "./fields";
 
 /*
  * One connect dialog for every plugin's connector kind (p4-design.md §3.3): the kind says its flows and their fields;
@@ -33,8 +33,9 @@ export const flowInput = (flow: ConnectFlowView, fields: Record<string, unknown>
 const toggle = (values: string[], value: string) => (values.includes(value) ? values.filter((each) => each !== value) : [...values, value]);
 
 /** One field of a flow, as its type says: a text (write-only when secret), one option, several, or a switch. */
-function FlowField({ field, value, onChange }: { field: FormField; value: unknown; onChange: (value: unknown) => void }) {
+export function FlowField({ field, value, onChange }: { field: FormField; value: unknown; onChange: (value: unknown) => void }) {
   if (field.type === "string") {
+    if (field.multiline) return <TextAreaField label={field.label} hint={field.hint} value={String(value ?? "")} onChange={onChange} maxLength={field.maxLength} secret={field.secret === true} />;
     return <TextField label={field.label} hint={field.hint} value={String(value ?? "")} onChange={onChange} maxLength={field.maxLength} type={field.secret ? "password" : "text"} mono={field.secret} />;
   }
   if (field.type === "enum") return <ChoiceList label={field.label} value={String(value ?? "")} onChange={onChange} options={field.options.map((option) => ({ value: option.value, label: option.label }))} />;

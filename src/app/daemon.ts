@@ -122,6 +122,8 @@ import { ChatWatches } from "./chat-watches";
 import { BotReservations, followWrittenConfig, WrittenBots } from "./bot-reservations";
 import { SubscriptionKeys } from "./subscription-keys";
 import { SourceValues } from "./source-values";
+import { SourceAccounts } from "./source-accounts";
+import type { SourceHouseStore } from "../infra/source-house-store";
 import { coalesced } from "./coalesced";
 import { configKeys, forgetSignin, keepersOf, signinFlows, signinInfo, startCredentialSources, UTILITY_SUBJECT, utilitySubject } from "./credential-sources";
 import { SourceSignins } from "./source-signins";
@@ -202,7 +204,7 @@ export interface DaemonDeps {
   /** WhatsApp connections' keys and history; without it, WhatsApp is not offered. */
   whatsapp?: WhatsAppStore;
   /** The houses' chats under Household's message ids, and where each pet was last written to. */
-  records: ChatRecords & ChatIds & KeyValueStore & KeyListing & InboxRenaming & BotRecords & { readonly incarnations: IncarnationStore; readonly agentRecords: AgentRecordStore; readonly approvals: ApprovalStore; readonly connectorBindings: ConnectorBindingStore };
+  records: ChatRecords & ChatIds & KeyValueStore & KeyListing & InboxRenaming & BotRecords & { readonly incarnations: IncarnationStore; readonly agentRecords: AgentRecordStore; readonly approvals: ApprovalStore; readonly connectorBindings: ConnectorBindingStore; readonly sourceHouses?: SourceHouseStore; checkpoint?(): void };
   /** Where deleted bots' homes are archived or deleted (the homes' folder's, `HomeArchive`, unless given: tests make it fail). */
   homeArchive?: HomeArchive;
   /** Where the pets' history searches run, off the daemon's connection. */
@@ -900,6 +902,9 @@ export async function startDaemon(deps: DaemonDeps) {
   let liveSubscriptionTokens: () => string[] = () => [];
   // The values plugins' credential sources keep for workspace secrets now (`SourceValues.values`), once it exists below.
   let liveSourceValues: () => string[] = () => [];
+  // Whether a source's accounts in a workspace are an earlier one's of that name still to be deleted, once its frame
+  // exists below (fail-closed until then: nothing is served before it).
+  let sourceAccountsHidden: (source: string, house: string) => boolean = () => true;
   /** The web chat's press key (`pressState`): this daemon's, made once at its start, never kept. */
   const chatStateKey = new Uint8Array(randomBytes(32));
   /** Starts a harness that stopped inside its running VM again (`HarnessWatch`); made once the services it asks are. */
@@ -1061,6 +1066,7 @@ export async function startDaemon(deps: DaemonDeps) {
     log: { info: (text) => events.info(text), warn: (text) => events.warn(text) },
     mark: (plugin, slot, value, expiresAt) => plugins.markFor(plugin, slot, value, expiresAt),
     seen: (value) => secretsSeen.remember([value]),
+    hidden: (source, house) => sourceAccountsHidden(source, house),
   });
   liveSourceValues = () => sourceValues.values();
   /** Ends every source's sign-ins under way. */
@@ -1086,7 +1092,9 @@ export async function startDaemon(deps: DaemonDeps) {
    * it are told in order): `WrittenBots` set from it, and a reader for a while of such a bot stopped at once. For what
    * the daemon's own store did not write (the CLI's in-process edits, a hand edit), at every reload request.
    */
-  const refreshWritten = () => config.withCurrent((household) => {
+  const refreshWritten = (readAt = sourceAccounts.readMark()) => config.withCurrent((household) => {
+    // The workspaces as written now (a hand edit, the CLI's in-process one): one that left marks its sources' accounts gone.
+    sourceAccounts.noteConfig(household.houses.map(({ name }) => name), readAt);
     writtenBots.set(household.houses);
     for (const bot of writtenBots.bots()) reservations.stopShort(bot, "a channel or inbox of this bot is in the config now");
   }).catch(() => undefined); // a config that cannot be read: the reload says so
@@ -1402,7 +1410,8 @@ export async function startDaemon(deps: DaemonDeps) {
       ended: (plugin, how) => pluginConnectors?.ended(plugin, how),
     },
     // Plugins' credential sources (p4-design.md §5.2): their values count once each is on, and go the moment its run ends.
-    credentialSources: { register: (plugin) => sourceValues.register(plugin), ended: (plugin, how) => sourceValues.ended(plugin, how) },
+    // A removed workspace's accounts of its sources are deleted first, before they count as on (G2).
+    credentialSources: { register: async (plugin) => { await sourceAccounts.registered(plugin); sourceValues.register(plugin); }, ended: (plugin, how) => sourceValues.ended(plugin, how) },
   });
   pluginConnectors = new PluginConnectors({
     kinds: () => plugins.connectorKinds(), bindings: connectorBindings, writes: connectorWrites, gate: revocations, files: connectorOptions.files, incarnation: incarnationOf,
@@ -1423,6 +1432,23 @@ export async function startDaemon(deps: DaemonDeps) {
   });
   // A plugin's kind's operations, described: what titles a generic card of a change of its.
   connectorWrites.describeOperations((provider, operation) => plugins.connectorKinds().find((each) => each.kind === provider)?.described?.operations.find((each) => each.id === operation)?.description);
+  // The accounts of plugins' credential sources (G2, p4-design.md §5.3): added by a source's form, listed, removed; no
+  // bots or access of their own (a secret names one, and its placeholder goes to whom the secret says).
+  sourceAccountsHidden = (source, house) => sourceAccounts.hidden(source, house);
+  const sourceAccounts = new SourceAccounts({
+    sources: () => plugins.credentialSources(),
+    mark: (plugin, slot, value) => plugins.markFor(plugin, slot, value),
+    unmark: (plugin, slot) => plugins.releaseFor(plugin, slot),
+    trouble: (plugin, reason) => plugins.troubleFor(plugin, reason),
+    redact: (text) => pluginRedact(redactSecrets(text, loggedSecrets())),
+    log: (line) => events.info(line),
+    ...(records.sourceHouses ? { houses: records.sourceHouses } : {}),
+    ...(records.checkpoint ? { checkpoint: () => records.checkpoint?.() } : {}),
+    houseExists: (house) => config.withCurrent((household) => household.houses.some(({ name }) => name === house)),
+  });
+  // Every config this daemon's store writes, as it is written: a workspace that left marks its sources' accounts gone at
+  // once, so one made again under its name before any reload never sees them.
+  config.onWrite((household) => sourceAccounts.noteConfig(household.houses.map(({ name }) => name)));
   pluginRedact = (text) => plugins.redactMarked(text);
   events.redactWith((text) => pluginRedact(text));
   // The workspace switches there are: Household's own, and those of the plugins on (`provides.switch`), at once.
@@ -1754,6 +1780,10 @@ export async function startDaemon(deps: DaemonDeps) {
     // connector meanwhile all the same (`revocations`).
     for (const connector of connectors) connector.setHouses(live);
     pluginConnectors?.setHouses(live);
+    // A removed workspace's accounts of plugins' credential sources (a GitHub App's keys) are deleted through their
+    // plugin: those already marked gone, by the config as written or read (`noteConfig`), never by this reload's
+    // snapshot, which a write made since it was read may have passed.
+    void sourceAccounts.follow().catch(() => undefined);
     // The tool providers that failed asked again: a connector made or working again since offers its tools at once.
     agentHandle?.retry();
   };
@@ -2449,7 +2479,11 @@ export async function startDaemon(deps: DaemonDeps) {
       // before that name was put back, so the name gets a new VM (`heldForDeletion`). The config is read here, in the job.
       const before = new Set(deletions.active().map((intent) => intent.id));
       readCount++;
+      const readAt = sourceAccounts.readMark();
       let { household: written, digest } = await config.loadWithDigest();
+      // The workspaces as read now: one gone since the last look marks its sources' accounts gone (an account added
+      // since the read began is judged at the next look).
+      sourceAccounts.noteConfig(written.houses.map(({ name }) => name), readAt);
       lastRead = written;
       seeConfig(written);
       // What this build keeps as written and does not use (an owner on a platform it does not have, a key of a provider
@@ -2899,6 +2933,7 @@ export async function startDaemon(deps: DaemonDeps) {
           // A plugin's kind: core's frame answers its paths (its flows, its callback, its list, disconnecting).
           return pluginConnectors?.routes(request);
         },
+        sources: sourceAccounts,
         connectorSummaries: house => [...connectorRouters.flatMap((route) => (route.summary ? [route.summary(house)] : [])), ...(pluginConnectors?.list() ?? []).map((connector) => connector.routes.summary!(house))],
         homePlace: (house, pet) => chat.homePlace(house, pet),
         availability: (house, pet) => {

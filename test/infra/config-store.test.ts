@@ -1406,3 +1406,24 @@ test("a channel whose kind's plugin fails while reading it (its schema threw: th
   const refused = await new ConfigStore(path, () => new Map([...withHttpKinds(), ["chat-room", refusing]]), []).load();
   expect(refused.houses[0]!.channels[0]!.unavailable).toMatchObject({ cause: "fields" });
 });
+
+test("a credential source's marker is never a typed value: refused on add and change, from every writer; one from a source's account is Household's own, and its hosts change without a value", async () => {
+  const { config, text } = store();
+  await config.createHouse("work");
+  const typed = "only Household writes one";
+  // Typed as a value (the admin's form, `house secret add|set`, a bot's request, a capability's key all write here).
+  await expect(config.addSecret("work", "gh", { value: " household-source:vault:acct-1", hosts: ["api.example.com"], env: "GH_TOKEN" })).rejects.toThrow(typed);
+  // From a source's account (the API checked it against that workspace's accounts): the marker, and no value with it.
+  await expect(config.addSecret("work", "gh", { value: "ghp_x", hosts: ["api.example.com"], env: "GH_TOKEN" }, { from: { source: "vault", account: "acct-1" } })).rejects.toThrow("a secret from a credential source takes no value: its source gives it");
+  await config.addSecret("work", "gh", { hosts: ["api.example.com"], env: "GH_TOKEN" }, { from: { source: "vault", account: "acct-1" } });
+  expect(await text()).toContain("value: household-source:vault:acct-1");
+  await expect(config.updateSecret("work", "gh", { value: "household-source:vault:acct-2" })).rejects.toThrow(typed);
+  // Its hosts changed without a value: allowed (the source's value goes only where both it and the secret name).
+  await config.updateSecret("work", "gh", { hosts: ["api.example.com", "github.com"] });
+  // A literal secret still takes its value again to go to a new host, as it always has.
+  await config.addSecret("work", "mine", { value: "ghp_literal-token-0123", hosts: ["api.example.com"], env: "MINE_TOKEN" });
+  await expect(config.updateSecret("work", "mine", { hosts: ["api.example.com", "github.com"] })).rejects.toThrow("Enter the value again to change where this secret goes");
+  // A literal value replacing the marker: a personal token from then on.
+  await config.updateSecret("work", "gh", { value: "ghp_now-a-literal-0123" });
+  expect((await config.load()).houses[0]!.secrets!.find((each) => each.name === "gh")!.value).toBe("ghp_now-a-literal-0123");
+});

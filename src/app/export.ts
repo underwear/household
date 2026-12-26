@@ -2,7 +2,7 @@ import { HostHomeStorage, MAX_HOME, validateTar } from "../infra/home-storage";
 import { MAX_UNPACKED_BYTES } from "./import";
 import { houseSkillsRoot } from "../infra/house-skills";
 import { dropArchive, dropStaging, finishArchive, newStaging, partialArchive } from "../infra/backup-lock";
-import { lstatSync, readdirSync, chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { BackupHolds, targetWords, type HoldTarget } from "./backup-holds";
 import { join, resolve } from "node:path";
@@ -12,8 +12,9 @@ import { snapshotDatabase } from "../infra/db-snapshot";
 import { scrubExportedApprovals } from "../infra/approval-store";
 import { packDir } from "../infra/tarball";
 import { installKeyFile } from "../infra/secrets";
-import { BACKUP, contributorProblem, parseManifest, sizeOf, stamp, TLS_FILES, volumeEntry, type BackupDeps, type Manifest, type ManifestData, type ManifestExcluded, type ManifestPlugin } from "./backup";
+import { BACKUP, bundledHousehold, contributorProblem, holdsSecretsNote, parseManifest, pluginLabel, sizeOf, stamp, TLS_FILES, volumeEntry, type BackupDeps, type Manifest, type ManifestData, type ManifestExcluded, type ManifestPlugin } from "./backup";
 import { bundledPlugins } from "./plugins";
+import { pluginsDir } from "./plugin-host";
 import { PLUGIN_ID } from "../core/plugin-manifest";
 import { instanceId, ownerOf } from "./pet-plane";
 import { petContainer } from "../core/names";
@@ -211,9 +212,13 @@ async function exportHeld(
       const largest = readdirSync(join(staging, BACKUP.volumes)).map((name) => ({ name: name.replace(/\.tar$/, ""), bytes: lstatSync(join(staging, BACKUP.volumes, name)).size })).sort((a, b) => b.bytes - a.bytes).slice(0, 3);
       throw new HouseholdError(`this backup would be ${Math.ceil(total / 1024 ** 3)} GiB, more than a restore takes (${MAX_UNPACKED_BYTES / 1024 ** 3} GiB)${largest.length ? `; the largest homes: ${largest.map(({ name, bytes }) => `${name} ${Math.ceil(bytes / 1024 ** 3)} GiB`).join(", ")}` : ""}: nothing was written`);
     }
+    const locals = (id: string) => localManifest(paths.stateDir, id);
     const plugins = archivedPlugins(join(staging, BACKUP.database), bundled);
     if (plugins.length) log(`plugins: ${plugins.map((plugin) => `${plugin.id} ${plugin.version} (${plugin.source}, data version ${plugin.dataVersion})`).join(", ")}; a local plugin's code is never in a backup`);
-    const manifest: Manifest = { format: BACKUP.format, created: created.toISOString(), household: await householdVersion(), schema, data, excluded, parked, plugins };
+    const holders = secretHolders(plugins, bundled, locals);
+    const holding = holdsSecretsNote(holders, (id) => pluginLabel(bundled, id) ?? locals(id)?.label);
+    if (holding) log(holding);
+    const manifest: Manifest = { format: BACKUP.format, created: created.toISOString(), household: await householdVersion(), schema, data, excluded, parked, plugins, ...(holders.length ? { pluginsHoldingSecrets: holders } : {}) };
     // Read back as an import reads it: a backup this Household's own import would refuse is none.
     try { parseManifest(JSON.stringify(manifest)); } catch (error) {
       throw new HouseholdError(`this Household made a backup its own import would refuse (${(error as Error).message}): nothing was written`);
@@ -280,6 +285,27 @@ export function archivedPlugins(database: string, bundled: readonly { manifest: 
   } finally {
     db.close();
   }
+}
+
+/**
+ * The plugins of `plugins` (an archive's list) whose data holds secret material (their manifest's `data.holdsSecrets`:
+ * a bundled one's as it ships, a local one's as its copy here says) and that have data in it (`dataVersion` above 0):
+ * the archive's `pluginsHoldingSecrets` (p4-design.md §7.5).
+ */
+export function secretHolders(plugins: readonly ManifestPlugin[], bundled: readonly { manifest: unknown }[], local: (id: string) => { holdsSecrets?: boolean } | undefined = () => undefined): string[] {
+  return plugins.filter((plugin) => plugin.dataVersion > 0 && (plugin.source === "bundled" ? bundledHolds(bundled, plugin.id) : local(plugin.id)?.holdsSecrets === true)).map((plugin) => plugin.id);
+}
+
+/** Whether bundled plugin `id`'s manifest says its data holds secrets. */
+const bundledHolds = (bundled: readonly { manifest: unknown }[], id: string) => (bundledHousehold(bundled, id)?.data as { holdsSecrets?: unknown } | undefined)?.holdsSecrets === true;
+
+/** What a local plugin's copy here says of itself that a backup tells: its name, whether its data holds secrets. Never throws. */
+function localManifest(stateDir: string, id: string): { label?: string; holdsSecrets?: boolean } | undefined {
+  if (!PLUGIN_ID.test(id)) return undefined;
+  try {
+    const raw = JSON.parse(readFileSync(join(pluginsDir(stateDir), id, "package.json"), "utf8")) as { household?: { label?: unknown; data?: { holdsSecrets?: unknown } } };
+    return { ...(typeof raw.household?.label === "string" ? { label: raw.household.label } : {}), holdsSecrets: raw.household?.data?.holdsSecrets === true };
+  } catch { return undefined; }
 }
 
 function homeOwners(path: string): Map<string, string> {

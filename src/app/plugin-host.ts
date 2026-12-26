@@ -674,7 +674,8 @@ export interface PluginHostDeps {
    * with credential sources fails as it is turned on.
    */
   credentialSources?: {
-    register(plugin: string): void;
+    /** May resolve later (a removed workspace's accounts deleted first): its sources count as on once it has. */
+    register(plugin: string): void | Promise<void>;
     ended(plugin: string, how: "off" | "failed" | "stop"): void;
   };
   /**
@@ -893,7 +894,8 @@ function copyFlows(flows: unknown): unknown {
 function copySource(raw: unknown): unknown {
   if (!raw || typeof raw !== "object") return raw;
   const own = raw as Record<string, unknown>;
-  return Object.freeze({ id: own.id, accounts: bound(raw, "accounts"), keep: bound(raw, "keep"), flows: copyFlows(own.flows) });
+  const disconnect = bound(raw, "disconnect");
+  return Object.freeze({ id: own.id, accounts: bound(raw, "accounts"), keep: bound(raw, "keep"), flows: copyFlows(own.flows), ...(disconnect === undefined ? {} : { disconnect }) });
 }
 
 /** A harness driver's members (`HarnessDriver`): read once each, functions bound to their object. */
@@ -2048,7 +2050,8 @@ export class PluginHost {
     if (copy.credentialSources?.length) {
       const sources = this.deps.credentialSources;
       if (!sources) { this.failRun(entry, "this Household runs no credential sources"); return; }
-      try { sources.register(entry.id); } catch (error) { this.failRun(entry, reasonOf(error)); return; }
+      try { await timed(Promise.resolve(sources.register(entry.id)), this.timeout("activate"), "its credential sources could not be registered within its time"); } catch (error) { this.failRun(entry, reasonOf(error)); return; }
+      if (!gen.alive) return;
       activation.sourcesRegistered = true;
     }
     entry.state = "active";
@@ -2617,7 +2620,9 @@ export class PluginHost {
         const described = on ? entry.described?.credentialSources?.find((each) => each.id === source.id) : undefined;
         const contribution: CredentialSourceContribution | undefined = on ? activation?.contributions.credentialSources?.find((each) => each.id === source.id) : undefined;
         return {
-          plugin: entry.id, pluginLabel: entry.label, id: source.id, label: described?.label ?? entry.label, hosts: source.hosts,
+          plugin: entry.id, pluginLabel: entry.label, id: source.id, label: described?.label ?? entry.label, hosts: source.hosts, state: entry.state,
+          ...(this.keptWords(entry.id) ? { keeps: this.keptWords(entry.id) } : {}),
+          ...(described ? { described } : {}),
           active: on && contribution !== undefined && activation?.sourcesRegistered === true,
           ...(activation && on ? { generation: activation.gen.id } : {}), ...(contribution ? { contribution } : {}),
           run: <T>(what: string, fn: () => T, ms?: number): T => this.runSource(entry, what, fn, ms),

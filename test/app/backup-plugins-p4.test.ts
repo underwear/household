@@ -6,8 +6,10 @@ import { z } from "zod";
 import { BACKUP, parseManifest, type BackupDeps } from "../../src/app/backup";
 import { exportHousehold } from "../../src/app/export";
 import { importHousehold, lackedPlugins } from "../../src/app/import";
+import { parseManifestV023 } from "../fixtures/backup-readers/v023";
 import { homesRoot } from "../../src/app/homes";
 import { pluginsDir } from "../../src/app/plugin-host";
+import { bundledPlugins } from "../../src/app/plugins";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { ConfigStore } from "../../src/infra/config-store";
 import { houseSkillsRoot } from "../../src/infra/house-skills";
@@ -92,4 +94,84 @@ test("a manifest's list is checked as the rest: an id that is none, an odd versi
   for (const plugin of [{ id: "../x", version: "1", source: "local", dataVersion: 0 }, { id: "memo", version: "1 2", source: "local", dataVersion: 0 }, { id: "memo", version: "1", source: "git", dataVersion: 0 }, { id: "memo", version: "1", source: "local", dataVersion: -1 }]) {
     expect(() => parseManifest(JSON.stringify({ ...base, plugins: [plugin] }))).toThrow("not a Household backup");
   }
+});
+
+test("a plugin whose data holds secrets (a GitHub App's private keys): listed apart (pluginsHoldingSecrets) once it has data, export and import say to keep the archive as safely as its secrets, and Household 0.22 and 0.23 still read the archive; one that never kept any is not listed", async () => {
+  const keeping = [...bundled, { manifest: { name: "household-plugin-keys", version: "1.0.0", household: { id: "keys", label: "Key keeper", data: { holdsSecrets: true } } } }];
+  const exported = async (dataVersion: number | undefined, local?: { id: string; holdsSecrets: boolean }) => {
+    const { paths, deps, lines } = blank();
+    await new ConfigStore(paths.configFile, knownChannelKinds, []).createHouse("work");
+    const store = new SqliteStore(paths.database);
+    if (local) store.plugins.put({ id: local.id, version: "0.1.0", digest: "sha256:x", grants: ["storage"], override: false, addedAt: 1 });
+    store.close();
+    if (local) {
+      mkdirSync(join(pluginsDir(paths.stateDir), local.id), { recursive: true });
+      writeFileSync(join(pluginsDir(paths.stateDir), local.id, "package.json"), JSON.stringify({ name: `household-plugin-${local.id}`, version: "0.1.0", household: { id: local.id, label: "Vault copy", data: { holdsSecrets: local.holdsSecrets } } }));
+    }
+    const raw = new (await import("bun:sqlite")).Database(paths.database);
+    for (const owner of ["keys", local?.id].filter(Boolean)) if (dataVersion !== undefined) raw.run(`INSERT INTO owner_versions (owner, version) VALUES ('${owner}', ${dataVersion}) ON CONFLICT (owner) DO UPDATE SET version = ${dataVersion}`);
+    raw.close();
+    const file = join(tempDir(), "backup.tar.gz");
+    await exportHousehold({ ...deps, bundled: keeping }, file);
+    const dir = tempDir();
+    await unpackFile(file, dir, 1e9);
+    const text = readFileSync(join(dir, BACKUP.manifest), "utf8");
+    return { file, lines, text, manifest: parseManifest(text) };
+  };
+  const note = "this backup holds the secrets of plugin Key keeper (keys) (a GitHub App's private key, say): keep it as safely as the secrets it already holds";
+  // Never turned on: no data of it, not marked, nothing said (an older Household reads the list as before).
+  const never = await exported(undefined);
+  expect(never.manifest.plugins!.find((plugin) => plugin.id === "keys")).toEqual({ id: "keys", version: "1.0.0", source: "bundled", dataVersion: 0 });
+  expect(never.manifest.pluginsHoldingSecrets).toBeUndefined();
+  expect(never.lines.join("\n")).not.toContain("holds the secrets");
+  // With its data: marked, and said at export and at import.
+  const kept = await exported(1);
+  // Its entry in the strict list stays as 0.22 and 0.23 write and read it; the mark is a top-level key of its own.
+  expect(kept.manifest.plugins!.find((plugin) => plugin.id === "keys")).toEqual({ id: "keys", version: "1.0.0", source: "bundled", dataVersion: 1 });
+  expect(kept.manifest.pluginsHoldingSecrets).toEqual(["keys"]);
+  expect(kept.lines).toContain(note);
+  // Household 0.22 and 0.23 (their reader, copied) read this archive: they read past the key.
+  expect(parseManifestV023(kept.text)).toMatchObject({ format: 5, plugins: expect.arrayContaining([{ id: "keys", version: "1.0.0", source: "bundled", dataVersion: 1 }]) });
+  // What they would have refused: the mark inside a strict entry.
+  const inEntry = JSON.parse(kept.text) as { plugins: Record<string, unknown>[] };
+  inEntry.plugins = inEntry.plugins.map((plugin) => (plugin.id === "keys" ? { ...plugin, holdsSecrets: true } : plugin));
+  expect(() => parseManifestV023(JSON.stringify(inEntry))).toThrow("not a Household backup");
+  const target = blank();
+  await importHousehold({ ...target.deps, bundled: keeping }, kept.file);
+  expect(target.lines).toContain(note);
+  // A Household without the plugin says so by its id, and that its data comes back unread.
+  const other = blank();
+  await importHousehold({ ...other.deps, bundled }, kept.file);
+  expect(other.lines).toContain("plugin keys 1.0.0: this Household lacks it: its data is kept, unread, until you add it");
+  expect(other.lines).toContain("this backup holds the secrets of plugin keys (a GitHub App's private key, say): keep it as safely as the secrets it already holds");
+  // A local plugin: by what its copy here says.
+  const local = await exported(2, { id: "vaultcopy", holdsSecrets: true });
+  expect(local.manifest.pluginsHoldingSecrets).toEqual(["keys", "vaultcopy"]);
+  expect(() => parseManifestV023(local.text)).not.toThrow();
+  expect(local.lines).toContain("this backup holds the secrets of plugins Key keeper (keys), Vault copy (vaultcopy) (a GitHub App's private key, say): keep it as safely as the secrets it already holds");
+  // Only plugin ids are listed: anything else refuses the archive, as the rest of the manifest.
+  expect(() => parseManifest(JSON.stringify({ ...kept.manifest, pluginsHoldingSecrets: ["Not An Id"] }))).toThrow();
+});
+
+test("the backup of a Household that used the GitHub App (its data there): Household 0.22 and 0.23 still read it, and its import here says it holds the App's keys", async () => {
+  const { paths, deps, lines } = blank();
+  await new ConfigStore(paths.configFile, knownChannelKinds, []).createHouse("work");
+  new SqliteStore(paths.database).close();
+  // Its data, as its first migration leaves it (owner github-app at 1, its table with an account).
+  const raw = new (await import("bun:sqlite")).Database(paths.database);
+  raw.run("INSERT INTO owner_versions (owner, version) VALUES ('github-app', 1)");
+  raw.run("CREATE TABLE p_github_app__accounts (workspace TEXT, id TEXT, private_key TEXT)");
+  raw.run("INSERT INTO p_github_app__accounts VALUES ('work', '2000002', '-----BEGIN RSA PRIVATE KEY-----')");
+  raw.close();
+  const file = join(tempDir(), "backup.tar.gz");
+  await exportHousehold({ ...deps, bundled: bundledPlugins() }, file);
+  const dir = tempDir();
+  await unpackFile(file, dir, 1e9);
+  const text = readFileSync(join(dir, BACKUP.manifest), "utf8");
+  expect(parseManifest(text).pluginsHoldingSecrets).toEqual(["github-app"]);
+  expect(lines).toContain("this backup holds the secrets of plugin GitHub App (github-app) (a GitHub App's private key, say): keep it as safely as the secrets it already holds");
+  expect(parseManifestV023(text)).toMatchObject({ format: 5, plugins: expect.arrayContaining([{ id: "github-app", version: "1.0.0", source: "bundled", dataVersion: 1 }]) });
+  const target = blank();
+  await importHousehold({ ...target.deps, bundled: bundledPlugins() }, file);
+  expect(target.lines).toContain("this backup holds the secrets of plugin GitHub App (github-app) (a GitHub App's private key, say): keep it as safely as the secrets it already holds");
 });

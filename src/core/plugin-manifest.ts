@@ -256,7 +256,8 @@ const householdSchema = z.strictObject({
   // What it asks the owner's approval for (grant `owner-requests`): kinds core carries out, each the registry's for its id.
   ownerRequests: z.array(z.enum(OWNER_REQUEST_KINDS)).max(OWNER_REQUEST_KINDS.length).optional(),
   // `keeps`: what it keeps, in the owner's words, as "<keeps> is kept" reads ("the bots' memory"): said while it is off.
-  data: z.strictObject({ tables: z.array(z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/)).max(50).optional(), backup: backupSchema.optional(), keeps: text(80).optional() }).optional(),
+  // `holdsSecrets`: its data holds secret material (a GitHub App's private keys, p4-design.md §7.5): a backup says so.
+  data: z.strictObject({ tables: z.array(z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/)).max(50).optional(), backup: backupSchema.optional(), keeps: text(80).optional(), holdsSecrets: z.boolean().optional() }).optional(),
   // What it gives bots' VMs (grant `guest-skills`): its skills' folders, which core copies into its own (p5-design.md §3.1).
   guest: z.strictObject({ skills: z.array(z.string().max(200)).min(1).max(GUEST_SKILLS_MAX, `at most ${GUEST_SKILLS_MAX} skills`) }).optional(),
 });
@@ -581,6 +582,7 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
     if (!table.startsWith(ownTablePrefix(id)) && !context.legacyTables?.includes(table)) throw new ManifestError(`the table ${table} is not its own: its tables are named ${ownTablePrefix(id)}…`);
   }
   if (own.data?.tables?.length) needs("storage", "tables");
+  if (own.data?.holdsSecrets) needs("storage", "data holding secrets");
   for (const required of own.settings?.required ?? []) {
     if (!Object.hasOwn(own.settings!.properties, required)) throw new ManifestError(`settings.required names ${JSON.stringify(required.slice(0, 40))}, which is not one of its settings`);
   }
