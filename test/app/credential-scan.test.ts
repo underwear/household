@@ -325,6 +325,8 @@ test("write-only credentials: every route of the web API, every method, answers 
   await scan("PUT", `${W}/inboxes/mail`, { ...mailInbox, title: "Kept", source: { ...mailInbox.source, password: "" } }, 200);
   await scan("PUT", `${W}/inboxes/feed`, { ...httpInbox, title: "Kept", source: { ...httpInbox.source, url: shownUrl, headers: { Authorization: "", Accept: "" } } }, 200);
   await scan("PUT", `${W}/inboxes/feed/subscribers/sibling`, { subscribed: true, quiet: false }, 200);
+  await scan("PUT", `${W}/inboxes/feed/enabled`, { enabled: false }, 200);
+  await scan("PUT", `${W}/inboxes/feed/enabled`, { enabled: true }, 200);
   await scan("POST", `${W}/inboxes/feed/poll`, undefined, 200);
   // All kept, as stored: the edits that left them out changed nothing of them.
   const stored = await Bun.file(f.configFile).text();

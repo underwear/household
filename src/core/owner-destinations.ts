@@ -180,7 +180,7 @@ export function screenClassified(record: { resource: string; host: string; port:
     return { address: pick(record.addresses), addresses: [...record.addresses] };
   }
   const addresses = [...new Set((answers ?? []).map(canonicalAddress))];
-  if (addresses.length === 0) return { refused: `cannot resolve ${host}`, transient: true };
+  if (addresses.length === 0) return { refused: `cannot resolve ${host}` };
   const categories = addresses.map((address) => addressCategory(address, own));
   if (record.class === "public") {
     if (categories.some((category) => category !== "public")) return { refused: `${host} now resolves to an address outside the internet: save the ${saved(record.resource)} again to check it` };
