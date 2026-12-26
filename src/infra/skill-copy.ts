@@ -124,11 +124,19 @@ const pluginSkillRules = (name: string): SkillRules => ({ maxFiles: SKILL_MAX_FI
 
 /**
  * The folder at `path` (`./skills/household-notes`, checked by the manifest: inside, no `..`) of the plugin folder
- * `root`, each part of it a real folder: never through a link.
+ * `root`, each part of it a real folder: never through a link. Each part is named exactly as its parent's listing names
+ * it, case included: on a file system that ignores case, `./Skills/…` would read `skills/`, which the scan of the
+ * plugin's folder doesn't take for the skill's data (`dataFolders`).
  */
 function folderInside(root: string, path: string): string {
   let at = root;
   for (const part of path.replace(/^\.\//, "").split("/").map(entryName)) {
+    let names: string[];
+    try { names = readdirSync(at); } catch { throw new SkillRefused(".", "no such folder in the plugin"); }
+    if (!names.includes(part)) {
+      const other = names.find((name) => name.toLowerCase() === part.toLowerCase());
+      throw new SkillRefused(".", other === undefined ? "no such folder in the plugin" : `no such folder in the plugin: it is named ${other}, and case counts`);
+    }
     at = join(at, part);
     const stat = lstatSync(at, { throwIfNoEntry: false });
     if (!stat) throw new SkillRefused(".", "no such folder in the plugin");

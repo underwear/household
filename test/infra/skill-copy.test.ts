@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { GuestSkillsFolder, pluginSkillsProblem, readPluginSkill, readSkill, SkillRefused, type SkillRules } from "../../src/infra/skill-copy";
 import { SKILL_MAX_BYTES, SKILL_MAX_FILES } from "../../src/core/skill-rules";
@@ -97,6 +97,16 @@ describe("reading a plugin's skill", () => {
     rmSync(join(bare.dir, "assets"));
     expect(refused(() => readPluginSkill(bare.root, skill))).toBe(".: it has no SKILL.md");
     expect(refused(() => readPluginSkill(plugin().root, { name: "household-notes", path: "./skills/household-other" }))).toBe(".: no such folder in the plugin");
+  });
+
+  test("its folder named in another case is refused, also where the file system ignores case (the scan takes the exact name for data)", () => {
+    const { root } = plugin();
+    if (!existsSync(join(root, "SKILLS"))) return; // a file system that tells case apart: no such folder anyway
+    for (const [path, named] of [["./Skills/household-notes", "skills"], ["./skills/Household-Notes", "household-notes"], ["./SKILLS/HOUSEHOLD-NOTES", "skills"]]) {
+      expect([path, refused(() => readPluginSkill(root, { name: "household-notes", path: path! }))]).toEqual([path, `.: no such folder in the plugin: it is named ${named}, and case counts`]);
+    }
+    expect(pluginSkillsProblem(root, [{ name: "household-notes", path: "./Skills/household-notes" }])).toBe("its skill household-notes: no such folder in the plugin: it is named skills, and case counts");
+    expect(readPluginSkill(root, skill).files.map((file) => file.rel)).toEqual(["SKILL.md"]);
   });
 
   test("its text checked: a tag refused, its front matter naming it", () => {
