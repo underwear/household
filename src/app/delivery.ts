@@ -141,6 +141,11 @@ export class Delivery {
    */
   private readonly waiting = new Set<string>();
   /**
+   * Held bots kept as they are while their harness is not working (`setPets`' `runsOn`): their harness's run is over, so
+   * nothing asks it anything (their dialog watch, a screen dialog's read). Any other held bot is still followed.
+   */
+  private readonly keptAsIs = new Set<string>();
+  /**
    * Bots whose harness works again after it did not (kept, p6-design.md §2.10), each with when: their agent's hook
    * events were dropped meanwhile, so what their mailbox knows of it is stale. Nothing is typed to one until it is seen
    * with no dialog on screen (`dialogVisible`, unknown counting as one) and idle (`isIdle`; a harness that cannot say:
@@ -284,12 +289,13 @@ export class Delivery {
     for (const [name, box] of this.boxes) {
       if (wanted.has(name) || kept.has(name)) continue;
       // A paused workspace's (`frozen`): kept as it is, held, whatever its config lists now.
-      if (frozen(name)) { this.held.add(name); this.fences.set(name, PAUSED_FENCE); this.suspended.add(name); continue; }
+      if (frozen(name)) { this.held.add(name); this.fences.set(name, PAUSED_FENCE); this.suspended.add(name); this.keptAsIs.delete(name); continue; }
       box.close();
       this.boxes.delete(name);
       this.suspended.delete(name);
       this.held.delete(name);
       this.fences.delete(name);
+      this.keptAsIs.delete(name);
     }
     // A paused workspace's bot with no mailbox yet stays as it is too: what reaches it is still stored.
     for (const name of this.waiting) if ((!kept.has(name) && !frozen(name)) || this.boxes.has(name)) this.waiting.delete(name);
@@ -298,6 +304,7 @@ export class Delivery {
       this.fences.set(name, frozen(name) ? PAUSED_FENCE : each.fence ?? HELD_FENCE);
       // One kept as it is (`runsOn`): its VM is not stopped, so its session is not to be resumed after a restart either.
       if (!each.runsOn || frozen(name)) this.suspended.add(name);
+      if (each.runsOn && !frozen(name)) this.keptAsIs.add(name); else this.keptAsIs.delete(name);
       if (this.boxes.has(name)) continue;
       if (!each.agent) { this.waiting.add(name); continue; }
       this.waiting.delete(name);
@@ -309,6 +316,7 @@ export class Delivery {
       const { house, pet, agent } = placed;
       const home = effectivePetHome(placed, agent.home);
       this.waiting.delete(name);
+      this.keptAsIs.delete(name);
       const existing = this.boxes.get(name);
       if (existing) {
         existing.agent = agent;
@@ -521,6 +529,7 @@ export class Delivery {
   release(house: string, pet: string): void {
     const name = key(house, pet);
     if (!this.held.delete(name)) return;
+    this.keptAsIs.delete(name);
     if (!this.paused(name)) void this.flush(house, pet);
   }
 
@@ -922,6 +931,7 @@ export class Delivery {
     this.held.delete(name);
     this.fences.delete(name);
     this.waiting.delete(name);
+    this.keptAsIs.delete(name);
     this.probing.get(name)?.next?.();
     this.probing.delete(name);
   }
@@ -933,6 +943,7 @@ export class Delivery {
     this.held.clear();
     this.fences.clear();
     this.waiting.clear();
+    this.keptAsIs.clear();
     for (const state of this.probing.values()) state.next?.();
     this.probing.clear();
   }
@@ -1262,8 +1273,8 @@ export class Delivery {
     const open = () => this.boxes.get(key(house, pet)) === box && box.dialogState.open.includes(opened);
     box.screenAsked = opened;
     try {
-      // Held (it can't run, its harness not working): its screen is not read; it stays in the terminal.
-      if (this.held.has(key(house, pet))) return void this.report({ kind: "dialog", house, pet, dialog: "unknown" });
+      // Kept as it is (its harness's run over): its screen is not read; it stays in the terminal. Any other held bot's is.
+      if (this.keptAsIs.has(key(house, pet))) return void this.report({ kind: "dialog", house, pet, dialog: "unknown" });
       // A VM frozen for a backup shows nothing: its screen is read once it is resumed.
       if (!(await this.thawed(house, pet))) return void this.report({ kind: "dialog", house, pet, dialog: "unknown" });
       let read: ScreenDialog | undefined;
@@ -1398,9 +1409,9 @@ export class Delivery {
     // A main dialog can still be dismissed in the terminal: first observe it drawn, then gone.
     const only = box.dialogState.open.length === 1 ? box.dialogState.open[0] : undefined;
     if (box.asking.length && (!only || only.agent !== undefined)) return box.watch.schedule(() => void this.watchDialog(house, pet, box));
-    // Frozen for a backup, or held (it can't run, its harness not working): its screen is not asked now; looked at
-    // again later, never taken as dismissed.
-    if (this.backup.has(key(house, pet)) || this.held.has(key(house, pet))) return box.watch.schedule(() => void this.watchDialog(house, pet, box));
+    // Frozen for a backup, or kept as it is (its harness's run over): its screen is not asked now; looked at again
+    // later, never taken as dismissed. Any other held bot is followed to the end of its turn, its dialogs with it.
+    if (this.backup.has(key(house, pet)) || this.keptAsIs.has(key(house, pet))) return box.watch.schedule(() => void this.watchDialog(house, pet, box));
     // A harness that fails to say is unknown, never an error nothing handles.
     const visible = await box.agent.dialogVisible(this.execIn(house, pet)).catch(() => undefined);
     if (!this.current(house, pet, box, seen) || box.inbox.activity !== "dialog") return;

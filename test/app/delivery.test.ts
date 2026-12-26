@@ -3210,3 +3210,59 @@ test("back from being kept, an answer it cannot give (unknown) counts as a dialo
     delivery.stop();
   }
 });
+
+test("a bot under an ordinary hold (unavailable, a placement rolled back, a paused workspace) is still followed: its screen-only dialog is read and asked, and one closed in its terminal is seen closed; a kept one's harness is asked nothing", async () => {
+  for (const kept of [false, true]) {
+    let visible = true, reads = 0, looks = 0;
+    const drawn: ScreenDialog = { question: "Go on?", options: [{ key: "1", label: "1. Yes" }, { key: "2", label: "2. No" }] };
+    const s = setup({ visible: async () => { looks++; return visible; }, screenDialog: {
+      read: async () => { reads++; return visible ? drawn : undefined; },
+      choose: async () => "not-taken",
+    } });
+    try {
+      if (kept) s.delivery.setPets([], [{ house: "work", pet: "sibling", agent: s.pet.agent, fence: "kept", runsOn: true }]);
+      else await s.delivery.hold("work", "sibling");
+      await s.post({ kind: "dialog-opened", dialog: "unknown", summary: "on screen" });
+      if (!kept) {
+        await waitFor(() => reads >= 1);
+        await waitFor(() => s.asked.length === 1);
+        expect(s.asked[0]).toMatchObject({ kind: "questions", questions: [{ text: "Go on?" }] });
+        // Answered in its terminal: its watch sees it gone.
+        visible = false;
+        await waitFor(() => s.delivery.activity("work", "sibling") !== "dialog", 5000);
+      } else {
+        // The dialog watch's own timers (10 ms here, real ones) come round a few times.
+        await Bun.sleep(80);
+        expect({ reads, looks }).toEqual({ reads: 0, looks: 0 });
+        expect(s.delivery.activity("work", "sibling")).toBe("dialog");
+      }
+    } finally { s.delivery.stop(); }
+  }
+});
+
+test("kept mid-turn on a scheduled task only, then another falls due: its run is failed, not replayed; seen idle, its box is idle again and the next task goes", async () => {
+  let asked = 0;
+  const { delivery, pet, sent, post, store, updates, clock } = setup({ idle: async () => { asked++; return true; } });
+  try {
+    delivery.send("work", "sibling", { text: "morning task", origin: "cron" });
+    await waitFor(() => sent.length === 1);
+    await post({ kind: "prompt-accepted", text: sent[0]!.text, turn: "cron-1" });
+    expect(delivery.activity("work", "sibling")).toBe("busy");
+    // Its harness fails mid-task: kept; the task's end is lost. Another task falls due.
+    delivery.setPets([], [{ house: "work", pet: "sibling", agent: pet.agent, fence: "kept", runsOn: true }]);
+    delivery.send("work", "sibling", { text: "evening task", origin: "cron" });
+    delivery.probeFirst("work", "sibling");
+    // The run under way is failed at once, never run again; its owner is told (the turn lost).
+    expect(store.unfinished("work", "sibling").map((m) => `${m.text}:${m.status}`)).toEqual(["evening task:received"]);
+    expect(updates.filter((update) => update.kind === "turn-lost")).toEqual([expect.objectContaining({ why: "failed", turn: "cron-1" })]);
+    const before = asked;
+    delivery.setPets([pet]);
+    delivery.retry("work", "sibling");
+    // Seen idle with no dialog: the box idle again (only that lets a scheduled task through), and the next task goes.
+    await waitFor(() => { clock.tick(10); return sent.length === 2; }, 5000);
+    expect(asked).toBeGreaterThan(before);
+    expect(sent[1]!.text).toContain("evening task");
+  } finally {
+    delivery.stop();
+  }
+});
