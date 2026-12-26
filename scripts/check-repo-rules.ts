@@ -442,7 +442,8 @@ function imageHits(file: string, site: ImportSite, to: Target, images: readonly 
 
 /**
  * A Dockerfile's instructions as Docker reads them: physical lines joined where one ends with the escape character
- * (a backslash, or what a leading `# escape=` directive names), comment lines skipped (inside a continuation too); each with the
+ * (a backslash, or what a leading `# escape=` directive names), comment lines skipped (inside a continuation too), and
+ * blank lines inside a continuation skipped as BuildKit skips them; each with the
  * line it starts on (1-based).
  */
 export function dockerInstructions(src: string): { line: number; text: string }[] {
@@ -459,6 +460,8 @@ export function dockerInstructions(src: string): { line: number; text: string }[
   for (const [index, raw] of lines.entries()) {
     // A comment line (a parser directive included) is no instruction, and continues none.
     if (/^\s*#/.test(raw)) continue;
+    // A blank line inside a continuation is skipped, as BuildKit skips it; it ends nothing.
+    if (current && raw.trim() === "") continue;
     const continued = raw.trimEnd().endsWith(escape);
     const text = continued ? raw.trimEnd().slice(0, -escape.length) : raw;
     if (current) current.text += ` ${text}`;

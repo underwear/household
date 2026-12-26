@@ -93,6 +93,9 @@ test("both built-in harnesses, written as plugin declarations, pass the describe
     const { described, manifest } = asPlugin(agent);
     const declared = declaredKeyEnv();
     expect({ harness: agent.name, problem: describedHarnessProblem(described, manifest, new Set(sources.map((source) => source.id)), declared, known) }).toEqual({ harness: agent.name, problem: undefined });
+    // No value of their key env, placeholder or literal, holds an address.
+    const values = [...described.keys.flatMap((kind) => Object.values(kind.env)), ...(described.accepts ?? []).flatMap((use) => Object.values(use.env("org-1")))];
+    expect(values.filter((value) => value.includes("://"))).toEqual([]);
     // Their fixed literals are seen as such: Claude's scopes, Codex's login.
     const keys = harnessKeys(described, declared);
     const markers = new Map(sources.map((source) => [source.id, source.marker]));

@@ -395,8 +395,12 @@ with `house key signin <source> <name>`, each kind with its prefix and help.
 Threat note (T4, key env): the literal guards (no key-, token- or host-like literal) catch mistakes, not a plugin
 written to evade them: any value holding the word `household` counts as a placeholder and skips them. What holds
 regardless is that a key's value never reaches harness code (D4), that the gateway swaps a value only on the declared
-wire targets, and that no key-env name may say where requests go, placeholder or not, so key env can't point a bot
-elsewhere. Core's `matchKey` turns a key into its `KeyUse` from these; no harness code sees a
+wire targets, and that no key-env name may say where requests go, placeholder or not (nor any key-env value hold
+`://`), so key env can't point a bot elsewhere.
+
+For harness authors: a harness's label and its kinds' names are refused when a word in them reads as a host, so a
+product name with a dot ("Node.js", "Claude.ai") is refused there. Name it without the dot in a label or a kind, and
+put the dotted name in a kind's `help`, inside a code span (`` `Claude.ai` ``), where hosts are allowed. Core's `matchKey` turns a key into its `KeyUse` from these; no harness code sees a
 key's value, and model discovery (`listModels`) is told only the key's provider, kind and account. Other harness
 specifics are declared the same way rather than branched on in core: the environment variable prefixes it keeps for
 itself (`reservedEnv`, which no workspace secret may take), its own transport envelope around an accepted prompt

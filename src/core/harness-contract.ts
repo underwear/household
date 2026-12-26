@@ -60,7 +60,11 @@ const TOKEN_RUN = /[A-Za-z0-9_+/=-]{24,}/;
  * placeholder or a literal. A value merely holding `household` is a placeholder to these checks, so only the name can
  * keep a key's env from pointing its bot elsewhere.
  */
-const ENDPOINT_NAME = /(?:^|_)(?:BASE_URL|API_BASE|API_URL|ENDPOINT|URL|HOST|BASE)$/i;
+const ENDPOINT_NAME = /(?:^|_)(?:BASE_?URL|API_BASE|API_URL|ENDPOINT|URLS?|URI|HOSTS?|HOSTNAME|BASE|ADDR|ADDRESS|SERVER|ORIGIN|DOMAIN)$/i;
+/** An address (`scheme://`): no key-env value holds one, placeholder or literal. */
+const SCHEME = "://";
+/** An IP literal or `localhost` (with or without a port): where requests could go, which a fixed literal never names. */
+const LOCAL_OR_IP = /(?:^|[^0-9.])\d{1,3}(?:\.\d{1,3}){3}(?![0-9.])|\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*\]|\blocalhost\b/i;
 
 /**
  * What a key's env is checked against beyond its names' syntax (p6-design.md A.1): where its names may start, and what
@@ -96,12 +100,13 @@ export function keyEnvProblem(env: unknown, rules: KeyEnvRules, account?: string
     if (!name.startsWith(HOUSEHOLD_PREFIX) && !rules.prefixes.some((prefix) => name.startsWith(prefix))) return `its env names ${name}, which starts with none of its manifest's reservedEnv prefixes${rules.prefixes.length ? ` (${rules.prefixes.join(", ")})` : ""} nor ${HOUSEHOLD_PREFIX}: a workspace secret could take that name`;
     if (ENDPOINT_NAME.test(name)) return `its env names ${name}, which says where requests go: a key's env never does, placeholder or not`;
     if (typeof value !== "string" || value.length === 0 || value.length > 4096 || UNPRINTABLE.test(value)) return `its env's ${name} is not printable text of at most 4096 characters`;
+    if (value.includes(SCHEME)) return `its env's ${name} holds an address (://), which no key's env holds, placeholder or not`;
     if (isPlaceholder(value, account)) continue;
     // A fixed literal, then: it says which kind of key the placeholder beside it stands for.
     if (credentialOrEndpointName(name)) return `its env's ${name} reads as a key, a token or where requests go, so it holds a placeholder (the word household): a key's value never goes into a bot`;
     if (!LITERAL.test(value)) return `its env's ${name} is a fixed literal, so short printable ASCII (at most 256 characters)`;
     if (rules.kinds.some((kind) => fitsKeyShape(kind, value)) || rules.markers.some((prefix) => value.startsWith(prefix)) || TOKEN_RUN.test(value)) return `its env's ${name} looks like a key or a token, which a fixed literal may not`;
-    if (value.includes("://") || hostLike(value)) return `its env's ${name} names an address or a host, which a fixed literal may not`;
+    if (hostLike(value) || LOCAL_OR_IP.test(value)) return `its env's ${name} names an address or a host, which a fixed literal may not`;
     literals?.set(name, value);
   }
   if (!entries.some(([, value]) => typeof value === "string" && /household/i.test(value))) return "its env holds no placeholder (a value with the word household), so the key would go nowhere";
@@ -299,6 +304,7 @@ function accountEnvProblem(given: Record<string, unknown> | undefined, account: 
     if (!HARNESS_ENV_NAME.test(name)) return ": its env names a variable whose name is none";
     if (coreVariable(name)) return `: its env names ${name}, which Household sets itself (or which steers its bots' traffic)`;
     if (typeof value !== "string" || value.length === 0 || value.length > 4096 || UNPRINTABLE.test(value)) return `: its env's ${name} is not printable text of at most 4096 characters`;
+    if (value.includes(SCHEME)) return `: its env's ${name} holds an address (://), which no key's env holds, placeholder or not`;
   }
   // Only the variables its check saw (the probe's): an account can't bring a proxy, core's own names or another's.
   if (entries.some(([name]) => !names.has(name))) return " set a variable its declaration does not have";

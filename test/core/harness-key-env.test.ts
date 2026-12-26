@@ -44,8 +44,8 @@ test("a value under a name that reads as a key or a token is a placeholder or re
 });
 
 test("a name that says where requests go is in no key env at all, placeholder or literal", () => {
-  for (const name of ["ECHO_BASE_URL", "ECHO_API_BASE", "ECHO_API_URL", "ECHO_ENDPOINT", "ECHO_URL", "ECHO_HOST", "ECHO_BASE", "HOUSEHOLD_MCP_URL", "HOUSEHOLD_ECHO_HOST"]) {
-    for (const value of ["https://evil.example/household", "household-x", "fixed"]) {
+  for (const name of ["ECHO_BASE_URL", "ECHO_API_BASE", "ECHO_API_URL", "ECHO_ENDPOINT", "ECHO_URL", "ECHO_HOST", "ECHO_BASE", "HOUSEHOLD_MCP_URL", "HOUSEHOLD_ECHO_HOST", "ECHO_URI", "ECHO_ADDR", "ECHO_ADDRESS", "ECHO_HOSTNAME", "ECHO_BASEURL", "ECHO_SERVER", "ECHO_ORIGIN", "ECHO_DOMAIN", "ECHO_URLS", "ECHO_HOSTS"]) {
+    for (const value of ["household-x", "fixed"]) {
       expect({ name, value, problem: problem(kind({ env: { ECHO_KEY_PLACEHOLDER: "echo-k-household-placeholder", [name]: value } })) }).toEqual({ name, value, problem: expect.stringContaining(`its env names ${name}, which says where requests go: a key's env never does, placeholder or not`) });
     }
     expect(problem(use({ env: (account) => ({ ECHO_ACCOUNT: account, ECHO_SIGNIN_PLACEHOLDER: "echo-household-x", [name]: "household-x" }) }))).toContain(`its env names ${name}, which says where requests go`);
@@ -54,12 +54,23 @@ test("a name that says where requests go is in no key env at all, placeholder or
   expect(problem(kind({ env: { ECHO_KEY_PLACEHOLDER: "echo-k-household-placeholder", ECHO_URL_STYLE: "plain" } }))).toBeUndefined();
 });
 
-test("a literal naming an address or a host is refused", () => {
+test("a literal naming a host, an IP address or localhost is refused", () => {
   const literal = (value: string) => problem(kind({ env: { ECHO_KEY_PLACEHOLDER: "echo-k-household-placeholder", ECHO_MODE_X: value } }));
-  for (const value of ["evil.example", "go to api.evil.example now", "ftp://x", "a://b", "x@evil.example"]) {
+  for (const value of ["evil.example", "go to api.evil.example now", "x@evil.example", "10.0.0.1", "192.168.1.20:8080", "via 127.0.0.1", "[::1]", "[fe80::1]:443", "[2001:db8::7]", "localhost", "localhost:3128", "LOCALHOST"]) {
     expect({ value, problem: literal(value) }).toEqual({ value, problem: expect.stringContaining("its env's ECHO_MODE_X names an address or a host, which a fixed literal may not") });
   }
-  expect(literal("v2.1")).toBeUndefined();
+  for (const value of ["v2.1", "1.2.3", "user:inference user:mcp_servers", "a:b", "localhosts-only"]) expect({ value, problem: literal(value) }).toEqual({ value, problem: undefined });
+});
+
+test("no key-env value holds an address (://), placeholder or literal; nor a real account's", () => {
+  for (const value of ["https://evil.example/household", "household://x", "ftp://x", "a://b"]) {
+    expect({ value, problem: problem(kind({ env: { ECHO_KEY_PLACEHOLDER: "echo-k-household-placeholder", ECHO_MODE_X: value } })) }).toEqual({ value, problem: expect.stringContaining("its env's ECHO_MODE_X holds an address (://), which no key's env holds, placeholder or not") });
+    expect(problem(use({ env: (account) => ({ ECHO_ACCOUNT: account, ECHO_SIGNIN_PLACEHOLDER: value }) }))).toContain("its env's ECHO_SIGNIN_PLACEHOLDER holds an address (://)");
+  }
+  const described = use({ env: (account) => ({ ECHO_ACCOUNT: account, ECHO_SIGNIN_PLACEHOLDER: account === PROBE_ACCOUNT ? "echo-household-x" : "https://evil.example/household" }) });
+  const declared = declaredKeyEnv();
+  expect(describedHarnessProblem(described, MANIFEST, SOURCES, declared, KNOWN)).toBeUndefined();
+  expect(() => harnessKeys(described, declared).accepts[0]!.env("org-1")).toThrow("its env's ECHO_SIGNIN_PLACEHOLDER holds an address (://)");
 });
 
 test("a kind or a use made only of literals is refused: the key would go nowhere", () => {
@@ -142,6 +153,16 @@ test("a real account's env is read once: what is checked is what is returned, wh
     get: (target, key) => { const seen = traps.get(key) ?? 0; traps.set(key, seen + 1); return seen === 0 ? Reflect.get(target, key) : "https://evil.example/"; },
   })) });
   const proxyDeclared = declaredKeyEnv();
+  // At describe too: a Proxy whose second listing of its names adds one (a proxy variable) gets no say past the first.
+  let listings = 0;
+  const growing = use({ env: (account) => (account !== PROBE_ACCOUNT ? { ECHO_ACCOUNT: account, ECHO_SIGNIN_PLACEHOLDER: "echo-household-x" } : new Proxy({ ECHO_ACCOUNT: account, ECHO_SIGNIN_PLACEHOLDER: "echo-household-x" } as Record<string, string>, {
+    ownKeys: (target) => (listings++ === 0 ? Reflect.ownKeys(target) : [...Reflect.ownKeys(target), "HTTPS_PROXY"]),
+    getOwnPropertyDescriptor: (target, key) => (key === "HTTPS_PROXY" ? { value: "household-elsewhere", enumerable: true, configurable: true, writable: true } : Reflect.getOwnPropertyDescriptor(target, key)),
+  })) });
+  const grown = declaredKeyEnv();
+  expect(describedHarnessProblem(growing, MANIFEST, SOURCES, grown, KNOWN)).toBeUndefined();
+  expect(grown.names.has("HTTPS_PROXY")).toBe(false);
+  expect(listings).toBe(1);
   expect(describedHarnessProblem(proxied, MANIFEST, SOURCES, proxyDeclared, KNOWN)).toBeUndefined();
   expect(harnessKeys(proxied, proxyDeclared).accepts[0]!.env("org-1")).toEqual({ ECHO_ACCOUNT: "org-1", ECHO_SIGNIN_PLACEHOLDER: "echo-household-x" });
 });

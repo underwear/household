@@ -760,6 +760,9 @@ describe("plugin-image", () => {
     // A FROM continued over lines, and a comment line inside a continuation, are read as Docker reads them.
     expect(froms(lines(`ARG BASE_IMAGE=debian@sha256:${digest}`, "FROM \\", "# the base", "  ${BASE_IMAGE} AS build"))).toEqual([]);
     expect(froms(lines("FROM \\", "  debian:latest"))).toEqual(["1 FROM without a digest"]);
+    // A blank or whitespace-only line inside a continuation is skipped, as BuildKit skips it: it ends nothing.
+    expect(froms(lines(`ARG BASE_IMAGE=debian@sha256:${digest}`, "ARG \\", "", "   ", "  BASE_IMAGE=debian:latest", "FROM ${BASE_IMAGE}"))).toEqual(["6 FROM without a digest"]);
+    expect(froms(lines(`ARG BASE_IMAGE=debian@sha256:${digest}`, "FROM \\", "  ", "  debian:latest"))).toEqual(["2 FROM without a digest"]);
     // Every name of a multi-name ARG counts.
     expect(froms(lines(`ARG BASE_IMAGE=debian@sha256:${digest}`, "ARG X=1 BASE_IMAGE=debian:latest", "FROM ${BASE_IMAGE}"))).toEqual(["3 FROM without a digest"]);
     expect(pinnedArgs(lines(`ARG X=1 BASE_IMAGE=debian@sha256:${digest}`, "FROM ${BASE_IMAGE}"))).toEqual(new Set(["BASE_IMAGE"]));
