@@ -626,7 +626,7 @@ test("a fixed literal that looks like a key of any installed harness is refused 
   const builtin = await harnessHost({ describe: (described) => ({ ...described, keys: [{ ...described.keys[0]!, env: { ECHO_KEY_PLACEHOLDER: "echo-k-household-placeholder", ECHO_MODE_X: "sk-ant-oat01-abc" } }] }) });
   expect(builtin.host.list().find((each) => each.id === "echo")).toMatchObject({ state: "failed", reason: expect.stringContaining("its env's ECHO_MODE_X looks like a key or a token") });
   // A second harness plugin whose literal has the shape of Echo's key kind (echo-k-, at least 12).
-  const twoManifest = { ...ECHO_MANIFEST, name: "household-plugin-echo-two", household: { ...ECHO_MANIFEST.household, id: "echo-two", label: "Echo two", provides: { harnesses: [{ ...ECHO_MANIFEST.household.provides.harnesses[0]!, name: "echo-two-harness", providers: ["echo"], reservedEnv: ["ECHOTWO_"] }] } } };
+  const twoManifest = { ...ECHO_MANIFEST, name: "household-plugin-echo-two", household: { ...ECHO_MANIFEST.household, id: "echo-two", label: "Echo two", provides: { harnesses: [{ ...ECHO_MANIFEST.household.provides.harnesses[0]!, name: "echo-two-harness", providers: ["echo"], reservedEnv: ["ECHOTWO_"], files: {} }] } } };
   const two = echoBundled({ describe: (described) => ({ ...described, name: "echo-two-harness", accepts: [], setup: undefined, keys: [{ ...described.keys[0]!, match: { prefix: "echo-two-" }, env: { ECHOTWO_PLACEHOLDER: "household-two", ECHOTWO_MODE: "echo-k-0123456789" } }] }), driver: (driver) => ({ ...driver, name: "echo-two-harness" }) }, twoManifest);
   const { host } = await harnessHost({}, { bundled: [echoBundled(), two] });
   expect(host.list().find((each) => each.id === "echo")!.state).toBe("active");

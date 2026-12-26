@@ -1331,6 +1331,7 @@ export async function startDaemon(deps: DaemonDeps) {
     // The sign-ins a plugin harness may run on: core's sources, each with its keys' marker.
     harnessSources: () => new Map(knownCredentialSources().map((source) => [source.id, source])),
     // Core's harnesses' key shapes: a plugin harness's fixed key-env literals look like none of them.
+    coreLayouts: () => harnessLayouts(deps.agents, []),
     coreKeyShapes: () => [...deps.agents.values()].flatMap((agent) => agent.keys.map((kind) => kind.match)),
     // What Household keeps of a connector kind, as the plugins start: its waiting changes and its accounts' list (D15).
     keptConnectorKinds: () => keptConnectorKinds(records.approvals.providers?.() ?? [], records.keysWithPrefix("house.connectors.")),
@@ -1418,7 +1419,8 @@ export async function startDaemon(deps: DaemonDeps) {
   harnessRegistry.attach({ adapters: () => plugins.harnessAdapters(), installed: () => plugins.installedHarnesses() });
   // Skill and instruction links for every installed harness, on or off (their manifests' files): a bot's launch never
   // changes because another harness's plugin was turned off or on.
-  pets.useLayouts(() => harnessLayouts(agents));
+  const bundledLayouts = bundledHarnesses(bundledHere);
+  pets.useLayouts(() => harnessLayouts(agents, bundledLayouts));
   // Adding a local plugin (from the CLI only): never from a folder a bot can write, bots' homes or Household's own.
   const pluginInstalls = new PluginInstalls({
     stateDir: paths.stateDir, host: plugins, records: deps.plugins?.records ?? NO_PLUGIN_RECORDS,

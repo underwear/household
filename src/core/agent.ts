@@ -4,6 +4,7 @@ import type { DialogAnswer, DialogQuestion } from "./dialog";
 import type { Provider } from "./keys";
 import type { Endpoint } from "./network-policy";
 import type { ProviderSetup } from "./onboarding";
+import type { HarnessFiles } from "./plugin-manifest";
 
 /** Runs a command inside the pet's container. A command that hangs counts as failed (`ok: false`). */
 /**
@@ -604,3 +605,9 @@ export function withEnvNames<A extends Omit<AgentAdapter, "envNames">>(agent: A)
   }
   return { ...agent, envNames: [...names] };
 }
+
+/** Where a harness keeps its files in the guest: what skill and instruction links are made and retired for. */
+export type HarnessLayout = Pick<HarnessFacts, "name" | "skillsDirectory" | "workspaceSkillsDirectory" | "workspaceInstructionsFile" | "formerInstructionsFiles">;
+
+/** Harness `name`'s layout from its manifest's `files`. */
+export const layoutOfFiles = (name: string, files: HarnessFiles): HarnessLayout => ({ name, ...(files.skills === undefined ? {} : { skillsDirectory: files.skills }), ...(files.workspaceSkills === undefined ? {} : { workspaceSkillsDirectory: files.workspaceSkills }), ...(files.instructions === undefined ? {} : { workspaceInstructionsFile: files.instructions }), ...(files.formerInstructions === undefined ? {} : { formerInstructionsFiles: files.formerInstructions }) });

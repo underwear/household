@@ -7,7 +7,7 @@ import { codexAppServer } from "../agent-adapters/codex-app-server";
 import { codexSubscription } from "../agent-adapters/codex-app-server/credential-source";
 import { claudeCodeTmux } from "../agent-adapters/claude-code-tmux";
 import { claudeSignin } from "../agent-adapters/claude-code-tmux/credential-source";
-import { DEFAULT_HARNESS, keyUse, placedKeyUse, sourceUseOf, type AgentAdapter, type ExpectedMiss, type HarnessFacts, type KeyUse, type SubscriptionMarker } from "../core/agent";
+import { DEFAULT_HARNESS, keyUse, layoutOfFiles, type HarnessLayout, placedKeyUse, sourceUseOf, type AgentAdapter, type ExpectedMiss, type HarnessFacts, type KeyUse, type SubscriptionMarker } from "../core/agent";
 import { namesSource, type CredentialSource } from "../core/credential-source";
 import type { PetEnvironment } from "../core/environment";
 import { HouseholdError } from "../core/errors";
@@ -77,23 +77,29 @@ export const offHarness = (agents: HarnessMap, name: string): InstalledHarness |
 /** The providers some harness takes, installed on or off: a key of any other is said to be of none. */
 export const takenProviders = (agents: HarnessMap): string[] => [...new Set([...[...agents.values()].flatMap((agent) => agent.providers), ...(agents.installed?.() ?? []).flatMap((each) => each.providers)])];
 
-/** Where a harness keeps its files in the guest: what skill and instruction links are made and retired for. */
-export type HarnessLayout = Pick<HarnessFacts, "name" | "skillsDirectory" | "workspaceSkillsDirectory" | "workspaceInstructionsFile" | "formerInstructionsFiles">;
+export { layoutOfFiles, type HarnessLayout } from "../core/agent";
+
+
+const byName = (layouts: Iterable<HarnessLayout>) => [...layouts].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
 /**
- * Every installed harness's layout, on or off (p6-design.md A.2.6): the harnesses of `agents` (core's, and the plugins'
- * on), and each installed one's from its manifest (`files`), each once, sorted by name. A bot's launch depends on them
- * (its skill links), so turning a harness's plugin off or on changes no other bot's launch.
+ * The layouts every bot's skill and instruction links are made for (p6-design.md A.2.6): core's adapters (the harnesses
+ * of `agents` no installed plugin provides) and every bundled plugin's harness from its manifest (`bundled`), on or off,
+ * each once, sorted by name. Never a local plugin's: its files (an override's equal the bundled one's) apply only to its
+ * own bots (`withOwnLayout`). So turning a harness's plugin off or on, or adding, removing or failing a local one,
+ * changes no other bot's launch.
  */
-export function harnessLayouts(agents: HarnessMap): HarnessLayout[] {
+export function harnessLayouts(agents: HarnessMap, bundled: readonly Pick<InstalledHarness, "name" | "files">[] = bundledHarnesses()): HarnessLayout[] {
   const out = new Map<string, HarnessLayout>();
-  for (const each of agents.installed?.() ?? []) {
-    const { files } = each;
-    out.set(each.name, { name: each.name, ...(files.skills === undefined ? {} : { skillsDirectory: files.skills }), ...(files.workspaceSkills === undefined ? {} : { workspaceSkillsDirectory: files.workspaceSkills }), ...(files.instructions === undefined ? {} : { workspaceInstructionsFile: files.instructions }), ...(files.formerInstructions === undefined ? {} : { formerInstructionsFiles: files.formerInstructions }) });
-  }
-  for (const agent of agents.values()) if (!out.has(agent.name)) out.set(agent.name, agent);
-  return [...out.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  for (const each of bundled) out.set(each.name, layoutOfFiles(each.name, each.files));
+  const plugins = new Set((agents.installed?.() ?? []).map((each) => each.name));
+  for (const agent of agents.values()) if (!plugins.has(agent.name) && !out.has(agent.name)) out.set(agent.name, agent);
+  return byName(out.values());
 }
+
+/** `layouts` with a bot's own harness's (`agent`), when it is none of them: its own folders are linked for it alone. */
+export const withOwnLayout = (layouts: readonly HarnessLayout[], agent: HarnessLayout): HarnessLayout[] =>
+  layouts.some((each) => each.name === agent.name) ? [...layouts] : byName([...layouts, agent]);
 
 /** The agent of a pet whose config does not name one. */
 export const DEFAULT_AGENT = DEFAULT_HARNESS;

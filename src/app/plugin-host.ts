@@ -47,7 +47,7 @@ import type { BotDataHook } from "./bot-data";
 import type { BotReservations } from "./bot-reservations";
 import { pluginNet, type OutboundIO, type OutboundLedger } from "./plugin-net";
 import { pinnedDialer } from "../infra/outbound";
-import type { AgentAdapter, KeyKindSpec, SubscriptionMarker } from "../core/agent";
+import { layoutOfFiles, type AgentAdapter, type HarnessLayout, type KeyKindSpec, type SubscriptionMarker } from "../core/agent";
 import { declaredKeyEnv, describedHarnessProblem, type DeclaredKeyEnv } from "../core/harness-contract";
 import type { HarnessDriver } from "../core/plugin";
 import type { InstalledHarness } from "./agents";
@@ -567,6 +567,8 @@ export interface PluginHostDeps {
    * like none of them, nor like another plugin's (p6-design.md A.1).
    */
   coreKeyShapes?(): readonly KeyKindSpec["match"][];
+  /** Core's harnesses' layouts (where each keeps its files in the guest): no plugin harness's skills folder may overlap one. */
+  coreLayouts?(): readonly HarnessLayout[];
   /** How long a harness driver's call may go on with none of its commands running (`DRIVER_BOUNDS` by default; tests shorten it). */
   harnessBounds?: Partial<DriverBounds>;
   /**
@@ -1320,6 +1322,30 @@ export class PluginHost {
     return owners.size === 1 ? [...owners][0] : undefined;
   }
 
+  /**
+   * Why a harness of `manifest` may not keep its skills where it says (`files.skills`, `files.workspaceSkills`): a path
+   * equal to, inside or holding a path of another installed harness (core's, or another plugin's, on or off), or that
+   * harness's own folder in the home or the working directory (the first part of its skills path). Guest skills setup
+   * moves aside what is at a skills path: it may never be another harness's. Undefined when none overlaps.
+   */
+  private layoutClash(manifest: PluginManifest, others: Iterable<PluginManifest>): string | undefined {
+    const theirs: HarnessLayout[] = [...(this.deps.coreLayouts?.() ?? [])];
+    for (const other of others) if (other.id !== manifest.id) for (const harness of other.provides.harnesses ?? []) theirs.push(layoutOfFiles(harness.name, harness.files));
+    const overlaps = (a: string, b: string) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+    const top = (path: string | undefined) => (path === undefined ? [] : [path, path.split("/")[0]!]);
+    for (const harness of manifest.provides.harnesses ?? []) {
+      const others = theirs.filter((each) => each.name !== harness.name);
+      const home = (each: HarnessLayout) => [...top(each.skillsDirectory)];
+      const work = (each: HarnessLayout) => [...top(each.workspaceSkillsDirectory), ...(each.workspaceInstructionsFile ? [each.workspaceInstructionsFile] : [])];
+      for (const [key, path, paths] of [["skills", harness.files.skills, home], ["workspaceSkills", harness.files.workspaceSkills, work]] as const) {
+        if (path === undefined) continue;
+        const hit = others.find((each) => paths(each).some((their) => overlaps(path, their)));
+        if (hit) return `its harness ${harness.name} keeps its ${key === "skills" ? "user skills" : "project skills"} at ${path}, which overlaps where harness ${hit.name} keeps its files (provides.harnesses[].files.${key})`;
+      }
+    }
+    return undefined;
+  }
+
   /** Why `manifest` may not provide its harnesses (p6-design.md §2.1): reserved names, core's, kept ones; or undefined. */
   private harnessClash(manifest: PluginManifest): string | undefined {
     const own = PluginHost.names(manifest).harnesses;
@@ -1416,6 +1442,8 @@ export class PluginHost {
     }
     const harness = this.harnessClash(manifest);
     if (harness) return harness;
+    const layout = this.layoutClash(manifest, others);
+    if (layout) return layout;
     for (const other of others) {
       if (other.id === manifest.id) continue;
       const theirs = PluginHost.names(other);

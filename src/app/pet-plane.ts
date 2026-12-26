@@ -8,7 +8,7 @@ import type { FolderSize } from "../infra/host-storage";
 import type { PetInstructions } from "../infra/pet-instructions";
 import type { EventLog } from "../infra/event-log";
 import { HouseSkills, GUEST_SKILLS, BUILTIN_SKILLS, GUEST_BUILTIN_SKILLS, PERSONAL_SKILLS } from "../infra/house-skills";
-import { harnessLayouts, knownAgents, type HarnessLayout } from "./agents";
+import { harnessLayouts, knownAgents, withOwnLayout, type HarnessLayout } from "./agents";
 import { harnessImageName, type UtilityImage } from "./harness-images";
 import { createHash, randomBytes } from "node:crypto";
 import type { AgentAdapter, Exec } from "../core/agent";
@@ -323,7 +323,7 @@ export class PetPlane {
   readonly progress = new LifecycleProgress();
   /** Each agent's image, prepared once: two VMs booting at once wait for the same download, never start two. */
   private readonly images = new Map<string, ImageEntry>();
-  /** Every installed harness's layout, on or off, sorted by name (`harnessLayouts`): core's alone until the daemon says. */
+  /** Core's and every bundled harness's layout, on or off, sorted by name (`harnessLayouts`): from the registry the daemon gives. */
   private layouts: () => readonly HarnessLayout[] = () => harnessLayouts(knownAgents());
   private waiting = true;
   private resident: ContainerInfo[] = [];
@@ -451,8 +451,8 @@ export class PetPlane {
   lifecycleEpoch(name: string): number | undefined { return this.settled(name); }
 
   /**
-   * Where every installed harness keeps its files, on or off (the daemon's registry: core's and every installed plugin's
-   * manifest): the skill links a launch makes and the instruction links a bot retires.
+   * Where core's and every bundled harness keep their files, on or off (`harnessLayouts`): the skill links a launch makes
+   * and the instruction links a bot retires, a bot's own harness's added for it alone (`withOwnLayout`).
    */
   useLayouts(layouts: () => readonly HarnessLayout[]): void { this.layouts = layouts; }
 
@@ -914,7 +914,7 @@ export class PetPlane {
     const target = petInstructionsPath(placed.agent);
     if (roleOf(placed) !== "bot" || !this.instructions || !target) return;
     const overrides = (placed.agent.instructionOverrides ?? []).map(file => `${PET_WORKSPACE}/${file}`);
-    const others = this.layouts().flatMap(agent => [...(agent.formerInstructionsFiles ?? []), petInstructionsPath(agent)].filter(path => path !== undefined));
+    const others = withOwnLayout(this.layouts(), placed.agent).flatMap(agent => [...(agent.formerInstructionsFiles ?? []), petInstructionsPath(agent)].filter(path => path !== undefined));
     try {
       const { retired = [] } = await this.instructions.read(placementHome(placed.house, placed.pet), target, overrides, [...new Set(others)]);
       if (retired.length) {
@@ -1242,7 +1242,7 @@ export class PetPlane {
       ...AGENT_TOOL_ENV,
       ...harnessEnv,
       ...keyUse.env,
-      ...(skillsPath ? skillLinks(agent.skillsDirectory!, roleOf(placed) === "bot", this.layouts()) : {}),
+      ...(skillsPath ? skillLinks(agent.skillsDirectory!, roleOf(placed) === "bot", withOwnLayout(this.layouts(), agent)) : {}),
       HTTPS_PROXY: proxy,
       https_proxy: proxy,
       NO_PROXY: host,
@@ -1350,8 +1350,8 @@ function withLineage(spec: ContainerSpec, current: ContainerInfo | undefined, pl
 const mountedVolumes = (mounts: Mount[]) => mounts.filter(mount => mount.target.startsWith(`${VOLUMES_ROOT}/`)).map(mount => `${mount.target.slice(VOLUMES_ROOT.length + 1)}:${"readOnly" in mount && mount.readOnly ? "ro" : "rw"}`).join(",");
 
 /**
- * What the guest skills setup (infra/guest-skills.ts) links, for every installed harness (`layouts`, on or off, sorted by
- * name: `harnessLayouts`), not only the pet's own: a pet that changes agent finds its skills where the new one looks,
+ * What the guest skills setup (infra/guest-skills.ts) links, for core's and every bundled harness (`layouts`, on or off,
+ * sorted by name: `harnessLayouts`, with the bot's own: `withOwnLayout`), not only the pet's own: a pet that changes agent finds its skills where the new one looks,
  * and turning a harness off changes no other bot's launch. A sideworker's directory is a project, not its own: no
  * personal skills are linked there.
  */
