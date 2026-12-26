@@ -6,6 +6,7 @@ import { keySecret } from "./gateway";
 import { petKeys } from "./keys";
 import type { House } from "../core/household";
 import type { Keeper } from "../core/credential-source";
+import type { SourcedSecrets } from "./source-values";
 
 /** A credential source's keeper (`LiveCredentialSource.refresh`): given its keys bots run on, it publishes their tokens. */
 export type { Keeper, KeeperOptions } from "../core/credential-source";
@@ -54,7 +55,7 @@ export class SubscriptionKeys {
    * the bots it found ready are made of (`credentials`), so the two never disagree. A keeper that fails leaves its keys
    * without a token (their bots unready), never the others'.
    */
-  async prepare(placed: readonly PlacedPet[], keys: AgentKey[], houses: readonly Pick<House, "name" | "secrets">[] = []) {
+  async prepare(placed: readonly PlacedPet[], keys: AgentKey[], houses: readonly Pick<House, "name" | "secrets">[] = [], sourced?: SourcedSecrets) {
     // Each key a bot runs on that names a sign-in, by the harness that accepts the source whose marker it is (the bot's own).
     const byHarness = new Map<string, AgentKey[]>();
     for (const key of keys) {
@@ -102,8 +103,8 @@ export class SubscriptionKeys {
     const snapshot: ReadonlyMap<string, string> = new Map(tokens);
     return {
       tokens: snapshot,
-      /** The gateway's credentials for the bots found ready, from the snapshot. */
-      credentials: (ready: PlacedPet[]) => petKeys(ready, keys, snapshot, houses),
+      /** The gateway's credentials for the bots found ready, from the snapshot (and the secrets' sources' values staged now). */
+      credentials: (ready: PlacedPet[]) => petKeys(ready, keys, snapshot, houses, sourced),
       commit: () => {
         this.current?.stop();
         this.current = next;
