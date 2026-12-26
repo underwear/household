@@ -11,7 +11,9 @@ import { PluginHost, PortBook, type LegacyGrant } from "../../src/app/plugin-hos
 import { pluginOwnerApi } from "../../src/app/plugin-routes";
 import { loadLocalPlugin } from "../../src/app/plugin-loader";
 import { endedWords } from "../../src/app/owner-requests";
-import type { BundledPlugin } from "../../src/app/plugins";
+import { bundledPlugins, LEGACY_GRANTS, type BundledPlugin } from "../../src/app/plugins";
+import { KEPT_SWITCHES } from "../../src/core/house-features";
+import { PREVIEW_PROMPT } from "../../src/plugins/preview/prompt";
 import { Previews } from "../../src/app/previews";
 import { Revocations } from "../../src/app/revocations";
 import { VolumeRequests } from "../../src/app/volumes";
@@ -453,5 +455,27 @@ describe("the folder kind", () => {
     await expect(call).rejects.toThrow("plugin Folders is turned off");
     await disabling;
     expect(cards).toEqual([]);
+  });
+});
+
+describe("the bundled plugin preview, under Household's registry", () => {
+  test("its tools have no switch gate (m1); its section follows the workspace's preview switch, for a bot and its sideworkers; it brings the switch, a bot's only", async () => {
+    const shipped = bundledPlugins().filter((each) => (each.manifest as { household: { id: string } }).household.id === "preview");
+    const { host, world, cards } = setup(shipped, { legacy: LEGACY_GRANTS });
+    await start(host, on("preview"));
+    expect(host.list().find((each) => each.id === "preview")).toMatchObject({ state: "active" });
+    const provider = host.toolProviders().find((each) => each.id === "plugin:preview")!;
+    expect(provider.feature).toBeUndefined();
+    expect(provider.tools().map((tool) => tool.name)).toEqual(["preview_open", "preview_list", "preview_close"]);
+    expect(host.promptSections({ features: { preview: true } })).toEqual([{ ...PREVIEW_PROMPT }]);
+    expect(host.promptSections({ features: { preview: false } })).toEqual([]);
+    expect(host.promptSections({})).toEqual([]); // its legacy default: off
+    expect(host.switches()).toEqual([{ name: "preview", label: "HTTP previews", description: KEPT_SWITCHES.preview.description, default: false, plugin: "preview", botsOnly: true }]);
+    // A call through it reaches core's kind for the caller Household handed it.
+    const answer = JSON.parse(await toolOf(host, "preview_open").call(world.relayed("sw-one"), PREVIEW));
+    expect(answer).toMatchObject({ pet: "sw-one", status: "pending" });
+    await tick();
+    expect(cards).toHaveLength(1);
+    await expect(toolOf(host, "preview_close").call(world.relayed("sw-one"), {})).rejects.toThrow("id is required");
   });
 });

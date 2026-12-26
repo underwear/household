@@ -4,11 +4,23 @@ import { roleOf } from "./agent-profile";
 /** House-owned capabilities. Skills stay discoverable even when their capability is disabled. */
 export const HOUSE_FEATURES = {
   scouts: { label: "Scouts", description: "Bots can call specialists with their own access. You review everything that passes between them.", default: false },
-  preview: { label: "HTTP previews", description: "A bot can show you a web app from its VM by a link, for 15 minutes, once you approve it. Off closes open links.", default: false },
   sideworkers: { label: "Sideworkers", description: "A bot can start sideworkers: harnesses in VMs of their own. Off pauses the running ones.", default: true },
   inboxes: { label: "Inboxes", description: "Household watches mail, feeds, alerts and other sources, and brings new events to the bots you subscribe. Off stops checking; settings and undelivered events wait.", default: false },
 } as const;
 export type HouseFeature = keyof typeof HOUSE_FEATURES;
+/**
+ * The switches a plugin brings that core still reads itself (p5-design.md §3.2, n3, m1), each as household.yaml has
+ * always had it, with its words and its legacy default: `preview`, which the plugin `preview` registers (its
+ * `describe`) and only core's preview kind reads (`previewSwitch`). While its plugin is off the features registry keeps
+ * it listed and writable, said so (`RegisteredFeature.off`), and core goes on reading it: the owner's decision holds
+ * whether the plugin is on or not.
+ */
+export const KEPT_SWITCHES = {
+  preview: { label: "HTTP previews", description: "A bot can show you a web app from its VM by a link, for 15 minutes, once you approve it. Off closes open links.", default: false },
+} as const;
+export type KeptSwitch = keyof typeof KEPT_SWITCHES;
+/** Whether `name` is a switch core keeps reading though a plugin brings it (`KEPT_SWITCHES`). */
+export const isKeptSwitch = (name: string): name is KeptSwitch => Object.hasOwn(KEPT_SWITCHES, name);
 export type HouseFeatures = { -readonly [K in HouseFeature]: boolean };
 /**
  * A workspace's `features` as household.yaml has them: a switch (true or false) by name. The names `HOUSE_FEATURES`
@@ -34,7 +46,9 @@ export const inboxesSwitch = (house: { features?: FeatureSwitches }): boolean =>
  * is on or not. A fixed reader with its legacy default (off).
  */
 export const previewSwitch = (house: { features?: FeatureSwitches }): boolean =>
-  (house.features && Object.hasOwn(house.features, "preview") ? house.features.preview : undefined) ?? false;
+  (house.features && Object.hasOwn(house.features, "preview") ? house.features.preview : undefined) ?? KEPT_SWITCHES.preview.default;
+/** The switches core keeps reading itself (`KEPT_SWITCHES`), as the workspace sets them, else their legacy defaults. */
+export const keptSwitches = (house: { features?: FeatureSwitches }): Record<KeptSwitch, boolean> => ({ preview: previewSwitch(house) });
 /** The workspace's features this build has: each as its config sets it, else its registered default. */
 export const houseFeatures = (house: { features?: FeatureSwitches }): HouseFeatures =>
   Object.fromEntries(FEATURE_NAMES.map((name) => [name, (house.features && Object.hasOwn(house.features, name) ? house.features[name] : undefined) ?? HOUSE_FEATURES[name].default])) as HouseFeatures;
@@ -50,7 +64,10 @@ export const unknownFeatures = (house: { features?: FeatureSwitches }, known: (n
 export const previewSettings = (house: { preview?: PreviewSettings }): PreviewSettings => ({ ...DEFAULT_PREVIEW_SETTINGS, ...house.preview });
 /** The features a save may set: `names`, each a switch; any other name is refused. */
 const switchesSchema = (names: readonly string[]) => z.strictObject(Object.fromEntries(names.map((name) => [name, z.boolean().optional()])) as Record<string, z.ZodOptional<z.ZodBoolean>>);
-/** The features a save sets: only those this build has, each a switch; any other name is refused (as it always was). */
+/**
+ * The features a save sets: only those this build has (Household's own, and those it keeps reading though a plugin brings
+ * them: `preview`), each a switch; any other name is refused (as it always was).
+ */
 export const houseFeaturesSchema = z.strictObject({ scouts: z.boolean().optional(), preview: z.boolean().optional(), sideworkers: z.boolean().optional(), inboxes: z.boolean().optional() });
 /** `features` as household.yaml has them (`FeatureSwitches`): any name, each a switch. */
 export const featureSwitchesSchema = z.record(z.string(), z.boolean());
@@ -82,10 +99,15 @@ export interface RegisteredFeature {
    * every agent of the workspace (M3).
    */
   botsOnly?: true;
+  /**
+   * A switch core keeps reading (`KEPT_SWITCHES`) while the plugin that brings it is off or not working: why it does
+   * nothing more now, in the owner's words ("plugin HTTP previews is off"). It stays listed and writable all the same.
+   */
+  off?: string;
 }
 
 /** Household's own features in the order the owner sees them. */
-const SHOWN_ORDER: readonly HouseFeature[] = ["sideworkers", "scouts", "inboxes", "preview"];
+const SHOWN_ORDER: readonly HouseFeature[] = ["sideworkers", "scouts", "inboxes"];
 
 /**
  * The workspace switches there are now (D5): Household's own (`HOUSE_FEATURES`), then those the plugins on contribute,
@@ -96,13 +118,26 @@ const SHOWN_ORDER: readonly HouseFeature[] = ["sideworkers", "scouts", "inboxes"
  * scouts alike, as far as each one's profile allows its tools: M3).
  */
 export class FeatureRegistry {
-  constructor(private readonly contributed: () => readonly RegisteredFeature[] = () => []) {}
+  /**
+   * `offOwner`: the installed plugin not on now whose switch a name is (its id and label, whether it failed), for a switch
+   * core keeps reading while that plugin is off (`KEPT_SWITCHES`).
+   */
+  constructor(private readonly contributed: () => readonly RegisteredFeature[] = () => [], private readonly offOwner: (name: string) => { id: string; label: string; failed?: true } | undefined = () => undefined) {}
 
-  /** Every switch there is now, Household's own first. */
+  /**
+   * Every switch there is now, Household's own first, then the plugins' on; then each switch core keeps reading that no
+   * plugin on brings (`KEPT_SWITCHES`: `preview`, its plugin off or not working), in core's words with its legacy
+   * default, a bot's only as before, said so: listed and writable all the same (p5-design.md §3.2, n3).
+   */
   list(): RegisteredFeature[] {
     const own = [...SHOWN_ORDER, ...FEATURE_NAMES.filter((name) => !SHOWN_ORDER.includes(name))].map((name) => ({ name, label: HOUSE_FEATURES[name].label, description: HOUSE_FEATURES[name].description, default: HOUSE_FEATURES[name].default as boolean }));
-    const plugins = this.contributed().filter((feature) => !isHouseFeature(feature.name)).map((feature) => ({ ...feature }));
-    return [...own, ...plugins.filter((feature, index) => plugins.findIndex((each) => each.name === feature.name) === index)];
+    const contributed = this.contributed().filter((feature) => !isHouseFeature(feature.name)).map((feature) => ({ ...feature }));
+    const plugins = contributed.filter((feature, index) => contributed.findIndex((each) => each.name === feature.name) === index);
+    const kept = (Object.keys(KEPT_SWITCHES) as KeptSwitch[]).filter((name) => !plugins.some((feature) => feature.name === name)).map((name): RegisteredFeature => {
+      const owner = this.offOwner(name);
+      return { name, label: KEPT_SWITCHES[name].label, description: KEPT_SWITCHES[name].description, default: KEPT_SWITCHES[name].default, botsOnly: true, ...(owner ? { plugin: owner.id, off: `plugin ${owner.label} is ${owner.failed ? "not working" : "off"}` } : {}) };
+    });
+    return [...own, ...plugins, ...kept];
   }
 
   /** Whether `name` is a switch there is now. */

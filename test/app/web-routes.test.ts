@@ -1341,8 +1341,9 @@ test("the features list comes from the registry: Household's own in the owner's 
   expect((await env.call("GET", "/api/features")).status).toBe(401);
   await env.signIn();
   const listed = await (await env.call("GET", "/api/features")).json() as { name: string; plugin?: string }[];
-  expect(listed.map((feature) => feature.name)).toEqual(["sideworkers", "scouts", "inboxes", "preview", "notes"]);
-  expect(listed.at(-1)).toEqual(contributed[0]!);
+  // Then the switch Household keeps reading though a plugin brings it (`preview`), its plugin not on here.
+  expect(listed.map((feature) => feature.name)).toEqual(["sideworkers", "scouts", "inboxes", "notes", "preview"]);
+  expect(listed.at(-2)).toEqual(contributed[0]!);
   const house = async () => ((await (await env.call("GET", "/api/houses")).json()) as HouseView[]).find((each) => each.name === "work")!;
   expect((await house()).features).toMatchObject({ notes: true, sideworkers: true });
   const preview = { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" };

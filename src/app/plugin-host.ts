@@ -479,6 +479,12 @@ export interface LegacyGrant {
    * switch of its own (refused at add and at load). None: its own switch, if it has one (`provides.switch`), gates them.
    */
   toolSwitch?: string;
+  /**
+   * The workspace switch kept from before it was a plugin that its prompt section follows (`preview`), as Household's own
+   * sections followed it, for every role the section is for (a bot's sideworkers too): one of its `features`. Its tools
+   * stay ungated unless `toolSwitch` says otherwise (p5-design.md m1).
+   */
+  promptSwitch?: string;
 }
 
 /**
@@ -3345,8 +3351,20 @@ export class PluginHost {
   promptSections(house: Pick<House, "features">): ContributedSection[] {
     return this.sorted().flatMap((entry) => {
       const prompt = entry.activation?.gen.alive ? entry.activation.contributions.prompt : undefined;
-      return prompt && this.switchOn(entry, house) ? [{ title: prompt.title, for: prompt.for, text: prompt.text }] : [];
+      return prompt && this.switchOn(entry, house) && this.promptSwitchOn(entry, house) ? [{ title: prompt.title, for: prompt.for, text: prompt.text }] : [];
     });
+  }
+
+  /**
+   * Whether the switch kept from before it was a plugin that its prompt section follows (`LegacyGrant.promptSwitch`:
+   * `preview`) is on in `house`, as Household's own sections follow their features, for every role the section is for:
+   * as the workspace sets it, else its default (what the plugin described, else off). On for a plugin with none.
+   */
+  private promptSwitchOn(entry: Entry, house: Pick<House, "features">): boolean {
+    const name = this.registryOf(entry)?.promptSwitch;
+    if (name === undefined) return true;
+    const set = house.features && Object.hasOwn(house.features, name) ? house.features[name] : undefined;
+    return set ?? entry.described?.features?.find((feature) => feature.name === name)?.default ?? false;
   }
 
   /**

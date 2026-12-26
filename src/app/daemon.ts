@@ -33,7 +33,6 @@ import { agentSubjects } from "./agents";
 import { keptConnectorKinds, legacyConnectorKey } from "../core/connector-lists";
 import { FeatureRegistry } from "../core/house-features";
 import { inboxStillFor } from "../core/house-inboxes";
-import { previewTools } from "./previews";
 import { endedWords } from "./owner-requests";
 import type { FolderIdentities } from "../infra/microsandbox-paths";
 import type { MsbReach } from "../infra/microsandbox-isolation";
@@ -167,7 +166,7 @@ import { outboundOriginsText, pluginHostEnv, pluginOfFailure, pluginsDir } from 
 import type { PluginRecords } from "../infra/plugin-store";
 import type { PluginStorage } from "../infra/plugin-sql";
 import { savedGatewayPorts } from "../infra/gateway-ports";
-import { HOUSE_FEATURES } from "../core/house-features";
+import { HOUSE_FEATURES, KEPT_SWITCHES } from "../core/house-features";
 
 export interface DaemonDeps {
   paths: Paths;
@@ -1327,7 +1326,7 @@ export async function startDaemon(deps: DaemonDeps) {
     // Core tools' prefixes, and Household's own switches' names: a plugin's id may be one of those only when its legacy
     // grant gives it that switch (`featureNames`, p5-design.md §3.2), and never while a core tool has its prefix.
     reservedIds: () => coreToolPrefixes,
-    featureNames: () => Object.keys(HOUSE_FEATURES).map((name) => name.toLowerCase()),
+    featureNames: () => [...Object.keys(HOUSE_FEATURES), ...Object.keys(KEPT_SWITCHES)].map((name) => name.toLowerCase()),
     coreNames: () => ({
       kinds: knownChannelKinds().keys(), platforms: knownPlatforms().keys(),
       // The connector kinds core runs, and its sign-ins (their ids and their markers' names): no plugin may provide one.
@@ -1456,7 +1455,8 @@ export async function startDaemon(deps: DaemonDeps) {
   pluginRedact = (text) => plugins.redactMarked(text);
   events.redactWith((text) => pluginRedact(text));
   // The workspace switches there are: Household's own, and those of the plugins on (`provides.switch`), at once.
-  const features = new FeatureRegistry(() => plugins.switches());
+  // The switches core keeps reading while their plugin is off say so, naming it (`offOwner`).
+  const features = new FeatureRegistry(() => plugins.switches(), (name) => plugins.offOwner("switch", name));
   // What the plugins on describe is known from now on (the config's parse, trust, audiences), and their messengers open
   // their kinds' channels (`openChannels`, through this registry).
   channelRegistry.attach({ described: () => plugins.messengerDescriptions(), messengers: () => plugins.messengerMap(), refusal: (kind) => plugins.kindRefusal(kind), needs: (kind) => plugins.offOwner("kind", kind), checks: () => plugins.activeChecks() });
@@ -3234,7 +3234,6 @@ export async function startDaemon(deps: DaemonDeps) {
         { id: "scout-drafts", tools: () => scoutDraftTools(scoutDrafts, drafting) },
         { id: "scouts", feature: "scouts", tools: () => scoutTools(scouts) },
         { id: "scout-runs", tools: () => scoutRunTools(scouts) },
-        { id: "previews", tools: () => previewTools(previews) },
         { id: "secret-requests", tools: () => [secretRequestTool(secretRequests)] },
         { id: "volume-requests", tools: () => [volumeRequestTool(volumeRequests)] },
         { id: "sideworkers", tools: () => sideworkerTools(sideworkers) },

@@ -27,6 +27,7 @@ export type PluginGrant = (typeof PLUGIN_GRANTS)[number];
 export const REGISTRY_GRANTS: readonly PluginGrant[] = ["bot-turns", "inbox-delivery", "owner-requests"];
 
 /** What a plugin may ask the owner's approval for (`household.ownerRequests`, grant `owner-requests`): core carries each out. */
+// plugin-ids: core's closed list of owner-request kinds (p5-design.md §5.4), each core's service; `preview` names the kind, not the plugin.
 export const OWNER_REQUEST_KINDS = ["preview", "folder"] as const;
 export type OwnerRequestKind = (typeof OWNER_REQUEST_KINDS)[number];
 

@@ -2,7 +2,6 @@ import { CLOCK, type Clock } from "../core/clock";
 import { previewSettings, previewSwitch } from "../core/house-features";
 import type { House } from "../core/household";
 import type { PetIdentity } from "../infra/agent-api";
-import type { McpTool } from "../infra/mcp-server";
 import type { Admission, OwnerCard } from "./chat";
 import { cardText, html } from "../core/card";
 import { HouseholdError } from "../core/errors";
@@ -183,11 +182,4 @@ export class Previews {
     await Promise.all([...this.entries.values()].map(e => this.finish(e, "Household stopped")));
     await Promise.allSettled([...this.tasks]);
   }
-}
-export function previewTools(previews: Previews): McpTool<PetIdentity>[] {
-  return [
-    { name: "preview_open", description: "Request owner approval for an HTTP/WebSocket preview of a port in your own VM, for up to 15 minutes. Returns pending; Household sends the result internally. Does not extend an existing preview. See skill household-preview.", inputSchema: { type: "object", properties: { port: { type: "integer", minimum: 1, maximum: 65535 }, title: { type: "string" }, reason: { type: "string" } }, required: ["port", "title", "reason"], additionalProperties: false }, call: async (caller, args) => JSON.stringify(previews.request(caller, args)) },
-    { name: "preview_list", description: "List your pending and active HTTP previews, URLs and deadlines.", inputSchema: { type: "object", additionalProperties: false }, call: async caller => JSON.stringify(previews.list(caller)) },
-    { name: "preview_close", description: "Close your preview (including active connections), or cancel its pending approval. The app keeps running.", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false }, call: async (caller, args) => { if (typeof args.id !== "string") throw new HouseholdError("id is required"); await previews.close(caller, args.id); return JSON.stringify({ status: "closed" }); } },
-  ];
 }

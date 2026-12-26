@@ -54,7 +54,8 @@ export function WorkspaceFeatureSettings({ house, refresh, notify, known }: { ho
     api.features().then((list) => { if (live) setListed(list); }, (failure: Error) => { if (live) setError(failure.message); });
     return () => { live = false; };
   }, [known]);
-  const FEATURES = (listed ?? []).map((feature) => ({ value: feature.name, label: feature.label, description: feature.description, ...PAGES[feature.name] }));
+  // A switch Household keeps reading while the plugin that brings it is off says so (`off`): it stays yours to set.
+  const FEATURES = (listed ?? []).map((feature) => ({ value: feature.name, label: feature.label, description: feature.off ? `${feature.description} (${feature.off}.)` : feature.description, ...PAGES[feature.name] }));
   const changed = JSON.stringify(features) !== JSON.stringify(saved);
   const running = house.pets.filter((pet) => pet.state === "running" || pet.state === "restarting").length;
   // A plugin's switch changes bots' instructions only if the plugin adds to them: then no restart is promised.
