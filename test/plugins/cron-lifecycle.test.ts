@@ -388,8 +388,12 @@ test("a replayed event is taken out only with its success: a handler failing mid
     await kit.set(true);
   } finally { spy.mockRestore(); }
   expect(keptCount(kit)).toBe(1);
-  await kit.set(false);
+  // The activation failed (M11), its origin still held; tried again, it tells the rest.
+  expect(kit.host.list().find((each) => each.id === "cron")).toMatchObject({ state: "failed", reason: expect.stringContaining("could not be told") });
+  expect(kit.world.held.has("cron")).toBe(true);
+  kit.host.retry("cron");
   await kit.set(true);
+  expect(kit.host.list().find((each) => each.id === "cron")!.state).toBe("active");
   expect(keptCount(kit)).toBe(0);
   const run = (await kit.api("GET", tasksAt("a"))).body.runs[0];
   expect(run).toMatchObject({ result: "All green.", error: "reply failed", outcome: { label: "Done, a step failed" } });
@@ -416,3 +420,46 @@ test("live events while kept ones wait to be told are kept behind them: the orde
   expect((await kit.api("GET", tasksAt("a"))).body.runs[0].error).toBe("first failed; second failed");
   expect(keptCount(kit)).toBe(0);
 });
+
+for (const removed of [false, true]) {
+  test(`a replay failing once fails the activation, its origin held; another bot's turn meanwhile is kept, and the next activation tells everything in order, then live events flow${removed ? ", the first backlog's bot deleted meanwhile" : ""} (P5.4 re-review M11)`, async () => {
+    const kit = cronKit();
+    await kit.start();
+    await create(kit, "a", ONCE);
+    await create(kit, "b", ONCE);
+    kit.tick(60_000);
+    const [ofA, ofB] = ["a", "b"].map((pet) => kit.admitted.find((each) => each.bot === pet)!.message.id) as [number, number];
+    for (const id of [ofA, ofB]) kit.store.setStatus(id, "delivered");
+    await kit.set(false);
+    kit.store.turnEvent([ofA], { kind: "turn-finished", text: "a done.", turn: 1 } as never);
+    const real = CronStore.prototype.turnEvent;
+    let calls = 0;
+    const spy = spyOn(CronStore.prototype, "turnEvent").mockImplementation(function (this: CronStore, event) {
+      if (++calls === 1) throw new Error("disk full");
+      return real.call(this, event);
+    });
+    try { await kit.set(true); } finally { spy.mockRestore(); }
+    expect(kit.host.list().find((each) => each.id === "cron")!.state).toBe("failed");
+    expect(kit.world.held.has("cron")).toBe(true);
+    if (removed) kit.store.forgetBot(HOUSE, "a", "inc-a-1");
+    // b's turn ends while it is failed: kept, nothing lost.
+    kit.store.turnEvent([ofB], { kind: "tool-finished", tool: "reply", failed: true, household: true } as never);
+    kit.store.turnEvent([ofB], { kind: "turn-finished", text: "b done.", turn: 1 } as never);
+    kit.store.setStatus(ofB, "answered");
+    kit.host.retry("cron");
+    await kit.set(true);
+    expect(kit.host.list().find((each) => each.id === "cron")!.state).toBe("active");
+    expect(keptCount(kit)).toBe(0);
+    expect((await kit.api("GET", tasksAt("b"))).body.runs[0]).toMatchObject({ status: "answered", result: "b done.", error: "reply failed", outcome: { label: "Done, a step failed" } });
+    if (!removed) expect((await kit.api("GET", tasksAt("a"))).body.runs[0].result).toBe("a done.");
+    // From now on live: a new event applied at once, nothing kept, statuses told.
+    await create(kit, "b", { ...ONCE, name: "Again", at: "2026-11-05T12:30:00" });
+    kit.tick(30 * 60_000);
+    const again = kit.admitted.at(-1)!.message.id;
+    kit.store.setStatus(again, "delivered");
+    kit.store.turnEvent([again], { kind: "turn-finished", text: "again done.", turn: 1 } as never);
+    expect(keptCount(kit)).toBe(0);
+    const run = (await kit.api("GET", tasksAt("b"))).body.runs.find((each: { message: number }) => each.message === again);
+    expect(run).toMatchObject({ status: "delivered", result: "again done." });
+  });
+}

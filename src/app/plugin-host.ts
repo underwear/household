@@ -2127,7 +2127,14 @@ export class PluginHost {
     // listeners now, each with its acknowledgement, before its afterDrain reconciles their statuses (P5.4 review, H3; M8).
     // Whatever it contributes: until they are told, new events are kept behind them (m4).
     const turnOrigin = entry.manifest?.grants.includes("bot-turns") ? this.turnOriginOf(entry) : undefined;
-    if (turnOrigin) { try { this.deps.turns?.replay(turnOrigin); } catch (error) { this.deps.log.error(`plugin ${entry.label}: its turns' events kept while it was off could not be told: ${reasonOf(error)}`); } }
+    // One that can't be told fails the activation, its origin still held, nothing registered: the next one tells them all,
+    // in order (P5.4 re-review, M11), rather than run on while new events pile up behind them.
+    if (turnOrigin) {
+      try { this.deps.turns?.replay(turnOrigin); } catch (error) {
+        this.failRun(entry, reasonOf(error));
+        return;
+      }
+    }
     if (copy.turns) {
       try {
         await timed(Promise.resolve().then(() => this.call(entry.id, gen, "turns.afterDrain", () => copy.turns!.afterDrain(), { record: (record) => { activation.afterDrain = record; } })), this.timeout("activate"), "turns.afterDrain did not finish within its time");

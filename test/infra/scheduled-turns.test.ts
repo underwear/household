@@ -234,3 +234,22 @@ test("a repeating task's schedule is read as core's cron reads it: any whitespac
     expect(() => turns.schedule("cron", "w", "a", { id: "job-3", name: "n", body: "b", scheduled: "2026-11-05T09:00:00.000Z", repeat: "\t \n" })).toThrow("a scheduled turn's task needs id");
   } finally { store.close(); }
 });
+
+test("a replay that fails throws on and waits on nothing more: a listener still there hears new events live, a status change too (P5.4 re-review M11)", () => {
+  const store = new SqliteStore(":memory:");
+  try {
+    const message = store.turns.schedule("cron", "work", "a", TASK);
+    store.turnEvent([message.id], { kind: "turn-finished", text: "kept", turn: 1 } as never); // no one listening: kept
+    const heard: string[] = [];
+    let failing = true;
+    store.turns.on("cron", (event) => { if (failing) throw new Error("disk full"); heard.push(event.kind === "status" ? `status ${event.to}` : `${event.kind} ${event.text ?? ""}`); });
+    expect(() => store.turns.replay("cron")).toThrow("1 of its turns' events kept while it was off could not be told (disk full)");
+    failing = false;
+    store.turnEvent([message.id], { kind: "tool-finished", tool: "reply", failed: true, household: true } as never);
+    store.setStatus(message.id, "delivered");
+    expect(heard).toEqual(["tool-failed reply", "status delivered"]);
+    // The one kept is still there, for the next activation.
+    expect(store.turns.replay("cron")).toBe(1);
+    expect(heard.at(-1)).toBe("finished kept");
+  } finally { store.close(); }
+});

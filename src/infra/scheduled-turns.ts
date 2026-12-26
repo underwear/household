@@ -3,6 +3,7 @@ import type { AgentEvent } from "../core/agent-events";
 import { taskPrompt } from "../core/cron";
 import type { Message, MessageOrigin, MessageStatus } from "../core/message";
 import type { TurnEvent, TurnTask } from "../core/plugin";
+import { HouseholdError } from "../core/errors";
 import type { AfterCommit } from "./after-commit";
 import type { MessageStatusListeners } from "./message-status";
 
@@ -84,8 +85,9 @@ export class ScheduledTurns {
     set.add(listener);
     this.listeners.set(origin, set);
     // Events kept while no one listened come first (`replay`): until they are told, new ones are kept behind them, so
-    // the order holds (P5.4 re-review, m4).
+    // the order holds (P5.4 re-review, m4). None kept: nothing to wait for.
     if (this.keeps() && this.db.query<{ one: number }, [string]>("SELECT 1 AS one FROM turn_events_kept WHERE origin = ? LIMIT 1").get(origin) !== null) this.replaying.add(origin);
+    else this.replaying.delete(origin);
     return () => { set.delete(listener); };
   }
 
@@ -140,8 +142,9 @@ export class ScheduledTurns {
   /**
    * The agents' events of `origin`'s turns kept while no one listened, told now to its listeners in the order they came,
    * each told and taken out together (one transaction, which a listener's own writes join), so none is lost or told
-   * twice (P5.4 re-review, M8). A listener that throws stops it there: that event and the rest stay kept, behind which new
-   * ones are kept too, for its next activation. Kept still when no one listens yet. How many were told.
+   * twice (P5.4 re-review, M8). A listener that throws stops it there and throws on: that event and the rest stay kept,
+   * nothing more waits behind them in this run (M11: its owner's activation fails, its origin still held, and the next one
+   * tells them all, in order). Kept still when no one listens yet. How many were told.
    */
   replay(origin: MessageOrigin): number {
     if (!this.listeners.get(origin)?.size || !this.keeps()) return 0;
@@ -156,8 +159,10 @@ export class ScheduledTurns {
           for (const listener of [...(this.listeners.get(origin) ?? [])]) listener.hear(event);
           this.db.run("DELETE FROM turn_events_kept WHERE id = ?", [row.id]);
         });
-      } catch {
-        return told;
+      } catch (error) {
+        this.replaying.delete(origin);
+        const left = this.db.query<{ n: number }, [string]>("SELECT count(*) AS n FROM turn_events_kept WHERE origin = ?").get(origin)!.n;
+        throw new HouseholdError(`${left} of its turns' events kept while it was off could not be told (${error instanceof Error ? error.message : String(error)}): they stay kept, told when it is next turned on`);
       }
       told++;
     }
