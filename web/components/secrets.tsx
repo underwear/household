@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { ArrowRightLeft, ChevronRight, TriangleAlert } from "lucide-react";
 import { capabilityApi } from "../scout-api";
-import { api, type AllowView, type SecretFields, type SecretView } from "../api";
+import { api, type AllowView, type SecretFields, type SecretView, type SourceSummary } from "../api";
+import { SourceAccountsSection, SourceLine, SourceSecretDialog } from "./source-secrets";
 import { DEFAULT_SECRET_HEADER, SECRET_MOVED, SECRET_PRESETS, envProblem, secretHost, secretMoves, secretPlaceholder } from "../../src/core/secrets";
 import { covers, parseAllowEntry } from "../../src/core/network-policy";
 import { workspacePath } from "../router";
@@ -45,8 +46,14 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
   const [secrets, setSecrets] = useState<SecretView[]>();
   const [error, setError] = useState<string>();
   const [editing, setEditing] = useState<{ secret?: SecretView; preset?: string }>();
+  // The plugins' credential sources (a GitHub App): an extra way to add a secret, beside the form for your own tokens.
+  const [sources, setSources] = useState<SourceSummary[]>([]);
+  const [fromSource, setFromSource] = useState<SourceSummary>();
   const dialog = useDialog();
-  const load = useCallback(() => api.secrets(house).then(setSecrets, (e: Error) => setError(e.message)), [house]);
+  const load = useCallback(() => Promise.all([
+    api.secrets(house).then(setSecrets, (e: Error) => setError(e.message)),
+    api.secretSources(house).then(setSources, () => setSources([])),
+  ]), [house]);
   useEffect(() => void load(), [load]);
   const save = async (write: Promise<unknown>, done: string) => {
     try {
@@ -56,6 +63,14 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
       await load();
     }
   };
+  const removeAccount = (source: SourceSummary, account: string, label: string) =>
+    dialog.open({
+      title: `Remove ${source.label} account ${label}?`,
+      body: `What Household keeps for it, its private key included, is deleted at once. Keep your own copy if you will add it again.`,
+      confirmLabel: "Remove",
+      danger: true,
+      onConfirm: () => save(api.removeSourceAccount(house, source.id, account), `${source.label} account ${label} removed`),
+    });
   const remove = (secret: SecretView) =>
     dialog.open({
       title: `Remove secret ${secret.name}?`,
@@ -94,7 +109,10 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
     </span>
   ) : "Loading…";
   return (
-    <Page title="Secrets" actions={<button type="button" className="btn primary" onClick={() => setEditing({})}>+ Add secret</button>}>
+    <Page title="Secrets" actions={<>
+      {sources.map((source) => <button key={source.id} type="button" className="btn" onClick={() => setFromSource(source)}>Add from {source.label}</button>)}
+      <button type="button" className="btn primary" onClick={() => setEditing({})}>+ Add secret</button>
+    </>}>
       <Section hint="Your own tokens for this workspace. Bots hold a placeholder; the gateway swaps in the value only on requests to the hosts you name, so the token never enters a VM.">
         {error && <p className="error" role="alert">{error}</p>}
         <List columns="minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.2fr) auto" empty={empty}>
@@ -109,7 +127,7 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
                 <Cell lines>
                   <span className="strong ellipsis">{secret.name}</span>
                   {secret.note && <span className="muted ellipsis" title={secret.note}>{secret.note}</span>}
-                  <CredentialLine credential={secret.credential} />
+                  {secret.source ? <SourceLine source={secret.source} /> : <CredentialLine credential={secret.credential} />}
                   {credentialDates(secret.createdAt, secret.updatedAt) && <span className="faint">{credentialDates(secret.createdAt, secret.updatedAt)}</span>}
                 </Cell>
                 <Cell label="Who gets it" lines>
@@ -144,6 +162,19 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
           })}
         </List>
       </Section>
+      <SourceAccountsSection sources={sources} onRemove={removeAccount} />
+      {fromSource && (
+        <SourceSecretDialog
+          house={house}
+          source={fromSource}
+          allow={allow}
+          taken={(secrets ?? []).map(({ name }) => name)}
+          noteMax={noteMax}
+          reservedEnv={reservedEnv}
+          onClose={() => setFromSource(undefined)}
+          saved={async (name, paused) => { notify(paused ?? `Secret ${name} added`, paused !== undefined); await load(); }}
+        />
+      )}
       {editing && (
         <SecretDialog
           house={house}
@@ -199,8 +230,10 @@ export function SecretDialog({ house, allow, taken = [], noteMax, reservedEnv = 
   const hostList = hostsOf(hosts);
   const nameError = !secret && taken.includes(name.trim()) ? `${name.trim()} already exists in ${house}.` : undefined;
   const blocked = allow && audience === "bots" ? blockedHosts(hostList, allow) : [];
-  // A kept value goes only where it went: a host added takes the value again (the server refuses it too).
-  const moved = secret !== undefined && !value.trim() && secretMoves(secret.hosts.flatMap((host) => { const found = secretHost(host); return "problem" in found ? [] : [found]; }), hostList);
+  // A kept value goes only where it went: a host added takes the value again (the server refuses it too). A source's
+  // secret has no value anyone typed: its source's goes only where both it and the secret name.
+  const sourced = secret?.source;
+  const moved = secret !== undefined && !sourced && !value.trim() && secretMoves(secret.hosts.flatMap((host) => { const found = secretHost(host); return "problem" in found ? [] : [found]; }), hostList);
   const placeholder = secretPlaceholder(name.trim() || "name");
   // Restricting is offered when the workspace has capabilities (or the secret already is restricted).
   const variableField = <TextField label="Variable" mono value={env} onChange={setEnv} placeholder="GITHUB_TOKEN" error={envError || undefined} hint={audience === "bots" ? "Where bots find it." : "Where scouts find it."} />;
@@ -236,10 +269,15 @@ export function SecretDialog({ house, allow, taken = [], noteMax, reservedEnv = 
                 {variableField}
               </FormGrid>
             )}
-            <TextField label={secret ? "New value" : "Value"} mono type="password" value={value} onChange={setValue}
+            {sourced ? (
+              <p className="check-note info">
+                <ArrowRightLeft size={14} strokeWidth={2} aria-hidden />
+                <span>Its value comes from {sourced.label}, account {sourced.accountLabel ?? sourced.account}. To use your own token instead, remove it and add it again.</span>
+              </p>
+            ) : <TextField label={secret ? "New value" : "Value"} mono type="password" value={value} onChange={setValue}
               placeholder={secret ? `Saved: ${credentialWords(secret.credential)}` : VALUE_HINTS[preset] ?? "The token"}
               error={moved ? `${SECRET_MOVED}.` : undefined}
-              hint={secret ? "Leave empty to keep the current one while it goes to the same hosts; adding a host takes the value again (removing one doesn't). Household never shows a saved value: keep your own copy." : "Household never shows it again: keep your own copy."} />
+              hint={secret ? "Leave empty to keep the current one while it goes to the same hosts; adding a host takes the value again (removing one doesn't). Household never shows a saved value: keep your own copy." : "Household never shows it again: keep your own copy."} />}
             <TextField label="Hosts" mono value={hosts} onChange={setHosts} placeholder="github.com, api.github.com" hint="Exact hosts, comma-separated."
               warning={blocked.length > 0 && <>Not allowed in Network: {blocked.join(", ")}. Bots cannot reach {blocked.length === 1 ? "it" : "them"} until you allow {blocked.length === 1 ? "it" : "them"}.</>} />
             {canRestrict && (
