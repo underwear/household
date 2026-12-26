@@ -1974,8 +1974,8 @@ test("a workspace whose config cannot apply at the start is paused: its bots una
     yaml.houses.work.network.allow = ["b.example.com"];
     yaml.houses.work.inboxes[0].enabled = false;
     await Bun.write(paths.configFile, (await import("yaml")).stringify(yaml));
-    // An inbox event queued for its bot from before.
-    deps.records.add("work", "sibling", { text: "External inbox event.\n{\"title\":\"queued before\"}", origin: "inbox", ref: "house-inbox:feed:e1:sibling" as never });
+    // An inbox event queued for its bot from before (of its inbox's incarnation, as this Household queues one).
+    deps.records.add("work", "sibling", { text: "External inbox event.\n{\"title\":\"queued before\"}", origin: "inbox", ref: "house-inbox:feed:e1:sibling" as never, inboxGeneration: deps.records.inboxGeneration("work", "feed")! });
     // Each workspace Chat opened, with the kinds of the channels it opened of it.
     const opened: string[][] = [];
     runtime.calls = [];
@@ -2244,6 +2244,35 @@ test("a recovery that fails after its publication (its channels not opened) keep
     await callControl<ReloadReport>(paths.socket, "/reload");
     expect(await pausedOf(paths)).toEqual([]);
     await waitFor(() => runtime.execs.some((exec) => exec.startsWith("household.work.sibling: tmux load-buffer") && exec.includes("External inbox event.")), 5_000);
+  } finally {
+    await daemon.stop();
+  }
+}, 20_000);
+
+test("an inbox added by hand, its reload failing once to open a channel and retried: after that one reload it is checked by its timer and by hand (GPT round 9)", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude", cpus: 2 });
+  await connect(config, "work");
+  await config.setHouseFeatures("work", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  let polls = 0;
+  let openFails = false;
+  const daemon = await startDaemon({ ...deps, inboxPoller: async () => { polls++; return { items: [] }; }, openChannels: (houses: House[]) => {
+    if (openFails) { openFails = false; throw new Error("a channel could not be opened"); }
+    return deps.openChannels(houses);
+  } });
+  try {
+    // Added by hand (not through Household): its reload fails to open a channel once, and is retried.
+    await config.putInbox("work", { name: "feed", title: "Feed", enabled: true, intervalSeconds: 86400, channel: "1", pets: ["sibling"], quiet: [], delivery: "announce", initial: "new", source: { kind: "rss", url: "https://example.com/feed/rss", headers: {} } }, true);
+    openFails = true;
+    await expect(callControl(paths.socket, "/reload")).rejects.toThrow("internal error");
+    await callControl<ReloadReport>(paths.socket, "/reload");
+    // Checked by its timer (due at once), and by hand.
+    await waitFor(() => polls >= 1, 5_000);
+    const manual = (await callControl<ApiAnswer>(paths.socket, "/api", { method: "POST", path: "/api/houses/work/inboxes/feed/poll" }))!;
+    expect(manual.status).toBe(200);
+    expect(polls).toBeGreaterThanOrEqual(2);
   } finally {
     await daemon.stop();
   }

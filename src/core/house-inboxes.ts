@@ -225,11 +225,12 @@ export function inboxOfQueued(ref: string | undefined): string | undefined {
 
 /**
  * Whether an inbox event queued for a bot is of an incarnation of its inbox that is no longer live (`live`: the
- * inbox's live generation now): never given then. One queued before generations were kept is judged as before.
+ * inbox's live generation now): never given then. One with no generation (queued before they were kept) is of none:
+ * judged as before only while its inbox has none either (one given its inbox a generation took it: `ensure`, step 7).
  */
 export function queuedInboxGone(message: { origin: string; ref?: string; inboxGeneration?: number }, live: (inbox: string) => number | undefined): boolean {
   const inbox = message.origin === "inbox" ? inboxOfQueued(message.ref) : undefined;
-  return inbox !== undefined && message.inboxGeneration !== undefined && live(inbox) !== message.inboxGeneration;
+  return inbox !== undefined && live(inbox) !== message.inboxGeneration;
 }
 
 /**

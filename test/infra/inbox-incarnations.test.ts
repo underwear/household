@@ -55,3 +55,32 @@ test("a renamed inbox's incarnation goes with its state (P5.5)", () => {
   expect(other).not.toBe(kept);
   store.close();
 });
+
+test("core's seventh step gives each inbox event not finished yet its inbox's incarnation; one whose inbox has none, and every other message, stays without (P5.5)", () => {
+  const db = new Database(":memory:");
+  db.run("CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  db.run("CREATE TABLE messages (id INTEGER PRIMARY KEY, house TEXT NOT NULL, pet TEXT NOT NULL, origin TEXT NOT NULL, status TEXT NOT NULL, ref TEXT)");
+  db.run("INSERT INTO state (key, value) VALUES (?, '{}')", [KEY("work", "feed")]);
+  const rows: [string, string, string | null][] = [
+    ["inbox", "received", "house-inbox:feed:e1:alice"], ["inbox", "delivered", "house-inbox:feed:poller-status:x:failed:alice"],
+    ["inbox", "answered", "house-inbox:feed:e2:alice"], ["inbox", "rejected", "house-inbox:feed:e3:alice"],
+    ["inbox", "received", "house-inbox:gone:e4:alice"], ["chat", "received", "t.1.2"], ["cli", "received", null],
+  ];
+  for (const [origin, status, ref] of rows) db.run("INSERT INTO messages (house, pet, origin, status, ref) VALUES ('work', 'alice', ?, ?, ?)", [origin, status, ref]);
+  db.run(CORE_MIGRATIONS[5] as string);
+  db.run(CORE_MIGRATIONS[6] as string);
+  expect(db.query("SELECT inbox_generation AS generation FROM messages ORDER BY id").all().map((row) => (row as { generation: number | null }).generation)).toEqual([1, 1, null, null, null, null, null]);
+  db.close();
+});
+
+test("an inbox given its first generation takes its events queued before generations were kept, not finished yet; a new one made through Household withdraws them (P5.5)", () => {
+  const store = new SqliteStore(":memory:");
+  const add = (inbox: string, status: "received" | "delivered" | "answered" = "received") => store.add("work", "alice", { text: inbox, origin: "inbox", ref: `house-inbox:${inbox}:e-${status}:alice` as never }, status);
+  const [waiting, given, answered] = [add("kept"), add("kept", "delivered"), add("kept", "answered")];
+  const generation = store.ensureInboxGeneration("work", "kept");
+  expect([waiting, given, answered].map((message) => store.byRef("work", message.ref!)?.inboxGeneration)).toEqual([generation, generation, undefined]);
+  const old = add("made");
+  store.newInboxGeneration("work", "made");
+  expect([store.byRef("work", old.ref!)?.status, store.byRef("work", old.ref!)?.inboxGeneration]).toEqual(["rejected", undefined]);
+  store.close();
+});

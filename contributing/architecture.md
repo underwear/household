@@ -1272,13 +1272,18 @@ turned on, before it counts as on; each deletion followed by a WAL checkpoint), 
     owner makes it (`HouseInboxes.created`, inside the locked edit), when the owner saves one that has none (`saved`, in
     an edit's or a resume's locked edit, before its pin), or when a config read names it with none live. A reload takes
     a read point just before it reads the config (`readPoint`: the mark and every live generation); each running entry
-    it produces is bound to the generation that read could see (`setHouses`), and a check goes by that binding alone:
+    it produces is bound to the generation that read could see (`setHouses`; one the reload gave itself is recorded on
+    its read and holds across its passes), and a check goes by that binding alone:
     an entry whose generation is no longer live (removed, made again since) is not checked, and a check saves only to
     its own generation (`saveInboxState`, one conditional statement). Inbox events queued for bots carry the generation
-    they came from (`messages.inbox_generation`, core's step 7); retiring a generation rejects its queued events in the
-    same transaction as its state (and those of its id queued before step 7, which have none), the mailboxes are told
-    (`withdrawn` → `Delivery.withdrawAll`), and Delivery never gives an inbox event whose generation is no longer live
-    (`gone`, at its turn; `eligible`, as a queue is taken up). A removal through Household retires at once (under the
+    they came from (`messages.inbox_generation`, core's step 7, which gives the unfinished ones queued before it their
+    inbox's step-6 generation; an inbox's first generation takes those of its id still without one), and event ids
+    hash the generation too, so no post, history row or queued event of one incarnation is a repeat of another's
+    (ids seen before stay seen). Retiring a generation rejects its queued events in the same transaction as its state,
+    the mailboxes are told (`withdrawn` → `Delivery.withdrawAll`), and Delivery never gives an inbox event whose
+    generation is no longer live, or that has none while its inbox has one (`gone`: at its turn, in the submission
+    guard the harness asks right before it writes, and as a queue is taken up); a refused send of one withdrawn
+    meanwhile leaves the queue, and one already typed is kept `delivered`. A removal through Household retires at once (under the
     config's lock); every completed reload, the first after a restart too, retires the generations its config no longer
     names, only those at or below its mark, and sweeps destination records no generation stands for, but first reads
     the config as written now under its lock (`current`): an id it has now keeps everything. Nothing of it is kept in

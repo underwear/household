@@ -872,10 +872,15 @@ const inboxIncarnations = `CREATE TABLE inbox_incarnations (generation INTEGER P
     WHERE instr(rest, '/') > 1 AND length(rest) > instr(rest, '/');`;
 
 /**
- * Core's step 7 (P5.5): the inbox generation an inbox event queued for a bot came from. NULL for every other message,
- * and for an inbox event queued before (withdrawn at the first retirement of its inbox's id).
+ * Core's step 7 (P5.5): the inbox generation an inbox event queued for a bot came from. NULL for every other message.
+ * Each inbox event not finished yet (waiting, or given and not answered) takes its inbox's incarnation (step 6's, by
+ * workspace and the inbox its ref names); one whose inbox has none stays NULL, judged as before.
  */
-const inboxMessageGeneration = "ALTER TABLE messages ADD COLUMN inbox_generation INTEGER;";
+const inboxMessageGeneration = `ALTER TABLE messages ADD COLUMN inbox_generation INTEGER;
+  UPDATE messages SET inbox_generation = (
+      SELECT generation FROM inbox_incarnations
+      WHERE inbox_incarnations.house = messages.house AND inbox_incarnations.inbox = substr(messages.ref, 13, instr(substr(messages.ref, 13), ':') - 1))
+    WHERE origin = 'inbox' AND status IN ('received', 'delivered') AND substr(ref, 1, 12) = 'house-inbox:' AND instr(substr(ref, 13), ':') > 1;`;
 
 export const CORE_MIGRATIONS: readonly OwnerMigration[] = [agentsFromRecords, cronTriggerDropped, approvalsFromRecords, approvalEndReason, mailSendsFromRecords, inboxIncarnations, inboxMessageGeneration];
 

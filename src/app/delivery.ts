@@ -1184,6 +1184,34 @@ export class Delivery {
    * Moves a message on from the status it has: never from one it has been given meanwhile (its bot's deletion failing
    * its queue), which stays. Whether it moved.
    */
+  /** A message typed to the bot: `delivered`, kept so even if it was withdrawn (`rejected`) while it was being typed. */
+  private submitted(message: Message): void {
+    if (this.mark(message, "delivered")) return;
+    if (this.store.setStatus(message.id, "delivered", "rejected")) {
+      message.status = "delivered";
+      this.events.info(`message ${message.id}: delivered as it was withdrawn; kept as delivered`);
+    }
+  }
+
+  /**
+   * `gone`, for the message as kept: an inbox event the mailbox took up with no generation (queued before they were
+   * kept) whose inbox has been given one since took it in the store (`ensureInboxGeneration`): its copy here takes it too.
+   */
+  private goneNow(house: string, message: Message): boolean {
+    if (message.origin === "inbox" && message.inboxGeneration === undefined && message.ref !== undefined) {
+      const kept = this.store.byRef(house, message.ref, parsePlaceKey(message.place)?.channel);
+      if (kept?.id === message.id && kept.inboxGeneration !== undefined) message.inboxGeneration = kept.inboxGeneration;
+    }
+    return this.gone(house, message);
+  }
+
+  /** Whether an inbox event is kept as `rejected` now (withdrawn for good in the store, its mailbox copy not told yet). */
+  private rejectedNow(house: string, message: Message): boolean {
+    if (message.ref === undefined) return false;
+    const kept = this.store.byRef(house, message.ref, parsePlaceKey(message.place)?.channel);
+    return kept?.id === message.id && kept.status === "rejected";
+  }
+
   private mark(message: Message, status: MessageStatus): boolean {
     if (message.status === status) return true;
     if (!this.store.setStatus(message.id, status, message.status)) {
@@ -1570,7 +1598,7 @@ export class Delivery {
         // is not sent (pick again: a held one is passed over, and stays queued).
         if (!box.inbox.holds(next.messages) || box.inbox.masks(next.messages)) continue;
         // One no longer to be given at all (its inbox removed or made again since it was queued): withdrawn, pick again.
-        const gone = next.messages.filter((message) => this.gone(house, message));
+        const gone = next.messages.filter((message) => this.goneNow(house, message));
         if (gone.length) {
           for (const message of box.inbox.withdraw((queued) => gone.some(({ id }) => id === queued.id))) this.mark(message, "rejected");
           continue;
@@ -1598,7 +1626,10 @@ export class Delivery {
             !this.paused(key(house, pet)) && !this.restarting.has(key(house, pet)) && !this.heldForRelaunch(key(house, pet)) && !this.deliveryPolicy?.(house, pet).blocked;
           const canWait = () => active() && box.inbox.activity !== "dialog";
           record = sendRecord(this.execIn(house, pet));
-          result = await agent.send(record.exec, typed.text, () => canWait() && (!needsIdle || box.inbox.activity === "idle"), needsIdle ? {
+          // The submission guard the harness asks right before it writes: none of the batch withdrawn meanwhile (an
+          // inbox removed or made again since it was picked), so nothing of a retired inbox is ever typed.
+          const wanted = () => !messages.some((message) => this.goneNow(house, message));
+          result = await agent.send(record.exec, typed.text, () => canWait() && wanted() && (!needsIdle || box.inbox.activity === "idle"), needsIdle ? {
             canWait,
             accepted: () => typed.accepted === true,
             recoverIdle: async probe => {
@@ -1624,6 +1655,10 @@ export class Delivery {
         if (!this.live(house, pet, box)) return;
         if (result.status !== "sent") box.typed = box.typed.filter((each) => each !== typed);
         if (result.status === "refused") {
+          // Nothing was typed: what is withdrawn for good meanwhile (its inbox removed or made again, or kept as
+          // rejected) leaves the queue, never typed on a retry.
+          const dropped = messages.filter((message) => message.origin === "inbox" && (this.goneNow(house, message) || this.rejectedNow(house, message)));
+          if (dropped.length) for (const message of box.inbox.withdraw((queued) => dropped.some(({ id }) => id === queued.id))) if (!this.mark(message, "rejected")) message.status = "rejected";
           if (messages.some(m => m.origin === "inbox")) box.inbox.markInboxCatchup();
           for (const message of scheduled) this.mark(message, "received");
           if (result.reason !== box.refusal) this.events.info(`${name}: message kept in queue (${result.reason}); retrying`);
@@ -1646,7 +1681,9 @@ export class Delivery {
           continue;
         }
         if (memory && box.memoryEpoch === memoryEpoch) box.memoryRevision = memory.revision;
-        for (const message of messages) if (message.origin !== "cron" || message.status === "dispatching") this.mark(message, "delivered");
+        // Typed: delivered, as kept too, whatever withdrew it meanwhile (an inbox retired as it was being typed): what is
+        // kept says what happened.
+        for (const message of messages) if (message.origin !== "cron" || message.status === "dispatching") this.submitted(message);
         box.awaiting.push(...messages.filter(message => message.origin !== "cron"));
         this.events.info(`${name}: ${what} delivered (${box.inbox.size} left${heldNote(box.inbox, true)})`);
         this.report({ kind: "delivered", house, pet, messages });

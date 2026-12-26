@@ -18,8 +18,11 @@ const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(valu
 const empty = (fingerprint: string): InboxState => ({ fingerprint, initialized: false, seen: [], pending: [], recent: [], nextCheck: 0, failures: 0 });
 const stateKey = (house: string, name: string) => `house.inboxes.v1.${house}/${name}`;
 
-/** What a reload's read could see of inboxes' incarnations (`HouseInboxes.readPoint`), taken just before it. */
-export interface InboxRead { mark: number; generations: ReadonlyMap<string, number> }
+/**
+ * What a reload's read could see of inboxes' incarnations (`HouseInboxes.readPoint`), taken just before it, and the ones
+ * that reload gave itself since (`setHouses` records them here): those stay its entries' across all its passes.
+ */
+export interface InboxRead { readonly mark: number; readonly generations: Map<string, number> }
 
 /** The rest of `HouseInboxes`' collaborators. */
 export interface InboxOptions {
@@ -224,7 +227,13 @@ export class HouseInboxes {
       const seen = read.generations.get(key);
       if (seen !== undefined) return [key, seen] as const;
       const live = this.store.inboxGeneration(house.name, inbox.name);
-      if (live === undefined) return [key, this.store.ensureInboxGeneration(house.name, inbox.name)] as const;
+      // None live: given one now, recorded as this read's own, so its later pass binds the same (never taken for a
+      // replacement). One a write made since (higher than the mark, not this read's) is a replacement: stale.
+      if (live === undefined) {
+        const given = this.store.ensureInboxGeneration(house.name, inbox.name);
+        read.generations.set(key, given);
+        return [key, given] as const;
+      }
       return [key, live <= read.mark ? live : 0] as const;
     })));
     // Bound to who they are now. A bot held back (its name's earlier deletion still under way) has no incarnation yet:
@@ -485,8 +494,11 @@ export class HouseInboxes {
       const baseline = !state.initialized && inbox.initial === "new" && !result.baselineHandled;
       const seen = new Set(state.seen);
       for (const raw of result.items) {
-        const id = hash([state.fingerprint, raw.id]);
-        if (seen.has(id)) continue;
+        // Its id is its incarnation's (the generation, its source's fingerprint, the source's own id): what a removed
+        // inbox of the same id posted, queued or withdrew is never taken for it. One seen before ids were so (the
+        // fingerprint and the source's id alone) stays seen.
+        const id = hash([generation, state.fingerprint, raw.id]);
+        if (seen.has(id) || seen.has(hash([state.fingerprint, raw.id]))) continue;
         seen.add(id);
         if (baseline) continue;
         // Masked as the seam took it in: masking it here again would change nothing.

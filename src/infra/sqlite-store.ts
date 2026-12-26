@@ -201,7 +201,10 @@ export interface KeyValueStore {
 export interface InboxIncarnationStore {
   /** The live generation of inbox `inbox` of `house`, if it has one. */
   inboxGeneration(house: string, inbox: string): number | undefined;
-  /** A generation for an inbox with none live (its state as kept, if any, stays its); the live one otherwise. */
+  /**
+   * A generation for an inbox with none live (its state as kept, if any, stays its, and so do its events queued for
+   * bots before generations were kept, not finished yet); the live one otherwise.
+   */
   ensureInboxGeneration(house: string, inbox: string): number;
   /**
    * A new generation, in one transaction: the live one (if any) retired (`retireInbox`, `ended`), and whatever else is
@@ -773,8 +776,19 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   }
 
   ensureInboxGeneration(house: string, inbox: string): number {
-    this.db.run("INSERT OR IGNORE INTO inbox_incarnations (house, inbox) VALUES (?, ?)", [house, inbox]);
-    return this.inboxGeneration(house, inbox)!;
+    return this.commits.run(() => {
+      const live = this.inboxGeneration(house, inbox);
+      if (live !== undefined) return live;
+      this.db.run("INSERT INTO inbox_incarnations (house, inbox) VALUES (?, ?)", [house, inbox]);
+      const given = this.inboxGeneration(house, inbox)!;
+      // Its events queued before generations were kept, not finished yet, are this one's (it goes on as it was).
+      const prefix = `house-inbox:${inbox}:`;
+      this.db.run(
+        "UPDATE messages SET inbox_generation = ? WHERE house = ? AND origin = 'inbox' AND status IN ('received', 'delivered') AND inbox_generation IS NULL AND substr(ref, 1, ?) = ?",
+        [given, house, prefix.length, prefix],
+      );
+      return given;
+    });
   }
 
   newInboxGeneration(house: string, inbox: string): { generation: number; ended?: number } {

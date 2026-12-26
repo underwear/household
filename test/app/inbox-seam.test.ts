@@ -583,3 +583,19 @@ test("a cleanup keeps what the config as written now has, read under its lock: a
   expect(store.get("destinations.v1.inbox:work/feed")).toBeUndefined();
   await service.stop();
 });
+
+test("an item a check saw before event ids carried their generation stays seen: never delivered again (GPT round 9)", async () => {
+  const { createHash } = await import("node:crypto");
+  const { inboxFingerprint } = await import("../../src/app/house-inboxes");
+  const store = new SqliteStore(":memory:");
+  const delivered: string[] = [];
+  const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], initial: "latest", source: { kind: "rss", url: "https://feeds.example.com/rss" } });
+  const service = new HouseInboxes(store, { post: async (_h, _i, item) => { delivered.push(item.title); }, pet: () => {} }, async () => ({ items: [{ id: "1", title: "seen before", text: "x" }, { id: "2", title: "new", text: "y" }], cursor: "2" }), () => 1_000_000, undefined, KEY);
+  reloaded(service, [feed]);
+  const fingerprint = inboxFingerprint(coreInboxKind("rss")!, feed.source);
+  const legacy = createHash("sha256").update(JSON.stringify([fingerprint, "1"])).digest("hex");
+  store.set("house.inboxes.v1.work/feed", JSON.stringify({ fingerprint, initialized: true, seen: [legacy], pending: [], recent: [], nextCheck: 0, failures: 0 }));
+  await service.run("work", "feed");
+  expect(delivered).toEqual(["new"]);
+  await service.stop();
+});
