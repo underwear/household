@@ -3,7 +3,7 @@ import type { z } from "zod";
 import { ConnectorWrites, connectorWriteCard, connectorWriteResult, showsAll, type ConnectorWriteView } from "../../src/app/connector-writes";
 import { approvalCards } from "../../src/app/approval-cards";
 import { approvalCard, oneLine, type ApprovalPreview } from "../../src/core/approvals";
-import { composeDraft, decodeMail, draftMessage, GOOGLE_OPERATIONS, googleApprovalPreview } from "../../src/infra/google/operations";
+import { decodeMail, draftMessage, googleApprovalPreview, googleOperations } from "../../src/plugins/google/operations.ts";
 import { createHash } from "node:crypto";
 import { SLACK_OPERATIONS, slackApprovalPreview } from "../../src/infra/slack/operations";
 import { MICROSOFT_OPERATIONS, microsoftApprovalPreview } from "../../src/infra/microsoft/operations";
@@ -15,6 +15,8 @@ import { pieces } from "../../src/plugins/slack/render.ts";
 import { pluginLib } from "../../src/app/plugin-host";
 import { splitFormatted, telegramHtml } from "../../src/plugins/telegram/html.ts";
 import { HouseholdError } from "../../src/core/errors";
+
+const { composeDraft, GOOGLE_OPERATIONS } = googleOperations(pluginLib());
 
 const caller = { house: "home", pet: "alice" };
 const AT = new Date("2026-12-20T08:41:00Z");

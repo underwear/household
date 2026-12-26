@@ -2,7 +2,6 @@ import { randomBytes } from "node:crypto";
 import type { ConnectorSummary } from "../core/connectors";
 import { placementOf, profileOf, roleOf } from "../core/agent-profile";
 import { currentRoom, ownerSamples } from "../core/metrics";
-import { googleOAuthCookieName } from "./google-connector-routes";
 import { CONNECTOR_KIND_SEGMENT, oauthCookieName, signedInPath } from "../core/connect-flows";
 import type { HouseInboxes } from "./house-inboxes";
 import { pausedWords } from "../core/resource-state";
@@ -1490,7 +1489,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     if (!url.pathname.startsWith("/api/")) return undefined;
     // A provider's redirect back to a connector's callback comes with the sign-in's own cookie (path-scoped to it), as
     // the dashboard's is SameSite=Strict: accepted there and nowhere else.
-    const callback = request.method === "GET" ? (url.pathname === "/api/connectors/google/callback" ? googleOAuthCookieName(url.port) : CALLBACK_PATH.test(url.pathname) ? oauthCookieName(url.port) : undefined) : undefined;
+    const callback = request.method === "GET" && CALLBACK_PATH.test(url.pathname) ? oauthCookieName(url.port) : undefined;
     const session = cookieValue(request.headers.get("cookie"), cookie) ?? (callback ? cookieValue(request.headers.get("cookie"), callback) : undefined);
     if (url.pathname === "/api/logout" && request.method === "POST") {
       auth.signOut(session);

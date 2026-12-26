@@ -22,9 +22,6 @@
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
-        "household_connectors_google_accounts",
-        "household_connectors_google_operations",
-        "household_connectors_google_request",
         "inbox_list",
         "inbox_history",
         "inbox_search",
@@ -74,6 +71,9 @@
         "environment_on_start",
         "environment_get",
         "environment_update",
+        "household_connectors_google_accounts",
+        "household_connectors_google_operations",
+        "household_connectors_google_request",
         "memory_list",
         "memory_search",
         "memory_get",
@@ -81,7 +81,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "1182c174fe48ebe0bf67be5f39bd8ebff73536aa27d4de64cca8474756447c53"
+      "sha256": "f1310a7d58de59c943b47bd63d8812a24b2007afd449f7728cb275b2a2225693"
     },
     "sideworker": {
       "names": [
@@ -105,9 +105,6 @@
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
-        "household_connectors_google_accounts",
-        "household_connectors_google_operations",
-        "household_connectors_google_request",
         "preview_open",
         "preview_list",
         "preview_close",
@@ -127,6 +124,9 @@
         "environment_setup",
         "environment_on_start",
         "environment_get",
+        "household_connectors_google_accounts",
+        "household_connectors_google_operations",
+        "household_connectors_google_request",
         "memory_list",
         "memory_search",
         "memory_get",
@@ -134,7 +134,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "cdf6595b94611529327abf7d3c62a1b4eab98bd5ddc62c87bb89c6e867b87351"
+      "sha256": "364265855909d1823d2a512d7821fa06b8557152906df4ef2ef47c77b0b4beca"
     },
     "unplaced": {
       "names": [],
@@ -180,9 +180,6 @@
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
-        "household_connectors_google_accounts",
-        "household_connectors_google_operations",
-        "household_connectors_google_request",
         "inbox_list",
         "inbox_history",
         "inbox_search",
@@ -217,6 +214,9 @@
         "environment_on_start",
         "environment_get",
         "environment_update",
+        "household_connectors_google_accounts",
+        "household_connectors_google_operations",
+        "household_connectors_google_request",
         "memory_list",
         "memory_search",
         "memory_get",
@@ -224,7 +224,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "23ff20f9d4edf6339bb06304685d67455d41c3cf8a25027a65a2f41c371c3897"
+      "sha256": "f180db066521bdb3cfb42c6acbe4970ea1dc255b60077c440b9fcee8fb780242"
     },
     "sideworker": {
       "names": [
@@ -248,9 +248,6 @@
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
-        "household_connectors_google_accounts",
-        "household_connectors_google_operations",
-        "household_connectors_google_request",
         "preview_open",
         "preview_list",
         "preview_close",
@@ -270,6 +267,9 @@
         "environment_setup",
         "environment_on_start",
         "environment_get",
+        "household_connectors_google_accounts",
+        "household_connectors_google_operations",
+        "household_connectors_google_request",
         "memory_list",
         "memory_search",
         "memory_get",
@@ -277,7 +277,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "cdf6595b94611529327abf7d3c62a1b4eab98bd5ddc62c87bb89c6e867b87351"
+      "sha256": "364265855909d1823d2a512d7821fa06b8557152906df4ef2ef47c77b0b4beca"
     },
     "unplaced": {
       "names": [],
@@ -307,9 +307,6 @@
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
-        "household_connectors_google_accounts",
-        "household_connectors_google_operations",
-        "household_connectors_google_request",
         "inbox_list",
         "inbox_history",
         "inbox_search",
@@ -359,6 +356,9 @@
         "environment_on_start",
         "environment_get",
         "environment_update",
+        "household_connectors_google_accounts",
+        "household_connectors_google_operations",
+        "household_connectors_google_request",
         "memory_list",
         "memory_search",
         "memory_get",
@@ -366,7 +366,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "1182c174fe48ebe0bf67be5f39bd8ebff73536aa27d4de64cca8474756447c53"
+      "sha256": "f1310a7d58de59c943b47bd63d8812a24b2007afd449f7728cb275b2a2225693"
     },
     "sideworker": {
       "names": [
@@ -390,9 +390,6 @@
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
-        "household_connectors_google_accounts",
-        "household_connectors_google_operations",
-        "household_connectors_google_request",
         "preview_open",
         "preview_list",
         "preview_close",
@@ -412,6 +409,9 @@
         "environment_setup",
         "environment_on_start",
         "environment_get",
+        "household_connectors_google_accounts",
+        "household_connectors_google_operations",
+        "household_connectors_google_request",
         "memory_list",
         "memory_search",
         "memory_get",
@@ -419,7 +419,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "cdf6595b94611529327abf7d3c62a1b4eab98bd5ddc62c87bb89c6e867b87351"
+      "sha256": "364265855909d1823d2a512d7821fa06b8557152906df4ef2ef47c77b0b4beca"
     },
     "unplaced": {
       "names": [],
@@ -465,9 +465,6 @@
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
-        "household_connectors_google_accounts",
-        "household_connectors_google_operations",
-        "household_connectors_google_request",
         "inbox_list",
         "inbox_history",
         "inbox_search",
@@ -517,6 +514,9 @@
         "environment_on_start",
         "environment_get",
         "environment_update",
+        "household_connectors_google_accounts",
+        "household_connectors_google_operations",
+        "household_connectors_google_request",
         "memory_list",
         "memory_search",
         "memory_get",
@@ -524,7 +524,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "1182c174fe48ebe0bf67be5f39bd8ebff73536aa27d4de64cca8474756447c53"
+      "sha256": "f1310a7d58de59c943b47bd63d8812a24b2007afd449f7728cb275b2a2225693"
     },
     "sideworker": {
       "names": [
@@ -603,9 +603,6 @@
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
-        "household_connectors_google_accounts",
-        "household_connectors_google_operations",
-        "household_connectors_google_request",
         "scout_secret_escalate",
         "capabilities",
         "capability_draft",
@@ -652,6 +649,9 @@
         "environment_on_start",
         "environment_get",
         "environment_update",
+        "household_connectors_google_accounts",
+        "household_connectors_google_operations",
+        "household_connectors_google_request",
         "memory_list",
         "memory_search",
         "memory_get",
@@ -659,7 +659,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "e9374d9d7c5f6c94e68646918ed6d42591b255b46a75db048821e51ceaf8499f"
+      "sha256": "faa598e1df7c36d495b7889bf6a1a6bd7beed7187a59c670f60364bfde20a1b3"
     },
     "sideworker": {
       "names": [
@@ -683,9 +683,6 @@
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
-        "household_connectors_google_accounts",
-        "household_connectors_google_operations",
-        "household_connectors_google_request",
         "preview_open",
         "preview_list",
         "preview_close",
@@ -705,6 +702,9 @@
         "environment_setup",
         "environment_on_start",
         "environment_get",
+        "household_connectors_google_accounts",
+        "household_connectors_google_operations",
+        "household_connectors_google_request",
         "memory_list",
         "memory_search",
         "memory_get",
@@ -712,7 +712,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "cdf6595b94611529327abf7d3c62a1b4eab98bd5ddc62c87bb89c6e867b87351"
+      "sha256": "364265855909d1823d2a512d7821fa06b8557152906df4ef2ef47c77b0b4beca"
     },
     "unplaced": {
       "names": [],
@@ -758,9 +758,6 @@
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
-        "household_connectors_google_accounts",
-        "household_connectors_google_operations",
-        "household_connectors_google_request",
         "inbox_list",
         "inbox_history",
         "inbox_search",
@@ -810,6 +807,9 @@
         "environment_on_start",
         "environment_get",
         "environment_update",
+        "household_connectors_google_accounts",
+        "household_connectors_google_operations",
+        "household_connectors_google_request",
         "memory_list",
         "memory_search",
         "memory_get",
@@ -817,7 +817,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "1182c174fe48ebe0bf67be5f39bd8ebff73536aa27d4de64cca8474756447c53"
+      "sha256": "f1310a7d58de59c943b47bd63d8812a24b2007afd449f7728cb275b2a2225693"
     },
     "sideworker": {
       "names": [
@@ -841,9 +841,6 @@
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
-        "household_connectors_google_accounts",
-        "household_connectors_google_operations",
-        "household_connectors_google_request",
         "preview_open",
         "preview_list",
         "preview_close",
@@ -863,6 +860,9 @@
         "environment_setup",
         "environment_on_start",
         "environment_get",
+        "household_connectors_google_accounts",
+        "household_connectors_google_operations",
+        "household_connectors_google_request",
         "memory_list",
         "memory_search",
         "memory_get",
@@ -870,7 +870,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "cdf6595b94611529327abf7d3c62a1b4eab98bd5ddc62c87bb89c6e867b87351"
+      "sha256": "364265855909d1823d2a512d7821fa06b8557152906df4ef2ef47c77b0b4beca"
     },
     "unplaced": {
       "names": [],
@@ -916,9 +916,6 @@
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
-        "household_connectors_google_accounts",
-        "household_connectors_google_operations",
-        "household_connectors_google_request",
         "preview_open",
         "preview_list",
         "preview_close",
@@ -950,6 +947,9 @@
         "environment_on_start",
         "environment_get",
         "environment_update",
+        "household_connectors_google_accounts",
+        "household_connectors_google_operations",
+        "household_connectors_google_request",
         "memory_list",
         "memory_search",
         "memory_get",
@@ -957,7 +957,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "b8232f4b3de72551184b3f2d62db0dc0fad6e822696def757872925362a2fa69"
+      "sha256": "38ccdf36ee33a427ec90a00b80ed2523b5bad4222e15e28d96f8d35a157c31e9"
     },
     "sideworker": {
       "names": [
@@ -1020,9 +1020,6 @@
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
-        "household_connectors_google_accounts",
-        "household_connectors_google_operations",
-        "household_connectors_google_request",
         "inbox_list",
         "inbox_history",
         "inbox_search",
@@ -1071,9 +1068,12 @@
         "environment_setup",
         "environment_on_start",
         "environment_get",
-        "environment_update"
+        "environment_update",
+        "household_connectors_google_accounts",
+        "household_connectors_google_operations",
+        "household_connectors_google_request"
       ],
-      "sha256": "37ec41dd2bdaaaaff18e126997f483c8f2cc9c6e85b8ace564102fbea36d19dc"
+      "sha256": "6e1cd4f05e67201316665c82d359824ac71e6e1cb5a61a64169a0038afbd6f1b"
     },
     "sideworker": {
       "names": [
@@ -1097,9 +1097,6 @@
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
-        "household_connectors_google_accounts",
-        "household_connectors_google_operations",
-        "household_connectors_google_request",
         "preview_open",
         "preview_list",
         "preview_close",
@@ -1118,9 +1115,12 @@
         "network_request",
         "environment_setup",
         "environment_on_start",
-        "environment_get"
+        "environment_get",
+        "household_connectors_google_accounts",
+        "household_connectors_google_operations",
+        "household_connectors_google_request"
       ],
-      "sha256": "577e75d2dd722e3647af034c56b890d1424478c5b8afc26d2e83a1fd4b54ee13"
+      "sha256": "6c91b545fa0ce4ef7c9e1c1b3b47f326da0046744d7b16f6320659c96572085e"
     },
     "unplaced": {
       "names": [],
@@ -1166,9 +1166,6 @@
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
-        "household_connectors_google_accounts",
-        "household_connectors_google_operations",
-        "household_connectors_google_request",
         "inbox_list",
         "inbox_history",
         "inbox_search",
@@ -1217,9 +1214,12 @@
         "environment_setup",
         "environment_on_start",
         "environment_get",
-        "environment_update"
+        "environment_update",
+        "household_connectors_google_accounts",
+        "household_connectors_google_operations",
+        "household_connectors_google_request"
       ],
-      "sha256": "37ec41dd2bdaaaaff18e126997f483c8f2cc9c6e85b8ace564102fbea36d19dc"
+      "sha256": "6e1cd4f05e67201316665c82d359824ac71e6e1cb5a61a64169a0038afbd6f1b"
     },
     "sideworker": {
       "names": [
@@ -1243,9 +1243,6 @@
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
-        "household_connectors_google_accounts",
-        "household_connectors_google_operations",
-        "household_connectors_google_request",
         "preview_open",
         "preview_list",
         "preview_close",
@@ -1264,9 +1261,12 @@
         "network_request",
         "environment_setup",
         "environment_on_start",
-        "environment_get"
+        "environment_get",
+        "household_connectors_google_accounts",
+        "household_connectors_google_operations",
+        "household_connectors_google_request"
       ],
-      "sha256": "577e75d2dd722e3647af034c56b890d1424478c5b8afc26d2e83a1fd4b54ee13"
+      "sha256": "6c91b545fa0ce4ef7c9e1c1b3b47f326da0046744d7b16f6320659c96572085e"
     },
     "unplaced": {
       "names": [],
@@ -1316,9 +1316,6 @@
         "household_connectors_slack_accounts",
         "household_connectors_slack_operations",
         "household_connectors_slack_request",
-        "household_connectors_google_accounts",
-        "household_connectors_google_operations",
-        "household_connectors_google_request",
         "preview_open",
         "preview_list",
         "preview_close",
@@ -1338,6 +1335,9 @@
         "environment_setup",
         "environment_on_start",
         "environment_get",
+        "household_connectors_google_accounts",
+        "household_connectors_google_operations",
+        "household_connectors_google_request",
         "memory_list",
         "memory_search",
         "memory_get",
@@ -1345,7 +1345,7 @@
         "memory_delete",
         "memory_history"
       ],
-      "sha256": "cdf6595b94611529327abf7d3c62a1b4eab98bd5ddc62c87bb89c6e867b87351"
+      "sha256": "364265855909d1823d2a512d7821fa06b8557152906df4ef2ef47c77b0b4beca"
     },
     "unplaced": {
       "names": [],

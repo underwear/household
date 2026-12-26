@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { composeDraft, draftAttachments, GOOGLE_APPROVAL_OPERATIONS, GOOGLE_OPERATIONS } from "../../src/infra/google/operations";
+import { draftAttachments, googleOperations } from "../../src/plugins/google/operations.ts";
+import { pluginLib } from "../../src/app/plugin-host";
 import { MICROSOFT_APPROVAL_OPERATIONS, MICROSOFT_OPERATIONS } from "../../src/infra/microsoft/operations";
 import { MAIL_APPROVAL_OPERATIONS, MAIL_OPERATIONS } from "../../src/infra/mail/operations";
 import { SLACK_APPROVAL_OPERATIONS, SLACK_OPERATIONS } from "../../src/infra/slack/operations";
@@ -7,6 +8,9 @@ import { WHATSAPP_APPROVAL_OPERATIONS, WHATSAPP_OPERATIONS } from "../../src/inf
 import { APPROVAL_SAMPLES, captureApprovalRequests, captureRequests, GOOGLE_SAMPLES, MICROSOFT_SAMPLES, sampleSeed, SLACK_WRITE_SAMPLES } from "./connector-operation-samples";
 import pinned from "./fixtures/connector-requests.json";
 import pinnedApprovals from "./fixtures/approval-requests.json";
+
+// Google's, as its plugin makes them: the same code moved (src/plugins/google), pinned by the same fixtures.
+const { composeDraft, GOOGLE_APPROVAL_OPERATIONS, GOOGLE_OPERATIONS } = googleOperations(pluginLib());
 
 // The fixtures pin each operation's request per version, built with a fixed seed (its multipart boundaries are drawn
 // from it): the same arguments and seed must keep building the same request, byte for byte. A deliberate change of a

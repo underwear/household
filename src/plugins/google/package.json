@@ -1,0 +1,19 @@
+{
+  "name": "household-plugin-google",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "household": {
+    "id": "google",
+    "label": "Google",
+    "description": "Gmail, Drive and Calendar for the bots you choose: each account signed in on Google's own page, with its own bots and access (read only, ask me first, full access).",
+    "defaultEnabled": true,
+    "entry": { "daemon": "./daemon.ts" },
+    "grants": ["connector", "outbound", "storage"],
+    "outbound": { "hosts": ["www.googleapis.com", "oauth2.googleapis.com", "openidconnect.googleapis.com"] },
+    "connect": { "browserHosts": ["accounts.google.com"] },
+    "hostEnv": ["HOUSEHOLD_GOOGLE_CLIENT_ID", "HOUSEHOLD_GOOGLE_CLIENT_SECRET"],
+    "provides": { "connectors": ["google"] }
+  }
+}

@@ -4,8 +4,7 @@ import { HomeAccess } from "../../src/app/homes";
 import { guardedHomes, HomeLocks } from "../../src/app/home-locks";
 import { diskStatusTool } from "../../src/app/storage-tools";
 import { Deletions, outcomeOf, type KeptVm } from "../../src/app/deletions";
-import { GoogleConnectors } from "../../src/app/google-connectors";
-import { googleConnectorRoutes } from "../../src/app/google-connector-routes";
+import { oauthCookie } from "../../src/core/connect-flows";
 import { HouseInboxes } from "../../src/app/house-inboxes";
 import { Sideworkers } from "../../src/app/sideworkers";
 import { PetInstructions } from "../../src/infra/pet-instructions";
@@ -31,7 +30,7 @@ import { slack, slackActive, slackPrivate } from "../plugins/slack-kit";
 import { telegram, telegramPrivate, telegramDm, telegramGroup, telegramPlainGroup, telegramSetupDeps } from "../plugins/telegram-kit";
 import { bundledRegistry } from "../plugins/http-channel-kit";
 import { web, webChat } from "../../src/channel-adapters/web";
-import { WebAuth } from "../../src/app/web-auth";
+import { cookieValue, sessionCookieName, WebAuth } from "../../src/app/web-auth";
 import { fieldErrors, webRoutes, withoutPaths, type WebRoutesDeps } from "../../src/app/web-routes";
 import { houseInboxSchema } from "../../src/core/house-inboxes";
 import { FeatureRegistry } from "../../src/core/house-features";
@@ -52,7 +51,6 @@ import type { HomeVolume } from "../../src/core/names";
 import { setWorkers } from "../agent-records-helpers";
 import { ApprovalService } from "../../src/app/approvals";
 import { approvalRoutes, type ApprovalsView } from "../../src/app/approval-routes";
-import { ConnectorBindings } from "../../src/app/connector-host";
 
 const encode = (text: string) => new TextEncoder().encode(text);
 const ASSETS: WebAssets = new Map([
@@ -116,7 +114,17 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
   const inboxPosts: string[] = [];
   const inboxPets: string[] = [];
   const houseInboxes = new HouseInboxes(new SqliteStore(":memory:"), { post: async (_h, _i, event) => { inboxPosts.push(event.title); }, pet: (_h, _i, pet) => { inboxPets.push(pet); } });
-  const connectors = new GoogleConnectors(new SqliteStore(":memory:"), { bindings: ConnectorBindings.alone((house, name) => `${house}/${name}`), client: { id: "test", secret: "test" } });
+  /**
+   * A connector kind's routes as core's frame answers them (a plugin's, Google's), reduced to what the web layer decides:
+   * which requests reach them. Its sign-in sets the callback's own cookie; its callback refuses a state it never made.
+   */
+  const connectorRoutes = async (request: Request): Promise<Response | undefined> => {
+    const url = new URL(request.url);
+    if (url.pathname === "/api/houses/work/connectors/google" && request.method === "GET") return Response.json({ kind: "google", connections: [] });
+    if (url.pathname === "/api/houses/work/connectors/google/flows" && request.method === "POST") return Response.json({ id: "flow-1", url: "https://accounts.google.com/o/oauth2/v2/auth?state=s" }, { headers: { "set-cookie": oauthCookie(url.port, "google", cookieValue(request.headers.get("cookie"), sessionCookieName(url.port))!) } });
+    if (url.pathname === "/api/connectors/google/callback") return new Response("This sign-in expired or does not match this admin.", { status: 400, headers: { "set-cookie": oauthCookie(url.port, "google", "", true) } });
+    return undefined;
+  };
   const problems = new Map<string, string>();
   /** The VMs kept since their bots left the config by hand, as the daemon would list them; the intents recorded. */
   const kept: KeptVm[] = [];
@@ -132,7 +140,7 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
     port: 0,
     assets: ASSETS,
     handle: webRoutes({
-      connectorRoutes: googleConnectorRoutes(connectors),
+      connectorRoutes,
       auth,
       houseInboxes,
       sideworkers,
@@ -194,7 +202,6 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
     });
   const signIn = async () => {
     houseInboxes.setHouses((await store.load()).houses);
-    connectors.setHouses((await store.load()).houses);
     const response = await call("GET", `/login?token=${auth.mintToken()}`);
     session = new RegExp(`${name}=([^;]+)`).exec(response.headers.get("set-cookie") ?? "")![1]!;
     return response;
@@ -1423,15 +1430,15 @@ test("inbox API creates, tests, polls, deduplicates, changes frequency and remov
 });
 
 
-test("Google enrollment and metadata require the dashboard session and same-origin writes", async () => {
+test("a connector's sign-in and its accounts require the dashboard session and same-origin writes; only its callback takes the sign-in's own cookie", async () => {
   const s = setup();
   const path = "/api/houses/work/connectors/google";
   expect((await s.call("GET", path)).status).toBe(401);
   expect((await s.call("GET", "/api/connectors/google/callback?code=private-code&state=bad")).status).toBe(401);
   await s.signIn();
   expect((await s.call("GET", path)).status).toBe(200);
-  expect((await s.call("POST", path + "/connect", { services: ["gmail"], pets: ["sibling"] }, { origin: "https://evil.test" })).status).toBe(403);
-  const result = await s.call("POST", path + "/connect", { services: ["gmail"], pets: ["sibling"] });
+  expect((await s.call("POST", path + "/flows", { flow: "oauth", fields: { services: ["gmail"] }, pets: ["sibling"] }, { origin: "https://evil.test" })).status).toBe(403);
+  const result = await s.call("POST", path + "/flows", { flow: "oauth", fields: { services: ["gmail"] }, pets: ["sibling"] });
   expect(result.status).toBe(200);
   expect((await result.json()).url).toStartWith("https://accounts.google.com/");
   const oauthCookie = result.headers.get("set-cookie")!;

@@ -7,14 +7,14 @@ import type { WorkspaceView } from "./api";
 const options = [{ value: "sibling", label: "👽 Пупс" }];
 const house = { name: "work", pets: [{ name: "sibling", title: "Пупс" }], channels: [], owners: [] } as unknown as WorkspaceView;
 
-test("Connectors: one list for Google and Slack under one Add connector", () => {
+test("Connectors: one list for every kind under one Add connector", () => {
   const html = renderToStaticMarkup(<WorkspaceConnectors house={house} notify={() => {}} />);
   expect(html.match(/<h2/g) ?? []).toHaveLength(0); // no separate Slack section
   expect(html).toContain("+ Add connector");
   expect(html).toContain("Loading…");
 });
 
-test("a new Slack connection starts at access and bots, like Google's; a token import is one link away", () => {
+test("a new Slack connection starts at access and bots; a token import is one link away", () => {
   const html = renderToStaticMarkup(<SlackSetup house="work" options={options} back={() => {}} onClose={() => {}} saved={async () => {}} />);
   expect(html).toContain('aria-current="step">Access<');
   expect(html).toContain(">Read only<");

@@ -1,4 +1,4 @@
-import { accessWords, servicesWords } from "./components/workspace-connectors";
+import { ConnectorSetup } from "./components/workspace-connectors";
 import { claudeCodeTmux } from "../src/agent-adapters/claude-code-tmux";
 import { NETWORK_PRESETS } from "../src/core/network-presets";
 import { expect, test } from "bun:test";
@@ -659,16 +659,16 @@ test("Claude connectors need a signed-in key: on a pasted token the switch is of
   expect(signed).toContain("The bot and its sideworkers use the connectors of the Claude account");
 });
 
-test("a Google account's services in words, in the catalog's order", () => {
-  expect(servicesWords(["calendar", "gmail", "drive"])).toBe("Gmail, Drive and Calendar");
-  expect(servicesWords(["drive", "calendar"])).toBe("Drive and Calendar");
-  expect(servicesWords(["gmail"])).toBe("Gmail");
-});
-
-test("a Google account's access in words: whole, none, or the services Google let change", () => {
-  expect(accessWords({ services: ["gmail", "drive"], writable: ["gmail", "drive"] })).toBe("full access");
-  expect(accessWords({ services: ["gmail", "drive"], writable: [] })).toBe("read only");
-  expect(accessWords({ services: ["gmail", "drive", "calendar"], writable: ["calendar"] })).toBe("full access (Calendar)");
+test("Add connector lists Household's own kinds and each plugin's kind once (Google among them, chosen first), with no form of a kind's own", () => {
+  const google = { kind: "google", label: "Google", ready: true, connect: "flows" as const, accounts: [], plugin: "google", flows: [{ kind: "oauth" as const, label: "Sign in with Google", fields: [], reconnect: true }] };
+  const html = renderToStaticMarkup(<ConnectorSetup plugins={[google]} onClose={() => {}} onSlack={() => {}} onMicrosoft={() => {}} onMail={() => {}} onWhatsApp={() => {}} />);
+  expect(html.match(/>Google</g)).toHaveLength(1);
+  expect(html).toContain("Sign in with Google");
+  expect(html).toMatch(/value="google"[^>]*checked=""|checked=""[^>]*value="google"/);
+  for (const label of ["Email", "Slack", "Microsoft To Do", "WhatsApp"]) expect(html).toContain(`>${label}<`);
+  expect(html).not.toContain("Continue to Google");
+  // Without the plugin on, Google is not offered at all (its accounts say what they need in the list).
+  expect(renderToStaticMarkup(<ConnectorSetup onClose={() => {}} onSlack={() => {}} onMicrosoft={() => {}} onMail={() => {}} onWhatsApp={() => {}} />)).not.toContain("Google");
 });
 
 test("a new bot's config name follows its display name; harnesses go by the names people know", () => {

@@ -1,5 +1,5 @@
 import type { Attachment, Channel, FileRef, Choices, InboundMessage, MessageRef, OutgoingAttachment, Place, PostRef, SenderRef, StatusView } from "../../src/plugin-api";
-import type { Contributions, HouseholdPlugin, PluginContext, PluginLib, PluginWantedChannel } from "../../src/plugin-api";
+import type { Contributions, DescribedKind, HouseholdPlugin, PluginContext, PluginLib, PluginWantedChannel } from "../../src/plugin-api";
 
 /*
  * A messenger plugin written only against the plugin API (`ctx`, `lib`), over a fake platform held in memory: "Rooms".
@@ -44,39 +44,45 @@ export class RoomsPlatform {
 
 /** What the platform sends a poll: a person's message, a press (on a message, with the button's data), a forward. */
 export type RoomUpdate =
-  | { type: "message"; room: string; id: number; user: { id: string; name: string }; text: string; forwardedFrom?: string; file?: { id: string; size: number; name: string } }
+  | { type: "message"; room: string; id: number; user: { id: string; name: string }; text: string; forwardedFrom?: string; file?: { id: string; size: number; name: string }; replyTo?: string }
   | { type: "press"; room: string; message: number; user: { id: string; name: string }; data: string }
   | { type: "future"; room: string; id: number; user: { id: string; name: string } }
   /** A misbehaving plugin's press: it names whatever post it likes (another channel's), not one from the envelope. */
-  | { type: "forged-press"; room: string; answersTo: string; user: { id: string; name: string } };
+  | { type: "forged-press"; room: string; answersTo: string; user: { id: string; name: string } }
+  /** A reaction on the message or post `on` names (the plugin's own ref, or whatever ref it likes: another channel's). */
+  | { type: "reaction"; room: string; id: number; on: string; user: { id: string; name: string }; emoji: string };
 
 /** The largest file the platform lets a bot download: the kind's `maxDownload`. */
 export const ROOMS_MAX_DOWNLOAD = 1024;
 /** How a notice starts: Household's voice, which no bot text may carry (O3). */
 export const ROOMS_NOTICE = "🏠 Household:";
 
-/** The Rooms plugin module over `platform`: its manifest's household field is `ROOMS_MANIFEST`. */
-export function roomsPlugin(platform: RoomsPlatform): HouseholdPlugin {
+/**
+ * The Rooms plugin module over `platform`: its manifest is `roomsManifest`'s. `group`: it has a second kind,
+ * `rooms-group`, a room several bots share (audience group: one shared conversation, a bot addressed by what names it).
+ */
+export function roomsPlugin(platform: RoomsPlatform, options: { group?: true } = {}): HouseholdPlugin {
   return {
     describe(lib: PluginLib) {
+      const kind = (name: string, audience: "private" | "group", label: string): DescribedKind => ({
+        spec: { kind: name, platform: "rooms", audience, label, description: "A room on Rooms.", chat: { key: "chat", label: "Room" }, fields: [{ key: "token", label: "Bot token", secret: true }] },
+        schema: lib.z.strictObject({ chat: lib.z.string(), token: lib.z.string() }),
+        checks: {
+          token: {
+            accept: async (value: string) => {
+              const bot = platform.bots.get(value.trim());
+              if (!bot) throw lib.userError("Rooms does not know this bot token");
+              return { value: value.trim(), identity: bot.id, shown: bot.name };
+            },
+            identityOf: (value: string) => platform.bots.get(value)?.id,
+            describe: (value: string) => platform.bots.get(value)?.name ?? null,
+          },
+        },
+      });
       return {
         messenger: {
           platforms: [{ platform: "rooms", label: "Rooms", icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "Rooms user id" }, valid: (id: string) => /^u\d+$/.test(id), botOf: (token: string) => platform.bots.get(token)?.id }],
-          kinds: [{
-            spec: { kind: "rooms-chat", platform: "rooms", audience: "private", label: "Rooms chat", description: "A room on Rooms.", chat: { key: "chat", label: "Room" }, fields: [{ key: "token", label: "Bot token", secret: true }] },
-            schema: lib.z.strictObject({ chat: lib.z.string(), token: lib.z.string() }),
-            checks: {
-              token: {
-                accept: async (value: string) => {
-                  const bot = platform.bots.get(value.trim());
-                  if (!bot) throw lib.userError("Rooms does not know this bot token");
-                  return { value: value.trim(), identity: bot.id, shown: bot.name };
-                },
-                identityOf: (value: string) => platform.bots.get(value)?.id,
-                describe: (value: string) => platform.bots.get(value)?.name ?? null,
-              },
-            },
-          }],
+          kinds: [kind("rooms-chat", "private", "Rooms chat"), ...(options.group ? [kind("rooms-group", "group", "Rooms group")] : [])],
         },
       };
     },
@@ -124,12 +130,16 @@ export function roomsPlugin(platform: RoomsPlatform): HouseholdPlugin {
             await this.onMessage({ kind: "choice", ref: `m:forged:${update.answersTo}` as MessageRef, from, external: {}, answersTo: update.answersTo as PostRef, index: 0, label: "Pasta" });
             return;
           }
+          if (update.type === "reaction") {
+            await this.onMessage({ kind: "reaction", ref: `m:${update.id}:reaction` as MessageRef, from, external: {}, on: update.on as MessageRef, added: [update.emoji], removed: [] });
+            return;
+          }
           if (update.type === "future") {
             await this.onMessage({ kind: "unsupported", ref: `m:${update.id}` as MessageRef, from, external: {}, what: "something new" });
             return;
           }
           const attachments: Attachment[] | undefined = update.file ? [{ kind: "document", name: update.file.name, size: update.file.size, file: update.file.id as FileRef }] : undefined;
-          await this.onMessage({ kind: "text", ref: `m:${update.id}` as MessageRef, from, external: update.forwardedFrom ? { forwardedFrom: update.forwardedFrom } : {}, text: update.text, ...(update.forwardedFrom ? { relayed: true as const } : {}), ...(attachments ? { attachments } : {}) });
+          await this.onMessage({ kind: "text", ref: `m:${update.id}` as MessageRef, from, external: update.forwardedFrom ? { forwardedFrom: update.forwardedFrom } : {}, text: update.text, ...(update.forwardedFrom ? { relayed: true as const } : {}), ...(attachments ? { attachments } : {}), ...(update.replyTo ? { replyTo: update.replyTo as MessageRef } : {}) });
         }
         /** One send, a short rate limit waited out (at most 3 times, never past 30 s), a longer one `RateLimited` (O7). */
         private async send(place: Place, text: string, buttons?: Choices, html?: boolean): Promise<PostRef> {
@@ -218,8 +228,8 @@ export function roomsPlugin(platform: RoomsPlatform): HouseholdPlugin {
   };
 }
 
-/** The Rooms plugin's manifest (package.json's value), bundled: id `rooms`. */
-export const roomsManifest = () => ({
+/** The Rooms plugin's manifest (package.json's value), bundled: id `rooms` (`group`: with its group kind, `roomsPlugin`'s). */
+export const roomsManifest = (options: { group?: true } = {}) => ({
   name: "household-plugin-rooms", version: "1.0.0", type: "module", private: true,
-  household: { id: "rooms", label: "Rooms", description: "A fake messenger.", entry: { daemon: "./daemon.ts" }, grants: ["messenger"], provides: { platforms: ["rooms"], channelKinds: ["rooms-chat"] }, defaultEnabled: true },
+  household: { id: "rooms", label: "Rooms", description: "A fake messenger.", entry: { daemon: "./daemon.ts" }, grants: ["messenger"], provides: { platforms: ["rooms"], channelKinds: ["rooms-chat", ...(options.group ? ["rooms-group"] : [])] }, defaultEnabled: true },
 });

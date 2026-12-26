@@ -25,3 +25,6 @@ export type { AgentEvent, DialogKind, DialogIdentity, ToolAction } from "../core
 export type { Allowance, AllowanceWindow } from "../core/allowance";
 export type { DialogAnswer, DialogQuestion } from "../core/dialog";
 export type { PastedKeySetup, ProviderSetup } from "../core/onboarding";
+// The types of the zod a plugin is handed (`lib.z`): its schemas typed as Household's own are (its major version is part
+// of the plugin API).
+export type { z } from "zod";

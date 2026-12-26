@@ -1,6 +1,4 @@
 import { expect, test } from "bun:test";
-import { GoogleConnectors } from "../../src/app/google-connectors";
-import { GOOGLE_CONNECTOR_ROUTES, googleConnectorRoutes } from "../../src/app/google-connector-routes";
 import { ConnectorWrites } from "../../src/app/connector-writes";
 import { MailConnectors } from "../../src/app/mail-connectors";
 import { MAIL_CONNECTOR_ROUTES, mailConnectorRoutes } from "../../src/app/mail-connector-routes";
@@ -11,7 +9,6 @@ import { SLACK_CONNECTOR_ROUTES, slackConnectorRoutes } from "../../src/app/slac
 import { WhatsAppConnectors } from "../../src/app/whatsapp-connectors";
 import { WHATSAPP_CONNECTOR_ROUTES, whatsappConnectorRoutes } from "../../src/app/whatsapp-connector-routes";
 import type { RouteEntry, Router } from "../../src/app/route-table";
-import { GOOGLE_SCOPES, GOOGLE_WRITE_SCOPES } from "../../src/core/google-connectors";
 import { SLACK_READ_SCOPES } from "../../src/core/slack-connectors";
 import type { House } from "../../src/core/household";
 import type { MailDriver } from "../../src/infra/mail/client";
@@ -19,6 +16,8 @@ import type { WhatsAppClient, WhatsAppClientOptions } from "../../src/infra/what
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { waitFor } from "../helpers";
 import { ConnectorBindings } from "../../src/app/connector-host";
+import { PLUGIN_CONNECTOR_ROUTES } from "../../src/app/plugin-connectors";
+import { ALL_SCOPES, googleKit } from "../plugins/google-kit";
 
 /**
  * Write-only credentials, connector routers: every route each router answers (its own table, `tabled`) is driven to a
@@ -71,31 +70,35 @@ function covered(routes: readonly RouteEntry[], answers: readonly Answer[], ok: 
   expect(routes.length).toBeGreaterThan(0);
 }
 
-test("Google's connector routes: each answered, none ever carries a token, a code or the client secret", async () => {
-  const scopes = [...Object.values(GOOGLE_SCOPES), ...Object.values(GOOGLE_WRITE_SCOPES)].flat().join(" ");
+test("Google's connector routes (its plugin's, through core's frame): each answered, none ever carries a token, a code or the client secret", async () => {
   const values = ["google-private-access", "google-private-refresh", "google-private-code", "google-client-secret"];
-  const service = new GoogleConnectors(new SqliteStore(":memory:"), { bindings: ConnectorBindings.alone((house, name) => `${house}/${name}`), client: { id: "client-id", secret: "google-client-secret" }, fetcher: async (url) => {
-    if (String(url) === "https://oauth2.googleapis.com/token") return Response.json({ access_token: "google-private-access", refresh_token: "google-private-refresh", expires_in: 3600, scope: scopes });
-    if (String(url).includes("/userinfo")) return Response.json({ sub: "123", email: "me@example.com", email_verified: true });
-    return Response.json({});
-  } });
-  service.setHouses([house]);
-  const router = googleConnectorRoutes(service);
-  expect(router.routes).toBe(GOOGLE_CONNECTOR_ROUTES);
-  const { call, answers } = driver(router, ORIGIN, () => values);
-  const base = "/api/houses/home/connectors/google";
-  const started = await call("POST", `${base}/connect`, { services: ["gmail", "drive"], pets: ["alice"] });
-  expect(started.status).toBe(200);
-  const start = new URL(started.json().url);
-  // Google sends the browser back with its code: the callback answers with a redirect to the dashboard (303).
-  expect((await call("GET", `/api/connectors/google/callback?code=google-private-code&state=${start.searchParams.get("state")}`)).status).toBe(303);
-  expect((await call("GET", "/api/connectors/google/callback?code=google-private-code&state=replayed")).status).toBe(400); // refused: scanned too
-  const id = (await call("GET", base)).json().connections[0].id;
-  expect((await call("PATCH", `${base}/${id}`, { pets: ["alice", "bob"], writePolicy: "approval" })).status).toBe(200);
-  expect((await call("PUT", `${base}/${id}`, {})).status).toBe(405);
-  expect((await call("DELETE", `${base}/${id}`)).status).toBe(200);
-  expect((await call("GET", base)).json().connections).toEqual([]);
-  covered(router.routes, answers, (a) => a.path === "/api/connectors/google/callback" ? a.status === 303 : a.status >= 200 && a.status < 300);
+  const k = await googleKit({ hostEnv: { HOUSEHOLD_GOOGLE_CLIENT_ID: "client-id", HOUSEHOLD_GOOGLE_CLIENT_SECRET: "google-client-secret" } });
+  try {
+    k.google.token = () => Response.json({ access_token: "google-private-access", refresh_token: "google-private-refresh", expires_in: 3600, scope: ALL_SCOPES });
+    k.google.api = () => Response.json({});
+    const session = "household_session_7777=session; household_oauth_7777=session";
+    const routed = (request: Request) => k.frame.routes(new Request(request, { headers: { ...Object.fromEntries(request.headers), cookie: session } }));
+    const { call, answers } = driver(routed, ORIGIN, () => values);
+    const base = "/api/houses/home/connectors/google";
+    const started = await call("POST", `${base}/flows`, { flow: "oauth", fields: { services: ["gmail", "drive"] }, pets: ["alice"], writePolicy: "approval" });
+    expect(started.status).toBe(200);
+    const flow = started.json();
+    expect((await call("GET", `${base}/flows/${flow.id}`)).status).toBe(200);
+    const start = new URL(flow.url);
+    // Google sends the browser back with its code: the callback answers with a redirect to the dashboard (303).
+    expect((await call("GET", `/api/connectors/google/callback?code=google-private-code&state=${start.searchParams.get("state")}`)).status).toBe(303);
+    expect((await call("GET", "/api/connectors/google/callback?code=google-private-code&state=replayed")).status).toBe(400); // refused: scanned too
+    const id = (await call("GET", base)).json().connections[0].id;
+    // A sign-in begun and cancelled; the CLI's link (begun from the control socket) opened in the signed-in browser.
+    const other = (await call("POST", `${base}/flows`, { flow: "oauth", fields: {}, pets: [], writePolicy: "disabled" })).json();
+    expect((await call("DELETE", `${base}/flows/${other.id}`)).status).toBe(200);
+    const linked = await k.frame.begin("google", "home", { flow: "oauth", fields: {}, pets: [], writePolicy: "disabled" }, "control-socket", ORIGIN);
+    expect((await call("GET", new URL(linked.view.link!).searchParams.get("next")!)).status).toBe(303);
+    expect((await call("DELETE", `${base}/${id}`)).status).toBe(200);
+    expect((await call("GET", base)).json().connections).toEqual([]);
+    expect(k.frame.routes.routes).toBe(PLUGIN_CONNECTOR_ROUTES);
+    covered(PLUGIN_CONNECTOR_ROUTES, answers, (a) => /\/(callback|begin\/)/.test(a.path) ? a.status === 303 : a.status >= 200 && a.status < 300, { [`POST ${PLUGIN_CONNECTOR_ROUTES[4]!.pattern.source}`]: "a pasted address: Google signs in on its page, which returns to Household (oauth)" });
+  } finally { await k.stop(); }
 });
 
 test("Microsoft's connector routes: each answered, none ever carries a token or the device code", async () => {

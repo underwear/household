@@ -10,6 +10,7 @@ import { callControl } from "../../src/infra/control-socket";
 import { EventLog } from "../../src/infra/event-log";
 import { resolvePaths } from "../../src/infra/paths";
 import { SqliteStore } from "../../src/infra/sqlite-store";
+import { approvalBlobsFile } from "../../src/infra/approval-blob-store";
 import { tempDir } from "../helpers";
 import { FakeChannel } from "./fake-channel";
 import { FakeRuntime } from "./fake-runtime";
@@ -56,7 +57,7 @@ export const fixtureDatabase = (stateDir: string) => join(stateDir, "household.d
 const telegram = { kind: "telegram-private", chat: FIXTURE.chat } as const;
 /** The key of the fixture's Telegram chat, as places and last-place records name it. */
 export const FIXTURE_CHANNEL = channelKey(telegram);
-/** The fixture's Google connection: its tokens are fakes, and nothing ever calls Google with them. */
+/** The fixture's Google connection: its tokens are fakes, and nothing ever calls Google with them (a test that does fakes Google). */
 export const FIXTURE_CONNECTION = "google-fixture";
 
 /**
@@ -66,7 +67,7 @@ export const FIXTURE_CONNECTION = "google-fixture";
  * Nothing is started: `start()` starts the daemon, on a connection of its own to the fixture's database that its
  * `stop()` closes (and may be called again after it). `read()` looks into the database on another connection.
  */
-export async function householdFixture(options: { database?: string; channels?: ChannelRegistry; gatewayPorts?: true } = {}) {
+export async function householdFixture(options: { database?: string; blobs?: string; channels?: ChannelRegistry; gatewayPorts?: true; realTelegram?: true } = {}) {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
   writeFileSync(paths.configFile, "daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\nkeys:\n  fake: {provider: anthropic, value: sk-ant-api03-fixture-key}\n");
   /** The running daemon's database: what the config's checks read of the sideworkers and scout runs (as `runDaemon` gives them). */
@@ -88,9 +89,12 @@ export async function householdFixture(options: { database?: string; channels?: 
   const database = join(paths.stateDir, "household.db");
   // A database a Household left before (an older release's), that the fixture's things are added to.
   if (options.database) copyFileSync(options.database, database);
+  // And its approvals' files (`approval-blobs.db`), when it kept some.
+  if (options.blobs) copyFileSync(options.blobs, approvalBlobsFile(paths.stateDir));
   const seed = new SqliteStore(database);
   // What the bot owns besides its VM, put where the daemon keeps it.
-  seed.set("house.connectors.google.v1", JSON.stringify([{ id: FIXTURE_CONNECTION, house: FIXTURE.house, subject: "fixture-subject", email: "owner@example.com", services: ["calendar"], writable: [], pets: [FIXTURE.bot], connectedAt: "2026-01-01T00:00:00.000Z", needsReconnect: false, accessToken: "fake-access-token", refreshToken: "fake-refresh-token", expiresAt: 0 }]));
+  // (A database given keeps its own: an older release's connections, which the start takes up.)
+  if (seed.get("house.connectors.google.v1") === undefined) seed.set("house.connectors.google.v1", JSON.stringify([{ id: FIXTURE_CONNECTION, house: FIXTURE.house, subject: "fixture-subject", email: "owner@example.com", services: ["calendar"], writable: [], pets: [FIXTURE.bot], connectedAt: "2026-01-01T00:00:00.000Z", needsReconnect: false, accessToken: "fake-access-token", refreshToken: "fake-refresh-token", expiresAt: 0 }]));
   seed.set(`chat.last-place.${FIXTURE.house}/${FIXTURE.bot}`, `pet:${FIXTURE.bot}@${FIXTURE_CHANNEL}`);
   const queued = seed.add(FIXTURE.house, FIXTURE.bot, { origin: "cli", text: "queued before the start" });
   seed.crons.create(FIXTURE.house, FIXTURE.bot, { name: "Morning notes", body: "Read your notes.", cron: "0 9 * * *" }, Date.now());
@@ -124,8 +128,9 @@ export async function householdFixture(options: { database?: string; channels?: 
     const registry = options.channels;
     const reservedPorts = new Set<number>();
     const real = registry && openChannels({ events, reservedPorts: () => reservedPorts, messengers: registry.messengers, needs: registry.needs });
-    // Core's messenger kinds and Telegram's (a bundled plugin's, its Bot API never asked here) are faked.
-    const faked = (kind: string) => kind !== "web" && (knownChannelKinds().has(kind) || telegramDescription.kinds.some((each) => each.spec.kind === kind));
+    // Core's messenger kinds and Telegram's (a bundled plugin's, its Bot API never asked here) are faked; Telegram's
+    // opens through its plugin when `realTelegram` (the step-4 gate's: its Bot API a fake one, `start`'s `outbound`).
+    const faked = (kind: string) => kind !== "web" && (knownChannelKinds().has(kind) || (!options.realTelegram && telegramDescription.kinds.some((each) => each.spec.kind === kind)));
     return {
       paths, config, agents, pets: services.pets, revocations: services.revocations, events,
       messages: store, records: store, sessions: store,
@@ -163,8 +168,10 @@ export async function householdFixture(options: { database?: string; channels?: 
     get gateway() { return gateway!; },
     /** The fixture's Telegram chat, once the daemon has opened it. */
     get channel() { return channels.get(`${FIXTURE.house}/${FIXTURE_CHANNEL}`); },
-    /** Starts the daemon; `extra` replaces what the fixture gives it (its connectors' kinds, say). */
-    start: async (extra: Pick<DaemonDeps, "connectorKinds" | "plugins" | "purgeGiveUpMs"> = {}) => {
+    /** Starts the daemon; `extra` replaces what the fixture gives it (its connectors' kinds, its plugins' outbound, say). */
+    start: async (extra: Pick<DaemonDeps, "connectorKinds" | "plugins" | "purgeGiveUpMs" | "outbound"> = {}) => {
+      // Telegram through its plugin talks to whatever `outbound` says: never left to the fixture's default or the system's.
+      if (options.realTelegram && !extra.outbound) throw new Error("realTelegram needs an outbound (its Bot API a fake's)");
       // The gateway on free ports, or on the instance's own, kept in its state (as `runtimeServices` starts it): then the
       // daemon reserves them before any plugin runs, as it does in production.
       gateway = services.network(options.gatewayPorts ? gatewayPorts(paths.stateDir) : undefined);

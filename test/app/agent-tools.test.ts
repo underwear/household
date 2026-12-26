@@ -27,8 +27,12 @@ import { Revocations } from "../../src/app/revocations";
  * caller's and the sign-in VM's are empty since the directory of placed agents decides (B2): before, any caller no
  * helper service knew was answered as a bot, and both got the bot's 39 tools that need no binding or feature of
  * their own. A sign-in VM runs Claude Code's `auth login` and `auth status` only, with no MCP server, so it needs none.
+ * Google's three tools come after Household's own since Google is a plugin (P4.7: core's frame makes them, in its words
+ * with Google's notes), before the other plugins' tools. `PIN_TOOLS=1 bun test <this file>` writes the file again from
+ * what the daemon answers now: only for a change that means to change a list.
  */
-const BASELINE = readFileSync(join(import.meta.dir, "fixtures", "tools-list-head.json"), "utf8");
+const BASELINE_FILE = join(import.meta.dir, "fixtures", "tools-list-head.json");
+const BASELINE = readFileSync(BASELINE_FILE, "utf8");
 type Tools = { name: string }[];
 
 /** The fixture's daemon with its sideworker up and a scout run of `meter` started; `scout` is its run's id. */
@@ -52,7 +56,8 @@ test("each kind of caller gets exactly its tools, descriptors and all; an unplac
     const callers = { bot: [FIXTURE.bot, FIXTURE.house], sideworker: [FIXTURE.worker, FIXTURE.house], scout: [scout, FIXTURE.house], unplaced: ["ghost", FIXTURE.house], utility: ["u-test", UTILITY_SUBJECT] } as const;
     const live: Record<string, unknown> = {};
     for (const [kind, [pet, house]] of Object.entries(callers)) live[kind] = (await f.mcp(pet, { method: "tools/list" }, house)).result.tools;
-    expect(JSON.stringify(live, null, 1)).toBe(BASELINE);
+    if (process.env.PIN_TOOLS === "1") writeFileSync(BASELINE_FILE, JSON.stringify(live, null, 1));
+    expect(JSON.stringify(live, null, 1)).toBe(process.env.PIN_TOOLS === "1" ? JSON.stringify(live, null, 1) : BASELINE);
 
     // The profile names no tool a bot does not have, nor one only a scout has that it does not.
     const names = (kind: string) => (live[kind] as Tools).map((tool) => tool.name);

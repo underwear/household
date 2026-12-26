@@ -7,8 +7,6 @@ import type { WhatsAppConnectionView, WhatsAppConnectorsView, WhatsAppPairingVie
 export type { WhatsAppConnectionView, WhatsAppConnectorsView, WhatsAppPairingView, WhatsAppPollView };
 import type { SlackConnectionView, SlackConnectorsView } from "../src/core/slack-connectors";
 export type { SlackConnectionView, SlackConnectorsView };
-import type { GoogleConnectorsView, GoogleConnectionView, GoogleService } from "../src/core/google-connectors";
-export type { GoogleConnectorsView, GoogleConnectionView, GoogleService };
 import type { ConnectorSummary } from "../src/core/connectors";
 export type { ConnectorSummary };
 import type { ConnectFlowView, FlowView, PluginConnectionView } from "../src/core/connect-flows";
@@ -339,10 +337,6 @@ export const api = {
   cancelWhatsApp: (house: string, id: string) => call<{ ok: boolean }>("POST", `${housePath(house)}/connectors/whatsapp/cancel`, { id }),
   saveWhatsApp: (house: string, id: string, input: { name?: string; pets: string[]; writePolicy: ConnectorWritePolicy }) => call<WhatsAppConnectionView>("PATCH", `${housePath(house)}/connectors/whatsapp/${encodeURIComponent(id)}`, input),
   disconnectWhatsApp: (house: string, id: string) => call<{ ok: boolean }>("DELETE", `${housePath(house)}/connectors/whatsapp/${encodeURIComponent(id)}`),
-  googleConnections: (house: string) => call<GoogleConnectorsView>("GET", `${housePath(house)}/connectors/google`),
-  connectGoogle: (house: string, services: GoogleService[], pets: string[], write: boolean, writePolicy?: ConnectorWritePolicy, connection?: string) => call<{ url: string }>("POST", `${housePath(house)}/connectors/google/connect`, { services, pets, write, writePolicy, connection }),
-  shareGoogle: (house: string, id: string, pets: string[], writePolicy?: ConnectorWritePolicy) => call<unknown>("PATCH", `${housePath(house)}/connectors/google/${encodeURIComponent(id)}/access`, { pets, writePolicy }),
-  disconnectGoogle: (house: string, id: string) => call<{ ok: boolean }>("DELETE", `${housePath(house)}/connectors/google/${encodeURIComponent(id)}`),
   inboxes: (house: string) => call<InboxView[]>("GET", `${housePath(house)}/inboxes`),
   testInbox: (house: string, inbox: WorkspaceInbox) => call<{ count: number; message: string }>("POST", `${housePath(house)}/inboxes/test`, inbox),
   addInbox: (house: string, inbox: WorkspaceInbox) => call<WriteView>("POST", `${housePath(house)}/inboxes`, inbox),
