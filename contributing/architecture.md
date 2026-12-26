@@ -454,14 +454,22 @@ CLI judge from the same code. Daemonless functions (`agentOf`, `placePets`, `age
 caller that tried `env` or `send` would not compile. `describedHarnesses` (`app/bundled-kinds.ts`) is that map with no
 daemon: core's built-ins, and each bundled plugin on, checked as the daemon checks it (one failing reads as failed,
 with the words), its markers resolved by source id; `installed()` lists every bundled harness from its manifest. It
-can't see the daemon's breaker, nor a local plugin's harness (an override reads as the bundled one). The CLI reads the
+can't see the daemon's breaker. Offline means bundled plugins only: a local plugin may provide a harness only in place
+of a bundled one (`--override`), and its manifest is bounded by that one's (its providers, wire and `reservedEnv` a
+subset, its `envNames` and `files` equal), so the bundled manifest already says as much as reading the local one would,
+or more; its describe is code, run only in the daemon after its checks. The CLI reads the
 config's `plugins` sections once per process (`withPlugins` in `cli/main.ts`): it attaches the channel registry and
 fills a `HarnessHolder`; every config edit awaits that read first (`ConfigStore`'s `prepare`), and reading the holder
 before it is filled throws.
 
-Every installed harness's layout (`harnessLayouts` in `app/agents.ts`: core's adapters and each installed plugin's
-manifest `files`, each once, sorted by name) is what a launch links skills for (`HOUSEHOLD_SKILLS_LINKS`) and what a
-bot's retired instruction links are; the daemon hands it to `PetPlane` (`useLayouts`). Sorted, the built-ins' string
+Core's and every bundled harness's layout (`harnessLayouts` in `app/agents.ts`: core's adapters and each bundled
+plugin's manifest `files`, on or off, each once, sorted by name) is what a launch links skills for
+(`HOUSEHOLD_SKILLS_LINKS`) and what a bot's retired instruction links are; a local plugin harness's own folders are
+added for its own bots alone (`withOwnLayout`). The daemon hands it to `PetPlane` (`useLayouts`). A harness's skills
+folders may overlap no other installed harness's paths or folder (the plugin host refuses it at add and every load):
+guest skills setup moves aside what is at a skills path. A workspace secret may take no variable under an installed
+harness's `reservedEnv` prefix, on or off (`reservedVariableClashes` in `configCheck`; one already there is warned),
+and `/api/me` gives the admin the same prefixes. Sorted, the built-ins' string
 is the one registry order gave, and turning a harness's plugin off or on changes no other bot's launch. `house images`
 and `house doctor` list every harness's image (`harnessImages` in `app/harness-images.ts`): core's adapters' and every
 bundled manifest's harness, on or off, by name (`household-agent-<harness>`, what the image lock pins). A harness whose
