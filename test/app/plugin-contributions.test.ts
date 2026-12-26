@@ -130,7 +130,7 @@ test("a plugin's switch, tool, context, prompt section, route and bots' data: ea
     await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot) && f.runtime.containers.has(WORKER_VM), 5000);
     // Its switch is a workspace feature, on by default.
     const features = (await f.api("GET", "/api/features"))!.body as FeatureView[];
-    expect(features.at(-1)).toEqual({ name: "notes", label: "Notes", description: "Bots keep short notes.", default: true, plugin: "notes" });
+    expect(features.find((feature) => feature.name === "notes")).toEqual({ name: "notes", label: "Notes", description: "Bots keep short notes.", default: true, plugin: "notes" });
     expect(((await f.api("GET", `/api/houses/${FIXTURE.house}`))!.body as HouseView).features).toMatchObject({ notes: true });
     // Its tool, for the bot and its sideworker alike (M3); a scout's allowlist has none of it.
     expect(await tools(f, FIXTURE.bot)).toContain("notes_add");

@@ -691,7 +691,7 @@ test("house features default previews off and persist owner-controlled preview s
   const { houseFeatures } = await import("../../src/core/house-features");
   const { config, text } = store();
   await config.createHouse("work");
-  expect(houseFeatures((await config.load()).houses[0]!)).toEqual({ preview: false, sideworkers: true, scouts: false, inboxes: false });
+  expect(houseFeatures((await config.load()).houses[0]!)).toEqual({ sideworkers: true, scouts: false, inboxes: false });
   await config.setHouseFeatures("work", { features: { preview: true, sideworkers: false }, preview: { bindAddress: "0.0.0.0", publicHost: "preview.example.com" } });
   expect((await config.load()).houses[0]).toMatchObject({ features: { preview: true, sideworkers: false }, preview: { bindAddress: "0.0.0.0", publicHost: "preview.example.com" } });
   const before = await text();
@@ -1251,7 +1251,7 @@ test("a key provider, owner platform and feature this build lacks, and plugins' 
   expect(house!.people.owners).toEqual([{ platform: "whatsapp", id: "+34600000000" }, { platform: "telegram", id: "100200300" }]);
   expect(house!.features).toEqual({ scouts: true, teleport: true });
   // The features this build has keep their meaning and defaults; another is ignored.
-  expect(houseFeatures(house!)).toEqual({ scouts: true, preview: false, sideworkers: true, inboxes: false });
+  expect(houseFeatures(house!)).toEqual({ scouts: true, sideworkers: true, inboxes: false });
   expect(unknownFeatures(house!)).toEqual(["teleport"]);
   expect(house).not.toHaveProperty("plugins"); // core reads nothing in them
   expect(workspaceProblems(household.houses, withHttpKinds())).toEqual([]);
