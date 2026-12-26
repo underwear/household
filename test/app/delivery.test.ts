@@ -69,7 +69,7 @@ function setup(
   const sends = [...(options.sends ?? [])];
   const interrupts: string[] = [];
   const sent: { text: string; at: number; canSubmit: () => boolean }[] = [];
-  const agent: AgentAdapter = {
+  const agent: AgentAdapter = { envNames: [],
     name: "fake",
     label: "Fake",
     imageContext: "/",

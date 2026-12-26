@@ -29,7 +29,7 @@ export const FAKE_HARNESS = "fake-harness";
 
 /** A harness that needs nothing real: ready when the VM's screen says READY; a send is taken once its VM is there. */
 export function fakeHarness(name = FAKE_HARNESS): AgentAdapter {
-  return {
+  return { envNames: [],
     name,
     label: name,
     imageContext: `/adapters/${name}`,

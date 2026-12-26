@@ -62,6 +62,8 @@ export interface HarnessEnvRules {
   coreNames: ReadonlySet<string>;
   /** The names of every key kind's and source use's variables (placeholders and fixed literals): core sets them, after. */
   keyNames: ReadonlySet<string>;
+  /** Every variable it may set, as its manifest lists them (`provides.harnesses[].envNames`); absent: no list to hold to. */
+  declared?: ReadonlySet<string>;
 }
 
 /**
@@ -84,6 +86,7 @@ export function harnessEnvProblem(env: unknown, rules: HarnessEnvRules): string 
     if (name === RELAY_TOKEN_VARIABLE || rules.coreNames.has(name)) return `its environment sets ${name}, which Household sets itself`;
     if (rules.keyNames.has(name)) return `its environment sets ${name}, a variable of one of its keys (a placeholder, or a fixed literal), which Household sets itself from the key the bot runs on`;
     if (credentialOrEndpointName(name)) return `its environment sets ${name}, which reads as a key, a token or where requests go: a harness's keys reach its bots only as Household's placeholders, through the kinds it declares`;
+    if (rules.declared && !rules.declared.has(name)) return `its environment sets ${name}, which its manifest doesn't list (provides.harnesses[].envNames)`;
     bytes += encoder.encode(name).length + encoder.encode(value).length;
     if (bytes > HARNESS_ENV_MAX_BYTES) return `its environment is larger than ${HARNESS_ENV_MAX_BYTES / 1024} KiB`;
   }

@@ -1,4 +1,4 @@
-import { keyProblemOf, type AgentAdapter, type CommitGuard, type Exec, type KeyKindSpec, type ScreenChoice, type ScreenDialog, type SendResult, type SourceUse, type SubmissionWait } from "../../core/agent";
+import { keyProblemOf, withEnvNames, type AgentAdapter, type CommitGuard, type Exec, type KeyKindSpec, type ScreenChoice, type ScreenDialog, type SendResult, type SourceUse, type SubmissionWait } from "../../core/agent";
 import { HOME } from "./actions";
 import { SIGNIN_MARKER, SIGNIN_SCOPES } from "./signin";
 import { readAnthropicAllowance } from "./allowance";
@@ -436,7 +436,7 @@ export function modeMismatch(screen: string, mode: string | undefined): string |
 }
 
 /** Interactive Claude Code in tmux session `main`, bypass mode, no first-run dialogs. */
-export const claudeCodeTmux: AgentAdapter = {
+export const claudeCodeTmux: AgentAdapter = withEnvNames<Omit<AgentAdapter, "envNames">>({
   name: "claude-code-tmux",
   label: "Claude Code",
   description: "Anthropic's agent. Runs on a Claude subscription or an Anthropic API key.",
@@ -545,4 +545,4 @@ export const claudeCodeTmux: AgentAdapter = {
   },
   attach: ["tmux", "attach-session", "-t", "main"],
   terminalSnapshot: ["tmux", "capture-pane", "-p", "-t", "=main:0.0", "-S", "-200"],
-};
+});

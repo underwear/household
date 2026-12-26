@@ -24,7 +24,7 @@ import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
 import { grantWords, type OwnerRequestKind, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type ToolCaller, type ConnectorContribution, type DescribedConnector, type PluginConnectors } from "../core/plugin";
-import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, ownTablePrefix, PLUGIN_ID, pluginSection, sectionWarning, validateManifest, type PluginManifest } from "../core/plugin-manifest";
+import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, ownTablePrefix, PLUGIN_ID, pluginSection, sectionWarning, validateManifest, type HarnessFiles, type PluginManifest } from "../core/plugin-manifest";
 import { pluginSettings } from "../core/plugin-settings";
 import { errorRef, type McpTool } from "../infra/mcp-server";
 import { digestPluginFolder, readPluginManifest, scanLine, scanPluginFolder } from "../infra/plugin-sources";
@@ -551,8 +551,11 @@ export interface PluginHostDeps {
    * local plugin whose record names it), and for no one when none does.
    */
   keptHarnessNames?(): Iterable<string>;
-  /** The credential sources a harness may run on the sign-ins of, by id, each with its keys' marker (core's today). */
-  harnessSources?(): ReadonlyMap<string, SubscriptionMarker>;
+  /**
+   * The credential sources a harness may run on the sign-ins of, by id, each with its keys' marker and the harness its
+   * sign-ins reach (core's today, whatever harnesses run).
+   */
+  harnessSources?(): ReadonlyMap<string, SourceOfHarness>;
   /**
    * The shapes of core's harnesses' key kinds (`KeyKindSpec.match`): a plugin harness's fixed key-env literals may look
    * like none of them, nor like another plugin's (p6-design.md A.1).
@@ -957,6 +960,15 @@ function connectorSchemasOf(copy: Described, byIndex: ReadonlyMap<string, unknow
   return out;
 }
 
+/** A credential source as a harness's describe is checked against: its keys' marker, the harness its sign-ins reach. */
+export interface SourceOfHarness { marker: SubscriptionMarker; harness: string }
+
+/** Whether two lists name the same names, each once or more, in any order. */
+const sameNames = (a: readonly string[], b: readonly string[]) => new Set(a).size === new Set(b).size && a.every((each) => b.includes(each));
+
+/** A harness's files as compared: every field in one order, lists sorted. */
+const canonicalFiles = (files: HarnessFiles) => [files.skills ?? null, files.workspaceSkills ?? null, files.instructions ?? null, files.session ?? null, [...files.instructionOverrides ?? []].sort(), [...files.formerInstructions ?? []].sort()];
+
 /** The members every `Channel` has (core/channel.ts): what a plugin's channel must have to be taken as one. */
 const CHANNEL_METHODS = ["isSender", "start", "stop", "post", "notice", "setChoices", "resolve", "delivered", "react"] as const;
 const isChannelShaped = (value: unknown): value is object =>
@@ -1308,6 +1320,10 @@ export class PluginHost {
       if (host) return `its harness ${harness.name} sends keys to ${host}, which the plugin it replaces does not: a plugin added in place of Household's own may use only that one's hosts`;
       const prefix = (harness.reservedEnv ?? []).find((each) => !(original.reservedEnv ?? []).includes(each));
       if (prefix) return `its harness ${harness.name} keeps the variable names ${prefix}… for itself, which the plugin it replaces does not: a plugin added in place of Household's own keeps only that one's`;
+      // It runs on the bundled one's image, so its layout and its variables are that one's: adding or removing it
+      // changes no bot's launch (p6-design.md A.2.1).
+      if (JSON.stringify(canonicalFiles(harness.files)) !== JSON.stringify(canonicalFiles(original.files))) return `its harness ${harness.name} keeps its files elsewhere than the plugin it replaces (provides.harnesses[].files): a plugin added in place of Household's own runs on that one's image, so its files are that one's`;
+      if (!sameNames(harness.envNames, original.envNames)) return `its harness ${harness.name} sets other variables than the plugin it replaces (provides.harnesses[].envNames): a plugin added in place of Household's own sets that one's`;
     }
     return undefined;
   }
@@ -1675,12 +1691,12 @@ export class PluginHost {
     if (harnesses !== undefined && !Array.isArray(harnesses)) return "its harnesses must be a list";
     const harnessList = (harnesses ?? []) as unknown[];
     if (!sameSet(harnessList.map((harness) => (harness as { name?: unknown } | null)?.name as string), (manifest.provides.harnesses ?? []).map((harness) => harness.name))) return "the harnesses it describes are not the ones its manifest provides";
-    const markers = this.deps.harnessSources?.() ?? new Map<string, SubscriptionMarker>();
-    const sources = new Set(markers.keys());
+    const markers = this.deps.harnessSources?.() ?? new Map<string, SourceOfHarness>();
+    const sources = new Map([...markers].map(([id, source]) => [id, source.harness]));
     // What its literals may not look like: every installed harness's key kinds (core's, and the plugins' described now),
     // and the sources' markers.
     const otherKinds = [...this.entries.values()].filter((other) => other.id !== entry.id).flatMap((other) => (other.described?.harnesses ?? []).flatMap((harness) => (Array.isArray(harness.keys) ? harness.keys.flatMap((kind) => (typeof kind?.match?.prefix === "string" ? [kind.match] : [])) : [])));
-    const known = { kinds: [...(this.deps.coreKeyShapes?.() ?? []), ...otherKinds], markers: [...markers.values()].map((marker) => marker.prefix) };
+    const known = { kinds: [...(this.deps.coreKeyShapes?.() ?? []), ...otherKinds], markers: [...markers.values()].map((source) => source.marker.prefix) };
     const keyEnv = new Map<string, DeclaredKeyEnv>();
     for (const harness of harnessList) {
       const declared = manifest.provides.harnesses!.find((each) => each.name === (harness as { name: string }).name)!;
@@ -2953,7 +2969,7 @@ export class PluginHost {
    */
   private composeHarnesses(entry: Entry, activation: Activation): Map<string, AgentAdapter> | { problem: string } {
     const made = new Map<string, AgentAdapter>();
-    const markers = this.deps.harnessSources?.() ?? new Map<string, SubscriptionMarker>();
+    const markers = this.deps.harnessSources?.() ?? new Map<string, SourceOfHarness>();
     const { gen } = activation;
     for (const described of entry.described?.harnesses ?? []) {
       const driver = (activation.contributions.harnesses ?? []).find((each) => each.name === described.name) as HarnessDriver | undefined;
@@ -2973,7 +2989,7 @@ export class PluginHost {
           onEnd: (fn) => gen.onEnd(fn),
           generation: gen.id,
           ...(this.deps.harnessBounds ? { bounds: this.deps.harnessBounds } : {}),
-        }, context, (source) => markers.get(source), keyEnv));
+        }, context, (source) => markers.get(source)?.marker, keyEnv));
       } catch (error) {
         return { problem: error instanceof HouseholdError ? error.message : this.failureWords(entry, `making its harness ${described.name}`, error) };
       }
@@ -3001,7 +3017,7 @@ export class PluginHost {
     return this.sorted().flatMap((entry) => (entry.clashed ? [] : (entry.manifest?.provides.harnesses ?? []).map((harness) => ({
       name: harness.name, plugin: entry.id, pluginLabel: entry.label, on: on.has(harness.name) && !!entry.activation?.harnesses?.has(harness.name),
       ...(entry.state === "failed" ? { failed: true, ...(entry.reason ? { problem: entry.reason } : {}) } : {}),
-      providers: harness.providers, reservedEnv: harness.reservedEnv ?? [],
+      providers: harness.providers, reservedEnv: harness.reservedEnv ?? [], envNames: harness.envNames, files: harness.files,
     }))));
   }
 

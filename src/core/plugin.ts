@@ -225,7 +225,8 @@ export interface HarnessSourceUse {
 /**
  * A harness as `describe` gives it (grant `harness`): static data and pure functions, known without activation, what
  * the config check and placement read. Every function runs as the plugin's code (`PluginHost.call`); a throw makes the
- * plugin degraded. Paths are relative (to `home`, or to the working directory) and never climb out.
+ * plugin degraded. What core must know of it with the plugin off is its manifest's (`provides.harnesses[]`: its files,
+ * the variables its driver sets, its image), never here.
  */
 export interface DescribedHarness {
   /** In its manifest's `provides.harnesses`. */
@@ -236,20 +237,11 @@ export interface DescribedHarness {
   description?: string;
   /** What setup offers for its providers (core checks every line: printable, capped, https links only). */
   setup?: readonly ProviderSetup[];
-  /** The agent user's home in the guest: an absolute path. */
+  /**
+   * The agent user's home in the guest: an absolute path. Where it keeps its files there is its manifest's
+   * (`provides.harnesses[].files`), read with the plugin on or off.
+   */
   home: string;
-  files: {
-    /** Where its user skills are found, relative to `home`. */
-    skills?: string;
-    /** Where its project skills are found, relative to the working directory. */
-    workspaceSkills?: string;
-    /** The project instruction file it reads in its working directory. */
-    instructions?: string;
-    instructionOverrides?: readonly string[];
-    formerInstructions?: readonly string[];
-    /** Its resume pointer, relative to `home`. */
-    session?: string;
-  };
   /** A fixed command that puts a person into its session (no caller input). */
   attach?: readonly string[];
   terminalSnapshot?: readonly string[];

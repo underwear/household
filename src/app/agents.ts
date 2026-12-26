@@ -7,10 +7,9 @@ import { codexAppServer } from "../agent-adapters/codex-app-server";
 import { codexSubscription } from "../agent-adapters/codex-app-server/credential-source";
 import { claudeCodeTmux } from "../agent-adapters/claude-code-tmux";
 import { claudeSignin } from "../agent-adapters/claude-code-tmux/credential-source";
-import { DEFAULT_HARNESS, keyUse, placedKeyUse, sourceUseOf, type AgentAdapter, type ExpectedMiss, type KeyUse, type SubscriptionMarker } from "../core/agent";
+import { DEFAULT_HARNESS, keyUse, placedKeyUse, sourceUseOf, type AgentAdapter, type ExpectedMiss, type HarnessFacts, type KeyUse, type SubscriptionMarker } from "../core/agent";
 import type { CredentialSource } from "../core/credential-source";
 import type { PetEnvironment } from "../core/environment";
-import type { PetContext } from "../core/agent";
 import { HouseholdError } from "../core/errors";
 import { html } from "../core/card";
 import type { House, Household, Pet } from "../core/household";
@@ -20,7 +19,7 @@ import { sameEndpoint, type Endpoint } from "../core/network-policy";
 import { houseSecrets, type PlacedSecret } from "../core/secrets";
 import { volumesOf, type Volume } from "../core/volumes";
 import { kept as keptState, unavailable as unavailableState, type Kept, type ResourceNeed, type Unavailable } from "../core/resource-state";
-import { notWorking } from "../core/plugin-manifest";
+import { notWorking, type HarnessFiles } from "../core/plugin-manifest";
 import { bundledHarnesses } from "./plugins";
 
 /**
@@ -38,6 +37,10 @@ export interface InstalledHarness {
   problem?: string;
   providers: readonly string[];
   reservedEnv: readonly string[];
+  /** Every variable its driver sets (its manifest's `envNames`): a workspace secret's variable is checked against them, on or off. */
+  envNames: readonly string[];
+  /** Where it keeps its files in the guest (its manifest's `files`): skill and instruction links are made for them, on or off. */
+  files: HarnessFiles;
 }
 
 /**
@@ -585,30 +588,10 @@ export function agentSubjects(pets: PlacedPet[], settingUp: (house: string, pet:
     return [{ subject: { kind: "agent" as const, house: pet.house, pet: pet.pet, role }, policy: { kind: "allowlist" as const, allow: [...own, ...setup, ...pet.keyUse.wire.map(wire => wire.target)] }, intercept }];
   });
 }
-/** The contexts a harness's environment is asked with to find the variables it sets: every way a launch differs. */
-export function probeContexts(agent: Pick<AgentAdapter, "defaultModel" | "home" | "settings" | "modelOptions" | "modes">): PetContext[] {
-  const base: PetContext = { caCertPath: "/ca", eventsUrl: "http://relay/events", mcpUrl: "http://relay/mcp", instructions: "", model: agent.defaultModel };
-  const settings = (agent.settings ?? []).flatMap((setting) => setting.options.map((option) => ({ [setting.key]: option.id })));
-  const efforts = agent.modelOptions?.(agent.defaultModel).supportedReasoningEfforts?.map(({ reasoningEffort }) => reasoningEffort) ?? [];
-  return [
-    base,
-    { ...base, scout: true, home: agent.home, workspace: "/work" },
-    { ...base, home: `${agent.home}/sideworker`, workspace: "/work/repo" },
-    ...settings.map((each) => ({ ...base, settings: each })),
-    ...(agent.modes?.options ?? []).map((option) => ({ ...base, mode: option.id })),
-    ...efforts.map((reasoningEffort) => ({ ...base, reasoningEffort })),
-  ];
-}
+export { probeContexts } from "../core/agent";
 
-/** The variables harness `agent` sets in its bots' VMs: as it declares them (`envNames`), else as its `env` gives them. */
-export function harnessVariables(agent: AgentAdapter): string[] {
-  if (agent.envNames) return [...agent.envNames];
-  const names = new Set<string>();
-  for (const context of probeContexts(agent)) {
-    try { for (const name of Object.keys(agent.env(context))) names.add(name); } catch { /* one context it can't make: the others say */ }
-  }
-  return [...names];
-}
+/** The variables harness `agent` sets in its bots' VMs: as it declares them (`envNames`). */
+export const harnessVariables = (agent: Pick<HarnessFacts, "envNames">): string[] => [...agent.envNames];
 
 /** A workspace secret's or capability key's variable that a harness sets too (`harnessVariableClashes`). */
 export interface VariableClash { house: string; what: string; variable: string; harness: string }

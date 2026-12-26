@@ -150,7 +150,7 @@ export function bundledHarnesses(bundled: readonly BundledPlugin[] = bundledPlug
     const legacy = typeof id === "string" && Object.hasOwn(LEGACY_GRANTS, id) ? LEGACY_GRANTS[id] : undefined;
     try {
       const manifest = validateManifest(each.manifest, { version: VERSION, reservedIds: new Set(), bundled: true, ...legacyContext(legacy, true) });
-      return (manifest.provides.harnesses ?? []).map((harness) => ({ name: harness.name, plugin: manifest.id, pluginLabel: manifest.label, on: false, providers: harness.providers, reservedEnv: harness.reservedEnv ?? [] }));
+      return (manifest.provides.harnesses ?? []).map((harness) => ({ name: harness.name, plugin: manifest.id, pluginLabel: manifest.label, on: false, providers: harness.providers, reservedEnv: harness.reservedEnv ?? [], envNames: harness.envNames, files: harness.files }));
     } catch { return []; }
   });
 }
