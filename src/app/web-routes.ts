@@ -375,6 +375,7 @@ async function bodyOf<T>(request: Request, schema: z.ZodType<T>, prepare: (raw: 
 }
 
 /** A failed reload after a write (the reload logs why): the change is in household.yaml all the same. */
+/** Saved, not applied; `message`: what else was done meanwhile, said beside it (a workspace's accounts removed). */
 class NotApplied extends Error {}
 
 /**
@@ -627,7 +628,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
    * After a removal: as `written`, and the bots whose VMs it could not delete yet (`deleting`), once the reload is
    * done: each reload tries again, and Household's log says why.
    */
-  const removed = async (removal: () => Promise<Removal & { accounts?: AccountsOutcome }>, name: string, what: string, accountsDone?: Promise<AccountsOutcome | undefined>): Promise<Response> => {
+  const removed = async (removal: () => Promise<Removal & { accounts?: AccountsOutcome }>, name: string, what: string): Promise<Response> => {
     // Behind a reload under way (a bot starting holds it for minutes): past the wait, said so rather than hanging. It goes
     // on; a failure of it is the log's, and `house kept` shows how its deletions go. Asked before the removal queues
     // itself (it would count then).
@@ -635,20 +636,21 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     const running = removal();
     if (behind) {
       running.catch(() => undefined);
-      // Its accounts' removal comes before the reload queue: always answered as it went (a refusal, or what was removed),
-      // never hidden behind "queued".
-      const accounts = accountsDone ? await accountsDone : undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const waited = await Promise.race([running.then(() => false, () => false), new Promise<true>((resolve) => { timer = setTimeout(() => resolve(true), deps.applyWaitMs ?? 5000); })]).finally(() => clearTimeout(timer));
       if (waited) {
         void running.then(async () => { events.info(`web: workspace ${name} ${what}`); await deps.apply(); })
           .catch((error: unknown) => events.error(`web: workspace ${name}: ${what} failed after waiting for a reload: ${error instanceof HouseholdError ? error.message : "see the log"}`));
-        return json({ queued: true, ...(accounts ? { accounts } : {}) } satisfies WriteView, 202);
+        return json({ queued: true } satisfies WriteView, 202);
       }
     }
     const { household, deleting, intents = [], unconfirmed = [], accounts } = await running;
     events.info(`web: workspace ${name} ${what}`);
-    const state = await applied();
+    // Its accounts' removal done before the edit: said beside a reload that failed after it, never lost.
+    const state = await applied().catch((error: unknown) => {
+      if (error instanceof NotApplied && accounts?.removed.length) throw new NotApplied(`credential source accounts removed: ${accounts.removed.map((one) => `${one.source} ${one.account}`).join(", ")}`);
+      throw error;
+    });
     const outcomes: DeletionOutcome[] = state.applying ? [] : [
       ...intents.map(({ pet, id }) => deps.removal.outcome(id, pet)),
       ...unconfirmed.map((pet): DeletionOutcome => ({ pet, vm: "needs-owner", disk: "kept" })),
@@ -665,7 +667,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
    * by one, then deleted only if none is left) or `keep` (deleted, its accounts kept as orphans). What was removed is
    * said exactly, the deletion's failure after it included.
    */
-  const deleteWithAccounts = async (locked: LockedSourceAccounts, sources: NonNullable<WebRoutesDeps["sources"]>, name: string, revision: string, files: FilesChoice, choice: { remove?: string; keep?: true }, accountsDone?: (outcome: AccountsOutcome | undefined) => void): Promise<Removal & { accounts?: AccountsOutcome }> => {
+  const deleteWithAccounts = async (locked: LockedSourceAccounts, sources: NonNullable<WebRoutesDeps["sources"]>, name: string, revision: string, files: FilesChoice, choice: { remove?: string; keep?: true }): Promise<Removal & { accounts?: AccountsOutcome }> => {
     locked.expect(revision);
     // Still that workspace in the config, read under its lock: a workspace gone already has only leftovers to delete, and
     // its accounts (orphans) are never touched here.
@@ -687,8 +689,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       try { removed = (await locked.removeAll(choice.remove)).removed; } catch (error) {
         if (!(error instanceof SourceAccountsRefusal)) throw error;
         removed = error.outcome.removed;
-        const { failed, left } = error.outcome;
-        throw await refusal(failed ? `workspace ${name} was not deleted` : error.message, { ...(failed ? { failed } : {}), ...(left ? { left } : {}) });
+        const { failed, left, uncertain } = error.outcome;
+        // Its words come from the outcome itself (every part of it forwarded), never said twice.
+        throw await refusal(failed || uncertain?.length ? `workspace ${name} was not deleted` : error.message, { ...(failed ? { failed } : {}), ...(uncertain?.length ? { uncertain } : {}), ...(left ? { left } : {}) });
       }
     }
     let left: WorkspaceAccountsView;
@@ -703,8 +706,6 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }
     // Kept: each source with accounts recorded, so they are orphans; else the records whose plugin lists none cleared.
     if (choice.keep) locked.keepRecords(left); else locked.clearEmpty(left);
-    // The accounts' part is over: said now, whatever the reload queue makes the deletion wait for.
-    accountsDone?.(choice.remove !== undefined ? { removed } : undefined);
     try {
       const done = await removeWorkspace({ config, ...deps.removal }, name, files, sources.deleteGuard(name, revision, choice.keep === true));
       return { ...done, ...(choice.remove !== undefined ? { accounts: { removed } } : {}) };
@@ -1199,7 +1200,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           const why = error instanceof Error ? error.message : "it could not be saved";
           const taken = /already exists/.test(why);
           const command = [`house secret add ${houseName} ${taken ? "<another name>" : name} --from ${from.source} --account ${made.account}`, `--env ${fields.env ?? "VAR"}`, ...(fields.hosts?.length ? [`--hosts ${fields.hosts.join(",")}`] : []), ...(fields.header ? [`--header ${fields.header}`] : [])].join(" ");
-          return json({ error: `${label} account ${made.account} (${made.label}) was added or changed, but secret ${name} was not saved: ${why}. Add only the secret now, from that account: ${command} (or Secrets → Add from ${label}, choosing it)`, account: made }, 409);
+          // Its version read while the turn still holds it: the retry adds the secret from that very account, never from
+          // one changed meanwhile.
+          let version: string | undefined;
+          try { version = locked.versionOf(from.source, made.account); } catch { version = undefined; }
+          return json({ error: `${label} account ${made.account} (${made.label}) was added or changed, but secret ${name} was not saved: ${why}. Add only the secret now, from that account: ${command} (or Secrets → Add from ${label}, choosing it)`, account: { ...made, ...(version === undefined ? {} : { version }) } }, 409);
         }
       });
       if (saved instanceof Response) return saved;
@@ -1228,7 +1233,12 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["GET", /^\/api\/houses\/([^/]+)\/sources$/, async ({ params: [houseName] }) => {
       const house = (await config.load()).houses.find(each => each.name === houseName);
       if (!house) throw new NotFoundError(`unknown workspace '${houseName}'`);
-      return json((await deps.sources?.summaries(houseName!, house.secrets ?? [])) ?? []);
+      // Its secrets read again within the accounts' turn: as of the accounts listed (a secret just saved with one included).
+      return json((await deps.sources?.summaries(houseName!, async () => {
+        const now = (await config.load()).houses.find(each => each.name === houseName);
+        if (!now) throw new NotFoundError(`unknown workspace '${houseName}'`);
+        return now.secrets ?? [];
+      })) ?? []);
     }],
     ["POST", /^\/api\/houses\/([^/]+)\/sources\/([a-z0-9-]{1,40})\/accounts$/, async ({ request, params: [houseName, source] }) => {
       if (!deps.sources) throw new HouseholdError("this Household runs no credential sources");
@@ -1297,16 +1307,13 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (accounts !== null && accounts !== "remove" && accounts !== "keep") throw new HouseholdError("accounts=remove (its credential source accounts removed first) or accounts=keep (kept as orphans)");
       const consent = query.get("consent");
       if (accounts === "remove" && !consent) throw new HouseholdError("say which accounts: ?consent= as the list of the workspace's credential source accounts gives it");
-      const phase = Promise.withResolvers<AccountsOutcome | undefined>();
-      phase.promise.catch(() => undefined);
-      const removal = () => {
-        const running = sources && revision !== undefined
-          ? sources.exclusive(name!, (locked) => deleteWithAccounts(locked, sources, name!, revision, files, accounts === "remove" ? { remove: consent! } : accounts === "keep" ? { keep: true } : {}, phase.resolve))
-          : removeWorkspace({ config, ...deps.removal }, name!, files);
-        running.then(() => phase.resolve(undefined), (error: unknown) => phase.reject(error));
-        return running;
-      };
-      return removed(removal, name!, `deleted (its bots' files ${files === "keep" ? "archived" : "deleted"})`, phase.promise);
+      // Behind a reload under way: refused before anything is done (its accounts' removal included), rather than started
+      // and left to finish behind it unseen.
+      if (deps.removal.busy?.()) throw new HouseholdError(`Household is applying a change now (a bot starting, say): nothing was deleted; try deleting workspace ${name} again in a moment`);
+      const removal = () => (sources && revision !== undefined
+        ? sources.exclusive(name!, (locked) => deleteWithAccounts(locked, sources, name!, revision, files, accounts === "remove" ? { remove: consent! } : accounts === "keep" ? { keep: true } : {}))
+        : removeWorkspace({ config, ...deps.removal }, name!, files));
+      return removed(removal, name!, `deleted (its bots' files ${files === "keep" ? "archived" : "deleted"})`);
     }],
     // The VMs of this Household kept, stopped, since their bots left the config by hand, and what is left of those being
     // deleted: each to delete (the route below) or put back.
@@ -1706,7 +1713,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // An owner's error reads as a refusal does here: this is the owner's page.
       if (error instanceof HouseholdError || error instanceof OwnerError) return failure(400, withoutPaths(error.message));
       // The reload logged its failure already.
-      if (error instanceof NotApplied) return failure(500, "saved in household.yaml, but the daemon could not apply it: see its log");
+      if (error instanceof NotApplied) return failure(500, `saved in household.yaml, but the daemon could not apply it: see its log${error.message ? `; ${error.message}` : ""}`);
       // Of any other error, a ref only; its text, masked, goes to the log under it (`failureAnswer`).
       return failure(500, failureAnswer(error, `web: ${request.method} ${path}`, { log: (line) => events.error(line), secrets: () => deps.secretValues?.() ?? [] }));
     }

@@ -1073,12 +1073,14 @@ export async function startDaemon(deps: DaemonDeps) {
   // The binding of a source's secret (its workspace, account and secret as they are now: G1 v4.1), once the accounts'
   // frame exists below; until then none can be told, and none is served.
   let sourceBinding: (provider: { plugin: string; id: string }, house: string, secret: string, account: string) => string = () => { throw new HouseholdError("not ready"); };
+  let sourceServable: (provider: { plugin: string; id: string }, house: string, account: string) => boolean = () => false;
   // Every workspace name's revision as the config was last applied (`reconcile`): a secret of a workspace made again
   // under its name is never merged into what its earlier namesake's bots still run with (`applySecrets`).
   let appliedRevisions = new Map<string, string>();
   const sourceValues = new SourceValues({
     directory: paths.gatewaySecretsDir,
     binding: (provider, house, secret, account) => sourceBinding(provider, house, secret, account),
+    servable: (provider, house, account) => sourceServable(provider, house, account),
     sources: () => plugins.credentialSources(),
     log: { info: (text) => events.info(text), warn: (text) => events.warn(text) },
     mark: (plugin, slot, value, expiresAt) => plugins.markFor(plugin, slot, value, expiresAt),
@@ -1501,9 +1503,10 @@ export async function startDaemon(deps: DaemonDeps) {
     ...(records.checkpoint ? { checkpoint: () => records.checkpoint?.() } : {}),
     // Asked only to refuse an add to a workspace not in the config (or no longer the one asked of): never to delete anything.
     houseExists: (house, guard) => config.withCurrent((household) => { guard?.(); return household.houses.some(({ name }) => name === house); }),
-    changing: (plugin, source, house) => sourceValues.changing(plugin, source, house),
+    changing: (plugin, source, house, account) => sourceValues.changing(plugin, source, house, account),
   });
   sourceBinding = (provider, house, secret, account) => sourceAccounts.binding(provider, house, secret, account);
+  sourceServable = (provider, house, account) => sourceAccounts.servable(provider, house, account);
   /**
    * Status's lines on credential source accounts: orphans against household.yaml as it is now (never a config applied
    * earlier), or why they can't be listed; and plugin calls holding a workspace's turn.

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { SourceSummary } from "./api";
 import { FlowField } from "./components/connect-flow";
-import { committedAccount, SourceAccountsSection, SourceLine, SourceSecretDialog } from "./components/source-secrets";
+import { changeOf, committedAccount, SourceAccountsSection, SourceLine, SourceSecretDialog } from "./components/source-secrets";
 import { api, ApiError } from "./api";
 import { sourceAccountSeen } from "./components/secrets";
 import { deleteWorkspaceState } from "./components/workspace";
@@ -65,7 +65,7 @@ test("a connect form's multiline field is a text area; a secret one is masked an
 });
 
 test("an add whose account went in but whose secret did not: the account is read from the answer, so the retry adds only the secret", () => {
-  expect(committedAccount(new ApiError("added, not saved", 409, { error: "added, not saved", account: { account: "2000002", label: "acme" } }))).toBe("2000002");
+  expect(committedAccount(new ApiError("added, not saved", 409, { error: "added, not saved", account: { account: "2000002", label: "acme", version: "v7" } }))).toEqual({ account: "2000002", version: "v7" });
   expect(committedAccount(new ApiError("refused", 400, { error: "refused" }))).toBeUndefined();
   expect(committedAccount(new Error("other"))).toBeUndefined();
 });
@@ -127,4 +127,13 @@ test("H14: the delete dialog stays bound to the workspace it opened on: a page r
 
 test("an account changed sends only what its source lets change, with the workspace's revision and the account's version as they were when the dialog opened", async () => {
   expect(await sent(() => api.changeSourceAccount("work", "github-app", "2000002", { revision: "r1", version: "v2" }, { repositories: "web" }))).toEqual([{ method: "PATCH", url: "/api/houses/work/sources/github-app/accounts/2000002" }]);
+});
+
+test("H16: the Change dialog sends only what the owner edited, lifts a restriction only by its own choice, and never a field it couldn't show", () => {
+  const initial = { repositories: "web,api", permissions: "contents:write" };
+  expect(changeOf(initial, { ...initial, permissions: "contents:read" }, [])).toEqual({ permissions: "contents:read" });
+  expect(changeOf(initial, initial, [])).toEqual({});
+  expect(changeOf(initial, { ...initial, repositories: "" }, ["repositories"])).toEqual({ repositories: null });
+  // A value the view couldn't show (empty in the box): never sent, whatever the box holds.
+  expect(changeOf({ repositories: "", permissions: "contents:write" }, { repositories: "", permissions: "contents:read" }, [], ["repositories"])).toEqual({ permissions: "contents:read" });
 });

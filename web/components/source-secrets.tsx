@@ -4,7 +4,7 @@ import { api, ApiError, NotApplied, type AllowView, type SecretSourceView, type 
 import { DEFAULT_SECRET_HEADER, envProblem, hostsOutside, secretPlaceholder } from "../../src/core/secrets";
 import { Dialog } from "./dialog";
 import { FlowField, initialFields } from "./connect-flow";
-import { ChoiceList, TextField } from "./fields";
+import { ChoiceList, Switch, TextField } from "./fields";
 import { Cell, FormGrid, List, ListRow, Section } from "./layout";
 import { blockedHosts } from "./secrets";
 
@@ -32,11 +32,14 @@ export function SourceLine({ source }: { source: SecretSourceView }) {
 
 const NEW = "";
 
-/** The account an add-and-secret answer says went in although its secret did not (a 409's `account`), if any. */
-export function committedAccount(error: unknown): string | undefined {
+/**
+ * The account an add-and-secret answer says went in although its secret did not (a 409's `account`), with its version as
+ * the daemon read it right then (the retry is bound to it), if any.
+ */
+export function committedAccount(error: unknown): { account: string; version?: string } | undefined {
   if (!(error instanceof ApiError) || error.status !== 409) return undefined;
-  const data = error.data && typeof error.data === "object" ? (error.data as { account?: { account?: unknown } }).account : undefined;
-  return typeof data?.account === "string" ? data.account : undefined;
+  const data = error.data && typeof error.data === "object" ? (error.data as { account?: { account?: unknown; version?: unknown } }).account : undefined;
+  return typeof data?.account === "string" ? { account: data.account, ...(typeof data.version === "string" ? { version: data.version } : {}) } : undefined;
 }
 const hostsOf = (text: string) => text.split(/[\s,]+/).map((host) => host.trim()).filter(Boolean);
 
@@ -97,7 +100,7 @@ export function SourceSecretDialog({ house, source, opened, allow, taken = [], n
           if (!env.trim()) throw new Error("Name its variable.");
           if (envError) throw new Error(`Variable: ${envError}`);
           const secret = { hosts: hostList, env: env.trim(), header: header.trim() || null, note: note.trim() || null };
-          let written: { paused?: string };
+          let written: { paused?: string; account?: { warning?: string } };
           try {
             if (account === NEW) {
               if (!form) throw new Error(`${source.label}'s accounts can't be added here.`);
@@ -112,9 +115,10 @@ export function SourceSecretDialog({ house, source, opened, allow, taken = [], n
                 const made = committedAccount(error);
                 if (made) {
                   await reloadSources?.();
-                  // The account this very form just added: its version taken from the list read again.
-                  setAccount(made);
-                  setPicked(undefined);
+                  // The account this very form just added, pinned at its version as the daemon read it then: a change made
+                  // since refuses the retry, until the owner chooses again.
+                  setAccount(made.account);
+                  setPicked(made.version ?? "");
                   setFields(initialFields(form.fields));
                 }
                 throw error;
@@ -133,7 +137,8 @@ export function SourceSecretDialog({ house, source, opened, allow, taken = [], n
             onClose();
             return "stay";
           }
-          await saved(name.trim(), written.paused);
+          // Its account committed, its settled record not written: said (its secrets get nothing until it changes again).
+          await saved(name.trim(), written.paused ?? written.account?.warning);
           onClose();
           return "stay";
         },
@@ -181,30 +186,60 @@ export function SourceSecretDialog({ house, source, opened, allow, taken = [], n
  * sent with the account's version and the workspace's revision as they were when the dialog opened (refused once either
  * moved).
  */
-export function SourceAccountChangeDialog({ house, source, account, onClose, changed }: { house: string; source: SourceSummary; account: string; onClose: () => void; changed: (warning?: string) => Promise<void> }) {
-  const [seen] = useState(() => ({ revision: source.revision, version: source.accounts.find((each) => each.id === account)?.version ?? "", fields: source.accounts.find((each) => each.id === account)?.fields ?? {} }));
+export function SourceAccountChangeDialog({ house, source, account, onClose, changed, failed }: { house: string; source: SourceSummary; account: string; onClose: () => void; changed: (warning?: string) => Promise<void>; /** A change refused: the list read again (reopened, the dialog starts from what it says then). */ failed?: () => Promise<void> }) {
+  const [seen] = useState(() => {
+    const chosen = source.accounts.find((each) => each.id === account);
+    return { revision: source.revision, version: chosen?.version ?? "", fields: chosen?.fields ?? {}, unshown: chosen?.unshown ?? [] };
+  });
   const fields = (source.flows[0]?.fields ?? []).filter((field) => source.updatable?.includes(field.key));
-  const [values, setValues] = useState<Record<string, unknown>>(() => Object.fromEntries(fields.map((field) => [field.key, seen.fields[field.key] ?? ""])));
+  const initial = Object.fromEntries(fields.map((field) => [field.key, seen.fields[field.key] ?? ""]));
+  const [values, setValues] = useState<Record<string, unknown>>(initial);
+  const [cleared, setCleared] = useState<string[]>([]);
   return (
     <Dialog
       onClose={onClose}
       spec={{
         title: `Change ${source.label} account ${account}`,
-        body: `Only ${fields.map((field) => field.label).join(" and ")} change here: for anything else, remove the account and add it again.`,
+        body: `Only ${fields.map((field) => field.label).join(" and ")} change here: for anything else, remove the account and add it again. What you leave as it is stays as it is.`,
         confirmLabel: "Change",
         onConfirm: async () => {
-          const answer = await api.changeSourceAccount(house, source.id, account, seen, values).catch((error: unknown) => {
+          const patch = changeOf(initial, values, cleared, seen.unshown);
+          if (!Object.keys(patch).length) throw new Error("Nothing was changed.");
+          const answer = await api.changeSourceAccount(house, source.id, account, seen, patch).catch(async (error: unknown) => {
             if (error instanceof NotApplied) return { applyWarning: error.message };
+            // Refused: the list read again, so the account is chosen again as it is now.
+            await failed?.();
             throw error;
           });
-          await changed("applyWarning" in answer ? answer.applyWarning : undefined);
+          await changed("applyWarning" in answer ? answer.applyWarning : answer.warning);
           onClose();
           return "stay";
         },
-        children: <>{fields.map((field) => <FlowField key={field.key} field={field} value={values[field.key]} onChange={(value) => setValues({ ...values, [field.key]: value })} />)}</>,
+        children: <>{fields.map((field) => seen.unshown.includes(field.key)
+          ? <p key={field.key} className="hint">{field.label}: its value can't be shown here; it stays as it is.</p>
+          : (
+            <div key={field.key}>
+              {!cleared.includes(field.key) && <FlowField field={field} value={values[field.key]} onChange={(value) => setValues({ ...values, [field.key]: value })} />}
+              <Switch label={`${field.label}: lift its restriction (all of them)`} on={cleared.includes(field.key)} onChange={(on) => setCleared(on ? [...cleared, field.key] : cleared.filter((key) => key !== field.key))} />
+            </div>
+          ))}</>,
       }}
     />
   );
+}
+
+/**
+ * What a change sends: only the fields the owner edited (an untouched one stays as it is), a restriction lifted only by
+ * its explicit choice (null), never a field whose value couldn't be shown.
+ */
+export function changeOf(initial: Record<string, unknown>, values: Record<string, unknown>, cleared: readonly string[], unshown: readonly string[] = []): Record<string, unknown> {
+  const patch: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(values)) {
+    if (unshown.includes(key)) continue;
+    if (cleared.includes(key)) { patch[key] = null; continue; }
+    if (JSON.stringify(value) !== JSON.stringify(initial[key])) patch[key] = value;
+  }
+  return patch;
 }
 
 /** The workspace's accounts of each source, with the secrets that use them; one removed with what its plugin keeps for it. */

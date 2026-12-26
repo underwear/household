@@ -271,10 +271,16 @@ export function githubAppSource(ctx: PluginContext, clock: Clock = { now: () => 
     update: async (house, id, fields, signal) => serially(keyOf(house, id), async () => {
       const before = accounts.get(house, id);
       if (!before) throw ctx.lib.userError(`no installation ${id} in workspace ${house}`);
-      const narrowed = narrowingOf(fields.repositories ?? narrowingFields(before.narrowing).repositories, fields.permissions ?? narrowingFields(before.narrowing).permissions);
-      if ("problem" in narrowed) throw ctx.lib.userError(narrowed.problem);
-      const { owners, ...narrowing } = narrowed;
-      const draft: Account = { ...before, narrowing: narrowing as Narrowing };
+      // An explicit patch: a field named is changed (null: its restriction lifted, every repository or permission the
+      // installation has); one not named keeps what is stored, never read back from what was shown.
+      const given = narrowingOf(fields.repositories ?? "", fields.permissions ?? "");
+      if ("problem" in given) throw ctx.lib.userError(given.problem);
+      const owners = fields.repositories === undefined ? [] : given.owners;
+      const narrowing: Narrowing = {
+        repositories: fields.repositories === undefined ? before.narrowing.repositories : given.repositories,
+        permissions: fields.permissions === undefined ? before.narrowing.permissions : given.permissions,
+      };
+      const draft: Account = { ...before, narrowing };
       const about = await asApp(draft, "GET", `/app/installations/${before.installationId}`, undefined, signal).catch(() => undefined);
       if (about && [401, 403, 404].includes(about.status)) throw refusal(`installation ${before.installationId}`, about.status, about.answer);
       const login = about?.status === 200 ? oneLine((about.answer as { account?: { login?: unknown } } | undefined)?.account?.login, 100) : "";

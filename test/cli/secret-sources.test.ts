@@ -90,6 +90,13 @@ test("house secret add --from: refused while its plugin is off (and how to turn 
   expect(said.at(-1)).toBe(`account ${INSTALLATION} of github-app changed in workspace '${FIXTURE.house}': its secrets get tokens as it is now`);
   // Its repositories changed, its permissions as they were.
   expect(github.mints().at(-1)!.body).toMatchObject({ repositories: ["docs"] });
+  // H16: only its permissions named: its repositories kept; an empty value refused; a restriction lifted by --clear only.
+  await runSecretSources(f.paths, ["set", FIXTURE.house, "github-app", INSTALLATION], ["permissions=contents:read"]);
+  expect(github.mints().at(-1)!.body).toEqual({ repositories: ["docs"], permissions: { contents: "read" } });
+  await expect(runSecretSources(f.paths, ["set", FIXTURE.house, "github-app", INSTALLATION], ["repositories="])).rejects.toThrow("Repositories is empty: to lift its restriction, say --clear repositories");
+  await expect(runSecretSources(f.paths, ["set", FIXTURE.house, "github-app", INSTALLATION], ["privateKey=x"])).rejects.toThrow("GitHub App changes only repositories, permissions");
+  await runSecretSources(f.paths, ["set", FIXTURE.house, "github-app", INSTALLATION], [], ["repositories"]);
+  expect(github.mints().at(-1)!.body).toEqual({ permissions: { contents: "read" } });
   await expect(runSecretSources(f.paths, ["rm", FIXTURE.house, "github-app", INSTALLATION])).rejects.toThrow(`GitHub App account ${INSTALLATION} is used by secrets gh, gh3: remove them first`);
   for (const name of ["gh", "gh3"]) expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/secrets/${name}`))!.status).toBe(200);
   await runSecretSources(f.paths, ["rm", FIXTURE.house, "github-app", INSTALLATION]);

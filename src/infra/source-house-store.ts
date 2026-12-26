@@ -72,8 +72,11 @@ export interface SourceHouseStore {
   restore(house: string, from: string, to: string): void;
   /** Account `account`'s revision now (`INITIAL_REVISION` while it never had one). Writes nothing. */
   accountRevision(owner: string, source: string, house: string, account: string): string;
-  /** A new revision for the account. */
-  bumpAccount(owner: string, source: string, house: string, account: string): void;
+  /**
+   * A new revision for the account, never one it had: `pending` (`PENDING_PREFIX`) while a change of it is under way
+   * (written before the plugin's call: nothing is served for it until a settled one replaces it), else settled.
+   */
+  bumpAccount(owner: string, source: string, house: string, account: string, pending?: boolean): void;
 }
 
 /** The revision of a name or an account Household never created, deleted, added or removed: never one a bump makes. */
@@ -82,6 +85,9 @@ export const INITIAL_REVISION = "0";
 /** A revision: random, never reused. */
 export const newRevision = (): string => randomBytes(12).toString("base64url");
 
+/** What an account's revision starts with while a change of it is under way, or its settled one could not be written. */
+export const PENDING_PREFIX = "pending.";
+
 interface TrackRow { owner: string; source: string; house: string; created_at: number; revision: string }
 
 /** The records in Household's database (owner `source-host`). */
@@ -89,10 +95,17 @@ export class SqliteSourceHouseStore implements SourceHouseStore {
   constructor(private readonly db: Database) {}
 
   readable(): boolean {
-    const table = this.db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'owner_versions'").get();
-    if (!table) return false;
-    const version = this.db.query<{ version: number }, [string]>("SELECT version FROM owner_versions WHERE owner = ?").get(SOURCE_HOST_OWNER)?.version;
-    return version === SOURCE_HOST_MIGRATIONS.length;
+    try {
+      const table = this.db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'owner_versions'").get();
+      if (!table) return false;
+      const version = this.db.query<{ version: number }, [string]>("SELECT version FROM owner_versions WHERE owner = ?").get(SOURCE_HOST_OWNER)?.version;
+      if (version !== SOURCE_HOST_MIGRATIONS.length) return false;
+      // Its tables as this Household made them (a development build's, at the same version, are not): read, never trusted.
+      this.db.query("SELECT owner, source, house, created_at, revision FROM source_houses LIMIT 0").all();
+      this.db.query("SELECT owner, source, house, account, revision FROM source_account_revisions LIMIT 0").all();
+      this.db.query("SELECT house, revision FROM source_revisions LIMIT 0").all();
+      return true;
+    } catch { return false; }
   }
 
   tracks(): SourceTrack[] {
@@ -133,8 +146,8 @@ export class SqliteSourceHouseStore implements SourceHouseStore {
     return this.db.query<{ revision: string }, [string, string, string, string]>("SELECT revision FROM source_account_revisions WHERE owner = ? AND source = ? AND house = ? AND account = ?").get(owner, source, house, account)?.revision ?? INITIAL_REVISION;
   }
 
-  bumpAccount(owner: string, source: string, house: string, account: string): void {
-    this.db.run("INSERT INTO source_account_revisions (owner, source, house, account, revision) VALUES (?, ?, ?, ?, ?) ON CONFLICT (owner, source, house, account) DO UPDATE SET revision = excluded.revision", [owner, source, house, account, newRevision()]);
+  bumpAccount(owner: string, source: string, house: string, account: string, pending = false): void {
+    this.db.run("INSERT INTO source_account_revisions (owner, source, house, account, revision) VALUES (?, ?, ?, ?, ?) ON CONFLICT (owner, source, house, account) DO UPDATE SET revision = excluded.revision", [owner, source, house, account, `${pending ? PENDING_PREFIX : ""}${newRevision()}`]);
   }
 }
 
@@ -160,7 +173,7 @@ export class MemorySourceHouseStore implements SourceHouseStore {
   }
   private readonly accounts = new Map<string, string>();
   accountRevision(owner: string, source: string, house: string, account: string): string { return this.accounts.get(`${owner}\n${source}\n${house}\n${account}`) ?? INITIAL_REVISION; }
-  bumpAccount(owner: string, source: string, house: string, account: string): void { this.accounts.set(`${owner}\n${source}\n${house}\n${account}`, newRevision()); }
+  bumpAccount(owner: string, source: string, house: string, account: string, pending = false): void { this.accounts.set(`${owner}\n${source}\n${house}\n${account}`, `${pending ? PENDING_PREFIX : ""}${newRevision()}`); }
 }
 
 /**

@@ -397,7 +397,7 @@ test("the daemon: a config that can't be read while an account is being added de
 }, 60_000);
 
 test("the daemon: a secret that can't be saved never changes the installation it would come from; one that fails after the account went in says so, and how to add only the secret", async () => {
-  const { f, daemon, ok, form, github, rev, version } = await appOn();
+  const { f, daemon, ok, form, github, rev, version, change } = await appOn();
   const at = `/api/houses/${FIXTURE.house}`;
   const revision = await rev(FIXTURE.house);
   // More installations of the same App (its key the same), each added once.
@@ -429,11 +429,19 @@ test("the daemon: a secret that can't be saved never changes the installation it
     const answer = (await adding)!;
     // Said first, with the account as data and a command that has everything the secret asked for.
     expect(answer.status).toBe(409);
-    expect(answer.body).toEqual({ error: expect.stringContaining(`GitHub App account 2000003 (acme (installation 2000003)) was added or changed, but secret late was not saved: secret 'late' already exists. Add only the secret now, from that account: house secret add ${FIXTURE.house} <another name> --from github-app --account 2000003 --env LATE_TOKEN`), account: { account: "2000003", label: "acme (installation 2000003)" } });
-    // The retry the admin makes from it (another name): the secret alone, no new mint.
-    const mintsNow = github.mints().length;
+    expect(answer.body).toEqual({ error: expect.stringContaining(`GitHub App account 2000003 (acme (installation 2000003)) was added or changed, but secret late was not saved: secret 'late' already exists. Add only the secret now, from that account: house secret add ${FIXTURE.house} <another name> --from github-app --account 2000003 --env LATE_TOKEN`), account: { account: "2000003", label: "acme (installation 2000003)", version: expect.any(String) } });
+    // M19: the retry is bound to the account as committed (its version in the answer): one changed since is refused.
+    const committed = (answer.body as { account: { version: string } }).account.version;
+    expect(committed).toBe(await version(FIXTURE.house, "2000003"));
+    await change(FIXTURE.house, { repositories: "docs" }, "2000003");
+    const stale = (await f.api("POST", `${at}/secrets`, { name: "late2", env: "LATE_TOKEN", from: { source: "github-app", revision, account: "2000003", version: committed } }))!;
+    expect([stale.status, JSON.stringify(stale.body)]).toEqual([409, expect.stringContaining("changed since you looked")]);
+    // The retry the admin makes from it as it is now (another name): the secret alone, no form sent again (no lookup of
+    // the installation, which an add makes; the secret's own token is minted at its reload).
+    const lookups = () => github.received.filter((each) => new URL(each.url).pathname === "/app/installations/2000003").length;
+    const lookupsNow = lookups();
     expect((await f.api("POST", `${at}/secrets`, { name: "late2", env: "LATE_TOKEN", from: { source: "github-app", revision, account: "2000003", version: await version(FIXTURE.house, "2000003") } }))!.status).toBe(201);
-    expect(github.mints().length).toBe(mintsNow);
+    expect(lookups()).toBe(lookupsNow);
     // M11: saved, then its apply refused: the saved secret's failure to apply, never "not saved" (nor a retry asked).
     const gateway = f.gateway as unknown as { reconcile: (...args: unknown[]) => Promise<unknown> };
     const reconcile = gateway.reconcile.bind(f.gateway);

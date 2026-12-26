@@ -223,7 +223,7 @@ test("M13: a removal of a workspace's accounts that stops half-way says exactly 
   } finally { await daemon.stop(); }
 }, 60_000);
 
-test("M20: behind a reload under way, a deletion that removes accounts answers what it removed (or why it stopped) before it queues the workspace's deletion, never a bare queued", async () => {
+test("M25: behind a reload under way, a workspace's deletion is refused before anything is done; after the edit, a reload that fails or is slow keeps what was removed of its accounts beside its warning", async () => {
   const service = new VaultService();
   const f = await householdFixture();
   const daemon = await f.start({ plugins: { bundled: [vaultBundled(service)] } });
@@ -232,22 +232,75 @@ test("M20: behind a reload under way, a deletion that removes accounts answers w
   const reconcile = gateway.reconcile.bind(f.gateway);
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
+  let mode: "stall" | "reject" | undefined = "stall";
   let stalled = false;
+  gateway.reconcile = async (...args: unknown[]) => {
+    if (mode === "stall" && !stalled) { stalled = true; await gate; }
+    if (mode === "reject") throw new Error("the gateway is not reachable");
+    return reconcile(...args);
+  };
+  const view = async () => (await f.api("GET", `${at}/source-accounts`))!.body as { revision: string; consent: string };
+  const deletion = async () => { const v = await view(); return f.api("DELETE", `${at}?files=keep&accounts=remove&revision=${encodeURIComponent(v.revision)}&consent=${encodeURIComponent(v.consent)}`); };
   try {
-    expect((await f.api("POST", `${at}/secrets`, { name: "gh", from: await chosen(f, "acct-1"), env: "GH_TOKEN" }))!.status).toBe(201);
-    const view = (await f.api("GET", `${at}/source-accounts`))!.body as { revision: string; consent: string };
-    // A reload held in the gateway: the reload queue busy.
-    gateway.reconcile = async (...args: unknown[]) => { if (!stalled) { stalled = true; await gate; } return reconcile(...args); };
+    // A reload held: refused up front, nothing removed.
     const slow = f.reload().catch(() => undefined);
     await waitFor(() => stalled, 10_000);
-    const answer = (await f.api("DELETE", `${at}?files=keep&accounts=remove&revision=${encodeURIComponent(view.revision)}&consent=${encodeURIComponent(view.consent)}`))!;
-    expect([answer.status, answer.body]).toEqual([202, { queued: true, accounts: { removed: [{ source: "vault", account: "acct-1" }, { source: "vault", account: "acct-2" }] } }]);
-    expect(service.accounts.get(FIXTURE.house)).toEqual([]);
+    const busy = (await deletion())!;
+    expect([busy.status, JSON.stringify(busy.body)]).toEqual([400, expect.stringContaining("Household is applying a change now")]);
+    expect(service.disconnects).toEqual([]);
     release();
     await slow;
+    // The reload after the edit refused at once: saved, the accounts removed said beside the warning.
+    mode = "reject";
+    const rejected = (await deletion())!;
+    expect(rejected.status).toBe(500);
+    expect((rejected.body as { error: string }).error).toBe("saved in household.yaml, but the daemon could not apply it: see its log; credential source accounts removed: vault acct-1, vault acct-2");
+    expect(service.accounts.get(FIXTURE.house)).toEqual([]);
   } finally {
     release();
     gateway.reconcile = reconcile;
     await daemon.stop();
   }
+}, 60_000);
+
+test("M25: a workspace deleted after its accounts' removal, its reload slow: the answer says it is still applying, and which accounts were removed", async () => {
+  const service = new VaultService();
+  const f = await householdFixture();
+  const daemon = await f.start({ plugins: { bundled: [vaultBundled(service)] } });
+  const at = `/api/houses/${FIXTURE.house}`;
+  const gateway = f.gateway as unknown as { reconcile: (...args: unknown[]) => Promise<unknown> };
+  const reconcile = gateway.reconcile.bind(f.gateway);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  try {
+    const v = (await f.api("GET", `${at}/source-accounts`))!.body as { revision: string; consent: string };
+    gateway.reconcile = async (...args: unknown[]) => { await gate; return reconcile(...args); };
+    const answer = (await f.api("DELETE", `${at}?files=keep&accounts=remove&revision=${encodeURIComponent(v.revision)}&consent=${encodeURIComponent(v.consent)}`))!;
+    expect(answer.status).toBe(200);
+    expect(answer.body).toMatchObject({ applying: true, accounts: { removed: [{ source: "vault", account: "acct-1" }, { source: "vault", account: "acct-2" }] } });
+  } finally {
+    release();
+    gateway.reconcile = reconcile;
+    await daemon.stop();
+  }
+}, 60_000);
+
+test("M24: a list read while an account and its secret are being added waits for them, and names the secret just saved", async () => {
+  const service = new VaultService();
+  const f = await householdFixture();
+  const daemon = await f.start({ plugins: { bundled: [vaultBundled(service)] } });
+  const at = `/api/houses/${FIXTURE.house}`;
+  try {
+    let release!: () => void;
+    service.hold = new Promise<void>((resolve) => { release = resolve; });
+    const adding = f.api("POST", `${at}/secrets`, { name: "gh", from: { source: "vault", revision: "0", fields: { name: "acct-3", secret: KEY } }, env: "GH_TOKEN" });
+    await waitFor(() => service.submitted.length === 1, 10_000);
+    const listing = f.api("GET", `${at}/sources`);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    release();
+    service.hold = undefined;
+    expect((await adding)!.status).toBe(201);
+    const [source] = (await listing)!.body as SourceSummary[];
+    expect(source!.accounts.find((each) => each.id === "acct-3")!.secrets).toEqual(["gh"]);
+  } finally { await daemon.stop(); }
 }, 60_000);

@@ -203,13 +203,13 @@ export async function githubKit(options: { enabled?: boolean; hostClock?: boolea
     directory, sources: () => host.credentialSources(),
     log: { info: (text) => lines.push(text), warn: (text) => lines.push(text) },
     mark: (plugin, slot, value, expiresAt) => { marks.push({ slot, value, ...(expiresAt === undefined ? {} : { expiresAt }) }); host.markFor(plugin, slot, value, expiresAt); },
-    now: clock.now, binding: (provider, house, secret, account) => accounts!.binding(provider, house, secret, account),
+    now: clock.now, binding: (provider, house, secret, account) => accounts!.binding(provider, house, secret, account), servable: (provider, house, account) => accounts!.servable(provider, house, account),
   });
   accounts = new SourceAccounts({
     sources: () => host.credentialSources(),
     mark: (plugin, slot, value) => host.markFor(plugin, slot, value), unmark: (plugin, slot) => host.releaseFor(plugin, slot),
     trouble: (plugin, reason) => host.troubleFor(plugin, reason), redact: (text) => host.redactMarked(text), log: (line) => lines.push(line),
-    houses: store.sourceHouses, changing: (plugin, source, house) => values!.changing(plugin, source, house),
+    houses: store.sourceHouses, changing: (plugin, source, house, account) => values!.changing(plugin, source, house, account),
   });
   host.discover();
   await host.prepare(options.enabled === false ? undefined : { "github-app": { enabled: true } });

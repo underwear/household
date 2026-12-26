@@ -59,7 +59,7 @@ function kit(options: KitOptions = {}) {
     redact: (text) => [...marks.values()].reduce((out, value) => out.split(value).join("[redacted]"), text),
     log: (line) => lines.push(line),
     houses,
-    changing: (pluginOf, source, house) => changes.push(`${pluginOf}/${source}/${house}`),
+    changing: (pluginOf, source, house, account) => changes.push(`${pluginOf}/${source}/${house}/${account}`),
     ...(options.checkpoint ? { checkpoint: options.checkpoint } : {}),
     ...(options.houseExists ? { houseExists: options.houseExists } : {}),
     ...(options.deadlineMs ? { deadlineMs: options.deadlineMs } : {}),
@@ -103,8 +103,8 @@ test("an account added by a source's form: its fields checked by key, its secret
   expect([...k.marks.entries()]).toEqual([[expect.stringMatching(/^connect\/source\/vault\/[A-Za-z0-9_-]+\/secret$/), SECRET]]);
   expect(k.released).toEqual([...k.marks.keys()]);
   expect(k.lines).toEqual(["credential source Vault: an account was added in workspace work"]);
-  // The gateway told before the plugin was handed it (an earlier value's file is never served in place of the new one's).
-  expect(k.changes).toEqual(["vault/vault/work"]);
+  // The gateway told once it settled, for that account alone (an earlier value's file is never served in place of the new one's).
+  expect(k.changes).toEqual(["vault/vault/work/acct-3"]);
   // Listed, with the secrets that name it; a form's secret field never shown back, whatever the plugin's view says.
   k.service.view = () => ({ fields: { name: "shown", secret: SECRET, unknown: "dropped" }, trouble: `no token: ${SECRET}` });
   const [summary] = k.accounts.summariesNow("work", [{ name: "gh", value: "household-source:vault:acct-3" }, { name: "mine", value: "ghp_literal-token" }]);
@@ -709,4 +709,65 @@ test("an add never replaces: a plugin whose form replaced an account the workspa
   // Changed again, its revision written: bound again.
   await k.update("work", "acct-2", "narrower still");
   expect(k.accounts.binding({ plugin: "vault", id: "vault" }, "work", "gh", "acct-2")).toEqual(expect.any(String));
+});
+
+test("H16: a change is an explicit patch: an empty value never lifts a restriction (only an explicit clear, null, does); a field not named is left alone", async () => {
+  const k = kit();
+  await expect(k.accounts.update("vault", "work", "acct-1", { fields: { scope: "" } }, k.rev("work"), k.version("work", "acct-1"))).rejects.toThrow("Check the Vault change: scope is empty: to lift its restriction, clear it explicitly");
+  await expect(k.accounts.update("vault", "work", "acct-1", { fields: {} }, k.rev("work"), k.version("work", "acct-1"))).rejects.toThrow("it names no field to change");
+  expect(k.service.updates).toEqual([]);
+  await k.accounts.update("vault", "work", "acct-1", { fields: { scope: null } }, k.rev("work"), k.version("work", "acct-1"));
+  expect(k.service.scopes.get("work/acct-1")).toBe("");
+});
+
+test("M21: a change that commits but whose settled record can't be written: never the same version twice, nothing served for the account until a change of it settles, and the owner told", async () => {
+  const store = new MemorySourceHouseStore();
+  const k = kit({ houses: store });
+  const bump = store.bumpAccount.bind(store);
+  let failSettled = true;
+  store.bumpAccount = (owner, source, house, account, pending) => { if (!pending && failSettled) throw new Error("disk full"); return bump(owner, source, house, account, pending); };
+  const first = k.version("work", "acct-1");
+  expect(await k.update("work", "acct-1", "narrower")).toEqual({ account: "acct-1", warning: "Household's records of account acct-1 could not be written after it changed: its secrets get nothing until it is changed again (or removed)" });
+  const second = k.version("work", "acct-1");
+  await k.update("work", "acct-1", "narrower still");
+  const third = k.version("work", "acct-1");
+  expect(new Set([first, second, third]).size).toBe(3);
+  expect(k.accounts.servable({ plugin: "vault", id: "vault" }, "work", "acct-1")).toBe(false);
+  expect(k.accounts.servable({ plugin: "vault", id: "vault" }, "work", "acct-2")).toBe(true);
+  // A removal chosen from the first listing: refused (the account changed twice since).
+  failSettled = false;
+  await expect(k.remove("work", "acct-1", [], k.rev("work"), first)).rejects.toThrow("changed since you looked");
+  expect(k.service.kept.size + k.service.disconnects.length).toBe(0);
+  // Its next change settles: served again.
+  await k.update("work", "acct-1", "settled");
+  expect(k.accounts.servable({ plugin: "vault", id: "vault" }, "work", "acct-1")).toBe(true);
+});
+
+test("M23: core's replacement check holds on every path: no whole list before the add, no add; a late add that replaced is said and degraded", async () => {
+  const k = kit({ deadlineMs: 20 });
+  k.list(() => { throw new Error("no"); });
+  await expect(k.connect("work", { name: "acct-5" })).rejects.toThrow("Vault's accounts in workspace work can't be read now (plugin Vault plugin could not list them): nothing was added");
+  expect(k.service.submitted).toEqual([]);
+  k.list(undefined);
+  k.service.replaces = true;
+  const held = gate();
+  k.service.hold = held.promise;
+  await expect(k.connect("work", { name: "acct-1", secret: "replacement" })).rejects.toThrow("did not answer in time");
+  held.release();
+  k.service.hold = undefined;
+  await k.accounts.exclusive("work", async () => undefined);
+  expect(k.troubles).toEqual(["its form replaced an account the workspace had"]);
+  expect(k.lines.at(-1)).toBe("credential source Vault: plugin Vault plugin replaced account acct-1 of workspace work through its form, after its deadline");
+});
+
+test("Opus m1: records at this version but not of this Household's making (a development build's) are unreadable records, never a raw database error", async () => {
+  const store = new SqliteStore(":memory:");
+  try {
+    const db = (store as unknown as { db: { run(sql: string): void } }).db;
+    db.run("DROP TABLE source_houses");
+    db.run("CREATE TABLE source_houses (owner TEXT NOT NULL, source TEXT NOT NULL, house TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (owner, source, house))");
+    expect(store.sourceHouses.readable()).toBe(false);
+    const k = kit({ houses: store.sourceHouses });
+    for (const read of [() => k.accounts.inventory("work"), () => k.accounts.orphans([])]) await expect(read()).rejects.toThrow("Household's records of credential sources' accounts can't be read now");
+  } finally { store.close(); }
 });

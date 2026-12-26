@@ -82,10 +82,23 @@ export function describedSourceProblem(raw: unknown, connect: ConnectHosts): str
   const flows = connectFlowsProblem(of, source.connect, connect);
   if (flows) return flows;
   if (source.updatable !== undefined) {
-    const fields = (source.connect[0] as { fields?: { key: string; secret?: boolean }[] } | undefined)?.fields ?? [];
-    if (!Array.isArray(source.updatable) || source.updatable.some((key) => typeof key !== "string" || !fields.some((field) => field.key === key && field.secret !== true))) return `${of}'s updatable fields are non-secret keys of its first form`;
+    // Resolved as updates resolve them (`updatableFields`): every key a non-secret field of its form flow, one there is.
+    const form = source.connect.find((flow) => (flow as { kind?: unknown }).kind === "form") as { fields?: { key: string; secret?: boolean }[] } | undefined;
+    if (!form) return `${of} declares updatable fields but has no form flow`;
+    const fields = form.fields ?? [];
+    if (!Array.isArray(source.updatable) || !source.updatable.length || source.updatable.some((key) => typeof key !== "string" || !fields.some((field) => field.key === key && field.secret !== true))) return `${of}'s updatable fields are non-secret fields of its form`;
   }
   return undefined;
+}
+
+/**
+ * The fields an account's update takes (`DescribedCredentialSource.updatable`), resolved once for the declaration's check,
+ * updates and both clients: the named, non-secret fields of its form flow; none without one.
+ */
+export function updatableFields(source: Pick<DescribedCredentialSource, "connect" | "updatable"> | undefined): FormField[] {
+  const form = source?.connect.find((flow) => flow.kind === "form");
+  const fields = form && form.kind === "form" ? form.fields ?? [] : [];
+  return fields.filter((field) => (source?.updatable ?? []).includes(field.key) && !(field.type === "string" && field.secret === true));
 }
 
 /** Why what `activate` gave for its credential sources does not match what it described, or undefined. */
@@ -130,6 +143,8 @@ export interface SourceAccountView {
   trouble?: string;
   /** What its form was given, its non-secret fields only (checked against the form's fields; a secret field never). */
   fields?: Record<string, unknown>;
+  /** Non-secret fields it has a value for that can't be shown as its form takes them: a change leaves them as they are. */
+  unshown?: string[];
   /** The workspace's secrets whose value comes from it. */
   secrets: string[];
   /**
@@ -213,7 +228,8 @@ export interface AccountsOutcome {
  */
 export function outcomeLines(outcome: AccountsOutcome): string[] {
   return [
-    outcome.removed.length ? `removed ${outcome.removed.map((one) => `${one.source} ${one.account}`).join(", ")}` : "no account was removed",
+    // None confirmed, while one may have been: never said as "none removed".
+    outcome.removed.length ? `removed ${outcome.removed.map((one) => `${one.source} ${one.account}`).join(", ")}` : outcome.uncertain?.length ? "no removal was confirmed" : "no account was removed",
     ...(outcome.failed ? [`${outcome.failed.source} ${outcome.failed.account} could not be removed: ${outcome.failed.why}`] : []),
     ...(outcome.uncertain ?? []).map((one) => `${one.source} ${one.account} may or may not have been removed: ${one.why}`),
     ...(outcome.left && (outcome.left.sources.length || outcome.left.unknown.length) ? [`left: ${accountsLine(outcome.left)}`] : []),

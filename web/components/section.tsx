@@ -49,19 +49,19 @@ function laterText(view: WriteView): string {
 
 /** What a done write says beside its pause, if anything: still applying, queued, or what became of what it removed. */
 function writeText(view: WriteView): string | undefined {
-  // Saved; the reload is still going (a bot starting holds it): not a failure, but not done yet either.
-  if (view.applying) return "Saved. Household is still applying it (a bot is starting): give it a minute.";
-  // Its credential source accounts removed first (already done, whatever waits): exactly which.
+  // Its credential source accounts removed first (done, whatever follows): exactly which, said whatever else is said.
   const accounts = view.accounts?.removed.length ? `Credential source accounts removed: ${view.accounts.removed.map((one) => `${one.source} ${one.account}`).join(", ")}. ` : "";
+  // Saved; the reload is still going (a bot starting holds it): not a failure, but not done yet either.
+  if (view.applying) return `${accounts}Saved. Household is still applying it (a bot is starting): give it a minute.`;
   // Behind a reload under way: the removal runs after it.
   if (view.queued) return `${accounts}Waiting for the reload under way: the removal runs right after it. Kept VMs, on the Workspaces page, shows how it goes.`;
   // Removed: what became of each VM and disk, said as it is when not both are gone.
   const partial = (view.outcomes ?? []).filter((outcome) => outcome.vm !== "deleted" || outcome.disk !== "deleted" || outcome.files === "pending");
   const later = laterText(view);
-  if (partial.length) return `Removed from the config. ${partial.map(outcomeText).join(" ")}${later}`;
-  if (later) return `Removed.${later}`;
-  if (view.deleting?.length) return `Removed. The VM of ${view.deleting.join(", ")} could not be deleted yet: Household tries again on each reload, and its log says why.`;
-  return undefined;
+  if (partial.length) return `${accounts}Removed from the config. ${partial.map(outcomeText).join(" ")}${later}`;
+  if (later) return `${accounts}Removed.${later}`;
+  if (view.deleting?.length) return `${accounts}Removed. The VM of ${view.deleting.join(", ")} could not be deleted yet: Household tries again on each reload, and its log says why.`;
+  return accounts ? accounts.trim() : undefined;
 }
 
 /**

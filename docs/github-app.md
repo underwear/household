@@ -29,7 +29,10 @@ was granted). When you add one, Household signs a request with the key and asks 
 refuses (a wrong key, an installation that doesn't have those repositories), nothing is kept and you are told GitHub's
 reason. An installation a workspace has already can't be added there again: change its repositories and permissions
 (the account's **Change** in the Secrets list, or `house secret source set <workspace> github-app <installation> --set
-repositories=…`), or, for a new key, remove it and add it again.
+repositories=…`), or, for a new key, remove it and add it again. A change touches only what you change: lifting a
+restriction (every repository again) is its own choice (**lift its restriction**, or `--clear repositories`), never an
+empty box. While a change is under way, and if Household couldn't record it afterwards (it says so), that installation's
+secrets get no token until its next change goes through.
 
 A **secret from the App** names one account of its own workspace, instead of holding a token. Everything else about it
 is as for any secret: bots get a placeholder in its variable, and Household's gateway puts the current token in its

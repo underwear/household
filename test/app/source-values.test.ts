@@ -458,7 +458,7 @@ test("G1 v4.1: an account replaced (its key, its narrowing): a file of the earli
     out.publish(REF, "vault-token-broad-renewed-0123", 1_000_000 + 7_200_000);
     expect(f.values.outlook(GH, undefined, binding)).toEqual({});
     // The account narrowed (its form submitted again): its next value's write fails; the broader file is never served.
-    f.values.changing("vault", "vault", "work");
+    f.values.changing("vault", "vault", "work", "acct-1");
     out.publish(REF, "vault-token-narrow-0123456789", 1_000_000 + 3_600_000);
     expect(f.file(GH)).toBe("vault-token-broad-0123456789");
     expect(f.values.outlook(GH, undefined, binding)).toEqual({ none: true });

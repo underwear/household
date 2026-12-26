@@ -49,11 +49,13 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
   // The plugins' credential sources (a GitHub App): an extra way to add a secret, beside the form for your own tokens.
   const [sources, setSources] = useState<SourceSummary[]>([]);
   const [fromSource, setFromSource] = useState<SourceSummary>();
+  const [sourcesError, setSourcesError] = useState<string>();
   const [changing, setChanging] = useState<{ source: SourceSummary; account: string }>();
   const dialog = useDialog();
   const load = useCallback(() => Promise.all([
     api.secrets(house).then(setSecrets, (e: Error) => setError(e.message)),
-    api.secretSources(house).then(setSources, () => setSources([])),
+    // A list that can't be read now (busy: a change of the accounts under way) keeps the one shown, and says why.
+    api.secretSources(house).then((list) => { setSources(list); setSourcesError(undefined); }, (e: Error) => setSourcesError(e.message)),
   ]), [house]);
   useEffect(() => void load(), [load]);
   const save = async (write: Promise<unknown>, done: string) => {
@@ -167,10 +169,17 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
           })}
         </List>
       </Section>
+      {sourcesError && (
+        <p className="hint danger" role="alert">
+          {sourcesError}{" "}
+          <button type="button" className="text-btn plain text-link" onClick={() => void load()}>Try again</button>
+        </p>
+      )}
       <SourceAccountsSection sources={sources} onRemove={removeAccount} onChange={(source, account) => setChanging({ source, account })} />
       {changing && (
         <SourceAccountChangeDialog house={house} source={changing.source} account={changing.account} onClose={() => setChanging(undefined)}
-          changed={async (warning) => { notify(warning ?? `${changing.source.label} account ${changing.account} changed`, warning !== undefined); await load(); }} />
+          changed={async (warning) => { notify(warning ?? `${changing.source.label} account ${changing.account} changed`, warning !== undefined); await load(); }}
+          failed={async () => { await load(); }} />
       )}
       {fromSource && (
         <SourceSecretDialog

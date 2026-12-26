@@ -21,6 +21,10 @@ import { join } from "node:path";
 import { knownAgents, reservedEnvOf, setupCatalogOf } from "../../src/app/agents";
 import { SourceSignins, type SourceFlow } from "../../src/app/source-signins";
 import { SourceAccounts } from "../../src/app/source-accounts";
+import type { SourceProvider } from "../../src/app/source-values";
+import { outcomeLines, type AccountsOutcome } from "../../src/core/secret-sources";
+import type { CredentialSourceContribution, DescribedCredentialSource, PluginContext, PluginLib } from "../../src/core/plugin";
+import { VAULT_HOSTS, vaultPlugin, VaultService } from "../plugins/fixture-source";
 import type { CodeSignin, DeviceSignin } from "../../src/core/credential-source";
 import { createPlaceholderJwt } from "../../src/agent-adapters/codex-app-server/auth";
 import { channelChecks, fieldRefusal } from "../../src/app/channel-fields";
@@ -1766,6 +1770,38 @@ test("H14: a workspace's view pairs it with its own revision, read with the conf
     expect(view.revision).not.toBe(sources.revision("work"));
   }
   expect(before).not.toBe(sources.revision("work"));
+});
+
+test("M13: a workspace deletion whose first account's removal outlives its deadline answers the whole outcome (uncertain, what is left), never \"none removed\", and deletes nothing", async () => {
+  const service = new VaultService();
+  const plugin = vaultPlugin(service);
+  const described = plugin.describe!({} as PluginLib).credentialSources![0] as DescribedCredentialSource;
+  const contribution = (plugin.activate!({} as PluginContext) as { credentialSources: CredentialSourceContribution[] }).credentialSources[0]!;
+  const provider: SourceProvider = {
+    plugin: "vault", pluginLabel: "Vault plugin", id: "vault", label: "Vault", hosts: VAULT_HOSTS, state: "active", active: true, described, contribution, generation: 1,
+    run: <T,>(_what: string, fn: () => T, ms?: number): T => {
+      const result = fn();
+      if (!ms || !(result instanceof Promise)) return result;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      return Promise.race([result, new Promise((_resolve, reject) => { timer = setTimeout(() => reject(new HouseholdError("did not finish in time")), ms); })]).finally(() => clearTimeout(timer)) as T;
+    },
+  };
+  const sources = new SourceAccounts({ sources: () => [provider], mark: () => {}, unmark: () => {}, trouble: () => {}, redact: (text) => text, log: () => {}, deadlineMs: 20 });
+  const { call, signIn, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ sources }));
+  await signIn();
+  const view = await (await call("GET", "/api/houses/work/source-accounts")).json() as { revision: string; consent: string };
+  let release!: () => void;
+  service.disconnectHold = new Promise<void>((resolve) => { release = resolve; });
+  const answer = await call("DELETE", `/api/houses/work?files=keep&accounts=remove&revision=${encodeURIComponent(view.revision)}&consent=${encodeURIComponent(view.consent)}`);
+  const body = await answer.json() as { error: string; outcome: AccountsOutcome };
+  expect(answer.status).toBe(409);
+  expect(body.outcome).toMatchObject({ removed: [], uncertain: [{ source: "vault", account: "acct-1", why: expect.stringContaining("did not answer in time") }] });
+  expect(body.error).toStartWith("no removal was confirmed; vault acct-1 may or may not have been removed: ");
+  expect(body.error).toEndWith("workspace work was not deleted");
+  expect(body.error.match(/may or may not have been removed/g)).toHaveLength(1);
+  expect(outcomeLines(body.outcome)[0]).toBe("no removal was confirmed");
+  expect((await store.load()).houses.map((house) => house.name)).toContain("work");
+  release();
 });
 
 test("setup: a bot Household runs already is not listened to (its updates are the daemon's)", async () => {

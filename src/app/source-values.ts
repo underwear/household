@@ -67,6 +67,8 @@ export interface SourceValuesDeps {
    * one binding for all (tests of other things).
    */
   binding?(provider: Pick<SourceProvider, "plugin" | "id">, house: string, secret: string, account: string): string;
+  /** Whether account `account`'s value may be served now (`SourceAccounts.servable`), asked at every request. None: always. */
+  servable?(provider: Pick<SourceProvider, "plugin" | "id">, house: string, account: string): boolean;
   /** Told each value as it comes: the owner's log keeps it out of its lines once it has rotated too. */
   seen?(value: string): void;
   now?(): number;
@@ -102,8 +104,12 @@ interface Resolved {
   hosts: readonly Endpoint[];
   /** Its binding (`SourceValuesDeps.binding`), when its source is on and the account is one of the workspace's. */
   binding?: string;
-  /** Its source's plugin, source and workspace (`epochOf`), likewise. */
+  /** Its account's scope (`scopeOf`: plugin, source, workspace, account): its epoch's, likewise. */
   scope?: string;
+  /** Its source and account, likewise: whether its value may be served is asked at every request (`servable`). */
+  source?: string;
+  account?: string;
+  house?: string;
 }
 
 /**
@@ -116,7 +122,7 @@ interface Staged { value: string; plugin: string; label: string; at: string; tim
 export const sourceValueWithdrawn = (at: string, label: string) => `secret ${at}: its value from ${label} was withdrawn: requests that carry it are answered without it until a new one comes`;
 
 /** Where an epoch counts: one plugin's source in one workspace. */
-const scopeOf = (provider: Pick<SourceProvider, "plugin" | "id">, house: string) => `${provider.plugin}\n${provider.id}\n${house}`;
+const scopeOf = (provider: Pick<SourceProvider, "plugin" | "id">, house: string, account: string) => `${provider.plugin}\n${provider.id}\n${house}\n${account}`;
 
 export class SourceValues {
   /** The latest reload's generation (its prepare): what an older generation's `out` says is ignored from then on. */
@@ -246,7 +252,7 @@ export class SourceValues {
     let binding: string | undefined;
     try { binding = this.deps.binding?.(provider, house, secret.name, marker.account); } catch { return refused("Household's records of its source's accounts can't be read now", provider); }
     const ref: SourceRef = { target: "secret", house, secret: secret.name, account: marker.account };
-    return { entry: { ...base, plugin: provider.plugin, label: provider.label, key: refKey(provider.id, ref), hosts, ...(binding === undefined ? {} : { binding }), scope: scopeOf(provider, house) }, handed: { provider, ref, ...(binding === undefined ? {} : { binding }) } };
+    return { entry: { ...base, plugin: provider.plugin, label: provider.label, key: refKey(provider.id, ref), hosts, ...(binding === undefined ? {} : { binding }), scope: scopeOf(provider, house, marker.account), source: provider.id, account: marker.account, house }, handed: { provider, ref, ...(binding === undefined ? {} : { binding }) } };
   }
 
   /** The `out` of generation `generation` of `provider`, for the refs it was handed. */
@@ -277,7 +283,7 @@ export class SourceValues {
         try { this.deps.seen?.(value); } catch { /* the log's memory: never the publication's failure */ }
         // For the binding it was handed under, in its account's epoch now.
         const binding = bindings.get(found.key);
-        this.stage(found.key, { value, plugin: provider.plugin, label: provider.label, at: found.at, ...(binding === undefined ? {} : { binding }), epoch: this.epochs.get(scopeOf(provider, raw.house)) ?? 0 }, until);
+        this.stage(found.key, { value, plugin: provider.plugin, label: provider.label, at: found.at, ...(binding === undefined ? {} : { binding }), epoch: this.epochs.get(scopeOf(provider, raw.house, raw.account)) ?? 0 }, until);
       },
       withdraw: (raw: SourceRef) => {
         const found = check(raw);
@@ -438,11 +444,12 @@ export class SourceValues {
   }
 
   /**
-   * An account of plugin `plugin`'s source `source` in `house` is being added or replaced (its key, its narrowing): a new
-   * epoch there, so a file of an earlier value is never served in place of a newer one whose write failed.
+   * A change of account `account` of plugin `plugin`'s source `source` in `house` settled (its narrowing, its removal): a
+   * new epoch for it alone, so a file of an earlier value is never served in place of a newer one whose write failed; a
+   * sibling's change never touches it.
    */
-  changing(plugin: string, source: string, house: string): void {
-    const scope = scopeOf({ plugin, id: source }, house);
+  changing(plugin: string, source: string, house: string, account: string): void {
+    const scope = scopeOf({ plugin, id: source }, house, account);
     this.epochs.set(scope, (this.epochs.get(scope) ?? 0) + 1);
   }
 
@@ -492,6 +499,9 @@ export class SourceValues {
     // A rule of another binding than the one in force (the secret moved to another account, the account replaced, the
     // workspace made again under its name; a request held across that): ended, never served what the file holds now.
     if (binding !== entry.binding) return { ended: true };
+    // Its account changing now, or its last change not settled in Household's records: nothing served for it, asked at
+    // this very request (never a binding cached at the last apply), until a change of it settles.
+    if (entry.account !== undefined && entry.source !== undefined && entry.house !== undefined && this.deps.servable && !this.deps.servable({ plugin: entry.plugin, id: entry.source }, entry.house, entry.account)) return { none: true };
     // A value is staged for this binding: the file is used while it holds that value, or an earlier one of this same
     // binding and epoch not expired yet (a write of the new one failing meanwhile). An expired file, or one from before
     // its account was replaced (its key, its narrowing), is never read: as if none, while the write is retried.
