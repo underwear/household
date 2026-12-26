@@ -6,7 +6,7 @@ import { KV_CATALOG } from "../../src/app/kv-catalog";
 import { householdPorts, OwnerDestinations, type Destination } from "../../src/app/owner-destinations";
 import { PortBook } from "../../src/app/plugin-host";
 import { withHttpKinds } from "../plugins/http-channel-kit";
-import { inboxResource, mailResource, MIXED, THIS_COMPUTER, UNREACHABLE } from "../../src/core/owner-destinations";
+import { inboxResource, mailResource, MIXED, THIS_COMPUTER, TOO_MANY, UNREACHABLE } from "../../src/core/owner-destinations";
 import { ConfigStore } from "../../src/infra/config-store";
 import type { Resolve } from "../../src/infra/public-resolve";
 import { fakeClock, tempDir } from "../helpers";
@@ -36,7 +36,7 @@ function setup(table: Record<string, string[]> = {}, options: { kv?: ReturnType<
   const kv = options.kv ?? memoryKv();
   const dns = spy(table);
   const book = options.book ?? new PortBook(new Set([7080, 7081]));
-  const destinations = new OwnerDestinations({ kv, resolve: options.resolve ?? dns.resolve, own: () => OWN, ports: householdPorts(book), clock: fakeClock(), ...(options.timeoutMs ? { resolveTimeoutMs: options.timeoutMs } : {}) });
+  const destinations = new OwnerDestinations({ kv, resolve: options.resolve ?? dns.resolve, own: () => OWN, ports: householdPorts(book, () => []), clock: fakeClock(), ...(options.timeoutMs ? { resolveTimeoutMs: options.timeoutMs } : {}) });
   return { kv, dns, book, destinations };
 }
 
@@ -284,6 +284,102 @@ test("an adoption never overwrites a save made while it resolved", async () => {
   release(["192.168.1.99"]);
   expect(await adopting).toMatchObject({ state: "classified", record: { addresses: ["192.168.1.20"] } });
   expect(JSON.parse(kv.get("destinations.v1.inbox:home/feed")!)).not.toHaveProperty("adopted");
+});
+
+/** A resolver spy that holds each answer until the test lets it go, counting what it was asked. */
+function heldResolver(answers: Record<string, string[]>) {
+  const asked: string[] = [];
+  const waiting: { host: string; go: () => void }[] = [];
+  const resolve: Resolve = (host) => {
+    asked.push(host);
+    return new Promise((done) => waiting.push({ host, go: () => done(answers[host] ?? []) }));
+  };
+  /** Lets go of the answers held for `host` (every one held, without). */
+  const release = (host?: string) => {
+    for (const each of waiting.filter((one) => host === undefined || one.host === host)) {
+      waiting.splice(waiting.indexOf(each), 1);
+      each.go();
+    }
+  };
+  return { asked, resolve, release };
+}
+
+test("compare and set: a save for another host made while an adoption resolved wins; the adoption writes nothing", async () => {
+  const held = heldResolver({ "grafana.lan": ["192.168.1.20"], "feeds.example.com": ["93.184.215.14"] });
+  const kv = memoryKv();
+  const { destinations } = setup({}, { kv, resolve: held.resolve });
+  const adopting = destinations.adopt(feed("grafana.lan"));
+  await Bun.sleep(0);
+  expect(held.asked).toEqual(["grafana.lan"]);
+  // The owner saves another host meanwhile: its resolving is let go first, then the adoption's.
+  const saving = destinations.save(feed("feeds.example.com"));
+  await Bun.sleep(0);
+  held.release("feeds.example.com");
+  await saving;
+  const saved = kv.get("destinations.v1.inbox:home/feed");
+  expect(JSON.parse(saved!)).toMatchObject({ host: "feeds.example.com", class: "public" });
+  // The adoption's answer is for grafana.lan, which the record no longer stands for: void, nothing written.
+  held.release("grafana.lan");
+  expect(await adopting).toEqual({ state: "unclassified" });
+  expect(kv.get("destinations.v1.inbox:home/feed")).toBe(saved);
+  expect(held.asked).toEqual(["grafana.lan", "feeds.example.com"]);
+});
+
+test("compare and set: a forget made while an adoption resolved wins; no record is left behind", async () => {
+  const held = heldResolver({ "grafana.lan": ["192.168.1.20"] });
+  const kv = memoryKv();
+  const { destinations } = setup({}, { kv, resolve: held.resolve });
+  // With a void record there (another host): the adoption starts from it, the forget removes it.
+  kv.set("destinations.v1.inbox:home/feed", JSON.stringify({ resource: "inbox:home/feed", host: "old.lan", port: 443, class: "local", addresses: ["192.168.1.9"], savedAt: "2026-12-26T00:00:00.000Z" }));
+  const adopting = destinations.adopt(feed("grafana.lan"));
+  await Bun.sleep(0);
+  destinations.forget(inboxResource("home", "feed"));
+  held.release();
+  expect(await adopting).toEqual({ state: "unclassified" });
+  expect(kv.rows.size).toBe(0);
+  // From nothing: a forget leaves it nothing, too (unchanged and absent: the adoption may write).
+  const fresh = destinations.adopt(feed("grafana.lan"));
+  await Bun.sleep(0);
+  held.release();
+  expect(await fresh).toMatchObject({ state: "classified", record: { class: "local" } });
+  expect(held.asked).toEqual(["grafana.lan", "grafana.lan"]);
+});
+
+test("what no record can hold becomes words, never a schema error: a port 0, a host over 255 characters, more than 64 answers", async () => {
+  const many = Array.from({ length: 65 }, (_, index) => `93.184.215.${index + 1}`);
+  const { kv, destinations } = setup({ "many.example.com": many });
+  const long = `${"a".repeat(63)}.`.repeat(4) + "com";
+  expect(long.length).toBeGreaterThan(255);
+  for (const [destination, words] of [
+    [feed("feeds.example.com", 0), "port 0 is not a port: use a number from 1 to 65535"],
+    [feed("feeds.example.com", 70_000), "port 70000 is not a port: use a number from 1 to 65535"],
+    [feed("feeds.example.com", 1.5), "port 1.5 is not a port: use a number from 1 to 65535"],
+    [feed(long), "that host is not a host name or an address"],
+    [feed(""), "that host is not a host name or an address"],
+  ] as const) {
+    expect(await destinations.adopt(destination)).toEqual({ state: "unavailable", reason: words });
+    expect(await destinations.save(destination).catch((error: Error) => [error.constructor.name, error.message])).toEqual(["HouseholdError", words]);
+  }
+  expect(await destinations.adopt(feed("many.example.com"))).toEqual({ state: "unavailable", reason: TOO_MANY });
+  expect(JSON.parse(kv.get("destinations.v1.inbox:home/feed")!)).toMatchObject({ class: "unavailable", reason: TOO_MANY });
+  expect(await destinations.save(feed("many.example.com")).catch((error: Error) => [error.constructor.name, error.message])).toEqual(["HouseholdError", `many.example.com: ${TOO_MANY}`]);
+});
+
+test("a record that does not fit its own host is no record: never screened by, classified again", async () => {
+  const { kv, dns, destinations } = setup({ "evil.example.com": ["93.184.215.14"] });
+  const at = { resource: "inbox:home/feed", port: 443, savedAt: "2026-12-26T00:00:00.000Z" };
+  for (const [host, record] of [
+    ["evil.example.com", { class: "loopback", addresses: ["127.0.0.1"] }],
+    ["evil.example.com", { class: "exact", addresses: ["192.168.1.20"] }],
+    ["192.168.1.30", { class: "exact", addresses: ["127.0.0.1"] }],
+    ["192.168.1.30", { class: "local", addresses: ["192.168.1.30"] }],
+  ] as const) {
+    kv.set("destinations.v1.inbox:home/feed", JSON.stringify({ ...at, host, ...record }));
+    expect([host, destinations.state(feed(host))]).toEqual([host, { state: "unclassified" }]);
+    expect([host, await destinations.screen(feed(host))]).toEqual([host, { refused: `${host}: waiting for its address` }]);
+  }
+  expect(dns.asked).toEqual([]);
+  expect(await destinations.adopt(feed("evil.example.com"))).toMatchObject({ state: "classified", record: { class: "public", addresses: ["93.184.215.14"] } });
 });
 
 test("a record that cannot be read, or that names another resource, is no record: classified again, never trusted", async () => {

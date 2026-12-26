@@ -53,11 +53,19 @@ export interface Destination {
 }
 
 /** The ports `screenOwned` refuses on this computer, as they are at each call: the core's reserved, plugins' held, and those `inUse` names (the MITM's, previews'). */
-export function householdPorts(book: PortBook, inUse: () => Iterable<number> = () => []): () => ReadonlySet<number> {
+export function householdPorts(book: PortBook, inUse: () => Iterable<number>): () => ReadonlySet<number> {
   return () => new Set([...book.reserved, ...book.heldPorts(), ...inUse()]);
 }
 
 export const WAITING = "waiting for its address";
+
+/** Why a destination cannot have a record (a port or host the config's checks would not let through), in words; none when it can. */
+function unkeepable({ resource, host, port }: Destination): string | undefined {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return `port ${port} is not a port: use a number from 1 to 65535`;
+  if (host.length === 0 || host.length > 255) return "that host is not a host name or an address";
+  if (resource.length === 0 || resource.length > 600) return "that destination has no name Household can keep";
+  return undefined;
+}
 
 export class OwnerDestinations {
   /** Destinations whose `local` name answered outside its pinned addresses at the last request (doctor says so), with the words. */
@@ -82,10 +90,12 @@ export class OwnerDestinations {
    * or not resolving, it throws the words and keeps what was there.
    */
   async save(destination: Destination): Promise<Classified> {
+    const unkept = unkeepable(destination);
+    if (unkept) throw new HouseholdError(unkept);
     const classified = await this.classify(destination.host, destination.port);
     if ("refused" in classified) throw new HouseholdError(`${destination.host}: ${classified.refused}`);
     if ("unresolved" in classified) throw new HouseholdError(classified.unresolved);
-    this.write({ ...destination, class: classified.class, addresses: classified.addresses, savedAt: this.now() });
+    if (!this.write({ ...destination, class: classified.class, addresses: classified.addresses, savedAt: this.now() })) throw new HouseholdError(`${destination.host}: its class could not be kept`);
     this.moved.delete(destination.resource);
     return classified;
   }
@@ -99,12 +109,17 @@ export class OwnerDestinations {
    * - a name that does not resolve now: left unclassified, nothing kept; a later call where it resolves classifies it.
    */
   async adopt(destination: Destination): Promise<DestinationState> {
+    // Nothing to key a record by (a port or host no record can hold): unavailable, with the same words at every call.
+    const unkept = unkeepable(destination);
+    if (unkept) return { state: "unavailable", reason: unkept };
+    const key = destinationKey(destination.resource);
+    const before = this.deps.kv.get(key);
     const standing = this.state(destination);
     if (standing.state !== "unclassified") return standing;
     const classified = await this.classify(destination.host, destination.port);
-    // A save made while this resolved wins: never overwritten by what the owner did not see.
-    const now = this.state(destination);
-    if (now.state !== "unclassified") return now;
+    // Compare and set: whatever changed the record while this resolved (a save, for any host; a forget) wins, never
+    // overwritten by what the owner did not see.
+    if (this.deps.kv.get(key) !== before) return this.state(destination);
     if ("unresolved" in classified) return { state: "unclassified" };
     const base = { ...destination, savedAt: this.now(), adopted: true as const };
     if ("refused" in classified) {
@@ -112,7 +127,7 @@ export class OwnerDestinations {
       return { state: "unavailable", reason: classified.refused };
     }
     const record: ClassifiedRecord = { ...base, class: classified.class, addresses: classified.addresses };
-    this.write(record);
+    if (!this.write(record)) return { state: "unavailable", reason: "its class could not be kept" };
     return { state: "classified", record };
   }
 
@@ -187,8 +202,11 @@ export class OwnerDestinations {
     return parsed.success && parsed.data.resource === resource ? parsed.data : undefined;
   }
 
-  private write(record: DestinationRecord): void {
-    this.deps.kv.set(destinationKey(record.resource), JSON.stringify(destinationRecordSchema.parse(record)));
+  /** Keeps a record that reads back as written (its schema, its host); false, keeping nothing, for one that would not. */
+  private write(record: DestinationRecord): boolean {
+    const parsed = destinationRecordSchema.safeParse(record);
+    if (parsed.success) this.deps.kv.set(destinationKey(record.resource), JSON.stringify(parsed.data));
+    return parsed.success;
   }
 
   private now(): string {

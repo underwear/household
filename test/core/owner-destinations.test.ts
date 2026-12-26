@@ -12,6 +12,10 @@ import {
   THIS_COMPUTER,
   UNREACHABLE,
   urlDestination,
+  fitsHost,
+  MAX_ADDRESSES,
+  NOT_PLAIN,
+  TOO_MANY,
   type Classified,
 } from "../../src/core/owner-destinations";
 
@@ -135,6 +139,30 @@ describe("always refused, whatever the class, in every form an IPv6 address carr
     expect(classifyAnswers([address], OWN)).toEqual({ refused: UNREACHABLE });
   });
 
+  test("NAT64, 6to4, compatible and translated forms of a private address are no local network: a name answering one is refused, a literal is exact", () => {
+    for (const form of ["64:ff9b::c0a8:114", "2002:c0a8:114::1", "::c0a8:114", "::ffff:0:c0a8:114", "64:ff9b::6465:6667"]) {
+      expect([form, addressCategory(form, OWN)]).toEqual([form, "reserved"]);
+      expect([form, classifyAnswers([form], OWN)]).toEqual([form, { refused: UNREACHABLE }]);
+      expect([form, literal(form)]).toMatchObject([form, { class: "exact" }]);
+    }
+    // The mapped form is the IPv4 address itself to a dual-stack socket: private.
+    for (const form of ["::ffff:192.168.1.20", "::ffff:c0a8:114", "::FFFF:6465:6667"]) expect([form, addressCategory(form, OWN)]).toEqual([form, "private"]);
+  });
+
+  test("this machine's addresses as own() gives them, in a mapped or hex spelling too, are this machine", () => {
+    const own = ["127.0.0.1", "::ffff:192.168.1.5", "::FFFF:C0A8:0106", "0:0:0:0:0:ffff:c0a8:107", "2A01:4F8:0::7"];
+    for (const address of ["192.168.1.5", "192.168.1.6", "192.168.1.7", "::ffff:c0a8:105", "2a01:4f8::7"]) expect([address, addressCategory(address, own)]).toEqual([address, "own"]);
+    expect(addressCategory("192.168.1.8", own)).toBe("private");
+    expect(classifyLiteral("192.168.1.6", false, own)).toEqual({ class: "loopback", addresses: ["192.168.1.6"] });
+  });
+
+  test("a name answering more addresses than a record keeps is refused with words", () => {
+    const many = Array.from({ length: MAX_ADDRESSES + 1 }, (_, index) => `93.184.${Math.floor(index / 200)}.${(index % 200) + 1}`);
+    expect(classifyAnswers(many, OWN)).toEqual({ refused: TOO_MANY });
+    expect(classifyAnswers(many.slice(0, MAX_ADDRESSES), OWN)).toMatchObject({ class: "public" });
+    expect(classifyAnswers([...many.slice(0, MAX_ADDRESSES), many[0]!], OWN)).toMatchObject({ class: "public" }); // the same address twice is one
+  });
+
   test("the categories, one by one", () => {
     expect(addressCategory("127.0.0.1", OWN)).toBe("loopback");
     expect(addressCategory("192.168.1.5", OWN)).toBe("own");
@@ -221,11 +249,23 @@ describe("hosts as typed: one meaning each", () => {
     expect(urlDestination("https://Feeds.Example.com/rss")).toEqual({ host: "feeds.example.com", port: 443 });
     expect(urlDestination("http://grafana.lan:3000/api")).toEqual({ host: "grafana.lan", port: 3000 });
     expect(urlDestination("http://[::FFFF:127.0.0.1]:8080/")).toEqual({ host: "[::ffff:7f00:1]", port: 8080 });
-    // A URL parser reads these as 127.0.0.1 itself: the screen sees what will be connected to.
-    for (const url of ["http://0x7f.1/", "http://2130706433/", "http://0177.0.0.1/", "http://127.1/"]) expect(urlDestination(url)).toEqual({ host: "127.0.0.1", port: 80 });
     expect(urlDestination("ftp://example.com/")).toBeUndefined();
     expect(urlDestination("not a url")).toBeUndefined();
-    expect(literal(urlDestination("http://[::FFFF:127.0.0.1]:8080/")!.host)).toEqual({ refused: THIS_COMPUTER });
+    const v6 = urlDestination("http://[::FFFF:127.0.0.1]:8080/");
+    expect(v6 && "host" in v6 ? literal(v6.host) : v6).toEqual({ refused: THIS_COMPUTER });
+  });
+
+  test("a URL's IPv4 host must be spelled plainly as written, as a host typed alone: the parser's reading of other spellings is refused", () => {
+    // A URL parser reads each of these as an IPv4 address itself; the owner did not write that address.
+    for (const url of ["http://0x7f.1/", "http://2130706433/", "http://0177.0.0.1/", "http://127.1/", "http://127.000.0.1/", "http://0X7F.0.0.1/", "http://10.1:8080/", "http://0x7f%2E1/", "http://%31%32%37.0.0.1/", "http://１２７.０.０.１/", "http://127.0.0.1%2e/", "http://u@0x7f.1/", "HTTP://0x7f.1/", "http:0x7f.1/", "http:\\\\0x7f.1/", " http://0x7f.1/", "http://0x7f\t.1/", "http://0x7f\n.1/", "http://8.8.0x8.8/"]) {
+      expect([url, urlDestination(url)]).toEqual([url, { refused: NOT_PLAIN }]);
+    }
+    // Plain, with a port, a trailing dot, credentials-free, case: as written.
+    for (const [url, host, port] of [["http://127.0.0.1/", "127.0.0.1", 80], ["https://192.168.1.20:8443/x", "192.168.1.20", 8443], ["http://10.0.0.1./", "10.0.0.1", 80], ["HTTPS://8.8.8.8?q", "8.8.8.8", 443], ["http://8.8.8.8#f", "8.8.8.8", 80], ["http://8.8.8.8\\path", "8.8.8.8", 80]] as const) {
+      expect([url, urlDestination(url)]).toEqual([url, { host, port }]);
+    }
+    // What the parser cleans first is refused rather than read: the safe side.
+    for (const url of ["http://8.8.\t8.8/", " http://8.8.8.8/"]) expect([url, urlDestination(url)]).toEqual([url, { refused: NOT_PLAIN }]);
   });
 });
 
@@ -283,6 +323,37 @@ test("records are read through their schema: a class from outside the list, a no
   for (const bad of [{ class: "any" }, { addresses: ["::ffff:c0a8:114"] }, { addresses: ["192.168.001.020"] }, { addresses: [] }, { port: 0 }, { port: 70000 }, { savedAt: "yesterday" }, { extra: 1 }, { adopted: false }]) {
     expect([bad, destinationRecordSchema.safeParse({ ...good, ...bad }).success]).toEqual([bad, false]);
   }
+});
+
+test("a record is checked against its own host: an exact or loopback literal is its one address; public and local are names", () => {
+  const at = { resource: "inbox:home/feed", port: 443, savedAt: "2026-12-26T10:00:00.000Z" };
+  const fits = [
+    { host: "192.168.1.20", class: "exact", addresses: ["192.168.1.20"] },
+    { host: "[::1]", class: "loopback", addresses: ["0:0:0:0:0:0:0:1"] },
+    { host: "LOCALHOST.", class: "loopback", addresses: ["127.0.0.1", "0:0:0:0:0:0:0:1"] },
+    { host: "192.168.1.5", class: "loopback", addresses: ["192.168.1.5"] },
+    { host: "grafana.lan", class: "local", addresses: ["192.168.1.20", "192.168.1.21"] },
+    { host: "feeds.example.com", class: "public", addresses: ["93.184.215.14"] },
+  ];
+  for (const record of fits) expect([record, destinationRecordSchema.safeParse({ ...at, ...record }).success]).toEqual([record, true]);
+  const misfits = [
+    { host: "192.168.1.20", class: "exact", addresses: ["127.0.0.1"] }, // another address than its host
+    { host: "192.168.1.20", class: "exact", addresses: ["192.168.1.20", "10.0.0.1"] },
+    { host: "grafana.lan", class: "exact", addresses: ["192.168.1.20"] }, // a name is never exact
+    { host: "localhost", class: "loopback", addresses: ["127.0.0.1"] }, // localhost is the pair
+    { host: "localhost", class: "loopback", addresses: ["192.168.1.5", "0:0:0:0:0:0:0:1"] },
+    { host: "evil.example.com", class: "loopback", addresses: ["127.0.0.1"] }, // a name is never loopback
+    { host: "192.168.1.5", class: "loopback", addresses: ["127.0.0.1"] },
+    { host: "8.8.8.8", class: "public", addresses: ["8.8.8.8"] }, // a literal is never public or local
+    { host: "192.168.1.20", class: "local", addresses: ["192.168.1.20"] },
+    { host: "0x7f.1", class: "local", addresses: ["127.0.0.1"] }, // not a name at all
+  ];
+  for (const record of misfits) {
+    expect([record, destinationRecordSchema.safeParse({ ...at, ...record }).success]).toEqual([record, false]);
+    expect([record, fitsHost(record as never)]).toEqual([record, false]);
+  }
+  // An unavailable record names no addresses: nothing to fit.
+  expect(destinationRecordSchema.safeParse({ ...at, host: "0x7f.1", class: "unavailable", reason: NOT_PLAIN }).success).toBe(true);
 });
 
 test("what the owner reads a destination as", () => {

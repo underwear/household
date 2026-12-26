@@ -26,6 +26,10 @@ export type Screen = { address: string; addresses: string[] } | { refused: strin
 export const THIS_COMPUTER = "use 127.0.0.1 or localhost for this computer";
 export const UNREACHABLE = "that address isn't reachable from Household";
 export const MIXED = "that name points both to the internet and to your network: use one or the other";
+/** The most addresses a destination is pinned to: a name answering more is refused. */
+export const MAX_ADDRESSES = 64;
+export const TOO_MANY = `that name answers with more than ${MAX_ADDRESSES} addresses: use one that answers with fewer`;
+export const NOT_PLAIN = "not a plain address: write it as four numbers from 0 to 255 without leading zeros (a.b.c.d)";
 
 /**
  * What an address is to an owner destination:
@@ -41,7 +45,12 @@ export type AddressCategory = "refused" | "loopback" | "own" | "public" | "priva
 
 const ALWAYS_REFUSED_V4 = ["0.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255/32", "100.100.100.200/32"].map((text) => parseCidr(text)!);
 const LOOPBACK_V4 = parseCidr("127.0.0.0/8")!;
-/** IPv6 ranges always refused: unspecified, multicast, link-local, AWS's metadata, local-use NAT64 (RFC 8215: where it embeds the IPv4 address depends on a prefix length only its network knows), Teredo (the IPv4 address obfuscated). */
+/**
+ * IPv6 ranges always refused: unspecified, multicast, link-local, cloud metadata, local-use NAT64 (RFC 8215: where it
+ * embeds the IPv4 address depends on a prefix length only its network knows), Teredo (the IPv4 address obfuscated).
+ * Cloud metadata: AWS's `fd00:ec2::254`. To confirm before they join it (household-netfix verifies the list; one list
+ * with `screenHost`'s once it lands): GCP's `fd20:ce::254`, OCI's `fd00:c1::a9fe:a9fe`.
+ */
 const ALWAYS_REFUSED_V6 = ["::/128", "ff00::/8", "fe80::/10", "fd00:ec2::254/128", "64:ff9b:1::/48", "2001::/32"];
 
 export function addressCategory(address: string, own: readonly string[]): AddressCategory {
@@ -89,7 +98,7 @@ export function ownerHost(typed: string): OwnerHost {
   // WHATWG's "ends in a number": the last label is decimal digits or `0x` hex.
   if (/^(?:\d+|0x[0-9a-f]*)$/.test(labels.at(-1)!)) {
     const v4 = parseIpv4(host);
-    return v4 !== undefined ? { literal: canonicalAddress(host), wrapped: false } : { refused: "not a plain address: write it as four numbers from 0 to 255 without leading zeros (a.b.c.d)" };
+    return v4 !== undefined ? { literal: canonicalAddress(host), wrapped: false } : { refused: NOT_PLAIN };
   }
   if (host.length > 253 || !labels.every((label) => LABEL.test(label))) return bad;
   return { name: host };
@@ -122,6 +131,7 @@ export function classifyLiteral(literal: string, wrapped: boolean, own: readonly
  */
 export function classifyAnswers(answers: readonly string[], own: readonly string[]): Classified | { refused: string } {
   const addresses = [...new Set(answers.map(canonicalAddress))];
+  if (addresses.length > MAX_ADDRESSES) return { refused: TOO_MANY };
   const categories = addresses.map((address) => addressCategory(address, own));
   for (const category of categories) {
     if (category === "loopback" || category === "own") return { refused: THIS_COMPUTER };
@@ -177,15 +187,38 @@ export function screenClassified(record: { resource: string; host: string; port:
   return { address: pick(addresses), addresses };
 }
 
-/** A destination's port from a URL the owner typed: as written, else its scheme's. */
-export function urlDestination(url: string): { host: string; port: number } | undefined {
+/**
+ * A destination from a URL the owner typed: its host (as a URL parser reads it) and port (as written, else its
+ * scheme's); refused when the parser read an IPv4 address the owner did not spell plainly. WHATWG's parser reads
+ * `0x7f.1`, `2130706433`, `0177.0.0.1`, `127.1`, a percent-encoded or full-width spelling as `127.0.0.1`: the host
+ * as written must then be that address itself, as `ownerHost` requires of a host typed alone.
+ */
+export function urlDestination(url: string): { host: string; port: number } | { refused: string } | undefined {
+  let parsed: URL;
   try {
-    const parsed = new URL(url);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
-    return { host: parsed.hostname, port: parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80 };
+    parsed = new URL(url);
   } catch {
     return undefined;
   }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+  if (parseIpv4(parsed.hostname) !== undefined) {
+    const written = rawHost(url);
+    const plain = written?.toLowerCase().replace(/(?<=.)\.$/, "");
+    if (plain !== parsed.hostname) return { refused: NOT_PLAIN };
+  }
+  return { host: parsed.hostname, port: parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80 };
+}
+
+/**
+ * The host of an http(s) URL as written, up to the path, query or fragment (`\\` is a slash in these schemes), without
+ * credentials or a port. Anything the parser would clean first (tabs, newlines, spaces around) stays: the host then
+ * differs from the parser's reading and is refused, which is the safe side.
+ */
+function rawHost(url: string): string | undefined {
+  const authority = /^https?:[/\\]*([^/\\?#]*)/i.exec(url)?.[1];
+  if (authority === undefined) return undefined;
+  const host = authority.slice(authority.lastIndexOf("@") + 1);
+  return host.startsWith("[") ? host.replace(/(?<=\]):\d*$/, "") : host.replace(/:\d*$/, "");
 }
 
 const canonical = z.string().max(64).refine((address) => (parseIpv4(address) !== undefined || parseIpv6(address) !== undefined) && canonicalAddress(address) === address);
@@ -202,10 +235,31 @@ const recordBase = {
  * The record `destinations.v1.<resource>` holds, read back through this schema: a classified destination, or one the
  * upgrade (or a hand edit) found refused, `unavailable` with the save's words until the owner saves it again.
  */
-export const destinationRecordSchema = z.discriminatedUnion("class", [
-  z.strictObject({ ...recordBase, class: z.enum(DESTINATION_CLASSES), addresses: z.array(canonical).min(1).max(64) }),
-  z.strictObject({ ...recordBase, class: z.literal("unavailable"), reason: z.string().min(1).max(500) }),
-]);
+export const destinationRecordSchema = z
+  .discriminatedUnion("class", [
+    z.strictObject({ ...recordBase, class: z.enum(DESTINATION_CLASSES), addresses: z.array(canonical).min(1).max(MAX_ADDRESSES) }),
+    z.strictObject({ ...recordBase, class: z.literal("unavailable"), reason: z.string().min(1).max(500) }),
+  ])
+  .refine((record) => record.class === "unavailable" || fitsHost(record), "its class and addresses are not what its host can have");
+
+/**
+ * Whether a classified record's class and addresses are what its own host can have: an `exact` literal is its one
+ * address; `loopback` is `localhost` with the loopback pair, or a literal that is its one address; `public` and `local`
+ * are names. A record that does not fit is no record: never screened by.
+ */
+export function fitsHost(record: { host: string } & Classified): boolean {
+  const host = ownerHost(record.host);
+  const one = (address: string) => record.addresses.length === 1 && record.addresses[0] === address;
+  switch (record.class) {
+    case "exact":
+      return "literal" in host && one(host.literal);
+    case "loopback":
+      return "localhost" in host ? record.addresses.length === LOCALHOST_ADDRESSES.length && LOCALHOST_ADDRESSES.every((address, index) => record.addresses[index] === address) : "literal" in host && one(host.literal);
+    case "public":
+    case "local":
+      return "name" in host;
+  }
+}
 export type DestinationRecord = z.infer<typeof destinationRecordSchema>;
 export type ClassifiedRecord = Extract<DestinationRecord, { addresses: string[] }>;
 
