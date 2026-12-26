@@ -50,11 +50,12 @@ export class InboxDestinations {
 
   /**
    * The owner saves the inbox (the owner API): its destination classified again, always, with the class and addresses
-   * the save's answer shows; refused (or a name that does not resolve now), it throws the words. Nothing is kept until
-   * `commit`, which the route calls only once the config is written: a save refused or failed after this leaves the
-   * record (and what the inbox's page shows) as it was.
+   * the save's answer shows; refused (or a name that does not resolve now), it throws the words. `commit` keeps its
+   * class, and the route calls it **before** it writes the config: a record that can't be written refuses the save with
+   * nothing changed. A config write failing after it leaves a record the owner just had classified: for the same host
+   * and port, its address now; for another, a record the config doesn't match, void by the match rule (the inbox waits).
    */
-  async stage(house: string, inbox: { name: string; source: SourceFields }): Promise<{ view: InboxDestinationView; commit(): "kept" | "cleared" | "stuck" } | undefined> {
+  async stage(house: string, inbox: { name: string; source: SourceFields }): Promise<{ view: InboxDestinationView; commit(): void } | undefined> {
     const reach = this.reach(house, inbox);
     if (!reach) return undefined;
     if ("refused" in reach) throw new HouseholdError(`The inbox's address can't be used: ${reach.refused}`);
@@ -67,15 +68,9 @@ export class InboxDestinations {
     }
     return {
       view: { state: "classified", class: classified.class, addresses: classified.addresses },
-      // Written already: true once its class is kept. One that can't be kept now is no confirmed address: the record
-      // it had goes too (it may still match the host and port, with addresses no longer the ones resolved now), so the
-      // inbox is unclassified, never reached, until the owner saves again or an adoption classifies it.
-      // "stuck": its old record could not be removed either (the store refuses writes): it is never read as standing
-      // here (`OwnerDestinations.void`), and its removal is tried again at each read.
       commit: () => {
-        try { this.deps.owner.commit(reach.destination, classified); return "kept"; } catch (error) {
-          this.deps.log?.(`${resourceLabel(reach.destination.resource)}: its class could not be kept (${error instanceof Error ? error.message : "error"})`);
-          return this.deps.owner.void(reach.destination.resource) ? "cleared" : "stuck";
+        try { this.deps.owner.commit(reach.destination, classified); } catch {
+          throw new HouseholdError("How the inbox's address is reached could not be kept, so nothing was saved: try again");
         }
       },
     };
@@ -84,7 +79,7 @@ export class InboxDestinations {
   /** `stage` and `commit` at once (a save with nothing else to write). */
   async save(house: string, inbox: { name: string; source: SourceFields }): Promise<InboxDestinationView | undefined> {
     const staged = await this.stage(house, inbox);
-    if (staged && staged.commit() !== "kept") throw new HouseholdError("How the inbox's address is reached could not be kept: save it again");
+    staged?.commit();
     return staged?.view;
   }
 

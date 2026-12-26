@@ -143,11 +143,12 @@ export interface WebRoutesDeps {
   /** Inboxes' owner destinations: classified as an inbox is saved, forgotten as it is removed (p5-design.md §3.6). */
   inboxDestinations?: InboxDestinations;
   /**
-   * A workspace's inboxes were written (`household`, as written): what holds before the running config takes it, at
-   * once, whichever write it was. An inbox written paused is neither checked nor delivered from now, and the events
-   * already queued for bots that the written config no longer gives them are withdrawn; one written enabled is let go.
+   * A workspace's inbox `inbox` was written (`household`, as written; gone when it was removed): what holds before the
+   * running config takes it, at once, whichever write it was. That inbox, written paused, removed or with other
+   * subscribers, is neither checked nor delivered until the running config matches what was written, and its events
+   * already queued for bots the written config no longer gives them are withdrawn; nothing of any other inbox.
    */
-  inboxesWritten?(house: string, household: Household): void;
+  inboxesWritten?(house: string, household: Household, inbox: string): void;
   monitoring?: Pick<Monitoring, "history"> & Partial<Pick<Monitoring, "latest">>;
   /** Which boot a pet's VM is in now, as the host records it (`PetPlane.bootOf`); null, or none given, when not known. */
   currentBoot?(house: string, pet: string): Promise<string | null>;
@@ -583,6 +584,15 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   };
 
   /** After a write: the reload, and the answer with the house as written (none for a delete). */
+  /**
+   * An inbox's write committed: what holds at once before the running config takes it (`inboxesWritten`). After the
+   * commit nothing may interrupt the route: a failure here is logged (and a log that fails is let be), never thrown.
+   */
+  const inboxesWritten = (house: string, household: Household, inbox: string): void => {
+    try { deps.inboxesWritten?.(house, household, inbox); } catch (error) {
+      try { events.error(`web: workspace ${house}: inbox ${inbox} written, but what holds at once could not be applied (${error instanceof Error ? error.message : "error"}); its reload applies it`); } catch { /* the log refused: the reload applies it all the same */ }
+    }
+  };
   const written = async (household: Household, name: string, what: string, status = 200): Promise<Response> => {
     events.info(`web: workspace ${name} ${what}`);
     const state = await applied();
@@ -1399,13 +1409,15 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // Its id too, as it is made (an id is never changed after).
       if (namesAddress(inbox.name, inbox.source)) throw new HouseholdError("An inbox's ID cannot contain its address (bots see it): choose another, or leave it empty for one made from its name");
       return deps.houseInboxes.edit(house!, inbox.name, async () => {
-        // Its address classified first (§3.6): refused, nothing is saved; its class kept only once the inbox is written
-        // (a duplicate or a refused write keeps the record as it was). The answer shows how it is reached.
+        // What the config's write would refuse, refused first (a duplicate, a channel or bot that is none): nothing kept.
+        inboxWriteProblem(findHouse(await config.load(), house!), inbox, true);
+        // Its address classified, and its class kept before the config is written (§3.6): a record that can't be kept
+        // refuses the save, nothing changed. The answer shows how it is reached.
         const staged = await deps.inboxDestinations?.stage(house!, inbox);
+        staged?.commit();
         const household = await config.putInbox(house!, inbox, true);
-        deps.inboxesWritten?.(house!, household);
-        const kept = staged?.commit();
-        return withDestination(await written(household, house!, `added inbox ${inbox.name}`, 201), staged, kept);
+        inboxesWritten(house!, household, inbox.name);
+        return withDestination(await written(household, house!, `added inbox ${inbox.name}`, 201), staged?.view);
       });
     }],
     ["PUT", at("/inboxes/([^/]+)"), async ({ request, params: [house, name] }) => {
@@ -1415,9 +1427,19 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       return deps.houseInboxes.edit(house!, name!, async () => {
         // Its address classified again first, always (§3.6), as the form makes it of the inbox saved now; the write
         // below takes it only for that same address (an edit in between is refused, never saved unclassified).
-        const before = (findHouse(await config.load(), house!)?.inboxes ?? []).find((each) => each.name === name);
+        const now = findHouse(await config.load(), house!);
+        const before = (now?.inboxes ?? []).find((each) => each.name === name);
         const candidate = houseInboxSchema.safeParse(keepInboxCredentials(raw, before?.source));
-        const staged = candidate.success ? await deps.inboxDestinations?.stage(house!, candidate.data) : undefined;
+        // What the write below would refuse, refused first (nothing kept): the form's fields, its name and id, the
+        // channel and bots, a source or channel change with events pending.
+        if (!candidate.success) throw new HouseholdError(fieldErrors(candidate.error, houseInboxSchema));
+        assertInboxTitle(candidate.data);
+        if (namesAddress(candidate.data.name, candidate.data.source)) throw new HouseholdError("This inbox's ID names the address you gave it (bots see IDs, and an ID cannot change): add a new inbox for this address instead");
+        inboxWriteProblem(now, candidate.data, false);
+        deps.houseInboxes!.assertChange(house!, candidate.data);
+        // Its class kept before the config is written (§3.6): one that can't be kept refuses the save, nothing changed.
+        const staged = await deps.inboxDestinations?.stage(house!, candidate.data);
+        staged?.commit();
         const household = await config.putInbox(house!, { name: name!, resolve: (saved) => {
           // Credentials are write-only: one the form left empty is the saved one, as saved now (under the config's lock).
           const parsed = houseInboxSchema.safeParse(keepInboxCredentials(raw, saved?.source));
@@ -1429,10 +1451,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           deps.houseInboxes!.assertChange(house!, parsed.data);
           return parsed.data;
         } });
-        deps.inboxesWritten?.(house!, household);
-        // Written: its class kept now, never for an edit refused under the lock (a pending event, a bad channel).
-        const kept = staged?.commit();
-        return withDestination(await written(household, house!, `updated inbox ${name}`), staged, kept);
+        inboxesWritten(house!, household, name!);
+        return withDestination(await written(household, house!, `updated inbox ${name}`), staged?.view);
       });
     }],
     ["PUT", at("/inboxes/([^/]+)/enabled"), async ({ request, params: [house, name] }) => {
@@ -1445,15 +1465,15 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
         const saved = (findHouse(await config.load(), house!)?.inboxes ?? []).find((each) => each.name === name);
         if (!saved) throw new NotFoundError("Inbox not found");
         const staged = enabled ? await deps.inboxDestinations?.stage(house!, saved) : undefined;
+        staged?.commit();
         const household = await config.putInbox(house!, { name: name!, resolve: (current) => {
           if (!current) throw new NotFoundError("Inbox not found");
           if (enabled && deps.inboxDestinations && !deps.inboxDestinations.sameReach(house!, saved, current)) throw new HouseholdError("This inbox changed while it was saved: save it again");
           return { ...current, enabled };
         } });
         // Written: a pause holds from now, before the running config shows it (its reload may wait behind another).
-        deps.inboxesWritten?.(house!, household);
-        const kept = staged?.commit();
-        return withDestination(await written(household, house!, `${enabled ? "resumed" : "paused"} inbox ${name}`), staged, kept);
+        inboxesWritten(house!, household, name!);
+        return withDestination(await written(household, house!, `${enabled ? "resumed" : "paused"} inbox ${name}`), staged?.view);
       });
     }],
     ["PUT", at("/inboxes/([^/]+)/subscribers/([^/]+)"), async ({ request, params: [house, name, pet] }) => {
@@ -1461,7 +1481,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const subscriber = await bodyOf(request, inboxSubscriberSchema);
       return deps.houseInboxes.edit(house!, name!, async () => {
         const household = await config.setInboxSubscriber(house!, name!, pet!, subscriber);
-        deps.inboxesWritten?.(house!, household);
+        inboxesWritten(house!, household, name!);
         return written(household, house!, `${subscriber.subscribed ? "subscribed" : "unsubscribed"} ${pet} ${subscriber.subscribed ? "to" : "from"} inbox ${name}`);
       });
     }],
@@ -1469,7 +1489,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
       return deps.houseInboxes.edit(house!, name!, async () => {
         const household = await config.removeInbox(house!, name!);
-        deps.inboxesWritten?.(house!, household);
+        inboxesWritten(house!, household, name!);
         const answer = await written(household, house!, `removed inbox ${name}`);
         deps.inboxDestinations?.forget(house!, name!);
         return answer;
@@ -1633,20 +1653,26 @@ function assertHome(household: Household, kinds: ChannelKinds, house: string, pe
   throw new HouseholdError(`${pet} is not in ${channelName(kinds, twoWay[0]!)}: add it there first, or choose another home`);
 }
 
-/**
- * A write's answer with where the inbox it saved is reached (`WriteView.destination`), as this save classified it and
- * kept it; written, but its class not kept (`kept` false): said so (`destinationProblem`), and no address confirmed.
- */
-async function withDestination(answer: Response, staged: { view: InboxDestinationView } | undefined, kept: "kept" | "cleared" | "stuck" | undefined): Promise<Response> {
-  if (!staged) return answer;
+/** A write's answer with where the inbox it saved is reached (`WriteView.destination`), as this save classified and kept it. */
+async function withDestination(answer: Response, destination: InboxDestinationView | undefined): Promise<Response> {
+  if (!destination) return answer;
   const body = await answer.json() as WriteView;
-  if (kept === "stuck") return json({ ...body, destinationProblem: `${INBOX_DESTINATION_NOT_KEPT}. Its old record could not be removed either: Household ignores it while it runs and removes it as soon as it can; save the inbox again once the problem is fixed` } satisfies WriteView, answer.status);
-  if (kept !== "kept") return json({ ...body, destinationProblem: INBOX_DESTINATION_NOT_KEPT } satisfies WriteView, answer.status);
-  return json({ ...body, destination: staged.view } satisfies WriteView, answer.status);
+  return json({ ...body, destination } satisfies WriteView, answer.status);
 }
 
-/** What a write says when the inbox was written but how its address is reached could not be kept. */
-export const INBOX_DESTINATION_NOT_KEPT = "The inbox was saved, but how its address is reached could not be kept: it is not checked until you save it again (or Household classifies it at its next check)";
+/**
+ * What the config store's inbox write would refuse (`ConfigStore.putInbox`), said the same: refused before anything is
+ * kept for the inbox (its destination's class), so a refused save changes nothing.
+ */
+function inboxWriteProblem(house: House | undefined, inbox: HouseInbox, create: boolean): void {
+  if (!house) throw new NotFoundError("Workspace not found");
+  const exists = (house.inboxes ?? []).some((each) => each.name === inbox.name);
+  if (create && exists) throw new HouseholdError("An inbox with this name already exists");
+  if (!create && !exists) throw new NotFoundError("Inbox not found");
+  const channel = house.channels.find((each) => each.chat === inbox.channel);
+  if (!channel) throw new HouseholdError("Choose a channel in this workspace");
+  if (inbox.pets.some((name) => !house.pets.some((pet) => pet.name === name && roleOf(pet) === "bot") || !channel.pets.includes(name))) throw new HouseholdError("Subscribers must be bots placed in the selected channel");
+}
 
 /**
  * An inbox's name never carries its address: bots see the name (`namesAddress`). The API refuses it; a hand edit of

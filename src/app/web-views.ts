@@ -408,8 +408,6 @@ export interface WriteView {
   paused?: string;
   /** An inbox saved: where its source is reached, as classified by this save (p5-design.md §3.6). */
   destination?: import("../core/house-inboxes").InboxDestinationView;
-  /** An inbox written, but how its address is reached could not be kept (its record cleared): what to do about it. */
-  destinationProblem?: string;
 }
 
 /** A device sign-in started, as the old routes answer it (TODO(v0.24): goes with them): where to go and the code to enter there. */

@@ -20,8 +20,7 @@ export async function written(write: Promise<unknown>): Promise<string | undefin
   try {
     const answer = await write;
     const view = (answer && typeof answer === "object" ? answer : {}) as WriteView;
-    // An inbox written whose address's class could not be kept: said too, after what the write says, once.
-    const said = [writeText(view), view.destinationProblem].filter(Boolean).join(" ") || undefined;
+    const said = writeText(view);
     // Saved into a workspace its config still pauses (a problem this write did not add): said after it, with why.
     if (!view.paused) return said;
     return `${said ?? "Saved."} This workspace ${pausedWords(view.paused)}`;
