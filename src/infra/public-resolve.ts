@@ -1,7 +1,7 @@
 import { lookup } from "node:dns/promises";
 import { networkInterfaces } from "node:os";
 import { isIpLiteral } from "../core/network-policy";
-import { canonicalAddress, inSubnet, isCloudMetadataAddress, isLanAddress, isPublicAddress, parseIpv6 } from "../core/private-address";
+import { canonicalAddress, inSubnet, isCloudMetadataAddress, isLanAddress, isPublicAddress, unwrapV4 } from "../core/private-address";
 
 /** Every address a host name resolves to. */
 export type Resolve = (host: string) => Promise<string[]>;
@@ -23,14 +23,6 @@ export function ownAddresses(interfaces: ReturnType<typeof networkInterfaces> = 
   return Object.entries(interfaces).flatMap(([name, list]) => (list ?? []).flatMap(({ address, cidr }) => (cidr && VIRTUAL_INTERFACE.test(name) ? [address, cidr] : [address])));
 }
 
-/** The IPv4 address an IPv4-mapped one carries (`::ffff:172.17.0.2`, `::ffff:ac11:2`, in any spelling), else the address. */
-function unwrapV4(address: string): string {
-  const groups = parseIpv6(address);
-  if (!groups || !groups.slice(0, 5).every((group) => group === 0) || groups[5] !== 0xffff) return address;
-  const [g, h] = [groups[6]!, groups[7]!];
-  return [g >>> 8, g & 255, h >>> 8, h & 255].join(".");
-}
-
 /** A host screened: every address it resolves to (canonical) and the one to connect to; or why not. */
 export type Screened = { address: string; addresses: string[]; /** One of them that is on the local network, when `lan` let it through. */ lan?: string } | { private: string } | { failed: string };
 
@@ -43,28 +35,38 @@ export type Screened = { address: string; addresses: string[]; /** One of them t
  * containers' (a subnet in `own`), a cloud metadata service, loopback or a reserved range.
  */
 export async function screenHost(host: string, resolve: Resolve, own: () => string[], timeoutMs = 10_000, lan = false): Promise<Screened> {
-  let addresses: string[];
+  const resolved = isIpLiteral(host) ? { addresses: [host] } : await resolveWithin(host, resolve, timeoutMs);
+  if ("failed" in resolved) return resolved;
+  // An address is connected to as it was judged, in its one spelling.
+  const addresses = resolved.addresses.map(canonicalAddress);
+  const owned = own();
+  const mine = new Set(owned.filter((entry) => !entry.includes("/")).map((entry) => unwrapV4(entry) ?? canonicalAddress(entry)));
+  const subnets = owned.filter((entry) => entry.includes("/"));
+  const local = (address: string) => lan && isLanAddress(address);
+  // This machine, one of its VMs or containers, in every spelling: an IPv6 address carrying an IPv4 one (mapped, also in
+  // hex, `::ffff:ac11:2`; translated, compatible, NAT64, 6to4) is that IPv4 one (`unwrapV4`).
+  const ours = (address: string) => {
+    const v4 = unwrapV4(address);
+    return mine.has(v4 ?? address) || subnets.some((subnet) => inSubnet(address, subnet) || (v4 !== undefined && inSubnet(v4, subnet)));
+  };
+  const refused = addresses.find((address) => (!isPublicAddress(address) && !local(address)) || isCloudMetadataAddress(address) || ours(address));
+  if (refused !== undefined) return { private: refused };
+  const onLan = addresses.find(local);
+  return { address: addresses.find((address) => !address.includes(":")) ?? addresses[0]!, addresses: [...new Set(addresses)], ...(onLan === undefined ? {} : { lan: onLan }) };
+}
+
+/** Every address a name resolves to, asked once and waited for at most `timeoutMs`; or why not (never empty). */
+export async function resolveWithin(host: string, resolve: Resolve, timeoutMs = 10_000): Promise<{ addresses: string[] } | { failed: string }> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error(`timed out after ${timeoutMs} ms`)), timeoutMs);
   });
   try {
-    // An address is connected to as it was judged, in its one spelling.
-    addresses = (isIpLiteral(host) ? [host] : await Promise.race([resolve(host), late])).map(canonicalAddress);
+    const addresses = await Promise.race([resolve(host), late]);
+    return addresses.length === 0 ? { failed: `cannot resolve ${host}: no address` } : { addresses };
   } catch (error) {
     return { failed: `cannot resolve ${host}: ${(error as Error).message}` };
   } finally {
     clearTimeout(timer);
   }
-  if (addresses.length === 0) return { failed: `cannot resolve ${host}: no address` };
-  const owned = own();
-  const mine = new Set(owned.filter((entry) => !entry.includes("/")).map((entry) => unwrapV4(canonicalAddress(entry))));
-  const subnets = owned.filter((entry) => entry.includes("/"));
-  // This machine, one of its VMs or containers: in every spelling, IPv4-mapped ones too (`::ffff:ac11:2`).
-  const ours = (address: string) => [address, unwrapV4(address)].some((form) => mine.has(form) || subnets.some((subnet) => inSubnet(form, subnet)));
-  const local = (address: string) => lan && isLanAddress(address);
-  const refused = addresses.find((address) => (!isPublicAddress(address) && !local(address)) || isCloudMetadataAddress(address) || ours(address));
-  if (refused !== undefined) return { private: refused };
-  const onLan = addresses.find(local);
-  return { address: addresses.find((address) => !address.includes(":")) ?? addresses[0]!, addresses: [...new Set(addresses)], ...(onLan === undefined ? {} : { lan: onLan }) };
 }
