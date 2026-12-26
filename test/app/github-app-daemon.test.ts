@@ -154,8 +154,15 @@ test("the daemon: a removed workspace's App accounts and keys are deleted (at on
     await ok("DELETE", "/api/houses/den?files=keep");
     await ok("POST", "/api/houses", { name: "den" });
     expect(rows("den")).toBe(1);
+    const before = f.lines.length;
     await ok("POST", "/api/plugins/github-app/enable");
     await waitFor(() => rows("den") === 0, 10_000);
+    // Deleted as it was turned on, before it counted as on (not left to the reload after).
+    const after = f.lines.slice(before);
+    const deleted = after.findIndex((line) => line.includes("the accounts of removed workspace den were deleted"));
+    const on = after.findIndex((line) => line.includes(`plugin ${PLUGIN} (github-app 1.0.0) is on`));
+    expect(deleted).toBeGreaterThanOrEqual(0);
+    expect(on).toBeGreaterThan(deleted);
     expect(await accounts("den")).toEqual([]);
     // A secret naming the old account in the new workspace (written by hand) gets nothing.
     await f.config.addSecret("den", "gh", { hosts: ["api.github.com"], env: "GH_TOKEN" }, { from: { source: "github-app", account: INSTALLATION } });
