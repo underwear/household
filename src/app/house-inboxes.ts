@@ -1,11 +1,10 @@
 import type { InboxEventStore } from "../infra/inbox-event-store";
 import { HouseholdError } from "../core/errors";
 import { createHash, createHmac, randomUUID } from "node:crypto";
-import { InboxPollError, inboxMetadataSchema, inboxTarget, inboxUrlUnits, inboxUrlView, maskCredentialQueries, maskUrlUnits, houseInboxSchema, pollResultSchema, sourceCredentials, withoutCredentials, type HouseInbox, type InboxItem, type PollSource, type InboxState, type InboxView } from "../core/house-inboxes";
+import { InboxPollError, inboxTarget, inboxUrlView, houseInboxSchema, pollResultSchema, sourceCredentials, withoutCredentials, type HouseInbox, type InboxItem, type PollSource, type InboxState, type InboxView } from "../core/house-inboxes";
 import { describeCredential } from "./credentials";
-import { maskItem, type Maskers } from "./inbox-masking";
+import { inboxMasks, ingestItem, type Maskers } from "./inbox-masking";
 
-import { redactValues } from "../core/redact";
 import type { House } from "../core/household";
 import { houseFeatures } from "../core/house-features";
 import { pausedWords } from "../core/resource-state";
@@ -447,16 +446,9 @@ export class HouseInboxes {
     }
   }
 }
-/**
- * What masks an event's own link of `inbox`'s (`inboxRedactor`): a link that would not be a whole link once masked (it
- * echoes the inbox's address, a query secret, a credential) is dropped (""), never cut to its site.
- */
+/** What masks an event's own link of `inbox`'s at ingestion: a link that would not be a whole link once masked is dropped (""). */
 export function inboxLinkRedactor(inbox: Pick<HouseInbox, "source">): (url: string) => string {
-  const clean = inboxRedactor(inbox);
-  return (url) => {
-    const masked = clean(url);
-    return masked.includes(MARK) ? "" : masked;
-  };
+  return inboxMasks(inbox.source).ingest.link;
 }
 
 /**
@@ -465,22 +457,8 @@ export function inboxLinkRedactor(inbox: Pick<HouseInbox, "source">): (url: stri
  * (`inboxUrlUnits`, `maskUrlUnits`). A bot never gets an inbox's address: what a source echoes of it is masked here.
  */
 export function inboxRedactor(inbox: Pick<HouseInbox, "source">): (text: string) => string {
-  const source = inbox.source;
-  const values = "token" in source ? [source.token] : "password" in source ? [source.password, `${source.username}:${source.password}`]
-    : Object.values(source.headers).flatMap(v => [v, v.replace(/^(Bearer|Basic) /i, "")]);
-  // A source that requests under its URL (an API base): what it echoes of those requests too.
-  const units = "url" in source ? inboxUrlUnits(source.url, source.kind === "grafana" || source.kind === "datadog") : undefined;
-  // Once, from the text as the source sent it: each step puts in `CUT` (no unit or value matches it), the marker
-  // only at the end, so no step looks into what another masked, and a marker the source wrote is text like any other.
-  return (text) => {
-    // The URL's units first: a value inside one (a token segment) masked before would break the unit around it.
-    const unitsMasked = maskCredentialQueries(units ? maskUrlUnits(text, units, CUT) : text, CUT);
-    return redactValues(unitsMasked, [...values, ...units?.values ?? []], CUT, 1).split(CUT).join(MARK);
-  };
+  return inboxMasks(inbox.source).ingest.text;
 }
-const MARK = "[redacted credential]";
-/** Where something was masked, until the marker goes in (a NUL the source sent comes out a marker too). */
-const CUT = "\u0000";
 
 /**
  * An inbox's own secret for what its alert ids are made of (`alertKey`): the install key's HMAC of its workspace and
@@ -499,15 +477,10 @@ export const INBOX_RENAMES_KEY = "inboxes.renames.v1";
  * or into what is kept and shown: titles, errors, the event itself.
  */
 function redact(inbox: HouseInbox, item: InboxItem): InboxItem {
-  // Its content fields only (`maskItem`): its id is its identity (dedup, delivered marks, refs) and stays as it is.
-  const masked = maskItem(item, inboxMaskers(inbox));
-  const metadata = masked.metadata ? inboxMetadataSchema.safeParse(masked.metadata) : undefined;
-  // A link masked away is no link (`inboxLinkRedactor`).
-  const { url, ...rest } = masked;
-  return { ...rest, ...(url ? { url } : {}), ...(metadata ? { metadata: metadata.success ? metadata.data : { truncated: true } } : {}), title: masked.title.slice(0,300), text: masked.text.slice(0,16000) };
+  return ingestItem(item, inboxMasks(inbox.source));
 }
 
 /** What masks what `inbox` sent, as it is kept (`inbox-masking.ts`): its texts and its links. */
 export function inboxMaskers(inbox: Pick<HouseInbox, "source">): Maskers {
-  return { text: inboxRedactor(inbox), link: inboxLinkRedactor(inbox) };
+  return inboxMasks(inbox.source).ingest;
 }
