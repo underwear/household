@@ -472,6 +472,21 @@ Three checks, each in its own place:
   A scout's request works differently: its card offers temporary access only, a scout may not ask for an address or
   name on the local network, and the owner approves the name before it is resolved. Household resolves it after the
   approval and pins the grant to its public addresses; if it leads anywhere non-public, the grant is refused.
+- **Owner destinations** (an address the owner typed for an inbox or a Mail connection, reached from the host) go
+  through the destination screen (`core/owner-destinations.ts`, `app/owner-destinations.ts`; its users come with the
+  inbox and Mail plugins). Their class is fixed when the owner saves or tests one: an IP literal is `exact`,
+  `localhost` or a plain literal of this machine is `loopback` (never Household's reserved ports, plugins' held ports
+  or the MITM's and previews'), a name that resolved public stays `public`, one that resolved private (RFC 1918,
+  unique local, CGNAT) is `local`, pinned to the addresses shown; a mix, this machine by name, or any reserved address
+  is refused. Always refused, whatever the class: unspecified, multicast, broadcast, link-local, the metadata
+  addresses, this machine's VM and container subnets, local-use NAT64 and Teredo. An IPv6 address carrying an IPv4 one
+  (mapped, also in hex; translated; compatible; NAT64; 6to4) is judged as that IPv4 one (`unwrapV4`,
+  `core/private-address.ts`), and this machine is never reached through such a form. A host that ends in a number is
+  accepted only as four plain dotted numbers. The record is the KV key `destinations.v1.<resource>`; one whose host or
+  port no longer matches the config is void. Adoption classifies a destination without a standing record as if saved
+  then: a refused one is kept `unavailable` until the owner saves it again, a name that does not resolve stays
+  unclassified (never reached), and a `local` one is listed by doctor. `screenOwned` (`OwnerDestinations.screen`)
+  resolves a name once per request and screens every address again.
 - Host folders reach a bot only as owner-approved volumes: a bot's request for one is decided on an owner card and
   applied through the config (`VolumeRequests` in `app/daemon.ts`).
 - **Model keys** stay on the host. The adapter declares where its key goes (`KeyUse.wire`); the VM gets a placeholder
