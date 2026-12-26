@@ -140,7 +140,8 @@ test("the release archive's modes are the same under a strict umask: directories
 
 test("the release copies each bundled plugin's skills into share/plugins/<id>/, by the rules they are copied by at run time; one that breaks them stops the build", () => {
   const share = tempDir();
-  expect(copyPluginSkills(join(REPO, "src", "plugins"), share)).toEqual(["memory/skills/household-memory"]);
+  expect(copyPluginSkills(join(REPO, "src", "plugins"), share)).toEqual(["cron/skills/household-schedule", "memory/skills/household-memory"]);
+  expect(readFileSync(join(share, "plugins", "cron", "skills", "household-schedule", "SKILL.md"), "utf8")).toBe(readFileSync(join(REPO, "src", "plugins", "cron", "skills", "household-schedule", "SKILL.md"), "utf8"));
   expect(readFileSync(join(share, "plugins", "memory", "skills", "household-memory", "SKILL.md"), "utf8")).toBe(readFileSync(join(REPO, "src", "plugins", "memory", "skills", "household-memory", "SKILL.md"), "utf8"));
   // A compiled house reads them there (app/plugins.ts `bundledGuestRoot`).
   expect(bundledGuestRoot("memory", true)).toBe(join(dirname(process.execPath), "..", "share", "plugins", "memory"));
