@@ -1,0 +1,29 @@
+{
+  "name": "household-plugin-codex",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "household": {
+    "id": "codex",
+    "label": "Codex",
+    "description": "The Codex harness: bots run OpenAI's agent in their VMs, on a ChatGPT sign-in or an OpenAI API key.",
+    "defaultEnabled": true,
+    "entry": { "daemon": "./daemon.ts" },
+    "grants": ["harness"],
+    "provides": {
+      "harnesses": [{
+        "name": "codex-app-server",
+        "providers": ["openai"],
+        "wire": ["chatgpt.com", "api.openai.com"],
+        "image": { "context": "./image", "shared": ["models.ts", "modes.ts"] },
+        "reservedEnv": ["OPENAI_", "CODEX_"],
+        "envNames": [
+          "HOUSEHOLD_CODEX_APPS", "HOME", "HOUSEHOLD_WORKSPACE", "CODEX_CA_CERTIFICATE", "NODE_EXTRA_CA_CERTS", "HOUSEHOLD_EVENTS_URL",
+          "HOUSEHOLD_MCP_URL", "HOUSEHOLD_INSTRUCTIONS", "HOUSEHOLD_MODEL", "HOUSEHOLD_REASONING_EFFORT", "HOUSEHOLD_PERMISSION_MODE"
+        ],
+        "files": { "skills": ".agents/skills", "workspaceSkills": ".agents/skills", "instructions": "AGENTS.md", "instructionOverrides": ["AGENTS.override.md"], "formerInstructions": [".codex/AGENTS.md"], "session": ".household-codex-thread" }
+      }]
+    }
+  }
+}

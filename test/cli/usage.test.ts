@@ -1,3 +1,4 @@
+import { createPlaceholderJwt } from "../../src/plugins/codex/daemon";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
@@ -148,6 +149,13 @@ test("house key add refuses a value only Household writes (a sign-in's reference
   expect(run.code).toBe(1);
   expect(run.err).toStartWith("that value is how Household refers to a Claude sign-in it keeps itself, not a key: sign in through Household instead");
 });
+
+test("house key add refuses Codex's placeholders (a ChatGPT sign-in's, made for its account; its API key's), before anything is saved", async () => {
+  for (const value of [createPlaceholderJwt("acct-1"), "sk-household-codex-placeholder-not-a-real-key"]) {
+    const run = await house("key", "add", "typed", "--provider", "openai", "--value", value);
+    expect({ code: run.code, err: run.err }).toEqual({ code: 1, err: "that value is the placeholder Household gives bots in place of a key, not a key: give the key itself\n" });
+  }
+}, forRuns(2));
 
 test("what follows a command's verb is not said back: it may be a value meant for an option", async () => {
   const value = "sk-ant-oat01-meant-for-value-0123456789";

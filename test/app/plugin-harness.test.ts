@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { claudeCodeBundled } from "../plugins/claude-code-kit";
+import { codexBundled } from "../plugins/codex-kit";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { digestPluginFolder } from "../../src/infra/plugin-sources";
@@ -59,6 +60,7 @@ async function harnessHost(behaviour: EchoBehaviour = {}, { core = knownAgents()
 }
 
 /** Core's harnesses without Claude Code's (P6.6's): Codex alone. */
+/** Core's harnesses but Claude Code's (none now: every harness is a plugin's). */
 const CODEX_ONLY: ReadonlyMap<string, AgentAdapter> = new Map([...knownAgents()].filter(([name]) => name !== "claude-code-tmux"));
 /** A host whose Echo is plugin `claude-code`'s harness `claude-code-tmux`, running on Claude sign-ins too (`signinEcho`). */
 const signinHost = (behaviour: EchoBehaviour = {}, setup: Setup = {}) => harnessHost(behaviour, { core: CODEX_ONLY, bundled: [signinEchoBundled(behaviour)], ...setup });
@@ -291,9 +293,9 @@ test("what it contributes is checked: a driver for each harness it describes, wi
 
 test("reserved names: a harness of core's, one reserved for its bundled id, one the config runs on, or another plugin's is refused", async () => {
   const named = (id: string, harness: string) => echoBundled({ describe: (described) => ({ ...described, name: harness }), driver: (driver) => ({ ...driver, name: harness }) }, { ...ECHO_MANIFEST, name: `household-plugin-${id}`, household: { ...ECHO_MANIFEST.household, id, label: id, provides: { harnesses: [{ ...ECHO_MANIFEST.household.provides.harnesses[0], name: harness }] } } });
-  // Codex's is core's still; Claude Code's is its plugin's (claude-code), and no other id may provide it.
-  const core = await harnessHost({}, { bundled: [named("codex", "codex-app-server")] });
-  expect(core.host.list()[0]).toMatchObject({ state: "failed", reason: "the harness codex-app-server is Household's own" });
+  // Claude Code's is its plugin's (claude-code), Codex's its plugin's (codex), and no other id may provide one.
+  const own = await harnessHost({}, { bundled: [named("codex", "codex-app-server")] });
+  expect(own.host.list()[0]).toMatchObject({ state: "active" });
   const claude = await harnessHost({}, { bundled: [named("other", "claude-code-tmux")] });
   expect(claude.host.list()[0]).toMatchObject({ state: "failed", reason: "the harness claude-code-tmux is reserved for plugin claude-code" });
   const owner = await harnessHost({}, { bundled: [named("claude-code", "claude-code-tmux")] });
@@ -373,13 +375,16 @@ test("a local plugin added in place of a bundled harness plugin (--override) run
 test("the bundled plugins' harnesses count as installed from their manifests alone (the CLI, a daemon whose plugins have not started)", () => {
   expect(bundledHarnesses([echoBundled()])).toEqual([{ name: "echo-harness", plugin: "echo", pluginLabel: "Echo", on: false, providers: ["echo", "anthropic"], reservedEnv: ["ECHO_"], envNames: ECHO_ENV_NAMES, files: { skills: ".echo/skills", workspaceSkills: ".echo/skills", instructions: "ECHO.md", session: ".echo-session" } }]);
   // With Claude Code's plugin beside it, off too: its prefixes are reserved all the same.
-  const registry = new HarnessRegistry(knownAgents(), [claudeCodeBundled(), echoBundled()]);
+  const registry = new HarnessRegistry(knownAgents(), [claudeCodeBundled(), codexBundled(), echoBundled()]);
   expect(agentOf(registry.agents, pet(), KEYS, "home")).toMatchObject({ needs: "plugin" });
   expect(reservedEnvOf(registry.agents)).toEqual(expect.arrayContaining(["ANTHROPIC_", "CLAUDE_", "OPENAI_", "CODEX_", "ECHO_"]));
-  // Household ships Claude Code as a plugin: knownAgents() has core's one (Codex), and the bundled plugins' harnesses
-  // (Claude Code's) as installed and off.
-  expect([...knownAgents().keys()]).toEqual(["codex-app-server"]);
-  expect(knownAgents().installed?.()).toMatchObject([{ name: "claude-code-tmux", plugin: "claude-code", pluginLabel: "Claude Code", on: false, providers: ["anthropic"], reservedEnv: ["ANTHROPIC_", "CLAUDE_"] }]);
+  // Household ships every harness as a plugin (Claude Code's, Codex's): knownAgents() has none of core's, and the
+  // bundled plugins' harnesses as installed and off.
+  expect([...knownAgents().keys()]).toEqual([]);
+  expect(knownAgents().installed?.()).toMatchObject([
+    { name: "claude-code-tmux", plugin: "claude-code", pluginLabel: "Claude Code", on: false, providers: ["anthropic"], reservedEnv: ["ANTHROPIC_", "CLAUDE_"] },
+    { name: "codex-app-server", plugin: "codex", pluginLabel: "Codex", on: false, providers: ["openai"], reservedEnv: ["OPENAI_", "CODEX_"] },
+  ]);
 });
 
 const SIGNIN: AgentKey[] = [{ name: "s", provider: "anthropic", value: "claude-signin:org-1" }];
@@ -599,7 +604,9 @@ test("whether a placed harness is the one running now (harnessActive): core's al
   const { host, registry } = await harnessHost();
   const first = registry.agents.get("echo-harness")!;
   expect(registry.active(first)).toBe(true);
-  expect(registry.active(knownAgents().get("codex-app-server")!)).toBe(true);
+  // Core has no harness of its own now (every one is a plugin's); one it had would be active whatever runs.
+  const core = { ...registry.agents.get("echo-harness")!, name: "core-harness" };
+  expect(new HarnessRegistry(new Map([[core.name, core]]), []).active(core)).toBe(true);
   await host.reconcile({ echo: { enabled: false } });
   expect(registry.active(first)).toBe(false);
   await host.reconcile({ echo: { enabled: true } });
@@ -631,7 +638,9 @@ test("a fixed literal of a key kind goes into its bots' env with the placeholder
 });
 
 test("a fixed literal that looks like a key of any installed harness is refused at describe: a built-in's, or another plugin's described now", async () => {
-  const builtin = await harnessHost({ describe: (described) => ({ ...described, keys: [{ ...described.keys[0]!, env: { ECHO_KEY_PLACEHOLDER: "echo-k-household-placeholder", ECHO_MODE_X: "sk-ant-oat01-abc" } }] }) });
+  // Household's own harnesses are plugins now: Claude Code's kinds, described beside it.
+  const literal = { describe: (described: DescribedHarness) => ({ ...described, keys: [{ ...described.keys[0]!, env: { ECHO_KEY_PLACEHOLDER: "echo-k-household-placeholder", ECHO_MODE_X: "sk-ant-oat01-abc" } }] }) };
+  const builtin = await harnessHost(literal, { bundled: [claudeCodeBundled(), echoBundled(literal)] });
   expect(builtin.host.list().find((each) => each.id === "echo")).toMatchObject({ state: "failed", reason: expect.stringContaining("its env's ECHO_MODE_X looks like a key or a token") });
   // A second harness plugin whose literal has the shape of Echo's key kind (echo-k-, at least 12).
   const twoManifest = { ...ECHO_MANIFEST, name: "household-plugin-echo-two", household: { ...ECHO_MANIFEST.household, id: "echo-two", label: "Echo two", provides: { harnesses: [{ ...ECHO_MANIFEST.household.provides.harnesses[0]!, name: "echo-two-harness", providers: ["echo"], reservedEnv: ["ECHOTWO_"], files: {} }] } } };

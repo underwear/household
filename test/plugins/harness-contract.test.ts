@@ -1,12 +1,12 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { claudeCodeBundled } from "./claude-code-kit";
-import { codexAppServer } from "../../src/plugins/codex/daemon";
+import { codexBundled } from "./codex-kit";
 import { knownAgents, knownCredentialSources } from "../../src/app/agents";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
 import { PluginHost, PortBook } from "../../src/app/plugin-host";
 import { loadLocalPlugin } from "../../src/app/plugin-loader";
-import { LEGACY_GRANTS } from "../../src/app/plugins";
+import { LEGACY_GRANTS, type BundledPlugin } from "../../src/app/plugins";
 import type { AgentAdapter, Exec } from "../../src/core/agent";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir } from "../helpers";
@@ -15,7 +15,7 @@ import { echoBundled, EchoVm, type EchoBehaviour } from "./fixture-harness";
 import { harnessContract, unmarkedWriters, type FakeAgent } from "./harness-contract";
 
 /*
- * The harness contract suite (./harness-contract.ts) on Claude Code (its bundled plugin, through the plugin host), Codex
+ * The harness contract suite (./harness-contract.ts) on Claude Code and Codex (their bundled plugins, through the plugin host)
  * and the fixture plugin harness Echo.
  */
 
@@ -110,12 +110,12 @@ async function echoHost(behaviour: EchoBehaviour = {}): Promise<{ agent: AgentAd
   return { agent: host.harnessAdapters().get("echo-harness")!, host };
 }
 
-/** The bundled Claude Code plugin turned on in a plugin host: its harness's composed adapter, and the host (to turn it off). */
-async function claudeHost(): Promise<{ agent: AgentAdapter; host: PluginHost }> {
+/** Household's bundled harness plugin `id` turned on in a plugin host: its harness's composed adapter, and the host (to turn it off). */
+async function bundledHost(bundled: BundledPlugin, harness: string): Promise<{ agent: AgentAdapter; host: PluginHost }> {
   const stateDir = tempDir();
   const store = new SqliteStore(":memory:");
   const host = new PluginHost({
-    stateDir, version: "0.24.0", bundled: [claudeCodeBundled()], legacy: LEGACY_GRANTS, records: store.plugins, log: { info() {}, warn() {}, error() {} }, redact: (value) => value,
+    stateDir, version: "0.24.0", bundled: [bundled], legacy: LEGACY_GRANTS, records: store.plugins, log: { info() {}, warn() {}, error() {} }, redact: (value) => value,
     reservedIds: () => [], coreNames: () => ({ kinds: [], platforms: [], harnesses: knownAgents().keys() }), houses: () => [], ports: new PortBook(),
     marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
     harnessSources: () => new Map(knownCredentialSources().map((source) => [source.id, source])),
@@ -124,10 +124,14 @@ async function claudeHost(): Promise<{ agent: AgentAdapter; host: PluginHost }> 
   await host.prepare({});
   host.parsed();
   await host.activateAll();
-  const agent = host.harnessAdapters().get("claude-code-tmux");
-  if (!agent) throw new Error(`Claude Code did not come on: ${JSON.stringify(host.list())}`);
+  const agent = host.harnessAdapters().get(harness);
+  if (!agent) throw new Error(`${harness} did not come on: ${JSON.stringify(host.list())}`);
   return { agent, host };
 }
+/** The bundled Claude Code plugin turned on in a plugin host. */
+const claudeHost = () => bundledHost(claudeCodeBundled(), "claude-code-tmux");
+/** The bundled Codex plugin turned on in a plugin host. */
+const codexHost = () => bundledHost(codexBundled(), "codex-app-server");
 
 /** An Echo screen with a dialog it answers from the chat. */
 const echoDialog = (fake: FakeAgent) => { const vm = (fake as FakeAgent & { vm: EchoVm }).vm; vm.dialog = { question: "Go on?", options: [{ key: "1", label: "Yes" }, { key: "2", label: "No" }] }; return vm.dialog; };
@@ -140,9 +144,11 @@ harnessContract("Claude Code", {
 });
 
 harnessContract("Codex", {
-  agent: () => codexAppServer, fake: codexBridge, typesThenSubmits: false,
+  agent: async () => (await codexHost()).agent, fake: codexBridge, typesThenSubmits: false,
   models: { own: { provider: "openai", kind: "subscription", account: "acct-1" }, other: { provider: "openai", kind: "subscription", account: "acct-2" }, answering: (fake) => { (fake as ReturnType<typeof codexBridge>).account = "acct-1"; } },
   payloads: [{ method: "household/failed", params: {} }],
+  decided: true,
+  ending: async () => { const { agent, host } = await codexHost(); return { agent, end: () => host.reconcile({ codex: { enabled: false } }) }; },
 });
 
 harnessContract("Echo (a plugin's harness)", {

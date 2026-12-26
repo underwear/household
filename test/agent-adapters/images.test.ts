@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { claudeCodeTmux } from "../plugins/claude-code-kit";
-import { codexAppServer } from "../../src/plugins/codex/daemon";
+import { codexAppServer } from "../plugins/codex-kit";
 
 // What every pet image is built from, read from its Dockerfile: no image is built here.
 const adapters = [claudeCodeTmux, codexAppServer];

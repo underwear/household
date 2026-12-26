@@ -72,6 +72,7 @@ export async function codexLaunches(agents: HarnessMap): Promise<Record<string, 
 }
 
 test("Codex bots launch byte for byte as before: env, labels and mounts of every kind of launch equal the fixture", async () => {
+  // Codex from its plugin, composed as the daemon composes it with the plugin on (test/plugins/codex-kit.ts).
   const launches = await codexLaunches(withClaudeCode());
   if (process.env.WRITE_CODEX_LAUNCH_FIXTURE === "1" && !existsSync(FIXTURE)) writeFileSync(FIXTURE, `${JSON.stringify(launches, null, 2)}\n`);
   const fixture = JSON.parse(readFileSync(FIXTURE, "utf8")) as Record<string, unknown>;

@@ -3,7 +3,6 @@ import type { ChannelKinds } from "../core/channels";
 import { houseFeatures } from "../core/house-features";
 import { setupCatalog, type SetupCatalog } from "../core/onboarding";
 import { systemPrompt, type ContributedSection, type PromptRole } from "../core/prompts";
-import { codexAppServer } from "../plugins/codex/daemon";
 import { codexSubscription } from "../agent-adapters/codex-app-server/credential-source";
 import { claudeSignin } from "../agent-adapters/claude-code-tmux/credential-source";
 import { DEFAULT_HARNESS, keyUse, layoutOfFiles, type HarnessLayout, placedKeyUse, sourceUseOf, type AgentAdapter, type ExpectedMiss, type HarnessFacts, type KeyUse, type SubscriptionMarker } from "../core/agent";
@@ -104,13 +103,14 @@ export const withOwnLayout = (layouts: readonly HarnessLayout[], agent: HarnessL
 export const DEFAULT_AGENT = DEFAULT_HARNESS;
 
 /**
- * The adapters this build has in core (Codex's, until it is a plugin too). The bundled plugins' harnesses (Claude
- * Code's) come with what they describe while they are on (a running daemon's `HarnessRegistry`, the CLI's
- * `describedHarnesses`); here, as installed and off.
+ * The adapters this build has in core: none since every harness is a bundled plugin's (Claude Code's, Codex's: P6.6,
+ * P6.7). They come with what they describe while their plugin is on (a running daemon's `HarnessRegistry`, the CLI's
+ * `describedHarnesses`); here, as installed and off. Kept as the registries' core part (`HarnessRegistry`,
+ * `describedHarnesses`, `harnessImages`), so a harness core might have again needs no other seam.
  */
 export function knownAgents(): Agents {
   let installed: readonly InstalledHarness[] | undefined;
-  return Object.assign(new Map([[codexAppServer.name, codexAppServer]]), { installed: () => (installed ??= bundledHarnesses()) });
+  return Object.assign(new Map<string, AgentAdapter>(), { installed: () => (installed ??= bundledHarnesses()) });
 }
 
 /**

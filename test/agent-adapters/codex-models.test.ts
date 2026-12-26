@@ -2,8 +2,8 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { codexAppServer } from "../../src/plugins/codex/daemon";
-import { createPlaceholderJwt } from "../../src/agent-adapters/codex-app-server/auth";
+import { codexAppServer } from "../plugins/codex-kit";
+import { createPlaceholderJwt } from "../../src/plugins/codex/daemon";
 import { runBridge } from "../../src/plugins/codex/image/entrypoint";
 import { acceptsCodexModel, codexModelOptions } from "../../src/plugins/codex/image/models";
 

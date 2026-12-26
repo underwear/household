@@ -22,7 +22,7 @@ import { join } from "node:path";
 import { reservedEnvOf, setupCatalogOf } from "../../src/app/agents";
 import { SourceSignins, type SourceFlow } from "../../src/app/source-signins";
 import type { CodeSignin, DeviceSignin } from "../../src/core/credential-source";
-import { createPlaceholderJwt } from "../../src/agent-adapters/codex-app-server/auth";
+import { createPlaceholderJwt } from "../../src/plugins/codex/daemon";
 import { channelChecks, fieldRefusal } from "../../src/app/channel-fields";
 import { ConfigInvalid } from "../../src/infra/config-schema";
 import { configCheck, ownerProblem } from "../../src/app/kinds";
@@ -410,6 +410,9 @@ test("invalid input is a 400 with the reason, an unknown house or a bad URI a 40
     // A ChatGPT subscription's placeholder is made per account: no value the harness takes as a key, refused all the same.
     ["POST", "/api/keys", { name: "typed", provider: "openai", value: createPlaceholderJwt("acct-1") }, 400, "that value is the placeholder Household gives bots in place of a key, not a key: give the key itself"],
     ["PATCH", "/api/keys/claude", { value: "claude-signin:org-1" }, 400, "that value is how Household refers to a Claude sign-in it keeps itself"],
+    // Codex's placeholders written over a key's value: refused too (the API key's by its value, a sign-in's by its suffix).
+    ["PATCH", "/api/keys/claude", { value: ` ${createPlaceholderJwt("acct-2")} ` }, 400, "that value is the placeholder Household gives bots in place of a key, not a key: give the key itself"],
+    ["POST", "/api/keys", { name: "typed", provider: "openai", value: "sk-household-codex-placeholder-not-a-real-key" }, 400, "that value is the placeholder Household gives bots in place of a key, not a key: give the key itself"],
     ["PATCH", "/api/keys/nope", { note: "x" }, 404, "unknown key 'nope'"],
     ["DELETE", "/api/keys/claude", undefined, 400, "key 'claude' is in use by work/sibling: give it another key first"], // one check, the store's
     ["POST", "/api/houses/work/pets", { name: "chair", key: "nope" }, 400, "bot work/chair: unknown key 'nope' (one of: claude)"],
@@ -1678,6 +1681,17 @@ test("setup: core's onboarding routes reach only waits of core's onboarding kind
   }
   // Still there: none of those reached it.
   expect(made!.bot(plugin).kind).toBe("rooms-chat");
+});
+
+test("setup: a pasted Codex placeholder (a ChatGPT sign-in's, made for its account) is refused as typed, and nothing is written", async () => {
+  const { call, signIn, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf());
+  await signIn();
+  const refused = await call("POST", "/api/onboarding/setup", setupOf(null, { key: { name: "openai", provider: "openai", value: createPlaceholderJwt("acct-1") } }));
+  expect(refused.status).toBe(400);
+  expect(await refused.json()).toEqual({ error: "that value is the placeholder Household gives bots in place of a key, not a key: give the key itself" });
+  const after = await store.load();
+  expect(after.houses.map((house) => house.name)).toEqual(["work"]);
+  expect(after.keys.map((key) => key.name)).toEqual(["claude"]);
 });
 
 test("setup: a pasted key is saved with the rest; a write that fails takes back the workspace and the key", async () => {

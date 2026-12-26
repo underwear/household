@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { expectedMissesOf, knownAgents, knownCredentialSources, reservedEnvOf } from "../../src/app/agents";
+import { expectedMissesOf, knownCredentialSources, reservedEnvOf } from "../../src/app/agents";
 import { logLine } from "../../src/app/household-log";
 import { keyProblemOf, keyUse, sameSubmission, type AgentAdapter, type Wire } from "../../src/core/agent";
 import { declaredKeyEnv, describedHarnessProblem, harnessKeys } from "../../src/core/harness-contract";
@@ -19,7 +19,7 @@ import { withClaudeCode } from "../plugins/claude-code-kit";
  * as the daemon composes it (test/plugins/claude-code-kit.ts).
  */
 const TABLE = join(import.meta.dir, "harness-declarations-table.json");
-const agents = withClaudeCode(knownAgents());
+const agents = withClaudeCode();
 
 const answers: Answers = {
   keyUse: (harness, provider, value) => keyUse(agents.get(harness)!, provider, value),

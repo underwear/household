@@ -130,6 +130,9 @@ function quietly<T>(fn: () => T, fallback: T): T {
   try { return fn(); } catch { return fallback; }
 }
 
+/** Whether a value is one of a harness's placeholders, by their declared fixed end (`DescribedHarness.placeholderSuffix`). */
+const placeholderOf = (suffix: string) => (value: string): boolean => value.endsWith(suffix);
+
 /**
  * What core knows of plugin harness `described` (checked against `manifest`) without its driver (p6-design.md A.2.2):
  * its static half, the one maker for the daemon's composed adapter (`composeHarness`) and for daemonless code
@@ -178,6 +181,8 @@ export function harnessFacts(described: DescribedHarness, manifest: ManifestHarn
     ...(described.sameSubmission ? { sameSubmission: (typed: string, accepted: string) => quietly(() => described.sameSubmission!(typed, accepted) === true, false) } : {}),
     ...(described.expectedMisses === undefined ? {} : { expectedMisses: described.expectedMisses.map((miss) => ({ ...miss })) }),
     ...(described.dialogWaitMs === undefined ? {} : { dialogWaitMs: described.dialogWaitMs }),
+    // A typed key that is its own placeholder (`typedKeyProblem`): the declared fixed end, matched by core.
+    ...(described.placeholderSuffix === undefined ? {} : { isPlaceholder: placeholderOf(described.placeholderSuffix) }),
     credentialHeaders: declared.credentialHeaders,
     envNames: [...manifest.envNames],
   };

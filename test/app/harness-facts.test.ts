@@ -17,6 +17,7 @@ import { digestPluginFolder } from "../../src/infra/plugin-sources";
 import { loadLocalPlugin } from "../../src/app/plugin-loader";
 import { bundledHarnesses, bundledManifest, LEGACY_GRANTS, type BundledPlugin } from "../../src/app/plugins";
 import { CLAUDE_IMAGE, claudeCodeBundled, claudeCodeTmux } from "../plugins/claude-code-kit";
+import { CODEX_IMAGE, codexAppServer, codexBundled } from "../plugins/codex-kit";
 import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
 import { utilityProblem } from "../../src/core/credential-source";
 import type { AgentAdapter, HarnessFacts } from "../../src/core/agent";
@@ -39,10 +40,12 @@ import { FakeRuntime } from "./fake-runtime";
 const stops: (() => unknown)[] = [];
 afterEach(async () => { for (const stop of stops.splice(0).reverse()) await stop(); });
 
-/** The bundled plugins as Household ships its harnesses (Claude Code's), and the Echo fixture beside them. */
-const SHIPPED = (): BundledPlugin[] => [claudeCodeBundled(), echoBundled()];
+/** The bundled plugins as Household ships its harnesses (Claude Code's, Codex's), and the Echo fixture beside them. */
+const SHIPPED = (): BundledPlugin[] => [claudeCodeBundled(), codexBundled(), echoBundled()];
+/** Household's own harness plugins alone. */
+const HARNESSES = (): BundledPlugin[] => [claudeCodeBundled(), codexBundled()];
 
-/** The daemon's side: a plugin host with Claude Code's and the Echo plugin, their harnesses through a registry over `core`. */
+/** The daemon's side: a plugin host with Claude Code's, Codex's and the Echo plugin, their harnesses through a registry over `core`. */
 async function daemonSide(bundled: BundledPlugin[] = SHIPPED(), sections: Record<string, unknown> = {}, core: ReadonlyMap<string, AgentAdapter> = knownAgents(), local?: (stateDir: string, store: SqliteStore) => void) {
   const stateDir = tempDir();
   const store = new SqliteStore(":memory:");
@@ -136,7 +139,7 @@ test("offline with the plugin off: its bots opaque to the config check, its imag
   // `house images`: every bundled harness's image, on or off.
   expect(harnessImages(knownAgents().values(), SHIPPED(), bundledManifest, () => false)).toEqual([
     { harness: "claude-code-tmux (plugin off)", image: "household-agent-claude-code-tmux", context: CLAUDE_IMAGE },
-    { harness: "codex-app-server", image: "household-agent-codex-app-server", context: knownAgents().get("codex-app-server")!.imageContext },
+    { harness: "codex-app-server (plugin off)", image: "household-agent-codex-app-server", context: CODEX_IMAGE },
     { harness: "echo-harness (plugin off)", image: "household-agent-echo-harness", context: expect.stringMatching(/test\/fixtures\/echo-harness\/image$/) },
   ]);
   expect(harnessImages([], [echoBundled()], bundledManifest)[0]!.harness).toBe("echo-harness");
@@ -213,7 +216,7 @@ async function builtInLaunch(agents: HarnessMap, bundled: BundledPlugin[] = SHIP
 test("skill links stable: toggling a harness plugin off and on leaves a built-in bot's launch unchanged; the built-ins' links are main's", async () => {
   // Main's string, from the two built-ins in registry order, which sorting by name keeps.
   expect(skillLinks(".claude/skills", true)).toEqual({ HOUSEHOLD_SKILLS_DIRECTORY: ".claude/skills", HOUSEHOLD_SKILLS_LINKS: ".claude/skills:.agents/skills", HOUSEHOLD_WORKSPACE_SKILLS: "work/.agents/skills", HOUSEHOLD_WORKSPACE_SKILLS_LINKS: "work/.claude/skills" });
-  expect((await builtInLaunch(knownAgents(), [claudeCodeBundled()])).env.HOUSEHOLD_SKILLS_LINKS).toBe(".claude/skills:.agents/skills");
+  expect((await builtInLaunch(knownAgents(), HARNESSES())).env.HOUSEHOLD_SKILLS_LINKS).toBe(".claude/skills:.agents/skills");
   const { host, registry } = await daemonSide();
   const on = await builtInLaunch(registry.agents);
   // The installed harness's own folders are linked too, sorted by name with the built-ins'.
@@ -286,11 +289,11 @@ test("a local plugin harness's files reach only its own bots: other bots' skill 
   // its project skills in the project's src.
   const mine = { name: "mine-harness", plugin: "mine", pluginLabel: "Mine", on: true, providers: ["echo"], reservedEnv: [], envNames: [], files: { skills: ".claude", workspaceSkills: "src" } };
   const agents: HarnessMap = Object.assign(new Map<string, AgentAdapter>([...knownAgents(), ["mine-harness", { ...claudeCodeTmux, name: "mine-harness", skillsDirectory: ".claude", workspaceSkillsDirectory: "src" }]]), { installed: () => [mine] });
-  const builtIn = await builtInLaunch(agents, [claudeCodeBundled()]);
+  const builtIn = await builtInLaunch(agents, HARNESSES());
   expect(builtIn.env).toMatchObject({ HOUSEHOLD_SKILLS_LINKS: ".claude/skills:.agents/skills", HOUSEHOLD_WORKSPACE_SKILLS_LINKS: "work/.claude/skills" });
-  expect(builtIn).toEqual(await builtInLaunch(knownAgents(), [claudeCodeBundled()]));
+  expect(builtIn).toEqual(await builtInLaunch(knownAgents(), HARNESSES()));
   // Its own bots get its folders, as their own.
-  const own = await builtInLaunch(agents, [claudeCodeBundled()], agents.get("mine-harness") as AgentAdapter);
+  const own = await builtInLaunch(agents, HARNESSES(), agents.get("mine-harness") as AgentAdapter);
   expect(own.env).toMatchObject({ HOUSEHOLD_SKILLS_DIRECTORY: ".claude", HOUSEHOLD_SKILLS_LINKS: ".claude/skills:.agents/skills:.claude", HOUSEHOLD_WORKSPACE_SKILLS_LINKS: "work/.claude/skills:work/src" });
 });
 
@@ -321,7 +324,7 @@ test("a harness's skills folder may overlap no other installed harness's paths o
     [{ workspaceSkills: ".claude" }, "keeps its project skills at .claude, which overlaps where harness claude-code-tmux keeps its files (provides.harnesses[].files.workspaceSkills)"],
     [{ workspaceSkills: "AGENTS.md" }, "keeps its project skills at AGENTS.md, which overlaps where harness"],
   ] as const) {
-    const { host } = await daemonSide([claudeCodeBundled(), echoWith(files)]);
+    const { host } = await daemonSide([...HARNESSES(), echoWith(files)]);
     const echo = host.list().find((each) => each.id === "echo")!;
     expect({ files, state: echo.state, reason: echo.reason }).toEqual({ files, state: "failed", reason: expect.stringContaining(words) });
   }
@@ -367,9 +370,9 @@ test("house doctor marks an off plugin's image so; a plugin folder Household doe
 // ---- the A.7 rows rerun on Claude Code, a bundled plugin (P6.6) ----------------------------------------------------
 
 test("offline equals daemon on Claude Code: its keys' kinds, typed placeholders and sign-ins, setup, expected misses, placement and the config check, from its plugin on both sides", async () => {
-  const { registry } = await daemonSide([claudeCodeBundled()]);
+  const { registry } = await daemonSide(HARNESSES());
   const daemon = registry.agents;
-  const offline = await offlineSide([claudeCodeBundled()]);
+  const offline = await offlineSide(HARNESSES());
   // Offered by name, as before it was a plugin: Claude Code before Codex, on both sides.
   expect([...daemon.keys()]).toEqual(["claude-code-tmux", "codex-app-server"]);
   expect([...offline.keys()]).toEqual(["claude-code-tmux", "codex-app-server"]);
@@ -413,7 +416,7 @@ async function codexLaunch(agents: HarnessMap) {
   runtime.output = () => "READY";
   const plane = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT, new HouseSkills(tempDir()));
   plane.useLayouts(() => harnessLayouts(agents));
-  const codex = knownAgents().get("codex-app-server")!;
+  const codex = codexAppServer;
   const placed: PlacedPet = { house: "work", pet: "coder", agent: codex, model: codex.defaultModel, key: "openai", keyUse: { kind: "API key", env: codex.keys[0]!.env, wire: [] } };
   await plane.reconcile({ wanted: [placed] });
   const spec = runtime.specs.find((each) => each.name === "household.work.coder")!;
@@ -421,7 +424,7 @@ async function codexLaunch(agents: HarnessMap) {
 }
 
 test("Claude Code off, on, failed: a Codex bot's launch is unchanged (its skill links name Claude Code's folders from its manifest whatever its state)", async () => {
-  const { host, registry } = await daemonSide([claudeCodeBundled()]);
+  const { host, registry } = await daemonSide(HARNESSES());
   const on = await codexLaunch(registry.agents);
   expect(on.env.HOUSEHOLD_SKILLS_LINKS).toBe(".claude/skills:.agents/skills");
   expect(on.launch).toBeDefined();
@@ -435,5 +438,79 @@ test("Claude Code off, on, failed: a Codex bot's launch is unchanged (its skill 
   expect(host.list().find((each) => each.id === "claude-code")!.state).toBe("failed");
   expect(await codexLaunch(registry.agents)).toEqual(on);
   // And a daemon whose plugins have not started (installed from the manifests alone): the same.
-  expect(await codexLaunch(new HarnessRegistry(knownAgents(), [claudeCodeBundled()]).agents)).toEqual(on);
+  expect(await codexLaunch(new HarnessRegistry(knownAgents(), HARNESSES()).agents)).toEqual(on);
+});
+
+// ---- the A.7 rows rerun on Codex, a bundled plugin (P6.7) ----------------------------------------------------------
+
+test("offline equals daemon on Codex: its keys' kinds, typed placeholders and sign-ins, setup, expected misses, placement and the config check, from its plugin on both sides", async () => {
+  const { registry } = await daemonSide(HARNESSES());
+  const daemon = registry.agents;
+  const offline = await offlineSide(HARNESSES());
+  expect([...daemon.keys()]).toEqual(["claude-code-tmux", "codex-app-server"]);
+  expect(offline.installed!()).toEqual(daemon.installed!());
+  const codexKeys: AgentKey[] = [
+    { name: "api", provider: "openai", value: "sk-proj-fixture-0123456789" }, { name: "chatgpt", provider: "openai", value: "codex-chatgpt:acct-1" },
+    { name: "short", provider: "openai", value: "sk-1234567" }, { name: "odd", provider: "openai", value: "other-0123456789" },
+  ];
+  for (const key of codexKeys) expect({ key: key.name, kind: keyKind(offline, key) }).toEqual({ key: key.name, kind: keyKind(daemon, key) });
+  expect(codexKeys.map((key) => keyKind(offline, key))).toEqual(["API key", "subscription", undefined, undefined]);
+  // Its placeholders typed as keys (the API key's, by its value; a sign-in's, by its declared suffix), its marker, a real key.
+  const jwt = codexAppServer.accepts![0]!.env("acct-9").HOUSEHOLD_CODEX_TOKEN!;
+  for (const value of ["sk-household-codex-placeholder-not-a-real-key", jwt, ` ${jwt}\n`, "codex-chatgpt:acct-9", "sk-proj-real-0123456789"]) {
+    expect({ value, problem: typedKeyProblem(offline, value) }).toEqual({ value, problem: typedKeyProblem(daemon, value) });
+  }
+  expect(typedKeyProblem(offline, jwt)).toBe("that value is the placeholder Household gives bots in place of a key, not a key: give the key itself");
+  expect(typedKeyProblem(offline, "sk-proj-real-0123456789")).toBeUndefined();
+  expect(setupCatalogOf(offline)).toEqual(setupCatalogOf(daemon));
+  expect(expectedMissesOf(offline)).toEqual(expectedMissesOf(daemon));
+  const codex = (fields: Partial<Pet>) => pet({ agent: "codex-app-server", key: "api", ...fields });
+  const pets = [
+    codex({ name: "a" }), codex({ name: "b", model: "gpt-6.2-sol", reasoningEffort: "high", mode: "readOnly" }), codex({ name: "c", model: "nope model" }), codex({ name: "d", model: "gpt-6-luna", reasoningEffort: "ultra" }),
+    codex({ name: "e", mode: "loud" }), codex({ name: "f", mode: "auto" }), codex({ name: "g", key: "chatgpt", settings: { chatgptApps: "true" } }), codex({ name: "h", settings: { chatgptApps: "maybe" } }),
+    codex({ name: "i", key: "odd" }), codex({ name: "j", model: "gpt-7-new", reasoningEffort: "minimal" }),
+  ];
+  const all = { ...household(pets), keys: codexKeys } as Household;
+  expect(placement(offline, all)).toEqual(placement(daemon, all));
+  expect(placement(offline, all).unavailable.map(({ pet }) => pet)).toEqual(["c", "d", "e", "h", "i"]);
+  // Its keys' problem in core's words, naming the sign-in command.
+  expect(placement(offline, all).unavailable.find(({ pet }) => pet === "i")!.state.reason).toContain("house key signin codex-chatgpt");
+  const check = (agents: HarnessMap, given: Household) => configCheck(agents, undefined, knownPlatforms, knownChannelKinds)(given);
+  const wrong = { ...household([codex({ model: "nope model" })]), keys: codexKeys } as Household;
+  expect(check(offline, wrong)).toEqual(check(daemon, wrong));
+  expect(check(offline, wrong)[0]).toStartWith("bot home/sibling: unknown model 'nope model' for harness codex-app-server");
+  const right = { ...household([codex({ model: "gpt-6.2-sol" })]), keys: codexKeys } as Household;
+  expect([check(offline, right), check(daemon, right)]).toEqual([[], []]);
+});
+
+test("Codex off, on, failed: a Claude bot's launch is unchanged (its skill links name Codex's folders from its manifest whatever its state)", async () => {
+  const { host, registry } = await daemonSide(HARNESSES());
+  const on = await builtInLaunch(registry.agents, HARNESSES());
+  expect(on.env.HOUSEHOLD_SKILLS_LINKS).toBe(".claude/skills:.agents/skills");
+  expect(on.launch).toBeDefined();
+  await host.reconcile({ codex: { enabled: false } });
+  expect(registry.agents.has("codex-app-server")).toBe(false);
+  expect(registry.agents.installed!().find((each) => each.name === "codex-app-server")).toMatchObject({ on: false, plugin: "codex" });
+  expect(await builtInLaunch(registry.agents, HARNESSES())).toEqual(on);
+  await host.reconcile({ codex: { enabled: true } });
+  expect(registry.agents.has("codex-app-server")).toBe(true);
+  expect(await builtInLaunch(registry.agents, HARNESSES())).toEqual(on);
+  for (let at = 0; at < 5; at++) await host.strayError("codex", `r${at}`);
+  expect(host.list().find((each) => each.id === "codex")!.state).toBe("failed");
+  expect(await builtInLaunch(registry.agents, HARNESSES())).toEqual(on);
+  // And a daemon whose plugins have not started (installed from the manifests alone): the same.
+  expect(await builtInLaunch(new HarnessRegistry(knownAgents(), HARNESSES()).agents, HARNESSES())).toEqual(on);
+});
+
+test("offline with Codex off: its bots opaque to the config check, its image still listed, a typed ChatGPT sign-in refused with no harness accepting it", async () => {
+  const offline = await offlineSide(HARNESSES(), { codex: { enabled: false } });
+  expect([...offline.keys()]).toEqual(["claude-code-tmux"]);
+  expect(offline.installed!().find((each) => each.plugin === "codex")).toMatchObject({ name: "codex-app-server", on: false, providers: ["openai"], envNames: expect.arrayContaining(["HOUSEHOLD_CODEX_APPS"]), files: { skills: ".agents/skills", session: ".household-codex-thread" } });
+  const bot = pet({ agent: "codex-app-server", key: "openai", model: "nope model" });
+  expect(agentOf(offline, bot, KEYS, "home")).toMatchObject({ needs: "plugin" });
+  expect(agentCheck(offline)(household([bot]))).toEqual([]);
+  expect(harnessImages(knownAgents().values(), HARNESSES(), bundledManifest, (id) => id !== "codex").map((each) => each.harness)).toEqual(["claude-code-tmux", "codex-app-server (plugin off)"]);
+  expect(typedKeyProblem(offline, "codex-chatgpt:acct-9")).toContain("how Household refers to a ChatGPT subscription it keeps itself");
+  // Its placeholders are its plugin's to recognise: with it off they are not (p6-design.md A.2.5, T14's residual).
+  expect(typedKeyProblem(offline, codexAppServer.accepts![0]!.env("acct-9").HOUSEHOLD_CODEX_TOKEN!)).toBeUndefined();
 });

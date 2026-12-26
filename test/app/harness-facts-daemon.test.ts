@@ -8,6 +8,10 @@ import { claudeSignin, SigninStore } from "../../src/agent-adapters/claude-code-
 import type { HouseholdPlugin } from "../../src/plugin-api";
 import { waitFor } from "../helpers";
 import { echoBundled } from "../plugins/fixture-harness";
+import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tempDir } from "../helpers";
 import { FIXTURE, householdFixture } from "./household-fixture";
 
 /*
@@ -103,4 +107,126 @@ test("the admin is told every installed harness's reserved prefixes, its plugin 
   } finally {
     await daemon.stop();
   }
+}, 30_000);
+
+// ---- the A.7 rows rerun on Codex, a bundled plugin (P6.7) ----------------------------------------------------------
+
+/** The bundled plugins with Codex's failing as it is turned on (its activation throws): not working, its bots kept. */
+const codexFailing = (): BundledPlugin[] => bundledPlugins().map((plugin) => (bundledManifest(plugin)?.id !== "codex" ? plugin : {
+  ...plugin,
+  load: async () => ({ ...(await plugin.load() as HouseholdPlugin), activate: () => { throw new Error("Codex would not start"); } }),
+}));
+
+
+/**
+ * Household's Codex on the host, faked (`HOUSEHOLD_CODEX`, read when it runs): a device sign-in writes a store; its app
+ * server renews one (`account/read {refreshToken: true}`), counted. Nothing reaches OpenAI.
+ */
+function fakeHostCodex(): { path: string; refreshes: () => number } {
+  const dir = tempDir();
+  const counter = join(dir, "refreshes");
+  const path = join(dir, "codex");
+  writeFileSync(path, `#!${process.execPath}
+import {createInterface} from 'node:readline';
+import {appendFileSync, readFileSync, writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+const store = join(process.env.CODEX_HOME, 'auth.json');
+const token = (exp) => 'e30.' + Buffer.from(JSON.stringify({exp, 'https://api.openai.com/auth': {chatgpt_account_id: 'own-account'}})).toString('base64url') + '.private-signature';
+if (process.argv.includes('--device-auth')) {
+  console.log('Open https://auth.openai.com/codex/device and enter ABCD-EFGHI');
+  writeFileSync(store, JSON.stringify({auth_mode: 'chatgpt', tokens: {account_id: 'own-account', access_token: token(Math.floor(Date.now() / 1000) + 10 * 86400), refresh_token: 'refresh-signed-in'}, last_refresh: new Date().toISOString()}), {mode: 0o600});
+} else {
+  createInterface({input: process.stdin}).on('line', (line) => {
+    const packet = JSON.parse(line);
+    if (packet.id === 1) console.log(JSON.stringify({id: 1, result: {}}));
+    if (packet.id === 2) {
+      if (packet.params?.refreshToken) {
+        appendFileSync(${JSON.stringify(counter)}, 'x');
+        const auth = JSON.parse(readFileSync(store, 'utf8'));
+        auth.tokens.access_token = token(Math.floor(Date.now() / 1000) + 10 * 86400);
+        auth.tokens.refresh_token = 'refresh-rotated-' + Date.now();
+        auth.last_refresh = new Date().toISOString();
+        writeFileSync(store, JSON.stringify(auth));
+      }
+      console.log(JSON.stringify({id: 2, result: {account: {type: 'chatgpt'}}}));
+    }
+  });
+}
+`, { mode: 0o700 });
+  return { path, refreshes: () => { try { return readFileSync(counter, "utf8").length; } catch { return 0; } } };
+}
+
+/** Waits until `ready` says so (at most 10 s). */
+async function until(ready: () => Promise<boolean>): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (!(await ready())) {
+    if (Date.now() > deadline) throw new Error("timed out");
+    await Bun.sleep(20);
+  }
+}
+
+/** `HOUSEHOLD_CODEX` named for `run`, put back after (Household reads it when it runs Codex). */
+async function withHostCodex<T>(path: string, run: () => Promise<T>): Promise<T> {
+  const before = process.env.HOUSEHOLD_CODEX;
+  process.env.HOUSEHOLD_CODEX = path;
+  try { return await run(); } finally { if (before === undefined) delete process.env.HOUSEHOLD_CODEX; else process.env.HOUSEHOLD_CODEX = before; }
+}
+
+for (const variant of ["off", "failed"] as const) {
+  test(`a ChatGPT sign-in with Codex ${variant}: the source is started, a device sign-in saves its key, and signing in again over it renews it; no harness asked`, async () => {
+    const codex = fakeHostCodex();
+    const f = await householdFixture();
+    if (variant === "off") await f.config.setPlugin("codex", { enabled: false });
+    const asked: string[] = [];
+    const get = f.agents.get.bind(f.agents);
+    f.agents.get = (name: string) => { asked.push(name); return get(name); };
+    await withHostCodex(codex.path, async () => {
+      const daemon = await f.start({ plugins: { bundled: variant === "off" ? bundledPlugins() : codexFailing() } });
+      try {
+        expect(((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string }[] }).plugins.find((each) => each.id === "codex")!.state).toBe(variant === "off" ? "disabled" : "failed");
+        asked.length = 0;
+        for (const round of ["first", "again"]) {
+          const started = await f.api("POST", "/api/sources/codex-chatgpt/signin", { key: "chatgpt" });
+          expect({ round, status: started!.status, body: started!.body }).toMatchObject({ round, status: 201, body: { url: "https://auth.openai.com/codex/device", code: "ABCD-EFGHI" } });
+          await until(async () => ((await f.api("GET", "/api/sources/codex-chatgpt/signin/chatgpt"))!.body as { status: string }).status === "done");
+          expect((await f.config.load()).keys).toMatchObject([{ name: "fake" }, { name: "chatgpt", provider: "openai", value: "codex-chatgpt:own-account" }]);
+        }
+        expect(JSON.parse(readFileSync(join(credentialRoot(f.paths.configFile, codexSubscription), "chatgpt", "auth.json"), "utf8")).tokens.refresh_token).toBe("refresh-signed-in");
+        expect(asked).not.toContain("codex-app-server");
+      } finally {
+        await daemon.stop();
+      }
+    });
+  }, 30_000);
+}
+
+test("a renewal armed while Codex ran still renews once it has failed (its bot kept): Household's host Codex, with no harness of that name running", async () => {
+  const codex = fakeHostCodex();
+  const f = await householdFixture();
+  // A ChatGPT store usable now (40 s left) and due for renewal in 8 s (half its 64 s lifetime before its end).
+  const now = Math.floor(Date.now() / 1000);
+  const home = join(credentialRoot(f.paths.configFile, codexSubscription), "chatgpt");
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const claims = { iat: now - 24, exp: now + 40, "https://api.openai.com/auth": { chatgpt_account_id: "own-account" } };
+  writeFileSync(join(home, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "own-account", access_token: `e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.private-signature`, refresh_token: "refresh-first" } }), { mode: 0o600 });
+  await f.config.addKey("chatgpt", { provider: "openai", value: "codex-chatgpt:own-account" });
+  await f.config.addPet(FIXTURE.house, "coder", { title: "Coder", agent: "codex-app-server", key: "chatgpt" });
+  f.runtime.output = () => JSON.stringify({ ready: true, busy: false, dialog: false });
+  await withHostCodex(codex.path, async () => {
+    const daemon = await f.start();
+    try {
+      await waitFor(() => f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "coder"), 10_000);
+      // Codex fails (its breaker: five errors nothing handled): the bot is kept as it is, the key with it.
+      for (let at = 0; at < 5; at++) await daemon.strayError("codex", `r${at}`);
+      expect(((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string }[] }).plugins.find((each) => each.id === "codex")!.state).toBe("failed");
+      expect((await f.api("GET", "/api/me"))!.body).toMatchObject({ agents: expect.not.arrayContaining([expect.objectContaining({ name: "codex-app-server" })]) });
+      expect(codex.refreshes()).toBe(0);
+      // Renewed when due, with Codex failed, by the host's Codex alone.
+      await until(async () => codex.refreshes() >= 1);
+      expect(JSON.parse(readFileSync(join(home, "auth.json"), "utf8")).tokens.refresh_token).toStartWith("refresh-rotated-");
+      expect(f.runtime.specs.filter((spec) => spec.labels?.["household.pet"] === "coder")).toHaveLength(1);
+    } finally {
+      await daemon.stop();
+    }
+  });
 }, 30_000);

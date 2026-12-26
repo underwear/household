@@ -244,6 +244,13 @@ export function describedHarnessProblem(value: unknown, manifest: ManifestHarnes
       declared.literals.set(use.source, literals);
     }
   }
+  // Its placeholders' fixed end (a match rule core applies to typed keys): never a key's shape nor a marker's start, so
+  // it can refuse no real key or sign-in.
+  if (harness.placeholderSuffix !== undefined) {
+    const suffix: unknown = harness.placeholderSuffix;
+    if (typeof suffix !== "string" || !/^[\x21-\x7e]{8,128}$/.test(suffix)) return say("its placeholderSuffix is 8 to 128 printable characters, no space");
+    if (rules.kinds.some((kind) => fitsKeyShape(kind, suffix)) || rules.markers.some((prefix) => suffix.startsWith(prefix))) return say("its placeholderSuffix looks like a key or a sign-in's reference, so it could refuse a real one");
+  }
   // What its driver sets is its manifest's (`envNames`): never a variable of its keys, which Household sets itself.
   const keyVariable = (manifest.envNames ?? []).find((name) => declared.names.has(name));
   if (keyVariable) return say(`its manifest's envNames names ${keyVariable}, a variable of one of its keys (a placeholder or a fixed literal), which Household sets itself`);

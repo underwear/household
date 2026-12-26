@@ -1,44 +1,53 @@
-import { z } from "zod";
-import { keyProblemOf, withEnvNames, type AgentAdapter, type Exec, type ExecMark, type KeyKindSpec, type SourceUse } from "../../core/agent";
-import { acceptsCodexModel, acceptsCodexReasoningEffort, codexFallbackModel } from "./image/models";
-import { createPlaceholderJwt, isPlaceholderJwt, SUBSCRIPTION_MARKER } from "../../agent-adapters/codex-app-server/auth";
-import { answerFor, askOf } from "./dialogs";
-import { translatePacket } from "./translate";
-import { CODEX_MODES } from "./image/modes";
+import type { DescribedHarness, Exec, ExecMark, HarnessDriver, HarnessKeyKind, HarnessSourceUse, HouseholdPlugin, PluginContext, PluginLib, z as Z } from "../../plugin-api/index.ts";
+import { acceptsCodexModel, acceptsCodexReasoningEffort, codexFallbackModel } from "./image/models.ts";
+import { CODEX_MODES } from "./image/modes.ts";
+import { codexDialogs } from "./dialogs.ts";
+import { codexTranslation } from "./translate.ts";
 
-const CHATGPT = { host: "chatgpt.com", port: 443 };
-const OPENAI_API = { host: "api.openai.com", port: 443 };
+/*
+ * The Codex harness (p6-design.md §2, §3.3): Codex's app server in its bot's VM, behind the bridge its image runs
+ * (`image/entrypoint.ts`), which the driver asks through `image/control.ts`. What it declares is `describe`'s (`CODEX`);
+ * its driver, which talks to the bridge through the exec handle it is given and reads what the bot sends with the zod
+ * Household hands it (`lib.z`), is `activate`'s. Its image is `./image`; of it the daemon imports only the two files its
+ * manifest shares with the guest (`image.shared`: `models.ts`, `modes.ts`). Its manifest names its files, the variables
+ * it sets, its keys' hosts.
+ */
+
+const CHATGPT = "chatgpt.com";
+const OPENAI_API = "api.openai.com";
+const BEARER = { header: "authorization", prefix: "Bearer " } as const;
 export const PLACEHOLDER_API_KEY = "sk-household-codex-placeholder-not-a-real-key";
+
+/** The signature of every placeholder token a ChatGPT sign-in's bot holds: no credential has it. */
+const PLACEHOLDER_SIGNATURE = "household-not-a-real-signature";
+/**
+ * How a typed value is told to be one of those placeholders (`placeholderSuffix`, which core matches): a sign-in's
+ * placeholder names its account, so it is no value its key kinds take, and only its last part is the same for all.
+ */
+export const PLACEHOLDER_SUFFIX = `.${PLACEHOLDER_SIGNATURE}`;
+
+/** Deliberately invalid as a credential; only the gateway can authorize it. */
+export function createPlaceholderJwt(accountId: string): string {
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  return [
+    encode({ alg: "HS256", typ: "JWT" }),
+    encode({ exp: 4102444800, "https://api.openai.com/auth": { chatgpt_account_id: accountId, chatgpt_plan_type: "unknown" } }),
+    PLACEHOLDER_SIGNATURE,
+  ].join(".");
+}
+
 /** An OpenAI API key: its placeholder, and the entrypoint told to log in with one (`HOUSEHOLD_CODEX_AUTH`, a fixed literal). */
-const KEY_KINDS: KeyKindSpec[] = [{ provider: "openai", kind: "API key", match: { prefix: "sk-", minLength: 11 }, env: { HOUSEHOLD_CODEX_AUTH: "apiKey", HOUSEHOLD_CODEX_TOKEN: PLACEHOLDER_API_KEY }, wire: [{ target: OPENAI_API, header: "authorization", prefix: "Bearer " }], help: "an OpenAI API key" }];
-/** A ChatGPT subscription signed in through Household (`codex-chatgpt:`): its account and a placeholder token naming it. */
-const SUBSCRIPTION_USE: SourceUse = {
-  source: "codex-chatgpt", marker: SUBSCRIPTION_MARKER, kind: "subscription", accountConnectors: true, withoutToken: "refuse",
+const KEY_KINDS: HarnessKeyKind[] = [{ provider: "openai", kind: "API key", match: { prefix: "sk-", minLength: 11 }, env: { HOUSEHOLD_CODEX_AUTH: "apiKey", HOUSEHOLD_CODEX_TOKEN: PLACEHOLDER_API_KEY }, wire: [{ target: OPENAI_API, ...BEARER }], help: "an OpenAI API key" }];
+/** A ChatGPT subscription signed in through Household (credential source `codex-chatgpt`, by its id): its account and a placeholder token naming it. */
+const SUBSCRIPTION_USE: HarnessSourceUse = {
+  source: "codex-chatgpt", kind: "subscription", accountConnectors: true, withoutToken: "refuse",
   env: (account) => ({ HOUSEHOLD_CODEX_ACCOUNT: account, HOUSEHOLD_CODEX_TOKEN: createPlaceholderJwt(account) }),
-  wire: [{ target: CHATGPT, header: "authorization", prefix: "Bearer " }],
+  wire: [{ target: CHATGPT, ...BEARER }],
 };
 const CONTROL = ["bun", "/etc/household/control.ts"];
-/** The bridge's control replies. One that doesn't match its schema is read as no reply, as one that is not JSON. */
-const statusReply = z.object({ ready: z.boolean(), busy: z.boolean().optional(), dialog: z.boolean().optional(), failure: z.string().optional() });
-const modelsReply = z.object({
-  authType: z.string(), accountId: z.string().nullish(),
-  models: z.array(z.object({ id: z.string(), label: z.string(), description: z.string().optional(),
-    supportedReasoningEfforts: z.array(z.object({ reasoningEffort: z.string(), description: z.string() })).optional(), defaultReasoningEffort: z.string().optional() })),
-});
-const sendReply = z.object({ sent: z.boolean() });
-const interruptReply = z.object({ status: z.string() });
-function reply<T extends z.ZodType>(output: string, schema: T): z.infer<T> | undefined {
-  let parsed: unknown;
-  try { parsed = JSON.parse(output); } catch { return undefined; }
-  const result = schema.safeParse(parsed);
-  return result.success ? result.data : undefined;
-}
-async function control<T extends z.ZodType>(exec: Exec, action: string, schema: T, body?: unknown, mark?: ExecMark): Promise<z.infer<T> | undefined> {
-  const result = await exec([...CONTROL, action], body === undefined ? undefined : JSON.stringify(body), undefined, mark);
-  return result.ok ? reply(result.output, schema) : undefined;
-}
 
-export const codexAppServer: AgentAdapter = withEnvNames<Omit<AgentAdapter, "envNames">>({
+/** What Codex declares (`describe`): known without its driver, with no IO. */
+export const CODEX: DescribedHarness = {
   name: "codex-app-server",
   label: "Codex",
   description: "OpenAI's agent. Runs on a ChatGPT subscription or an OpenAI API key.",
@@ -56,36 +65,18 @@ export const codexAppServer: AgentAdapter = withEnvNames<Omit<AgentAdapter, "env
       field: "API key", placeholder: "sk-proj-…", prefix: "sk-", wrong: "That does not look like an OpenAI API key (sk-…).",
     }],
   }],
-  imageContext: `${import.meta.dir}/image`,
-  workspaceInstructionsFile: "AGENTS.md",
-  instructionOverrides: ["AGENTS.override.md"],
-  formerInstructionsFiles: [".codex/AGENTS.md"],
-  skillsDirectory: ".agents/skills",
-  workspaceSkillsDirectory: ".agents/skills",
+  // Where it keeps its files (AGENTS.md and its override, the one it had before, skills, its thread) is its manifest's.
   home: "/home/agent",
   // The picker's list when no account catalog is at hand: the pinned Codex's offline GPT-6 models, the default first.
   models: ["gpt-6.1-terra", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"],
   acceptsModel: acceptsCodexModel,
   modelOptions: codexFallbackModel,
   acceptsReasoningEffort: acceptsCodexReasoningEffort,
-  async listModels(exec, key) {
-    const catalog = await control(exec, "models", modelsReply);
-    const account = key.account;
-    const expected = account ? "chatgpt" : "apiKey";
-    if (key.provider !== "openai" || !catalog || catalog.authType !== expected || (account && catalog.accountId !== account)) {
-      throw new Error("Codex model discovery is unavailable for this account");
-    }
-    return catalog.models;
-  },
   defaultModel: "gpt-6.1-terra",
   modes: CODEX_MODES,
-  providers: ["openai"],
   keys: KEY_KINDS,
   accepts: [SUBSCRIPTION_USE],
-  keyProblem: keyProblemOf({ label: "Codex", keys: KEY_KINDS }, [{ source: SUBSCRIPTION_USE.source, label: SUBSCRIPTION_MARKER.label }]),
-  reservedEnv: ["OPENAI_", "CODEX_"],
-  // A subscription's placeholder names its account, so it is no value its key kinds take: told apart by its signature.
-  isPlaceholder: isPlaceholderJwt,
+  placeholderSuffix: PLACEHOLDER_SUFFIX,
   credentialHeaders: [{ target: CHATGPT, headers: ["authorization", "x-api-key"] }, { target: OPENAI_API, headers: ["authorization", "x-api-key"] }],
   settings: [{
     key: "chatgptApps",
@@ -97,40 +88,82 @@ export const codexAppServer: AgentAdapter = withEnvNames<Omit<AgentAdapter, "env
     options: [{ id: "true", label: "Enabled" }, { id: "false", label: "Disabled" }],
     defaultLabel: "disabled",
   }],
-  env: ({ caCertPath, eventsUrl, mcpUrl, instructions, model, mode, reasoningEffort, settings, home, workspace, scout }) => ({
-    HOUSEHOLD_CODEX_APPS: !scout && settings?.chatgptApps === "true" ? "true" : "false",
-    ...(home === undefined ? {} : { HOME: home }),
-    ...(workspace === undefined ? {} : { HOUSEHOLD_WORKSPACE: workspace }), CODEX_CA_CERTIFICATE: caCertPath, NODE_EXTRA_CA_CERTS: caCertPath,
-    HOUSEHOLD_EVENTS_URL: eventsUrl, HOUSEHOLD_MCP_URL: mcpUrl, HOUSEHOLD_INSTRUCTIONS: instructions, HOUSEHOLD_MODEL: model, ...(reasoningEffort === undefined ? {} : { HOUSEHOLD_REASONING_EFFORT: reasoningEffort }), HOUSEHOLD_PERMISSION_MODE: mode ?? CODEX_MODES.default }),
-  async isReady(exec) {
-    const state = await control(exec, "status", statusReply);
-    return { ready: state?.ready === true, ...(state?.failure ? { output: state.failure } : {}) };
-  },
-  async isIdle(exec) {
-    const state = await control(exec, "status", statusReply);
-    return state?.ready === true && state.busy === false && state.dialog === false;
-  },
-  translate: translatePacket,
-  dialogs: { ask: askOf, answer: answerFor },
-  async send(exec, text, canSubmit) {
-    if (!canSubmit()) return { status: "refused", reason: "a dialog is open" };
-    const state = await control(exec, "status", statusReply);
-    if (!state?.ready || state.dialog) return { status: "refused", reason: "Codex is not ready for input" };
-    if (!canSubmit()) return { status: "refused", reason: "a dialog opened" };
-    // The one command that types: one refused before it ran (a backup's freeze) typed nothing, and core keeps the message.
-    const result = await control(exec, "send", sendReply, { text }, { writes: true });
-    if (!result) return { status: "stuck", reason: "Codex did not acknowledge the input" };
-    return result.sent ? { status: "sent" } : { status: "refused", reason: "Codex declined the input" };
-  },
-  sessionFile: ".household-codex-thread",
-  async interrupt(exec, still) {
-    // Asked right before the request goes: one held meanwhile is not interrupted (nothing reaches it).
-    if (still && !still()) return { status: "fenced" };
-    // The guard goes with the request too: the runtime asks it right before it spawns it (after its own waits).
-    const sent = await exec([...CONTROL, "interrupt"], undefined, still, { writes: true });
-    if (sent.fenced) return { status: "fenced" };
-    const result = sent.ok ? reply(sent.output, interruptReply) : undefined;
-    return { status: result?.status === "stopped" ? "stopped" : result?.status === "idle" ? "idle" : "failed" };
-  },
-  async dialogVisible(exec) { const state = await control(exec, "status", statusReply); return !state || state.failure !== undefined ? undefined : state.dialog === true; },
-});
+};
+
+/** Codex's driver (`activate`): its bot's environment, and its bridge asked through `exec`; what the bot sends read with `z`. */
+export function codexDriver(z: PluginLib["z"]): HarnessDriver {
+  /** The bridge's control replies. One that doesn't match its schema is read as no reply, as one that is not JSON. */
+  const statusReply = z.object({ ready: z.boolean(), busy: z.boolean().optional(), dialog: z.boolean().optional(), failure: z.string().optional() });
+  const modelsReply = z.object({
+    authType: z.string(), accountId: z.string().nullish(),
+    models: z.array(z.object({ id: z.string(), label: z.string(), description: z.string().optional(),
+      supportedReasoningEfforts: z.array(z.object({ reasoningEffort: z.string(), description: z.string() })).optional(), defaultReasoningEffort: z.string().optional() })),
+  });
+  const sendReply = z.object({ sent: z.boolean() });
+  const interruptReply = z.object({ status: z.string() });
+  function reply<T extends Z.ZodType>(output: string, schema: T): Z.infer<T> | undefined {
+    let parsed: unknown;
+    try { parsed = JSON.parse(output); } catch { return undefined; }
+    const result = schema.safeParse(parsed);
+    return result.success ? result.data : undefined;
+  }
+  async function control<T extends Z.ZodType>(exec: Exec, action: string, schema: T, body?: unknown, mark?: ExecMark): Promise<Z.infer<T> | undefined> {
+    const result = await exec([...CONTROL, action], body === undefined ? undefined : JSON.stringify(body), undefined, mark);
+    return result.ok ? reply(result.output, schema) : undefined;
+  }
+  const dialogs = codexDialogs(z);
+  return {
+    name: "codex-app-server",
+    env: ({ caCertPath, eventsUrl, mcpUrl, instructions, model, mode, reasoningEffort, settings, home, workspace, scout }) => ({
+      HOUSEHOLD_CODEX_APPS: !scout && settings?.chatgptApps === "true" ? "true" : "false",
+      ...(home === undefined ? {} : { HOME: home }),
+      ...(workspace === undefined ? {} : { HOUSEHOLD_WORKSPACE: workspace }), CODEX_CA_CERTIFICATE: caCertPath, NODE_EXTRA_CA_CERTS: caCertPath,
+      HOUSEHOLD_EVENTS_URL: eventsUrl, HOUSEHOLD_MCP_URL: mcpUrl, HOUSEHOLD_INSTRUCTIONS: instructions, HOUSEHOLD_MODEL: model, ...(reasoningEffort === undefined ? {} : { HOUSEHOLD_REASONING_EFFORT: reasoningEffort }), HOUSEHOLD_PERMISSION_MODE: mode ?? CODEX_MODES.default }),
+    async listModels(exec, key) {
+      const catalog = await control(exec, "models", modelsReply);
+      const account = key.account;
+      const expected = account ? "chatgpt" : "apiKey";
+      if (key.provider !== "openai" || !catalog || catalog.authType !== expected || (account && catalog.accountId !== account)) {
+        throw new Error("Codex model discovery is unavailable for this account");
+      }
+      return catalog.models;
+    },
+    async isReady(exec) {
+      const state = await control(exec, "status", statusReply);
+      return { ready: state?.ready === true, ...(state?.failure ? { output: state.failure } : {}) };
+    },
+    async isIdle(exec) {
+      const state = await control(exec, "status", statusReply);
+      return state?.ready === true && state.busy === false && state.dialog === false;
+    },
+    translate: codexTranslation(z, dialogs.askOf),
+    dialogs: { ask: dialogs.askOf, answer: dialogs.answerFor },
+    async send(exec, text, canSubmit) {
+      if (!canSubmit()) return { status: "refused", reason: "a dialog is open" };
+      const state = await control(exec, "status", statusReply);
+      if (!state?.ready || state.dialog) return { status: "refused", reason: "Codex is not ready for input" };
+      if (!canSubmit()) return { status: "refused", reason: "a dialog opened" };
+      // The one command that types: one refused before it ran (a backup's freeze) typed nothing, and core keeps the message.
+      const result = await control(exec, "send", sendReply, { text }, { writes: true });
+      if (!result) return { status: "stuck", reason: "Codex did not acknowledge the input" };
+      return result.sent ? { status: "sent" } : { status: "refused", reason: "Codex declined the input" };
+    },
+    async interrupt(exec, still) {
+      // Asked right before the request goes: one held meanwhile is not interrupted (nothing reaches it).
+      if (still && !still()) return { status: "fenced" };
+      // The guard goes with the request too: the runtime asks it right before it spawns it (after its own waits).
+      const sent = await exec([...CONTROL, "interrupt"], undefined, still, { writes: true });
+      if (sent.fenced) return { status: "fenced" };
+      const result = sent.ok ? reply(sent.output, interruptReply) : undefined;
+      return { status: result?.status === "stopped" ? "stopped" : result?.status === "idle" ? "idle" : "failed" };
+    },
+    async dialogVisible(exec) { const state = await control(exec, "status", statusReply); return !state || state.failure !== undefined ? undefined : state.dialog === true; },
+  };
+}
+
+/** The plugin: its harness as described, and its driver as each activation makes it, with that activation's zod. */
+const plugin: HouseholdPlugin = {
+  describe: () => ({ harnesses: [CODEX] }),
+  activate: (ctx: PluginContext) => ({ harnesses: [codexDriver(ctx.lib.z)] }),
+};
+export const { describe, activate } = plugin;

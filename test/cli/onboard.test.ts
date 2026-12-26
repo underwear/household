@@ -1,3 +1,4 @@
+import { createPlaceholderJwt } from "../../src/plugins/codex/daemon";
 import { expect, test } from "bun:test";
 import { withClaudeCode } from "../plugins/claude-code-kit";
 import { HouseholdError } from "../../src/core/errors";
@@ -300,6 +301,16 @@ test("a pasted value only Household writes (a bot's placeholder, in a token's sh
   const io = await run(["", "2", `sk-ant-oat01-household-placeholder-${"x".repeat(71)}AA`, "sk-ant-oat01-onboard-test", ...FIRST.slice(3)]);
   expect(io.said()).toContain("that value is the placeholder Household gives bots in place of a key, not a key: give the key itself");
   expect((await config.load()).keys).toMatchObject([{ name: "claude", value: "sk-ant-oat01-onboard-test" }]);
+});
+
+test("a pasted Codex placeholder (an API key's, or a ChatGPT sign-in's made for its account) is refused, and asked for again", async () => {
+  const { config, run } = setup();
+  const signin = createPlaceholderJwt("acct-onboard");
+  const io = await run(["2", "2", signin, "sk-household-codex-placeholder-not-a-real-key", "sk-proj-onboard-test-0123", ...FIRST.slice(3)]);
+  // The sign-in's placeholder fails onboarding's first look at an OpenAI key (sk-…); the API key's, the typed-key check.
+  expect(io.said()).toContain("That does not look like an OpenAI API key (sk-…).");
+  expect(io.said()).toContain("that value is the placeholder Household gives bots in place of a key, not a key: give the key itself");
+  expect((await config.load()).keys).toMatchObject([{ name: "openai", provider: "openai", value: "sk-proj-onboard-test-0123" }]);
 });
 
 test("a bot Household runs already is not watched (the daemon reads it): the owner's id is asked for", async () => {

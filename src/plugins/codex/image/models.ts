@@ -1,4 +1,4 @@
-import type { AgentModel } from "../../../core/agent";
+import type { AgentModel } from "../../../plugin-api/index.ts";
 
 /** Accept provider-shaped explicit ids offline, never URLs, arbitrary labels, control chars or config syntax.
  * The native account catalog is a picker hint; the configured Codex thread verifies actual availability. */
