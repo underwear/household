@@ -42,9 +42,9 @@ export type { VolumesView, VolumeView, HomeView, FolderInfo, VolumeAccess };
 /** A volume as a form sends it (its name apart). */
 export interface VolumeFields { path: string; access: VolumeAccess; bots: string[]; note?: string | null }
 // The web UI's only way to the daemon: its JSON API. The types are the server's (type-only: nothing of it is bundled).
-import type { BotListenStatus, BotListenView, DeviceLoginStatus, DeviceLoginView } from "../src/app/web-views";
-export type { BotListenStatus, BotListenView, DeviceLoginStatus, DeviceLoginView };
-import type { AgentModelsView as HarnessModelsView, AgentView as HarnessView, AllowView, ChannelKindView, ChannelView, ChatWatchStartView, ChatWatchView, FeatureView, ClaudeSigninProgressView, ClaudeSigninView, HouseView as WorkspaceView, KeysView, KeyView, MeView, OwnerView, PetView as BotView, PlatformView, SecretView, SigninView, WriteView } from "../src/app/web-views";
+import type { BotListenStatus, BotListenView, SigninSourceView, SourceSigninStateView, SourceSigninView } from "../src/app/web-views";
+export type { BotListenStatus, BotListenView, SigninSourceView, SourceSigninStateView, SourceSigninView };
+import type { AgentModelsView as HarnessModelsView, AgentView as HarnessView, AllowView, ChannelKindView, ChannelView, ChatWatchStartView, ChatWatchView, FeatureView, HouseView as WorkspaceView, KeysView, KeyView, MeView, OwnerView, PetView as BotView, PlatformView, SecretView, SigninView, WriteView } from "../src/app/web-views";
 export type { ChatWatchStartView, ChatWatchView };
 
 import type { ChatAgentsView, ChatChannelsView, ChatEntryView, ChatLiveView, ChatPageView } from "../src/core/chat-view";
@@ -56,7 +56,7 @@ export type { ConnectorPendingView } from "../src/app/plugin-routes";
 export type { PluginSettingsView } from "../src/app/plugin-routes";
 export type { ApprovalView, ApprovalsView, DecisionView };
 export type { ChatAgentsView, ChatChannelsView, ChatEntryView, ChatLiveView, ChatPageView };
-export type { FeatureView, HarnessModelsView, HarnessView, AllowView, ChannelKindView, ChannelView, ClaudeSigninProgressView, ClaudeSigninView, WorkspaceView, KeysView, KeyView, MeView, OwnerView, BotView, PlatformView, SecretView, SigninView, WriteView };
+export type { FeatureView, HarnessModelsView, HarnessView, AllowView, ChannelKindView, ChannelView, WorkspaceView, KeysView, KeyView, MeView, OwnerView, BotView, PlatformView, SecretView, SigninView, WriteView };
 
 /**
  * A channel as the forms send it: its chat (when it is added), its kind's own fields (by the kind's keys), and
@@ -373,16 +373,15 @@ export const api = {
   updateSecret: (house: string, name: string, secret: Partial<SecretFields>) => call<{ secrets: SecretView[]; paused?: string }>("PATCH", `/api/houses/${encodeURIComponent(house)}/secrets/${encodeURIComponent(name)}`, secret),
   removeSecret: (house: string, name: string) => call<{ secrets: SecretView[]; paused?: string }>("DELETE", `/api/houses/${encodeURIComponent(house)}/secrets/${encodeURIComponent(name)}`),
   signOut: () => call<void>("POST", "/api/logout"),
-  // The guided setup (/setup): what it may offer, a ChatGPT sign-in, a Telegram bot and the wait for its first message.
-  startChatgptLogin: (name: string) => call<DeviceLoginView>("POST", "/api/onboarding/codex/login", { name }),
-  chatgptLogin: (id: string) => call<DeviceLoginStatus>("GET", `/api/onboarding/codex/login/${encodeURIComponent(id)}`),
-  cancelChatgptLogin: (id: string) => call<void>("DELETE", `/api/onboarding/codex/login/${encodeURIComponent(id)}`),
-  // A Claude sign-in: a link to open (Household boots a VM for Claude Code's own login), then the code Claude shows.
-  startClaudeSignin: (name: string) => call<ClaudeSigninView>("POST", "/api/keys/claude/signin", { name }),
-  finishClaudeSignin: (id: string, code: string) => call<KeysView>("POST", `/api/keys/claude/signin/${encodeURIComponent(id)}`, { code }),
-  cancelClaudeSignin: (id: string) => call<void>("DELETE", `/api/keys/claude/signin/${encodeURIComponent(id)}`),
-  claudeSigninProgress: (name: string) => call<ClaudeSigninProgressView>("GET", `/api/keys/${encodeURIComponent(name)}/claude-signin`),
-  cancelClaudeSigninOf: (name: string) => call<void>("DELETE", `/api/keys/${encodeURIComponent(name)}/claude-signin`),
+  // Sign-ins, by their credential source's id (the Keys page and the guided setup): the sources that make them, then one
+  // key's sign-in started, followed, finished with the code its page shows (a code sign-in) and cancelled.
+  sources: () => call<SigninSourceView[]>("GET", "/api/sources"),
+  startSignin: (source: string, key: string) => call<SourceSigninView>("POST", `/api/sources/${encodeURIComponent(source)}/signin`, { key }),
+  signinState: (source: string, key: string) => call<SourceSigninStateView>("GET", `/api/sources/${encodeURIComponent(source)}/signin/${encodeURIComponent(key)}`),
+  finishSignin: (source: string, signin: string, code: string) => call<KeysView>("POST", `/api/sources/${encodeURIComponent(source)}/signin/${encodeURIComponent(signin)}/code`, { code }),
+  /** Key `key`'s sign-in left half-way: only sign-in `signin` when given (if it still is the key's), else whatever is under way. */
+  cancelSignin: (source: string, key: string, signin?: string) => call<void>("DELETE", `/api/sources/${encodeURIComponent(source)}/signin/${encodeURIComponent(key)}${signin === undefined ? "" : `?id=${encodeURIComponent(signin)}`}`),
+  // The guided setup (/setup): a Telegram bot and the wait for its first message.
   listenBot: (house: string, kind: string, token: string) => call<BotListenView>("POST", "/api/plugins/telegram/setup/watch", { house, kind, token }),
   botListen: (id: string) => call<BotListenStatus & { bot: string }>("GET", `/api/plugins/telegram/setup/watch/${encodeURIComponent(id)}`),
   listenAgain: (id: string) => call<BotListenStatus & { bot: string }>("POST", `/api/plugins/telegram/setup/watch/${encodeURIComponent(id)}/again`),

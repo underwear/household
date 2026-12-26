@@ -55,7 +55,7 @@ export function BotsPage({ house, save, agents, keys = [], capacity }: SectionPr
                     {pet.title !== pet.name && <span className="id ellipsis">{pet.name}</span>}
                   </span>
                   <span className="bot-card-runs">
-                    <span className="ellipsis">{harnessLabel(pet.agent)}</span>
+                    <span className="ellipsis">{harnessLabel(agents, pet.agent)}</span>
                     <span className="bot-card-model mono">
                       <span className="ellipsis" title={pet.model}>{pet.model}</span>
                       <span className="tag" title="Reasoning effort">
@@ -95,12 +95,8 @@ export function BotsPage({ house, save, agents, keys = [], capacity }: SectionPr
   );
 }
 
-/** The harnesses as people know them («Claude Code», «Codex»), with a line on what each runs on; another by its id. */
-const HARNESSES: Record<string, { label: string; description: string }> = {
-  "claude-code-tmux": { label: "Claude Code", description: "Anthropic's agent. Runs on a Claude subscription or an Anthropic API key." },
-  "codex-app-server": { label: "Codex", description: "OpenAI's agent. Runs on a ChatGPT subscription or an OpenAI API key." },
-};
-export const harnessLabel = (name: string) => HARNESSES[name]?.label ?? name;
+/** A harness as people know it («Claude Code»), as it declares itself; another by its id. */
+export const harnessLabel = (agents: readonly Pick<HarnessView, "name" | "label">[], name: string) => agents.find((each) => each.name === name)?.label ?? name;
 
 /** The keys a workspace's bots may run on: those for every workspace, and those for this one. */
 export const keysFor = (keys: KeyView[], house: string) => keys.filter((key) => !key.houses || key.houses.includes(house));
@@ -163,7 +159,7 @@ export function useHarnessForm(agents: HarnessView[], keys: KeyView[], pet?: Pic
     : !currentCatalog?.data ? "Loading models…"
     : currentCatalog.data.source === "live" ? undefined
     : currentCatalog.data.source === "cache" ? "Cached list."
-    : "No list yet: start a Codex bot with this key, or enter an ID.";
+    : `No list yet: start a ${agent.label} bot with this key, or enter an ID.`;
   const modelDescription = currentCatalog?.data?.models.find(({ id }) => id === model)?.description;
   const fitting = fittingFor(agent?.providers);
   const none = fitting.length === 0 ? `No ${agent?.providers.join(" or ") ?? ""} key yet (add one under Keys)` : "Choose a key…";
@@ -190,7 +186,7 @@ export function useHarnessForm(agents: HarnessView[], keys: KeyView[], pet?: Pic
           setSettings({});
           if (!keys.some((each) => each.name === key && next?.providers.includes(each.provider))) setKey(only(next?.providers));
         }}
-        options={agents.map((candidate) => ({ value: candidate.name, label: harnessLabel(candidate.name), description: HARNESSES[candidate.name]?.description }))}
+        options={agents.map((candidate) => ({ value: candidate.name, label: candidate.label, ...(candidate.description ? { description: candidate.description } : {}) }))}
       />
       <SelectField
         label="Key"
@@ -262,7 +258,8 @@ export function useHarnessForm(agents: HarnessView[], keys: KeyView[], pet?: Pic
           options={availableSettings.filter((setting) => setting.checkbox).map((setting) => {
             // The account's connectors come with a signed-in key only: on another, the switch says how to get one.
             const blocked = setting.needsAccountConnectors && !!key && !keys.find((each) => each.name === key)?.accountConnectors;
-            const why = agent?.providers.includes("anthropic") ? "Needs a key signed in to Claude (Settings → Keys → Add key → Sign in to Claude); a pasted token has no connectors." : "Needs a key signed in to ChatGPT (Settings → Keys → Add key → Sign in to ChatGPT); an API key has no apps.";
+            const signin = agent?.accountSignin;
+            const why = signin ? `Needs a key signed in to ${signin.service} (Settings → Keys → Add key → Sign in to ${signin.service}). No ${signin.connectors ?? "account connectors"} on this kind of key.` : "Needs a signed-in key; this harness takes none with account connectors.";
             return { value: setting.key, label: setting.label, description: blocked ? (settings[setting.key] === "true" ? `On, but off in effect: ${why}` : why) : setting.description, disabled: blocked };
           })}
           on={availableSettings.filter((setting) => settings[setting.key] === "true").map((setting) => setting.key)}

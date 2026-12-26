@@ -3,24 +3,17 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownAgents, knownCredentialSources, reservedEnvOf } from "../../src/app/agents";
 import { credentialRoot } from "../../src/app/credential-sources";
-import type { ApiCall } from "../../src/app/daemon";
 import { configCheck, knownChannelKinds } from "../../src/app/kinds";
 import { keyRemove, keySignin, type KeyCommandDeps } from "../../src/cli/signin";
 import { daemonState, ensureDaemon } from "../../src/cli/background-daemon";
 import type { CredentialSource } from "../../src/core/credential-source";
 import { ConfigStore } from "../../src/infra/config-store";
-import { serveControl } from "../../src/infra/control-socket";
 import { holdInstanceLock, InstanceLockHeld } from "../../src/infra/instance-lock";
 import { resolvePaths, type Paths } from "../../src/infra/paths";
 import { tempDir, waitFor } from "../helpers";
+import { daemonWithRoutes, type RoutesDaemonOptions } from "./daemon-with-routes";
 
 const cli = join(import.meta.dir, "..", "..", "src", "cli", "main.ts");
-const SOURCES = [
-  { id: "claude-signin", service: "Claude", flow: "code", about: ["Your bots can use this account's connectors."] },
-  { id: "codex-chatgpt", service: "ChatGPT", flow: "device", about: ["It's Household's own sign-in."] },
-];
-const SIGNED_IN = { keys: [{ name: "fresh", signin: { email: "me@example.com", orgName: "Home", subscriptionType: "max", expiresAt: 1, endsAt: null, renewedAt: null } }] };
-
 const stops: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
   for (const stop of stops.splice(0).reverse()) await stop();
@@ -46,39 +39,11 @@ function spySources() {
   return { started, sources };
 }
 
-/**
- * A daemon on the control socket answering the sign-in routes by source id (a device sign-in done at poll
- * `deviceDoneAt`, never by default); every /api call recorded.
- */
-async function fakeDaemon(paths: Paths, { deviceDoneAt = Infinity, startingFor = 0, keys = [] as string[] } = {}) {
-  const calls: ApiCall[] = [];
-  let links = 0;
-  let polls = 0;
-  let statuses = 0;
-  const control = await serveControl(paths.socket, {
-    // `starting` for its first `startingFor` answers (its API and first reload not there yet), then `running`.
-    "/status": async () => ({ state: ++statuses > startingFor ? "running" : "starting" }),
-    "/reload": async () => ({ warnings: [] }),
-    "/api": async (body) => {
-      const call = body as ApiCall;
-      calls.push(call);
-      const { method, path } = call;
-      if (startingFor > 0 && statuses <= startingFor) return { status: 400, body: { error: "the daemon is still starting: try again in a moment" } };
-      if (method === "GET" && path === "/api/sources") return { status: 200, body: SOURCES };
-      if (method === "GET" && path === "/api/keys") return { status: 200, body: { keys: keys.map((name) => ({ name })) } };
-      if (method === "POST" && path === "/api/sources/claude-signin/signin") return { status: 201, body: { id: `link-${++links}`, key: "fresh", flow: "code", url: "https://claude.example/oauth?state=abc" } };
-      if (method === "POST" && /^\/api\/sources\/claude-signin\/(signin\/link-\d+|keys\/fresh)\/code$/.test(path)) return { status: 201, body: SIGNED_IN };
-      if (method === "GET" && path === "/api/sources/claude-signin/signin/fresh") return { status: 200, body: { flow: "code", id: null, status: "starting", progress: { phase: "image", since: 1, startedAt: 1 } } };
-      if (method === "POST" && path === "/api/sources/codex-chatgpt/signin") return { status: 201, body: { id: "login-1", key: "fresh", flow: "device", url: "https://auth.example/device", code: "WXYZ-12345" } };
-      if (method === "GET" && path === "/api/sources/codex-chatgpt/signin/fresh") return { status: 200, body: { flow: "device", id: "login-1", status: ++polls >= deviceDoneAt ? "done" : "waiting", progress: null } };
-      if (method === "DELETE") return { status: 200, body: {} };
-      return { status: 404, body: { error: `not here: ${method} ${path}` } };
-    },
-  });
-  let stopped = false;
-  const stop = async () => { if (!stopped) { stopped = true; await control.stop(); } };
-  stops.push(stop);
-  return { calls, stop, said: () => calls.map(({ method, path }) => `${method} ${path}`) };
+/** A daemon serving the real routes on `paths`' socket, its sign-in flows faked (`daemonWithRoutes`); stopped after the test. */
+async function fakeDaemon(paths: Paths, config: ConfigStore, options: RoutesDaemonOptions = {}) {
+  const daemon = await daemonWithRoutes(paths, config, options);
+  stops.push(daemon.stop);
+  return daemon;
 }
 
 function deps(paths: Paths, config: ConfigStore, sources: CredentialSource[], answers: string[] = [], ensureDaemon: () => Promise<void> = async () => { throw new Error("no Household was to be started"); }) {
@@ -92,7 +57,7 @@ function deps(paths: Paths, config: ConfigStore, sources: CredentialSource[], an
 test("with a daemon running, no credential source runs in the CLI: sign-ins of either kind, and a removal, go through its routes", async () => {
   const { paths, config } = household();
   const spies = spySources();
-  const daemon = await fakeDaemon(paths, { deviceDoneAt: 3 });
+  const daemon = await fakeDaemon(paths, config, { deviceDoneAt: 3 });
   // A code sign-in at the terminal: what it means, its link, the code typed back under the sign-in's id.
   const run = deps(paths, config, spies.sources, ["code-from-page"]);
   await keySignin(run.keyDeps, "claude-signin", "fresh", { pollMs: 20 });
@@ -123,7 +88,7 @@ test("with a daemon running, no credential source runs in the CLI: sign-ins of e
 test("what a sign-in's kind takes no part of, a source none declares, and a name that is no key's are refused before anything is asked", async () => {
   const { paths, config } = household();
   const spies = spySources();
-  const daemon = await fakeDaemon(paths);
+  const daemon = await fakeDaemon(paths, config);
   const run = deps(paths, config, spies.sources);
   await expect(keySignin(run.keyDeps, "codex-chatgpt", "fresh", { link: true })).rejects.toThrow("leave out --link and --code");
   await expect(keySignin(run.keyDeps, "claude-signin", "fresh", { note: "mine" })).rejects.toThrow("leave out --note");
@@ -179,7 +144,7 @@ test("with no daemon, a sign-in of either kind starts Household in the backgroun
   let ensured = 0;
   let daemon: Awaited<ReturnType<typeof fakeDaemon>> | undefined;
   // As `ensureDaemon` does: a Household brought up (here, the fake one), then the sign-in asks it.
-  const ensure = async () => { ensured++; daemon ??= await fakeDaemon(paths, { deviceDoneAt: 2 }); };
+  const ensure = async () => { ensured++; daemon ??= await fakeDaemon(paths, config, { deviceDoneAt: 2 }); };
   const code = deps(paths, config, spies.sources, ["code-from-page"], ensure);
   await keySignin(code.keyDeps, "claude-signin", "fresh", { pollMs: 20 });
   expect(code.said).toContain("✓ key 'fresh' signed in: me@example.com · Home · max.");
@@ -207,7 +172,8 @@ test("with no daemon, a sign-in of either kind starts Household in the backgroun
 test("a Household still starting is waited for until it runs, never started again: the sign-in then goes through; one that never runs is said in ensureDaemon's words", async () => {
   const { paths, config } = household();
   const spies = spySources();
-  const daemon = await fakeDaemon(paths, { startingFor: 3, deviceDoneAt: 1, keys: ["fresh"] });
+  await config.addKey("fresh", { provider: "openai", value: "codex-chatgpt:old-account" });
+  const daemon = await fakeDaemon(paths, config, { startingFor: 3, deviceDoneAt: 1 });
   let started = 0;
   const said: string[] = [];
   const ensure = () => ensureDaemon({ up: () => daemonState(paths.socket), start: () => { started++; }, log: "/state/daemon.log", say: (text) => void said.push(text), timeoutMs: 10_000, wait: () => Bun.sleep(5), again: "run this again" });
@@ -220,7 +186,7 @@ test("a Household still starting is waited for until it runs, never started agai
   expect(daemon.calls.filter(({ method }) => method === "POST").map(({ path }) => path)).toEqual(["/api/sources/codex-chatgpt/signin"]);
   await daemon.stop();
   // One that answers but never runs: the bounded wait, then its words; nothing started.
-  await fakeDaemon(paths, { startingFor: Infinity });
+  await fakeDaemon(paths, config, { startingFor: Infinity });
   const stuck = deps(paths, config, spies.sources, [], () => ensureDaemon({ up: () => daemonState(paths.socket), start: () => { started++; }, log: "/state/daemon.log", say: () => {}, startingMs: 50, wait: () => Bun.sleep(5), again: "run this again" }));
   await expect(keySignin(stuck.keyDeps, "codex-chatgpt", "fresh")).rejects.toThrow("Household did not finish starting within 0 s: it may still be starting: check `house status`, or see its log: /state/daemon.log; then run this again");
   expect(started).toBe(0);
@@ -254,8 +220,8 @@ function house(dirs: Record<string, string>, ...args: string[]) {
 }
 
 test("house key signin: a code sign-in shows its link as the web does, and Ctrl-C ends it in the daemon (DELETE of that sign-in)", async () => {
-  const { dirs, paths } = household();
-  const daemon = await fakeDaemon(paths);
+  const { dirs, paths, config } = household();
+  const daemon = await fakeDaemon(paths, config);
   const run = house(dirs, "key", "signin", "claude-signin", "fresh");
   await waitFor(() => run.out().includes("2. Paste the code Claude shows"), 15_000);
   expect(run.out()).toContain("https://claude.example/oauth?state=abc");
@@ -266,20 +232,21 @@ test("house key signin: a code sign-in shows its link as the web does, and Ctrl-
 }, 30_000);
 
 test("house key signin: a device sign-in shows its link and code as the web does, and Ctrl-C ends it in the daemon", async () => {
-  const { dirs, paths } = household();
-  const daemon = await fakeDaemon(paths);
+  const { dirs, paths, config } = household();
+  const daemon = await fakeDaemon(paths, config);
   const run = house(dirs, "key", "signin", "codex-chatgpt", "fresh");
   await waitFor(() => run.out().includes("WXYZ-12345"), 15_000);
   expect(run.out()).toContain("Open https://auth.example/device on any device, sign in, and enter the code WXYZ-12345.");
   run.child.kill("SIGINT");
   expect(await run.done()).toBe(130);
-  expect(daemon.said()).toContain("DELETE /api/sources/codex-chatgpt/signin/fresh?id=login-1");
+  expect(daemon.started).toHaveLength(1);
+  expect(daemon.said()).toContain(`DELETE /api/sources/codex-chatgpt/signin/fresh?id=${daemon.started[0]}`);
   expect(run.ran()).toBe(false);
 }, 30_000);
 
 test("the old commands are aliases: house key claude --link and --code, and house key codex, use the routes by source id", async () => {
-  const { dirs, paths } = household();
-  const daemon = await fakeDaemon(paths, { deviceDoneAt: 1 });
+  const { dirs, paths, config } = household();
+  const daemon = await fakeDaemon(paths, config, { deviceDoneAt: 1 });
   const link = house(dirs, "key", "claude", "fresh", "--link");
   expect(await link.done()).toBe(0);
   expect(link.out()).toContain("https://claude.example/oauth?state=abc");

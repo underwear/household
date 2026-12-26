@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { startDaemon, type StatusReport } from "../../src/app/daemon";
+import { pluginLines } from "../../src/cli/status";
 import { knownAgents } from "../../src/app/agents";
 import { ChannelRegistry, configCheck, knownChannelKinds } from "../../src/app/kinds";
 import { VERSION } from "../../src/app/version";
@@ -96,6 +97,24 @@ test("a plugin that fails its activation leaves the daemon running, and says why
     const status = await callControl<StatusReport>(paths.socket, "/status");
     expect(status!.state).toBe("running");
     expect(status!.plugins).toEqual([{ id: "broken", label: "Broken", state: "failed", reason: expect.stringMatching(/^activate failed \(ref [0-9a-f]{8}\)$/) }]);
+  } finally {
+    await daemon.stop();
+  }
+}, 20_000);
+
+test("a word a plugin's section does not hold keeps it working: status names the word and the plugin, the log says it once", async () => {
+  const quiet: BundledPlugin = { manifest: manifest("quiet", { label: "Quiet", grants: [] }), load: async () => ({ activate: () => undefined }) };
+  const { paths, deps, lines } = setup([quiet]);
+  writeFileSync(paths.configFile, "daemon:\n  agentPort: 0\n  webPort: 0\nkeys: {}\nplugins:\n  quiet:\n    enabld: true\n");
+  const daemon = await startDaemon(deps);
+  const warning = "its section in household.yaml has 'enabld', which Household does not read: only enabled and settings";
+  try {
+    const status = await callControl<StatusReport>(paths.socket, "/status");
+    expect(status!.plugins).toEqual([{ id: "quiet", label: "Quiet", state: "active", warning }]);
+    expect(pluginLines(status!)).toEqual([`plugin Quiet: ${warning}`]);
+    await callControl(paths.socket, "/reload");
+    expect(lines.filter((line) => line.includes("enabld"))).toHaveLength(1);
+    expect(lines.find((line) => line.includes("enabld"))).toContain(`plugin Quiet: ${warning}`);
   } finally {
     await daemon.stop();
   }

@@ -124,12 +124,12 @@ export function App() {
         {route.page === "workspaces" && <WorkspacesPage houses={houses} platforms={me.platforms} onNewWorkspace={() => setCreating(true)} />}
         {route.page === "approvals" && <ApprovalsPage key={location.search} houses={houses} workspace={new URLSearchParams(location.search).get("workspace") ?? undefined} notify={notify} />}
         {route.page === "setup" && (
-          <SetupPage key={path + location.search} houses={houses} keys={keys} agents={me.agents} host={me.host} refresh={refresh} />
+          <SetupPage key={path + location.search} houses={houses} keys={keys} agents={me.agents} setup={me.setup} host={me.host} refresh={refresh} />
         )}
         {route.page === "settings" && (
           <Page title="Settings">
             <TimezoneSettings />
-            <KeysSection keys={keys} houses={houses.map((each) => each.name)} providers={me.providers} noteMax={me.noteMax} refresh={refresh} notify={notify} />
+            <KeysSection keys={keys} houses={houses.map((each) => each.name)} providers={me.providers} setup={me.setup} noteMax={me.noteMax} refresh={refresh} notify={notify} />
             <PluginsSection notify={notify} />
           </Page>
         )}

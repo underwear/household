@@ -1,4 +1,5 @@
-import type { KeysView, SigninSourceView, SourceSigninStateView, SourceSigninView } from "../app/web-views";
+import { z } from "zod";
+import type { KeyView, KeysView, SigninSourceView, SourceSigninStateView, SourceSigninView } from "../app/web-views";
 import { holdUnlessDaemon } from "../app/backup-guard";
 import { removeSigninFolders } from "../app/credential-sources";
 import type { CredentialSource } from "../core/credential-source";
@@ -40,6 +41,51 @@ export interface SigninOptions {
 /** A device code is given up on by its provider well within this; asked a little longer, then let go. */
 const DEVICE_WAIT_MS = 16 * 60_000;
 
+/*
+ * The daemon's answers this file reads, parsed here at the boundary (never cast): each schema holds what is read of the
+ * route's view (web-views.ts), checked below to be what that view gives, so a route whose view changes shape fails the
+ * typecheck here, and an answer of another shape (another version's daemon) is a plain error, never a crash.
+ */
+const keyEntry = z.object({
+  name: z.string(),
+  signin: z.object({ email: z.string().nullable(), orgName: z.string().nullable(), subscriptionType: z.string().nullable(), endsAt: z.number().nullable() }).nullable(),
+});
+/** `GET /api/keys`: the keys, a bare list. */
+const keyList = z.array(keyEntry);
+/** A sign-in's code taken: the keys after it (`KeysView`). */
+const keysWritten = z.object({ keys: keyList });
+/** `GET /api/sources`. */
+const sourceList = z.array(z.object({ id: z.string(), service: z.string(), flow: z.enum(["code", "device"]), about: z.array(z.string()) }));
+/** `POST /api/sources/:id/signin`. */
+const startedSignin = z.discriminatedUnion("flow", [
+  z.object({ id: z.string(), key: z.string(), flow: z.literal("code"), url: z.string() }),
+  z.object({ id: z.string(), key: z.string(), flow: z.literal("device"), url: z.string(), code: z.string() }),
+]);
+/** `GET /api/sources/:id/signin/:key`. */
+const signinState = z.object({
+  flow: z.enum(["code", "device"]),
+  id: z.string().nullable(),
+  status: z.enum(["none", "starting", "waiting", "done", "failed"]),
+  progress: z.object({ phase: z.enum(["image", "booting", "login"]), since: z.number(), startedAt: z.number() }).nullable(),
+  error: z.string().optional(),
+});
+/** Each route's view (what the route answers, `satisfies` there) gives at least what its schema reads. */
+export type ReadsOfViews = [
+  KeyView[] extends z.infer<typeof keyList> ? true : never,
+  KeysView extends z.infer<typeof keysWritten> ? true : never,
+  SigninSourceView[] extends z.infer<typeof sourceList> ? true : never,
+  SourceSigninView extends z.infer<typeof startedSignin> ? true : never,
+  SourceSigninStateView extends z.infer<typeof signinState> ? true : never,
+];
+export const READS_OF_VIEWS: ReadsOfViews = [true, true, true, true, true];
+
+/** The daemon's answer to `method path`, read as `schema` says; one it cannot read is said so, never used. */
+async function answer<T>(schema: z.ZodType<T>, paths: Paths, method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+  const parsed = schema.safeParse(await api<unknown>(paths, method, path, body));
+  if (!parsed.success) throw new HouseholdError(`Household answered ${method} ${path.split("?")[0]} in a form this command does not read: is the running Household the same version as this command (house --version, house status)?`);
+  return parsed.data;
+}
+
 const enc = encodeURIComponent;
 const signinPath = (source: string) => `/api/sources/${enc(source)}/signin`;
 const keyPath = (source: string, key: string, signin?: string) => `${signinPath(source)}/${enc(key)}${signin === undefined ? "" : `?id=${enc(signin)}`}`;
@@ -57,13 +103,13 @@ const unknownSource = (source: string, known: readonly string[]) =>
 
 /** Key `key` signed in through source `source` by the running daemon: nothing of the source runs here. */
 export async function signInThroughDaemon(paths: Paths, io: SigninIo, source: string, key: string, options: SigninOptions = {}): Promise<void> {
-  const sources = await api<SigninSourceView[]>(paths, "GET", "/api/sources");
+  const sources = await answer(sourceList, paths, "GET", "/api/sources");
   const view = sources.find((each) => each.id === source);
   if (!view) throw unknownSource(source, sources.map(({ id }) => id));
   checkOptions(view.flow, view.service, options);
   if (view.flow === "device") return deviceAtTerminal(paths, io, view, key, options);
   if (options.link) return codeLink(paths, io, view, key);
-  if (options.code !== undefined) return said(io, view, key, await api<KeysView>(paths, "POST", `/api/sources/${enc(source)}/keys/${enc(key)}/code`, { code: options.code }));
+  if (options.code !== undefined) return said(io, view, key, await answer(keysWritten, paths, "POST", `/api/sources/${enc(source)}/keys/${enc(key)}/code`, { code: options.code }));
   return codeAtTerminal(paths, io, view, key, options.pollMs ?? 2000);
 }
 
@@ -78,8 +124,8 @@ function onInterrupt(cancel: () => Promise<unknown>): () => void {
 }
 
 async function deviceAtTerminal(paths: Paths, io: SigninIo, view: SigninSourceView, key: string, options: SigninOptions): Promise<void> {
-  const replaces = (await api<KeysView>(paths, "GET", "/api/keys")).keys.some((each) => each.name === key);
-  const started = await api<SourceSigninView>(paths, "POST", signinPath(view.id), { key, ...(options.note === undefined ? {} : { note: options.note }) });
+  const replaces = (await answer(keyList, paths, "GET", "/api/keys")).some((each) => each.name === key);
+  const started = await answer(startedSignin, paths, "POST", signinPath(view.id), { key, ...(options.note === undefined ? {} : { note: options.note }) });
   if (started.flow !== "device") throw new HouseholdError(`the ${view.service} sign-in did not give a code to enter`);
   const cancel = () => api(paths, "DELETE", keyPath(view.id, key, started.id));
   const undo = onInterrupt(cancel);
@@ -89,7 +135,7 @@ async function deviceAtTerminal(paths: Paths, io: SigninIo, view: SigninSourceVi
     for (const line of view.about) io.say(line);
     io.say(`Open ${inline(started.url)} on any device, sign in, and enter the code ${inline(started.code)}.`);
     for (const deadline = Date.now() + (options.waitMs ?? DEVICE_WAIT_MS); ;) {
-      const state = await api<SourceSigninStateView>(paths, "GET", keyPath(view.id, key));
+      const state = await answer(signinState, paths, "GET", keyPath(view.id, key));
       if (state.id !== started.id) throw new HouseholdError(state.id === null ? "the sign-in ended before it finished; no key was saved" : `another sign-in of key '${key}' started meanwhile; this one ended`);
       if (state.status === "done") break;
       if (state.status === "failed") throw new HouseholdError(state.error ?? `the ${view.service} sign-in did not finish; no key was saved`);
@@ -108,7 +154,7 @@ async function deviceAtTerminal(paths: Paths, io: SigninIo, view: SigninSourceVi
 /** `--link`: starts key `key`'s sign-in and prints its link, without waiting (the daemon keeps it 10 minutes). */
 async function codeLink(paths: Paths, io: SigninIo, view: SigninSourceView, key: string): Promise<void> {
   io.say(`Starting the ${view.service} sign-in (the first one downloads the sign-in VM's image: minutes)…`);
-  const started = await api<SourceSigninView>(paths, "POST", signinPath(view.id), { key });
+  const started = await answer(startedSignin, paths, "POST", signinPath(view.id), { key });
   io.say(`Open this on any device and sign in to the ${view.service} account the bots should use (it works once, for 10 minutes):`);
   io.say(inline(started.url));
   io.say(`Then: house key signin ${view.id} ${key} --code <the code ${view.service} shows>`);
@@ -125,7 +171,7 @@ async function codeAtTerminal(paths: Paths, io: SigninIo, view: SigninSourceView
     for (;;) {
       current = undefined;
       io.say(`  Starting the ${view.service} sign-in…`);
-      const started = await withProgress(io, paths, view.id, key, pollMs, api<SourceSigninView>(paths, "POST", signinPath(view.id), { key }));
+      const started = await withProgress(io, paths, view.id, key, pollMs, answer(startedSignin, paths, "POST", signinPath(view.id), { key }));
       current = started.id;
       io.say("  1. Open this on any device and sign in to the account your bots should use:");
       io.say(`     ${inline(started.url)}`);
@@ -135,7 +181,7 @@ async function codeAtTerminal(paths: Paths, io: SigninIo, view: SigninSourceView
         throw new HouseholdError("no code, so no sign-in: run it again when you have one");
       }
       try {
-        return said(io, view, key, await api<KeysView>(paths, "POST", `${signinPath(view.id)}/${enc(started.id)}/code`, { code }));
+        return said(io, view, key, await answer(keysWritten, paths, "POST", `${signinPath(view.id)}/${enc(started.id)}/code`, { code }));
       } catch (error) {
         io.say(`  ${inline((error as Error).message)}`);
         if ((await io.ask("  Try again with a new link? [Y/n] ")).toLowerCase().startsWith("n")) throw new HouseholdError("not signed in");
@@ -147,7 +193,7 @@ async function codeAtTerminal(paths: Paths, io: SigninIo, view: SigninSourceView
 }
 
 /** Whose key `key`'s sign-in is, from the keys after it was saved, and when to sign in again. */
-function said(io: SigninIo, view: SigninSourceView, key: string, { keys }: KeysView): void {
+function said(io: SigninIo, view: SigninSourceView, key: string, { keys }: z.infer<typeof keysWritten>): void {
   const signin = keys.find((each) => each.name === key)?.signin;
   const who = [signin?.email, signin?.orgName, signin?.subscriptionType].filter(Boolean).join(" · ");
   io.say(`✓ key '${key}' signed in${who ? `: ${inline(who)}` : ""}.`);
@@ -165,7 +211,7 @@ async function withProgress<T>(io: SigninIo, paths: Paths, source: string, key: 
   let said: string | undefined;
   let done = false;
   const look = async () => {
-    const state = await api<SourceSigninStateView>(paths, "GET", keyPath(source, key)).catch(() => undefined);
+    const state = await answer(signinState, paths, "GET", keyPath(source, key)).catch(() => undefined);
     const phase = state?.progress?.phase;
     if (done || !phase || phase === said || (phase === "booting" && !said)) return;
     said = phase;

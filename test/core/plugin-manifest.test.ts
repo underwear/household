@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { CORE_TAGS } from "../../src/core/tags";
-import { ManifestError, ownTablePrefix, type ManifestContext, PLUGIN_ID, RESERVED_PLUGIN_IDS, parseManifestText, pluginSection, satisfies, validateManifest, withinOneMinor } from "../../src/core/plugin-manifest";
+import { ManifestError, ownTablePrefix, type ManifestContext, PLUGIN_ID, RESERVED_PLUGIN_IDS, parseManifestText, pluginSection, satisfies, sectionWarning, validateManifest, withinOneMinor } from "../../src/core/plugin-manifest";
 
 const context = { version: "0.21.3", reservedIds: new Set(["memory", "scouts"]), bundled: false };
 
@@ -137,8 +137,12 @@ describe("a plugin's manifest", () => {
 });
 
 describe("a plugin's section in household.yaml", () => {
-  test("enabled and settings are read; anything else is the plugin's", () => {
+  test("enabled and settings are read; any other word is kept and unread, said as a warning by name, never a failure", () => {
     expect(pluginSection({ enabled: true, settings: { a: 1 }, other: "x" })).toEqual({ enabled: true, settings: { a: 1 } });
+    expect(pluginSection({ enabld: true })).toEqual({});
+    expect(sectionWarning({ enabld: true })).toBe("its section in household.yaml has 'enabld', which Household does not read: only enabled and settings");
+    expect(sectionWarning({ enabled: true, settings: {}, other: "x", "a b\u001b[2K": 1 })).toBe("its section in household.yaml has 'other', '(a key that is not a plain name)', which Household does not read: only enabled and settings");
+    for (const fine of [undefined, null, {}, { enabled: false, settings: { a: 1 } }, "on", ["enabled"]]) expect(sectionWarning(fine)).toBeUndefined();
     expect(pluginSection(undefined)).toEqual({});
     expect(() => pluginSection("on")).toThrow("must be a map");
     expect(() => pluginSection({ enabled: "yes" })).toThrow("true or false");

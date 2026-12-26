@@ -111,7 +111,7 @@ export function BotDetailPage({ house, pet, tab = "overview", agents, keys, capa
     ["Name", pet.name, true],
     ["Configured CPU", `${petResources(pet).cpus} vCPU${petResources(pet).cpus === 1 ? "" : "s"}`, false],
     ["Configured RAM", gib(petResources(pet).memoryMiB), false],
-    ["Harness", harnessLabel(pet.agent), false],
+    ["Harness", harnessLabel(agents, pet.agent), false],
     ["Model", pet.model, true],
     ["Reasoning effort", pet.reasoningEffort ?? "Default", !!pet.reasoningEffort],
     ...(pet.mode ? [["Permission mode", modeLabel(agents, pet.agent, pet.mode), false] as [string, string, boolean]] : []),

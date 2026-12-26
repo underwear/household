@@ -1,14 +1,17 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { SetupPage, setupFields, type SetupDraft } from "./components/setup";
-import { CHANNELS, KEY_METHODS, guidePieces } from "../src/core/onboarding";
+import { CHANNELS, guidePieces } from "../src/core/onboarding";
+import { setupCatalogOf } from "../src/app/agents";
 import { routeOf } from "./router";
 import type { KeyView } from "./api";
 
 const HOST = { cpus: 8, memoryMiB: 16384 };
+/** What /api/me gives: the catalog of the built-in harnesses and sources. */
+const SETUP = setupCatalogOf();
 const claude = { name: "claude", provider: "anthropic", kind: "subscription" } as KeyView;
 const page = (props: Partial<Parameters<typeof SetupPage>[0]>) =>
-  renderToStaticMarkup(<SetupPage houses={[]} keys={[]} agents={[{ name: "claude-code-tmux" }, { name: "codex-app-server" }]} host={HOST} refresh={async () => {}} {...props} />);
+  renderToStaticMarkup(<SetupPage houses={[]} keys={[]} agents={[{ name: "claude-code-tmux" }, { name: "codex-app-server" }]} setup={SETUP} host={HOST} refresh={async () => {}} {...props} />);
 const current = (html: string) => /<li class="setup-step current" aria-current="step">.*?<span class="setup-name">([^<]+)</.exec(html)?.[1];
 const steps = (html: string) => [...html.matchAll(/<li class="setup-step (\w+)"/g)].map((match) => match[1]);
 
@@ -48,9 +51,10 @@ test("the model: saved keys apart from adding a new one; each way to sign in has
   expect(known).toContain('<span class="mono">claude</span>');
   expect(known).toContain('<legend class="field-label">Add a new key</legend>');
   expect(known.indexOf("Saved keys")).toBeLessThan(known.indexOf("Add a new key"));
-  for (const method of KEY_METHODS) expect(method.steps.length).toBeGreaterThan(1);
-  expect(KEY_METHODS.filter((method) => method.provider === "openai").map((method) => method.input.kind)).toEqual(["device", "paste"]);
-  expect(KEY_METHODS.filter((method) => method.provider === "anthropic").map((method) => method.input.kind)).toEqual(["claude-signin", "paste", "paste"]);
+  // The providers and their ways are what the catalog holds: none of the setup's own.
+  const bare = page({ setup: { providers: [{ id: "p", label: "Provider P", description: "Runs on P keys.", harness: "h", harnessLabel: "Harness H" }], methods: [] } });
+  expect(bare).toContain(">Provider P<");
+  expect(bare).not.toContain(">Claude<");
 });
 
 test("channels: a Telegram group with topics recommended, the bot's own threads marked beta, plain DM and Slack too", () => {
