@@ -1104,12 +1104,12 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // Bound to the workspace as the owner saw it (its revision when the form opened): checked in its turn, and again
       // under the config's lock in the edit that writes the marker.
       const still = { beforeWrite: sources.stillGuard(houseName!, from.revision) };
-      return sources.exclusive(houseName!, async (locked) => {
+      // The turn ends with the marker saved (the reload is waited for after it, holding nothing of the workspace's).
+      const saved = await sources.exclusive(houseName!, async (locked): Promise<{ added: Household; made?: { account: string; label: string } } | Response> => {
         locked.expect(from.revision);
         if (from.account !== undefined) {
           const { hosts } = locked.check(from.source, from.account);
-          const added = await config.addSecret(houseName!, name, { ...fields, hosts: fields.hosts?.length ? fields.hosts : [...hosts] }, { from: { source: from.source, account: from.account }, variableProblem, edit: still });
-          return secretsWritten(added, houseName!, `${houseName}/${name} added from credential source ${from.source}`, 201);
+          return { added: await config.addSecret(houseName!, name, { ...fields, hosts: fields.hosts?.length ? fields.hosts : [...hosts] }, { from: { source: from.source, account: from.account }, variableProblem, edit: still }) };
         }
         // A new account by the source's form, and the secret from it, as one: the secret checked whole first, as it would
         // be saved (its name free, its variable, header and hosts), so a secret that can't be saved never changes an
@@ -1119,16 +1119,19 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
         await config.addSecret(houseName!, name, secret, { from: { source: from.source, account: "unsaved" }, dryRun: true, variableProblem });
         const made = await locked.connect(from.source, { flow: "form", fields: from.fields });
         try {
-          const added = await config.addSecret(houseName!, name, secret, { from: { source: from.source, account: made.account }, variableProblem, edit: still });
-          return await secretsWritten(added, houseName!, `${houseName}/${name} added from credential source ${from.source}, account ${made.account}`, 201, { account: made });
+          // Only the config's write (M11): a failure to apply it after is the saved secret's, said as any write's.
+          return { added: await config.addSecret(houseName!, name, secret, { from: { source: from.source, account: made.account }, variableProblem, edit: still }), made };
         } catch (error) {
           // The account is in (added, or an installation's replaced): said first, with how to add only the secret, and
-          // the account as data, so the admin retries from it (no second mint).
+          // the account as data, so the admin retries from it (no second mint). Its name taken meanwhile: another one.
           const why = error instanceof Error ? error.message : "it could not be saved";
-          const command = [`house secret add ${houseName} ${name} --from ${from.source} --account ${made.account}`, `--env ${fields.env ?? "VAR"}`, ...(fields.hosts?.length ? [`--hosts ${fields.hosts.join(",")}`] : []), ...(fields.header ? [`--header ${fields.header}`] : [])].join(" ");
+          const taken = /already exists/.test(why);
+          const command = [`house secret add ${houseName} ${taken ? "<another name>" : name} --from ${from.source} --account ${made.account}`, `--env ${fields.env ?? "VAR"}`, ...(fields.hosts?.length ? [`--hosts ${fields.hosts.join(",")}`] : []), ...(fields.header ? [`--header ${fields.header}`] : [])].join(" ");
           return json({ error: `${label} account ${made.account} (${made.label}) was added or changed, but secret ${name} was not saved: ${why}. Add only the secret now, from that account: ${command} (or Secrets → Add from ${label}, choosing it)`, account: made }, 409);
         }
       });
+      if (saved instanceof Response) return saved;
+      return secretsWritten(saved.added, houseName!, `${houseName}/${name} added from credential source ${from.source}${saved.made ? `, account ${saved.made.account}` : ""}`, 201, saved.made ? { account: saved.made } : {});
     }],
     // The accounts of sources in workspace names that are not in household.yaml (a workspace deleted keeping them, or
     // removed by hand): kept, as no config read deletes anything; each name with its consent, which its pruning (on the

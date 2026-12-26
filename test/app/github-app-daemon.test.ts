@@ -385,10 +385,20 @@ test("the daemon: a secret that can't be saved never changes the installation it
     const answer = (await adding)!;
     // Said first, with the account as data and a command that has everything the secret asked for.
     expect(answer.status).toBe(409);
-    expect(answer.body).toEqual({ error: expect.stringContaining(`GitHub App account ${INSTALLATION} (acme (installation ${INSTALLATION})) was added or changed, but secret late was not saved: secret 'late' already exists. Add only the secret now, from that account: house secret add ${FIXTURE.house} late --from github-app --account ${INSTALLATION} --env LATE_TOKEN`), account: { account: INSTALLATION, label: `acme (installation ${INSTALLATION})` } });
+    expect(answer.body).toEqual({ error: expect.stringContaining(`GitHub App account ${INSTALLATION} (acme (installation ${INSTALLATION})) was added or changed, but secret late was not saved: secret 'late' already exists. Add only the secret now, from that account: house secret add ${FIXTURE.house} <another name> --from github-app --account ${INSTALLATION} --env LATE_TOKEN`), account: { account: INSTALLATION, label: `acme (installation ${INSTALLATION})` } });
     // The retry the admin makes from it (another name): the secret alone, no new mint.
     const mintsNow = github.mints().length;
     expect((await f.api("POST", `${at}/secrets`, { name: "late2", env: "LATE_TOKEN", from: { source: "github-app", revision, account: INSTALLATION } }))!.status).toBe(201);
     expect(github.mints().length).toBe(mintsNow);
+    // M11: saved, then its apply refused: the saved secret's failure to apply, never "not saved" (nor a retry asked).
+    const gateway = f.gateway as unknown as { reconcile: (...args: unknown[]) => Promise<unknown> };
+    const reconcile = gateway.reconcile.bind(f.gateway);
+    gateway.reconcile = async () => { throw new Error("the gateway is not reachable"); };
+    try {
+      const unapplied = (await f.api("POST", `${at}/secrets`, { name: "late3", env: "LATE3_TOKEN", from: { source: "github-app", revision, fields: { ...form, repositories: "web, api" } } }))!;
+      expect([unapplied.status, JSON.stringify(unapplied.body)]).toEqual([500, expect.stringContaining("saved in household.yaml, but the daemon could not apply it")]);
+      expect(JSON.stringify(unapplied.body)).not.toContain("was not saved");
+    } finally { gateway.reconcile = reconcile; }
+    expect(((await f.api("GET", `${at}/secrets`))!.body as SecretView[]).map((each) => each.name)).toContain("late3");
   } finally { await daemon.stop(); }
 }, 60_000);

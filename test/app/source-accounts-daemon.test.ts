@@ -148,3 +148,31 @@ test("the API: a secret saved long ago on a variable a harness sets can still be
     expect([moved.status, JSON.stringify(moved.body)]).toEqual([400, expect.stringContaining("which harness")]);
   } finally { await daemon.stop(); }
 }, 60_000);
+
+test("G1 v4.1: a workspace deleted and made again under its name since the config was applied: its new secrets are never merged into what its earlier namesake's bots still run with; a full reload places them", async () => {
+  const f = await householdFixture();
+  const daemon = await f.start({ plugins: { bundled: [] } });
+  const gateway = f.gateway as unknown as { reconcile: (specs: unknown, keys: { pets: { house: string; credentials: { secret: string }[] }[] }, access: unknown) => Promise<unknown> };
+  const reconcile = gateway.reconcile.bind(f.gateway);
+  const seen: string[][] = [];
+  gateway.reconcile = async (specs, keys, access) => {
+    seen.push(keys.pets.filter((pet) => pet.house === FIXTURE.house).flatMap((pet) => pet.credentials.map((rule) => rule.secret)));
+    return reconcile(specs, keys, access);
+  };
+  try {
+    // As a deletion and a creation through Household leave its records (the config applied before them).
+    const { Database } = await import("bun:sqlite");
+    const db = new Database(f.paths.database);
+    db.run("INSERT INTO source_revisions (house, revision) VALUES (?, 'made-again') ON CONFLICT (house) DO UPDATE SET revision = 'made-again'", [FIXTURE.house]);
+    db.close();
+    const before = seen.length;
+    expect((await f.api("POST", `/api/houses/${FIXTURE.house}/secrets`, { name: "fresh", value: "ghp_fresh-0123456789", hosts: ["api.example.com"], env: "FRESH_TOKEN" }))!.status).toBe(201);
+    await waitFor(() => seen.length >= before + 2, 10_000);
+    // The secrets' apply gave the earlier bots none of it; the full reload it queued then placed it.
+    expect(seen[before]).not.toContain("secret.work.fresh");
+    expect(seen.slice(before + 1).some((rules) => rules.includes("secret.work.fresh"))).toBe(true);
+  } finally {
+    gateway.reconcile = reconcile;
+    await daemon.stop();
+  }
+}, 60_000);

@@ -20,6 +20,7 @@ import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } fro
 import { join } from "node:path";
 import { knownAgents, reservedEnvOf, setupCatalogOf } from "../../src/app/agents";
 import { SourceSignins, type SourceFlow } from "../../src/app/source-signins";
+import { SourceAccounts } from "../../src/app/source-accounts";
 import type { CodeSignin, DeviceSignin } from "../../src/core/credential-source";
 import { createPlaceholderJwt } from "../../src/agent-adapters/codex-app-server/auth";
 import { channelChecks, fieldRefusal } from "../../src/app/channel-fields";
@@ -1697,6 +1698,37 @@ test("setup: a pasted key is saved with the rest; a write that fails takes back 
   expect(made.status).toBe(201);
   expect((await made.json() as WriteView).house).toMatchObject({ channels: [], pets: [{ name: "assistant", key: "anthropic", agent: "claude-code-tmux" }] });
   expect((await store.load()).keys.map((key) => key.name)).toEqual(["claude", "anthropic"]);
+});
+
+test("setup (G2 v4.1): refused for a name with orphaned credential source accounts; a failure takes back only the workspace it made, never one made again under its name meanwhile", async () => {
+  const sources = new SourceAccounts({ sources: () => [], mark: () => {}, unmark: () => {}, trouble: () => {}, redact: (text) => text, log: () => {} });
+  const { call, signIn, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf(), undefined, () => ({ sources }));
+  await signIn();
+  const houses = async () => (await store.load()).houses.map((house) => house.name);
+  // A workspace "lab" deleted keeping its accounts: setup can't make it again.
+  const records = (sources as unknown as { store: { track(owner: string, source: string, house: string, at: number): void; untrack(owner: string, source: string, house: string): void } }).store;
+  records.track("github-app", "github-app", "lab", 1);
+  const refused = await call("POST", "/api/onboarding/setup", setupOf(null));
+  expect([refused.status, ((await refused.json()) as { error: string }).error]).toEqual([400, expect.stringContaining("a workspace named lab was deleted keeping its accounts of github-app: prune them first")]);
+  expect(await houses()).toEqual(["work"]);
+  records.untrack("github-app", "github-app", "lab");
+  // A later step fails after someone deleted the workspace setup made and made it again: the new one stays.
+  const addPet = store.addPet.bind(store);
+  store.addPet = async () => {
+    await store.deleteHouse("lab", { beforeWrite: sources.deleteGuard("lab", sources.revision("lab")) });
+    await store.createHouse("lab", { beforeWrite: sources.createGuard("lab").beforeWrite });
+    throw new HouseholdError("the config refused the bot");
+  };
+  const failing = await call("POST", "/api/onboarding/setup", setupOf(null));
+  store.addPet = addPet;
+  expect(failing.status).toBe(400);
+  expect(await houses()).toEqual(["work", "lab"]);
+  // A failure with nothing in between: the workspace it made is taken back.
+  await store.deleteHouse("lab");
+  store.addPet = async () => { throw new HouseholdError("the config refused the bot"); };
+  expect((await call("POST", "/api/onboarding/setup", setupOf(null))).status).toBe(400);
+  store.addPet = addPet;
+  expect(await houses()).toEqual(["work"]);
 });
 
 test("setup: a bot Household runs already is not listened to (its updates are the daemon's)", async () => {
