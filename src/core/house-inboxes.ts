@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { House } from "./household";
-import { houseFeatures } from "./house-features";
+import { inboxesSwitch } from "./house-features";
 import type { CredentialView } from "./credentials";
 import { HouseholdError } from "./errors";
 import { botReference } from "./names";
@@ -211,15 +211,15 @@ export const inboxHistoryQuery = z.strictObject({
 
 /**
  * Whether a message an inbox queued for `pet` (its ref `house-inbox:<inbox>:<event>:<pet>`) is still for it: the
- * workspace has inboxes on, and the inbox is there, running, with the pet subscribed and not quiet. One it left, paused
- * or removed is not to come; a message of another shape is not an inbox's to judge.
+ * workspace has inboxes on (core's own reader, `inboxesSwitch`), and the inbox is there, running, with the pet subscribed
+ * and not quiet. One it left, paused or removed is not to come; a message of another shape is not an inbox's to judge.
  */
 export function inboxStillFor(house: Pick<House, "inboxes" | "features">, pet: string, ref: string | undefined): boolean {
   // `<event>` may hold colons itself (a poller's own notices: `poller-status:<id>:failed`).
   const parts = ref?.split(":");
   if (!parts || parts.length < 4 || parts[0] !== "house-inbox" || parts.at(-1) !== pet) return true;
   const inbox = (house.inboxes ?? []).find(each => each.name === parts[1]);
-  return houseFeatures(house).inboxes && !!inbox?.enabled && inbox.pets.includes(pet) && !inbox.quiet?.includes(pet);
+  return inboxesSwitch(house) && !!inbox?.enabled && inbox.pets.includes(pet) && !inbox.quiet?.includes(pet);
 }
 
 /**

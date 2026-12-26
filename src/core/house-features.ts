@@ -21,6 +21,13 @@ export const DEFAULT_PREVIEW_SETTINGS: PreviewSettings = { bindAddress: "127.0.0
 const FEATURE_NAMES = Object.keys(HOUSE_FEATURES) as HouseFeature[];
 /** Whether `name` is a feature this build has (a registered one, never one an object has from its prototype). */
 export const isHouseFeature = (name: string): name is HouseFeature => Object.hasOwn(HOUSE_FEATURES, name);
+/**
+ * The workspace's `inboxes` switch as core reads it itself (p5-design.md §3.2, n3): its withdrawal of inbox events
+ * (`inboxStillFor`) is the owner's decision whether the plugin that polls inboxes is on or not. A fixed reader with its
+ * legacy default (off), never `HOUSE_FEATURES`, which loses the name once Inboxes is a plugin.
+ */
+export const inboxesSwitch = (house: { features?: FeatureSwitches }): boolean =>
+  (house.features && Object.hasOwn(house.features, "inboxes") ? house.features.inboxes : undefined) ?? false;
 /** The workspace's features this build has: each as its config sets it, else its registered default. */
 export const houseFeatures = (house: { features?: FeatureSwitches }): HouseFeatures =>
   Object.fromEntries(FEATURE_NAMES.map((name) => [name, (house.features && Object.hasOwn(house.features, name) ? house.features[name] : undefined) ?? HOUSE_FEATURES[name].default])) as HouseFeatures;
