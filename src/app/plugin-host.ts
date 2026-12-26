@@ -457,8 +457,8 @@ export interface LegacyGrant {
   ownerRequests?: readonly OwnerRequestKind[];
   /**
    * The workspace switch kept from before it was a plugin that gates its tools (`inboxes`): one of Household's own or of
-   * its `features`, with Household's own switches' rule (a workspace's bots only, D-71). None: its own switch, if it has
-   * one (`provides.switch`), gates them.
+   * its `features`, with Household's own switches' rule (a workspace's bots only, D-71). A plugin of the id then has no
+   * switch of its own (refused at add and at load). None: its own switch, if it has one (`provides.switch`), gates them.
    */
   toolSwitch?: string;
 }
@@ -471,6 +471,7 @@ export interface LegacyGrant {
 export function legacyContext(legacy: LegacyGrant | undefined, registry: boolean) {
   return {
     ...(legacy?.tables ? { legacyTables: legacy.tables } : {}), ...(legacy?.features ? { legacyFeatures: legacy.features } : {}), ...(legacy?.tag ? { legacyTag: legacy.tag } : {}), ...(legacy?.env ? { legacyEnv: legacy.env } : {}),
+    ...(legacy?.toolSwitch ? { legacyToolSwitch: legacy.toolSwitch } : {}),
     ...(registry && legacy?.grants ? { legacyGrants: legacy.grants } : {}), ...(registry && legacy?.origins ? { legacyOrigins: legacy.origins } : {}), ...(registry && legacy?.ownerRequests ? { legacyOwnerRequests: legacy.ownerRequests } : {}),
   };
 }

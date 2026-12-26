@@ -142,3 +142,44 @@ describe("a feature's name as a plugin's id (§3.2)", () => {
 });
 
 const QUIET_MODULE = "export const activate = () => undefined;\n";
+
+describe("a switch the registry keeps for a plugin's tools (§3.2)", () => {
+  const legacy: Record<string, LegacyGrant> = { feeds: { toolSwitch: "inboxes" } };
+  const ownSwitch = { provides: { switch: { label: "Feeds", description: "Reads feeds.", default: true } } };
+  const REFUSED = "its tools are turned on and off by the switch inboxes, which Household's registry keeps for it: it can't have a switch of its own (provides.switch)";
+  const QUIET = "export const activate = () => undefined;\n";
+
+  test("a plugin of the id with a switch of its own is refused at load: bundled, or a local --override of it; without one it loads", async () => {
+    const stateDir = tempDir();
+    const records = new MemoryRecords();
+    addLocal(stateDir, records, "feeds", QUIET, ownSwitch, true);
+    const { host } = setup({ stateDir, records, legacy, bundled: [bundled("feeds", { activate: () => undefined })] });
+    await start(host, on("feeds"));
+    expect(view(host, "feeds")).toMatchObject({ state: "failed", source: "local", reason: REFUSED });
+
+    const second = setup({ legacy, bundled: [bundled("feeds", { activate: () => undefined }, ownSwitch)] });
+    await start(second.host, on("feeds"));
+    expect(view(second.host, "feeds")).toMatchObject({ state: "failed", reason: `its manifest: ${REFUSED}` });
+
+    const third = setup({ legacy, bundled: [bundled("feeds", { activate: () => undefined })] });
+    await start(third.host, on("feeds"));
+    expect(view(third.host, "feeds").state).toBe("active");
+  });
+
+  test("refused at add as an --override; a local plugin of another id keeps its own switch", async () => {
+    const stateDir = tempDir();
+    const records = new MemoryRecords();
+    const { host } = setup({ stateDir, records, legacy, bundled: [bundled("feeds", { activate: () => undefined })] });
+    host.discover();
+    const installs = new PluginInstalls({ stateDir, host, records: records as never, guarded: async () => [] });
+    const source = (id: string, household: Record<string, unknown>) => {
+      const root = join(tempDir(), "src");
+      mkdirSync(root, { recursive: true });
+      writeFileSync(join(root, "package.json"), JSON.stringify(manifest(id, household)));
+      writeFileSync(join(root, "daemon.ts"), QUIET);
+      return root;
+    };
+    await expect(installs.preview(source("feeds", ownSwitch), true)).rejects.toThrow(REFUSED);
+    expect((await installs.preview(source("diary", ownSwitch))).manifest.id).toBe("diary");
+  });
+});

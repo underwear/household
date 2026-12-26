@@ -310,6 +310,8 @@ export interface ManifestContext {
   legacyOrigins?: readonly string[];
   /** The owner-request kinds this id may ask for (`LegacyGrant.ownerRequests`): its `household.ownerRequests` is a subset. */
   legacyOwnerRequests?: readonly OwnerRequestKind[];
+  /** The switch kept from before that gates this id's tools (`LegacyGrant.toolSwitch`): it then has no switch of its own. */
+  legacyToolSwitch?: string;
 }
 
 /** The start of every environment variable of `id`'s own (`household.hostEnv`): its id upper-cased, dashes as underscores, then two. */
@@ -485,6 +487,8 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
   if (foreignKind !== undefined) throw new ManifestError(`household.ownerRequests: ${foreignKind} is not a kind Household's registry gives this plugin`);
   const provides = own.provides ?? {};
   // An id that is a feature's name has that feature as its switch, kept from before: no second switch of the same name.
+  // Its tools are gated by the switch Household's registry keeps for it: a switch of its own would never be the one that counts.
+  if (context.legacyToolSwitch !== undefined && provides.switch) throw new ManifestError(`its tools are turned on and off by the switch ${context.legacyToolSwitch}, which Household's registry keeps for it: it can't have a switch of its own (provides.switch)`);
   if (context.featureNames?.has(id) && provides.switch) throw new ManifestError(`its switch is ${id}, the one Household's registry gives it: it has no switch of its own (provides.switch)`);
   const needs = (grant: PluginGrant, what: string) => {
     if (!grants.includes(grant)) throw new ManifestError(`it provides ${what} without the grant ${grant}`);

@@ -78,3 +78,10 @@ describe("a feature's name as a plugin's id (§3.2)", () => {
       .toBe("its switch is preview, the one Household's registry gives it: it has no switch of its own (provides.switch)");
   });
 });
+
+test("an id whose tools the registry gates by a kept switch has no switch of its own (§3.2)", () => {
+  const own = manifest({ provides: { switch: { label: "Tasks", description: "Schedules turns.", default: true } } });
+  expect(refusal(own, { ...context, legacyToolSwitch: "inboxes" })).toBe("its tools are turned on and off by the switch inboxes, which Household's registry keeps for it: it can't have a switch of its own (provides.switch)");
+  expect(validateManifest(manifest(), { ...context, legacyToolSwitch: "inboxes" }).id).toBe("tasks");
+  expect(validateManifest(own, context).provides.switch).toBeDefined();
+});
