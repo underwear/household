@@ -47,8 +47,13 @@ test("the daemon: a source's secret filled from its plugin, withdrawn when it is
     const first = file(GH)!;
     // Told what to keep: this workspace's secret, with its account; never the other workspace's.
     expect(service.refs).toEqual([{ target: "secret", house: FIXTURE.house, secret: "gh", account: "acct-1" }]);
-    // Filled only by a managed rule, only on the host the source names too (github.com is not its).
-    expect(rules().filter((rule) => rule.secret === GH)).toEqual([{ target: { host: "api.vault-fixture.com", port: 443 }, header: "authorization", prefix: "", secret: GH, strip: [], match: "household-secret-gh", managed: true }]);
+    // Filled only by a managed rule, only on the host the source names too; on github.com (not its) the rule names a file
+    // that is never written: the gateway refuses the placeholder there.
+    expect(rules().filter((rule) => rule.match === "household-secret-gh")).toEqual([
+      { target: { host: "api.vault-fixture.com", port: 443 }, header: "authorization", prefix: "", secret: GH, strip: [], match: "household-secret-gh", managed: true },
+      { target: { host: "github.com", port: 443 }, header: "authorization", prefix: "", secret: "unfilled.work.gh", strip: [], match: "household-secret-gh", managed: true },
+    ]);
+    expect(file("unfilled.work.gh")).toBeUndefined();
     // The other workspace's account: no file, a rule that refuses its placeholder, and doctor says why.
     expect(file("secret.work.stolen")).toBeUndefined();
     expect(rules().filter((rule) => rule.secret === "secret.work.stolen")).toHaveLength(1);

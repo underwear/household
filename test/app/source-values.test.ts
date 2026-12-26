@@ -68,7 +68,7 @@ function frame(options: { accounts?: Map<string, string[]> } = {}) {
   return { values, provider, directory, lines, marks, keeps, accounts, apply, file, tick: (ms: number) => { now += ms; } };
 }
 
-test("a source's secret: its staged value, never the marker; its rule managed, on the hosts both name; no file until a value comes, then at once", async () => {
+test("a source's secret: its staged value, never the marker; its rules managed, filled on the hosts both name and refused on its others; no file until a value comes, then at once", async () => {
   const config = await household([
     { house: "work", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com", "github.com"] },
     { house: "work", name: "npm", value: "npm_literal-personal-token", hosts: ["registry.npmjs.org"] },
@@ -82,12 +82,18 @@ test("a source's secret: its staged value, never the marker; its rule managed, o
   expect(credentials.secrets).toEqual({ "key.claude": KEY, "secret.work.npm": "npm_literal-personal-token" });
   const rules = credentials.pets.find(({ pet }) => pet === "sibling")!.credentials;
   expect(rules.filter((rule) => rule.secret === GH)).toEqual([{ target: { host: "api.vault-fixture.com", port: 443 }, header: "authorization", prefix: "", secret: GH, strip: [], match: "household-secret-gh", managed: true }]);
+  // On the secret's host its source gives no values for: a rule naming a file that is never written, said ended, so the
+  // gateway refuses its placeholder there (never the value, never the placeholder sent on).
+  expect(rules.filter((rule) => rule.match === "household-secret-gh" && rule.secret !== GH)).toEqual([{ target: { host: "github.com", port: 443 }, header: "authorization", prefix: "", secret: "unfilled.work.gh", strip: [], match: "household-secret-gh", managed: true }]);
+  expect(f.values.outlook("unfilled.work.gh")).toEqual({ ended: true });
   expect(rules.find((rule) => rule.secret === "secret.work.npm")).toEqual({ target: { host: "registry.npmjs.org", port: 443 }, header: "authorization", prefix: "", secret: "secret.work.npm", strip: [], match: "household-secret-npm" });
   expect(f.file(GH)).toBeUndefined();
   expect(f.values.warnings()).toEqual(["secret work/gh: Vault gives values only for api.vault-fixture.com, uploads.vault-fixture.com: it is not filled in on github.com"]);
   // A value comes: its file at once, redacted from then on (its own slot, its expiry).
   f.keeps[0]!.out.publish(REF, "vault-token-one-0123456789", 2_000_000);
   expect(f.file(GH)).toBe("vault-token-one-0123456789");
+  expect(f.file("unfilled.work.gh")).toBeUndefined();
+  expect(f.values.outlook("unfilled.work.gh")).toEqual({ ended: true });
   expect(f.marks).toEqual([{ plugin: "vault", slot: "source/vault/work/gh", value: "vault-token-one-0123456789", expiresAt: 2_000_000 }]);
   // The marker is in no file, ever.
   for (const name of readdirSync(f.directory)) expect(readFileSync(join(f.directory, name), "utf8")).not.toContain("household-source:");

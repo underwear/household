@@ -422,7 +422,8 @@ export interface PluginConnectors {
  * A credential source as `describe` gives it (grant `credential-source`): static, known without activation. A workspace
  * secret whose value is `household-source:<id>:<account>` takes its value from it (a token it mints, say) instead of a
  * stored string; the gateway puts that value in where the secret's placeholder stands, only on the hosts both the secret
- * and the manifest (`provides.credentialSources[].hosts`) name. The value never reaches a VM.
+ * and the manifest (`provides.credentialSources[].hosts`) name, and refuses the placeholder on the secret's others. The
+ * value never reaches a VM.
  */
 export interface DescribedCredentialSource {
   /** In `provides.credentialSources`. */

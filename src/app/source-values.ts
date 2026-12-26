@@ -5,14 +5,15 @@ import type { CredentialSourceContribution, SourceOut, SourceRef } from "../core
 import { refKey, sourceMarker, sourceRefOf, sourceValueProblem } from "../core/secret-sources";
 import { formatHosts, isSourceManaged, secretHost, type Secret } from "../core/secrets";
 import { removeSecret, writeSecrets } from "../infra/secrets";
-import { ownSecret, type PetKeys } from "./gateway";
+import { isUnfilledSecret, ownSecret, type PetKeys } from "./gateway";
 
 /*
  * The values of workspace secrets a plugin's credential source keeps (p4-design.md §5.2), as the gateway fills them in:
  * the `SubscriptionKeys` pattern for owner secrets.
  * - Prepare (each reload): each secret whose value is a source's marker is resolved in its own workspace (the account
- *   must be one the source lists there; its hosts are those the source may fill too); each source that is on is told
- *   what to keep, with a new generation and that generation's `out`.
+ *   must be one the source lists there; its hosts are those the source may fill too, and on its others its placeholder
+ *   is refused); each source that is on is told what to keep, with a new generation and that generation's `out`, which
+ *   is superseded from the next prepare on.
  * - Publications are staged (the latest per ref, redacted from then on); the apply takes the staged value of a secret,
  *   never its marker, and a file is absent until a value comes. One between reloads writes its own file at once.
  * - Commit takes what is staged as of the commit (N4), so a value published meanwhile is never overwritten by an older one.
@@ -74,7 +75,7 @@ interface Resolved {
   label?: string;
   /** Its ref's key, when its source is on and the account is one of the workspace's. */
   key?: string;
-  /** The hosts its value goes to: the secret's that its source names too. */
+  /** The hosts its value goes to: the secret's that its source names too (on its others, its placeholder is refused). */
   hosts: readonly Endpoint[];
 }
 
@@ -351,6 +352,8 @@ export class SourceValues {
    * over, a value comes, or `signal` aborts.
    */
   outlook(file: string, signal?: AbortSignal): { ended: true } | { renewal?: Promise<void>; none?: true } {
+    // A host of the secret's its source gives no values for: refused there, whatever the source has.
+    if (isUnfilledSecret(file)) return { ended: true };
     const entry = this.live.get(file);
     if (!entry) return {};
     if (entry.key === undefined || entry.plugin === undefined || this.withdrawn.has(entry.plugin)) return { ended: true };

@@ -158,11 +158,13 @@ source and the account (`household-source:<source>:<account>`) rather than holdi
 it stays as for any secret: bots hold only its placeholder, and Household fills in the value on the way out.
 
 What stays Household's is where the value goes. It is filled in only on the hosts both the secret and the plugin name,
-only in the `Authorization` or `X-API-Key` header, and only for an account the plugin has in that same workspace: a
-secret naming another workspace's account gets nothing, and `house doctor` says so. The value never enters a VM, never
-appears in the log, and is never stored in Household's records. While a new one is on its way, a request waits a few
-seconds for it, then is told to try again shortly. When you turn the plugin off, or it stops working, its values are
-withdrawn at once: requests that carry such a placeholder are refused until it is on again.
+only in the `Authorization` or `X-API-Key` header, and only for an account the plugin has in that same workspace. On a
+host the secret names but the plugin doesn't, a request that carries the placeholder is refused rather than sent on
+without the value; a secret naming another workspace's account gets nothing either. `house doctor` says which. The
+value never enters a VM, never appears in the log, and is never stored in Household's records. While a new one is on
+its way, a request waits a few seconds for it, then is told to try again shortly. When you turn the plugin off, or it
+stops working, its values are withdrawn at once: requests that carry such a placeholder are refused until it is on
+again.
 
 A secret you saved with a literal value, such as a personal access token, has nothing to do with any of this: it works
 exactly as before, whether a credential source plugin is on, off, not working or removed.

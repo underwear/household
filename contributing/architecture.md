@@ -972,15 +972,17 @@ through its `run`):
 
 - **Prepare** (every placement, `applyPlacement`): each source's secret is resolved in its own workspace: its account
   must be one the source's `accounts` lists for that workspace (another workspace's is never served, and doctor says
-  so: `StatusReport.sourceSecrets`), and its hosts are those its manifest names too (the rest said). Each source that is
-  on is told what to keep with a new generation and that generation's `out`.
+  so: `StatusReport.sourceSecrets`), and it is filled on the hosts its manifest names too (the rest refused, and said).
+  Each source that is on is told what to keep with a new generation and that generation's `out`.
 - **Publications** are checked against the `out` (a later commit supersedes it; its plugin's run ended; a ref it was not
   handed: ignored, said once), the value checked (`sourceValueProblem`: a token a header can carry), marked for
   redaction in the plugin's own slot with its expiry, and staged: the latest per ref. A value with an expiry goes when
   it runs out. One between reloads writes its own file at once (synchronously, so no apply interleaves).
 - **The apply** (`petKeys`, given the stage) takes the staged value, never the marker; with none, the file is absent and
-  the rule is built all the same, `managed`, on the hosts both name (a secret its source can't fill now gets one on all
-  its hosts). The commit writes what is staged as of the commit (N4), after the gateway's files were written and pruned.
+  the rule is built all the same, `managed`, on every host of the secret's. On a host its source's manifest doesn't
+  name, the rule names a file that is never written (`unfilledSecret`, which `SourceValues.outlook` says is ended), so
+  the gateway refuses the placeholder there (403), as for a secret its source can't fill now (its real file, never
+  written). The commit writes what is staged as of the commit (N4), after the gateway's files were written and pruned.
 - **The gateway** (`infra/mitm-server.ts`): an owned rule with `managed` whose file is missing, where the request
   carries its placeholder, asks `tokenComing` (the daemon routes `secret.*` files to `SourceValues.outlook`): held while
   a renewal is under way (`HOLD_MS`), then 503 `SOURCE_VALUE_UNAVAILABLE` with `retry-after: 10`; its source not available
