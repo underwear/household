@@ -34,6 +34,11 @@ export interface PromptContext {
    */
   features: PromptFeatures;
   /**
+   * The switches core keeps reading whose plugin is not on now (`KEPT_SWITCHES`): nothing is said of them, not even that
+   * they are off ("your human can turn them on" would not bring them back), as of any plugin off.
+   */
+  unavailable?: readonly KeptSwitch[];
+  /**
    * A pet's scheduled restarts. Their time zone is not named here: each message's household-clock says it, so a new
    * zone reaches the pet without changing its instructions (which would restart it).
    */
@@ -308,8 +313,8 @@ const SECTIONS: readonly Section[] = [
   {
     title: "Off in this workspace",
     for: ALL,
-    when: ({ role, features }) => offFeatures(role.kind, features).length > 0,
-    text: ({ role, features }) => `- ${offFeatures(role.kind, features).map(key => FEATURE_LABELS[key]).join(", ")}: your human can turn them on in Workspace Settings. Their skills remain for reference.`,
+    when: ({ role, features, unavailable }) => offFeatures(role.kind, features, unavailable).length > 0,
+    text: ({ role, features, unavailable }) => `- ${offFeatures(role.kind, features, unavailable).map(key => FEATURE_LABELS[key]).join(", ")}: your human can turn them on in Workspace Settings. Their skills remain for reference.`,
   },
   {
     title: "Your instructions",
@@ -328,7 +333,7 @@ const DOCKER = "- Docker Engine and Docker Compose are preinstalled and running:
 const FEATURE_LABELS: Readonly<Record<keyof PromptFeatures, string>> = { ...Object.fromEntries(Object.entries(HOUSE_FEATURES).map(([name, feature]) => [name, feature.label])), ...Object.fromEntries(Object.entries(KEPT_SWITCHES).map(([name, feature]) => [name, feature.label])) } as Record<keyof PromptFeatures, string>;
 
 /** The features a role could use that are off in its house. */
-const offFeatures = (kind: Kind, features: PromptFeatures) => ROLE_FEATURES[kind].filter(key => !features[key]);
+const offFeatures = (kind: Kind, features: PromptFeatures, unavailable: readonly KeptSwitch[] = []) => ROLE_FEATURES[kind].filter(key => !features[key] && !(unavailable as readonly string[]).includes(key));
 
 /** Whether a section is in this agent's prompt. */
 function included(section: Section, context: PromptContext): boolean {

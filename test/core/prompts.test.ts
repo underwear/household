@@ -133,3 +133,9 @@ test("what a household-task block means is core's line (p5-design.md §3.4, m7):
   expect(count(systemPrompt({ role: { kind: "sideworker", name: "w", parent: "p", house: "h", cwd: "/x", branch: "b" }, features }))).toBe(0);
   expect(count(systemPrompt({ role: { kind: "scout", name: "s", parent: "p", house: "h", instructions: "" }, features }))).toBe(0);
 });
+
+test("a switch core keeps reading whose plugin is not on (unavailable): never named as off, the others as ever", () => {
+  expect(systemPrompt({ role: pet, features: none, unavailable: ["preview"] })).toContain("Off in this workspace\n- Scouts, Sideworkers, Inboxes: your human can turn them on in Workspace Settings.");
+  expect(systemPrompt({ role: worker, features: { ...all, preview: false }, unavailable: ["preview"] })).not.toContain("Off in this workspace");
+  expect(systemPrompt({ role: worker, features: { ...all, preview: false } })).toContain("Off in this workspace\n- HTTP previews:");
+});

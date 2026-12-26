@@ -63,3 +63,21 @@ test("each pet is placed with the system prompt of its role", () => {
   expect(withWorker!.instructions).toContain("\n\nNotes\n- Notes.\n\n");
   expect(withScout!.instructions).toBe(placedScout!.instructions);
 });
+
+test("with the HTTP previews plugin not on, its agents are told nothing of previews, not even that they are off; on, as before", () => {
+  const worker = { ...pet, name: "pet-w1", sideworker: { parent: "pet", cwd: "/home/agent/work" } } as never;
+  const household: Household = { daemon: {}, keys, houses: [{ name: "work", network: { kind: "allowlist", allow: [] }, features: { preview: false }, pets: [pet, worker], people: { owners: [] }, channels: [] }] };
+  // Its plugin on, its switch off: "Off in this workspace" names it, for the bot and its sideworker, as before.
+  const on = placePets(agents, household, undefined, Object.assign(() => [], { unavailable: () => [] })).placed;
+  expect(on[0]!.instructions).toContain("Off in this workspace\n- Scouts, HTTP previews, Inboxes: your human can turn them on");
+  expect(on[1]!.instructions).toContain("Off in this workspace\n- HTTP previews: your human can turn them on");
+  // Its plugin off (or not working): nothing of it, the others named as ever; a sideworker, with nothing else off, no such line.
+  const off = placePets(agents, household, undefined, Object.assign(() => [], { unavailable: () => ["preview" as const] })).placed;
+  expect(off[0]!.instructions).toContain("Off in this workspace\n- Scouts, Inboxes: your human can turn them on");
+  expect(off[0]!.instructions).not.toContain("HTTP previews");
+  expect(off[1]!.instructions).not.toContain("Off in this workspace");
+  expect(off[1]!.instructions).not.toContain("HTTP previews");
+  // Its switch on while its plugin is off: nothing either (no section, no tools, no "off").
+  const switchedOn = placePets(agents, { ...household, houses: [{ ...household.houses[0]!, features: { preview: true } }] }, undefined, Object.assign(() => [], { unavailable: () => ["preview" as const] })).placed;
+  expect(switchedOn.map((each) => each.instructions!.includes("HTTP previews"))).toEqual([false, false]);
+});

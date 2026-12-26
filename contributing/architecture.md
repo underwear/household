@@ -107,7 +107,9 @@ web (own package) ──► /api of the daemon; types from src/
   `PluginTool.for: "bot"` narrows a tool to a workspace's bots within what each profile allows, and
   `LegacyGrant.toolSwitch` gates a plugin's tools by a switch it keeps from before (Household's own rule: bots only);
   `LegacyGrant.promptSwitch` has its prompt section follow one (for every role the section is for, as core's sections
-  follow their features).
+  follow their features): `preview`'s, so a workspace with previews off gets no previews section while the tools stay
+  ungated (m1). "Off in this workspace" names a kept switch only while its plugin is on (`PromptSections.unavailable`,
+  `PromptContext.unavailable`): with the plugin off or not working, agents are told nothing of it, as of any plugin off.
   Owner requests (`ctx.ownerRequests`, registry grant `owner-requests`, p5-design.md §3.9): the kinds `preview` and
   `folder` are core's services whole (`Previews`, `VolumeRequests`); each member is `strict` (refused from disable step
   1) and `vouch`es a caller handle binding the agent, and the request carries a `Requester` (`app/owner-requests.ts`:

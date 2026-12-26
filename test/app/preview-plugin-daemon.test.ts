@@ -4,8 +4,9 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import type { PreviewView } from "../../src/app/previews";
 import type { FeatureView } from "../../src/app/web-views";
+import { readFileSync } from "node:fs";
 import { waitFor } from "../helpers";
-import { FIXTURE, householdFixture, type HouseholdFixture } from "./household-fixture";
+import { FAKE_HARNESS, FIXTURE, fakeHarness, householdFixture, type HouseholdFixture } from "./household-fixture";
 
 /*
  * P5.10 (p5-design.md §4.5, §9's owner-request rows): HTTP previews as Household ships them, the bundled plugin
@@ -142,3 +143,45 @@ test("a sideworker asks as before (no switch gates the tools); the switch off re
     await daemon.stop();
   }
 }, 30_000);
+
+/** The bot's instructions as its harness was last launched with them (the fake harness carries them in its environment). */
+const instructionsOf = (f: HouseholdFixture) => f.runtime.containers.get(`household.${FIXTURE.house}.${FIXTURE.bot}`)?.env?.HOUSEHOLD_INSTRUCTIONS ?? "";
+/** Each turn typed to the bot so far, taken and finished as its hooks would say: it is idle, so a relaunch may come. */
+async function finishTurns(f: HouseholdFixture): Promise<void> {
+  const vm = `household.${FIXTURE.house}.${FIXTURE.bot}`;
+  const secret = readFileSync(`${f.paths.gatewaySecretsDir}/household-agent-api`, "utf8");
+  const token = f.gateway.policy.tokens.find((entry) => entry.house === FIXTURE.house && entry.pet === FIXTURE.bot);
+  if (!token) return;
+  const headers = { "x-household-secret": secret, "x-household-house": FIXTURE.house, "x-household-pet": FIXTURE.bot, "x-household-placement": token.placement ?? "", "x-household-generation": token.sha256, "content-type": "application/json" };
+  for (const exec of f.runtime.execs.filter((each) => each.startsWith(`${vm}: fake-send `))) {
+    await fetch(`${f.gateway.policy.agentApi}/events`, { method: "POST", headers, body: JSON.stringify([{ kind: "prompt-accepted", text: exec.slice(`${vm}: fake-send `.length) }, { kind: "turn-finished", text: "" }]) });
+  }
+}
+
+test("with the plugin off, the bot is told nothing of previews (not that they are off); on again, \"Off in this workspace\" names them as before", async () => {
+  const f = await householdFixture();
+  f.agents.set(FAKE_HARNESS, { ...fakeHarness(), env: ({ model, instructions }) => ({ MODEL: model, HOUSEHOLD_INSTRUCTIONS: instructions }), isIdle: async (exec) => (await exec(["screen"])).output.includes("READY"), translate: (payload) => (Array.isArray(payload) ? payload : []) });
+  // The fixture has previews on: switched off here, so only "Off in this workspace" would name them.
+  await f.config.setHouseFeatures(FIXTURE.house, { features: { preview: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  f.runtime.output = () => "READY";
+  const daemon = await f.start();
+  const told = async (previews: boolean) => {
+    const deadline = Date.now() + 10_000;
+    while (instructionsOf(f).includes("HTTP previews") !== previews) {
+      if (Date.now() > deadline) throw new Error(`the bot's instructions did not ${previews ? "gain" : "lose"} HTTP previews`);
+      await finishTurns(f);
+      await Bun.sleep(100);
+    }
+  };
+  try {
+    // Its switch off, its plugin on: named among what is off, as before.
+    await told(true);
+    expect(instructionsOf(f)).toMatch(/Off in this workspace\n- [^\n]*HTTP previews[^\n]*: your human can turn them on/);
+    expect((await f.api("POST", "/api/plugins/preview/disable", {}))!.status).toBe(200);
+    await told(false);
+    expect((await f.api("POST", "/api/plugins/preview/enable", {}))!.status).toBe(200);
+    await told(true);
+  } finally {
+    await daemon.stop();
+  }
+}, 40_000);

@@ -119,7 +119,7 @@ import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, too
 import { cronTools } from "./cron-tools";
 import { sourceUseOf, type AgentAdapter } from "../core/agent";
 import { HarnessRegistry } from "./harness-registry";
-import { DEFAULT_AGENT, harnessLayouts, harnessVariableClashes, reservedVariableClashes, reservedVariableWarning, keptFence, keptSecrets, keptHarnessNames, keptNotice, knownAgents, variableClashWarning, knownCredentialSources, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type KeptPet, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
+import { DEFAULT_AGENT, harnessLayouts, harnessVariableClashes, reservedVariableClashes, reservedVariableWarning, keptFence, keptSecrets, keptHarnessNames, keptNotice, knownAgents, variableClashWarning, knownCredentialSources, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type KeptPet, type LastGood, type PlacedPet, type PromptSections, type SignedOutKey, type UnplacedPet } from "./agents";
 import { openChannels, unavailableWords } from "./channels";
 import { channelChecks, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
@@ -170,7 +170,7 @@ import { outboundOriginsText, pluginHostEnv, pluginOfFailure, pluginsDir } from 
 import type { PluginRecords } from "../infra/plugin-store";
 import type { PluginStorage } from "../infra/plugin-sql";
 import { savedGatewayPorts } from "../infra/gateway-ports";
-import { HOUSE_FEATURES, KEPT_SWITCHES } from "../core/house-features";
+import { HOUSE_FEATURES, KEPT_SWITCHES, type KeptSwitch } from "../core/house-features";
 
 export interface DaemonDeps {
   paths: Paths;
@@ -1491,6 +1491,11 @@ export async function startDaemon(deps: DaemonDeps) {
   pluginRedact = (text) => plugins.redactMarked(text);
   events.redactWith((text) => pluginRedact(text));
   // The workspace switches there are: Household's own, and those of the plugins on (`provides.switch`), at once.
+  // What the plugins on add to agents' instructions; and the switches core keeps reading whose plugin is not on now, of
+  // which agents are told nothing (not even "off": turning the switch on would not bring them back).
+  const promptSections: PromptSections = Object.assign((house: House) => plugins.promptSections(house), {
+    unavailable: () => (Object.keys(KEPT_SWITCHES) as KeptSwitch[]).filter((name) => !plugins.switches().some((feature) => feature.name === name)),
+  });
   // The switches core keeps reading while their plugin is off say so, naming it (`offOwner`).
   const features = new FeatureRegistry(() => plugins.switches(), (name) => plugins.offOwner("switch", name));
   // What the plugins on describe is known from now on (the config's parse, trust, audiences), and their messengers open
@@ -1883,7 +1888,7 @@ export async function startDaemon(deps: DaemonDeps) {
     const latest = { ...written, houses: written.houses.map(house => pausedReason(house, written) === undefined ? house : { ...house, secrets: applied(house) }) };
     const household = { ...appliedHousehold, houses: appliedHousehold.houses.map(house => ({ ...house, secrets: latest.houses.find(each => each.name === house.name)?.secrets ?? [] })) };
     // Each agent placed keeps what it runs on; only its secrets follow the config (none for one that left it).
-    const refreshed = placeEffective(agents, scouts.expanded(sideworkers.expanded(placeable(latest).household)), channelRegistry.kinds(), lastOf, (house) => plugins.promptSections(house)).placed;
+    const refreshed = placeEffective(agents, scouts.expanded(sideworkers.expanded(placeable(latest).household)), channelRegistry.kinds(), lastOf, promptSections).placed;
     // One kept as it is (its harness not working) is not in `refreshed`: it keeps those of its secrets its config still has as they were.
     const wanted = placed.map(pet => ({ ...pet, secrets: refreshed.find(p=>p.house===pet.house&&p.pet===pet.pet)?.secrets ?? (keptNow.some((each) => same(each, pet)) ? keptSecrets(pet, latest.houses.find((house) => house.name === pet.house)) : []) }));
     await applyPlacement(household, wanted);
@@ -2686,7 +2691,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // once (its mailbox kept, its queue with it), its VM stopped below and kept, its session never reset.
       // A workspace held runs none of its agents: each unavailable, needing its workspace.
       // Each agent's prompt with the sections of the plugins on, their switch on in its workspace (as reconciled above).
-      const effective = withHeldWorkspaces(placeEffective(agents, household, channelRegistry.kinds(), lastOf, (house) => plugins.promptSections(house)), holding);
+      const effective = withHeldWorkspaces(placeEffective(agents, household, channelRegistry.kinds(), lastOf, promptSections), holding);
       // Kept as they are, what they run on not working (§2.10): on their last committed placement, their delivery held
       // from this moment (what was being typed settles as ever), no lifecycle call (the launch gate asks the hold).
       // One its owner disabled meanwhile is disabled (stopped as any disabled bot is), not kept.
