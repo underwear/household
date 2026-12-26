@@ -7,6 +7,8 @@ import { bundledManifest, bundledPlugins, type BundledPlugin } from "../../src/a
 import { claudeSignin, SigninStore } from "../../src/agent-adapters/claude-code-tmux/credential-source";
 import type { HouseholdPlugin } from "../../src/plugin-api";
 import { waitFor } from "../helpers";
+import { decide } from "../../src/core/egress";
+import { credentialsOf } from "../../src/infra/gateway-policy";
 import { echoBundled } from "../plugins/fixture-harness";
 import { FIXTURE, householdFixture } from "./household-fixture";
 
@@ -100,6 +102,45 @@ test("the admin is told every installed harness's reserved prefixes, its plugin 
     await f.config.setPlugin("echo", { enabled: false });
     await f.reload();
     expect(((await f.api("GET", "/api/me"))!.body as { reservedEnv: string[] }).reservedEnv).toContain("ECHO_");
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
+
+test("a kept bot (its harness failed) loses the account connectors' host at once when its owner turns them off; turning them on waits for the harness to work again", async () => {
+  const f = await householdFixture();
+  await f.config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
+  await f.config.addPet(FIXTURE.house, "chair", { title: "Chair", agent: "claude-code-tmux", key: "sub", settings: { claudeAiConnectors: "true" } });
+  f.runtime.output = () => "READY";
+  const chair = { house: FIXTURE.house, pet: "chair" };
+  const proxy = { host: "mcp-proxy.anthropic.com", port: 443 };
+  /** What the gateway was last told of the chair: whether it may reach the connectors' host, and whether its key goes there. */
+  const published = () => {
+    const policy = f.gateway.policy;
+    return { reach: decide(policy.rules, chair, proxy).verdict === "allow", credential: credentialsOf(policy, chair).some((rule) => rule.target.host === proxy.host) };
+  };
+  const setConnectors = async (on: boolean) => { await f.config.updatePet(FIXTURE.house, "chair", { settings: { claudeAiConnectors: on ? "true" : "false" } }); await f.reload(); };
+  const daemon = await f.start();
+  try {
+    await waitFor(() => f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "chair"), 10_000);
+    expect(published()).toEqual({ reach: true, credential: true });
+    // Claude Code fails (five errors nothing handled): the chair is kept as it is, with what it had.
+    for (let at = 0; at < 5; at++) await daemon.strayError("claude-code", `r${at}`);
+    await f.reload();
+    expect(published()).toEqual({ reach: true, credential: true });
+    // Its owner turns the connectors off: withdrawn at once, though its harness doesn't work.
+    await setConnectors(false);
+    expect(published()).toEqual({ reach: false, credential: false });
+    // Turned on again meanwhile: nothing widens until its harness works again.
+    await setConnectors(true);
+    expect(published()).toEqual({ reach: false, credential: false });
+    await setConnectors(false);
+    // Claude Code works again: placed as the config says (off), then on once turned on.
+    expect((await f.api("POST", "/api/plugins/claude-code/enable", {}))!.status).toBe(200);
+    await waitFor(() => ((f.gateway.policy.tokens.some((entry) => entry.pet === "chair"))), 5000);
+    expect(published()).toEqual({ reach: false, credential: false });
+    await setConnectors(true);
+    expect(published()).toEqual({ reach: true, credential: true });
   } finally {
     await daemon.stop();
   }

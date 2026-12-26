@@ -436,7 +436,9 @@ and the hosts of its `wire` only they reach, Claude Code's `mcp-proxy.anthropic.
 the bundled one has them. The describe check holds describe to it (only that setting flags `needsAccountConnectors`;
 those hosts only in a source use's `connectorWire`), and core places by the manifest alone (`placedKeyUse`: a connector
 host joins a bot's wire, and so its network and credential rules, only when that setting is on and the bot is no scout;
-one found in an ordinary wire is stripped). The plugin host checks both (`core/harness-contract.ts`:
+one found in an ordinary wire is stripped). A kept placement (its harness failed, the bot placed as it last was) has them withdrawn at once
+when the bot's settings no longer turn them on (`withdrawnKeyUse`, from the same manifest facts, no driver asked); a
+widening waits for a working harness. The grant's words name those hosts apart, with the setting that turns them on. The plugin host checks both (`core/harness-contract.ts`:
 every wire target in the manifest; each key-env value a placeholder holding `household`, or a fixed literal under a name
 that reads as no key or token, short ASCII and shaped like no key, marker, token, address or host, at least one
 placeholder per kind and use, a source use's literal the same for every account; no key-env name that says where

@@ -117,7 +117,7 @@ import { serveWeb, type WebAssets } from "../infra/web-server";
 import { AgentModels } from "./agent-models";
 import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, toolFailureLog, type AgentRoutes, type ToolProvider } from "./agent-routes";
 import { cronTools } from "./cron-tools";
-import { sourceUseOf, type AgentAdapter } from "../core/agent";
+import { sourceUseOf, withdrawnKeyUse, type AgentAdapter } from "../core/agent";
 import { HarnessRegistry } from "./harness-registry";
 import { DEFAULT_AGENT, harnessLayouts, harnessVariableClashes, reservedVariableClashes, reservedVariableWarning, keptFence, keptSecrets, keptHarnessNames, keptNotice, knownAgents, variableClashWarning, knownCredentialSources, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type KeptPet, type LastGood, type PlacedPet, type SignedOutKey, type UnplacedPet } from "./agents";
 import { openChannels, unavailableWords } from "./channels";
@@ -1551,7 +1551,11 @@ export async function startDaemon(deps: DaemonDeps) {
       const last = placed.find((item) => same(item, each));
       if (!last) { if (pet?.enabled !== false) spared.push(each); continue; }
       const { enabled: _was, ...rest } = last;
-      out.push({ ...rest, ...(pet?.enabled === undefined ? {} : { enabled: pet.enabled }), secrets: keptSecrets(last, house) });
+      // A permission the owner withdrew applies at once, kept or not: the account connectors' hosts leave its key's wire
+      // (and so its allowlist and credentials) once its settings no longer turn them on; one not in the config now (gone,
+      // or a helper the config doesn't name) has them withdrawn too. A widening waits for its harness to work again.
+      const keyUse = withdrawnKeyUse(last.keyUse, last.agent, pet ? pet.settings : undefined, !!(pet ? pet.scout : last.scout));
+      out.push({ ...rest, keyUse, ...(pet?.enabled === undefined ? {} : { enabled: pet.enabled }), secrets: keptSecrets(last, house) });
     }
     return { placed: out, spared };
   };
