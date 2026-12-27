@@ -806,12 +806,31 @@ test("N3: a failure while a lease is open, from any path (a section of its own t
   lease().end();
   await r.host.finishing("signer");
   expect(r.seen.deactivated).toBe(1);
+  // The host's failure itself, reached directly with a lease open (no disable before it): the same wait.
+  const direct = rig();
+  await direct.start();
+  const held = await heldRenewal(direct);
+  const inner = direct.host as unknown as { entries: Map<string, unknown>; fail(entry: unknown, reason: string): void };
+  inner.fail(inner.entries.get("signer"), "a failure no disable came before");
+  expect(direct.state().state).toBe("failed");
+  expect(direct.ended).toEqual(["signer:failed"]);
+  expect(direct.seen.deactivated).toBe(0);
+  // Its renewal goes on: never aborted, its VM open.
+  await Bun.sleep(50);
+  expect([direct.vms[0]!.execs[0]!.aborted, direct.vms[0]!.closed]).toEqual([undefined, false]);
+  held.lease().end();
+  await direct.host.finishing("signer");
+  expect(direct.seen.deactivated).toBe(1);
   // No lease open: the failure's finish is over by the time it is waited for.
   const none = rig();
   await none.start();
   await tripBreaker(none);
   await none.host.finishing("signer");
   expect(none.seen.deactivated).toBe(1);
+  // Failed and over, then turned off: its values go then (told off), and it is off.
+  await none.host.reconcile(OFF);
+  expect(none.ended).toEqual(["signer:failed", "signer:off"]);
+  expect(none.state()).toMatchObject({ state: "disabled", enabled: false });
 });
 
 test("the plugins' key sources: one per source with sign-in VMs, known by its plugin, on while its run is, told what to keep through its code", async () => {
@@ -826,4 +845,22 @@ test("the plugins' key sources: one per source with sign-in VMs, known by its pl
   expect(source!.active?.()).toBe(false);
   await r.host.finishing("signer");
   expect(r.host.keySources().map((each) => each.active?.())).toEqual([false]);
+});
+
+test("N3: the owner tries a failed key source again while its lease is waited for: said as turning on once its previous run has finished, then on by the reload that finish asks for", async () => {
+  const r = rig();
+  await r.start();
+  const { lease } = await heldRenewal(r);
+  await tripBreaker(r);
+  r.host.retry("signer");
+  await r.host.reconcile(ON);
+  // Still its old run finishing: never two runs at once.
+  expect(r.state().state).toBe("disabling");
+  expect(r.seen.deactivated).toBe(0);
+  lease().end();
+  await r.host.finishing("signer");
+  expect(r.reloads()).toBe(1);
+  await r.host.reconcile(ON);
+  expect(r.state().state).toBe("active");
+  expect(r.seen.deactivated).toBe(1);
 });

@@ -388,8 +388,9 @@ interface Entry {
   /** Its disable's finish, running outside the reload queue (`disable`): it is `disabling` until it settles. */
   finishing?: Promise<void>;
   /**
-   * Failed, its run waiting for its open leases (a key source's failure, p6-design.md §2.10, N3), and turned off by its
-   * owner meanwhile: its values went at once; it is off once that finish is over (`turnedOffFailed`).
+   * Failed, its run waiting for its open leases (a key source's failure, p6-design.md §2.10, N3), and turned off (its
+   * values went at once) or tried again by its owner meanwhile: its failure is cleared once that finish is over
+   * (`turnedOffFailed`), and the reload the finish asks for takes up what is wanted.
    */
   offAfterFinish?: true;
   source: "bundled" | "local";
@@ -1411,7 +1412,9 @@ export class PluginHost {
     // A key source's failure never cuts a renewal under way (p6-design.md §2.10, N3): with a lease open, its run ends
     // here (step 1, its values held) and finishes once its open leases have ended, outside the reload queue (set as
     // `finishing` at once, so what follows leaves it to that finish).
-    if (!entry.finishing && entry.activation?.gen.alive && entry.activation.gen.leases.size > 0 && this.keySourcePlugin(entry)) void this.disable(entry, "failed", { atStepOne: true });
+    if (!entry.finishing && entry.activation?.gen.alive && entry.activation.gen.leases.size > 0 && this.keySourcePlugin(entry)) {
+      void this.disable(entry, "failed", { atStepOne: true }).catch((error: unknown) => { this.say("error", `plugin ${entry.label}: its failure could not be handled cleanly (${reasonOf(error)})`); });
+    }
     // What waits on its connector kinds learns it failed (before its executors are let go); its sources' values go.
     if (entry.activation?.gen.alive) { this.sourcesEnded(entry, "failed"); this.connectorsEnded(entry, "failed"); }
     // Its messages wait, held, until it is on again (a failure is never the owner's decision about them).
@@ -5226,6 +5229,9 @@ export class PluginHost {
     if (!entry) throw new HouseholdError(`no plugin ${id}: \`house plugin ls\` lists them`);
     const breaker = !!entry.breaker || !!this.deps.marker.stopped(id);
     this.deps.marker.clear(id);
+    // A failed key source whose run still waits for its leases (N3): its failure is cleared once that finish is over,
+    // and the reload it asks for then turns it on (said meanwhile as turning on once its previous run has finished).
+    if (entry.state === "failed" && entry.finishing) { entry.offAfterFinish = true; return breaker; }
     if (entry.state === "failed") {
       delete entry.breaker;
       delete entry.drainFailed;
