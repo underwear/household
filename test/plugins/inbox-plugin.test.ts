@@ -420,3 +420,48 @@ describe("an unreadable source as the owner sees it (P5.6 review M6)", () => {
     await expect(kit.inboxes.run("work", "notes")).rejects.toThrow("source (notes) is unavailable");
   });
 });
+
+describe("guards of the consumer's side (P5.6 review, Opus m1, m2)", () => {
+  test("a check whose work never settles is let go at the plugin's finish: the owner's edit goes on, and Check now is not stuck", async () => {
+    const kit = inboxHostKit({ houses: [house()], poll: source(() => []), timeouts: { inFlight: 100 } });
+    await kit.start();
+    void kit.ctx!.inbox!.check("work", "feed", () => new Promise<void>(() => {})).catch(() => {});
+    await Bun.sleep(5);
+    expect(kit.inboxes.list("work")[0]!.status.running).toBe(true);
+    await kit.set(false);
+    // Its run over: its check is core's to let go; the edit runs, nothing says it is still being checked.
+    const edited = await Promise.race([kit.inboxes.edit("work", "feed", async () => "edited"), Bun.sleep(2000).then(() => "stuck")]);
+    expect(edited).toBe("edited");
+    expect(kit.inboxes.list("work")[0]!.status.running).toBe(false);
+  });
+
+  test("a post or a delivery for an incarnation no longer live is refused by core itself, the check still registered", async () => {
+    const kit = inboxHostKit({ houses: [house()], poll: source(() => []) });
+    await kit.start();
+    const inbox = kit.ctx!.inbox!;
+    await inbox.check("work", "feed", async (check) => {
+      // Removed by the owner while it runs: its incarnation retired at once.
+      kit.inboxes.removed("work", "feed");
+      await expect(inbox.post("work", "feed", item("late"), { generation: check.generation })).rejects.toThrow("removed or made again");
+      expect(() => inbox.deliver("work", "feed", "alice", item("late"), undefined, { generation: check.generation })).toThrow("removed or made again");
+    }).catch(() => {});
+    expect(kit.posted).toEqual([]);
+    expect(kit.delivered).toEqual([]);
+  });
+
+  test("a delivery mode other than announce or silent is refused; save, as every acting member, refuses after the plugin's end", async () => {
+    const kit = inboxHostKit({ houses: [house()], poll: source(() => []) });
+    await kit.start();
+    await kit.tick();
+    const inbox = kit.ctx!.inbox!;
+    const generation = kit.store.inboxGeneration("work", "feed")!;
+    await inbox.check("work", "feed", async (check) => {
+      await expect(inbox.post("work", "feed", item("x"), { generation: check.generation, delivery: "loud" as never })).rejects.toThrow("announce or silent");
+      expect(() => inbox.deliver("work", "feed", "alice", item("x"), undefined, { generation: check.generation, delivery: "loud" as never })).toThrow("announce or silent");
+    });
+    const kept = kit.store.get("house.inboxes.v1.work/feed")!;
+    await kit.set(false);
+    expect(() => inbox.save("work", "feed", generation, kept)).toThrow("turned off");
+    expect(kit.posted).toEqual([]);
+  });
+});

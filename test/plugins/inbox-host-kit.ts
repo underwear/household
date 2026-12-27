@@ -55,6 +55,8 @@ export interface InboxHostOptions {
    * `inbox`, its generation beside it): what an older Household reads after a downgrade.
    */
   queue?: boolean;
+  /** The host's own times (a drain's wait, say), beside the kit's. */
+  timeouts?: { inFlight?: number; deactivate?: number };
   /** What each post into the channel waits for first (a slow messenger), if anything. */
   postGate?: () => Promise<void> | undefined;
   /** Its activation throws (a broken build): the plugin is failed. */
@@ -136,7 +138,7 @@ export function inboxHostKit(options: InboxHostOptions) {
       hold: (origin) => { held.add(origin); if (origin === "inbox") queueMicrotask(() => inboxes.consumerChanged()); },
       release: (origin) => { held.delete(origin); if (origin === "inbox") queueMicrotask(() => inboxes.consumerChanged()); },
     },
-    timeouts: { refreshWindow: 0 },
+    timeouts: { refreshWindow: 0, ...options.timeouts },
   });
   holder.host = host;
   hosts.push(host);
