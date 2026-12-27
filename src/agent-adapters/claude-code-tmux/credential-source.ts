@@ -266,6 +266,8 @@ export interface ClaudeRefreshOptions {
   ended?(name: string): void;
   /** Whether a renewal may start now (false once Household is stopping): `KeeperOptions.mayRenew`. */
   mayRenew?(): boolean;
+  /** How the reload that started it ended: `KeeperOptions.committed`. */
+  committed?: Promise<boolean>;
 }
 
 /** A renewal not started because Household is stopping (`mayRenew`): no failure, and nothing to schedule. */
@@ -276,7 +278,9 @@ class RenewalsClosed extends Error {}
  * per key at a time (`state`), a failed one tried again in 5 minutes whichever keeper looks, an ended one only
  * looked at hourly. A token is withdrawn when it runs out, and one this keeper published that ran out during a backoff
  * is renewed at once (`Keeper`). The first look never renews: it runs inside a network reload, and a renewal's VM needs
- * one of its own. Resolves once every key's token is published (or said to be none).
+ * one of its own; one already due starts once that reload has committed (`committed`, the contract's first-look rule),
+ * and none when it failed or was replaced (its successor looks again). Resolves once every key's token is published (or
+ * said to be none).
  */
 export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { store: SigninStore; state: SigninState; launch(): Promise<SigninVm>; now?: () => number }): Promise<{ stop(): void }> {
   const { store, state } = deps;
@@ -332,7 +336,10 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
       const lapsed = held.get(name) !== undefined && !usable(name, credentials);
       if (due && (first || (wait > 0 && !lapsed))) {
         await publish(name, usable(name, credentials));
-        later(Math.max(0, within(wait, credentials)), () => keep(name, org, false));
+        const again = () => later(Math.max(0, within(wait, credentials)), () => keep(name, org, false));
+        // The first look's renewal waits for the reload it runs in to commit; one that failed or was replaced starts none.
+        if (first && options.committed) void options.committed.then((committed) => { if (committed) again(); }, () => {});
+        else again();
         return;
       }
       if (due) options.renewing?.(name, true);

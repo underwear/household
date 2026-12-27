@@ -9,7 +9,7 @@ export type {
   PluginHousehold, PluginProcess, PluginProcessRun, PluginTurns, TurnEvent, TurnStatus, TurnTarget, TurnTask,
   DescribedHarness, HarnessDriver, HarnessKeyKind, HarnessSourceUse, HarnessWire,
   ConnectAccess, ConnectFlowKind, ConnectFlowSpec, ConnectHandlers, ConnectionView, ConnectorContribution, ConnectorOperationSpec, DescribedConnector, FormField, NewConnection, OperationCall, PluginConnectors,
-  CredentialSourceContribution, DescribedCredentialSource, SourceOut, SourceRef,
+  CredentialSourceContribution, DescribedCredentialSource, KeyRef, SecretRef, SourceOut, SourceRef,
 } from "../core/plugin";
 // A connector's approvals (p4-design.md §3.1, §3.7): what a write operation declares, and what its executor is given.
 export type { ApprovalBlob, ApprovalBlobInfo, ApprovalContext, ApprovalOperationDescriptor } from "../core/approval-records";

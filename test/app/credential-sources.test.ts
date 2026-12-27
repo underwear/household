@@ -5,13 +5,13 @@ import { join } from "node:path";
 import { knownCredentialSources, readiness, type PlacedPet } from "../../src/app/agents";
 import { configKeys, credentialRoot, forgetSignin, keepersOf, removeSigninFolders, signinFlows, signinInfo, startCredentialSources } from "../../src/app/credential-sources";
 import { keySecret } from "../../src/app/gateway";
-import { SubscriptionKeys } from "../../src/app/subscription-keys";
 import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
 import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
 import type { AgentAdapter, KeyUse } from "../../src/core/agent";
 import { namesSource, type CredentialSource, type CredentialKeys, type LiveCredentialSource } from "../../src/core/credential-source";
 import type { AgentKey } from "../../src/core/keys";
 import { fakeSourceUse, tempDir } from "../helpers";
+import { signinValues, stageSignins } from "./signin-values";
 
 /** The registered source whose sign-in `key` names, as the daemon and the backup tell it (`namesSource`). */
 const credentialSourceOf = (sources: readonly CredentialSource[], key: Pick<AgentKey, "provider" | "value">) => sources.find((source) => namesSource(source, key));
@@ -41,14 +41,14 @@ test("a key's source is the one whose marker its value is, of its provider; a cr
   expect(credentialSourceOf([claudeSignin], { provider: "openai", value: "codex-chatgpt:account-1" })).toBeUndefined();
 });
 
-test("started sources are found by what they declare: their keepers by harness, their sign-ins by source id, their folders beside the config", () => {
+test("started sources are found by what they declare: their keepers and sign-ins by source id, their folders beside the config", () => {
   const config = join(tempDir(), "config", "household.yaml");
   const roots: string[] = [];
   const started = startCredentialSources(knownCredentialSources(), config, () => ({ keys: noKeys })).map((each) => {
     roots.push(each.source.folder);
     return each;
   });
-  expect([...keepersOf(started).keys()]).toEqual([claudeSignin.harness, codexSubscription.harness]);
+  expect([...keepersOf(started).keys()]).toEqual([claudeSignin.id, codexSubscription.id]);
   // Each flow under its source, of the kind it declares without being started (`connect`).
   expect(signinFlows(started).map(({ source, mint }) => [source.id, mint.kind])).toEqual([[claudeSignin.id, "code"], [codexSubscription.id, "device"]]);
   for (const { source, mint } of signinFlows(started)) expect(mint.kind).toBe(source.connect!);
@@ -163,9 +163,9 @@ test("a sign-in key no registered source keeps fails closed: no token, no creden
   expect(credentialSourceOf([keptSource], keys[1]!)).toBeUndefined();
   expect(credentialSourceOf([keptSource], keys[2]!)).toBeUndefined();
   const started = startCredentialSources([keptSource], join(dir, "config", "household.yaml"), () => ({ keys: noKeys }));
-  const manager = new SubscriptionKeys(join(dir, "secrets"), () => {}, keepersOf(started));
+  const manager = signinValues(join(dir, "secrets"), keepersOf(started));
   const pets = [placed(kept, "kept"), placed(orphanRefuse, "orphan-r"), placed(orphanEmpty, "orphan-e")];
-  const staged = await manager.prepare(pets, keys);
+  const staged = await stageSignins(manager, pets, keys);
   // Only the registered source's key has a token.
   expect([...staged.tokens]).toEqual([["kept", "kept-token"]]);
   // A bot whose harness never runs without a token is held back; the others place.

@@ -102,6 +102,33 @@ test("keeping sign-ins: the first look publishes what there is without a VM; a d
   keeper.stop();
 });
 
+test("the first-look rule: a token due at the first look is renewed once the reload it runs in has committed (committed true), never before; a reload that failed or was replaced (false) starts none", async () => {
+  const keys = [{ name: "claude", value: "claude-signin:org-1" }];
+  // Committed: nothing boots while the reload runs (well past the soonest timer), the renewal follows its commit.
+  const store = new SigninStore(join(tempDir(), "claude-auth"));
+  await store.save("claude", credentials("old", Date.now() + 30 * 60_000), account);
+  const vm = renewingVm(credentials("new", Date.now() + 8 * HOUR));
+  const published: (string | undefined)[] = [];
+  let commit!: (committed: boolean) => void;
+  const keeper = await startClaudeRefresh({ keys, onToken: (_, token) => void published.push(token), committed: new Promise<boolean>((done) => { commit = done; }) }, { store, state: new SigninState(), launch: vm.launch });
+  expect(published).toEqual(["sk-ant-oat01-old"]);
+  await Bun.sleep(1500);
+  expect(vm.used.launched).toBe(0);
+  commit(true);
+  await waitFor(() => published.length === 2, RENEWED_WITHIN_MS);
+  expect(vm.used).toEqual({ launched: 1, closed: 1 });
+  expect(published).toEqual(["sk-ant-oat01-old", "sk-ant-oat01-new"]);
+  keeper.stop();
+  // Not committed: nothing is scheduled; the next keeper's first look decides again.
+  const other = new SigninStore(join(tempDir(), "claude-auth"));
+  await other.save("claude", credentials("old", Date.now() + 30 * 60_000), account);
+  const idle = renewingVm(credentials("new", Date.now() + 8 * HOUR));
+  const failed = await startClaudeRefresh({ keys, onToken: () => {}, committed: Promise.resolve(false) }, { store: other, state: new SigninState(), launch: idle.launch });
+  await Bun.sleep(1500);
+  expect(idle.used.launched).toBe(0);
+  failed.stop();
+}, 15_000);
+
 test("once Household is stopping (mayRenew false) a due token boots no renewal VM, logs no failure and schedules nothing", async () => {
   const store = new SigninStore(join(tempDir(), "claude-auth"));
   await store.save("claude", credentials("old", Date.now() + 30 * 60_000), account);

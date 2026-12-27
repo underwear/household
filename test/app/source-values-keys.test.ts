@@ -1,0 +1,397 @@
+import { expect, test } from "bun:test";
+import { keyUse } from "../../src/core/agent";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { codexAppServer } from "../plugins/codex-kit";
+import { codexKeeper, codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
+import { credentialRoot } from "../../src/app/credential-sources";
+import { CodexRefresher } from "../../src/agent-adapters/codex-app-server/host-auth";
+import type { KeeperOptions } from "../../src/core/credential-source";
+import { readiness, type PlacedPet } from "../../src/app/agents";
+import { keySecret } from "../../src/app/gateway";
+import { tempDir } from "../helpers";
+import { signinValues, stageSignins, tick } from "./signin-values";
+import { SourceValues, type KeySource, type SourceProvider } from "../../src/app/source-values";
+import type { KeyRef, SourceOut } from "../../src/core/plugin";
+import { claudeCodeTmux } from "../plugins/claude-code-kit";
+import { claudeSignin, SigninState, SigninStore, startClaudeRefresh } from "../../src/agent-adapters/claude-code-tmux/credential-source";
+import { credentialsFile } from "../../src/agent-adapters/claude-code-tmux/signin";
+import { waitFor } from "../helpers";
+
+/*
+ * The sign-ins' keys through `SourceValues` (p6-design.md §4.3, D8), the suites of the `SubscriptionKeys` it absorbed,
+ * ported: a keeper per reload, its tokens staged until the commit, the one in force publishing until a later commit,
+ * `outlook` for the gateway's hold. Keepers are by source id now; the key's file is `key.<name>` as ever.
+ */
+
+const SOURCE = codexSubscription.id;
+const outlook = (values: ReturnType<typeof signinValues>, name: string, signal?: AbortSignal) => values.outlook(keySecret(name), signal);
+
+const key = { name: "codex", provider: "openai" as const, value: "codex-chatgpt:account" };
+const use = keyUse(codexAppServer, key.provider, key.value);
+if ("problem" in use) throw new Error(use.problem);
+const pet: PlacedPet = { house: "work", pet: "sibling", agent: codexAppServer, key: key.name, keyUse: use, model: "gpt-6.1-terra" };
+
+test("subscription staging isolates dedicated homes and publishes refresh/revocation only after commit", async () => {
+  const dir = tempDir();
+  const sessions: { options: KeeperOptions; stopped: boolean }[] = [];
+  const refresh = async (options: KeeperOptions) => {
+    const session = { options, stopped: false };
+    sessions.push(session);
+    await options.onToken("codex", "host-token");
+    return { stop() { session.stopped = true; } };
+  };
+  const manager = signinValues(join(dir, "secrets"), new Map([[SOURCE, refresh]]));
+  const first = await stageSignins(manager, [pet], [key]);
+  expect(sessions[0]!.options.keys).toEqual([key]);
+  const secret = join(dir, "secrets", keySecret("codex"));
+  expect(existsSync(secret)).toBe(false);
+  expect(Object.values(first.credentials([pet]).secrets)).toEqual(["host-token"]);
+  first.commit();
+  expect(readFileSync(secret, "utf8")).toBe("host-token");
+  const candidate = await stageSignins(manager, [pet], [key]);
+  candidate.cancel();
+  await tick();
+  expect(sessions[1]!.stopped).toBe(true);
+  expect(sessions[0]!.stopped).toBe(false);
+  await sessions[0]!.options.onToken("codex", "refreshed");
+  expect(readFileSync(secret, "utf8")).toBe("refreshed");
+  await sessions[0]!.options.onToken("codex", undefined);
+  expect(readFileSync(secret, "utf8")).toBe("");
+  manager.stop();
+  expect(sessions[0]!.stopped).toBe(true);
+});
+
+test("failed initial authentication cannot inject a subscription marker as a bearer token: its bot is unready, and nothing fails", async () => {
+  const dir = tempDir();
+  const manager = signinValues(dir, new Map([[SOURCE, async () => ({ stop() {} })]]));
+  const staged = await stageSignins(manager, [pet], [key]);
+  expect(staged.tokens.size).toBe(0);
+  expect(readiness([pet], [key], staged.tokens).unready.map(({ state }) => state.needs)).toEqual(["key"]);
+  // Even given the bot, the credentials never carry the marker.
+  expect(staged.credentials([pet])).toEqual({ pets: [{ house: "work", pet: "sibling", credentials: [] }], secrets: {} });
+  staged.commit();
+  expect(readFileSync(join(dir, keySecret("codex")), "utf8")).toBe("");
+});
+
+test("a keeper that fails leaves its own keys without a token, never the reload", async () => {
+  const logs: string[] = [];
+  const manager = signinValues(tempDir(), new Map([[SOURCE, async () => { throw new Error("quoted store: secret"); }]]), { log: (text) => logs.push(text), whose: () => `harness ${codexAppServer.name}` });
+  const staged = await stageSignins(manager, [pet], [key]);
+  expect(staged.tokens.size).toBe(0);
+  expect(logs).toEqual(["the sign-ins of harness codex-app-server could not be checked; their bots wait for the next reload"]);
+});
+
+test("the host keeper refreshes each key's dedicated store, beside the config, on the refresher it is given", async () => {
+  const dir = tempDir();
+  const homes: string[] = [];
+  const keeper = codexKeeper(credentialRoot(join(dir, "config", "household.yaml"), codexSubscription), { async refresh(home) { homes.push(home); throw new Error("no store"); } });
+  // No store: the key has no token (its bots wait), and the keeper does not fail.
+  const published: [string, string | undefined][] = [];
+  (await keeper({ keys: [key], onToken(name, token) { published.push([name, token]); } })).stop();
+  expect(published).toEqual([["codex", undefined]]);
+  expect(homes).toEqual([join(dir, "config", "codex-auth", "codex")]);
+});
+
+test("keepers built through codexKeeper share their refresher's reservations and failures: one renewal of a store at a time, one backoff", async () => {
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const config = join(tempDir(), "config");
+  const store = join(config, "codex-auth", "codex");
+  mkdirSync(store, { recursive: true });
+  // Valid two more hours: due, still usable.
+  const now = Date.now();
+  const claims = { iat: Math.floor((now - 8 * 3_600_000) / 1000), exp: Math.floor((now + 2 * 3_600_000) / 1000), "https://api.openai.com/auth": { chatgpt_account_id: "account-1" } };
+  writeFileSync(join(store, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "account-1", access_token: `e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.sig`, refresh_token: "refresh-test" } }));
+  const held: boolean[] = [];
+  // The store stays as it was: the renewal fails, a backoff is recorded.
+  const refresher: CodexRefresher = new CodexRefresher(async () => { held.push(refresher.reservations.has(store)); });
+  const keeper = codexKeeper(credentialRoot(join(config, "household.yaml"), codexSubscription), refresher);
+  const subscription = { name: "codex", provider: "openai" as const, value: "codex-chatgpt:account-1" };
+  (await keeper({ keys: [subscription], onToken() {} })).stop();
+  // Its renewal was held in the refresher's own map, and its outcome recorded there.
+  expect(held).toEqual([true]);
+  expect(refresher.reservations.size).toBe(0);
+  expect(refresher.failures.get(store)?.count).toBe(1);
+  // A second keeper for the store sees that backoff: no exchange of its own.
+  (await keeper({ keys: [subscription], onToken() {} })).stop();
+  expect(held).toEqual([true]);
+});
+
+test("the live tokens the keepers publish are what a provider's error is checked against, current as they republish", async () => {
+  const { logSafeAgentEvent } = await import("../../src/app/scout-redaction");
+  let publish!: (token: string) => Promise<void>;
+  const keeper = async (options: KeeperOptions) => {
+    publish = async (token) => { await options.onToken("codex", token); };
+    await publish("eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.sigXtN9q");
+    return { stop() {} };
+  };
+  const manager = signinValues(join(tempDir(), "secrets"), new Map([[SOURCE, keeper]]));
+  (await stageSignins(manager, [pet], [key])).commit();
+  // As the daemon redacts a failed turn: the marker from the config, and the keepers' live tokens.
+  const shown = (error: string) => logSafeAgentEvent({ kind: "turn-failed", error }, (text) => text, () => [key.value, ...manager.tokens()]);
+  const hidden = "The model provider refused the request (HTTP 401). Its message may have quoted part of a key, so it is not shown.";
+  expect(shown("status 401: token eyJhbG…tN9q expired")).toEqual({ kind: "turn-failed", error: hidden });
+  await publish("eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIyIn0.sigZpW7k");
+  expect(manager.tokens()).toEqual(["eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIyIn0.sigZpW7k"]);
+  expect(shown("status 401: token …ZpW7k expired")).toEqual({ kind: "turn-failed", error: hidden });
+  expect(shown("status 401: token expired")).toEqual({ kind: "turn-failed", error: "status 401: token expired" });
+});
+
+test("a live token that goes is said in the log (never the token) and told, as is one that comes back: by its keeper's publication, or as a commit publishes what its staging found", async () => {
+  const logs: string[] = [];
+  const changes: [string, boolean][] = [];
+  let options!: KeeperOptions;
+  let found: string | undefined = "eyJ-live-token";
+  const keeper = async (given: KeeperOptions) => { options = given; await given.onToken("codex", found); return { stop() {} }; };
+  const manager = signinValues(join(tempDir(), "secrets"), new Map([[SOURCE, keeper]]), { log: (text) => logs.push(text), changed: (name, has) => changes.push([name, has]) });
+  const staged = await stageSignins(manager, [pet], [key]);
+  await options.onToken("codex", undefined); // before its commit: the placement goes by the snapshot
+  await options.onToken("codex", "eyJ-live-token");
+  expect([logs, changes]).toEqual([[], []]);
+  staged.commit(); // its first: a token where the gateway had none
+  expect(changes).toEqual([["codex", true]]);
+  await options.onToken("codex", "eyJ-refreshed"); // a refresh: still a token
+  await options.onToken("codex", undefined);
+  await options.onToken("codex", undefined);
+  await options.onToken("codex", "eyJ-back");
+  expect(changes).toEqual([["codex", true], ["codex", false], ["codex", true]]);
+  expect(logs).toEqual(["key codex: token withdrawn: bots on key codex get no answers until it is renewed or signed in again"]);
+  expect(logs.join("\n")).not.toContain("eyJ");
+  // A staging that finds it gone: said and told as it is committed (the gateway's file goes then), not before.
+  found = undefined;
+  const gone = await stageSignins(manager, [pet], [key]);
+  expect([logs.length, changes.length]).toEqual([1, 3]);
+  gone.commit();
+  expect(logs).toHaveLength(2);
+  expect(changes.at(-1)).toEqual(["codex", false]);
+  expect(manager.hasToken("codex")).toBe(false);
+  // One that comes back between the snapshot and its commit: told as the commit publishes it.
+  const staged2 = await stageSignins(manager, [pet], [key]);
+  await options.onToken("codex", "eyJ-meanwhile");
+  staged2.commit();
+  expect(changes.at(-1)).toEqual(["codex", true]);
+  expect(manager.hasToken("codex")).toBe(true);
+});
+
+test("a request may wait for a renewal under way: until its outcome, a token or its own bound; an ended sign-in waits for nothing", async () => {
+  let options!: KeeperOptions;
+  const keeper = async (given: KeeperOptions) => { options = given; return { stop() {} }; };
+  const manager = signinValues(join(tempDir(), "secrets"), new Map([[SOURCE, keeper]]));
+  (await stageSignins(manager, [pet], [key])).commit();
+  expect(outlook(manager, "codex")).toEqual({});
+  options.renewing!("codex", true);
+  let settled = 0;
+  const wait = () => { const said = outlook(manager, "codex"); if (!("renewal" in said) || !said.renewal) throw new Error("no renewal"); void said.renewal.then(() => settled++); };
+  wait();
+  await Bun.sleep(10);
+  expect(settled).toBe(0);
+  await options.onToken("codex", "eyJ-renewed"); // the token is there: whoever waits goes on
+  await Bun.sleep(10);
+  expect(settled).toBe(1);
+  wait();
+  options.renewing!("codex", false); // its outcome, a token or none
+  await Bun.sleep(10);
+  expect(settled).toBe(2);
+  // A wait its caller gives up on goes at once, and is not kept.
+  options.renewing!("codex", true);
+  const bound = new AbortController();
+  const held = outlook(manager, "codex", bound.signal) as { renewal: Promise<void> };
+  bound.abort();
+  await held.renewal;
+  expect((manager as unknown as { keyRenewals: Map<string, { waiting: Set<unknown> }> }).keyRenewals.get("codex")!.waiting.size).toBe(0);
+  options.renewing!("codex", false);
+  await tick();
+  expect(outlook(manager, "codex")).toEqual({});
+  // Said ended while it still has a token: not ended (it is withdrawn first, if ever).
+  options.ended!("codex");
+  await options.onToken("codex", undefined);
+  expect(outlook(manager, "codex")).toEqual({});
+  // Ended, with no token: no wait at all, until a renewal starts (which lifts it, whatever its outcome) or a token comes.
+  options.ended!("codex");
+  expect(outlook(manager, "codex")).toEqual({ ended: true });
+  options.renewing!("codex", true);
+  expect("renewal" in outlook(manager, "codex")).toBe(true);
+  options.renewing!("codex", false);
+  await tick();
+  expect(outlook(manager, "codex")).toEqual({});
+  options.ended!("codex");
+  await options.onToken("codex", "eyJ-signed-in-again");
+  expect(outlook(manager, "codex")).toEqual({});
+});
+
+test("a keeper replaced by a later commit publishes nothing more: neither the gateway's file, the live token, nor a change", async () => {
+  const dir = join(tempDir(), "secrets");
+  const changes: [string, boolean][] = [];
+  const kept: KeeperOptions[] = [];
+  const keeper = async (given: KeeperOptions) => { kept.push(given); await given.onToken("codex", `eyJ-token-${kept.length}`); return { stop() {} }; };
+  const manager = signinValues(dir, new Map([[SOURCE, keeper]]), { changed: (name, has) => changes.push([name, has]) });
+  (await stageSignins(manager, [pet], [key])).commit();
+  await kept[0]!.onToken("codex", undefined); // while in force: withdrawn
+  (await stageSignins(manager, [pet], [key])).commit();
+  expect(changes).toEqual([["codex", true], ["codex", false], ["codex", true]]);
+  // Replaced: what it publishes now goes nowhere.
+  await kept[0]!.onToken("codex", undefined);
+  expect(readFileSync(join(dir, keySecret("codex")), "utf8")).toBe("eyJ-token-2");
+  await kept[0]!.onToken("codex", "eyJ-stale");
+  expect(readFileSync(join(dir, keySecret("codex")), "utf8")).toBe("eyJ-token-2");
+  expect([manager.hasToken("codex"), manager.tokens()]).toEqual([true, ["eyJ-token-2"]]);
+  expect(changes).toHaveLength(3);
+  // Its successor still publishes.
+  await kept[1]!.onToken("codex", undefined);
+  expect(readFileSync(join(dir, keySecret("codex")), "utf8")).toBe("");
+  expect(changes.at(-1)).toEqual(["codex", false]);
+  // Nor may it say the key ended: only the keeper in force does.
+  kept[0]!.ended!("codex");
+  expect(outlook(manager, "codex")).toEqual({});
+  kept[1]!.ended!("codex");
+  expect(outlook(manager, "codex")).toEqual({ ended: true });
+});
+
+/** A key source that records what it is told: each `keep`'s generation, refs and `out`. */
+function recordingSource(id: string, options: { active?: () => boolean } = {}) {
+  const keeps: { generation: number; refs: readonly KeyRef[]; out: SourceOut; keys: string[] }[] = [];
+  let stopped = 0;
+  const source: KeySource = {
+    id,
+    ...(options.active ? { active: options.active } : {}),
+    keep: (generation, refs, out, given) => { keeps.push({ generation, refs, out, keys: given.keys.map(({ name }) => name) }); },
+    stop: () => { stopped++; },
+  };
+  return { source, keeps, stopped: () => stopped };
+}
+
+test("each reload's outs are told how it ended (committed): true once it committed, false when it failed or a later reload asked first, a secret's and a key's alike", async () => {
+  const keyed = recordingSource(SOURCE);
+  const keeps: SourceOut[] = [];
+  const vault: SourceProvider = {
+    plugin: "vault", pluginLabel: "Vault plugin", id: "vault", label: "Vault", hosts: ["api.vault-fixture.com"], active: true, generation: 1, run: (_what, fn) => fn(),
+    contribution: { id: "vault", flows: {}, accounts: () => [], keep: (_generation, _refs, out) => { keeps.push(out); } },
+  };
+  const values = new SourceValues({ directory: tempDir(), sources: () => [vault], log: { info: () => {}, warn: () => {} }, mark: () => {}, keySources: [keyed.source] });
+  const outcome = (promise: Promise<boolean>) => Promise.race([promise, Bun.sleep(20).then(() => "pending" as const)]);
+  const prepare = () => values.prepare([], undefined, undefined, { placed: [pet], keys: [key] });
+  // Committed.
+  const first = prepare();
+  await first.signins;
+  expect(await outcome(keyed.keeps[0]!.out.committed)).toBe("pending");
+  first.commit({ pets: [], secrets: {} });
+  expect([await outcome(keyed.keeps[0]!.out.committed), await outcome(keeps[0]!.committed)]).toEqual([true, true]);
+  // Failed.
+  const failed = prepare();
+  await failed.signins;
+  failed.cancel();
+  expect([await outcome(keyed.keeps[1]!.out.committed), await outcome(keeps[1]!.committed)]).toEqual([false, false]);
+  // Replaced before it committed: told false at once; its commit, if it ever comes, changes nothing.
+  const replaced = prepare();
+  await replaced.signins;
+  const later = prepare();
+  await later.signins;
+  expect([await outcome(keyed.keeps[2]!.out.committed), await outcome(keeps[2]!.committed)]).toEqual([false, false]);
+  later.commit({ pets: [], secrets: {} });
+  expect(await outcome(keyed.keeps[3]!.out.committed)).toBe(true);
+  // Each key source was told its keys, a generation each time.
+  expect(keyed.keeps.map(({ generation, refs, keys }) => [generation, refs, keys])).toEqual([1, 2, 3, 4].map((generation) => [generation, [{ target: "key", key: "codex", account: "account" }], ["codex"]]));
+  values.stop();
+  expect(keyed.stopped()).toBe(1);
+});
+
+test("a renewal due at the first look starts only from committed: after the commit through SourceValues, none after a failed reload (Claude's keeper, a fake VM)", async () => {
+  const claudeKey = { name: "claude", provider: "anthropic" as const, value: "claude-signin:org-1" };
+  const claudeUse = keyUse(claudeCodeTmux, claudeKey.provider, claudeKey.value);
+  if ("problem" in claudeUse) throw new Error(claudeUse.problem);
+  const claudePet: PlacedPet = { house: "work", pet: "sibling", agent: claudeCodeTmux, key: "claude", keyUse: claudeUse, model: "opus" };
+  const account = { email: "me@example.com", orgId: "org-1" };
+  const run = async (end: "commit" | "cancel") => {
+    const store = new SigninStore(join(tempDir(), "claude-auth"));
+    const credentials = (access: string, expiresAt: number) => ({ accessToken: `sk-ant-oat01-${access}`, refreshToken: `sk-ant-ort01-${access}`, expiresAt, refreshTokenExpiresAt: Date.now() + 20 * 24 * 3_600_000, scopes: ["user:inference"] });
+    await store.save("claude", credentials("old", Date.now() + 30 * 60_000), account);
+    let launched = 0;
+    const launch = async () => {
+      launched++;
+      return {
+        exec: async (command: string[]) => {
+          const words = command.join(" ");
+          if (words.startsWith("sh -c")) return { ok: true, output: "" };
+          if (command[0] === "cat") return { ok: true, output: credentialsFile(credentials("new", Date.now() + 8 * 3_600_000)) };
+          if (words.includes("claude auth status")) return { ok: true, output: JSON.stringify({ loggedIn: true, authMethod: "claude.ai", ...account }) };
+          return { ok: false, output: "" };
+        },
+        close: async () => {},
+      };
+    };
+    const directory = tempDir();
+    const values = signinValues(directory, new Map([[claudeSignin.id, (options: KeeperOptions) => startClaudeRefresh(options, { store, state: new SigninState(), launch })]]));
+    const staged = await stageSignins(values, [claudePet], [claudeKey]);
+    expect([...staged.tokens]).toEqual([["claude", "sk-ant-oat01-old"]]);
+    // The reload runs well past the soonest timer: no VM inside it.
+    await Bun.sleep(1500);
+    expect(launched).toBe(0);
+    if (end === "commit") staged.commit(); else staged.cancel();
+    return { values, directory, launched: () => launched };
+  };
+  const committed = await run("commit");
+  await waitFor(() => committed.launched() === 1 && readFileSync(join(committed.directory, keySecret("claude")), "utf8") === "sk-ant-oat01-new", 4000);
+  committed.values.stop();
+  const cancelled = await run("cancel");
+  await Bun.sleep(1500);
+  expect(cancelled.launched()).toBe(0);
+  cancelled.values.stop();
+}, 15_000);
+
+test("a key whose source is off: told nothing, no token from it, its file empty, and the gateway told source-off (403), never a wait; on again, kept as before", async () => {
+  let on = false;
+  const keyed = recordingSource(SOURCE, { active: () => on });
+  const directory = tempDir();
+  const values = new SourceValues({ directory, sources: () => [], log: { info: () => {}, warn: () => {} }, mark: () => {}, keySources: [keyed.source] });
+  const staged = await stageSignins(values, [pet], [key]);
+  expect(keyed.keeps).toEqual([]);
+  expect([...staged.tokens]).toEqual([]);
+  staged.commit();
+  expect(readFileSync(join(directory, keySecret("codex")), "utf8")).toBe("");
+  expect(outlook(values, "codex")).toEqual({ ended: "source-off" });
+  // A key no source of Household keeps (none registered by its id) is no source's that is off: as before, it may get one.
+  const orphan = new SourceValues({ directory: tempDir(), sources: () => [], log: { info: () => {}, warn: () => {} }, mark: () => {}, keySources: [] });
+  (await stageSignins(orphan, [pet], [key])).commit();
+  expect(outlook(orphan, "codex")).toEqual({});
+  // On again: told what to keep, its token published.
+  on = true;
+  const again = await stageSignins(values, [pet], [key]);
+  keyed.keeps[0]!.out.publish({ target: "key", key: "codex", account: "account" }, "eyJ-back-on");
+  again.commit();
+  expect(readFileSync(join(directory, keySecret("codex")), "utf8")).toBe("eyJ-back-on");
+  expect(outlook(values, "codex")).toEqual({});
+  values.stop();
+});
+
+test("a key source's out is bound to its generation and its keys: a publication for a key it was not handed, or from a generation replaced or failed, goes nowhere", async () => {
+  const keyed = recordingSource(SOURCE);
+  const directory = tempDir();
+  const lines: string[] = [];
+  const values = new SourceValues({ directory, sources: () => [], log: { info: (text) => lines.push(text), warn: (text) => lines.push(text) }, mark: () => {}, keySources: [keyed.source] });
+  const ref = { target: "key" as const, key: "codex", account: "account" };
+  const first = await stageSignins(values, [pet], [key]);
+  first.commit();
+  keyed.keeps[0]!.out.publish(ref, "eyJ-first");
+  expect(readFileSync(join(directory, keySecret("codex")), "utf8")).toBe("eyJ-first");
+  // Not handed: ignored, said once.
+  keyed.keeps[0]!.out.publish({ target: "key", key: "other", account: "account" }, "eyJ-other");
+  keyed.keeps[0]!.out.publish({ target: "secret", house: "work", secret: "codex", account: "account" }, "eyJ-secret");
+  expect(values.tokens()).toEqual(["eyJ-first"]);
+  expect(lines).toEqual([`credential source ${SOURCE}: what it gave was ignored: it was not asked to keep a value for that key`]);
+  // A failed reload's generation: its publications go nowhere, nor do its ends.
+  const failed = await stageSignins(values, [pet], [key]);
+  failed.cancel();
+  keyed.keeps[1]!.out.withdraw(ref);
+  keyed.keeps[1]!.out.ended(ref);
+  expect([values.tokens(), values.hasEnded("codex")]).toEqual([["eyJ-first"], false]);
+  // The one in force still publishes; replaced by a later commit, it publishes nothing more.
+  keyed.keeps[0]!.out.publish(ref, "eyJ-still");
+  const next = await stageSignins(values, [pet], [key]);
+  keyed.keeps[2]!.out.publish(ref, "eyJ-next");
+  next.commit();
+  keyed.keeps[0]!.out.publish(ref, "eyJ-stale");
+  keyed.keeps[0]!.out.withdraw(ref);
+  expect(readFileSync(join(directory, keySecret("codex")), "utf8")).toBe("eyJ-next");
+  expect(values.tokens()).toEqual(["eyJ-next"]);
+  values.stop();
+});

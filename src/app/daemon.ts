@@ -124,12 +124,11 @@ import { openChannels, unavailableWords } from "./channels";
 import { channelChecks, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
 import { BotReservations, followWrittenConfig, WrittenBots } from "./bot-reservations";
-import { SubscriptionKeys } from "./subscription-keys";
 import { SourceValues } from "./source-values";
 import { orphanLines, SourceAccounts } from "./source-accounts";
 import { INITIAL_REVISION, type SourceHouseStore } from "../infra/source-house-store";
 import { coalesced } from "./coalesced";
-import { configKeys, forgetSignin, keepersOf, signinFlows, signinInfo, startCredentialSources, UTILITY_SUBJECT, utilitySubject } from "./credential-sources";
+import { configKeys, forgetSignin, keeperSources, signinFlows, signinInfo, startCredentialSources, UTILITY_SUBJECT, utilitySubject } from "./credential-sources";
 import { SourceSignins } from "./source-signins";
 import { namesSource, utilityProblem, type CredentialSource, type Keeper, type SigninPhase, type SigninVm, type SigninVmMode } from "../core/credential-source";
 import { workspaceProblems } from "../core/workspace-problems";
@@ -138,7 +137,7 @@ import { Chat, type OpenChannels } from "./chat";
 import { Delivery, PAUSED_FENCE } from "./delivery";
 import { Dialogs } from "./dialogs";
 import { History, HISTORY_LIMITS } from "./history";
-import { keyOfSecret, type AgentApiAccess, type SubjectSpec } from "./gateway";
+import type { AgentApiAccess, SubjectSpec } from "./gateway";
 import { HostNetworkPlane } from "./host-network-plane";
 import { KeyAllowances } from "./key-allowances";
 import { runtimeServices } from "./runtime-services";
@@ -176,7 +175,7 @@ export interface DaemonDeps {
   paths: Paths;
   config: ConfigStore;
   agents: Agents;
-  /** Sign-in keepers of harnesses besides those Household keeps itself, by harness name (tests). */
+  /** Sign-in keepers by source id, each in place of the one Household keeps itself, or besides them (tests). */
   keepers?: ReadonlyMap<string, Keeper>;
   /**
    * How long a sign-in's bots that never run without a token go on placed once it is withdrawn, for a renewal under way
@@ -931,7 +930,7 @@ export async function startDaemon(deps: DaemonDeps) {
     }
   };
   const inboxes = new PetInboxFiles(homesRoot(paths)); // home-paths: the stores' folder: they write only through handles
-  // The sign-ins' live tokens the gateway puts in (`SubscriptionKeys.tokens`), once the keepers exist below.
+  // The sign-ins' live tokens the gateway puts in (`SourceValues.tokens`), once it exists below.
   let liveSubscriptionTokens: () => string[] = () => [];
   // The values plugins' credential sources keep for workspace secrets now (`SourceValues.values`), once it exists below.
   let liveSourceValues: () => string[] = () => [];
@@ -1083,13 +1082,9 @@ export async function startDaemon(deps: DaemonDeps) {
     // A key a sign-in saved takes effect.
     apply: async () => { await applyConfig(); },
   }));
-  // Each harness's sign-ins go to their own source's keeper (in its VMs, or on the host).
-  const keepers = new Map([...keepersOf(sources), ...deps.keepers ?? []]);
-  // A token that goes or comes back after a commit: placement follows (`tokenChanged`, below).
-  const subscriptionKeys = new SubscriptionKeys(paths.gatewaySecretsDir, (text) => events.error(text), keepers, (key, has) => tokenChanged(key, has), (token) => secretsSeen.remember([token]));
-  liveSubscriptionTokens = () => subscriptionKeys.tokens();
-  // The values of workspace secrets plugins' credential sources keep (p4-design.md §5.2): staged for the gateway, each
-  // redacted as it comes, withdrawn at once when its plugin's run ends.
+  // The values credential sources keep (p4-design.md §5.2, p6-design.md §4.3): the sign-ins' tokens, each key to its own
+  // source's keeper (in its VMs, or on the host), and the workspace secrets plugins' sources keep, staged for the
+  // gateway, each redacted as it comes, a plugin's withdrawn at once when its run ends.
   // The binding of a source's secret (its workspace, account and secret as they are now: G1 v4.1), once the accounts'
   // frame exists below; until then none can be told, and none is served.
   let sourceBinding: (provider: { plugin: string; id: string }, house: string, secret: string, account: string) => string = () => { throw new HouseholdError("not ready"); };
@@ -1105,10 +1100,14 @@ export async function startDaemon(deps: DaemonDeps) {
     binding: (provider, house, secret, account) => sourceBinding(provider, house, secret, account),
     identity: (provider, house, account) => sourceIdentity(provider, house, account),
     sources: () => plugins.credentialSources(),
-    log: { info: (text) => events.info(text), warn: (text) => events.warn(text) },
+    log: { info: (text) => events.info(text), warn: (text) => events.warn(text), error: (text) => events.error(text) },
     mark: (plugin, slot, value, expiresAt) => plugins.markFor(plugin, slot, value, expiresAt),
     seen: (value) => secretsSeen.remember([value]),
+    keySources: keeperSources(sources, deps.keepers),
+    // A token that goes or comes back after a commit: placement follows (`tokenChanged`, below).
+    changed: (key, has) => tokenChanged(key, has),
   });
+  liveSubscriptionTokens = () => sourceValues.tokens();
   liveSourceValues = () => sourceValues.values();
   /** Ends every source's sign-ins under way. */
   const stopSignins = async () => { for (const { live } of sources) await live.stop?.(); };
@@ -1366,7 +1365,7 @@ export async function startDaemon(deps: DaemonDeps) {
         const extra: PluginStatus[] = [...(unknown ? [{ id: "local", label: "local plugins", state: "failed", reason: `unknown until the plugin records can be read (${unknown})` }] : []), ...(loop ? [{ id: "local", label: "local plugins", state: "failed", reason: START_LOOP_WORDS }] : [])];
         return shown.length || extra.length ? { plugins: [...shown, ...extra] } : {};
       })(),
-      ...(() => { const signedOut = signedOutKeys([...placed, ...keylessNow()], appliedHousehold?.keys ?? [], (key) => subscriptionKeys.hasToken(key), (key) => subscriptionKeys.hasEnded(key)); return signedOut.length ? { signedOut } : {}; })(),
+      ...(() => { const signedOut = signedOutKeys([...placed, ...keylessNow()], appliedHousehold?.keys ?? [], (key) => sourceValues.hasToken(key), (key) => sourceValues.hasEnded(key)); return signedOut.length ? { signedOut } : {}; })(),
       ...(() => { const pin = msbPin(pets.msbEnv(), pets.storageIdentities(), pets.msbExecutable(), pets.msbReach()); return pin ? { msbPin: pin } : {}; })(),
     };
   };
@@ -1695,8 +1694,7 @@ export async function startDaemon(deps: DaemonDeps) {
     const pausing = options.pausing ?? pauseFor(held);
     /** The agents held as their workspace is paused: they lose what they had, as one found unready does, failure or not. */
     const pausedHeld = held.filter(({ state }) => state.needs === "workspace");
-    let staged: Awaited<ReturnType<SubscriptionKeys["prepare"]>> | undefined;
-    let sourcedNow: ReturnType<SourceValues["prepare"]> | undefined;
+    let staged: ReturnType<SourceValues["prepare"]> | undefined;
     let unready: UnplacedPet[] = [];
     let wanted: PlacedPet[] = [];
     try {
@@ -1706,16 +1704,16 @@ export async function startDaemon(deps: DaemonDeps) {
       const candidates = [...offered, ...keylessNow().filter((pet) => !offered.some((each) => same(each, pet)))];
       // Its markers confirmed against the accounts as they were right before its config was read (`identities`, else the
       // read in force's): an account changed since gives nothing from that read.
-      const sourced = sourceValues.prepare(household.houses, (house, secret) => candidates.some((pet) => pet.house === house && (pet.secrets ?? []).some((each) => each.name === secret)), options.identities ?? appliedIdentities);
-      staged = await subscriptionKeys.prepare(candidates, household.keys, household.houses, sourced);
-      sourcedNow = sourced;
-      ({ ready: wanted, unready } = readiness(offered, household.keys, staged.tokens));
+      staged = sourceValues.prepare(household.houses, (house, secret) => candidates.some((pet) => pet.house === house && (pet.secrets ?? []).some((each) => each.name === secret)), options.identities ?? appliedIdentities, { placed: candidates, keys: household.keys });
+      // The key sources' first looks done: one snapshot of the sign-ins' tokens, which readiness and the credentials share.
+      const signins = await staged.signins;
+      ({ ready: wanted, unready } = readiness(offered, household.keys, signins.tokens));
       noteKeyless(offered, unready, options.grow === true);
       for (const each of unready) pauseIn(pausing, each);
       // Found unable to run: no access from this moment, before anything is published or written (P2). So for an agent
       // of a paused workspace: whatever becomes of this publication, it does not run on the old one.
       revokeNow([...unready, ...pausedHeld].filter(was));
-      const staging = staged.credentials(wanted);
+      const staging = signins.credentials(wanted);
       // Household's own throwaway VMs: their narrow allowlists, and a token each (no credentials to fill in).
       const own = [...utilities.values()];
       // Each token is issued for its agent's placement (role and parent), as the directory below has it: a name placed
@@ -1733,8 +1731,9 @@ export async function startDaemon(deps: DaemonDeps) {
       seePetTokens(); // those this publication may replace
       const result = await network.reconcile([...specsOf(household, wanted, options.paused), ...own], credentials, access);
       // First, before anything else may throw: the gateway's rules and files are these now, so the sources' secrets'
-      // files follow what is staged now (N4) and a withdrawal finds every file the gateway has (N3).
-      sourcedNow?.commit(credentials);
+      // and the sign-ins' files follow what is staged now (N4), a withdrawal finds every file the gateway has (N3), and
+      // the keepers this reload started are the ones in force (the ones before stopped).
+      staged.commit(credentials);
       seePetTokens();
       for (const pet of wanted) freshTokens.delete(`${pet.house}/${pet.pet}`);
       // The same agents the gateway now has tokens for, at the same step, with those tokens: a pet the relay lets through
@@ -1743,7 +1742,6 @@ export async function startDaemon(deps: DaemonDeps) {
       directory = agentDirectory(directoryOf.pets, directoryOf.utilities, directoryOf.tokens);
       notePlacements(wanted);
       subjects = result.subjects;
-      staged.commit();
       allowances.follow(wanted, household.keys, household.timezone);
     } catch (error) {
       staged?.cancel();
@@ -1845,7 +1843,7 @@ export async function startDaemon(deps: DaemonDeps) {
    * The reload that places again the agents waiting for a sign-in whose token is back. Never lost: asked while one runs,
    * one more follows it, which goes only if some agent still waits on a key with a token then (so it never loops).
    */
-  const placeAgain = coalesced(() => applyConfig(), () => keylessNow().some((pet) => subscriptionKeys.hasToken(pet.key)));
+  const placeAgain = coalesced(() => applyConfig(), () => keylessNow().some((pet) => sourceValues.hasToken(pet.key)));
   /**
    * A key's live token came back or went (the gateway already has it so). Lost: once the grace period is over with
    * none back, the placement step grants use runs, finding its bots that never run without one unready (unavailable,
@@ -1859,7 +1857,7 @@ export async function startDaemon(deps: DaemonDeps) {
       clearTimeout(lapsing.get(key));
       lapsing.delete(key);
       void enqueue(async () => {
-        if (subscriptionKeys.hasToken(key) && keylessNow().some((pet) => pet.key === key)) placeAgain();
+        if (sourceValues.hasToken(key) && keylessNow().some((pet) => pet.key === key)) placeAgain();
       }).catch(() => {});
       return;
     }
@@ -1869,7 +1867,7 @@ export async function startDaemon(deps: DaemonDeps) {
       lapsing.delete(key);
       void enqueue(async () => {
         const household = appliedHousehold;
-        if (!household || subscriptionKeys.hasToken(key)) return;
+        if (!household || sourceValues.hasToken(key)) return;
         if (refusingOn(key).length) await applyPlacement(household, placed);
         // Whichever step found it gone (this one, or a reload or grant meanwhile): their chats are told, never holding up
         // the queue (a messenger slow or failing). A bot of a paused workspace is said to be paused instead, not this.
@@ -3500,7 +3498,7 @@ export async function startDaemon(deps: DaemonDeps) {
       }, {
         guard: (pet, target) => allowances.guard(pet, target), observe: (pet, target, headers) => allowances.observe(pet, target, headers),
         // A sign-in's key, or an owner's secret a plugin's credential source keeps: whether a value is coming.
-        tokenComing: (secret, signal, binding) => { const key = keyOfSecret(secret); return key === undefined ? sourceValues.outlook(secret, signal, binding) : subscriptionKeys.outlook(key, signal); },
+        tokenComing: (secret, signal, binding) => sourceValues.outlook(secret, signal, binding),
       });
       // The core's servers are bound: from here plugins may listen (never on a core port).
       ports.coreBound();
@@ -3520,7 +3518,6 @@ export async function startDaemon(deps: DaemonDeps) {
     await secretRequests.stop();scoutSecretRequests.stop();
     await volumeRequests.stop();
     await previews.stop();
-    subscriptionKeys.stop();
     sourceValues.stop();
     stopLapses();
     await stopSignins();
@@ -3642,7 +3639,7 @@ export async function startDaemon(deps: DaemonDeps) {
     async stop() {
       // No sign-in renewal starts from here: the wait below is for those already under way, and nothing would wait for
       // one that started during it.
-      subscriptionKeys.closeRenewals();
+      sourceValues.closeRenewals();
       harnessWatch?.stop();
       sideworkers.stop();
       await scouts.stop();
@@ -3667,14 +3664,13 @@ export async function startDaemon(deps: DaemonDeps) {
       // A renewal under way saves the only live tokens: waited for (up to two minutes) before anything stops, any
       // keeper's (each says when a renewal starts and ends) and any source's own jobs. The two minutes count from here,
       // not from the signal (what stops before takes a moment): deadlines from the signal are P6.3's (p6-design §4.7).
-      await Promise.race([Promise.all([subscriptionKeys.settled(), ...sources.map(({ live }) => live.idle?.())]), Bun.sleep(STOP_RENEWAL_WAIT_MS)]);
+      await Promise.race([Promise.all([sourceValues.settled(), ...sources.map(({ live }) => live.idle?.())]), Bun.sleep(STOP_RENEWAL_WAIT_MS)]);
       await queue; // an in-flight reload finishes (and answers) before the gateway goes away
       // A list of a bot's chats and a setup's wait read through a messenger plugin's code: ended before the plugins are.
       await chatWatches.stopAll();
       onboarding.stopAll();
       sourceSignins.stopAll();
       await plugins.stopAll(); // each plugin's disable protocol: its servers and timers closed
-      subscriptionKeys.stop();
       sourceValues.stop();
       stopLapses();
       await stopSignins();

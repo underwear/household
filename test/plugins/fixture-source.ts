@@ -1,4 +1,4 @@
-import type { HouseholdPlugin, PluginContext, PluginLib, SourceOut, SourceRef } from "../../src/plugin-api";
+import type { HouseholdPlugin, PluginContext, PluginLib, SecretRef, SourceOut, SourceRef } from "../../src/plugin-api";
 import type { BundledPlugin } from "../../src/app/plugins";
 
 /*
@@ -15,7 +15,7 @@ export class VaultService {
   /** How many tokens it minted. */
   minted = 0;
   /** Every `keep`: its generation, the refs it was handed, the `out` it publishes on. */
-  readonly keeps: { generation: number; refs: readonly SourceRef[]; out: SourceOut }[] = [];
+  readonly keeps: { generation: number; refs: readonly SecretRef[]; out: SourceOut }[] = [];
   /** Publish a token for each ref at `keep` (else the test publishes). */
   auto = true;
   /** When each token it mints runs out (none: it does not say). */
@@ -59,7 +59,7 @@ export class VaultService {
   /** The `out` of the latest `keep`. */
   get out(): SourceOut { return this.keeps.at(-1)!.out; }
   /** The refs of the latest `keep`. */
-  get refs(): readonly SourceRef[] { return this.keeps.at(-1)?.refs ?? []; }
+  get refs(): readonly SecretRef[] { return this.keeps.at(-1)?.refs ?? []; }
 }
 
 /** The hosts its values may go to. */
@@ -121,7 +121,8 @@ export function vaultPlugin(service: VaultService, options: VaultOptions = {}): 
           },
         }),
         keep: (generation: number, refs: readonly SourceRef[], out: SourceOut) => {
-          service.keeps.push({ generation, refs, out });
+          // A secret source is handed its secrets' refs only.
+          service.keeps.push({ generation, refs: refs as readonly SecretRef[], out });
           if (!service.auto) return;
           for (const ref of refs) out.publish(ref, service.token(ref.account), service.expiresAt?.());
         },

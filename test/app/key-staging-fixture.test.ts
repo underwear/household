@@ -2,12 +2,14 @@ import { expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { placePets, readiness, type HarnessMap, type PlacedPet } from "../../src/app/agents";
+import { keeperSources } from "../../src/app/credential-sources";
 import { SourceValues, type SourceProvider } from "../../src/app/source-values";
-import { SubscriptionKeys, type KeeperOptions } from "../../src/app/subscription-keys";
 import type { AgentAdapter, SourceUse } from "../../src/core/agent";
+import type { KeeperOptions } from "../../src/core/credential-source";
 import type { Household, House } from "../../src/core/household";
 import type { AgentKey } from "../../src/core/keys";
 import type { SourceOut, SourceRef } from "../../src/core/plugin";
+import { keySecret } from "../../src/app/gateway";
 import { tempDir } from "../helpers";
 import { claudeCodeTmux, withClaudeCode } from "../plugins/claude-code-kit";
 
@@ -16,8 +18,8 @@ import { claudeCodeTmux, withClaudeCode } from "../plugins/claude-code-kit";
  * §10, P6.2: "no visible change"): through a run of reloads and publications (a token, a refresh, a withdrawal, a
  * keeper that finds none, a cancelled reload, an ended sign-in, a renewal under way), what readiness decides, the
  * gateway's rules and values the apply takes (`credentials`), the files the staging writes, its log lines and the
- * changes it tells equal the fixture, written from main before the move, when `SubscriptionKeys` kept them. Nothing
- * real: fake keepers, a temporary folder.
+ * changes it tells equal the fixture, written from main before the move, when `SubscriptionKeys` kept them (with
+ * keepers by harness, as main had them). Nothing real: fake keepers, a temporary folder.
  */
 
 const FIXTURE = join(import.meta.dir, "..", "fixtures", "key-staging.json");
@@ -82,32 +84,31 @@ function vault(keeps: SourceOut[]): SourceProvider {
   };
 }
 
-/** Main's staging: `SubscriptionKeys` for the sign-ins, keepers by harness; `SourceValues` for the sources' secrets. */
-function mainStaging(directory: string, keepers: Map<string, Keeping>, lines: string[], changes: [string, boolean][], keeps: SourceOut[]): Staging {
-  const byHarness = new Map([["claude-code-tmux", "claude-signin"], ["codex-app-server", "codex-chatgpt"], ["waits", "waits"], ["refuses", "refuses"]]);
+/** The staging: `SourceValues` for both, the sign-ins' keepers by source id (`keeperSources`), as the daemon makes it. */
+function sourceStaging(directory: string, keepers: Map<string, Keeping>, lines: string[], changes: [string, boolean][], keeps: SourceOut[]): Staging {
   const keeper = (keeping: Keeping) => async (options: KeeperOptions) => {
     keeping.sessions.push(options);
     for (const { name } of options.keys) await options.onToken(name, keeping.first.get(name));
     return { stop() {} };
   };
-  const keys = new SubscriptionKeys(directory, (text) => lines.push(text), new Map([...byHarness].map(([harness, source]) => [harness, keeper(keepers.get(source)!)])), (key, has) => changes.push([key, has]));
-  const values = new SourceValues({ directory, sources: () => [vault(keeps)], log: { info: (text) => lines.push(`info: ${text}`), warn: (text) => lines.push(`warn: ${text}`) }, mark: () => {} });
+  // As main logged them: a key's lines at error (main's `SubscriptionKeys` log), the sources' secrets' at info and warn.
+  const values = new SourceValues({
+    directory, sources: () => [vault(keeps)], mark: () => {},
+    log: { info: (text) => lines.push(`info: ${text}`), warn: (text) => lines.push(`warn: ${text}`), error: (text) => lines.push(text) },
+    keySources: keeperSources([], new Map([...keepers].map(([source, keeping]) => [source, keeper(keeping)]))),
+    changed: (key, has) => changes.push([key, has]),
+  });
   return {
     async prepare(placed, agentKeys, houses) {
-      const sourced = values.prepare(houses);
-      const staged = await keys.prepare(placed, agentKeys, houses, sourced);
-      return {
-        tokens: staged.tokens,
-        credentials: (ready) => staged.credentials(ready),
-        commit: (published) => { sourced.commit(published as never); staged.commit(); },
-        cancel: () => staged.cancel(),
-      };
+      const stage = values.prepare(houses, undefined, undefined, { placed, keys: agentKeys });
+      const { tokens, credentials } = await stage.signins;
+      return { tokens, credentials, commit: (published) => stage.commit(published as never), cancel: () => stage.cancel() };
     },
-    outlook: (key) => keys.outlook(key),
-    hasToken: (key) => keys.hasToken(key),
-    hasEnded: (key) => keys.hasEnded(key),
-    tokens: () => keys.tokens(),
-    stop: () => { keys.stop(); values.stop(); },
+    outlook: (key) => values.outlook(keySecret(key)),
+    hasToken: (key) => values.hasToken(key),
+    hasEnded: (key) => values.hasEnded(key),
+    tokens: () => values.tokens(),
+    stop: () => values.stop(),
   };
 }
 
@@ -163,6 +164,8 @@ async function stagingRun(make: (directory: string, keepers: Map<string, Keeping
   record["codex renewing"] = state();
   await session("codex-chatgpt").onToken("chatgpt", "codex-token-renewed-0123");
   session("codex-chatgpt").renewing!("chatgpt", false);
+  // A renewal's end is what settles its promise (`SourceOut.renewing`): a moment later, never at a request's pace.
+  await Bun.sleep(0);
   record["codex renewed"] = state();
   // A reload whose keepers find the Claude sign-in and the refusing one gone, and a token that comes meanwhile: cancelled.
   keeping("claude-signin").first.delete("claude");
@@ -189,7 +192,7 @@ async function stagingRun(make: (directory: string, keepers: Map<string, Keeping
 }
 
 test("the sign-ins' keys stage byte for byte as before: readiness, the gateway's rules and values, the files written, the log and the changes equal the fixture", async () => {
-  const run = await stagingRun(mainStaging);
+  const run = await stagingRun(sourceStaging);
   if (process.env.WRITE_KEY_STAGING_FIXTURE === "1" && !existsSync(FIXTURE)) writeFileSync(FIXTURE, `${JSON.stringify(run, null, 2)}\n`);
   const fixture = JSON.parse(readFileSync(FIXTURE, "utf8")) as Record<string, unknown>;
   expect(Object.keys(run)).toEqual(Object.keys(fixture));

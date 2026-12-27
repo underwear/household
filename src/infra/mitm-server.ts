@@ -78,14 +78,17 @@ export interface InterceptorOptions {
  * outcome, or `signal` given to `tokenComing` aborts), the request is held until then, never past `holdMs`, then read
  * again; still none, 503 with when to try again. `none`: whoever keeps it has no value for it now, so a file of it the
  * gateway still finds (one whose deletion failed) is not used. `elsewhere` (with `ended`): an owner's secret whose source
- * gives no value for this host at all, refused with its own words.
+ * gives no value for this host at all, refused with its own words. `ended: "source-off"`: a key whose source is off,
+ * refused at once (403) with its own words.
  */
-export type TokenOutlook = { ended: true; elsewhere?: true } | { renewal?: Promise<void>; none?: true };
+export type TokenOutlook = { ended: true | "source-off"; elsewhere?: true } | { renewal?: Promise<void>; none?: true };
 
 /** What a request on a managed key without a token now is told (503), fixed: it names no key, file or secret. */
 export const TOKEN_UNAVAILABLE = "the key's sign-in has no token right now (it is being renewed); try again shortly";
 /** What one on a sign-in that ended is told (403), fixed. */
 export const SIGNIN_ENDED = "the key's sign-in has ended: it gets no token until it is signed in again";
+/** What one on a key whose credential source is off is told (403), fixed: it names no key, source or file. */
+export const SIGNIN_SOURCE_OFF = "the key's sign-in comes from a credential source that is off: it gets no token until that source is on again";
 /**
  * What a request carrying the placeholder of an owner's secret a credential source keeps is told while the source has
  * no value for it (503), fixed: it names no secret, source or file.
@@ -182,7 +185,7 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
             // gets no token by waiting: refused at once.
             const hold = new AbortController();
             const outlooks = missing().map((credential) => options.tokenComing?.(credential.secret, hold.signal) ?? {});
-            if (outlooks.some((outlook) => "ended" in outlook)) { hold.abort(); return refuse(SIGNIN_ENDED); }
+            if (outlooks.some((outlook) => "ended" in outlook)) { hold.abort(); return refuse(outlooks.some((outlook) => "ended" in outlook && outlook.ended === "source-off") ? SIGNIN_SOURCE_OFF : SIGNIN_ENDED); }
             const renewals = outlooks.flatMap((outlook) => ("renewal" in outlook && outlook.renewal ? [outlook.renewal] : []));
             if (renewals.length > 0) {
               await held(renewals, hold);
