@@ -222,7 +222,7 @@ export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlu
     if (!edit) throw new Error("house plugin disable changes the config: it needs how (edit)");
     const { via, value } = await edit({
       // The running Household's own route (it turns the plugin off, or says why not).
-      daemon: async (send) => (await send({ method: "POST", path: `${pluginPath(id)}/disable`, expects: "plugin" })) as unknown as PluginToggleView,
+      daemon: async (send) => (await send({ method: "POST", path: `${pluginPath(id)}/disable`, expects: "plugin-off", of: id })) as unknown as PluginToggleView,
       // Household is stopped (maybe this plugin keeps it from starting): the config itself, under the daemon's lock. Not
       // for a bundled plugin an older Household's local copy of its id keeps from starting, as the daemon refuses it.
       here: async (store) => {

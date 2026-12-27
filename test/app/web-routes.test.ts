@@ -1819,6 +1819,21 @@ test("setup is bound to the key the owner chose (its provider and kind): one rep
   expect([made.status, await made.text()]).toEqual([201, expect.anything()]);
 });
 
+test("setup with a key a sign-in saved, bound as the admin binds it (its provider and kind as the keys list said once signed in): replaced since by an API key of the same provider, refused, nothing written", async () => {
+  const { call, signIn, store, text, configFile } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf());
+  await signIn();
+  const before = await text();
+  writeFileSync(configFile, before.replace(`claude: {provider: anthropic, value: ${KEY}}`, `claude: {provider: anthropic, value: ${KEY}}\n  claude-2: {provider: anthropic, value: "claude-signin:org-1"}`));
+  const listed = await (await call("GET", "/api/keys")).json() as KeyView[];
+  const signedIn = listed.find((key) => key.name === "claude-2")!;
+  expect(signedIn.source).not.toBeNull();
+  const saw = { provider: signedIn.provider, kind: signedIn.kind };
+  writeFileSync(configFile, (await text()).replace(`claude-2: {provider: anthropic, value: "claude-signin:org-1"}`, "claude-2: {provider: anthropic, value: sk-ant-api03-replaced-0123456789}"));
+  const refused = await call("POST", "/api/onboarding/setup", setupOf(null, { key: { name: "claude-2", saw } }));
+  expect([refused.status, ((await refused.json()) as { error: string }).error]).toEqual([400, expect.stringContaining("key 'claude-2' changed since it was chosen")]);
+  expect((await store.load()).houses.map((house) => house.name)).toEqual(["work"]);
+});
+
 test("setup: a pasted Codex placeholder (a ChatGPT sign-in's, made for its account) is refused as typed, and nothing is written", async () => {
   const { call, signIn, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf());
   await signIn();

@@ -240,11 +240,25 @@ function ModelStep({ sub, go, keys, setup, refresh, onDone }: { sub: number; go:
   return <KeyConnect key={method.id} method={method} keys={keys} back={() => go(1)} refresh={refresh} onDone={onDone} />;
 }
 
+/**
+ * The key a sign-in saved, as it is now (by its name, of the method's source and provider): what setup is bound to
+ * (`saw`), so a key replaced under its name before the setup is made is refused. One that can't be told so: no going on.
+ */
+export function signedInDraft(method: KeyMethod, name: string, keys: readonly KeyView[]): KeyDraft {
+  const saved = keys.find((key) => key.name === name);
+  const source = method.input.kind === "signin" ? method.input.source : undefined;
+  if (!saved || !source || saved.provider !== method.provider || saved.source !== source) throw new Error(`The key ${name} is not the one this sign-in saved: sign in again`);
+  return { name, provider: method.provider, label: method.label, saw: { provider: saved.provider, kind: saved.kind } };
+}
+
 function KeyConnect({ method, keys, back, refresh, onDone }: { method: KeyMethod; keys: KeyView[]; back: () => void; refresh: () => Promise<void>; onDone: (key: KeyDraft) => void }) {
   const action = useAction();
   const name = freeName(keys.map((key) => key.name), method.name);
   const draft = (pasted?: string): KeyDraft => ({ name, provider: method.provider, label: method.label, ...(pasted ? { pasted } : {}) });
-  const signedIn = () => action.run(async () => { await refresh(); onDone(draft()); });
+  const signedIn = () => action.run(async () => {
+    await refresh();
+    onDone(signedInDraft(method, name, await api.keys()));
+  });
   const connect = useKeyConnect(method, name, () => void signedIn());
   const go = () => action.run(async () => {
     const result = await connect.submit();

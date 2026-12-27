@@ -143,6 +143,8 @@ export async function callControlOnce<T>(socketPath: string, route: string, body
   }
   const envelope = typeof answer === "object" && answer !== null && !Array.isArray(answer) ? answer as { result?: unknown; error?: unknown } : undefined;
   if (!envelope) throw new UnknownOutcome("its answer is not one Household gives");
+  // Both a result and an error, whatever its status: which one holds can't be told.
+  if ("result" in envelope && "error" in envelope) throw new UnknownOutcome("its answer has both a result and an error");
   if (!response.ok) {
     // The control layer's own refusal (a bad request, the route refused before it ran): its words. A failure (5xx) may
     // have come after the route did something: unknown.
@@ -150,7 +152,5 @@ export async function callControlOnce<T>(socketPath: string, route: string, body
     throw new UnknownOutcome(`it answered ${response.status}${typeof envelope.error === "string" ? ` (${envelope.error})` : ""}`);
   }
   if (!("result" in envelope)) throw new UnknownOutcome("its answer has no result");
-  // Both a result and an error: which one holds can't be told.
-  if ("error" in envelope) throw new UnknownOutcome("its answer has both a result and an error");
   return { result: envelope.result as T };
 }

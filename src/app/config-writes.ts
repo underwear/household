@@ -65,9 +65,9 @@ export class LockGate implements WriteGate {
 /**
  * What a route's success always holds, checked before a command says it is done (anything else is `UnknownOutcome`):
  * `house` a workspace's view (`of`: that workspace), `keys` and `secrets` their lists, `entry` the allowlist entry and
- * whether it changed, `plugin` a plugin's view.
+ * whether it changed, `plugin-off` the plugin `of` turned off (its view as shown, and so said).
  */
-export type RouteAnswer = "house" | "keys" | "secrets" | "entry" | "plugin";
+export type RouteAnswer = "house" | "keys" | "secrets" | "entry" | "plugin-off";
 export interface Routed { method: ApiCall["method"]; path: string; body?: unknown; expects: RouteAnswer; of?: string }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -77,7 +77,9 @@ const ANSWERS: Record<RouteAnswer, (body: Record<string, unknown>, of?: string) 
   keys: (body) => Array.isArray(body.keys),
   secrets: (body) => Array.isArray(body.secrets),
   entry: (body) => typeof body.entry === "string" && body.entry !== "" && typeof body.changed === "boolean",
-  plugin: (body) => isRecord(body.plugin) && typeof body.plugin.id === "string" && body.plugin.id !== "",
+  "plugin-off": (body, of) => isRecord(body.plugin) && typeof body.plugin.id === "string" && body.plugin.id !== "" && (of === undefined || body.plugin.id === of)
+    && typeof body.plugin.label === "string" && body.plugin.label !== "" && typeof body.plugin.state === "string" && body.plugin.state !== ""
+    && (body.plugin.reason === undefined || typeof body.plugin.reason === "string") && body.done === "turned off" && (body.applying === undefined || typeof body.applying === "boolean"),
 };
 
 export interface EditPlan<T> {

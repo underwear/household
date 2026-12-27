@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync
 import { dirname, join } from "node:path";
 import { DENY_WRITES, editOrRoute, LockGate, type ConfigWriteDeps, type EditPlan, type Routed } from "../../src/app/config-writes";
 import { runVolumes } from "../../src/cli/volumes";
+import { runPlugins } from "../../src/cli/plugins";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { canonicalConfigPath } from "../../src/infra/config-count";
 import { ConfigStore, type WriteGate } from "../../src/infra/config-store";
@@ -232,9 +233,13 @@ test("an answer is taken only as Household gives one: a final status, the route'
       () => Response.json({}, { status: 500 }),
       () => Response.json({ error: "internal" }, { status: 500 }),
       () => new Response("not json"),
+      // A refusal's status with a result beside its error (it may have done it): unknown, never a plain refusal.
+      () => Response.json({ error: "not created", result: { status: 201, body: { house: { name: "lab", pets: [], channels: [] } } } }, { status: 409 }),
     ];
     for (const [index, reply] of unknown.entries()) expect([index, await send(reply)]).toEqual([index, expect.any(UnknownOutcome)]);
     expect((await send(() => Response.json({ result: { status: 400, body: { error: "workspace 'lab' exists already" } } }))).message).toBe("workspace 'lab' exists already");
+    // The control layer's own refusal, its error alone: its words.
+    expect((await send(() => Response.json({ error: "bad request" }, { status: 400 }))).message).toBe("daemon: bad request");
   } finally {
     daemon.release();
   }
@@ -262,6 +267,34 @@ test("`house create` says it is done only on an answer that is one: a result wit
     daemon.release();
   }
 }, 30_000);
+
+test("`house plugin disable` says the plugin is off only on the disable route's own answer for that plugin: another plugin's, one without what is shown, or an id alone, is unknown, sent once, nothing done here", async () => {
+  const { paths, store } = household();
+  const daemon = await holdInstanceLock(paths.stateDir);
+  const said: string[] = [];
+  const log = console.log;
+  console.log = (...words: unknown[]) => { said.push(words.join(" ")); };
+  try {
+    for (const reply of [
+      { plugin: { id: "slack", label: "Slack", state: "disabled" }, done: "turned off" },
+      { plugin: { id: "telegram", label: "Telegram" } },
+      { plugin: { id: "telegram" } },
+      { plugin: { id: "telegram", label: "Telegram", state: "disabled" }, done: "turned on" },
+    ]) {
+      let asked = 0;
+      const server = Bun.serve({ unix: paths.socket, fetch: () => { asked++; return Response.json({ result: { status: 200, body: reply } }); } });
+      try {
+        const config = store();
+        const failed = await failsAsync(() => runPlugins(paths, config, "plugin", ["disable", "telegram"], {}, undefined, undefined, (plan) => editOrRoute({ paths, store: () => config }, plan)));
+        expect([JSON.stringify(reply), failed, asked]).toEqual([JSON.stringify(reply), expect.any(UnknownOutcome), 1]);
+      } finally { server.stop(true); }
+    }
+    expect([said, houses(paths)]).toEqual([[], CONFIG]);
+  } finally {
+    console.log = log;
+    daemon.release();
+  }
+});
 
 test("another command's lock is tried again only within the wait: a try is never begun past it, and a wait never sleeps past it", async () => {
   const { paths, deps } = household();
