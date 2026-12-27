@@ -166,7 +166,7 @@ export interface KnownKeys {
 /**
  * Why `value` (what `describe` gave for harness `manifest.name`, wrapped) does not hold, said with where; undefined
  * when it does. `sources`: the credential sources Household has, by id (a source use names one), each with the harness
- * its sign-ins reach (`CredentialSource.harness`: until P6.2 keeps them by source, only that harness may use it). `declared` gets what
+ * its sign-ins reach (`CredentialSource.harness`: only that harness may use it, until a key-target source declares the hosts its tokens may go to, P6.8). `declared` gets what
  * its key env declares; `known`: the other installed harnesses' key shapes and the sources' markers, which its fixed
  * literals may not look like. Its functions run here as the plugin's code (a source use's `env` with the probe
  * account): a throw is the caller's to catch.
@@ -255,7 +255,8 @@ export function describedHarnessProblem(value: unknown, manifest: ManifestHarnes
       if (used.has(use.source)) return say(`${at}: it is declared twice (one use per credential source)`);
       used.add(use.source);
       if (!sources.has(use.source)) return say(`${at}: this Household has no such credential source`);
-      // Its sign-ins' tokens are kept by harness until P6.2 (`SubscriptionKeys`): a bot on any other would get none.
+      // Kept by source since P6.2 (`SourceValues`), but a built-in source declares no hosts for its tokens yet: another
+      // harness's wire would take them wherever it names. Only its own harness, until P6.8 (the words stay as they were).
       const reaches = sources.get(use.source);
       if (reaches !== manifest.name) return say(`${at}: that source's sign-ins reach only harness ${reaches} until Household keeps them by source`);
       if (!isText(use.kind, 40)) return say(`${at}: its kind is what people call it, at most 40 characters`);

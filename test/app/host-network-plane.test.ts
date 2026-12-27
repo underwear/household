@@ -9,7 +9,10 @@ import { AGENT_API_SECRET } from "../../src/app/gateway";
 import type { PetKeys, SubjectSpec } from "../../src/app/gateway";
 import { ensureCertificates } from "../../src/infra/certificates";
 import { PetTokenRegistry } from "../../src/infra/pet-token-registry";
-import { SOURCE_NOT_FOR_HOST } from "../../src/infra/mitm-server";
+import { SIGNIN_ENDED, SIGNIN_SOURCE_OFF, SOURCE_NOT_FOR_HOST, TOKEN_UNAVAILABLE } from "../../src/infra/mitm-server";
+import { keeperSource } from "../../src/app/credential-sources";
+import type { AgentAdapter } from "../../src/core/agent";
+import type { KeeperOptions } from "../../src/core/credential-source";
 import { petKeys } from "../../src/app/keys";
 import type { PlacedPet } from "../../src/app/agents";
 import { SourceValues, type SourceProvider } from "../../src/app/source-values";
@@ -686,3 +689,61 @@ test("H18: a source's bound secret through the real interceptor: its rule's bind
     expect(env.log()).not.toContain("bound-token");
   } finally { values?.stop(); await env.stop(); }
 });
+
+test("a sign-in's key through the real interceptor, from SourceValues: its token swapped in; between tokens held while a renewal is under way (5 s at most), then 503 with retry-after 10; 403 once it ended, or its source is off", async () => {
+  let values: SourceValues | undefined;
+  const env = await setup(undefined, { tokenComing: (secret, signal, binding) => values!.outlook(secret, signal, binding) });
+  try {
+    let on = true;
+    let keeper!: KeeperOptions;
+    const source = keeperSource("hold-signin", async (options) => { keeper = options; await options.onToken("sub", "live-token-0123456789"); return { stop() {} }; }, "harness holder");
+    values = new SourceValues({ directory: env.options.gatewaySecretsDir, sources: () => [], log: { info: () => {}, warn: () => {}, error: () => {} }, mark: () => {}, keySources: [{ ...source, active: () => on }] });
+    const wire = [{ target: env.target, header: "authorization" as const, prefix: "Bearer " }];
+    const agent = { credentialHeaders: [], accepts: [{ source: "hold-signin", marker: { prefix: "hold-signin:", account: (value: string) => value.slice("hold-signin:".length) || undefined, label: "Hold sign-in" }, kind: "sign-in", env: () => ({}), wire, withoutToken: "empty" }] } as unknown as AgentAdapter;
+    const placed = [{ house: "work", pet: "sibling", agent, key: "sub", keyUse: { kind: "sign-in", env: {}, wire }, model: "fixture" }] as unknown as PlacedPet[];
+    const keys = [{ name: "sub", provider: "anthropic" as const, value: "hold-signin:acct-1" }];
+    const stage = values.prepare([], undefined, undefined, { placed, keys });
+    const { credentials } = await stage.signins;
+    const published = credentials(placed);
+    expect(published.pets[0]!.credentials).toEqual([{ target: env.target, header: "authorization", prefix: "Bearer ", secret: "key.sub", strip: ["authorization"], managed: true }]);
+    await env.reconcile([env.spec], published);
+    stage.commit(published);
+    const answer = async () => {
+      const response = await env.call(env.sibling, "/v1/messages");
+      return { status: response.status, retryAfter: response.headers.get("retry-after"), body: await response.text() };
+    };
+    // A token: swapped in.
+    env.seen.length = 0;
+    expect((await answer()).status).toBe(200);
+    // Withdrawn while a renewal is under way: held, and sent with the token the renewal brings.
+    await keeper.onToken("sub", undefined);
+    keeper.renewing!("sub", true);
+    setTimeout(() => { void keeper.onToken("sub", "renewed-token-0123456789"); }, 100);
+    expect((await answer()).status).toBe(200);
+    keeper.renewing!("sub", false);
+    expect(env.seen.map(({ headers }) => headers.authorization)).toEqual(["Bearer live-token-0123456789", "Bearer renewed-token-0123456789"]);
+    // A renewal that does not end in time: held 5 s, no longer, then 503 with when to try again.
+    await keeper.onToken("sub", undefined);
+    keeper.renewing!("sub", true);
+    const unavailable = { status: 503, retryAfter: "10", body: `Household gateway: ${TOKEN_UNAVAILABLE}\n` };
+    let started = Date.now();
+    expect(await answer()).toEqual(unavailable);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(4900);
+    expect(Date.now() - started).toBeLessThan(9000);
+    keeper.renewing!("sub", false);
+    await Bun.sleep(0);
+    // None under way: told at once.
+    started = Date.now();
+    expect(await answer()).toEqual(unavailable);
+    expect(Date.now() - started).toBeLessThan(2000);
+    // Ended: refused at once, not told to try again.
+    keeper.ended!("sub");
+    expect(await answer()).toEqual({ status: 403, retryAfter: null, body: `Household gateway: ${SIGNIN_ENDED}\n` });
+    // Its source off: refused at once, in its own words.
+    on = false;
+    expect(await answer()).toEqual({ status: 403, retryAfter: null, body: `Household gateway: ${SIGNIN_SOURCE_OFF}\n` });
+    // Nothing of the refusals reached upstream.
+    expect(env.seen).toHaveLength(2);
+    expect(env.log()).not.toContain("token-0123456789");
+  } finally { values?.stop(); await env.stop(); }
+}, 20_000);

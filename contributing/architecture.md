@@ -662,9 +662,10 @@ Three checks, each in its own place:
   and the MITM substitutes the real credential. Subscription sign-ins (Claude, ChatGPT) are credential sources
   (`core/credential-source.ts`): a harness with one declares it in its adapter folder and `app/agents.ts` registers it
   (`knownCredentialSources`, every source whatever harnesses run: a source keeps tokens only for keys placed bots run
-  on). A harness's use of a source names it by id, and core resolves its marker from the sources' table; until P6.2
-  keeps sign-ins by source, a use is accepted only from the harness named by `source.harness` (its keepers are keyed by
-  it). A typed key that is a marker is refused from the sources' table (`typedKeyProblem`), and the Keys page
+  on). A harness's use of a source names it by id, and core resolves its marker from the sources' table. Their tokens
+  are kept by source (`SourceValues`, below: each source's keeper is a key source, `keeperSource`), but a use is still
+  accepted only from the harness named by `source.harness`, until a key-target source declares the hosts its tokens may
+  go to (P6.8): another harness's wire would otherwise take them wherever it names. A typed key that is a marker is refused from the sources' table (`typedKeyProblem`), and the Keys page
   (`keyViews`) and setup's catalog find a sign-in's source by its marker, so they work with its harness off. A source's
   sign-in VM boots the image its `utility` names (`image`, `home`, `env`, checked by `utilityProblem`): the bundled
   plugin's folder for that harness from its manifest (`bundledHarnessImage`, contained by realpath; the plugin host's
@@ -1188,8 +1189,8 @@ and is placed byte for byte as before. The source describes itself statically (`
 contributes `accounts(house)` (synchronous, from its own data), `keep(generation, refs, out)` and its flows' handlers
 (`CredentialSourceContribution`); `core/secret-sources.ts` holds the static rules, the marker and the header restriction
 (a source's secret goes in `authorization` or `x-api-key` only, refused on parse). Core's frame is `app/source-values.ts`
-(`SourceValues`, the `SubscriptionKeys` pattern), reading the sources live (`PluginHost.credentialSources`, each call
-through its `run`):
+(`SourceValues`, which keeps the sign-ins' keys too: below), reading the sources live (`PluginHost.credentialSources`,
+each call through its `run`):
 
 - **Prepare** (every placement, `applyPlacement`): each source's secret is resolved in its own workspace: its account
   must be one the source's `accounts` lists for that workspace (another workspace's is never served, and doctor says
@@ -1219,6 +1220,34 @@ through its `run`):
 - **Withdrawal** (`PluginHostDeps.credentialSources.ended`, at the start of the host's disable or failure, before anything
   drains: N3): its staged values dropped and its files deleted at once; its `out`s ignored from then on; registered again
   (`register`) when it is next on. A scout's key inside its VM is never a source's secret (`scoutVmSecret`).
+
+**Keys (P6.2, p6-design.md §4.3, D8).** `SourceValues` keeps the sign-ins' keys as well (it absorbed
+`SubscriptionKeys`): a source's `target` is `"secret"` or `"key"`, and a ref is a `SecretRef` (a workspace's secret) or
+a `KeyRef` (`{target: "key", key, account}`: keys are Household-wide, so no workspace). Only Household's own sources
+fill keys until the sign-ins become plugins (P6.8, P6.9): a plugin describing `target: "key"` is refused, and the
+built-in keepers (`Keeper`) run as key sources through `keeperSource` (`app/credential-sources.ts`), by source id.
+- **Prepare** (given the bots about to be placed): each key one of them runs on that names a sign-in is resolved by the
+  source its bot's harness's use names; each key source that is on is told what to keep (a generation, its `out`, none
+  listed: none needed), one after another, and its first look is waited for. `SourceStage.signins` gives one snapshot of
+  the tokens: `readiness` and the credentials (`petKeys`, unchanged) are made of it, so they never disagree.
+- **A key's `out`** counts while its generation is pending (its publications wait for its commit) or in force (written
+  at once, `key.<name>`, empty while a key has no token); once a later reload commits, or its own reload failed, what it
+  publishes or ends goes nowhere. A renewal it says is under way counts whichever generation says it: the stop waits for
+  it (`closeRenewals`, `settled`). The keeper in force is stopped once the next reload commits; a failed reload's keeper,
+  at its cancel.
+- **The commit** (one, right after `network.reconcile`, for both targets) writes every key's file as its generation's
+  tokens are then, says each token it withdraws (`tokenWithdrawn`, fixed words) and tells the daemon (`changed`, for
+  placement); then every `out` of the reload hears `committed` resolve `true`. A failed reload's, or one a later prepare
+  replaced first, `false`.
+- **The first-look rule** (contract text on `SourceOut.committed`): `keep` runs inside a reload, so a source's first
+  look publishes what it has and never starts a renewal there; one already due starts from `committed` resolving `true`,
+  and `false` starts nothing (the next `keep` decides again), never a fixed delay. Claude's keeper follows it
+  (`KeeperOptions.committed`); ChatGPT's first look may still refresh on the host, which boots no VM, until P6.4.
+- **The gateway**: `outlook` answers key files too (the daemon sends every managed file there): a token's renewal under
+  way holds the request (`HOLD_MS`, 5 s), then 503 `TOKEN_UNAVAILABLE` with `retry-after: 10`; an ended sign-in, 403
+  `SIGNIN_ENDED`; a key whose source is off (`KeySource.active`), `ended: "source-off"`, 403 `SIGNIN_SOURCE_OFF`. A key
+  whose bot's source Household has none of is no source's that is off: its file stays empty and it is told 503, as
+  before.
 
 **Accounts (G2, `app/source-accounts.ts`).** A source's accounts are binding-free: each belongs to one workspace and is
 named by that workspace's secrets, never bound to bots, so a source's flow has no bots-and-access step. Only `form`
