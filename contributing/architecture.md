@@ -812,7 +812,14 @@ reserved for it by `LEGACY_GRANTS.telegram.inboxSources`): its reader, moved byt
 the inbox's own bot as core keys it, core's words "workspace W's inbox N"); from it `holdBot` holds that bot alone, as a
 reader of kind `inbox`, never another (outside a lease the `toldBots` rule stands). A lease waits without holding up a
 disable (`drains: false`); its lock goes at the drain's end, and the host tells core when providers come and go
-(`inboxSourcesChanged`), so inboxes let go or ask again at once. Its skill `household-telegram-widgets` (with its
+(`inboxSourcesChanged(kinds)`), so inboxes let go or ask again at once. In a reload, checks of those kinds are refused
+until its early pass applies the new inboxes (`HouseInboxes.gateKinds`/`openKinds`, the P5.6 admission gate on the
+provider's side; a reload failing first keeps them refused); a check admitted with an activation of its provider that has
+gone stops as an administrative stop (`providersChanged`: aborted, no failure counted, cursor kept). The reader awaits
+each request to its end, a cancelled one too, so the lock never passes on while a request may still reach Telegram;
+`ctx.timers` callbacks of a lease carry its `inboxLease` for as long as its call runs. A source of a kind that names a
+bot the registry can't tell (an id over 20 digits) is unavailable with words, and a provider taking no lock for such a
+source is refused: never read without its lock. The reader marks every token it uses (`ctx.secrets`, by its bot). Its skill `household-telegram-widgets` (with its
 `assets/`) comes and goes with the plugin. `house doctor` no longer asks Telegram about
 the configured bots (only the daemon runs a plugin's code): a token Telegram refuses is the channel's problem in the
 daemon (`TelegramBot.problem`), which `house status` and a doctor with the daemon running say; the same holds for Slack's
