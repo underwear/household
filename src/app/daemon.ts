@@ -32,7 +32,8 @@ import { scoutRoutes } from "./scout-routes";
 import { agentSubjects } from "./agents";
 import { keptConnectorKinds, legacyConnectorKey } from "../core/connector-lists";
 import { FeatureRegistry } from "../core/house-features";
-import { inboxOfQueued, inboxStillFor, queuedInboxGone } from "../core/house-inboxes";
+import { inboxOfQueued, inboxStillFor, queuedInboxGone, type PollSource } from "../core/house-inboxes";
+import type { SourceProvider as InboxSourceProvider } from "./inbox-seam";
 import type { Message } from "../core/message";
 import { endedWords } from "./owner-requests";
 import type { FolderIdentities } from "../infra/microsandbox-paths";
@@ -50,9 +51,7 @@ import { PetInstructions } from "../infra/pet-instructions";
 import { PetInboxFiles } from "../infra/pet-inbox";
 import { AttachmentFetcher, sweepInboxes } from "./attachments";
 import { householdTimezone } from "../core/timezone";
-import { inboxTools } from "./inbox-tools";
 import { diskStatusTool } from "./storage-tools";
-import type { InboxEventStore } from "../infra/inbox-event-store";
 import { Turns, type TurnReadiness } from "./turns";
 import type { ScheduledTurns } from "../infra/scheduled-turns";
 import type { TurnTargetStore } from "../infra/turn-targets";
@@ -95,7 +94,7 @@ import { ownAddresses, systemResolve, type Resolve } from "../infra/public-resol
 import { pinnedDialer } from "../infra/outbound";
 import { householdPorts, OwnerDestinations } from "./owner-destinations";
 import { InboxDestinations } from "./inbox-destinations";
-import { coreInboxKind } from "../core/inbox-kinds";
+import { knownInboxKind } from "../core/inbox-kinds";
 import { PluginProcesses } from "./plugin-processes";
 import { runsDir } from "../infra/plugin-process";
 import type { OutboundDialer } from "../infra/outbound";
@@ -210,8 +209,11 @@ export interface DaemonDeps {
    * None: no plugin starts scheduled turns (one with `bot-turns` fails as it is turned on).
    */
   turns?: { store: ScheduledTurns; targets: TurnTargetStore; commits?: Pick<AfterCommit, "reportFailures"> };
-  inboxEvents?: InboxEventStore;
-  /** What checks the inboxes' sources (`pollInbox` unless given). */
+  /**
+   * What checks the inboxes' sources (`pollInbox` unless given). Given (a test's stand-in), it reads every kind, a plugin's
+   * too (plugin Inboxes' http family): the plugin's own reader is not called, its seam's checks (the destination, the
+   * masking) run as ever.
+   */
   inboxPoller?: Poller;
   /**
    * The one lock per messenger bot, shared with `openChannels` (a bot's poller takes it before it reads); a new one
@@ -557,6 +559,17 @@ const msbPin = (env: Readonly<Record<string, string>>, identities: FolderIdentit
   (env.MSB_HOME && env.MSB_CONFIG_PATH && identities && executable && reach ? { MSB_HOME: env.MSB_HOME, MSB_CONFIG_PATH: env.MSB_CONFIG_PATH, identities, executable, reach } : undefined);
 
 export async function startDaemon(deps: DaemonDeps) {
+  // What a start registers on what outlives it (its config's creation check): taken back when the start fails.
+  const undo: (() => void)[] = [];
+  try {
+    return await startDaemonWith(deps, undo);
+  } catch (error) {
+    for (const each of undo) { try { each(); } catch { /* best effort: the start's own error is what is said */ } }
+    throw error;
+  }
+}
+
+async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   const { paths, config, network, pets, events, messages, records, history, openChannels } = deps;
   /** The harnesses known now: core's and those of the plugins on (attached to the plugin host below), read live. */
   const harnessRegistry = deps.harnesses ?? new HarnessRegistry(deps.agents, deps.plugins?.bundled ?? bundledPlugins());
@@ -952,6 +965,26 @@ export async function startDaemon(deps: DaemonDeps) {
   // Delivery reports to the chat, the chat queues through Delivery; the report only comes once both exist.
   /** Why inboxes are unavailable (their records could not be upgraded), as the database opened; none: usable. */
   const inboxesProblem = records.inboxesProblem();
+  /**
+   * The inboxes' origin as a reload turns their plugin on (P5.6 review H1): its release waits (`deferred`) while that
+   * reload runs (`inReload`, from before the plugins are reconciled) until the reload's early pass has given Delivery the
+   * new config's eligibility and withdrawn what it no longer has for its bots (paused, unsubscribed, quiet, removed, the
+   * switch off): only then is anything held let go, and no event is typed by the config before. A reload that fails
+   * before that keeps it held; the next one's early pass lets it go. At the start (no reload yet, no mailbox) it goes at once.
+   * Checks wait with it (P5.6 re-check H1): the plugin's timer and the owner's Check now are refused by core's admission
+   * (`HouseInboxes.gateChecks`) until that same early pass, so nothing is posted to a channel, delivered or advanced by the
+   * config before; a reload that fails before it keeps them refused.
+   */
+  const inboxRelease = { inReload: false, deferred: false };
+  /** A release a reload deferred: let go now, if the plugin that owns the origin still runs; its checks admitted again. */
+  const releaseDeferredInbox = () => {
+    if (!inboxRelease.deferred) return;
+    inboxRelease.deferred = false;
+    houseInboxes.gateChecks(undefined);
+    if (!plugins.originActive("inbox")) return;
+    delivery.releaseOrigin("inbox");
+    queueMicrotask(() => houseInboxes.consumerChanged());
+  };
   const delivery = new Delivery({
     events,
     execIn: (house, pet) => pets.exec(house, pet),
@@ -1265,25 +1298,31 @@ export async function startDaemon(deps: DaemonDeps) {
   });
   // A kind's description: core's, or the plugin's on that provides it (its destination field, for its inboxes).
   const inboxDestinations = new InboxDestinations({
-    owner: ownerDestinations, kind: (kind) => coreInboxKind(kind) ?? plugins.inboxProviders().get(kind)?.described, dialer: deps.outbound?.dialer ?? pinnedDialer(), log: (line) => events.info(line),
+    owner: ownerDestinations, kind: (kind) => knownInboxKind(kind) ?? plugins.inboxProviders().get(kind)?.described, dialer: deps.outbound?.dialer ?? pinnedDialer(), log: (line) => events.info(line),
     // An adoption keeps a class only while the config as it is now holds that destination (under its lock, as saves).
     current: (work) => config.withCurrent((household) => work(household.houses)),
   });
-  const houseInboxes = new HouseInboxes(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at, generation) => chat.deliverInbox(h, i, p, e, at, generation) }, deps.inboxPoller, undefined, deps.inboxEvents, credentialKey, {
+  /** Each plugin provider's stand-in, one per activation of it (what its locks are kept by: the provider's identity). */
+  const standIns = new WeakMap<InboxSourceProvider, InboxSourceProvider>();
+  const houseInboxes = new HouseInboxes(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at, generation) => chat.deliverInbox(h, i, p, e, at, generation) }, deps.inboxPoller, credentialKey, {
     of: (house, pet) => records.incarnations.current(house, pet)?.id,
     // Live, and no deletion of it in force: a bot being deleted takes nothing more in (its retirement waits for its VM).
     live: active.incarnation,
   }, (source, inbox, signal, waiting) => {
     // A source that reads a messenger's bot holds the bot's one lock for the inbox's whole run (`BotReservations`).
     const bot = inboxBotKey(source);
+    // plugin-ids: a kind of reader of a messenger bot (core's inbox checks), not the plugin `inbox`
     return bot === undefined ? null : reservations.hold(bot, { kind: "inbox", words: () => `workspace ${inbox.house}'s inbox ${inbox.name}` }, signal, waiting);
   }, {
     // Core's own kinds reach their owner destinations screened and pinned (p5-design.md §3.6, PB2).
     destinations: inboxDestinations,
-    // The kinds the plugins on provide (p5-design.md §3.7 b): their sources read through the same seam.
-    plugins: () => plugins.inboxProviders(),
+    // The kinds the plugins on provide (p5-design.md §3.7 b): their sources read through the same seam (a test's
+    // stand-in reading them instead, when it gives one).
+    plugins: () => (deps.inboxPoller ? standInProviders(plugins.inboxProviders(), deps.inboxPoller, standIns) : plugins.inboxProviders()),
     // A cleanup re-reads the config as written now, under its lock, before it deletes anything of an inbox.
     current: (work) => config.withCurrent((household) => work(household.houses)),
+    // The inboxes' consumer (plugin Inboxes): whether anything is checked, and what the owner's "Check now" runs.
+    consumer: () => plugins.inboxConsumerNow(),
     // A generation ended: its events (and those queued before generations were kept) leave the bots' mailboxes now.
     withdrawn: (house, name, ended) => {
       const count = delivery.withdrawAll(house, (message) => {
@@ -1483,7 +1522,27 @@ export async function startDaemon(deps: DaemonDeps) {
     // A plugin turned off or failed: its skills leave the folder VMs mount (disable step 5).
     skillsGone: (plugin) => guestSkills.removeOf(plugin),
     // A plugin that owns a message origin turned off or failed: its messages are held in the mailboxes, kept (p5-design.md §3.4).
-    holds: { hold: (origin) => delivery.holdOrigin(origin), release: (origin) => delivery.releaseOrigin(origin) },
+    holds: {
+      hold: (origin) => {
+        if (origin === "inbox") { inboxRelease.deferred = false; houseInboxes.gateChecks(undefined); }
+        delivery.holdOrigin(origin);
+        // The inboxes' consumer off or failed: the locks it read bots under go, once its state is set (P5.6).
+        if (origin === "inbox") queueMicrotask(() => houseInboxes.consumerChanged());
+      },
+      release: (origin) => {
+        // Inboxes unavailable (their records not upgraded): their events stay held whoever is on (P5.5), never guessed at.
+        if (origin === "inbox" && inboxesProblem !== undefined) return;
+        // Turned on by a reload: what waited is let go only once that reload's config judges it (its early pass), never
+        // by the config before it (P5.6 review H1).
+        if (origin === "inbox" && inboxRelease.inReload) {
+          inboxRelease.deferred = true;
+          houseInboxes.gateChecks("Inboxes just came on: this inbox is checked once the settings being applied are in force; try again shortly");
+          return;
+        }
+        delivery.releaseOrigin(origin);
+        if (origin === "inbox") queueMicrotask(() => houseInboxes.consumerChanged());
+      },
+    },
     // Bots' scheduled turns for a plugin with the registry grant `bot-turns` (p5-design.md §3.4), and the household's
     // timezone (as applied, or as the start read it before the first reload applies it).
     ...(turns ? { turns } : {}),
@@ -1503,7 +1562,7 @@ export async function startDaemon(deps: DaemonDeps) {
     reservations,
     // Core's inbox seams (p5-design.md §3.7): the consumer side for `ctx.inbox` (registry grant inbox-delivery), and the
     // owner destinations of a provider's kinds for its `ctx.net.fetchOwned` (grant owner-outbound).
-    inboxes: houseInboxes.seam,
+    inboxes: houseInboxes.consumer,
     ...(deps.plugins?.storage ? { storage: deps.plugins.storage } : {}),
     // A plugin's deleted bots' data, drained through its hook as it is turned on and at each reload while it is on:
     // into the archive each row names (a new one of the name when that was moved or deleted since its deletion ended).
@@ -1611,6 +1670,10 @@ export async function startDaemon(deps: DaemonDeps) {
     // A change settled (however it ended): its secrets applied again, so a rule made while it was pending recovers.
     refresh: () => { if (appliedHousehold) void applySecrets().catch(() => undefined); },
   });
+  // Every creation of a workspace, whoever asks (setup, the API, anything else that writes the config here), refused under
+  // the config's lock while a deleted workspace of that name kept credential source accounts (G2).
+  const createChecked = config.onCreate((name) => sourceAccounts.refuseCreate(name));
+  undo.push(createChecked);
   sourceBinding = (provider, house, secret, account) => sourceAccounts.binding(provider, house, secret, account);
   sourceIdentity = (provider, house, account) => sourceAccounts.identityOf(provider, house, account);
   /**
@@ -2679,7 +2742,7 @@ export async function startDaemon(deps: DaemonDeps) {
       const closed = jobPreviewsClosed = new Map<string, number>();
       try {
         if (options.unlessFailed && failedOn !== undefined && failedOn === await config.digest()) return { warnings: [] as string[], previewsClosed: closed };
-        return { warnings: await refreshWritten().then(() => reloadJob()).finally(releaseGateHolds), previewsClosed: closed };
+        return { warnings: await refreshWritten().then(() => reloadJob()).finally(() => { inboxRelease.inReload = false; return releaseGateHolds(); }), previewsClosed: closed };
       } finally { jobPreviewsClosed = undefined; }
     });
     // What is kept of admissions goes for the agents no longer anyone's (a bot deleted, a scout run ended, a sideworker
@@ -2716,6 +2779,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // no harness takes, a feature it does not have): it pauses nothing; said in the log once, and in each reload's warnings.
       // The plugins as the config wants them now: turned off, turned on, their settings (p3-design.md §3.3). When one
       // came or went, the config is read again: its kinds' channels parse by what is described now (P3.1's getter).
+      inboxRelease.inReload = true;
       const pluginChanges = await plugins.reconcile(written.plugins);
       for (const line of pluginChanges) events.info(line);
       if (pluginChanges.length) {
@@ -2935,6 +2999,9 @@ export async function startDaemon(deps: DaemonDeps) {
           return { ...house, inboxes: (house.inboxes ?? []).filter((inbox) => before.some((old) => old.name === inbox.name && old.channel === inbox.channel)) };
         }), inboxGenerationsRead);
         withdrawInboxEvents(settled(running(houses)));
+        // Judged by this config now: a release its plugin's coming on deferred goes (H1).
+        inboxRelease.inReload = false;
+        releaseDeferredInbox();
         // A paused workspace's inboxes, as written, for its owner to see and edit: none of them is checked meanwhile.
         houseInboxes.setPaused(pausedInboxes(recovering));
         for (const pet of configuredWanted) if (pet.enabled === false) await delivery.suspend(pet.house, pet.pet);
@@ -3485,7 +3552,6 @@ export async function startDaemon(deps: DaemonDeps) {
         { id: "chat", tools: () => chatTools(chat, histories) },
         { id: "connector-writes", tools: () => connectorWriteTools(connectorWrites, caller => allConnectors().flatMap(connector => connector.accounts(caller).map(c => ({ provider: connector.provider, id: c.id })))) },
         ...connectorToolProviders(connectors),
-        { id: "inboxes", feature: "inboxes", tools: () => inboxTools(deps.inboxEvents, houseInboxes) },
         { id: "scout-secrets", feature: "scouts", tools: () => [scoutSecretRequests.tool()] },
         { id: "capabilities", tools: () => capabilityTools(capabilities, (house, secret) => appliedHousehold?.houses.find(item => item.name === house)?.secrets?.find(item => item.name === secret)?.env, drafting) },
         { id: "scout-drafts", tools: () => scoutDraftTools(scoutDrafts, drafting) },
@@ -3666,7 +3732,6 @@ export async function startDaemon(deps: DaemonDeps) {
   scouts.start();
   monitoring?.start();
   harnessWatch.start();
-  houseInboxes.start();
   lifecycles?.start();
   const stopSweeping = sweepInboxes(inboxes, events);
   // A sign-in's last days are said in its bots' chats, once a day (one bot per workspace says it), for a source that
@@ -3721,6 +3786,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // No sign-in renewal starts from here: the wait below is for those already under way, and nothing would wait for
       // one that started during it.
       sourceValues.closeRenewals();
+      createChecked(); // this run's records no longer judge a creation through its config
       // One deadline for everything of the sign-in VMs (the renewal wait, closing what is left, the removals under way,
       // sign-in requests unwinding), from here: each step takes what is left of it; the rest of the stop has its own half
       // minute within the service manager's timeout (`SERVICE_STOP_TIMEOUT_S`).
@@ -3942,7 +4008,6 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       messages: store,
       householdClock: true,
       turns: { store: store.turns, targets: store.turnTargets, commits: store.commits },
-      inboxEvents: store.inboxEvents,
       whatsapp: store.whatsapp,
       records: store,
       history,
@@ -4026,4 +4091,23 @@ export function launchWords(changed: readonly string[] | undefined): string {
   const named = [...new Set((changed ?? []).map((name) => words[name] ?? "launch settings"))];
   const list = named.length > 1 ? `${named.slice(0, -1).join(", ")} and ${named.at(-1)}` : named[0] ?? "launch settings";
   return `its changed ${list}`;
+}
+
+/**
+ * The plugins' inbox source kinds, each read by a test's stand-in (`DaemonDeps.inboxPoller`) instead of the plugin's code:
+ * their descriptions and their owners kept (so the seam checks their destinations and masks what comes back as ever).
+ */
+function standInProviders(providers: ReadonlyMap<string, InboxSourceProvider>, poll: Poller, made: WeakMap<InboxSourceProvider, InboxSourceProvider>): ReadonlyMap<string, InboxSourceProvider> {
+  return new Map([...providers].map(([kind, provider]) => {
+    // The same stand-in for the same activation: a lock kept by the provider's identity stays kept.
+    const known = made.get(provider);
+    if (known) return [kind, known];
+    const standIn: InboxSourceProvider = {
+      ...provider,
+      poll: (source, cursor, initial, signal, name, scope) => poll(source as PollSource, cursor, initial, signal, name, scope),
+      test: (source, signal, name) => (poll.test ?? poll)(source as PollSource, undefined, "new", signal, name),
+    };
+    made.set(provider, standIn);
+    return [kind, standIn];
+  }));
 }

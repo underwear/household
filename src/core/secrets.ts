@@ -156,3 +156,6 @@ export function fillPlaceholder(header: string, placeholder: string, value: stri
   const credentials = replace(decoded);
   return credentials === undefined ? undefined : `Basic ${Buffer.from(credentials, "utf8").toString("base64")}`;
 }
+
+/** The most hosts one secret goes to: what the admin's routes take, and the CLI checks with Household stopped too. */
+export const SECRET_HOSTS_MAX = 20;

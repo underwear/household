@@ -5,7 +5,7 @@ import { WorkspaceConnectors } from "./workspace-connectors";
 import { WorkspaceInboxesPage } from "./workspace-inboxes";
 import { ScoutsPage } from "./scouts";
 import { CapabilitiesPage } from "./capabilities";
-import { houseFeatures, previewSwitch } from "../../src/core/house-features";
+import { houseFeatures, inboxesSwitch, previewSwitch } from "../../src/core/house-features";
 import { Link } from "./link";
 import { WorkspaceFeatureSettings, PreviewReachSettings } from "./workspace-features";
 import { WorkspacePreviews } from "./bot-previews";
@@ -67,7 +67,7 @@ export function WorkspacePage({ house, tab, bot, known, keys, capacity, refresh,
       {tab === "chat" && <ChatPage house={house} bot={bot} notify={notify} refresh={refresh} />}
       {tab === "bots" && <BotsPage {...props} agents={known.agents} keys={keys} capacity={capacity} />}
       {tab === "channels" && <ChannelsPage {...props} kinds={known.channelKinds} platforms={known.platforms} noteMax={known.noteMax} />}
-      {tab === "inboxes" && (houseFeatures(house).inboxes
+      {tab === "inboxes" && (inboxesSwitch(house)
         ? <WorkspaceInboxesPage key={house.name} house={house} notify={notify} />
         : <Page title="Inboxes"><FeatureOff house={house.name} text="Household checks no sources and brings bots no events. Inboxes you set up and their undelivered events wait." /></Page>)}
       {tab === "connectors" && <WorkspaceConnectors key={house.name} house={house} notify={notify} />}

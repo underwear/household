@@ -1,5 +1,7 @@
+// Core's feed, health and JSON readers as P5.5 shipped them (src/infra/inbox-pollers/watchers.ts at 085f7a5c), kept
+// verbatim as a fixture: plugin Inboxes' readers (src/plugins/inbox/sources.ts) must give byte for byte what these gave.
 import { XMLParser, XMLValidator } from "fast-xml-parser";
-import { InboxPollError, type InboxItem, type PollResult, type PollSource } from "../../core/house-inboxes";
+import { InboxPollError, type InboxItem, type PollResult, type PollSource } from "../../../src/core/house-inboxes";
 import { canonical, digest, directFetch, jsonGet, readText, type SourceFetch } from "./common";
 
 type Source<K extends PollSource["kind"]> = Extract<PollSource, { kind: K }>;

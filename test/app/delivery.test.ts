@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import { inboxesFor } from "../plugins/inbox-kit";
 import { runOutcome } from "../../src/plugins/cron/store";
 import { cronsOf } from "../cron-rows";
 import { readFileSync } from "node:fs";
@@ -3545,11 +3546,10 @@ test("an inbox's retirement leaves its queued events to the mailboxes: none of i
 });
 
 test("a suspended bot's queued event of a removed inbox is not given once the id is made again with another feed and the same subscriber: withdrawn (GPT round 8)", async () => {
-  const { HouseInboxes } = await import("../../src/app/house-inboxes");
   const { houseInboxSchema } = await import("../../src/core/house-inboxes");
   const store = new SqliteStore(":memory:");
   const { delivery, sent } = setup({ store, generationGone: goneIn(store) });
-  const service = new HouseInboxes(store, {
+  const service = inboxesFor(store, {
     post: async () => {},
     pet: (house, inbox, pet, item, _at, generation) => { delivery.send(house, pet, { text: `${inbox.title}: ${item.title}`, origin: "inbox", ref: `house-inbox:${inbox.name}:${item.id}:${pet}` as MessageRef, ...(generation === undefined ? {} : { inboxGeneration: generation }) }); },
   }, async () => ({ items: [{ id: "1", title: "old news", text: "x" }], cursor: "1" }), () => 1_000_000, undefined, new Uint8Array(), undefined, undefined, {
@@ -3698,12 +3698,11 @@ test("an inbox event given and not answered, of a generation retired since, is n
 });
 
 test("the same id, feed, channel and subscriber made again while the bot is stopped: the new generation's item is posted and given, never taken for the removed one's (GPT round 9)", async () => {
-  const { HouseInboxes } = await import("../../src/app/house-inboxes");
   const { houseInboxSchema } = await import("../../src/core/house-inboxes");
   const store = new SqliteStore(":memory:");
   const { delivery, sent } = setup({ store, generationGone: goneIn(store) });
   const posts = new Set<string>();
-  const service = new HouseInboxes(store, {
+  const service = inboxesFor(store, {
     // As the channel does: a ref already posted is a repeat.
     post: async (_house, inbox, item) => { posts.add(`house-inbox:${inbox.name}:${item.id}`); },
     pet: (house, inbox, pet, item, _at, generation) => { delivery.send(house, pet, { text: `${inbox.title}: ${item.title}`, origin: "inbox", ref: `house-inbox:${inbox.name}:${item.id}:${pet}` as MessageRef, ...(generation === undefined ? {} : { inboxGeneration: generation }) }); },

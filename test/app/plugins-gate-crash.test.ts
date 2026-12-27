@@ -10,6 +10,7 @@ import { callControl } from "../../src/infra/control-socket";
 import { digestPluginFolder } from "../../src/infra/plugin-sources";
 import { resolvePaths } from "../../src/infra/paths";
 import { SqliteStore } from "../../src/infra/sqlite-store";
+import { editVia } from "../edit-via";
 import { tempDir } from "../helpers";
 import { localPlugin } from "./plugins-gate-fixture";
 
@@ -141,7 +142,7 @@ test("two crash loops soon after starting, from no plugin's code: the third star
     expect(third.running).toBe(true);
     const plugins = (await callControl<{ status: number; body: { plugins: { id: string; state: string; reason?: string }[] } }>(third.socket!, "/api", { method: "GET", path: "/api/plugins" }))!.body.plugins;
     expect(Object.fromEntries(plugins.map(({ id, state, reason }) => [id, reason ? `${state}: ${reason}` : state]))).toEqual({
-      "claude-code": "active", codex: "active", cron: "active", "github-app": "disabled", google: "active", "http-channel": "active", memory: "active", microsoft: "active", preview: "active", slack: "active", "slack-connector": "active", telegram: "active",
+      "claude-code": "active", codex: "active", cron: "active", "github-app": "disabled", google: "active", "http-channel": "active", inbox: "active", memory: "active", microsoft: "active", preview: "active", slack: "active", "slack-connector": "active", telegram: "active",
       quiet: "failed: Household stopped twice soon after starting; local plugins are kept off until you turn them on again",
     });
   } finally {
@@ -149,7 +150,8 @@ test("two crash loops soon after starting, from no plugin's code: the third star
   }
   // Household stopped: `house plugin disable` turns it off in household.yaml itself.
   writeFileSync(paths.configFile, readFileSync(paths.configFile, "utf8").replace("    enabled: true\n", "    enabled: true # on for now\n"));
-  expect(await runPlugins(paths, new ConfigStore(paths.configFile, knownChannelKinds, []), "plugin", ["disable", "quiet"], {})).toBe(true);
+  const config = new ConfigStore(paths.configFile, knownChannelKinds, []);
+  expect(await runPlugins(paths, config, "plugin", ["disable", "quiet"], {}, undefined, undefined, editVia(paths, config))).toBe(true);
   expect(readFileSync(paths.configFile, "utf8")).toContain("  quiet:\n    enabled: false # on for now\n");
 }, 60_000);
 
@@ -165,7 +167,7 @@ test("a rejection nothing handled from a local plugin's code once Household runs
     const plugins = async () => Object.fromEntries(((await callControl<{ status: number; body: { plugins: { id: string; state: string; reason?: string }[] } }>(started.socket!, "/api", { method: "GET", path: "/api/plugins" }))!.body.plugins).map(({ id, state, reason }) => [id, reason ? `${state}: ${reason}` : state]));
     const deadline = Date.now() + 5000;
     while ((await plugins()).stray === "active" && Date.now() < deadline) await Bun.sleep(25);
-    expect(await plugins()).toEqual({ "claude-code": "active", codex: "active", cron: "active", "github-app": "disabled", google: "active", "http-channel": "active", memory: "active", microsoft: "active", preview: "active", slack: "active", "slack-connector": "active", telegram: "active", stray: expect.stringMatching(/^failed: an error nothing handled came from its code \(ref [0-9a-f]{8}\); turn it on again to try it once more$/) });
+    expect(await plugins()).toEqual({ "claude-code": "active", codex: "active", cron: "active", "github-app": "disabled", google: "active", "http-channel": "active", inbox: "active", memory: "active", microsoft: "active", preview: "active", slack: "active", "slack-connector": "active", telegram: "active", stray: expect.stringMatching(/^failed: an error nothing handled came from its code \(ref [0-9a-f]{8}\); turn it on again to try it once more$/) });
     expect((await callControl<StatusReport>(started.socket!, "/status"))!.state).toBe("running");
   } finally {
     await stop(started);
@@ -188,7 +190,7 @@ test.each([
     expect(third.running).toBe(true);
     const plugins = (await callControl<{ status: number; body: { plugins: { id: string; state: string; reason?: string }[] } }>(third.socket!, "/api", { method: "GET", path: "/api/plugins" }))!.body.plugins;
     expect(Object.fromEntries(plugins.map(({ id, state, reason }) => [id, reason ? `${state}: ${reason}` : state]))).toEqual({
-      "claude-code": "active", codex: "active", cron: "active", "github-app": "disabled", google: "active", "http-channel": "active", memory: "active", microsoft: "active", preview: "active", slack: "active", "slack-connector": "active", telegram: "active",
+      "claude-code": "active", codex: "active", cron: "active", "github-app": "disabled", google: "active", "http-channel": "active", inbox: "active", memory: "active", microsoft: "active", preview: "active", slack: "active", "slack-connector": "active", telegram: "active",
       sneaky: "failed: Household stopped twice soon after starting; local plugins are kept off until you turn them on again",
     });
   } finally {
@@ -284,7 +286,7 @@ test("a SIGKILL that follows a slow SIGTERM during a start, twice, counts for no
     expect(third.running).toBe(true);
     expect((await callControl<StatusReport>(third.socket!, "/status"))!.plugins).toBeUndefined();
     const plugins = (await callControl<{ status: number; body: { plugins: { id: string; state: string }[] } }>(third.socket!, "/api", { method: "GET", path: "/api/plugins" }))!.body.plugins;
-    expect(Object.fromEntries(plugins.map(({ id, state }) => [id, state]))).toEqual({ "claude-code": "active", codex: "active", cron: "active", "github-app": "disabled", google: "active", "http-channel": "active", memory: "active", microsoft: "active", preview: "active", slack: "active", "slack-connector": "active", telegram: "active", slow: "active" });
+    expect(Object.fromEntries(plugins.map(({ id, state }) => [id, state]))).toEqual({ "claude-code": "active", codex: "active", cron: "active", "github-app": "disabled", google: "active", "http-channel": "active", inbox: "active", memory: "active", microsoft: "active", preview: "active", slack: "active", "slack-connector": "active", telegram: "active", slow: "active" });
   } finally {
     await stop(third);
   }

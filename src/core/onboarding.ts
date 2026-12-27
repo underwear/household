@@ -67,6 +67,11 @@ export interface ProviderOption {
   runnable: boolean;
   /** The plugin that provides that harness, when one does (to say how to turn it on). */
   plugin?: string;
+  /**
+   * Why that plugin can't run, when it is not merely off (its failure, as the plugin's own words say it: an older
+   * Household's local copy of its id installed, say, with the way out). Turning it on would not help: these words do.
+   */
+  problem?: string;
 }
 
 /**
@@ -140,7 +145,7 @@ function signinSteps(flow: "code" | "device", service: string, harness: string, 
  * its source's service when no harness given offers it, never under a provider another harness offers; its steps name
  * its harness by `label`.
  */
-export function setupCatalog(harnesses: Iterable<SetupHarness>, sources: readonly SetupSource[], label: (harness: string) => string = (harness) => harness, plugin: (harness: string) => string | undefined = () => undefined): SetupCatalog {
+export function setupCatalog(harnesses: Iterable<SetupHarness>, sources: readonly SetupSource[], label: (harness: string) => string = (harness) => harness, plugin: (harness: string) => string | undefined = () => undefined, problem: (harness: string) => string | undefined = () => undefined): SetupCatalog {
   const providers: ProviderOption[] = [];
   const methods: KeyMethod[] = [];
   const signin = (source: SetupSource & { setup: SigninSetup; connect: "code" | "device" }, harnessLabel: string): KeyMethod => ({
@@ -150,7 +155,12 @@ export function setupCatalog(harnesses: Iterable<SetupHarness>, sources: readonl
     input: { kind: "signin", source: source.id, service: source.service, flow: source.connect, ...(source.setup.connectors ? { connectors: source.setup.connectors } : {}) },
     ...(source.setup.recommended ? { recommended: true as const } : {}),
   });
-  const withPlugin = (harness: string) => { const id = plugin(harness); return id === undefined ? {} : { plugin: id }; };
+  const withPlugin = (harness: string) => {
+    const id = plugin(harness);
+    if (id === undefined) return {};
+    const why = problem(harness);
+    return why === undefined ? { plugin: id } : { plugin: id, problem: why };
+  };
   const offersSignin = (source: SetupSource): source is SetupSource & { setup: SigninSetup; connect: "code" | "device" } => !!source.setup && !!source.connect;
   for (const harness of harnesses) {
     for (const offered of harness.setup ?? []) {
@@ -181,19 +191,26 @@ export function setupCatalog(harnesses: Iterable<SetupHarness>, sources: readonl
 }
 
 /**
- * The words for a setup that can make no bot: no harness runs now. Each installed one is named with how to turn it on
- * (its plugin: Settings → Plugins, or `house plugin enable <id>`).
+ * The words for a setup that can make no bot: no harness runs now. Each installed one that is merely off is named with
+ * how to turn it on (its plugin: Settings → Plugins, or `house plugin enable <id>`); one that can't run, with its own
+ * words (`ProviderOption.problem`: its way out, never "turn it on").
  */
 export function noHarnessWords(setup: SetupCatalog): string {
-  const off = setup.providers.filter((each) => !each.runnable && each.plugin);
-  const named = [...new Map(off.map((each) => [each.plugin!, each.harnessLabel])).entries()];
-  if (!named.length) return "No harness runs bots now: turn one on in Settings → Plugins first.";
-  return `No harness runs bots now: turn ${named.map(([, label]) => label).join(" or ")} on in Settings → Plugins (${named.map(([id]) => `\`house plugin enable ${id}\``).join(" or ")}) first.`;
+  const unrunnable = setup.providers.filter((each) => !each.runnable && each.plugin);
+  const off = [...new Map(unrunnable.filter((each) => each.problem === undefined).map((each) => [each.plugin!, each.harnessLabel])).entries()];
+  const blocked = [...new Set(unrunnable.flatMap((each) => (each.problem === undefined ? [] : [each.problem])))];
+  if (!off.length && !blocked.length) return "No harness runs bots now: turn one on in Settings → Plugins first.";
+  const turnOn = off.length ? `turn ${off.map(([, label]) => label).join(" or ")} on in Settings → Plugins (${off.map(([id]) => `\`house plugin enable ${id}\``).join(" or ")}) first` : "";
+  return `No harness runs bots now: ${[turnOn, ...blocked].filter(Boolean).join("; or: ")}.`;
 }
 
-/** The words for a key whose harness runs no bots now, when a bot would be made on it: how to turn it on. */
-export const offHarnessWords = (offered: ProviderOption): string =>
-  `${offered.harnessLabel} does not run bots now: turn it on in Settings → Plugins${offered.plugin ? ` (\`house plugin enable ${offered.plugin}\`)` : ""}, then set up the bot.`;
+/**
+ * The words for a key whose harness runs no bots now, when a bot would be made on it: how to turn it on when it is
+ * merely off; its plugin's own words (the way out) when it can't run (`ProviderOption.problem`).
+ */
+export const offHarnessWords = (offered: ProviderOption): string => offered.problem !== undefined
+  ? `${offered.harnessLabel} does not run bots now: ${offered.problem}; then set up the bot.`
+  : `${offered.harnessLabel} does not run bots now: turn it on in Settings → Plugins${offered.plugin ? ` (\`house plugin enable ${offered.plugin}\`)` : ""}, then set up the bot.`;
 
 /** A setup's providers whose keys can run a new bot now (`ProviderOption.runnable`). */
 export const runnableProviders = (setup: SetupCatalog): ProviderOption[] => setup.providers.filter((each) => each.runnable);
@@ -280,6 +297,11 @@ export type WatchBot = (token: string, options: {
   group: boolean; signal: AbortSignal; timeoutMs?: number; onContact: (contact: Contact) => void; onGroup: (group: FoundGroup) => void;
   /** The workspace the bot is for and its channel's kind: what a watch the daemon runs for it is asked with. */
   house?: string; kind?: string;
+  /**
+   * Told the id of the wait a running Household keeps for the bot: kept once the watch ends (not interrupted), for setup
+   * to hand the bot over to it by that id (`POST /api/onboarding/setup`); none when the watch runs no such wait.
+   */
+  onListen?: (id: string) => void;
 }) => Promise<"done" | "timeout">;
 
 /** How a Slack member finds their member ID, for the owner's step. */

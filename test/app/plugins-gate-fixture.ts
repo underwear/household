@@ -365,7 +365,7 @@ export async function gateFixture(options: { source?: Source; houseSkills?: true
     // Slack connector's and Microsoft To Do's: on throughout, unused here), nor HTTP previews (a plugin since P5.10, its
     // rows in its own tests), nor Scheduled tasks (P5.4: on throughout), nor Claude Code and Codex (harness plugins since
     // P6.6 and P6.7: on throughout).
-    plugins: async () => Object.fromEntries((((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string; reason?: string }[] }).plugins).filter(({ id }) => id !== "telegram" && id !== "slack" && id !== "google" && id !== "slack-connector" && id !== "microsoft" && id !== "github-app" && id !== "preview" && id !== "cron" && id !== "claude-code" && id !== "codex").map(({ id, state, reason }) => [id, reason ? `${state}: ${reason}` : state])),
+    plugins: async () => Object.fromEntries((((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string; reason?: string }[] }).plugins).filter(({ id }) => id !== "telegram" && id !== "slack" && id !== "google" && id !== "slack-connector" && id !== "microsoft" && id !== "github-app" && id !== "preview" && id !== "cron" && id !== "inbox" && id !== "claude-code" && id !== "codex").map(({ id, state, reason }) => [id, reason ? `${state}: ${reason}` : state])),
     status: async () => (await callControl<StatusReport>(f.paths.socket, "/status"))!,
     /** The owner writes to `pet` in the web chat: resolves once it is kept, to its record's id. */
     webWrite: async (pet: string, words: string) => {

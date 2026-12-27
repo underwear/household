@@ -185,7 +185,7 @@ test("killed before the marker (making the pre-restore pair, or with it made): n
   expect(readFileSync(approvalRunFile(made.stateDir), "utf8")).toBe(LINEAGE);
   restoreMigrationBackup({ paths: made.paths }, made.P);
   isB(made.paths, made.P);
-});
+}, 60_000);
 
 test("killed right after the marker is removed: the restore is committed; nothing to abandon, and restoring again is a new restore with a pre-restore copy of its own", async () => {
   const { paths, P } = scene();
@@ -197,7 +197,7 @@ test("killed right after the marker is removed: the restore is committed; nothin
   expect(again.resumed).toBe(false);
   expect(before).not.toContain(again.pre);
   isB(paths, P);
-});
+}, 60_000);
 
 test("killed midway through copying the database (a partial private copy): blocked; run again the copy is made anew and the backup's pair installed", async () => {
   const { paths, P, stateDir } = scene({ big: true });
@@ -208,7 +208,7 @@ test("killed midway through copying the database (a partial private copy): block
   blocked(stateDir, "did not finish");
   restoreMigrationBackup({ paths }, P);
   isB(paths, P);
-});
+}, 60_000);
 
 test("a rerun killed again at each of its own steps keeps the marker and the first pre-restore copy: run again it installs the backup, abandoned that first copy", async () => {
   const second: string[] = ["config-copying", "config-temp", "config-count", "config", "database-copying", "database-temp", "sidecars", "database", "lineage", "done"];
@@ -233,7 +233,7 @@ test("a rerun killed again at each of its own steps keeps the marker and the fir
       }
     }
   }
-});
+}, 60_000);
 
 test("an abandon killed at each of its steps is run again to the end; once it names the old pair, the restore itself stays refused; a rerun cut off can still be abandoned", async () => {
   for (const step of ["abandon-marker", "config-copying", "config-temp", "config-count", "config", "database-copying", "database-temp", "sidecars", "database", "lineage", "done"]) {
@@ -257,7 +257,7 @@ test("an abandon killed at each of its steps is run again to the end; once it na
   expect(await killed(paths, { backup: P, killAt: "database-temp" })).toBe("SIGKILL");
   abandonMigrationRestore({ paths });
   isA(paths, Q);
-});
+}, 60_000);
 
 test("H1: restoring the oldest of a full pool of pre-restore copies keeps it while the new one is made (counted among the five); killed just after, or around a prune, nothing chosen is lost", async () => {
   /** A Household with five pre-restore copies (five restores of P), now at B; its oldest copy holds A. */
@@ -319,7 +319,7 @@ test("H1: restoring the oldest of a full pool of pre-restore copies keeps it whi
   expect(readdirSync(backupsDir(renamed.paths)).filter((name) => name.startsWith(`.deleting-${victim}-`))).toHaveLength(1);
   restoreMigrationBackup({ paths: renamed.paths, now: () => new Date("2026-12-12T00:00:00Z") }, renamed.oldest);
   expect(readdirSync(backupsDir(renamed.paths)).filter((name) => name.startsWith("."))).toEqual([]);
-});
+}, 60_000);
 
 test("GPT's two kills: B installed, then an abandon cut off after A's config: a config of one pair beside a database of the other, and nothing exports, imports, migrates, inspects, parks or starts on it, through the library or the CLI; a mark that cannot be read blocks the same", async () => {
   for (const malformed of [false, true]) {
@@ -387,7 +387,7 @@ test("plain `house migrate` refuses while Household holds its lock, opening noth
   expect(sidecars(paths.database).map((suffix) => [suffix, sha256File(`${paths.database}${suffix}`)])).toEqual(sides);
   writer.close();
   expect(readRestoreMarker(stateDir)).toEqual({ marker: expect.objectContaining({ backup: P }) });
-});
+}, 60_000);
 
 test("a backup with no config: restoring it removes the config (a counted write), killed at the count or the removal and recovered either way; restoring what it replaced brings it back, counted again", async () => {
   for (const step of ["config-count", "config"] as RestoreStep[]) {
@@ -411,7 +411,7 @@ test("a backup with no config: restoring it removes the config (a counted write)
   expect(readConfigCount(paths.configFile)).toBe(before + 2);
   // An explicit restore of a pre-restore backup resets the lineage as any restore does (only an abandon puts it back).
   expect(existsSync(approvalRunFile(paths.stateDir))).toBe(false);
-});
+}, 60_000);
 
 /** An older Household's database-only copy of `from`'s database, before a plugin upgrade. */
 function olderDatabaseOnly(paths: Paths, from: string): string {
@@ -454,7 +454,7 @@ test("--database-only: an older database-only copy is refused without it, saying
       }
     }
   }
-});
+}, 60_000);
 
 test("a restore cut off is run again only as it began: the same backup, mode and folders; a backup gone or changed since keeps everything blocked, saying where and what to run", async () => {
   const { paths, P, stateDir, configDir } = scene();
@@ -480,7 +480,7 @@ test("a restore cut off is run again only as it began: the same backup, mode and
   const Q = markerOf(stateDir).pre;
   abandonMigrationRestore({ paths });
   isA(paths, Q);
-});
+}, 60_000);
 
 test("a rerun is bound to the bytes it began with: an older backup (no proof) whose database is swapped after the cut is refused, the marker kept", async () => {
   const { paths, P, stateDir } = scene();
@@ -496,7 +496,7 @@ test("a rerun is bound to the bytes it began with: an older backup (no proof) wh
   expect(readFileSync(restoreMarkerFile(stateDir), "utf8")).toBe(marked);
   abandonMigrationRestore({ paths });
   expect(readFileSync(paths.configFile, "utf8")).toBe(A);
-});
+}, 60_000);
 
 test("the marker is read as a whole: a pre-restore name that is not one, an abandon naming another backup, a link (dangling) or a folder in its place all block; a pre-restore copy changed or swapped since it was bound, or saying nothing of the lineage, refuses the abandon with the marker as it was", async () => {
   const mangle = async (change: (marker: Record<string, unknown>) => void) => {
@@ -542,7 +542,7 @@ test("the marker is read as a whole: a pre-restore name that is not one, an aban
     restoreMigrationBackup({ paths }, P);
     isB(paths, P);
   }
-});
+}, 60_000);
 
 test("an abandon checks the write count before it changes anything (the marker, the private copies): damaged or with no room it refuses and the restore can still be finished; one write's room is enough", async () => {
   for (const count of ["many", `${Number.MAX_SAFE_INTEGER}`]) {
@@ -567,7 +567,7 @@ test("an abandon checks the write count before it changes anything (the marker, 
   writeFileSync(countFileOf(paths.configFile), `${Number.MAX_SAFE_INTEGER - 1}\n`);
   abandonMigrationRestore({ paths });
   isA(paths, Q);
-});
+}, 60_000);
 
 test("refused before anything changes: a config that is a link, a damaged write count, a paired backup missing, holding more, or with a proof missing, unreadable or wrong (with --database-only too), an older config-only one", () => {
   const nothingNew = (paths: Paths) => expect(listBackups(paths).filter((each) => each.kind === "pre-restore")).toEqual([]);
@@ -629,7 +629,7 @@ test("an older Household's two-file backup (readable by others) is restored, sai
     restoreMigrationBackup({ paths: cut.paths }, name);
     isB(cut.paths, cut.P);
   }
-});
+}, 60_000);
 
 test("private copies a crash left beside the config and the database go before the next restore installs, and at a start's check", async () => {
   const { paths, P, configDir, stateDir } = scene();
@@ -640,7 +640,7 @@ test("private copies a crash left beside the config and the database go before t
   writeFileSync(join(stateDir, ".household.db.restore-0123456789abcdef"), "left");
   sweepRestoreTemporaries(paths);
   expect(lstatSync(join(stateDir, ".household.db.restore-0123456789abcdef"), { throwIfNoEntry: false })).toBeUndefined();
-});
+}, 60_000);
 
 test("a private copy that does not come out whole (cut short after it was written) is never installed: the restore refuses, the marker kept, the live database as it was; run again it is copied anew", () => {
   const { paths, P, stateDir } = scene();

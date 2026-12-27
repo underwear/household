@@ -1,11 +1,11 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { ApiCall } from "../../src/app/daemon";
 import { runMore } from "../../src/cli/commands";
 import { metricGap, storageRows, type MetricSample } from "../../src/core/metrics";
 import { serveControl } from "../../src/infra/control-socket";
-import type { Paths } from "../../src/infra/paths";
+import { resolvePaths, type Paths } from "../../src/infra/paths";
 import { tempDir } from "../helpers";
 import { householdFixture } from "../app/household-fixture";
 import { MetricsStore } from "../../src/infra/metrics-store";
@@ -330,3 +330,18 @@ test("`house bot previews` lists a bot's previews through core's route, as the a
   expect(none.said).toEqual(["no previews"]);
   await expect(runMore(none.paths, "bot", ["previews", "work", "sibling"], { close: "p-9" })).rejects.toThrow("Unknown preview for this bot");
 });
+
+test("house key set with nothing piped and no note changes nothing, and says so (not \"changed\"), exiting non-zero; nothing sent", async () => {
+  const state = tempDir();
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: state });
+  const calls: ApiCall[] = [];
+  const control = await serveControl(paths.socket, { "/api": async (body) => { calls.push(body as ApiCall); return { status: 200, body: { keys: [] } }; } });
+  stops.push(control.stop);
+  for (const extra of [[], ["--value", ""]]) {
+    const proc = Bun.spawn([process.execPath, join(import.meta.dir, "..", "..", "src", "cli", "main.ts"), "key", "set", "c1", ...extra], { env: { ...process.env, HOUSEHOLD_CONFIG_DIR: dirname(paths.configFile), HOUSEHOLD_STATE_DIR: state }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    expect([extra, out, code]).toEqual([extra, "", extra.length ? 2 : 1]);
+    expect(err).toContain(extra.length ? "--value is empty" : "no value given (--value, or on stdin), nor --note: key 'c1' is as it was");
+  }
+  expect(calls).toEqual([]);
+}, 30_000);

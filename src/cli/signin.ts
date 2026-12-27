@@ -1,12 +1,11 @@
 import { z } from "zod";
 import type { KeyView, KeysView, SigninSourceView, SourceSigninStateView, SourceSigninView } from "../app/web-views";
-import { holdUnlessDaemon } from "../app/backup-guard";
 import { removeSigninFolders } from "../app/credential-sources";
 import type { CredentialSource } from "../core/credential-source";
 import { HouseholdError } from "../core/errors";
 import { assertName } from "../core/names";
 import type { ConfigStore } from "../infra/config-store";
-import { callControl } from "../infra/control-socket";
+import type { EditPlan } from "../app/config-writes";
 import type { Paths } from "../infra/paths";
 import { daemonState } from "./background-daemon";
 import { api } from "./commands";
@@ -221,6 +220,8 @@ export interface KeyCommandDeps {
   io: SigninIo;
   /** A Household that answers: the running one, else one started in the background and waited for (`ensureDaemon`). */
   ensureDaemon: () => Promise<void>;
+  /** How a change of the config goes (the daemon's lock first, then the running Household or here: app/config-writes.ts). */
+  edit: <T>(plan: EditPlan<T>) => Promise<{ via: "daemon" | "here"; value: T }>;
 }
 
 /**
@@ -243,28 +244,18 @@ export async function keySignin(deps: KeyCommandDeps, source: string, key: strin
 }
 
 /**
- * `house key rm <key>`: through the running daemon (it also knows which sideworkers still use it, and waits for a
- * renewal of it under way); with none, here, holding the daemon's lock: the key leaves the config, then its folder in
- * each source's folder goes (`removeSigninFolders`), no source started. Resolves to whether it ran here.
+ * `house key rm <key>`: the daemon's lock first. A running daemon removes it (it also knows which sideworkers still use
+ * it, and waits for a renewal of it under way); with none, here, holding the lock: the key leaves the config, then its
+ * folder in each source's folder goes (`removeSigninFolders`), no source started. Resolves to where it ran.
  */
 export async function keyRemove(deps: KeyCommandDeps, key: string): Promise<"daemon" | "here"> {
-  const throughDaemon = async () => {
-    const result = await callControl<{ status: number; body: { error?: string } }>(deps.paths.socket, "/api", { method: "DELETE", path: `/api/keys/${enc(key)}` });
-    if (result && result.status >= 400) throw new HouseholdError(result.body.error ?? "key could not be removed");
-    return result !== undefined;
-  };
-  if (await throughDaemon()) return "daemon";
   assertName("key", key); // before it can become a path
-  const held = await holdUnlessDaemon(deps.paths.stateDir, "signin");
-  if (held === "daemon") {
-    if (await throughDaemon()) return "daemon";
-    throw new HouseholdError("Household is starting: run this again once it is up");
-  }
-  try {
-    await deps.config.removeKey(key);
-    await removeSigninFolders(deps.sources(), deps.paths.configFile, key); // a sign-in's tokens go with its key
-  } finally {
-    held.release();
-  }
-  return "here";
+  const { via } = await deps.edit({
+    daemon: async (send) => { await send({ method: "DELETE", path: `/api/keys/${enc(key)}`, expects: "keys" }); },
+    here: async (config) => {
+      await config.removeKey(key);
+      await removeSigninFolders(deps.sources(), deps.paths.configFile, key); // a sign-in's tokens go with its key
+    },
+  });
+  return via;
 }

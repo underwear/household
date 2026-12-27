@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { inboxesFor } from "../plugins/inbox-kit";
 import { withClaudeCode } from "../plugins/claude-code-kit";
 import { HomeAccess } from "../../src/app/homes";
 import { guardedHomes, HomeLocks } from "../../src/app/home-locks";
@@ -9,7 +10,6 @@ import { channelChecks } from "../../src/app/channel-fields";
 import { slackActive } from "../plugins/slack-kit";
 import { Deletions, outcomeOf, type KeptVm } from "../../src/app/deletions";
 import { petEnvironment } from "../../src/app/environment";
-import { HouseInboxes } from "../../src/app/house-inboxes";
 import { configCheck } from "../../src/app/kinds";
 import { httpFeatures, withHttpChecks, withHttpKinds, withHttpPlatforms } from "../plugins/http-channel-kit";
 import { telegramSetupDeps } from "../plugins/telegram-kit";
@@ -117,7 +117,7 @@ function fixture() {
   servers.push({ stop: () => db.close() });
   const auth = new WebAuth(new SqliteStore(":memory:"));
   const logged: string[] = [];
-  const houseInboxes = new HouseInboxes(new SqliteStore(":memory:"), { post: async () => {}, pet: () => {} }, async () => ({ items: [] }));
+  const houseInboxes = inboxesFor(new SqliteStore(":memory:"), { post: async () => {}, pet: () => {} }, async () => ({ items: [] }));
   const kept: KeptVm[] = [{ house: "work", pet: "old", state: "stopped", vm: "id:o" }];
   const deletions = new Deletions(new SqliteStore(":memory:"));
   setWorkers(db.agentRecords, [{ house: "work", name: "sw-scan", parent: "sibling", cwd: "/home/agent/projects/demo", createdAt: 1, cpus: 1, memoryMiB: 512 }]);

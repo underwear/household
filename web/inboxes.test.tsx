@@ -31,6 +31,8 @@ test("an inbox's interval and state in words", () => {
   expect(inboxState(view({ name: "a" }, { error: "down", failures: 1 }))).toEqual({ tone: "busy", label: "Retrying" });
   expect(inboxState(view({ name: "a" }, { error: "down", failures: 3 }))).toEqual({ tone: "danger", label: "Needs attention" });
   expect(inboxState(view({ name: "a" }, { initialized: false }))).toEqual({ tone: "busy", label: "First check soon" });
+  // The Inboxes plugin off or not working: not checked, said so; its settings and events are kept.
+  expect(inboxState(view({ name: "a" }, { off: "not checked: Inboxes is off; settings and events are kept" }))).toEqual({ tone: "off", label: "Not checked" });
 });
 
 test("a bot's Inboxes tab: a Receives and a Silent switch per inbox; a channel it is not in says how to join", () => {
@@ -90,4 +92,8 @@ test("the form offers every kind of source, and an inbox it names itself is name
     expect(defaultInboxTitle(kind)).toMatch(/^[A-Z][A-Za-z ]+ 1$/);
   }
   expect(defaultInboxTitle("rss", ["RSS feed 1"])).toBe("RSS feed 2");
+});
+
+test("an inbox whose source can't be read now is not checked, said so (P5.6 review M6)", () => {
+  expect(inboxState(view({ name: "a" }, { unavailable: "not checked: no plugin on now reads notes sources; its settings and events are kept" }))).toEqual({ tone: "off", label: "Not checked" });
 });

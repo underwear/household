@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import type { Database } from "bun:sqlite";
 import { openReadOnly } from "./history-store";
 import type { OwnerMigrations } from "./migration-registry";
@@ -212,22 +212,31 @@ export class MemorySourceHouseStore implements SourceHouseStore {
 }
 
 /**
- * The sources with a record of accounts in workspace name `house`, read from the database at `path` without writing
- * (a command with no daemon to ask): none when there is no database yet, or its records are from before they were
- * bound to plugins (those builds' accounts are deleted before their plugin next runs); `unknown` when it can't tell
- * (it can't be opened or read, its log among it, or a newer Household's).
+ * Which credential sources Household's records say may have accounts in workspace name `house`, read from the database at
+ * `path` for what has no daemon to ask (the CLI, holding the daemon's lock): never created, migrated or written. Fails
+ * closed: none only when that is certain (no database, nor any of its side files: nothing was ever recorded); anything
+ * that can't be told is `unknown`, said why (side files with no database, a database that can't be opened or read, the
+ * records' owner missing, older or newer than this build's, its tables not of this build's shape).
  */
 export function recordedSources(path: string, house: string): { sources: string[] } | { unknown: string } {
-  if (!existsSync(path)) return { sources: [] };
+  let there: boolean;
+  try { there = lstatSync(path, { throwIfNoEntry: false }) !== undefined; } catch { return { unknown: "its database can't be looked up" }; }
+  if (!there) {
+    const left = ["-wal", "-shm", "-journal"].filter((suffix) => { try { return lstatSync(`${path}${suffix}`, { throwIfNoEntry: false }) !== undefined; } catch { return true; } });
+    return left.length ? { unknown: `its database is gone but its ${left.join(", ")} ${left.length === 1 ? "is" : "are"} there` } : { sources: [] };
+  }
   let db: Database;
   // Opened as the history process opens it (read-write, its queries only): a database in WAL mode is read with its log
   // on every platform, where `readonly` can't open one whose shared memory isn't there yet.
   try { db = openReadOnly(path); } catch { return { unknown: "its database can't be opened" }; }
   try {
-    if (!db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'owner_versions'").get()) return { sources: [] };
-    const version = db.query<{ version: number }, [string]>("SELECT version FROM owner_versions WHERE owner = ?").get(SOURCE_HOST_OWNER)?.version ?? 0;
+    if (!db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'owner_versions'").get()) return { unknown: "its database has no records of their owners (a Household from before them, never started since)" };
+    const version = db.query<{ version: number }, [string]>("SELECT version FROM owner_versions WHERE owner = ?").get(SOURCE_HOST_OWNER)?.version;
+    if (version === undefined) return { unknown: "its database has no records of credential sources yet (Household was not started since they came)" };
     if (version > SOURCE_HOST_MIGRATIONS.length) return { unknown: "its database is a newer Household's" };
-    if (version < 3) return { sources: [] };
+    if (version < SOURCE_HOST_MIGRATIONS.length) return { unknown: "its database's records of credential sources are an older Household's (Household was not started since)" };
+    // Its tables as this build makes them, or nothing is concluded from them.
+    if (!new SqliteSourceHouseStore(db).readable()) return { unknown: "its records of credential sources are not as this Household keeps them" };
     return { sources: db.query<{ source: string }, [string]>("SELECT DISTINCT source FROM source_houses WHERE house = ? ORDER BY source").all(house).map((row) => row.source) };
   } catch {
     return { unknown: "its database can't be read" };

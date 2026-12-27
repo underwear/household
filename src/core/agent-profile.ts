@@ -74,15 +74,14 @@ export const SCOUT_ONLY_TOOLS: readonly string[] = ["parent_send", "secret_ask",
 
 /**
  * The tools only a bot has: a helper does not set up the channel's widgets, change the saved environment, start
- * helpers of its own, ask for host folders, follow inboxes, or work with scouts and their drafts. (Scheduling tasks is
- * a bot's only too: the scheduled tasks plugin's tools are `for: "bot"`.)
+ * helpers of its own, ask for host folders, or work with scouts and their drafts. (Scheduling tasks and following
+ * inboxes are a bot's only too: the scheduled tasks and inboxes plugins' tools are `for: "bot"`.)
  */
 export const BOT_ONLY_TOOLS: readonly string[] = [
   "channel_tools", "channel_tool",
   "environment_update",
   "sideworker_spawn", "sideworker_profiles", "sideworker_close",
   "volume_request",
-  "inbox_list", "inbox_history", "inbox_search",
   "capabilities", "capability_draft", "scout_draft",
   "scouts", "scouts_running", "scout_spawn", "scouts_ended", "scout_thread_delete", "scout_status", "scout_cancel", "scout_send", "scout_file", "scout_secret", "scout_secret_refuse", "scout_secret_escalate",
 ];

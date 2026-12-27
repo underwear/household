@@ -1,7 +1,7 @@
 import { channelSecrets, type ChannelKinds } from "./channels";
 import type { Household } from "./household";
 import { credentialName, credentialShaped, inboxUrlCredentials, inboxUrlUnits } from "./house-inboxes";
-import { coreInboxKind, credentialEntries, destinationOf, type SourceFields } from "./inbox-kinds";
+import { credentialEntries, destinationOf, knownInboxKind, type SourceFields } from "./inbox-kinds";
 import type { DescribedInboxSource } from "./plugin";
 
 /**
@@ -58,7 +58,7 @@ function secretsOf(household: Pick<Household, "keys" | "houses">, kinds: Channel
  * `url` fields.
  */
 function inboxSecrets(source: SourceFields, take: { header: (name: string, value: string) => boolean; url: (url: string) => string[]; describe?: (kind: string) => InboxSecretPaths | undefined }): string[] {
-  const described = coreInboxKind(source.kind) ?? take.describe?.(source.kind) ?? { credentials: ["token", "password", "headers.*"], destination: { url: "url" } };
+  const described = knownInboxKind(source.kind) ?? take.describe?.(source.kind) ?? { credentials: ["token", "password", "headers.*"], destination: { url: "url" } };
   const username = typeof source.username === "string" ? source.username : undefined;
   const values = credentialEntries(described, source).flatMap(({ at, value }) => {
     const space = at.indexOf(" ");

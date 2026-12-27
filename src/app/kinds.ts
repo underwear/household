@@ -5,7 +5,7 @@ import { unknownFeatures } from "../core/house-features";
 import { shownName } from "../core/names";
 import type { House, Household, Owner } from "../core/household";
 import { beyondHost, petResources, type HostCapacity, type ResourceAllocation } from "../core/resources";
-import { ConfigStore } from "../infra/config-store";
+import { ConfigStore, type WriteGate } from "../infra/config-store";
 import { hostCapacity } from "../infra/host";
 import { agentCheck, harnessVariableClashes, reservedEnvOf, reservedVariableClashes, reservedVariableProblem, reservedVariableWarning, takenProviders, variableClashProblem, variableClashWarning, type HarnessMap } from "./agents";
 import { notWorking } from "../core/plugin-manifest";
@@ -137,7 +137,7 @@ export class ChannelRegistry {
  * `allocations`: what runs besides the configured bots (`agentAllocations`), for an edit's budget and name checks.
  * No secret or capability key may take a variable name the harnesses of this build keep (`reservedEnvOf`).
  */
-export const householdConfig = (path: string, check?: (household: Household) => string[], allocations?: (house: string) => ResourceAllocation[], kinds: () => ChannelKinds = knownChannelKinds, prepare?: () => Promise<unknown>) => new ConfigStore(path, kinds, reservedEnvOf(), check, allocations, prepare);
+export const householdConfig = (path: string, check?: (household: Household) => string[], allocations?: (house: string) => ResourceAllocation[], kinds: () => ChannelKinds = knownChannelKinds, prepare?: () => Promise<unknown>, gate?: WriteGate) => new ConfigStore(path, kinds, reservedEnvOf(), check, allocations, prepare, gate);
 
 /**
  * What tells bots apart now: the kinds and platforms known (a running Household's registry, with the plugins' on, whose

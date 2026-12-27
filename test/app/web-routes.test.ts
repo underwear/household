@@ -1,4 +1,5 @@
 import { metricGap } from "../../src/core/metrics";
+import { inboxesFor } from "../plugins/inbox-kit";
 import { claudeAgents, withClaudeCode } from "../plugins/claude-code-kit";
 import type { FieldCheck } from "../../src/core/channels";
 import { HomeAccess } from "../../src/app/homes";
@@ -6,7 +7,6 @@ import { guardedHomes, HomeLocks } from "../../src/app/home-locks";
 import { diskStatusTool } from "../../src/app/storage-tools";
 import { Deletions, outcomeOf, type KeptVm } from "../../src/app/deletions";
 import { oauthCookie } from "../../src/core/connect-flows";
-import { HouseInboxes } from "../../src/app/house-inboxes";
 import { Sideworkers } from "../../src/app/sideworkers";
 import { PetInstructions } from "../../src/infra/pet-instructions";
 import { pluginOwnerApi } from "../../src/app/plugin-routes";
@@ -19,9 +19,10 @@ import { petEnvironment, type PetEnvironment } from "../../src/app/environment";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { knownAgents, reservedEnvOf, setupCatalogOf, type Agents } from "../../src/app/agents";
+import { keyKind, knownAgents, reservedEnvOf, setupCatalogOf, type Agents } from "../../src/app/agents";
 import { SourceSignins, type SourceFlow } from "../../src/app/source-signins";
 import { SourceAccounts } from "../../src/app/source-accounts";
+import { countFileOf } from "../../src/infra/config-count";
 import type { SourceProvider } from "../../src/app/source-values";
 import { outcomeLines, type AccountsOutcome } from "../../src/core/secret-sources";
 import type { CredentialSourceContribution, DescribedCredentialSource, PluginContext, PluginLib } from "../../src/core/plugin";
@@ -119,7 +120,7 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
   const store = new ConfigStore(configFile, withHttpKinds, reservedEnvOf(claudeAgents()), configCheck(claudeAgents(), HOST, withHttpPlatforms));
   const inboxPosts: string[] = [];
   const inboxPets: string[] = [];
-  const houseInboxes = new HouseInboxes(new SqliteStore(":memory:"), { post: async (_h, _i, event) => { inboxPosts.push(event.title); }, pet: (_h, _i, pet) => { inboxPets.push(pet); } });
+  const houseInboxes = inboxesFor(new SqliteStore(":memory:"), { post: async (_h, _i, event) => { inboxPosts.push(event.title); }, pet: (_h, _i, pet) => { inboxPets.push(pet); } });
   /**
    * A connector kind's routes as core's frame answers them (a plugin's, Google's), reduced to what the web layer decides:
    * which requests reach them. Its sign-in sets the callback's own cookie; its callback refuses a state it never made.
@@ -1366,9 +1367,9 @@ test("the features list comes from the registry: Household's own in the owner's 
   expect((await env.call("GET", "/api/features")).status).toBe(401);
   await env.signIn();
   const listed = await (await env.call("GET", "/api/features")).json() as { name: string; plugin?: string }[];
-  // Then the switch Household keeps reading though a plugin brings it (`preview`), its plugin not on here.
-  expect(listed.map((feature) => feature.name)).toEqual(["sideworkers", "scouts", "inboxes", "notes", "preview"]);
-  expect(listed.at(-2)).toEqual(contributed[0]!);
+  // Then the switches Household keeps reading though a plugin brings each (`preview`, `inboxes`), their plugins not on here.
+  expect(listed.map((feature) => feature.name)).toEqual(["sideworkers", "scouts", "notes", "preview", "inboxes"]);
+  expect(listed.at(-3)).toEqual(contributed[0]!);
   const house = async () => ((await (await env.call("GET", "/api/houses")).json()) as HouseView[]).find((each) => each.name === "work")!;
   expect((await house()).features).toMatchObject({ notes: true, sideworkers: true });
   const preview = { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" };
@@ -1695,7 +1696,13 @@ test("setup: the steps only check: the owner (first to write privately) and the 
   expect(await (await call("POST", "/api/onboarding/setup", setupOf(null, { key: { name: "gem", provider: "gemini", value: "g-123456789" } }))).json()).toEqual({ error: "Setup adds keys for Claude or ChatGPT / OpenAI only, not gemini" });
   expect((await store.load()).houses.map((house) => house.name)).toEqual(["work"]);
 
-  const made = await call("POST", "/api/onboarding/setup", setupOf({ telegram: { listen: listen.id, owner: "555", chat: "-1000000000001" } })); // a typed id does not win over the group found
+  // Another group's id sent (the asker missed the group found, its poll lost, and checked another): refused before
+  // anything is written, the wait kept for a retry; the bot goes only to the group the owner confirmed.
+  const other = await call("POST", "/api/onboarding/setup", setupOf({ telegram: { listen: listen.id, owner: "555", chat: "-1000000000001" } }));
+  expect([other.status, ((await other.json()) as { error: string }).error]).toEqual([400, expect.stringContaining("Household found the bot in the group Home, not in the one chosen (-1000000000001)")]);
+  expect((await store.load()).houses.map((house) => house.name)).toEqual(["work"]);
+  expect((await call("GET", `/api/onboarding/telegram/${listen.id}`)).status).toBe(200);
+  const made = await call("POST", "/api/onboarding/setup", setupOf({ telegram: { listen: listen.id, owner: "555", chat: "-1009876543210" } })); // the group found, as the admin sends it
   expect(made.status).toBe(201);
   const view = await made.json() as WriteView;
   expect(view.house).toMatchObject({ name: "lab", owners: [{ platform: "telegram", id: "555" }], channels: [{ kind: "telegram-group", chat: "-1009876543210", pets: ["assistant"] }], pets: [{ name: "assistant", title: "Assistant", key: "claude" }] });
@@ -1748,8 +1755,9 @@ test("setup asks again whether the harness runs: Codex going off during the mess
     await signIn();
     await store.addKey("openai", { provider: "openai", value: "sk-proj-saved-0123456789" });
     if (when === "writes") {
-      const write = storeRef!.setWorkspaceResources.bind(storeRef);
-      storeRef!.setWorkspaceResources = async (...args: Parameters<ConfigStore["setWorkspaceResources"]>) => { agents.delete("codex-app-server"); return write(...args); };
+      // As setup's one edit sets the budget (called on that edit's store: `this`), Codex goes off.
+      const write = ConfigStore.prototype.setWorkspaceResources;
+      storeRef!.setWorkspaceResources = async function (this: ConfigStore, ...args: Parameters<ConfigStore["setWorkspaceResources"]>) { agents.delete("codex-app-server"); return write.apply(this, args); };
     }
     const listen = await (await call("POST", "/api/onboarding/telegram", { house: "lab", kind: "telegram-dm", token: OTHER_BOT })).json() as { id: string };
     const refused = await call("POST", "/api/onboarding/setup", setupOf({ telegram: { listen: listen.id, owner: "555" } }, { key: "openai" }));
@@ -1760,21 +1768,70 @@ test("setup asks again whether the harness runs: Codex going off during the mess
   }
 });
 
-test("setup's check is bound to the bot's write: a disable another editor commits first (two config stores on one file) refuses the bot, setup rolled back", async () => {
+test("setup is one edit of the config: another editor's change (a disable, from a second store on the file) waits for it, never landing between its pieces; the bot is checked against the config it is written into", async () => {
   const agents = withClaudeCode() as unknown as Agents & Map<string, unknown>;
   const { call, signIn, store, configFile } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf(), undefined, () => ({ agents, setup: () => setupCatalogOf(agents) }));
   await signIn();
   await store.addKey("openai", { provider: "openai", value: "sk-proj-saved-0123456789" });
-  // Another editor (the CLI, say) on the same file: its disable is queued just as setup writes the bot, and commits first.
+  // Another editor (the CLI, say) on the same file asks to disable Codex just as setup writes the bot.
   const other = new ConfigStore(configFile, withHttpKinds, []);
-  const addPet = store.addPet.bind(store);
-  store.addPet = async (...args: Parameters<ConfigStore["addPet"]>) => { await other.setPlugin("codex", { enabled: false }); return addPet(...args); };
-  const refused = await call("POST", "/api/onboarding/setup", setupOf(null, { key: "openai" }));
-  // The registry hasn't heard yet (Codex still in it): the config the bot would be written into says off.
-  expect(agents.has("codex-app-server")).toBe(true);
-  expect({ status: refused.status, body: await refused.json() }).toEqual({ status: 400, body: { error: "Codex does not run bots now: turn it on in Settings → Plugins (`house plugin enable codex`), then set up the bot." } });
+  let disabling: Promise<unknown> | undefined;
+  const addPet = ConfigStore.prototype.addPet;
+  store.addPet = async function (this: ConfigStore, ...args: Parameters<ConfigStore["addPet"]>) { disabling = other.setPlugin("codex", { enabled: false }); return addPet.apply(this, args); };
+  const made = await call("POST", "/api/onboarding/setup", setupOf(null, { key: "openai" }));
+  expect(made.status).toBe(201);
+  await disabling;
+  // Setup's edit first, whole (its workspace and bot); the disable after it.
   const after = await store.load();
-  expect({ houses: after.houses.map((house) => house.name), codex: after.plugins?.codex }).toEqual({ houses: ["work"], codex: { enabled: false } });
+  expect(after.houses.find((house) => house.name === "lab")?.pets.map((pet) => pet.name)).toEqual(["assistant"]);
+  expect(after.plugins?.codex).toEqual({ enabled: false });
+});
+
+test("setup is bound to the key the owner chose (its provider and kind): one replaced under its name since is refused, nothing written; as chosen, made", async () => {
+  const { call, signIn, store, text, configFile } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf());
+  await signIn();
+  const saw = { provider: "anthropic", kind: keyKind(claudeAgents(), (await store.load()).keys.find((key) => key.name === "claude")!) ?? null };
+  // Replaced under its name by another provider's between the owner's choice and setup.
+  const before = await text();
+  writeFileSync(configFile, before.replace(`claude: {provider: anthropic, value: ${KEY}}`, "claude: {provider: openai, value: sk-proj-replaced-0123456789}"));
+  const refused = await call("POST", "/api/onboarding/setup", setupOf(null, { key: { name: "claude", saw } }));
+  expect([refused.status, ((await refused.json()) as { error: string }).error]).toEqual([400, expect.stringContaining("key 'claude' changed since it was chosen")]);
+  expect((await store.load()).houses.map((house) => house.name)).toEqual(["work"]);
+  // Back as it was chosen: made.
+  writeFileSync(configFile, before);
+  // Replaced by the same provider's other kind (an API key for a subscription) right as setup's one edit begins, after
+  // every check before it: refused within the edit, nothing written.
+  const original = store.inOneEdit.bind(store);
+  let swapped = false;
+  store.inOneEdit = async (work) => {
+    if (!swapped) {
+      swapped = true;
+      writeFileSync(configFile, before.replace(`claude: {provider: anthropic, value: ${KEY}}`, "claude: {provider: anthropic, value: sk-ant-api03-replaced-0123456789}"));
+    }
+    return original(work);
+  };
+  const late = await call("POST", "/api/onboarding/setup", setupOf(null, { key: { name: "claude", saw } }));
+  expect([late.status, ((await late.json()) as { error: string }).error]).toEqual([400, expect.stringContaining("key 'claude' changed since it was chosen")]);
+  expect([swapped, (await store.load()).houses.map((house) => house.name)]).toEqual([true, ["work"]]);
+  // Back as it was chosen: made.
+  writeFileSync(configFile, before);
+  const made = await call("POST", "/api/onboarding/setup", setupOf(null, { key: { name: "claude", saw } }));
+  expect([made.status, await made.text()]).toEqual([201, expect.anything()]);
+});
+
+test("setup with a key a sign-in saved, bound as the admin binds it (its provider and kind as the keys list said once signed in): replaced since by an API key of the same provider, refused, nothing written", async () => {
+  const { call, signIn, store, text, configFile } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf());
+  await signIn();
+  const before = await text();
+  writeFileSync(configFile, before.replace(`claude: {provider: anthropic, value: ${KEY}}`, `claude: {provider: anthropic, value: ${KEY}}\n  claude-2: {provider: anthropic, value: "claude-signin:org-1"}`));
+  const listed = await (await call("GET", "/api/keys")).json() as KeyView[];
+  const signedIn = listed.find((key) => key.name === "claude-2")!;
+  expect(signedIn.source).not.toBeNull();
+  const saw = { provider: signedIn.provider, kind: signedIn.kind };
+  writeFileSync(configFile, (await text()).replace(`claude-2: {provider: anthropic, value: "claude-signin:org-1"}`, "claude-2: {provider: anthropic, value: sk-ant-api03-replaced-0123456789}"));
+  const refused = await call("POST", "/api/onboarding/setup", setupOf(null, { key: { name: "claude-2", saw } }));
+  expect([refused.status, ((await refused.json()) as { error: string }).error]).toEqual([400, expect.stringContaining("key 'claude-2' changed since it was chosen")]);
+  expect((await store.load()).houses.map((house) => house.name)).toEqual(["work"]);
 });
 
 test("setup: a pasted Codex placeholder (a ChatGPT sign-in's, made for its account) is refused as typed, and nothing is written", async () => {
@@ -1810,7 +1867,7 @@ test("setup: a pasted key is saved with the rest; a write that fails takes back 
 
 test("setup (G2 v4.1): refused for a name with orphaned credential source accounts; a failure takes back only the workspace it made, never one made again under its name meanwhile", async () => {
   const sources = new SourceAccounts({ sources: () => [], mark: () => {}, unmark: () => {}, trouble: () => {}, redact: (text) => text, log: () => {} });
-  const { call, signIn, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf(), undefined, () => ({ sources }));
+  const { call, signIn, store, configFile } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf(), undefined, () => ({ sources }));
   await signIn();
   const houses = async () => (await store.load()).houses.map((house) => house.name);
   // A workspace "lab" deleted keeping its accounts: setup can't make it again.
@@ -1820,24 +1877,35 @@ test("setup (G2 v4.1): refused for a name with orphaned credential source accoun
   expect([refused.status, ((await refused.json()) as { error: string }).error]).toEqual([400, expect.stringContaining("a workspace named lab was deleted keeping its accounts of github-app: prune them first")]);
   expect(await houses()).toEqual(["work"]);
   records.untrack("github-app", "github-app", "lab");
-  // A later step fails after someone deleted the workspace setup made and made it again: the new one stays.
-  const addPet = store.addPet.bind(store);
-  store.addPet = async () => {
-    await store.deleteHouse("lab", { beforeWrite: sources.deleteGuard("lab", sources.revision("lab")).beforeWrite });
-    await store.createHouse("lab", { beforeWrite: sources.createGuard("lab").beforeWrite });
-    throw new HouseholdError("the config refused the bot");
+  // H4: a guarded delete-and-recreate of the name tried as setup sets the workspace's budget: it can't land between
+  // setup's pieces (setup is one edit, under the config's lock), so it waits, gives up, and setup is refused whole: nothing
+  // written, no replacement given anything.
+  const resources = ConfigStore.prototype.setWorkspaceResources;
+  let tried = false;
+  store.setWorkspaceResources = async function (this: ConfigStore, ...args: Parameters<ConfigStore["setWorkspaceResources"]>) {
+    tried = true;
+    const outside = new ConfigStore(configFile, withHttpKinds, []);
+    await outside.createHouse("lab", { beforeWrite: sources.createGuard("lab").beforeWrite });
+    return resources.apply(this, args);
   };
   const failing = await call("POST", "/api/onboarding/setup", setupOf(null));
-  store.addPet = addPet;
+  store.setWorkspaceResources = resources;
+  expect(tried).toBe(true);
   expect(failing.status).toBe(400);
-  expect(await houses()).toEqual(["work", "lab"]);
-  // A failure with nothing in between: the workspace it made is taken back.
-  await store.deleteHouse("lab");
+  expect(await houses()).toEqual(["work"]);
+  // A failure with nothing in between: nothing of it written.
+  const addPet = store.addPet;
   store.addPet = async () => { throw new HouseholdError("the config refused the bot"); };
   expect((await call("POST", "/api/onboarding/setup", setupOf(null))).status).toBe(400);
   store.addPet = addPet;
   expect(await houses()).toEqual(["work"]);
-});
+  // The write itself failing after every piece (its count exhausted): the revision the creation took is taken back too.
+  const revision = sources.revision("lab");
+  writeFileSync(countFileOf(configFile), `${Number.MAX_SAFE_INTEGER}`);
+  const exhausted = await call("POST", "/api/onboarding/setup", setupOf(null));
+  expect(exhausted.status).toBe(400);
+  expect([await houses(), sources.revision("lab")]).toEqual([["work"], revision]);
+}, 20_000);
 
 test("H14: a workspace's view pairs it with its own revision, read with the config before its bots' states: a status that stalls across a deletion and a creation of its name never hands out the successor's revision", async () => {
   const sources = new SourceAccounts({ sources: () => [], mark: () => {}, unmark: () => {}, trouble: () => {}, redact: (text) => text, log: () => {} });
@@ -2341,11 +2409,11 @@ test("an inbox's destination is kept only with the inbox written: a refused edit
   const { InboxDestinations } = await import("../../src/app/inbox-destinations");
   const { OwnerDestinations, householdPorts } = await import("../../src/app/owner-destinations");
   const { PortBook } = await import("../../src/app/plugin-host");
-  const { coreInboxKind } = await import("../../src/core/inbox-kinds");
+  const { knownInboxKind } = await import("../../src/core/inbox-kinds");
   const kv = new SqliteStore(":memory:");
   const table: Record<string, string[]> = { "feeds.example.com": ["93.184.215.14"], "other.example.com": ["93.184.215.15"] };
   const owner = new OwnerDestinations({ kv, resolve: async (host) => { const found = table[host]; if (!found) throw new Error("ENOTFOUND"); return found; }, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: { now: () => 0, after: () => () => {} } as never });
-  const inboxDestinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
+  const inboxDestinations = new InboxDestinations({ owner, kind: knownInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
   const s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ inboxDestinations }));
   await s.signIn();
   const path = "/api/houses/work/inboxes";
@@ -2372,11 +2440,11 @@ test("pausing an inbox changes only that and asks nothing of its address: it wor
   const { InboxDestinations } = await import("../../src/app/inbox-destinations");
   const { OwnerDestinations, householdPorts } = await import("../../src/app/owner-destinations");
   const { PortBook } = await import("../../src/app/plugin-host");
-  const { coreInboxKind } = await import("../../src/core/inbox-kinds");
+  const { knownInboxKind } = await import("../../src/core/inbox-kinds");
   const kv = new SqliteStore(":memory:");
   const table: Record<string, string[]> = { "feeds.example.com": ["93.184.215.14"] };
   const owner = new OwnerDestinations({ kv, resolve: async (host) => { const found = table[host]; if (!found) throw new Error("ENOTFOUND"); return found; }, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: { now: () => 0, after: () => () => {} } as never });
-  const inboxDestinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
+  const inboxDestinations = new InboxDestinations({ owner, kind: knownInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
   const s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ inboxDestinations }));
   await s.signIn();
   const path = "/api/houses/work/inboxes";
@@ -2419,14 +2487,14 @@ test("an inbox's destination record is written inside the config's locked edit, 
   const { InboxDestinations } = await import("../../src/app/inbox-destinations");
   const { OwnerDestinations, householdPorts } = await import("../../src/app/owner-destinations");
   const { PortBook } = await import("../../src/app/plugin-host");
-  const { coreInboxKind } = await import("../../src/core/inbox-kinds");
+  const { knownInboxKind } = await import("../../src/core/inbox-kinds");
   const store = new SqliteStore(":memory:");
   let failing = false;
   const kv = { get: (key: string) => store.get(key), keysWithPrefix: (prefix: string) => store.keysWithPrefix(prefix), set: (key: string, value: string) => { if (failing) throw new Error("disk full"); store.set(key, value); }, delete: (key: string) => store.delete(key) };
   const table: Record<string, string[]> = { "grafana.lan": ["192.168.1.20"], "grafana2.lan": ["192.168.1.30"] };
   const owned = () => {
     const owner = new OwnerDestinations({ kv, resolve: async (host) => { const found = table[host]; if (!found) throw new Error("ENOTFOUND"); return found; }, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: { now: () => 0, after: () => () => {} } as never });
-    return new InboxDestinations({ owner, kind: coreInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
+    return new InboxDestinations({ owner, kind: knownInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
   };
   const inboxDestinations = owned();
   const s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ inboxDestinations }));
@@ -2489,14 +2557,14 @@ async function inboxRig() {
   const { InboxDestinations } = await import("../../src/app/inbox-destinations");
   const { OwnerDestinations, householdPorts } = await import("../../src/app/owner-destinations");
   const { PortBook } = await import("../../src/app/plugin-host");
-  const { coreInboxKind } = await import("../../src/core/inbox-kinds");
+  const { knownInboxKind } = await import("../../src/core/inbox-kinds");
   const kv = new SqliteStore(":memory:");
   const table: Record<string, string[]> = { "grafana.lan": ["192.168.1.30"] };
   const owner = new OwnerDestinations({ kv, resolve: async (host) => table[host] ?? [], own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: { now: () => 0, after: () => () => {} } as never });
   let config!: ConfigStore;
   const current = <T,>(work: (houses: readonly House[]) => T) => config.withCurrent((household) => work(household.houses));
-  const inboxDestinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } }, current });
-  const inboxes = new HouseInboxes(kv, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), Date.now, undefined, new Uint8Array(), undefined, undefined, { destinations: inboxDestinations, current });
+  const inboxDestinations = new InboxDestinations({ owner, kind: knownInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } }, current });
+  const inboxes = inboxesFor(kv, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), Date.now, undefined, new Uint8Array(), undefined, undefined, { destinations: inboxDestinations, current });
   let queue: Promise<void> = Promise.resolve();
   const reload = (gate: Promise<void> = Promise.resolve()) => (queue = queue.then(async () => {
     const read = inboxes.readPoint();

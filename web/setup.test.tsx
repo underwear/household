@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { withClaudeCode } from "../test/plugins/claude-code-kit";
 import { renderToStaticMarkup } from "react-dom/server";
-import { SetupPage, setupFields, type SetupDraft } from "./components/setup";
+import { SetupPage, setupFields, signedInDraft, type SetupDraft } from "./components/setup";
 import { CHANNELS, guidePieces } from "../src/core/onboarding";
 import { setupCatalogOf } from "../src/app/agents";
 import { routeOf } from "./router";
@@ -117,4 +117,17 @@ test("the model step offers only harnesses that run bots now: an off one's provi
   const off = page({ setup: none, keys: [claude, openai] });
   expect(off).toContain("No harness runs bots now: turn Claude Code or Codex on in Settings → Plugins (`house plugin enable claude-code` or `house plugin enable codex`) first.");
   expect(off).not.toContain('<span class="mono">openai</span>');
+});
+
+test("a key a sign-in saved goes on as it is now (its provider and kind: setup refuses one replaced since); one not of that sign-in, never", () => {
+  const method = SETUP.methods.find((each) => each.provider === "anthropic" && each.input.kind === "signin")!;
+  const source = method.input.kind === "signin" ? method.input.source : "";
+  const saved = { name: "claude-2", provider: "anthropic", kind: "sign-in", source } as KeyView;
+  const draft = signedInDraft(method, "claude-2", [claude, saved]);
+  expect(draft).toEqual({ name: "claude-2", provider: "anthropic", label: method.label, saw: { provider: "anthropic", kind: "sign-in" } });
+  expect(setupFields({ ...chosen, key: draft })!.key).toEqual({ name: "claude-2", saw: { provider: "anthropic", kind: "sign-in" } });
+  // Not there, another provider's, or a pasted key under its name: no going on.
+  for (const keys of [[claude], [{ ...saved, provider: "openai" }], [{ ...saved, source: null, kind: "API key" }]] as KeyView[][]) {
+    expect(() => signedInDraft(method, "claude-2", keys)).toThrow("The key claude-2 is not the one this sign-in saved: sign in again");
+  }
 });

@@ -11,7 +11,7 @@
       "src/app/daemon.ts": 7,
       "src/app/web-routes.ts": 16,
       "src/cli/main.ts": 1,
-      "src/cli/onboard.ts": 25,
+      "src/cli/onboard.ts": 22,
       "src/core/agent.ts": 1,
       "src/core/house-inboxes.ts": 6,
       "src/core/keys.ts": 2,

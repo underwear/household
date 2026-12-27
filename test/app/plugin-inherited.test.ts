@@ -1,3 +1,4 @@
+import { editVia } from "../edit-via";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -13,6 +14,12 @@ import { pluginLine, pluginsDir, type PluginView } from "../../src/app/plugin-ho
 import { legacyBlocks } from "../../src/app/plugin-inherited";
 import { bundledManifest, bundledPlugins } from "../../src/app/plugins";
 import { runPlugins } from "../../src/cli/plugins";
+import { onboardingStart } from "../../src/cli/onboard";
+import { changeStore, pluginFacts, type Facts } from "../../src/cli/stores";
+import { editOrRoute, type EditPlan } from "../../src/app/config-writes";
+import type { MeView } from "../../src/app/web-views";
+import { offHarnessWords, type SetupCatalog } from "../../src/core/onboarding";
+import { holdInstanceLock } from "../../src/infra/instance-lock";
 import { CONFIG_VERSION } from "../../src/infra/config-migrations";
 import { ConfigStore } from "../../src/infra/config-store";
 import { callControl, serveControl } from "../../src/infra/control-socket";
@@ -125,9 +132,33 @@ test("offline, a local copy still installed: the CLI's harnesses, doctor's place
   try { daemonBot = botProblem(await status(f)); } finally { await daemon.stop(); }
   const seen = await offline(f.paths, f.config);
   expect(seen).toEqual({ blocked: WORDS, harness: false, bot: daemonBot, image: "claude-code-tmux (plugin failed)" });
-  await expect(runPlugins(f.paths, f.config, "plugin", ["disable", "claude-code"], {})).rejects.toThrow(WORDS);
+  await expect(runPlugins(f.paths, f.config, "plugin", ["disable", "claude-code"], {}, undefined, undefined, editVia(f.paths, f.config))).rejects.toThrow(WORDS);
   expect(await sectionNow(f)).toEqual({ enabled: true });
 });
+
+test("house onboard offers what Household decides: a local copy still installed, Claude is not offered as runnable, its way out removing the copy; with Household running (its own catalog) and stopped (read under its lock, the database too) alike", async () => {
+  const f = await v0240("installed", { enabled: true });
+  const facts = new WeakMap<ConfigStore, Facts>();
+  const edit = <T,>(plan: EditPlan<T>) => editOrRoute({ paths: f.paths, store: async (gate) => {
+    const fresh = await pluginFacts(f.paths.configFile, f.paths.database);
+    const store = changeStore(f.paths.configFile, fresh, gate);
+    facts.set(store, fresh);
+    return store;
+  } }, plan);
+  const claude = (setup: SetupCatalog) => setup.providers.find((each) => each.id === "anthropic")!;
+  const daemon = await f.start();
+  const lock = await holdInstanceLock(f.paths.stateDir);
+  let running: SetupCatalog;
+  try {
+    running = (await onboardingStart(edit, (scope) => facts.get(scope)!, () => pluginFacts(f.paths.configFile), async () => ((await f.api("GET", "/api/me"))!.body as MeView).setup)).setup;
+  } finally { lock.release(); await daemon.stop(); }
+  const stopped = (await onboardingStart(edit, (scope) => facts.get(scope)!, async () => { throw new Error("read apart from the lock"); }, async () => { throw new Error("asked a Household that is stopped"); })).setup;
+  for (const [when, setup] of [["running", running], ["stopped", stopped]] as const) {
+    expect([when, claude(setup)]).toEqual([when, expect.objectContaining({ runnable: false, plugin: "claude-code", problem: WORDS })]);
+    expect([when, offHarnessWords(claude(setup))]).toEqual([when, `Claude Code does not run bots now: ${WORDS}; then set up the bot.`]);
+  }
+  expect(await sectionNow(f)).toEqual({ enabled: true });
+}, 30_000);
 
 test("house doctor with Household stopped says Claude Code can't start, in the daemon's words, and leaves the database as it was", async () => {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
@@ -169,7 +200,7 @@ test("records of the local plugins that can't be read: not started, every write 
   const folder = join(f.paths.stateDir, "not-a-database");
   mkdirSync(folder);
   expect(legacyBlocks(folder, bundledPlugins(), bundledManifest).get("claude-code")).toBe(UNREADABLE);
-  await expect(runPlugins({ ...f.paths, database: folder }, f.config, "plugin", ["disable", "claude-code"], {})).rejects.toThrow(UNREADABLE);
+  await expect(runPlugins({ ...f.paths, database: folder }, f.config, "plugin", ["disable", "claude-code"], {}, undefined, undefined, editVia(f.paths, f.config))).rejects.toThrow(UNREADABLE);
 }, 30_000);
 
 test("a removed copy's `enabled: false` left behind: Claude Code off with the usual notice, daemon and offline alike; the owner turns it on", async () => {
@@ -189,7 +220,7 @@ test("a removed copy's `enabled: false` left behind: Claude Code off with the us
     await daemon.stop();
   }
   // With no copy, an offline write is the owner's as any plugin's.
-  expect(await runPlugins(f.paths, f.config, "plugin", ["disable", "claude-code"], {})).toBe(true);
+  expect(await runPlugins(f.paths, f.config, "plugin", ["disable", "claude-code"], {}, undefined, undefined, editVia(f.paths, f.config))).toBe(true);
   expect(await sectionNow(f)).toEqual({ enabled: false });
 }, 30_000);
 
@@ -284,7 +315,8 @@ test("offline, records that can't be told are unknown, never none: a state folde
   chmodSync(f.paths.stateDir, 0o000);
   try {
     expect(blocks()).toBe(UNREADABLE);
-    await expect(runPlugins(f.paths, f.config, "plugin", ["disable", "claude-code"], {})).rejects.toThrow(UNREADABLE);
+    // Its state folder unsearchable: not even the daemon's lock can be taken there, so nothing is written.
+    await expect(runPlugins(f.paths, f.config, "plugin", ["disable", "claude-code"], {}, undefined, undefined, editVia(f.paths, f.config))).rejects.toThrow("the daemon's lock can't be taken");
   } finally { chmodSync(f.paths.stateDir, 0o700); }
   expect(await sectionNow(f)).toEqual({ enabled: true });
   const raw = (sql: string) => { const db = new Database(f.paths.database); try { db.run(sql); } finally { db.close(); } };
@@ -294,7 +326,7 @@ test("offline, records that can't be told are unknown, never none: a state folde
   try { expect(await claudeView(f)).toMatchObject({ state: "failed", reason: WORDS }); } finally { await daemon.stop(); }
   raw("DROP TABLE plugins");
   expect(blocks()).toBe(UNREADABLE);
-  await expect(runPlugins(f.paths, f.config, "plugin", ["disable", "claude-code"], {})).rejects.toThrow(UNREADABLE);
+  await expect(runPlugins(f.paths, f.config, "plugin", ["disable", "claude-code"], {}, undefined, undefined, editVia(f.paths, f.config))).rejects.toThrow(UNREADABLE);
   expect(await sectionNow(f)).toEqual({ enabled: true });
 }, 30_000);
 
