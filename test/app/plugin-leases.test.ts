@@ -192,8 +192,9 @@ test("Opus F4: a plugin call waiting for its sign-in VM's network (a job behind 
   const ctx = r.seen.ctx!;
   let outcome: string | undefined;
   inReload = true;
-  // A call into its code (a timer's: it holds the drain open) that asks for a VM.
-  ctx.timers.timeout(() => { void ctx.agents!.utility("fixture-signin", "renew").then(() => { outcome = "handed"; }, (error: Error) => { outcome = error.message; }); }, 0);
+  // A call into its code (core calling it: it holds the drain open until it settles) that asks for a VM.
+  const gen = (r.host as unknown as { entries: Map<string, { activation: { gen: Parameters<PluginHost["call"]>[1] } }> }).entries.get("signer")!.activation.gen;
+  void r.host.call("signer", gen, "a call that asks for a VM", () => ctx.agents!.utility("fixture-signin", "renew").then(() => { outcome = "handed"; }, (error: Error) => { outcome = error.message; }));
   await Bun.sleep(30);
   const started = Date.now();
   await r.host.reconcile(OFF);
