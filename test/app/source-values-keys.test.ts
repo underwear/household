@@ -591,3 +591,26 @@ test("a cancelled generation never changes what requests are told: the key in fo
   expect(values.tokens()).toEqual([]);
   values.stop();
 });
+
+test("a renewal the generation in force has under way is carried into its successor for the same key and account (requests still held), never to another account; a file copy that is not a current token is none", async () => {
+  const keyed = recordingSource(SOURCE);
+  const values = new SourceValues({ directory: tempDir(), sources: () => [], log: { info: () => {}, warn: () => {} }, mark: () => {}, keySources: [keyed.source] });
+  const ref = { target: "key" as const, key: "codex", account: "account" };
+  (await stageSignins(values, [pet], [key])).commit();
+  keyed.keeps[0]!.out.renewing(ref, new Promise<void>(() => {}));
+  expect("renewal" in outlook(values, "codex")).toBe(true);
+  // Handed over to the next generation, same key and account: still held.
+  (await stageSignins(values, [pet], [key])).commit();
+  expect("renewal" in outlook(values, "codex")).toBe(true);
+  // The key now names another account: the old account's renewal holds nothing.
+  const other = { ...key, value: "codex-chatgpt:other" };
+  (await stageSignins(values, [pet], [other])).commit();
+  expect(outlook(values, "codex")).toEqual({});
+  // What the gateway found in the file is used only while it is a current token of the generation in force.
+  keyed.keeps[2]!.out.publish({ target: "key", key: "codex", account: "other" }, "eyJ-current");
+  expect(values.outlook(keySecret("codex"), undefined, undefined, "eyJ-current")).toEqual({});
+  expect(values.outlook(keySecret("codex"), undefined, undefined, "eyJ-stale-copy")).toEqual({ none: true });
+  keyed.keeps[2]!.out.withdraw({ target: "key", key: "codex", account: "other" });
+  expect(values.outlook(keySecret("codex"), undefined, undefined, "eyJ-current")).toEqual({ none: true });
+  values.stop();
+});

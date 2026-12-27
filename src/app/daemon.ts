@@ -3565,7 +3565,7 @@ export async function startDaemon(deps: DaemonDeps) {
       }, {
         guard: (pet, target) => allowances.guard(pet, target), observe: (pet, target, headers) => allowances.observe(pet, target, headers),
         // A sign-in's key, or an owner's secret a plugin's credential source keeps: whether a value is coming.
-        tokenComing: (secret, signal, binding) => sourceValues.outlook(secret, signal, binding),
+        tokenComing: (secret, signal, binding, value) => sourceValues.outlook(secret, signal, binding, value),
       });
       // The core's servers are bound: from here plugins may listen (never on a core port).
       ports.coreBound();

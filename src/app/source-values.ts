@@ -176,7 +176,7 @@ interface KeyGeneration {
   /** The keys whose sign-in its sources said ended (`SourceOut.ended`): told so while it is in force. */
   ended: Set<string>;
   /** The keys it keeps, each with its source's id: the files it writes (empty while a key has no token). */
-  managed: { key: AgentKey; source: string }[];
+  managed: { key: AgentKey; source: string; account: string }[];
 }
 
 /** A source's secret as one reload resolved it. */
@@ -379,7 +379,7 @@ export class SourceValues {
       try { account = use.marker.account(key.value); } catch { account = undefined; }
       bySource.set(use.source, [...(bySource.get(use.source) ?? []), { key, account: account ?? "" }]);
     }
-    const stage: KeyGeneration = { generation, state: "pending", tokens: new Map(), until: new Map(), expiries: new Map(), ended: new Set(), managed: [...bySource].flatMap(([source, own]) => own.map(({ key }) => ({ key, source }))) };
+    const stage: KeyGeneration = { generation, state: "pending", tokens: new Map(), until: new Map(), expiries: new Map(), ended: new Set(), managed: [...bySource].flatMap(([source, own]) => own.map(({ key, account }) => ({ key, source, account }))) };
     this.keysPending = stage;
     const first = (async () => {
       for (const source of this.deps.keySources ?? []) {
@@ -563,6 +563,15 @@ export class SourceValues {
       before.state = "replaced";
       for (const timer of before.expiries.values()) this.clearTimer(timer);
       before.expiries.clear();
+      // A renewal the generation in force had under way goes on into its successor, for the same key of the same source
+      // and account (its new token reaches the new keeper through its store): requests on it are still held. Never one
+      // of a pending or cancelled generation, never across an account.
+      const refOf = (of: KeyGeneration, name: string) => { const entry = of.managed.find((each) => each.key.name === name); return entry && refKey(entry.source, { target: "key", key: name, account: entry.account }); };
+      for (const [name, renewal] of this.keyRenewals) {
+        const ref = refOf(before, name);
+        if (ref === undefined || ref !== refOf(stage, name)) continue;
+        for (const [underway, of] of [...renewal.underway]) if (of === before) renewal.underway.set(underway, stage);
+      }
     }
     this.keysInForce = stage;
     stage.state = "live";
@@ -633,18 +642,33 @@ export class SourceValues {
    * (until a renewal starts or a token comes); else, while that generation's renewal is under way, what settles once it
    * has its outcome (or the key a token), or once `signal` aborts (the caller's bound): then it waits no more.
    */
-  private keyOutlook(key: string, signal?: AbortSignal): { ended: true | "source-off" } | { renewal?: Promise<void> } {
+  private keyOutlook(key: string, signal?: AbortSignal, value?: string): { ended: true | "source-off" } | { renewal?: Promise<void>; none?: true } {
     if (this.keySourceOff(key)) return { ended: "source-off" };
+    // The keys' generations decide, never a file alone: what the gateway found in it (`value`) is used only while it is
+    // a current token of the generation in force, or of the one its reload is applying now (the snapshot its apply wrote).
+    if (value !== undefined && (value === this.currentToken(this.keysInForce, key) || value === this.currentToken(this.keysPending, key))) return {};
+    // Anything else on disk (a token run out or withdrawn that a write could not correct): not used, as if none.
+    const none = value === undefined ? {} : { none: true as const };
     const renewal = this.keyRenewals.get(key);
-    if (!renewal || this.liveRenewals(key) === 0) return this.keysInForce?.ended.has(key) ? { ended: true } : {};
-    if (signal?.aborted) return {};
+    const ended = this.keysInForce?.ended.has(key) === true && this.currentToken(this.keysInForce, key) === undefined;
+    if (!renewal || this.liveRenewals(key) === 0) return ended ? { ended: true } : none;
+    if (signal?.aborted) return none;
     return {
+      ...none,
       renewal: new Promise<void>((done) => {
         const finish = () => { renewal.waiting.delete(finish); signal?.removeEventListener("abort", finish); done(); };
         renewal.waiting.add(finish);
         signal?.addEventListener("abort", finish, { once: true });
       }),
     };
+  }
+
+  /** Key `key`'s token in `stage` now, unless it has run out (or `stage` is no generation whose tokens count). */
+  private currentToken(stage: KeyGeneration | undefined, key: string): string | undefined {
+    if (!stage || (stage.state !== "live" && stage.state !== "pending")) return undefined;
+    const token = stage.tokens.get(key);
+    const until = stage.until.get(key);
+    return token !== undefined && (until === undefined || until > this.now()) ? token : undefined;
   }
 
   /** Whether sign-in `key`'s source said it has ended (until a renewal starts or a token comes): what status says of it. */
@@ -937,10 +961,10 @@ export class SourceValues {
    * behind, its deletion failed, is not used), and, while a renewal is under way, what settles once it is over, a value
    * comes, or `signal` aborts.
    */
-  outlook(file: string, signal?: AbortSignal, binding?: string): { ended: true | "source-off"; elsewhere?: true } | { renewal?: Promise<void>; none?: true } {
-    // A key's file (a sign-in's token), asked once the gateway found it empty.
+  outlook(file: string, signal?: AbortSignal, binding?: string, value?: string): { ended: true | "source-off"; elsewhere?: true } | { renewal?: Promise<void>; none?: true } {
+    // A key's file (a sign-in's token): asked before what the gateway found in it (`value`; none: empty) is used.
     const key = keyOfSecret(file);
-    if (key !== undefined) return this.keyOutlook(key, signal);
+    if (key !== undefined) return this.keyOutlook(key, signal, value);
     // A host of the secret's its source gives no values for: refused there, whatever the source has.
     if (isUnfilledSecret(file)) return { ended: true, elsewhere: true };
     const entry = this.live.get(file);

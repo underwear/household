@@ -1253,8 +1253,11 @@ built-in keepers (`Keeper`) run as key sources through `keeperSource` (`app/cred
   way (the generation in force's: a pending or cancelled one's never holds a request, nor lifts an end) holds the
   request (`HOLD_MS`, 5 s), then 503 `TOKEN_UNAVAILABLE` with `retry-after: 10`; an ended sign-in, 403 `SIGNIN_ENDED`;
   a key whose source is off (`KeySource.active`), `ended: "source-off"`, 403 `SIGNIN_SOURCE_OFF`. The interceptor asks
-  before it uses a managed key's token (without waiting) and again after a hold, so a source turned off gets nothing
-  from a file it left. While off, a source is told nothing, its publications go nowhere, and at the next reload its
+  before it uses a managed key's file, with what the file holds, and again after a hold: the generations decide, never
+  the file alone. A copy that is not a current token of the generation in force (or of the one being applied) is as none
+  (`none`: held, then 503; or 403 when ended or off), so a token that ran out or was withdrawn while a write failed is
+  never sent. A renewal the generation in force has under way is carried into its successor at a commit for the same
+  key, source and account (Claude's renewal VM places itself by a reload of its own), so requests on it stay held. While off, a source is told nothing, its publications go nowhere, and at the next reload its
   keepers end (`KeySource.off`). A key whose bot's source Household has none of is no source's that is off: its file
   stays empty and it is told 503, as before. A key ref is checked whole (`refKey`: key and account).
 
