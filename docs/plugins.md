@@ -452,10 +452,16 @@ A harness plugin that fails is a different thing from one you turn off: only you
 [When a plugin goes wrong](#when-a-plugin-goes-wrong).
 
 Work a plugin was already doing when you turned it off gets a few seconds to finish, so that what it was in the middle
-of (renewing an account's sign-in, say) is not lost halfway; nothing new starts. Code of it still running after that
-gets nothing from Household, and waits a second each time it asks. A plugin that keeps data in Household's records may
-also need a minute to finish writing what it renewed: turning it on again right away says "turning on in N s: the
-previous run is still finishing", and it comes on by itself then.
+of (renewing an account's sign-in, say) is not lost halfway; nothing new starts. From the moment you turn it off it
+counts as off everywhere (its bots, channels and keys behave as off), and Settings → Plugins and `house plugin ls` say
+"turning off" until it is done; the answer to your turning off may come before that. One exception takes longer: a
+sign-in renewal already under way when you turned it off is given up to 3 minutes to save its new tokens, because the
+old ones stop working as soon as the provider has answered ("turning off: a sign-in renewal is finishing (N s)"). Code
+of it still running after that gets nothing from Household, and waits a second each time it asks. While it is turning
+off, it can't be removed, replaced or added again, and turning it on again waits: "turns on once its previous run has
+finished", and it comes on by itself then. A plugin that keeps data in Household's records may also need a minute to
+finish writing what it renewed: turning it on again right away says "turning on in N s: the previous run is still
+finishing", and it comes on by itself then.
 
 If a local plugin's code changed while Household was running, turning it on again asks you to restart Household
 first.

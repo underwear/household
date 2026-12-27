@@ -641,6 +641,7 @@ test("Mc/M26: marks an ended activation or a crash left are settled as the plugi
   marks(kit);
   await kit.host.reconcile({ "github-app": { enabled: false } });
   expect(kit.store.sourceHouses.pendingAccounts()).toHaveLength(2);
+  await kit.host.finishing("github-app"); // its finish runs outside the reload (p6-design.md §4.7): on again after it
   await kit.host.reconcile({ "github-app": { enabled: true } });
   settledNow(kit);
   // Household stopped with them left, then started again.

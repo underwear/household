@@ -201,6 +201,7 @@ describe("caller handles (D5, M6)", () => {
     release();
     await call.catch(() => undefined);
     await disabling;
+    await host.finishing("tasks"); // its finish (the drain) runs outside the reload (p6-design.md §4.7)
     await host.reconcile(on("tasks"));
     expect(view(host, "tasks").state).toBe("active");
     expect(() => host.vouch("tasks", stashed, "bot")).toThrow(NOT_GIVEN);

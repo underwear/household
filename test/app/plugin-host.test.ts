@@ -355,6 +355,24 @@ describe("activate, ctx and generations (M7)", () => {
     expect(view(host, "ticker").reason).toContain("its timers failed 3 times");
   });
 
+  test("an async timer of a run turned off since fails untouchable: the next run is not degraded by it (p6-design.md §4.7, after P5.7 re-check M3)", async () => {
+    let ctx!: PluginContext;
+    const { host } = setup({ bundled: [bundled("ticker", { activate: (given: PluginContext) => { ctx = given; } })] });
+    await start(host, on("ticker"));
+    const first = ctx;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    for (let i = 0; i < 3; i++) first.timers.timeout(async () => { await gate; throw new Error("tick failed after its run"); }, 1);
+    await Bun.sleep(20);
+    await host.reconcile({});
+    await host.finishing("ticker");
+    await host.reconcile(on("ticker"));
+    expect(view(host, "ticker").state).toBe("active");
+    release();
+    await Bun.sleep(50);
+    expect(view(host, "ticker").state).toBe("active");
+  });
+
   test("a settings listener is told of a change; an old one never is", async () => {
     const heard: unknown[] = [];
     const { host } = setup({ bundled: [bundled("tuned", { activate: (ctx: PluginContext) => { ctx.settings.onChange((settings) => heard.push(settings)); } }, { settings: { type: "object", properties: { level: { type: "integer", default: 1 } } } })] });
@@ -388,6 +406,8 @@ describe("activate, ctx and generations (M7)", () => {
     await start(host, { tuned: { enabled: true } });
     await host.reconcile({ tuned: { enabled: true, settings: { level: 2 } } });
     await host.reconcile({ tuned: { enabled: false, settings: { level: 2 } } });
+    // Its finish runs outside the reload (p6-design.md §4.7): turned on again once it is over.
+    await host.finishing("tuned");
     await host.reconcile({ tuned: { enabled: true, settings: { level: 2 } } });
     expect(view(host, "tuned").state).toBe("active");
     fail!(new Error("late"));
@@ -466,6 +486,8 @@ describe("activate, ctx and generations (M7)", () => {
     await start(host, on("full", "chatty"));
     expect(view(host, "chatty").state).toBe("active");
     await host.reconcile({});
+    // Its finish (drain, deactivate, let go) runs outside the reload (p6-design.md §4.7).
+    await host.finishing("full");
     expect(order).toEqual(["activate", "deactivate"]);
     expect(view(host, "full").state).toBe("disabled");
     expect(view(host, "chatty").state).toBe("disabled");
@@ -706,6 +728,7 @@ describe("turning a local plugin on again while Household runs (§3.3)", () => {
     const folder = addLocal(stateDir, records, "notes", { "daemon.ts": "export const activate = () => undefined;\n" });
     await start(host, on("notes"));
     await host.reconcile({});
+    await host.finishing("notes");
     writeFileSync(join(folder, "daemon.ts"), "export const activate = () => undefined; // new\n");
     records.put({ ...records.get("notes")!, digest: digestPluginFolder(folder) });
     await host.reconcile(on("notes"));
@@ -821,6 +844,7 @@ describe("review fixes", () => {
     const v1 = addLocal(stateDir, records, "notes", { "daemon.ts": "export const activate = () => undefined; // v1\n" });
     await start(host, on("notes"));
     await host.reconcile({});
+    await host.finishing("notes"); // removed once its turn-off is over (a finishing id is never removed: p6-design.md §4.7)
     records.markRemoved("notes", 2);
     host.removedLocal("notes");
     rmSync(v1, { recursive: true, force: true });
@@ -912,6 +936,7 @@ describe("review fixes", () => {
     await host.reconcile({});
     expect(host.contextBlocks("work", "sibling")).toEqual([]);
     expect(host.contextTags()).toEqual(["household-memo"]); // installed, off: its tag still guarded
+    await host.finishing("memo"); // its finish runs outside the reload (p6-design.md §4.7): on again after it
     await host.reconcile(on("memo"));
     const [again] = host.contextBlocks("work", "sibling");
     expect(again!.revision).not.toBe(memo!.revision); // a new activation: sent anew
@@ -1103,6 +1128,7 @@ describe("re-review fixes", () => {
     const messenger = host.messengers()[0]!;
     expect(messenger.reconcile([wanted("work", "x")], new Set()).get("work/x")!.channel).toBeDefined();
     await host.reconcile({});
+    await host.finishing("chatty");
     await host.reconcile(on("chatty"));
     expect(host.messengers()[0]).toBe(messenger); // one object for the plugin, across activations
     gives = "home/y";
@@ -1117,6 +1143,7 @@ describe("re-review fixes", () => {
     const open = () => (host.messengers()[0]!.reconcile([wanted("work", "x")], new Set()).get("work/x") as unknown as { channel: { stop(): Promise<void> } }).channel;
     const first = open();
     await host.reconcile({});
+    await host.finishing("chatty"); // its finish runs outside the reload (p6-design.md §4.7): on again after it
     await host.reconcile(on("chatty"));
     const second = open();
     expect(second).not.toBe(first);
@@ -1519,6 +1546,8 @@ test("what a plugin hands the log as it lets go (its abort handler) lands before
   } })] });
   await start(host, on("ears"));
   await host.reconcile({});
+  // Before its disable is over: that finish runs outside the reload (p6-design.md §4.7).
+  await host.finishing("ears");
   expect(lines).toContain("info (later) plugin ears: its last counts");
 });
 

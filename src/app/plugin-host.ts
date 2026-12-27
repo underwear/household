@@ -5,6 +5,7 @@ import type { Server } from "bun";
 import { join } from "node:path";
 import { z } from "zod";
 import { brandOf, HouseholdError } from "../core/errors";
+import { LEASE_CAP_MS } from "../core/stop-bounds";
 import { DownloadRefused, inboxPostText, QUEUED_UNAVAILABLE, RateLimited, StatusGone, type Channel, type SeenChat } from "../core/channel";
 import { DoneThen, MayHaveHappened, NotDone } from "../core/approval-records";
 import { channelName, inboxKey, parsePlaceKey, petPlaceKey, shownChatTitle, topicPlaceKey, type ChannelKindSpec, type FieldCheck, type WatchChats } from "../core/channels";
@@ -57,7 +58,9 @@ import { pluginNet, type OutboundIO, type OutboundLedger } from "./plugin-net";
 import { pinnedDialer } from "../infra/outbound";
 import { layoutOfFiles, type AgentAdapter, type HarnessLayout, type KeyKindSpec, type SubscriptionMarker } from "../core/agent";
 import { declaredKeyEnv, describedHarnessProblem, literalsProblem, type DeclaredKeyEnv, type HarnessLiterals } from "../core/harness-contract";
-import type { DescribedHarness, DescribedInboxSource, HarnessDriver, InboxCheck, InboxDeliveryOptions, InboxSourceContribution, PluginFetchInit, PluginInboxes } from "../core/plugin";
+import type { DescribedHarness, DescribedInboxSource, HarnessDriver, InboxCheck, InboxDeliveryOptions, InboxSourceContribution, PluginAgents, PluginFetchInit, PluginInboxes, PluginUtilityVm, UtilityPhase } from "../core/plugin";
+import { secretHost } from "../core/secrets";
+import { UTILITY_LIFETIME_MS, type UtilityVm, type UtilityVms } from "./utility-vms";
 import { describedInboxProblem } from "../core/inbox-kinds";
 import type { InboxSecretPaths } from "../core/redact";
 import type { InboxConsumerSide, SourceProvider as InboxSourceProvider } from "./inbox-seam";
@@ -189,6 +192,12 @@ export class Generation {
   readonly controller = new AbortController();
   /** The caller handles and route bot handles handed its code, while each one's call runs (p5-design.md D5): emptied at its end. */
   readonly handles = new HandleSet();
+  /** Its open leases (`ctx.drain.lease`, p6-design.md §4.7): each until its owner ends it, its VM closes, or a cap does. */
+  readonly leases = new Set<OpenLease>();
+  /** Whether a lease may be taken now: shut at its end (step 1, a failure) and at Household's stop. */
+  leasesOpen = true;
+  /** Its disable's lease cap, absolute (from step 1): no lease of it is used past it. */
+  leaseCapAt?: number;
   constructor(readonly id: number) {}
   /** Not ended: its code may be entered. */
   get alive(): boolean { return this.live; }
@@ -202,6 +211,7 @@ export class Generation {
   endDraining(at?: number): void {
     if (!this.live) return;
     this.live = false;
+    this.leasesOpen = false;
     this.endedAt = at;
     // From step 1 no member that acts for a caller acts (M4): every handle of it dies now.
     this.handles.end();
@@ -212,6 +222,8 @@ export class Generation {
     this.endDraining();
     if (this.done) return;
     this.done = true;
+    // Whatever lease is still open ends with it (its exec aborted): nothing of it runs past its finish.
+    for (const lease of [...this.leases]) lease.end();
     this.controller.abort();
     for (const fn of this.finishers.splice(0)) { try { fn(); } catch { /* a resource that will not close: nothing more to do */ } }
   }
@@ -220,6 +232,13 @@ export class Generation {
   /** Ends, finishes and lets it go at once (a failure outside the disable protocol). */
   endAndRelease(): void { this.endedHow ??= "failed"; this.end(); this.release("failed"); }
 }
+
+/**
+ * An open lease of a plugin's (`ctx.drain.lease`, p6-design.md §4.7): a renewal's window in which a rotated token exists
+ * only in flight. Its exec runs on its `signal` (never a stop's cancel); `vms`: the sign-in VMs it was used on (kept
+ * past step 4). Ended once (`end`): by its owner, its VM's close, the disable's cap, the stop, or its generation's finish.
+ */
+export interface OpenLease { readonly label: string; readonly signal: AbortSignal; readonly vms: Set<UtilityVm>; readonly ended: boolean; end(): void; /** The call it was taken in: its code alone uses it after step 1. */ readonly record?: CallRecord }
 
 /** Why a plugin's run ended: turned off (or removed) by the owner, failed, or Household stopping. */
 export type RunEnd = "off" | "failed" | "stop";
@@ -378,6 +397,12 @@ export interface OwnerRoute {
 /** One plugin the host knows. */
 interface Entry {
   id: string;
+  /** Why it is blocked (`legacyBlocked`), found as it was turned off: failed with it once its finish is over. */
+  blockAfterFinish?: string;
+  /** While its disable waits for its open leases: until when at most (`leaseWait`), for the owner's words. */
+  leasesUntil?: number;
+  /** Its disable's finish, running outside the reload queue (`disable`): it is `disabling` until it settles. */
+  finishing?: Promise<void>;
   source: "bundled" | "local";
   manifest?: PluginManifest;
   /** Its label before a manifest could be read: the id. */
@@ -435,6 +460,10 @@ interface Entry {
 
 interface Activation {
   gen: Generation;
+  /** The leases handed its code (`ctx.drain.lease`), by the object it holds. */
+  leaseOf?: WeakMap<object, OpenLease>;
+  /** Its disable's step 4 (p6-design.md §4.7): its sign-in VMs not under an open lease are closed (`agentsOf`). */
+  stepFour?: () => void;
   contributions: Contributions;
   /** The wrapper of each channel object its messenger gave (`guardedChannel`): one per object for the activation. */
   wrappers: WeakMap<object, object>;
@@ -763,11 +792,14 @@ export interface PluginHostDeps {
   featureNames?(): Iterable<string>;
   /**
    * The host's bounds: `inFlight` is the drain deadline (calls entered before a disable drain that long at most);
-   * `refreshWindow`, how long after it a plugin's own token stores still take its writes (§2.6 b), and a re-enable waits.
+   * `refreshWindow`, how long after it a plugin's own token stores still take its writes (§2.6 b), and a re-enable waits;
+   * `leaseCap`, how long a disable waits for its open leases (p6-design.md §4.7).
    */
-  timeouts?: Partial<{ describe: number; activate: number; deactivate: number; inFlight: number; refreshWindow: number; executeDrain: number }>;
+  timeouts?: Partial<{ describe: number; activate: number; deactivate: number; inFlight: number; refreshWindow: number; executeDrain: number; leaseCap: number }>;
   /** A plugin turned on while its previous run's window was open: its window has closed now, a reload turns it on. */
   windowClosed?(): void;
+  /** A plugin's disable has finished outside the reload queue (it is off now): a reload takes up what it left. */
+  disabled?(): void;
   now?: () => number;
   /**
    * Household's key-value records, for plugins' `ctx.kv` (grant `storage`): its own keys (`p.<id>.`) and those a legacy
@@ -866,6 +898,11 @@ export interface PluginHostDeps {
    * plugin with the grant `process`. None: such a plugin gets no `ctx.process`.
    */
   processes?: PluginProcesses;
+  /**
+   * Core's utility VMs (app/utility-vms.ts, p6-design.md §4.4): what `ctx.agents.utility` boots through, for a plugin
+   * whose manifest declares a source's sign-in VMs (Household's own plugins only). None: such a plugin gets no `ctx.agents`.
+   */
+  utilityVms?: Pick<UtilityVms, "open">;
   ownerRequests?: {
     preview?: Pick<Previews, "request" | "list" | "close">;
     folder?: Pick<VolumeRequests, "request">;
@@ -1274,6 +1311,11 @@ export class PluginHost {
    * has to say as it lets go (its abort handlers, `deactivate`). Closed once the protocol is over, and at once on a failure.
    */
   private readonly disabling = new Set<Activation>();
+  /** Household is stopping: no lease is taken from now on (P-5's gate, p6-design.md §4.7), and none waits past `leaseDeadline`. */
+  private leasesClosed = false;
+  private leaseDeadline?: number;
+  /** At a stop, when a plugin's drain ends at the latest (an execute's too): the hard bound's budget. */
+  private drainCutAt?: number;
   /** The last description of each inbox kind a plugin provided since Household started: its secret paths (`inboxSecretPaths`). */
   private readonly knownInboxKinds = new Map<string, InboxSecretPaths>();
   /** The plugins whose pending rows are being drained now (`drainOnce`). */
@@ -1355,8 +1397,8 @@ export class PluginHost {
     return { ...(this.ledgers.get(id) ?? { dispatched: 0, refused: 0 }) };
   }
 
-  private timeout(kind: "describe" | "activate" | "deactivate" | "inFlight" | "refreshWindow" | "executeDrain"): number {
-    return this.deps.timeouts?.[kind] ?? { describe: DESCRIBE_TIMEOUT_MS, activate: ACTIVATE_TIMEOUT_MS, deactivate: DEACTIVATE_TIMEOUT_MS, inFlight: IN_FLIGHT_WAIT_MS, refreshWindow: REFRESH_WINDOW_MS, executeDrain: EXECUTE_DRAIN_MS }[kind];
+  private timeout(kind: "describe" | "activate" | "deactivate" | "inFlight" | "refreshWindow" | "executeDrain" | "leaseCap"): number {
+    return this.deps.timeouts?.[kind] ?? { describe: DESCRIBE_TIMEOUT_MS, activate: ACTIVATE_TIMEOUT_MS, deactivate: DEACTIVATE_TIMEOUT_MS, inFlight: IN_FLIGHT_WAIT_MS, refreshWindow: REFRESH_WINDOW_MS, executeDrain: EXECUTE_DRAIN_MS, leaseCap: LEASE_CAP_MS }[kind];
   }
 
   /** The label of a plugin, for the owner's words. */
@@ -1389,12 +1431,15 @@ export class PluginHost {
     this.markOrigins(entry, "hold");
     // What it asked the owner for is cancelled, its previews closed (p5-design.md §3.9: a failed plugin as one turned off).
     if (entry.activation?.gen.alive) void this.ownerRequestsEnded(entry, "failed");
-    entry.activation?.gen.endAndRelease();
-    entry.describeGen?.end();
+    // A run turning off is its finish's to end (never cut: its leases, its drain); one with no finish ends here.
+    if (!entry.finishing) {
+      entry.activation?.gen.endAndRelease();
+      entry.describeGen?.end();
+      entry.activation = undefined;
+    }
     entry.state = "failed";
     entry.reason = reason;
     entry.described = undefined;
-    entry.activation = undefined;
     delete entry.settingsFailed;
   }
 
@@ -1462,12 +1507,20 @@ export class PluginHost {
    * `kv-refresh` (its own token stores: a legacy connector list, a `p.<id>.` key) from any of its continuations, settled
    * or not, for those 60 s. Nothing else.
    */
-  private admits(entry: Entry, gen: Generation, what: "ctx" | "net" | "kv" | "kv-refresh"): boolean {
+  private admits(entry: Entry, gen: Generation, what: "ctx" | "net" | "kv" | "kv-refresh" | "sleep"): boolean {
+    const record = this.calls.getStore();
+    // A renewal's own code under its open lease (p6-design.md §4.7: the call the lease was taken in, and what it
+    // started): never `ctx.net`, on or off, during a stop's lease wait too (no fall-through to a pending call's drain);
+    // after step 1 its ctx reads, its kv and storage writes, its sleeps stay (and exec on its VM, `agentsOf`). Any other
+    // continuation of the generation gets nothing from the lease.
+    const holder = !!record && !gen.finished && [...gen.leases].some((lease) => lease.record === record);
+    if (holder && what === "net") return false;
     if (gen.alive) return true;
+    if (holder) return true;
+    if (what === "sleep") what = "net";
     const at = this.now();
     // Ended with no time (a failure, a timeout: ended and finished at once): nothing drains, nothing is exempt.
     const sinceEnd = gen.endedAt === undefined ? Number.POSITIVE_INFINITY : at - gen.endedAt;
-    const record = this.calls.getStore();
     const pending = !!record && record.plugin === entry.id && record.generation === gen.id && !record.settled;
     if (pending) {
       if (what === "ctx") return !gen.finished;
@@ -2100,7 +2153,8 @@ export class PluginHost {
     const sourceList = (credentialSources ?? []) as unknown[];
     if (!sameSet(sourceList.map((source) => (source as { id?: unknown } | null)?.id as string), (manifest.provides.credentialSources ?? []).map((source) => source.id))) return "the credential sources it describes are not the ones its manifest provides";
     for (const source of sourceList) {
-      const problem = describedSourceProblem(source, hosts);
+      const id = (source as { id?: unknown } | null)?.id;
+      const problem = describedSourceProblem(source, hosts, manifest.provides.credentialSources?.some((each) => each.id === id && each.utility !== undefined) === true);
       if (problem) return problem;
     }
     // Its inbox source kinds (p5-design.md §3.7 a): exactly the ones its manifest provides, each in the closed forms.
@@ -2686,6 +2740,9 @@ export class PluginHost {
         if (binding) record.boundBy = binding.boundBy;
       };
       const failed = (error: unknown) => {
+        // Judged only for the live run it came from: an async timer of a run that is turning off, over or replaced since
+        // settles untouchable (p6-design.md §4.7), never degrading the plugin's next run.
+        if (!gen.alive || entry.activation?.gen !== gen || this.liveRun(entry.id) === undefined) return;
         const at = this.now();
         entry.timerFailures = [...entry.timerFailures.filter((each) => at - each < TIMER_WINDOW_MS), at];
         if (entry.timerFailures.length >= TIMER_FAILURES) this.degrade(entry, `its timers failed ${TIMER_FAILURES} times in ${TIMER_WINDOW_MS / 60_000} minutes (the last: ${reasonOf(error)})`);
@@ -2753,8 +2810,255 @@ export class PluginHost {
       ...(manifest.grants.includes("bot-turns") && this.deps.turns && this.turnOriginOf(entry) ? { turns: this.turnsOf(entry, activation, live, strict) } : {}),
       ...(manifest.grants.includes("owner-requests") && this.deps.ownerRequests ? { ownerRequests: this.ownerRequestsOf(entry, strict) } : {}),
       ...(manifest.grants.includes("process") && this.deps.processes ? { process: this.processOf(entry, activation) } : {}),
+      ...(manifest.grants.includes("credential-source") && this.deps.utilityVms && manifest.provides.credentialSources?.some((source) => source.utility) ? { agents: this.agentsOf(entry, activation, live, strict), drain: this.drainOf(entry, activation) } : {}),
     };
     return ctx;
+  }
+
+  /**
+   * `ctx.drain` (p6-design.md §4.7): a lease, taken synchronously right before a renewal hands its refresh token in, and
+   * ended once the new tokens are stored. None (`undefined`) from its end on (step 1, a failure) or once Household is
+   * stopping, so no renewal starts then. While one is open, a disable waits for it (at most the lease cap) and a stop
+   * waits for it (until its lease deadline); its exec runs on its own signal; ended, it is never open again.
+   */
+  private drainOf(entry: Entry, activation: Activation): NonNullable<PluginContext["drain"]> {
+    const { gen } = activation;
+    const leaseOf = activation.leaseOf ??= new WeakMap<object, OpenLease>();
+    return Object.freeze({
+      lease: (label: string) => {
+        if (!gen.alive || !gen.leasesOpen || this.leasesClosed) return undefined;
+        const controller = new AbortController();
+        const shown = this.shownLeaseLabel(label);
+        // The call it is taken in (its record goes with everything that call starts): after step 1, only that code's ctx
+        // calls pass for the lease (`admits`), never another continuation of the generation's.
+        const record = this.calls.getStore();
+        let ended = false;
+        const open: OpenLease = {
+          label: shown, signal: controller.signal, vms: new Set<UtilityVm>(), ...(record && record.plugin === entry.id && record.generation === gen.id ? { record } : {}),
+          get ended() { return ended; },
+          end: () => {
+            if (ended) return;
+            ended = true;
+            gen.leases.delete(open);
+            controller.abort(new HouseholdError(`its renewal's lease (${shown}) has ended`));
+          },
+        };
+        gen.leases.add(open);
+        const lease = Object.freeze({ end: () => open.end() });
+        leaseOf.set(lease, open);
+        return lease;
+      },
+    });
+  }
+
+  /** A lease's label as core's lines name it: its text redacted first (a marked value whole), then one short line of it. */
+  private shownLeaseLabel(label: unknown): string {
+    let text: string;
+    try { text = this.redact(typeof label === "string" ? label : ""); } catch { return "a renewal"; }
+    return text.replace(/[\p{Cc}\p{Cf}]/gu, " ").trim().slice(0, 60) || "a renewal";
+  }
+
+  /** A line in the log that never throws into what says it: cleanup goes on whatever the log does. */
+  private say(level: "info" | "warn" | "error", line: string): void {
+    try { this.deps.log[level](line); } catch { /* the log's failure never skips what follows */ }
+  }
+
+  /**
+   * Whether `lease` may still be used now: not ended, and its absolute deadline (a disable's cap, the stop's lease
+   * deadline) not passed by the clock, whatever the timers have done yet. One past it is ended here, said once.
+   */
+  private leaseLive(entry: Pick<Entry, "label">, gen: Generation, lease: OpenLease): boolean {
+    if (lease.ended) return false;
+    const deadline = Math.min(gen.leaseCapAt ?? Number.POSITIVE_INFINITY, this.leaseDeadline ?? Number.POSITIVE_INFINITY);
+    if (this.now() < deadline) return true;
+    this.endLease(entry, lease, this.leaseDeadline !== undefined && deadline === this.leaseDeadline ? "Household stopped" : "the plugin was turned off");
+    return false;
+  }
+
+  /**
+   * Ends `lease` (its exec aborted) past its bound, and retires the VMs it was used on (closed: no read-back runs on one
+   * after it), then says why: the end first, so a log that throws never keeps it open.
+   */
+  private endLease(entry: Pick<Entry, "label">, lease: OpenLease, before: "the plugin was turned off" | "Household stopped"): void {
+    lease.end();
+    for (const vm of lease.vms) { try { void vm.close().catch(() => {}); } catch { /* closed at its run's finish */ } }
+    this.say("warn", `plugin ${entry.label}: a renewal (${lease.label}) did not finish before ${before}; if its bots get no answers, sign in again`);
+  }
+
+  /**
+   * A disable's wait for `activation`'s open leases (p6-design.md §4.7): until each one's owner ends it, at most until
+   * `capAt` (the lease cap from step 1) or the stop's lease deadline, whichever comes first; each still open then is ended
+   * (its exec aborted) with its fixed line. Step 4 is run again as leases end (a VM whose lease ended closes then). While
+   * it waits, `house plugin ls` says it is turning off and for how long.
+   */
+  private async leaseWait(own: Entry, activation: Activation, capAt: number): Promise<void> {
+    const { gen } = activation;
+    const until = () => Math.min(capAt, this.leaseDeadline ?? Number.POSITIVE_INFINITY);
+    try {
+      if (gen.leases.size && this.now() < until()) {
+        own.leasesUntil = until();
+        this.say("info", `plugin ${own.label}: turning off: ${gen.leases.size === 1 ? "a sign-in renewal is" : `${gen.leases.size} sign-in renewals are`} finishing (at most ${Math.ceil((until() - this.now()) / 1000)} s)`);
+        let open = gen.leases.size;
+        while (gen.leases.size && this.now() < until()) {
+          own.leasesUntil = until();
+          if (gen.leases.size < open) { open = gen.leases.size; try { activation.stepFour?.(); } catch { /* closed at its finish */ } }
+          await Bun.sleep(Math.max(1, Math.min(50, until() - this.now())));
+        }
+      }
+    } finally {
+      delete own.leasesUntil;
+      const stopping = this.leaseDeadline !== undefined && this.now() >= this.leaseDeadline;
+      for (const lease of [...gen.leases]) this.endLease(own, lease, stopping ? "Household stopped" : "the plugin was turned off");
+    }
+  }
+
+  /**
+   * Household is stopping (p6-design.md §4.7 H1c), its signal's lease deadline `deadline` (the signal + 100 s): no plugin
+   * takes a lease from now on, the re-enable timers close, and at the deadline every lease still open is ended, whatever
+   * stage the stop has reached (`endOpenLeases`). A second call keeps the first deadline. `drainCutAt`: when a stop's
+   * drain ends at the latest, an execute's too (the hard bound's budget, core/stop-bounds.ts).
+   */
+  closeLeases(deadline: number, drainCutAt?: number): void {
+    const first = this.leaseDeadline === undefined;
+    this.leasesClosed = true;
+    this.leaseDeadline = Math.min(deadline, this.leaseDeadline ?? Number.POSITIVE_INFINITY);
+    if (drainCutAt !== undefined) this.drainCutAt = Math.min(drainCutAt, this.drainCutAt ?? Number.POSITIVE_INFINITY);
+    for (const gen of this.liveGenerations()) gen.leasesOpen = false;
+    // No reload turns a plugin on during the stop.
+    for (const timer of this.windowTimers) clearTimeout(timer);
+    this.windowTimers.clear();
+    this.windowWaits.clear();
+    if (first) {
+      const timer = setTimeout(() => this.endOpenLeases(), Math.max(0, this.leaseDeadline - this.now()));
+      timer.unref?.();
+    }
+  }
+
+  /** Every generation whose leases may be open: each entry's activation's, and every one turning off (`disabling`). */
+  private liveGenerations(): Set<Generation> {
+    const gens = new Set<Generation>([...this.disabling].map((activation) => activation.gen));
+    for (const entry of this.entries.values()) if (entry.activation) gens.add(entry.activation.gen);
+    return gens;
+  }
+
+  /**
+   * The stop's lease deadline has come (p6-design.md §4.7 H1c): every lease still open, in every plugin's run (one
+   * turning off whose entry no longer points at it too), is ended (its exec aborted) with the stop's fixed line.
+   */
+  endOpenLeases(): void {
+    const labels = new Map<Generation, string>();
+    for (const entry of this.entries.values()) if (entry.activation) labels.set(entry.activation.gen, entry.label);
+    for (const gen of this.liveGenerations()) {
+      for (const lease of [...gen.leases]) this.endLease({ label: labels.get(gen) ?? "a plugin turning off" }, lease, "Household stopped");
+    }
+  }
+
+  /** How many leases are open now, in every plugin's run (turning off ones' too). */
+  openLeases(): number {
+    let open = 0;
+    for (const gen of this.liveGenerations()) open += gen.leases.size;
+    return open;
+  }
+
+  /** Settles once no lease is open in any plugin, or the stop's lease deadline has passed (`closeLeases`). */
+  async leasesSettled(): Promise<void> {
+    while (this.openLeases() && this.now() < (this.leaseDeadline ?? Number.POSITIVE_INFINITY)) await Bun.sleep(50);
+  }
+
+  /**
+   * `ctx.agents` (p6-design.md §4.4): sign-in VMs of the sources its manifest declares them for, booted by core
+   * (`UtilityVms`) from what the manifest says alone (the harness's locked image, the home, the hosts, the env), never from
+   * anything given at run time. Refused from its end on (step 1); one still booting then is closed and never handed over
+   * (`alive`, asked after each await); every one it holds is closed at its finish. A command runs while its ctx does.
+   */
+  private agentsOf(entry: Entry, activation: Activation, live: () => void, strict: () => void): PluginAgents {
+    const { gen } = activation;
+    /** Its VMs handed out, each with what it was booted for. */
+    const held = new Map<UtilityVm, "signin" | "renew">();
+    gen.onFinish(() => { for (const vm of held.keys()) void vm.close().catch(() => {}); held.clear(); });
+    const off = () => new HouseholdError(offWords(entry.label));
+    const leaseOf = activation.leaseOf ??= new WeakMap<object, OpenLease>();
+    /** Whether VM `vm` is under an open lease (used on it): it stays past step 4, and `exec` on it works for that lease. */
+    const leased = (vm: UtilityVm) => [...gen.leases].some((lease) => lease.vms.has(vm));
+    // Step 4 of its disable: its sign-in VMs (`signin`) close, always; a renewal VM closes unless an open lease was used
+    // on it, or a lease not used on any VM yet is open (it may bind to that one). Run again as leases end, and as the last
+    // unbound lease binds. Their release never waits on the reload queue.
+    activation.stepFour = () => {
+      const unbound = [...gen.leases].some((lease) => lease.vms.size === 0);
+      for (const [vm, purpose] of [...held]) if (purpose === "signin" || (!unbound && !leased(vm))) void vm.close().catch(() => {});
+    };
+    return Object.freeze({
+      utility: async (source: string, purpose: "signin" | "renew", progress?: (phase: UtilityPhase) => void): Promise<PluginUtilityVm> => {
+        strict();
+        const declared = typeof source === "string" ? entry.manifest?.provides.credentialSources?.find((each) => each.id === source)?.utility : undefined;
+        if (!declared) throw new HouseholdError(`plugin ${entry.label}: its credential source ${String(source).slice(0, 60)} boots no sign-in VMs (its manifest declares none)`);
+        if (purpose !== "signin" && purpose !== "renew") throw new HouseholdError(`plugin ${entry.label}: a sign-in VM is for a sign-in or a renewal ("signin", "renew")`);
+        const label = entry.described?.credentialSources?.find((each) => each.id === source)?.label ?? entry.label;
+        const hosts = declared.hosts.flatMap((text) => { const host = secretHost(text); return "problem" in host ? [] : [host]; });
+        let handed: UtilityVm | undefined;
+        const vm = await this.deps.utilityVms!.open({
+          source, service: label, utility: { image: declared.image.harness, home: declared.home, env: declared.env ?? {} }, hosts, purpose,
+          // Its listener is its own code: under its generation, never failing the start.
+          ...(typeof progress === "function" ? { progress: (phase: UtilityPhase) => {
+            if (!gen.alive) return;
+            try {
+              const told: unknown = this.call(entry.id, gen, "its sign-in VM's progress", () => progress(phase));
+              // An async listener's rejection is its own, never an error nothing handled.
+              if (told && typeof (told as { then?: unknown }).then === "function") (told as Promise<unknown>).then(undefined, () => {});
+            } catch { /* a listener's failure is never the start's */ }
+          } } : {}),
+          alive: () => gen.alive,
+          gone: `${label} was turned off; start again once it is on`,
+          lasting: purpose === "renew",
+          // However it closes (by the plugin, its lifetime, a stop), it is no longer the generation's to close at its finish,
+          // and the leases used on it end with it (`end()` before `close()` is the contract; a plugin that forgets holds no
+          // disable up).
+          closed: () => {
+            if (!handed) return;
+            held.delete(handed);
+            for (const lease of [...gen.leases]) if (lease.vms.has(handed)) lease.end();
+          },
+        });
+        handed = vm;
+        // Its run may have ended since that last check (a turn of the event loop): closed, never handed over.
+        if (!gen.alive) { await vm.close().catch(() => {}); throw new HouseholdError(`${label} was turned off; start again once it is on`); }
+        held.set(vm, purpose);
+        return Object.freeze({
+          exec: async (command: string[], stdin?: string, timeoutMs?: number, lease?: unknown) => {
+            // A renewal's lease (p6-design.md §4.7), on or off, during a stop too: its own, still open, the call's that took
+            // it; bound to the renewal VM it is first used on (never a sign-in VM, never moved); asked again right before
+            // the command starts (`still`), its deadline too.
+            const given = lease === undefined ? undefined : (lease !== null && typeof lease === "object" ? leaseOf.get(lease) : undefined);
+            if (lease !== undefined && (!given || given.ended)) throw new HouseholdError(`plugin ${entry.label}: that renewal's lease has ended (or is not one of its own)`);
+            const caller = this.calls.getStore();
+            if (given && given.record !== caller) throw new HouseholdError(`plugin ${entry.label}: a renewal's lease is for the code of the call that took it`);
+            if (given && given.vms.size && !given.vms.has(vm)) throw new HouseholdError(`plugin ${entry.label}: a renewal's lease is for the sign-in VM it was first used on`);
+            if (given && !given.vms.size && purpose !== "renew") throw new HouseholdError(`plugin ${entry.label}: a renewal's lease is for a renewal VM`);
+            // A command on a VM under an open lease runs under it (a read-back: its guard and signal kept, on or off), and
+            // only for that renewal's own code; after step 1 nothing else runs on its VMs.
+            const bound = [...gen.leases].find((each) => each.vms.has(vm));
+            // One VM, one lease: a VM another lease is bound to takes no command under this one (nor this one binds to it).
+            if (given && bound && bound !== given) throw new HouseholdError(`plugin ${entry.label}: this sign-in VM is under another renewal's lease`);
+            if (!given && bound && bound.record !== caller) throw new HouseholdError(`plugin ${entry.label}: this sign-in VM is under another call's renewal`);
+            const open = given ?? bound;
+            if (gen.alive) live();
+            else if (gen.finished || !open) throw off();
+            if (open && !this.leaseLive(entry, gen, open)) throw new HouseholdError(`plugin ${entry.label}: that renewal's lease has ended`);
+            if (!Array.isArray(command) || !command.length || command.length > 64 || !command.every((part) => typeof part === "string" && part.length <= 4096)) throw new HouseholdError(`plugin ${entry.label}: a sign-in VM's command is a list of at most 64 parts of text`);
+            if (stdin !== undefined && (typeof stdin !== "string" || stdin.length > 1024 * 1024)) throw new HouseholdError(`plugin ${entry.label}: a sign-in VM's stdin is text of at most 1 MiB`);
+            const ms = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) ? Math.min(Math.max(timeoutMs, 1000), UTILITY_LIFETIME_MS.renew) : undefined;
+            if (gen.finished) throw off();
+            if (!open) return vm.exec([...command], stdin, ms);
+            const binding = !open.vms.size;
+            open.vms.add(vm);
+            // The last unbound lease bound after step 1: step 4 again (what it no longer keeps closes).
+            if (binding && !gen.alive && ![...gen.leases].some((each) => each.vms.size === 0)) { try { activation.stepFour?.(); } catch { /* closed at its finish */ } }
+            return vm.exec([...command], stdin, ms, { still: () => !gen.finished && this.leaseLive(entry, gen, open), signal: open.signal });
+          },
+          close: () => vm.close(),
+        });
+      },
+    });
   }
 
   /**
@@ -3123,7 +3427,7 @@ export class PluginHost {
    */
   private sleep(entry: Entry, gen: Generation, ms: number, signal?: AbortSignal): Promise<void> {
     const off = new HouseholdError(offWords(entry.label));
-    if (!this.admits(entry, gen, "net")) return this.park(off);
+    if (!this.admits(entry, gen, "sleep")) return this.park(off);
     return new Promise<void>((resolve, reject) => {
       const done = () => { signal?.removeEventListener("abort", abort); gen.controller.signal.removeEventListener("abort", abort); };
       const timer = setTimeout(() => { done(); resolve(); }, timerMs(Number(ms)));
@@ -3590,7 +3894,9 @@ export class PluginHost {
       if (!manifest || entry.clashed || !manifest.provides.credentialSources?.length) return [];
       const activation = entry.activation;
       const on = !!activation?.gen.alive;
-      return manifest.provides.credentialSources.map((source): SourceProvider => {
+      // A source whose values fill keys (its manifest declares its sign-in VMs) names no workspace accounts and fills no
+      // secret: none of the secrets' providers. Core tells it nothing to keep yet (the sign-ins move at P6.8).
+      return manifest.provides.credentialSources.filter((source) => source.utility === undefined).map((source): SourceProvider => {
         const described = on ? entry.described?.credentialSources?.find((each) => each.id === source.id) : undefined;
         const contribution: CredentialSourceContribution | undefined = on ? activation?.contributions.credentialSources?.find((each) => each.id === source.id) : undefined;
         return {
@@ -4570,6 +4876,11 @@ export class PluginHost {
     const done: string[] = [];
     for (const entry of this.sorted()) {
       const wanted = this.wants(entry, sections);
+      // Its previous run still finishing (p6-design.md §4.7): untouchable. What its section says now (on, off, broken) is
+      // what the reload its finish asks for reads: nothing here fails, turns on or cuts that run. The owner's latest wish
+      // (on or off) is kept, as the admin and the API show it; a broken section keeps the one before, for that reload to
+      // judge (wanted on before it broke: a failure then).
+      if (entry.finishing) { if (!wanted.problem) entry.wanted = wanted.on; continue; }
       const was = entry.wanted;
       entry.wanted = wanted.on;
       const running = !!entry.describeGen?.alive;
@@ -4587,15 +4898,17 @@ export class PluginHost {
       const fixed = entry.sectionProblem === true && !wanted.problem;
       if (!wanted.problem) delete entry.sectionProblem;
       if (running && !wanted.on) {
-        await this.disable(entry);
+        // Step 1 here, in the reload; the rest outside the queue (p6-design.md §4.7 H1b).
+        await this.disable(entry, "off", { atStepOne: true });
         // Stopped now, it is judged as one not running: an older Household's copy of its id (or no telling) keeps it
         // from starting again, said so, never as off with a way to turn it on that would be refused.
         const blocked = this.legacyBlocked(entry.id);
         if (blocked !== undefined) {
           if (blocked !== entry.blocked) this.deps.log.warn(`plugin ${entry.label}: ${blocked}`);
           entry.blocked = blocked;
-          this.fail(entry, blocked);
-          entry.sectionProblem = true;
+          // Its run turning off is untouchable: failed with why once its finish is over (`finishDisable`), never cut.
+          if (entry.finishing) entry.blockAfterFinish = blocked;
+          else { this.fail(entry, blocked); entry.sectionProblem = true; }
         }
         done.push(`plugin ${entry.label} turned off`);
         continue;
@@ -4744,14 +5057,22 @@ export class PluginHost {
   }
 
   /**
-   * The disable protocol (§3.4): its generation ends at once (everything it was given refuses, its servers and timers
-   * close, its signal fires), then the host waits for its calls in flight, calls `deactivate` within its time, and
-   * forgets what it registered. One with no live activation (it only described itself, or its activation failed)
-   * takes the short way: no `deactivate`.
+   * The disable protocol (§3.4, p6-design.md §4.7 H1a/b), the same for every kind. **Step 1**, in the reload that asks
+   * for it: its generation ends (everything it was given refuses, its servers and timers close; its leases can no longer
+   * be taken), its values are withdrawn, and it is `disabling`, which parses and places exactly as off (its
+   * descriptions go now). For the owner's turning off from a reload (`atStepOne`), the call returns there: **the rest runs
+   * outside the reload queue**
+   * (`finishing`), so a long wait never holds up a reload: its calls in flight drain, its sign-in VMs not under a lease
+   * close (step 4), its open leases are waited for up to the lease cap, then its grants are taken back, its signal fires,
+   * `deactivate` runs, and it is off; a reload is then asked for. Otherwise (a failure, a stop, a direct call) the call
+   * awaits the whole protocol; one already turning off is joined, never disabled a second time. One with no live
+   * activation takes the short way.
    */
-  async disable(entry: Entry | string, how: "off" | "failed" | "stop" = "off"): Promise<void> {
+  async disable(entry: Entry | string, how: "off" | "failed" | "stop" = "off", { atStepOne = false }: { atStepOne?: boolean } = {}): Promise<void> {
     const own = typeof entry === "string" ? this.entries.get(entry) : entry;
     if (!own) return;
+    // Turning off already (its finish under way outside the queue): joined, never disabled a second time.
+    if (own.finishing) { if (!atStepOne) await own.finishing; return; }
     // What waits on its connector kinds follows the lifecycle (p4-design.md §3.7), before anything of it is let go: the
     // owner's turning off cancels it (one being decided by its decision's own check), a failure leaves it waiting.
     // Its credential sources' values are withdrawn first, at once: a value has no work in flight to drain (N3).
@@ -4763,6 +5084,7 @@ export class PluginHost {
       try { await timed(Promise.resolve().then(() => this.call(own.id, gen, "turns.beforeOff", () => beforeOff())), this.timeout("deactivate"), "turns.beforeOff did not finish within its time"); }
       catch (error) { this.deps.log.warn(`plugin ${own.label}: ${this.failureWords(own, "bringing its rows in line as it is turned off", error)}`); }
     }
+    if (own.finishing) { if (!atStepOne) await own.finishing; return; }
     if (own.activation?.gen.alive) { own.activation.gen.endedHow ??= how; this.sourcesEnded(own, how); this.connectorsEnded(own, how); }
     // A failure (an error nothing handled) ends it at once: nothing drains, nothing is exempt, no window (§2.6 is for
     // the owner's turning off). A daemon stop drains within its bound, but exempts nothing and leaves no window.
@@ -4776,51 +5098,98 @@ export class PluginHost {
     const endedAt = this.now();
     const until = endedAt + this.timeout("inFlight");
     if (activation) { activation.gen.drainUntil = until; activation.gen.exempt = how === "off"; }
+    // Its leases' cap counts from here (step 1): admission and dispatch see it during the drain, before the lease wait.
+    if (activation) activation.gen.leaseCapAt = endedAt + this.timeout("leaseCap");
     activation?.gen.endDraining(endedAt);
     own.describeGen?.endDraining(endedAt);
+    // Off from here, as everything of Household reads it: `disabling` parses and places as off (its kinds, harnesses,
+    // switches and sources go with its descriptions), not at the end of its finish.
+    own.described = undefined;
+    if (own.state !== "failed") { own.state = "disabling"; delete own.reason; }
     // Step 2: the messages of the origins it owns are held from now on, kept queued and stored (never withdrawn).
     this.markOrigins(own, "hold");
     // Step 3 (p5-design.md §3.9, M4): what it asked the owner for is cancelled, its previews closed and their ports freed,
     // at once (a call still draining raises no card: its members refuse from step 1).
     const requestsEnded = hadActivation ? this.ownerRequestsEnded(own, how) : undefined;
-    if (hadActivation && how !== "failed") {
-      // Draining: until every call that holds it open has settled (a request to its own server does not), or the deadline.
-      const draining = (gen: Generation | undefined) => [...(gen?.records ?? [])].some((record) => record.drains && !record.settled);
-      // A claimed change's execute drains longer (EXECUTE_DRAIN_MS): until it settles, or its own deadline.
-      const executing = (gen: Generation | undefined) => [...(gen?.records ?? [])].some((record) => record.drainMs !== undefined && !record.settled);
-      const deadline = () => (executing(activation?.gen) ? Math.max(until, endedAt + this.timeout("executeDrain")) : until);
-      while ((draining(activation?.gen) || draining(own.describeGen)) && this.now() < deadline()) await Bun.sleep(20);
-    }
-    // Waited for within what is left of the in-flight bound (a second at least); one that takes longer goes on closing
-    // after the disable returns, and says so: a timeout is never taken for a cleanup that finished.
-    if (requestsEnded && !(await settledInTime(requestsEnded, Math.max(until - this.now(), 1000)))) this.deps.log.warn(`plugin ${own.label}: what it asked the owner for is still being closed after it ${how === "off" ? "was turned off" : "failed"}; it goes on closing`);
-    // Step 5: what its grants gave is taken back. Its skills leave the folder bots' VMs mount (a VM sees that at its
-    // next start).
-    if (own.manifest?.guest?.skills.length) { try { this.deps.skillsGone?.(own.id); } catch { /* the next reload's build removes them */ } }
-    // Step 6: its signal fires (and each pending call's), everything still open closes (requests, sockets, sleeps), and
-    // its programs are killed: their exits waited for, within a bound (D-75: no child outlives Household's stop).
-    own.describeGen?.finish();
-    activation?.gen.finish();
-    if (activation?.children.size) await settledWithin([...activation.children], PROCESS_EXIT_WAIT_MS);
-    // Its own token stores take a continuation's write for a while yet (§2.6 b): turned on again only once that is over.
-    if (how === "off" && hadActivation && own.manifest?.grants.includes("storage") && this.deps.kv) this.windows.set(own.id, endedAt + this.timeout("refreshWindow"));
-    if (hadActivation) {
-      const deactivate = own.module?.deactivate;
-      if (deactivate) {
-        try { await timed(Promise.resolve().then(() => deactivate()), this.timeout("deactivate"), "deactivate did not finish within its time"); }
-        catch (error) { this.failureWords(own, "deactivate", error); }
+    const finishing: Promise<void> = this.finishDisable(own, activation, how, { endedAt, until, hadActivation, requestsEnded })
+      .catch((error: unknown) => { this.deps.log.error(`plugin ${own.label}: turning it off did not finish cleanly (${reasonOf(error)})`); })
+      .finally(() => { if (own.finishing === finishing) delete own.finishing; });
+    own.finishing = finishing;
+    // The owner's turning off from a reload returns here (the reload goes on); anything else sees it through.
+    if (!atStepOne || how !== "off") await finishing;
+  }
+
+  /** When plugin `id`'s disable is over (its finish outside the queue), or now when none runs (tests, the owner's answer). */
+  finishing(id: string): Promise<void> {
+    return this.entries.get(id)?.finishing ?? Promise.resolve();
+  }
+
+  /**
+   * Steps 2 to 6 of a disable, outside the reload queue (`disable`): its calls drain; its sign-in VMs not under a lease
+   * close and its sign-ins under way are cancelled (step 4); its open leases are waited for, at most the lease cap from
+   * step 1 (or the stop's lease deadline), each still open then ended with its fixed line; then its grants are taken
+   * back, its signal fires, its programs are killed, `deactivate` runs, and it is let go. The owner's turning off then
+   * asks for a reload (`disabled`), which takes up what it left (turned on again, if wanted).
+   */
+  private async finishDisable(own: Entry, activation: Activation | undefined, how: "off" | "failed" | "stop", step1: { endedAt: number; until: number; hadActivation: boolean; requestsEnded: Promise<void> | undefined }): Promise<void> {
+    const { endedAt, until, hadActivation, requestsEnded } = step1;
+    try {
+      if (hadActivation && how !== "failed") {
+        // Draining: until every call that holds it open has settled (a request to its own server does not), or the deadline.
+        const draining = (gen: Generation | undefined) => [...(gen?.records ?? [])].some((record) => record.drains && !record.settled);
+        // A claimed change's execute drains longer (EXECUTE_DRAIN_MS): until it settles, or its own deadline; at a stop,
+        // never past the stop's drain cut (the hard bound's budget, core/stop-bounds.ts).
+        const executing = (gen: Generation | undefined) => [...(gen?.records ?? [])].some((record) => record.drainMs !== undefined && !record.settled);
+        const deadline = () => Math.min(executing(activation?.gen) ? Math.max(until, endedAt + this.timeout("executeDrain")) : until, this.drainCutAt ?? Number.POSITIVE_INFINITY);
+        while ((draining(activation?.gen) || draining(own.describeGen)) && this.now() < deadline()) await Bun.sleep(20);
       }
-      // What it handed the log as it let go lands first, within what is left of the in-flight bound.
-      if (activation?.leaving.length) await settledWithin(activation.leaving, until - this.now());
+      // Waited for within what is left of the in-flight bound (a second at least); one that takes longer goes on closing
+      // after the disable returns, and says so: a timeout is never taken for a cleanup that finished.
+      if (requestsEnded && !(await settledInTime(requestsEnded, Math.max(until - this.now(), 1000)))) this.say("warn", `plugin ${own.label}: what it asked the owner for is still being closed after it ${how === "off" ? "was turned off" : "failed"}; it goes on closing`);
+      if (activation && hadActivation) {
+        // Step 4: its sign-in VMs with no open lease close (their release never waits on the reload queue).
+        try { activation.stepFour?.(); } catch { /* a VM that will not close goes at its finish */ }
+        // Its open leases, each until its owner ends it, at most the cap (from step 1) or the stop's lease deadline.
+        await this.leaseWait(own, activation, activation.gen.leaseCapAt ?? endedAt + this.timeout("leaseCap"));
+      }
+      // Step 5: what its grants gave is taken back. Its skills leave the folder bots' VMs mount (a VM sees that at its
+      // next start).
+      if (own.manifest?.guest?.skills.length) { try { this.deps.skillsGone?.(own.id); } catch { /* the next reload's build removes them */ } }
+    } finally {
+      // From here, whatever failed above: its end, its release and the reload always run (a throwing log write or step
+      // never leaves the generation alive, nor its id finishing for ever).
+      // Step 6: its signal fires (and each pending call's), everything still open closes (requests, sockets, sleeps,
+      // leases), and its programs are killed: their exits waited for, within a bound (D-75).
+      try { own.describeGen?.finish(); } catch { /* finished as far as it can be */ }
+      try { activation?.gen.finish(); } catch { /* finished as far as it can be */ }
+      if (activation?.children.size) await settledWithin([...activation.children], PROCESS_EXIT_WAIT_MS).catch(() => {});
+      // Its own token stores take a continuation's write for a while yet (§2.6 b): turned on again only once that is over.
+      if (how === "off" && hadActivation && own.manifest?.grants.includes("storage") && this.deps.kv) this.windows.set(own.id, endedAt + this.timeout("refreshWindow"));
+      if (hadActivation) {
+        const deactivate = own.module?.deactivate;
+        if (deactivate) {
+          try { await timed(Promise.resolve().then(() => deactivate()), this.timeout("deactivate"), "deactivate did not finish within its time"); }
+          catch (error) { try { this.failureWords(own, "deactivate", error); } catch { /* said as far as it can be */ } }
+        }
+        // What it handed the log as it let go lands first, within what is left of the in-flight bound.
+        if (activation?.leaving.length) await settledWithin(activation.leaving, Math.max(until - this.now(), 0)).catch(() => {});
+      }
+      if (activation) this.disabling.delete(activation);
+      // Let go: a claimed change's execute still unsettled now ends by its ledger (p4-design.md §3.7).
+      try { activation?.gen.release(how); } catch { /* released as far as it can be */ }
+      if (own.activation === activation) own.activation = undefined;
+      if (!own.activation) own.described = undefined;
+      if (own.state === "disabling") { own.state = "disabled"; delete own.reason; }
+      // A legacy block found as it was turned off: failed with why now, its run over.
+      const blocked = own.blockAfterFinish;
+      delete own.blockAfterFinish;
+      if (blocked !== undefined) { this.fail(own, blocked); own.sectionProblem = true; }
+      try { this.deps.marker.clear(own.id); } catch { /* the run record says it until the next start; the reload below still comes */ }
+      this.say("info", `plugin ${own.label} is off`);
+      // A reload takes up what it left: turned on again when wanted, its window permitting (never during a stop: the
+      // daemon's callback fences it in the job).
+      if (how === "off") { try { this.deps.disabled?.(); } catch { /* the next change's reload does */ } }
     }
-    if (activation) this.disabling.delete(activation);
-    // Let go: a claimed change's execute still unsettled now ends by its ledger (p4-design.md §3.7).
-    activation?.gen.release(how);
-    own.activation = undefined;
-    own.described = undefined;
-    if (own.state !== "failed") { own.state = "disabled"; delete own.reason; }
-    this.deps.marker.clear(own.id);
-    this.deps.log.info(`plugin ${own.label} is off`);
   }
 
   /**
@@ -4830,14 +5199,16 @@ export class PluginHost {
    * them all; the breaker fails it at `STRAY_FAILURES` within `STRAY_WINDOW_MS`, and its bots are kept as they are
    * (placement's part). Resolves to what it made of the plugin.
    */
-  async strayError(id: string, ref: string | undefined): Promise<"degraded" | "failed" | undefined> {
+  async strayError(id: string, ref: string | undefined, run?: number): Promise<"degraded" | "failed" | undefined> {
     const entry = this.entries.get(id);
     if (!entry) return undefined;
     const came = `an error nothing handled came from its code${ref ? ` (ref ${ref})` : ""}`;
     let reason = `${came}; turn it on again to try it once more`;
+    // Only the live run an error came from is judged (`run`: its generation when the error came, before it was queued):
+    // a run turning off, over, failed already or replaced since is untouchable (p6-design.md §4.7). Any kind.
+    const live = this.liveRun(id);
+    if (live === undefined || (run !== undefined && run !== live)) { this.say("warn", `plugin ${entry.label}: ${came}, from a run of it that is not on; it stays as it is`); return undefined; }
     if (entry.manifest?.grants.includes("harness")) {
-      // One not running now (off, failed already): a late error of its old run's leaves it as it is.
-      if (entry.state !== "active" && entry.state !== "degraded") { this.deps.log.warn(`plugin ${entry.label}: ${came}, from a run of it that is over; it stays as it is`); return undefined; }
       const now = this.now();
       entry.strays = [...(entry.strays ?? []).filter((at) => now - at < STRAY_WINDOW_MS), now];
       if (entry.strays.length < STRAY_FAILURES) {
@@ -4877,8 +5248,10 @@ export class PluginHost {
    * unsettled, their timers cleared (no rejection fires into whatever runs after), and so are the waits for a window.
    */
   async stopAll(): Promise<void> {
-    // All at once, within one bound (the drain deadline): a stop is no disable (§2.6), so nothing is exempt after it.
-    await Promise.all(this.sorted().filter((entry) => entry.describeGen?.alive).map((entry) => this.disable(entry, "stop")));
+    // All at once, within one bound (the drain deadline): a stop is no disable (§2.6), so nothing is exempt after it. One
+    // already turning off is joined (`disable`), never disabled again; no lease is waited for past the stop's lease
+    // deadline (`closeLeases`), so none is waited for a second time.
+    await Promise.all(this.sorted().filter((entry) => entry.describeGen?.alive || entry.finishing).map((entry) => this.disable(entry, "stop")));
     for (const timer of [...this.parked, ...this.windowTimers]) clearTimeout(timer);
     this.parked.clear();
     this.windowTimers.clear();
@@ -4887,6 +5260,12 @@ export class PluginHost {
 
   // ---- what is shown -------------------------------------------------------------------------------------------------
 
+  /** What a plugin turning off is still waiting for, in the owner's words (p6-design.md §4.7). */
+  turningOffWords(entry: Pick<Entry, "leasesUntil">): string {
+    if (entry.leasesUntil !== undefined) return `turning off: a sign-in renewal is finishing (${Math.max(1, Math.ceil((entry.leasesUntil - this.now()) / 1000))} s)`;
+    return "turning off: what it had under way is finishing";
+  }
+
   list(): PluginView[] {
     return this.sorted().map((entry) => {
       const manifest = entry.manifest;
@@ -4894,7 +5273,7 @@ export class PluginHost {
       const provides = manifest ? [...(manifest.provides.channelKinds ?? []).map((kind) => `kind ${kind}`), ...(manifest.provides.platforms ?? []).map((platform) => `platform ${platform}`), ...(manifest.provides.connectors ?? []).map((kind) => `connector ${kind}`), ...(manifest.provides.harnesses ?? []).map((harness) => `harness ${harness.name}`), ...(manifest.provides.switch ? [`switch ${entry.id}`] : []), ...(manifest.provides.contextTag ? [`context ${manifest.provides.contextTag}`] : [])] : [];
       return {
         id: entry.id, label: entry.label, description: manifest?.description ?? "", version: manifest?.version ?? entry.record?.version ?? "",
-        source: entry.source, enabled: entry.wanted, state: entry.state, ...(entry.reason ? { reason: entry.reason } : {}),
+        source: entry.source, enabled: entry.wanted, state: entry.state, ...(entry.reason ? { reason: entry.reason } : entry.state === "disabling" ? { reason: this.turningOffWords(entry) } : {}),
         grants: (manifest?.grants ?? []).map((grant) => ({ grant, words: grantWords(grant, manifest ? grantNamesOf(manifest) : {}) })),
         // A contract not frozen yet matters to a local plugin (made for one minor version); a bundled one ships with it.
         unstable: entry.source === "local" && (manifest?.unstable ?? false),
@@ -4988,7 +5367,26 @@ export class PluginHost {
   /** A local plugin's code removed: it is no longer installed (a bundled one of its id is shown again at the next start). */
   removedLocal(id: string): void {
     const entry = this.entries.get(id);
-    if (entry?.source === "local") this.entries.delete(id);
+    // One turning off keeps its entry (its finish, the stop's join): `PluginInstalls` refuses a removal then anyway.
+    if (entry?.source === "local" && !entry.finishing) this.entries.delete(id);
+  }
+
+  /** The generation of plugin `id`'s live run (on, not turning off), or none: what a stray error is pinned to as it comes. */
+  liveRun(id: string): number | undefined {
+    const entry = this.entries.get(id);
+    // Its describe generation: every run has one (one that exports only `describe` too), made anew each time it is on.
+    return entry?.describeGen?.alive && !entry.finishing && (entry.state === "active" || entry.state === "degraded") ? entry.describeGen.id : undefined;
+  }
+
+  /**
+   * Why plugin `id` may not be added, replaced or removed now: its previous run is still turning off (p6-design.md
+   * §4.7), and one id never runs two generations at once. Undefined when none is finishing.
+   */
+  stillTurningOff(id: string): string | undefined {
+    const entry = this.entries.get(id);
+    if (!entry?.finishing) return undefined;
+    const why = entry.leasesUntil !== undefined ? "a sign-in renewal is finishing" : "what it had under way is finishing";
+    return `plugin ${entry.label} is still turning off (${why}): try again in a moment`;
   }
 
   /** Whether a frame of a plugin's code may name `id` (a bundled one, or a local one installed). */

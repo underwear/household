@@ -8,6 +8,7 @@ import { settingZod } from "./plugin-settings";
 import { GUEST_SKILLS_MAX, pluginSkillNameProblem } from "./skill-rules";
 import { CORE_TAGS } from "./tags";
 import { coreVariable, credentialOrEndpointName, HARNESS_ENV_NAME } from "./harness-env";
+import { utilityProblem } from "./credential-source";
 import { coreInboxKind, INBOX_KIND } from "./inbox-kinds";
 
 /*
@@ -268,7 +269,19 @@ const providesSchema = z.strictObject({
   botData: z.boolean().optional(),
   features: z.array(z.string().regex(/^[a-z][a-zA-Z0-9]{0,39}$/)).max(10).optional(),
   connectors: z.array(z.string().regex(CONNECTOR_KIND, "a connector's kind is 2 to 31 lower-case letters and digits, starting with a letter")).max(10).optional(),
-  credentialSources: z.array(z.strictObject({ id: z.string().regex(SOURCE_ID, "a credential source's id is 3 to 40 lower-case letters, digits and single dashes"), hosts: z.array(z.string().max(300)).min(1).max(32) })).max(10).optional(),
+  credentialSources: z.array(z.strictObject({
+    id: z.string().regex(SOURCE_ID, "a credential source's id is 3 to 40 lower-case letters, digits and single dashes"),
+    hosts: z.array(z.string().max(300)).min(1).max(32),
+    // Its sign-in VMs (p6-design.md §4.4): a bundled harness's locked image, its user's home, the hosts they reach
+    // (tunnelled, never intercepted), what they are told beside core's. Household's own plugins only (Q1); it makes the
+    // source one whose values fill keys.
+    utility: z.strictObject({
+      image: z.strictObject({ harness: z.string().regex(HARNESS_NAME, "a sign-in VM's image names a harness (utility.image.harness)") }),
+      home: z.string().max(200),
+      hosts: z.array(z.string().max(300)).min(1).max(16),
+      env: z.record(z.string().max(100), z.string().max(4096)).optional(),
+    }).optional(),
+  })).max(10).optional(),
   harnesses: z.array(harnessSchema).max(HARNESSES_MAX, `at most ${HARNESSES_MAX} harnesses`).optional(),
   /** The inbox source kinds it provides (grant `inbox-source`, p5-design.md §3.7 b): each described in `describe`. */
   inboxSources: z.array(z.string().regex(INBOX_KIND, "an inbox source's kind is 3 to 32 lower-case letters, digits and dashes, starting with a letter")).max(10).optional(),
@@ -697,14 +710,21 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
   if (new Set(provides.connectors ?? []).size !== (provides.connectors ?? []).length) throw new ManifestError("it names a connector kind twice");
   if (provides.credentialSources?.length) needs("credential-source", "credential sources");
   if (new Set((provides.credentialSources ?? []).map((source) => source.id)).size !== (provides.credentialSources ?? []).length) throw new ManifestError("it names a credential source twice");
-  const credentialSources = (provides.credentialSources ?? []).map((source) => ({
-    id: source.id,
-    hosts: [...new Set(source.hosts.map((text) => {
-      const host = secretHost(text);
-      if ("problem" in host) throw new ManifestError(`provides.credentialSources: ${host.problem}`);
-      return host.port === 443 ? host.host : `${host.host}:${host.port}`;
-    }))],
-  }));
+  const canonicalHosts = (list: readonly string[], where: string) => [...new Set(list.map((text) => {
+    const host = secretHost(text);
+    if ("problem" in host) throw new ManifestError(`${where}: ${host.problem}`);
+    return host.port === 443 ? host.host : `${host.host}:${host.port}`;
+  }))];
+  const credentialSources = (provides.credentialSources ?? []).map((source) => {
+    const utility = source.utility;
+    if (!utility) return { id: source.id, hosts: canonicalHosts(source.hosts, "provides.credentialSources") };
+    // A VM booted with a sign-in's tokens in it: only an image Household ships and locks, never a local plugin's (Q1).
+    if (!context.bundled) throw new ManifestError(`its credential source ${source.id} boots sign-in VMs (utility): only Household's own plugins may, until plugins can be published`);
+    const env = utility.env ?? {};
+    const problem = utilityProblem({ image: utility.image.harness, home: utility.home, env });
+    if (problem) throw new ManifestError(`its credential source ${source.id}: ${problem}`);
+    return { id: source.id, hosts: canonicalHosts(source.hosts, "provides.credentialSources"), utility: { image: { harness: utility.image.harness }, home: utility.home, hosts: canonicalHosts(utility.hosts, `provides.credentialSources ${source.id}'s utility`), env: { ...env } } };
+  });
   if (grants.includes("connector") && !provides.connectors?.length) throw new ManifestError("it asks for the grant connector without naming its kinds (provides.connectors)");
   if (grants.includes("credential-source") && !provides.credentialSources?.length) throw new ManifestError("it asks for the grant credential-source without naming its sources (provides.credentialSources)");
   for (const [grant, other] of [["connector", "bot-tools"], ["credential-source", "bot-tools"]] as const) {
@@ -840,6 +860,7 @@ export const grantNamesOf = (manifest: Pick<PluginManifest, "outbound" | "provid
   outbound: (manifest.outbound ?? []).map(formatOutboundEntry),
   connectors: manifest.provides.connectors ?? [],
   sourceHosts: [...new Set((manifest.provides.credentialSources ?? []).flatMap((source) => source.hosts))],
+  ...((manifest.provides.credentialSources ?? []).some((source) => source.utility) ? { utilities: (manifest.provides.credentialSources ?? []).flatMap((source) => (source.utility ? [{ image: `household-agent-${source.utility.image.harness}`, hosts: source.utility.hosts }] : [])) } : {}),
   browserHosts: manifest.connect?.browserHosts ?? [],
   pasteRedirects: manifest.connect?.pasteRedirects ?? [],
   skills: (manifest.guest?.skills ?? []).map((skill) => skill.name),

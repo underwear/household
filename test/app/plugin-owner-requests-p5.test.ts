@@ -21,6 +21,7 @@ import type { PluginRecord, PluginRecords } from "../../src/infra/plugin-store";
 import { tempDir } from "../helpers";
 
 /*
+ * (A turn-off here is the whole disable: its step 1 in the reload, its finish outside it, `finishing`: p6-design.md §4.7.)
  * P5.10 (p5-design.md §3.9, D13, M4, M6, §9's owner-request and draining rows): `ctx.ownerRequests` with the kinds
  * `preview` and `folder`, over core's services whole (app/previews.ts, app/volumes.ts), with fixture plugins of ids the
  * registry gives the grant to. The card is core's, raised and carried out by core on the owner's press only; a member
@@ -273,7 +274,7 @@ describe("ctx.ownerRequests (D13)", () => {
     const oldCtx = shows.contexts[0]!;
     release();
     await call;
-    await host.reconcile(off("shows"));
+    await host.reconcile(off("shows")).then(() => host.finishing("shows"));
     await host.reconcile(on("shows"));
     expect(shows.contexts).toHaveLength(2);
     expect(() => shows.contexts[1]!.ownerRequests!.preview!.open(stashed, PREVIEW)).toThrow(NOT_GIVEN);
@@ -298,7 +299,7 @@ describe("draining and lifecycle (M4)", () => {
     const release = shows.holdOn();
     const call = toolOf(host, "shows_ask").call(world.relayed("sibling"), PREVIEW);
     while (shows.entered() === 0) await tick();
-    const disabling = host.reconcile(off("shows"));
+    const disabling = host.reconcile(off("shows")).then(() => host.finishing("shows"));
     await tick();
     release();
     await expect(call).rejects.toThrow("plugin Shows is turned off");
@@ -319,7 +320,7 @@ describe("draining and lifecycle (M4)", () => {
     await tick();
     expect(cards).toHaveLength(2);
     const began = Date.now();
-    await host.reconcile(off("shows"));
+    await host.reconcile(off("shows")).then(() => host.finishing("shows"));
     expect(Date.now() - began).toBeLessThan(1000);
     expect(closes).toEqual(["sibling:3000"]);
     expect(previews.list({ house: HOUSE, pet: "sibling" })).toEqual([]);
@@ -355,7 +356,7 @@ describe("checked again at the press (M4, M6)", () => {
     await start(host, on("shows"));
     await toolOf(host, "shows_ask").call(world.relayed("sibling"), PREVIEW);
     await tick();
-    await host.reconcile(off("shows"));
+    await host.reconcile(off("shows")).then(() => host.finishing("shows"));
     const pressed = await press(cards, 0);
     expect(pressed.text).toBe(`<b>Not opened.</b>\n\n${OFF}`);
     expect(dials).toEqual([]);
@@ -367,7 +368,7 @@ describe("checked again at the press (M4, M6)", () => {
     await start(host, on("shows"));
     await toolOf(host, "shows_ask").call(world.relayed("sibling"), PREVIEW);
     await tick();
-    await host.reconcile(off("shows"));
+    await host.reconcile(off("shows")).then(() => host.finishing("shows"));
     await host.reconcile(on("shows"));
     expect((await press(cards, 0)).text).toContain(OFF);
     expect(dials).toEqual([]);
@@ -512,7 +513,7 @@ describe("a preview's VM probe still running as its plugin goes (M2 of the revie
       void press(cards, 0); // the owner's press: the probe starts and stalls
       await tick();
       const began = Date.now();
-      if (how === "off") await host.reconcile(off("shows"));
+      if (how === "off") await host.reconcile(off("shows")).then(() => host.finishing("shows"));
       else { expect(await host.strayError("shows", undefined)).toBe("failed"); await tick(); host.retry("shows"); }
       expect(Date.now() - began).toBeLessThan(250);
       expect(lines.some((line) => line.includes("is still being closed"))).toBe(false);
@@ -533,7 +534,7 @@ describe("a preview's VM probe still running as its plugin goes (M2 of the revie
     void press(cards, 0);
     await tick();
     const began = Date.now();
-    await host.reconcile(off("shows"));
+    await host.reconcile(off("shows")).then(() => host.finishing("shows"));
     expect(Date.now() - began).toBeLessThan(2000); // bounded (a second at least)
     expect(lines).toContainEqual(expect.stringContaining("plugin Shows: what it asked the owner for is still being closed after it was turned off; it goes on closing"));
     let closed = false;
@@ -555,7 +556,7 @@ describe("the press while the disable is still under way (Opus review)", () => {
     const parked = toolOf(host, "shows_ask").call(world.relayed("helper"), { ...PREVIEW, port: 3001 }).catch((error: Error) => error.message);
     while (shows.entered() < 2) await tick();
     let disabled = false;
-    const disabling = host.reconcile(off("shows")).then(() => { disabled = true; });
+    const disabling = host.reconcile(off("shows")).then(() => host.finishing("shows")).then(() => { disabled = true; });
     await tick();
     expect(disabled).toBe(false);
     expect((await press(cards, 0)).text).toBe(`<b>Not opened.</b>\n\n${OFF}`);
@@ -579,7 +580,7 @@ describe("a preview's VM readiness still being checked as its plugin goes (M2 fo
       const pressed = press(cards, 0); // the owner's press: the VM's readiness is being checked, parked
       await tick();
       const began = Date.now();
-      if (how === "off") await host.reconcile(off("shows"));
+      if (how === "off") await host.reconcile(off("shows")).then(() => host.finishing("shows"));
       else { expect(await host.strayError("shows", undefined)).toBe("failed"); await tick(); host.retry("shows"); }
       expect(Date.now() - began).toBeLessThan(250);
       await host.reconcile(on("shows"));

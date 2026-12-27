@@ -77,13 +77,23 @@ export function sourceRefOf(raw: unknown): SourceRef | undefined {
 
 const line = (value: unknown, max: number) => typeof value === "string" && value.trim().length > 0 && value.length <= max && !/[\p{Cc}\p{Cf}]/u.test(value);
 
-/** Why a described credential source is refused, or undefined. `connect`: what its manifest names for its flows. */
-export function describedSourceProblem(raw: unknown, connect: ConnectHosts): string | undefined {
+/**
+ * Why a described credential source is refused, or undefined. `connect`: what its manifest names for its flows.
+ * `bootsVms`: its manifest declares its sign-in VMs (`utility`), which only Household's own plugins may.
+ */
+export function describedSourceProblem(raw: unknown, connect: ConnectHosts, bootsVms = false): string | undefined {
   const source = raw && typeof raw === "object" ? (raw as Partial<DescribedCredentialSource>) : undefined;
   if (!source || typeof source.id !== "string") return "a credential source it describes has no id";
   const of = `its credential source ${source.id}`;
   if (!line(source.label, 80)) return `${of} needs a label of one short line`;
-  // Keys are filled by Household's own sources only, until the sign-ins become plugins (p6-design.md §4.2, P6.8).
+  // Keys are filled by Household's own sources only (p6-design.md §4.2): a plugin's that declares its sign-in VMs, which
+  // only a bundled manifest may, until the sign-ins themselves become plugins (P6.8). Its sign-ins come with core's own
+  // flows then, never a workspace account's.
+  if (bootsVms) {
+    if (source.target !== "key") return `${of} boots sign-in VMs (its manifest's utility): its target is "key", its values fill keys`;
+    if (!Array.isArray(source.connect) || source.connect.length) return `${of} fills keys: it connects no workspace accounts (connect is empty)`;
+    return undefined;
+  }
   if (source.target !== "secret") return `${of}'s target is "secret": its values fill workspace secrets`;
   if (!Array.isArray(source.connect) || source.connect.length > 4) return `${of} has at most four ways to connect an account (connect), in a list`;
   return connectFlowsProblem(of, source.connect, connect);

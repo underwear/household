@@ -268,6 +268,8 @@ export interface ClaudeRefreshOptions {
   mayRenew?(): boolean;
   /** Whether the reload that started it handed its keys over to it: `KeeperOptions.committed`. */
   committed?: Promise<boolean>;
+  /** Whether that reload has finished, having committed: `KeeperOptions.reloaded`. A renewal's VM waits for it. */
+  reloaded?: Promise<boolean>;
 }
 
 /** A renewal not started because Household is stopping (`mayRenew`): no failure, and nothing to schedule. */
@@ -277,11 +279,11 @@ class RenewalsClosed extends Error {}
  * Keeps `keys` (sign-ins) fresh: each token published as it is, renewed in a VM 90 minutes before it runs out, one job
  * per key at a time (`state`), a failed one tried again in 5 minutes whichever keeper looks, an ended one only
  * looked at hourly. A token is withdrawn when it runs out, and one this keeper published that ran out during a backoff
- * is renewed at once (`Keeper`). No renewal starts before the reload that started it has handed its keys over
- * (`committed`, the contract's first-look rule), whichever timer reaches one, and none when that reload failed or was
- * replaced (its successor looks again): the first look runs inside a network reload, and a renewal's VM needs one of
- * its own. A token's expiry and withdrawal never wait for that. Resolves once every key's token is published (or said
- * to be none).
+ * is renewed at once (`Keeper`). No renewal starts before the reload that started it has handed its keys over and
+ * finished (`reloaded`, the contract's first-look rule), whichever timer reaches one, and none when that reload failed
+ * or was replaced (its successor looks again): the first look runs inside a network reload, and a renewal's VM needs
+ * one of its own, refused while that reload runs. A token's expiry and withdrawal never wait for that. Resolves once
+ * every key's token is published (or said to be none).
  */
 export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { store: SigninStore; state: SigninState; launch(): Promise<SigninVm>; now?: () => number }): Promise<{ stop(): void }> {
   const { store, state } = deps;
@@ -296,8 +298,11 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
     timer.unref?.();
     timers.add(timer);
   };
-  /** Whether the reload that started this keeper handed its keys over to it: no renewal starts before. */
-  const handedOver = options.committed ?? Promise.resolve(true);
+  /**
+   * Whether the reload that started this keeper handed its keys over to it and finished: no renewal starts before (its
+   * VM would be refused while that reload runs). `committed` alone is the handover, which comes before the reload ends.
+   */
+  const handedOver = options.reloaded ?? options.committed ?? Promise.resolve(true);
   /** What this keeper last published of each key. */
   const held = new Map<string, string | undefined>();
   const publish = async (name: string, token: string | undefined, expiresAt?: number) => {
@@ -344,8 +349,9 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
         later(Math.max(0, within((state.retryAt.get(name) ?? 0) - now(), credentials)), () => keep(name, org, false));
         return;
       }
-      // The first-look rule: no renewal before the reload this keeper runs in has handed its keys over; none at all once
-      // that reload failed or was replaced (this keeper is being stopped). What it staged meanwhile runs out on its own.
+      // The first-look rule: no renewal before the reload this keeper runs in has handed its keys over and finished; none
+      // at all once that reload failed or was replaced (this keeper is being stopped). What it staged meanwhile runs out
+      // on its own.
       if (due && !(await handedOver)) return;
       if (stopped) return;
       if (due) options.renewing?.(name, true);

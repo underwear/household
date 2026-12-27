@@ -96,6 +96,32 @@ web (own package) ──► /api of the daemon; types from src/
   reload). A request to its own server never holds the drain. A stray error fails a plugin at once (`end`: no drain,
   no exemption); `stopAll` drains every plugin together within one bound, exempting nothing. A brand-carrying error
   passes a call as it is; brands and their fields are read as own data (`ownValue`), never through a getter.
+  **The disable outside the queue** (p6-design.md §4.7, every kind): a reload's turning off runs step 1 only
+  (`disable(…, { atStepOne })`): the generation ends, values are withdrawn, `described` goes and the state is
+  `disabling`, which every registry reads as off (its kinds, harnesses, switches, sources: `needs: "plugin"` from that
+  reload); the rest (`finishDisable`) runs as a host task, `finishing(id)`: the drain, step 4 (sign-in VMs with no open
+  lease close), the **lease wait** (`ctx.drain.lease`: until each open lease ends, at most `LEASE_CAP_MS`, 3 min, from
+  step 1, or the stop's lease deadline; those left are ended with a fixed line), then steps 5 and 6, `deactivate`, and
+  `disabled` asks for a reload (on again if wanted: a reconcile skips a plugin still finishing). A direct `disable`, a
+  failure and a stop await the whole protocol; a stop of one finishing joins it (`stopAll`). While a lease is open,
+  `admits` lets that generation's ctx reads, kv and storage writes and sleeps through (and `exec` on a VM the lease was
+  used on), never `ctx.net`, timers or new VMs; a leased exec runs on the lease's own signal (`ContainerRuntime.exec`'s
+  `signal`: a stop's `cancel()` spares it, `cancel(true)` at exit ends it). The owner's turn-off answers once the
+  plugin is off, or says "turning off: a sign-in renewal is finishing (N s)".
+- **The stop's bound ladder** (`core/stop-bounds.ts`; every deadline from the signal, which `runDaemon` records and
+  passes to `stop`): a renewal's exec (60 s) < the **lease wait** at signal + 100 s (`STOP_LEASE_WAIT_MS`: built-in
+  renewals, plugin leases, then the sign-in VMs' drains, one deadline; `closeLeases` shuts the lease gate at its start,
+  `endOpenLeases` ends what is left at it, with the stop's line) < the **hard stop** at signal + 120 s
+  (`STOP_BOUND_MS`, `armHardStop`: exit 1; a stop that ends past it is no clean stop either, checked before one is
+  recorded) < the service manager's kill at 150 s (`SERVICE_STOP_TIMEOUT_S`). From the signal on (`stopSignal`, even
+  during the start, and on a failed start's path) the plugins' lease gate is shut and their open leases end at the
+  lease deadline whatever the stop is doing. At a stop every plugin's drain, a claimed execute's too, is cut at the
+  lease deadline + 10 s (`STOP_DRAIN_CUT_MS`, +110 s), leaving its programs' exits (2 s), `deactivate` (5 s) and the
+  services the last 10 s. The rest of the stop after the lease wait is logged ("the rest of the stop took N ms"): about
+  5 ms idle and about 5 s busy (a lease open to the deadline and a plugin call draining to its 5 s bound) on the gate
+  fixture. The hard stop's timer runs on the daemon's own event loop: synchronous work that never yields delays it (it
+  is caught by the elapsed-time check after the stop, or by the service manager's kill); a strict wall-clock kill would
+  need a watchdog outside the process, which Household does not have. A crash stop (5 s) waits for no lease.
   `LEGACY_GRANTS` apply only to the bundled plugin of the id, or a local one added over it with `--override`.
   The grants that act in a bot's or an inbox's name (`REGISTRY_GRANTS`: `bot-turns`, `inbox-delivery`,
   `owner-requests`) come only from there (`LegacyGrant.grants`, with the `origins` of messages an id owns and the
@@ -671,7 +697,29 @@ Three checks, each in its own place:
   plugin's folder for that harness from its manifest (`bundledHarnessImage`, contained by realpath; the plugin host's
   image folder is the same), else core's built-in adapter's, never the live registry, so a sign-in or renewal works
   whatever the harness plugin's state. `PetPlane.runUtility` takes that `UtilityImage` and the source's `env`; core's
-  `HOME`, proxy variables and `HOUSEHOLD_UTILITY` come after it. A source mints and refreshes its accounts' tokens on the host (or in a throwaway sign-in
+  `HOME`, proxy variables and `HOUSEHOLD_UTILITY` come after it (and `utilityProblem` refuses a source env naming
+  them). Every sign-in VM, a built-in source's (`launchSigninVm`) or a bundled plugin's (`ctx.agents.utility`), boots
+  through `UtilityVms` (`app/utility-vms.ts`): a subject of its own (`utilitySubject`: `household-auth`, `u-<random>`,
+  role `utility`, the declared hosts exactly with `reach: "public"`, so a name resolving to a local address is refused,
+  `intercept: []`), no home, mount, relay token, MCP tools or guest services; at most two per source, a third queued
+  (in line before its `queued` listener is told), a place let go only once the runtime confirms the VM gone (a removal
+  it can't confirm is retried on its own timer, doubling from 1 s to 60 s, never through the queue); a stop
+  (`UtilityVms.stop`, first in the daemon's stop) refuses new VMs, cancels those waiting and closes every VM but a
+  renewal's, whose exchange the stop waits for; after that wait `UtilityVms.drain` closes what is left and waits for
+  every boot that may have a VM (from `still`'s yes, never an image download) and every first removal under way, so
+  the runtime's last cancel cuts none (a boot that failed or is no longer wanted is refused only after its first
+  removal). All of it runs under **one deadline**, the stop's lease deadline (signal + `STOP_LEASE_WAIT_MS`, 100 s;
+  the bound ladder below): the renewal and lease wait, `stop`'s closes, both drains, a close or
+  a refused boot waiting for its removal (a sign-in request unwinds then) each take what is left, never time of their
+  own; what still runs at the deadline is said in one line and left to the next start's sweep (`removeUtilities`,
+  this instance's label only); a lifetime from its boot (20 min for a sign-in, 5 for a renewal),
+  past which its exec resolves `ok: false`; refused at once while the queue job its caller belongs to runs
+  (`QueueJobs`, an AsyncLocalStorage record that `enqueue` sets and timers carry: its network would wait behind that
+  job); whoever asked is asked again after the network, the image and the boot (`alive`: a plugin's generation), and a
+  VM it no longer wants is closed, never handed out; `close()` drops its subject (scheduling the reload, never
+  awaiting it), removes the VM, and tells its asker (`UtilityAsk.closed`: the plugin host's generation forgets it). A plugin's source may declare its sign-in VMs (`provides.credentialSources[].utility`: the harness whose
+  locked image it boots, home, hosts, env) only in a bundled manifest; that makes it a key source (described `target:
+  "key"`, no connect flows), which is no secrets' provider and is told nothing to keep until the sign-ins move (P6.8). A source mints and refreshes its accounts' tokens on the host (or in a throwaway sign-in
   VM that reaches only its sign-in hosts) and declares what of its data a backup carries. App code finds sources in
   the registry by what they declare, never by name. A sign-in key that no source keeps never gets a token, so its hosts
   stay closed. New sign-ins are made only in the daemon (`app/source-signins.ts`), found by source id, behind
@@ -819,7 +867,11 @@ gone stops as an administrative stop (`providersChanged`: aborted, no failure co
 each request to its end, a cancelled one too, so the lock never passes on while a request may still reach Telegram;
 `ctx.timers` callbacks of a lease carry its `inboxLease` for as long as its call runs. A source of a kind that names a
 bot the registry can't tell (an id over 20 digits) is unavailable with words, and a provider taking no lock for such a
-source is refused: never read without its lock. The reader marks every token it uses (`ctx.secrets`, by its bot). Its skill `household-telegram-widgets` (with its
+source is refused: never read without its lock. The reader marks every token it uses (`ctx.secrets`, by its bot). With the disable protocol of P6.3b, the provider
+goes at step 1 (`disabling`: its generation ends, `inboxSourcesChanged` fires from `markOrigins("hold")` there), so the
+kind gate and the administrative stop act at step 1; its bots' locks are let go at the finish (step 6, outside the reload
+queue), and only once the requests it dispatched have settled (`Generation.dispatching`); an async timer's failure
+counts only for the live run it came from. Its skill `household-telegram-widgets` (with its
 `assets/`) comes and goes with the plugin. `house doctor` no longer asks Telegram about
 the configured bots (only the daemon runs a plugin's code): a token Telegram refuses is the channel's problem in the
 daemon (`TelegramBot.problem`), which `house status` and a doctor with the daemon running say; the same holds for Slack's
@@ -1259,12 +1311,12 @@ built-in keepers (`Keeper`) run as key sources through `keeperSource` (`app/cred
   file that can't be written is tried again (doubling waits, `warnings`), the new generation and its keeper in force.
 - **Expiry**: a key's token published with `expiresAt` is dropped once it has passed, from the snapshot, at the commit
   (never written) and, in force, by a timer that withdraws it.
-- **The first-look rule** (contract text on `SourceOut.committed`): `keep` runs inside a reload, so a source's first
-  look publishes what it has and never starts a renewal there; no renewal of that generation starts before `committed`
-  resolves `true`, whichever timer reaches it, and `false` starts nothing (the next `keep` decides again), never a fixed
-  delay. Expiry and withdrawal never wait for it. Claude's keeper follows it (`KeeperOptions.committed`); ChatGPT's first
-  look may still refresh on the host, which boots no VM, until P6.4. P6.3's "refused while its reload runs" needs its
-  own job-finished signal.
+- **The first-look rule** (contract text on `SourceOut.committed` and `SourceOut.reloaded`): `keep` runs inside a
+  reload, so a source's first look publishes what it has and never starts a renewal there; no renewal of that
+  generation that boots a VM starts before `reloaded` resolves `true` (the reload committed **and** its queue job
+  ended: `SourceValuesDeps.jobEnded`, from `QueueJobs`), whichever timer reaches it, and `false` starts nothing (the
+  next `keep` decides again), never a fixed delay. Expiry and withdrawal never wait for it. Claude's keeper follows it
+  (`KeeperOptions.reloaded`); ChatGPT's first look may still refresh on the host, which boots no VM, until P6.4.
 - **The gateway**: `outlook` answers key files too (the daemon sends every managed file there): a token's renewal under
   way (the generation in force's: a pending or cancelled one's never holds a request, nor lifts an end) holds the
   request (`HOLD_MS`, 5 s), then 503 `TOKEN_UNAVAILABLE` with `retry-after: 10`; an ended sign-in, 403 `SIGNIN_ENDED`;

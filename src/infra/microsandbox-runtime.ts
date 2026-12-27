@@ -900,7 +900,7 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     return PASSING_STATUS[status] ?? status.toLowerCase();
   }
 
-  async exec(name: string, command: string[], stdin?: string, timeoutMs = 5_000, still?: CommitGuard, { lasting = false }: { lasting?: boolean } = {}): Promise<{ ok: boolean; output: string; fenced?: true; frozen?: true; unrun?: true }> {
+  async exec(name: string, command: string[], stdin?: string, timeoutMs = 5_000, still?: CommitGuard, { lasting = false, signal }: { lasting?: boolean; signal?: AbortSignal } = {}): Promise<{ ok: boolean; output: string; fenced?: true; frozen?: true; unrun?: true }> {
     const freezes = this.options.freezes;
     // Frozen for a backup: nothing runs in it now (`unrun`), and that is no failure of the VM's (`frozen`).
     if (freezes?.frozen(name)) return { ok: false, output: "", frozen: true, unrun: true };
@@ -909,8 +909,10 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     let result: RunResult;
     try {
       // Its guard asked at the dispatch boundary (`msb`), after msb's readiness: refused, nothing is spawned.
-      // A lasting one is bounded by its own timeout, never killed by a stop's cancel (`cancel`).
-      try { result = await this.msb(["exec", "--stream", "--no-tty", "--timeout", `${Math.ceil(timeoutMs / 1000)}s`, name, "--", ...command], { stdin, timeoutMs: timeoutMs + 5_000, ...(lasting ? { signal: this.lasting.signal } : {}) }, still); }
+      // A lasting one is bounded by its own timeout, never killed by a stop's cancel (`cancel`); a leased one runs on its
+      // lease's signal besides (its end or cap stops it), and the process's last `cancel(true)` ends either.
+      const own = signal ? AbortSignal.any([signal, this.lasting.signal]) : lasting ? this.lasting.signal : undefined;
+      try { result = await this.msb(["exec", "--stream", "--no-tty", "--timeout", `${Math.ceil(timeoutMs / 1000)}s`, name, "--", ...command], { stdin, timeoutMs: timeoutMs + 5_000, ...(own ? { signal: own } : {}) }, still); }
       catch (error) {
         if (error instanceof Lapsed) return { ok: false, output: "", fenced: true };
         throw error;

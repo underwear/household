@@ -180,7 +180,7 @@ export async function householdFixture(options: { database?: string; blobs?: str
     /** The fixture's Telegram chat, once the daemon has opened it. */
     get channel() { return channels.get(`${FIXTURE.house}/${FIXTURE_CHANNEL}`); },
     /** Starts the daemon; `extra` replaces what the fixture gives it (its connectors' kinds, its plugins' outbound, say). */
-    start: async (extra: Pick<DaemonDeps, "connectorKinds" | "plugins" | "purgeGiveUpMs" | "outbound"> = {}) => {
+    start: async (extra: Pick<DaemonDeps, "connectorKinds" | "plugins" | "purgeGiveUpMs" | "outbound" | "stopLeaseWaitMs" | "stopControl" | "keepers"> = {}) => {
       // Telegram through its plugin talks to whatever `outbound` says: never left to the fixture's default or the system's.
       if (options.realTelegram && !extra.outbound) throw new Error("realTelegram needs an outbound (its Bot API a fake's)");
       // The gateway on free ports, or on the instance's own, kept in its state (as `runtimeServices` starts it): then the
@@ -194,7 +194,7 @@ export async function householdFixture(options: { database?: string; blobs?: str
       // drain tests' to keep (they give their own `refreshWindow`).
       const plugins = { records: store.plugins, storage: store.pluginStorage(() => "aside"), ...extra.plugins, timeouts: { refreshWindow: 0, ...extra.plugins?.timeouts } };
       const daemon = await startDaemon({ ...deps(store), network: gateway, ...extra, plugins }).catch((error: unknown) => { live = undefined; store.close(); throw error; });
-      return { stop: async () => { try { await daemon.stop(); } finally { live = undefined; store.close(); } }, botScopes: () => daemon.botScopes(), context: (house: string, pet: string) => daemon.context(house, pet), redact: (text: string) => daemon.redact(text),
+      return { stop: async (signalledAt?: number) => { try { await daemon.stop(signalledAt); } finally { live = undefined; store.close(); } }, botScopes: () => daemon.botScopes(), context: (house: string, pet: string) => daemon.context(house, pet), redact: (text: string) => daemon.redact(text),
         /** An error nothing handled, attributed to plugin `id`'s code, as the process's guard hands it to the daemon (app/stray-errors.ts). */
         strayError: (id: string, ref?: string) => daemon.plugins.strayError(id, ref) };
     },

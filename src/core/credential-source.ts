@@ -48,11 +48,17 @@ export interface KeeperOptions {
   /**
    * Whether the reload that started it handed its keys over to it (`SourceOut.committed`): `true` once that reload's
    * commit made it the keeper in force (the gateway has what it published); `false` when the reload failed or a later
-   * one replaced it first (it is being stopped). The first-look rule (p6-design.md §4.6): no renewal that boots a VM
-   * starts before this resolves `true`, whichever of its timers reaches one (its expiry and withdrawals never wait for
-   * it). Absent: started outside a reload.
+   * one replaced it first (it is being stopped). Handover only: the rest of that reload may still be running.
+   * Absent: started outside a reload.
    */
   committed?: Promise<boolean>;
+  /**
+   * Whether that reload has finished, having committed (`SourceOut.reloaded`): `true` once `committed` is and the reload's
+   * job is over; `false` whenever `committed` is. The first-look rule (p6-design.md §4.4, §4.6): no renewal that boots a
+   * VM starts before this resolves `true`, whichever of its timers reaches one, since a sign-in VM is refused while the
+   * reload it is asked from runs (its expiry and withdrawals never wait for it). Absent: as `committed`.
+   */
+  reloaded?: Promise<boolean>;
 }
 /**
  * Keeps a source's tokens fresh, the first ones ready when it resolves, until it is stopped. A token it published that
@@ -226,6 +232,9 @@ export interface SourceUtility {
   readonly env: Readonly<Record<string, string>>;
 }
 
+/** What core sets in a sign-in VM beside the harness's names (`PetPlane.runUtility`): its user's home, and anything of Household's own. */
+const UTILITY_CORE_NAME = /^(?:HOME|HOUSEHOLD_.*)$/;
+
 /**
  * Why a source's `utility` may not boot, or undefined (p6-design.md A.3): its home an absolute path; each of its `env`'s
  * names a variable's, none Household sets itself or that steers traffic (a proxy), none reading as a key, a token or
@@ -237,7 +246,7 @@ export function utilityProblem(utility: SourceUtility): string | undefined {
   if (entries.length > 16) return "its sign-in VM's env names at most 16 variables";
   for (const [name, value] of entries) {
     if (!HARNESS_ENV_NAME.test(name)) return "its sign-in VM's env names a variable whose name is none";
-    if (coreVariable(name)) return `its sign-in VM's env names ${name}, which Household sets itself (or which steers its traffic)`;
+    if (coreVariable(name) || UTILITY_CORE_NAME.test(name)) return `its sign-in VM's env names ${name}, which Household sets itself (or which steers its traffic)`;
     if (credentialOrEndpointName(name)) return `its sign-in VM's env names ${name}, which reads as a key, a token or where requests go`;
     if (typeof value !== "string" || value.length > 4096 || /[\0-\x1f\x7f]/.test(value)) return `its sign-in VM's env's ${name} is not printable text of at most 4096 characters`;
   }

@@ -1349,19 +1349,21 @@ test("a sign-in VM is removed only on this instance's utility label: never anoth
   plane.onLog({ info: () => {}, error: (text) => errors.push(text) });
   // Another Household's utility VM under the name a failed start of ours would clean up.
   runtime.containers.set("household-utility-u-1", { state: "running", labels: { "household.utility": "you" } });
-  await plane.removeUtility("u-1");
+  // No VM of ours under its name: nothing of ours runs there (its place may go).
+  expect(await plane.removeUtility("u-1")).toBe(true);
   expect(runtime.containers.has("household-utility-u-1")).toBe(true);
   expect(errors).toEqual(["household-utility-u-1: not removed: the VM under its name is not this Household's sign-in VM"]);
   // Ours goes.
   runtime.containers.set("household-utility-u-2", { state: "running", labels: { "household.utility": "me" } });
-  await plane.removeUtility("u-2");
+  expect(await plane.removeUtility("u-2")).toBe(true);
   expect(runtime.containers.has("household-utility-u-2")).toBe(false);
   // A runtime with no conditional removal: kept, and logged.
   runtime.containers.set("household-utility-u-3", { state: "running", labels: { "household.utility": "me" } });
   const bare = Object.assign(Object.create(Object.getPrototypeOf(runtime)), runtime, { removeContainerIf: undefined });
   const unconditional = new PetPlane(bare, "/state/tls/ca.crt", "me", 50, TRANSPORT);
   unconditional.onLog({ info: () => {}, error: (text) => errors.push(text) });
-  await unconditional.removeUtility("u-3");
+  // Kept: not confirmed gone (its place stays held, the removal tried again).
+  expect(await unconditional.removeUtility("u-3")).toBe(false);
   expect(runtime.containers.has("household-utility-u-3")).toBe(true);
   expect(errors.at(-1)).toBe("household-utility-u-3: kept: the runtime cannot remove a VM on a condition, and Household never removes one by name alone");
 });
