@@ -19,19 +19,23 @@ const marks = (path: string) => { const db = new Database(path, { readonly: true
 /** A store's write: the count first, then the file whole (renamed over it). */
 const storeWrite = (path: string, text: string) => { writeFileSync(countFileOf(path), `${readConfigCount(path) + 1}\n`); writeFileSync(`${path}.tmp`, text); renameSync(`${path}.tmp`, path); };
 
-test("H1: a writer that had counted, landing B, a marker in the database, then A again under a new count, is never a pair: the first try is dropped, the next is A with no marker", () => {
+test("H1: a writer that had counted, landing B (a marker in the database), then A again under a new count between the fourth read and the fifth, is never a pair: the first try is dropped, the next is A with no marker", () => {
   const { paths, db, into } = live();
   writeFileSync(paths.configFile, "A\n");
   writeFileSync(countFileOf(paths.configFile), "8\n"); // writer 1 counted before the snapshot began, then stalled
   const seen: [PairStep, number][] = [];
+  let reads = 0;
   const step = (name: PairStep, attempt: number) => {
     seen.push([name, attempt]);
     if (attempt !== 1) return;
-    if (name === "config-1") { // writer 1 lands B (no new count: it counted before), and B's marker goes in
+    reads++;
+    // By position, whatever read takes it: with the reads in the right order the fourth sees B, the fifth the new count;
+    // with the last two swapped, the fourth would see the old count and the fifth the bytes of A again, and pass.
+    if (reads === 2) { // writer 1 lands B (no new count: it counted before), and B's marker goes in
       writeFileSync(`${paths.configFile}.tmp`, "B\n"); renameSync(`${paths.configFile}.tmp`, paths.configFile);
       db.run("INSERT INTO marks VALUES ('B')");
     }
-    if (name === "database") { // B's marker goes; writer 2 puts the very bytes of A back, counted
+    if (reads === 4) { // B's marker goes; writer 2 puts the very bytes of A back, counted
       db.run("DELETE FROM marks");
       storeWrite(paths.configFile, "A\n");
     }
@@ -41,7 +45,7 @@ test("H1: a writer that had counted, landing B, a marker in the database, then A
   expect(staged.writes).toBe(9);
   expect(readFileSync(join(into, "household.yaml"), "utf8")).toBe("A\n");
   expect(marks(join(into, "household.db"))).toEqual([]);
-  expect(seen.filter(([, attempt]) => attempt === 2).map(([name]) => name)).toEqual(["count-1", "config-1", "database", "config-2", "count-2"]);
+  expect(seen.map(([name, attempt]) => `${attempt}:${name}`)).toEqual(["count-1", "config-1", "database", "config-2", "count-2"].flatMap((name) => [`1:${name}`]).concat(["count-1", "config-1", "database", "config-2", "count-2"].map((name) => `2:${name}`)));
   db.close();
 });
 

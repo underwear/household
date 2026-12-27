@@ -1,4 +1,4 @@
-import { readFileSync, rmSync } from "node:fs";
+import { lstatSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { writeWhole } from "./file-lock";
@@ -17,6 +17,14 @@ const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const entry = z.union([z.strictObject({ sha256: digest }), z.strictObject({ absent: z.literal(true) })]);
 const backupName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9.-]{0,120}$/);
 
+const preRestoreName = z.string().regex(/^pre-restore-\d{8}T\d{6}Z(?:-\d+)?$/);
+const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+
+/**
+ * The marker, read as a whole: each field as Household writes it, and the fields together as only a restore or its abandon
+ * leaves them (a restore names another backup than its pre-restore pair; its abandon names that pair, both files, its
+ * digests the ones bound when the restore began; the config's digest there exactly when both files are restored).
+ */
 const markerSchema = z.strictObject({
   format: z.literal(1),
   /** The migration backup being installed (`backups/<name>`). */
@@ -26,13 +34,21 @@ const markerSchema = z.strictObject({
   /** What becomes of the approval lineage: reset (any restore), or put back from the pre-restore pair (an abandon). */
   lineage: z.enum(["reset", "restore"]),
   /** The pre-restore pair: what an abandon installs. */
-  pre: backupName,
+  pre: preRestoreName,
   /** The resolved destinations, as they were when it began: a rerun elsewhere is refused. */
   config: z.string().startsWith("/"),
   database: z.string().startsWith("/"),
   /** What the backup's files held when it began (a rerun installs the same bytes or refuses). */
   digests: z.strictObject({ config: entry.optional(), database: entry }),
+  /** The pre-restore pair's files as it was published, its lineage too: an abandon installs exactly that, or refuses. */
+  preDigests: z.strictObject({ config: entry, database: entry, lineage: entry }),
   stamp: z.string().min(1).max(40),
+}).superRefine((marker, context) => {
+  const wrong = (message: string) => context.addIssue({ code: "custom", message });
+  if (marker.lineage === "restore" && (marker.mode !== "pair" || marker.backup !== marker.pre)) wrong("an abandon installs its pre-restore pair, both files");
+  if (marker.lineage === "reset" && marker.backup === marker.pre) wrong("a restore installs another backup than the pair it took first");
+  if ((marker.mode === "pair") !== (marker.digests.config !== undefined)) wrong("the config's digest goes with both files only");
+  if (marker.lineage === "restore" && (!same(marker.digests.config, marker.preDigests.config) || !same(marker.digests.database, marker.preDigests.database))) wrong("an abandon installs the pre-restore pair as it was bound");
 });
 export type RestoreMarker = z.infer<typeof markerSchema>;
 
@@ -40,6 +56,13 @@ export type RestoreMarker = z.infer<typeof markerSchema>;
 export type MarkerRead = undefined | { marker: RestoreMarker } | { unreadable: string };
 
 export function readRestoreMarker(stateDir: string): MarkerRead {
+  // The entry itself first: a link (dangling or not), a folder or anything but a plain file there is no absence.
+  let entryThere;
+  try { entryThere = lstatSync(restoreMarkerFile(stateDir)); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    return { unreadable: (error as NodeJS.ErrnoException).code ?? "error" };
+  }
+  if (!entryThere.isFile()) return { unreadable: "not a plain file" };
   let text: string;
   try { text = readFileSync(restoreMarkerFile(stateDir), "utf8"); } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;

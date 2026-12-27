@@ -24,7 +24,12 @@ export function canonicalConfigPath(path: string): string {
 /** Where the config at `path` keeps its write count. */
 export const countFileOf = (path: string) => `${canonicalConfigPath(path)}.writes`;
 
-/** How many writes a restore or an import needs left before it starts: one never runs out midway, nor its recovery. */
+/**
+ * How many writes a restore or an import needs left before it starts (at least this many: `preflightConfigCount`). Its
+ * recovery (a restore run again, or abandoned) needs room for one only (`preflightRecoveryCount`): each attempt counts at
+ * most one write, so a restore begun with the least room left can still be finished or abandoned a thousand times over.
+ * With no room for one more write at all, nothing writes the config: refused, said.
+ */
 export const COUNT_HEADROOM = 1_000;
 
 const COUNT_TEXT = /^(0|[1-9][0-9]*)\n?$/;
@@ -36,16 +41,23 @@ export function parseConfigCount(text: string): number | { damaged: string } {
   return Number.isSafeInteger(count) ? count : { damaged: "too large" };
 }
 
+/**
+ * A count that is not one: never guessed, never reset (a count back at 0 could give an old revision back). What the owner
+ * can do keeps it going up: a whole number larger than any it held.
+ */
 const damaged = (file: string, why: string) =>
-  new HouseholdError(`${file} (the config's write count) is damaged (${why}): Household does not guess it. Remove it to start the count again (an open admin page then needs a reload)`);
+  new HouseholdError(`${file} (the config's write count) is damaged (${why}): Household does not guess it. Write into it a whole number larger than any it can have held (1000000000000 is), then try again`);
 
-/** The count from a read of its file (`text`, or the error reading it): 0 only when there is none. */
-function countOf(file: string, read: () => string): number {
-  let text: string;
-  try { text = read(); } catch (error) {
+/** The count from its file's bytes (or the error reading them): 0 only when there is none. Both readers decode alike. */
+function countOf(file: string, read: () => Uint8Array): number {
+  let bytes: Uint8Array;
+  try { bytes = read(); } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
     throw damaged(file, `it cannot be read: ${(error as NodeJS.ErrnoException).code ?? "error"}`);
   }
+  let text: string;
+  // Decoded as they are: a byte-order mark kept (and so refused), bytes that are not UTF-8 refused.
+  try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); } catch { throw damaged(file, "not text"); }
   const count = parseConfigCount(text);
   if (typeof count !== "number") throw damaged(file, count.damaged);
   return count;
@@ -54,16 +66,16 @@ function countOf(file: string, read: () => string): number {
 /** How many writes the config at `path` has had (0 before any). Throws on a count file that is damaged. */
 export function readConfigCount(path: string): number {
   const file = countFileOf(path);
-  return countOf(file, () => readFileSync(file, "utf8"));
+  return countOf(file, () => readFileSync(file));
 }
 
-/** `readConfigCount`, without blocking. */
+/** `readConfigCount`, without blocking: the same bytes, the same rule. */
 export async function readConfigCountAsync(path: string): Promise<number> {
   const file = countFileOf(path);
-  let text: string | undefined;
+  let bytes: Uint8Array | undefined;
   let failure: unknown;
-  try { text = await Bun.file(file).text(); } catch (error) { failure = error; }
-  return countOf(file, () => { if (text === undefined) throw failure; return text; });
+  try { bytes = await Bun.file(file).bytes(); } catch (error) { failure = error; }
+  return countOf(file, () => { if (bytes === undefined) throw failure; return bytes; });
 }
 
 /** The next count of the config at `path`: one more, refused when there is no room (`headroom` more after it). */
@@ -72,9 +84,14 @@ export function nextConfigCount(path: string, current: number, headroom = 0): nu
   return current + 1;
 }
 
-/** Refuses, before anything changes, a config whose count is damaged or has too little room left (`COUNT_HEADROOM`). */
+/** Refuses, before anything changes, a config whose count is damaged or has fewer than COUNT_HEADROOM writes left. */
 export function preflightConfigCount(path: string): void {
-  nextConfigCount(path, readConfigCount(path), COUNT_HEADROOM);
+  nextConfigCount(path, readConfigCount(path), COUNT_HEADROOM - 1);
+}
+
+/** Refuses, before a recovery changes anything, a config whose count is damaged or has no room for one more write. */
+export function preflightRecoveryCount(path: string): void {
+  nextConfigCount(path, readConfigCount(path));
 }
 
 /** Counts one more write of the config at `path`, written whole before the write it counts. Resolves to the new count. */

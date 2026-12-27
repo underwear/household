@@ -239,7 +239,8 @@ async function exportHeld(
     if (holding) log(holding);
     // The pair's proof: each file's digest as the archive holds it (the database's after its scrub, closed), checked by an
     // import before it changes anything. It shows the two belong together; it authenticates neither.
-    const pair = { config: sha256File(join(staging, BACKUP.config)), database: sha256File(join(staging, BACKUP.database)) };
+    // With the config's write count it was taken at: evidence only (no import restores a count).
+    const pair = { config: sha256File(join(staging, BACKUP.config)), database: sha256File(join(staging, BACKUP.database)), writes: staged.writes };
     const manifest: Manifest = { format: BACKUP.format, created: created.toISOString(), household: await householdVersion(), schema, data, excluded, parked, plugins, ...(holders.length ? { pluginsHoldingSecrets: holders } : {}), pair };
     // Read back as an import reads it: a backup this Household's own import would refuse is none.
     try { parseManifest(JSON.stringify(manifest)); } catch (error) {

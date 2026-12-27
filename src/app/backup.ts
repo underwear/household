@@ -90,10 +90,10 @@ export interface Manifest {
   pluginsHoldingSecrets?: string[];
   /**
    * The config's and the database's digests as the archive holds them (pairs-design-v3.md §2): what an import checks
-   * before it changes anything. Within format 5 (a top-level key an older Household reads past); none in an archive made
-   * before it.
+   * before it changes anything; `writes`, the config's write count it was taken at, is evidence only, never restored.
+   * Within format 5 (a top-level key an older Household reads past); none in an archive made before it.
    */
-  pair?: { config: string; database: string };
+  pair?: { config: string; database: string; writes?: number };
 }
 
 /** Where a volume's tar is in the archive. */
@@ -111,7 +111,7 @@ const formatFive = z.object({
     id: z.string().regex(PLUGIN_ID), version: z.string().regex(SAFE), source: z.enum(["bundled", "local"]), dataVersion: z.number().int().min(0).max(1_000_000),
   }).strict()).max(256).optional(),
   pluginsHoldingSecrets: z.array(z.string().regex(PLUGIN_ID)).max(256).optional(),
-  pair: z.strictObject({ config: z.string().regex(/^[0-9a-f]{64}$/), database: z.string().regex(/^[0-9a-f]{64}$/) }).optional(),
+  pair: z.strictObject({ config: z.string().regex(/^[0-9a-f]{64}$/), database: z.string().regex(/^[0-9a-f]{64}$/), writes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional() }).optional(),
 });
 
 /** What of contributor `contributor`'s declaration a manifest would not take (its import would refuse it); none: undefined. */

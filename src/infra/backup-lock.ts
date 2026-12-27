@@ -96,10 +96,10 @@ export function pidAlive(pid: number): boolean {
 /**
  * Whether the lock's holder is there and going on (`alive`: whether a pid is there). An export's, while its pid is there,
  * whatever its heartbeat says (one stopped, a laptop asleep, is never taken over: it would publish an archive after
- * another took the lock; pairs-design-v3.md §2): a pid reused only refuses, until that process ends.
+ * another took the lock; pairs-design-v3.md §2), said failed or not: a pid reused only refuses, until that process ends.
  */
 export const lockLive = (state: LockState, now: number, alive: (pid: number) => boolean = pidAlive): boolean =>
-  !state.failed && alive(state.pid) && (state.kind === "export" || now - state.heartbeat < STALE_AFTER_MS);
+  alive(state.pid) && (state.kind === "export" || (!state.failed && now - state.heartbeat < STALE_AFTER_MS));
 
 /** What a running backup or restore is, for a refusal: who and since when. */
 export const heldBy = (state: LockState) => `${state.kind === "export" ? "a backup" : state.kind === "import" ? "a restore" : "a change of parked data"} is running (pid ${state.pid}, since ${state.started})`;

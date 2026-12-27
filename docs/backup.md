@@ -34,7 +34,7 @@ One backup or restore runs at a time, and Household doesn't start while an expor
 2. Stop Household, then run `house import <file>`, `house doctor` and `house start`.
 3. Sign in to Claude again if your keys use a Claude sign-in.
 
-A backup records its settings and its database as one pair, taken at one moment, even while Household changes settings meanwhile; import checks the pair before it changes anything, and refuses a backup whose settings or database were changed or swapped since. A backup from an earlier release has no such record and is restored as before. Household 0.22 and later still restore a backup made now.
+A backup records its settings and its database as one pair, taken at one moment, even while Household changes settings meanwhile; import checks the pair before it changes anything, and refuses a backup whose settings or database were changed or swapped since. (The one change the pairing can't see is a config you edit by hand and then put back to the very same text while the export runs: it reads as unchanged, which it then is.) A backup from an earlier release has no such record and is restored as before. Household 0.22 and later still restore a backup made now.
 
 Import refuses to overwrite an existing Household. `--force` replaces it: your current settings, database and certificate are moved aside as `*.bak-…` files, and the bots' home folders are replaced. A backup from a newer Household is refused: run `house update` first.
 

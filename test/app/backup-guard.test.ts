@@ -52,7 +52,7 @@ test("a holder whose lock was taken over (it slept past the limit) stops: it wri
   expect(there && "state" in there ? there.state.mode : undefined).toBe("pending");
 });
 
-test("an export whose process is there is never taken over, however old its heartbeat (asleep, stopped): its pid gone or its failure said, it is", () => {
+test("an export whose process is there is never taken over, however old its heartbeat (asleep, stopped), said failed or not: its pid gone, it is", () => {
   const stateDir = tempDir();
   const exporter = BackupLock.acquire(stateDir, "export", "daemon", { now: () => T0, alive });
   for (const late of [STALE_AFTER_MS + 1, 10 * STALE_AFTER_MS]) {
@@ -60,6 +60,9 @@ test("an export whose process is there is never taken over, however old its hear
   }
   // It goes on as it was: its own check before publishing finds the lock still its own.
   expect(() => exporter.lock.update({})).not.toThrow();
+  // One that said it failed, its process still there: held all the same.
+  exporter.lock.fail();
+  expect(fails(() => BackupLock.acquire(stateDir, "import", "pending", { now: () => T0, alive }))).toContain("a backup is running");
   expect(BackupLock.acquire(stateDir, "import", "pending", { now: () => T0 + STALE_AFTER_MS + 1, alive: dead }).previous?.nonce).toBe(exporter.lock.nonce);
 });
 
@@ -68,7 +71,7 @@ test("a stale lock taken over by many processes at once: exactly one wins, the o
   for (let round = 0; round < 6; round++) {
     const stateDir = tempDir();
     // Its holder failed and said so: stale for every taker at once.
-    writeFileSync(join(stateDir, "backup.lock"), JSON.stringify({ pid: process.pid, nonce: "0".repeat(32), kind: "export", mode: "standalone", started: "2026-11-03T21:15:07.000Z", heartbeat: Date.now(), failed: true }));
+    writeFileSync(join(stateDir, "backup.lock"), JSON.stringify({ pid: process.pid, nonce: "0".repeat(32), kind: "import", mode: "standalone", started: "2026-11-03T21:15:07.000Z", heartbeat: Date.now(), failed: true }));
     const outputs = await raceTakers("backup", stateDir);
     expect(outputs.filter((output) => output === "won")).toHaveLength(1);
     expect(outputs.filter((output) => output !== "won").every((output) => output.startsWith("refused: a backup is running"))).toBe(true);

@@ -137,6 +137,8 @@ export async function runMigrate(paths: Paths, command: string | undefined, args
     try { done = restoreMigrationBackup({ paths }, name, { databaseOnly: values["database-only"] === true }); } finally { lock.release(); }
     if (done.unverified) say(`${name} was taken by an older Household: not checked as a pair`);
     say(`${done.resumed ? "finished restoring" : "restored"} ${name}${done.databaseOnly ? " (the database alone: your config stays as it was)" : ""}; what it replaced is backup ${done.pre} (\`house migrate restore ${done.pre}\` puts it back)`);
+    if (done.databaseOnly) say("the database is from another moment than your config now: a workspace or bot deleted and made again since then sees the old one's data (its connected accounts, its history). Check your workspaces before you start Household");
+    say("changes that were waiting for approval in the restored database are cancelled when Household starts (they are another run's)");
     say("a backup from before an update needs the Household it was taken with: check out that version before you start");
     return true;
   }

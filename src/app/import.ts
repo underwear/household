@@ -224,8 +224,10 @@ function existingAncestor(path: string): string {
 /** An archive's name as a parked entry's label: short (its full name is the entry's). */
 const shortLabel = (name: string) => (name.length > 64 ? `${name.slice(0, 61)}...` : name);
 
-/** A database is its file and, while open or after a crash, its `-wal` and `-shm`: they go together. */
-const databaseFiles = (path: string) => [path, `${path}-wal`, `${path}-shm`];
+/** A database's side files: its write-ahead log and its index, or its rollback journal. */
+const SQLITE_SIDECARS = ["-wal", "-shm", "-journal"];
+/** A database is its file and, while open or after a crash, its side files: they go together (one left would be applied to another). */
+const databaseFiles = (path: string) => [path, ...SQLITE_SIDECARS.map((suffix) => `${path}${suffix}`)];
 
 /**
  * `house import`, with the daemon stopped (the caller's check): restores an export (see `BACKUP`). Its pets are
@@ -335,6 +337,11 @@ async function importHeld(
     if (holding) log(holding);
     const config = entry(BACKUP.config);
     const database = entry(BACKUP.database);
+    // A database's side files in the archive would be read as its own by the first open (a rollback journal applied to
+    // it): a backup never holds one, so one that does is none, refused before anything opens the database.
+    for (const suffix of SQLITE_SIDECARS) {
+      if (lstatSync(join(root, `${BACKUP.database}${suffix}`), { throwIfNoEntry: false })) throw new HouseholdError(`not a Household backup: it holds ${BACKUP.database}${suffix} beside its database, which a backup never does`);
+    }
     // The pair's proof, checked before anything here reads or changes either copy: an archive made since records it.
     if (manifest.pair) {
       if (sha256File(config) !== manifest.pair.config || sha256File(database) !== manifest.pair.database) {
@@ -520,6 +527,11 @@ async function importHeld(
     }
 
     signal?.throwIfAborted();
+    // A config or database that is a link is replaced as the file itself, never through the link (its write count would
+    // be another file's): refused, before anything moves, as a migration restore refuses it.
+    for (const [what, path] of [["config", paths.configFile], ["database", paths.database]] as const) {
+      if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) throw new HouseholdError(`the ${what} ${path} is a link: a restore replaces the file itself, so it is refused here; put the file in its place (or point HOUSEHOLD_CONFIG_DIR at its folder), then import`);
+    }
     // The config's write count, checked before anything moves: a damaged one, or one with no room left, refuses here.
     preflightConfigCount(paths.configFile);
     // The parked store's lock, taken before the commit (a wait or a refusal here changes nothing), held through it.

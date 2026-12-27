@@ -819,12 +819,13 @@ test("retention: both families in one pool per kind, newest first by time then c
   for (let day = 10; day < 15; day++) handMade(paths, `pre-migrate-202612${day}T000000Z`);
   for (let day = 10; day < 16; day++) handMade(paths, `pre-migrate-202612${day}T000000Z-plugin-notes`);
   const fresh = backUpBeforeMigrating(paths, { now: new Date("2026-12-01T00:00:00Z") }).dir!.split("/").at(-1)!;
+  // The copy just made counts among the five: it, and the four newest of the rest.
   const start = listBackups(paths).filter((each) => each.kind === "start").map((each) => each.name);
-  expect(start).toEqual([14, 13, 12, 11, 10].map((day) => `pre-migrate-202612${day}T000000Z`).concat(fresh));
+  expect(start).toEqual([14, 13, 12, 11].map((day) => `pre-migrate-202612${day}T000000Z`).concat(fresh));
   // A plugin's copy prunes its own pool only (both families), never the start pool.
   backUpDatabase(paths, "plugin-notes", new Date("2026-12-20T00:00:00Z"));
   expect(listBackups(paths).filter((each) => each.kind === "plugin").map((each) => each.name)).toEqual(["paired-20261220T000000Z-plugin-notes", ...[15, 14, 13, 12].map((day) => `pre-migrate-202612${day}T000000Z-plugin-notes`)]);
-  expect(listBackups(paths).filter((each) => each.kind === "start")).toHaveLength(6);
+  expect(listBackups(paths).filter((each) => each.kind === "start")).toHaveLength(5);
   // Two in one second: the later one (its collision number) first.
   const again = household();
   new SqliteStore(again.database).close();
@@ -832,12 +833,11 @@ test("retention: both families in one pool per kind, newest first by time then c
   for (let n = 0; n < 3; n++) backUpBeforeMigrating(again, { now: new Date("2026-12-24T11:57:19Z") });
   expect(listBackups(again).map((each) => each.name)).toEqual(["paired-20261224T115719Z-3", "paired-20261224T115719Z-2", "paired-20261224T115719Z"]);
   // A restore not finished names its backup and its pre-restore pair: neither is pruned while it is marked.
-  writeRestoreMarker(again.stateDir, { format: 1, backup: "paired-20261224T115719Z", mode: "pair", lineage: "reset", pre: "paired-20261224T115719Z-2", config: "/x/household.yaml", database: "/x/household.db", digests: { database: { absent: true } }, stamp: "x" });
+  const absent = { absent: true as const };
+  writeRestoreMarker(again.stateDir, { format: 1, backup: "paired-20261224T115719Z", mode: "pair", lineage: "reset", pre: "pre-restore-20261224T115719Z", config: "/x/household.yaml", database: "/x/household.db", digests: { config: absent, database: absent }, preDigests: { config: absent, database: absent, lineage: absent }, stamp: "x" });
   for (let hour = 12; hour < 19; hour++) backUpBeforeMigrating(again, { now: new Date(`2026-12-24T${hour}:00:00Z`) });
-  const left = listBackups(again).map((each) => each.name);
-  expect(left).toContain("paired-20261224T115719Z");
-  expect(left).toContain("paired-20261224T115719Z-2");
-  expect(left).not.toContain("paired-20261224T115719Z-3");
+  // The one the marker names counts among the five: it, and the four newest.
+  expect(listBackups(again).map((each) => each.name)).toEqual([18, 17, 16, 15].map((hour) => `paired-20261224T${hour}0000Z`).concat("paired-20261224T115719Z"));
 });
 
 test("what a crash left in the backups' folder (a copy being made, one being pruned) is never listed, and the next start's backup clears it", () => {
@@ -849,4 +849,45 @@ test("what a crash left in the backups' folder (a copy being made, one being pru
   expect(listBackups(paths)).toEqual([]);
   backUpBeforeMigrating(paths, { now: new Date("2026-12-02T00:00:00Z") });
   expect(readdirSync(join(paths.stateDir, "backups")).sort()).toEqual(["paired-20261202T000000Z"]);
+});
+
+test("many copies in one second: each numbered above every one of that second and label (a pruned name is never taken again), the five newest kept, one order whatever the labels", () => {
+  const paths = household();
+  writeFileSync(paths.configFile, OLD);
+  const at = new Date("2026-12-24T10:00:00Z");
+  const made: string[] = [];
+  for (let n = 0; n < 9; n++) {
+    const store = new SqliteStore(paths.database);
+    store.set("copy", String(n)); // each one's contents its own
+    store.close();
+    made.push(backUpDatabase(paths, "plugin-notes", at).split("/").at(-1)!);
+  }
+  expect(made).toEqual(["paired-20261224T100000Z-plugin-notes", ...[2, 3, 4, 5, 6, 7, 8, 9].map((n) => `paired-20261224T100000Z-${n}-plugin-notes`)]);
+  expect(listBackups(paths).filter((each) => each.kind === "plugin").map((each) => each.name)).toEqual(made.slice(4).reverse());
+  for (const name of made.slice(4)) {
+    const copy = new Database(join(paths.stateDir, "backups", name, "household.db"), { readonly: true });
+    try { expect(copy.query("SELECT value FROM state WHERE key = 'copy'").get()).toEqual({ value: String(made.indexOf(name)) }); } finally { copy.close(); }
+  }
+  // Two plugins' copies in one second: one order, by name, whatever was made first.
+  const two = household();
+  writeFileSync(two.configFile, OLD);
+  new SqliteStore(two.database).close();
+  backUpDatabase(two, "plugin-zeta", at);
+  backUpDatabase(two, "plugin-alpha", at);
+  const names = listBackups(two).map((each) => each.name);
+  expect(names.indexOf("paired-20261224T100000Z-plugin-alpha")).toBeLessThan(names.indexOf("paired-20261224T100000Z-plugin-zeta"));
+});
+
+test("the sweep removes only what Household made around a backup's name (a copy being made, one being pruned), never another folder of that shape, nor a link", () => {
+  const paths = household();
+  new SqliteStore(paths.database).close();
+  writeFileSync(paths.configFile, OLD);
+  const root = join(paths.stateDir, "backups");
+  mkdirSync(root, { recursive: true });
+  for (const name of [".paired-20261201T000000Z.partial", ".deleting-pre-restore-20261130T000000Z-0a0b0c0d", ".manual.partial", ".deleting-notes", ".deleting-paired-20261130T000000Z", ".deleting-paired-20261130T000000Z-zzzzzzzz"]) handMade(paths, name);
+  const elsewhere = tempDir();
+  symlinkSync(elsewhere, join(root, ".paired-20261202T000000Z.partial"));
+  backUpBeforeMigrating(paths, { now: new Date("2026-12-02T00:00:00Z") });
+  expect(readdirSync(root).sort()).toEqual([".deleting-notes", ".deleting-paired-20261130T000000Z", ".deleting-paired-20261130T000000Z-zzzzzzzz", ".manual.partial", ".paired-20261202T000000Z.partial", "paired-20261202T000000Z-2"]); // the link's name taken: numbered above it
+  expect(existsSync(elsewhere)).toBe(true);
 });

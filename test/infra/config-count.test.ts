@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownChannelKinds } from "../../src/app/kinds";
-import { bumpConfigCount, COUNT_HEADROOM, countFileOf, parseConfigCount, preflightConfigCount, readConfigCount, readConfigCountAsync, replaceConfigWhole } from "../../src/infra/config-count";
+import { bumpConfigCount, COUNT_HEADROOM, countFileOf, parseConfigCount, preflightConfigCount, preflightRecoveryCount, readConfigCount, readConfigCountAsync, replaceConfigWhole } from "../../src/infra/config-count";
 import { ConfigStore } from "../../src/infra/config-store";
 import { tempDir } from "../helpers";
 
@@ -19,7 +19,8 @@ test("only a count file that is not there reads as 0: an empty, damaged or unrea
   const path = config();
   expect(readConfigCount(path)).toBe(0);
   expect(await readConfigCountAsync(path)).toBe(0);
-  for (const text of ["", "-2", "4.5", "12abc", "9007199254740993"]) {
+  const bom = new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode("42\n")]);
+  for (const text of ["", "\n", "-2", "4.5", "1.0", "1e3", " 3", "03", "12abc", "9007199254740993", bom, new Uint8Array([0xff, 0x0a])]) {
     writeFileSync(countFileOf(path), text);
     expect(() => readConfigCount(path)).toThrow("(the config's write count) is damaged");
     await expect(readConfigCountAsync(path)).rejects.toThrow("(the config's write count) is damaged");
@@ -53,8 +54,16 @@ test("a whole replacement counts a write, a removal too; no room left refuses be
   replaceConfigWhole(path, undefined);
   expect(() => readFileSync(path)).toThrow();
   expect(readConfigCount(path)).toBe(2);
+  // A restore or an import needs COUNT_HEADROOM writes left (exactly that many will do); a recovery, one.
   writeFileSync(countFileOf(path), `${Number.MAX_SAFE_INTEGER - COUNT_HEADROOM}\n`);
+  preflightConfigCount(path);
+  writeFileSync(countFileOf(path), `${Number.MAX_SAFE_INTEGER - COUNT_HEADROOM + 1}\n`);
   expect(() => preflightConfigCount(path)).toThrow("no room for more writes");
+  preflightRecoveryCount(path);
+  writeFileSync(countFileOf(path), `${Number.MAX_SAFE_INTEGER - 1}\n`);
+  preflightRecoveryCount(path);
+  writeFileSync(countFileOf(path), `${Number.MAX_SAFE_INTEGER}\n`);
+  expect(() => preflightRecoveryCount(path)).toThrow("no room for more writes");
   writeFileSync(countFileOf(path), `${Number.MAX_SAFE_INTEGER}\n`);
   writeFileSync(path, "kept\n");
   expect(() => replaceConfigWhole(path, new TextEncoder().encode("lost\n"))).toThrow("no room for more writes");

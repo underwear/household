@@ -1,14 +1,14 @@
-import { randomBytes } from "node:crypto";
-import { copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { HouseholdError } from "../core/errors";
 import { approvalRunFile } from "../infra/approval-store";
-import { bumpConfigCount, preflightConfigCount } from "../infra/config-count";
+import { bumpConfigCount, preflightConfigCount, preflightRecoveryCount } from "../infra/config-count";
 import { writeWhole } from "../infra/file-lock";
-import { PAIR, readProof, sha256File, type PairEntry } from "../infra/pair-snapshot";
+import { copyChecked, PAIR, readProof, sha256File, type PairEntry } from "../infra/pair-snapshot";
 import type { Paths } from "../infra/paths";
 import { readRestoreMarker, removeRestoreMarker, restoreMarkerFile, writeRestoreMarker, type RestoreMarker } from "../infra/restore-marker";
-import { backupsDir, backupStamp, parseBackupName, pairedBackupBeforeRestore, sweepBackups } from "./migrations";
+import { backupsDir, backupStamp, parseBackupName, pairedBackupBeforeRestore, sweepBackups, type PruneStep } from "./migrations";
 
 /*
  * `house migrate restore` (pairs-design-v3.md §4), with the daemon stopped and its lock held throughout (the caller's):
@@ -24,13 +24,15 @@ import { backupsDir, backupStamp, parseBackupName, pairedBackupBeforeRestore, sw
 type RestorePaths = Pick<Paths, "configFile" | "database" | "stateDir">;
 
 /** Where a restore is cut off in a test, each after its step. */
-export type RestoreStep = "pre-restore-partial" | "pre-restore" | "marker" | "abandon-marker" | "config-temp" | "config-count" | "config" | "database-temp" | "sidecars" | "database" | "lineage";
+export type RestoreStep = "pre-restore-partial" | "pre-restore" | "marker" | "abandon-marker" | "config-copying" | "config-temp" | "config-count" | "config" | "database-copying" | "database-temp" | "sidecars" | "database" | "lineage" | "done";
 
 export interface RestoreDeps {
   paths: RestorePaths;
   now?: () => Date;
   /** Told after each step (tests). */
   step?: (name: RestoreStep) => void;
+  /** Told around each backup the pre-restore copy prunes (tests). */
+  pruneStep?: PruneStep;
 }
 
 /** What a backup's restore installs: each file's digest or its absence (no config: `--database-only`), and from where. */
@@ -67,9 +69,9 @@ const sameEntry = (a: PairEntry | undefined, b: PairEntry | undefined) => JSON.s
 function planOf(paths: RestorePaths, name: string, databaseOnly: boolean): Plan {
   const parsed = parseBackupName(name);
   const dir = join(backupsDir(paths), name);
-  if (!parsed || !lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) throw new HouseholdError(`no migration backup '${name}' (house migrate backups lists them)`);
+  if (!parsed || !lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) throw new HouseholdError(`no migration backup '${name}' (${dir}; house migrate backups lists them)`);
   const files = readdirSync(dir).sort();
-  const refuse = (why: string) => new HouseholdError(`migration backup ${name} (${dir}) ${why}: nothing was restored`);
+  const refuse = (why: string) => new HouseholdError(`migration backup ${name} (${dir}) ${why}`);
   if (parsed.family === "paired") {
     const proof = readProof(dir);
     if (proof === undefined) throw refuse("has no pair.json: it is not a whole backup");
@@ -81,6 +83,8 @@ function planOf(paths: RestorePaths, name: string, databaseOnly: boolean): Plan 
       if (entry && "sha256" in entry && sha256File(join(dir, file)) !== entry.sha256) throw refuse(`has a ${file} that changed since it was taken`);
     }
     if (databaseOnly && "absent" in proof.database) throw refuse("holds no database");
+    // A pre-restore pair says what the approval lineage was, there or not: what its abandon puts back.
+    if (parsed.kind === "pre-restore" && proof.lineage === undefined) throw refuse("does not say what the approval lineage was");
     return { name, dir, ...(databaseOnly ? {} : { config: proof.config }), database: proof.database, ...(proof.lineage ? { lineage: proof.lineage } : {}), unverified: false };
   }
   // An older Household's: no proof, so only the two files it ever held.
@@ -112,35 +116,45 @@ export function sweepRestoreTemporaries(paths: Pick<Paths, "configFile" | "datab
   }
 }
 
-/** Copies `source` into a private file beside `destination`, checked against `sha256`: resolves to it. */
-function checkedCopy(source: string, destination: string, sha256: string): string {
+/** Copies `source` into a new private file beside `destination` (600 from its first byte), checked against `sha256`. */
+function checkedCopy(source: string, destination: string, sha256: string, chunk?: () => void): string {
   const temporary = temporaryOf(destination);
-  copyFileSync(source, temporary);
-  try {
-    if (sha256File(temporary) !== sha256) throw new HouseholdError(`the copy of ${source} does not match its backup's digest: nothing more was installed`);
-  } catch (error) {
-    rmSync(temporary, { force: true });
-    throw error;
-  }
+  copyChecked(source, temporary, sha256, chunk);
   return temporary;
 }
 
+/** A refusal once the marker is written: what is not finished, where its mark is, and what can be run. */
+function notFinished(stateDir: string, marker: RestoreMarker, why: string): HouseholdError {
+  const verbs = marker.lineage === "restore" ? "fix that, then run `house migrate restore --abandon` again" : `fix that, then run \`house migrate restore ${marker.backup}${marker.mode === "database-only" ? " --database-only" : ""}\` again, or \`house migrate restore --abandon\` to put back what was there before (${marker.pre})`;
+  return new HouseholdError(`${why}: the ${marker.lineage === "restore" ? "abandon" : "restore"} is not finished (${restoreMarkerFile(stateDir)}); ${verbs}`);
+}
+
+/** The plan of `marker`'s backup, checked against what the marker bound when it began; refused (the marker kept) otherwise. */
+function boundPlan(paths: RestorePaths, marker: RestoreMarker): Plan {
+  let plan: Plan;
+  try { plan = planOf(paths, marker.backup, marker.mode === "database-only"); } catch (error) {
+    throw notFinished(paths.stateDir, marker, (error as Error).message);
+  }
+  const changed = !sameEntry(plan.config, marker.digests.config) || !sameEntry(plan.database, marker.digests.database)
+    || (marker.lineage === "restore" && !sameEntry(plan.lineage, marker.preDigests.lineage));
+  if (changed) throw notFinished(paths.stateDir, marker, `migration backup ${marker.backup} (${plan.dir}) is not what it was when the restore began`);
+  return plan;
+}
+
 /**
- * Installs the pair `marker` names, after checking it again (a backup changed since the restore began refuses): the config
- * (in `pair` mode) and the database each from a checked private copy renamed into place, or removed where the backup has
- * none; the database's side files go before its file is replaced (they belong to the database it replaces). Then the
- * approval lineage (reset, or put back from the pre-restore pair), and the marker last.
+ * Installs the pair `marker` names, after checking it again against the marker (a backup changed since the restore began
+ * refuses): the config (in `pair` mode) and the database each from a checked private copy (600) renamed into place, or
+ * removed where the backup has none; the database's side files go before its file is replaced (they belong to the
+ * database it replaces). Then the approval lineage (reset, or put back from the pre-restore pair as it was, its very
+ * bytes), and the marker last.
  */
 function installPair(deps: RestoreDeps, marker: RestoreMarker): Plan {
   const { paths, step = () => {} } = deps;
-  const plan = planOf(paths, marker.backup, marker.mode === "database-only");
-  if (!sameEntry(plan.config, marker.digests.config) || !sameEntry(plan.database, marker.digests.database)) {
-    throw new HouseholdError(`migration backup ${marker.backup} (${plan.dir}) changed since the restore began: nothing more was installed (${restoreMarkerFile(paths.stateDir)})`);
-  }
+  const plan = boundPlan(paths, marker);
   if (marker.mode === "pair") {
     const entry = plan.config!;
     if ("sha256" in entry) {
-      const temporary = checkedCopy(join(plan.dir, PAIR.config), marker.config, entry.sha256);
+      const temporary = checkedCopy(join(plan.dir, PAIR.config), marker.config, entry.sha256, () => step("config-copying"));
       step("config-temp");
       bumpConfigCount(marker.config);
       step("config-count");
@@ -153,7 +167,7 @@ function installPair(deps: RestoreDeps, marker: RestoreMarker): Plan {
     step("config");
   }
   if ("sha256" in plan.database) {
-    const temporary = checkedCopy(join(plan.dir, PAIR.database), marker.database, plan.database.sha256);
+    const temporary = checkedCopy(join(plan.dir, PAIR.database), marker.database, plan.database.sha256, () => step("database-copying"));
     step("database-temp");
     for (const suffix of SIDECARS) rmSync(`${marker.database}${suffix}`, { force: true });
     step("sidecars");
@@ -165,17 +179,24 @@ function installPair(deps: RestoreDeps, marker: RestoreMarker): Plan {
   }
   step("database");
   const run = approvalRunFile(paths.stateDir);
-  if (marker.lineage === "restore" && plan.lineage && "sha256" in plan.lineage) writeWhole(run, readFileSync(join(plan.dir, PAIR.lineage), "utf8"));
-  else rmSync(run, { force: true });
+  if (marker.lineage === "restore" && plan.lineage && "sha256" in plan.lineage) {
+    const bytes = readFileSync(join(plan.dir, PAIR.lineage));
+    if (createHash("sha256").update(bytes).digest("hex") !== plan.lineage.sha256) throw notFinished(paths.stateDir, marker, `the approval lineage in ${plan.dir} changed since it was checked`);
+    writeWhole(run, bytes);
+  } else rmSync(run, { force: true });
   step("lineage");
   removeRestoreMarker(paths.stateDir);
+  step("done");
   return plan;
 }
+
+/** What to do by hand when the marker cannot be read: Household does not guess which pair it was installing. */
+const byHand = (stateDir: string) => `Household does not guess: put back by hand household.yaml and household.db from the pre-restore-* backup in ${join(stateDir, "backups")} made just before the restore (house migrate backups lists them, with their times), remove household.db-wal, household.db-shm and household.db-journal beside the database, then remove ${restoreMarkerFile(stateDir)}`;
 
 /** The marker as a restore must find it to go on (none, or one it can read); unreadable refuses, naming it. */
 function markerNow(stateDir: string): RestoreMarker | undefined {
   const there = readRestoreMarker(stateDir);
-  if (there && "unreadable" in there) throw new HouseholdError(`${restoreMarkerFile(stateDir)} cannot be read (${there.unreadable}): a restore did not finish and what it was installing is not known. Household does not guess: put the files back by hand from a backup in ${join(stateDir, "backups")} (the newest pre-restore-* holds what was there before it), then remove ${restoreMarkerFile(stateDir)}`);
+  if (there && "unreadable" in there) throw new HouseholdError(`${restoreMarkerFile(stateDir)} cannot be read (${there.unreadable}): a restore did not finish and what it was installing is not known. ${byHand(stateDir)}`);
   return there?.marker;
 }
 
@@ -192,11 +213,12 @@ export function restoreMigrationBackup(deps: RestoreDeps, name: string, { databa
   const marker = markerNow(paths.stateDir);
   const mode = databaseOnly ? "database-only" : "pair";
   if (marker) {
-    if (marker.lineage === "restore") throw new HouseholdError(`an abandon of a restore did not finish: run \`house migrate restore --abandon\` again (it puts back ${marker.backup}); nothing else runs until it has`);
+    if (marker.lineage === "restore") throw new HouseholdError(`an abandon of a restore did not finish: run \`house migrate restore --abandon\` again (it puts back ${marker.backup}); nothing else runs until it has (${restoreMarkerFile(paths.stateDir)})`);
     const again = `house migrate restore ${marker.backup}${marker.mode === "database-only" ? " --database-only" : ""}`;
-    if (marker.backup !== name || marker.mode !== mode) throw new HouseholdError(`the restore of ${marker.backup} did not finish: run \`${again}\` again, or \`house migrate restore --abandon\` first`);
+    if (marker.backup !== name || marker.mode !== mode) throw new HouseholdError(`the restore of ${marker.backup} did not finish: run \`${again}\` again, or \`house migrate restore --abandon\` first (${restoreMarkerFile(paths.stateDir)})`);
     if (marker.config !== where.config || marker.database !== where.database) throw new HouseholdError(`the restore of ${marker.backup} did not finish, into ${marker.config} and ${marker.database}: run \`${again}\` with that config and state folder`);
-    preflightConfigCount(where.config);
+    // A recovery needs room for its own write only (infra/config-count.ts `COUNT_HEADROOM`).
+    preflightRecoveryCount(where.config);
     sweepRestoreTemporaries({ configFile: where.config, database: where.database });
     const plan = installPair(deps, marker);
     return { backup: name, pre: marker.pre, resumed: true, unverified: plan.unverified, databaseOnly };
@@ -205,21 +227,27 @@ export function restoreMigrationBackup(deps: RestoreDeps, name: string, { databa
   const plan = planOf(paths, name, databaseOnly);
   sweepBackups(paths);
   sweepRestoreTemporaries({ configFile: where.config, database: where.database });
-  const pre = pairedBackupBeforeRestore(paths, now(), () => step("pre-restore-partial"));
+  // What is there now, backed up first; the backup being restored kept beside it (never pruned to make room for it).
+  const pre = pairedBackupBeforeRestore(paths, { now: now(), restoring: name, staged: () => step("pre-restore-partial"), pruneStep: deps.pruneStep });
   step("pre-restore");
+  const proof = readProof(pre.dir);
+  if (!proof || "unreadable" in proof || !proof.lineage) throw new HouseholdError(`the backup of what a restore replaces (${pre.dir}) cannot be read back: nothing was restored`);
   const begun: RestoreMarker = {
-    format: 1, backup: name, mode, lineage: "reset", pre, config: where.config, database: where.database,
-    digests: { ...(plan.config ? { config: plan.config } : {}), database: plan.database }, stamp: backupStamp(now()),
+    format: 1, backup: name, mode, lineage: "reset", pre: pre.name, config: where.config, database: where.database,
+    digests: { ...(plan.config ? { config: plan.config } : {}), database: plan.database },
+    preDigests: { config: proof.config, database: proof.database, lineage: proof.lineage },
+    stamp: backupStamp(now()),
   };
   writeRestoreMarker(paths.stateDir, begun);
   step("marker");
   installPair(deps, begun);
-  return { backup: name, pre, resumed: false, unverified: plan.unverified, databaseOnly };
+  return { backup: name, pre: pre.name, resumed: false, unverified: plan.unverified, databaseOnly };
 }
 
 /**
- * `house migrate restore --abandon`: puts back what a restore cut off replaced, by installing its pre-restore pair (the
- * marker rewritten first to name it, so a rerun of the restore is refused from then on). Run again after its own crash.
+ * `house migrate restore --abandon`: puts back what a restore cut off replaced, by installing its pre-restore pair as it
+ * was bound when the restore began (the marker rewritten first to name it, so a rerun of the restore is refused from then
+ * on). Everything checked before anything changes; run again after its own crash.
  */
 export function abandonMigrationRestore(deps: RestoreDeps): { pre: string } {
   const { paths, step = () => {} } = deps;
@@ -227,11 +255,15 @@ export function abandonMigrationRestore(deps: RestoreDeps): { pre: string } {
   const marker = markerNow(paths.stateDir);
   if (!marker) throw new HouseholdError("no migration restore was cut off: nothing to abandon");
   if (marker.config !== where.config || marker.database !== where.database) throw new HouseholdError(`the restore cut off was into ${marker.config} and ${marker.database}: run the abandon with that config and state folder`);
-  sweepRestoreTemporaries({ configFile: where.config, database: where.database });
+  // Before the marker is switched or anything swept: a refusal here leaves the choice of finishing the restore open.
+  preflightRecoveryCount(where.config);
   let current = marker;
   if (marker.lineage === "reset") {
-    const pre = planOf(paths, marker.pre, false);
-    current = { ...marker, backup: marker.pre, mode: "pair", lineage: "restore", digests: { config: pre.config!, database: pre.database } };
+    current = { ...marker, backup: marker.pre, mode: "pair", lineage: "restore", digests: { config: marker.preDigests.config, database: marker.preDigests.database } };
+    boundPlan(paths, current); // the pre-restore pair as it was bound, or refused with the marker as it is
+  }
+  sweepRestoreTemporaries({ configFile: where.config, database: where.database });
+  if (current !== marker) {
     writeRestoreMarker(paths.stateDir, current);
     step("abandon-marker");
   }
@@ -244,7 +276,7 @@ export function restoreMarkerProblem(stateDir: string): string | undefined {
   const there = readRestoreMarker(stateDir);
   if (!there) return undefined;
   const file = restoreMarkerFile(stateDir);
-  if ("unreadable" in there) return `a migration restore did not finish, and its mark ${file} cannot be read (${there.unreadable}): Household does nothing until the files are put back by hand from a backup in ${join(stateDir, "backups")} (the newest pre-restore-* holds what was there before) and ${file} is removed`;
+  if ("unreadable" in there) return `a migration restore did not finish, and its mark ${file} cannot be read (${there.unreadable}): Household does nothing until it is put right by hand. ${byHand(stateDir)}`;
   const { marker } = there;
   if (marker.lineage === "restore") return `an abandon of a migration restore did not finish: run \`house migrate restore --abandon\` again (it puts back ${marker.backup}); Household does nothing else until then (${file})`;
   return `the restore of migration backup ${marker.backup} did not finish: run \`house migrate restore ${marker.backup}${marker.mode === "database-only" ? " --database-only" : ""}\` again to finish it, or \`house migrate restore --abandon\` to put back what was there before (${marker.pre}); Household does nothing else until then (${file})`;

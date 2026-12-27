@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmodSync, lstatSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, fsyncSync, lstatSync, openSync, readFileSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { HouseholdError } from "../core/errors";
@@ -83,10 +83,55 @@ export function snapshotPair(paths: { configFile: string; database: string }, di
   throw new HouseholdError(`the config kept changing while it was copied with the database (${attempts} tries): run it again`);
 }
 
-/** The sha256 of a file's bytes, hex. */
+/** How much of a file is read at a time: a database of many GiB is hashed and copied without holding it whole. */
+const CHUNK = 1024 * 1024;
+
+/** The sha256 of a file's bytes, hex, read a chunk at a time. */
 export function sha256File(path: string): string {
-  return createHash("sha256").update(readFileSync(path)).digest("hex");
+  const hash = createHash("sha256");
+  const buffer = Buffer.allocUnsafe(CHUNK);
+  const fd = openSync(path, "r");
+  try {
+    for (let read; (read = readSync(fd, buffer, 0, CHUNK, null)) > 0;) hash.update(buffer.subarray(0, read));
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest("hex");
 }
+
+/**
+ * Copies `source` into the new file `target` (made exclusively, 600 from its first byte), a chunk at a time, hashing what
+ * it copies: refused, and `target` removed, unless that is `sha256`. `chunk` is told after each chunk written (tests).
+ */
+export function copyChecked(source: string, target: string, sha256: string, chunk?: () => void): void {
+  const hash = createHash("sha256");
+  const buffer = Buffer.allocUnsafe(CHUNK);
+  const from = openSync(source, "r");
+  try {
+    const to = openSync(target, "wx", 0o600);
+    try {
+      for (let read; (read = readSync(from, buffer, 0, CHUNK, null)) > 0;) {
+        hash.update(buffer.subarray(0, read));
+        for (let done = 0; done < read;) done += writeSync(to, buffer, done, read - done);
+        chunk?.();
+      }
+      fsyncSync(to);
+    } finally {
+      closeSync(to);
+    }
+    chmodSync(target, 0o600); // the owner's alone, whatever the umask left
+  } catch (error) {
+    rmSync(target, { force: true });
+    throw error;
+  } finally {
+    closeSync(from);
+  }
+  if (hash.digest("hex") !== sha256) {
+    rmSync(target, { force: true });
+    throw new HouseholdError(`${source} does not match its digest: nothing more was installed`);
+  }
+}
+
 
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 /** A file of a snapshot: its bytes' digest, or none there (`absent`). */

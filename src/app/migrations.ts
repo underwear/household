@@ -337,7 +337,7 @@ const KEEP_BACKUPS = 5;
 export type BackupKind = "start" | "plugin" | "pre-restore";
 
 /** A backup's name read: whose family (paired, or an older Household's), what took it, its time and collision number. */
-export interface BackupName { name: string; family: "paired" | "older"; kind: BackupKind; stamp: string; n: number }
+export interface BackupName { name: string; family: "paired" | "older"; kind: BackupKind; stamp: string; n: number; label?: string }
 
 const STAMP = "(\\d{8}T\\d{6}Z)";
 const NAMES: { family: BackupName["family"]; pattern: RegExp; kind: (label: string | undefined) => BackupKind; groups: { n: number; label?: number } }[] = [
@@ -351,21 +351,37 @@ export function parseBackupName(name: string): BackupName | undefined {
   for (const { family, pattern, kind, groups } of NAMES) {
     const found = pattern.exec(name);
     if (!found) continue;
-    return { name, family, kind: kind(groups.label === undefined ? undefined : found[groups.label]), stamp: found[1]!, n: Number(found[groups.n] ?? "1") };
+    const label = groups.label === undefined ? undefined : found[groups.label];
+    return { name, family, kind: kind(label), stamp: found[1]!, n: Number(found[groups.n] ?? "1"), ...(label ? { label } : {}) };
   }
   return undefined;
 }
 
-/** Newest first: by time, then by collision number (two in one second). */
-const newestFirst = (a: BackupName, b: BackupName) => b.stamp.localeCompare(a.stamp) || b.n - a.n;
+/** Newest first: by time, then by collision number (two in one second), then by name (one order, whatever the labels). */
+const newestFirst = (a: BackupName, b: BackupName) => b.stamp.localeCompare(a.stamp) || b.n - a.n || a.name.localeCompare(b.name);
 
-/** The free name of a new backup of `kind` at `now` (`label`: a plugin's), with no backup nor one being made under it. */
+/** The backup name a crash's leftover in `backups/` wraps (`.<name>.partial`, `.deleting-<name>-<8 hex>`), if it is one. */
+function wrapped(entry: string): BackupName | undefined {
+  const partial = /^\.(.+)\.partial$/.exec(entry);
+  if (partial) return parseBackupName(partial[1]!);
+  const deleting = /^\.deleting-(.+)-[0-9a-f]{8}$/.exec(entry);
+  return deleting ? parseBackupName(deleting[1]!) : undefined;
+}
+
+/**
+ * The name of a new backup of `kind` at `now` (`label`: a plugin's): numbered above every one of that time and label,
+ * listed or being made or pruned, so a name a prune freed is never taken again by a later copy of the same second.
+ */
 function freeName(root: string, kind: BackupKind, now: Date, label?: string): string {
-  const base = `${kind === "pre-restore" ? "pre-restore" : "paired"}-${backupStamp(now)}`;
-  for (let n = 1; ; n++) {
-    const name = `${base}${n === 1 ? "" : `-${n}`}${label ? `-${label}` : ""}`;
-    if (!lstatSync(join(root, name), { throwIfNoEntry: false }) && !lstatSync(join(root, `.${name}.partial`), { throwIfNoEntry: false })) return name;
+  const stamp = backupStamp(now);
+  const family = kind === "pre-restore" ? "pre-restore" : "paired";
+  let highest = 0;
+  for (const entry of readdirSync(root)) {
+    const parsed = parseBackupName(entry) ?? wrapped(entry);
+    if (parsed && parsed.family === "paired" && parsed.name.startsWith(`${family}-`) && parsed.stamp === stamp && parsed.label === label) highest = Math.max(highest, parsed.n);
   }
+  const n = highest + 1;
+  return `${family}-${stamp}${n === 1 ? "" : `-${n}`}${label ? `-${label}` : ""}`;
 }
 
 /** The folder of backups, made (700). */
@@ -385,26 +401,33 @@ export function sweepBackups(paths: Pick<Paths, "stateDir">): void {
   const root = backupsDir(paths);
   let names: string[];
   try { names = readdirSync(root); } catch { return; }
+  // Only a folder Household made under such a name, around a name it gives a backup: nothing else, never a link.
   for (const name of names) {
-    if (!/^\..+\.partial$/.test(name) && !name.startsWith(".deleting-")) continue;
-    if (lstatSync(join(root, name)).isDirectory()) rmSync(join(root, name), { recursive: true, force: true });
+    if (!wrapped(name) || !lstatSync(join(root, name)).isDirectory()) continue;
+    rmSync(join(root, name), { recursive: true, force: true });
   }
 }
 
+/** Where a prune is, for a test to stop it: before it renames a backup out of the listed names, or after. */
+export type PruneStep = (when: "before-rename" | "renamed", name: string) => void;
+
 /**
- * Keeps the newest KEEP_BACKUPS of `kind`'s pool (both families), never one of `keep` (the one just made) nor one a
- * restore not finished names (its marker): each other one renamed out of the listed names first, then removed, so a crash
- * midway leaves no half a backup under a backup's name.
+ * Keeps KEEP_BACKUPS of `kind`'s pool (both families): every one of `keep` (the one just made, the one a restore is about
+ * to install) and every one a restore not finished names (its marker) first, counted in, then the newest of the rest.
+ * Each other one is renamed out of the listed names first, then removed, so a crash midway leaves no half a backup under
+ * a backup's name.
  */
-function prune(paths: Pick<Paths, "stateDir">, kind: BackupKind, keep: readonly string[]): void {
+function prune(paths: Pick<Paths, "stateDir">, kind: BackupKind, keep: readonly string[], step?: PruneStep): void {
   const root = backupsDir(paths);
   const marked = readRestoreMarker(paths.stateDir);
   const kept = new Set([...keep, ...(marked && "marker" in marked ? [marked.marker.backup, marked.marker.pre] : [])]);
   const pool = listBackups(paths).filter((each) => each.kind === kind);
-  for (const old of pool.slice(KEEP_BACKUPS)) {
-    if (kept.has(old.name)) continue;
+  const room = Math.max(0, KEEP_BACKUPS - pool.filter((each) => kept.has(each.name)).length);
+  for (const old of pool.filter((each) => !kept.has(each.name)).slice(room)) {
+    step?.("before-rename", old.name);
     const aside = join(root, `.deleting-${old.name}-${randomBytes(4).toString("hex")}`);
     renameSync(join(root, old.name), aside);
+    step?.("renamed", old.name);
     rmSync(aside, { recursive: true, force: true });
   }
 }
@@ -414,7 +437,7 @@ function prune(paths: Pick<Paths, "stateDir">, kind: BackupKind, keep: readonly 
  * `kind`'s; with `lineage`, the approval lineage beside them too (a pre-restore backup: what an abandon puts back).
  * `inspect` may find nothing worth keeping (no backup then). Resolves to its folder, and what `inspect` made of it.
  */
-function pairedBackup<T>(paths: Pick<Paths, "configFile" | "database" | "stateDir">, kind: BackupKind, { now = new Date(), label, lineage = false, inspect, staged: told }: { now?: Date; label?: string; lineage?: boolean; inspect?: (staged: StagedPair, dir: string) => { keep: boolean; value: T }; staged?: () => void } = {}): { dir?: string; name?: string; value?: T } {
+function pairedBackup<T>(paths: Pick<Paths, "configFile" | "database" | "stateDir">, kind: BackupKind, { now = new Date(), label, lineage = false, inspect, staged: told, keep = [], pruneStep }: { now?: Date; label?: string; lineage?: boolean; inspect?: (staged: StagedPair, dir: string) => { keep: boolean; value: T }; staged?: () => void; keep?: readonly string[]; pruneStep?: PruneStep } = {}): { dir?: string; name?: string; value?: T } {
   const root = backupsRoot(paths);
   const name = freeName(root, kind, now, label);
   const partial = join(root, `.${name}.partial`);
@@ -430,13 +453,14 @@ function pairedBackup<T>(paths: Pick<Paths, "configFile" | "database" | "stateDi
     const proof: PairProof = { format: 1, config: entryOf(partial, PAIR.config), database: entryOf(partial, PAIR.database), schema: staged.database?.schema ?? null, writes: staged.writes, taken: now.toISOString() };
     if (lineage) {
       const run = approvalRunFile(paths.stateDir);
+      // Its bytes as they are, whatever they hold (an abandon puts back the very same).
       if (lstatSync(run, { throwIfNoEntry: false })) writeFileSync(join(partial, PAIR.lineage), readFileSync(run), { mode: 0o600, flag: "wx" });
       proof.lineage = entryOf(partial, PAIR.lineage);
     }
     writeProof(partial, proof);
     const dir = join(root, name);
     renameSync(partial, dir);
-    prune(paths, kind, [name]);
+    prune(paths, kind, [name, ...keep], pruneStep);
     return { dir, name, ...(looked ? { value: looked.value } : {}) };
   } catch (error) {
     rmSync(partial, { recursive: true, force: true });
@@ -477,8 +501,10 @@ export function backUpDatabase(paths: Pick<Paths, "configFile" | "database" | "s
  * The pair a restore replaces, backed up first (`backups/pre-restore-<time>[-n]`), the approval lineage with it: what its
  * abandon puts back. Resolves to its name.
  */
-export function pairedBackupBeforeRestore(paths: Pick<Paths, "configFile" | "database" | "stateDir">, now = new Date(), staged?: () => void): string {
-  return pairedBackup(paths, "pre-restore", { now, lineage: true, ...(staged ? { staged } : {}) }).name!;
+export function pairedBackupBeforeRestore(paths: Pick<Paths, "configFile" | "database" | "stateDir">, { now = new Date(), restoring, staged, pruneStep }: { now?: Date; restoring: string; staged?: () => void; pruneStep?: PruneStep }): { name: string; dir: string } {
+  // The backup being restored is kept with it: never pruned to make room for the copy taken before it is installed.
+  const made = pairedBackup(paths, "pre-restore", { now, lineage: true, keep: [restoring], ...(staged ? { staged } : {}), ...(pruneStep ? { pruneStep } : {}) });
+  return { name: made.name!, dir: made.dir! };
 }
 
 /**
