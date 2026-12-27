@@ -168,22 +168,32 @@ test("a stop that begins while the renewal VM boots: the VM closes before the re
   second.stop();
 });
 
-test("a token that runs out while a failed renewal backs off is withdrawn as it does and renewed at once, not when the backoff ends", async () => {
+test("a token that runs out while a failed renewal backs off is withdrawn as it does and renewed at once, not when the backoff ends (once its reload has handed it over)", async () => {
   const store = new SigninStore(join(tempDir(), "claude-auth"));
-  await store.save("claude", credentials("old", Date.now() + 1500), account);
+  const old = credentials("old", Date.now() + 1500);
+  await store.save("claude", old, account);
   const state = new SigninState();
   state.retryAt.set("claude", Date.now() + 5 * 60_000); // a renewal failed a moment ago
   const vm = renewingVm(credentials("new", Date.now() + 8 * HOUR));
   const published: (string | undefined)[] = [];
+  const expiries: (number | undefined)[] = [];
   /** Renewals and publications, in order. */
   const order: string[] = [];
+  // Its reload commits after the token ran out (a slow apply): the renewal waits for the commit, the expiry never does.
+  let commit!: (committed: boolean) => void;
   const keeper = await startClaudeRefresh({
     keys: [{ name: "claude", value: "claude-signin:org-1" }],
-    onToken: (_, token) => { published.push(token); order.push(`token ${token ?? "none"}`); },
+    onToken: (_, token, expiresAt) => { published.push(token); expiries.push(expiresAt); order.push(`token ${token ?? "none"}`); },
     renewing: (_, underway) => void order.push(underway ? "renewing" : "renewed"),
+    committed: new Promise<boolean>((done) => { commit = done; }),
   }, { store, state, launch: vm.launch });
   try {
     expect([vm.used.launched, published]).toEqual([0, ["sk-ant-oat01-old"]]);
+    // Published with when it runs out: whoever stages it never writes it once that has passed.
+    expect(expiries).toEqual([old.expiresAt]);
+    await Bun.sleep(2000);
+    expect(vm.used.launched).toBe(0);
+    commit(true);
     await waitFor(() => order.includes("renewed"), RENEWED_WITHIN_MS);
     expect(vm.used.launched).toBe(1);
     // Withdrawn once its renewal is under way (a request in between is held, not refused): meanwhile requests wait for
@@ -194,6 +204,32 @@ test("a token that runs out while a failed renewal backs off is withdrawn as it 
     keeper.stop();
   }
 });
+
+test("the first-look rule holds whichever timer reaches the renewal: a token that becomes due while its reload is pending is not renewed before the commit, and never once that reload failed", async () => {
+  const keys = [{ name: "claude", value: "claude-signin:org-1" }];
+  const run = async (end: boolean) => {
+    const store = new SigninStore(join(tempDir(), "claude-auth"));
+    // Not due at the first look: due 1.2 s later, through the ordinary timer.
+    await store.save("claude", credentials("old", Date.now() + 90 * 60_000 + 1200), account);
+    const vm = renewingVm(credentials("new", Date.now() + 8 * HOUR));
+    const published: (string | undefined)[] = [];
+    let commit!: (committed: boolean) => void;
+    const keeper = await startClaudeRefresh({ keys, onToken: (_, token) => void published.push(token), committed: new Promise<boolean>((done) => { commit = done; }) }, { store, state: new SigninState(), launch: vm.launch });
+    await Bun.sleep(1650);
+    expect(vm.used.launched).toBe(0);
+    commit(end);
+    return { keeper, vm, published };
+  };
+  const failed = await run(false);
+  await Bun.sleep(1500);
+  expect(failed.vm.used.launched).toBe(0);
+  failed.keeper.stop();
+  const committed = await run(true);
+  // Its timer may look again first (publishing the same token): the renewal is what is waited for.
+  await waitFor(() => committed.published.includes("sk-ant-oat01-new"), RENEWED_WITHIN_MS);
+  expect(committed.vm.used.launched).toBe(1);
+  committed.keeper.stop();
+}, 15_000);
 
 test("a token that lives longer than a timer can wait (about 24.8 days) is looked at again in steps, never in a loop", async () => {
   const store = new SigninStore(join(tempDir(), "claude-auth"));

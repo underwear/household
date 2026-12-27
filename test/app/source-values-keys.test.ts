@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
 import { keyUse } from "../../src/core/agent";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { codexAppServer } from "../plugins/codex-kit";
 import { codexKeeper, codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
-import { credentialRoot } from "../../src/app/credential-sources";
+import { credentialRoot, keeperSource } from "../../src/app/credential-sources";
 import { CodexRefresher } from "../../src/agent-adapters/codex-app-server/host-auth";
 import type { KeeperOptions } from "../../src/core/credential-source";
 import { readiness, type PlacedPet } from "../../src/app/agents";
@@ -393,5 +393,201 @@ test("a key source's out is bound to its generation and its keys: a publication 
   keyed.keeps[0]!.out.withdraw(ref);
   expect(readFileSync(join(directory, keySecret("codex")), "utf8")).toBe("eyJ-next");
   expect(values.tokens()).toEqual(["eyJ-next"]);
+  values.stop();
+});
+
+/** Claude's real keeper through SourceValues, on a store holding a token that runs out in `expiresIn` ms; a fake renewal VM, its boots counted. */
+async function claudeRig(expiresIn: number, options: { backoff?: boolean } = {}) {
+  const claudeKey = { name: "claude", provider: "anthropic" as const, value: "claude-signin:org-1" };
+  const claudeUse = keyUse(claudeCodeTmux, claudeKey.provider, claudeKey.value);
+  if ("problem" in claudeUse) throw new Error(claudeUse.problem);
+  const claudePet: PlacedPet = { house: "work", pet: "sibling", agent: claudeCodeTmux, key: "claude", keyUse: claudeUse, model: "opus" };
+  const account = { email: "me@example.com", orgId: "org-1" };
+  const credentials = (access: string, expiresAt: number) => ({ accessToken: `sk-ant-oat01-${access}`, refreshToken: `sk-ant-ort01-${access}`, expiresAt, refreshTokenExpiresAt: Date.now() + 20 * 24 * 3_600_000, scopes: ["user:inference"] });
+  const store = new SigninStore(join(tempDir(), "claude-auth"));
+  await store.save("claude", credentials("old", Date.now() + expiresIn), account);
+  const state = new SigninState();
+  if (options.backoff) state.retryAt.set("claude", Date.now() + 5 * 60_000); // a renewal failed a moment ago
+  let launched = 0;
+  const launch = async () => {
+    launched++;
+    return {
+      exec: async (command: string[]) => {
+        const words = command.join(" ");
+        if (words.startsWith("sh -c")) return { ok: true, output: "" };
+        if (command[0] === "cat") return { ok: true, output: credentialsFile(credentials("new", Date.now() + 8 * 3_600_000)) };
+        if (words.includes("claude auth status")) return { ok: true, output: JSON.stringify({ loggedIn: true, authMethod: "claude.ai", ...account }) };
+        return { ok: false, output: "" };
+      },
+      close: async () => {},
+    };
+  };
+  const directory = tempDir();
+  const changes: [string, boolean][] = [];
+  const values = signinValues(directory, new Map([[claudeSignin.id, (given: KeeperOptions) => startClaudeRefresh(given, { store, state, launch })]]), { changed: (name, has) => changes.push([name, has]) });
+  const file = () => (existsSync(join(directory, keySecret("claude"))) ? readFileSync(join(directory, keySecret("claude")), "utf8") : undefined);
+  return { values, file, changes, launched: () => launched, stage: () => stageSignins(values, [claudePet], [claudeKey]) };
+}
+
+test("a Claude token that runs out across a slow apply is never written: dropped at the commit, and exactly one renewal starts after it; across a failed reload, none", async () => {
+  // A renewal failed a moment ago (its backoff runs 5 min), the token has 1.2 s left, the apply takes 1.65 s.
+  const committed = await claudeRig(1200, { backoff: true });
+  const staged = await committed.stage();
+  expect([...staged.tokens]).toEqual([["claude", "sk-ant-oat01-old"]]);
+  await Bun.sleep(1650);
+  expect(committed.launched()).toBe(0);
+  staged.commit();
+  // Ran out before the commit: not written, not in force.
+  expect([committed.file(), committed.values.hasToken("claude")]).toEqual(["", false]);
+  await waitFor(() => committed.file() === "sk-ant-oat01-new", 4000);
+  await Bun.sleep(1200);
+  expect(committed.launched()).toBe(1);
+  committed.values.stop();
+  const cancelled = await claudeRig(1200, { backoff: true });
+  const failed = await cancelled.stage();
+  await Bun.sleep(1650);
+  failed.cancel();
+  await Bun.sleep(1500);
+  expect(cancelled.launched()).toBe(0);
+  cancelled.values.stop();
+}, 20_000);
+
+test("a key's token in force is withdrawn as it runs out (its expiresAt), whatever its keeper's timers: the gateway's file emptied, said and told; one run out already when published is none", async () => {
+  const lines: string[] = [];
+  const changes: [string, boolean][] = [];
+  let lifetime = 300;
+  const directory = tempDir();
+  const values = new SourceValues({
+    directory, sources: () => [], mark: () => {}, log: { info: () => {}, warn: () => {}, error: (text) => lines.push(text) },
+    keySources: [{ id: SOURCE, keep: (_generation, refs, out) => { out.publish(refs[0]!, "eyJ-short-lived", Date.now() + lifetime); }, stop: () => {} }],
+    changed: (name, has) => changes.push([name, has]),
+  });
+  const staged = await stageSignins(values, [pet], [key]);
+  expect([...staged.tokens]).toEqual([["codex", "eyJ-short-lived"]]);
+  staged.commit();
+  expect([values.hasToken("codex"), readFileSync(join(directory, keySecret("codex")), "utf8")]).toEqual([true, "eyJ-short-lived"]);
+  await waitFor(() => !values.hasToken("codex"), 2000);
+  expect(readFileSync(join(directory, keySecret("codex")), "utf8")).toBe("");
+  expect(lines).toEqual(["key codex: token withdrawn: bots on key codex get no answers until it is renewed or signed in again"]);
+  expect(changes).toEqual([["codex", true], ["codex", false]]);
+  lifetime = -1;
+  const late = await stageSignins(values, [pet], [key]);
+  expect([...late.tokens]).toEqual([]);
+  values.stop();
+});
+
+test("the first-look rule through SourceValues: a Claude token that becomes due while its reload is pending is not renewed before the commit, nor ever once that reload failed", async () => {
+  const rig = await claudeRig(90 * 60_000 + 1200);
+  const staged = await rig.stage();
+  await Bun.sleep(1650);
+  staged.cancel();
+  await Bun.sleep(1500);
+  expect(rig.launched()).toBe(0);
+  rig.values.stop();
+}, 15_000);
+
+test("a commit stops the keeper it replaces, never its own; a cancel stops its own, never the one in force", async () => {
+  const sessions: { stopped: boolean }[] = [];
+  const keeper = async (options: KeeperOptions) => {
+    const session = { stopped: false };
+    sessions.push(session);
+    await options.onToken("codex", `eyJ-token-${sessions.length}`);
+    return { stop() { session.stopped = true; } };
+  };
+  const values = signinValues(tempDir(), new Map([[SOURCE, keeper]]));
+  (await stageSignins(values, [pet], [key])).commit();
+  (await stageSignins(values, [pet], [key])).commit();
+  await tick();
+  expect(sessions.map(({ stopped }) => stopped)).toEqual([true, false]);
+  (await stageSignins(values, [pet], [key])).cancel();
+  await tick();
+  expect(sessions.map(({ stopped }) => stopped)).toEqual([true, false, true]);
+  values.stop();
+  expect(sessions.map(({ stopped }) => stopped)).toEqual([true, true, true]);
+});
+
+test("a key file that can't be written at the commit leaves the new generation and its keeper in force: said, tried again, and its keeper's refresh reaches the file once it can", async () => {
+  const directory = tempDir();
+  const sessions: { options: KeeperOptions; stopped: boolean }[] = [];
+  const keeper = async (options: KeeperOptions) => {
+    const session = { options, stopped: false };
+    sessions.push(session);
+    await options.onToken("codex", `eyJ-token-${sessions.length}`);
+    return { stop() { session.stopped = true; } };
+  };
+  const lines: string[] = [];
+  const values = new SourceValues({ directory, sources: () => [], mark: () => {}, log: { info: () => {}, warn: (text) => lines.push(text), error: () => {} }, keySources: [keeperSource(SOURCE, keeper, "harness codex-app-server")], writeRetryMs: { base: 400, max: 400 } });
+  const file = () => readFileSync(join(directory, keySecret("codex")), "utf8");
+  (await stageSignins(values, [pet], [key])).commit();
+  expect(file()).toBe("eyJ-token-1");
+  const next = await stageSignins(values, [pet], [key]);
+  // The gateway has the new rules (a reconcile that succeeded); the commit's own write fails.
+  const blocker = join(directory, `.${keySecret("codex")}.tmp`);
+  mkdirSync(blocker, { recursive: true });
+  try {
+    expect(() => next.commit()).not.toThrow();
+    await tick();
+    expect(sessions.map(({ stopped }) => stopped)).toEqual([true, false]);
+    expect([values.hasToken("codex"), values.tokens()]).toEqual([true, ["eyJ-token-2"]]);
+    expect(values.warnings()).toEqual(["key codex: the gateway's copy of its token could not be written: tried again until it can"]);
+    expect(lines).toContain("key codex: the gateway's copy of its token could not be written: tried again until it can");
+    expect(file()).toBe("eyJ-token-1");
+  } finally { rmSync(blocker, { recursive: true, force: true }); }
+  // Tried again on its own once it can.
+  await waitFor(() => file() === "eyJ-token-2", 3000);
+  expect(values.warnings()).toEqual([]);
+  // Its keeper, in force, still publishes.
+  await sessions[1]!.options.onToken("codex", "eyJ-refreshed");
+  expect(file()).toBe("eyJ-refreshed");
+  values.stop();
+});
+
+test("a key source turned off: its token in force is refused (source-off) and goes nowhere new; at the next reload it is told nothing, its keeper ends, its file is emptied", async () => {
+  let on = true;
+  const sessions: { options: KeeperOptions; stopped: boolean }[] = [];
+  const keeper = async (options: KeeperOptions) => {
+    const session = { options, stopped: false };
+    sessions.push(session);
+    await options.onToken("codex", "eyJ-live-token");
+    return { stop() { session.stopped = true; } };
+  };
+  const directory = tempDir();
+  const source = keeperSource(SOURCE, keeper, "harness codex-app-server");
+  const values = new SourceValues({ directory, sources: () => [], mark: () => {}, log: { info: () => {}, warn: () => {} }, keySources: [{ ...source, active: () => on }] });
+  (await stageSignins(values, [pet], [key])).commit();
+  await tick();
+  expect(outlook(values, "codex")).toEqual({});
+  on = false;
+  expect(outlook(values, "codex")).toEqual({ ended: "source-off" });
+  // What its keeper publishes now goes nowhere.
+  await sessions[0]!.options.onToken("codex", "eyJ-after-off");
+  expect(readFileSync(join(directory, keySecret("codex")), "utf8")).toBe("eyJ-live-token");
+  expect(values.tokens()).toEqual(["eyJ-live-token"]);
+  const next = await stageSignins(values, [pet], [key]);
+  expect([sessions.length, sessions[0]!.stopped]).toEqual([1, true]);
+  next.commit();
+  expect(readFileSync(join(directory, keySecret("codex")), "utf8")).toBe("");
+  expect(outlook(values, "codex")).toEqual({ ended: "source-off" });
+  values.stop();
+});
+
+test("a cancelled generation never changes what requests are told: the key in force stays ended through a pending token and a stale renewal; a ref of another account is refused", async () => {
+  const keyed = recordingSource(SOURCE);
+  const values = new SourceValues({ directory: tempDir(), sources: () => [], log: { info: () => {}, warn: () => {} }, mark: () => {}, keySources: [keyed.source] });
+  const ref = { target: "key" as const, key: "codex", account: "account" };
+  (await stageSignins(values, [pet], [key])).commit();
+  keyed.keeps[0]!.out.ended(ref);
+  expect(outlook(values, "codex")).toEqual({ ended: true });
+  const pending = await stageSignins(values, [pet], [key]);
+  keyed.keeps[1]!.out.publish(ref, "eyJ-pending");
+  keyed.keeps[1]!.out.renewing(ref, new Promise<void>(() => {}));
+  // Still pending: the one in force is what requests are told.
+  expect(outlook(values, "codex")).toEqual({ ended: true });
+  pending.cancel();
+  keyed.keeps[1]!.out.renewing(ref, new Promise<void>(() => {}));
+  expect([outlook(values, "codex"), values.hasEnded("codex")]).toEqual([{ ended: true }, true]);
+  // The same key, another account: not what it was handed.
+  keyed.keeps[0]!.out.publish({ target: "key", key: "codex", account: "someone-else" }, "eyJ-other-account");
+  expect(values.tokens()).toEqual([]);
   values.stop();
 });

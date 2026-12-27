@@ -256,9 +256,9 @@ export function describedHarnessProblem(value: unknown, manifest: ManifestHarnes
       used.add(use.source);
       if (!sources.has(use.source)) return say(`${at}: this Household has no such credential source`);
       // Kept by source since P6.2 (`SourceValues`), but a built-in source declares no hosts for its tokens yet: another
-      // harness's wire would take them wherever it names. Only its own harness, until P6.8 (the words stay as they were).
+      // harness's wire would take them wherever it names. Only its own harness, until P6.8.
       const reaches = sources.get(use.source);
-      if (reaches !== manifest.name) return say(`${at}: that source's sign-ins reach only harness ${reaches} until Household keeps them by source`);
+      if (reaches !== manifest.name) return say(`${at}: that source's sign-ins reach only harness ${reaches}`);
       if (!isText(use.kind, 40)) return say(`${at}: its kind is what people call it, at most 40 characters`);
       const useWords = plainWordsProblem(use.kind, { code: false });
       if (useWords) return say(`${at}: its kind ${useWords}`);

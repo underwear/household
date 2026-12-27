@@ -109,8 +109,13 @@ export interface SourceValuesDeps {
 export interface KeySource {
   /** Its id (`CredentialSource.id`): what a key's source use names. */
   readonly id: string;
-  /** Whether it is on now; absent: always. While it is off it is told nothing, and its keys are told `source-off`. */
+  /**
+   * Whether it is on now; absent: always. While it is off it is told nothing, what it publishes goes nowhere, and its
+   * keys are told `source-off` (before a token is used, too).
+   */
   active?(): boolean;
+  /** Found off at a reload: whatever it runs for its keys ends (its keepers); its next `keep` starts afresh. */
+  off?(): void;
   /**
    * What to keep from now on, with a new generation and its `out` (`refs`: every key it keeps; none: nothing). `keys`:
    * the keys the refs name, as household.yaml has them (in the same order); `log`, fixed words only; `mayRenew`, false
@@ -164,6 +169,12 @@ interface KeyGeneration {
   state: "pending" | "live" | "replaced" | "cancelled";
   /** The tokens its sources published, by key. */
   tokens: Map<string, string>;
+  /** By key, when its token runs out (`SourceOut.publish`'s `expiresAt`), when its source said. */
+  until: Map<string, number>;
+  /** By key, the timer that withdraws its token once it runs out, while the generation is in force. */
+  expiries: Map<string, unknown>;
+  /** The keys whose sign-in its sources said ended (`SourceOut.ended`): told so while it is in force. */
+  ended: Set<string>;
   /** The keys it keeps, each with its source's id: the files it writes (empty while a key has no token). */
   managed: { key: AgentKey; source: string }[];
 }
@@ -231,10 +242,16 @@ export class SourceValues {
   /** The keys' generation the gateway's key files follow (the last commit's), and the one prepared since, until its commit. */
   private keysInForce?: KeyGeneration;
   private keysPending?: KeyGeneration;
-  /** By key, the renewals under way (`SourceOut.renewing`, each until its promise settles), and who waits for their outcome. */
-  private readonly keyRenewals = new Map<string, { underway: Set<Promise<void>>; waiting: Set<() => void> }>();
-  /** The keys whose sign-in ended (`SourceOut.ended`): no token comes until one is published again, or a renewal starts. */
-  private readonly keyEnded = new Set<string>();
+  /**
+   * By key, the renewals under way (`SourceOut.renewing`, each until its promise settles, with the generation that said
+   * it), and the requests waiting for one. A stop waits for them all (`settled`); a request, only for the generation in
+   * force's.
+   */
+  private readonly keyRenewals = new Map<string, { underway: Map<Promise<void>, KeyGeneration>; waiting: Set<() => void> }>();
+  /** By key, what is wrong with its gateway file now (a write that failed, tried again until it can): `warnings`. */
+  private readonly keyWriteProblems = new Map<string, string>();
+  /** The retry of the key files' write, while one waits, and how many times so far. */
+  private keyWriteRetry?: { handle?: unknown; attempt: number };
   /** Who waits for no renewal of any key to be under way (`settled`). */
   private readonly quiet = new Set<() => void>();
   /** Whether a key source may start a renewal (its `mayRenew`): no longer once a stop has begun. */
@@ -319,15 +336,15 @@ export class SourceValues {
       return { ...(value === undefined ? {} : { value }), hosts: entry.hosts, ...(entry.binding === undefined ? {} : { binding: entry.binding }) };
     };
     const keys = signins ? this.prepareKeys(generation, signins.placed, signins.keys, committed) : undefined;
-    const tokensOf = async (): Promise<ReadonlyMap<string, string>> => (keys ? keys.first.then(() => new Map(keys.stage.tokens)) : new Map());
+    // A token that ran out by the time the first looks are done is none (never what readiness or the apply takes).
+    const tokensOf = async (): Promise<ReadonlyMap<string, string>> => (keys ? keys.first.then(() => { this.dropExpired(keys.stage); return new Map(keys.stage.tokens); }) : new Map());
     return {
       of,
       signins: tokensOf().then((tokens) => ({ tokens, credentials: (ready: PlacedPet[]) => petKeys(ready, [...signins?.keys ?? []], tokens, houses, { of }) })),
       commit: (published) => {
         const applied = this.commit(generation, resolved, problems, published);
-        let kept = true;
-        try { if (keys) kept = this.commitKeys(keys.stage); }
-        catch (error) { this.decide(generation, false); throw error; }
+        // The keys' handover never throws: a file that can't be written is tried again, its generation and keeper in force.
+        const kept = keys ? this.commitKeys(keys.stage) : true;
         this.decide(generation, applied && kept);
       },
       cancel: () => {
@@ -348,7 +365,8 @@ export class SourceValues {
   /**
    * Resolves the keys `placed` bots run on that name a sign-in, each by the source its bot's harness's use names, and
    * tells each key source that is on what to keep (a source with none: none), one after another, waiting for each one's
-   * first look (`first`). A key whose source Household has none of gets no token: its file is empty, its hosts closed.
+   * first look (`first`). A key whose source Household has none of gets no token: its file is empty, its hosts closed. A
+   * source found off is told nothing, and whatever it ran for its keys ends (`KeySource.off`).
    */
   private prepareKeys(generation: number, placed: readonly PlacedPet[], keys: readonly AgentKey[], committed: Promise<boolean>): { stage: KeyGeneration; first: Promise<void> } {
     // Each key a bot runs on that names a sign-in, by the source whose marker it is (the bot's own harness's use).
@@ -361,19 +379,22 @@ export class SourceValues {
       try { account = use.marker.account(key.value); } catch { account = undefined; }
       bySource.set(use.source, [...(bySource.get(use.source) ?? []), { key, account: account ?? "" }]);
     }
-    const stage: KeyGeneration = { generation, state: "pending", tokens: new Map(), managed: [...bySource].flatMap(([source, own]) => own.map(({ key }) => ({ key, source }))) };
+    const stage: KeyGeneration = { generation, state: "pending", tokens: new Map(), until: new Map(), expiries: new Map(), ended: new Set(), managed: [...bySource].flatMap(([source, own]) => own.map(({ key }) => ({ key, source }))) };
     this.keysPending = stage;
     const first = (async () => {
       for (const source of this.deps.keySources ?? []) {
-        if (!this.keySourceOn(source)) continue;
+        if (!this.keySourceOn(source)) {
+          try { source.off?.(); } catch { /* the others are still told */ }
+          continue;
+        }
         const own = bySource.get(source.id) ?? [];
         const refs: readonly KeyRef[] = Object.freeze(own.map(({ key, account }) => Object.freeze({ target: "key" as const, key: key.name, account })));
-        const out = this.keyOut(source, stage, new Set(own.map(({ key }) => key.name)), committed);
+        const out = this.keyOut(source, stage, new Set(refs.map((ref) => refKey(source.id, ref))), committed);
         try { await source.keep(generation, refs, out, { keys: own.map(({ key }) => key), log: (text) => this.keyLog(text), mayRenew: () => this.renewalsOpen }); }
         catch {
           // Fixed words: what it threw may quote a store. Its keys have no token from this generation (their bots unready).
           this.keyLog(`credential source ${source.id}: could not be told what to keep; its keys get no token until the next reload`);
-          for (const { key } of own) stage.tokens.delete(key.name);
+          for (const { key } of own) { stage.tokens.delete(key.name); stage.until.delete(key.name); }
         }
       }
     })();
@@ -395,71 +416,102 @@ export class SourceValues {
   }
 
   /**
-   * The `out` of generation `stage` of key source `source`, for the keys it was handed (`handed`). Its publications
-   * count while the generation is pending (its commit takes them) or in force (written at once); once a later reload
-   * has committed, or its own failed, they go nowhere. A renewal under way counts whichever generation says it: a stop
-   * waits for it (`settled`).
+   * The `out` of generation `stage` of key source `source`, for the refs it was handed (`handed`, by `refKey`: the key and
+   * its account). Its publications count while the generation is pending (its commit takes them) or in force (written at
+   * once), and while its source is on; once a later reload has committed, or its own failed, they go nowhere. A renewal
+   * under way counts whichever generation says it for the stop (`settled`); a request waits only for the one in force's.
    */
   private keyOut(source: KeySource, stage: KeyGeneration, handed: ReadonlySet<string>, committed: Promise<boolean>): SourceOut {
     const ignored = (why: string) => this.once(`credential source ${source.id}: what it gave was ignored: ${why}`);
     const keyOf = (raw: unknown): string | undefined => {
       if (this.stopped) return undefined;
       const ref = sourceRefOf(raw);
-      if (!ref || ref.target !== "key" || !handed.has(ref.key)) { ignored("it was not asked to keep a value for that key"); return undefined; }
+      if (!ref || ref.target !== "key" || !handed.has(refKey(source.id, ref))) { ignored("it was not asked to keep a value for that key"); return undefined; }
       return ref.key;
     };
-    const counts = () => stage.state === "pending" || stage.state === "live";
-    const set = (key: string, token: string | undefined) => {
-      const had = stage.tokens.has(key);
-      if (token) stage.tokens.set(key, token);
-      else stage.tokens.delete(key);
-      if (stage.state === "live") this.writeKeys(stage);
-      if (token) { this.keyEnded.delete(key); this.settleKey(key); }
-      if (stage.state !== "live") return;
-      if (had && !token) this.keyLog(tokenWithdrawn(key));
-      if (had !== !!token) this.deps.changed?.(key, !!token);
-    };
+    const counts = () => (stage.state === "pending" || stage.state === "live") && this.keySourceOn(source);
     return Object.freeze({
-      publish: (raw: SourceRef, value: string) => {
+      publish: (raw: SourceRef, value: string, expiresAt?: number) => {
         const key = keyOf(raw);
         if (key === undefined) return;
         if (typeof value !== "string" || value.length === 0) { ignored(`a value it gave for key ${key} was refused: it is not text`); return; }
         try { this.deps.seen?.(value); } catch { /* the log's memory: never the publication's failure */ }
-        if (counts()) set(key, value);
+        const until = typeof expiresAt === "number" && Number.isFinite(expiresAt) ? expiresAt : undefined;
+        if (counts()) this.setKeyToken(stage, key, until !== undefined && until <= this.now() ? undefined : value, until);
       },
       withdraw: (raw: SourceRef) => {
         const key = keyOf(raw);
-        if (key !== undefined && counts()) set(key, undefined);
+        if (key !== undefined && counts()) this.setKeyToken(stage, key, undefined);
       },
       renewing: (raw: SourceRef, underway: Promise<void> | undefined) => {
         const key = keyOf(raw);
-        if (key !== undefined) this.keyRenewing(key, underway);
+        if (key !== undefined) this.keyRenewing(stage, key, underway);
       },
       ended: (raw: SourceRef) => {
         const key = keyOf(raw);
         // Said by a generation whose publications count, while it has no token for it: until a renewal starts or a token comes.
-        if (key !== undefined && counts() && !stage.tokens.has(key)) this.keyEnded.add(key);
+        if (key !== undefined && counts() && !stage.tokens.has(key)) stage.ended.add(key);
       },
       committed,
     });
   }
 
-  /** Key `key`'s renewal under way until `underway` settles (none: none is any more). */
-  private keyRenewing(key: string, underway: Promise<void> | undefined): void {
-    const renewal = this.keyRenewals.get(key) ?? { underway: new Set<Promise<void>>(), waiting: new Set<() => void>() };
+  /**
+   * Key `key`'s token in generation `stage` now (none: withdrawn), until `until` if given. In force, its file is written
+   * at once, its expiry watched, and a token it withdraws or brings back said and told; pending, it waits for the commit.
+   */
+  private setKeyToken(stage: KeyGeneration, key: string, token: string | undefined, until?: number): void {
+    const had = stage.tokens.has(key);
+    if (token) stage.tokens.set(key, token);
+    else stage.tokens.delete(key);
+    if (token && until !== undefined) stage.until.set(key, until);
+    else stage.until.delete(key);
+    if (token) stage.ended.delete(key);
+    if (stage.state !== "live") return;
+    this.watchKeyExpiry(stage, key);
+    this.writeKeysSafely(stage);
+    if (token) this.settleKey(key);
+    if (had && !token) this.keyLog(tokenWithdrawn(key));
+    if (had !== !!token) this.deps.changed?.(key, !!token);
+  }
+
+  /** A token of `stage` that has run out already goes (pending: nothing to say; it was never written). */
+  private dropExpired(stage: KeyGeneration): void {
+    for (const [key, until] of [...stage.until]) if (until <= this.now()) { stage.tokens.delete(key); stage.until.delete(key); }
+  }
+
+  /** In force, key `key`'s token withdrawn once it runs out (the clock read again when its timer fires). */
+  private watchKeyExpiry(stage: KeyGeneration, key: string): void {
+    this.clearTimer(stage.expiries.get(key));
+    stage.expiries.delete(key);
+    const until = stage.until.get(key);
+    if (until === undefined || stage.state !== "live" || this.stopped) return;
+    stage.expiries.set(key, this.setTimer(() => {
+      stage.expiries.delete(key);
+      if (stage.state !== "live" || this.stopped || stage.until.get(key) !== until) return;
+      if (until > this.now()) { this.watchKeyExpiry(stage, key); return; }
+      this.setKeyToken(stage, key, undefined);
+    }, timerMs(until - this.now())));
+  }
+
+  /** Key `key`'s renewal under way until `underway` settles (none: none is any more), as generation `stage` says it. */
+  private keyRenewing(stage: KeyGeneration, key: string, underway: Promise<void> | undefined): void {
+    const renewal = this.keyRenewals.get(key) ?? { underway: new Map<Promise<void>, KeyGeneration>(), waiting: new Set<() => void>() };
     this.keyRenewals.set(key, renewal);
-    if (!underway || typeof (underway as { then?: unknown }).then !== "function") renewal.underway.clear();
-    else {
-      this.keyEnded.delete(key);
-      renewal.underway.add(underway);
+    if (!underway || typeof (underway as { then?: unknown }).then !== "function") {
+      for (const [each, of] of [...renewal.underway]) if (of === stage) renewal.underway.delete(each);
+    } else {
+      // A renewal lifts an end only where it is said: the generation in force's lifts what requests are told.
+      stage.ended.delete(key);
+      renewal.underway.set(underway, stage);
       const over = () => {
         if (!renewal.underway.delete(underway) || this.keyRenewals.get(key) !== renewal) return;
-        if (renewal.underway.size === 0) this.settleKey(key);
+        this.settleKey(key);
         if (!this.keysUnderway()) this.hushed();
       };
       Promise.resolve(underway).then(over, over);
     }
-    if (renewal.underway.size === 0) this.settleKey(key);
+    this.settleKey(key);
     if (!this.keysUnderway()) this.hushed();
   }
 
@@ -469,22 +521,58 @@ export class SourceValues {
   }
 
   /**
+   * The key files of the generation in force, written as its tokens are now; one write that fails is tried again on its
+   * own (doubling waits, as a secret's file), said in `warnings` until it succeeds, as what the generation in force has
+   * then. Never throws: the gateway's rules are this generation's already, and its keeper the one in force.
+   */
+  private writeKeysSafely(stage: KeyGeneration): void {
+    if (stage.state !== "live") return;
+    try {
+      this.writeKeys(stage);
+      this.keyWriteProblems.clear();
+      if (this.keyWriteRetry) this.clearTimer(this.keyWriteRetry.handle);
+      this.keyWriteRetry = undefined;
+    } catch {
+      for (const { key } of stage.managed) this.keyWriteProblems.set(key.name, `key ${key.name}: the gateway's copy of its token could not be written: tried again until it can`);
+      for (const line of new Set(this.keyWriteProblems.values())) this.once(line);
+      if (this.stopped) return;
+      const retry = this.keyWriteRetry ?? { attempt: 0 };
+      if (retry.handle !== undefined) return;
+      const { base, max } = this.deps.writeRetryMs ?? { base: 1000, max: 60_000 };
+      retry.handle = this.setTimer(() => {
+        retry.handle = undefined;
+        if (this.stopped || !this.keysInForce) return;
+        this.writeKeysSafely(this.keysInForce);
+      }, Math.min(max, base * 2 ** retry.attempt));
+      retry.attempt += 1;
+      this.keyWriteRetry = retry;
+    }
+  }
+
+  /**
    * Generation `stage` of the keys in force: the previous one replaced (its publications go nowhere from now on), its
-   * files written as its tokens are now (one published while policy was being applied among them), and each key whose
-   * token this withdraws or brings back said and told. False when it can't be (its reload failed, or a later one
-   * committed already).
+   * tokens that ran out meanwhile dropped, its files written as its tokens are now (one published while policy was being
+   * applied among them; a write that fails tried again), and each key whose token this withdraws or brings back said and
+   * told. False when it can't be (its reload failed, or a later one committed already).
    */
   private commitKeys(stage: KeyGeneration): boolean {
     if (stage.state !== "pending") return false;
     const before = this.keysInForce;
     if (before && before.generation > stage.generation) { stage.state = "cancelled"; return false; }
-    if (before) before.state = "replaced";
+    if (before) {
+      before.state = "replaced";
+      for (const timer of before.expiries.values()) this.clearTimer(timer);
+      before.expiries.clear();
+    }
     this.keysInForce = stage;
     stage.state = "live";
     if (this.keysPending === stage) this.keysPending = undefined;
-    if (stage.managed.length) this.writeKeys(stage);
+    this.dropExpired(stage);
+    if (stage.managed.length) this.writeKeysSafely(stage);
+    for (const key of stage.until.keys()) this.watchKeyExpiry(stage, key);
     for (const { key: { name } } of stage.managed) {
       const had = before?.tokens.has(name) ?? false;
+      if (stage.tokens.has(name)) this.settleKey(name);
       if (had === stage.tokens.has(name)) continue;
       if (!stage.tokens.has(name)) this.keyLog(tokenWithdrawn(name));
       this.deps.changed?.(name, stage.tokens.has(name));
@@ -492,11 +580,20 @@ export class SourceValues {
     return true;
   }
 
-  /** Whoever waits on key `key`'s renewal hears it is over (a token came, or it has its outcome); its record goes once none is under way. */
+  /** The renewals of key `key` the generation in force said are under way. */
+  private liveRenewals(key: string): number {
+    const renewal = this.keyRenewals.get(key);
+    return renewal ? [...renewal.underway.values()].filter((stage) => stage.state === "live").length : 0;
+  }
+
+  /**
+   * Whoever waits on key `key`'s renewal hears it is over (a token came, or it has its outcome) once the generation in
+   * force has none under way, or has the token; its record goes once none of any generation is.
+   */
   private settleKey(key: string): void {
     const renewal = this.keyRenewals.get(key);
     if (!renewal) return;
-    for (const done of [...renewal.waiting]) done();
+    if (this.liveRenewals(key) === 0 || this.keysInForce?.tokens.has(key)) for (const done of [...renewal.waiting]) done();
     if (renewal.underway.size === 0) this.keyRenewals.delete(key);
   }
 
@@ -523,23 +620,23 @@ export class SourceValues {
     return new Promise<void>((done) => { this.quiet.add(done); });
   }
 
-  /** Whether key source `id` is registered and off now (`KeySource.active`): its keys are told `source-off`. */
+  /** Whether key `key`'s source is registered and off now (`KeySource.active`): its keys are told `source-off`. */
   private keySourceOff(key: string): boolean {
-    const id = this.keysInForce?.managed.find((each) => each.key.name === key)?.source;
+    const id = (this.keysInForce?.managed ?? this.keysPending?.managed)?.find((each) => each.key.name === key)?.source;
     const source = id === undefined ? undefined : this.deps.keySources?.find((each) => each.id === id);
     return source !== undefined && !this.keySourceOn(source);
   }
 
   /**
-   * Whether sign-in `key`, with no token now, gets one again (`TokenOutlook`): `source-off` while its source is off;
-   * `ended` once its source said so (until a renewal starts or a token comes); else, while a renewal is under way, what
-   * settles once it has its outcome (or the key a token), or once `signal` aborts (the caller's bound): then it waits no
-   * more.
+   * Whether sign-in `key`, with no token now, gets one again (`TokenOutlook`): `source-off` while its source is off
+   * (asked before a token is used too, and again after a hold); `ended` once the generation in force's source said so
+   * (until a renewal starts or a token comes); else, while that generation's renewal is under way, what settles once it
+   * has its outcome (or the key a token), or once `signal` aborts (the caller's bound): then it waits no more.
    */
   private keyOutlook(key: string, signal?: AbortSignal): { ended: true | "source-off" } | { renewal?: Promise<void> } {
     if (this.keySourceOff(key)) return { ended: "source-off" };
     const renewal = this.keyRenewals.get(key);
-    if (!renewal?.underway.size) return this.keyEnded.has(key) ? { ended: true } : {};
+    if (!renewal || this.liveRenewals(key) === 0) return this.keysInForce?.ended.has(key) ? { ended: true } : {};
     if (signal?.aborted) return {};
     return {
       renewal: new Promise<void>((done) => {
@@ -551,7 +648,7 @@ export class SourceValues {
   }
 
   /** Whether sign-in `key`'s source said it has ended (until a renewal starts or a token comes): what status says of it. */
-  hasEnded(key: string): boolean { return this.keyEnded.has(key); }
+  hasEnded(key: string): boolean { return this.keysInForce?.ended.has(key) ?? false; }
 
   /** Whether sign-in `key` has a token in force now, as the gateway puts it in. */
   hasToken(key: string): boolean { return this.keysInForce?.tokens.has(key) ?? false; }
@@ -886,7 +983,7 @@ export class SourceValues {
   values(): string[] { return [...this.staged.values()].map((each) => each.value); }
 
   /** What the last reload found wrong with the sources' secrets, one line each, for `house doctor`. */
-  warnings(): string[] { return [...this.problems, ...this.writeProblems.values()]; }
+  warnings(): string[] { return [...this.problems, ...this.writeProblems.values(), ...this.keyWriteProblems.values()]; }
 
   /** Household stops: no publication counts any more, the key sources stopped, its timers cleared, whoever waits let go. */
   stop(): void {
@@ -899,6 +996,8 @@ export class SourceValues {
     for (const source of this.deps.keySources ?? []) { try { source.stop(); } catch { /* the others still stop */ } }
     for (const renewal of this.keyRenewals.values()) for (const done of [...renewal.waiting]) done();
     this.keyRenewals.clear();
+    for (const timer of this.keysInForce?.expiries.values() ?? []) this.clearTimer(timer);
+    if (this.keyWriteRetry) this.clearTimer(this.keyWriteRetry.handle);
     this.hushed();
     for (const generation of [...this.outcomes.keys()]) this.decide(generation, false);
   }

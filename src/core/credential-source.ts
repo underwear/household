@@ -23,9 +23,10 @@ export interface KeeperOptions {
   keys: AgentKey[];
   /**
    * A key's current token for the gateway; undefined when it has none any more. Whoever keeps the keepers says a
-   * withdrawal in the log and sees to the key's bots (`app/source-values.ts`): a keeper only publishes.
+   * withdrawal in the log and sees to the key's bots (`app/source-values.ts`): a keeper only publishes. `expiresAt`
+   * (epoch ms), when it says: once it has passed the token is withdrawn, and never written (one a reload staged too).
    */
-  onToken(name: string, token: string | undefined): void | Promise<void>;
+  onToken(name: string, token: string | undefined, expiresAt?: number): void | Promise<void>;
   /** Fixed text only, never what the provider or the harness said. */
   log?(text: string): void;
   /**
@@ -45,10 +46,11 @@ export interface KeeperOptions {
    */
   ended?(name: string): void;
   /**
-   * How the reload that started it ended (`SourceOut.committed`): `true` once it committed, `false` when it failed or a
-   * later one replaced it first. The first-look rule (p6-design.md §4.6): a keeper's first look runs inside that reload
-   * and starts no renewal that boots a VM; one already due starts from here, once it resolves `true`. Absent: started
-   * outside a reload (its first look may schedule as it likes).
+   * Whether the reload that started it handed its keys over to it (`SourceOut.committed`): `true` once that reload's
+   * commit made it the keeper in force (the gateway has what it published); `false` when the reload failed or a later
+   * one replaced it first (it is being stopped). The first-look rule (p6-design.md §4.6): no renewal that boots a VM
+   * starts before this resolves `true`, whichever of its timers reaches one (its expiry and withdrawals never wait for
+   * it). Absent: started outside a reload.
    */
   committed?: Promise<boolean>;
 }

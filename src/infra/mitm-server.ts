@@ -179,20 +179,36 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
           let secrets = read();
           const missing = () => secrets.filter(({ secret }) => secret === undefined).map(({ credential }) => credential);
           if (missing().some((credential) => !credential.managed)) return refuse("the caller's key is not available on the gateway");
+          // Whether a managed key's token may be used, asked without waiting (a signal already called off): its source off
+          // (or, after a hold, its sign-in ended) gets nothing, whatever file the gateway still has.
+          const settled = new AbortController();
+          settled.abort();
+          const ask = (credential: CredentialRule) => options.tokenComing?.(credential.secret, settled.signal) ?? {};
+          const endedWords = (said: TokenOutlook[]) => (said.some((outlook) => "ended" in outlook && outlook.ended === "source-off") ? SIGNIN_SOURCE_OFF : SIGNIN_ENDED);
+          let checked = false;
           if (missing().length > 0) {
             // A sign-in between tokens: held while its renewal is under way (bounded), then tried once more. Still none:
             // 503 with when to try again (it may be back in a moment), never anything sent without it. One that ended
             // gets no token by waiting: refused at once.
             const hold = new AbortController();
             const outlooks = missing().map((credential) => options.tokenComing?.(credential.secret, hold.signal) ?? {});
-            if (outlooks.some((outlook) => "ended" in outlook)) { hold.abort(); return refuse(outlooks.some((outlook) => "ended" in outlook && outlook.ended === "source-off") ? SIGNIN_SOURCE_OFF : SIGNIN_ENDED); }
+            if (outlooks.some((outlook) => "ended" in outlook)) { hold.abort(); return refuse(endedWords(outlooks)); }
             const renewals = outlooks.flatMap((outlook) => ("renewal" in outlook && outlook.renewal ? [outlook.renewal] : []));
             if (renewals.length > 0) {
               await held(renewals, hold);
               secrets = read();
+              // Asked again after the hold: a source turned off, or a sign-in that ended, meanwhile is refused (never a
+              // token that came late, never told to try again).
+              const after = keys.filter((credential) => credential.managed).map(ask);
+              checked = true;
+              if (after.some((outlook) => "ended" in outlook)) return refuse(endedWords(after));
             }
             hold.abort();
             if (missing().length > 0) return refuse(TOKEN_UNAVAILABLE, 503, { "retry-after": String(TOKEN_RETRY_AFTER_S) });
+          }
+          if (!checked) {
+            const now = secrets.filter(({ credential, secret }) => credential.managed && secret !== undefined).map(({ credential }) => ask(credential));
+            if (now.some((outlook) => "ended" in outlook && outlook.ended === "source-off")) return refuse(SIGNIN_SOURCE_OFF);
           }
           // Every credential header of the host goes; exactly the pet's key's is set. None sent: nothing to replace.
           const strip = [...new Set(keys.flatMap((credential) => [credential.header, ...credential.strip]))];

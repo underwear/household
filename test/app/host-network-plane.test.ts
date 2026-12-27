@@ -747,3 +747,40 @@ test("a sign-in's key through the real interceptor, from SourceValues: its token
     expect(env.log()).not.toContain("token-0123456789");
   } finally { values?.stop(); await env.stop(); }
 }, 20_000);
+
+test("a sign-in's key whose source is turned off through the real interceptor: a token in force is refused at once (never sent), and a request held for a renewal is refused once the hold ends, never sent with what came late", async () => {
+  let values: SourceValues | undefined;
+  const env = await setup(undefined, { tokenComing: (secret, signal, binding) => values!.outlook(secret, signal, binding) });
+  try {
+    let on = true;
+    let keeper!: KeeperOptions;
+    const source = keeperSource("hold-signin", async (options) => { keeper = options; await options.onToken("sub", "live-token-0123456789"); return { stop() {} }; }, "harness holder");
+    values = new SourceValues({ directory: env.options.gatewaySecretsDir, sources: () => [], log: { info: () => {}, warn: () => {}, error: () => {} }, mark: () => {}, keySources: [{ ...source, active: () => on }] });
+    const wire = [{ target: env.target, header: "authorization" as const, prefix: "Bearer " }];
+    const agent = { credentialHeaders: [], accepts: [{ source: "hold-signin", marker: { prefix: "hold-signin:", account: (value: string) => value.slice("hold-signin:".length) || undefined, label: "Hold sign-in" }, kind: "sign-in", env: () => ({}), wire, withoutToken: "empty" }] } as unknown as AgentAdapter;
+    const placed = [{ house: "work", pet: "sibling", agent, key: "sub", keyUse: { kind: "sign-in", env: {}, wire }, model: "fixture" }] as unknown as PlacedPet[];
+    const stage = values.prepare([], undefined, undefined, { placed, keys: [{ name: "sub", provider: "anthropic" as const, value: "hold-signin:acct-1" }] });
+    const published = (await stage.signins).credentials(placed);
+    await env.reconcile([env.spec], published);
+    stage.commit(published);
+    const answer = async () => {
+      const response = await env.call(env.sibling, "/v1/messages");
+      return { status: response.status, body: await response.text() };
+    };
+    env.seen.length = 0;
+    expect((await answer()).status).toBe(200);
+    // Live, then off: its file still holds the token, which is never sent.
+    on = false;
+    expect(await answer()).toEqual({ status: 403, body: `Household gateway: ${SIGNIN_SOURCE_OFF}\n` });
+    // Held, then off: a renewal under way holds the request; the source goes off and the renewal ends with a token.
+    on = true;
+    await keeper.onToken("sub", undefined);
+    keeper.renewing!("sub", true);
+    setTimeout(() => { on = false; void Promise.resolve(keeper.onToken("sub", "late-token-0123456789")).then(() => keeper.renewing!("sub", false)); }, 200);
+    const started = Date.now();
+    expect(await answer()).toEqual({ status: 403, body: `Household gateway: ${SIGNIN_SOURCE_OFF}\n` });
+    expect(Date.now() - started).toBeLessThan(4000);
+    expect(env.seen.map(({ headers }) => headers.authorization)).toEqual(["Bearer live-token-0123456789"]);
+    expect(env.log()).not.toContain("token-0123456789");
+  } finally { values?.stop(); await env.stop(); }
+}, 20_000);

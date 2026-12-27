@@ -1238,16 +1238,25 @@ built-in keepers (`Keeper`) run as key sources through `keeperSource` (`app/cred
 - **The commit** (one, right after `network.reconcile`, for both targets) writes every key's file as its generation's
   tokens are then, says each token it withdraws (`tokenWithdrawn`, fixed words) and tells the daemon (`changed`, for
   placement); then every `out` of the reload hears `committed` resolve `true`. A failed reload's, or one a later prepare
-  replaced first, `false`.
+  replaced first, `false`. `committed` is the handover (the gateway's rules and files are this reload's, the generation
+  before replaced), not the end of the reload: placing bots and starting VMs may still run, or fail, after it. A key
+  file that can't be written is tried again (doubling waits, `warnings`), the new generation and its keeper in force.
+- **Expiry**: a key's token published with `expiresAt` is dropped once it has passed, from the snapshot, at the commit
+  (never written) and, in force, by a timer that withdraws it.
 - **The first-look rule** (contract text on `SourceOut.committed`): `keep` runs inside a reload, so a source's first
-  look publishes what it has and never starts a renewal there; one already due starts from `committed` resolving `true`,
-  and `false` starts nothing (the next `keep` decides again), never a fixed delay. Claude's keeper follows it
-  (`KeeperOptions.committed`); ChatGPT's first look may still refresh on the host, which boots no VM, until P6.4.
+  look publishes what it has and never starts a renewal there; no renewal of that generation starts before `committed`
+  resolves `true`, whichever timer reaches it, and `false` starts nothing (the next `keep` decides again), never a fixed
+  delay. Expiry and withdrawal never wait for it. Claude's keeper follows it (`KeeperOptions.committed`); ChatGPT's first
+  look may still refresh on the host, which boots no VM, until P6.4. P6.3's "refused while its reload runs" needs its
+  own job-finished signal.
 - **The gateway**: `outlook` answers key files too (the daemon sends every managed file there): a token's renewal under
-  way holds the request (`HOLD_MS`, 5 s), then 503 `TOKEN_UNAVAILABLE` with `retry-after: 10`; an ended sign-in, 403
-  `SIGNIN_ENDED`; a key whose source is off (`KeySource.active`), `ended: "source-off"`, 403 `SIGNIN_SOURCE_OFF`. A key
-  whose bot's source Household has none of is no source's that is off: its file stays empty and it is told 503, as
-  before.
+  way (the generation in force's: a pending or cancelled one's never holds a request, nor lifts an end) holds the
+  request (`HOLD_MS`, 5 s), then 503 `TOKEN_UNAVAILABLE` with `retry-after: 10`; an ended sign-in, 403 `SIGNIN_ENDED`;
+  a key whose source is off (`KeySource.active`), `ended: "source-off"`, 403 `SIGNIN_SOURCE_OFF`. The interceptor asks
+  before it uses a managed key's token (without waiting) and again after a hold, so a source turned off gets nothing
+  from a file it left. While off, a source is told nothing, its publications go nowhere, and at the next reload its
+  keepers end (`KeySource.off`). A key whose bot's source Household has none of is no source's that is off: its file
+  stays empty and it is told 503, as before. A key ref is checked whole (`refKey`: key and account).
 
 **Accounts (G2, `app/source-accounts.ts`).** A source's accounts are binding-free: each belongs to one workspace and is
 named by that workspace's secrets, never bound to bots, so a source's flow has no bots-and-access step. Only `form`

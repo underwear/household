@@ -660,12 +660,19 @@ export interface SourceOut {
    */
   ended(ref: SourceRef): void;
   /**
-   * Settles once the reload that called `keep` with this `out` is over: `true` when it committed (the gateway has what
-   * it published, and the reload is no longer running); `false` when it failed or a later `keep` replaced this one
-   * before it committed. **The first-look rule** (p6-design.md §4.6): `keep` runs inside a reload, so its first look
-   * publishes what the source has and never starts a renewal there (a sign-in VM, a refresh that rotates a token); a
-   * renewal already due is started from here, once this resolves `true` (through `ctx.timers`). `false` starts
-   * nothing: the next `keep` decides again. Never a fixed delay: an apply can take longer than any.
+   * The handover of the reload that called `keep` with this `out`: `true` once its commit made this generation the one
+   * in force (the gateway's rules and files are this reload's, its publications are written at once from then on, and
+   * the generation before is replaced); `false` when that reload failed or a later `keep` replaced this one before it
+   * committed. It says nothing of the rest of the reload: what follows the commit (placing bots, starting their VMs) may
+   * still be running, or fail, after it resolves `true`. (P6.3's utility VMs, refused while their reload runs, need a
+   * signal of their own for that, not this one.)
+   *
+   * **The first-look rule** (p6-design.md §4.6): `keep` runs inside a reload, so its first look publishes what the
+   * source has and never starts a renewal there (a sign-in VM, a refresh that rotates a token). No renewal of this
+   * generation starts before this resolves `true`, whichever timer reaches one (through `ctx.timers`); `false` starts
+   * nothing: the next `keep` decides again. Never a fixed delay: an apply can take longer than any. A value's expiry
+   * and withdrawal never wait for it: a token that runs out meanwhile is published with its `expiresAt`, so it is never
+   * written once it has passed.
    */
   readonly committed: Promise<boolean>;
 }

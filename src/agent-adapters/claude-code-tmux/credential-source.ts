@@ -256,8 +256,8 @@ const RETRY_MS = 5 * 60_000;
 
 export interface ClaudeRefreshOptions {
   keys: { name: string; value: string }[];
-  /** A key's current token for the gateway; undefined when it has none any more (the sign-in ended). */
-  onToken(name: string, token: string | undefined): void | Promise<void>;
+  /** A key's current token for the gateway, until `expiresAt`; undefined when it has none any more (the sign-in ended). */
+  onToken(name: string, token: string | undefined, expiresAt?: number): void | Promise<void>;
   /** Fixed text only: never what Claude or the VM said, which could carry a token. */
   log?(text: string): void;
   /** A renewal of the key started (`true`) or has its outcome (`false`): `KeeperOptions.renewing`. */
@@ -266,7 +266,7 @@ export interface ClaudeRefreshOptions {
   ended?(name: string): void;
   /** Whether a renewal may start now (false once Household is stopping): `KeeperOptions.mayRenew`. */
   mayRenew?(): boolean;
-  /** How the reload that started it ended: `KeeperOptions.committed`. */
+  /** Whether the reload that started it handed its keys over to it: `KeeperOptions.committed`. */
   committed?: Promise<boolean>;
 }
 
@@ -277,10 +277,11 @@ class RenewalsClosed extends Error {}
  * Keeps `keys` (sign-ins) fresh: each token published as it is, renewed in a VM 90 minutes before it runs out, one job
  * per key at a time (`state`), a failed one tried again in 5 minutes whichever keeper looks, an ended one only
  * looked at hourly. A token is withdrawn when it runs out, and one this keeper published that ran out during a backoff
- * is renewed at once (`Keeper`). The first look never renews: it runs inside a network reload, and a renewal's VM needs
- * one of its own; one already due starts once that reload has committed (`committed`, the contract's first-look rule),
- * and none when it failed or was replaced (its successor looks again). Resolves once every key's token is published (or
- * said to be none).
+ * is renewed at once (`Keeper`). No renewal starts before the reload that started it has handed its keys over
+ * (`committed`, the contract's first-look rule), whichever timer reaches one, and none when that reload failed or was
+ * replaced (its successor looks again): the first look runs inside a network reload, and a renewal's VM needs one of
+ * its own. A token's expiry and withdrawal never wait for that. Resolves once every key's token is published (or said
+ * to be none).
  */
 export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { store: SigninStore; state: SigninState; launch(): Promise<SigninVm>; now?: () => number }): Promise<{ stop(): void }> {
   const { store, state } = deps;
@@ -295,11 +296,13 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
     timer.unref?.();
     timers.add(timer);
   };
+  /** Whether the reload that started this keeper handed its keys over to it: no renewal starts before. */
+  const handedOver = options.committed ?? Promise.resolve(true);
   /** What this keeper last published of each key. */
   const held = new Map<string, string | undefined>();
-  const publish = async (name: string, token: string | undefined) => {
+  const publish = async (name: string, token: string | undefined, expiresAt?: number) => {
     if (stopped) return;
-    await options.onToken(name, token);
+    await options.onToken(name, token, token === undefined ? undefined : expiresAt);
     held.set(name, token);
   };
   const usable = (name: string, credentials: ClaudeCredentials | undefined) =>
@@ -335,24 +338,27 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
       // A token this keeper published that ran out during a backoff: withdrawn, and renewed at once.
       const lapsed = held.get(name) !== undefined && !usable(name, credentials);
       if (due && (first || (wait > 0 && !lapsed))) {
-        await publish(name, usable(name, credentials));
-        const again = () => later(Math.max(0, within(wait, credentials)), () => keep(name, org, false));
-        // The first look's renewal waits for the reload it runs in to commit; one that failed or was replaced starts none.
-        if (first && options.committed) void options.committed.then((committed) => { if (committed) again(); }, () => {});
-        else again();
+        await publish(name, usable(name, credentials), credentials.expiresAt);
+        // Looked at again when the backoff ends or the token runs out (it is withdrawn then), whichever comes first,
+        // from their absolute times: never later for an apply that took long.
+        later(Math.max(0, within((state.retryAt.get(name) ?? 0) - now(), credentials)), () => keep(name, org, false));
         return;
       }
+      // The first-look rule: no renewal before the reload this keeper runs in has handed its keys over; none at all once
+      // that reload failed or was replaced (this keeper is being stopped). What it staged meanwhile runs out on its own.
+      if (due && !(await handedOver)) return;
+      if (stopped) return;
       if (due) options.renewing?.(name, true);
       try {
         // A token that ran out goes once its renewal is under way: meanwhile requests wait for the new one (held, not
         // refused at once), never take the dead one.
-        if (due && lapsed) await publish(name, undefined);
+        if (due && held.get(name) !== undefined && !usable(name, credentials)) await publish(name, undefined);
         if (due) {
           await renewKey(name, org);
           state.retryAt.delete(name);
           credentials = await store.credentials(name);
         }
-        await publish(name, usable(name, credentials));
+        await publish(name, usable(name, credentials), credentials.expiresAt);
       } finally { if (due) options.renewing?.(name, false); }
       if (ended || state.foreign.has(name)) {
         if (!usable(name, credentials)) {
@@ -370,7 +376,7 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
       // A token still alive goes on being used until it runs out; renewal is tried again meanwhile.
       const stored = await store.credentials(name).catch(() => undefined);
       const alive = usable(name, stored);
-      await publish(name, alive);
+      await publish(name, alive, stored?.expiresAt);
       options.log?.(alive
         ? `Claude sign-in '${name}': renewal failed; its token holds for now, retrying in 5 minutes`
         : `Claude sign-in '${name}' has no live token: its bots get no answers from Claude; retrying in 5 minutes (or sign in again: house key signin claude-signin ${name})`);

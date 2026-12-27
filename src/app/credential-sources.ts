@@ -77,7 +77,7 @@ export function keeperSource(id: string, keeper: Keeper, whose: string): KeySour
           session = await keeper({
             keys: [...given.keys],
             log: given.log,
-            onToken: (name, token) => { if (token) out.publish(refOf(name), token); else out.withdraw(refOf(name)); },
+            onToken: (name, token, expiresAt) => { if (token) out.publish(refOf(name), token, expiresAt); else out.withdraw(refOf(name)); },
             renewing: (name, started) => {
               const open = underway.get(name) ?? [];
               underway.set(name, open);
@@ -104,6 +104,11 @@ export function keeperSource(id: string, keeper: Keeper, whose: string): KeySour
         if (inForce !== session) end(inForce);
         inForce = session;
       });
+    },
+    // Found off: its keepers end; a later keep (on again) starts its own.
+    off() {
+      for (const session of [...running]) end(session);
+      inForce = undefined;
     },
     stop() {
       stopped = true;
