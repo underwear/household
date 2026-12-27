@@ -27,7 +27,7 @@ import { A, B, W1, p5Gate, type P5Gate } from "./plugins-gate-p5-fixture";
  *   - `health`, a health check of `nas.lan` (the gate's resolver: `192.168.1.20`, class `local`, pinned), an
  *     Authorization header its credential; the gate's dialer reaches that address on a fixture server;
  *   - `updates`, a Telegram bot's updates (`telegram-bot`) over a fake Bot API (Telegram's host overridden), A subscribed;
- *   - `mail`, an IMAP mailbox (paused: its reads are core's and P5.12c's), A subscribed;
+ *   - `mail`, an IMAP mailbox (paused: its reads are plugin Mail's since P5.9a, over `ctx.process`, and P5.12c's rows), A subscribed;
  * - this machine's addresses as the gate says them (loopback, a LAN address, a VM bridge and its subnet), never the
  *   host's; a resolver that answers from the gate's table only (never the network); a dialer that records every dial
  *   (the "dial spy") and reaches the pinned local address on its fixture server;
