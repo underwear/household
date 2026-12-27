@@ -93,6 +93,27 @@ their settings.
   on first (with it off and runs unfinished, `house status` and `house doctor` remind you): the older release's own
   scheduler runs the tasks again, and would take a run it never saw end as still running; its answers about a task also show a `target` field it doesn't know (an id, or empty), which
   means nothing to it.
+- **Inboxes** runs your workspaces' [inboxes](../inboxes/): it checks their sources, brings each new event to the bots
+  you subscribed, keeps each bot's history of them, and gives bots the `inbox_*` tools to read it. It is on by default,
+  so a household that had inboxes keeps them with nothing to change: the same inboxes, their histories and the events
+  still waiting, checked as before; the first check after the update goes on from where the last one stopped, bringing
+  nothing again and skipping nothing. It also reads the feeds, health checks, JSON watchers, HTTP sources, Grafana
+  alerts and Datadog monitors; a Telegram bot's updates and mailboxes are still read by Household itself. The workspace
+  switch **Inboxes** is still yours (off until you turn it on). The inboxes' settings and the "Test connection" stay
+  Household's, and so do where an inbox may reach, what is masked of what a source says, who gets an event and how a bot
+  is told it comes from outside.
+  - **The plugin off:** nothing is checked. Each inbox says "not checked: Inboxes is off; settings and events are
+    kept", and **Check now** is refused. Events waiting to be delivered wait, those already queued for a bot too, while
+    the bot answers other messages; none is lost. The bots lose the inbox tools and their part of the instructions. A
+    Telegram bot an inbox was reading is let go. Each inbox's name, bots and delivery stay yours to edit, and so do the
+    sources Household still knows the fields of. The **Inboxes** switch stays listed and yours to set meanwhile
+    ("plugin Inboxes is off").
+  - **On again:** checks go on from where they were; events that waited go out as one catch-up summary per place.
+
+  Turning the **Inboxes** switch off in a workspace, unsubscribing a bot or removing an inbox still drops the events
+  queued for those bots, as before: that is your decision about them, not the plugin's. A bot deleted takes its place in
+  each event's history with it at once, whether the plugin is on or off. If you go back to an older release, it reads
+  the inboxes again by itself, the plugin's switch unknown to it.
 - **HTTP previews** lets bots ask to [show you a web app](../previews/) from their VM by a link. It is on by default,
   and asks nothing new of you: the workspace switch **HTTP previews** is still yours (off until you turn it on), and
   every preview still waits for your press on Household's own card. The plugin holds only what bots see: the
@@ -386,6 +407,11 @@ A plugin that adds to what bots do may bring a switch of its own, listed with th
 workspace, that workspace's bots and their sideworkers lose its tools and what it adds to their instructions and
 messages; its data stays. Its tools come and go at once; the bots restart, between their turns, only if it adds to
 their instructions.
+
+The **Inboxes** switch is Household's own too from before Inboxes became a plugin, and Household still reads it: it
+gates the plugin's tools (a workspace's bots only, never their sideworkers) and its part of the instructions, and
+Household goes on reading it for what it decides of inbox events (turned off, the events still queued for that
+workspace's bots are dropped), whether the plugin is on or not.
 
 The **HTTP previews** switch is different: it was Household's own before previews became a plugin, and Household
 still reads it. It hides no tools (a bot and its sideworkers keep them, and Household refuses a preview while it is
