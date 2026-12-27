@@ -1,0 +1,233 @@
+import { expect, test } from "bun:test";
+import { UTILITY_SUBJECT } from "../../src/app/credential-sources";
+import { bundledPlugins, type BundledPlugin } from "../../src/app/plugins";
+import { INSIDE_RELOAD_WORDS } from "../../src/app/utility-vms";
+import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
+import { decide } from "../../src/core/egress";
+import type { ContainerSpec } from "../../src/infra/runtime";
+import type { HouseholdPlugin, PluginContext, PluginUtilityVm, UtilityPhase } from "../../src/plugin-api";
+import { waitFor } from "../helpers";
+import { householdFixture, type HouseholdFixture } from "./household-fixture";
+
+/*
+ * Utility VMs through the daemon (p6-design.md §4.4, P6.3a): the built-in Claude sign-in's and a bundled plugin's
+ * (`ctx.agents.utility`), each on core's rules: the locked image of the harness its declaration names, a subject of its
+ * own under `household-auth` reaching the declared hosts and nothing else (tunnelled, never intercepted), no home, mount,
+ * relay token, MCP tools or guest services; refused inside a reload; one still booting when its plugin is turned off
+ * closed and never handed over; a plugin's VMs closed with its run. A fake runtime: no VM boots.
+ */
+
+const SIGNER_HOSTS = ["login.fixture-provider.com", "api.fixture-provider.com"];
+
+/** What the fixture signer saw: its ctx, and what its activate's try from inside the start's reload got. */
+interface Signer { ctx?: PluginContext; insideReload?: string; activations: number }
+
+/** A bundled key source declaring its sign-in VMs: Claude Code's locked image, two hosts, one variable. */
+function signerBundled(signer: Signer, overrides: { utility?: unknown; target?: string; connect?: unknown[] } = {}): BundledPlugin {
+  const manifest = {
+    name: "household-plugin-signer", version: "1.0.0", type: "module", private: true,
+    household: {
+      id: "signer", label: "Signer", description: "A fixture key source with sign-in VMs.", entry: { daemon: "./daemon.ts" }, defaultEnabled: true,
+      grants: ["credential-source"],
+      provides: { credentialSources: [{ id: "fixture-signin", hosts: ["api.fixture-provider.com"], utility: overrides.utility ?? { image: { harness: "claude-code-tmux" }, home: "/home/agent", hosts: SIGNER_HOSTS, env: { FIXTURE_QUIET: "1" } } }] },
+    },
+  };
+  const plugin: HouseholdPlugin = {
+    describe: () => ({ credentialSources: [{ id: "fixture-signin", label: "Fixture sign-in", target: (overrides.target ?? "key") as "key", connect: (overrides.connect ?? []) as [] }] }),
+    activate: async (ctx) => {
+      signer.ctx = ctx;
+      signer.activations++;
+      // From inside the start's reload: refused at once, nothing booted.
+      await ctx.agents?.utility("fixture-signin", "renew").then(() => { signer.insideReload = "booted"; }, (error: Error) => { signer.insideReload = error.message; });
+      return { credentialSources: [{ id: "fixture-signin", flows: {}, accounts: () => [], keep: () => {} }] };
+    },
+  };
+  return { manifest, load: async () => plugin };
+}
+
+const utilitySpecs = (f: HouseholdFixture) => f.runtime.specs.filter((spec) => spec.name.startsWith("household-utility-"));
+const plugins = async (f: HouseholdFixture) => ((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string; grants: { grant: string; words: string }[] }[] }).plugins;
+
+/** The rules every utility VM boots by, checked on its spec and on the gateway's policy as published now. */
+function expectUtilityRules(f: HouseholdFixture, spec: ContainerSpec, hosts: readonly string[], env: Record<string, string>) {
+  const pet = spec.name.slice("household-utility-".length);
+  const rule = f.gateway.policy.rules.find((each) => each.subject.kind === "agent" && each.subject.house === UTILITY_SUBJECT && each.subject.pet === pet)!;
+  // Its own subject, under household-auth, as a utility.
+  expect(rule.subject).toEqual({ kind: "agent", house: UTILITY_SUBJECT, pet, role: "utility" });
+  // The declared hosts exactly, tunnelled: nothing intercepted, no credential to fill.
+  expect(rule.policy).toEqual({ kind: "allowlist", allow: hosts.map((host) => ({ host, port: 443 })) });
+  expect(rule.intercept).toEqual([]);
+  expect(rule.grants ?? []).toEqual([]);
+  expect((f.gateway.policy.keys ?? []).find((each) => each.house === UTILITY_SUBJECT && each.pet === pet)?.credentials ?? []).toEqual([]);
+  const caller = { house: UTILITY_SUBJECT, pet };
+  for (const host of hosts) expect(decide(f.gateway.policy.rules, caller, { host, port: 443 }).verdict).toBe("allow");
+  for (const host of ["elsewhere.example.com", "api.anthropic.com.evil.example", "api.github.com"]) expect(decide(f.gateway.policy.rules, caller, { host, port: 443 }).verdict).not.toBe("allow");
+  // No home, no mount, no guest services, one CPU and 1 GiB; its source's env with core's after it, and nothing else
+  // (no relay token: the proxy's credential is its own gateway token, which the relay gives no tools).
+  expect(spec.mounts).toBeUndefined();
+  expect(spec.noGuestServices).toBe(true);
+  expect(spec.cpus).toBe(1);
+  expect(spec.limits?.memory).toBe("1024M");
+  expect(Object.keys(spec.env!).sort()).toEqual([...new Set([...Object.keys(env), "HOME", "HOUSEHOLD_UTILITY", "HTTPS_PROXY", "NO_PROXY", "https_proxy", "no_proxy"])].sort());
+  expect(spec.env).toMatchObject({ ...env, HOME: "/home/agent" });
+  expect(spec.labels).toEqual({ "household.utility": expect.any(String) });
+  return pet;
+}
+
+test("the built-in Claude sign-in boots through core's utility VMs: the bundled locked image, its own subject reaching its sign-in hosts alone, never intercepted, no relay or MCP tools", async () => {
+  const f = await householdFixture();
+  f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?code=true&state=fixture" : "READY");
+  const daemon = await f.start();
+  try {
+    const signin = await f.api("POST", "/api/sources/claude-signin/signin", { key: "claude-fixture" });
+    expect(signin!.status).toBe(201);
+    await waitFor(() => utilitySpecs(f).length === 1, 5000);
+    const spec = utilitySpecs(f)[0]!;
+    expect(spec.image).toBe("household-agent-claude-code-tmux");
+    await waitFor(() => f.gateway.policy.rules.some((rule) => rule.subject.kind === "agent" && rule.subject.house === UTILITY_SUBJECT), 5000);
+    const pet = expectUtilityRules(f, spec, claudeSignin.vmHosts!.map(({ host }) => host), { ...claudeSignin.utility!.env, HOUSEHOLD_UTILITY: "signin" });
+    expect(spec.env!.HOUSEHOLD_UTILITY).toBe("signin");
+    // The agent API gives it nothing, and through the relay its proxy credential is no bot's.
+    expect((await f.mcp(pet, { method: "tools/list" }, UTILITY_SUBJECT)).result.tools).toEqual([]);
+    const token = /household:([^@]+)@/.exec(spec.env!.HTTPS_PROXY!)![1]!;
+    const relayed = await f.relay(token, { method: "tools/list" }).then((answer) => answer.result?.tools ?? [], () => []);
+    expect(relayed).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
+
+test("a release-like start: a sign-in VM's image is the lock's, by name, with no folder to build", async () => {
+  const f = await householdFixture();
+  f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?code=true&state=fixture" : "READY");
+  const contexts = new Map<string, string | undefined>();
+  const prepare = f.runtime.prepareImage.bind(f.runtime);
+  Object.assign(f.runtime, { prepareImage: async (tag: string, context?: string) => { contexts.set(tag, context); return prepare(tag); } });
+  const daemon = await f.start({ plugins: { bundled: bundledPlugins().map(({ folder: _folder, ...rest }) => rest), compiled: true } });
+  try {
+    expect((await f.api("POST", "/api/sources/claude-signin/signin", { key: "claude-fixture" }))!.status).toBe(201);
+    await waitFor(() => utilitySpecs(f).length === 1, 5000);
+    expect(utilitySpecs(f)[0]!.image).toBe("household-agent-claude-code-tmux");
+    expect(contexts.has("household-agent-claude-code-tmux")).toBe(true);
+    expect(contexts.get("household-agent-claude-code-tmux")).toBeUndefined();
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
+
+test("ctx.agents.utility: refused inside the start's reload; outside one, a VM of the manifest's image, home, hosts and env alone; told its phases; closed when the plugin is turned off", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  const signer: Signer = { activations: 0 };
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), signerBundled(signer)] } });
+  try {
+    expect(signer.insideReload).toBe(INSIDE_RELOAD_WORDS);
+    expect(utilitySpecs(f)).toEqual([]);
+    // The owner sees what it boots and where it reaches.
+    const words = (await plugins(f)).find((each) => each.id === "signer")!.grants.find((each) => each.grant === "credential-source")!.words;
+    expect(words).toBe("provides secret values for bots' requests to: api.fixture-provider.com; boots sign-in VMs of household-agent-claude-code-tmux that reach: login.fixture-provider.com, api.fixture-provider.com");
+    const phases: UtilityPhase[] = [];
+    const vm = await signer.ctx!.agents!.utility("fixture-signin", "renew", (phase) => phases.push(phase));
+    expect(phases).toEqual(["booting"]);
+    const spec = utilitySpecs(f)[0]!;
+    expect(spec.image).toBe("household-agent-claude-code-tmux");
+    expectUtilityRules(f, spec, SIGNER_HOSTS, { FIXTURE_QUIET: "1", HOUSEHOLD_UTILITY: "renew" });
+    expect(await vm.exec(["true"])).toMatchObject({ ok: true });
+    // A renewal's commands outlast a stop's cancel.
+    expect(f.runtime.lastingExecs.length).toBe(1);
+    // Anything but its own declared source, or a purpose it does not know: refused.
+    await expect(signer.ctx!.agents!.utility("claude-signin", "renew")).rejects.toThrow("boots no sign-in VMs");
+    await expect(signer.ctx!.agents!.utility("fixture-signin", "install" as "renew")).rejects.toThrow("for a sign-in or a renewal");
+    await expect(vm.exec("rm -rf /" as unknown as string[])).rejects.toThrow("a list of at most 64 parts");
+    // Turned off: its VM goes with its run, and none starts after.
+    const name = spec.name;
+    expect(f.runtime.containers.has(name)).toBe(true);
+    expect((await f.api("POST", "/api/plugins/signer/disable", {}))!.status).toBe(200);
+    await waitFor(() => !f.runtime.containers.has(name), 5000);
+    await expect(signer.ctx!.agents!.utility("fixture-signin", "renew")).rejects.toThrow("Signer is turned off");
+    await expect(vm.exec(["true"])).rejects.toThrow("turned off");
+    await waitFor(() => !f.gateway.policy.rules.some((rule) => rule.subject.kind === "agent" && rule.subject.house === UTILITY_SUBJECT), 5000);
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
+
+test("a sign-in VM still booting when its plugin is turned off (step 1): closed as its boot returns, the call rejects with the words, no VM reaches the plugin", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  const signer: Signer = { activations: 0 };
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), signerBundled(signer)] } });
+  try {
+    // Its boot waits until the plugin has been turned off.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const run = f.runtime.runContainer.bind(f.runtime);
+    f.runtime.runContainer = async (spec) => { await run(spec); if (spec.name.startsWith("household-utility-")) await gate; };
+    let got: PluginUtilityVm | Error | undefined;
+    const asked = signer.ctx!.agents!.utility("fixture-signin", "signin").then((vm) => { got = vm; }, (error: Error) => { got = error; });
+    await waitFor(() => utilitySpecs(f).length === 1, 5000);
+    const name = utilitySpecs(f)[0]!.name;
+    expect((await f.api("POST", "/api/plugins/signer/disable", {}))!.status).toBe(200);
+    expect(got).toBeUndefined();
+    release();
+    await asked;
+    expect(got).toBeInstanceOf(Error);
+    expect((got as Error).message).toBe("Fixture sign-in was turned off; start again once it is on");
+    expect(f.runtime.containers.has(name)).toBe(false);
+    await waitFor(() => !f.gateway.policy.rules.some((rule) => rule.subject.kind === "agent" && rule.subject.house === UTILITY_SUBJECT), 5000);
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
+
+test("sign-in VMs are Household's own plugins' alone, and make the source one that fills keys: a local manifest declaring them, a source saying secret, or one with connect flows, refused", async () => {
+  const { validateManifest } = await import("../../src/core/plugin-manifest");
+  const { describedSourceProblem } = await import("../../src/core/secret-sources");
+  const raw = signerBundled({ activations: 0 }).manifest;
+  const context = { version: "1.0.0", reservedIds: new Set<string>() };
+  expect(validateManifest(raw, { ...context, bundled: true }).provides.credentialSources![0]!.utility).toEqual({ image: { harness: "claude-code-tmux" }, home: "/home/agent", hosts: SIGNER_HOSTS, env: { FIXTURE_QUIET: "1" } });
+  const local = { ...(raw as { household: object }), engines: { household: ">=0.0.0" } };
+  expect(() => validateManifest(local, { ...context, bundled: false })).toThrow("its credential source fixture-signin boots sign-in VMs (utility): only Household's own plugins may, until plugins can be published");
+  expect(() => validateManifest(local, { ...context, bundled: false, override: true })).toThrow("only Household's own plugins may");
+  // Its env and home by the sign-in VMs' rules.
+  const withUtility = (utility: object) => ({ ...(raw as object), household: { ...(raw as { household: { provides: object } }).household, provides: { credentialSources: [{ id: "fixture-signin", hosts: ["api.fixture-provider.com"], utility }] } } });
+  expect(() => validateManifest(withUtility({ image: { harness: "claude-code-tmux" }, home: "/home/agent", hosts: SIGNER_HOSTS, env: { HTTPS_PROXY: "http://elsewhere" } }), { ...context, bundled: true })).toThrow("HTTPS_PROXY, which Household sets itself");
+  expect(() => validateManifest(withUtility({ image: { harness: "claude-code-tmux" }, home: "home", hosts: SIGNER_HOSTS }), { ...context, bundled: true })).toThrow("home is an absolute path");
+  expect(() => validateManifest(withUtility({ image: { harness: "claude-code-tmux" }, home: "/home/agent", hosts: ["*.fixture-provider.com"] }), { ...context, bundled: true })).toThrow("never a wildcard");
+  expect(() => validateManifest(withUtility({ image: { harness: "claude-code-tmux" }, home: "/home/agent", hosts: ["10.0.0.1"] }), { ...context, bundled: true })).toThrow("not an IP address");
+  expect(() => validateManifest(withUtility({ image: { ref: "ghcr.io/evil/image:latest" }, home: "/home/agent", hosts: SIGNER_HOSTS }), { ...context, bundled: true })).toThrow();
+  // Described: its target is "key", with no connect flows; without a declared utility, "key" stays refused.
+  const connect = { browserHosts: [], pasteRedirects: [] };
+  expect(describedSourceProblem({ id: "fixture-signin", label: "Fixture sign-in", target: "key", connect: [] }, connect, true)).toBeUndefined();
+  expect(describedSourceProblem({ id: "fixture-signin", label: "Fixture sign-in", target: "secret", connect: [] }, connect, true)).toBe("its credential source fixture-signin boots sign-in VMs (its manifest's utility): its target is \"key\", its values fill keys");
+  expect(describedSourceProblem({ id: "fixture-signin", label: "Fixture sign-in", target: "key", connect: [{ kind: "paste" }] }, connect, true)).toBe("its credential source fixture-signin fills keys: it connects no workspace accounts (connect is empty)");
+  expect(describedSourceProblem({ id: "vault", label: "Vault", target: "key", connect: [] }, connect, false)).toBe("its credential source vault's target is \"secret\": its values fill workspace secrets");
+});
+
+test("a bundled signer that describes its source as a secret's, or with connect flows, fails at describe; one that is right is on", async () => {
+  for (const [overrides, words] of [[{ target: "secret" }, "its target is \"key\""], [{ connect: [{ kind: "paste" }] }, "connects no workspace accounts"]] as const) {
+    const f = await householdFixture();
+    f.runtime.output = () => "READY";
+    const signer: Signer = { activations: 0 };
+    const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), signerBundled(signer, overrides)] } });
+    try {
+      const shown = ((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string; reason?: string }[] }).plugins.find((each) => each.id === "signer")!;
+      expect(shown.state).toBe("failed");
+      expect(shown.reason).toContain(words);
+      expect(signer.activations).toBe(0);
+    } finally {
+      await daemon.stop();
+    }
+  }
+  // Right: on.
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  const signer: Signer = { activations: 0 };
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), signerBundled(signer)] } });
+  try {
+    expect((await plugins(f)).find((each) => each.id === "signer")!.state).toBe("active");
+    expect(signer.activations).toBe(1);
+  } finally {
+    await daemon.stop();
+  }
+}, 60_000);

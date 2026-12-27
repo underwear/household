@@ -132,9 +132,9 @@ import { SourceValues } from "./source-values";
 import { orphanLines, SourceAccounts } from "./source-accounts";
 import { INITIAL_REVISION, type SourceHouseStore } from "../infra/source-house-store";
 import { coalesced } from "./coalesced";
-import { configKeys, forgetSignin, keeperSources, signinFlows, signinInfo, startCredentialSources, UTILITY_SUBJECT, utilitySubject } from "./credential-sources";
+import { configKeys, forgetSignin, keeperSources, signinFlows, signinInfo, startCredentialSources, UTILITY_SUBJECT } from "./credential-sources";
 import { SourceSignins } from "./source-signins";
-import { namesSource, utilityProblem, type CredentialSource, type Keeper, type SigninPhase, type SigninVm, type SigninVmMode } from "../core/credential-source";
+import { namesSource, type CredentialSource, type Keeper, type SigninPhase, type SigninVm, type SigninVmMode, type SourceUtility } from "../core/credential-source";
 import { workspaceProblems } from "../core/workspace-problems";
 import { ChannelRegistry, channelBotKey, configCheck, configWarnings, inboxBotKey, knownChannelKinds, knownPlatforms, liveMap, workspaceOwnerProblems } from "./kinds";
 import { Chat, type OpenChannels } from "./chat";
@@ -174,6 +174,7 @@ import type { PluginRecords } from "../infra/plugin-store";
 import type { PluginStorage } from "../infra/plugin-sql";
 import { savedGatewayPorts } from "../infra/gateway-ports";
 import { QueueJobs } from "./queue-jobs";
+import { UtilityVms, type UtilityPhase } from "./utility-vms";
 import { HOUSE_FEATURES, KEPT_SWITCHES, type KeptSwitch } from "../core/house-features";
 
 export interface DaemonDeps {
@@ -1055,45 +1056,46 @@ export async function startDaemon(deps: DaemonDeps) {
   const queueJobs = new QueueJobs();
   const bundledHere = deps.plugins?.bundled ?? bundledPlugins();
   /**
-   * The image a source's sign-in VM boots (its `utility`, checked): the bundled plugin's whose manifest provides its
-   * harness (in a release the lock's, by name, lock first: its plugins have no folder; in a checkout its folder,
-   * contained), else core's built-in adapter's (until its harness moves); never the live registry.
+   * The image a source's sign-in VM boots (its `utility`): the bundled plugin's whose manifest provides its harness (in a
+   * release the lock's, by name, lock first: its plugins have no folder; in a checkout its folder, contained), else
+   * core's built-in adapter's (until its harness moves); never the live registry.
    */
-  const utilityImageOf = (source: CredentialSource): UtilityImage => {
-    const utility = source.utility;
-    if (!utility) throw new HouseholdError(`this Household boots no VMs for ${source.service} sign-ins`);
-    const problem = utilityProblem(utility);
-    if (problem) throw new HouseholdError(`${source.service} sign-ins: ${problem}`);
+  const utilityImageOf = (utility: SourceUtility, service: string): UtilityImage => {
     if (bundledHarnesses(bundledHere).some((harness) => harness.name === utility.image)) {
       const image = harnessImageOf(utility.image, bundledHere, bundledManifest, undefined, deps.plugins?.compiled);
-      if ("problem" in image) throw new HouseholdError(`this Household has no image for ${source.service} sign-ins (${image.problem})`);
+      if ("problem" in image) throw new HouseholdError(`this Household has no image for ${service} sign-ins (${image.problem})`);
       return { name: utility.image, ...image, home: utility.home };
     }
     const core = deps.agents.get(utility.image);
-    if (!core) throw new HouseholdError(`this Household has no image for ${source.service} sign-ins`);
+    if (!core) throw new HouseholdError(`this Household has no image for ${service} sign-ins`);
     return { name: utility.image, ...(core.imageContext === undefined ? {} : { context: core.imageContext }), home: utility.home };
   };
-  const launchSigninVm = (source: CredentialSource) => async (mode: SigninVmMode, progress?: (phase: SigninPhase) => void): Promise<SigninVm> => {
-    if (!appliedHousehold) throw new HouseholdError("Household is still starting: try again in a moment");
-    if (appliedHousehold.houses.some((house) => house.name === UTILITY_SUBJECT)) throw new HouseholdError(`a workspace is named '${UTILITY_SUBJECT}', which Household keeps for its own sign-in VMs: rename it to sign in to ${source.service}`);
+  // Core's utility VMs (p6-design.md §4.4): every source's sign-in and renewal VMs, the built-in sources' and plugins'.
+  const utilityVms = new UtilityVms({
+    jobs: queueJobs,
+    refused: (service) => {
+      if (!appliedHousehold) return "Household is still starting: try again in a moment";
+      if (appliedHousehold.houses.some((house) => house.name === UTILITY_SUBJECT)) return `a workspace is named '${UTILITY_SUBJECT}', which Household keeps for its own sign-in VMs: rename it to sign in to ${service}`;
+      return undefined;
+    },
     // Its VM's image is the bundled, locked one of its source's `utility`, whatever that harness's plugin's state: never
     // read from the live registry (p6-design.md A.3, D21).
-    const image = utilityImageOf(source);
-    const pet = `u-${randomBytes(5).toString("hex")}`;
-    utilities.set(pet, utilitySubject(pet, source.vmHosts ?? []));
-    const network = () => enqueue(async () => { if (appliedHousehold) await applyPlacement(appliedHousehold, placed); });
-    const release = async () => { utilities.delete(pet); await network().catch(() => {}); };
-    try {
-      await network();
-      // A renewal's commands outlast a stop's cancel: once it has handed the refresh token in, its new tokens are the
-      // only live ones until saved, and the stop waits for it (`stop`, below), whichever harness's source it is.
-      const vm = await pets.runUtility(image, { house: UTILITY_SUBJECT, pet }, source.utility!.env, { utility: mode, ...(progress ? { progress } : {}), lasting: mode === "renew" });
-      return { exec: vm.exec, close: async () => { await vm.close().catch(() => {}); await release(); } };
-    } catch (error) {
-      await pets.removeUtility(pet).catch(() => {}); // this one only: another key's may be mid-renewal
-      await release();
-      throw error;
-    }
+    image: utilityImageOf,
+    subjects: utilities,
+    network: () => enqueue(async () => { if (appliedHousehold) await applyPlacement(appliedHousehold, placed); }),
+    boot: (image, identity, env, options) => pets.runUtility(image, identity, env, options),
+    remove: (pet) => pets.removeUtility(pet),
+    log: (text) => events.info(text),
+  });
+  const launchSigninVm = (source: CredentialSource) => async (mode: SigninVmMode, progress?: (phase: SigninPhase) => void): Promise<SigninVm> => {
+    if (!source.utility) throw new HouseholdError(`this Household boots no VMs for ${source.service} sign-ins`);
+    // A renewal's commands outlast a stop's cancel: once it has handed the refresh token in, its new tokens are the only
+    // live ones until saved, and the stop waits for it (`stop`, below), whichever harness's source it is. A built-in
+    // sign-in hears no `queued` (its phases are the image's and the boot's).
+    return utilityVms.open({
+      source: source.id, service: source.service, utility: source.utility, hosts: source.vmHosts ?? [], purpose: mode, lasting: mode === "renew",
+      ...(progress ? { progress: (phase: UtilityPhase) => { if (phase !== "queued") progress(phase); } } : {}),
+    });
   };
   const credentialKeys = configKeys(config);
   const sources = startCredentialSources(knownCredentialSources(), paths.configFile, (source) => ({
@@ -1552,6 +1554,8 @@ export async function startDaemon(deps: DaemonDeps) {
     credentialSources: { register: (plugin) => sourceValues.register(plugin), active: (plugin) => sourceAccounts.reconcile(plugin), ended: (plugin, how) => sourceValues.ended(plugin, how) },
     // Plugins' programs (grant `process`): their runs' folders swept as the plugins are found, before any activates.
     processes: pluginProcesses,
+    // Sign-in VMs of the bundled sources that declare them (`ctx.agents.utility`): core's, as the built-in sources' are.
+    utilityVms,
     // Core's owner-request kinds (p5-design.md §3.9): previews and folder requests, whole, wired below (`wireRequests`);
     // reached only once a plugin is on. A plugin's run ending cancels what it asked for and closes its previews.
     ownerRequests: {

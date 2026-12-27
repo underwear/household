@@ -56,7 +56,9 @@ import { pluginNet, type OutboundIO, type OutboundLedger } from "./plugin-net";
 import { pinnedDialer } from "../infra/outbound";
 import { layoutOfFiles, type AgentAdapter, type HarnessLayout, type KeyKindSpec, type SubscriptionMarker } from "../core/agent";
 import { declaredKeyEnv, describedHarnessProblem, literalsProblem, type DeclaredKeyEnv, type HarnessLiterals } from "../core/harness-contract";
-import type { DescribedHarness, HarnessDriver, InboxSourceContribution, PluginFetchInit, PluginInboxes } from "../core/plugin";
+import type { DescribedHarness, HarnessDriver, InboxSourceContribution, PluginAgents, PluginFetchInit, PluginInboxes, PluginUtilityVm, UtilityPhase } from "../core/plugin";
+import { secretHost } from "../core/secrets";
+import { UTILITY_LIFETIME_MS, type UtilityVm, type UtilityVms } from "./utility-vms";
 import { describedInboxProblem } from "../core/inbox-kinds";
 import type { InboxSecretPaths } from "../core/redact";
 import { InboxDestinationError, type InboxSeam, type SourceProvider as InboxSourceProvider } from "./inbox-seam";
@@ -813,6 +815,11 @@ export interface PluginHostDeps {
    * plugin with the grant `process`. None: such a plugin gets no `ctx.process`.
    */
   processes?: PluginProcesses;
+  /**
+   * Core's utility VMs (app/utility-vms.ts, p6-design.md §4.4): what `ctx.agents.utility` boots through, for a plugin
+   * whose manifest declares a source's sign-in VMs (Household's own plugins only). None: such a plugin gets no `ctx.agents`.
+   */
+  utilityVms?: Pick<UtilityVms, "open">;
   ownerRequests?: {
     preview?: Pick<Previews, "request" | "list" | "close">;
     folder?: Pick<VolumeRequests, "request">;
@@ -2020,7 +2027,8 @@ export class PluginHost {
     const sourceList = (credentialSources ?? []) as unknown[];
     if (!sameSet(sourceList.map((source) => (source as { id?: unknown } | null)?.id as string), (manifest.provides.credentialSources ?? []).map((source) => source.id))) return "the credential sources it describes are not the ones its manifest provides";
     for (const source of sourceList) {
-      const problem = describedSourceProblem(source, hosts);
+      const id = (source as { id?: unknown } | null)?.id;
+      const problem = describedSourceProblem(source, hosts, manifest.provides.credentialSources?.some((each) => each.id === id && each.utility !== undefined) === true);
       if (problem) return problem;
     }
     // Its inbox source kinds (p5-design.md §3.7 a): exactly the ones its manifest provides, each in the closed forms.
@@ -2652,8 +2660,54 @@ export class PluginHost {
       ...(manifest.grants.includes("bot-turns") && this.deps.turns && this.turnOriginOf(entry) ? { turns: this.turnsOf(entry, activation, live, strict) } : {}),
       ...(manifest.grants.includes("owner-requests") && this.deps.ownerRequests ? { ownerRequests: this.ownerRequestsOf(entry, strict) } : {}),
       ...(manifest.grants.includes("process") && this.deps.processes ? { process: this.processOf(entry, activation) } : {}),
+      ...(manifest.grants.includes("credential-source") && this.deps.utilityVms && manifest.provides.credentialSources?.some((source) => source.utility) ? { agents: this.agentsOf(entry, activation, live, strict) } : {}),
     };
     return ctx;
+  }
+
+  /**
+   * `ctx.agents` (p6-design.md §4.4): sign-in VMs of the sources its manifest declares them for, booted by core
+   * (`UtilityVms`) from what the manifest says alone (the harness's locked image, the home, the hosts, the env), never from
+   * anything given at run time. Refused from its end on (step 1); one still booting then is closed and never handed over
+   * (`alive`, asked after each await); every one it holds is closed at its finish. A command runs while its ctx does.
+   */
+  private agentsOf(entry: Entry, activation: Activation, live: () => void, strict: () => void): PluginAgents {
+    const { gen } = activation;
+    const held = new Set<UtilityVm>();
+    gen.onFinish(() => { for (const vm of held) void vm.close().catch(() => {}); held.clear(); });
+    const off = () => new HouseholdError(offWords(entry.label));
+    return Object.freeze({
+      utility: async (source: string, purpose: "signin" | "renew", progress?: (phase: UtilityPhase) => void): Promise<PluginUtilityVm> => {
+        strict();
+        const declared = typeof source === "string" ? entry.manifest?.provides.credentialSources?.find((each) => each.id === source)?.utility : undefined;
+        if (!declared) throw new HouseholdError(`plugin ${entry.label}: its credential source ${String(source).slice(0, 60)} boots no sign-in VMs (its manifest declares none)`);
+        if (purpose !== "signin" && purpose !== "renew") throw new HouseholdError(`plugin ${entry.label}: a sign-in VM is for a sign-in or a renewal ("signin", "renew")`);
+        const label = entry.described?.credentialSources?.find((each) => each.id === source)?.label ?? entry.label;
+        const hosts = declared.hosts.flatMap((text) => { const host = secretHost(text); return "problem" in host ? [] : [host]; });
+        const vm = await this.deps.utilityVms!.open({
+          source, service: label, utility: { image: declared.image.harness, home: declared.home, env: declared.env ?? {} }, hosts, purpose,
+          // Its listener is its own code: under its generation, never failing the start.
+          ...(typeof progress === "function" ? { progress: (phase: UtilityPhase) => { if (!gen.alive) return; try { this.call(entry.id, gen, "its sign-in VM's progress", () => progress(phase)); } catch { /* a listener's failure is never the start's */ } } } : {}),
+          alive: () => gen.alive,
+          gone: `${label} was turned off; start again once it is on`,
+          lasting: purpose === "renew",
+        });
+        // Its run may have ended since that last check (a turn of the event loop): closed, never handed over.
+        if (!gen.alive) { await vm.close().catch(() => {}); throw new HouseholdError(`${label} was turned off; start again once it is on`); }
+        held.add(vm);
+        return Object.freeze({
+          exec: async (command: string[], stdin?: string, timeoutMs?: number) => {
+            live();
+            if (!Array.isArray(command) || !command.length || command.length > 64 || !command.every((part) => typeof part === "string" && part.length <= 4096)) throw new HouseholdError(`plugin ${entry.label}: a sign-in VM's command is a list of at most 64 parts of text`);
+            if (stdin !== undefined && (typeof stdin !== "string" || stdin.length > 1024 * 1024)) throw new HouseholdError(`plugin ${entry.label}: a sign-in VM's stdin is text of at most 1 MiB`);
+            const ms = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) ? Math.min(Math.max(timeoutMs, 1000), UTILITY_LIFETIME_MS.renew) : undefined;
+            if (gen.finished) throw off();
+            return vm.exec([...command], stdin, ms);
+          },
+          close: async () => { held.delete(vm); await vm.close(); },
+        });
+      },
+    });
   }
 
   /**
@@ -3395,7 +3449,9 @@ export class PluginHost {
       if (!manifest || entry.clashed || !manifest.provides.credentialSources?.length) return [];
       const activation = entry.activation;
       const on = !!activation?.gen.alive;
-      return manifest.provides.credentialSources.map((source): SourceProvider => {
+      // A source whose values fill keys (its manifest declares its sign-in VMs) names no workspace accounts and fills no
+      // secret: none of the secrets' providers. Core tells it nothing to keep yet (the sign-ins move at P6.8).
+      return manifest.provides.credentialSources.filter((source) => source.utility === undefined).map((source): SourceProvider => {
         const described = on ? entry.described?.credentialSources?.find((each) => each.id === source.id) : undefined;
         const contribution: CredentialSourceContribution | undefined = on ? activation?.contributions.credentialSources?.find((each) => each.id === source.id) : undefined;
         return {

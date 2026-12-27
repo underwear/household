@@ -671,7 +671,18 @@ Three checks, each in its own place:
   plugin's folder for that harness from its manifest (`bundledHarnessImage`, contained by realpath; the plugin host's
   image folder is the same), else core's built-in adapter's, never the live registry, so a sign-in or renewal works
   whatever the harness plugin's state. `PetPlane.runUtility` takes that `UtilityImage` and the source's `env`; core's
-  `HOME`, proxy variables and `HOUSEHOLD_UTILITY` come after it. A source mints and refreshes its accounts' tokens on the host (or in a throwaway sign-in
+  `HOME`, proxy variables and `HOUSEHOLD_UTILITY` come after it (and `utilityProblem` refuses a source env naming
+  them). Every sign-in VM, a built-in source's (`launchSigninVm`) or a bundled plugin's (`ctx.agents.utility`), boots
+  through `UtilityVms` (`app/utility-vms.ts`): a subject of its own (`utilitySubject`: `household-auth`, `u-<random>`,
+  role `utility`, the declared hosts exactly, `intercept: []`), no home, mount, relay token, MCP tools or guest
+  services; at most two per source, a third queued; a lifetime from its boot (20 min for a sign-in, 5 for a renewal),
+  past which its exec resolves `ok: false`; refused at once while the queue job its caller belongs to runs
+  (`QueueJobs`, an AsyncLocalStorage record that `enqueue` sets and timers carry: its network would wait behind that
+  job); whoever asked is asked again after the network, the image and the boot (`alive`: a plugin's generation), and a
+  VM it no longer wants is closed, never handed out; `close()` removes the VM and only schedules the reload that drops
+  its subject. A plugin's source may declare its sign-in VMs (`provides.credentialSources[].utility`: the harness whose
+  locked image it boots, home, hosts, env) only in a bundled manifest; that makes it a key source (described `target:
+  "key"`, no connect flows), which is no secrets' provider and is told nothing to keep until the sign-ins move (P6.8). A source mints and refreshes its accounts' tokens on the host (or in a throwaway sign-in
   VM that reaches only its sign-in hosts) and declares what of its data a backup carries. App code finds sources in
   the registry by what they declare, never by name. A sign-in key that no source keeps never gets a token, so its hosts
   stay closed. New sign-ins are made only in the daemon (`app/source-signins.ts`), found by source id, behind
@@ -1243,12 +1254,12 @@ built-in keepers (`Keeper`) run as key sources through `keeperSource` (`app/cred
   file that can't be written is tried again (doubling waits, `warnings`), the new generation and its keeper in force.
 - **Expiry**: a key's token published with `expiresAt` is dropped once it has passed, from the snapshot, at the commit
   (never written) and, in force, by a timer that withdraws it.
-- **The first-look rule** (contract text on `SourceOut.committed`): `keep` runs inside a reload, so a source's first
-  look publishes what it has and never starts a renewal there; no renewal of that generation starts before `committed`
-  resolves `true`, whichever timer reaches it, and `false` starts nothing (the next `keep` decides again), never a fixed
-  delay. Expiry and withdrawal never wait for it. Claude's keeper follows it (`KeeperOptions.committed`); ChatGPT's first
-  look may still refresh on the host, which boots no VM, until P6.4. P6.3's "refused while its reload runs" needs its
-  own job-finished signal.
+- **The first-look rule** (contract text on `SourceOut.committed` and `SourceOut.reloaded`): `keep` runs inside a
+  reload, so a source's first look publishes what it has and never starts a renewal there; no renewal of that
+  generation that boots a VM starts before `reloaded` resolves `true` (the reload committed **and** its queue job
+  ended: `SourceValuesDeps.jobEnded`, from `QueueJobs`), whichever timer reaches it, and `false` starts nothing (the
+  next `keep` decides again), never a fixed delay. Expiry and withdrawal never wait for it. Claude's keeper follows it
+  (`KeeperOptions.reloaded`); ChatGPT's first look may still refresh on the host, which boots no VM, until P6.4.
 - **The gateway**: `outlook` answers key files too (the daemon sends every managed file there): a token's renewal under
   way (the generation in force's: a pending or cancelled one's never holds a request, nor lifts an end) holds the
   request (`HOLD_MS`, 5 s), then 503 `TOKEN_UNAVAILABLE` with `retry-after: 10`; an ended sign-in, 403 `SIGNIN_ENDED`;
