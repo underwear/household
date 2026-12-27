@@ -8,6 +8,7 @@ import { houseInboxSchema, type HouseInbox } from "../../src/core/house-inboxes"
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir } from "../helpers";
 import { InboxEventStore as V0240InboxEventStore } from "../fixtures/inbox-upgrade/v0.24.0/inbox-event-store";
+import { HouseInboxes as V0240HouseInboxes } from "../fixtures/inbox-upgrade/v0.24.0/house-inboxes";
 import { inboxHostKit } from "./inbox-host-kit";
 
 /*
@@ -67,4 +68,73 @@ test("v0.24.0 reads what the plugin kept: its journal by name, each state by its
   await again.start();
   expect(again.host.list().map((each) => [each.id, each.state])).toEqual([["inbox", "active"]]);
   expect(again.store.get("house.inboxes.v1.work/feed")).toBe(before);
+});
+
+/**
+ * v0.24.0's own consumer (copied verbatim) over the database: one check of `inbox` with the source giving `items`, each
+ * delivery queued as its Chat queued one. Returns the refs it queued.
+ */
+async function olderCheck(path: string, inbox: HouseInbox, items: { id: string; title: string; text: string }[]): Promise<{ queued: string[]; posted: string[] }> {
+  const store = new SqliteStore(path);
+  const queued: string[] = [], posted: string[] = [];
+  try {
+    const db = (store as unknown as { db: Database }).db;
+    const consumer = new V0240HouseInboxes(store, {
+      post: async (_house, _inbox, item) => { posted.push(item.title); },
+      pet: (house, each, pet, item) => {
+        const ref = `house-inbox:${each.name}:${item.id}:${pet}`;
+        store.add(house, pet, { text: item.title, origin: "inbox", ref: ref as never, place: "pet:x@1" });
+        queued.push(ref);
+      },
+    }, async () => ({ items, cursor: "older" }), () => Date.parse("2027-02-01T00:00:00Z"), new V0240InboxEventStore(db), new Uint8Array([7]));
+    consumer.setHouses([{ ...house, inboxes: [inbox] }]);
+    await consumer.run("work", inbox.name);
+  } finally { store.close(); }
+  return { queued, posted };
+}
+
+test("v0.24.0's own poll loop over an inbox the upgrade kept (its ids as they were): nothing of what came before comes again, only the new", async () => {
+  const path = join(tempDir(), "household.db");
+  copyFileSync(join(import.meta.dir, "..", "fixtures", "inbox-upgrade", "v0.24.0.db"), path);
+  const items = [{ id: "e1", title: "One", text: "first" }, { id: "e2", title: "Two", text: "second" }, { id: "e3", title: "Three", text: "third" }];
+  const kit = inboxHostKit({ path, houses: [house], queue: true, pluginReads: async () => ({ items, cursor: "c2" }) });
+  await kit.start();
+  await kit.tick(10 * 24 * 3600_000);
+  const generation = kit.store.inboxGeneration("work", "feed")!;
+  expect(kit.store.inboxLegacyIds(generation)).toBe(true);
+  const fingerprint = (JSON.parse(kit.store.get("house.inboxes.v1.work/feed")!) as { fingerprint: string }).fingerprint;
+  const plugins = kit.store.unfinished("work", "bob").map((message) => String(message.ref));
+  await kit.host.stopAll();
+  kit.store.close();
+  // The plugin queued for bob what waited and what was new, under the ids v0.24.0 makes itself (no generation in them).
+  expect(plugins).toEqual(expect.arrayContaining([`house-inbox:feed:${hash([fingerprint, "e3"])}:bob`]));
+  // v0.24.0's check with one entry more: only that one, queued exactly so.
+  const older = await olderCheck(path, feed, [...items, { id: "e4", title: "Four", text: "fourth" }]);
+  expect(older.posted).toEqual(["Four"]);
+  expect(older.queued).toEqual([`house-inbox:feed:${hash([fingerprint, "e4"])}:alice`, `house-inbox:feed:${hash([fingerprint, "e4"])}:bob`]);
+});
+
+test("v0.24.0's own poll loop over an inbox made since the upgrade (its ids carry its generation): what it posted comes again, as documented, under v0.24.0's own ids", async () => {
+  const path = join(tempDir(), "household.db");
+  const fresh = houseInboxSchema.parse({ name: "fresh", title: "Fresh", channel: "1", pets: ["alice"], intervalSeconds: 60, initial: "latest", source: { kind: "http", url: "https://example.com/fresh" } });
+  const items = [{ id: "s1", title: "Stable", text: "always on the page" }];
+  const kit = inboxHostKit({ path, houses: [{ ...house, inboxes: [fresh] }], queue: true, pluginReads: async () => ({ items, cursor: "c" }) });
+  await kit.start();
+  await kit.tick();
+  const generation = kit.store.inboxGeneration("work", "fresh")!;
+  expect(kit.store.inboxLegacyIds(generation)).toBe(false);
+  const fingerprint = (JSON.parse(kit.store.get("house.inboxes.v1.work/fresh")!) as { fingerprint: string }).fingerprint;
+  const ours = `house-inbox:fresh:${hash([generation, fingerprint, "s1"])}:alice`;
+  expect(kit.store.unfinished("work", "alice").map((message) => String(message.ref))).toEqual([ours]);
+  await kit.host.stopAll();
+  kit.store.close();
+  // v0.24.0 can't make the generation's ids: the item still on the page is new to it, posted and queued again under its
+  // own id (docs/inboxes.md: a few inbox items may arrive twice after going back).
+  const older = await olderCheck(path, fresh, items);
+  const theirs = `house-inbox:fresh:${hash([fingerprint, "s1"])}:alice`;
+  expect(older.posted).toEqual(["Stable"]);
+  expect(older.queued).toEqual([theirs]);
+  expect(theirs).not.toBe(ours);
+  const store = new SqliteStore(path);
+  try { expect(store.unfinished("work", "alice").map((message) => String(message.ref))).toEqual([ours, theirs]); } finally { store.close(); }
 });

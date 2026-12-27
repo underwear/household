@@ -50,6 +50,11 @@ export interface InboxHostOptions {
   incarnations?: Map<string, string>;
   options?: InboxOptions;
   legacy?: Readonly<Record<string, LegacyGrant>>;
+  /**
+   * Each delivery queued in the database's messages too, as Chat queues one (`house-inbox:<inbox>:<id>:<bot>`, origin
+   * `inbox`, its generation beside it): what an older Household reads after a downgrade.
+   */
+  queue?: boolean;
   /** What each post into the channel waits for first (a slow messenger), if anything. */
   postGate?: () => Promise<void> | undefined;
   /** Its activation throws (a broken build): the plugin is failed. */
@@ -78,7 +83,10 @@ export function inboxHostKit(options: InboxHostOptions) {
   const incarnations = options.incarnations;
   const inboxes = new HouseInboxes(store, {
     post: async (house, inbox: HouseInbox, item) => { await options.postGate?.(); posted.push({ house, inbox: inbox.name, item, delivery: inbox.delivery }); },
-    pet: (house, inbox, pet, item, _at, generation) => { delivered.push({ house, inbox: inbox.name, pet, item, ...(generation === undefined ? {} : { generation }) }); },
+    pet: (house, inbox, pet, item, _at, generation) => {
+      delivered.push({ house, inbox: inbox.name, pet, item, ...(generation === undefined ? {} : { generation }) });
+      if (options.queue) store.add(house, pet, { text: item.title, origin: "inbox", ref: `house-inbox:${inbox.name}:${item.id}:${pet}` as never, place: "pet:x@1", ...(generation === undefined ? {} : { inboxGeneration: generation }) });
+    },
   }, options.poll ?? (async () => ({ items: [] })), new Uint8Array([7]), incarnations ? { of: (house, pet) => incarnations.get(`${house}/${pet}`), live: (id) => [...incarnations.values()].includes(id) } : undefined, undefined, {
     // As the daemon wires it: the kinds the plugins on provide (the inbox plugin's http family), read through the seam.
     plugins: () => {
