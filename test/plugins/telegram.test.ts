@@ -626,16 +626,17 @@ test("a file is downloaded with the bot's token, which no failure shows; one ove
   expect(await channel.download(photo, signal).catch((error) => error)).not.toBeInstanceOf(DownloadRefused);
   const unreachable = setup({ apiBase: "http://127.0.0.1:1" }).open();
   const error = await unreachable.download(photo, signal).catch((failure) => failure);
-  expect(error.message).toBe("Telegram getFile failed: unreachable");
+  // Not ctx.net's failure (the test runtime's own fetch): nothing of it read, how long it ran said.
+  expect(error.message).toMatch(/^Telegram getFile failed: unreachable \(after \d+\.\d s\)$/);
   expect(error.message.includes(TOKEN)).toBe(false);
 });
 
 test("a failed call says which method and why, and never shows the token", async () => {
   const { lines, open, listen } = setup({ apiBase: "http://127.0.0.1:1" });
   const channel = listen(open());
-  await expect(channel.post(sibling, "x")).rejects.toThrow("Telegram createForumTopic failed: unreachable");
+  await expect(channel.post(sibling, "x")).rejects.toThrow("Telegram createForumTopic failed: unreachable (after ");
   await waitFor(() => lines.length > 0);
-  expect(lines[0]).toBe("ERROR telegram house work: polling failed (Telegram getUpdates failed: unreachable); retrying");
+  expect(lines[0]).toMatch(/^ERROR telegram house work: polling failed \(Telegram getUpdates failed: unreachable \(after \d+\.\d s\)\); retrying$/);
   expect(lines.some((line) => line.includes(TOKEN))).toBe(false);
 });
 

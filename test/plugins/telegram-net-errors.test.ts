@@ -1,0 +1,233 @@
+import { afterEach, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { createServer, type Socket } from "node:net";
+import { join } from "node:path";
+import { openChannels } from "../../src/app/channels";
+import { Generation, outboundOriginsText, pluginLib } from "../../src/app/plugin-host";
+import { pluginNet, type NetScope, type OutboundIO } from "../../src/app/plugin-net";
+import { LEGACY_GRANTS } from "../../src/app/plugins";
+import { channelKey, type ChannelConfig } from "../../src/core/channels";
+import type { House } from "../../src/core/household";
+import { parseOutboundEntry, parseOutboundOrigins } from "../../src/core/outbound";
+import { EventLog } from "../../src/infra/event-log";
+import { pinnedDialer } from "../../src/infra/outbound";
+import { SqliteStore } from "../../src/infra/sqlite-store";
+import { BotApi, type TelegramError } from "../../src/plugins/telegram/bot-api.ts";
+import { BOT_API } from "../../src/plugins/telegram/runtime.ts";
+import { telegramBotToken } from "../../src/plugins/telegram/token.ts";
+import { tempDir, waitFor } from "../helpers";
+import { telegramHost, testBot, testRuntime } from "./telegram-kit";
+
+/*
+ * A Telegram call that gets no answer says why, in `ctx.net`'s own words (the host and at most an error code, never the
+ * URL with the token in it), and how long it ran: a reset mid-poll, a name that does not resolve and a timeout can be
+ * told apart in the log. Through the plugin's host and the real `ctx.net` (its dialer the production one), over a raw
+ * Bot API on 127.0.0.1 (what `HOUSEHOLD_TELEGRAM_API` names) that can reset a connection.
+ */
+
+const TOKEN = "5151:AAH4xNetErrorsTestToken00000000000000";
+const SECRET = TOKEN.slice(TOKEN.indexOf(":") + 1);
+const OWNER = 1001;
+const stops: (() => unknown)[] = [];
+afterEach(async () => { for (const stop of stops.splice(0).reverse()) await stop(); });
+
+/**
+ * A raw Bot API: each request's path recorded (the token is in it); getUpdates as `poll` says for its nth call (reset
+ * after `ms`, or held unanswered until the server stops); getMe answered with a bot; any other method with `true`.
+ */
+async function rawTelegram(poll: (nth: number) => { resetAfterMs: number } | "hold") {
+  const paths: string[] = [];
+  const sockets = new Set<Socket>();
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  let polls = 0;
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.on("error", () => {});
+    socket.on("close", () => sockets.delete(socket));
+    let head = Buffer.alloc(0);
+    let answered = false;
+    socket.on("data", (chunk: Buffer) => {
+      if (answered) return;
+      head = Buffer.concat([head, chunk]);
+      const end = head.indexOf("\r\n\r\n");
+      if (end < 0) return;
+      const text = head.subarray(0, end).toString("latin1");
+      const length = Number(/content-length: *(\d+)/i.exec(text)?.[1] ?? 0);
+      if (head.length < end + 4 + length) return;
+      answered = true;
+      const path = text.split(" ")[1] ?? "";
+      paths.push(path);
+      const method = path.split("/").at(-1);
+      if (method === "getUpdates") {
+        const what = poll(++polls);
+        if (what === "hold") return;
+        const timer = setTimeout(() => { timers.delete(timer); socket.resetAndDestroy(); }, what.resetAfterMs);
+        timers.add(timer);
+        return;
+      }
+      const body = JSON.stringify({ ok: true, result: method === "getMe" ? { id: 5151, is_bot: true, first_name: "Net", username: "net_errors_bot" } : true });
+      socket.end(`HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(body)}\r\nconnection: close\r\n\r\n${body}`);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const stop = () => {
+    for (const timer of timers) clearTimeout(timer);
+    for (const socket of sockets) socket.destroy();
+    server.close();
+  };
+  stops.push(stop);
+  return { url, paths, polls: () => polls };
+}
+
+const dm: ChannelConfig = { kind: "telegram-dm", token: TOKEN, chat: String(OWNER), pets: ["sibling"] };
+const workspace: House = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling" }], people: { owners: [{ platform: "telegram", id: String(OWNER) }] }, channels: [dm] } as unknown as House;
+
+/** The plugin on in its host, `api` its Bot API (`outbound` in place of its connection's parts), its channel polling. */
+async function polling(api: string, outbound?: Partial<OutboundIO>) {
+  const eventLog = join(tempDir(), "events.jsonl");
+  const printed: string[] = [];
+  const events = new EventLog(eventLog, (line) => printed.push(line));
+  const lines: string[] = [];
+  const tg = await telegramHost(api, { kv: new SqliteStore(":memory:"), events, log: lines, ...(outbound ? { outbound } : {}) });
+  stops.push(() => tg.stop());
+  const open = openChannels({ events, messengers: tg.registry.messengers, needs: tg.registry.needs, kinds: tg.registry.kinds });
+  open([workspace]).get("work")!.get(channelKey(dm))!.channel!.start(async () => {});
+  return { lines, printed, eventLog: () => readFileSync(eventLog, "utf8") };
+}
+
+/** Whether `text` shows the token, as is or its secret part alone. */
+const showsToken = (text: string) => text.includes(TOKEN) || text.includes(SECRET);
+
+test("a reset 1.5 s into a long poll: the log says unreachable, the reset's code and how long the poll ran; the token is nowhere", async () => {
+  const api = await rawTelegram((nth) => (nth === 1 ? { resetAfterMs: 1_500 } : "hold"));
+  // The address is what HOUSEHOLD_TELEGRAM_API names: the override of Telegram's host the host is given here.
+  expect(parseOutboundOrigins(outboundOriginsText({ HOUSEHOLD_TELEGRAM_API: api.url }, LEGACY_GRANTS).text).origins).toEqual(parseOutboundOrigins(`api.telegram.org=${api.url}`).origins);
+  const { lines, printed, eventLog } = await polling(api.url);
+  await waitFor(() => lines.some((line) => line.includes("polling failed")), 10_000);
+  const failed = lines.filter((line) => line.includes("polling failed"));
+  expect(failed).toHaveLength(1);
+  const shape = /^ERROR plugin telegram: telegram workspace work: polling failed \(Telegram getUpdates failed: unreachable \(could not reach api\.telegram\.org \(ECONNRESET\), after (\d+\.\d) s\)\); retrying$/;
+  expect(failed[0]).toMatch(shape);
+  const seconds = Number(shape.exec(failed[0]!)![1]);
+  expect(seconds).toBeGreaterThanOrEqual(1.4);
+  expect(seconds).toBeLessThan(4);
+  // Polling again: the next poll is under way (held), from the same bot.
+  await waitFor(() => api.polls() >= 2, 10_000);
+
+  // The token was on the wire (the positive control: it could have leaked), and shows in none of what was written.
+  expect(api.paths.filter((path) => path.startsWith(`/bot${TOKEN}/getUpdates`)).length).toBeGreaterThanOrEqual(2);
+  expect(showsToken(`x${api.paths.join(" ")}`)).toBe(true);
+  const log = eventLog();
+  expect(log).toContain("could not reach api.telegram.org (ECONNRESET), after ");
+  for (const text of [log, ...lines, ...printed]) expect(showsToken(text)).toBe(false);
+}, 20_000);
+
+test("a name that does not resolve is said so, once while it lasts; the resolver's words (the token among them) are never used", async () => {
+  const api = await rawTelegram(() => "hold");
+  let resolves = 0;
+  const { lines, printed, eventLog } = await polling(api.url, {
+    origins: new Map(),
+    resolve: async (host) => { resolves++; throw new Error(`ENOTFOUND ${host} https://${host}/bot${TOKEN}/getUpdates`); },
+  });
+  // Three polls (1 s, then 2 s apart), each failing to resolve: one line for them all, though each ran its own time.
+  await waitFor(() => resolves >= 3, 10_000);
+  const failed = lines.filter((line) => line.includes("polling failed"));
+  expect(failed).toHaveLength(1);
+  expect(failed[0]).toMatch(/^ERROR plugin telegram: telegram workspace work: polling failed \(Telegram getUpdates failed: unreachable \(could not reach api\.telegram\.org: its name does not resolve, after \d+\.\d s\)\); retrying$/);
+  expect(api.paths).toEqual([]);
+  for (const text of [eventLog(), ...lines, ...printed]) {
+    expect(text).not.toContain("ENOTFOUND");
+    expect(showsToken(text)).toBe(false);
+  }
+}, 20_000);
+
+/**
+ * A runtime whose fetch is a real `ctx.net.fetch` for Telegram's manifest (label "Telegram", its one host), Telegram's
+ * host sent to `api`, the production dialer under it; the host's own redaction off, so the plugin's is what is seen.
+ */
+function netRuntime(api: string) {
+  const gen = new Generation(1);
+  const entry = parseOutboundEntry("api.telegram.org", { wildcards: false });
+  if ("refused" in entry) throw new Error(entry.refused);
+  const scope: NetScope = {
+    label: "Telegram", entries: [entry], alive: () => gen.alive, admit: () => gen.alive, park: (error) => Promise.reject(error), onEnd: (fn) => gen.onFinish(fn),
+    offWords: () => "plugin Telegram is turned off", redact: (text) => text, enter: (_what, fn) => fn(), ledger: { dispatched: 0, refused: 0 },
+  };
+  const net = pluginNet(scope, { resolve: async () => { throw new Error("no resolving here"); }, ownAddresses: () => [], dialer: pinnedDialer(), origins: parseOutboundOrigins(`api.telegram.org=${api}`).origins });
+  return testRuntime(api, { fetch: (url, init) => net.fetch(url, init) });
+}
+
+const failure = (promise: Promise<unknown>): Promise<TelegramError> => promise.then(() => { throw new Error("it did not fail"); }, (error: unknown) => error as TelegramError);
+
+test("a timeout, or the caller's abort, is still no answer in time; with how long it ran", async () => {
+  const api = await rawTelegram(() => "hold");
+  const bot = new BotApi(netRuntime(api.url), TOKEN);
+  const timedOut = await failure(bot.call("getUpdates", { timeout: 25 }, { timeoutMs: 300 }));
+  expect(timedOut.message).toMatch(/^Telegram getUpdates failed: no answer in time \(could not reach api\.telegram\.org: the request took longer than 0\.3 s, after 0\.\d s\)$/);
+  expect([timedOut.code, timedOut.description, timedOut.reason]).toEqual([0, "no answer in time", "could not reach api.telegram.org: the request took longer than 0.3 s"]);
+  expect(timedOut.elapsedMs).toBeGreaterThanOrEqual(250);
+  const stop = new AbortController();
+  setTimeout(() => stop.abort(new Error(`stopped ${TOKEN}`)), 100);
+  const aborted = await failure(bot.call("getUpdates", { timeout: 25 }, { signal: stop.signal }));
+  expect(aborted.message).toMatch(/^Telegram getUpdates failed: no answer in time \(after 0\.\d s\)$/);
+  expect(api.paths.length).toBe(2);
+});
+
+test("only ctx.net's own failure words are read, and lose this bot's token all the same; anything else says nothing but the time", async () => {
+  const lib = pluginLib();
+  // A token whose secret part fits a host's letters: ctx.net-shaped words could carry it.
+  const token = "6161:abcdefghijklmnopqrstuvwxyz0123456789", secret = token.slice(token.indexOf(":") + 1);
+  let thrown: unknown;
+  const runtime = testRuntime("http://127.0.0.1:1", { fetch: async () => { throw thrown; } });
+  const call = async (error: unknown) => { thrown = error; return failure(new BotApi(runtime, token).call("getMe", {})); };
+
+  // ctx.net's words, read after its label; what is not this bot's token kept.
+  const reset = await call(lib.userError("plugin Telegram could not reach api.telegram.org (ECONNRESET)"));
+  expect(reset.message).toMatch(/^Telegram getMe failed: unreachable \(could not reach api\.telegram\.org \(ECONNRESET\), after 0\.\d s\)$/);
+  // Words in ctx.net's shape with the token in them (as no ctx.net words are): redacted, as is and its secret part alone.
+  const echoed = await call(lib.userError(`plugin Telegram could not reach api.telegram.org: ${secret} ${secret}`));
+  expect(echoed.reason).toBe("could not reach api.telegram.org: [redacted] [redacted]");
+  expect(echoed.message).not.toContain(secret);
+  const host = await call(lib.userError(`plugin Telegram could not reach ${secret}.example.org (ECONNRESET)`));
+  expect(host.reason).toBe("could not reach [redacted].example.org (ECONNRESET)");
+  // Not ctx.net's: a raw error in its shape, a user error quoting the URL, a fetch error carrying it (Bun's `path`).
+  const raw = Object.assign(new TypeError(`ECONNRESET: The socket connection was closed unexpectedly`), { code: "ECONNRESET", path: `${BOT_API}/bot${token}/getMe` });
+  for (const error of [new Error("plugin Telegram could not reach api.telegram.org (ECONNRESET)"), lib.userError(`plugin Telegram could not reach ${BOT_API}/bot${token}/getMe`), raw, "a string", undefined]) {
+    const told = await call(error);
+    expect(told.message).toMatch(/^Telegram getMe failed: unreachable \(after 0\.\d s\)$/);
+    expect(told.reason).toBeUndefined();
+  }
+});
+
+test("a poller's line per kind of failure: the same reason again is not said again, however long it ran; another reason is", async () => {
+  const lib = pluginLib();
+  const reasons = ["could not reach api.telegram.org (ECONNRESET)", "could not reach api.telegram.org (ECONNRESET)", "could not reach api.telegram.org: its name does not resolve"];
+  let calls = 0;
+  const lines: string[] = [];
+  const runtime = testRuntime("http://127.0.0.1:1", {
+    log: { info: (line) => lines.push(line), error: (line) => lines.push(`ERROR ${line}`) },
+    fetch: async () => {
+      const reason = reasons[calls++];
+      if (reason === undefined) return new Promise<never>(() => {});
+      await Bun.sleep(calls * 150); // each ran its own time: 0.1 s apart at least, as the line says it
+      throw lib.userError(`plugin Telegram ${reason}`);
+    },
+  });
+  const bot = testBot("http://127.0.0.1:1", { token: TOKEN, name: "workspace work", runtime, retryMs: 1 });
+  stops.push(() => bot.halt());
+  bot.listen({ take: async () => {} });
+  await waitFor(() => calls > reasons.length);
+  expect(lines.map((line) => line.replace(/after \d+\.\d s/, "after N s"))).toEqual([
+    "ERROR telegram workspace work: polling failed (Telegram getUpdates failed: unreachable (could not reach api.telegram.org (ECONNRESET), after N s)); retrying",
+    "ERROR telegram workspace work: polling failed (Telegram getUpdates failed: unreachable (could not reach api.telegram.org: its name does not resolve, after N s)); retrying",
+  ]);
+});
+
+test("a token checked while Telegram is unreachable: the owner is told why, in ctx.net's words, and never the token", async () => {
+  const closed = await new Promise<number>((resolve) => { const probe = createServer(); probe.listen(0, "127.0.0.1", () => { const { port } = probe.address() as { port: number }; probe.close(() => resolve(port)); }); });
+  const check = telegramBotToken(netRuntime(`http://127.0.0.1:${closed}`), () => Date.now(), false);
+  const told = await check.accept(TOKEN).then(() => "accepted", (error: unknown) => (error as Error).message);
+  expect(told).toMatch(/^Telegram could not be asked about the token: Telegram getMe failed: unreachable \(could not reach api\.telegram\.org \(ECONNREFUSED\), after \d+\.\d s\); try again$/);
+  expect(showsToken(told)).toBe(false);
+});
