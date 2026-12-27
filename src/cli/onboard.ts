@@ -9,6 +9,7 @@ import { findHouse, type Household, type House } from "../core/household";
 import { DEFAULT_LIFECYCLE } from "../core/lifecycle";
 import { assertName, shownName } from "../core/names";
 import type { Provider } from "../core/keys";
+import { UnknownOutcome } from "../infra/control-socket";
 import { CHANNELS, DEFAULT_BOT, SETUP_FEATURES, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize, guidePieces, noHarnessWords, offHarnessWords, runnableProviders, suggestedBudget, type ChannelOption, type Contact, type FoundGroup, type KeyMethod, type SetupCatalog, type WatchBot } from "../core/onboarding";
 import { gib, petCpuSchema, petMemorySchema, workspaceBudget, type HostCapacity } from "../core/resources";
 import type { AlsoChannel, ConfigStore } from "../infra/config-store";
@@ -56,9 +57,16 @@ export interface OnboardDeps {
   startDaemon(): Promise<void>;
   /**
    * A channel's fields checked as the web checks them (each field's check, one bot per workspace) against `household`,
-   * read through `config`, with that store's ids: at the write, under the daemon's lock. By default, as given.
+   * read through `tx` (the one edit, with its ids), with the facts the change's own store `scope` was made with: at the
+   * write, under the daemon's lock. By default, as given.
    */
-  fields?(config: ConfigStore, kind: string, given: Record<string, string>, household: Household, house: string, chat?: string): Promise<{ own: Record<string, string>; also: AlsoChannel[] }>;
+  fields?(scope: ConfigStore, tx: ConfigStore, kind: string, given: Record<string, string>, household: Household, house: string, chat?: string): Promise<{ own: Record<string, string>; also: AlsoChannel[] }>;
+  /**
+   * The harnesses that run bots as the change's own store (`scope`, made inside its scope) was made with: the database
+   * read too (an older Household's local copy of a plugin's id keeps its harness from starting). The bot is written only
+   * on one of them. By default `agents`.
+   */
+  harnessesIn?(scope: ConfigStore): HarnessMap;
   /**
    * Writes what setup chose (`plan`): the daemon's lock first, then once through the running Household's own setup, or
    * here (`offline`, with the store bound to the lock). By default here, through `config` (tests).
@@ -491,7 +499,7 @@ async function slack(deps: OnboardDeps, house: string, chosen: ChannelOption, ou
 // ── The bot ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** The house's bot: the one it has, or setup's own (DEFAULT_BOT) on the key chosen, sized within the budget left. */
-async function botOf(deps: OnboardDeps, config: ConfigStore, house: string, provider: Provider, key: string, chat: string | undefined, outcome: Outcome): Promise<string> {
+async function botOf(deps: OnboardDeps, config: ConfigStore, house: string, provider: Provider, key: string, chat: string | undefined, outcome: Outcome, scoped?: HarnessMap): Promise<string> {
   const found = findHouse(await config.load(), house)!;
   const own = found.pets.filter((pet) => roleOf(pet) === "bot");
   if (own.length) {
@@ -509,7 +517,8 @@ async function botOf(deps: OnboardDeps, config: ConfigStore, house: string, prov
   if (!offered.runnable || (deps.agents && !deps.agents.has(agent))) throw new HouseholdError(offHarnessWords(offered));
   const runnable = deps.runnable;
   await config.addPet(house, pet, { agent, key, title: DEFAULT_BOT.title, ...defaultBotSize(free), lifecycle: DEFAULT_LIFECYCLE }, chat ? [chat] : [], {
-    precondition: async (locked) => (!runnable || (await runnable(agent, locked)) ? undefined : offHarnessWords(offered)),
+    // `scoped`: written here, its harness one of those the change's store was made with (the database read too).
+    precondition: async (locked) => ((scoped === undefined || (scoped.has(agent) && harnessWantedIn(locked.plugins, agent))) && (!runnable || (await runnable(agent, locked))) ? undefined : offHarnessWords(offered)),
   });
   outcome.added.push(`bot ${pet}`);
   return pet;
@@ -554,13 +563,14 @@ async function commitHere(deps: OnboardDeps, config: ConfigStore, plan: SetupPla
       await tx.setWorkspaceResources(house.name, { cpus: house.cpus, memoryMiB: house.memoryMiB });
     }
     if (channel && channel.how !== "keep") {
-      const fields = deps.fields ?? (async (_config, _kind, given) => ({ own: given, also: [] as AlsoChannel[] }));
+      const fields = deps.fields ?? (async (_scope, _tx, _kind, given) => ({ own: given, also: [] as AlsoChannel[] }));
       const read = await tx.load();
       const given = channel.how === "bot" ? { token: channel.token } : channel.own;
-      const { own, also } = await fields(tx, channel.kind, given, read, house.name);
+      // The facts of the change's own store (`config`), the ids of this edit (`tx`).
+      const { own, also } = await fields(config, tx, channel.kind, given, read, house.name);
       await tx.addChannel(house.name, { kind: channel.kind, ...own, chat: channel.chat }, also, { platform: channel.platform, id: channel.owner });
     }
-    const pet = await botOf(deps, tx, house.name, plan.provider, key.name, channel?.chat, outcome);
+    const pet = await botOf(deps, tx, house.name, plan.provider, key.name, channel?.chat, outcome, deps.harnessesIn?.(config) ?? deps.agents);
     if (!house.kept) {
       // Setup's helpers on (scouts going on seed the workspace's General scout).
       const made = findHouse(await tx.load(), house.name)!;
@@ -590,8 +600,11 @@ export function setupThroughDaemon(plan: SetupPlan): ((send: (call: Routed) => P
       : channel?.how === "member" ? { [channel.platform]: { ...channel.tokens, member: channel.member } } : null,
   };
   return async (send) => {
-    const answer = await send({ method: "POST", path: "/api/onboarding/setup", body, expects: "house" }) as { house?: { pets?: { name: string }[] }; applying?: boolean };
-    return { pet: answer.house?.pets?.[0]?.name ?? DEFAULT_BOT.name, created: true, via: "daemon", ...(answer.applying ? { applying: true } : {}) };
+    const answer = await send({ method: "POST", path: "/api/onboarding/setup", body, expects: "house", of: house.name }) as { house: { pets: { name: string }[] }; applying?: unknown };
+    // The bot setup made, as it says (never one guessed): an answer with none is not one of setup's.
+    const pet = answer.house.pets[0]?.name;
+    if (pet === undefined) throw new UnknownOutcome("its answer names no bot");
+    return { pet, created: true, via: "daemon", ...(answer.applying === true ? { applying: true } : {}) };
   };
 }
 

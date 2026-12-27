@@ -62,7 +62,23 @@ export class LockGate implements WriteGate {
  * One call of a running Household's own route (its admin's), sent once. `expects`: the field its success answer always
  * has (an answer without it is no answer of that route's: an unknown outcome).
  */
-export interface Routed { method: ApiCall["method"]; path: string; body?: unknown; expects: string }
+/**
+ * What a route's success always holds, checked before a command says it is done (anything else is `UnknownOutcome`):
+ * `house` a workspace's view (`of`: that workspace), `keys` and `secrets` their lists, `entry` the allowlist entry and
+ * whether it changed, `plugin` a plugin's view.
+ */
+export type RouteAnswer = "house" | "keys" | "secrets" | "entry" | "plugin";
+export interface Routed { method: ApiCall["method"]; path: string; body?: unknown; expects: RouteAnswer; of?: string }
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+const ANSWERS: Record<RouteAnswer, (body: Record<string, unknown>, of?: string) => boolean> = {
+  house: (body, of) => isRecord(body.house) && typeof body.house.name === "string" && body.house.name !== "" && (of === undefined || body.house.name === of)
+    && Array.isArray(body.house.pets) && body.house.pets.every((pet) => isRecord(pet) && typeof pet.name === "string" && pet.name !== "") && Array.isArray(body.house.channels),
+  keys: (body) => Array.isArray(body.keys),
+  secrets: (body) => Array.isArray(body.secrets),
+  entry: (body) => typeof body.entry === "string" && body.entry !== "" && typeof body.changed === "boolean",
+  plugin: (body) => isRecord(body.plugin) && typeof body.plugin.id === "string" && body.plugin.id !== "",
+};
 
 export interface EditPlan<T> {
   /**
@@ -122,7 +138,8 @@ async function sendOnce(socket: string, call: Routed, answerMs: number): Promise
     if (typeof body?.error === "string" && body.error.trim()) throw new HouseholdError(body.error);
     throw new UnknownOutcome(`it answered ${status} without saying why`);
   }
-  if (status >= 200 && status < 300 && body && call.expects in body) return body;
+  // A success says nothing of a refusal, and holds what its route's always does, as such.
+  if (status >= 200 && status < 300 && body && !("error" in body) && ANSWERS[call.expects](body, call.of)) return body;
   throw new UnknownOutcome(status >= 500 ? `it failed while doing it (HTTP ${status})` : `it answered ${status} with no answer of that route's`);
 }
 

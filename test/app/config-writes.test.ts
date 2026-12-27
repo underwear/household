@@ -240,6 +240,29 @@ test("an answer is taken only as Household gives one: a final status, the route'
   }
 });
 
+test("`house create` says it is done only on an answer that is one: a result with an error beside it, a success with no workspace, or one saying a refusal, is unknown, sent once, nothing done here", async () => {
+  const { paths } = household();
+  const daemon = await holdInstanceLock(paths.stateDir);
+  try {
+    for (const reply of [
+      { result: { status: 201, body: { house: null } } },
+      { error: "failed", result: { status: 201, body: { house: { name: "lab", pets: [], channels: [] } } } },
+      { result: { status: 201, body: { error: "refused", house: false } } },
+      { result: { status: 201, body: { house: { name: "other", pets: [], channels: [] } } } },
+    ]) {
+      let asked = 0;
+      const server = Bun.serve({ unix: paths.socket, fetch: () => { asked++; return Response.json(reply); } });
+      try {
+        const created = await run(tempDir(), { HOUSEHOLD_CONFIG_DIR: dirname(paths.configFile), HOUSEHOLD_STATE_DIR: paths.stateDir }, "create", "lab");
+        expect([JSON.stringify(reply), created.code, created.out, created.err, asked]).toEqual([JSON.stringify(reply), 1, "", expect.stringContaining("Household did not answer clearly"), 1]);
+      } finally { server.stop(true); }
+    }
+    expect(houses(paths)).toBe(CONFIG);
+  } finally {
+    daemon.release();
+  }
+}, 30_000);
+
 test("another command's lock is tried again only within the wait: a try is never begun past it, and a wait never sleeps past it", async () => {
   const { paths, deps } = household();
   const other = await holdInstanceLock(paths.stateDir, { holder: "cli" });

@@ -8,7 +8,9 @@ import { withBundledKinds, withBundledPlatforms } from "../plugins/http-channel-
 import { onboard, runnableNow, setupThroughDaemon, type OnboardDeps, type SetupPlan } from "../../src/cli/onboard";
 import type { Terminal } from "../../src/cli/terminal";
 import { houseFeatures } from "../../src/core/house-features";
-import { ConfigStore } from "../../src/infra/config-store";
+import { ConfigStore, type WriteGate } from "../../src/infra/config-store";
+import { editOrRoute } from "../../src/app/config-writes";
+import { changeStore, pluginFacts, readerWith } from "../../src/cli/stores";
 import { resolvePaths } from "../../src/infra/paths";
 import { tempDir } from "../helpers";
 import { signInThroughDaemon } from "../../src/cli/signin";
@@ -547,4 +549,47 @@ test("written through the running Household: its answer says whether it is still
   } });
   expect(calls).toEqual([]);
   expect(io.said()).toContain("Household is running and is still applying the changes (house status shows when it is done)");
+});
+
+/** Setup's write as the `house` command makes it with Household stopped: the daemon's lock, then a store made in its scope. */
+const offlineVia = (paths: ReturnType<typeof resolvePaths>, store: (gate: WriteGate) => ConfigStore): OnboardDeps["commit"] =>
+  async (plan, offline) => (await editOrRoute({ paths, store }, { daemon: setupThroughDaemon(plan), here: offline })).value;
+
+test("run again with Household stopped, through the command's own stores (a reader with the kinds it offers, a writer made under the lock): a workspace there is, with its Telegram channel, is the same one to both, kept", async () => {
+  const { run, house, paths } = setup();
+  await run(FIRST);
+  const before = await house();
+  const display = await pluginFacts(paths.configFile);
+  const io = await run(["", "", "n"], { config: readerWith(paths.configFile, display), commit: offlineVia(paths, (gate) => changeStore(paths.configFile, display, gate)) });
+  expect(io.said()).toContain("'home' talks through @house_bot.");
+  expect(io.said()).not.toContain("changed while you were answering");
+  expect((await house()).channels).toEqual(before.channels);
+});
+
+test("written here, the bot goes only on a harness the change's own store (made under the lock, the database read too) says runs bots: one it does not, refused, nothing written", async () => {
+  const { run, config, paths } = setup();
+  const writer = (gate: WriteGate) => new ConfigStore(paths.configFile, withBundledKinds, [], configCheck(knownAgents(), undefined, withBundledPlatforms, withBundledKinds), undefined, undefined, gate);
+  await expect(run(FIRST, { commit: offlineVia(paths, writer), harnessesIn: () => new Map() })).rejects.toThrow("Claude Code does not run bots now");
+  expect((await config.load()).houses).toEqual([]);
+});
+
+test("written here (Household stopped once the bot was watched, before the owner confirmed): the channel is checked with the facts of the change's own store, the edit's ids, both channels and bots written", async () => {
+  const { run, house, paths } = setup();
+  const facts = new WeakMap<ConfigStore, string>();
+  const writer = (gate: WriteGate) => {
+    const store = new ConfigStore(paths.configFile, withBundledKinds, [], configCheck(knownAgents(), undefined, withBundledPlatforms, withBundledKinds), undefined, undefined, gate);
+    facts.set(store, "scoped");
+    return store;
+  };
+  const seen: string[] = [];
+  await run(FIRST, {
+    commit: offlineVia(paths, writer),
+    // As the command's own: the facts of the store it made in the change's scope, never of the edit's (a store of its own).
+    fields: async (scope, tx, _kind, given, household, house) => {
+      seen.push(facts.get(scope) ?? "none", facts.get(tx) ?? "an edit", typeof tx.channelRef(household, house, 0));
+      return { own: given, also: [] };
+    },
+  });
+  expect(seen).toEqual(["scoped", "an edit", "string"]);
+  expect(await house()).toMatchObject({ channels: [{ chat: GROUP, token: TOKEN }], pets: [{ name: "assistant" }] });
 });

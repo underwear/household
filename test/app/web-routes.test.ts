@@ -22,6 +22,7 @@ import { join } from "node:path";
 import { keyKind, knownAgents, reservedEnvOf, setupCatalogOf, type Agents } from "../../src/app/agents";
 import { SourceSignins, type SourceFlow } from "../../src/app/source-signins";
 import { SourceAccounts } from "../../src/app/source-accounts";
+import { countFileOf } from "../../src/infra/config-count";
 import type { SourceProvider } from "../../src/app/source-values";
 import { outcomeLines, type AccountsOutcome } from "../../src/core/secret-sources";
 import type { CredentialSourceContribution, DescribedCredentialSource, PluginContext, PluginLib } from "../../src/core/plugin";
@@ -1695,7 +1696,13 @@ test("setup: the steps only check: the owner (first to write privately) and the 
   expect(await (await call("POST", "/api/onboarding/setup", setupOf(null, { key: { name: "gem", provider: "gemini", value: "g-123456789" } }))).json()).toEqual({ error: "Setup adds keys for Claude or ChatGPT / OpenAI only, not gemini" });
   expect((await store.load()).houses.map((house) => house.name)).toEqual(["work"]);
 
-  const made = await call("POST", "/api/onboarding/setup", setupOf({ telegram: { listen: listen.id, owner: "555", chat: "-1000000000001" } })); // a typed id does not win over the group found
+  // Another group's id sent (the asker missed the group found, its poll lost, and checked another): refused before
+  // anything is written, the wait kept for a retry; the bot goes only to the group the owner confirmed.
+  const other = await call("POST", "/api/onboarding/setup", setupOf({ telegram: { listen: listen.id, owner: "555", chat: "-1000000000001" } }));
+  expect([other.status, ((await other.json()) as { error: string }).error]).toEqual([400, expect.stringContaining("Household found the bot in the group Home, not in the one chosen (-1000000000001)")]);
+  expect((await store.load()).houses.map((house) => house.name)).toEqual(["work"]);
+  expect((await call("GET", `/api/onboarding/telegram/${listen.id}`)).status).toBe(200);
+  const made = await call("POST", "/api/onboarding/setup", setupOf({ telegram: { listen: listen.id, owner: "555", chat: "-1009876543210" } })); // the group found, as the admin sends it
   expect(made.status).toBe(201);
   const view = await made.json() as WriteView;
   expect(view.house).toMatchObject({ name: "lab", owners: [{ platform: "telegram", id: "555" }], channels: [{ kind: "telegram-group", chat: "-1009876543210", pets: ["assistant"] }], pets: [{ name: "assistant", title: "Assistant", key: "claude" }] });
@@ -1792,6 +1799,22 @@ test("setup is bound to the key the owner chose (its provider and kind): one rep
   expect((await store.load()).houses.map((house) => house.name)).toEqual(["work"]);
   // Back as it was chosen: made.
   writeFileSync(configFile, before);
+  // Replaced by the same provider's other kind (an API key for a subscription) right as setup's one edit begins, after
+  // every check before it: refused within the edit, nothing written.
+  const original = store.inOneEdit.bind(store);
+  let swapped = false;
+  store.inOneEdit = async (work) => {
+    if (!swapped) {
+      swapped = true;
+      writeFileSync(configFile, before.replace(`claude: {provider: anthropic, value: ${KEY}}`, "claude: {provider: anthropic, value: sk-ant-api03-replaced-0123456789}"));
+    }
+    return original(work);
+  };
+  const late = await call("POST", "/api/onboarding/setup", setupOf(null, { key: { name: "claude", saw } }));
+  expect([late.status, ((await late.json()) as { error: string }).error]).toEqual([400, expect.stringContaining("key 'claude' changed since it was chosen")]);
+  expect([swapped, (await store.load()).houses.map((house) => house.name)]).toEqual([true, ["work"]]);
+  // Back as it was chosen: made.
+  writeFileSync(configFile, before);
   const made = await call("POST", "/api/onboarding/setup", setupOf(null, { key: { name: "claude", saw } }));
   expect([made.status, await made.text()]).toEqual([201, expect.anything()]);
 });
@@ -1861,6 +1884,12 @@ test("setup (G2 v4.1): refused for a name with orphaned credential source accoun
   expect((await call("POST", "/api/onboarding/setup", setupOf(null))).status).toBe(400);
   store.addPet = addPet;
   expect(await houses()).toEqual(["work"]);
+  // The write itself failing after every piece (its count exhausted): the revision the creation took is taken back too.
+  const revision = sources.revision("lab");
+  writeFileSync(countFileOf(configFile), `${Number.MAX_SAFE_INTEGER}`);
+  const exhausted = await call("POST", "/api/onboarding/setup", setupOf(null));
+  expect(exhausted.status).toBe(400);
+  expect([await houses(), sources.revision("lab")]).toEqual([["work"], revision]);
 }, 20_000);
 
 test("H14: a workspace's view pairs it with its own revision, read with the config before its bots' states: a status that stalls across a deletion and a creation of its name never hands out the successor's revision", async () => {

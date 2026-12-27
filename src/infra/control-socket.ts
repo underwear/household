@@ -150,5 +150,7 @@ export async function callControlOnce<T>(socketPath: string, route: string, body
     throw new UnknownOutcome(`it answered ${response.status}${typeof envelope.error === "string" ? ` (${envelope.error})` : ""}`);
   }
   if (!("result" in envelope)) throw new UnknownOutcome("its answer has no result");
+  // Both a result and an error: which one holds can't be told.
+  if ("error" in envelope) throw new UnknownOutcome("its answer has both a result and an error");
   return { result: envelope.result as T };
 }

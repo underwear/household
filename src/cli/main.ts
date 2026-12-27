@@ -47,7 +47,7 @@ import { MICROSANDBOX_VERSION } from "../infra/microsandbox-runtime";
 import { CAPABILITY_USAGE, FEATURES_USAGE, SCOUT_USAGE, runScouts } from "./scouts";
 import { MIGRATE_USAGE, runMigrate } from "./migrate";
 import { editOrRoute, type EditPlan } from "../app/config-writes";
-import { readingStore } from "./stores";
+import { changeStore, pluginFacts, readerWith, readingStore, type Facts } from "./stores";
 import type { WriteGate } from "../infra/config-store";
 import { restoreMarkerProblem } from "../app/migrate-restore";
 import { holdInstanceLock } from "../infra/instance-lock";
@@ -197,11 +197,12 @@ function refuseOrphanedName(paths: Paths, name: string): void {
 }
 
 /** The bundled plugins' facts one read of household.yaml (and maybe the database) gave: kinds and platforms, harnesses. */
-interface Facts { registry: ChannelRegistry; harnesses: HarnessHolder; read: BundledRead[] }
-
-async function startOnboarding(paths: Paths, config: ConfigStore, display: Facts, factsIn: (store: ConfigStore) => Facts, edit: <T>(plan: EditPlan<T>) => Promise<{ via: "daemon" | "here"; value: T }>): Promise<void> {
+async function startOnboarding(paths: Paths, display: Facts, factsIn: (store: ConfigStore) => Facts, edit: <T>(plan: EditPlan<T>) => Promise<{ via: "daemon" | "here"; value: T }>): Promise<void> {
   const { registry, read } = display;
   const agents = display.harnesses.agents;
+  // What onboarding reads and shows, parsed with the kinds it offers (household.yaml's plugins): as the change's own store
+  // parses it, so a workspace read here and there is the same one.
+  const config = readerWith(paths.configFile, display);
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new HouseholdError("house onboard asks questions: run it in a terminal");
   const daemonUp = async () => (await callControl(paths.socket, "/status")) !== undefined;
   // What onboarding asks of a running Household (a plugin's setup, a Claude sign-in's VM): one started in the background
@@ -219,11 +220,12 @@ async function startOnboarding(paths: Paths, config: ConfigStore, display: Facts
     // setup (a choice it can't take refused, in words), or here with the store bound to the lock.
     commit: async (plan, offline) => (await edit({ daemon: setupThroughDaemon(plan), here: offline })).value,
     // A channel's fields checked at the write, as the web checks them, against the config read through that store.
-    fields: async (store, kind, given, household, house, chat) => {
-      // With the facts read inside the change's scope (its own store's).
-      const fresh = factsIn(store).registry;
-      return checkFields(fresh.kinds(), new Map([...channelChecks(), ...fresh.checks()]), kind, given, { household, house, ...(chat ? { chat } : {}), ref: (shown, at, index) => store.channelRef(shown, at, index), platforms: fresh.platforms() });
+    fields: async (scope, tx, kind, given, household, house, chat) => {
+      // With the facts read inside the change's scope (its own store's), the ids of the edit under way.
+      const fresh = factsIn(scope).registry;
+      return checkFields(fresh.kinds(), new Map([...channelChecks(), ...fresh.checks()]), kind, given, { household, house, ...(chat ? { chat } : {}), ref: (shown, at, index) => tx.channelRef(shown, at, index), platforms: fresh.platforms() });
     },
+    harnessesIn: (scope) => factsIn(scope).harnesses.agents,
     // The group the running Household's wait for the bot found, checked again through that wait (what its setup takes).
     recheckWatched: async (listen, kind) => (await api<{ group?: Awaited<ReturnType<OnboardDeps["checkGroup"]>> }>(paths, "POST", `${await setupPath(kind, "watch")}/${encodeURIComponent(listen)}/check`)).group,
     async checkBot(token, household, house, kind, chat) {
@@ -484,12 +486,7 @@ async function main(argv: string[]): Promise<void> {
    * `withDatabase`, also whether an older Household's local copy of a plugin's id keeps it from starting, read from the
    * database: only inside a change's scope (the daemon's lock held, no restore marked, no backup running).
    */
-  const readFacts = async (withDatabase: boolean): Promise<Facts> => {
-    const fresh: Facts = { registry: new ChannelRegistry(), harnesses: new HarnessHolder(), read: [] };
-    fresh.read = await attachBundled(fresh.registry, async () => (await householdConfig(paths.configFile).load()).plugins, undefined, withDatabase ? () => legacyBlocks(paths.database, bundledPlugins(), bundledManifest) : undefined);
-    fresh.harnesses.fill(describedHarnesses(fresh.read));
-    return fresh;
-  };
+  const readFacts = (withDatabase: boolean): Promise<Facts> => pluginFacts(paths.configFile, withDatabase ? paths.database : undefined);
   /** What a change shows and asks before its lock: household.yaml's plugins alone, nothing read of the database. */
   let shown: Promise<Facts> | undefined;
   const displayFacts = () => (shown ??= readFacts(false));
@@ -499,7 +496,7 @@ async function main(argv: string[]): Promise<void> {
   const writable = async (gate: WriteGate) => {
     // Read here, inside the scope: what the change is checked with is what is there now, with no restore or import between.
     const fresh = await readFacts(true);
-    const store = householdConfig(paths.configFile, configCheck(fresh.harnesses.agents, undefined, fresh.registry.platforms, fresh.registry.kinds), undefined, fresh.registry.kinds, undefined, gate);
+    const store = changeStore(paths.configFile, fresh, gate);
     // A new workspace's name, under the lock, checked against the database as it is (G2): every creation here asks it.
     store.onCreate((name) => refuseOrphanedName(paths, name));
     factsOf.set(store, fresh);
@@ -522,7 +519,7 @@ async function main(argv: string[]): Promise<void> {
   if (command === "start" && args.length === 0) return runDaemon(paths);
   if (command === "onboard" && args.length === 0) {
     const display = await displayFacts();
-    return startOnboarding(paths, config, display, (store) => factsIn(store), edit);
+    return startOnboarding(paths, display, (store) => factsIn(store), edit);
   }
   if (command === "update" && args.length <= 1) { await update({ tag: args[0] }); return; }
   if (command === "status" && args.length === 0) return status(paths);
@@ -646,7 +643,7 @@ async function main(argv: string[]): Promise<void> {
     // Through the daemon when it runs (refused there, under the config's lock, while orphans of the name exist); else
     // here under the daemon's lock, checked against its database read as it is (refused when that can't tell).
     const { via } = await edit({
-      daemon: async (send) => { await send({ method: "POST", path: "/api/houses", body: { name: args[0] }, expects: "house" }); },
+      daemon: async (send) => { await send({ method: "POST", path: "/api/houses", body: { name: args[0] }, expects: "house", of: args[0] }); },
       here: async (store) => { await store.createHouse(args[0]!); },
     });
     say(`workspace '${args[0]}' created`);
@@ -695,7 +692,7 @@ async function main(argv: string[]): Promise<void> {
     const given = { token: await readStdin() };
     const extra = { ...(pets ? { pets } : {}), ...(first ? { default: first } : {}), ...(name ? { name } : {}), ...(values.note?.trim() ? { note: values.note.trim() } : {}) };
     const { via } = await edit({
-      daemon: async (send) => { await send({ method: "POST", path: `/api/houses/${encodeURIComponent(args[1]!)}/channels`, body: { kind, chat: chat.trim(), ...given, ...extra }, expects: "house" }); },
+      daemon: async (send) => { await send({ method: "POST", path: `/api/houses/${encodeURIComponent(args[1]!)}/channels`, body: { kind, chat: chat.trim(), ...given, ...extra }, expects: "house", of: args[1] }); },
       here: async (store) => {
         // The web's checks: each field's check, one bot per workspace, against the config as it is under the lock.
         const household = await store.load();
@@ -737,8 +734,8 @@ async function main(argv: string[]): Promise<void> {
     const { via } = await edit({
       daemon: async (send) => {
         await send(change === "add"
-          ? { method: "POST", path: `/api/houses/${enc(house)}/owners`, body: { platform, id, ...(values.note === undefined ? {} : { note: values.note }) }, expects: "house" }
-          : { method: "DELETE", path: `/api/houses/${enc(house)}/owners/${enc(platform)}/${enc(id)}`, expects: "house" });
+          ? { method: "POST", path: `/api/houses/${enc(house)}/owners`, body: { platform, id, ...(values.note === undefined ? {} : { note: values.note }) }, expects: "house", of: house }
+          : { method: "DELETE", path: `/api/houses/${enc(house)}/owners/${enc(platform)}/${enc(id)}`, expects: "house", of: house });
       },
       here: async (store) => {
         // Household stopped: household.yaml read with the bundled plugins it wants on, as the daemon would read it.
@@ -764,6 +761,7 @@ async function main(argv: string[]): Promise<void> {
         path: `/api/houses/${encodeURIComponent(house)}/pets${change === "add" ? "" : `/${encodeURIComponent(pet)}`}`,
         body: change === "add" ? { name: pet, ...fields } : fields,
         expects: "house",
+        of: house,
       })) as { warning?: string },
       here: async (store) => {
         if (values.home !== undefined) throw new HouseholdError("daemon not running; start it with `house start` (a home is checked against the bot's channels there)");

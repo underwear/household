@@ -860,10 +860,16 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     const saved = household.keys.find((key) => key.name === keyName);
     const provider = newKey?.provider ?? saved?.provider;
     if (!newKey && !provider) throw new NotFoundError(`no key '${keyName}'`);
-    // The key as the owner chose it: one whose provider or kind changed since (replaced under its name) is refused.
-    if (typeof body.key !== "string" && "saw" in body.key && saved && (saved.provider !== body.key.saw.provider || (keyKind(deps.agents, saved) ?? null) !== body.key.saw.kind)) {
-      throw new HouseholdError(`key '${keyName}' changed since it was chosen (it is ${shownName(saved.provider, "provider")} now): choose the key again`);
-    }
+    // The key as the owner chose it: one whose provider or kind changed since (replaced under its name) is refused, here
+    // and again within the edit (as the config is then).
+    const saw = typeof body.key !== "string" && "saw" in body.key ? body.key.saw : undefined;
+    const keyChanged = (keys: Household["keys"]): string | undefined => {
+      const now = keys.find((key) => key.name === keyName);
+      if (!saw || !now || (now.provider === saw.provider && (keyKind(deps.agents, now) ?? null) === saw.kind)) return undefined;
+      return `key '${keyName}' changed since it was chosen (it is ${shownName(now.provider, "provider")}${keyKind(deps.agents, now) ? ` ${keyKind(deps.agents, now)}` : ""} now): choose the key again`;
+    };
+    const changedKey = keyChanged(household.keys);
+    if (changedKey) throw new HouseholdError(changedKey);
     if (newKey && household.keys.some((key) => key.name === keyName)) throw new HouseholdError(`key '${keyName}' exists already`);
     const setup = setupNow();
     const offered = setup.providers.find((each) => each.id === provider);
@@ -885,7 +891,10 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const problem = ownerProblem(deps.platforms, { platform: platform.platform, id: owner.trim() });
       if (problem) throw new HouseholdError(problem);
       const group = spec.audience === "group";
-      // A group's id is the one found for the bot, checked; typed only for a bot Household runs already (not watched).
+      // A group's id is the one found for the bot, checked; typed only for a bot Household runs already (not watched). One
+      // sent that is not the group found (the asker missed what was found, and checked another) is refused: the bot goes
+      // only to the group its owner confirmed.
+      if (group && found && chat?.trim() && chat.trim() !== found.id) throw new HouseholdError(`Household found the bot in the group ${found.title}, not in the one chosen (${chat.trim()}): choose that group, or remove the bot from it and start again`);
       const groupId = found?.id ?? chat?.trim() ?? "";
       if (group && found?.problems.length) throw new HouseholdError(`the group ${found.title} is not ready: ${found.problems.join("; ")}`);
       if (group && !groupId) throw new HouseholdError("the bot's group was not found yet: add the bot to it, or write anything there");
@@ -903,12 +912,16 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     const runsNow = () => deps.agents.has(agent) && setupNow().providers.some((each) => each.id === provider && each.harness === agent && each.runnable);
     // All of it one edit of the config, under its lock taken once (`inOneEdit`): the workspace it makes is the one every
     // later piece goes into (nothing deletes and makes it again between them), and a piece refused leaves nothing written.
-    const after = await config.inOneEdit(async (tx) => {
+    // The workspace's records (its revision, G2) are kept only if the edit is written: guarded as a whole, a refusal or a
+    // failure at any piece (or at the write itself) leaves none.
+    const after = await guardedEdit(deps.sources?.createGuard(house), (options) => config.inOneEdit(async (tx) => {
+      const refused = keyChanged((await tx.load()).keys);
+      if (refused) throw new HouseholdError(refused);
       if (newKey) {
         refuseTypedKey(newKey.value);
         await tx.addKey(keyName, { provider: newKey.provider, value: newKey.value.trim(), note: newKey.note ?? null });
       }
-      await guardedEdit(deps.sources?.createGuard(house), (options) => tx.createHouse(house, options));
+      await tx.createHouse(house, options);
       await tx.setWorkspaceResources(house, budget);
       if (channel) await tx.addChannel(house, channel.fields, channel.also, channel.owner);
       await tx.addPet(house, pet, { agent, key: keyName, title: DEFAULT_BOT.title, ...defaultBotSize(budget), lifecycle: DEFAULT_LIFECYCLE }, channel ? [channel.fields.chat] : [], {
@@ -918,7 +931,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // Setup's helpers on (scouts going on seed the workspace's General scout).
       const written = findHouse(await tx.load(), house)!;
       return tx.setHouseFeatures(house, { features: { ...houseFeatures(written), ...SETUP_FEATURES }, preview: previewSettings(written) });
-    });
+    }));
     if (channel?.listen) onboarding().finish(channel.listen);
     events.info(`web: workspace ${house} set up: key ${keyName}, ${channel ? `a ${channel.fields.kind} channel, ` : ""}bot ${pet}`);
     const state = await applied();

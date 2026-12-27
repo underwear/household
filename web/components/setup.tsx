@@ -29,7 +29,8 @@ const message = (error: unknown) => (error instanceof Error ? error.message : St
 const providerLabel = (setup: SetupCatalog, provider: string) => setup.providers.find((each) => each.id === provider)?.label ?? provider;
 
 /** The key chosen: one there is (or one a sign-in just saved), or one pasted here, saved with the rest. */
-export interface KeyDraft { name: string; provider: string; label: string; pasted?: string }
+/** `saw`: a saved key as it was when chosen (its provider and kind), so setup refuses one replaced under its name since. */
+export interface KeyDraft { name: string; provider: string; label: string; pasted?: string; saw?: { provider: string; kind: string | null } }
 export interface WorkspaceDraft { name: string; cpus: number; memoryMiB: number }
 /** The channel chosen, checked with its service: a Telegram bot waited on and its owner, or a Slack app and its owner. */
 export interface ChannelDraft {
@@ -208,7 +209,7 @@ function ModelStep({ sub, go, keys, setup, refresh, onDone }: { sub: number; go:
       <Screen title="Which model will your bots use?" hint="Bots never see the key: Household's gateway adds it to their requests." primary={
         <button className="btn primary" onClick={() => {
           const known = fitting.find((key) => `key:${key.name}` === choice);
-          if (known) return onDone({ name: known.name, provider: known.provider, label: known.kind ?? "key" });
+          if (known) return onDone({ name: known.name, provider: known.provider, label: known.kind ?? "key", saw: { provider: known.provider, kind: known.kind } });
           setMethodId(undefined);
           go(1);
         }}>Next</button>
@@ -471,7 +472,7 @@ export function setupFields(draft: SetupDraft): SetupFields | undefined {
   const { key, workspace, channel } = draft;
   if (!key || !workspace || channel === undefined) return undefined;
   return {
-    key: key.pasted ? { name: key.name, provider: key.provider, value: key.pasted, note: key.label } : key.name,
+    key: key.pasted ? { name: key.name, provider: key.provider, value: key.pasted, note: key.label } : key.saw ? { name: key.name, saw: key.saw } : key.name,
     workspace,
     channel: channel?.telegram ? { telegram: { listen: channel.telegram.listen, owner: channel.telegram.owner.id, ...(channel.telegram.group ? { chat: channel.telegram.group.id } : {}) } }
       : channel?.slack ? { slack: { token: channel.slack.token, appToken: channel.slack.appToken, member: channel.slack.member } }

@@ -242,7 +242,7 @@ const housePath = (house: string) => `/api/houses/${enc(house)}`;
 export async function removeChannelLine(edit: <T>(plan: EditPlan<T>) => Promise<{ via: "daemon" | "here"; value: T }>, offline: (config: ConfigStore) => Promise<string>, house: string, address: string): Promise<{ via: "daemon" | "here"; value: string }> {
   return edit({
     daemon: async (send) => {
-      const answer = await send({ method: "DELETE", path: `${housePath(house)}/channels/${enc(address.trim())}`, expects: "house" });
+      const answer = await send({ method: "DELETE", path: `${housePath(house)}/channels/${enc(address.trim())}`, expects: "house", of: house });
       // Its workspace still paused after it: said on stderr, as every write's answer that says so.
       for (const line of pausedLines(answer)) warn(line);
       return `workspace '${house}': its channel ${address.trim()} removed`;
