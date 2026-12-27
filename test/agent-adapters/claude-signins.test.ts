@@ -523,3 +523,25 @@ test("a Claude sign-in waiting for its code while a pasted key is put under its 
   expect((await config.load()).keys.map(({ name, value }) => [name, value])).toEqual([["k", "sk-ant-api03-pasted-meanwhile-key-of-the-test"]]);
   expect(live.info("k")).toBeUndefined();
 });
+
+test("a keeper whose key is removed during its renewal stays quiet: no line telling the owner to sign in again, nothing scheduled", async () => {
+  const store = new SigninStore(join(tempDir(), "claude-auth"));
+  await store.save("claude", credentials("old", Date.now() + 30 * 60_000), account);
+  const state = new SigninState();
+  const said: string[] = [];
+  let booting!: () => void;
+  const booted = new Promise<void>((resolve) => { booting = resolve; });
+  const keeper = await startClaudeRefresh({ keys: [{ name: "claude", value: "claude-signin:org-1" }], onToken: () => {}, log: (text) => said.push(text), committed: Promise.resolve(true), reloaded: Promise.resolve(true) }, {
+    store, state, launch: (signal) => { booting(); return new Promise((_, reject) => signal?.addEventListener("abort", () => reject(new Error("given up")), { once: true })); },
+  });
+  await booted;
+  // Removed now: its renewal cut, its store deleted under the key's lock.
+  const hold = state.hold("claude");
+  hold.abort();
+  await state.lock("claude", () => store.remove("claude"));
+  // Past when a keeper looks again (a second at the soonest; longer on a busy machine).
+  await Bun.sleep(RENEWED_WITHIN_MS);
+  expect(said).toEqual([]);
+  hold.release();
+  keeper.stop();
+});
