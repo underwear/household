@@ -6,7 +6,7 @@ import { CONFIG_VERSION } from "../../src/infra/config-migrations";
 import { ENVIRONMENT_SETUP_MAX_BYTES } from "../../src/core/environment";
 import { configCheck, knownChannelKinds } from "../../src/app/kinds";
 import { channelField, channelSecrets } from "../../src/core/channels";
-import { withHttpKinds, withHttpPlatforms } from "../plugins/http-channel-kit";
+import { withBundledBots, withHttpKinds, withHttpPlatforms } from "../plugins/http-channel-kit";
 import { knownAgents } from "../../src/app/agents";
 import { workspaceProblems } from "../../src/core/workspace-problems";
 import { HouseholdError } from "../../src/core/errors";
@@ -23,7 +23,7 @@ import { tempDir } from "../helpers";
 function store(initial?: string) {
   const path = join(tempDir(), "household.yaml");
   if (initial !== undefined) writeFileSync(path, initial);
-  return { path, config: new ConfigStore(path, withHttpKinds, []), text: () => Bun.file(path).text() };
+  return { path, config: new ConfigStore(path, withHttpKinds, [], undefined, undefined, undefined, undefined, withBundledBots()), text: () => Bun.file(path).text() };
 }
 
 test("pet setup round-trips literal shell source in YAML, keeps comments, and clears independently", async () => {
@@ -1002,7 +1002,7 @@ test("an edit that adds one more of a problem already there is refused: problems
 
 test("an inbox on a bot a channel reads, typed in by hand, is renamed all the same (a migration's rename): its problem is its bot's, not its name's", async () => {
   const { config } = store(`houses:\n  work:\n    network: {allow: []}\n    features: {inboxes: true}\n    pets:\n      sibling:\n    channels:\n      - {kind: telegram-private, token: "11:aa", chat: 1, pets: [sibling]}\n    inboxes:\n      - {name: feed, title: Feed, enabled: true, intervalSeconds: 3600, channel: "1", pets: [sibling], quiet: [], delivery: announce, initial: new, source: {kind: telegram-bot, token: "11:zzzzzzzzzzzzzzzzzzzzzzzz"}}\n`);
-  expect(workspaceProblems((await config.load()).houses, withHttpKinds()).map(({ reason }) => reason)).toEqual(["inbox 1 reads a bot a channel or another inbox already reads"]);
+  expect(workspaceProblems((await config.load()).houses, withHttpKinds(), withBundledBots()).map(({ reason }) => reason)).toEqual(["inbox 1 reads a bot a channel or another inbox already reads"]);
   await config.renameInbox("work", "feed", "news", () => true);
   expect((await config.load()).houses[0]!.inboxes!.map(({ name }) => name)).toEqual(["news"]);
 });

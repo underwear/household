@@ -5,7 +5,7 @@ import { ConfigStore } from "../../src/infra/config-store";
 import { openChannels } from "../../src/app/channels";
 import { Chat } from "../../src/app/chat";
 import { Dialogs } from "../../src/app/dialogs";
-import { ChannelRegistry, inboxBotKey, knownChannelKinds } from "../../src/app/kinds";
+import { ChannelRegistry, CORE_KNOWN, knownChannelKinds, messengerBots } from "../../src/app/kinds";
 import type { Channel, InboundMessage, SenderRef } from "../../src/core/channel";
 import { channelKey, type ChannelConfig } from "../../src/core/channels";
 import type { House } from "../../src/core/household";
@@ -96,8 +96,8 @@ test("turned off: its channel is unavailable, said with its plugin; its bot let 
 test("the bot's one lock, beside an inbox reading the same bot: the channel waits, says so, and reads only once the inbox let go; and the other way round", async () => {
   const reservations = new BotReservations(50);
   const { api, channelOf } = await plugin(reservations);
-  // The inbox (core's, until step 5) keys the bot as the plugin's channels do.
-  expect(inboxBotKey({ kind: "telegram-bot", token: TOKEN })).toBe(BOT);
+  // An inbox keys the bot as the plugin's channels do.
+  expect(CORE_KNOWN.inboxBot?.({ kind: "telegram-bot", token: TOKEN })).toBe(BOT);
   const inbox = await reservations.hold(BOT, { kind: "inbox", words: () => "workspace home's inbox feed" }, new AbortController().signal);
   const received: InboundMessage[] = [];
   const opened = channelOf().channel!;
@@ -228,7 +228,7 @@ test("with Telegram's plugin off, a Telegram channel's bot is still its: an inbo
   const yaml = `houses:\n  work:\n    network: {allow: []}\n    features: {inboxes: true}\n    channels:\n      - {kind: telegram-dm, token: "${TOKEN}", chat: ${OWNER}, pets: []}\n`;
   await Bun.write(path, yaml);
   // Read with core's kinds alone (the plugin off, or not there): the channel is closed, its kind unknown.
-  const off = new ConfigStore(path, knownChannelKinds, []);
+  const off = new ConfigStore(path, knownChannelKinds, [], undefined, undefined, undefined, undefined, messengerBots(CORE_KNOWN));
   const [house] = (await off.load()).houses;
   expect(house!.channels[0]!.unavailable).toEqual({ cause: "kind" });
   // An inbox on the same bot (another token of it, too) is refused as it is with the plugin on.

@@ -33,6 +33,10 @@ export interface InboxRead { readonly mark: number; readonly generations: Map<st
 export interface InboxOptions {
   destinations?: InboxDestinations;
   plugins?: () => ReadonlyMap<string, SourceProvider>;
+  /** The installed plugin, not on now, that provides a source kind (`PluginHost.offOwner`): what an inbox of it says. */
+  needs?: (kind: string) => { id: string; label: string; failed?: boolean } | undefined;
+  /** The bot a source of a kind that names one reads, by the registry (`ChannelRegistry.inboxBot`): one it can't tell is not read. */
+  inboxBot?: (source: { kind: string } & Record<string, unknown>) => string | undefined;
   /** `work` with the workspaces as the config is written now, under its lock (`ConfigStore.withCurrent`). None: the reload's own read. */
   current?<T>(work: (houses: readonly House[]) => T): Promise<T>;
   /** A generation of inbox `name` ended (`ended`; none: only events from before generations were kept): its events queued in bots' mailboxes go. */
@@ -50,6 +54,8 @@ interface Check {
   generation: number;
   /** Core's fingerprint of its source as it was admitted (its kind described then): the only one its saves may carry. */
   fingerprint: string;
+  /** Its source kind's provider as it was admitted (one activation of it): another one, or none, stops it (`providersChanged`). */
+  provider: SourceProvider | undefined;
   finish(): void;
 }
 
@@ -127,7 +133,7 @@ export class HouseInboxes {
     this.seam = new InboxSeam({
       core: coreProviders(poll), deliver, key, generationOf: (house, name) => this.store.inboxGeneration(house, name),
       ...(incarnations ? { incarnations } : {}), ...(hold ? { hold } : {}),
-      ...(options.destinations ? { destinations: options.destinations } : {}), ...(options.plugins ? { plugins: options.plugins } : {}),
+      ...(options.destinations ? { destinations: options.destinations } : {}), ...(options.plugins ? { plugins: options.plugins } : {}), ...(options.needs ? { needs: options.needs } : {}), ...(options.inboxBot ? { inboxBot: options.inboxBot } : {}),
     });
   }
   /**
@@ -510,6 +516,19 @@ export class HouseInboxes {
   gateChecks(words: string | undefined): void {
     this.gated = words;
   }
+  /**
+   * The same gate for inboxes of source kinds whose provider came (or went) in a reload not yet applied to inboxes (P5.7
+   * review H1): their checks are refused (`words`) until that reload's early pass has given core the new inboxes
+   * (`openKinds`), so a provider that came on reads nothing by the settings before; a reload that fails first keeps them
+   * refused. Every other inbox is checked as ever.
+   */
+  private readonly gatedKinds = new Map<string, string>();
+  gateKinds(kinds: readonly string[], words: string): void {
+    for (const kind of kinds) this.gatedKinds.set(kind, words);
+  }
+  openKinds(): void {
+    this.gatedKinds.clear();
+  }
   /** Whether the consumer is on (none known: on). Off or failed, no lock is held for an inbox and nothing is checked. */
   private consumerOn(): boolean {
     const consumer = this.consumerState?.();
@@ -520,6 +539,20 @@ export class HouseInboxes {
    * again once it is). Called after its run ended, so the checks it left are already let go (`consumerEnded`).
    */
   consumerChanged(): void {
+    this.lease(this.houses);
+  }
+  /**
+   * A provider of inbox source kinds came or went (the host's word, as the plugin's state is set: disable step 2, or as it
+   * comes on; P5.7 review M2): each check under way whose kind's provider is no longer the one it was admitted with stops
+   * now, an administrative stop (its signal aborted: no failure counted, no backoff, no incident; its cursor and the
+   * events still waiting kept as saved), never a failure the plugin's going takes for the source's. Then the locks follow.
+   */
+  providersChanged(): void {
+    const inboxes = new Map(this.houses.flatMap((house) => (house.inboxes ?? []).map((inbox) => [stateKey(house.name, inbox.name), inbox] as const)));
+    for (const [key, check] of this.checks) {
+      const inbox = inboxes.get(key);
+      if (!inbox || this.seam.provider(inbox.source.kind) !== check.provider) check.controller.abort();
+    }
     this.lease(this.houses);
   }
   /**
@@ -573,6 +606,9 @@ export class HouseInboxes {
     const paused = this.pausedReason(house);
     if (paused !== undefined) throw new HouseholdError(`This workspace ${pausedWords(paused)}`);
     const inbox = this.config(house, name);
+    // Its kind's provider just came or went, by a reload not yet applied to inboxes: checked by those settings only (H1).
+    const kindGate = this.gatedKinds.get(inbox.source.kind);
+    if (kindGate !== undefined) throw new HouseholdError(kindGate);
     if (!inboxesSwitch(this.houses.find(h => h.name === house)!)) throw new HouseholdError("Inboxes are off in this workspace. Turn them on in Settings.");
     if (!inbox.enabled) throw new HouseholdError("Resume this inbox before polling");
     if (!this.seam.available(inbox)) throw new HouseholdError(`This inbox's source (${inbox.source.kind}) is unavailable now: its settings and events are kept`);
@@ -588,7 +624,7 @@ export class HouseInboxes {
     let finish!: () => void;
     const done = new Promise<void>(resolve => { finish = resolve; });
     const fingerprint = this.seam.fingerprint(inbox.source);
-    const check: Check = { controller, generation, fingerprint, finish };
+    const check: Check = { controller, generation, fingerprint, provider: this.seam.provider(inbox.source.kind), finish };
     this.checks.set(key, check);
     this.active.set(key, controller);
     this.reading.set(key, JSON.stringify(inbox.source));

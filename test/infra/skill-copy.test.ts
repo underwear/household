@@ -87,7 +87,9 @@ describe("reading a plugin's skill", () => {
   test("what a skill holds: no other file at its top, no folder in its assets, only the types allowed, a SKILL.md", () => {
     expect(refused(() => readPluginSkill(plugin({ "README.md": "x" }).root, skill))).toContain("README.md: a skill holds its SKILL.md and files in its assets folder only");
     expect(refused(() => readPluginSkill(plugin({ "assets/deep/a.md": "x" }).root, skill))).toBe("assets/deep: no folders inside assets");
-    expect(refused(() => readPluginSkill(plugin({ "assets/page.html": "<script>" }).root, skill))).toContain("assets/page.html: not a type a skill may hold");
+    expect(refused(() => readPluginSkill(plugin({ "assets/page.htm": "<script>" }).root, skill))).toContain("assets/page.htm: not a type a skill may hold");
+    // A page a skill shows (a Telegram widget's, P5.7) is a text it holds, read for tags as any.
+    expect(readPluginSkill(plugin({ "assets/page.html": "<script></script>" }).root, skill).files.map((file) => file.rel)).toContain("assets/page.html");
     expect(refused(() => readPluginSkill(plugin({ "assets/run.ts": "export {}" }).root, skill))).toContain("assets/run.ts: not a type");
     expect(refused(() => readPluginSkill(plugin({ "assets/.DS_Store": "x" }).root, skill))).toContain("not starting with a dot");
     const bare = plugin();

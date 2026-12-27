@@ -1,4 +1,4 @@
-import type { MessengerDescription } from "../core/messenger";
+import { messengerDescription, type MessengerDescription } from "../core/messenger";
 import { validateManifest, type ManifestHarness, type PluginManifest } from "../core/plugin-manifest";
 import { bundledWanted } from "./harness-images";
 import type { Described, DescribedHarness, DescribedKind, HouseholdPlugin } from "../core/plugin";
@@ -128,7 +128,10 @@ export function pluginDoctorFindings(read: readonly BundledRead[], houses: reado
 
 /** The messengers the bundled plugins on describe, as a channel registry takes them. */
 export const describedMessengers = (read: readonly BundledRead[]): MessengerDescription[] =>
-  read.flatMap(({ described }) => (described?.messenger ? [{ platforms: described.messenger.platforms, kinds: described.messenger.kinds.map((kind) => ({ spec: kind.spec, schema: kind.schema as MessengerDescription["kinds"][number]["schema"], checks: kind.checks ?? {} })) }] : []));
+  read.flatMap(({ described }) => {
+    const description = described ? messengerDescription(described) : undefined;
+    return description ? [description] : [];
+  });
 
 /** The plugin not on (off, or not working) whose name of `what` this is (`PluginHost.offOwner`'s offline twin). */
 export function offBundled(read: readonly BundledRead[], what: "switch" | "kind" | "platform", name: string): { id: string; label: string; failed?: true; problem?: string } | undefined {

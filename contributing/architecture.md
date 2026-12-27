@@ -818,11 +818,13 @@ listed from that channel (`Channel.seenChats`), never polled a second time; any 
 read under the lock core holds for it) for a bounded time.
 **One reader per bot** (`app/bot-reservations.ts`): Telegram gives a bot's updates to one reader at a time, so the
 daemon holds one lock per bot (`channelBotKey` in `app/kinds.ts`, from `PlatformSpec.botOf` of the live registry's
-platforms: a plugin's, wrapped, while it is on; `inboxBotKey`, core's own derivation for a Telegram bot source until the
-inboxes become a plugin, keyed as Telegram's channels key it), held by the reader that actually reads it. `WrittenBots`,
+platforms: a plugin's, wrapped, while it is on; an inbox's by `ChannelRegistry.inboxBot`, from the messenger plugin's
+description of its inbox kinds that read a bot (`MessengerDescription.inboxBots`), keyed as its channels key theirs; with
+Telegram's plugin off, the registry still keys a closed Telegram channel's or inbox's bot as the plugin would, P4.2
+review m1), held by the reader that actually reads it. `WrittenBots`,
 the one-bot-one-workspace rule (`botKeyProblems` in the config check, `checkFields`) and the chat watches tell bots
 apart by that live registry too. A reader for good, a channel's poller (`TelegramBot`, through `ctx.messenger.holdBot`) or an
-inbox (`HouseInboxes`' lease), takes it once as it starts and holds it for its whole run, between its reads too; it
+inbox (`HouseInboxes`' lease: the kind's provider's `lease`, Telegram's through `ctx.messenger.holdBot`), takes it once as it starts and holds it for its whole run, between its reads too; it
 waits for it in the background as long as it takes, says after 5 s who it waits for (the channel's or inbox's problem;
 not running meanwhile), and reads the moment it has it. A reader for a while (the setup's wait, a chat list) never
 waits on one for good: it is refused while one holds or wants the bot, and is stopped for one, its lookups cut short.
@@ -851,8 +853,26 @@ channel over a fake platform; `test/channel-adapters/messenger-contract.test.ts`
 plugin's host), Slack (likewise), the HTTP endpoint and a fixture plugin (`test/plugins/fixture-messenger.ts`), each known gap
 marked with the slice that closes it.
 Today: Telegram (several kinds, a bundled plugin's), Slack (a bundled plugin's), the built-in web chat, and the HTTP endpoint (a bundled plugin's).
-The Telegram inbox source (`infra/inbox-pollers/telegram.ts`) stays core's until step 5 (P5.7): it reads its bot itself,
-under the same lock (`inboxBotKey`), whether Telegram's plugin is on or not. `house doctor` no longer asks Telegram about
+The Telegram inbox source is the Telegram plugin's since P5.7 (`src/plugins/telegram/inbox.ts`, kind `telegram-bot`,
+reserved for it by `LEGACY_GRANTS.telegram.inboxSources`): its reader, moved byte for byte (held to v0.25's by
+`test/plugins/telegram-inbox.test.ts` and `test/fixtures/inbox-pollers-p56/`), reads through `ctx.net.fetch`, and its
+`lease` takes the bot's lock through `ctx.messenger.holdBot`. Core's lease wrapper marks the call (`CallRecord.inboxLease`:
+the inbox's own bot as core keys it, core's words "workspace W's inbox N"); from it `holdBot` holds that bot alone, as a
+reader of kind `inbox`, never another (outside a lease the `toldBots` rule stands). A lease waits without holding up a
+disable (`drains: false`); its lock goes at the drain's end, and the host tells core when providers come and go
+(`inboxSourcesChanged(kinds)`), so inboxes let go or ask again at once. In a reload, checks of those kinds are refused
+until its early pass applies the new inboxes (`HouseInboxes.gateKinds`/`openKinds`, the P5.6 admission gate on the
+provider's side; a reload failing first keeps them refused); a check admitted with an activation of its provider that has
+gone stops as an administrative stop (`providersChanged`: aborted, no failure counted, cursor kept). The reader awaits
+each request to its end, a cancelled one too, so the lock never passes on while a request may still reach Telegram;
+`ctx.timers` callbacks of a lease carry its `inboxLease` for as long as its call runs. A source of a kind that names a
+bot the registry can't tell (an id over 20 digits) is unavailable with words, and a provider taking no lock for such a
+source is refused: never read without its lock. The reader marks every token it uses (`ctx.secrets`, by its bot). With the disable protocol of P6.3b, the provider
+goes at step 1 (`disabling`: its generation ends, `inboxSourcesChanged` fires from `markOrigins("hold")` there), so the
+kind gate and the administrative stop act at step 1; its bots' locks are let go at the finish (step 6, outside the reload
+queue), and only once the requests it dispatched have settled (`Generation.dispatching`); an async timer's failure
+counts only for the live run it came from. Its skill `household-telegram-widgets` (with its
+`assets/`) comes and goes with the plugin. `house doctor` no longer asks Telegram about
 the configured bots (only the daemon runs a plugin's code): a token Telegram refuses is the channel's problem in the
 daemon (`TelegramBot.problem`), which `house status` and a doctor with the daemon running say; the same holds for Slack's
 apps (`SlackBot.problem`).
@@ -1443,7 +1463,7 @@ older Household keep a name's accounts; export and a DB-only migration restore a
   - **Kinds are described** in one closed form (`DescribedInboxSource`, `core/inbox-kinds.ts`): fields (strict),
     credential paths, the owner destination field, a messenger bot field, and the identity core fingerprints by
     (`{omit}` or `{botOf}`, byte-equal to the old `sourceIdentity`; `test/app/inbox-fingerprint.test.ts` pins them).
-    Core describes every kind of today (the Telegram one in `core/inbox-kinds/telegram.ts`); household.yaml's source
+    Core describes every kind household.yaml has held (the Telegram one in `core/inbox-kinds/telegram.ts`); household.yaml's source
     schema is built from the same field schemas. `infra/inbox-pollers.ts` keeps an exhaustive registry of core's pollers.
   - **Providers** (`SourceProvider`: core's, `coreProviders`, or a plugin's contribution, called as its code by
     `PluginHost.inboxProviders`) are handed one inbox's source alone and its `alertScope` (never the install key). The
@@ -1522,13 +1542,14 @@ older Household keep a name's accounts; export and a DB-only migration restore a
     and delivers (`{generation, delivery}`: the incarnation, and the mode the event was received under). Envelopes
     carry the bound `generation`, and a fingerprint of `null` for a kind no one describes. Core keeps describing every
     kind household.yaml has held (`KNOWN_INBOX_KINDS`: config, masking, redaction, fingerprint, destination whatever is
-    on), reads only `CORE_INBOX_KINDS` itself (telegram-bot until P5.7, imap and pop3 until P5.9), and keeps any other
+    on), reads only `CORE_INBOX_KINDS` itself (imap and pop3 until P5.9; telegram-bot the Telegram plugin's since P5.7), and keeps any other
     kind as written (`configInboxSchema`), so an inbox whose plugin is off stays in the parsed config and `applied()`
     never retires it. "Check now" keeps core's path and answer and runs the plugin's `inboxes.checkNow` (409 off). Off
     or failed: nothing checked (each inbox says so: `status.off`), its locks let go, its origin held, nothing retired;
     from the first step of a disable, a poll that resolves is refused before anything is journaled, and the journal
     rows of a check follow its state's save. An inbox whose source no provider reads now (its plugin off, or settings
-    its provider no longer takes) says so in `status.unavailable`, its kind and counts kept; with settings its provider
+    its provider no longer takes) says so in `status.unavailable` (a kind of a plugin installed but off names it: "it needs
+    plugin Telegram, which is off", `InboxSeam` `needs`), its kind and counts kept; with settings its provider
     does not take, core's fingerprint does not count (`InboxSeam.fingerprinted`; the envelope's is null), so what is
     kept is read as it is for counts and for the edit guard (`assertChange`: any source change refused while events wait). A messenger bot's lock is
     leased per provider activation: a new activation waits for a fresh grant; an unavailable source takes none.

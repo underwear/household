@@ -1,4 +1,5 @@
 import type { Contributions, Described, FieldCheck, PluginContext, PluginLib } from "../../plugin-api/index.ts";
+import { botUpdatesSource, describedBotUpdates } from "./inbox.ts";
 import { describedKinds, KINDS, telegram, telegramPrivate } from "./kind.ts";
 import { telegramMessenger } from "./messenger.ts";
 import type { TelegramRuntime } from "./runtime.ts";
@@ -11,12 +12,15 @@ import { telegramBotToken } from "./token.ts";
  * warning); `activate` gives its messenger, whose bots read Telegram through `ctx.net.fetch` (the long poll and file
  * downloads, to api.telegram.org only), keep their places in Household's records as they always have (`telegram.*`,
  * granted to it), and take each bot's one lock through `ctx.messenger`; its setup (a new bot's name, its first message,
- * its group, the groups it sees); and its token checks, which ask Telegram. Turned off, its channels close, each poller
- * lets its bot go, and what it kept stays for when it is on again (the same offsets, threads and topics).
+ * its group, the groups it sees); and its token checks, which ask Telegram. It also provides the inbox source kind
+ * `telegram-bot` (inbox.ts): a bot dedicated to an inbox, its updates read under that bot's one lock; and its bots' skill
+ * for Telegram widgets (`skills/household-telegram-widgets`). Turned off, its channels close, each poller and inbox lets
+ * its bot go, its inboxes are not checked, and what it kept stays for when it is on again (the same offsets, threads,
+ * topics and inbox state).
  */
 
 export function describe(lib: PluginLib): Described {
-  return { messenger: { platforms: [telegram], kinds: describedKinds(lib) } };
+  return { messenger: { platforms: [telegram], kinds: describedKinds(lib) }, inboxSources: [describedBotUpdates(lib)] };
 }
 
 export function activate(ctx: PluginContext): Contributions {
@@ -44,5 +48,5 @@ export function activate(ctx: PluginContext): Contributions {
   ctx.signal.addEventListener("abort", () => { try { channels.closeAll(); } catch { /* nothing more to let go of */ } }, { once: true });
   // Each kind's token asked of Telegram (the bot must exist; a threaded DM's needs Threaded Mode on).
   const checks: Record<string, Record<string, FieldCheck>> = Object.fromEntries(KINDS.map((kind) => [kind.kind, { token: telegramBotToken(runtime, () => Date.now(), kind.kind === telegramPrivate.kind) }]));
-  return { messenger: { reconcile: (wanted) => channels.reconcile(wanted), setup: telegramSetup(runtime), checks } };
+  return { messenger: { reconcile: (wanted) => channels.reconcile(wanted), setup: telegramSetup(runtime), checks }, inboxSources: [botUpdatesSource(runtime)] };
 }

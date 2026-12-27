@@ -3,7 +3,11 @@ import { HouseInboxes, type InboxOptions } from "../../src/app/house-inboxes";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
 import { PluginHost, PortBook, type LegacyGrant } from "../../src/app/plugin-host";
 import { pluginOwnerApi } from "../../src/app/plugin-routes";
-import { LEGACY_GRANTS, legacyBotRows, type BundledPlugin } from "../../src/app/plugins";
+import { bundledPlugins, LEGACY_GRANTS, legacyBotRows, type BundledPlugin } from "../../src/app/plugins";
+import type { BotReservations } from "../../src/app/bot-reservations";
+import { coreInboxBot } from "../../src/app/kinds";
+import type { OutboundDialer } from "../../src/infra/outbound";
+import { telegramOrigins } from "./telegram-kit";
 import type { House } from "../../src/core/household";
 import type { HouseInbox, InboxItem, PollSource } from "../../src/core/house-inboxes";
 import type { SourceProvider } from "../../src/app/inbox-seam";
@@ -66,6 +70,13 @@ export interface InboxHostOptions {
    * their seam's checks run as ever, the plugin's reads replaced. None: its own readers (through `fetchOwned`).
    */
   pluginReads?: Poller;
+  /**
+   * The bundled Telegram plugin in the same host (P5.7: it provides `telegram-bot`), its Bot API the fake at `api`
+   * (Household's outbound override), its bots' locks `reservations`.
+   */
+  telegram?: { api: string; reservations?: BotReservations; plugin?: BundledPlugin; dialer?: OutboundDialer };
+  /** Sees every value core hands the inboxes' plugin through `ctx.inbox` (arguments of its callbacks, answers) and `ctx.kv`. */
+  spy?: (value: unknown) => void;
 }
 
 /** A host running the inboxes plugin over core's `HouseInboxes`, its loop on the test's clock (ticked by `tick`). */
@@ -102,6 +113,10 @@ export function inboxHostKit(options: InboxHostOptions) {
         return [kind, known];
       }));
     },
+    // An inbox of a kind whose plugin is installed but off says so (as the daemon wires it).
+    needs: (kind) => holder.host!.offOwner("inbox", kind),
+    // An inbox's bot as the registry would tell it (Telegram's rule, on or off): one it can't tell is not read.
+    inboxBot: (source) => coreInboxBot(source),
     ...options.options,
     consumer: () => holder.host!.inboxConsumerNow(),
   });
@@ -112,7 +127,8 @@ export function inboxHostKit(options: InboxHostOptions) {
       return {
         migrations: module.migrations,
         describe: module.describe,
-        activate: (ctx: PluginContext) => {
+        activate: (given: PluginContext) => {
+          const ctx = options.spy ? spied(given, options.spy) : given;
           state.ctx = ctx;
           state.scheduler = undefined;
           if (options.failActivate) throw new Error("broken build");
@@ -121,8 +137,9 @@ export function inboxHostKit(options: InboxHostOptions) {
       };
     },
   };
+  const telegram = !options.telegram ? [] : options.telegram.plugin ? [options.telegram.plugin] : bundledPlugins().filter((each) => (each.manifest as { household: { id: string } }).household.id === "telegram");
   const host = new PluginHost({
-    stateDir, version: "0.25.0", bundled: [plugin], records: new MemoryRecords(), legacy: options.legacy ?? LEGACY_GRANTS,
+    stateDir, version: "0.25.0", bundled: [plugin, ...telegram], records: new MemoryRecords(), legacy: options.legacy ?? LEGACY_GRANTS,
     log: { info: (line) => lines.push(`info ${line}`), warn: (line) => lines.push(`warn ${line}`), error: (line) => lines.push(`error ${line}`) },
     redact: (text) => text, reservedIds: () => [], coreNames: () => ({ kinds: [], platforms: [] }),
     houses: () => houses,
@@ -139,6 +156,9 @@ export function inboxHostKit(options: InboxHostOptions) {
       release: (origin) => { held.delete(origin); if (origin === "inbox") queueMicrotask(() => inboxes.consumerChanged()); },
     },
     timeouts: { refreshWindow: 0, ...options.timeouts },
+    ...(options.telegram ? { outbound: { origins: telegramOrigins(options.telegram.api), ...(options.telegram.dialer ? { dialer: options.telegram.dialer } : {}) }, ...(options.telegram.reservations ? { reservations: options.telegram.reservations } : {}) } : {}),
+    // A provider of inbox source kinds on, off or failed: core's inboxes follow with their bots' locks (as the daemon wires it).
+    inboxSourcesChanged: () => inboxes.providersChanged(),
   });
   holder.host = host;
   hosts.push(host);
@@ -161,6 +181,8 @@ export function inboxHostKit(options: InboxHostOptions) {
     /** The plugin turned on or off (household.yaml's `plugins.inbox.enabled`). */
     // A turn-off is over once its finish is (outside the reload, p6-design.md §4.7): its drain, its deactivate.
     async set(enabled: boolean) { await host.reconcile({ inbox: { enabled } }); await host.finishing("inbox"); await Bun.sleep(0); },
+    /** Plugin `id` turned on or off, the others as they are; a turn-off over once its finish is. */
+    async setPlugin(id: string, enabled: boolean) { await host.reconcile({ [id]: { enabled } }); await host.finishing(id); await Bun.sleep(0); },
     /** One tick of its loop, at the clock's time moved on by `ms` first; then what it started settles. */
     async tick(ms = 0) {
       clock.now += ms;
@@ -184,3 +206,17 @@ export function inboxHostKit(options: InboxHostOptions) {
   };
 }
 export type InboxHostKit = ReturnType<typeof inboxHostKit>;
+
+/**
+ * `ctx` with its `inbox` and `kv` seen by `spy`: every argument core hands the plugin's callbacks (a check's own record)
+ * and every answer it gives (envelopes, audiences, polls, kept state), as the plugin is given them.
+ */
+function spied(ctx: PluginContext, spy: (value: unknown) => void): PluginContext {
+  const seen = <T>(value: T): T => {
+    if (value && typeof (value as { then?: unknown }).then === "function") return (value as unknown as Promise<unknown>).then((resolved) => { spy(resolved); return resolved; }) as T;
+    spy(value);
+    return value;
+  };
+  const wrap = <O extends object>(target: O): O => Object.fromEntries(Object.entries(target).map(([name, member]) => [name, typeof member !== "function" ? member : (...args: unknown[]) => seen((member as (...a: unknown[]) => unknown).apply(target, args.map((arg) => (typeof arg === "function" ? (...inner: unknown[]) => { for (const each of inner) spy(each); return (arg as (...a: unknown[]) => unknown)(...inner); } : arg))))])) as O;
+  return { ...ctx, ...(ctx.inbox ? { inbox: wrap(ctx.inbox) } : {}), ...(ctx.kv ? { kv: wrap(ctx.kv) } : {}) };
+}

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { parse } from "yaml";
 
-import { withHttpKinds } from "../plugins/http-channel-kit";
+import { withBundledBots, withHttpKinds } from "../plugins/http-channel-kit";
 import { workspaceProblemReasons, workspaceProblems } from "../../src/core/workspace-problems";
 import { configSchemas, parseHousehold } from "../../src/infra/config-schema";
 import { unavailableWords } from "../../src/app/channels";
@@ -125,5 +125,5 @@ test("an inbox's bot is weighed only against channels this build reads: an unrea
     inboxes:
       - {name: feed, title: Feed, enabled: true, intervalSeconds: 3600, channel: "2", pets: [sibling], quiet: [], delivery: announce, initial: new, source: {kind: telegram-bot, token: "11:zzzzzzzzzzzzzzzzzzzzzzzz"}}
 `);
-  expect(workspaceProblemReasons(household.houses, "work", withHttpKinds())).toEqual([]);
+  expect(workspaceProblemReasons(household.houses, "work", withHttpKinds(), withBundledBots())).toEqual([]);
 });

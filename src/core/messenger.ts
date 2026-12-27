@@ -51,6 +51,35 @@ export interface MessengerKind {
 export interface MessengerDescription {
   platforms: PlatformSpec[];
   kinds: MessengerKind[];
+  /**
+   * The inbox source kinds the same plugin provides that read one of its bots themselves (`DescribedInboxSource
+   * .messengerBot`): the field naming the bot, and the platform it is on (the plugin's one platform). How Household tells
+   * that bot apart from its channels' (`<platform>:<bot>`, by the platform's `botOf`), while the plugin is on.
+   */
+  inboxBots?: readonly MessengerInboxBot[];
+}
+
+/** An inbox source kind that reads a messenger's bot: its kind, the field naming the bot, the bot's platform. */
+export interface MessengerInboxBot {
+  kind: string;
+  field: string;
+  platform: string;
+}
+
+/**
+ * A plugin's description of its messenger as the registry takes it (`MessengerDescription`), its inbox source kinds that
+ * read one of its bots with it (only for a messenger of one platform: the bot's).
+ */
+export function messengerDescription(described: { messenger?: { platforms: PlatformSpec[]; kinds: { spec: ChannelKindSpec; schema: unknown; checks?: Readonly<Record<string, FieldCheck>> }[] }; inboxSources?: readonly { kind: string; messengerBot?: string }[] }): MessengerDescription | undefined {
+  const messenger = described.messenger;
+  if (!messenger) return undefined;
+  const platform = messenger.platforms.length === 1 ? messenger.platforms[0]!.platform : undefined;
+  const inboxBots = platform === undefined ? [] : (described.inboxSources ?? []).flatMap((source) => (source.messengerBot ? [{ kind: source.kind, field: source.messengerBot, platform }] : []));
+  return {
+    platforms: messenger.platforms,
+    kinds: messenger.kinds.map((kind) => ({ spec: kind.spec, schema: kind.schema as MessengerKind["schema"], checks: kind.checks ?? {} })),
+    ...(inboxBots.length ? { inboxBots } : {}),
+  };
 }
 
 /** A channel the config wants open, as its messenger is asked of it: its house, its key there, and its config. */

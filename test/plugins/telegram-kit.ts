@@ -6,7 +6,7 @@ import type { WrappedSetup } from "../../src/app/plugin-host";
 import type { OutboundIO } from "../../src/app/plugin-net";
 import { messengerSetupRoutes, onboardingSetups } from "../../src/app/messenger-setup-routes";
 import { telegramSetup } from "../../src/plugins/telegram/setup.ts";
-import { describedKinds, type MessengerDescription } from "../../src/core/messenger";
+import { describedKinds, messengerDescription, type MessengerDescription } from "../../src/core/messenger";
 import { pluginLib, PluginHost, PortBook } from "../../src/app/plugin-host";
 import { ChannelRegistry, knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
@@ -35,7 +35,7 @@ import { telegramBotToken } from "../../src/plugins/telegram/token.ts";
 export const telegramDescribed = describe(pluginLib());
 const messenger = telegramDescribed.messenger!;
 /** Its messenger's description, as the channel registry takes it. */
-export const telegramDescription: MessengerDescription = { platforms: messenger.platforms, kinds: messenger.kinds.map((kind) => ({ spec: kind.spec, schema: kind.schema as MessengerDescription["kinds"][number]["schema"], checks: kind.checks ?? {} })) };
+export const telegramDescription: MessengerDescription = messengerDescription(telegramDescribed)!;
 const kinds = new Map(describedKinds(telegramDescription).map((kind) => [kind.kind, kind]));
 /** Its kinds, each with its schema (as the registry holds them), and its platform. */
 export const telegramPrivate: ChannelKindSpec = kinds.get("telegram-private")!;

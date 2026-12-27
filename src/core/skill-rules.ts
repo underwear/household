@@ -24,8 +24,12 @@ export const isSkillName = (name: string): boolean => name.length <= SKILL_NAME_
 export const SKILL_FILE = "SKILL.md";
 /** The folder its other files are in: plain files, no folders inside. */
 export const SKILL_ASSETS = "assets";
-/** The extensions of the text files a skill may hold: each read for Household's tags. */
-const TEXT_EXTENSIONS: readonly string[] = [".md", ".txt", ".json", ".svg"];
+/**
+ * The extensions of the text files a skill may hold: each read for Household's tags. HTML is an example a skill shows (a
+ * Telegram widget's page): text for the bot, never opened by Household; its character references are read as the tags'
+ * guard reads Markdown's and SVG's.
+ */
+const TEXT_EXTENSIONS: readonly string[] = [".md", ".txt", ".json", ".svg", ".html"];
 /** The images a skill may hold, by extension, each with the bytes it starts with. */
 const IMAGES: ReadonlyMap<string, readonly number[]> = new Map([
   [".png", [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]],
@@ -172,7 +176,7 @@ export function skillFileProblem(name: string, rel: string, bytes: Uint8Array): 
     if (carriesAnyHouseholdTag(value) || carriesAnyHouseholdTag(decodeJsonEscapes(text))) return TAGGED;
   }
   if (extension === ".svg" && /<!(?:DOCTYPE|ENTITY)/i.test(text)) return "an SVG of a skill has no DOCTYPE and declares no entities";
-  if ((extension === ".md" || extension === ".svg") && carriesAnyHouseholdTag(characterReferenceReadings(text))) return TAGGED;
+  if ((extension === ".md" || extension === ".svg" || extension === ".html") && carriesAnyHouseholdTag(characterReferenceReadings(text))) return TAGGED;
   const front = rel === SKILL_FILE ? readFrontMatter(text) : undefined;
   if (front && !front.closed) return `its front matter is not closed (---) within ${FRONT_MATTER_MAX_LINES} lines`;
   if (front && front.names.length > 1) return "its front matter gives more than one name";

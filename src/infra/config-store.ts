@@ -22,7 +22,7 @@ import { assertName } from "../core/names";
 import { DEFAULT_SECRET_HEADER, isSourceManaged, KEY_MOVED, SECRET_MOVED, secretMoves, type Secret } from "../core/secrets";
 import { sourceMarkerOf, typedSourceProblem } from "../core/secret-sources";
 import { allowEntryError, formatAllowEntry, parseAllowEntry, parseEndpoint, sameEndpoint, type AllowEntry } from "../core/network-policy";
-import { workspaceProblems } from "../core/workspace-problems";
+import { workspaceProblems, type MessengerBots } from "../core/workspace-problems";
 import { ConfigInvalid, issuesText, ownerIdOf, parseHousehold, problemsInvalid, unknownKindIssue, sideworkerProfilesSchema, scoutDefinitionSchema, scoutLimitsSchema, scoutAgentSchema, configSchemas, type ConfigSchemas } from "./config-schema";
 import { withFileLock } from "./file-lock";
 import { canonicalConfigPath, countFileOf, nextConfigCount, readConfigCount, readConfigCountAsync } from "./config-count";
@@ -216,6 +216,11 @@ export class ConfigStore {
      * daemon's lock (app/config-writes.ts).
      */
     private readonly gate?: WriteGate,
+    /**
+     * How messenger bots are told apart (a registry's, with the kinds `kinds` gives): what weighs an inbox on a bot that
+     * already has a reader (`workspaceProblems`). None: not weighed (a store that only reads, or a test's).
+     */
+    private readonly bots?: MessengerBots,
   ) { this.schemas = configSchemas(reservedEnv); }
 
   /** The schemas it checks a config and a capability with, for its `reservedEnv`. */
@@ -1242,7 +1247,7 @@ export class ConfigStore {
   private changed(doc: Document, household: Household, change: (doc: Document, household: Household) => void | PropertyKey[][]): Household {
     const before = new Set(this.check(household));
     // What already keeps a workspace from applying (typed in by hand: the daemon pauses it) holds up no edit, and can be fixed here.
-    const problemsBefore = workspaceProblems(household.houses, this.kinds());
+    const problemsBefore = workspaceProblems(household.houses, this.kinds(), this.bots);
     const unknownBefore = unknownKinds(household);
     // Most edits return nothing of the kind (a one-line arrow may return whatever its call does).
     const returned: unknown = change(doc, household), touched = Array.isArray(returned) ? returned as PropertyKey[][] : [];
@@ -1258,7 +1263,7 @@ export class ConfigStore {
       const issue = unknownKindIssue(this.kinds(), ["houses", unknown.house, "channels", unknown.index]);
       throw new ConfigInvalid(this.path, issuesText([issue]), [issue], "edit", touched);
     }
-    const problems = more(problemsBefore, workspaceProblems(written.houses, this.kinds()));
+    const problems = more(problemsBefore, workspaceProblems(written.houses, this.kinds(), this.bots));
     if (problems.length > 0) throw problemsInvalid(this.path, problems, touched);
     if (configVersionOf(doc) < 4 && written.houses.some(house => house.secrets?.length)) throw new HouseholdError("Workspace secrets need config migration first: run house migrate apply, or start Household to migrate with a backup");
     const problem = this.overBudget(household, written);
