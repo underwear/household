@@ -10,6 +10,7 @@ import { callControl } from "../../src/infra/control-socket";
 import { digestPluginFolder } from "../../src/infra/plugin-sources";
 import { resolvePaths } from "../../src/infra/paths";
 import { SqliteStore } from "../../src/infra/sqlite-store";
+import { editVia } from "../edit-via";
 import { tempDir } from "../helpers";
 import { localPlugin } from "./plugins-gate-fixture";
 
@@ -149,7 +150,8 @@ test("two crash loops soon after starting, from no plugin's code: the third star
   }
   // Household stopped: `house plugin disable` turns it off in household.yaml itself.
   writeFileSync(paths.configFile, readFileSync(paths.configFile, "utf8").replace("    enabled: true\n", "    enabled: true # on for now\n"));
-  expect(await runPlugins(paths, new ConfigStore(paths.configFile, knownChannelKinds, []), "plugin", ["disable", "quiet"], {})).toBe(true);
+  const config = new ConfigStore(paths.configFile, knownChannelKinds, []);
+  expect(await runPlugins(paths, config, "plugin", ["disable", "quiet"], {}, undefined, undefined, editVia(paths, config))).toBe(true);
   expect(readFileSync(paths.configFile, "utf8")).toContain("  quiet:\n    enabled: false # on for now\n");
 }, 60_000);
 
