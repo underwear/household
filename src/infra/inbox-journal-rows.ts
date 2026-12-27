@@ -7,7 +7,9 @@ import type { StoredEventRow } from "./sqlite-store";
  * plugin Inboxes' since P5.6, adopted in place (`LEGACY_GRANTS.inbox`): core never reaches it in its own work. These are
  * the only statements of core's that still do (P3.6, test/app/plugin-legacy.test.ts names this file), each for a reason
  * the plugin cannot carry:
- * - a deleted bot's audience rows, in the records' transaction, whether the plugin is on or not: releases through v0.25
+ * - a deleted bot's audience rows, in the records' transaction, whether the plugin is on or not, and the names that have
+ *   any (what a deletion's discovery counts, so a bot gone from the config by hand with nothing else left is still
+ *   found: P5.6 review H4): releases through v0.25
  *   read them by name, so a purge left pending for the plugin, which a downgrade could not honour, would hand them to a
  *   new bot of the name (as the scheduled tasks' rows, `LegacyGrant.botRows`, P5.4 review H1, H2); never past a trigger
  *   hung on that table, which would run inside this statement judged by no guard;
@@ -23,6 +25,16 @@ export function forgetInboxAudience(db: Database, house: string, pet: string): v
     throw new HouseholdError(`inbox_event_pets holds rows of ${house}/${pet}, and the trigger${triggers.length === 1 ? "" : "s"} ${triggers.map((row) => row.name).join(", ")} hang${triggers.length === 1 ? "s" : ""} on it: Household does not delete them past a trigger it can't judge; the deletion waits, nothing of it deleted, until ${triggers.length === 1 ? "it is" : "they are"} dropped`);
   }
   db.run("DELETE FROM inbox_event_pets WHERE pet = ? AND event IN (SELECT id FROM inbox_events WHERE house = ?)", [pet, house]);
+}
+
+/** The bot names of workspace `house` that are an audience of any of its events (the event's workspace, never another's). */
+export function inboxAudienceNames(db: Database, house: string): string[] {
+  return db.query<{ pet: string }, [string]>("SELECT DISTINCT p.pet AS pet FROM inbox_event_pets p JOIN inbox_events e ON e.id = p.event WHERE e.house = ?").all(house).map((row) => row.pet);
+}
+
+/** Whether `pet` of `house` is an audience of any of its workspace's events. */
+export function hasInboxAudience(db: Database, house: string, pet: string): boolean {
+  return db.query<{ one: number }, [string, string]>("SELECT 1 AS one FROM inbox_event_pets p JOIN inbox_events e ON e.id = p.event WHERE p.pet = ? AND e.house = ? LIMIT 1").get(pet, house) !== null;
 }
 
 /** The upgrade's rename: inbox `from`'s history moved to `to` (inside the caller's transaction). */

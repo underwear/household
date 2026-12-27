@@ -18,7 +18,7 @@ import { forgetLegacyBotRows, hasLegacyBotRows, legacyBotNames, type LegacyBotRo
 import { connectorHostMigrations, SqliteConnectorBindingStore } from "./connector-binding-store";
 import { SqliteSourceHouseStore, sourceHostMigrations } from "./source-house-store";
 import { inboxHostMigrations, inboxHostReadable } from "./inbox-host-store";
-import { archivedInbox, forgetInboxAudience, journalInboxes, renameInboxEvents, suppressInboxEvents } from "./inbox-journal-rows";
+import { archivedInbox, forgetInboxAudience, hasInboxAudience, inboxAudienceNames, journalInboxes, renameInboxEvents, suppressInboxEvents } from "./inbox-journal-rows";
 import { SqlitePluginStorage } from "./plugin-sql";
 import { MessageStatusListeners } from "./message-status";
 import { TurnTargetStore } from "./turn-targets";
@@ -79,7 +79,7 @@ export const BOT_TABLES: Readonly<Record<string, string>> = {
   pet_memory: "its memory: plugin Memory's, deleted by its bots' data hook (src/plugins/memory) after `forgetBot`, its search index following; left pending for it while it is off",
   pet_memory_history: "its memory's history: deleted with it, by the same hook",
   chat_journal: "its journal, what its history tools read: deleted",
-  inbox_event_pets: "the inbox events it was an audience of: plugin Inboxes' journal (src/plugins/inbox), adopted in place, rows an older Household reads by name: deleted by `forgetBot` at once, the plugin on or off (the events stay the workspace's)",
+  inbox_event_pets: "the inbox events it was an audience of: plugin Inboxes' journal (src/plugins/inbox), adopted in place, rows an older Household reads by name: counted among its records (by their events' workspace) and deleted by `forgetBot` at once, the plugin on or off (the events stay the workspace's)",
   turn_events_kept: "what agents did with scheduled turns while no plugin listened for their origin (by message): its messages' deleted",
   turn_targets: "which bot plugins' scheduled turns are for (owner plugin-host, written by core alone): deleted, so a bot made again under its name never matches an old target; the start sweeps those of incarnations no longer live",
 };
@@ -601,13 +601,16 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
    */
   botsWithRecords(house: string): string[] {
     const names = this.db.query<{ pet: string }, string[]>(`SELECT pet FROM messages WHERE house = ? AND status IN ('received', 'dispatching', 'delivered') UNION SELECT pet FROM chat_journal WHERE house = ?`).all(house, house).map((row) => row.pet);
-    return [...new Set([...names, ...legacyBotNames(this.db, this.legacyBotRows, house)])];
+    // A bot's place in its workspace's inbox history counts too (plugin Inboxes' journal, deleted by `forgetBot`): one with
+    // nothing else left is still found (P5.6 review H4).
+    return [...new Set([...names, ...legacyBotNames(this.db, this.legacyBotRows, house), ...inboxAudienceNames(this.db, house)])];
   }
 
   hasBotRecords(house: string, pet: string): boolean {
     const any = (sql: string, ...args: string[]) => this.db.query<{ one: number }, string[]>(`SELECT 1 AS one FROM ${sql} LIMIT 1`).get(...args) !== null;
     return any("messages WHERE house = ? AND pet = ? AND status IN ('received', 'dispatching', 'delivered')", house, pet)
-      || any("chat_journal WHERE house = ? AND pet = ?", house, pet) || hasLegacyBotRows(this.db, this.legacyBotRows, house, pet);
+      || any("chat_journal WHERE house = ? AND pet = ?", house, pet) || hasLegacyBotRows(this.db, this.legacyBotRows, house, pet)
+      || hasInboxAudience(this.db, house, pet);
   }
 
   remember(house: string, { refs, journals, ...record }: NewChatRecord): ChatRecord {
