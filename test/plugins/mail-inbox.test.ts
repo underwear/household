@@ -273,6 +273,12 @@ test("its words: a run Household refused or stopped is the reader's failure; an 
   await expect(printed(1, JSON.stringify({ error: "server said test-only-password" }))).rejects.toThrow("Mail polling failed.");
   await expect(printed(1, "Traceback: test-only-password")).rejects.toThrow("Mail polling failed.");
   await expect(printed(0, "not json")).rejects.toThrow("Poll failed. Check connection, credentials and source format.");
+  // Valid JSON that is no poll result (another shape, past its bounds): the same words, checked here as the reader did.
+  await expect(printed(0, JSON.stringify({ items: "x" }))).rejects.toThrow("Poll failed. Check connection, credentials and source format.");
+  await expect(printed(0, JSON.stringify({ items: [], cursor: "c".repeat(2_000_000) }))).rejects.toThrow("Poll failed. Check connection, credentials and source format.");
+  // The server's name not resolving just now (Household's screen, no rule refusing it): the reader's words for it.
+  const unresolved = Object.assign(new Error("plugin Mail mail.example.com could not be resolved"), { refused: false, words: "mail.example.com could not be resolved" });
+  await expect(reader(unresolved).poll(source, undefined, "new", new AbortController().signal, "Mail", "scope")).rejects.toThrow("The mail server's name could not be found. Check the server address.");
 });
 
 for (const kind of ["imap", "pop3"] as const) for (const security of ["tls", "starttls"] as const) {

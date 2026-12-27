@@ -120,17 +120,18 @@ their settings.
   the inboxes again by itself, the plugin's switch unknown to it.
 - **Mail** reads the mailboxes you set up as [inboxes](../inboxes/#sources) (IMAP and POP3). It is on by default, so
   a household that had mailbox inboxes keeps them with nothing to change: the same inboxes and what they kept, checked
-  as before, nothing brought twice. It reads each mailbox with a small program of its own ("runs these programs as you,
-  with your files: python3 inbox-mail.py"; see [below](#a-plugin-that-runs-programs-on-this-computer)), which connects
-  only to the address Household checked for the inbox's server and checks the server's certificate by its name. Its
-  program gets this computer's own `SSL_CERT_FILE` and `SSL_CERT_DIR` when Household runs with them, so the certificates
-  it trusts are those Household's own scripts trust. Your [Email connections](../connectors/) are not part of it: they
-  stay Household's own for now.
+  as before, nothing brought twice. It reads each mailbox with a small program of its own (see
+  [below](#a-plugin-that-runs-programs-on-this-computer)), which connects only to the addresses Household checked for
+  the inbox's server and checks the server's certificate by its name, trusting the certificates Household trusts. Your
+  [Email connections](../connectors/) are not part of it: they stay Household's own for now.
   - **The plugin off:** mailbox inboxes are not checked, and each says "not checked: it needs plugin Mail, which is off";
     their settings and events are kept, and **Test connection** says the same. The other inboxes go on.
   - **On again:** each mailbox inbox goes on from where its last check stopped.
-  - Without `python3` where Household runs, the plugin works on, marked as not working fully, and says why; `house
-    doctor` shows which `python3` Household uses.
+  - Without `python3` where Household runs, the plugin works on, marked as not working fully, and says why; once
+    `python3` is installed, the next check finds it, without a restart. `house status`, `house doctor` and the
+    Plugins page say which `python3` Household uses.
+  - **Going back to an older release:** it reads mailboxes itself again, even if you had turned Mail off (it doesn't
+    know the plugin).
 - **HTTP previews** lets bots ask to [show you a web app](../previews/) from their VM by a link. It is on by default,
   and asks nothing new of you: the workspace switch **HTTP previews** is still yours (off until you turn it on), and
   every preview still waits for your press on Household's own card. The plugin holds only what bots see: the
@@ -315,9 +316,8 @@ plugin for what its scripts do. What Household guards is around them:
 - Only the scripts the plugin lists, at most four, each at most 512 KiB; a plugin may hold no other Python file and
   import none. They are part of what `house plugin add` checks, so a new version shows them changed.
 - Each run starts in an empty folder of its own, removed afterwards, with none of Household's environment: no secrets,
-  no settings, no proxy variables. The one exception is where certificates are trusted: `SSL_CERT_FILE` and
-  `SSL_CERT_DIR` as Household itself runs with them, so a script checks servers as Household's own scripts do. A
-  plugin can't set them otherwise.
+  no settings, no proxy variables. The one exception is which certificates to trust: a script trusts what Household
+  itself trusts, and a plugin can't change that.
 - A source of an inbox reaches its server only while it reads that inbox, as the inbox was saved: never another
   inbox's, never by naming one.
 - Household confines no script's network. What it does: a run names the servers it needs among those you typed into

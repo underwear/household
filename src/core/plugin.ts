@@ -198,6 +198,13 @@ export interface PluginLib {
    */
   xml: { parse(text: string, options: { maxBytes: number }): XmlNode };
   /**
+   * Household's one description of each inbox source kind household.yaml has held (`known`: its fields, credentials,
+   * destination and identity, what the fingerprint, masking and redaction of its inboxes are made of), for the plugin
+   * that reads such a kind now, so they never diverge; and its check of what a source returns (`result`: the poll result
+   * as Household takes it, or undefined when it is not one).
+   */
+  inboxSources: { known(kind: string): DescribedInboxSource | undefined; result(value: unknown): PollResult | undefined };
+  /**
    * Whether text a bot wrote, kept and given back raw later (a scheduled task's name and body), carries any tag named for
    * Household at all (`<household…>` and its disguises, any plugin's included): Household's one guard against a forged
    * block, which a copy would miss a disguise of.

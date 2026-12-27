@@ -61,7 +61,8 @@ import { declaredKeyEnv, describedHarnessProblem, literalsProblem, type Declared
 import type { DescribedHarness, DescribedInboxSource, HarnessDriver, InboxCheck, InboxDeliveryOptions, InboxSourceContribution, PluginAgents, PluginFetchInit, PluginInboxes, PluginUtilityVm, UtilityPhase } from "../core/plugin";
 import { secretHost } from "../core/secrets";
 import { UTILITY_LIFETIME_MS, type UtilityVm, type UtilityVms } from "./utility-vms";
-import { describedInboxProblem } from "../core/inbox-kinds";
+import { describedInboxProblem, knownInboxKind } from "../core/inbox-kinds";
+import { pollResultSchema } from "../core/house-inboxes";
 import type { InboxSecretPaths } from "../core/redact";
 import type { InboxConsumerSide, SourceProvider as InboxSourceProvider } from "./inbox-seam";
 import { ownedFetch, OwnedRefused, OwnedRequestError, type OwnedTarget } from "./owned-fetch";
@@ -988,6 +989,14 @@ export const pluginLib = (): PluginLib => {
   redact: (text: string, values: Iterable<string>) => redactValues(String(text), [...values].filter((value) => typeof value === "string")),
   schedule: Object.freeze({ next: (cron: string, timezone: string, after: number) => scheduleNext(cron, timezone, after), local: (localAt: string, timezone: string) => scheduleLocal(localAt, timezone) }),
   xml: Object.freeze({ parse: (text: string, options: { maxBytes: number }) => parseXml(text, options) }),
+  inboxSources: Object.freeze({
+    // A copy of core's own description (its schema shared, never its lists): no plugin changes what core describes.
+    known: (kind: string) => {
+      const described = knownInboxKind(String(kind));
+      return described && Object.freeze({ ...described, credentials: [...described.credentials], identity: structuredClone(described.identity), ...(described.destination ? { destination: { ...described.destination } } : {}) });
+    },
+    result: (value: unknown) => { const parsed = pollResultSchema.safeParse(value); return parsed.success ? parsed.data : undefined; },
+  }),
   carriesHouseholdTag: (text: string) => carriesAnyHouseholdTag(String(text)),
   tagFreeJson: (value: unknown) => tagFreeJson(value),
   RateLimited, StatusGone, DownloadRefused, NotDone, MayHaveHappened, DoneThen,

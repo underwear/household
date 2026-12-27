@@ -332,7 +332,7 @@ export class InboxSeam {
     if ("refused" in targets) throw new InboxDestinationError(targets.refused);
     if (targets.length === 0) return undefined;
     // Not unavailable (a URL's is classified and screened at its request, once); a draft's is checked at its request.
-    // A mailbox's draft (its helper connects by itself, and no request of it is screened): screened now, ports included.
+    // A mailbox's draft (a host and a port, no URL request to screen): screened now, ports included.
     if (draft && !("refused" in targets) && targets.length > 0) {
       const reach = destinations.reach(house, inbox);
       if (reach && "destination" in reach && reach.scheme === undefined) {

@@ -187,7 +187,8 @@ export class InboxDestinations {
   /**
    * Whether a saved inbox's source may run now (before it does), or the owner's words why not: its destination
    * classified (one still waiting is adopted first: a poll attempt where its name resolves) and not unavailable. A
-   * mailbox's, whose helper connects by itself, is screened now too, so a rebinding is refused before it runs; a URL's is
+   * mailbox's (a host and a port, reached by its plugin's program) is screened now too, so a rebinding is refused before
+   * it runs, and the program's run screens it again just before it starts; a URL's is
    * screened once, at its request, within its deadline. A name that fails to resolve just now is no refusal: the
    * source's own failure (a health check counts it as one failed check).
    */
@@ -198,7 +199,7 @@ export class InboxDestinations {
     const { destination } = reach;
     let state = this.deps.owner.state(destination);
     // A URL's still waiting: classified at its request (`targets`' screen), within its deadline and its health
-    // check's time, a name that does not resolve then kept waiting. A mailbox's (its helper connects by itself) now.
+    // check's time, a name that does not resolve then kept waiting. A mailbox's (a host and a port) now.
     if (state.state === "unclassified" && reach.scheme !== undefined) return undefined;
     if (state.state === "unclassified") state = await this.adoptOne(destination);
     if (state.state === "unclassified") return `${destination.host}: waiting for its address`;

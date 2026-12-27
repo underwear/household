@@ -10,29 +10,17 @@ import type { DescribedInboxSource, InboxSourceContribution, PluginLib, PollResu
  * the script prints, never what a server said. An address Household refused is handed on as Household says it.
  */
 
-/** A source's fields beside `kind`, as household.yaml has always held them (strict): Household's own description of them. */
-export function mailboxFields(z: PluginLib["z"]) {
-  const mail = {
-    host: z.string().trim().min(1).max(253).regex(/^[a-zA-Z0-9.:-]+$/),
-    port: z.number().int().min(1).max(65535),
-    username: z.string().min(1).max(320).refine(v => !/[\r\n\0]/.test(v)),
-    password: z.string().min(1).max(8192).refine(v => !/[\r\n\0]/.test(v)),
-    /** Omitted in older configs: implicit TLS. STARTTLS is required, never opportunistic. */
-    security: z.enum(["tls", "starttls"]).optional(),
-    tlsCertificate: z.string().trim().max(32768).regex(/^(?:-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+\s+-----END CERTIFICATE-----\s*)+$/, "Use PEM certificates only, never a private key").optional(),
-  };
-  return {
-    imap: z.strictObject({ ...mail, mailbox: z.string().min(1).max(200).refine(v => !/[\r\n\0]/.test(v)).default("INBOX") }),
-    pop3: z.strictObject({ ...mail }),
-  };
-}
-
-/** The kinds as `describe` gives them: their fields, the password as their credential, the server as their owner destination. */
-export function describedMailboxes(lib: Pick<PluginLib, "z">): DescribedInboxSource[] {
-  const fields = mailboxFields(lib.z);
-  return (["imap", "pop3"] as const).map((kind) => ({
-    kind, label: "Mailbox", schema: fields[kind], credentials: ["password"], destination: { host: "host", port: "port" }, identity: { omit: ["password", "security", "tlsCertificate"] },
-  }));
+/**
+ * The kinds as `describe` gives them: Household's own description of them (`lib.inboxSources.known`): their fields, the
+ * password as their credential, the server as their owner destination, their identity; so the fingerprint, masking and
+ * redaction of an inbox never change with the move.
+ */
+export function describedMailboxes(lib: Pick<PluginLib, "inboxSources">): DescribedInboxSource[] {
+  return (["imap", "pop3"] as const).map((kind) => {
+    const described = lib.inboxSources.known(kind);
+    if (!described) throw new Error(`Household describes no inbox source kind ${kind}`);
+    return described;
+  });
 }
 
 /** What each code the script prints says, in the owner's words (and the bots', masked): never a server's text. */
@@ -65,7 +53,7 @@ export type RunMail = (stdin: unknown, signal: AbortSignal) => Promise<{ code: n
  * acknowledged at a mail server), so "Test connection" says how the server answers. `mark`: the source's password kept
  * out of every line Household writes.
  */
-export function mailboxSources(run: RunMail, lib: Pick<PluginLib, "z" | "userError">, mark: (slot: string, value: string) => void): InboxSourceContribution[] {
+export function mailboxSources(run: RunMail, lib: Pick<PluginLib, "z" | "userError" | "inboxSources">, mark: (slot: string, value: string) => void): InboxSourceContribution[] {
   const z = lib.z;
   const errorSchema = z.object({ error: z.enum(Object.keys(MAIL_ERRORS) as [string, ...string[]]) });
   const read = async (source: Record<string, unknown>, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal): Promise<PollResult> => {
@@ -74,7 +62,11 @@ export function mailboxSources(run: RunMail, lib: Pick<PluginLib, "z" | "userErr
     try {
       result = await run({ source, cursor, initial }, signal);
     } catch (error) {
-      if (householdsOwn(error)) throw error;
+      if (householdsOwn(error)) {
+        // The server's name not resolving just now (no rule refused it): as Household's reader said it.
+        if ((error as { refused?: unknown }).refused === false) throw lib.userError(MAIL_ERRORS["host-not-found"]!);
+        throw error;
+      }
       if (signal.aborted) throw lib.userError("Poll cancelled");
       // Its run refused or stopped (no slot within its time, its time up): as a failed poll of the reader always said it.
       throw lib.userError(MAIL_ERRORS.mail!);
@@ -86,8 +78,11 @@ export function mailboxSources(run: RunMail, lib: Pick<PluginLib, "z" | "userErr
       const said = errorSchema.safeParse(output);
       throw lib.userError(MAIL_ERRORS[said.success ? said.data.error : "mail"]!);
     }
-    if (output === undefined || output === null || typeof output !== "object") throw lib.userError(POLL_FAILED);
-    return output as PollResult;
+    // Checked here, as Household's reader checked it: anything but a poll result (past its bounds, of another shape) is
+    // the reader's own failure, in its words.
+    const taken = lib.inboxSources.result(output);
+    if (!taken) throw lib.userError(POLL_FAILED);
+    return taken;
   };
   return (["imap", "pop3"] as const).map((kind): InboxSourceContribution => ({
     kind,
