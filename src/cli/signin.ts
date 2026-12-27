@@ -5,7 +5,7 @@ import type { CredentialSource } from "../core/credential-source";
 import { HouseholdError } from "../core/errors";
 import { assertName } from "../core/names";
 import type { ConfigStore } from "../infra/config-store";
-import { editOrRoute, type EditPlan } from "../app/config-writes";
+import type { EditPlan } from "../app/config-writes";
 import type { Paths } from "../infra/paths";
 import { daemonState } from "./background-daemon";
 import { api } from "./commands";
@@ -220,8 +220,8 @@ export interface KeyCommandDeps {
   io: SigninIo;
   /** A Household that answers: the running one, else one started in the background and waited for (`ensureDaemon`). */
   ensureDaemon: () => Promise<void>;
-  /** How a change of the config goes (the daemon's lock first: app/config-writes.ts); by default, through `config`. */
-  edit?: <T>(plan: EditPlan<T>) => Promise<{ via: "daemon" | "here"; value: T }>;
+  /** How a change of the config goes (the daemon's lock first, then the running Household or here: app/config-writes.ts). */
+  edit: <T>(plan: EditPlan<T>) => Promise<{ via: "daemon" | "here"; value: T }>;
 }
 
 /**
@@ -250,9 +250,8 @@ export async function keySignin(deps: KeyCommandDeps, source: string, key: strin
  */
 export async function keyRemove(deps: KeyCommandDeps, key: string): Promise<"daemon" | "here"> {
   assertName("key", key); // before it can become a path
-  const edit = deps.edit ?? ((plan) => editOrRoute({ paths: deps.paths, store: () => deps.config }, plan));
-  const { via } = await edit({
-    daemon: async (send) => { await send({ method: "DELETE", path: `/api/keys/${enc(key)}` }); },
+  const { via } = await deps.edit({
+    daemon: async (send) => { await send({ method: "DELETE", path: `/api/keys/${enc(key)}`, expects: "keys" }); },
     here: async (config) => {
       await config.removeKey(key);
       await removeSigninFolders(deps.sources(), deps.paths.configFile, key); // a sign-in's tokens go with its key

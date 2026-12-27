@@ -46,14 +46,14 @@ Running Household from a source checkout is different. A checkout of a release t
 
 ## Change settings from the command line
 
-The `house` commands that change settings work whether Household runs or not. While it runs, a command goes through it, as the admin does: the same checks, the same change, applied at once. If Household doesn't answer clearly (it stops, or takes longer than a minute), the command says it may or may not be done and is never repeated by itself: look with `house ls` or the admin before you run it again. While Household is stopped, the command changes household.yaml itself, and Household, a restore, an import or another command waits for it; a second `house` command waits a few seconds for the first, then says which one is running.
+The `house` commands that change settings work whether Household runs or not. While it runs, a command goes through it, as the admin does: the same checks, the same change, applied at once. If Household doesn't answer clearly (it stops, fails midway, or takes longer than a minute), the command says it may or may not be done and is never repeated by itself: look with `house ls` or the admin before you run it again. While Household is stopped, the command changes household.yaml itself; meanwhile Household won't start, and a restore or an import won't run (they say a command is running). A second `house` command waits a few seconds for the first, then says which one is running.
 
 A few changes have no counterpart in the admin, so they're refused while Household runs, with what to do instead:
 
-- `house secret set --keep-value` with `--host`: sending a secret's saved value to another host. The admin asks for the value again instead; give it with `--value`, or stop Household first.
-- `house onboard` for a workspace or channel you already have: with Household running, onboarding makes a new workspace through Household's own setup. Finish an existing one in the admin (`house dashboard`).
+- `house secret set --keep-value` with a `--host` the secret didn't go to: sending a typed secret's saved value to another host. The admin asks for the value again instead; give it with `--value`, or stop Household first. Narrowing a secret's hosts, or adding a host to a value a credential source gives, goes through.
+- `house onboard` for a workspace you already have: with Household running, onboarding makes a new workspace through Household's own setup, so it offers only a new one. Change an existing workspace, or its channels, in the admin (`house dashboard`).
 
-`house onboard` asks everything first and saves at the end, all at once: a choice that changed while you answered (a workspace deleted and made again, a channel's token changed in the admin) stops it, and nothing is written over.
+`house onboard` asks everything first and saves at the end, as one change: if something it chose changed while you answered (another command or the admin wrote the settings meanwhile, a key was replaced), it stops, and nothing is written. A key you sign in to on the way is saved as you sign in, and stays.
 
 ## Run it in the background
 

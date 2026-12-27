@@ -1,6 +1,6 @@
 import { HouseholdError } from "../core/errors";
 import { canonicalConfigPath } from "../infra/config-count";
-import type { ConfigStore, WriteGate } from "../infra/config-store";
+import type { ConfigStore, WriteGate, WriteTicket } from "../infra/config-store";
 import { callControlOnce, UnknownOutcome } from "../infra/control-socket";
 import { holdInstanceLock, InstanceLockHeld, type InstanceLock } from "../infra/instance-lock";
 import type { Paths } from "../infra/paths";
@@ -33,17 +33,21 @@ export class LockGate implements WriteGate {
 
   constructor(private readonly lock: InstanceLock, private readonly path: string) {}
 
-  admit(path: string): () => void {
+  admit(path: string): WriteTicket {
     if (!this.open) throw new HouseholdError("this change of the config is over: nothing more is written by it");
     if (path !== this.path) throw new HouseholdError(`this change holds the daemon's lock for ${this.path}, not ${path}: nothing written`);
     if (!this.lock.held()) throw new HouseholdError("the daemon's lock is no longer this command's: nothing written");
     this.writing++;
     let done = false;
-    return () => {
-      if (done) return;
-      done = true;
-      this.writing--;
-      if (this.writing === 0) for (const resolve of this.idle.splice(0)) resolve();
+    return {
+      // Right before the file is written: still this command's lock (nothing took it while the edit ran).
+      publish: () => { if (!this.lock.held()) throw new HouseholdError("the daemon's lock is no longer this command's: nothing written"); },
+      done: () => {
+        if (done) return;
+        done = true;
+        this.writing--;
+        if (this.writing === 0) for (const resolve of this.idle.splice(0)) resolve();
+      },
     };
   }
 
@@ -54,23 +58,26 @@ export class LockGate implements WriteGate {
   }
 }
 
-/** One call of a running Household's own route (its admin's), sent once. */
-export interface Routed { method: ApiCall["method"]; path: string; body?: unknown }
+/**
+ * One call of a running Household's own route (its admin's), sent once. `expects`: the field its success answer always
+ * has (an answer without it is no answer of that route's: an unknown outcome).
+ */
+export interface Routed { method: ApiCall["method"]; path: string; body?: unknown; expects: string }
 
 export interface EditPlan<T> {
   /**
    * What a running Household is asked: `send` its existing route (once; its answer's body, or its refusal in its words).
    * A string: no route does this with the same meaning, so it is refused while Household runs, with these words.
    */
-  daemon: ((send: (call: Routed) => Promise<unknown>) => Promise<T>) | string;
+  daemon: ((send: (call: Routed) => Promise<Record<string, unknown>>) => Promise<T>) | string;
   /** The change itself with Household stopped, holding the daemon's lock: what it reads and writes through `config`. */
   here: (config: ConfigStore) => Promise<T>;
 }
 
 export interface ConfigWriteDeps {
   paths: Pick<Paths, "stateDir" | "socket" | "configFile">;
-  /** The store an offline change writes through, its writes admitted by `gate`. */
-  store: (gate: WriteGate) => ConfigStore;
+  /** The store an offline change writes through, its writes admitted by `gate`: made inside the scope (its facts read there). */
+  store: (gate: WriteGate) => ConfigStore | Promise<ConfigStore>;
   /** How long another command holding the lock is waited for (5 s). */
   waitMs?: number;
   /** How long a running Household's answer is waited for, whole (60 s). */
@@ -83,25 +90,40 @@ export interface ConfigWriteDeps {
 /** The daemon's lock, or "daemon" when a running (or starting) Household holds it; another command's is waited for, bounded. */
 async function lockFirst(stateDir: string, waitMs: number, now: () => number, sleep: (ms: number) => Promise<void>): Promise<InstanceLock | "daemon"> {
   const deadline = now() + waitMs;
-  for (;;) {
+  let lastHeld: InstanceLockHeld | undefined;
+  for (let first = true; ; first = false) {
+    // Each try within the wait (the first always): none begins once it is over.
+    if (!first && now() >= deadline) throw lastHeld;
     try { return await holdInstanceLock(stateDir, { holder: "cli", makeDir: true }); } catch (error) {
       if (error instanceof HouseholdError && !(error instanceof InstanceLockHeld)) throw error;
       if (!(error instanceof InstanceLockHeld)) throw new HouseholdError(`the daemon's lock can't be taken in ${stateDir} (${(error as NodeJS.ErrnoException).code ?? (error as Error).message}): nothing was changed`);
       if (error.holder === "daemon") return "daemon";
-      if (now() >= deadline) throw error;
-      await sleep(100);
+      lastHeld = error;
+      const left = deadline - now();
+      if (left <= 0) throw error;
+      await sleep(Math.min(100, left));
     }
   }
 }
 
-/** The body of a running Household's answer to `call`, sent once; a refusal in its words, anything unclear `UnknownOutcome`. */
-async function sendOnce(socket: string, call: Routed, answerMs: number): Promise<unknown> {
+/**
+ * The body of a running Household's answer to `call`, sent once. A refusal (4xx with its words) in those words; a success
+ * (2xx with the field it always has) its body; anything else (no final status, a 5xx, a redirect, words or fields
+ * missing) is `UnknownOutcome`: the route may have done it.
+ */
+async function sendOnce(socket: string, call: Routed, answerMs: number): Promise<Record<string, unknown>> {
   const answered = await callControlOnce<ApiAnswer>(socket, "/api", { method: call.method, path: call.path, ...(call.body === undefined ? {} : { body: call.body }) } satisfies ApiCall, { timeoutMs: answerMs });
-  if ("absent" in answered) throw new HouseholdError("Household is starting and does not answer yet: run this again once it is up (nothing was changed)");
+  if ("absent" in answered) throw new HouseholdError("Household holds its lock but does not answer (it is starting, or stopping): run this again once it is up or stopped (nothing was changed)");
   const result = answered.result as Partial<ApiAnswer> | null;
-  if (!result || typeof result !== "object" || typeof result.status !== "number") throw new UnknownOutcome("its answer is not one Household gives");
-  if (result.status >= 400) throw new HouseholdError((result.body as { error?: unknown } | null)?.error && typeof (result.body as { error?: unknown }).error === "string" ? (result.body as { error: string }).error : `Household refused it (HTTP ${result.status})`);
-  return result.body;
+  if (!result || typeof result !== "object" || !Number.isInteger(result.status)) throw new UnknownOutcome("its answer is not one Household gives");
+  const status = result.status!;
+  const body = result.body && typeof result.body === "object" && !Array.isArray(result.body) ? result.body as Record<string, unknown> : undefined;
+  if (status >= 400 && status < 500) {
+    if (typeof body?.error === "string" && body.error.trim()) throw new HouseholdError(body.error);
+    throw new UnknownOutcome(`it answered ${status} without saying why`);
+  }
+  if (status >= 200 && status < 300 && body && call.expects in body) return body;
+  throw new UnknownOutcome(status >= 500 ? `it failed while doing it (HTTP ${status})` : `it answered ${status} with no answer of that route's`);
 }
 
 /**
@@ -122,11 +144,13 @@ export async function editOrRoute<T>(deps: ConfigWriteDeps, plan: EditPlan<T>): 
     return { via: "daemon", value: await plan.daemon(send) };
   }
   try {
+    // Before anything is read of either store: a restore not finished, a backup or restore running, refuse here.
     refuseEditForBackup(paths.stateDir);
     const gate = new LockGate(lock, canonicalConfigPath(paths.configFile));
     try {
-      return { via: "here", value: await plan.here(deps.store(gate)) };
+      return { via: "here", value: await plan.here(await deps.store(gate)) };
     } finally {
+      // Every edit it admitted, over before the lock goes (one it did not admit is never admitted from now on).
       await gate.close();
     }
   } finally {

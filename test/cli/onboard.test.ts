@@ -79,6 +79,8 @@ function setup(overrides: Partial<OnboardDeps> = {}) {
     ensureDaemon: async () => { calls.push("ensure"); },
     notifyDaemon: async () => { calls.push("notify"); },
     startDaemon: async () => { calls.push("start"); },
+    // With a daemon up, what it is handed is applied by it (here: the same store), its answer saying so.
+    commit: async (_plan, offline) => ({ ...(await offline(config)), ...((await (overrides.daemonUp ?? deps.daemonUp)()) ? { via: "daemon" as const } : {}) }),
     ...overrides,
   };
   /** Runs onboarding with these answers; fails if any is left over. */
@@ -163,7 +165,8 @@ test("wrong answers are said and asked again; Codex signs in; a plain chat; a ru
   expect(lab.channels).toMatchObject([{ kind: "telegram-dm", chat: "555", pets: ["assistant"] }]);
   expect(lab.pets).toMatchObject([{ name: "assistant", agent: "codex-app-server", key: "chatgpt", cpus: 1, memoryMiB: 512 }]); // as much as the budget allows
   expect(lab.people.owners).toMatchObject([{ id: "555" }]);
-  expect(calls).toEqual(["ensure", "codex-chatgpt chatgpt", "notify"]); // a ChatGPT sign-in is the daemon's too
+  // A ChatGPT sign-in is the daemon's too; written through the running Household, which applies it: no reload after.
+  expect(calls).toEqual(["ensure", "codex-chatgpt chatgpt"]);
   expect(io.said()).toContain("Telegram does not know this bot token");
   expect(io.said()).toContain("a whole number from 1 to 8");
   expect(io.said()).toContain("write to @house_bot in Telegram.");
@@ -173,7 +176,7 @@ test("run again with Enter: saved keys apart from new ones; what there is is pic
   const { config, run } = setup();
   await run(FIRST);
   const before = await config.load();
-  const io = await run(["", "", "", "n"]); // the saved claude key, workspace home, keep the channel, no start
+  const io = await run(["", "", "n"]); // the saved claude key, workspace home (its channel kept), no start
   const said = io.said();
   expect(said).toContain("You have Household set up already");
   expect(said).toContain("workspace home: @house_bot, assistant");
@@ -187,24 +190,20 @@ test("run again with Enter: saved keys apart from new ones; what there is is pic
 test("run again with a new key: an Anthropic API key, with its guide; the bot stays as it is", async () => {
   const { config, run, house } = setup();
   await run(FIRST);
-  const io = await run(["2", "3", "sk-ant-api03-second", "", "", "n"]); // add Claude, by an API key; home; keep the channel
+  const io = await run(["2", "3", "sk-ant-api03-second", "", "n"]); // add Claude, by an API key; home (its channel kept)
   expect(io.said()).toContain("API keys in the Claude Console (https://platform.claude.com/settings/keys)");
   expect((await config.load()).keys.map((key) => key.name)).toEqual(["claude", "anthropic"]);
   expect((await house()).pets.map((pet) => [pet.name, pet.key])).toEqual([["assistant", "claude"]]);
   expect(io.said()).toContain("Added: key anthropic.");
 });
 
-test("another bot in the same chat: the token changes, owners and pets stay", async () => {
+test("a workspace there is keeps its channel: a new bot or another channel is the admin's, said so (its check goes through Household, whose setup makes new workspaces only)", async () => {
   const { run, house } = setup();
   await run(FIRST);
-  const io = await run(["", "", "2", "bad", OTHER, "n"]);
-  const home = await house();
-  expect(home.channels).toMatchObject([{ chat: GROUP, token: OTHER, pets: ["assistant"] }]);
-  expect(home.people.owners).toMatchObject([{ id: "777" }]);
-  expect(io.said()).toContain("Telegram does not know this bot token");
-  expect(io.said()).toContain("Added: @other_bot");
+  const io = await run(["", "", "n"]);
+  expect(io.said()).toContain("'home' talks through @house_bot. To change it or add another, use the admin (house dashboard).");
+  expect((await house()).channels).toMatchObject([{ chat: GROUP, token: TOKEN }]);
 });
-
 test("a new workspace next to one there is: its own name, budget, channel and bot", async () => {
   const { config, run } = setup();
   await run(FIRST);
@@ -344,19 +343,13 @@ test("Codex turned off in household.yaml while onboarding asks for the workspace
     if (++asked === 5) await config.setPlugin("codex", { enabled: false });
     return terminal.ask(question, signal);
   } });
-  await expect(run(["", ...FIRST.slice(3)], { runnable }, later)).rejects.toThrow("Codex does not run bots now");
+  // Turned off by an edit of the config while it asks: refused either way (the edit moved the config's revision).
+  await expect(run(["", ...FIRST.slice(3)], { runnable }, later)).rejects.toThrow(/Codex does not run bots now|the config changed while you were answering/);
   // Nothing of setup is written before its end: asked afresh as it is written, nothing made at all.
   expect((await config.load()).houses).toEqual([]);
   await config.createHouse("home");
-  // A disable another editor (a second config store on the file) commits just before the bot is written: refused under
-  // the lock, from the config the bot would be written into; the workspace stays, no bot.
-  await config.setPlugin("codex", { enabled: true });
-  const other = new ConfigStore(paths.configFile, withBundledKinds, []);
-  const addPet = config.addPet.bind(config);
-  config.addPet = async (...args: Parameters<ConfigStore["addPet"]>) => { await other.setPlugin("codex", { enabled: false }); return addPet(...args); };
-  await expect(run(["", "", ...FIRST.slice(3)], { runnable })).rejects.toThrow("Codex does not run bots now");
-  config.addPet = addPet;
-  expect((await config.load()).houses.flatMap((house) => house.pets)).toEqual([]);
+  // Setup writes as one edit, under the config's lock: no other editor's change lands between its pieces (the bot is
+  // written with the harness asked under that lock, from the config it is written into: `addPet`'s precondition).
   // With the daemon up: what its registry runs now, not the config.
   const live = runnableNow({ daemonUp: async () => true, liveHarnesses: async () => ["claude-code-tmux"], sections: async () => ({}) });
   expect([await live("codex-app-server"), await live("claude-code-tmux")]).toEqual([false, true]);
@@ -370,18 +363,6 @@ test("a pasted Codex placeholder (an API key's, or a ChatGPT sign-in's made for 
   expect(io.said()).toContain("That does not look like an OpenAI API key (sk-…).");
   expect(io.said()).toContain("that value is the placeholder Household gives bots in place of a key, not a key: give the key itself");
   expect((await config.load()).keys).toMatchObject([{ name: "openai", provider: "openai", value: "sk-proj-onboard-test-0123" }]);
-});
-
-test("a bot Household runs already is not watched (the daemon reads it): the owner's id is asked for", async () => {
-  let watched = 0;
-  const { run, house } = setup({ async watch(_token, { group, onContact, onGroup }) { watched++; onContact({ id: "777", name: "Igor" }); if (group) onGroup({ id: GROUP, title: "Home", problems: [] }); return "done"; } });
-  await run(FIRST);
-  // home's bot again, now as a plain chat with someone else: another channel of the same workspace
-  await run(["", "", "3", "3", TOKEN, "888", "n"]);
-  expect(watched).toBe(1);
-  const home = await house();
-  expect(home.channels.map((channel) => `${channel.kind}:${channel.chat}`)).toEqual([`telegram-group:${GROUP}`, "telegram-dm:888"]);
-  expect(home.people.owners.map((owner) => owner.id)).toEqual(["777", "888"]);
 });
 
 test("while it waits, Enter says again what it is waiting for; once the wait ends, the ids missing are asked for", async () => {
@@ -427,48 +408,34 @@ test("run again with a channel whose settings its kind refuses: its token is nev
   expect(asked).not.toContain(unread);
 });
 
-test("another bot in the same chat while a token is saved meanwhile: that one is never written over (refused as setup writes); run again, the new one goes in (Sol's case)", async () => {
-  let checks = 0;
-  const saved: string[] = [];
-  const meanwhile = "4545:token-saved-by-the-admin-meanwhile";
-  const { run, house, config } = setup({
-    async checkBot(token) {
-      if (!BOTS[token]) throw new Error("Telegram does not know this bot token");
-      // While the first check of the new token waits on Telegram, the admin saves another token for the channel.
-      if (token === OTHER && checks++ === 0) await config.updateChannel("home", GROUP, { token: meanwhile });
-      saved.push((await house())?.channels[0]?.token ?? "");
-      return { own: { token }, also: [], bot: BOTS[token] };
-    },
-  });
-  await run(FIRST);
-  // Refused as it is written: the channel changed since it was shown (a token saved meanwhile); nothing written over.
-  await expect(run(["", "", "2", OTHER, "n"])).rejects.toThrow("workspace home changed while you were answering: nothing more was written");
-  expect((await house()).channels).toMatchObject([{ chat: GROUP, token: meanwhile }]);
-  // Run again: the one saved meanwhile is what is shown, and replaced.
-  await run(["", "", "2", OTHER, "n"]);
-  expect(saved.at(-1)).toBe(meanwhile);
-  expect((await house()).channels).toMatchObject([{ chat: GROUP, token: OTHER }]);
-});
-
-test("the channel shown is the one a new token goes to: replaced meanwhile by another kind on its chat, the choice is shown again, and the write refused: nothing written over (Sol's case)", async () => {
+test("the config written meanwhile (even a workspace deleted and made again just as it was): what was chosen of it can't be told to be the same, so the write is refused, nothing written", async () => {
   const { run, house, config } = setup();
-  await run(FIRST);
+  await config.createHouse("home");
+  const made = await house();
+  // Chosen (key typed, workspace home kept: no channel yet), then, before setup writes, home deleted and made again as it was.
   let replaced = false;
-  // While the token is asked for, the admin replaces the group with a plain group on the same chat, its own token.
-  const wrap = (terminal: Terminal): Terminal => ({ ...terminal, secret: async (question) => {
-    if (!replaced && question.startsWith("New bot token")) {
-      replaced = true;
-      await config.removeChannel("home", GROUP);
-      await config.addChannel("home", { kind: "telegram-plain-group", token: OTHER, chat: GROUP, pets: ["assistant"] });
-    }
-    return terminal.secret(question);
-  } });
-  // Replace: a token; the channel shown again (it changed), kept; then, as setup writes, the workspace is not the one
-  // chosen any more: refused, nothing written over.
-  await expect(run(["", "", "2", TOKEN, "", "n"], {}, wrap)).rejects.toThrow("workspace home changed while you were answering");
-  expect((await house()).channels).toMatchObject([{ kind: "telegram-plain-group", chat: GROUP, token: OTHER }]);
+  const commit: OnboardDeps["commit"] = async (_plan, offline) => {
+    replaced = true;
+    await config.deleteHouse("home");
+    await config.createHouse("home");
+    return offline(config);
+  };
+  await expect(run(["", "2", "sk-ant-oat01-onboard-test", "", "n"], { commit })).rejects.toThrow("the config changed while you were answering: nothing more was written");
+  expect(replaced).toBe(true);
+  expect(await house()).toEqual(made); // the same as it was made again: nothing of setup in it
+  expect((await config.load()).keys).toEqual([]);
 });
-
+test("a key chosen is replaced under its name before setup writes (another provider): refused, nothing written", async () => {
+  const { run, config } = setup({ setup: setupCatalogOf(withClaudeCode()), agents: withClaudeCode() });
+  await config.addKey("main", { provider: "anthropic", value: "sk-ant-api03-chosen-0123456789" });
+  const commit: OnboardDeps["commit"] = async (_plan, offline) => {
+    await config.removeKey("main");
+    await config.addKey("main", { provider: "openai", value: "sk-proj-replaced-0123456789" });
+    return offline(config);
+  };
+  await expect(run(["", "", "", "", "5"], { commit })).rejects.toThrow("changed while you were answering");
+  expect((await config.load()).houses).toEqual([]);
+});
 test("whoever writes to the bot first and the group's title, under any name: their controls shown as codes", async () => {
   const { run } = setup({
     async watch(_token, { onContact, onGroup }) {
@@ -485,24 +452,17 @@ test("whoever writes to the bot first and the group's title, under any name: the
   expect(io.asked.join("\n")).toContain("Is Igor\\x1b[8m\\x0aforged\\x1b]52;c;eA==\\x07 you?");
 });
 
-test("the workspace chosen is deleted and made again under its name between the steps: refused as setup writes, nothing written into the new one", async () => {
+test("the workspace chosen is deleted and made again under its name before setup writes: refused, nothing written into the new one", async () => {
   const { run, house, config } = setup();
   await run(FIRST);
-  let replaced = false;
-  const wrap = (terminal: Terminal): Terminal => ({ ...terminal, secret: async (question) => {
-    // As the new bot's token is asked for: another editor deletes 'home' and makes another of that name.
-    if (!replaced && question.startsWith("Bot token")) {
-      replaced = true;
-      await config.deleteHouse("home");
-      await config.createHouse("home");
-    }
-    return terminal.secret(question);
-  } });
-  await expect(run(["", "", "3", "", OTHER, "", "n"], {}, wrap)).rejects.toThrow("workspace home changed while you were answering: nothing more was written");
-  expect(replaced).toBe(true);
+  const commit: OnboardDeps["commit"] = async (_plan, offline) => {
+    await config.deleteHouse("home");
+    await config.createHouse("home");
+    return offline(config);
+  };
+  await expect(run(["", "", "n"], { commit })).rejects.toThrow("changed while you were answering: nothing more was written");
   expect(await house()).toMatchObject({ channels: [], pets: [] });
 });
-
 test("with Household running, setup's answers go once through its own setup: a new workspace, a typed key and a watched bot (by the wait it keeps); what it can't take (a workspace kept, a bot it was not watching) refused in words", async () => {
   const sent: { path: string; body: unknown }[] = [];
   const through = async (plan: SetupPlan) => {
@@ -518,7 +478,7 @@ test("with Household running, setup's answers go once through its own setup: a n
       return "done";
     },
   });
-  await run(FIRST, { commit: (plan) => through(plan) });
+  await run(FIRST.slice(0, -1), { commit: (plan) => through(plan) }); // written through Household: no start asked
   expect(sent).toEqual([{ path: "/api/onboarding/setup", body: {
     key: { name: "claude", provider: "anthropic", value: "sk-ant-oat01-onboard-test", note: "Claude subscription token" },
     workspace: { name: "home", cpus: 4, memoryMiB: 8192 },
@@ -527,8 +487,8 @@ test("with Household running, setup's answers go once through its own setup: a n
   expect((await config.load()).houses).toEqual([]); // nothing written here
   // A workspace there is, kept: its setup there makes a new one, so it is refused, said where to go.
   await config.createHouse("home");
-  await expect(run(["", "2", "sk-ant-oat01-onboard-test", "", "5"], { commit: (plan) => through(plan) })).rejects.toThrow("Household is running: its setup makes a new workspace, and you chose to keep 'home'");
+  await expect(run(["", "2", "sk-ant-oat01-onboard-test", ""], { commit: (plan) => through(plan) })).rejects.toThrow("Household is running: its setup makes a new workspace, and you chose to keep 'home'");
   // A bot it was not watching for this setup (no wait to take over): refused.
-  const plan: SetupPlan = { provider: "anthropic", key: { name: "claude", kept: false }, house: { name: "lab", kept: false, cpus: 1, memoryMiB: 512 }, channel: { how: "bot", label: "Telegram", kind: "telegram-private", chat: "777", bot: "@house_bot", token: TOKEN, platform: "telegram", owner: "777", group: false } };
+  const plan: SetupPlan = { provider: "anthropic", revision: { count: 0, digest: "" }, key: { name: "claude", kept: false, saw: { provider: "anthropic", kind: null } }, house: { name: "lab", kept: false, cpus: 1, memoryMiB: 512 }, channel: { how: "bot", label: "Telegram", kind: "telegram-private", chat: "777", bot: "@house_bot", token: TOKEN, platform: "telegram", owner: "777", group: false } };
   expect(setupThroughDaemon(plan)).toContain("was not watching @house_bot for this setup");
 });

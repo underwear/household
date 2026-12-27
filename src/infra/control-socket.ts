@@ -127,12 +127,14 @@ export async function callControlOnce<T>(socketPath: string, route: string, body
   const signal = AbortSignal.timeout(timeoutMs);
   let response: Response;
   try {
-    response = await fetch(`http://household${route}`, { unix: socketPath, method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal } as RequestInit);
+    // Never followed: an answer that points elsewhere is no answer, and following it would send the command again.
+    response = await fetch(`http://household${route}`, { unix: socketPath, method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal, redirect: "manual" } as RequestInit);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ECONNREFUSED") return { absent: true };
     throw new UnknownOutcome(signal.aborted ? `no answer within ${Math.round(timeoutMs / 1000)} s` : `the connection failed: ${code ?? (error as Error).name}`);
   }
+  if (response.status >= 300 && response.status < 400) throw new UnknownOutcome(`it answered ${response.status}, pointing elsewhere`);
   let answer: unknown;
   try {
     answer = await Promise.race([response.json(), new Promise((_, reject) => signal.addEventListener("abort", () => reject(new Error("timeout")), { once: true }))]);
@@ -142,8 +144,10 @@ export async function callControlOnce<T>(socketPath: string, route: string, body
   const envelope = typeof answer === "object" && answer !== null && !Array.isArray(answer) ? answer as { result?: unknown; error?: unknown } : undefined;
   if (!envelope) throw new UnknownOutcome("its answer is not one Household gives");
   if (!response.ok) {
-    if (typeof envelope.error === "string") throw new HouseholdError(`daemon: ${envelope.error}`);
-    throw new UnknownOutcome(`it answered ${response.status} without saying why`);
+    // The control layer's own refusal (a bad request, the route refused before it ran): its words. A failure (5xx) may
+    // have come after the route did something: unknown.
+    if (response.status < 500 && typeof envelope.error === "string" && envelope.error.trim()) throw new HouseholdError(`daemon: ${envelope.error}`);
+    throw new UnknownOutcome(`it answered ${response.status}${typeof envelope.error === "string" ? ` (${envelope.error})` : ""}`);
   }
   if (!("result" in envelope)) throw new UnknownOutcome("its answer has no result");
   return { result: envelope.result as T };

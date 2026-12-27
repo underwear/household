@@ -84,7 +84,7 @@ export async function runVolumes(paths: Paths, config: ConfigStore, edit: Edit, 
     if (nested) throw new HouseholdError(nested);
     await confirmFolder(folder, values.yes);
     const { via } = await edit({
-      daemon: async (send) => { await send({ method: "POST", path: `/api/houses/${enc(house!)}/volumes`, body: { name, ...fields } }); },
+      daemon: async (send) => { await send({ method: "POST", path: `/api/houses/${enc(house!)}/volumes`, body: { name, ...fields }, expects: "house" }); },
       here: async (store) => {
         // Checked again against the config as it is under the lock: another volume may have come meanwhile.
         const again = nestingIn((await store.load()).houses, house!, name!, folder.path, fields.access);
@@ -111,7 +111,7 @@ export async function runVolumes(paths: Paths, config: ConfigStore, edit: Edit, 
     const note = values.note === undefined ? current.note : values.note || undefined;
     const fields = { path, access, bots: botsOf(values.pets) ?? current.bots, ...(note ? { note } : {}) };
     const { via } = await edit({
-      daemon: async (send) => { await send({ method: "PUT", path: `/api/houses/${enc(house!)}/volumes/${enc(name!)}`, body: fields }); },
+      daemon: async (send) => { await send({ method: "PUT", path: `/api/houses/${enc(house!)}/volumes/${enc(name!)}`, body: fields, expects: "house" }); },
       here: async (store) => {
         // The volume as it was shown and asked about, by its name, under the lock: one changed meanwhile is never written
         // over with what was decided from the old one.
@@ -126,7 +126,7 @@ export async function runVolumes(paths: Paths, config: ConfigStore, edit: Edit, 
   }
   if (verb === "rm" && args.length === 3) {
     const { via } = await edit({
-      daemon: async (send) => { await send({ method: "DELETE", path: `/api/houses/${enc(house!)}/volumes/${enc(name!)}` }); },
+      daemon: async (send) => { await send({ method: "DELETE", path: `/api/houses/${enc(house!)}/volumes/${enc(name!)}`, expects: "house" }); },
       here: async (store) => { await store.removeVolume(house!, name!); },
     });
     if (via === "here") await notify();

@@ -1,3 +1,4 @@
+import { editVia } from "../edit-via";
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -50,7 +51,7 @@ function deps(paths: Paths, config: ConfigStore, sources: CredentialSource[], an
   const said: string[] = [];
   const asked: string[] = [];
   const io = { say: (line = "") => { said.push(line); }, ask: async (question: string) => { asked.push(question); return answers.shift() ?? ""; } };
-  const keyDeps: KeyCommandDeps = { paths, config, sources: () => sources, io, ensureDaemon };
+  const keyDeps: KeyCommandDeps = { paths, config, sources: () => sources, io, ensureDaemon, edit: editVia(paths, config) };
   return { keyDeps, said, asked };
 }
 

@@ -902,11 +902,6 @@ export class SourceAccounts {
   }
 
   /**
-   * What a config edit creating workspace `name` runs under the config's lock, before it writes: refused while a record
-   * of accounts in that name stands (orphans: pruned first, or the workspace added back by hand to keep them); then its
-   * revision replaced (`revision()` says it, once written).
-   */
-  /**
    * Refuses creating workspace `name` while a record of accounts in it stands (an empty one too), or when the records
    * can't be read: what every creation of a workspace asks under the config's lock (`ConfigStore.onCreate`), whoever
    * creates it, and `createGuard` again.
@@ -919,6 +914,11 @@ export class SourceAccounts {
     }
   }
 
+  /**
+   * What a config edit creating workspace `name` runs under the config's lock, before it writes: refused while a record
+   * of accounts in that name stands (orphans: pruned first, or the workspace added back by hand to keep them); then its
+   * revision replaced (`revision()` says it, once written).
+   */
   createGuard(name: string): WorkspaceGuard & { revision(): string | undefined } {
     let made: string | undefined;
     let before = INITIAL_REVISION;

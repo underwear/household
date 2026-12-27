@@ -5,7 +5,7 @@ import { outboundWords, processWords } from "../core/plugin";
 import type { ConnectorPendingView, PluginAddView, PluginFinishView, PluginPendingView, PluginSettingsView, PluginsView, PluginToggleView } from "../app/plugin-routes";
 import { fieldZod, settingFromText, type SettingField } from "../core/plugin-settings";
 import type { ConfigStore } from "../infra/config-store";
-import { editOrRoute, type EditPlan } from "../app/config-writes";
+import type { EditPlan } from "../app/config-writes";
 import type { Paths } from "../infra/paths";
 import { api } from "./commands";
 import { inline, say, sayJson, write } from "./print";
@@ -182,8 +182,8 @@ export async function addPluginChannel(paths: Paths, house: string, values: Plug
 
 /** Runs one of these commands; false when `command` is none of them. */
 export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlugin">, command: string | undefined, args: string[], values: { json?: boolean; yes?: boolean; override?: boolean; "finish-without-archive"?: boolean; reset?: boolean }, confirm: (question: string) => Promise<boolean> = askYes, request: <T>(method: "GET" | "POST" | "PUT", path: string, body?: unknown) => Promise<T> = (method, path, body) => api(paths, method, path, body),
-  /** How a change of the config goes (the daemon's lock first: app/config-writes.ts); by default, through `config`. */
-  edit: <T>(plan: EditPlan<T>) => Promise<{ via: "daemon" | "here"; value: T }> = (plan) => editOrRoute({ paths, store: () => config as ConfigStore }, plan)): Promise<boolean> {
+  /** How a change of the config goes (the daemon's lock first, then the running Household or here: app/config-writes.ts). */
+  edit?: <T>(plan: EditPlan<T>) => Promise<{ via: "daemon" | "here"; value: T }>): Promise<boolean> {
   if (command !== "plugin") return false;
   const [verb, id, ...rest] = args;
   if (verb !== "set" && values.reset) throw new UsageError("--reset is for house plugin set");
@@ -219,9 +219,10 @@ export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlu
     return true;
   }
   if (verb === "disable" && id && rest.length === 0) {
+    if (!edit) throw new Error("house plugin disable changes the config: it needs how (edit)");
     const { via, value } = await edit({
       // The running Household's own route (it turns the plugin off, or says why not).
-      daemon: async (send) => (await send({ method: "POST", path: `${pluginPath(id)}/disable` })) as PluginToggleView,
+      daemon: async (send) => (await send({ method: "POST", path: `${pluginPath(id)}/disable`, expects: "plugin" })) as unknown as PluginToggleView,
       // Household is stopped (maybe this plugin keeps it from starting): the config itself, under the daemon's lock. Not
       // for a bundled plugin an older Household's local copy of its id keeps from starting, as the daemon refuses it.
       here: async (store) => {

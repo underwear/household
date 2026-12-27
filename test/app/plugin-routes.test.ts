@@ -1,3 +1,4 @@
+import { editVia } from "../edit-via";
 import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -116,9 +117,9 @@ test("house plugin disable with Household stopped turns it off in household.yaml
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
   writeFileSync(paths.configFile, "# mine\nplugins:\n  notes:\n    enabled: true # on for now\n");
   const config = new ConfigStore(paths.configFile, knownChannelKinds, []);
-  expect(await runPlugins(paths, config, "plugin", ["disable", "notes"], {})).toBe(true);
+  expect(await runPlugins(paths, config, "plugin", ["disable", "notes"], {}, undefined, undefined, editVia(paths, config))).toBe(true);
   expect(readFileSync(paths.configFile, "utf8")).toBe("# mine\nplugins:\n  notes:\n    enabled: false # on for now\n");
-  await expect(runPlugins(paths, config, "plugin", ["disable", "Bad Id"], {})).rejects.toThrow("is not a plugin's id");
+  await expect(runPlugins(paths, config, "plugin", ["disable", "Bad Id"], {}, undefined, undefined, editVia(paths, config))).rejects.toThrow("is not a plugin's id");
   await expect(runPlugins(paths, config, "plugin", ["enable", "notes"], {})).rejects.toThrow("daemon not running");
 });
 

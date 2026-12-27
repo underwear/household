@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { DENY_WRITES, editOrRoute, LockGate, type ConfigWriteDeps } from "../../src/app/config-writes";
+import { DENY_WRITES, editOrRoute, LockGate, type ConfigWriteDeps, type Routed } from "../../src/app/config-writes";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { canonicalConfigPath } from "../../src/infra/config-count";
 import { ConfigStore, type WriteGate } from "../../src/infra/config-store";
@@ -96,13 +96,13 @@ test("an edit still under way when the command ends (thrown) is admitted no more
   // A write admitted: closing waits for it, and only then does the command give its lock up.
   const lock = await holdInstanceLock(paths.stateDir, { holder: "cli" });
   const gate = new LockGate(lock, canonicalConfigPath(paths.configFile));
-  const done = gate.admit(canonicalConfigPath(paths.configFile));
+  const ticket = gate.admit(canonicalConfigPath(paths.configFile));
   let closed = false;
   const closing = gate.close().then(() => { closed = true; });
   await Promise.resolve();
   await Promise.resolve();
   expect(closed).toBe(false);
-  done();
+  ticket.done();
   await closing;
   expect(closed).toBe(true);
   lock.release();
@@ -113,7 +113,7 @@ test("with Household holding the lock, a command goes to it once: an answer that
   const daemon = await holdInstanceLock(paths.stateDir); // a running Household's
   try {
     let here = 0;
-    const plan = (route: string) => ({ daemon: async (send: (call: { method: "POST"; path: string }) => Promise<unknown>) => send({ method: "POST", path: route }), here: async () => { here++; } });
+    const plan = (route: string) => ({ daemon: async (send: (call: Routed) => Promise<unknown>) => send({ method: "POST", path: route, expects: "house" }), here: async () => { here++; } });
     // None listening yet: it is starting; nothing done.
     expect((await failsAsync(() => editOrRoute(deps(), plan("/api/houses")))).message).toContain("Household is starting and does not answer yet");
     // A silent listener: no answer within the bound.

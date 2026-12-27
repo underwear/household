@@ -28,7 +28,7 @@ import { callerOwner, channelName, defaultPet, shownKind } from "../core/channel
 import { findHouse, petDisplay, type Household } from "../core/household";
 import { formatEndpoint } from "../core/network-policy";
 import { ConfigStore } from "../infra/config-store";
-import { callControl } from "../infra/control-socket";
+import { callControl, UnknownOutcome } from "../infra/control-socket";
 import { recordedSources } from "../infra/source-house-store";
 import { openInBrowser, runCommand } from "../infra/process";
 import { resolvePaths, type Paths } from "../infra/paths";
@@ -37,7 +37,7 @@ import { CHAT_USAGE, runChat } from "./chat";
 import type { WriteView } from "../app/web-views";
 import { approvalLines, pluginLines, channelLines, channelProblemLines, dataLines, degradedLines, keptLines, placementLines, queuedLine, signedOutLines, subjectLine, storageLines } from "./status";
 import { keyRemove, keySignin, signInThroughDaemon, type KeyCommandDeps } from "./signin";
-import { onboard, runnableNow, setupThroughDaemon } from "./onboard";
+import { onboard, runnableNow, setupThroughDaemon, type OnboardDeps } from "./onboard";
 import { update } from "./update";
 import { consoleTerminal } from "./terminal";
 import { daemonWatch } from "./telegram/setup-watch";
@@ -57,7 +57,7 @@ import { addSecretFrom, runSecretSources, SOURCE_USAGE } from "./sources";
 import { APPROVALS_USAGE, runApprovals } from "./approvals";
 import { addPluginChannel, PLUGIN_USAGE, runPlugins } from "./plugins";
 import { INBOX_USAGE, runInboxes } from "./inboxes";
-import { formatHosts, isSourceManaged } from "../core/secrets";
+import { formatHosts, isSourceManaged, SECRET_HOSTS_MAX } from "../core/secrets";
 import { sourceMarker } from "../core/secret-sources";
 import { credentialWords } from "../core/credentials";
 import { describeCredential, keyCredentialKind } from "../app/credentials";
@@ -195,9 +195,13 @@ function refuseOrphanedName(paths: Paths, name: string): void {
   if (recorded.sources.length) throw new HouseholdError(`a workspace named ${name} was deleted keeping its accounts of ${recorded.sources.join(", ")}: prune them first (start Household, then house secret source prune ${name}), or add the workspace back to household.yaml by hand to keep them`);
 }
 
-async function startOnboarding(paths: Paths, config: ConfigStore, registry: ChannelRegistry, withPlugins: () => Promise<BundledRead[]>, agents: HarnessMap, edit: <T>(plan: EditPlan<T>) => Promise<{ via: "daemon" | "here"; value: T }>): Promise<void> {
+/** The bundled plugins' facts one read of household.yaml (and maybe the database) gave: kinds and platforms, harnesses. */
+interface Facts { registry: ChannelRegistry; harnesses: HarnessHolder; read: BundledRead[] }
+
+async function startOnboarding(paths: Paths, config: ConfigStore, display: Facts, factsIn: (store: ConfigStore) => Facts, edit: <T>(plan: EditPlan<T>) => Promise<{ via: "daemon" | "here"; value: T }>): Promise<void> {
+  const { registry, read } = display;
+  const agents = display.harnesses.agents;
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new HouseholdError("house onboard asks questions: run it in a terminal");
-  const read = await withPlugins();
   const daemonUp = async () => (await callControl(paths.socket, "/status")) !== undefined;
   // What onboarding asks of a running Household (a plugin's setup, a Claude sign-in's VM): one started in the background
   // when none answers, never in this process, which onboarding still needs.
@@ -209,12 +213,18 @@ async function startOnboarding(paths: Paths, config: ConfigStore, registry: Chan
   const checks = () => new Map([...channelChecks(), ...registry.checks()]);
   const ref = (household: Household, house: string, index: number) => config.channelRef(household, house, index);
   await onboard({
-    terminal: consoleTerminal(), config, capacity: hostCapacity(), refuseName: (name) => refuseOrphanedName(paths, name),
+    terminal: consoleTerminal(), config, capacity: hostCapacity(),
     // What setup chose, written at the end: the daemon's lock first, then once through the running Household's own
     // setup (a choice it can't take refused, in words), or here with the store bound to the lock.
     commit: async (plan, offline) => (await edit({ daemon: setupThroughDaemon(plan), here: offline })).value,
     // A channel's fields checked at the write, as the web checks them, against the config read through that store.
-    fields: async (store, kind, given, household, house, chat) => checkFields(registry.kinds(), checks(), kind, given, { household, house, ...(chat ? { chat } : {}), ref: (read, at, index) => store.channelRef(read, at, index), platforms: registry.platforms() }),
+    fields: async (store, kind, given, household, house, chat) => {
+      // With the facts read inside the change's scope (its own store's).
+      const fresh = factsIn(store).registry;
+      return checkFields(fresh.kinds(), new Map([...channelChecks(), ...fresh.checks()]), kind, given, { household, house, ...(chat ? { chat } : {}), ref: (shown, at, index) => store.channelRef(shown, at, index), platforms: fresh.platforms() });
+    },
+    // The group the running Household's wait for the bot found, checked again through that wait (what its setup takes).
+    recheckWatched: async (listen, kind) => (await api<{ group?: Awaited<ReturnType<OnboardDeps["checkGroup"]>> }>(paths, "POST", `${await setupPath(kind, "watch")}/${encodeURIComponent(listen)}/check`)).group,
     async checkBot(token, household, house, kind, chat) {
       // Whose bot it is and the workspace's other channels on it, from the config; then the daemon asks the messenger
       // (the bot, its Threaded Mode) and says its name.
@@ -468,10 +478,30 @@ async function main(argv: string[]): Promise<void> {
   // daemon's lock first: through the running Household, or here with a store bound to that lock; app/config-writes.ts).
   const checkConfig = configCheck(harnesses.agents, undefined, registry.platforms, registry.kinds);
   const config = householdConfig(paths.configFile, checkConfig, undefined, registry.kinds, withPlugins, DENY_WRITES);
-  const writable = (gate: WriteGate) => {
-    const store = householdConfig(paths.configFile, checkConfig, undefined, registry.kinds, withPlugins, gate);
+  /**
+   * The bundled plugins' facts as household.yaml asks for them now (kinds, platforms, harnesses), read afresh: with
+   * `withDatabase`, also whether an older Household's local copy of a plugin's id keeps it from starting, read from the
+   * database: only inside a change's scope (the daemon's lock held, no restore marked, no backup running).
+   */
+  const readFacts = async (withDatabase: boolean): Promise<Facts> => {
+    const fresh: Facts = { registry: new ChannelRegistry(), harnesses: new HarnessHolder(), read: [] };
+    fresh.read = await attachBundled(fresh.registry, async () => (await householdConfig(paths.configFile).load()).plugins, undefined, withDatabase ? () => legacyBlocks(paths.database, bundledPlugins(), bundledManifest) : undefined);
+    fresh.harnesses.fill(describedHarnesses(fresh.read));
+    return fresh;
+  };
+  /** What a change shows and asks before its lock: household.yaml's plugins alone, nothing read of the database. */
+  let shown: Promise<Facts> | undefined;
+  const displayFacts = () => (shown ??= readFacts(false));
+  /** The facts each change's own store was made with, read inside its scope (`writable`). */
+  const factsOf = new WeakMap<ConfigStore, Facts>();
+  const factsIn = (store: ConfigStore) => factsOf.get(store) ?? (() => { throw new Error("a store made outside a change's scope"); })();
+  const writable = async (gate: WriteGate) => {
+    // Read here, inside the scope: what the change is checked with is what is there now, with no restore or import between.
+    const fresh = await readFacts(true);
+    const store = householdConfig(paths.configFile, configCheck(fresh.harnesses.agents, undefined, fresh.registry.platforms, fresh.registry.kinds), undefined, fresh.registry.kinds, undefined, gate);
     // A new workspace's name, under the lock, checked against the database as it is (G2): every creation here asks it.
     store.onCreate((name) => refuseOrphanedName(paths, name));
+    factsOf.set(store, fresh);
     return store;
   };
   const edit = <T,>(plan: EditPlan<T>) => editOrRoute({ paths, store: writable }, plan);
@@ -489,7 +519,10 @@ async function main(argv: string[]): Promise<void> {
   const { command, args } = normalizeCommand(givenCommand, givenArgs);
 
   if (command === "start" && args.length === 0) return runDaemon(paths);
-  if (command === "onboard" && args.length === 0) return startOnboarding(paths, config, registry, withPlugins, harnesses.agents, edit);
+  if (command === "onboard" && args.length === 0) {
+    const display = await displayFacts();
+    return startOnboarding(paths, config, display, (store) => factsIn(store), edit);
+  }
   if (command === "update" && args.length <= 1) { await update({ tag: args[0] }); return; }
   if (command === "status" && args.length === 0) return status(paths);
   if (command === "dashboard" && args.length === 0) return dashboard(paths, !values["no-open"]);
@@ -503,12 +536,17 @@ async function main(argv: string[]): Promise<void> {
     const houses = keyWorkspaces(values.houses);
     const value = await keyValue(values.value);
     // A value only Household writes (a sign-in's reference, a bot's placeholder): refused now, never failing later.
-    const problem = typedKeyProblem(await facts(), value);
+    const problem = typedKeyProblem((await displayFacts()).harnesses.agents, value);
     if (problem) throw new HouseholdError(problem);
     const provider = values.provider;
     const { via, value: after } = await edit({
-      daemon: async (send) => (await send({ method: "POST", path: "/api/keys", body: { name: args[1]!, provider, value, ...(values.note === undefined ? {} : { note: values.note }), ...(houses ? { houses } : {}) } }), undefined),
-      here: (store) => store.addKey(args[1]!, { provider, value, note: values.note, houses }),
+      daemon: async (send) => (await send({ method: "POST", path: "/api/keys", body: { name: args[1]!, provider, value, ...(values.note === undefined ? {} : { note: values.note }), ...(houses ? { houses } : {}) }, expects: "keys" }), undefined),
+      here: (store) => {
+        // Again with what is there now (inside the scope).
+        const again = typedKeyProblem(factsIn(store).harnesses.agents, value);
+        if (again) throw new HouseholdError(again);
+        return store.addKey(args[1]!, { provider, value, note: values.note, houses });
+      },
     });
     const workspaces = after?.houses ?? (await config.load()).houses;
     // Said every time: a key for every workspace is easy to put a bot of the wrong account on.
@@ -522,23 +560,18 @@ async function main(argv: string[]): Promise<void> {
     const [source, name] = args[0] === "signin" ? [args[1]!, args[2]!] : [LEGACY_SIGNIN_WORDS.get(args[0]!)!, args[1]!];
     return keySignin(keys, source, name, { ...(values.link ? { link: true } : {}), ...(values.code === undefined ? {} : { code: values.code }), ...(values.note === undefined ? {} : { note: values.note }) });
   }
-  if (command === "key" && args[0] === "set" && args.length === 2 && values["allow-overage"] !== undefined) {
-    const allowOverage = { on: true, off: false }[values["allow-overage"]];
-    if (allowOverage === undefined) throw new UsageError("--allow-overage on|off");
+  // A key's allowance and its workspaces, given together or apart: what is given changed in one edit (never one dropped).
+  if (command === "key" && args[0] === "set" && args.length === 2 && (values["allow-overage"] !== undefined || (values.houses !== undefined && values.note === undefined && values.value === undefined))) {
+    const allowOverage = values["allow-overage"] === undefined ? undefined : { on: true, off: false }[values["allow-overage"]];
+    if (values["allow-overage"] !== undefined && allowOverage === undefined) throw new UsageError("--allow-overage on|off");
+    const houses = values.houses === undefined ? undefined : keyWorkspaces(values.houses) ?? null;
+    const patch = { ...(allowOverage === undefined ? {} : { allowOverage }), ...(houses === undefined ? {} : { houses }) };
     const { via } = await edit({
-      daemon: async (send) => { await send({ method: "PATCH", path: `/api/keys/${encodeURIComponent(args[1]!)}`, body: { allowOverage } }); },
-      here: async (store) => { await store.updateKey(args[1]!, { allowOverage }); },
+      daemon: async (send) => { await send({ method: "PATCH", path: `/api/keys/${encodeURIComponent(args[1]!)}`, body: patch, expects: "keys" }); },
+      here: async (store) => { await store.updateKey(args[1]!, patch); },
     });
-    say(`key '${args[1]}': ${allowOverage ? "its bots go on past its allowance, billed apart" : "its bots stop at its allowance until it resets"}`);
-    return via === "here" ? notifyDaemon(paths) : undefined;
-  }
-  if (command === "key" && args[0] === "set" && args.length === 2 && values.houses !== undefined && values.note === undefined && values.value === undefined) {
-    const houses = keyWorkspaces(values.houses) ?? null;
-    const { via } = await edit({
-      daemon: async (send) => { await send({ method: "PATCH", path: `/api/keys/${encodeURIComponent(args[1]!)}`, body: { houses } }); },
-      here: async (store) => { await store.updateKey(args[1]!, { houses }); },
-    });
-    say(`key '${args[1]}' ${houses ? `is for ${houses.join(", ")} only` : "is for every workspace"}`);
+    if (allowOverage !== undefined) say(`key '${args[1]}': ${allowOverage ? "its bots go on past its allowance, billed apart" : "its bots stop at its allowance until it resets"}`);
+    if (houses !== undefined) say(`key '${args[1]}' ${houses ? `is for ${houses.join(", ")} only` : "is for every workspace"}`);
     return via === "here" ? notifyDaemon(paths) : undefined;
   }
   if (command === "secret" && values.houses !== undefined) throw new UsageError("Secrets belong to one workspace: use house secret add|set|rm <workspace> <name>, without --workspaces");
@@ -550,12 +583,12 @@ async function main(argv: string[]): Promise<void> {
   if (command === "secret" && args[0] === "source" && await runSecretSources(paths, args.slice(1))) return;
   if (command === "secret" && args[0] === "add" && args.length === 3 && values.host && values.env) {
     // A variable a harness sets itself, or under a prefix one keeps: refused in the words bots get, naming the harness.
-    const harnesses = await facts();
     const value = await keyValue(values.value);
+    if (listOf(values.host)!.length > SECRET_HOSTS_MAX) throw new HouseholdError(`a secret goes to at most ${SECRET_HOSTS_MAX} hosts`);
     const fields = { value, hosts: listOf(values.host)!, env: values.env, ...(values.header === undefined ? {} : { header: values.header }), ...(values.note === undefined ? {} : { note: values.note }) };
     const { via } = await edit({
-      daemon: async (send) => { await send({ method: "POST", path: `/api/houses/${encodeURIComponent(args[1]!)}/secrets`, body: { name: args[2]!, ...fields } }); },
-      here: async (store) => { await store.addSecret(args[1]!, args[2]!, { ...fields, header: values.header, note: values.note }, { variableProblem: (env) => harnessVariableWords(harnesses, env) }); },
+      daemon: async (send) => { await send({ method: "POST", path: `/api/houses/${encodeURIComponent(args[1]!)}/secrets`, body: { name: args[2]!, ...fields }, expects: "secrets" }); },
+      here: async (store) => { await store.addSecret(args[1]!, args[2]!, { ...fields, header: values.header, note: values.note }, { variableProblem: (env) => harnessVariableWords(factsIn(store).harnesses.agents, env) }); },
     });
     say(`secret '${args[1]}/${args[2]}' added: bots get a placeholder in ${values.env} from their next VM`);
     return via === "here" ? notifyDaemon(paths) : undefined;
@@ -573,21 +606,27 @@ async function main(argv: string[]): Promise<void> {
       if (!value) throw new HouseholdError("nothing to change: no option given and no value on stdin; nothing saved");
     }
     // A host added takes the value again (--value), or the owner's word that the saved one goes there too (--keep-value):
-    // a word only this command takes (the admin asks for the value again), so with Household running it is refused.
-    const harnesses = await facts();
+    // a word only this command takes (the admin asks for the value again), so with Household running a host added to a
+    // value typed in is refused. Hosts only narrowed, or added to a value a credential source gives (no word needed for
+    // it), go through as the admin's change does.
     const change = { value, hosts: listOf(values.host), env: values.env, header: blank(values.header), note: blank(values.note) };
+    if (change.hosts && change.hosts.length > SECRET_HOSTS_MAX) throw new HouseholdError(`a secret goes to at most ${SECRET_HOSTS_MAX} hosts`);
+    const savedSecret = findHouse(await config.load(), args[1]!)?.secrets?.find((each) => each.name === args[2]);
+    const savedHosts = new Set(formatHosts(savedSecret?.hosts ?? []).map((host) => host.toLowerCase()));
+    const adds = (change.hosts ?? []).some((host) => !savedHosts.has(host.trim().toLowerCase()));
+    const consent = values["keep-value"] === true && adds && !(savedSecret && isSourceManaged(savedSecret.value));
     const { via } = await edit({
-      daemon: values["keep-value"] && values.host !== undefined
-        ? "--keep-value with --host is taken only with Household stopped (its admin asks for the value again when a secret goes to another host): give the value again with --value, or stop Household and run this again"
-        : async (send) => { await send({ method: "PATCH", path: `/api/houses/${encodeURIComponent(args[1]!)}/secrets/${encodeURIComponent(args[2]!)}`, body: Object.fromEntries(Object.entries(change).filter(([, given]) => given !== undefined)) }); },
-      here: async (store) => { await store.updateSecret(args[1]!, args[2]!, change, { ...(values["keep-value"] ? { keptFor: "command line" as const } : {}), variableProblem: (env) => harnessVariableWords(harnesses, env) }); },
+      daemon: consent
+        ? "--keep-value for a host the secret did not go to is taken only with Household stopped (its admin asks for the value again when a secret goes to another host): give the value again with --value, or stop Household and run this again"
+        : async (send) => { await send({ method: "PATCH", path: `/api/houses/${encodeURIComponent(args[1]!)}/secrets/${encodeURIComponent(args[2]!)}`, body: Object.fromEntries(Object.entries(change).filter(([, given]) => given !== undefined)), expects: "secrets" }); },
+      here: async (store) => { await store.updateSecret(args[1]!, args[2]!, change, { ...(values["keep-value"] ? { keptFor: "command line" as const } : {}), variableProblem: (env) => harnessVariableWords(factsIn(store).harnesses.agents, env) }); },
     });
     say(`secret '${args[1]}/${args[2]}' changed`);
     return via === "here" ? notifyDaemon(paths) : undefined;
   }
   if (command === "secret" && args[0] === "rm" && args.length === 3) {
     const { via } = await edit({
-      daemon: async (send) => { await send({ method: "DELETE", path: `/api/houses/${encodeURIComponent(args[1]!)}/secrets/${encodeURIComponent(args[2]!)}` }); },
+      daemon: async (send) => { await send({ method: "DELETE", path: `/api/houses/${encodeURIComponent(args[1]!)}/secrets/${encodeURIComponent(args[2]!)}`, expects: "secrets" }); },
       here: async (store) => { await store.removeSecret(args[1]!, args[2]!); },
     });
     say(`secret '${args[1]}/${args[2]}' removed`);
@@ -606,7 +645,7 @@ async function main(argv: string[]): Promise<void> {
     // Through the daemon when it runs (refused there, under the config's lock, while orphans of the name exist); else
     // here under the daemon's lock, checked against its database read as it is (refused when that can't tell).
     const { via } = await edit({
-      daemon: async (send) => { await send({ method: "POST", path: "/api/houses", body: { name: args[0] } }); },
+      daemon: async (send) => { await send({ method: "POST", path: "/api/houses", body: { name: args[0] }, expects: "house" }); },
       here: async (store) => { await store.createHouse(args[0]!); },
     });
     say(`workspace '${args[0]}' created`);
@@ -616,14 +655,18 @@ async function main(argv: string[]): Promise<void> {
     const [house, host] = args as [string, string];
     const enc = encodeURIComponent;
     const { via, value } = await edit({
-      daemon: async (send) => { await send(command === "allow" ? { method: "POST", path: `/api/houses/${enc(house)}/allow`, body: { host } } : { method: "DELETE", path: `/api/houses/${enc(house)}/allow/${enc(host)}` }); return undefined; },
+      daemon: async (send) => {
+        const answer = await send(command === "allow" ? { method: "POST", path: `/api/houses/${enc(house)}/allow`, body: { host }, expects: "entry" } : { method: "DELETE", path: `/api/houses/${enc(house)}/allow/${enc(host)}`, expects: "entry" });
+        if (typeof answer.entry !== "string" || typeof answer.changed !== "boolean") throw new UnknownOutcome("its answer does not say what became of the entry");
+        return { entry: answer.entry, changed: answer.changed };
+      },
       here: (store) => (command === "allow" ? store.allowHost(house, host) : store.disallowHost(house, host)),
     });
-    // Through the running Household: its allowlist as it now is (whether the entry was there already is its to know).
-    if (!value) return say(command === "allow" ? `workspace '${house}' allows ${host}` : `workspace '${house}' does not allow ${host}`);
+    // What became of that one entry, as the config normalised it (through Household too: its answer says): never more
+    // (a removed entry may leave a broader one that still lets the host through).
     const { entry, changed } = value;
     if (command === "allow") say(changed ? `workspace '${house}' allows ${entry}` : `workspace '${house}' already allows ${entry}`);
-    else say(changed ? `workspace '${house}' no longer allows ${entry}` : `workspace '${house}' has no allowlist entry ${entry}`);
+    else say(changed ? `workspace '${house}' no longer has the allowlist entry ${entry}` : `workspace '${house}' has no allowlist entry ${entry}`);
     return changed && via === "here" ? notifyDaemon(paths) : undefined;
   }
   if (command === "channel" && args[0] === "add" && args.length === 2 && values.kind && values.chat) {
@@ -631,8 +674,7 @@ async function main(argv: string[]): Promise<void> {
     const { kind, chat, default: first, name } = values;
     // A kind whose callers may be owners (an HTTP endpoint, a bundled plugin's) is added by its own commands, which ask
     // whom they speak as: said before anything is asked or sent, with or without a daemon.
-    await withPlugins();
-    const spec = registry.kinds().get(kind);
+    const spec = (await displayFacts()).registry.kinds().get(kind);
     if (spec?.callerOwner !== undefined) throw new UsageError(`a channel of kind ${kind} (${spec.label}) has its own commands, which ask whom its callers speak as: house endpoint add`);
     // The shell's history and the process list keep a command line: a bot token is pasted (hidden) or piped in, whatever
     // the kind, said before anything is asked of a daemon.
@@ -652,7 +694,7 @@ async function main(argv: string[]): Promise<void> {
     const given = { token: await readStdin() };
     const extra = { ...(pets ? { pets } : {}), ...(first ? { default: first } : {}), ...(name ? { name } : {}), ...(values.note?.trim() ? { note: values.note.trim() } : {}) };
     const { via } = await edit({
-      daemon: async (send) => { await send({ method: "POST", path: `/api/houses/${encodeURIComponent(args[1]!)}/channels`, body: { kind, chat: chat.trim(), ...given, ...extra } }); },
+      daemon: async (send) => { await send({ method: "POST", path: `/api/houses/${encodeURIComponent(args[1]!)}/channels`, body: { kind, chat: chat.trim(), ...given, ...extra }, expects: "house" }); },
       here: async (store) => {
         // The web's checks: each field's check, one bot per workspace, against the config as it is under the lock.
         const household = await store.load();
@@ -667,7 +709,7 @@ async function main(argv: string[]): Promise<void> {
   if (command === "channel" && args[0] === "rm" && args.length === 3) {
     const { via, value: line } = await removeChannelLine(edit, async (config) => {
       // With no daemon: an HTTP endpoint read as the daemon reads it, so its callers' owner goes with it.
-      await withPlugins();
+      const { registry } = factsIn(config);
       // One of a bundled plugin's kind while it is off (or not working) is kept, as the API keeps it: who its callers'
       // owner is (an endpoint's) is known only while it is on. Asked of the channel the removal resolved, before it writes.
       let asked = false;
@@ -694,12 +736,12 @@ async function main(argv: string[]): Promise<void> {
     const { via } = await edit({
       daemon: async (send) => {
         await send(change === "add"
-          ? { method: "POST", path: `/api/houses/${enc(house)}/owners`, body: { platform, id, ...(values.note === undefined ? {} : { note: values.note }) } }
-          : { method: "DELETE", path: `/api/houses/${enc(house)}/owners/${enc(platform)}/${enc(id)}` });
+          ? { method: "POST", path: `/api/houses/${enc(house)}/owners`, body: { platform, id, ...(values.note === undefined ? {} : { note: values.note }) }, expects: "house" }
+          : { method: "DELETE", path: `/api/houses/${enc(house)}/owners/${enc(platform)}/${enc(id)}`, expects: "house" });
       },
       here: async (store) => {
         // Household stopped: household.yaml read with the bundled plugins it wants on, as the daemon would read it.
-        const read = await withPlugins();
+        const { read, registry } = factsIn(store);
         const off = change === "add" && !registry.platforms().has(platform) ? offBundled(read, "platform", platform) : undefined;
         if (off) throw new HouseholdError(`platform '${platform}' is plugin ${off.label}'s, which is ${off.failed ? "not working (\`house plugin ls\` says why)" : `off: turn it on first (\`house plugin enable ${off.id}\`)`}, then add the owner`);
         await (change === "add" ? store.addOwner(house, platform, id, values.note) : store.removeOwner(house, platform, id));
@@ -720,6 +762,7 @@ async function main(argv: string[]): Promise<void> {
         method: change === "add" ? "POST" : "PATCH",
         path: `/api/houses/${encodeURIComponent(house)}/pets${change === "add" ? "" : `/${encodeURIComponent(pet)}`}`,
         body: change === "add" ? { name: pet, ...fields } : fields,
+        expects: "house",
       })) as { warning?: string },
       here: async (store) => {
         if (values.home !== undefined) throw new HouseholdError("daemon not running; start it with `house start` (a home is checked against the bot's channels there)");
