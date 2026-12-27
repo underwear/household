@@ -4,10 +4,11 @@ import { join } from "node:path";
 import { subscriptionOf, type PlacedPet } from "../../src/app/agents";
 import { namesSource, type CredentialSource } from "../../src/core/credential-source";
 import { keyViews, petKeys } from "../../src/app/keys";
-import { SubscriptionKeys, type Keeper } from "../../src/app/subscription-keys";
+import type { Keeper } from "../../src/core/credential-source";
 import type { AgentAdapter, KeyUse } from "../../src/core/agent";
 import type { Household } from "../../src/core/household";
 import { fakeSourceUse, tempDir } from "../helpers";
+import { signinValues, stageSignins } from "./signin-values";
 
 // Harnesses of no vendor: what Household does with a marker is what its adapter declares, never its prefix.
 const base = claudeCodeTmux;
@@ -65,7 +66,7 @@ test("the gateway gets the token of the bot's own harness's marker, never the ma
   expect(petKeys([placed(plain, "pasted")], keys).secrets).toEqual({ "key.pasted": "sk-ant-oat01-fixture" });
 });
 
-test("each harness's sign-ins go to the keeper bound to it, only when a bot runs on them; one with no keeper gets none and still places", async () => {
+test("each source's sign-ins go to the keeper bound to it (by the source the bot's harness's use names), only when a bot runs on them; one with no keeper gets none and still places", async () => {
   const dir = tempDir();
   const given = new Map<string, string[][]>();
   const keeper = (harness: string, token?: string): Keeper => async (options) => {
@@ -73,14 +74,15 @@ test("each harness's sign-ins go to the keeper bound to it, only when a bot runs
     if (token) for (const { name } of options.keys) await options.onToken(name, token);
     return { stop() {} };
   };
-  const manager = new SubscriptionKeys(join(dir, "secrets"), () => {}, new Map([[waits.name, keeper(waits.name)], [refuses.name, keeper(refuses.name, "host-token")]]));
-  const prepared = await manager.prepare([placed(waits, "wait"), placed(refuses, "refuse"), placed(third, "third"), placed(plain, "pasted")], keys);
+  // These harnesses' sources are named as they are (`fakeSourceUse`): a keeper by source id.
+  const manager = signinValues(join(dir, "secrets"), new Map([[waits.name, keeper(waits.name)], [refuses.name, keeper(refuses.name, "host-token")]]));
+  const prepared = await stageSignins(manager, [placed(waits, "wait"), placed(refuses, "refuse"), placed(third, "third"), placed(plain, "pasted")], keys);
   expect(Object.fromEntries(given)).toEqual({ waits: [["wait"]], refuses: [["refuse"]] });
   expect(prepared.credentials([placed(waits, "wait"), placed(refuses, "refuse"), placed(third, "third"), placed(plain, "pasted")]).secrets).toEqual({ "key.wait": "", "key.refuse": "host-token", "key.third": "", "key.pasted": "sk-ant-oat01-fixture" });
   prepared.cancel();
-  // Bound to the third harness, its keeper gets its keys, and only those.
-  const bound = new SubscriptionKeys(join(dir, "secrets"), () => {}, new Map([[third.name, keeper(third.name, "third-token")]]));
-  const next = await bound.prepare([placed(third, "third"), placed(plain, "pasted")], keys);
+  // Bound to the third source, its keeper gets its keys, and only those.
+  const bound = signinValues(join(dir, "secrets"), new Map([[third.name, keeper(third.name, "third-token")]]));
+  const next = await stageSignins(bound, [placed(third, "third"), placed(plain, "pasted")], keys);
   expect(given.get(third.name)).toEqual([["third"]]);
   expect(next.credentials([placed(third, "third"), placed(plain, "pasted")]).secrets).toEqual({ "key.third": "third-token", "key.pasted": "sk-ant-oat01-fixture" });
 });

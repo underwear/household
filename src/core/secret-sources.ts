@@ -58,14 +58,20 @@ export function sourceValueProblem(value: unknown): string | undefined {
   return undefined;
 }
 
-/** A ref as core keys it (its source's id first): one string per secret and account. */
-export const refKey = (source: string, ref: SourceRef): string => `${source}\n${ref.house}\n${ref.secret}\n${ref.account}`;
+/**
+ * A ref as core keys it (its source's id first): one string per secret and account, or per key and account (marked so
+ * by a line no workspace name can be).
+ */
+export const refKey = (source: string, ref: SourceRef): string =>
+  ref.target === "key" ? `${source}\n#key\n${ref.key}\n${ref.account}` : `${source}\n${ref.house}\n${ref.secret}\n${ref.account}`;
 
 /** `raw` as a ref, if it is one in shape (what a plugin hands back is checked before it is compared). */
 export function sourceRefOf(raw: unknown): SourceRef | undefined {
   if (!raw || typeof raw !== "object") return undefined;
-  const { target, house, secret, account } = raw as Record<string, unknown>;
-  if (target !== "secret" || typeof house !== "string" || typeof secret !== "string" || typeof account !== "string") return undefined;
+  const { target, house, secret, key, account } = raw as Record<string, unknown>;
+  if (typeof account !== "string") return undefined;
+  if (target === "key") return typeof key === "string" ? { target, key, account } : undefined;
+  if (target !== "secret" || typeof house !== "string" || typeof secret !== "string") return undefined;
   return { target, house, secret, account };
 }
 
@@ -77,6 +83,7 @@ export function describedSourceProblem(raw: unknown, connect: ConnectHosts): str
   if (!source || typeof source.id !== "string") return "a credential source it describes has no id";
   const of = `its credential source ${source.id}`;
   if (!line(source.label, 80)) return `${of} needs a label of one short line`;
+  // Keys are filled by Household's own sources only, until the sign-ins become plugins (p6-design.md §4.2, P6.8).
   if (source.target !== "secret") return `${of}'s target is "secret": its values fill workspace secrets`;
   if (!Array.isArray(source.connect) || source.connect.length > 4) return `${of} has at most four ways to connect an account (connect), in a list`;
   return connectFlowsProblem(of, source.connect, connect);
