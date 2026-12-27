@@ -44,6 +44,17 @@ if (process.env.THROW_SIGNAL_LOG) {
     return info.call(this, message);
   };
 }
+// BLOCK_STARTING_LOG_MS: the line "stopped while starting" is written with that long a synchronous pause, the last thing
+// before an interrupted start exits (nothing after it yields to the hard stop's timer).
+if (process.env.BLOCK_STARTING_LOG_MS) {
+  const pause = Number(process.env.BLOCK_STARTING_LOG_MS);
+  const info = EventLog.prototype.info;
+  EventLog.prototype.info = function (this: EventLog, message: string) {
+    const said = info.call(this, message);
+    if (message.startsWith("stopped while starting")) { const until = Date.now() + pause; while (Date.now() < until) { /* blocked */ } }
+    return said;
+  };
+}
 // BLOCK_STOP_MS: the gateway's stop ends with that long a synchronous pause (work the hard stop's timer can't interrupt).
 const blockStop = Number(process.env.BLOCK_STOP_MS ?? 0);
 const paths = resolvePaths();

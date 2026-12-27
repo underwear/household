@@ -394,7 +394,7 @@ test("as a process: a signal whose log line can't be written still stops gracefu
 }, 30_000);
 
 test("as a process: a start interrupted by the signal whose cleanup ends past the hard bound exits 1, said, never as a clean stop", async () => {
-  const run = daemonProcess(WITH_PET, { HANG_BUILD: "1", STOP_BOUND_MS: "400", BLOCK_STOP_MS: "800" });
+  const run = daemonProcess(WITH_PET, { HANG_BUILD: "1", STOP_BOUND_MS: "400", BLOCK_STARTING_LOG_MS: "800" });
   try {
     await reaches(run.paths.socket, run.proc, "starting");
     run.proc.kill("SIGTERM");

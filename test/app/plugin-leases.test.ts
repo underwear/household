@@ -588,3 +588,27 @@ test("a read-back on a leased VM carries that lease's guard and signal while the
   expect(r.vms[0]!.execs.map(({ signal }) => signal !== undefined)).toEqual([true, true]);
   await r.host.stopAll();
 });
+
+test("a sign-in VM closes at step 4 even while a lease not used yet is open; the renewal VM it may bind to is kept", async () => {
+  const r = rig({ leaseCap: 60_000 });
+  await r.start();
+  const ctx = r.seen.ctx!;
+  const signin = await ctx.agents!.utility("fixture-signin", "signin");
+  const renewal = await ctx.agents!.utility("fixture-signin", "renew");
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const call = r.host.call("signer", genOf(r.host), "a renewal", async () => {
+    const lease = ctx.drain!.lease("renewal of key k")!;
+    await held;
+    lease.end();
+  });
+  await Bun.sleep(20);
+  await r.host.reconcile(OFF);
+  await waitFor(() => r.vms[0]!.closed, 2000);
+  expect(r.vms[1]!.closed).toBe(false);
+  release();
+  await call;
+  await r.host.finishing("signer");
+  void signin;
+  void renewal;
+});
