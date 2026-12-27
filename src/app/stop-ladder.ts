@@ -22,3 +22,36 @@ export function armHardStop(options: { signalledAt: number; boundMs?: number; no
   }, left);
   return () => { done = true; timers.clear(handle); };
 }
+
+/**
+ * The stop's one controller (p6-design.md §4.7): `begin(signalledAt)`, called synchronously at the signal before anything
+ * else (and at a failed start's cleanup), sets every gate the stop needs at once, each hook isolated from the others: the
+ * fence on plugins' reloads, the built-in keepers' `mayRenew`, the plugins' lease admission and their lease deadline's
+ * timer. Hooks registered after it began run at once. Only the first `begin` counts: every deadline counts from it.
+ */
+export class StopController {
+  private at?: number;
+  private readonly hooks = new Set<(signalledAt: number) => void>();
+
+  /** When the stop's signal came; none before. */
+  get signalledAt(): number | undefined { return this.at; }
+
+  /** The stop begins at `signalledAt` (once): every hook runs now, one's failure never skipping the next. */
+  begin(signalledAt: number): boolean {
+    if (this.at !== undefined) return false;
+    this.at = signalledAt;
+    for (const hook of this.hooks) { try { hook(signalledAt); } catch { /* the other gates close all the same */ } }
+    return true;
+  }
+
+  /** Runs `hook` as the stop begins (now, if it has). */
+  onBegin(hook: (signalledAt: number) => void): void {
+    this.hooks.add(hook);
+    if (this.at !== undefined) { try { hook(this.at); } catch { /* as in `begin` */ } }
+  }
+
+  /** Whether a stop that ends now ended past its hard bound: no clean stop then, exit 1 (both exit paths ask this). */
+  overdue(boundMs: number = STOP_BOUND_MS, now: number = Date.now()): boolean {
+    return this.at !== undefined && now - this.at > boundMs;
+  }
+}

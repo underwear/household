@@ -630,7 +630,7 @@ test("a late stray error of a harness plugin that is off leaves it off, never fa
   await host.finishing("echo");
   expect(await host.strayError("echo", "late")).toBeUndefined();
   expect(host.list().find((each) => each.id === "echo")?.state).toBe("disabled");
-  expect(lines.some((line) => line.includes("from a run of it that is over; it stays as it is"))).toBe(true);
+  expect(lines.some((line) => line.includes("from a run of it that is not on; it stays as it is"))).toBe(true);
 });
 
 test("a fixed literal of a key kind goes into its bots' env with the placeholder; one named like a variable its driver sets makes that env refused, never hidden", async () => {

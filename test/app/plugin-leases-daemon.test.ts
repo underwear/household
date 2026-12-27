@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { bundledPlugins, type BundledPlugin } from "../../src/app/plugins";
 import type { HouseholdPlugin, PluginContext } from "../../src/plugin-api";
 import { waitFor } from "../helpers";
+import { StopController } from "../../src/app/stop-ladder";
 import { FIXTURE, householdFixture, type HouseholdFixture } from "./household-fixture";
 import { join } from "node:path";
 import { writeFileSync } from "node:fs";
@@ -223,19 +224,17 @@ test("no reload after the stop has begun: a finish's reload waiting for the conf
 test("the signal alone ends open leases at its deadline, whatever the daemon is doing (no stop called yet), and shuts the lease gate", async () => {
   const f = await householdFixture();
   const exchange = holdExchange(f);
-  let signal!: (at: number) => void;
-  const stopSignal = new Promise<number>((resolve) => { signal = resolve; });
+  const stopControl = new StopController();
   f.runtime.output = () => "READY";
   const signer: Signer = { deactivated: 0 };
-  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), signerBundled(signer)], timeouts: { leaseCap: 60_000 } }, stopLeaseWaitMs: 400, stopSignal });
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), signerBundled(signer)], timeouts: { leaseCap: 60_000 } }, stopLeaseWaitMs: 400, stopControl });
   try {
     const ctx = signer.ctx!;
     const vm = await ctx.agents!.utility("fixture-signin", "renew");
     const lease = ctx.drain!.lease("renewal of key k")!;
     const ran = vm.exec(["sh", "-c", "renew"], "token", 30_000, lease);
     await waitFor(() => exchange.running() === 1, 5000);
-    signal(Date.now());
-    await Bun.sleep(20);
+    stopControl.begin(Date.now());
     expect(ctx.drain!.lease("after the signal")).toBeUndefined();
     expect(await ran).toEqual({ ok: false, output: "" });
     expect(f.lines.filter((line) => line.includes("did not finish before Household stopped"))).toHaveLength(1);
@@ -301,3 +300,107 @@ test("the rest of the stop, busy (a lease open until the deadline, a plugin call
     if (!stopped) await daemon.stop().catch(() => {});
   }
 }, 60_000);
+
+test("one stop controller: a harness's breaker retry waiting for the config lock when SIGTERM comes turns nothing on again once it gets the lock", async () => {
+  const { echoBundled } = await import("../plugins/fixture-harness");
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  const watcher = { activations: 0, deactivations: 0 };
+  let letSlowGo = () => {};
+  const slowGate = new Promise<void>((resolve) => { letSlowGo = resolve; });
+  const slow = { activations: 0, deactivations: 0 };
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), echoBundled(), watcherBundled(watcher), watcherBundled(slow, "slow", () => slowGate)], timeouts: { deactivate: 4000 } } });
+  let stopped = false;
+  let unlock = () => {};
+  try {
+    // The config lock held: the reload the breaker's failure asks for waits for it.
+    const locked = new Promise<void>((resolve) => { unlock = resolve; });
+    void f.config.withCurrent(() => locked);
+    for (let at = 0; at < 5; at++) await daemon.strayError("echo", `r${at}`);
+    expect(((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string }[] }).plugins.find((each) => each.id === "echo")!.state).toBe("failed");
+    const stopping = daemon.stop().then(() => { stopped = true; });
+    await waitFor(() => watcher.deactivations === 1 && slow.deactivations === 1, 10_000);
+    unlock();
+    await Bun.sleep(500);
+    letSlowGo();
+    await stopping;
+    await Bun.sleep(300);
+    expect(watcher.activations).toBe(1);
+  } finally {
+    unlock();
+    letSlowGo();
+    if (!stopped) await daemon.stop().catch(() => {});
+  }
+}, 60_000);
+
+test("one stop controller: a built-in keeper running in the start sees mayRenew false right after the signal (synchronously)", async () => {
+  const { SigninStore: Store, claudeSignin: source } = await import("../../src/agent-adapters/claude-code-tmux/credential-source");
+  const { credentialRoot } = await import("../../src/app/credential-sources");
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  await new Store(credentialRoot(f.paths.configFile, source)).save("sub", { accessToken: "sk-ant-oat01-fixture", refreshToken: "sk-ant-ort01-fixture", expiresAt: Date.now() + 8 * 3_600_000, refreshTokenExpiresAt: Date.now() + 20 * 86_400_000, scopes: ["user:inference"] }, { orgId: "org-1" }, Date.now());
+  await f.config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
+  await f.config.addPet(FIXTURE.house, "chair", { title: "Chair", agent: "claude-code-tmux", key: "sub" });
+  const stopControl = new StopController();
+  const seen: boolean[] = [];
+  const keepers = new Map([["claude-signin", async (options: import("../../src/core/credential-source").KeeperOptions) => {
+    seen.push(options.mayRenew!());
+    // The signal comes while the start is still in this first look.
+    stopControl.begin(Date.now());
+    seen.push(options.mayRenew!());
+    for (const { name } of options.keys) await options.onToken(name, "sk-ant-oat01-fixture");
+    return { stop() {} };
+  }]]);
+  const daemon = await f.start({ keepers, stopControl });
+  try {
+    expect(seen).toEqual([true, false]);
+  } finally {
+    await daemon.stop();
+  }
+}, 60_000);
+
+/** `house start` as a process (over a fake runtime), with `env` added: its paths, the process, its output. */
+function daemonProcess(config: string, env: Record<string, string>) {
+  const dirs = { HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() };
+  const paths = resolvePaths(dirs);
+  writeFileSync(paths.configFile, config);
+  const proc = Bun.spawn(["bun", join(import.meta.dir, "run-daemon.ts")], { env: { ...process.env, ...dirs, HOUSEHOLD_TELEGRAM_API: undefined, ...env }, stdout: "pipe", stderr: "pipe" });
+  const output = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]).then((parts) => parts.join(""));
+  return { paths, proc, output };
+}
+
+async function reaches(socket: string, proc: Bun.Subprocess, state: string): Promise<void> {
+  const { callControl } = await import("../../src/infra/control-socket");
+  const deadline = Date.now() + 10_000;
+  while ((await callControl<{ state: string }>(socket, "/status").catch(() => undefined))?.state !== state) {
+    if (Date.now() > deadline || proc.exitCode !== null) throw new Error(`the daemon did not reach ${state}`);
+    await Bun.sleep(20);
+  }
+}
+
+const PLAIN = "daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\n";
+const WITH_PET = "daemon:\n  agentPort: 0\n  webPort: 0\nkeys:\n  claude: {provider: anthropic, value: sk-ant-oat01-process}\nhouses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {key: claude}\n";
+
+test("as a process: a signal whose log line can't be written still stops gracefully (exit 0, stopped)", async () => {
+  const run = daemonProcess(PLAIN, { THROW_SIGNAL_LOG: "1" });
+  try {
+    await reaches(run.paths.socket, run.proc, "running");
+    run.proc.kill("SIGTERM");
+    expect(await run.proc.exited).toBe(0);
+    expect(await run.output).toContain("stopped");
+  } finally {
+    if (run.proc.exitCode === null) run.proc.kill("SIGKILL");
+  }
+}, 30_000);
+
+test("as a process: a start interrupted by the signal whose cleanup ends past the hard bound exits 1, said, never as a clean stop", async () => {
+  const run = daemonProcess(WITH_PET, { HANG_BUILD: "1", STOP_BOUND_MS: "400", BLOCK_STOP_MS: "800" });
+  try {
+    await reaches(run.paths.socket, run.proc, "starting");
+    run.proc.kill("SIGTERM");
+    expect(await run.proc.exited).toBe(1);
+    expect(await run.output).toContain("stopping: not done 120 s after the signal: exiting now");
+  } finally {
+    if (run.proc.exitCode === null) run.proc.kill("SIGKILL");
+  }
+}, 30_000);

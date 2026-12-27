@@ -5,6 +5,7 @@
 // "loop" (six exceptions).
 import { appendFileSync } from "node:fs";
 import { runDaemon } from "../../src/app/daemon";
+import { EventLog } from "../../src/infra/event-log";
 import { resolvePaths } from "../../src/infra/paths";
 import { FakeRuntime } from "./fake-runtime";
 import { testServices } from "./test-services";
@@ -34,6 +35,14 @@ if (strays) {
     for (let each = 0; each < rejections; each++) void Promise.reject(new Error(`rejected with ${secret}`));
     for (let each = 0; each < exceptions; each++) setTimeout(() => { throw new TypeError(`thrown with ${secret}`); }, 0);
   });
+}
+// THROW_SIGNAL_LOG: the log line a signal writes (`<SIGNAL>: stopping`) throws.
+if (process.env.THROW_SIGNAL_LOG) {
+  const info = EventLog.prototype.info;
+  EventLog.prototype.info = function (this: EventLog, message: string) {
+    if (message.endsWith(": stopping")) throw new Error("the log can't be written");
+    return info.call(this, message);
+  };
 }
 // BLOCK_STOP_MS: the gateway's stop ends with that long a synchronous pause (work the hard stop's timer can't interrupt).
 const blockStop = Number(process.env.BLOCK_STOP_MS ?? 0);

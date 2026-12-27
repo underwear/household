@@ -175,7 +175,7 @@ import type { PluginRecords } from "../infra/plugin-store";
 import type { PluginStorage } from "../infra/plugin-sql";
 import { savedGatewayPorts } from "../infra/gateway-ports";
 import { QueueJobs } from "./queue-jobs";
-import { armHardStop, HARD_STOP_WORDS } from "./stop-ladder";
+import { armHardStop, HARD_STOP_WORDS, StopController } from "./stop-ladder";
 import { UtilityVms, type UtilityPhase } from "./utility-vms";
 import { HOUSE_FEATURES, KEPT_SWITCHES, type KeptSwitch } from "../core/house-features";
 
@@ -291,10 +291,11 @@ export interface DaemonDeps {
   /** The stop's deadline for the sign-ins' renewals, leases and VMs, after its signal (`STOP_LEASE_WAIT_MS` unless given: tests). */
   stopLeaseWaitMs?: number;
   /**
-   * Settles, with its time, once the stop's signal has come (`runDaemon`'s): from then the plugins' lease gate is shut and
-   * their open leases end at the lease deadline whatever the start or the stop is doing (p6-design.md §4.7 H1c).
+   * The stop's one controller (`runDaemon`'s, app/stop-ladder.ts): begun synchronously at the signal, even during the
+   * start; this daemon's gates (plugins' reloads fenced, built-in renewals and plugin leases closed, the lease deadline's
+   * timer) close in its hook (p6-design.md §4.7 H1c). None: the daemon's own, begun by `stop`.
    */
-  stopSignal?: Promise<number>;
+  stopControl?: StopController;
   /**
    * What plugins' `ctx.net` connects with (grant `outbound`, app/plugin-net.ts): the resolver and the dialer (tests
    * replace these only, below every rule), and the local test servers `HOUSEHOLD_OUTBOUND_ORIGINS` sends named hosts
@@ -1468,8 +1469,6 @@ export async function startDaemon(deps: DaemonDeps) {
     ...(deps.plugins?.processCap ? { hostCap: deps.plugins.processCap } : {}),
     screen: (resource, withinMs) => ownerDestinations.screenResource(resource, withinMs),
   });
-  /** When the stop's signal came (`stopSignal`), once it has. */
-  let signalAt: number | undefined;
   const plugins = new PluginHost({
     stateDir: paths.stateDir, version: VERSION, bundled: deps.plugins?.bundled ?? bundledPlugins(), legacy: deps.plugins?.legacy ?? LEGACY_GRANTS,
     ...(deps.plugins?.compiled === undefined ? {} : { compiled: deps.plugins.compiled }),
@@ -1591,8 +1590,13 @@ export async function startDaemon(deps: DaemonDeps) {
   };
   // From the signal on, whatever the start or the stop is doing: no plugin takes a lease, and those open end at the
   // lease deadline (p6-design.md §4.7 H1c).
-  void deps.stopSignal?.then((at) => {
-    signalAt = at;
+  const stopControl = deps.stopControl ?? new StopController();
+  // Every gate of the stop, at its signal, at once (isolated from each other by the controller).
+  stopControl.onBegin((at) => {
+    // No plugin's reload turns a plugin on from here (a finish's, a window's, a harness's retry), in the job too.
+    stoppingNow = true;
+    // No built-in renewal starts (P-5), and no plugin takes a lease; open leases end at the lease deadline.
+    sourceValues.closeRenewals();
     const bounds = stopBounds(at);
     plugins.closeLeases(bounds.leases, bounds.drainCut);
   });
@@ -3620,9 +3624,9 @@ export async function startDaemon(deps: DaemonDeps) {
     await chatWatches.stopAll();
     onboarding.stopAll();
     sourceSignins.stopAll();
-    // A start cut by the signal keeps the signal's budget (never a fresh one); one that failed on its own starts it now.
-    const failedBounds = stopBounds(signalAt ?? Date.now());
-    plugins.closeLeases(failedBounds.leases, failedBounds.drainCut);
+    // A failed start begins the stop as the signal does (the same gates); one cut by the signal keeps its budget.
+    stopControl.begin(Date.now());
+    const failedBounds = stopBounds(stopControl.signalledAt ?? Date.now());
     await utilityVms.stop(failedBounds.leases);
     await plugins.stopAll().catch(() => {});
     await monitoring?.stop();
@@ -3747,9 +3751,14 @@ export async function startDaemon(deps: DaemonDeps) {
       strayError: (id: string, ref: string | undefined): Promise<void> => {
         // A run turning off is untouchable (p6-design.md §4.7): its late error is said and ignored, never queued behind
         // (or ahead of) a reload, never joined.
-        if (plugins.stillTurningOff(id)) { events.warn(`plugin ${plugins.label(id)}: an error nothing handled came from its code${ref ? ` (ref ${ref})` : ""}, from a run of it that is turning off; it stays as it is`); return Promise.resolve(); }
+        // Its run as it was when the error came: one that is not the live one (turning off, over, never on) is untouchable.
+        const run = plugins.liveRun(id);
+        if (run === undefined || plugins.stillTurningOff(id)) { events.warn(`plugin ${plugins.label(id)}: an error nothing handled came from its code${ref ? ` (ref ${ref})` : ""}, from a run of it that is not on; it stays as it is`); return Promise.resolve(); }
         // Resolves once its failure has been handled on the queue (the tests' boundary; the guard does not wait).
-        return enqueue(() => plugins.strayError(id, ref)).then((made) => { if (made === "failed" && plugins.installedHarnesses().some((each) => each.plugin === id)) retryReload(); }).catch(() => {});
+        return enqueue(() => plugins.strayError(id, ref, run)).then((made) => {
+          // A harness failed: a reload keeps its bots as they are (a plugin's reload: none once the stop has begun).
+          if (made === "failed" && plugins.installedHarnesses().some((each) => each.plugin === id) && !stoppingNow) void reload({ unlessStopping: true }).catch(() => {});
+        }).catch(() => {});
       },
     },
     /** `signalledAt`: when the stop's signal came (now unless said): every deadline of the stop counts from it. */
@@ -3760,12 +3769,10 @@ export async function startDaemon(deps: DaemonDeps) {
       // One deadline for everything of the sign-ins and their VMs (the renewal wait, closing what is left, the removals
       // and boots under way, sign-in requests unwinding), counted from the signal (core/stop-bounds.ts): each step takes
       // what is left of it; the rest of the stop fits under the hard bound after it (signal + 120 s, `runDaemon`).
-      const bounds = stopBounds(signalAt ?? signalledAt);
+      // The stop's gates, if its signal has not closed them already (a stop asked directly): every deadline from it.
+      stopControl.begin(signalledAt);
+      const bounds = stopBounds(stopControl.signalledAt ?? signalledAt);
       const vmDeadline = bounds.leases;
-      stoppingNow = true;
-      // No plugin takes a lease from here (P-5's gate for plugins), and none is waited for past the deadline (already so
-      // from the signal when `stopSignal` told it).
-      plugins.closeLeases(vmDeadline, bounds.drainCut);
       // No sign-in VM starts either: those waiting for a place are refused (a queued renewal has handed nothing in yet),
       // and the sign-in VMs are closed; a renewal's VM stays for the exchange the wait below is for.
       await utilityVms.stop(vmDeadline);
@@ -3925,17 +3932,30 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   let signalledAt: number | undefined;
   /** The hard stop armed at the signal (signal + 120 s: exit 1), cancelled once the stop is done. */
   let cancelHardStop: (() => void) | undefined;
+  /** The stop's one controller (app/stop-ladder.ts): the daemon's gates close in its hook, at the signal. */
+  const stopControl = new StopController();
+  const boundMs = options.stopBoundMs ?? STOP_BOUND_MS;
+  /** What either exit path says and exits with once its stop is over: past the hard bound, no clean stop, exit 1. */
+  const overdue = () => {
+    if (!stopControl.overdue(boundMs)) return false;
+    try { events.error(HARD_STOP_WORDS); } catch { /* exit 1 all the same */ }
+    return true;
+  };
   const onSignal = (name: string) => {
-    if (stopping) return events.info(`${name}: already stopping`);
+    if (stopping) { try { events.info(`${name}: already stopping`); } catch { /* said as far as it can be */ } return; }
     stopping = true;
     signalledAt = Date.now();
-    cancelHardStop = armHardStop({ signalledAt, ...(options.stopBoundMs ? { boundMs: options.stopBoundMs } : {}), log: (line) => events.error(line), exit: () => { try { runtime.cancel(true); } catch { /* exit 1 all the same */ } process.exit(1); } });
-    // Before anything else: a start or a plugin's phase this stop interrupts is no death, even if a SIGKILL follows.
-    if (name !== "unexpected errors") { try { marker.signalled(); } catch { /* the marker cannot be written */ } }
-    events.info(`${name}: stopping`);
-    runtime.cancel(); // an image build or a pull is not waited for
-    pets.stopWaiting();
+    // Before anything else, synchronously: every gate of the stop (plugins' reloads, renewals, leases, the lease deadline).
+    stopControl.begin(signalledAt);
+    // Then the signal is delivered, whatever follows: the stop runs on it.
     signalled.resolve();
+    // Each of the rest best-effort, none able to skip another.
+    try { cancelHardStop = armHardStop({ signalledAt, boundMs, log: (line) => events.error(line), exit: () => { try { runtime.cancel(true); } catch { /* exit 1 all the same */ } process.exit(1); } }); } catch { /* the elapsed check after the stop still decides */ }
+    // A start or a plugin's phase this stop interrupts is no death, even if a SIGKILL follows.
+    if (name !== "unexpected errors") { try { marker.signalled(); } catch { /* the marker cannot be written */ } }
+    try { events.info(`${name}: stopping`); } catch { /* the stop goes on unsaid */ }
+    try { runtime.cancel(); } catch { /* an image build or a pull is not waited for */ }
+    try { pets.stopWaiting(); } catch { /* nothing more to wake */ }
   };
   process.on("SIGINT", () => onSignal("SIGINT"));
   process.on("SIGTERM", () => onSignal("SIGTERM"));
@@ -3995,7 +4015,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       messages: store,
       householdClock: true,
       // The signal, as soon as it comes (even during the start): the plugins' lease deadline counts from it.
-      stopSignal: signalled.promise.then(() => signalledAt ?? Date.now()),
+      stopControl,
       turns: { store: store.turns, targets: store.turnTargets, commits: store.commits },
       inboxEvents: store.inboxEvents,
       whatsapp: store.whatsapp,
@@ -4031,9 +4051,12 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
     store.close();
     instance.release();
     if (!stopping) throw error;
-    events.info(`stopped while starting (${(error as Error).message})`);
-    runtime.cancel(true); // a renewal of a start cut short: no msb command outlives the process
-    process.exit(0);
+    try { events.info(`stopped while starting (${(error as Error).message})`); } catch { /* exits all the same */ }
+    // The same decision as a stop's: past the hard bound, no clean stop, exit 1.
+    const code = overdue() ? 1 : 0;
+    cancelHardStop?.();
+    try { runtime.cancel(true); } catch { /* a renewal of a start cut short: no msb command outlives the process */ }
+    process.exit(code);
   }
   running = daemon;
   started = true;
@@ -4046,10 +4069,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   try {
     await daemon.stop(signalledAt);
     // Past its hard bound (a stop held up by work the hard stop's timer could not interrupt): no clean stop, exit 1.
-    if (signalledAt !== undefined && Date.now() - signalledAt > (options.stopBoundMs ?? STOP_BOUND_MS)) {
-      try { events.error(HARD_STOP_WORDS); } catch { /* exit 1 all the same */ }
-      exitCode = 1;
-    }
+    if (overdue()) exitCode = 1;
     // A stop for unexpected errors (a crash loop: exit 1) is no clean one: the exit it just recorded must stay, so two in
     // a row soon after starting keep the plugins they point at off (p3-design.md §3.6).
     if (exitCode === 0) try { marker.stoppedCleanly(); } catch { /* a quick exit before it may count once more */ }
