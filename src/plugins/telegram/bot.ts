@@ -183,11 +183,13 @@ export class TelegramBot {
         const { message, code, retryAfter } = isTelegramError(error) ? error : { message: (error as Error)?.message ?? String(error), code: 0, retryAfter: undefined };
         // 401, 404: Telegram does not know the token (revoked, or mistyped): what the channel says it waits on.
         if (code === 401 || code === 404) this.refused = "Telegram does not accept its bot token (revoked, or mistyped?): replace it in the channel's settings";
+        // Its kind, as one line is written per kind: a call that got no answer by its class and why, not how long it ran.
+        const kind = isTelegramError(error) ? [error.method, error.code, error.description, error.reason ?? ""].join(" ") : message;
         try {
           // 409: another getUpdates on this bot (a second poller, a curl).
-          if (message !== failure) log.error(`telegram ${name}: polling failed (${message})${code === 409 ? ", another client polls this bot" : ""}; retrying`);
+          if (kind !== failure) log.error(`telegram ${name}: polling failed (${message})${code === 409 ? ", another client polls this bot" : ""}; retrying`);
         } catch {} // the log itself failing must not stop polling either
-        failure = message;
+        failure = kind;
         await runtime.pause(retryAfter ? retryAfter * 1000 : wait, signal);
         wait = Math.min(wait * 2, MAX_RETRY_MS);
       }
