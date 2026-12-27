@@ -16,15 +16,16 @@ import type { ProviderSetup } from "./onboarding";
  */
 
 /** What a plugin may ask for in its manifest (`household.grants`), each shown to the owner in their words. */
-export const PLUGIN_GRANTS = ["bot-tools", "bot-context", "storage", "owner-api", "messenger", "listen", "outbound", "connector", "credential-source", "harness", "guest-skills", "bot-turns", "inbox-delivery", "owner-requests"] as const;
+export const PLUGIN_GRANTS = ["bot-tools", "bot-context", "storage", "owner-api", "messenger", "listen", "outbound", "connector", "credential-source", "harness", "guest-skills", "bot-turns", "inbox-delivery", "owner-requests", "process"] as const;
 export type PluginGrant = (typeof PLUGIN_GRANTS)[number];
 
 /**
  * The grants that act in a bot's or an inbox's name (p5-design.md D17): only Household's registry gives them
  * (`LegacyGrant.grants`), to the plugin of a bundled id or a local one added over it with `--override`. A manifest that
- * asks for one without the registry's grant is refused, at add and at every load.
+ * asks for one without the registry's grant is refused, at add and at every load. And `process` (`ctx.process`, §3.8),
+ * not open to other plugins until mail uses it (P5.9, n8 c): until then the registry's too.
  */
-export const REGISTRY_GRANTS: readonly PluginGrant[] = ["bot-turns", "inbox-delivery", "owner-requests"];
+export const REGISTRY_GRANTS: readonly PluginGrant[] = ["bot-turns", "inbox-delivery", "owner-requests", "process"];
 
 /** What a plugin may ask the owner's approval for (`household.ownerRequests`, grant `owner-requests`): core carries each out. */
 // plugin-ids: core's closed list of owner-request kinds (p5-design.md §5.4), each core's service; `preview` names the kind, not the plugin.
@@ -53,6 +54,7 @@ export const GRANT_WORDS: Readonly<Record<PluginGrant, string>> = {
   "bot-turns": "starts turns of bots on a schedule",
   "inbox-delivery": "reads your inboxes, brings their events to the bots you subscribe, and keeps their history",
   "owner-requests": "asks your approval for what bots request",
+  process: "runs programs as you, with your files",
 };
 
 /**
@@ -60,6 +62,24 @@ export const GRANT_WORDS: Readonly<Record<PluginGrant, string>> = {
  * not in core/outbound.ts, which the admin's bundle cannot take (`node:url`).
  */
 export const outboundWords = (ledger: { dispatched: number; refused: number }) => `since Household started: ${ledger.dispatched} ${ledger.dispatched === 1 ? "request" : "requests"} sent, ${ledger.refused} refused`;
+
+/**
+ * What a plugin's programs did since Household started (grant `process`, `ctx.process`): runs started, those stopped
+ * (its call's signal, the timeout, an output past its cap, its plugin turned off, failed or Household stopping), runs
+ * refused before anything started, the bytes of error output they wrote, which is never shown, logged or returned, and
+ * the runs whose folder could not be removed after them (left for the next start's sweep).
+ */
+export interface ProcessLedger {
+  runs: number;
+  stopped: number;
+  refused: number;
+  stderrBytes: number;
+  leftovers: number;
+}
+
+/** What `house plugin ls` and the admin say of a plugin's programs since Household started (its ledger). */
+export const processWords = (ledger: ProcessLedger) =>
+  `since Household started: ${ledger.runs} ${ledger.runs === 1 ? "run" : "runs"}${ledger.stopped ? ` (${ledger.stopped} stopped)` : ""}, ${ledger.refused} refused; ${ledger.stderrBytes} bytes of error output, never shown${ledger.leftovers ? `; ${ledger.leftovers} ${ledger.leftovers === 1 ? "run's folder" : "runs' folders"} could not be removed` : ""}`;
 
 /** What a manifest names that its grants' words show: its outbound hosts, its connector kinds, its sources' hosts. */
 export interface GrantNames {
@@ -78,6 +98,8 @@ export interface GrantNames {
   skills?: readonly string[];
   /** What it asks the owner's approval for (`household.ownerRequests`). */
   ownerRequests?: readonly OwnerRequestKind[];
+  /** The programs it runs (`household.processes`): each as its interpreter and its script's file name (`python3 driver.py`). */
+  processes?: readonly string[];
 }
 
 /**
@@ -93,6 +115,7 @@ export function grantWords(grant: PluginGrant, names: GrantNames = {}): string {
   }
   if (grant === "credential-source" && names.sourceHosts?.length) return `provides secret values for bots' requests to: ${names.sourceHosts.join(", ")}`;
   if (grant === "guest-skills" && names.skills?.length) return `gives bots skills (instructions they read): ${names.skills.join(", ")}`;
+  if (grant === "process" && names.processes?.length) return `runs these programs as you, with your files: ${names.processes.join(", ")}`;
   if (grant === "owner-requests" && names.ownerRequests?.length) return `asks your approval to ${names.ownerRequests.map((kind) => OWNER_REQUEST_WORDS[kind]).join(", or ")}`;
   if (grant === "harness" && names.harnesses?.length) {
     return names.harnesses.map((harness) => `runs bots on ${harness.name} in VMs from image ${harness.image}; their keys go to: ${keyHostsWords(harness.wire, harness.accountConnectors)}${harness.envNames?.length ? `; it sets in them: ${harness.envNames.join(", ")}` : ""}${harness.files?.length ? `; it keeps in them: ${harness.files.join(", ")}` : ""}`).join("; ");
@@ -775,6 +798,44 @@ export interface PluginKv {
   list(prefix: string): { key: string; value: string }[];
 }
 
+/** One run of a plugin's program (`PluginProcess.run`). */
+export interface PluginProcessRun {
+  /**
+   * What the script reads on its standard input, as JSON: `{"input": <stdin>, "household": {"connect": [...]}}`, at most
+   * `PROCESS_STDIN_MAX_BYTES` in all. Secrets in it are the plugin's to mark (`ctx.secrets.mark`).
+   */
+  stdin: unknown;
+  /**
+   * The owner destinations the script connects to, each by its resource (`connector:<kind>/<workspace>/<connection>`):
+   * each must be the plugin's own (a connection of a connector kind it provides), is screened by the class the owner's
+   * save fixed and pinned to one address, given to the script in order as `household.connect[i]`, `{host, port,
+   * address}`: it connects to `address` and checks TLS by `host`. One refused starts nothing: the run throws its words.
+   */
+  destinations?: readonly { resource: string }[];
+  /** Its deadline, the wait for a slot included: 60 s unless given, at most 180 s. */
+  timeoutMs?: number;
+  /** The most it may write to its standard output: 16 MiB unless given, at most 64 MiB. Past it, it is stopped (a refusal). */
+  maxStdout?: number;
+  /** Stops it (`SIGKILL`) when it aborts, as its deadline and its plugin's end do. */
+  signal?: AbortSignal;
+}
+
+/**
+ * Its programs (grant `process`, p5-design.md §3.8): the scripts its manifest declares (`household.processes`), each run
+ * as `python3 -I -X utf8 <run folder>/script.py` in an empty folder of its own, with an environment of `PATH`, `HOME`
+ * and `TMPDIR` only (the run folder), never Household's. No sandbox: a script runs as Household, with its files. A run
+ * waits for a slot (its id's `concurrency`, and 16 host-wide) within its deadline, and is stopped with `SIGKILL` at its
+ * deadline, its signal, an output past its cap, and its plugin's end (the drain's end, a failure, Household stopping).
+ * Refused in `describe` and `activate`: a run belongs to a call, a timer or a route. A non-zero exit is no throw: `code`
+ * says it (the plugin maps it to its words); what it wrote to its standard error is never shown, logged or returned.
+ */
+export interface PluginProcess {
+  run(id: string, options: PluginProcessRun): Promise<{ code: number; stdout: Uint8Array }>;
+}
+
+/** The most a run's standard input may be (its JSON whole). */
+export const PROCESS_STDIN_MAX_BYTES = 16 * 1024 * 1024;
+
 /** One step of a plugin's own schema (B14, owner `<id>`): SQL, or code given its database. Synchronous. */
 export type PluginMigration = string | ((db: PluginSql) => undefined);
 
@@ -834,6 +895,8 @@ export interface PluginContext {
   readonly household: PluginHousehold;
   /** Registry grant `bot-turns`, with an origin Household's registry gives it: bots' scheduled turns (`PluginTurns`). */
   readonly turns?: PluginTurns;
+  /** Grant `process`: the programs its manifest declares (`PluginProcess`). */
+  readonly process?: PluginProcess;
 }
 
 /**
