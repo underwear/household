@@ -5,7 +5,7 @@ import { OPTIONS } from "./options";
 import { parseArgs } from "node:util";
 import { runDaemon, type DashboardLink, type ReloadReport, type StatusReport } from "../app/daemon";
 import { formatVersion, householdVersion } from "../app/version";
-import { DEFAULT_AGENT, keyKind, knownCredentialSources, LEGACY_SIGNIN_WORDS, setupCatalogOf, takenProviders, typedKeyProblem, type HarnessMap } from "../app/agents";
+import { DEFAULT_AGENT, harnessVariableWords, keyKind, knownCredentialSources, LEGACY_SIGNIN_WORDS, setupCatalogOf, takenProviders, typedKeyProblem, type HarnessMap } from "../app/agents";
 import { shownName } from "../core/names";
 import { unavailableWords } from "../app/channels";
 import { ChannelRegistry, configCheck, householdConfig, knownChannelKinds } from "../app/kinds";
@@ -29,6 +29,7 @@ import { findHouse, petDisplay, type Household } from "../core/household";
 import { formatEndpoint } from "../core/network-policy";
 import { ConfigStore } from "../infra/config-store";
 import { callControl } from "../infra/control-socket";
+import { recordedSources } from "../infra/source-house-store";
 import { openInBrowser, runCommand } from "../infra/process";
 import { resolvePaths, type Paths } from "../infra/paths";
 import { api, credentialDatesFor, filesChoice, MORE_USAGE, pausedLines, removalLines, removeChannelLine, runMore } from "./commands";
@@ -181,6 +182,16 @@ async function dashboard(paths: Paths, open: boolean): Promise<void> {
   if (open && !(await openInBrowser(link.url))) say("could not open a browser: open the link yourself");
 }
 
+/**
+ * A new workspace's name refused, offline (no daemon to ask), while the database's records say a workspace of that
+ * name was deleted keeping its credential source accounts; and when they can't be read: start Household first.
+ */
+function refuseOrphanedName(paths: Paths, name: string): void {
+  const recorded = recordedSources(paths.database, name);
+  if ("unknown" in recorded) throw new HouseholdError(`whether a workspace named ${name} left credential source accounts behind can't be told (${recorded.unknown}): start Household first (house start), then create it`);
+  if (recorded.sources.length) throw new HouseholdError(`a workspace named ${name} was deleted keeping its accounts of ${recorded.sources.join(", ")}: prune them first (start Household, then house secret source prune ${name}), or add the workspace back to household.yaml by hand to keep them`);
+}
+
 async function startOnboarding(paths: Paths, config: ConfigStore, registry: ChannelRegistry, withPlugins: () => Promise<BundledRead[]>, agents: HarnessMap): Promise<void> {
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new HouseholdError("house onboard asks questions: run it in a terminal");
   const read = await withPlugins();
@@ -195,7 +206,7 @@ async function startOnboarding(paths: Paths, config: ConfigStore, registry: Chan
   const checks = () => new Map([...channelChecks(), ...registry.checks()]);
   const ref = (household: Household, house: string, index: number) => config.channelRef(household, house, index);
   await onboard({
-    terminal: consoleTerminal(), config, capacity: hostCapacity(),
+    terminal: consoleTerminal(), config, capacity: hostCapacity(), refuseName: (name) => refuseOrphanedName(paths, name),
     async checkBot(token, household, house, kind, chat) {
       // Whose bot it is and the workspace's other channels on it, from the config; then the daemon asks the messenger
       // (the bot, its Threaded Mode) and says its name.
@@ -506,7 +517,9 @@ async function main(argv: string[]): Promise<void> {
   }
   if (command === "secret" && args[0] === "source" && await runSecretSources(paths, args.slice(1))) return;
   if (command === "secret" && args[0] === "add" && args.length === 3 && values.host && values.env) {
-    await config.addSecret(args[1]!, args[2]!, { value: await keyValue(values.value), hosts: listOf(values.host)!, env: values.env, header: values.header, note: values.note });
+    // A variable a harness sets itself, or under a prefix one keeps: refused in the words bots get, naming the harness.
+    const harnesses = await facts();
+    await config.addSecret(args[1]!, args[2]!, { value: await keyValue(values.value), hosts: listOf(values.host)!, env: values.env, header: values.header, note: values.note }, { variableProblem: (env) => harnessVariableWords(harnesses, env) });
     say(`secret '${args[1]}/${args[2]}' added: bots get a placeholder in ${values.env} from their next VM`);
     return notifyDaemon(paths);
   }
@@ -523,7 +536,8 @@ async function main(argv: string[]): Promise<void> {
       if (!value) throw new HouseholdError("nothing to change: no option given and no value on stdin; nothing saved");
     }
     // A host added takes the value again (--value), or the owner's word that the saved one goes there too (--keep-value).
-    await config.updateSecret(args[1]!, args[2]!, { value, hosts: listOf(values.host), env: values.env, header: blank(values.header), note: blank(values.note) }, values["keep-value"] ? { keptFor: "command line" } : {});
+    const harnesses = await facts();
+    await config.updateSecret(args[1]!, args[2]!, { value, hosts: listOf(values.host), env: values.env, header: blank(values.header), note: blank(values.note) }, { ...(values["keep-value"] ? { keptFor: "command line" as const } : {}), variableProblem: (env) => harnessVariableWords(harnesses, env) });
     say(`secret '${args[1]}/${args[2]}' changed`);
     return notifyDaemon(paths);
   }
@@ -542,7 +556,14 @@ async function main(argv: string[]): Promise<void> {
   if (command === "import" && values.abandon && args.length === 0) return abandon(paths, values.yes ?? false);
   if (command === "import" && args.length === 1 && !values.abandon) return restore(paths, args[0]!, values.force ?? false);
   if (command === "create" && args.length === 1) {
-    await config.createHouse(args[0]!);
+    // Through the daemon when it runs (refused there, under the config's lock, while orphans of the name exist); else
+    // offline, checked against its database read as it is (refused when that can't tell: start Household first).
+    if ((await callControl(paths.socket, "/status")) !== undefined) {
+      await api(paths, "POST", "/api/houses", { name: args[0] });
+      say(`workspace '${args[0]}' created`);
+      return;
+    }
+    await config.createHouse(args[0]!, { beforeWrite: () => refuseOrphanedName(paths, args[0]!) });
     say(`workspace '${args[0]}' created`);
     return notifyDaemon(paths);
   }

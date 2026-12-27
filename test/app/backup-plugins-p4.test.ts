@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 
@@ -118,7 +118,7 @@ test("a plugin whose data holds secrets (a GitHub App's private keys): listed ap
     const text = readFileSync(join(dir, BACKUP.manifest), "utf8");
     return { file, lines, text, manifest: parseManifest(text) };
   };
-  const note = "this backup holds the secrets of plugin Key keeper (keys) (a GitHub App's private key, say): keep it as safely as the secrets it already holds";
+  const note = "this backup may hold the secrets of plugin Key keeper (keys) (a GitHub App's private key, say): keep it as safely as the secrets it already holds";
   // Never turned on: no data of it, not marked, nothing said (an older Household reads the list as before).
   const never = await exported(undefined);
   expect(never.manifest.plugins!.find((plugin) => plugin.id === "keys")).toEqual({ id: "keys", version: "1.0.0", source: "bundled", dataVersion: 0 });
@@ -143,17 +143,18 @@ test("a plugin whose data holds secrets (a GitHub App's private keys): listed ap
   const other = blank();
   await importHousehold({ ...other.deps, bundled }, kept.file);
   expect(other.lines).toContain("plugin keys 1.0.0: this Household lacks it: its data is kept, unread, until you add it");
-  expect(other.lines).toContain("this backup holds the secrets of plugin keys (a GitHub App's private key, say): keep it as safely as the secrets it already holds");
+  expect(other.lines).toContain("this backup may hold the secrets of plugin keys (a GitHub App's private key, say): keep it as safely as the secrets it already holds");
   // A local plugin: by what its copy here says.
   const local = await exported(2, { id: "vaultcopy", holdsSecrets: true });
   expect(local.manifest.pluginsHoldingSecrets).toEqual(["keys", "vaultcopy"]);
   expect(() => parseManifestV023(local.text)).not.toThrow();
-  expect(local.lines).toContain("this backup holds the secrets of plugins Key keeper (keys), Vault copy (vaultcopy) (a GitHub App's private key, say): keep it as safely as the secrets it already holds");
+  expect(local.lines).toContain("this backup may hold the secrets of plugins Key keeper (keys), Vault copy (vaultcopy) (a GitHub App's private key, say): keep it as safely as the secrets it already holds");
   // Only plugin ids are listed: anything else refuses the archive, as the rest of the manifest.
   expect(() => parseManifest(JSON.stringify({ ...kept.manifest, pluginsHoldingSecrets: ["Not An Id"] }))).toThrow();
 });
 
-test("the backup of a Household that used the GitHub App (its data there): Household 0.22 and 0.23 still read it, and its import here says it holds the App's keys", async () => {
+test("the backup of a Household that used the GitHub App (an account there, or its table emptied since): Household 0.22 and 0.23 still read it, and export and import say it may hold the App's keys", async () => {
+  for (const rows of [1, 0]) {
   const { paths, deps, lines } = blank();
   await new ConfigStore(paths.configFile, knownChannelKinds, []).createHouse("work");
   new SqliteStore(paths.database).close();
@@ -161,7 +162,7 @@ test("the backup of a Household that used the GitHub App (its data there): House
   const raw = new (await import("bun:sqlite")).Database(paths.database);
   raw.run("INSERT INTO owner_versions (owner, version) VALUES ('github-app', 1)");
   raw.run("CREATE TABLE p_github_app__accounts (workspace TEXT, id TEXT, private_key TEXT)");
-  raw.run("INSERT INTO p_github_app__accounts VALUES ('work', '2000002', '-----BEGIN RSA PRIVATE KEY-----')");
+  if (rows) raw.run("INSERT INTO p_github_app__accounts VALUES ('work', '2000002', '-----BEGIN RSA PRIVATE KEY-----')");
   raw.close();
   const file = join(tempDir(), "backup.tar.gz");
   await exportHousehold({ ...deps, bundled: bundledPlugins() }, file);
@@ -169,9 +170,37 @@ test("the backup of a Household that used the GitHub App (its data there): House
   await unpackFile(file, dir, 1e9);
   const text = readFileSync(join(dir, BACKUP.manifest), "utf8");
   expect(parseManifest(text).pluginsHoldingSecrets).toEqual(["github-app"]);
-  expect(lines).toContain("this backup holds the secrets of plugin GitHub App (github-app) (a GitHub App's private key, say): keep it as safely as the secrets it already holds");
+  expect(lines).toContain("this backup may hold the secrets of plugin GitHub App (github-app) (a GitHub App's private key, say): keep it as safely as the secrets it already holds");
   expect(parseManifestV023(text)).toMatchObject({ format: 5, plugins: expect.arrayContaining([{ id: "github-app", version: "1.0.0", source: "bundled", dataVersion: 1 }]) });
   const target = blank();
   await importHousehold({ ...target.deps, bundled: bundledPlugins() }, file);
-  expect(target.lines).toContain("this backup holds the secrets of plugin GitHub App (github-app) (a GitHub App's private key, say): keep it as safely as the secrets it already holds");
+  expect(target.lines).toContain("this backup may hold the secrets of plugin GitHub App (github-app) (a GitHub App's private key, say): keep it as safely as the secrets it already holds");
+  }
+});
+
+test("an export into a folder that isn't there, or isn't a folder, says so plainly and writes nothing", async () => {
+  const { paths, deps } = blank();
+  await new ConfigStore(paths.configFile, knownChannelKinds, []).createHouse("work");
+  new SqliteStore(paths.database).close();
+  const missing = join(tempDir(), "no-such-folder", "house.tar.gz");
+  await expect(exportHousehold(deps, missing)).rejects.toThrow(`no folder ${join(missing, "..")}: make it first, or give a file in a folder that exists; nothing was written`);
+  const file = join(tempDir(), "a-file");
+  writeFileSync(file, "x");
+  await expect(exportHousehold(deps, join(file, "house.tar.gz"))).rejects.toThrow(`${file} is not a folder`);
+});
+
+test("an export into a folder reached by a link is written there; into a folder it can't write, said so", async () => {
+  const { paths, deps } = blank();
+  await new ConfigStore(paths.configFile, knownChannelKinds, []).createHouse("work");
+  new SqliteStore(paths.database).close();
+  const real = tempDir();
+  const link = join(tempDir(), "link");
+  symlinkSync(real, link);
+  const done = await exportHousehold(deps, join(link, "house.tar.gz"));
+  expect(done.bytes).toBeGreaterThan(0);
+  const locked = tempDir();
+  chmodSync(locked, 0o500);
+  try {
+    await expect(exportHousehold(deps, join(locked, "house.tar.gz"))).rejects.toThrow(`${locked} can't be written to (no permission)`);
+  } finally { chmodSync(locked, 0o700); }
 });

@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { HouseholdError } from "../core/errors";
-import { MANIFEST_MAX_BYTES } from "../core/plugin-manifest";
+import { MANIFEST_MAX_BYTES, SCRIPT_MAX_BYTES } from "../core/plugin-manifest";
 
 /*
  * A local plugin's files (p3-design.md §2.1, §8): copied once from the owner's folder into the state dir (no link
@@ -321,6 +321,24 @@ export function dataFolders(root: string): string[] {
   });
 }
 
+/**
+ * The scripts of the plugin's programs its package.json declares (`household.processes[].script`, relative,
+ * `/`-separated, without `./`), read leniently: the only `.py` files a plugin may hold (p5-design.md §3.8). Data run by
+ * Household for it, never transpiled or imported. The manifest's own check refuses a wrong entry.
+ */
+export function declaredScripts(root: string): string[] {
+  let raw: unknown;
+  try { raw = JSON.parse(readPluginManifest(root)); } catch { return []; }
+  const processes = (raw as { household?: { processes?: unknown } } | null)?.household?.processes;
+  if (!Array.isArray(processes)) return [];
+  return processes.flatMap((each) => {
+    const path = each && typeof each === "object" ? (each as { script?: unknown }).script : undefined;
+    if (typeof path !== "string" || !path.startsWith("./")) return [];
+    const parts = path.slice(2).split("/");
+    return parts.every((part) => part && part !== "." && part !== "..") ? [parts.join("/")] : [];
+  });
+}
+
 /** Whether `rel` (a path inside the plugin's folder) is in one of the `data` folders. */
 const inData = (rel: string, data: readonly string[]) => data.some((folder) => rel === folder || rel.startsWith(`${folder}/`));
 
@@ -335,6 +353,7 @@ function specifierProblem(root: string, file: string, specifier: string, files: 
   if (!specifier.startsWith("./") && !specifier.startsWith("../")) return `${shown}: a package import is not allowed (Bun would fetch it from the internet); a plugin imports only its own files`;
   if (/[?#\\]/.test(specifier)) return `${shown}: a query, a fragment or a backslash is not allowed in an import`;
   const ext = extname(specifier);
+  if (ext.toLowerCase() === ".py") return `${shown}: a script (.py) is run by Household for the plugin (ctx.process), never imported`;
   if (!SOURCE.has(ext) && !DATA.has(ext)) return `${shown}: a relative import names its file with its extension (./store.ts), never a folder`;
   const target = resolve(dirname(join(root, file)), specifier);
   if (target !== root && !target.startsWith(root + sep)) return `${shown}: it reaches outside the plugin's folder`;
@@ -354,7 +373,10 @@ export function scanPluginFolder(root: string, transpiler: (loader: "ts" | "tsx"
   const problems: ScanProblem[] = [];
   const entries = walk(root, problems);
   const data = dataFolders(root);
+  const scripts = declaredScripts(root);
   const files = new Set(entries.filter((each) => each.kind === "file").map((each) => each.rel));
+  // A script it declares must be there (the run reads it), however its folder is laid out.
+  for (const script of scripts) if (!files.has(script)) problems.push({ file: script, what: "a script its manifest declares (household.processes) is not in the plugin's folder" });
   // First what needs no transpiling: names, the source text's own refusals, every file's imports.
   const sources: { rel: string; code: string; reader: PluginTranspiler; imports: { path: string; kind: string }[] }[] = [];
   for (const entry of entries) {
@@ -364,6 +386,12 @@ export function scanPluginFolder(root: string, transpiler: (loader: "ts" | "tsx"
     const refused = REFUSED_EXTENSIONS.get(ext) ?? REFUSED_NAMES.get(name.toLowerCase());
     if (refused) { problems.push({ file: entry.rel, what: `${refused} is not allowed in a plugin` }); continue; }
     if (name.toLowerCase() === "package.json" && entry.rel !== "package.json") { problems.push({ file: entry.rel, what: "a package.json inside the plugin's folder is not allowed: it would change how its files load" }); continue; }
+    // A Python file only as a script it declares, run by Household for it (ctx.process), within its size.
+    if (ext === ".py") {
+      if (!scripts.includes(entry.rel)) problems.push({ file: entry.rel, what: "a .py file is in a plugin only as the script of a program its manifest declares (household.processes)" });
+      else if (entry.size > SCRIPT_MAX_BYTES) problems.push({ file: entry.rel, what: `${entry.size} bytes: a script is at most ${SCRIPT_MAX_BYTES / 1024} KiB` });
+      continue;
+    }
     if (inData(entry.rel, data)) {
       if (SOURCE.has(ext)) problems.push({ file: entry.rel, what: "a source file in one of its skills' folders: a skill holds data for bots only, never code" });
       continue;

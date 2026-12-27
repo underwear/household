@@ -70,6 +70,12 @@ export interface BundledPlugin {
    */
   guestRoot?: () => string;
   /**
+   * Its programs' scripts (`household.processes`), by program id: each a literal text import
+   * (`() => import("../plugins/<id>/driver.py", { with: { type: "text" } })`), so a release's binary carries it and it is
+   * never transpiled (D-69). Read once as it is turned on.
+   */
+  scripts?: Readonly<Record<string, () => Promise<unknown>>>;
+  /**
    * The release it first shipped in, when its id was free for local plugins before (Claude Code's: 0.25.0): while a local
    * plugin of its id from an older Household is still installed, it can't start (app/plugin-inherited.ts).
    */

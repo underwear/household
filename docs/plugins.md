@@ -240,6 +240,34 @@ Only Household's built-in plugins may ask for this, and a local plugin that repl
 (and then only for what that built-in plugin asks for). Any other local plugin that asks for it is refused: "Household
 doesn't open this to other plugins yet".
 
+### A plugin that runs programs on this computer
+
+A plugin may run small programs of its own on this computer ("runs these programs as you, with your files: python3
+driver.py"): Python scripts it ships, which Household runs for it with this computer's `python3`. This is no sandbox: a
+script runs as you, as Household does, and can read and write your files like any program you run. You rely on the
+plugin for what its scripts do. What Household guards is around them:
+
+- Only the scripts the plugin lists, at most four, each at most 512 KiB; a plugin may hold no other Python file and
+  import none. They are part of what `house plugin add` checks, so a new version shows them changed.
+- Each run starts in an empty folder of its own, removed afterwards, with none of Household's environment: no secrets,
+  no settings, no proxy or certificate variables.
+- Household confines no script's network. What it does: a run names the servers it needs among those you typed into
+  that plugin's own settings (a mail server, say), and Household checks each as it checks inboxes (reached as it was
+  when you saved it, never Household's own ports, this computer's other addresses or bots' VMs), then hands the script
+  the one address to connect to. The plugin is trusted to connect only there and to check the server's certificate by
+  its name. A run naming another plugin's account or an inbox is refused before anything starts.
+- Runs are bounded: a minute unless the plugin says (three at most), a few at once for each program and 16 on this
+  computer. A plugin that stops working has its scripts stopped at once. Turning it off, or Household stopping, lets
+  what it is doing finish for a short while (up to half a minute for a change you approved), then stops its scripts.
+  What a script writes as
+  errors is never shown or logged: only its size is counted, next to how many runs went and were stopped, in the
+  plugin's entry in the admin and in `house plugin ls`.
+- Without `python3` on this computer the plugin works on, marked as not working fully, and says why.
+
+For now only Household's built-in plugins may run programs. A local plugin that asks for it is refused, one added with
+`--override` in place of a built-in one too: "Household doesn't open this to other plugins yet". Replacing a built-in
+plugin never grants anything by itself.
+
 ### A plugin that connects accounts
 
 A plugin may bring a kind of [connector](../connectors/): it says which kinds, and you see them before you add it,

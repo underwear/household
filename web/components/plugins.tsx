@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, ApiError, type ConnectorPendingView, type PluginSettingsView, type PluginView } from "../api";
+import { api, ApiError, type ConnectorPendingView, type WorkspaceAccountsView, type PluginSettingsView, type PluginView } from "../api";
 import { checkSettings, issueWords, settingFromText, type SettingField } from "../../src/core/plugin-settings";
-import { outboundWords } from "../../src/core/plugin";
+import { outboundWords, processWords } from "../../src/core/plugin";
+import { accountsLine, outcomeLines } from "../../src/core/secret-sources";
 import { useDialog } from "./dialog";
 import { Fold, SelectField, Switch, TextField } from "./fields";
 import { Section } from "./layout";
@@ -205,6 +206,7 @@ export function PluginRow({ plugin, onToggle, onFinish, notify }: { plugin: Plug
       {plugin.grants.length > 0 && <p className="muted">It may: {plugin.grants.map((grant) => grant.words).join("; ")}.</p>}
       {plugin.ports.length > 0 && <p className="muted">Listens on port{plugin.ports.length === 1 ? "" : "s"} {plugin.ports.join(", ")}.</p>}
       {plugin.outbound && <p className="muted">Connects outward {outboundWords(plugin.outbound)}.</p>}
+      {plugin.processes && <p className="muted">Runs programs {processWords(plugin.processes)}.</p>}
       {plugin.unstable && <p className="muted">A messenger made for this minor version of Household only: its channels may offer bots tools, a part of the contract not frozen yet.</p>}
       {plugin.hasSettings && notify && <PluginSettings plugin={plugin} notify={notify} />}
       {plugin.provides.some((name) => name.startsWith("connector ")) && <PluginConnectorForgets plugin={plugin} />}
@@ -292,8 +294,51 @@ export function PluginsSection({ notify }: { notify: (text: string, warning?: bo
         {plugins?.map((plugin) => <PluginRow key={plugin.id} plugin={plugin} onToggle={(on) => toggle(plugin, on)} onFinish={() => finish(plugin)} notify={notify} />)}
       </ul>
       {unknownLocal && <p className="error">Local plugins are unknown now: {unknownLocal}</p>}
+      <SourceOrphans notify={notify} confirm={dialog.open} />
       <p className="muted">To add a local plugin, run <code>house plugin add &lt;folder&gt;</code> on this computer: its folder is copied once and shown before you confirm.</p>
       {dialog.element}
     </Section>
+  );
+}
+
+/**
+ * The accounts of credential sources (a GitHub App's) in workspace names that are not in household.yaml (deleted
+ * keeping them, or removed by hand): Household never deletes them on a config read, so they are listed here, each
+ * name's to delete on the owner's word, exactly those listed. A workspace of that name can't be created meanwhile.
+ */
+export function SourceOrphans({ notify, confirm }: { notify: (text: string, warning?: boolean) => void; confirm: ReturnType<typeof useDialog>["open"] }) {
+  const [orphans, setOrphans] = useState<WorkspaceAccountsView[]>([]);
+  const [failed, setFailed] = useState<string>();
+  const load = useCallback(() => api.sourceOrphans().then((list) => { setOrphans(list); setFailed(undefined); }, (error: Error) => setFailed(error.message)), []);
+  useEffect(() => void load(), [load]);
+  // Unavailable is said, never shown as none (a name with orphans can't be created meanwhile).
+  if (failed) return <p className="hint danger" role="alert">Orphaned credential source accounts can't be listed now: {failed}</p>;
+  if (!orphans.length) return null;
+  const prune = (orphan: WorkspaceAccountsView) => confirm({
+    title: `Delete the accounts of workspace ${orphan.house}?`,
+    body: `Workspace ${orphan.house} is not in household.yaml. What its plugins keep for these accounts (a private key, say) is deleted at once: ${accountsLine(orphan)}.${orphan.unknown.length ? " Those that can't be listed now are left." : ""}`,
+    confirmLabel: "Delete",
+    danger: true,
+    onConfirm: async () => {
+      const outcome = await api.pruneSourceOrphans(orphan);
+      // What is left, a record with no accounts too (it still keeps the name from being created): said.
+      const left = Boolean(outcome.left && (outcome.left.sources.length || outcome.left.unknown.length));
+      notify(`${outcomeLines(outcome).join("; ")}.`, left);
+      await load();
+    },
+  });
+  return (
+    <div className="stack gap-2">
+      <p className="hint danger">Accounts of workspaces that are not in household.yaml (deleted keeping them, or removed by hand):</p>
+      <ul className="stack gap-2">
+        {orphans.map((orphan) => (
+          <li key={orphan.house}>
+            <span className="strong">{orphan.house}</span>{" "}
+            <span className="muted">{accountsLine(orphan)}</span>{" "}
+            <button type="button" className="text-btn plain text-link danger" onClick={() => prune(orphan)}>Delete</button>
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
