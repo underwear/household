@@ -4672,6 +4672,31 @@ test("`/backup/save`: only for the export holding the lock in daemon mode; a hom
 });
 
 
+test("a daemon-mode export whose heartbeat is hours old (its process stopped, then going on): the daemon still copies for it, and no other backup or restore takes its lock meanwhile", async () => {
+  const { paths, config, runtime, deps } = setup();
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  const home = join(homesRoot(paths), "household.work.sibling.home");
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, "memory.md"), "Oleg loves elephants");
+  runtime.homesDir = homesRoot(paths);
+  const daemon = await startDaemon({ ...deps, backup: { runtime, mounts: () => runtime.mountedShares() } });
+  try {
+    const { lock } = BackupLock.acquire(paths.stateDir, "export", "daemon");
+    // Its heartbeat as a process stopped for hours left it.
+    const file = join(paths.stateDir, "backup.lock");
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), heartbeat: Date.now() - 10 * 60 * 60_000 }));
+    for (const kind of ["import", "export"] as const) expect(() => BackupLock.acquire(paths.stateDir, kind, "pending", { settleMs: 0 })).toThrow("a backup is running");
+    const into = join(tempDir(), "home.tar");
+    await saveThroughDaemon(paths.socket, { nonce: lock.nonce, target: { kind: "home", house: "work", name: "sibling" } }, into, new AbortController().signal);
+    expect((await runCommand(["tar", "-tf", into])).stdout).toContain("memory.md");
+    expect(() => lock.update({})).not.toThrow(); // still its own at its check before publishing
+    lock.release();
+  } finally {
+    await daemon.stop();
+  }
+});
+
 test("a hold that lands mid-reload (a relaunch of the held bot) lapses that bot alone: the reload completes, the queue goes on, the reload after the hold relaunches it", async () => {
   const helper = "household.work.chair";
   const bot = await busyBot(undefined, (runtime, paths) => {

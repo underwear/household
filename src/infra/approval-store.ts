@@ -355,7 +355,10 @@ export function basisPreview(record: Pick<ApprovalRecord, "basis">): ApprovalPre
   } catch { return undefined; }
 }
 
-/** The lineage file: in the state dir, never in a backup (which carries only the database's snapshot). */
+/**
+ * The lineage file: in the state dir, never in an export (which carries only the database's snapshot); a pre-restore
+ * backup keeps it, as it is, for that restore's abandon to put back (app/migrate-restore.ts).
+ */
 export const approvalRunFile = (stateDir: string) => join(stateDir, "approvals.run");
 
 const RUN_ID = /^run-[0-9a-f-]{36}$/;

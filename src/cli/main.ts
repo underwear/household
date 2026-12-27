@@ -46,6 +46,7 @@ import { hostCapacity } from "../infra/host";
 import { MICROSANDBOX_VERSION } from "../infra/microsandbox-runtime";
 import { CAPABILITY_USAGE, FEATURES_USAGE, SCOUT_USAGE, runScouts } from "./scouts";
 import { MIGRATE_USAGE, runMigrate } from "./migrate";
+import { restoreMarkerProblem } from "../app/migrate-restore";
 import { holdInstanceLock } from "../infra/instance-lock";
 import { VOLUME_USAGE, runVolumes } from "./volumes";
 import { ENDPOINT_USAGE, runEndpoints } from "./endpoints";
@@ -387,6 +388,9 @@ async function status(paths: Paths): Promise<void> {
   const report = await callControl<StatusReport>(paths.socket, "/status");
   if (!report) {
     say("daemon: down");
+    // A migration restore not finished: said here too, since nothing starts until it is.
+    const marked = restoreMarkerProblem(paths.stateDir);
+    if (marked) say(`restore: ${marked}`);
     return;
   }
   say(`daemon: ${report.state}`);

@@ -1631,6 +1631,17 @@ in the repository. Calling details of a tool belong in its MCP description.
   migrating, the daemon copies the config and database aside; a migration is never undone. To go back, stop the
   daemon and run `house migrate restore <backup>` (`house migrate backups` lists them). A store newer than the code
   is refused.
+- **Paired snapshots** (pairs-design-v3): every copy of the config and the database together (export, migration
+  backups) is taken by `snapshotPair` (`infra/pair-snapshot.ts`): the config's write count, its bytes, `VACUUM INTO`,
+  its bytes, the count, in that order, retried while they differ, with no lock held. The count
+  (`infra/config-count.ts`) is one strict, monotonic counter bumped before every config write, import and restore
+  included; only a missing count file is 0. Archives carry the pair's digests in `manifest.pair` (checked by import
+  before any change); migration folders carry `pair.json`, written last, the folder renamed from `.<name>.partial`.
+  `house migrate restore` (`app/migrate-restore.ts`) backs up what it replaces (`pre-restore-*`), writes
+  `migrate-restore.json` in the state dir, installs the backup's verified pair file by file, and removes the marker
+  last; a rerun installs the same pair, `--abandon` rewrites the marker to name the pre-restore pair and installs that.
+  While the marker is there, start, export, import, `migrate apply` and inspection, and `house parked` refuse
+  (`refuseOnRestoreMarker`), and status and doctor say so before reading either store.
 - **Version**: one, `version` in `package.json`. A release is a `vX.Y.Z` tag matching it
   (`.github/workflows/release.yml`).
 - **A release whose images job refuses an existing tag.** Rerunning a release (failed jobs or all of them), or
