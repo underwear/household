@@ -3,6 +3,7 @@ import net from "node:net";
 import type { Caller, SubjectRule } from "../../src/core/egress";
 import { parseAllowEntry, type Reach } from "../../src/core/network-policy";
 import { startProxy, type ConnectLogEntry } from "../../src/infra/proxy-server";
+import { utilitySubject } from "../../src/app/credential-sources";
 import { waitFor } from "../helpers";
 
 const work = { kind: "house", name: "work" } as const;
@@ -22,6 +23,8 @@ const dns: Record<string, string[]> = { "rebind.example.net": ["127.0.0.1"], "la
 const resolved: string[] = [];
 /** Which pet of work calls. */
 let pet = "sibling";
+/** Under which house it calls (a sign-in VM's: `household-auth`). */
+let callerHouse = "work";
 /** Where each tunnel was told to go once settled (`identified`). */
 const opened: { pet: string; target: string; reach: Reach }[] = [];
 /** Whether the host revokes each tunnel it is told of (as for a pet whose token went meanwhile). */
@@ -54,7 +57,7 @@ beforeAll(async () => {
     // The gateway's seam (in production the pet's token): here every caller is pet sibling of work, unless not `known`.
     identify: (caller) => {
       asked.push(caller);
-      return known ? { house: "work", pet } : undefined;
+      return known ? { house: callerHouse, pet } : undefined;
     },
     identified: (socket, who, target, reach) => {
       opened.push({ pet: who.pet, target: `${target.host}:${target.port}`, reach });
@@ -447,4 +450,30 @@ test("a grant pinned to a local network address reaches it, also under a wildcar
     }
     expect(opened).toEqual([]);
   } finally { revoked = false; }
+});
+
+test("a sign-in VM's declared hosts reach public addresses only: a name that resolves to a local address is refused, as an exact entry the owner wrote would not be", async () => {
+  const hosts = [{ host: "rebind.example.net", port: echoPort }, { host: "lan.example.net", port: 443 }];
+  callerHouse = "household-auth";
+  pet = "u-1";
+  try {
+    rules = [utilitySubject("u-1", hosts)];
+    logs.length = 0;
+    resolved.length = 0;
+    opened.length = 0;
+    for (const { host, port } of hosts) {
+      const response = await connect(`${host}:${port}`);
+      expect(response).toStartWith("HTTP/1.1 403 Forbidden\r\n");
+      expect(response).toEndWith(`\r\n\r\n${NOT_ALLOWED}`);
+    }
+    expect(resolved).toEqual(["rebind.example.net", "lan.example.net"]);
+    expect(logs).toMatchObject([
+      { verdict: "DENY", target: `rebind.example.net:${echoPort}`, reason: expect.stringContaining("resolves to 127.0.0.1, which is not on the public internet") },
+      { verdict: "DENY", target: "lan.example.net:443", reason: expect.stringContaining("resolves to 192.168.1.10") },
+    ]);
+    expect(opened).toEqual([]);
+  } finally {
+    callerHouse = "work";
+    pet = "sibling";
+  }
 });

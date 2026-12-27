@@ -89,6 +89,8 @@ export interface GrantNames {
   outbound?: readonly string[];
   connectors?: readonly string[];
   sourceHosts?: readonly string[];
+  /** Its sources' sign-in VMs (`provides.credentialSources[].utility`): the image each boots, the hosts each reaches. */
+  utilities?: readonly { image: string; hosts: readonly string[] }[];
   /** Where its connect flows send the owner's browser, and the pages a pasted address may come from (`household.connect`). */
   browserHosts?: readonly string[];
   pasteRedirects?: readonly string[];
@@ -118,7 +120,10 @@ export function grantWords(grant: PluginGrant, names: GrantNames = {}): string {
     const pasted = names.pasteRedirects?.length ? `; takes a pasted address from: ${names.pasteRedirects.join(", ")}` : "";
     return `connects accounts bots can use (${names.connectors.join(", ")})${browser}${pasted}`;
   }
-  if (grant === "credential-source" && names.sourceHosts?.length) return `provides secret values for bots' requests to: ${names.sourceHosts.join(", ")}`;
+  if (grant === "credential-source" && names.sourceHosts?.length) {
+    const vms = (names.utilities ?? []).map((each) => `; boots sign-in VMs of ${each.image} that reach: ${each.hosts.join(", ")}`).join("");
+    return `provides secret values for bots' requests to: ${names.sourceHosts.join(", ")}${vms}`;
+  }
   if (grant === "guest-skills" && names.skills?.length) return `gives bots skills (instructions they read): ${names.skills.join(", ")}`;
   if (grant === "inbox-source" && names.inboxSources?.length) return `reads sources for inboxes (${names.inboxSources.join(", ")})`;
   if (grant === "process" && names.processes?.length) return `runs these programs as you, with your files: ${names.processes.join(", ")}`;
@@ -676,8 +681,10 @@ export interface DescribedCredentialSource {
   label: string;
   /**
    * What its values fill: a workspace's secrets (`"secret"`), or the keys bots run on (`"key"`: a sign-in's tokens).
-   * Only Household's own sources fill keys so far (p6-design.md §4.2): a plugin's that says `"key"` is refused until the
-   * sign-ins become plugins.
+   * Only Household's own sources fill keys so far (p6-design.md §4.2): a plugin's that says `"key"` is refused unless its
+   * manifest declares its sign-in VMs (`provides.credentialSources[].utility`), which only a bundled manifest may; such
+   * a source connects no workspace accounts (`connect` is empty), and is told nothing to keep until the sign-ins become
+   * plugins (P6.8).
    */
   target: "secret" | "key";
   /** How an account of it is connected in a workspace (§3.3): at most four flows, none if its accounts come otherwise. */
@@ -732,8 +739,7 @@ export interface SourceOut {
    * in force (the gateway's rules and files are this reload's, its publications are written at once from then on, and
    * the generation before is replaced); `false` when that reload failed or a later `keep` replaced this one before it
    * committed. It says nothing of the rest of the reload: what follows the commit (placing bots, starting their VMs) may
-   * still be running, or fail, after it resolves `true`. (P6.3's utility VMs, refused while their reload runs, need a
-   * signal of their own for that, not this one.)
+   * still be running, or fail, after it resolves `true`: `reloaded` says when that is over.
    *
    * **The first-look rule** (p6-design.md §4.6): `keep` runs inside a reload, so its first look publishes what the
    * source has and never starts a renewal there (a sign-in VM, a refresh that rotates a token). No renewal of this
@@ -743,6 +749,14 @@ export interface SourceOut {
    * written once it has passed.
    */
   readonly committed: Promise<boolean>;
+  /**
+   * The end of the reload that called `keep`: `true` once it committed (`committed` resolved `true`) **and** everything
+   * of it has finished (bots placed, their VMs started, or its failure after the commit); `false` whenever `committed`
+   * is. A sign-in VM (`ctx.agents.utility`) is refused while the reload it is asked from still runs (its network needs
+   * a reload of its own, which would wait behind this one), so a renewal that boots one waits for this, not for
+   * `committed`. It never resolves `true` before `committed` does.
+   */
+  readonly reloaded: Promise<boolean>;
 }
 
 /**
@@ -1122,6 +1136,35 @@ export interface PluginContext {
   readonly turns?: PluginTurns;
   /** Grant `process`: the programs its manifest declares (`PluginProcess`). */
   readonly process?: PluginProcess;
+  /**
+   * Grant `credential-source`, for a source whose manifest declares its sign-in VMs (`provides.credentialSources[].utility`,
+   * Household's own plugins only): core's utility VMs (`PluginAgents`).
+   */
+  readonly agents?: PluginAgents;
+}
+
+/** How far a sign-in VM's start has got: waiting for one of its source's two, its image (the first downloads it), its boot. */
+export type UtilityPhase = "queued" | "image" | "booting";
+
+/**
+ * Core's sign-in VMs for a plugin's key source (p6-design.md §4.4): each boots the image its manifest names (a harness's,
+ * from the release's lock), reaches its manifest's `utility.hosts` and nothing else (tunnelled, never intercepted), is
+ * told its manifest's `utility.env` (core's own variables after it), and has no home, no mount, no relay token, no tools.
+ * At most two of a source run at once (a third waits, `queued`); each lives 20 minutes from its boot for a sign-in, 5 for
+ * a renewal. A call from inside a reload is refused at once ("a sign-in VM can't start inside a reload; schedule it
+ * after"): a renewal waits for `SourceOut.reloaded`. Refused once its run has ended; one still booting then is closed
+ * and never handed over. Its VMs are closed at the end of its run.
+ */
+export interface PluginAgents {
+  utility(source: string, purpose: "signin" | "renew", progress?: (phase: UtilityPhase) => void): Promise<PluginUtilityVm>;
+}
+
+/** A sign-in VM handed to a plugin (`PluginAgents.utility`). What its commands print goes to the plugin alone: Household never logs it. */
+export interface PluginUtilityVm {
+  /** Runs `command` (each part text), `stdin` given to it; one past `timeoutMs` (at most 5 minutes) or once the VM is closed resolves `ok: false`. */
+  exec(command: string[], stdin?: string, timeoutMs?: number): Promise<{ ok: boolean; output: string }>;
+  /** Removes it; never waits for anything else of Household's. */
+  close(): Promise<void>;
 }
 
 /**
