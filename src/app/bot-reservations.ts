@@ -9,6 +9,7 @@ import { botAssignments, CORE_KNOWN, type KnownBots } from "./kinds";
  * another workspace or channel is named as it is).
  */
 export interface LongReader {
+  // plugin-ids: a kind of reader of a messenger bot (core's inbox checks), not the plugin `inbox`
   kind: "channel" | "inbox";
   words: () => string;
 }

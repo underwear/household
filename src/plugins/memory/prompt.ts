@@ -1,6 +1,6 @@
 /**
  * What every bot and sideworker whose workspace has memory on is told of it, in their instructions (a section of its
- * own, after Household's Inbox section).
+ * own, after Household's standing instructions).
  */
 export const MEMORY_PROMPT = {
   title: "Memory",

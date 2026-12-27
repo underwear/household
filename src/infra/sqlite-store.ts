@@ -1,4 +1,3 @@
-import { InboxEventStore } from "./inbox-event-store";
 import { SqliteAgentRecords, type AgentRecordStore } from "./agent-record-store";
 import { SqliteApprovalStore, type ApprovalStore } from "./approval-store";
 import { IncarnationStore } from "./incarnation-store";
@@ -19,6 +18,7 @@ import { forgetLegacyBotRows, hasLegacyBotRows, legacyBotNames, type LegacyBotRo
 import { connectorHostMigrations, SqliteConnectorBindingStore } from "./connector-binding-store";
 import { SqliteSourceHouseStore, sourceHostMigrations } from "./source-house-store";
 import { inboxHostMigrations, inboxHostReadable } from "./inbox-host-store";
+import { archivedInbox, forgetInboxAudience, hasInboxAudience, inboxAudienceNames, journalInboxes, renameInboxEvents, suppressInboxEvents } from "./inbox-journal-rows";
 import { SqlitePluginStorage } from "./plugin-sql";
 import { MessageStatusListeners } from "./message-status";
 import { TurnTargetStore } from "./turn-targets";
@@ -79,7 +79,7 @@ export const BOT_TABLES: Readonly<Record<string, string>> = {
   pet_memory: "its memory: plugin Memory's, deleted by its bots' data hook (src/plugins/memory) after `forgetBot`, its search index following; left pending for it while it is off",
   pet_memory_history: "its memory's history: deleted with it, by the same hook",
   chat_journal: "its journal, what its history tools read: deleted",
-  inbox_event_pets: "the inbox events it was an audience of: no longer its (the events stay the workspace's)",
+  inbox_event_pets: "the inbox events it was an audience of: plugin Inboxes' journal (src/plugins/inbox), adopted in place, rows an older Household reads by name: counted among its records (by their events' workspace) and deleted by `forgetBot` at once, the plugin on or off (the events stay the workspace's)",
   turn_events_kept: "what agents did with scheduled turns while no plugin listened for their origin (by message): its messages' deleted",
   turn_targets: "which bot plugins' scheduled turns are for (owner plugin-host, written by core alone): deleted, so a bot made again under its name never matches an old target; the start sweeps those of incarnations no longer live",
 };
@@ -394,7 +394,6 @@ export const householdRegistry = () => new MigrationRegistry([coreMigrations(), 
 /** SQLite in the state dir (`:memory:` in tests). Only the daemon opens it: the control socket keeps it single. */
 export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, InboxIncarnationStore, InboxRenaming, ChatRecords, ChatIds, SessionStore, BotRecords {
   private readonly db: Database;
-  readonly inboxEvents: InboxEventStore;
   readonly whatsapp: WhatsAppStore;
   readonly incarnations: IncarnationStore;
   /** Which bot plugins' scheduled turns are for (owner `plugin-host`): issued, forgotten and swept by core alone. */
@@ -448,7 +447,6 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     }
     this.commits = new AfterCommit(this.db);
     this.turns = new ScheduledTurns(this.db, this.commits, this.statuses);
-    this.inboxEvents = new InboxEventStore(this.db);
     this.whatsapp = new WhatsAppStore(this.db);
     this.incarnations = new IncarnationStore(this.db);
     this.turnTargets = new TurnTargetStore(this.db);
@@ -591,7 +589,9 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
       // Household reads them by name, and nothing of them is left pending for a later purge (P5.4 review, H1, H2).
       forgetLegacyBotRows(this.db, this.legacyBotRows, house, pet);
       this.db.run("DELETE FROM chat_journal WHERE house = ? AND pet = ?", [house, pet]);
-      this.db.run("DELETE FROM inbox_event_pets WHERE pet = ? AND event IN (SELECT id FROM inbox_events WHERE house = ?)", [pet, house]);
+      // The inbox events it was an audience of (plugin Inboxes' journal, adopted in place): at once too, on or off, as
+      // the scheduled tasks' rows are, for the same reason (infra/inbox-journal-rows.ts says why, P5.6).
+      forgetInboxAudience(this.db, house, pet);
     });
   }
 
@@ -601,13 +601,16 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
    */
   botsWithRecords(house: string): string[] {
     const names = this.db.query<{ pet: string }, string[]>(`SELECT pet FROM messages WHERE house = ? AND status IN ('received', 'dispatching', 'delivered') UNION SELECT pet FROM chat_journal WHERE house = ?`).all(house, house).map((row) => row.pet);
-    return [...new Set([...names, ...legacyBotNames(this.db, this.legacyBotRows, house)])];
+    // A bot's place in its workspace's inbox history counts too (plugin Inboxes' journal, deleted by `forgetBot`): one with
+    // nothing else left is still found (P5.6 review H4).
+    return [...new Set([...names, ...legacyBotNames(this.db, this.legacyBotRows, house), ...inboxAudienceNames(this.db, house)])];
   }
 
   hasBotRecords(house: string, pet: string): boolean {
     const any = (sql: string, ...args: string[]) => this.db.query<{ one: number }, string[]>(`SELECT 1 AS one FROM ${sql} LIMIT 1`).get(...args) !== null;
     return any("messages WHERE house = ? AND pet = ? AND status IN ('received', 'dispatching', 'delivered')", house, pet)
-      || any("chat_journal WHERE house = ? AND pet = ?", house, pet) || hasLegacyBotRows(this.db, this.legacyBotRows, house, pet);
+      || any("chat_journal WHERE house = ? AND pet = ?", house, pet) || hasLegacyBotRows(this.db, this.legacyBotRows, house, pet)
+      || hasInboxAudience(this.db, house, pet);
   }
 
   remember(house: string, { refs, journals, ...record }: NewChatRecord): ChatRecord {
@@ -868,7 +871,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
         if (this.inboxGeneration(house, to) === undefined) this.db.run("UPDATE inbox_incarnations SET inbox = ? WHERE house = ? AND inbox = ?", [to, house, from]);
         else this.db.run("DELETE FROM inbox_incarnations WHERE house = ? AND inbox = ?", [house, from]);
       }
-      this.db.run("UPDATE inbox_events SET inbox = ? WHERE house = ? AND inbox = ?", [to, house, from]);
+      renameInboxEvents(this.db, house, from, to);
       for (const table of ["messages", "chat_refs", "chat_messages"]) {
         this.db.run(`UPDATE ${table} SET ref = ? || substr(ref, ?) WHERE house = ? AND substr(ref, 1, ?) = ?`, [prefix(to), prefix(from).length + 1, house, prefix(from).length, prefix(from)]);
       }
@@ -888,22 +891,7 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     const counts: SuppressedRows = { events: 0, records: 0, messages: 0 };
     // Refs of this inbox: `house-inbox:<inbox>:` up to (not including) `house-inbox:<inbox>;`, the index's own range.
     const [low, high] = [`house-inbox:${inbox}:`, `house-inbox:${inbox};`];
-    type Event = StoredEventRow & { id: number };
-    for (let after = 0; ;) {
-      const rows = this.db.query<Event, [string, string, number, number]>("SELECT id, inbox_title, title, text, metadata, url FROM inbox_events WHERE house = ? AND inbox = ? AND id > ? ORDER BY id LIMIT ?").all(house, inbox, after, page);
-      if (rows.length === 0) break;
-      for (const row of rows) {
-        const next = suppress.event(row);
-        // The search entry of this row only: the old one out, the new one in (no trigger does it on an update). An
-        // external-content FTS entry is removed by the text it was indexed with: the row's current one, read above, so
-        // the index must always follow the row in the same step (anything that changes indexed text updates it too).
-        this.db.run("INSERT INTO inbox_event_search (inbox_event_search, rowid, title, text, metadata) VALUES ('delete', ?, ?, ?, ?)", [row.id, row.title, row.text, row.metadata]);
-        this.db.run("UPDATE inbox_events SET inbox_title = ?, title = ?, text = ?, metadata = ?, url = ? WHERE id = ?", [next.inbox_title, next.title, next.text, next.metadata, next.url, row.id]);
-        this.db.run("INSERT INTO inbox_event_search (rowid, title, text, metadata) VALUES (?, ?, ?, ?)", [row.id, next.title, next.text, next.metadata]);
-        counts.events++;
-      }
-      after = rows.at(-1)!.id;
-    }
+    counts.events = suppressInboxEvents(this.db, house, inbox, (row) => suppress.event(row), page);
     // Its posts' records, a page of refs at a time (by the refs' own index, from the last ref read; a post has one ref of
     // its inbox's). The chat search follows by its own trigger (on an update of the text).
     for (let after = low; ;) {
@@ -935,13 +923,13 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   }
 
   inboxArchive(house: string, inbox: string): { kind: string; title: string } | undefined {
-    return this.db.query<{ kind: string; title: string }, [string, string]>("SELECT source AS kind, inbox_title AS title FROM inbox_events WHERE house = ? AND inbox = ? ORDER BY id DESC LIMIT 1").get(house, inbox) ?? undefined;
+    return archivedInbox(this.db, house, inbox);
   }
 
   inboxesKept(): { house: string; inbox: string }[] {
     const pairs = new Map<string, { house: string; inbox: string }>();
     const add = (house: string, inbox: string) => pairs.set(JSON.stringify([house, inbox]), { house, inbox });
-    for (const { house, inbox } of this.db.query<{ house: string; inbox: string }, []>("SELECT DISTINCT house, inbox FROM inbox_events").all()) add(house, inbox);
+    for (const { house, inbox } of journalInboxes(this.db)) add(house, inbox);
     // Each inbox once, as SQL tells them apart (`house-inbox:<inbox>:…`): never every ref read into memory.
     for (const table of ["chat_refs", "messages"]) {
       const inboxes = this.db.query<{ house: string; inbox: string }, []>(`SELECT DISTINCT house, substr(rest, 1, instr(rest, ':') - 1) AS inbox

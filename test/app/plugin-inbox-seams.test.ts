@@ -1,15 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import type { House } from "../../src/core/household";
 import { houseInboxSchema, type HouseInbox, type InboxItem } from "../../src/core/house-inboxes";
-import { coreInboxKind } from "../../src/core/inbox-kinds";
+import { knownInboxKind } from "../../src/core/inbox-kinds";
 import { validateManifest } from "../../src/core/plugin-manifest";
 import type { InboxSourceContribution, PluginContext, PluginLib } from "../../src/core/plugin";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
 import { PluginHost, PortBook, type LegacyGrant } from "../../src/app/plugin-host";
 import { loadLocalPlugin } from "../../src/app/plugin-loader";
-import type { BundledPlugin } from "../../src/app/plugins";
+import { LEGACY_GRANTS, type BundledPlugin } from "../../src/app/plugins";
 import { InboxDestinations } from "../../src/app/inbox-destinations";
-import { coreProviders, InboxSeam } from "../../src/app/inbox-seam";
+import { HouseInboxes } from "../../src/app/house-inboxes";
+import { SqliteStore } from "../../src/infra/sqlite-store";
+import { coreProviders, InboxSeam, type InboxConsumerSide } from "../../src/app/inbox-seam";
+import { httpProviders } from "../plugins/inbox-kit";
 import { householdPorts, OwnerDestinations } from "../../src/app/owner-destinations";
 import type { DialRequest, OutboundDialer, PinnedTarget } from "../../src/infra/outbound";
 import type { PluginRecord, PluginRecords } from "../../src/infra/plugin-store";
@@ -24,6 +27,23 @@ import { fakeClock, tempDir } from "../helpers";
  */
 
 const VERSION = "0.21.3";
+/** What a post or a delivery names here: the incarnation of a check (core's admission of checks is tried in house-inboxes.test.ts). */
+const G = { generation: 1 };
+
+/**
+ * The seam as `ctx.inbox` stands on it, without core's admission of checks (`HouseInboxes`, tried with the plugin's loop in
+ * the inbox suites): what this file asks is the host's part, the grant and the plugin's end, and the seam's masking.
+ */
+function seamSide(seam: InboxSeam): InboxConsumerSide {
+  return {
+    houses: () => ["work"], list: (house) => seam.list(house), audience: (house, name) => seam.audience(house, name),
+    poll: (house, name, cursor, signal) => seam.poll(house, name, cursor, signal), lease: (house, name, signal, waiting) => seam.lease(house, name, signal, waiting),
+    check: (_house, _name, work) => work({ generation: 1, legacyIds: false, fingerprint: "f", signal: new AbortController().signal }), save: () => true,
+    post: (house, name, item, options) => seam.postItem(house, name, item, options.delivery),
+    deliver: (house, name, pet, item, receivedAt, options) => seam.deliverItem(house, name, pet, item, receivedAt, options.delivery, options.generation),
+    ownedTargets: (kinds) => seam.ownedTargets(kinds), ended: () => {},
+  };
+}
 const manifest = (id: string, household: Record<string, unknown> = {}) => ({
   name: `household-plugin-${id}`, version: "1.0.0", type: "module", private: true, engines: { household: ">=0.21.0 <0.22.0" },
   household: { id, label: id.charAt(0).toUpperCase() + id.slice(1), description: `The ${id} fixture.`, entry: { daemon: "./daemon.ts" }, grants: ["bot-tools"], ...household },
@@ -88,11 +108,15 @@ function setup(options: { poll?: InboxSourceContribution["poll"]; table?: Record
   const posted: InboxItem[] = [], delivered: { pet: string; item: InboxItem }[] = [];
   // eslint-free late binding: the seam reads the host's providers, the host reads the seam.
   const late: { host?: PluginHost } = {};
-  const destinations = new InboxDestinations({ owner, kind: (kind) => coreInboxKind(kind) ?? late.host?.inboxProviders().get(kind)?.described, dialer });
+  const destinations = new InboxDestinations({ owner, kind: (kind) => knownInboxKind(kind) ?? late.host?.inboxProviders().get(kind)?.described, dialer });
+  // The http family is plugin Inboxes' (P5.6): its kinds as its host would hand them, beside the fixture provider's.
+  const holder: { seam?: InboxSeam } = {};
+  const http = httpProviders(async () => ({ items: [] }));
   const seam = new InboxSeam({
-    core: coreProviders(async () => ({ items: [] })), plugins: () => late.host!.inboxProviders(), destinations, key: new Uint8Array([9]),
+    core: coreProviders(async () => ({ items: [] })), plugins: () => new Map([...http, ...late.host!.inboxProviders()]), destinations, key: new Uint8Array([9]),
     deliver: { post: async (_h, _i, item) => { posted.push(item); }, pet: (_h, _i, pet, item) => { delivered.push({ pet, item }); } },
   });
+  holder.seam = seam;
   seam.setHouses([HOUSE]);
   const legacy: Record<string, LegacyGrant> = { feeds: { grants: ["inbox-delivery"], origins: ["inbox"] } };
   const host = new PluginHost({
@@ -103,7 +127,7 @@ function setup(options: { poll?: InboxSourceContribution["poll"]; table?: Record
     ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
     timeouts: { describe: 500, activate: 500, deactivate: 500, inFlight: 200 },
     outbound: { dialer },
-    inboxes: seam,
+    inboxes: seamSide(seam),
   });
   late.host = host;
   return { host, seam, seen, owner, destinations, dialed, posted, delivered };
@@ -121,7 +145,7 @@ describe("N3, T27: the consumer's members only with the registry grant inbox-del
     await start(s.host);
     expect(s.host.list().map((each) => [each.id, each.state])).toEqual([["feeds", "active"], ["notesrc", "active"]]);
     expect(s.seen.consumer!.inbox).toBeDefined();
-    expect(Object.keys(s.seen.consumer!.inbox!).sort()).toEqual(["audience", "deliver", "lease", "list", "poll", "post"]);
+    expect(Object.keys(s.seen.consumer!.inbox!).sort()).toEqual(["audience", "check", "deliver", "houses", "lease", "list", "poll", "post", "save"]);
     expect(s.seen.provider!.inbox).toBeUndefined();
     expect(Object.keys(s.seen.provider!.net!)).toEqual(["fetchOwned"]);
     // The consumer has no owner-outbound: no fetchOwned, no net at all.
@@ -159,12 +183,12 @@ describe("N3, T27: the consumer's members only with the registry grant inbox-del
     const s = setup();
     await start(s.host);
     const inbox = s.seen.consumer!.inbox!;
-    await inbox.post("work", "notes", { id: "1", title: "t", text: "quoting notes-token-1234" });
-    inbox.deliver("work", "notes", "sibling", { id: "1", title: "t", text: "quoting notes-token-1234" });
+    await inbox.post("work", "notes", { id: "1", title: "t", text: "quoting notes-token-1234" }, G);
+    inbox.deliver("work", "notes", "sibling", { id: "1", title: "t", text: "quoting notes-token-1234" }, undefined, G);
     expect(JSON.stringify([s.posted, s.delivered])).not.toContain("notes-token-1234");
-    expect(() => inbox.deliver("work", "notes", "chair", { id: "1", title: "t", text: "x" })).toThrow("not an audience");
-    expect(() => inbox.deliver("other", "notes", "sibling", { id: "1", title: "t", text: "x" })).toThrow("Inbox not found");
-    expect(() => inbox.deliver("work", "notes", "sibling", { id: "1", title: "t", text: "x", trust: "owner" } as unknown as InboxItem)).toThrow("nothing else");
+    expect(() => inbox.deliver("work", "notes", "chair", { id: "1", title: "t", text: "x" }, undefined, G)).toThrow("not an audience");
+    expect(() => inbox.deliver("other", "notes", "sibling", { id: "1", title: "t", text: "x" }, undefined, G)).toThrow("Inbox not found");
+    expect(() => inbox.deliver("work", "notes", "sibling", { id: "1", title: "t", text: "x", trust: "owner" } as unknown as InboxItem, undefined, G)).toThrow("nothing else");
     expect(s.delivered.map(({ pet }) => pet)).toEqual(["sibling"]);
   });
 });
@@ -183,6 +207,134 @@ describe("owner destinations through fetchOwned (§3.6)", () => {
     }
     expect(s.dialed).toHaveLength(1);
     expect(s.host.list().find((each) => each.id === "notesrc")?.outbound).toEqual({ dispatched: 1, refused: 4 });
+  });
+
+  test("each poll reaches its own inbox's record alone: two inboxes on one origin with differing records, in either order, across workspaces, and a draft's test its own classification (P5.6 review H2)", async () => {
+    // A server on the owner's network: both inboxes saved while it answered at .5; it moved to .6 and only B was saved again.
+    const table: Record<string, string[]> = { "notes.lan": ["192.168.1.5"] };
+    const fetched = async (source: unknown) => {
+      const response = await s.seen.provider!.net!.fetchOwned!((source as { url: string }).url);
+      return { items: [{ id: "n", title: `status ${response.status}`, text: "" }] };
+    };
+    const s = setup({ table, poll: (source) => fetched(source), test: () => (source) => fetched(source) });
+    await start(s.host);
+    const on = (name: string, path: string) => ({ ...notes, name, title: name, source: { kind: "notes", url: `https://notes.lan/${path}`, token: `token-${name}` } }) as unknown as HouseInbox;
+    const a = on("alpha", "a"), b = on("beta", "b");
+    const home: House = { ...HOUSE, name: "home", inboxes: [] };
+    await s.destinations.save("work", a);
+    await s.destinations.save("work", b);
+    await s.destinations.save("home", b);
+    table["notes.lan"] = ["192.168.1.6"];
+    await s.destinations.save("work", b);
+    await s.destinations.save("home", b);
+    const poll = (house: string, name: string) => s.seam.poll(house, name, undefined, AbortSignal.timeout(2000));
+    for (const houses of [[{ ...HOUSE, inboxes: [a, b] }], [{ ...HOUSE, inboxes: [b, a] }], [{ ...HOUSE, inboxes: [a] }, { ...home, inboxes: [b] }], [{ ...home, inboxes: [b] }, { ...HOUSE, inboxes: [a] }]]) {
+      s.seam.setHouses(houses);
+      s.dialed.length = 0;
+      const [first, second] = houses.length === 1 ? ["work", "work"] : houses[0]!.name === "work" ? ["work", "home"] : ["work", "home"];
+      // B, saved again, reaches the server where it is now; A, pinned to where it was, is refused, whichever comes first.
+      expect((await poll(second, "beta")).items[0]!.title).toBe("status 200");
+      expect(s.dialed.map(({ target }) => target.address)).toEqual(["192.168.1.6"]);
+      await expect(poll(first, "alpha")).rejects.toThrow("notes.lan");
+      expect(s.dialed).toHaveLength(1);
+    }
+    // A draft of the same origin is tested by its own classification (where the server is now), never A's stale record.
+    s.seam.setHouses([{ ...HOUSE, inboxes: [a] }]);
+    s.dialed.length = 0;
+    const draft = on("gamma", "c");
+    expect((await s.seam.test("work", draft, AbortSignal.timeout(2000))).items[0]!.title).toBe("status 200");
+    expect(s.dialed.map(({ target }) => target.address)).toEqual(["192.168.1.6"]);
+  });
+
+  test("a poll's requests are judged by its inbox as it stands at each one: paused between pages, refused, never another inbox's of the same origin; nothing after the poll settled (P5.6 re-check H2)", async () => {
+    const { promise: paused, resolve: pauseDone } = Promise.withResolvers<void>();
+    const { promise: firstPage, resolve: pageOne } = Promise.withResolvers<void>();
+    let later: Promise<string> | undefined;
+    const answers: string[] = [];
+    // A provider that reads two pages, the second without passing its signal (the host's own check at each request is
+    // all that stands), and leaves a continuation running past its call.
+    const s = setup({ poll: async (source) => {
+      const url = (source as { url: string }).url;
+      const net = s.seen.provider!.net!;
+      answers.push(`page 1 ${(await net.fetchOwned!(`${url}?page=1`)).status}`);
+      pageOne();
+      await paused;
+      answers.push(await net.fetchOwned!(`${url}?page=2`).then((r) => `page 2 ${r.status}`, (error: Error) => error.message));
+      later = new Promise((resolve) => { setTimeout(() => { net.fetchOwned!(`${url}?page=3`).then((r) => resolve(`page 3 ${r.status}`), (error: Error) => resolve(error.message)); }, 20); });
+      return { items: [] };
+    } });
+    await start(s.host);
+    // Another inbox of the same origin, enabled throughout: never the paused one's way out.
+    const other = { ...notes, name: "other", title: "Other", source: { ...notes.source, token: "other-token-9876" } } as unknown as HouseInbox;
+    await s.destinations.save("work", notes);
+    await s.destinations.save("work", other);
+    s.seam.setHouses([{ ...HOUSE, inboxes: [notes, other] }]);
+    const polling = s.seam.poll("work", "notes", undefined, AbortSignal.timeout(5000));
+    await firstPage;
+    s.seam.setHouses([{ ...HOUSE, inboxes: [{ ...notes, enabled: false }, other] }]);
+    pauseDone();
+    await polling;
+    expect(answers[0]).toBe("page 1 200");
+    expect(answers[1]).toContain("may not reach");
+    expect(s.dialed).toHaveLength(1);
+    // Resumed, polled again: its continuation after the poll settled reaches nothing, the inbox enabled.
+    s.seam.setHouses([{ ...HOUSE, inboxes: [notes, other] }]);
+    s.dialed.length = 0;
+    await s.seam.poll("work", "notes", undefined, AbortSignal.timeout(5000));
+    expect(s.dialed).toHaveLength(2);
+    expect(await later).toContain("may not reach");
+    expect(s.dialed).toHaveLength(2);
+  });
+
+  test("a poll's timers (ctx.timers) carry its binding: paused before the timer's page, refused, never another inbox's of the same origin; a timer firing after the poll settled, refused; nested too; a timer of its own, the plugin's as before (P5.6 re-check 2, H2)", async () => {
+    const { promise: paused, resolve: pauseDone } = Promise.withResolvers<void>();
+    const { promise: firstPage, resolve: pageOne } = Promise.withResolvers<void>();
+    let pausing = true;
+    const answers: Record<string, Promise<string>> = {};
+    const via = (ctx: PluginContext, url: string) => ctx.net!.fetchOwned!(url).then((r) => `${r.status}`, (error: Error) => error.message);
+    // A provider that reads its second page from a timer it schedules (through the host's timers, a fresh call), and
+    // leaves a timer, and a timer that timer schedules, to fire after the poll settled.
+    const s = setup({ poll: async (source) => {
+      const url = (source as { url: string }).url;
+      const ctx = s.seen.provider!;
+      answers.page1 = via(ctx, `${url}?page=1`);
+      await answers.page1;
+      if (pausing) {
+        pageOne();
+        await paused;
+        answers.page2 = new Promise((resolve) => { ctx.timers.timeout(() => { void via(ctx, `${url}?page=2`).then(resolve); }, 1); });
+        await answers.page2;
+      } else {
+        answers.late = new Promise((resolve) => { ctx.timers.timeout(() => { void via(ctx, `${url}?late`).then(resolve); }, 30); });
+        answers.nested = new Promise((resolve) => { ctx.timers.timeout(() => { ctx.timers.timeout(() => { void via(ctx, `${url}?nested`).then(resolve); }, 30); }, 1); });
+      }
+      return { items: [] };
+    } });
+    await start(s.host);
+    const other = { ...notes, name: "other", title: "Other", source: { ...notes.source, token: "other-token-9876" } } as unknown as HouseInbox;
+    await s.destinations.save("work", notes);
+    await s.destinations.save("work", other);
+    s.seam.setHouses([{ ...HOUSE, inboxes: [notes, other] }]);
+    // Paused between pages, another inbox of the same origin enabled: the timer's page is refused.
+    const polling = s.seam.poll("work", "notes", undefined, AbortSignal.timeout(5000));
+    await firstPage;
+    s.seam.setHouses([{ ...HOUSE, inboxes: [{ ...notes, enabled: false }, other] }]);
+    pauseDone();
+    await polling;
+    expect(await answers.page1).toBe("200");
+    expect(await answers.page2).toContain("may not reach");
+    expect(s.dialed).toHaveLength(1);
+    // Resumed: the poll's timers firing after it settled, the nested one too, reach nothing; the inbox enabled.
+    pausing = false;
+    s.seam.setHouses([{ ...HOUSE, inboxes: [notes, other] }]);
+    s.dialed.length = 0;
+    await s.seam.poll("work", "notes", undefined, AbortSignal.timeout(5000));
+    expect(await answers.late).toContain("may not reach");
+    expect(await answers.nested).toContain("may not reach");
+    expect(s.dialed).toHaveLength(1);
+    // A timer the plugin registers on its own (no inbox's call): every enabled inbox's of its kinds, as before.
+    const own = await new Promise<string>((resolve) => { s.seen.provider!.timers.timeout(() => { void via(s.seen.provider!, "https://notes.example.com/api/list?own").then(resolve); }, 1); });
+    expect(own).toBe("200");
   });
 
   test("Test connection of a draft: its destination classified for that call alone, reachable from the provider's test only", async () => {
@@ -237,8 +389,8 @@ describe("refused from the plugin's end on (M4, §9 Draining)", () => {
     await disabling;
     // Whether the poll came back (its provider still on) or was cut at the consumer's finish, nothing of it is delivered.
     const item = result instanceof Error ? { id: "p", title: "late", text: "x" } : result.items[0]!;
-    expect(() => inbox.deliver("work", "notes", "sibling", item)).toThrow("turned off");
-    await expect(inbox.post("work", "notes", item)).rejects.toThrow("turned off");
+    expect(() => inbox.deliver("work", "notes", "sibling", item, undefined, G)).toThrow("turned off");
+    await expect(inbox.post("work", "notes", item, G)).rejects.toThrow("turned off");
     // A new poll after the end parks, then refuses.
     await expect(inbox.poll("work", "notes", undefined, AbortSignal.timeout(5000))).rejects.toThrow("turned off");
     expect(() => inbox.lease("work", "notes", AbortSignal.timeout(100), () => {})).toThrow("turned off");
@@ -278,8 +430,8 @@ describe("leases (review M3)", () => {
 
 describe("names and grants (§3.0, §5.4)", () => {
   const context = { version: VERSION, reservedIds: new Set<string>(), bundled: false };
-  test("a plugin claiming a kind core describes is refused, whatever it is (rss, imap, telegram-bot)", () => {
-    for (const kind of ["rss", "imap", "telegram-bot", "http", "pop3"]) {
+  test("a plugin claiming a kind core reads is refused, whatever it is (imap, telegram-bot, pop3); the http family is plugin Inboxes' (P5.6)", () => {
+    for (const kind of ["imap", "telegram-bot", "pop3"]) {
       expect(() => validateManifest(manifest("grab", { grants: ["inbox-source"], provides: { inboxSources: [kind] } }), context)).toThrow(`the inbox source kind ${kind} is Household's own`);
     }
   });
@@ -295,6 +447,19 @@ describe("names and grants (§3.0, §5.4)", () => {
     const mine = validateManifest(manifest("second", { grants: ["inbox-source"], provides: { inboxSources: ["notes"] } }), context);
     const theirs = validateManifest(manifest("notesrc", { grants: ["inbox-source", "owner-outbound"], provides: { inboxSources: ["notes"] } }), { ...context, bundled: true });
     expect(s.host.nameClash(mine, [theirs])).toBe("the inbox source kind notes is plugin Notesrc's (installed, on or off)");
+  });
+  test("the http family, core's until P5.6, is reserved for plugin Inboxes: another id providing one is refused, even with it not installed", () => {
+    const stateDir = tempDir();
+    const host = new PluginHost({
+      stateDir, version: VERSION, bundled: [], records: new MemoryRecords(), legacy: LEGACY_GRANTS,
+      log: { info() {}, warn() {}, error() {} }, redact: (text) => text, reservedIds: () => [], coreNames: () => ({ kinds: [], platforms: [] }),
+      houses: () => [], ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
+    });
+    for (const kind of ["rss", "health", "json-watch", "http", "grafana", "datadog"]) {
+      const grab = validateManifest(manifest("grab", { grants: ["inbox-source"], provides: { inboxSources: [kind] } }), context);
+      expect(host.nameClash(grab, [])).toBe(`the inbox source kind ${kind} is reserved for plugin inbox`);
+    }
+    expect(host.nameClash(validateManifest(manifest("grab", { grants: ["inbox-source"], provides: { inboxSources: ["notes"] } }), context), [])).toBeUndefined();
   });
 });
 
@@ -317,8 +482,8 @@ describe("review minors", () => {
     await start(s.host);
     const inbox = s.seen.consumer!.inbox!;
     for (const id of ["e1:chair", "a b", "", "x".repeat(300)]) {
-      await expect(inbox.post("work", "notes", { id, title: "t", text: "x" })).rejects.toThrow("an inbox event's id is one word");
-      expect(() => inbox.deliver("work", "notes", "sibling", { id, title: "t", text: "x" })).toThrow("an inbox event's id is one word");
+      await expect(inbox.post("work", "notes", { id, title: "t", text: "x" }, G)).rejects.toThrow("an inbox event's id is one word");
+      expect(() => inbox.deliver("work", "notes", "sibling", { id, title: "t", text: "x" }, undefined, G)).toThrow("an inbox event's id is one word");
     }
     expect([s.posted, s.delivered]).toEqual([[], []]);
   });
@@ -326,10 +491,29 @@ describe("review minors", () => {
   test("a refused address reaches the consumer in words that name no address", async () => {
     const s = setup({ table: {} });
     await start(s.host);
-    // imap.example.com does not resolve: waiting for its address, the owner's words name it; the consumer's don't.
-    const error = await s.seen.consumer!.inbox!.poll("work", "mail", undefined, AbortSignal.timeout(2000)).then(() => undefined, (failure: Error) => failure);
+    // imap.example.com does not resolve: waiting for its address, the owner's words name it; the consumer's don't. What
+    // `ctx.inbox` stands on is core's owner side (`HouseInboxes`): its poll within a check says it so.
+    const store = new SqliteStore(":memory:");
+    const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), new Uint8Array([9]), undefined, undefined, { destinations: s.destinations, consumer: () => ({ state: "on" }) });
+    service.setHouses([HOUSE]);
+    const error = await service.consumer.check("work", "mail", () => service.consumer.poll("work", "mail", undefined, AbortSignal.timeout(2000))).then(() => undefined, (failure: Error) => failure);
     expect(error?.message).toBe("Its address can't be reached as it was saved; the owner sees why in the workspace's Inboxes.");
     expect(error?.message).not.toContain("imap.example.com");
+    // The owner reads why, its host in it; kept with the bots' words in the state, as the consumer saves it.
+    const key = "house.inboxes.v1.work/mail";
+    store.set(key, JSON.stringify({ initialized: true, cursor: undefined, seen: [], pending: [], failures: 1, fingerprint: service.seam.fingerprint(imap.source), error: error?.message }));
+    const owners = (each: HouseInboxes, name: string) => each.list("work").find((view) => view.inbox.name === name)!.status.error;
+    expect(owners(service, "mail")).toContain("imap.example.com");
+    // After a restart the check's words are gone (no host in the plugin's state): the owner is told the next check says
+    // why, never pointed to the page they are on (review m4).
+    const restarted = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), new Uint8Array([9]), undefined, undefined, { destinations: s.destinations, consumer: () => ({ state: "on" }) });
+    restarted.setHouses([HOUSE]);
+    expect(owners(restarted, "mail")).toBe("Its address could not be reached as it was saved at the last check; the next check says why.");
+    // An address its record refuses now: the record's words.
+    const ftp = { ...rss, source: { ...rss.source, url: "ftp://feed.example.com/list" } } as HouseInbox;
+    restarted.setHouses([{ ...HOUSE, inboxes: [ftp] }]);
+    store.set(`house.inboxes.v1.work/${rss.name}`, JSON.stringify({ initialized: true, seen: [], pending: [], failures: 1, fingerprint: restarted.seam.fingerprint(ftp.source), error: error?.message }));
+    expect(owners(restarted, rss.name)).toBe("its URL is no http or https address");
   });
 
   test("a provider without a test of its own: testing a draft is unsupported, never a poll in its place", async () => {

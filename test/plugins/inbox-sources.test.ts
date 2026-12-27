@@ -1,6 +1,28 @@
 import { expect, test } from "bun:test";
-import { alertKey, pollInbox, transitions, upgradeAlertCursor } from "../../src/infra/inbox-pollers";
-import { houseInboxSchema } from "../../src/core/house-inboxes";
+import { upgradeAlertCursor } from "../../src/infra/inbox-pollers";
+import { houseInboxSchema, type PollResult } from "../../src/core/house-inboxes";
+import { pluginLib } from "../../src/app/plugin-host";
+import { alertKey, inboxSources, kindFields, transitions } from "../../src/plugins/inbox/sources";
+
+/*
+ * The http family of inbox sources as plugin Inboxes reads them (src/plugins/inbox/sources.ts, P5.6), ported from core's
+ * pollers' suite: each kind's contribution as Household calls it, its requests over a stand-in for `ctx.net.fetchOwned`
+ * that dials the test's local servers directly (a 3xx given back, as fetchOwned gives it). Its source is parsed by the
+ * kind's own schema first, as Household hands it. The upgrade's rewrite of kept alert cursors stays core's
+ * (`upgradeAlertCursor`), and the plugin reads what it wrote.
+ */
+const lib = pluginLib();
+const contributions = inboxSources((url, init) => fetch(url, { headers: init.headers, signal: init.signal, redirect: "manual" }), lib);
+const fields = kindFields(lib.z);
+/** One poll of `source` by its kind's contribution, as Household hands it the parsed source. */
+async function pollInbox(source: { kind: string } & Record<string, unknown>, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, name?: string, scope = ""): Promise<PollResult> {
+  const { kind, ...rest } = source;
+  // Parsed by its kind's schema where it takes it (its defaults filled); a fixture it would refuse (a URL with a fragment,
+  // to show it never comes out) as it is.
+  const read = fields[kind as keyof typeof fields].safeParse(rest);
+  const parsed = { kind, ...(read.success ? read.data as Record<string, unknown> : rest) };
+  return contributions.find((each) => each.kind === kind)!.poll(parsed, cursor, initial, signal, name ?? "", scope);
+}
 
 test("HTTP contract sends cursor, limit and authorization; rejects redirects and malformed responses", async () => {
   const requests: { url: string; authorization: string | null }[] = [];
@@ -23,6 +45,9 @@ test("HTTP contract sends cursor, limit and authorization; rejects redirects and
     for (mode of ["redirect", "invalid", "large", "error"]) {
       await expect(pollInbox(source, undefined, "new", new AbortController().signal)).rejects.toThrow();
     }
+    // A redirect is never followed, and said as any status is (Opus M1).
+    mode = "redirect";
+    await expect(pollInbox(source, undefined, "new", new AbortController().signal)).rejects.toThrow("Source returned HTTP 302");
   } finally { server.stop(true); }
 });
 test("monitor transitions are quiet when unchanged, include recovery, and drain batches over 50", () => {

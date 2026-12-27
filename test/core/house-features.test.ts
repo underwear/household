@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { FeatureRegistry, featureEnabled, HOUSE_FEATURES, houseFeatures, inboxesSwitch, KEPT_SWITCHES, previewSettings, previewSettingsSchema, previewSwitch } from "../../src/core/house-features";
 
 test("feature defaults keep previews off", () => {
-  expect(houseFeatures({})).toEqual({ sideworkers: true, scouts: false, inboxes: false });
+  expect(houseFeatures({})).toEqual({ sideworkers: true, scouts: false });
+  expect(inboxesSwitch({})).toBe(false);
   expect(previewSwitch({})).toBe(false);
   expect(previewSettings({})).toEqual({ bindAddress: "127.0.0.1", publicHost: "127.0.0.1" });
 });
@@ -12,8 +13,8 @@ test("a workspace feature is on for a bot configured in a workspace that has it 
     { name: "work", features: { scouts: true }, pets: [{ name: "sibling" }, { name: "sw-one", sideworker: { parent: "sibling" } }, { name: "run-1", scout: { parent: "sibling" } }] },
     { name: "home", pets: [{ name: "cat" }] },
   ];
-  const on = (house: string, pet: string, feature: "scouts" | "sideworkers" | "inboxes") => featureEnabled(houses, { house, pet }, feature);
-  expect([on("work", "sibling", "scouts"), on("work", "sibling", "sideworkers"), on("work", "sibling", "inboxes")]).toEqual([true, true, false]);
+  const on = (house: string, pet: string, feature: "scouts" | "sideworkers") => featureEnabled(houses, { house, pet }, feature);
+  expect([on("work", "sibling", "scouts"), on("work", "sibling", "sideworkers")]).toEqual([true, true]);
   expect([on("work", "sw-one", "scouts"), on("work", "run-1", "scouts"), on("work", "ghost", "scouts"), on("other", "sibling", "scouts")]).toEqual([false, false, false, false]);
   // Its own workspace's switches: the default where it has none, never another's.
   expect([on("home", "cat", "scouts"), on("home", "cat", "sideworkers"), on("work", "cat", "sideworkers")]).toEqual([false, true, false]);
@@ -23,10 +24,10 @@ test("a workspace feature is on for a bot configured in a workspace that has it 
 test("the features registry: Household's own in the owner's order, then the plugins' on; a contributed name of Household's own is not taken", () => {
   let contributed = [{ name: "notes", label: "Notes", description: "Bots keep notes.", default: true, plugin: "notes" }, { name: "scouts", label: "Fake", description: "x", default: true, plugin: "fake" }];
   const registry = new FeatureRegistry(() => contributed);
-  expect(registry.names()).toEqual(["sideworkers", "scouts", "inboxes", "notes", "preview"]);
+  expect(registry.names()).toEqual(["sideworkers", "scouts", "notes", "preview", "inboxes"]);
   expect(registry.list().find((feature) => feature.name === "scouts")).toEqual({ name: "scouts", label: "Scouts", description: HOUSE_FEATURES.scouts.description, default: false });
   expect(new Set(new FeatureRegistry().names())).toEqual(new Set([...Object.keys(HOUSE_FEATURES), ...Object.keys(KEPT_SWITCHES)]));
-  expect(registry.switches({ features: { scouts: true } })).toEqual({ ...houseFeatures({ features: { scouts: true } }), notes: true, preview: false });
+  expect(registry.switches({ features: { scouts: true } })).toEqual({ ...houseFeatures({ features: { scouts: true } }), notes: true, preview: false, inboxes: false });
   expect(registry.switches({ features: { notes: false } })).toMatchObject({ notes: false });
   expect(registry.unknown({ features: { notes: true, teleport: true } })).toEqual(["teleport"]);
   expect(registry.settingsSchema().safeParse({ features: { notes: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } }).success).toBe(true);

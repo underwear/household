@@ -1,7 +1,7 @@
 import { tagFreeJson } from "../core/tags";
 import type { InboxSuppression } from "../infra/sqlite-store";
 import { inboxMetadataSchema, inboxUrlUnits, maskCredentialQueries, maskUrlUnits, type InboxItem } from "../core/house-inboxes";
-import { coreInboxKind, credentialEntries, type SourceFields } from "../core/inbox-kinds";
+import { credentialEntries, knownInboxKind, type SourceFields } from "../core/inbox-kinds";
 import type { DescribedInboxSource } from "../core/plugin";
 import { redactValues } from "../core/redact";
 
@@ -69,7 +69,7 @@ export function suppressItem<T extends Record<string, unknown>>(item: T): T {
   return { ...kept, ...(typeof item.title === "string" ? { title: HIDDEN } : {}), ...(typeof item.text === "string" ? { text: HIDDEN } : {}) } as T;
 }
 
-/** An archived event (`inbox_events`) suppressed: the inbox's title as it is now, the event's title and text `HIDDEN`, no metadata, no link. */
+/** An archived event (a row of the inbox events' journal) suppressed: the inbox's title as it is now, the event's title and text `HIDDEN`, no metadata, no link. */
 export function suppressEventRow<T extends { inbox_title: string; title: string; text: string; metadata: string; url: string | null }>(row: T, inboxTitle: string): T {
   return { ...row, inbox_title: inboxTitle, title: HIDDEN, text: HIDDEN, metadata: "{}", url: null };
 }
@@ -171,7 +171,7 @@ function credentialValues(described: Pick<DescribedInboxSource, "credentials" | 
 
 /** The described kind of a source core describes (today's kinds): what the redactors below default to. */
 const describedOf = (source: SourceFields): DescribedInboxSource => {
-  const described = coreInboxKind(source.kind);
+  const described = knownInboxKind(source.kind);
   if (!described) throw new Error(`no description of inbox source kind ${source.kind}`);
   return described;
 };

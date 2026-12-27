@@ -34,6 +34,7 @@ import { EventLog } from "../../src/infra/event-log";
 import { resolvePaths, type Paths } from "../../src/infra/paths";
 import { CRASH_LOOP_LINE } from "../../src/app/stray-errors";
 import { SqliteStore } from "../../src/infra/sqlite-store";
+import type { OutboundDialer } from "../../src/infra/outbound";
 import { MigrationRegistry } from "../../src/infra/migration-registry";
 import { coreMigrations } from "../../src/infra/sqlite-schema";
 import { pluginHostMigrations } from "../../src/infra/plugin-store";
@@ -62,6 +63,7 @@ import { HIDDEN } from "../../src/app/inbox-masking";
 import { spyOn } from "bun:test";
 import { createServer } from "node:net";
 import { removeChannelLine, runMore } from "../../src/cli/commands";
+import { editOrRoute } from "../../src/app/config-writes";
 import { doctor, outboundFindings } from "../../src/app/doctor";
 import { runEndpoints } from "../../src/cli/endpoints";
 import { runInboxes } from "../../src/cli/inboxes";
@@ -1070,7 +1072,13 @@ test("a channel of a kind this Household doesn't have: the daemon starts, the re
     // Removed by the id the admin and `house workspace show` print, from the CLI: through the daemon's route (an offline
     // store of the CLI's own has another key, and is not asked), said by its kind and place: the other channel stays.
     const offline = async () => { throw new Error("the CLI's own store was asked"); };
-    expect(await removeChannelLine(paths, offline, "work", view.channels[0]!.id)).toBe(`workspace 'work': its channel ${view.channels[0]!.id} removed`);
+    // The daemon's lock held, as a running Household holds it: the CLI takes it first, finds it the daemon's, and goes to it.
+    const held = await holdInstanceLock(paths.stateDir);
+    try {
+      expect(await removeChannelLine((plan) => editOrRoute({ paths, store: () => deps.config }, plan), offline, "work", view.channels[0]!.id)).toEqual({ via: "daemon", value: `workspace 'work': its channel ${view.channels[0]!.id} removed` });
+    } finally {
+      held.release();
+    }
     expect(await Bun.file(paths.configFile).text()).not.toContain("matrix-room");
     expect(lines.some((line) => line.includes("workspace work no longer has channel 1 (matrix-room)"))).toBe(true);
     expect(((await api("GET", "/api/houses/work"))!.body as HouseView).channels.map(({ kind }) => kind)).toEqual(["telegram-private"]);
@@ -2283,6 +2291,283 @@ test("an inbox added by hand, its reload failing once to open a channel and retr
     await daemon.stop();
   }
 }, 20_000);
+
+test("a feed is read by plugin Inboxes through Household's owner destinations: its address as classified at its save, pinned, no network; its news reaches the bot, and Check now keeps its path (P5.6)", async () => {
+  const { paths, config, runtime, deps, channels } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude", cpus: 2 });
+  await connect(config, "work");
+  await config.setHouseFeatures("work", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  // Every request answered here (the plugin's reads, through fetchOwned and the pinned dial; the Telegram plugin's too):
+  // never the network.
+  const dialed: { address: string; serverName: string | undefined; path: string }[] = [];
+  let entries = 1;
+  const dialer: OutboundDialer = {
+    fetch: async (target, request) => {
+      dialed.push({ address: target.address, serverName: target.serverName, path: request.path });
+      const items = Array.from({ length: entries }, (_, n) => `<item><guid>news-${n + 1}</guid><title>News ${n + 1}</title><description>Something happened</description></item>`).join("");
+      return new Response(`<rss version="2.0"><channel><title>Feed</title>${items}</channel></rss>`, { headers: { "content-type": "application/rss+xml" } });
+    },
+    socket: () => { throw new Error("no sockets here"); },
+  };
+  const daemon = await startDaemon({ ...deps, outbound: { ...deps.outbound, dialer } });
+  const typed = (words: string) => runtime.execs.some((exec) => exec.includes("load-buffer") && exec.includes(words));
+  try {
+    const created = (await callControl<ApiAnswer>(paths.socket, "/api", { method: "POST", path: "/api/houses/work/inboxes", body: { name: "feed", title: "Feed", channel: "1", pets: ["sibling"], intervalSeconds: 86400, initial: "latest", source: { kind: "rss", url: "https://feeds.example.com/news.xml" } } }))!;
+    expect(created.status).toBe(201);
+    expect((created.body as { destination?: { class?: string } }).destination?.class).toBe("public");
+    await waitFor(() => typed("News 1"), 10_000);
+    const feed = dialed.filter((each) => each.serverName === "feeds.example.com");
+    expect(feed.length).toBeGreaterThanOrEqual(1);
+    expect(feed[0]).toEqual({ address: "93.184.215.14", serverName: "feeds.example.com", path: "/news.xml" });
+    // Its post in the channel, in core's frame.
+    expect(JSON.stringify(channels.get("work")!.calls)).toContain("News 1");
+    // The owner's Check now: core's path and answer, the plugin's check; the new entry only.
+    entries = 2;
+    const manual = (await callControl<ApiAnswer>(paths.socket, "/api", { method: "POST", path: "/api/houses/work/inboxes/feed/poll" }))!;
+    expect(manual.status).toBe(200);
+    expect((manual.body as { status: { pendingCount: number; error?: string } }).status).toMatchObject({ pendingCount: 0 });
+    await waitFor(() => typed("News 2"), 10_000);
+    // Its status in the plugin's own route.
+    const status = (await callControl<ApiAnswer>(paths.socket, "/api", { method: "GET", path: "/api/plugins/inbox/houses/work/status" }))!;
+    expect(status.status).toBe(200);
+    expect((status.body as { inboxes: { name: string; failures: number }[] }).inboxes).toEqual([expect.objectContaining({ name: "feed", failures: 0, initialized: true })]);
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
+
+/**
+ * An inbox event queued for an idle bot and held because Inboxes is off (P5.6 review H1): written by a first run with the
+ * bot suspended, then the plugin turned off and the bot back, so a second run starts with the event held and the bot
+ * idle. Returns that second run, the event's id and how to read its status and whether it was typed.
+ */
+async function heldInboxEvent(pluginOnAtStart = false) {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude", cpus: 2 });
+  await connect(config, "work");
+  await config.setHouseFeatures("work", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  await config.putInbox("work", { name: "feed", title: "Feed", enabled: true, intervalSeconds: 86400, channel: "1", pets: ["sibling"], quiet: [], delivery: "announce", initial: "latest", source: { kind: "rss", url: "https://example.com/feed/rss", headers: {} } }, true);
+  const YAML = await import("yaml");
+  const edit = async (change: (yaml: Record<string, any>) => void) => { const yaml = YAML.parse(await Bun.file(paths.configFile).text()); change(yaml); await Bun.write(paths.configFile, YAML.stringify(yaml)); };
+  await edit((yaml) => { yaml.houses.work.pets.sibling.enabled = false; });
+  const inboxPoller = async () => ({ items: [{ id: "x1", title: "Held news", text: "kept for the bot" }], cursor: "1" });
+  const first = await startDaemon({ ...deps, inboxPoller });
+  let id: number;
+  try {
+    await waitFor(() => deps.records.unfinished("work", "sibling").some((message) => message.origin === "inbox"), 10_000);
+    id = deps.records.unfinished("work", "sibling").find((message) => message.origin === "inbox")!.id;
+  } finally { await first.stop(); }
+  await edit((yaml) => { delete yaml.houses.work.pets.sibling.enabled; yaml.plugins = { ...yaml.plugins, inbox: { enabled: pluginOnAtStart } }; });
+  const db = (deps.records as unknown as { db: import("bun:sqlite").Database }).db;
+  const status = () => db.query<{ status: string }, [number]>("SELECT status FROM messages WHERE id = ?").get(id)!.status;
+  const typed = () => runtime.execs.some((exec) => exec.includes("load-buffer") && exec.includes("Held news"));
+  const daemon = await startDaemon({ ...deps, inboxPoller: async () => ({ items: [], cursor: "1" }) });
+  return { paths, runtime, deps, edit, daemon, id, status, typed };
+}
+
+test("Inboxes turned on in the very edit that pauses, unsubscribes, quiets or removes the inbox: its held event is withdrawn by that config, never typed (P5.6 review H1)", async () => {
+  const changes: Record<string, (yaml: Record<string, any>) => void> = {
+    pause: (yaml) => { yaml.houses.work.inboxes[0].enabled = false; },
+    unsubscribe: (yaml) => { yaml.houses.work.inboxes[0].pets = []; yaml.houses.work.inboxes[0].delivery = "announce"; },
+    quiet: (yaml) => { yaml.houses.work.inboxes[0].quiet = ["sibling"]; },
+    remove: (yaml) => { yaml.houses.work.inboxes = []; },
+  };
+  for (const [name, change] of Object.entries(changes)) {
+    const s = await heldInboxEvent();
+    try {
+      // Held while Inboxes is off: the bot idle, the event waits, untyped.
+      await waitFor(() => s.runtime.execs.some((exec) => exec.includes("sibling")), 10_000);
+      await Bun.sleep(1000);
+      expect([name, s.status(), s.typed()]).toEqual([name, "received", false]);
+      // One edit: the plugin on, and the inbox changed so the event is no longer for the bot.
+      await s.edit((yaml) => { yaml.plugins.inbox.enabled = true; change(yaml); });
+      const reloaded = (await callControl<ReloadReport>(s.paths.socket, "/reload"))!;
+      expect([name, reloaded.warnings]).toEqual([name, []]);
+      await Bun.sleep(500);
+      expect([name, s.status(), s.typed()]).toEqual([name, "rejected", false]);
+    } finally { await s.daemon.stop(); }
+  }
+}, 120_000);
+
+test("Inboxes on at the start: its held event goes to the bot as the start releases it (P5.6 review H1)", async () => {
+  const s = await heldInboxEvent(true);
+  try {
+    await waitFor(() => s.typed(), 10_000);
+    expect(s.status()).not.toBe("rejected");
+  } finally { await s.daemon.stop(); }
+}, 60_000);
+
+test("an inbox event already being typed when an edit pauses its inbox finishes; the edit withdraws only what waits (P5.6 review H1)", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude", cpus: 2 });
+  await connect(config, "work");
+  await config.setHouseFeatures("work", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  await config.putInbox("work", { name: "feed", title: "Feed", enabled: true, intervalSeconds: 86400, channel: "1", pets: ["sibling"], quiet: [], delivery: "announce", initial: "latest", source: { kind: "rss", url: "https://example.com/feed/rss", headers: {} } }, true);
+  // Its typing held up while the edit lands.
+  const { promise: typing, resolve: letType } = Promise.withResolvers<void>();
+  let started = false;
+  const exec = runtime.exec.bind(runtime);
+  spyOn(runtime, "exec").mockImplementation(async (...args) => {
+    if (args[1].includes("load-buffer") && String(args[2] ?? "").includes("Typed news")) { started = true; await typing; }
+    return exec(...args);
+  });
+  const daemon = await startDaemon({ ...deps, inboxPoller: async () => ({ items: [{ id: "t1", title: "Typed news", text: "x" }], cursor: "1" }) });
+  try {
+    await waitFor(() => started, 10_000);
+    const id = deps.records.unfinished("work", "sibling").find((message) => message.origin === "inbox")!.id;
+    const YAML = await import("yaml");
+    const yaml = YAML.parse(await Bun.file(paths.configFile).text());
+    yaml.houses.work.inboxes[0].enabled = false;
+    await Bun.write(paths.configFile, YAML.stringify(yaml));
+    const reloading = callControl<ReloadReport>(paths.socket, "/reload");
+    await Bun.sleep(300);
+    letType();
+    expect((await reloading)!.warnings).toEqual([]);
+    await Bun.sleep(300);
+    const db = (deps.records as unknown as { db: import("bun:sqlite").Database }).db;
+    expect(db.query<{ status: string }, [number]>("SELECT status FROM messages WHERE id = ?").get(id)!.status).not.toBe("rejected");
+    expect(runtime.execs.some((each) => each.includes("load-buffer") && each.includes("Typed news"))).toBe(true);
+  } finally {
+    letType();
+    await daemon.stop();
+  }
+}, 60_000);
+
+/**
+ * A due inbox (announce, its news the latest entry) in a workspace whose Inboxes plugin is off, then one edit that turns
+ * the plugin on and changes the inbox, its reload held up before its early pass (the config read again after the plugins
+ * came on takes `delayMs`): what the plugin's timer, and the owner's Check now, may do meanwhile (P5.6 re-check H1).
+ */
+async function inboxTurnedOnWith(start: { quiet: string[] }, change: (inbox: Record<string, any>) => void, delayMs: number, fail = false) {
+  const { paths, config, runtime, deps, channels } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude", cpus: 2 });
+  await connect(config, "work");
+  await config.setHouseFeatures("work", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  await config.putInbox("work", { name: "feed", title: "Feed", enabled: true, intervalSeconds: 60, channel: "1", pets: ["sibling"], quiet: start.quiet, delivery: "announce", initial: "latest", source: { kind: "rss", url: "https://example.com/feed/rss", headers: {} } }, true);
+  const YAML = await import("yaml");
+  const edit = async (each: (yaml: Record<string, any>) => void) => { const yaml = YAML.parse(await Bun.file(paths.configFile).text()); each(yaml); await Bun.write(paths.configFile, YAML.stringify(yaml)); };
+  await edit((yaml) => { yaml.plugins = { ...yaml.plugins, inbox: { enabled: false } }; });
+  let polls = 0;
+  const daemon = await startDaemon({ ...deps, inboxPoller: async () => { polls++; return { items: [{ id: "f1", title: "Fresh news", text: "something happened" }], cursor: "1" }; } });
+  const posted = () => JSON.stringify(channels.get("work")?.calls ?? []).includes("Fresh news");
+  const typed = () => runtime.execs.some((exec) => exec.includes("load-buffer") && exec.includes("Fresh news"));
+  await waitFor(() => runtime.execs.some((exec) => exec.includes("sibling")), 10_000);
+  await Bun.sleep(1200);
+  expect([polls, posted()]).toEqual([0, false]);
+  // The reload held up before its early pass: the plugin is on, its timer ticks, the owner presses Check now.
+  const load = config.loadWithDigest.bind(config);
+  let reads = 0;
+  const slow = spyOn(config, "loadWithDigest").mockImplementation(async () => {
+    if (++reads === 2) { await Bun.sleep(delayMs); if (fail) throw new HouseholdError("the config could not be read"); }
+    return load();
+  });
+  await edit((yaml) => { yaml.plugins.inbox.enabled = true; change(yaml.houses.work.inboxes[0]); });
+  const reloading = callControl<ReloadReport>(paths.socket, "/reload");
+  await Bun.sleep(delayMs / 2);
+  const manual = (await callControl<ApiAnswer>(paths.socket, "/api", { method: "POST", path: "/api/houses/work/inboxes/feed/poll" }))!;
+  const during = { polls, posted: posted(), manual: manual.status };
+  const reloaded = (await reloading.catch((error: Error) => ({ warnings: [error.message] })))!;
+  slow.mockRestore();
+  return { daemon, during, reloaded, polls: () => polls, posted, typed, socket: paths.socket };
+}
+
+test("Inboxes turned on in the edit that pauses its inbox, the reload slow before its early pass: nothing is checked or posted by the settings before (P5.6 re-check H1)", async () => {
+  const s = await inboxTurnedOnWith({ quiet: [] }, (inbox) => { inbox.enabled = false; }, 2500);
+  try {
+    expect(s.reloaded.warnings).toEqual([]);
+    expect(s.during.polls).toBe(0);
+    expect(s.during.posted).toBe(false);
+    expect(s.during.manual).not.toBe(200);
+    await Bun.sleep(2500);
+    expect([s.polls(), s.posted(), s.typed()]).toEqual([0, false, false]);
+  } finally { await s.daemon.stop(); }
+}, 60_000);
+
+test("Inboxes turned on by a reload that fails before its early pass: checks stay refused until a reload applies the config (P5.6 re-check H1)", async () => {
+  const s = await inboxTurnedOnWith({ quiet: ["sibling"] }, (inbox) => { inbox.quiet = []; }, 1000, true);
+  try {
+    expect(s.reloaded.warnings).not.toEqual([]);
+    await Bun.sleep(2500);
+    expect([s.during.polls, s.polls(), s.posted()]).toEqual([0, 0, false]);
+    expect((await callControl<ApiAnswer>(s.socket, "/api", { method: "POST", path: "/api/houses/work/inboxes/feed/poll" }))!.status).not.toBe(200);
+    // The next reload applies it: checked by the settings now, the bot woken.
+    expect((await callControl<ReloadReport>(s.socket, "/reload"))!.warnings).toEqual([]);
+    await waitFor(() => s.typed(), 15_000);
+  } finally { await s.daemon.stop(); }
+}, 60_000);
+
+test("Inboxes turned on in the edit that takes a bot off quiet, the reload slow before its early pass: the bot is woken by its news (P5.6 re-check H1)", async () => {
+  const s = await inboxTurnedOnWith({ quiet: ["sibling"] }, (inbox) => { inbox.quiet = []; }, 2500);
+  try {
+    expect(s.reloaded.warnings).toEqual([]);
+    expect([s.during.polls, s.during.posted]).toEqual([0, false]);
+    // Applied: checked by the settings now, its news posted and the bot woken by it.
+    await waitFor(() => s.typed(), 15_000);
+    expect(s.posted()).toBe(true);
+  } finally { await s.daemon.stop(); }
+}, 60_000);
+
+test("Inboxes turned on in the edit that adds a bot and subscribes it, its placement held: its first event waits for it and reaches it at the retry, beside the first bot's (P5.6 re-check 2, H1)", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude", cpus: 2 });
+  await connect(config, "work");
+  await config.setHouseFeatures("work", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  await config.putInbox("work", { name: "feed", title: "Feed", enabled: true, intervalSeconds: 86400, channel: "1", pets: ["sibling"], quiet: [], delivery: "announce", initial: "latest", source: { kind: "rss", url: "https://example.com/feed/rss", headers: {} } }, true);
+  const YAML = await import("yaml");
+  const edit = async (each: (yaml: Record<string, any>) => void) => { const yaml = YAML.parse(await Bun.file(paths.configFile).text()); each(yaml); await Bun.write(paths.configFile, YAML.stringify(yaml)); };
+  await edit((yaml) => { yaml.plugins = { ...yaml.plugins, inbox: { enabled: false } }; });
+  let polls = 0;
+  const daemon = await startDaemon({ ...deps, inboxPoller: async () => { polls++; return { items: [{ id: "f1", title: "First news", text: "x" }], cursor: "1" }; } });
+  const plane = planes.get(paths.stateDir)!;
+  const reconcile = plane.reconcile.bind(plane);
+  const { promise: held, resolve: letGo } = Promise.withResolvers<void>();
+  let hold = false;
+  let holding = false;
+  spyOn(plane, "reconcile").mockImplementation(async (...args) => { if (hold) { holding = true; await held; } return reconcile(...args); });
+  const db = (deps.records as unknown as { db: import("bun:sqlite").Database }).db;
+  const rows = () => db.query<{ pet: string; ref: string }, []>("SELECT pet, ref FROM messages WHERE origin = 'inbox' ORDER BY id").all();
+  try {
+    await waitFor(() => runtime.execs.some((exec) => exec.includes("sibling")), 10_000);
+    // One edit: Inboxes on, a bot added to the workspace and the channel, and subscribed beside the first.
+    await edit((yaml) => {
+      yaml.plugins.inbox.enabled = true;
+      yaml.houses.work.pets.owl = { cpus: 2, key: "claude" };
+      yaml.houses.work.channels[0].pets = ["sibling", "owl"];
+      yaml.houses.work.channels[0].default = "sibling";
+      yaml.houses.work.inboxes[0].pets = ["sibling", "owl"];
+    });
+    hold = true;
+    const reloading = callControl<ReloadReport>(paths.socket, "/reload");
+    await waitFor(() => holding, 10_000);
+    // Checked by the plugin's timer while the new bot is still being placed: the first bot has it; the new one's waits.
+    await waitFor(() => rows().some((row) => row.pet === "sibling"), 10_000);
+    expect(polls).toBeGreaterThanOrEqual(1);
+    expect(rows().filter((row) => row.pet === "owl")).toEqual([]);
+    hold = false;
+    letGo();
+    expect((await reloading)!.warnings).toEqual([]);
+    // The retry (Check now): the waiting delivery goes to the new bot, the first item, once.
+    const manual = (await callControl<ApiAnswer>(paths.socket, "/api", { method: "POST", path: "/api/houses/work/inboxes/feed/poll" }))!;
+    expect(manual.status).toBe(200);
+    await waitFor(() => rows().some((row) => row.pet === "owl"), 10_000);
+    const first = (pet: string) => rows().filter((row) => row.pet === pet && row.ref.startsWith("house-inbox:feed:") && row.ref.endsWith(`:${pet}`));
+    expect([first("sibling").length, first("owl").length]).toEqual([1, 1]);
+    expect(first("owl")[0]!.ref.replace(/:owl$/, "")).toBe(first("sibling")[0]!.ref.replace(/:sibling$/, ""));
+  } finally {
+    letGo();
+    await daemon.stop();
+  }
+}, 60_000);
 
 test("an inbox resumed, and a bot taken off quiet, in a reload: what their inboxes deliver before that reload places the bots reaches the bot, judged by the config being applied (round 12)", async () => {
   const { paths, config, runtime, deps } = setup();

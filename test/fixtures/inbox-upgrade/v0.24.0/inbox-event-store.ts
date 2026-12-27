@@ -1,6 +1,8 @@
+// v0.24.0's inbox journal (src/infra/inbox-event-store.ts at the v0.24.0 tag), kept verbatim but for its imports: what a
+// downgrade reads the plugin's adopted tables with (test/plugins/inbox-downgrade.test.ts).
 import type { Database, SQLQueryBindings } from "bun:sqlite";
-import { houseInboxSchema, inboxHistoryQuery, inboxItemSchema, type HouseInbox, type InboxItem } from "../core/house-inboxes";
-import { HouseholdError } from "../core/errors";
+import { houseInboxSchema, inboxHistoryQuery, inboxItemSchema, type HouseInbox, type InboxItem } from "../../../../src/core/house-inboxes";
+import { HouseholdError } from "../../../../src/core/errors";
 
 type Row = { id: number; inbox: string; inbox_title: string; source: string; channel: string; delivery: string; title: string; text: string; metadata: string; url: string | null; received: number; occurred: number | null };
 /** Immutable event journal, separate from the bounded scheduler cursor and chat delivery. */

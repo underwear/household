@@ -6,7 +6,7 @@ import type { DescribedInboxSource } from "./plugin";
 import { HouseholdError } from "./errors";
 import { botReference } from "./names";
 import { BOT_UPDATES_KIND } from "./inbox-kinds/telegram";
-import { blankCredentials, coreInboxKind, credentialEntries, endpoint, INBOX_KIND_FIELDS } from "./inbox-kinds";
+import { blankCredentials, credentialEntries, endpoint, INBOX_KIND, INBOX_KIND_FIELDS, knownInboxKind } from "./inbox-kinds";
 
 /** Each kind's source: its `kind` and its own fields, as core describes the kind (`INBOX_KIND_FIELDS`), in that order. */
 const F = INBOX_KIND_FIELDS;
@@ -21,7 +21,8 @@ export const pollSourceSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("imap"), ...F.imap.shape }),
   z.strictObject({ kind: z.literal("pop3"), ...F.pop3.shape }),
 ]);
-export const houseInboxSchema = z.strictObject({
+/** An inbox's envelope (core's), around its source. */
+const envelopeOf = <S extends z.ZodType>(source: S) => z.strictObject({
   name: z.string().regex(/^[a-z][a-z0-9-]{0,47}$/),
   title: z.string().trim().min(1).max(100),
   enabled: z.boolean().default(true),
@@ -32,14 +33,39 @@ export const houseInboxSchema = z.strictObject({
   quiet: z.array(botReference(z.string().min(1))).max(50).refine(v => new Set(v).size === v.length).default([]),
   delivery: z.enum(["announce", "silent"]).default("announce"),
   initial: z.enum(["new", "latest"]).default("new"),
-  source: pollSourceSchema,
+  source,
 }).refine(v => v.delivery !== "silent" || v.pets.length > 0, "Silent delivery needs at least one subscribed bot")
   .refine(v => v.quiet.every(pet => v.pets.includes(pet)), "Quiet bots must be subscribed");
+/** An inbox as the owner's API takes and shows one: of a kind household.yaml has always held (core's schemas). */
+export const houseInboxSchema = envelopeOf(pollSourceSchema);
+
+/**
+ * A source of a kind core has never described (a plugin's own, P5.6, open item 3): kept as household.yaml has it, opaque,
+ * whatever its provider is doing (its plugin off, not installed): its fields are its kind's to read, by its provider's
+ * schema while that is on (core's seam: `sourceFor`); the inbox stays in the config, so nothing of it is retired.
+ */
+const pluginSourceSchema = z.looseObject({ kind: z.string().regex(INBOX_KIND, "an inbox source's kind is 3 to 32 lower-case letters, digits and dashes") });
+/**
+ * An inbox's source as household.yaml holds it: a kind it has always held, by core's schema of it (strict, its defaults
+ * filled, its fields in its order: what its fingerprint is made of; its refusals as they always were); any other kind as
+ * written (`pluginSourceSchema`). Typed as core's kinds: a source of another kind is read only where its kind is looked
+ * up first (its description, its provider), and its owner's API edits only its envelope (P5.6).
+ */
+const configSourceSchema = z.unknown().transform((value, ctx): PollSource => {
+  const kind = value && typeof value === "object" ? (value as { kind?: unknown }).kind : undefined;
+  const opaque = typeof kind === "string" && !knownInboxKind(kind);
+  const parsed = (opaque ? pluginSourceSchema : pollSourceSchema).safeParse(value);
+  if (parsed.success) return parsed.data as PollSource;
+  for (const issue of parsed.error.issues) ctx.addIssue({ code: "custom", message: issue.message, path: issue.path, input: value });
+  return z.NEVER;
+});
+/** An inbox as household.yaml holds one (`configSourceSchema`): what the config reads and its edits write back. */
+export const configInboxSchema = envelopeOf(configSourceSchema);
 /** A pet's own switches for one inbox (its page's Inboxes tab). */
 export const inboxSubscriberSchema = z.strictObject({ subscribed: z.boolean(), quiet: z.boolean() });
-export const houseInboxesSchema = z.array(houseInboxSchema).max(30).refine(v => new Set(v.map(i => i.name)).size === v.length, "Inbox names must be unique");
+export const houseInboxesSchema = z.array(configInboxSchema).max(30).refine(v => new Set(v.map(i => i.name)).size === v.length, "Inbox names must be unique");
+export type PollSource = z.infer<typeof pollSourceSchema>;
 export type HouseInbox = z.infer<typeof houseInboxSchema>;
-export type PollSource = HouseInbox["source"];
 export const inboxMetadataSchema = z.record(z.string(), z.json()).refine(value => {
   const stack: [unknown, number][] = [[value, 0]];
   while (stack.length) { const [node, depth] = stack.pop()!; if (depth > 8) return false; if (node && typeof node === "object") for (const child of Object.values(node)) stack.push([child, depth + 1]); }
@@ -110,16 +136,19 @@ export interface InboxView {
   credentials: Record<string, CredentialView>;
   /**
    * `waiting`: it waits for its messenger bot, still read by another reader of this Household (said once that has taken
-   * a while). `paused`: its workspace is paused, and why: it is not checked until that is fixed.
+   * a while). `paused`: its workspace is paused, and why: it is not checked until that is fixed. `off`: the Inboxes
+   * plugin is off or not working, in the owner's words: nothing is checked; its settings and events are kept.
+   * `unavailable`: its source can't be read now (no plugin on reads its kind, or its settings are not ones its kind
+   * takes), in the owner's words: not checked; its counts, settings, pause and bots stay.
    */
-  status: Omit<InboxState, "cursor" | "seen" | "pending" | "fingerprint" | "notifications"> & { pendingCount: number; running: boolean; waiting?: string; paused?: string };
+  status: Omit<InboxState, "cursor" | "seen" | "pending" | "fingerprint" | "notifications"> & { pendingCount: number; running: boolean; waiting?: string; paused?: string; off?: string; unavailable?: string };
 }
 
 /**
  * A source's credentials, each by where it is (`token`, `password`, `header <name>`), and whether it is a bot's token
  * (high-entropy, of a known shape) rather than a password or a header's value, which may be anything (Basic credentials).
  */
-export function sourceCredentials(source: PollSource, described: DescribedInboxSource | undefined = coreInboxKind(source.kind)): { at: string; value: string; token: boolean }[] {
+export function sourceCredentials(source: PollSource, described: DescribedInboxSource | undefined = knownInboxKind(source.kind)): { at: string; value: string; token: boolean }[] {
   return described ? credentialEntries(described, source) : [];
 }
 
@@ -127,7 +156,7 @@ export function sourceCredentials(source: PollSource, described: DescribedInboxS
  * A source with its credentials emptied (the bot token, the password, each header's value; the header names stay), its
  * URL as shown. Of a kind no one describes now (its provider off), nothing but its kind: its fields are opaque.
  */
-export function withoutCredentials(source: PollSource, described: DescribedInboxSource | undefined = coreInboxKind(source.kind)): PollSource {
+export function withoutCredentials(source: PollSource, described: DescribedInboxSource | undefined = knownInboxKind(source.kind)): PollSource {
   return described ? blankCredentials(described, source, (url) => inboxUrlView(url).url) : { kind: source.kind } as PollSource;
 }
 
@@ -417,10 +446,12 @@ export const INBOX_URL_MOVED = "Enter the URL again: its hidden parts are kept o
  * mailbox's user on its host; a Telegram bot by its id (the part of its token before the colon). Undefined when the
  * source says nothing usable.
  */
-export function inboxTarget(source: { kind: string; url?: string; host?: string; username?: string; token?: string }): string | undefined {
-  if (source.url) return inboxUrlView(source.url).target.slice(0, 200) || undefined;
-  if (source.host) return `${source.username ? `${source.username} on ` : ""}${source.host}`.slice(0, 200);
-  if (source.token) return `bot ${source.token.split(":")[0]}`;
+export function inboxTarget(source: { kind: string; url?: unknown; host?: unknown; username?: unknown; token?: unknown }): string | undefined {
+  // A source of a kind core never described is shown by its kind alone: what its fields mean is its kind's.
+  if (!knownInboxKind(source.kind)) return undefined;
+  if (typeof source.url === "string" && source.url) return inboxUrlView(source.url).target.slice(0, 200) || undefined;
+  if (typeof source.host === "string" && source.host) return `${typeof source.username === "string" && source.username ? `${source.username} on ` : ""}${source.host}`.slice(0, 200);
+  if (typeof source.token === "string" && source.token) return `bot ${source.token.split(":")[0]}`;
   return undefined;
 }
 

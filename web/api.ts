@@ -105,8 +105,8 @@ export interface BotFields {
 
 /** What the setup page gathered, as it sends it to be made at once. */
 export interface SetupFields {
-  /** A key there is, by name, or one pasted on the page. */
-  key: string | { name: string; provider: string; value: string; note?: string | null };
+  /** A key there is, by name (`saw`: as it was when chosen, refused if replaced since), or one pasted on the page. */
+  key: string | { name: string; saw: { provider: string; kind: string | null } } | { name: string; provider: string; value: string; note?: string | null };
   workspace: { name: string; cpus: number; memoryMiB: number };
   /** A Telegram bot watched (`listen`) and its owner (a group's id only when it could not be watched); or a Slack app and its owner's member ID; null: none yet. */
   channel: { telegram: { listen: string; owner: string; chat?: string } } | { slack: { token: string; appToken: string; member: string } } | null;

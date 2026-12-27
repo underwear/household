@@ -122,7 +122,8 @@ export class InboxDestinations {
     await Promise.all(destinations.map(async (destination) => {
       try {
         const state = await this.adoptOne(destination);
-        if (state.state === "classified" && state.record.adopted && state.record.class === "local") this.deps.log?.(`${resourceLabel(destination.resource)}: pinned to ${state.record.addresses.join(", ")} (classified at the upgrade)`);
+        // Said once, as it is classified: a record that stands (every later apply) is not classified again.
+        if (state.state === "classified" && state.now && state.record.adopted && state.record.class === "local") this.deps.log?.(`${resourceLabel(destination.resource)}: pinned to ${state.record.addresses.join(", ")} (classified at the upgrade)`);
       } catch (error) { this.deps.log?.(`${resourceLabel(destination.resource)}: its address could not be classified (${error instanceof Error ? error.message : "error"})`); }
     }));
   }
@@ -131,7 +132,7 @@ export class InboxDestinations {
    * `OwnerDestinations.adopt` for one destination, its class kept only while the config as it is now still holds that
    * very destination (its inbox's host and port): checked under the config's lock, where saves keep theirs.
    */
-  private adoptOne(destination: Destination): Promise<DestinationState> {
+  private adoptOne(destination: Destination): Promise<DestinationState & { now?: true }> {
     const current = this.deps.current;
     if (!current) return this.deps.owner.adopt(destination);
     const [house, name] = destination.resource.slice("inbox:".length).split("/") as [string, string];

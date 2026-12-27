@@ -1,4 +1,4 @@
-import { knownAgents, typedKeyProblem, type HarnessMap } from "../app/agents";
+import { keyKind, knownAgents, setupCatalogOf, typedKeyProblem, type HarnessMap } from "../app/agents";
 import { describedHarnesses, harnessWantedIn, readBundled } from "../app/bundled-kinds";
 import { bundledPlugins, type BundledPlugin } from "../app/plugins";
 import { roleOf } from "../core/agent-profile";
@@ -9,11 +9,14 @@ import { findHouse, type Household, type House } from "../core/household";
 import { DEFAULT_LIFECYCLE } from "../core/lifecycle";
 import { assertName, shownName } from "../core/names";
 import type { Provider } from "../core/keys";
+import { UnknownOutcome } from "../infra/control-socket";
 import { CHANNELS, DEFAULT_BOT, SETUP_FEATURES, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize, guidePieces, noHarnessWords, offHarnessWords, runnableProviders, suggestedBudget, type ChannelOption, type Contact, type FoundGroup, type KeyMethod, type SetupCatalog, type WatchBot } from "../core/onboarding";
 import { gib, petCpuSchema, petMemorySchema, workspaceBudget, type HostCapacity } from "../core/resources";
-import { StaleChannel, type AlsoChannel, type ConfigStore } from "../infra/config-store";
+import type { AlsoChannel, ConfigStore } from "../infra/config-store";
+import type { EditPlan, Routed } from "../app/config-writes";
 import { askOr, bold, choose, confirm, dim, green, until, yellow, type Terminal } from "./terminal";
 import { inline } from "./print";
+import type { Facts } from "./stores";
 
 export interface OnboardDeps {
   terminal: Terminal;
@@ -28,6 +31,11 @@ export interface OnboardDeps {
   watch: WatchBot;
   /** What a group the bot is in still needs, as workspace `house`'s channel of `kind`. */
   checkGroup(token: string, chat: string, house: string, kind: string): Promise<FoundGroup>;
+  /**
+   * The group the running Household's wait for a bot (`listen`) found, checked again through that wait (the admin's
+   * "check again"): what its setup then takes. None: as `checkGroup` (tests).
+   */
+  recheckWatched?(listen: string, kind: string): Promise<FoundGroup | undefined>;
   /** What setup offers for a model, from the harnesses' and credential sources' declarations (`setupCatalogOf`). */
   setup: SetupCatalog;
   /** The harnesses a typed key's placeholders are known by (the CLI's one read of the bundled plugins); core's by default. */
@@ -43,18 +51,64 @@ export interface OnboardDeps {
   /** What this machine still lacks to run pets (said up front, not a stop). */
   missing(): Promise<string[]>;
   daemonUp(): Promise<boolean>;
-  /**
-   * Refuses a new workspace's name, in plain words, while a workspace of that name deleted keeping its credential
-   * source accounts has them (orphans), or when that can't be told (G2): asked as the name is typed, and again under the
-   * config's lock as it is written. None: never (tests of other things).
-   */
-  refuseName?(name: string): void;
   /** A Household that answers: the running one, else one started in the background and waited for (bounded); throws, in plain words, when it does not come. */
   ensureDaemon(): Promise<void>;
   notifyDaemon(): Promise<void>;
   /** Runs Household in this terminal: the last step only (it runs until stopped). */
   startDaemon(): Promise<void>;
+  /**
+   * A channel's fields checked as the web checks them (each field's check, one bot per workspace) against `household`,
+   * read through `tx` (the one edit, with its ids), with the facts the change's own store `scope` was made with: at the
+   * write, under the daemon's lock. By default, as given.
+   */
+  fields?(scope: ConfigStore, tx: ConfigStore, kind: string, given: Record<string, string>, household: Household, house: string, chat?: string): Promise<{ own: Record<string, string>; also: AlsoChannel[] }>;
+  /**
+   * The harnesses that run bots as the change's own store (`scope`, made inside its scope) was made with: the database
+   * read too (an older Household's local copy of a plugin's id keeps its harness from starting). The bot is written only
+   * on one of them. By default `agents`.
+   */
+  harnessesIn?(scope: ConfigStore): HarnessMap;
+  /**
+   * Writes what setup chose (`plan`): the daemon's lock first, then once through the running Household's own setup, or
+   * here (`offline`, with the store bound to the lock). By default here, through `config` (tests).
+   */
+  commit?(plan: SetupPlan, offline: (config: ConfigStore) => Promise<Committed>): Promise<Committed>;
 }
+
+/**
+ * What setup chose, every answer, written at the end in one go (`OnboardDeps.commit`): nothing of it is written while
+ * the questions are asked, so what is checked at the write (under the daemon's lock, or by the running Household) is the
+ * config as it is then; a choice of something that changed meanwhile is refused, never written over.
+ */
+export interface SetupPlan {
+  provider: Provider;
+  /** A saved key (`kept`), one a sign-in saved (by the daemon, as it signed in), or one typed here, written with the rest. */
+  key: { name: string; kept: true; shown: string; saw: KeySeen } | { name: string; kept: false; saw: KeySeen } | { name: string; kept: false; typed: { provider: Provider; value: string; note: string } };
+  /** A workspace there is (`shown`: as it was when it was chosen), or a new one with its budget. */
+  house: { name: string; kept: true; shown: string } | { name: string; kept: false; cpus: number; memoryMiB: number };
+  channel?: PlannedChannel;
+  /**
+   * The config's revision as the workspace was chosen (its write count and digest): changed by the time setup writes,
+   * what was chosen of it (a key, a workspace, a channel there) can't be told to be the same (one deleted and made again
+   * reads the same), so it is refused.
+   */
+  revision: { count: number; digest: string };
+}
+
+/** A saved key as the owner chose it: its provider and kind (setup refuses one changed since under its name). */
+export interface KeySeen { provider: string; kind: string | null }
+
+/**
+ * The channel setup chose: the one there (kept, a workspace there), a new bot's channel with its owner (found by
+ * watching it), or a member's chat with an app (its owner, by member ID).
+ */
+export type PlannedChannel =
+  | { how: "keep"; label: string; kind: string; chat: string; bot?: string; shown: string }
+  | { how: "bot"; label: string; kind: string; chat: string; bot: string; token: string; platform: string; owner: string; group: boolean; listen?: string }
+  | { how: "member"; label: string; kind: string; chat: string; tokens: { token: string; appToken: string }; platform: string; member: string; owner: string; own: Record<string, string> };
+
+/** What setup wrote: the workspace's bot, whether the workspace is new, where (`via`), and whether it was still applying. */
+export interface Committed { pet: string; created: boolean; via: "daemon" | "here"; applying?: boolean }
 
 const STEPS = 3;
 const step = (terminal: Terminal, n: number, title: string) => terminal.say(`${bold(`${n}/${STEPS}  ${title}`)}`);
@@ -87,7 +141,7 @@ interface Connected { label: string; kind: string; chat: string; bot?: string }
  * (both draw on core/onboarding.ts): a key (a saved one, or a provider and a way to sign in), a workspace and its
  * budget, a channel and who owns it (and its group, found by itself); then the workspace's bot, setup's own. Run
  * again, it shows what there is, offers it at every step and adds only what is chosen anew; nothing is removed.
- * Every step is saved as it ends; the daemon is told once, at the end.
+ * Nothing is saved while it asks: everything is written at the end, in one go (`OnboardDeps.commit`).
  */
 export async function onboard(given: OnboardDeps): Promise<void> {
   const deps = { ...given, terminal: spaced(given.terminal) };
@@ -98,10 +152,11 @@ export async function onboard(given: OnboardDeps): Promise<void> {
   if (before.keys.length || before.houses.length) {
     t.say("You have Household set up already:");
     for (const each of await present(deps, before)) t.say(`  ${each}`);
-    t.say(dim("This keeps all of it: every step offers what you have, or adds something new next to it."));
+    t.say(dim("Every step offers what you have, or adds something new next to it; nothing is removed. With Household running, a new workspace is made (finish one you have in the admin)."));
   } else {
-    t.say("A model, a workspace and a messenger to talk in; then your bot. Ctrl-C stops at any point; what is done stays.");
+    t.say("A model, a workspace and a messenger to talk in; then your bot. Ctrl-C stops at any point.");
   }
+  t.say(dim("Nothing is saved until the end, but for a sign-in made on the way: that key stays."));
   for (const problem of await deps.missing()) t.say(yellow(`  ! ${problem}`));
   t.say();
 
@@ -111,23 +166,23 @@ export async function onboard(given: OnboardDeps): Promise<void> {
 
   step(t, 2, "Workspace");
   t.say(dim("A workspace is a trust zone: its own bots, network allowlist, secrets, channels and owners."));
-  const { house, created } = await houseOf(deps, outcome, provider);
+  // The config's revision as the workspace is chosen (each choice of what is there is bound to it: `SetupPlan.revision`).
+  const revision = await config.revisionNow();
+  const house = await houseOf(deps, outcome, provider);
 
   step(t, 3, "Channel");
   t.say(dim("Where you talk to your bots. More channels can be added later in the admin."));
   const channel = await channelOf(deps, house, outcome);
 
   t.say(`${green("✓")} Got everything. Setting it up, please wait…`);
-  const pet = await botOf(deps, house, provider, key, channel?.chat, outcome);
-  if (created) {
-    // Setup's helpers on (scouts going on seed the workspace's General scout).
-    const made = findHouse(await config.load(), house)!;
-    await config.setHouseFeatures(house, { features: { ...houseFeatures(made), ...SETUP_FEATURES }, preview: previewSettings(made) });
-  }
-
-  const up = await deps.daemonUp();
-  if (up) await deps.notifyDaemon();
-  t.say(`${green("✓ Done.")} Workspace ${bold(house)}: bot ${bold(pet)}${channel ? ` in ${channel.bot ?? channel.label}` : ", no channel yet"}.`);
+  const plan: SetupPlan = { provider, key, house, revision, ...(channel ? { channel } : {}) };
+  const commit = deps.commit ?? ((_plan, offline) => offline(config));
+  const { pet, via, applying } = await commit(plan, (store) => commitHere(deps, store, plan, outcome));
+  // Written through the running Household (its setup applies it itself, said as it answered), or here with it stopped.
+  const up = via === "daemon";
+  // Its setup makes the workspace's bot (a new workspace has none): said as a run with Household stopped says it.
+  if (up) outcome.added.push(`bot ${pet}`);
+  t.say(`${green("✓ Done.")} Workspace ${bold(house.name)}: bot ${bold(pet)}${channel ? ` in ${("bot" in channel ? channel.bot : undefined) ?? channel.label}` : ", no channel yet"}.`);
   if (outcome.added.length) t.say(`  Added: ${outcome.added.join(", ")}.`);
   if (outcome.kept.length) t.say(dim(`  Kept as it was: ${outcome.kept.join(", ")}.`));
   t.say(`
@@ -141,7 +196,7 @@ ${dim("(as a login service, more bots, secrets, scouts):")}
   Codex        codex plugin marketplace add underwear/household && codex plugin add household@household
 `);
   const where = whereToWrite(channel);
-  if (up) return t.say(`Household is running and has the changes${where ? `: ${where}` : "."}`);
+  if (up) return t.say(`Household is running and ${applying ? "is still applying the changes (house status shows when it is done)" : "has the changes"}${where ? `: ${where}` : "."}`);
   if (await confirm(t, `Start Household now (in this terminal, Ctrl-C stops it)?`)) {
     if (where) t.say(dim(`Then ${where}`));
     await deps.startDaemon();
@@ -149,7 +204,8 @@ ${dim("(as a login service, more bots, secrets, scouts):")}
 }
 
 /** Where to say hi, by the channel's kind; undefined for none. */
-function whereToWrite(channel: Connected | undefined): string | undefined {
+function whereToWrite(planned: PlannedChannel | undefined): string | undefined {
+  const channel: Connected | undefined = planned && { label: planned.label, kind: planned.kind, chat: planned.chat, ...("bot" in planned && planned.bot ? { bot: planned.bot } : {}) };
   if (!channel) return undefined;
   // plugin-ids: house onboard offers Telegram's kinds from setup's catalog (core/onboarding.ts) until plugins bring their own setup (step 5)
   if (channel.kind === "telegram-group") return "write in your Telegram group: each bot has its own topic there.";
@@ -181,7 +237,7 @@ async function channelName(deps: OnboardDeps, house: string, channel: House["cha
 // ── 1. Model ────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** The key bots run on: a saved one, or a new one by a provider and a way to sign in. */
-async function modelKey(deps: OnboardDeps, outcome: Outcome): Promise<{ key: string; provider: Provider }> {
+async function modelKey(deps: OnboardDeps, outcome: Outcome): Promise<{ key: SetupPlan["key"]; provider: Provider }> {
   const { terminal: t, config } = deps;
   const household = await config.load();
   const { methods: offered } = deps.setup;
@@ -200,7 +256,7 @@ async function modelKey(deps: OnboardDeps, outcome: Outcome): Promise<{ key: str
   const known = saved.find((key) => `key:${key.name}` === picked);
   if (known) {
     outcome.kept.push(`key ${known.name}`);
-    return { key: known.name, provider: known.provider as Provider };
+    return { key: { name: known.name, kept: true, shown: JSON.stringify(known), saw: { provider: known.provider, kind: keyKind(deps.agents ?? knownAgents(), known) ?? null } }, provider: known.provider as Provider };
   }
   const provider = picked as Provider;
   const methods = offered.filter((method) => method.provider === provider);
@@ -211,14 +267,21 @@ async function modelKey(deps: OnboardDeps, outcome: Outcome): Promise<{ key: str
   })));
   const method = methods.find((each) => each.id === methodId)!;
   const name = freeName(household.keys.map((key) => key.name), method.name);
-  await connectKey(deps, method, name);
+  const typed = await connectKey(deps, method, name);
   outcome.added.push(`key ${name}`);
-  return { key: name, provider };
+  if (typed) return { key: { name, kept: false, typed }, provider };
+  // Signed in (the daemon saved it): as it is now, what setup is bound to.
+  const signed = (await config.load()).keys.find((each) => each.name === name);
+  if (!signed) throw new HouseholdError(`the sign-in did not save key ${name}: run house onboard again`);
+  return { key: { name, kept: false, saw: { provider: signed.provider, kind: keyKind(deps.agents ?? knownAgents(), signed) ?? null } }, provider };
 }
 
-/** Key `name` by `method`: its guide, then what it takes (a paste, or a sign-in through its source, by the daemon). */
-async function connectKey(deps: OnboardDeps, method: KeyMethod, name: string): Promise<void> {
-  const { terminal: t, config } = deps;
+/**
+ * Key `name` by `method`: its guide, then what it takes: a sign-in through its source, by the daemon (which saves the key
+ * as it signs in), or a paste, checked here and resolved to (written with the rest of setup).
+ */
+async function connectKey(deps: OnboardDeps, method: KeyMethod, name: string): Promise<{ provider: Provider; value: string; note: string } | undefined> {
+  const { terminal: t } = deps;
   t.say(bold(method.label));
   const input = method.input;
   if (input.kind === "signin") {
@@ -230,7 +293,8 @@ async function connectKey(deps: OnboardDeps, method: KeyMethod, name: string): P
     for (;;) {
       try {
         await deps.signin(input.source, name, t);
-        return t.say();
+        t.say();
+        return undefined;
       } catch (error) {
         t.say(yellow(`  ${inline((error as Error).message)}`));
         if (!(await confirm(t, "Try again?"))) throw new HouseholdError(`no key, so no bot: run \`house onboard\` again when ${input.service} can sign in, or choose another way to give it a key`);
@@ -239,32 +303,35 @@ async function connectKey(deps: OnboardDeps, method: KeyMethod, name: string): P
   }
   // What to run or open to get the key is the guide's to say: nothing is run here.
   guide(t, method.steps);
-  await until(t, () => t.secret(`${input.label} (hidden): `), async (value) => {
+  const value = await until(t, () => t.secret(`${input.label} (hidden): `), async (value) => {
     if (!value.startsWith(input.prefix)) throw new Error(input.wrong);
     // A value only Household writes (a bot's placeholder in a key's shape): refused, asked again.
     const problem = typedKeyProblem(deps.agents ?? knownAgents(), value);
     if (problem) throw new Error(problem);
-    await config.addKey(name, { provider: method.provider, value, note: method.label });
+    return value;
   });
+  return { provider: method.provider as Provider, value, note: method.label };
 }
 
 // ── 2. Workspace ────────────────────────────────────────────────────────────────────────────────────────────
 
 /** One of the houses there are, or a new one with its name and budget. */
-async function houseOf(deps: OnboardDeps, outcome: Outcome, provider: Provider): Promise<{ house: string; created: boolean }> {
+async function houseOf(deps: OnboardDeps, outcome: Outcome, provider: Provider): Promise<SetupPlan["house"]> {
   const { terminal: t, config } = deps;
   const houses = (await config.load()).houses;
-  if (houses.length) {
+  // With Household running, its setup makes a new workspace: one there is finished in the admin, said here, not at the end.
+  const running = houses.length > 0 && await deps.daemonUp();
+  if (running) t.say(dim(`Household is running: this makes a new workspace. To change ${houses.length === 1 ? `'${houses[0]!.name}'` : "one you have"}, use the admin (house dashboard).`));
+  if (houses.length && !running) {
     const picked = await choose(t, "Which workspace?", [
       ...houses.map((house, index) => ({ value: house.name, label: `${house.name} ${dim(`— ${house.pets.map((pet) => pet.name).join(", ") || "no bots yet"}`)}`, ...(index === 0 ? { heading: "Your workspaces" } : {}) })),
       { value: "", label: "A new workspace", heading: "Or" },
     ]);
-    if (picked) { outcome.kept.push(`workspace ${picked}`); return { house: picked, created: false }; }
+    if (picked) { outcome.kept.push(`workspace ${picked}`); return { name: picked, kept: true, shown: JSON.stringify(houses.find((each) => each.name === picked)) }; }
   }
   const house = await until(t, () => askOr(t, "Name", freeName(houses.map((each) => each.name), "home")), async (name) => {
     assertName("house", name);
-    if (findHouse(await config.load(), name)) throw new Error(`'${name}' is taken: pick it from the list instead, or another name`);
-    deps.refuseName?.(name);
+    if (findHouse(await config.load(), name)) throw new Error(running ? `'${name}' is taken: choose another name (to change '${name}', use the admin)` : `'${name}' is taken: pick it from the list instead, or another name`);
     return name;
   });
   const host = deps.capacity;
@@ -282,62 +349,31 @@ async function houseOf(deps: OnboardDeps, outcome: Outcome, provider: Provider):
     return value;
   });
   await ensureRunnable(deps, provider);
-  await config.createHouse(house, deps.refuseName ? { beforeWrite: () => deps.refuseName!(house) } : {});
-  await config.setWorkspaceResources(house, { cpus, memoryMiB });
   outcome.added.push(`workspace ${house}`);
-  return { house, created: true };
+  return { name: house, kept: false, cpus, memoryMiB };
 }
 
 // ── 3. Channel ──────────────────────────────────────────────────────────────────────────────────────────────
 
 /** The house's channel: the one it has (or the same chat with a new bot), a new one, or none for now. */
-async function channelOf(deps: OnboardDeps, house: string, outcome: Outcome): Promise<Connected | undefined> {
+async function channelOf(deps: OnboardDeps, planned: SetupPlan["house"], outcome: Outcome): Promise<PlannedChannel | undefined> {
   const { terminal: t, config } = deps;
-  // The first channel this build reads: one it cannot is shown as it is and never kept or changed here. Its id is bound
-  // as it is shown: replaced or changed meanwhile (another run, the admin), its new token is never saved to it, nor to
-  // what took its chat; the choice is shown again.
-  const shownFrom = await config.load();
-  const at = findHouse(shownFrom, house)!.channels.findIndex((channel) => !channel.unavailable);
-  const present = at < 0 ? undefined : findHouse(shownFrom, house)!.channels[at];
-  const id = at < 0 ? undefined : config.channelRef(shownFrom, house, at);
-  if (present && id) {
+  const house = planned.name;
+  if (planned.kept) {
+    // A workspace there is: its channel kept as it is (the first this build reads, bound as shown). A new bot or another
+    // channel is checked through Household (which a check starts), whose setup makes new workspaces only: the admin's.
+    const shownFrom = await config.load();
+    const there = findHouse(shownFrom, house)!;
+    const present = there.channels.find((channel) => !channel.unavailable);
+    if (!present) {
+      t.say(dim(`'${house}' has no channel yet: add one in the admin (house dashboard), where Household checks its bot.`));
+      return undefined;
+    }
     const shown = await channelName(deps, house, present);
     const label = CHANNELS.find((each) => each.kind === present.kind)?.label ?? shownKind(present.kind);
-    const telegram = present.kind.startsWith("telegram");
-    const keep = await choose(t, `'${house}' talks through ${shown}.`, [
-      { value: "keep", label: "Keep it" },
-      ...(telegram ? [{ value: "replace", label: `Another Telegram bot in the same chat ${dim("— a new token; owners and bots stay")}` }] : []),
-      { value: "add", label: "Connect another channel too" },
-    ]);
-    if (keep === "keep") {
-      outcome.kept.push(shown);
-      return { label, kind: present.kind, chat: present.chat, ...(telegram ? { bot: shown } : {}) };
-    }
-    if (keep === "replace") {
-      guide(t, CHANNELS.find((each) => each.kind === present.kind)?.steps.slice(0, -1) ?? []);
-      // Its id as read before the token is checked, and saved under the config's lock by it: a token saved meanwhile
-      // (another run, the admin) makes it stale, and this one is refused and asked again, never written over that one.
-      const bot = await until(t, () => t.secret("New bot token (hidden): "), async (token): Promise<string | StaleChannel> => {
-        try {
-          const read = await config.load();
-          config.findChannel(read, house, id); // still the one shown
-          const { own, also, bot: name } = await deps.checkBot(token, read, house, present.kind, present.chat);
-          await config.updateChannel(house, id, own, also);
-          return name;
-        } catch (error) {
-          if (error instanceof StaleChannel) return error;
-          throw error;
-        }
-      });
-      if (bot instanceof StaleChannel) {
-        t.say(yellow(`  The channels of '${house}' changed meanwhile: choose again.`));
-        return channelOf(deps, house, outcome);
-      }
-      t.say(`${green("✓")} ${bot}. ${dim("Send it a message once, so it can write to you.")}`);
-      t.say();
-      outcome.added.push(bot);
-      return { label, kind: present.kind, chat: present.chat, bot };
-    }
+    t.say(`'${house}' talks through ${shown}. ${dim("To change it or add another, use the admin (house dashboard).")}`);
+    outcome.kept.push(shown);
+    return { how: "keep", label, kind: present.kind, chat: present.chat, ...(present.kind.startsWith("telegram") ? { bot: shown } : {}), shown: JSON.stringify(present) };
   }
   const kind = await choose(t, "Where will you talk to your bots?", [
     ...CHANNELS.map((each) => ({ value: each.kind as string, label: option(each.label, each.description, [...(each.recommended ? ["recommended"] : []), ...(each.beta ? ["beta"] : [])]) })),
@@ -356,9 +392,9 @@ async function channelOf(deps: OnboardDeps, house: string, outcome: Outcome): Pr
  * group the bot is in, both found by watching the bot, the group checked until it has what it needs. A bot
  * Household runs already is not watched (its updates are the daemon's): the ids are asked for instead.
  */
-async function telegram(deps: OnboardDeps, house: string, chosen: ChannelOption, outcome: Outcome): Promise<Connected> {
+async function telegram(deps: OnboardDeps, house: string, chosen: ChannelOption, outcome: Outcome): Promise<PlannedChannel> {
   const { terminal: t, config } = deps;
-  const { token, bot, own, also } = await until(t, () => t.secret("Bot token (hidden): "), async (value) => ({ token: value, ...(await deps.checkBot(value, await config.load(), house, chosen.kind)) }));
+  const { token, bot } = await until(t, () => t.secret("Bot token (hidden): "), async (value) => ({ token: value, ...(await deps.checkBot(value, await config.load(), house, chosen.kind)) }));
   t.say(`${green("✓")} ${bot}.`);
   // plugin-ids: house onboard offers Telegram's kinds from setup's catalog (core/onboarding.ts) until plugins bring their own setup (step 5)
   const needsGroup = chosen.kind === "telegram-group";
@@ -366,6 +402,7 @@ async function telegram(deps: OnboardDeps, house: string, chosen: ChannelOption,
   const running = (await config.load()).houses.some((each) => each.channels.some((channel) => !channel.unavailable && (channel as { token?: string }).token?.split(":")[0] === identity));
   let contact: Contact | undefined;
   let group: FoundGroup | undefined;
+  let listen: string | undefined;
   if (running) {
     t.say(dim(`Household already runs ${bot}, so it cannot watch it here.`));
   } else {
@@ -377,6 +414,7 @@ async function telegram(deps: OnboardDeps, house: string, chosen: ChannelOption,
     const watching = deps.watch(token, {
       group: needsGroup, house, kind: chosen.kind,
       signal: stop.signal,
+      onListen: (found) => { listen = found; },
       // Whoever writes to the bot first, under any name they like: shown with its controls as their codes.
       onContact: (found) => { contact = found; t.say(`${green("✓")} message from ${inline(found.name)}${found.username ? ` (@${inline(found.username)})` : ""}`); },
       onGroup: (found) => {
@@ -407,34 +445,41 @@ async function telegram(deps: OnboardDeps, house: string, chosen: ChannelOption,
   });
   let chat = id;
   if (needsGroup) {
+    // The group the running Household watched for (its wait, `listen`) is the one its setup takes: checked again through
+    // that wait, so what is said here is what setup finds. Another group can't be handed over by it: refused here.
+    const watched = listen !== undefined && group !== undefined ? group.id : undefined;
+    const check = async (id: string): Promise<FoundGroup> => {
+      if (watched !== undefined && id !== watched) throw new HouseholdError(`Household watched ${bot} in group ${inline(group!.title)}, and its setup takes that group only: fix that group, or add the bot to the other group in the admin (house dashboard) afterwards`);
+      if (listen !== undefined && watched !== undefined && deps.recheckWatched) return (await deps.recheckWatched(listen, chosen.kind)) ?? group!;
+      return deps.checkGroup(token, id, house, chosen.kind);
+    };
     if (!group) {
       const typed = await until(t, () => t.ask(`Group id ${dim("(-100…: in Telegram Web, the part of the group's address after #)")}: `), (value) => {
         if (!TELEGRAM_GROUP_ID.test(value)) throw new Error("a negative number starting with -100, like -1001234567890");
         return value;
       });
-      group = await deps.checkGroup(token, typed, house, chosen.kind);
+      group = await check(typed);
     }
-    // Asked again until the group has what it needs, or another group's id is typed; Ctrl-C leaves, with what is saved so far.
+    // Asked again until the group has what it needs, or another group's id is typed; Ctrl-C leaves, nothing saved.
     while (group.problems.length) {
       t.say(`${yellow("!")} group ${inline(group.title)} still needs: ${inline(group.problems.join("; "))}`);
       const other = await until(t, () => t.ask(dim("Press Enter to check again, or type the group's id (-100…) ")), (value) => {
         if (value && !TELEGRAM_GROUP_ID.test(value)) throw new Error("a negative number starting with -100, like -1001234567890");
         return value;
       });
-      group = await deps.checkGroup(token, other || group.id, house, chosen.kind);
+      group = await check(other || group.id);
     }
     t.say(`${green("✓")} group ${inline(group.title)} is ready.`);
     t.say();
     chat = group.id;
   }
-  // plugin-ids: house onboard offers Telegram's kinds from setup's catalog (core/onboarding.ts) until plugins bring their own setup (step 5)
-  await config.addChannel(house, { kind: chosen.kind, ...own, chat }, also, { platform: "telegram", id });
   outcome.added.push(`${bot} with owner ${contact ? inline(contact.name) : id}`);
-  return { label: chosen.label, kind: chosen.kind, chat, bot };
+  // plugin-ids: house onboard offers Telegram's kinds from setup's catalog (core/onboarding.ts) until plugins bring their own setup (step 5)
+  return { how: "bot", label: chosen.label, kind: chosen.kind, chat, bot, token, platform: "telegram", owner: id, group: needsGroup, ...(listen ? { listen } : {}) };
 }
 
 /** A Slack DM: the app's two tokens, then the owner's member ID, from which their DM with the app is found. */
-async function slack(deps: OnboardDeps, house: string, chosen: ChannelOption, outcome: Outcome): Promise<Connected> {
+async function slack(deps: OnboardDeps, house: string, chosen: ChannelOption, outcome: Outcome): Promise<PlannedChannel> {
   const { terminal: t, config } = deps;
   const token = await until(t, () => t.secret(`Bot token ${dim("(xoxb-…, hidden)")}: `), (value) => {
     if (!/^xoxb-[A-Za-z0-9-]{20,}$/.test(value)) throw new Error("paste the Bot User OAuth Token (xoxb-…)");
@@ -446,20 +491,18 @@ async function slack(deps: OnboardDeps, house: string, chosen: ChannelOption, ou
   });
   t.say(bold("Your Slack account") + dim(" — it becomes the workspace's owner"));
   guide(t, SLACK_MEMBER_STEPS);
-  const found = await until(t, () => t.ask("Member ID: "), async (member) => deps.checkSlack({ token, appToken }, member, await config.load(), house, chosen.kind));
-  // plugin-ids: house onboard's Slack step (its owner on Slack's platform) until plugins bring their own setup (step 5)
-  await config.addChannel(house, { kind: chosen.kind, ...found.own, chat: found.chat }, found.also, { platform: "slack", id: found.owner });
+  const found = await until(t, () => t.ask("Member ID: "), async (member) => ({ member, ...(await deps.checkSlack({ token, appToken }, member, await config.load(), house, chosen.kind)) }));
   t.say(`${green("✓")} found your DM with the app.`);
   t.say();
   outcome.added.push(`Slack DM with owner ${found.owner}`);
-  return { label: chosen.label, kind: chosen.kind, chat: found.chat };
+  // plugin-ids: house onboard's Slack step (its owner on Slack's platform) until plugins bring their own setup (step 5)
+  return { how: "member", label: chosen.label, kind: chosen.kind, chat: found.chat, tokens: { token, appToken }, platform: "slack", member: found.member, owner: found.owner, own: found.own };
 }
 
 // ── The bot ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** The house's bot: the one it has, or setup's own (DEFAULT_BOT) on the key chosen, sized within the budget left. */
-async function botOf(deps: OnboardDeps, house: string, provider: Provider, key: string, chat: string | undefined, outcome: Outcome): Promise<string> {
-  const { config } = deps;
+async function botOf(deps: OnboardDeps, config: ConfigStore, house: string, provider: Provider, key: string, chat: string | undefined, outcome: Outcome, scoped?: HarnessMap): Promise<string> {
   const found = findHouse(await config.load(), house)!;
   const own = found.pets.filter((pet) => roleOf(pet) === "bot");
   if (own.length) {
@@ -477,10 +520,111 @@ async function botOf(deps: OnboardDeps, house: string, provider: Provider, key: 
   if (!offered.runnable || (deps.agents && !deps.agents.has(agent))) throw new HouseholdError(offHarnessWords(offered));
   const runnable = deps.runnable;
   await config.addPet(house, pet, { agent, key, title: DEFAULT_BOT.title, ...defaultBotSize(free), lifecycle: DEFAULT_LIFECYCLE }, chat ? [chat] : [], {
-    precondition: async (locked) => (!runnable || (await runnable(agent, locked)) ? undefined : offHarnessWords(offered)),
+    // `scoped`: written here, its harness one of those the change's store was made with (the database read too).
+    precondition: async (locked) => ((scoped === undefined || (scoped.has(agent) && harnessWantedIn(locked.plugins, agent))) && (!runnable || (await runnable(agent, locked))) ? undefined : offHarnessWords(offered)),
   });
   outcome.added.push(`bot ${pet}`);
   return pet;
+}
+
+/** A choice of something that changed while the questions were asked: refused, nothing written over. */
+const changedMeanwhile = (what: string) => new HouseholdError(`${what} changed while you were answering: nothing more was written; run house onboard again (it offers what there is now)`);
+
+/**
+ * What setup chose, written through `config` (the store bound to the daemon's lock) as ONE edit of the config: first
+ * every choice checked against the config as it is now (nothing of what was chosen there may have changed: the config's
+ * revision as it was chosen, or, for what is new, its name still free), then the key, the workspace and its budget, the
+ * channel and its owner, the bot and setup's helpers, all in that one edit, written once (or nothing, if any is refused).
+ */
+async function commitHere(deps: OnboardDeps, config: ConfigStore, plan: SetupPlan, outcome: Outcome): Promise<Committed> {
+  const { key, house, channel } = plan;
+  // Its harness asked afresh before the edit (it reads the config itself); asked again under the lock as the bot is written.
+  if (!house.kept) await ensureRunnable(deps, plan.provider);
+  return config.inOneEdit(async (tx) => {
+    const now = await tx.load();
+    // What was chosen of what is there is bound to the config's revision as it was chosen: one written since (even back
+    // to the same text, a workspace deleted and made again) can't be told to be the same, so it is refused.
+    const there = key.kept || !("typed" in key) || house.kept || channel?.how === "keep";
+    const revision = await tx.revisionNow();
+    if (there && (revision.count !== plan.revision.count || revision.digest !== plan.revision.digest)) throw changedMeanwhile("the config");
+    if (key.kept && JSON.stringify(now.keys.find((each) => each.name === key.name)) !== key.shown) throw changedMeanwhile(`key ${key.name}`);
+    if (!("typed" in key)) {
+      // A saved key (kept, or one a sign-in made): as it was when chosen, its provider and kind.
+      const saved = now.keys.find((each) => each.name === key.name);
+      if (!saved || saved.provider !== key.saw.provider || (keyKind(deps.agents ?? knownAgents(), saved) ?? null) !== key.saw.kind) throw changedMeanwhile(`key ${key.name}`);
+    } else if (now.keys.some((each) => each.name === key.name)) throw changedMeanwhile(`the key name ${key.name} (another key took it)`);
+    if (house.kept && JSON.stringify(findHouse(now, house.name)) !== house.shown) throw changedMeanwhile(`workspace ${house.name}`);
+    if (!house.kept && findHouse(now, house.name)) throw changedMeanwhile(`the workspace name ${house.name} (a workspace took it)`);
+    if (channel?.how === "keep") {
+      const at = findHouse(now, house.name)?.channels.find((each) => !each.unavailable && each.kind === channel.kind && each.chat === channel.chat);
+      if (!at || JSON.stringify(at) !== channel.shown) throw changedMeanwhile(`the channel of '${house.name}' in chat ${channel.chat}`);
+    }
+    // Everything checked: the changes, in this one edit.
+    if ("typed" in key) await tx.addKey(key.name, key.typed);
+    if (!house.kept) {
+      await tx.createHouse(house.name);
+      await tx.setWorkspaceResources(house.name, { cpus: house.cpus, memoryMiB: house.memoryMiB });
+    }
+    if (channel && channel.how !== "keep") {
+      const fields = deps.fields ?? (async (_scope, _tx, _kind, given) => ({ own: given, also: [] as AlsoChannel[] }));
+      const read = await tx.load();
+      const given = channel.how === "bot" ? { token: channel.token } : channel.own;
+      // The facts of the change's own store (`config`), the ids of this edit (`tx`).
+      const { own, also } = await fields(config, tx, channel.kind, given, read, house.name);
+      await tx.addChannel(house.name, { kind: channel.kind, ...own, chat: channel.chat }, also, { platform: channel.platform, id: channel.owner });
+    }
+    const pet = await botOf(deps, tx, house.name, plan.provider, key.name, channel?.chat, outcome, deps.harnessesIn?.(config) ?? deps.agents);
+    if (!house.kept) {
+      // Setup's helpers on (scouts going on seed the workspace's General scout).
+      const made = findHouse(await tx.load(), house.name)!;
+      await tx.setHouseFeatures(house.name, { features: { ...houseFeatures(made), ...SETUP_FEATURES }, preview: previewSettings(made) });
+    }
+    return { pet, created: !house.kept, via: "here" as const };
+  });
+}
+
+/**
+ * What a running Household is asked for `plan`: its own setup (`POST /api/onboarding/setup`, the admin's: the key as it
+ * was chosen, the workspace, the channel and its owner, the bot, as one edit), once; or, when setup there can't do what
+ * was chosen, the words to refuse it with (`EditPlan.daemon`).
+ */
+export function setupThroughDaemon(plan: SetupPlan): ((send: (call: Routed) => Promise<Record<string, unknown>>) => Promise<Committed>) | string {
+  const elsewhere = "finish it in the admin (house dashboard), where what there is can be kept, or stop Household and run house onboard again; nothing was saved (but a sign-in made on the way, which stays as a key)";
+  if (plan.house.kept) return `Household is running: its setup makes a new workspace, and you chose to keep '${plan.house.name}': ${elsewhere}`;
+  if (plan.channel?.how === "keep") return `Household is running: its setup adds a new channel, and you chose to keep one there is: ${elsewhere}`;
+  if (plan.channel?.how === "bot" && plan.channel.listen === undefined) return `Household is running and was not watching ${plan.channel.bot} for this setup, so it can't take the bot over from here: ${elsewhere}`;
+  const { key, house, channel } = plan;
+  const body = {
+    // A saved key as the owner chose it (its provider and kind: setup refuses one changed since), or the one typed.
+    key: "typed" in key ? { name: key.name, ...key.typed } : { name: key.name, saw: key.saw },
+    workspace: { name: house.name, cpus: house.cpus, memoryMiB: house.memoryMiB },
+    // plugin-ids: house onboard hands Telegram's and Slack's channel steps to the running Household's setup until plugins bring their own setup (step 5)
+    channel: channel?.how === "bot" ? { [channel.platform]: { listen: channel.listen!, owner: channel.owner, ...(channel.group ? { chat: channel.chat } : {}) } }
+      : channel?.how === "member" ? { [channel.platform]: { ...channel.tokens, member: channel.member } } : null,
+  };
+  return async (send) => {
+    const answer = await send({ method: "POST", path: "/api/onboarding/setup", body, expects: "house", of: house.name }) as { house: { pets: { name: string }[] }; applying?: unknown };
+    // The bot setup made, as it says (never one guessed): an answer with none is not one of setup's.
+    const pet = answer.house.pets[0]?.name;
+    if (pet === undefined) throw new UnknownOutcome("its answer names no bot");
+    return { pet, created: true, via: "daemon", ...(answer.applying === true ? { applying: true } : {}) };
+  };
+}
+
+/**
+ * What onboarding starts from, as Household decides it, never from household.yaml read on its own: the way first (the
+ * daemon's lock: a restore not finished refuses before anything is read), then
+ * - with Household running: its own setup catalog (`me`: its `/api/me`), and household.yaml's plugins for what is shown
+ *   (`readDisplay`);
+ * - with it stopped: one read under the lock, of the store made there (`factsIn`: the database read too, so a harness an
+ *   older Household's local copy of its plugin's id keeps from starting is not offered), both the facts onboarding reads
+ *   and checks with and the catalog from them, so what is offered is what the bot is checked against.
+ * Nothing is written; the lock is let go before any question (the commit checks again, under it).
+ */
+export async function onboardingStart(edit: <T>(plan: EditPlan<T>) => Promise<{ via: "daemon" | "here"; value: T }>, factsIn: (scope: ConfigStore) => Facts, readDisplay: () => Promise<Facts>, me: () => Promise<SetupCatalog>): Promise<{ display: Facts; setup: SetupCatalog }> {
+  const { value } = await edit<Facts | undefined>({ daemon: async () => undefined, here: async (scope) => factsIn(scope) });
+  if (value) return { display: value, setup: setupCatalogOf(value.harnesses.agents) };
+  return { display: await readDisplay(), setup: await me() };
 }
 
 /** Refuses, in words, when the harness of `provider`'s keys runs no bots now, as asked afresh (`OnboardDeps.runnable`). */

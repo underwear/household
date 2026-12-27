@@ -1,6 +1,6 @@
 /**
  * What every bot and sideworker whose workspace has HTTP previews on is told of them, in their instructions (a section of
- * its own, after Household's Inbox section): Household's registry has it follow the workspace's `preview` switch.
+ * its own, after Household's standing instructions): Household's registry has it follow the workspace's `preview` switch.
  */
 export const PREVIEW_PROMPT = {
   title: "HTTP previews",

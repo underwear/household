@@ -1,6 +1,6 @@
 /**
  * What every bot whose workspace has scheduled tasks on is told of them, in its instructions (a section of its own,
- * after Household's Inbox section). What a firing task's `household-task` block means stays Household's own line.
+ * after Household's standing instructions). What a firing task's `household-task` block means stays Household's own line.
  */
 export const CRON_PROMPT = {
   title: "Scheduled tasks",

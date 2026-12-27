@@ -164,7 +164,7 @@ test("export: one archive (mode 600) of the manifest, the config (keys and token
     "tls: ca.crt, ca.key",
     `bot work/sibling: home ${HOME} (paused while saved)`,
     "bot work/stool: no home yet, skipped",
-    expect.stringMatching(/^plugins: claude-code \S+ \(bundled, data version \d+\), codex \S+ \(bundled, data version \d+\), cron \S+ \(bundled, data version \d+\), github-app \S+ \(bundled, data version \d+\), google \S+ \(bundled, data version \d+\), http-channel \S+ \(bundled, data version \d+\), memory \S+ \(bundled, data version \d+\), microsoft \S+ \(bundled, data version \d+\), preview \S+ \(bundled, data version \d+\), slack \S+ \(bundled, data version \d+\), slack-connector \S+ \(bundled, data version \d+\), telegram \S+ \(bundled, data version \d+\); a local plugin's code is never in a backup$/),
+    expect.stringMatching(/^plugins: claude-code \S+ \(bundled, data version \d+\), codex \S+ \(bundled, data version \d+\), cron \S+ \(bundled, data version \d+\), github-app \S+ \(bundled, data version \d+\), google \S+ \(bundled, data version \d+\), http-channel \S+ \(bundled, data version \d+\), inbox \S+ \(bundled, data version \d+\), memory \S+ \(bundled, data version \d+\), microsoft \S+ \(bundled, data version \d+\), preview \S+ \(bundled, data version \d+\), slack \S+ \(bundled, data version \d+\), slack-connector \S+ \(bundled, data version \d+\), telegram \S+ \(bundled, data version \d+\); a local plugin's code is never in a backup$/),
   ]);
   const dir = tempDir();
   await unpackFile(file, dir, 1e9);
@@ -883,7 +883,7 @@ test("a skills export that fails resumes the bots and throws its own failure; a 
 test("the install key goes with a backup: imported, an inbox's alerts read as the same ones (nothing new, nothing cleared), a real change still says so; an archive without it re-baselines quietly", async () => {
   const { installKey, installKeyFile } = await import("../../src/infra/secrets");
   const { alertScope } = await import("../../src/app/house-inboxes");
-  const { transitions } = await import("../../src/infra/inbox-pollers");
+  const { transitions } = await import("../../src/plugins/inbox/sources");
   const source = await household();
   const key = installKey(installKeyFile(source.paths.stateDir));
   const firing = { f1: { state: "active", title: "Disk", text: "" }, f2: { state: "active", title: "CPU", text: "" } };

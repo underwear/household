@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { MessageCircle, KeyRound, Gauge, AppWindow, Compass, BookOpen, Archive, ChevronDown, Globe, Building2, LayoutDashboard, LayoutList, LogOut, Menu, Plus, MessagesSquare, Moon, Bot, Settings, SlidersHorizontal, Stamp, Sun, Pickaxe, X, HardDrive, type LucideIcon } from "lucide-react";
 import type { WorkspaceView, MeView } from "../api";
-import { houseFeatures, previewSwitch } from "../../src/core/house-features";
+import { houseFeatures, inboxesSwitch, previewSwitch } from "../../src/core/house-features";
 import { pausedWords } from "../../src/core/resource-state";
 import { workspacePath, isCurrent, botPath, approvalsPath, type WorkspaceTab } from "../router";
 import type { Theme } from "../theme";
@@ -33,7 +33,7 @@ const houseNav = (house: string, view?: WorkspaceView, waiting?: number): NavEnt
     { label: "Chat", icon: MessageCircle, path: workspacePath(house, "chat") },
     { label: "Bots", icon: Bot, path: workspacePath(house, "bots") },
     { label: "Channels", icon: MessagesSquare, path: workspacePath(house, "channels") },
-    ...(on.inboxes ? [{ label: "Inboxes", icon: Archive, path: workspacePath(house, "inboxes") }] : []),
+    ...(inboxesSwitch(view ?? {}) ? [{ label: "Inboxes", icon: Archive, path: workspacePath(house, "inboxes") }] : []),
     { label: "Connectors", icon: Globe, path: workspacePath(house, "connectors") },
     { label: "Shared Skills", icon: BookOpen, path: workspacePath(house, "skills") },
     ...(on.sideworkers ? [{ label: "Sideworkers", icon: Pickaxe, path: workspacePath(house, "sideworkers") }] : []),

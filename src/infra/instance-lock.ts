@@ -34,7 +34,7 @@ const lockSchema = z.strictObject({
    * What holds it: the daemon, or a command that must not run beside it (an export or `house parked` with it stopped; a
    * key's removal with no daemon, `signin`, whose deletion of the key's sign-in would race the daemon's renewal of it).
    */
-  holder: z.enum(["daemon", "import", "migrate", "export", "parked", "signin"]),
+  holder: z.enum(["daemon", "import", "migrate", "export", "parked", "signin", "cli"]),
   started: z.string(),
 });
 type LockState = z.infer<typeof lockSchema>;
@@ -71,6 +71,8 @@ export interface InstanceLockOptions {
 /** A held lock: released when its holder is done (a crash leaves it; the next start finds it stale). */
 export interface InstanceLock {
   release(): void;
+  /** Whether it is still this holder's: not released, and the lock's file still its own (never another's that took it). */
+  held(): boolean;
 }
 
 /** What the lock's text is: its state, or something that is not a lock. */
@@ -86,6 +88,7 @@ function parse(text: string): { state: LockState } | { unreadable: true } {
 /** Who holds it, and what to do, for a refusal: a daemon is stopped; a command is waited for. */
 const heldBy = (state: LockState) => (state.holder === "daemon" ? `a daemon is already running (pid ${state.pid}): stop it first`
   : state.holder === "signin" ? `\`house key rm\` is removing a key's sign-in (pid ${state.pid}): wait for it to finish (Household can start once it has)`
+  : state.holder === "cli" ? `a \`house\` command is changing the config (pid ${state.pid}): wait for it to finish (Household can start once it has)`
   : `\`house ${state.holder}\` is running (pid ${state.pid}): wait for it to finish${state.holder === "export" ? " (Household can start once it has)" : ""}`);
 
 /** The lock is held (by `holder`, pid `pid`): a refusal a caller can tell apart (a daemon's, or a command's). */
@@ -115,7 +118,7 @@ export async function holdInstanceLock(stateDir: string, options: InstanceLockOp
 
 /** The lock, and on its release the state dir it made, if nothing else is in it. */
 function withDir(lock: InstanceLock, stateDir: string, made: boolean): InstanceLock {
-  return { release: () => { lock.release(); if (made) removeIfEmpty(stateDir); } };
+  return { release: () => { lock.release(); if (made) removeIfEmpty(stateDir); }, held: () => lock.held() };
 }
 
 function removeIfEmpty(dir: string): void {
@@ -159,6 +162,13 @@ async function take(stateDir: string, path: string, options: InstanceLockOptions
 function held(path: string, nonce: string): InstanceLock {
   let released = false;
   return {
+    held: () => {
+      if (released) return false;
+      const text = readText(path);
+      if (text === undefined) return false;
+      const there = parse(text);
+      return "state" in there && there.state.nonce === nonce;
+    },
     release: () => {
       if (released) return;
       released = true;

@@ -128,8 +128,9 @@ export class OwnerDestinations {
    * - `exact`, `loopback`, `public`, `local`: kept, marked `adopted` (doctor lists a `local` one);
    * - refused by the rule: kept `unavailable`, with the save's words, until the owner saves it again;
    * - a name that does not resolve now: left unclassified, nothing kept; a later call where it resolves classifies it.
+   * `now`: classified by this very call (a record that stood is answered as it is, without it).
    */
-  async adopt(destination: Destination, publish: (write: () => void) => void | Promise<void> = (write) => write()): Promise<DestinationState> {
+  async adopt(destination: Destination, publish: (write: () => void) => void | Promise<void> = (write) => write()): Promise<DestinationState & { now?: true }> {
     // Nothing to key a record by (a port or host no record can hold): unavailable, with the same words at every call.
     const unkept = unkeepable(destination);
     if (unkept) return { state: "unavailable", reason: unkept };
@@ -143,7 +144,7 @@ export class OwnerDestinations {
     // Published through `publish` (the caller's check that the config as it is now still holds this destination, under
     // the config's lock, which saves write under too: a stale snapshot never replaces what a save kept), and only when
     // nothing changed the record while this resolved (a save, for any host; a forget, with or without a record before).
-    let outcome: DestinationState | undefined;
+    let outcome: (DestinationState & { now?: true }) | undefined;
     await publish(() => {
       if (this.deps.kv.get(key) !== before || this.generation(destination.resource) !== generation) return;
       const base = { ...destination, savedAt: this.now(), adopted: true as const };
@@ -153,7 +154,7 @@ export class OwnerDestinations {
         return;
       }
       const record: ClassifiedRecord = { ...base, class: classified.class, addresses: classified.addresses };
-      outcome = this.write(record) ? { state: "classified", record } : { state: "unavailable", reason: "its class could not be kept" };
+      outcome = this.write(record) ? { state: "classified", record, now: true } : { state: "unavailable", reason: "its class could not be kept" };
     });
     return outcome ?? this.state(destination);
   }
