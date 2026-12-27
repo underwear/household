@@ -204,7 +204,7 @@ function fixture() {
     chatWatchers: telegramSetup.chatWatchers,
     sourceSignins,
     signins: () => undefined,
-    forgetSignin: async () => {},
+    removeSignin: () => ({ renewing: false, done: Promise.resolve() }),
     instructions: guardedHomes(new HomeAccess(new HomeLocks(), () => undefined, async () => {}), async () => {}, new PetInstructions(join(dir, "homes")), new PetSkills(join(dir, "homes"))).instructions,
     skills: new HouseSkills(join(dir, "house-skills")),
     petSkills: guardedHomes(new HomeAccess(new HomeLocks(), () => undefined, async () => {}), async () => {}, new PetInstructions(join(dir, "homes")), new PetSkills(join(dir, "homes"))).skills,

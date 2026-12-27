@@ -61,19 +61,20 @@ function rig(options: { leaseCap?: number; inFlight?: number; network?: () => Pr
   const stateDir = tempDir();
   const store = new SqliteStore(":memory:");
   let reloads = 0;
+  const ended: string[] = [];
   const host = new PluginHost({
     stateDir, version: "0.23.0", bundled: [signer(seen, { ...(options.since ? { since: options.since } : {}), ...(options.outbound ? { outbound: true } : {}) })], records: options.records ? options.records(store.plugins) : store.plugins, kv: store,
     log: { info: (line) => lines.push(line), warn: (line) => { lines.push(line); if (options.throwingWarn) throw new Error("the log can't be written"); }, error: (line) => lines.push(line) }, redact: options.redact ?? ((text) => text),
     reservedIds: () => [], coreNames: () => ({ kinds: [], platforms: [], credentialSources: [] }), houses: () => [], ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)), loader: async () => ({}),
     timeouts: { describe: 500, activate: 500, deactivate: 500, inFlight: options.inFlight ?? 200, refreshWindow: 0, leaseCap: options.leaseCap ?? 60_000 },
-    credentialSources: { register: () => {}, ended: () => {} },
+    credentialSources: { register: () => {}, ended: (plugin, how) => { ended.push(`${plugin}:${how}`); } },
     utilityVms: utility,
     disabled: () => { reloads++; },
     ...(options.now ? { now: options.now } : {}),
   });
   const start = async () => { host.discover(); await host.prepare({}); await host.activateAll(); };
   const state = () => host.list().find((each) => each.id === "signer")!;
-  return { host, seen, vms, lines, store, start, state, reloads: () => reloads, hold: (until: Promise<void>) => { gate = until; } };
+  return { host, seen, vms, lines, store, start, state, ended, reloads: () => reloads, hold: (until: Promise<void>) => { gate = until; } };
 }
 
 /** The signer's generation now (core's call into its code takes it). */
@@ -494,7 +495,8 @@ test("a stale error is judged against the run it came from: one pinned to an ear
   // An error pinned to the earlier run, handled once the new one is on: dropped; one of the live run counts.
   expect(await r.host.strayError("signer", "old", before)).toBeUndefined();
   expect(r.state().state).toBe("active");
-  expect(await r.host.strayError("signer", "now", r.host.liveRun("signer"))).toBe("failed");
+  // (A key source's stray error only degrades it, as a harness's: p6-design.md §2.10.)
+  expect(await r.host.strayError("signer", "now", r.host.liveRun("signer"))).toBe("degraded");
 });
 
 test("the turn-off's latest wish wins during a finish, both ways: off, on, off ends wanted off (as the list says); a broken section keeps the wish before it", async () => {
@@ -694,4 +696,134 @@ test("a plugin that exports only describe has a run: its errors are judged (coun
   const run = host.liveRun("plain");
   expect(run).toBeDefined();
   expect(await host.strayError("plain", "now", run)).toBe("failed");
+});
+
+/** The signer's stray errors until its breaker trips (p6-design.md §2.10): degraded four times, then failed. */
+async function tripBreaker(r: ReturnType<typeof rig>): Promise<number> {
+  const run = r.host.liveRun("signer")!;
+  for (let at = 0; at < 4; at++) expect(await r.host.strayError("signer", `r${at}`, run)).toBe("degraded");
+  expect(r.state().state).toBe("degraded");
+  const started = Date.now();
+  expect(await r.host.strayError("signer", "r4", run)).toBe("failed");
+  return Date.now() - started;
+}
+
+test("N3: the breaker trips mid-renewal: the failure returns at its step 1, the lease is waited for outside the queue (a reload applies meanwhile), the rotated tokens land, then the run finishes; nothing new starts", async () => {
+  const r = rig({ inFlight: 100 });
+  await r.start();
+  const ctx = r.seen.ctx!;
+  const vm = await ctx.agents!.utility("fixture-signin", "renew");
+  let polled = 0;
+  const renewal = r.host.call("signer", genOf(r.host), "a renewal", async () => {
+    const lease = ctx.drain!.lease("renewal of key k")!;
+    expect((await vm.exec(["sh", "-c", "renew"], "token", 30_000, lease)).ok).toBe(true);
+    // The provider has rotated; the write is delayed (longer than any drain): only its lease keeps it alive.
+    for (; polled < 8; polled++) await ctx.timers.sleep(50);
+    expect((await vm.exec(["cat", "store"])).ok).toBe(true);
+    ctx.kv!.set("p.signer.tokens.k", "rotated");
+    lease.end();
+  });
+  await waitFor(() => r.vms[0]!.execs.length === 1);
+  // A stray error only degrades a key source; the fifth within ten minutes fails it, returning at once (its step 1).
+  expect(await tripBreaker(r)).toBeLessThan(150);
+  expect(r.state().state).toBe("failed");
+  expect(r.state().reason).toMatch(/^5 errors nothing handled came from its code within 10 minutes/);
+  // Its values were told it failed (held, never dropped as at a turn-off).
+  expect(r.ended).toEqual(["signer:failed"]);
+  // No renewal starts and no VM boots any more; what its lease keeps alive goes on.
+  expect(ctx.drain!.lease("another renewal")).toBeUndefined();
+  await expect(ctx.agents!.utility("fixture-signin", "renew")).rejects.toThrow();
+  // A reload meanwhile (a bot edited) is never held up by the wait.
+  const reloading = Date.now();
+  await r.host.reconcile(ON);
+  expect(Date.now() - reloading).toBeLessThan(150);
+  // A failure is never a second one: a later error of that run is said and dropped, the renewal goes on.
+  expect(await r.host.strayError("signer", "r5")).toBeUndefined();
+  expect(r.seen.deactivated).toBe(0);
+  await renewal;
+  await r.host.finishing("signer");
+  expect(polled).toBe(8);
+  expect(r.store.get("p.signer.tokens.k")).toBe("rotated");
+  // Then the run finished: deactivated, its VM closed, still failed with why, and a reload asked for.
+  expect(r.seen.deactivated).toBe(1);
+  expect(r.vms[0]!.closed).toBe(true);
+  expect(r.state().state).toBe("failed");
+  expect(r.reloads()).toBe(1);
+  expect(r.lines.some((line) => line.includes("not working: a sign-in renewal is finishing"))).toBe(true);
+});
+
+test("N3: a failure's lease wait is capped as a turn-off's: a renewal that never ends is ended at the cap, said with the failure's words, and the run finishes", async () => {
+  const r = rig({ leaseCap: 400 });
+  await r.start();
+  const { call, lease } = await heldRenewal(r);
+  await tripBreaker(r);
+  expect(r.state().reason).toMatch(/a sign-in renewal is finishing \(\d+ s\)$/);
+  await r.host.finishing("signer");
+  expect(lease()).toBeDefined();
+  expect(await call).toEqual({ ok: false, output: "" });
+  expect(r.lines.filter((line) => line.includes("a renewal (renewal of key k) did not finish before the plugin stopped working; if its bots get no answers, sign in again"))).toHaveLength(1);
+  expect(r.state().state).toBe("failed");
+});
+
+test("N3: a failed key source turned off during its lease wait: its values go at once, it shows turning off, and it is off once the finish is over; off then on again tries it again", async () => {
+  const r = rig();
+  await r.start();
+  const { lease } = await heldRenewal(r);
+  await tripBreaker(r);
+  await r.host.reconcile(OFF);
+  // Dropped now (told off), never waiting for the run's finish.
+  expect(r.ended).toEqual(["signer:failed", "signer:off"]);
+  expect(r.state()).toMatchObject({ state: "disabling", enabled: false });
+  expect(r.state().reason).toMatch(/^turning off: a sign-in renewal is finishing/);
+  lease().end();
+  await r.host.finishing("signer");
+  expect(r.state()).toMatchObject({ state: "disabled", enabled: false });
+  expect(r.state().reason).toBeUndefined();
+
+  const again = rig();
+  await again.start();
+  const held = await heldRenewal(again);
+  await tripBreaker(again);
+  await again.host.reconcile(OFF);
+  await again.host.reconcile(ON);
+  held.lease().end();
+  await again.host.finishing("signer");
+  // Off then on while it finished: off at its end, then the reload it asks for turns it on.
+  expect(again.reloads()).toBe(1);
+  await again.host.reconcile(ON);
+  expect(again.state().state).toBe("active");
+});
+
+test("N3: a failure while a lease is open, from any path (a section of its own that breaks), waits for it the same; with none open it finishes at once", async () => {
+  const r = rig();
+  await r.start();
+  const { lease } = await heldRenewal(r);
+  const started = Date.now();
+  await r.host.reconcile({ signer: { enabled: "maybe" } });
+  expect(Date.now() - started).toBeLessThan(150);
+  expect(r.state().state).toBe("failed");
+  expect(r.seen.deactivated).toBe(0);
+  lease().end();
+  await r.host.finishing("signer");
+  expect(r.seen.deactivated).toBe(1);
+  // No lease open: the failure's finish is over by the time it is waited for.
+  const none = rig();
+  await none.start();
+  await tripBreaker(none);
+  await none.host.finishing("signer");
+  expect(none.seen.deactivated).toBe(1);
+});
+
+test("the plugins' key sources: one per source with sign-in VMs, known by its plugin, on while its run is, told what to keep through its code", async () => {
+  const r = rig();
+  await r.start();
+  const [source, ...rest] = r.host.keySources();
+  expect(rest).toEqual([]);
+  expect([source!.id, source!.plugin, source!.active?.()]).toEqual(["fixture-signin", { id: "signer", label: "Signer" }, true]);
+  // Its keep reaches the plugin's contribution (a fixture keeping nothing) under its run.
+  expect(await source!.keep(1, [], { publish: () => {}, withdraw: () => {}, renewing: () => {}, ended: () => {}, committed: Promise.resolve(true), reloaded: Promise.resolve(true) }, { keys: [], log: () => {}, mayRenew: () => true })).toBeUndefined();
+  await r.host.reconcile(OFF);
+  expect(source!.active?.()).toBe(false);
+  await r.host.finishing("signer");
+  expect(r.host.keySources().map((each) => each.active?.())).toEqual([false]);
 });

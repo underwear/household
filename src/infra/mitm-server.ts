@@ -80,9 +80,10 @@ export interface InterceptorOptions {
  * again; still none, 503 with when to try again. `none`: whoever keeps it has no value for it now, so a file of it the
  * gateway still finds (one whose deletion failed) is not used. `elsewhere` (with `ended`): an owner's secret whose source
  * gives no value for this host at all, refused with its own words. `ended: "source-off"`: a key whose source is off,
- * refused at once (403) with its own words.
+ * refused at once (403) with its own words; `"source-failed"`: one whose source's plugin (`label`) is not working and
+ * holds no token for it any more (p6-design.md §4.8), likewise.
  */
-export type TokenOutlook = { ended: true | "source-off"; elsewhere?: true } | { renewal?: Promise<void>; none?: true };
+export type TokenOutlook = { ended: true | "source-off" | "source-failed"; label?: string; elsewhere?: true } | { renewal?: Promise<void>; none?: true };
 
 /** What a request on a managed key without a token now is told (503), fixed: it names no key, file or secret. */
 export const TOKEN_UNAVAILABLE = "the key's sign-in has no token right now (it is being renewed); try again shortly";
@@ -90,6 +91,12 @@ export const TOKEN_UNAVAILABLE = "the key's sign-in has no token right now (it i
 export const SIGNIN_ENDED = "the key's sign-in has ended: it gets no token until it is signed in again";
 /** What one on a key whose credential source is off is told (403), fixed: it names no key, source or file. */
 export const SIGNIN_SOURCE_OFF = "the key's sign-in comes from a credential source that is off: it gets no token until that source is on again";
+/**
+ * What one on a key whose source's plugin is not working is told (403), once what it held is gone (p6-design.md §4.8):
+ * the plugin's label as the owner sees it (plain words only: anything else is "a plugin"), never a key, source or file.
+ */
+export const signinSourceFailed = (label: string | undefined) =>
+  `the key's sign-in comes from plugin ${label !== undefined && /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,63}$/u.test(label) ? label : "a plugin"}, which is not working: it gets no token until that plugin works again`;
 /**
  * What a request carrying the placeholder of an owner's secret a credential source keeps is told while the source has
  * no value for it (503), fixed: it names no secret, source or file.
@@ -180,7 +187,11 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
           let secrets = read();
           const missing = () => secrets.filter(({ secret }) => secret === undefined).map(({ credential }) => credential);
           if (missing().some((credential) => !credential.managed)) return refuse("the caller's key is not available on the gateway");
-          const endedWords = (said: readonly TokenOutlook[]) => (said.some((outlook) => "ended" in outlook && outlook.ended === "source-off") ? SIGNIN_SOURCE_OFF : SIGNIN_ENDED);
+          const endedWords = (said: readonly TokenOutlook[]) => {
+            const failed = said.find((outlook) => "ended" in outlook && outlook.ended === "source-failed");
+            if (failed) return signinSourceFailed("label" in failed ? failed.label : undefined);
+            return said.some((outlook) => "ended" in outlook && outlook.ended === "source-off") ? SIGNIN_SOURCE_OFF : SIGNIN_ENDED;
+          };
           /**
            * Whoever keeps each managed key is asked before its file is used, with what the file holds: a copy that is not
            * its current token (one run out or withdrawn that a write could not correct) is as none (`none`); its source

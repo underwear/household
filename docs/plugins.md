@@ -517,6 +517,12 @@ in the plugin's tables, and a new bot of the same name may see it once the plugi
 - **A harness plugin whose code throws where nothing catches it** is not turned off for it: what its code reads comes
   from inside bots' VMs, so a bot could provoke such an error, and one error must not stop every bot on it. It is shown
   as working with errors (`house plugin ls` says which), and its bots go on working as usual.
+- **A plugin that renews keys' sign-ins** (one whose credential source keeps a key's tokens) is treated the same way:
+  an error nothing catches shows it as working with errors, and after five within ten minutes it is not working. It
+  then starts no renewal, but a renewal already under way is given up to 3 minutes to save its new tokens, as when you
+  turn it off. The tokens it had handed out are still used until they run out, for 8 hours at most (one with no
+  expiry stops at once); after that a bot's request on such a key is refused, saying the plugin is not working. This
+  lasts until Household restarts. Turning it off drops those tokens at once.
 - **After five such errors within ten minutes, a harness plugin is not working**, and its bots are kept exactly as they
   are: a running VM goes on running and is neither restarted nor stopped, a stopped one stays stopped, and nothing
   more is typed into them. Messages to them wait in their queues, and each bot's chat says once that it isn't answering

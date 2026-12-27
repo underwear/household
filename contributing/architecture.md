@@ -108,6 +108,21 @@ web (own package) ──► /api of the daemon; types from src/
   used on), never `ctx.net`, timers or new VMs; a leased exec runs on the lease's own signal (`ContainerRuntime.exec`'s
   `signal`: a stop's `cancel()` spares it, `cancel(true)` at exit ends it). The owner's turn-off answers once the
   plugin is off, or says "turning off: a sign-in renewal is finishing (N s)".
+  **A key source's failure** (p6-design.md §2.10, N3; a plugin whose manifest declares a source's `utility`): a stray
+  error degrades it until the breaker (5 in 10 min), as a harness's; its failure (`disable(…, "failed", { atStepOne })`,
+  and `fail()` with a lease open) runs step 1 without a drain and returns, its finish waiting for its open leases (the
+  cap, outside the queue), then asks for a reload. Its key sources (`PluginHost.keySources`, `SourceValues`' key
+  sources with `plugin`) hold each token until `min(expiresAt, failure + FAILED_SOURCE_HOLD_MS)` (8 h; one with no end
+  goes at once), carried across reloads (`carryHeld`); a renewal finishing under its lease publishes into the
+  generations that carried its key. Past the hold the gateway answers 403 "the key's sign-in comes from plugin <label>,
+  which is not working" (`signinSourceFailed`). Turned off (also during that wait, `offAfterFinish`), its tokens go at
+  once. Memory only: a restart forgets the hold.
+- **A removed key's sign-in** (`app/key-deletions.ts`, p6-design.md §4.11): `DELETE /api/keys/:name` removes the key
+  under the config's lock, writes `<source>.delete.v1.<key>` per source, and deletes in a task of its own after the
+  key's renewal under way (`SourceValues.keyQuiet`, at most the lease cap): the source's `forget` when on, else
+  `<folder>/<key>/` by core. The answer waits for none (with no renewal, up to 2 s for the deletion) and says when it
+  waits for one. The stop waits for the deletions after its lease wait (same deadline); a record left is done at the
+  next start (`resume`) if the key is still absent, and a key added back keeps its sign-in.
 - **The stop's bound ladder** (`core/stop-bounds.ts`; every deadline from the signal, which `runDaemon` records and
   passes to `stop`): a renewal's exec (60 s) < the **lease wait** at signal + 100 s (`STOP_LEASE_WAIT_MS`: built-in
   renewals, plugin leases, then the sign-in VMs' drains, one deadline; `closeLeases` shuts the lease gate at its start,

@@ -636,7 +636,6 @@ async function main(argv: string[]): Promise<void> {
   }
   if (command === "key" && args[0] === "rm" && args.length === 2) {
     const where = await keyRemove(keys, args[1]!);
-    say(`key '${args[1]}' removed`);
     return where === "here" ? notifyDaemon(paths) : undefined;
   }
   if (command === "ls" && args.length === 0) return list(paths, registry, await facts());

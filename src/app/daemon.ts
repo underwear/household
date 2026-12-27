@@ -131,7 +131,8 @@ import { SourceValues } from "./source-values";
 import { orphanLines, SourceAccounts } from "./source-accounts";
 import { INITIAL_REVISION, type SourceHouseStore } from "../infra/source-house-store";
 import { coalesced } from "./coalesced";
-import { configKeys, forgetSignin, keeperSources, signinFlows, signinInfo, startCredentialSources, UTILITY_SUBJECT } from "./credential-sources";
+import { configKeys, credentialRoot, keeperSources, signinFlows, signinInfo, startCredentialSources, UTILITY_SUBJECT } from "./credential-sources";
+import { KeyDeletions } from "./key-deletions";
 import { SourceSignins } from "./source-signins";
 import { namesSource, type CredentialSource, type Keeper, type SigninPhase, type SigninVm, type SigninVmMode, type SourceUtility } from "../core/credential-source";
 import { workspaceProblems } from "../core/workspace-problems";
@@ -1171,6 +1172,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     mark: (plugin, slot, value, expiresAt) => plugins.markFor(plugin, slot, value, expiresAt),
     seen: (value) => secretsSeen.remember([value]),
     keySources: keeperSources(sources, deps.keepers),
+    // The plugins' key-target sources (p6-design.md §4.3): their run's end reaches their keys (N3).
+    pluginKeySources: () => plugins.keySources(),
     // The queue's job a prepare runs in, if any: its sources are told once it has finished (`SourceOut.reloaded`).
     jobEnded: () => queueJobs.current()?.ended,
     // A token that goes or comes back after a commit: placement follows (`tokenChanged`, below).
@@ -1180,6 +1183,16 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   liveSourceValues = () => sourceValues.values();
   /** Ends every source's sign-ins under way. */
   const stopSignins = async () => { for (const { live } of sources) await live.stop?.(); };
+  // A removed key's sign-in, deleted after any renewal of it, outside the reload queue, its pending record kept until it
+  // is done (p6-design.md §4.11): the built-in sources are always on, each deleting through its own `forget`.
+  const keyDeletions = new KeyDeletions({
+    records,
+    sources: () => sources.map(({ source, live }) => ({ id: source.id, on: () => true, ...(live.forget ? { forget: (key: string) => live.forget!(key) } : {}), root: credentialRoot(paths.configFile, source) })),
+    renewing: (key) => sourceValues.renewalUnderway(key),
+    quiet: (key, signal) => sourceValues.keyQuiet(key, signal),
+    present: async (key) => (await config.load()).keys.some((each) => each.name === key),
+    log: { info: (text) => events.info(text), warn: (text) => events.warn(text) },
+  });
   // What each subscription key has left, read off the gateway; a used-up key's requests stop there (keys.<k>.allowOverage lets them go on).
   const allowances = new KeyAllowances(records, (text) => events.info(text));
   // When keys and secrets were added and replaced: the config keeps no times, so each reload notes what changed.
@@ -3378,7 +3391,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         setup: () => setupCatalogOf(agents),
         // Whose each sign-in is, from the first source that holds one of that name.
         signins: (key) => signinInfo(sources, key),
-        forgetSignin: (key) => forgetSignin(sources, key),
+        // Deleted in a task of its own after any renewal of it (the answer never waits for that renewal).
+        removeSignin: (key) => keyDeletions.remove(key),
         credentialTimes,
         generatedTokens,
         secretValues: () => savedSecrets(),
@@ -3806,6 +3820,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   };
   const signinReminders = setInterval(() => void remindSignins().catch(() => {}), 60 * 60_000);
   signinReminders.unref?.();
+  // A removed key's deletion a stop or a crash left: done now, if the key is still absent (p6-design.md §4.11).
+  keyDeletions.resume();
   state = "running";
   events.info(`ready, control socket ${paths.socket}`);
 
@@ -3881,6 +3897,10 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       // A renewal under way saves the only live tokens: waited for before anything stops, then the VMs drained, until the
       // deadline (`renewalsThenDrain`, shared with a failed start).
       let vmsDone = await renewalsThenDrain(vmDeadline);
+      // Then the removed keys' deletions under way (each after its key's renewal, now over), until the same deadline: one
+      // left over keeps its record, done at the next start (p6-design.md §4.11).
+      await keyDeletions.settled(vmDeadline);
+      if (keyDeletions.pending()) events.warn("stopping: a removed key's sign-in was still being deleted at the stop's deadline; the next start finishes it");
       // The rest of the stop is measured from here (the bound ladder's margin, core/stop-bounds.ts).
       const afterWait = Date.now();
       await queue; // an in-flight reload finishes (and answers) before the gateway goes away

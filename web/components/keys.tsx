@@ -46,10 +46,10 @@ export function KeysSection({ keys, houses, providers, setup, noteMax, refresh, 
   const [editing, setEditing] = useState<KeyView>();
   /** A key being added ("new"), or a signed-in one signed in again. */
   const [adding, setAdding] = useState<KeyView | "new">();
-  const save = async (write: Promise<unknown>, done: string) => {
+  const save = async (write: Promise<unknown>, done: string | (() => string)) => {
     try {
       const warning = await written(write);
-      notify(warning ?? done, warning !== undefined);
+      notify(warning ?? (typeof done === "function" ? done() : done), warning !== undefined);
     } finally {
       await refresh();
     }
@@ -60,7 +60,12 @@ export function KeysSection({ keys, houses, providers, setup, noteMax, refresh, 
       body: key.pets.length > 0 ? `${key.pets.join(", ")} run${key.pets.length > 1 ? "" : "s"} on it: give ${key.pets.length > 1 ? "them" : "it"} another key first.` : "No bot runs on it.",
       confirmLabel: "Remove",
       danger: true,
-      onConfirm: () => save(api.removeKey(key.name), `Key ${key.name} removed`),
+      // Its sign-in deleted only once a renewal of it under way finishes: said so (the daemon's words).
+      onConfirm: () => {
+        let removal: string | undefined;
+        const write = api.removeKey(key.name).then((view) => { removal = view.removal; return view; });
+        return save(write, () => (removal ? `Key ${key.name} removed; ${removal}` : `Key ${key.name} removed`));
+      },
     });
   return (
     <Section

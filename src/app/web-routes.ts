@@ -57,6 +57,7 @@ import type { AgentView, FeatureView, ChannelKindView, ChatWatchStartView, CodeS
 import type { SigninAccount } from "../core/credential-source";
 import type { SourceSignins } from "./source-signins";
 import type { KeySignin } from "./keys";
+import { deletedAfterRenewal } from "./key-deletions";
 import type { Onboarding } from "./onboarding";
 import type { ChatWatches } from "./chat-watches";
 import { DEFAULT_BOT, SETUP_FEATURES, defaultBotSize, offHarnessWords, setupCatalog, type SetupCatalog } from "../core/onboarding";
@@ -74,6 +75,9 @@ import { join } from "node:path";
 import type { PetAvailability, VolumesView } from "./web-views";
 import { removeBot, removeKeptVm, removeWorkspace, StaleRemovalError, type DeletionOutcome, type FilesChoice, type Removal, type RemovalDeps } from "./deletions";
 import { homeVolume } from "./homes";
+
+/** How long a key's removal waits for its sign-in's deletion when no renewal of it is under way (else it answers at once). */
+const REMOVAL_ANSWER_WAIT_MS = 2000;
 
 /** A connector kind's sign-in callback (core's frame for plugins' kinds, p4-design.md §3.3). */
 const CALLBACK_PATH = new RegExp(`^/api/connectors/${CONNECTOR_KIND_SEGMENT}/callback$`);
@@ -212,7 +216,11 @@ export interface WebRoutesDeps {
   /** A key's sign-in as its source last saved it (whose, until when); undefined for a pasted key. */
   signins?: (key: string) => KeySignin | undefined;
   /** Removes what the credential sources hold for a key, if any. */
-  forgetSignin?: (key: string) => Promise<void>;
+  /**
+   * A removed key's sign-in deleted, in a task of its own, after any renewal of it under way (p6-design.md §4.11):
+   * `renewing` whether one was (the answer says the deletion finishes after it), `done` once the deletion is over.
+   */
+  removeSignin?: (key: string) => { renewing: boolean; done: Promise<void> };
   /** Every stored credential's value (keys, secrets, tokens, passwords): masked in what an unexpected error logs. */
   secretValues?: () => readonly string[];
   /** When each key and secret was added and last replaced (noted at each look); none: no times shown. */
@@ -599,10 +607,10 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   };
 
   /** After a write to the keys: the reload, and the keys as written. */
-  const keysWritten = async (household: Household, what: string, status = 200): Promise<Response> => {
-    events.info(`web: key ${what}`);
+  const keysWritten = async (household: Household, what: string, status = 200, said: Pick<KeysView, "removal"> = {}): Promise<Response> => {
+    events.info(`web: key ${what}${said.removal ? `; ${said.removal}` : ""}`);
     const state = await applied();
-    return json({ keys: keysOf(household), ...state } satisfies KeysView, status);
+    return json({ keys: keysOf(household), ...said, ...state } satisfies KeysView, status);
   };
 
   /**
@@ -1193,8 +1201,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const active = (await loadEffective()).houses.flatMap(house => house.pets.filter(pet => roleOf(pet) === "sideworker" && pet.key === name).map(pet => `${house.name}/${pet.name}`));
       if (active.length) throw new HouseholdError(`key '${name}' is used by sideworkers: ${active.join(", ")}; close them first`);
       const removed = await config.removeKey(name!);
-      await deps.forgetSignin?.(name!); // a sign-in's tokens go with its key
-      return keysWritten(removed, `${name} removed`);
+      // A sign-in's tokens go with its key, after any renewal of it, in a task of its own: the answer never waits for a
+      // renewal (one with none under way is waited for briefly, so "removed" means gone).
+      const deletion = deps.removeSignin?.(name!);
+      if (deletion && !deletion.renewing) await Promise.race([deletion.done, Bun.sleep(REMOVAL_ANSWER_WAIT_MS)]);
+      return keysWritten(removed, `${name} removed`, 200, deletion?.renewing ? { removal: deletedAfterRenewal() } : {});
     }],
     ["GET", /^\/api\/houses\/([^/]+)\/secrets$/, async ({ params: [houseName] }) => {
       const household = await config.load();

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { petCredentials } from "../../src/app/gateway";
 import type { SubjectRule } from "../../src/core/egress";
 import { ensureCertificates } from "../../src/infra/certificates";
-import { SIGNIN_ENDED, SOURCE_NOT_FOR_HOST, SOURCE_UNAVAILABLE, SOURCE_VALUE_UNAVAILABLE, startInterceptor, TOKEN_UNAVAILABLE, WEBSOCKET_REFUSED, type Interceptor, type TokenOutlook } from "../../src/infra/mitm-server";
+import { SIGNIN_ENDED, signinSourceFailed, SOURCE_NOT_FOR_HOST, SOURCE_UNAVAILABLE, SOURCE_VALUE_UNAVAILABLE, startInterceptor, TOKEN_UNAVAILABLE, WEBSOCKET_REFUSED, type Interceptor, type TokenOutlook } from "../../src/infra/mitm-server";
 import type { GatewayPolicy } from "../../src/infra/gateway-policy";
 import { startProxy, type ProxyLogEntry } from "../../src/infra/proxy-server";
 import { tempDir } from "../helpers";
@@ -234,6 +234,27 @@ test("a sign-in's key between tokens: 503 with when to try again, never sent; he
   expect(requests[0]).toMatchObject({ pet: "signed", swapped: false });
   // The log never names the token.
   expect(JSON.stringify(logs)).not.toContain("RENEWED-TOKEN");
+});
+
+test("a sign-in's key whose source's plugin is not working, past its hold: 403 naming the plugin (p6-design.md §4.8), never sent; a label that is no plain words is not quoted", async () => {
+  seen.length = 0;
+  const answer = async () => {
+    const response = await call("/v1/messages", { authorization: "Bearer placeholder" });
+    return { status: response.status, retryAfter: response.headers.get("retry-after"), body: await response.text() };
+  };
+  try {
+    at("signed");
+    coming = () => ({ ended: "source-failed", label: "Fixture sign-in" });
+    expect(await answer()).toEqual({ status: 403, retryAfter: null, body: "Household gateway: the key's sign-in comes from plugin Fixture sign-in, which is not working: it gets no token until that plugin works again\n" });
+    // Words a label could smuggle (a line break, markup) are never quoted.
+    coming = () => ({ ended: "source-failed", label: "x\nGET / HTTP/1.1" });
+    expect((await answer()).body).toBe(`Household gateway: ${signinSourceFailed(undefined)}\n`);
+    expect(signinSourceFailed("<b>Signer</b>")).toContain("from plugin a plugin, which");
+    expect(seen).toEqual([]);
+  } finally {
+    coming = undefined;
+    at("sibling");
+  }
 });
 
 test("streamed responses arrive chunk by chunk", async () => {

@@ -36,7 +36,7 @@ import type { PendingRow, PluginRecord, PluginRecords } from "../infra/plugin-st
 import { guardedSteps, ownership, type PluginStorage, type SqlScope } from "../infra/plugin-sql";
 import type { OwnerProblem } from "../infra/migration-registry";
 import { parseManifestText } from "../core/plugin-manifest";
-import type { SourceProvider } from "./source-values";
+import type { KeySource, SourceProvider } from "./source-values";
 import type { BundledPlugin } from "./plugins";
 import type { PluginSkills } from "./skills-assembly";
 import type { LocalLoad } from "./plugin-loader";
@@ -387,6 +387,11 @@ interface Entry {
   leasesUntil?: number;
   /** Its disable's finish, running outside the reload queue (`disable`): it is `disabling` until it settles. */
   finishing?: Promise<void>;
+  /**
+   * Failed, its run waiting for its open leases (a key source's failure, p6-design.md §2.10, N3), and turned off by its
+   * owner meanwhile: its values went at once; it is off once that finish is over (`turnedOffFailed`).
+   */
+  offAfterFinish?: true;
   source: "bundled" | "local";
   manifest?: PluginManifest;
   /** Its label before a manifest could be read: the id. */
@@ -1403,6 +1408,10 @@ export class PluginHost {
 
   /** The plugin is failed: its generations end, its resources close, and `reason` says why. */
   private fail(entry: Entry, reason: string): void {
+    // A key source's failure never cuts a renewal under way (p6-design.md §2.10, N3): with a lease open, its run ends
+    // here (step 1, its values held) and finishes once its open leases have ended, outside the reload queue (set as
+    // `finishing` at once, so what follows leaves it to that finish).
+    if (!entry.finishing && entry.activation?.gen.alive && entry.activation.gen.leases.size > 0 && this.keySourcePlugin(entry)) void this.disable(entry, "failed", { atStepOne: true });
     // What waits on its connector kinds learns it failed (before its executors are let go); its sources' values go.
     if (entry.activation?.gen.alive) { this.sourcesEnded(entry, "failed"); this.connectorsEnded(entry, "failed"); }
     // Its messages wait, held, until it is on again (a failure is never the owner's decision about them).
@@ -1431,6 +1440,14 @@ export class PluginHost {
   private failRun(entry: Entry, reason: string): void {
     this.fail(entry, reason);
     this.deps.marker.clear(entry.id);
+  }
+
+  /**
+   * Whether `entry` provides a key-target credential source (one its manifest declares sign-in VMs for): its stray
+   * errors degrade it until the breaker trips, and its failure waits for its open leases (p6-design.md §2.10, N3).
+   */
+  private keySourcePlugin(entry: Pick<Entry, "manifest">): boolean {
+    return entry.manifest?.provides.credentialSources?.some((source) => source.utility !== undefined) === true;
   }
 
   /** Marks the plugin degraded with `reason` (its latest failure), unless it is failed or off already. */
@@ -2830,7 +2847,7 @@ export class PluginHost {
     if (lease.ended) return false;
     const deadline = Math.min(gen.leaseCapAt ?? Number.POSITIVE_INFINITY, this.leaseDeadline ?? Number.POSITIVE_INFINITY);
     if (this.now() < deadline) return true;
-    this.endLease(entry, lease, this.leaseDeadline !== undefined && deadline === this.leaseDeadline ? "Household stopped" : "the plugin was turned off");
+    this.endLease(entry, lease, this.leaseDeadline !== undefined && deadline === this.leaseDeadline ? "Household stopped" : gen.endedHow === "failed" ? "the plugin stopped working" : "the plugin was turned off");
     return false;
   }
 
@@ -2838,7 +2855,7 @@ export class PluginHost {
    * Ends `lease` (its exec aborted) past its bound, and retires the VMs it was used on (closed: no read-back runs on one
    * after it), then says why: the end first, so a log that throws never keeps it open.
    */
-  private endLease(entry: Pick<Entry, "label">, lease: OpenLease, before: "the plugin was turned off" | "Household stopped"): void {
+  private endLease(entry: Pick<Entry, "label">, lease: OpenLease, before: "the plugin was turned off" | "the plugin stopped working" | "Household stopped"): void {
     lease.end();
     for (const vm of lease.vms) { try { void vm.close().catch(() => {}); } catch { /* closed at its run's finish */ } }
     this.say("warn", `plugin ${entry.label}: a renewal (${lease.label}) did not finish before ${before}; if its bots get no answers, sign in again`);
@@ -2856,7 +2873,7 @@ export class PluginHost {
     try {
       if (gen.leases.size && this.now() < until()) {
         own.leasesUntil = until();
-        this.say("info", `plugin ${own.label}: turning off: ${gen.leases.size === 1 ? "a sign-in renewal is" : `${gen.leases.size} sign-in renewals are`} finishing (at most ${Math.ceil((until() - this.now()) / 1000)} s)`);
+        this.say("info", `plugin ${own.label}: ${gen.endedHow === "failed" ? "not working" : "turning off"}: ${gen.leases.size === 1 ? "a sign-in renewal is" : `${gen.leases.size} sign-in renewals are`} finishing (at most ${Math.ceil((until() - this.now()) / 1000)} s)`);
         let open = gen.leases.size;
         while (gen.leases.size && this.now() < until()) {
           own.leasesUntil = until();
@@ -2867,7 +2884,7 @@ export class PluginHost {
     } finally {
       delete own.leasesUntil;
       const stopping = this.leaseDeadline !== undefined && this.now() >= this.leaseDeadline;
-      for (const lease of [...gen.leases]) this.endLease(own, lease, stopping ? "Household stopped" : "the plugin was turned off");
+      for (const lease of [...gen.leases]) this.endLease(own, lease, stopping ? "Household stopped" : gen.endedHow === "failed" ? "the plugin stopped working" : "the plugin was turned off");
     }
   }
 
@@ -3819,6 +3836,40 @@ export class PluginHost {
           active: on && contribution !== undefined && activation?.sourcesRegistered === true,
           ...(activation && on ? { generation: activation.gen.id, finished: this.finishedOf(activation) } : {}), ...(contribution ? { contribution } : {}),
           run: <T>(what: string, fn: () => T, ms?: number): T => this.runSource(entry, what, fn, ms),
+        };
+      });
+    });
+  }
+
+  /**
+   * The key-target credential sources of the plugins installed (those whose manifest declares their sign-in VMs), as
+   * `SourceValues`' key sources (p6-design.md §4.3, §2.10): each on while its plugin's run is on and its contribution
+   * registered, told what to keep through the plugin's code under that run (`keep`, as a secret source is), and known
+   * by its plugin, so its run's end reaches its keys (turned off: gone; failed: held, N3). Which keys a source keeps is
+   * core's to say, from the harnesses' source uses: none names a plugin's source before the sign-ins move (P6.8).
+   */
+  keySources(): KeySource[] {
+    return this.sorted().flatMap((entry) => {
+      const manifest = entry.manifest;
+      if (!manifest || entry.clashed) return [];
+      return (manifest.provides.credentialSources ?? []).filter((source) => source.utility !== undefined).map((source): KeySource => {
+        const contribution = () => {
+          const activation = entry.activation;
+          if (!activation?.gen.alive || activation.sourcesRegistered !== true) return undefined;
+          return activation.contributions.credentialSources?.find((each) => each.id === source.id);
+        };
+        return {
+          id: source.id,
+          plugin: { id: entry.id, label: entry.label },
+          active: () => contribution() !== undefined,
+          keep: (generation, refs, out) => {
+            const given = contribution();
+            if (!given) return;
+            return this.runSource(entry, "keep", () => given.keep(generation, refs, out));
+          },
+          // Its plugin's run ends with the plugin (its disable, its failure): nothing of core's runs for it besides.
+          off: () => {},
+          stop: () => {},
         };
       });
     });
@@ -4790,7 +4841,13 @@ export class PluginHost {
       // what the reload its finish asks for reads: nothing here fails, turns on or cuts that run. The owner's latest wish
       // (on or off) is kept, as the admin and the API show it; a broken section keeps the one before, for that reload to
       // judge (wanted on before it broke: a failure then).
-      if (entry.finishing) { if (!wanted.problem) entry.wanted = wanted.on; continue; }
+      if (entry.finishing) {
+        // A failed key source waiting for its leases, turned off by its owner (N3): its values go now; its run is still
+        // untouchable, and it is off once its finish is over (turned on again meanwhile: then tried again, as off then on).
+        if (!wanted.problem && !wanted.on && entry.wanted && entry.state === "failed" && entry.manifest) { this.failedSourcesOff(entry); entry.offAfterFinish = true; }
+        if (!wanted.problem) entry.wanted = wanted.on;
+        continue;
+      }
       const was = entry.wanted;
       entry.wanted = wanted.on;
       const running = !!entry.describeGen?.alive;
@@ -4799,7 +4856,7 @@ export class PluginHost {
       // One an older Household's local copy of its id keeps from starting is failed with why, off or not: never shown as
       // off with a way to turn it on that would be refused.
       if (wanted.problem && (running || was || entry.sectionProblem || entry.blocked !== undefined)) {
-        if (running) await this.disable(entry, "failed");
+        if (running) await this.disable(entry, "failed", { atStepOne: true });
         this.fail(entry, wanted.problem);
         entry.sectionProblem = true;
         if (running) done.push(`plugin ${entry.label} failed: ${wanted.problem}`);
@@ -4826,14 +4883,8 @@ export class PluginHost {
       // One that failed, turned off by its owner: off now, its failure no longer said (turned on again, it is tried
       // again and says its own). Household's own that cannot be read at all stays failed: there is nothing to turn on.
       if (!running && !wanted.on && (was || fixed) && entry.state === "failed" && entry.manifest) {
-        // What waited on its connector kinds, undecidable while it failed, is cancelled now: the owner turned it off.
-        if (entry.manifest.provides.connectors?.length) { try { this.deps.connectors?.ended?.(entry.id, "off"); } catch { /* cancelled at the next start instead (no-provider) */ } }
-        entry.state = "disabled";
-        delete entry.reason;
-        delete entry.breaker;
-        // Its drain's failure is said no more while it is off: its rows wait for it to be on (`house plugin pending`).
-        delete entry.drainFailed;
-        delete entry.drainFailing;
+        this.failedSourcesOff(entry);
+        this.turnedOffFailed(entry);
         done.push(`plugin ${entry.label} turned off`);
         continue;
       }
@@ -4858,6 +4909,28 @@ export class PluginHost {
     // The run record says the local plugins running now (none kept unless Household's start has finished).
     try { this.deps.marker.runningLocal(this.activeLocal()); } catch { /* the marker cannot be written */ }
     return done;
+  }
+
+  /**
+   * A failed plugin turned off by its owner: its credential sources' values (a key source's held tokens, N3) and their
+   * files go at once (p6-design.md §2.10). Never throws into the reload.
+   */
+  private failedSourcesOff(entry: Entry): void {
+    if (!entry.manifest?.provides.credentialSources?.length) return;
+    try { this.deps.credentialSources?.ended(entry.id, "off"); } catch (error) { this.say("error", `plugin ${entry.label}: the values of its credential sources could not be withdrawn as it was turned off (${error instanceof Error ? error.message : "error"})`); }
+  }
+
+  /** A failed plugin turned off by its owner, its run over: off now, its failure no longer said. */
+  private turnedOffFailed(entry: Entry): void {
+    delete entry.offAfterFinish;
+    // What waited on its connector kinds, undecidable while it failed, is cancelled now: the owner turned it off.
+    if (entry.manifest?.provides.connectors?.length) { try { this.deps.connectors?.ended?.(entry.id, "off"); } catch { /* cancelled at the next start instead (no-provider) */ } }
+    entry.state = "disabled";
+    delete entry.reason;
+    delete entry.breaker;
+    // Its drain's failure is said no more while it is off: its rows wait for it to be on (`house plugin pending`).
+    delete entry.drainFailed;
+    delete entry.drainFailing;
   }
 
   /**
@@ -4997,8 +5070,11 @@ export class PluginHost {
     if (own.finishing) { if (!atStepOne) await own.finishing; return; }
     if (own.activation?.gen.alive) { own.activation.gen.endedHow ??= how; this.sourcesEnded(own, how); this.connectorsEnded(own, how); }
     // A failure (an error nothing handled) ends it at once: nothing drains, nothing is exempt, no window (§2.6 is for
-    // the owner's turning off). A daemon stop drains within its bound, but exempts nothing and leaves no window.
-    if (how === "failed") { own.activation?.gen.end(); own.describeGen?.end(); }
+    // the owner's turning off). A daemon stop drains within its bound, but exempts nothing and leaves no window. A key
+    // source's failure (p6-design.md §2.10, N3) ends it as step 1 does instead: its calls refused at once, its lease gate
+    // shut, only what a lease open now keeps alive goes on (no drain), and it finishes once those leases end.
+    const waitsForLeases = how === "failed" && this.keySourcePlugin(own);
+    if (how === "failed" && !waitsForLeases) { own.activation?.gen.end(); own.describeGen?.end(); }
     const activation = own.activation;
     const hadActivation = !!activation && (activation.gen.alive || how === "failed");
     // Its log stays open while it lets go (its abort handlers, deactivate), closed once this protocol is over.
@@ -5015,7 +5091,7 @@ export class PluginHost {
     // Off from here, as everything of Household reads it: `disabling` parses and places as off (its kinds, harnesses,
     // switches and sources go with its descriptions), not at the end of its finish.
     own.described = undefined;
-    if (own.state !== "failed") { own.state = "disabling"; delete own.reason; }
+    if (own.state !== "failed") { own.state = how === "failed" ? "failed" : "disabling"; delete own.reason; }
     // Step 2: the messages of the origins it owns are held from now on, kept queued and stored (never withdrawn).
     this.markOrigins(own, "hold");
     // Step 3 (p5-design.md §3.9, M4): what it asked the owner for is cancelled, its previews closed and their ports freed,
@@ -5025,8 +5101,9 @@ export class PluginHost {
       .catch((error: unknown) => { this.deps.log.error(`plugin ${own.label}: turning it off did not finish cleanly (${reasonOf(error)})`); })
       .finally(() => { if (own.finishing === finishing) delete own.finishing; });
     own.finishing = finishing;
-    // The owner's turning off from a reload returns here (the reload goes on); anything else sees it through.
-    if (!atStepOne || how !== "off") await finishing;
+    // The owner's turning off from a reload returns here (the reload goes on), and a key source's failure (its leases
+    // waited for outside the queue); anything else sees it through.
+    if (!atStepOne || (how !== "off" && !waitsForLeases)) await finishing;
   }
 
   /** When plugin `id`'s disable is over (its finish outside the queue), or now when none runs (tests, the owner's answer). */
@@ -5090,6 +5167,8 @@ export class PluginHost {
       if (own.activation === activation) own.activation = undefined;
       if (!own.activation) own.described = undefined;
       if (own.state === "disabling") { own.state = "disabled"; delete own.reason; }
+      // A failed key source its owner turned off while its leases were waited for: off now, its run over.
+      if (own.offAfterFinish && own.state === "failed") this.turnedOffFailed(own);
       // A legacy block found as it was turned off: failed with why now, its run over.
       const blocked = own.blockAfterFinish;
       delete own.blockAfterFinish;
@@ -5098,7 +5177,8 @@ export class PluginHost {
       this.say("info", `plugin ${own.label} is off`);
       // A reload takes up what it left: turned on again when wanted, its window permitting (never during a stop: the
       // daemon's callback fences it in the job).
-      if (how === "off") { try { this.deps.disabled?.(); } catch { /* the next change's reload does */ } }
+      // A key source's failure waited for its leases: the reload takes up what the owner asked meanwhile (off, on again).
+      if (how === "off" || (how === "failed" && this.keySourcePlugin(own))) { try { this.deps.disabled?.(); } catch { /* the next change's reload does */ } }
     }
   }
 
@@ -5118,7 +5198,9 @@ export class PluginHost {
     // a run turning off, over, failed already or replaced since is untouchable (p6-design.md §4.7). Any kind.
     const live = this.liveRun(id);
     if (live === undefined || (run !== undefined && run !== live)) { this.say("warn", `plugin ${entry.label}: ${came}, from a run of it that is not on; it stays as it is`); return undefined; }
-    if (entry.manifest?.grants.includes("harness")) {
+    // A harness's bots and a key source's sign-ins are not stopped for one stray promise (p6-design.md §2.10): degraded,
+    // working, until the breaker trips.
+    if (entry.manifest?.grants.includes("harness") || this.keySourcePlugin(entry)) {
       const now = this.now();
       entry.strays = [...(entry.strays ?? []).filter((at) => now - at < STRAY_WINDOW_MS), now];
       if (entry.strays.length < STRAY_FAILURES) {
@@ -5128,7 +5210,8 @@ export class PluginHost {
       }
       reason = `${STRAY_FAILURES} errors nothing handled came from its code within ${STRAY_WINDOW_MS / 60_000} minutes${ref ? ` (the last: ref ${ref})` : ""}; turn it on again to try it once more`;
     }
-    await this.disable(entry, "failed");
+    // A key source's failure returns at its step 1 (its leases waited for outside the queue, N3); any other is seen through.
+    await this.disable(entry, "failed", { atStepOne: true });
     entry.state = "failed";
     entry.reason = reason;
     return "failed";
@@ -5176,6 +5259,16 @@ export class PluginHost {
     return "turning off: what it had under way is finishing";
   }
 
+  /**
+   * Its state and why, as shown: a failed key source whose leases are waited for says so (and for how long); one its
+   * owner turned off meanwhile is turning off (p6-design.md §2.10, N3).
+   */
+  private shownState(entry: Entry): { state: PluginState; reason?: string } {
+    if (entry.state === "failed" && entry.offAfterFinish && entry.finishing) return { state: "disabling", reason: this.turningOffWords(entry) };
+    if (entry.reason) return { state: entry.state, reason: entry.state === "failed" && entry.leasesUntil !== undefined ? `${entry.reason}; a sign-in renewal is finishing (${Math.max(1, Math.ceil((entry.leasesUntil - this.now()) / 1000))} s)` : entry.reason };
+    return { state: entry.state, ...(entry.state === "disabling" ? { reason: this.turningOffWords(entry) } : {}) };
+  }
+
   list(): PluginView[] {
     return this.sorted().map((entry) => {
       const manifest = entry.manifest;
@@ -5183,7 +5276,7 @@ export class PluginHost {
       const provides = manifest ? [...(manifest.provides.channelKinds ?? []).map((kind) => `kind ${kind}`), ...(manifest.provides.platforms ?? []).map((platform) => `platform ${platform}`), ...(manifest.provides.connectors ?? []).map((kind) => `connector ${kind}`), ...(manifest.provides.harnesses ?? []).map((harness) => `harness ${harness.name}`), ...(manifest.provides.switch ? [`switch ${entry.id}`] : []), ...(manifest.provides.contextTag ? [`context ${manifest.provides.contextTag}`] : [])] : [];
       return {
         id: entry.id, label: entry.label, description: manifest?.description ?? "", version: manifest?.version ?? entry.record?.version ?? "",
-        source: entry.source, enabled: entry.wanted, state: entry.state, ...(entry.reason ? { reason: entry.reason } : entry.state === "disabling" ? { reason: this.turningOffWords(entry) } : {}),
+        source: entry.source, enabled: entry.wanted, ...this.shownState(entry),
         grants: (manifest?.grants ?? []).map((grant) => ({ grant, words: grantWords(grant, manifest ? grantNamesOf(manifest) : {}) })),
         // A contract not frozen yet matters to a local plugin (made for one minor version); a bundled one ships with it.
         unstable: entry.source === "local" && (manifest?.unstable ?? false),
