@@ -297,7 +297,7 @@ export interface DaemonDeps {
    */
   outbound?: { resolve?: Resolve; dialer?: OutboundDialer; ownAddresses?: () => string[]; origins?: ReadonlyMap<string, OutboundOrigin> };
   plugins?: {
-    bundled?: readonly BundledPlugin[]; records?: PluginRecords; storage?: PluginStorage; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number; refreshWindow?: number; executeDrain?: number; devicePoll?: number };
+    bundled?: readonly BundledPlugin[]; records?: PluginRecords; storage?: PluginStorage; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number; refreshWindow?: number; executeDrain?: number; devicePoll?: number; leaseCap?: number };
     /** The daemon's environment variables plugins may read (`ctx.hostEnv`), read where it starts (`pluginHostEnv`). */
     hostEnv?: Readonly<Record<string, string>>;
     /** A release: harness images are the lock's, by name (`harnessImageOf`). `COMPILED` unless a test says (a release-like build). */
@@ -1058,6 +1058,8 @@ export async function startDaemon(deps: DaemonDeps) {
   const utilities = new Map<string, SubjectSpec & { subject: AgentSubject }>();
   /** The reload queue's jobs (`enqueue`), each under a record its code and what it starts carry. */
   const queueJobs = new QueueJobs();
+  /** Household is stopping (`stop` began): a plugin's disable finishing then asks for no reload. */
+  let stoppingNow = false;
   const bundledHere = deps.plugins?.bundled ?? bundledPlugins();
   /**
    * The image a source's sign-in VM boots (its `utility`): the bundled plugin's whose manifest provides its harness (in a
@@ -1533,6 +1535,8 @@ export async function startDaemon(deps: DaemonDeps) {
     ...(deps.plugins?.timeouts ? { timeouts: (({ devicePoll: _, ...host }) => host)(deps.plugins.timeouts) } : {}),
     // A plugin turned on while its previous run was still finishing (p4-design.md §2.6 c): a reload turns it on.
     windowClosed: () => { void reload().catch((error: unknown) => logFailure(() => `plugins: the reload that turns a plugin on failed: ${loggable(error)}`)); },
+    // A plugin's disable finished outside the queue (p6-design.md §4.7): a reload takes up what it left (on again if wanted).
+    disabled: () => { if (!stoppingNow) void reload().catch((error: unknown) => logFailure(() => `plugins: the reload after a plugin was turned off failed: ${loggable(error)}`)); },
     ...(deps.outbound ? { outbound: deps.outbound } : {}),
     ...(deps.plugins?.hostEnv ? { hostEnv: deps.plugins.hostEnv } : {}),
     // Household's key-value records for plugins' ctx.kv (grant storage), and the connector lists an older Household
@@ -3727,6 +3731,9 @@ export async function startDaemon(deps: DaemonDeps) {
       // and boots under way, sign-in requests unwinding), counted from the signal (core/stop-bounds.ts): each step takes
       // what is left of it; the rest of the stop fits under the hard bound after it (signal + 120 s, `runDaemon`).
       const vmDeadline = signalledAt + (deps.stopLeaseWaitMs ?? STOP_LEASE_WAIT_MS);
+      stoppingNow = true;
+      // No plugin takes a lease from here (P-5's gate for plugins), and none is waited for past the deadline.
+      plugins.closeLeases(vmDeadline);
       // No sign-in VM starts either: those waiting for a place are refused (a queued renewal has handed nothing in yet),
       // and the sign-in VMs are closed; a renewal's VM stays for the exchange the wait below is for.
       await utilityVms.stop(vmDeadline);
@@ -3753,9 +3760,12 @@ export async function startDaemon(deps: DaemonDeps) {
       pets.stopWaiting();
       // A renewal under way saves the only live tokens: waited for before anything stops, any keeper's (each says when a
       // renewal starts and ends) and any source's own jobs, until the deadline. (Deadlines from the signal: P6.3b.)
-      await Promise.race([Promise.all([sourceValues.settled(), ...sources.map(({ live }) => live.idle?.())]), Bun.sleep(Math.max(0, vmDeadline - Date.now()))]);
+      // Plugins' open leases likewise (p6-design.md §4.7 H1c): each until its owner ends it, until the same deadline.
+      await Promise.race([Promise.all([sourceValues.settled(), plugins.leasesSettled(), ...sources.map(({ live }) => live.idle?.())]), Bun.sleep(Math.max(0, vmDeadline - Date.now()))]);
       // Then every sign-in VM left (a plugin's renewal VM with no exchange under way) is closed, and the boots that may
       // have a VM and the removals under way are waited for, until the same deadline: none is cut by the runtime's cancel.
+      // A plugin's lease still open at the deadline is ended now, said with the stop's line, before its VM goes below.
+      plugins.endOpenLeases();
       let vmsDone = await utilityVms.drain();
       // The rest of the stop is measured from here (the bound ladder's margin, core/stop-bounds.ts).
       const afterWait = Date.now();

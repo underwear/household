@@ -176,6 +176,7 @@ describe("the activation's order (N2; P5.3a review: the release after turns.afte
     expect(toolOf(host, "tasks_go")).toBeDefined();
     // Turned off and on again: held at its disable, released again only after its next afterDrain.
     await host.reconcile(off("tasks"));
+    await host.finishing("tasks"); // its finish runs outside the reload (p6-design.md §4.7): on again once it is over
     order.length = 0;
     await host.reconcile(on("tasks"));
     expect(order).toEqual(["activate", "drain tasks", "afterDrain starts, cron held", "afterDrain returns, tools not registered", "release cron", "registered tasks"]);

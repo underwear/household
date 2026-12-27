@@ -21,9 +21,9 @@ export const STOP_LEASE_WAIT_MS = 100_000;
 
 /**
  * The stop's hard bound after its signal: past it the daemon exits non-zero, whatever it was doing. Between the lease
- * wait and it, the rest of the stop (the reload in flight, the plugins' drain and deactivation, 5 s each, the channels,
- * the gateway): measured at well under a second on the gate fixture (`daemon.stop`'s line "the rest of the stop took
- * N ms"), so its 20 s are a margin of many times over.
+ * wait and it, the rest of the stop (the reload in flight, the plugins' drain and deactivation, the channels, the
+ * gateway): measured at 4 to 5 ms on the gate fixture (`daemon.stop`'s line "the rest of the stop took N ms"); its worst
+ * case by construction is the plugins' drain and deactivate, 5 s each, all plugins in parallel: its 20 s cover both.
  */
 export const STOP_BOUND_MS = 120_000;
 

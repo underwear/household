@@ -37,7 +37,7 @@ export interface PluginsView {
 /** What turning a plugin on or off came to: it on its own row, and what was done ("tried again": the breaker's mark cleared). */
 export interface PluginToggleView {
   plugin: PluginView;
-  done: "turned on" | "tried again" | "turned off" | "waits for a restart" | "turned on, but it failed" | `turning on in ${number} s: the previous run is still finishing`;
+  done: "turned on" | "tried again" | "turned off" | "waits for a restart" | "turned on, but it failed" | `turning on in ${number} s: the previous run is still finishing` | `turning off: ${string}`;
   /** The reload goes on past the wait (it starts bots): its result is the log's. */
   applying?: true;
 }
@@ -118,7 +118,7 @@ const settingsBody = z.strictObject({ settings: z.record(z.string().max(100), z.
 const finishBody = z.strictObject({ withoutArchive: z.literal(true), rows: z.array(z.number().int().positive()).min(1).max(1000) });
 
 export interface PluginRoutesDeps {
-  host: Pick<PluginHost, "list" | "retry" | "label" | "knows" | "unknownLocal" | "manifestOf" | "pending" | "pendingDecided" | "isOn"> & Partial<Pick<PluginHost, "legacyBlocked">>;
+  host: Pick<PluginHost, "list" | "retry" | "label" | "knows" | "unknownLocal" | "manifestOf" | "pending" | "pendingDecided" | "isOn"> & Partial<Pick<PluginHost, "legacyBlocked" | "finishing">>;
   installs: Pick<PluginInstalls, "preview" | "confirm" | "remove">;
   /** A plugin's connector kinds' connections of removed workspaces still to forget (none: it has none). */
   connectorPending?(plugin: string): ConnectorPendingView[];
@@ -282,7 +282,18 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
       await deps.config.setPlugin(id, { enabled: false });
       const state = await applied();
       deps.log(`plugin ${id}: turned off`);
-      return json({ plugin: viewOf(id)!, done: "turned off", ...state } satisfies PluginToggleView);
+      // Its finish runs outside the reload queue (p6-design.md §4.7): waited for here a while (its calls' drain and its
+      // deactivate), never in the queue; one still finishing then (a sign-in renewal under a lease) is said so.
+      const finishing = deps.host.finishing?.(id);
+      if (finishing) {
+        let done = false;
+        void finishing.then(() => { done = true; });
+        // Answered once it is off, or once it says it waits for a renewal (that can take minutes), at most the wait.
+        const until = Date.now() + TURN_OFF_ANSWER_WAIT_MS;
+        while (!done && Date.now() < until && !viewOf(id)?.reason?.startsWith("turning off: a sign-in renewal")) await Promise.race([finishing, Bun.sleep(50)]);
+      }
+      const now = viewOf(id)!;
+      return json({ plugin: now, done: now.state === "disabling" ? (now.reason?.startsWith("turning off: ") ? now.reason as `turning off: ${string}` : "turning off: what it had under way is finishing") : "turned off", ...state } satisfies PluginToggleView);
     } catch (error) {
       if (error instanceof NotFound) return json({ error: error.message }, 404);
       if (error instanceof HouseholdError) return json({ error: withoutPaths(error.message) }, 400);
@@ -292,6 +303,12 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
   const routers = { admin: answer("admin"), cli: answer("cli") };
   return Object.assign((request: Request, surface: "admin" | "cli" = "admin") => routers[surface](request), { routes: PLUGIN_ROUTES });
 }
+
+/**
+ * How long the owner's "turn off" waits for the plugin's finish before it answers (outside the reload queue): its calls'
+ * drain and its deactivate, 5 s each, and a moment. A renewal under a lease takes longer: said as turning off.
+ */
+const TURN_OFF_ANSWER_WAIT_MS = 11_000;
 
 /** A change of settings refused while household.yaml's lock is held: nothing written. */
 class SettingsRefused extends Error {

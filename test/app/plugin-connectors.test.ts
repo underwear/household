@@ -283,6 +283,8 @@ describe("the request pipeline (§3.5)", () => {
     // The reload the daemon makes: Household's records drop the removed workspace's bindings, and keep what to forget.
     h.bindings.follow([], () => false);
     expect(h.bindings.pendingForgets("ledger")).toMatchObject([{ house: "home", connection: id }]);
+    // Its disable finished (outside the reload, p6-design.md §4.7) before it is turned on again.
+    await h.host.finishing("ledger");
     await h.host.reconcile({ ledger: { enabled: true } });
     expect(h.host.list().find((each) => each.id === "ledger")!.state).toBe("active");
     expect(h.bindings.pendingForgets("ledger")).toEqual([]);

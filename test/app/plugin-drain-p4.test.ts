@@ -106,6 +106,8 @@ test("a call in flight at the disable drains: its kv writes land, its fetch work
   first.open();
   expect(await call).toBe("ok");
   await disabling;
+  // The reload returned at step 1; the drain and the signal are its finish's, outside it (p6-design.md §4.7).
+  await f.plugins.finishing("cal");
   expect(signals).toEqual([false]);
   expect(ctx.signal.aborted).toBe(true);
   expect(f.store.get("p.cal.token")).toBe("rotated");
@@ -131,7 +133,8 @@ test("a new fetch from a pending call after the drain deadline is refused (and p
   await f.start();
   const call = f.runTool();
   await Bun.sleep(20);
-  await f.plugins.reconcile({ cal: { enabled: false } }); // waits out the deadline: the call is still pending
+  await f.plugins.reconcile({ cal: { enabled: false } }); // step 1; its finish waits out the deadline outside the reload
+  await f.plugins.finishing("cal"); // the call is still pending
   expect(slept).toBe("plugin Cal is turned off");
   late.open();
   expect(await call).toBe("done");
@@ -234,6 +237,7 @@ test("a re-enable within the window waits for it (said in seconds), then a reloa
   const f = host({}, { refreshWindow: 600 });
   await f.start();
   await f.plugins.reconcile({ cal: { enabled: false } });
+  await f.plugins.finishing("cal"); // its finish, outside the reload (p6-design.md §4.7); then its window
   expect(await f.plugins.reconcile({ cal: { enabled: true } })).toEqual([]);
   expect(f.plugins.list()[0]).toMatchObject({ state: "disabled", enabled: true, startsIn: 1 });
   await waitFor(() => f.windowsClosed() === 1, 3_000);
@@ -245,6 +249,7 @@ test("a re-enable within the window waits for it (said in seconds), then a reloa
   const bare = host({}, { refreshWindow: 600, grants: ["bot-tools", "outbound"] });
   await bare.start();
   await bare.plugins.reconcile({ cal: { enabled: false } });
+  await bare.plugins.finishing("cal");
   expect(await bare.plugins.reconcile({ cal: { enabled: true } })).toEqual(["plugin Cal turned on"]);
   await bare.plugins.stopAll();
 });

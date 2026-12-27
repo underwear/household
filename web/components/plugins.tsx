@@ -172,6 +172,7 @@ function PluginConnectorForgets({ plugin }: { plugin: PluginView }) {
 function stateWords(plugin: PluginView): string {
   if (plugin.state === "active") return "On";
   if (plugin.state === "disabled") return plugin.enabled ? "Turning on" : "Off";
+  if (plugin.state === "disabling") return `Turning off${plugin.reason?.startsWith("turning off: ") ? `: ${plugin.reason.slice("turning off: ".length)}` : ""}`;
   if (plugin.state === "degraded") return `Not working fully: ${plugin.reason ?? "see the log"}`;
   return `Failed: ${plugin.reason ?? "see the log"}`;
 }

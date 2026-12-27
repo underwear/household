@@ -103,6 +103,7 @@ test("off, its bots need the plugin and their model, mode and settings are opaqu
   expect(registry.installed()).toEqual([{ name: "echo-harness", plugin: "echo", pluginLabel: "Echo", on: false, providers: ["echo", "anthropic"], reservedEnv: ["ECHO_"], envNames: ECHO_ENV_NAMES, files: { skills: ".echo/skills", workspaceSkills: ".echo/skills", instructions: "ECHO.md", session: ".echo-session" } }]);
   expect(reservedEnvOf(registry.agents)).toContain("ECHO_");
   expect(takenProviders(registry.agents)).toContain("echo");
+  await host.finishing("echo"); // its finish runs outside the reload (p6-design.md §4.7): on again once it is over
   await host.reconcile({ echo: { enabled: true } });
   expect(agentOf(registry.agents, pet(), KEYS, "home")).toMatchObject({ model: "echo-1", use: { kind: "API key" } });
   expect(agentCheck(registry.agents)(household([wrongModel]))).toEqual(["bot home/sibling: unknown model 'nope' for harness echo-harness (its models: echo-1, echo-2)"]);
@@ -616,6 +617,7 @@ test("whether a placed harness is the one running now (harnessActive): core's al
   expect(new HarnessRegistry(new Map([[core.name, core]]), []).active(core)).toBe(true);
   await host.reconcile({ echo: { enabled: false } });
   expect(registry.active(first)).toBe(false);
+  await host.finishing("echo");
   await host.reconcile({ echo: { enabled: true } });
   const second = registry.agents.get("echo-harness")!;
   expect(registry.active(first)).toBe(false);
@@ -625,6 +627,7 @@ test("whether a placed harness is the one running now (harnessActive): core's al
 test("a late stray error of a harness plugin that is off leaves it off, never failed", async () => {
   const { host, lines } = await harnessHost();
   await host.reconcile({ echo: { enabled: false } });
+  await host.finishing("echo");
   expect(await host.strayError("echo", "late")).toBeUndefined();
   expect(host.list().find((each) => each.id === "echo")?.state).toBe("disabled");
   expect(lines.some((line) => line.includes("from a run of it that is over; it stays as it is"))).toBe(true);

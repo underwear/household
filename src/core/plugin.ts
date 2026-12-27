@@ -145,8 +145,11 @@ function keyHostsWords(wire: readonly string[], connectors: { setting: string; h
   return `${always.join(", ")}${always.length ? ", and " : ""}${only.join(", ")} only for bots whose owner turns on the account's connectors (setting ${connectors!.setting}), never a scout`;
 }
 
-/** What a plugin is now, as status, the admin and `house plugin ls` say it. */
-export type PluginState = "active" | "degraded" | "failed" | "disabled";
+/**
+ * What a plugin is now, as status, the admin and `house plugin ls` say it. `disabling`: turned off, what it had under
+ * way finishing outside the reload queue (p6-design.md §4.7); everything of Household treats it as off already.
+ */
+export type PluginState = "active" | "degraded" | "failed" | "disabling" | "disabled";
 
 /**
  * The run-time values a plugin is given rather than importing them (zod's major version is part of the plugin API):
@@ -1071,7 +1074,25 @@ export interface PluginContext {
    * Household's own plugins only): core's utility VMs (`PluginAgents`).
    */
   readonly agents?: PluginAgents;
+  /** With `agents`: leases around renewals (`PluginDrain`). */
+  readonly drain?: PluginDrain;
 }
+
+/**
+ * Leases (p6-design.md §4.7): a renewal's window, in which a rotated token exists only in flight (the provider has
+ * answered, the new tokens are not stored yet). Take one synchronously right before the refresh token goes in, pass it
+ * to that `exec`, and end it once the new tokens are stored. A disable waits for open leases (at most 3 minutes) before
+ * it takes anything back, and a stop waits for them (at most until 100 s after its signal); meanwhile the leased exec,
+ * its VM, `exec` on that VM, `ctx.timers.sleep`, `ctx.kv` and `ctx.storage` keep working for it, and nothing else does.
+ * Past those bounds a lease is ended (its exec aborted) and the log says so. For renewals only: a new sign-in takes none.
+ */
+export interface PluginDrain {
+  /** A lease, or `undefined` once its run is ending (turned off, failed) or Household is stopping: start no renewal then. */
+  lease(label: string): Lease | undefined;
+}
+
+/** An open lease (`PluginDrain.lease`). Ending it twice changes nothing; a VM's `close()` ends the leases used on it. */
+export interface Lease { end(): void }
 
 /** How far a sign-in VM's start has got: waiting for one of its source's two, its image (the first downloads it), its boot. */
 export type UtilityPhase = "queued" | "image" | "booting";
@@ -1091,8 +1112,12 @@ export interface PluginAgents {
 
 /** A sign-in VM handed to a plugin (`PluginAgents.utility`). What its commands print goes to the plugin alone: Household never logs it. */
 export interface PluginUtilityVm {
-  /** Runs `command` (each part text), `stdin` given to it; one past `timeoutMs` (at most 5 minutes) or once the VM is closed resolves `ok: false`. */
-  exec(command: string[], stdin?: string, timeoutMs?: number): Promise<{ ok: boolean; output: string }>;
+  /**
+   * Runs `command` (each part text), `stdin` given to it; one past `timeoutMs` (at most 5 minutes) or once the VM is
+   * closed resolves `ok: false`. `lease`: a renewal's (`ctx.drain.lease`), refused once ended and asked again right
+   * before the command starts; the command then runs on the lease's own signal (only its end or its cap stops it).
+   */
+  exec(command: string[], stdin?: string, timeoutMs?: number, lease?: Lease): Promise<{ ok: boolean; output: string }>;
   /** Removes it; never waits for anything else of Household's. */
   close(): Promise<void>;
 }
