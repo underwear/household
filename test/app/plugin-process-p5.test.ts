@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -420,9 +420,20 @@ describe("budgets: per program and 16 host-wide, waited for within the deadline"
     await start(host, on("alpha", "beta"));
     const runs = Object.keys(four).flatMap((id) => Array.from({ length: 4 }, () => a.contexts[0]!.process!.run(id, { stdin: {} })));
     await waitFor(() => io.running() === HOST_PROCESS_CAP);
+    // The delay its wait asks for its give-up (a timer observer), and how long it waited: all of its 2 s, never less
+    // (the clock's resolution apart); a generous watchdog for the other side.
+    const delays: number[] = [];
+    const timeout = globalThis.setTimeout;
+    const observer = spyOn(globalThis, "setTimeout").mockImplementation(((callback: unknown, ms?: number, ...rest: unknown[]) => {
+      if (typeof callback === "function" && callback.name === "giveUp") delays.push(ms ?? 0);
+      return (timeout as unknown as (...args: unknown[]) => ReturnType<typeof setTimeout>)(callback, ms, ...rest);
+    }) as unknown as typeof setTimeout);
     const started = Date.now();
-    expect(await reason(b.contexts[0]!.process!.run("p1", { stdin: {}, timeoutMs: 400 }))).toBe(`its program p1 didn't start within 0.4 s (no free slot: at most ${HOST_PROCESS_CAP} programs run at once on this computer)`);
-    expect(Date.now() - started).toBeGreaterThanOrEqual(350);
+    let refused: string;
+    try { refused = await reason(b.contexts[0]!.process!.run("p1", { stdin: {}, timeoutMs: 2_000 })); } finally { observer.mockRestore(); }
+    const waited = Date.now() - started;
+    expect(refused).toBe(`its program p1 didn't start within 2 s (no free slot: at most ${HOST_PROCESS_CAP} programs run at once on this computer)`);
+    expect([delays.length, delays[0]! >= 1_950 && delays[0]! <= 2_000, waited >= 1_985, waited < 10_000]).toEqual([1, true, true, true]);
     const waiting = b.contexts[0]!.process!.run("p1", { stdin: {}, timeoutMs: 5000 });
     await Bun.sleep(100);
     expect(io.running()).toBe(HOST_PROCESS_CAP);

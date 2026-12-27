@@ -1,6 +1,8 @@
 import { Database } from "bun:sqlite";
 import { spyOn } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { closeSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { parseDocument } from "yaml";
 import { pluginsDir, type LegacyGrant } from "../../src/app/plugin-host";
 import { PluginProcesses, Slots } from "../../src/app/plugin-processes";
@@ -414,6 +416,38 @@ export const V0251_LOGIN = { username: "gate@example.com", password: "gate-mail-
 /** The mail each of its mailboxes held and v0.25.1 read (its subject). */
 export const V0251_OLD = { imap: "Old IMAP mail", pop3: "Old POP3 mail" } as const;
 
+/** The lock a gate run holds while it listens on the seed's ports (`portsLock`). */
+export const PORTS_LOCK = join(tmpdir(), "household-gate-mail-ports.lock");
+
+/** Whether process `pid` is alive (one of another user's counts: it is not ours to signal). */
+const living = (pid: number) => { try { process.kill(pid, 0); return true; } catch (error) { return (error as { code?: string }).code === "EPERM"; } };
+
+/**
+ * Takes `PORTS_LOCK` (made exclusively, this process's pid in it), waiting up to `ms` for another run to let it go; one
+ * whose process is gone is taken over. Resolves to its release.
+ */
+async function portsLock(ms = 120_000): Promise<() => void> {
+  for (const deadline = Date.now() + ms; ;) {
+    try {
+      const fd = openSync(PORTS_LOCK, "wx");
+      try { writeSync(fd, String(process.pid)); } finally { closeSync(fd); }
+      return () => { try { if (readFileSync(PORTS_LOCK, "utf8") === String(process.pid)) rmSync(PORTS_LOCK, { force: true }); } catch { /* gone already */ } };
+    } catch (error) {
+      if ((error as { code?: string }).code !== "EEXIST") throw error;
+    }
+    let holder = 0;
+    try { holder = Number(readFileSync(PORTS_LOCK, "utf8")); } catch { holder = 0; }
+    if (holder > 0 && !living(holder)) { rmSync(PORTS_LOCK, { force: true }); continue; }
+    if (Date.now() > deadline) throw new Error(`another gate run (pid ${holder || "unknown"}) held ${PORTS_LOCK} for more than ${ms / 1000} s`);
+    await Bun.sleep(100);
+  }
+}
+
+/** The catch-up digests in what was typed (each `inbox_catchup` line of a delivery), read. */
+export function digestsIn(sends: readonly string[]) {
+  return sends.flatMap((text) => text.split("\n").filter((line) => line.startsWith('> {"kind":"inbox_catchup"')).map((line) => JSON.parse(line.slice(2)) as { count: number; inboxes: { inbox: string; count: number; examples: { title: string }[] }[] }));
+}
+
 /**
  * A daemon fixture over the database v0.25.1's own daemon left (`V0251_SEED`, copied: this version's first open migrates
  * the copy): W1 with sibling (A), Inboxes on; inbox `mailbox` (IMAP) and `popbox` (POP3) at 127.0.0.1 on their old
@@ -429,10 +463,16 @@ export async function mailUpgradeGate(dispose: (close: () => unknown) => void) {
   dispose(observed.restore);
   dispose(observed.reap);
   const certificates = await gateCertificates();
-  const servers = {
-    imap: await mailbox(certificates, "imap", "tls", { port: V0251_PORTS.imap, dispose }),
-    pop3: await mailbox(certificates, "pop3", "tls", { port: V0251_PORTS.pop3, dispose }),
+  // The seed's ports are part of its mailboxes' identity: one gate run at a time on this computer holds them (several
+  // CI runners share one Mac), the lock let go after the row.
+  dispose(await portsLock());
+  const listen = async (kind: "imap" | "pop3") => {
+    try { return await mailbox(certificates, kind, "tls", { port: V0251_PORTS[kind], dispose }); } catch (error) {
+      if ((error as { code?: string }).code !== "EADDRINUSE") throw error;
+      throw new Error(`port ${V0251_PORTS[kind]} is taken by a program that is not a gate run (this run holds the gate's lock ${PORTS_LOCK}): free it to run the mailbox adoption row`);
+    }
   };
+  const servers = { imap: await listen("imap"), pop3: await listen("pop3") };
   servers.imap.messages[0] = `Subject: ${V0251_OLD.imap}\r\nFrom: before@example.com\r\n\r\nold imap`;
   servers.pop3.messages[0] = `Subject: ${V0251_OLD.pop3}\r\nFrom: before@example.com\r\n\r\nold pop3`;
   const doc = parseDocument(readFileSync(f.paths.configFile, "utf8"));
@@ -468,6 +508,8 @@ export async function mailUpgradeGate(dispose: (close: () => unknown) => void) {
   return Object.assign(f, reads, {
     hooks, answers, lookups, servers, inboxOf, observed, spawns: observed.spawns,
     inputs: async () => Promise.all(observed.spawns.map(async (each) => (JSON.parse(await each.stdin) as { input: unknown }).input)),
+    /** What reached A's agent, in order (sends that went through). */
+    sends: typed,
     start: async (extra: HostsStart = {}) => {
       const daemon = await startFixture({ outbound: { origins: telegramOrigins("http://127.0.0.1:1"), resolve }, plugins: { bundled: extra.bundled ?? [...bundledBut("inbox", "mail"), quietInboxes(hooks), hookedMail(hooks)] } });
       // The fake chat numbers its posts from 1 in each run (`post-<n>`), as v0.25.1's run did: its posts' refs are taken

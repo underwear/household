@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -16,7 +16,7 @@ import { mailbox } from "../plugins/mail-servers";
 import { FIXTURE } from "./household-fixture";
 import { bundledBut, exported, localPlugin, thisMinor } from "./plugins-gate-fixture";
 import { A, W1 } from "./plugins-gate-p5-fixture";
-import { gateCertificates, hostsGate, mailUpgradeGate, PASSWORD, quietInboxes, runner, USERNAME, V0251_OLD, V0251_SEED, type HostsGate, type Ran, type Spawned } from "./plugins-gate-p5-hosts-fixture";
+import { digestsIn, gateCertificates, hostsGate, mailUpgradeGate, PASSWORD, quietInboxes, runner, USERNAME, V0251_OLD, V0251_SEED, type HostsGate, type Ran, type Spawned } from "./plugins-gate-p5-hosts-fixture";
 
 /*
  * The step-5 gate, its hosts part (p5-design.md §9, P5.12c: `ctx.process` of P5.8, and plugin Mail of P5.9a, which
@@ -56,7 +56,9 @@ import { gateCertificates, hostsGate, mailUpgradeGate, PASSWORD, quietInboxes, r
  *   Consumer's view (M8): IMAP password      "Consumer's view (M8): …"
  *   Mail inherited (`since`, P5.9a M2)       "Mail inherited from v0.25: …"
  *   Release build (mail's embedded script)   "Release build: …" (test/fixtures/plugin-release/hosts.ts)
- *   Adoption, Downgrade (mailboxes)          "Adoption and Downgrade (mailboxes, from v0.25.1): …"
+ *   Adoption, Downgrade (mailboxes)          "Adoption and Downgrade (mailboxes, from v0.25.1): …" (its seed's ports held under a
+ *                                            lock across processes: plugins-gate-p5-hosts-fixture.ts `PORTS_LOCK`)
+ *   Mail: POP3 past one batch                "Mail (P5.9a), POP3 past one batch: …"
  *   Linux container                          this file runs in CI's ubuntu job too (bun test, every row)
  *
  * Snapshots (§9): rows compare what they change: household.yaml's inboxes, the inbox views and their kept states, the
@@ -135,6 +137,19 @@ async function added(g: HostsGate, folder: string, override = false): Promise<st
 }
 /** A run's answer, its output read as JSON (or the refusal). */
 const echoed = (answer: Ran | { error: string }) => ("error" in answer ? answer : { code: answer.code, out: JSON.parse(answer.stdout) as unknown });
+/**
+ * A timer observer: the delay each slot wait asks for its give-up (`Slots.take`'s timer, its callback `giveUp`), from now
+ * until `restore`; every timer still made as asked.
+ */
+function observeGiveUps() {
+  const delays: number[] = [];
+  const timeout = globalThis.setTimeout;
+  const spy = spyOn(globalThis, "setTimeout").mockImplementation(((callback: unknown, ms?: number, ...rest: unknown[]) => {
+    if (typeof callback === "function" && callback.name === "giveUp") delays.push(ms ?? 0);
+    return (timeout as unknown as (...args: unknown[]) => ReturnType<typeof setTimeout>)(callback, ms, ...rest);
+  }) as unknown as typeof setTimeout);
+  return { delays, restore: () => spy.mockRestore() };
+}
 /** A message as a fake mail server holds it. */
 const mail = (subject: string, body = `about ${subject}`) => `Subject: ${subject}\r\nFrom: sender@example.com\r\n\r\n${body}`;
 
@@ -314,11 +329,17 @@ test.if(RUNS)("Process (M9, n7), budgets: 16 programs run at once across plugins
   const hostWaits = () => g.observed.waits.filter((each) => each.pool === "host");
   expect(hostWaits().map((each) => each.settled?.granted)).toEqual(Array.from({ length: 16 }, () => true));
   // The 17th, another plugin's: its program's slot taken, it waits for the host's within its deadline, then is refused.
-  const short = await g.run("spare", { program: "driver", stdin: {}, timeoutMs: 2_000 });
+  // The timer its wait asks for (a timer observer: the delay requested for its give-up), and when it gave up.
+  const giveUps = observeGiveUps();
+  let short: Ran | { error: string };
+  try { short = await g.run("spare", { program: "driver", stdin: {}, timeoutMs: 2_000 }); } finally { giveUps.restore(); }
   expect(errorOf(short)).toContain("its program driver didn't start within 2 s (no free slot: at most 16 programs run at once on this computer)");
   const shortWait = hostWaits()[16]!;
-  // Given up at its deadline, not long after it (a generous bound: a loaded machine's timers are late, never seconds).
-  expect([shortWait.settled?.granted, shortWait.deadline - shortWait.at <= 2_000, shortWait.settled!.at - shortWait.deadline < 2_000]).toEqual([false, true, true]);
+  const budget = shortWait.deadline - shortWait.at;
+  // Its give-up asked for all of the budget left (never less), and came no earlier than its deadline (the clock's
+  // resolution apart); not long after it either (a generous watchdog: a loaded machine's timers are late, never seconds).
+  expect(giveUps.delays.length).toBe(1);
+  expect([shortWait.settled?.granted, budget <= 2_000, giveUps.delays[0]! >= budget - 50 && giveUps.delays[0]! <= budget, shortWait.settled!.at >= shortWait.deadline - 15, shortWait.settled!.at - shortWait.deadline < 2_000]).toEqual([false, true, true, true, true]);
   expect([await g.ledger("spare"), g.spawns.length]).toEqual([{ runs: 0, stopped: 0, refused: 1, stderrBytes: 0, leftovers: 0 }, 16]);
   // One waiting longer: it reaches the full pool and waits there.
   const long = g.run("spare", { program: "driver", stdin: { late: true }, timeoutMs: 60_000 }).catch((error: unknown) => ({ error: String(error) }));
@@ -676,39 +697,66 @@ test.if(RUNS)("Release build: the compiled binary loads Household's bundled Mail
   expect(shown.attributed).toBe("mail");
 }, 180_000);
 
-test.if(RUNS)("Adoption and Downgrade (mailboxes, from v0.25.1): the IMAP and POP3 mailboxes v0.25.1's own reader kept are taken over by plugin Mail as they were (identity, kept state and journal byte-equal before the first check, the destination adopted at the start); its first checks go on from v0.25.1's cursors, each new mail once, nothing twice; v0.25.1's reader goes on from the cursors Mail left", async () => {
+test.if(RUNS)("Adoption and Downgrade (mailboxes, from v0.25.1): the IMAP and POP3 mailboxes v0.25.1's own reader kept are taken over by plugin Mail as they were (identity, kept state, every journal row, its audience and its search byte-equal before the first check and after it, the destination adopted at the start); what v0.25.1 queued goes once; its first checks go on from v0.25.1's cursors, fetching only the new mail, each once; v0.25.1's reader goes on from the cursors Mail left", async () => {
   const g = await mailUpgradeGate((close) => closers.push(close));
   // Read from a copy (the seed is a WAL database: opened read-only in place, it could not be read).
   const copied = join(tempDir(), "seed.db");
   cpSync(V0251_SEED, copied);
   const seed = new Database(copied);
+  const EVENTS = "SELECT * FROM inbox_events ORDER BY id", AUDIENCE = "SELECT * FROM inbox_event_pets ORDER BY event, pet";
+  const SEARCH = "SELECT s.rowid AS rowid, e.title AS title FROM inbox_event_search s JOIN inbox_events e ON e.id = s.rowid WHERE inbox_event_search MATCH ? ORDER BY s.rowid";
   const seeded = (name: string) => (seed.query("SELECT value FROM state WHERE key = ?").get(`house.inboxes.v1.work/${name}`) as { value: string }).value;
-  const seedJournal = seed.query("SELECT e.inbox AS inbox, e.title AS title, e.text AS text, (SELECT group_concat(pet) FROM inbox_event_pets p WHERE p.event = e.id) AS pets FROM inbox_events e WHERE e.house = 'work' ORDER BY e.id").all() as { inbox: string; title: string; text: string; pets: string | null }[];
+  const seedEvents = seed.query(EVENTS).all(), seedAudience = seed.query(AUDIENCE).all();
+  const seedSearch = { imap: seed.query(SEARCH).all("IMAP"), pop3: seed.query(SEARCH).all("POP3") };
+  const seedRefs = seed.query("SELECT ref FROM messages WHERE origin = 'inbox' ORDER BY id").all() as { ref: string }[];
   const seedState = { mailbox: seeded("mailbox"), popbox: seeded("popbox") };
   seed.close();
   expect([JSON.parse(seedState.mailbox).cursor, JSON.parse(seedState.popbox).cursor]).toEqual(['{"validity": "99", "uid": 1}', '{"uids": ["stable-1"]}']);
+  const idOf = (title: string) => (seedEvents as { id: number; title: string }[]).find((each) => each.title === title)?.id;
+  expect([seedEvents.length, seedSearch.imap, seedSearch.pop3, seedRefs.length]).toEqual([2, [{ rowid: idOf(V0251_OLD.imap), title: V0251_OLD.imap }], [{ rowid: idOf(V0251_OLD.pop3), title: V0251_OLD.pop3 }], 2]);
+  // The journal as v0.25.1 kept it: every column of every event (its metadata with the UID or UIDL), its audience, its search.
+  const history = () => ({ events: g.query(EVENTS).slice(0, seedEvents.length), audience: g.query(AUDIENCE).slice(0, seedAudience.length), imap: g.query(SEARCH, "IMAP").filter((row) => (row as { title: string }).title === V0251_OLD.imap), pop3: g.query(SEARCH, "POP3").filter((row) => (row as { title: string }).title === V0251_OLD.pop3) });
+  const kept025 = { events: seedEvents, audience: seedAudience, imap: seedSearch.imap, pop3: seedSearch.pop3 };
   kept(await g.start());
   await waitFor(() => g.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 15_000);
   // Before any check: what v0.25.1 kept, byte for byte; core's identity of each source the one it kept.
-  expect([g.rawState("mailbox"), g.rawState("popbox"), g.journal()]).toEqual([seedState.mailbox, seedState.popbox, seedJournal]);
+  expect([g.rawState("mailbox"), g.rawState("popbox")]).toEqual([seedState.mailbox, seedState.popbox]);
+  expect(history()).toEqual(kept025);
+  expect(g.query(EVENTS).length).toBe(seedEvents.length);
   const envelopes = g.hooks.inboxes!.ctx.inbox!.list(W1);
   expect(Object.fromEntries(envelopes.map((each) => [each.name, each.fingerprint]))).toEqual({ mailbox: JSON.parse(seedState.mailbox).fingerprint, popbox: JSON.parse(seedState.popbox).fingerprint });
   // Their destinations had no record: adopted at the start (in its turn), as this computer's.
   for (const deadline = Date.now() + 15_000; (await g.inbox("mailbox"))!.destination?.state === "waiting" || (await g.inbox("popbox"))!.destination?.state === "waiting";) { if (Date.now() > deadline) throw new Error("destinations still waiting"); await Bun.sleep(50); }
   for (const name of ["mailbox", "popbox"]) expect([name, (await g.inbox(name))!.destination]).toEqual([name, expect.objectContaining({ state: "classified", class: "loopback", adopted: true })]);
-  // What v0.25.1 queued for A goes once.
-  expect(await g.answerUntil([V0251_OLD.imap, V0251_OLD.pop3])).toEqual({ [V0251_OLD.imap]: 1, [V0251_OLD.pop3]: 1 });
-  // New mail at each; their checks as their loop runs them: from v0.25.1's cursors.
+  // What v0.25.1 queued for A goes once: one catch-up of the two old events, one of each inbox; nothing else carries them.
+  await g.answerUntil([V0251_OLD.imap, V0251_OLD.pop3]);
+  const digests = digestsIn(g.sends());
+  expect(digests.reduce((sum, each) => sum + each.count, 0)).toBe(2);
+  expect(digests.flatMap((each) => each.inboxes.map((inbox) => [inbox.inbox, inbox.count, inbox.examples.map((example) => example.title)])).sort()).toEqual([["mailbox", 1, [V0251_OLD.imap]], ["popbox", 1, [V0251_OLD.pop3]]]);
+  expect(g.sends().filter((text) => !text.includes('"kind":"inbox_catchup"') && (text.includes(V0251_OLD.imap) || text.includes(V0251_OLD.pop3)))).toEqual([]);
+  // New mail at each; their checks as their loop runs them: from v0.25.1's cursors, fetching only the new message.
   g.servers.imap.messages.push(mail("New IMAP mail"));
   g.servers.pop3.messages.push(mail("New POP3 mail"));
   await g.inboxTick(3_601_000);
   const inputs = (await g.inputs()) as { source: { kind: string }; cursor?: string }[];
   expect(Object.fromEntries(inputs.map((each) => [each.source.kind, each.cursor]))).toEqual({ imap: JSON.parse(seedState.mailbox).cursor, pop3: JSON.parse(seedState.popbox).cursor });
-  expect(g.servers.imap.commands.map((each) => each.line).filter((line) => line.includes("UID SEARCH"))).toEqual([expect.stringMatching(/UID SEARCH UID 2:\*$/)]);
-  expect(await g.answerUntil(["New IMAP mail", "New POP3 mail"], { tick: true })).toEqual({ "New IMAP mail": 1, "New POP3 mail": 1 });
-  expect([g.given(V0251_OLD.imap), g.given(V0251_OLD.pop3)]).toEqual([1, 1]);
-  expect(g.journal().slice(0, seedJournal.length)).toEqual(seedJournal);
-  expect(g.journal().slice(seedJournal.length).map((row) => [row.inbox, row.title, row.pets]).sort()).toEqual([["mailbox", "New IMAP mail", FIXTURE.bot], ["popbox", "New POP3 mail", FIXTURE.bot]]);
+  expect(g.servers.imap.commands.map((each) => each.line).filter((line) => line.includes("UID SEARCH") || line.includes("UID FETCH"))).toEqual([expect.stringMatching(/UID SEARCH UID 2:\*$/), expect.stringMatching(/UID FETCH 2 /)]);
+  expect(g.servers.pop3.commands.map((each) => each.line).filter((line) => line.startsWith("RETR"))).toEqual(["RETR 2"]);
+  await g.answerUntil(["New IMAP mail", "New POP3 mail"], { tick: true });
+  // Every event delivered once, whichever way (as itself, or in a catch-up digest while A was busy): four in all.
+  const plain = g.sends().filter((text) => !text.includes('"kind":"inbox_catchup"'));
+  const all = digestsIn(g.sends());
+  const titles = [...plain.flatMap((text) => [...text.matchAll(/"eventTitle":"([^"]+)"/g)].map((match) => match[1]!)), ...all.flatMap((each) => each.inboxes.flatMap((inbox) => inbox.examples.map((example) => example.title)))];
+  expect(titles.sort()).toEqual(["New IMAP mail", "New POP3 mail", V0251_OLD.imap, V0251_OLD.pop3].sort());
+  expect(plain.reduce((sum, text) => sum + [...text.matchAll(/"eventTitle":"/g)].length, 0) + all.reduce((sum, each) => sum + each.count, 0)).toBe(4);
+  // Every turn over: v0.25.1's two refs and the two new ones answered, nothing left queued.
+  await waitFor(() => g.inboxMessages().every((each) => each.status === "answered"), 15_000);
+  const refs = g.inboxMessages();
+  expect(refs.slice(0, 2).map((each) => each.ref)).toEqual(seedRefs.map((each) => each.ref));
+  expect([refs.length, refs.slice(2).map((each) => each.ref.split(":")[1]).sort(), refs.every((each) => each.status === "answered" && each.pet === FIXTURE.bot)]).toEqual([4, ["mailbox", "popbox"], true]);
+  // After the first checks: v0.25.1's journal as it was, the new events after it.
+  expect(history()).toEqual(kept025);
+  expect(g.journal().slice(seedEvents.length).map((row) => [row.inbox, row.title, row.pets]).sort()).toEqual([["mailbox", "New IMAP mail", FIXTURE.bot], ["popbox", "New POP3 mail", FIXTURE.bot]]);
   // Downgrade: v0.25.1's own reader, from the cursor each mailbox's state holds now, reads only what came since.
   await stopped(running.at(-1)!);
   const released = readFileSync(join(import.meta.dir, "..", "fixtures", "inbox-mail-v0.25.1", "inbox-mail.py"), "utf8");
@@ -720,4 +768,22 @@ test.if(RUNS)("Adoption and Downgrade (mailboxes, from v0.25.1): the IMAP and PO
     expect([name, result.ok]).toEqual([name, true]);
     expect([name, (JSON.parse(result.stdout) as { items: { title: string }[] }).items.map((item) => item.title)]).toEqual([name, [newest]]);
   }
-}, 120_000);
+}, 240_000);
+
+test.if(RUNS)("Mail (P5.9a), POP3 past one batch: 51 new messages read over two due checks from the cursor, the oldest unseen first: each once in the journal, none skipped", async () => {
+  const g = await gate();
+  const pop = await g.mailServer("pop3");
+  kept(await g.started());
+  expect((await g.addMailbox("popbox", pop)).status).toBe(201);
+  await g.inboxTick();
+  expect(g.journal().map((row) => row.title)).toEqual(["Old mail"]);
+  const titles = Array.from({ length: 51 }, (_, at) => `POP3 mail ${String(at + 2).padStart(2, "0")}`);
+  for (const title of titles) pop.messages.push(mail(title));
+  const retrieved = () => pop.commands.map((each) => each.line).filter((line) => line.startsWith("RETR"));
+  const before = retrieved().length;
+  await g.inboxTick(3_601_000);
+  expect(retrieved().slice(before)).toEqual(Array.from({ length: 50 }, (_, at) => `RETR ${at + 2}`));
+  await g.inboxTick(3_601_000);
+  expect(retrieved().slice(before + 50)).toEqual(["RETR 52"]);
+  expect(g.journal().map((row) => row.title)).toEqual(["Old mail", ...titles]);
+}, 90_000);
