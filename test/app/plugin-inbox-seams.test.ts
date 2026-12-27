@@ -98,11 +98,11 @@ function fixtures(seen: Seen, poll?: InboxSourceContribution["poll"], testHook?:
   return [consumer, provider];
 }
 
-function setup(options: { poll?: InboxSourceContribution["poll"]; table?: Record<string, string[]>; test?: (ctx: PluginContext) => InboxSourceContribution["test"] } = {}) {
+function setup(options: { poll?: InboxSourceContribution["poll"]; table?: Record<string, string[]>; test?: (ctx: PluginContext) => InboxSourceContribution["test"]; resolve?: (host: string) => Promise<string[]> } = {}) {
   const seen: Seen = { polls: [], tests: [] };
   const stateDir = tempDir();
   const table = options.table ?? { "notes.example.com": ["93.184.215.20"], "feeds.example.com": ["93.184.215.21"], "draft.example.com": ["93.184.215.22"], "other.example.com": ["93.184.215.23"], "imap.example.com": ["93.184.215.24"] };
-  const owner = new OwnerDestinations({ kv: memoryKv(), resolve: async (host) => { const found = table[host]; if (!found) throw new Error("ENOTFOUND"); return found; }, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
+  const owner = new OwnerDestinations({ kv: memoryKv(), resolve: options.resolve ?? (async (host) => { const found = table[host]; if (!found) throw new Error("ENOTFOUND"); return found; }), own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
   const dialed: { target: PinnedTarget; request: DialRequest }[] = [];
   const dialer: OutboundDialer = { fetch: async (target, request) => { dialed.push({ target, request }); return new Response("ok"); }, socket: () => { throw new Error("no"); } };
   const posted: InboxItem[] = [], delivered: { pet: string; item: InboxItem }[] = [];
@@ -553,4 +553,75 @@ describe("redaction of an off plugin kind (Opus re-check minor 3)", () => {
     // The web chat's path takes the descriptions too.
     expect(chatSecrets(household, knownChannelKinds(), [], (kind) => s.host.inboxSecretPaths(kind))).toContain("notes-token-1234abcd");
   });
+});
+
+describe("a request a timer starts is bound to the inbox source's call it is for (P5.9a re-check)", () => {
+  /**
+   * A timer of a test (of an unsaved draft) or of a poll (of a saved inbox) asks `fetchOwned` while that call runs; its
+   * address's screen is held, and released once the call is still live, has returned, or core gave it up. The dials then.
+   */
+  async function held(kind: "test" | "poll", end: "live" | "returned" | "aborted") {
+    let holding = false, release!: () => void, screening!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const screened = new Promise<void>((resolve) => { screening = resolve; });
+    const table: Record<string, string[]> = { "held.example.com": ["93.184.215.30"], "notes.example.com": ["93.184.215.20"], "feeds.example.com": ["93.184.215.21"], "imap.example.com": ["93.184.215.24"] };
+    const resolve = async (host: string) => {
+      if (host === "held.example.com" && holding) { screening(); await gate; }
+      const found = table[host];
+      if (!found) throw new Error("ENOTFOUND");
+      return found;
+    };
+    const state: { later?: Promise<string> } = {};
+    const body = async () => {
+      const ctx = s.seen.provider!;
+      await new Promise<void>((fired) => ctx.timers.timeout(() => { state.later = ctx.net!.fetchOwned!("https://held.example.com/x").then((response) => `ok ${response.status}`, (error: Error) => error.message); fired(); }, 0));
+      await screened;
+      if (end === "live") await state.later;
+      else if (end === "aborted") await new Promise(() => {});
+      return { items: [] };
+    };
+    const s = setup({ resolve, poll: () => body(), test: () => () => body() });
+    await start(s.host);
+    const inbox = { ...notes, name: "held", title: "Held", source: { kind: "notes", url: "https://held.example.com/x", token: "held-token-1234" } } as unknown as HouseInbox;
+    if (kind === "poll") { await s.destinations.save("work", inbox); s.seam.setHouses([{ ...HOUSE, inboxes: [inbox] }]); }
+    holding = true;
+    const core = new AbortController();
+    const signal = end === "aborted" ? core.signal : AbortSignal.timeout(5000);
+    const call = kind === "test" ? s.seam.test("work", { ...inbox, name: "draft" }, signal) : s.seam.poll("work", "held", undefined, signal);
+    await screened;
+    if (end === "live") release();
+    if (end === "aborted") core.abort();
+    // A poll core gave up is let go of by core's check (the seam awaits its provider); a test's answer is the seam's.
+    const settled = kind === "poll" && end === "aborted" ? "let go" : await call.then(() => "answered", (error: Error) => error.message);
+    release();
+    const later = await state.later!;
+    return { dials: s.dialed.length, later, settled };
+  }
+
+  for (const kind of ["test", "poll"] as const) {
+    test(`a ${kind}'s timer, its screen released while the ${kind} is live: sent`, async () => {
+      expect(await held(kind, "live")).toMatchObject({ dials: 1, later: "ok 200", settled: "answered" });
+    });
+    test(`a ${kind}'s timer, its screen released once the ${kind} returned: never sent`, async () => {
+      const returned = await held(kind, "returned");
+      expect(returned).toMatchObject({ dials: 0, settled: "answered" });
+      expect(returned.later).not.toContain("ok");
+    });
+    test(`a ${kind}'s timer, its screen released once core gave the ${kind} up: never sent`, async () => {
+      const aborted = await held(kind, "aborted");
+      expect(aborted.dials).toBe(0);
+      expect(aborted.later).not.toContain("ok");
+    });
+  }
+});
+
+test("a request whose caller stops it just as its address's screen answers is never dispatched or dialed (the check right before the dial)", async () => {
+  const { ownedFetch } = await import("../../src/app/owned-fetch");
+  const stop = new AbortController();
+  let dials = 0, dispatched = 0;
+  const dialer: OutboundDialer = { fetch: async () => { dials++; return new Response("ok"); }, socket: () => { throw new Error("no"); } };
+  // The screen answers; the caller's stop lands after the screen's answer is taken, before the request goes on.
+  const target = { scheme: "https:" as const, host: "late.example.com", port: 443, screen: async () => { queueMicrotask(() => queueMicrotask(() => stop.abort())); return { address: "93.184.215.40", addresses: ["93.184.215.40"] }; } };
+  await expect(ownedFetch(dialer, [target], "https://late.example.com/x", { signal: stop.signal }, { dispatched: () => { dispatched++; }, refused: () => {} })).rejects.toBeDefined();
+  expect([dials, dispatched]).toEqual([0, 0]);
 });

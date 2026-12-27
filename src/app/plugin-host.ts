@@ -127,6 +127,17 @@ function endedSignal(record: CallRecord): AbortSignal {
   return ended.signal;
 }
 
+/**
+ * How long what an inbox source's call starts may go on (P5.9a): a `ctx.process` run or a `ctx.net.fetchOwned` request
+ * of its poll or test, or of a timer it scheduled (`boundBy`), until that originating call settles or core gives it up
+ * (its own signal). None outside such a call.
+ */
+function inboxCallLifetime(own: CallRecord | undefined): AbortSignal | undefined {
+  const origin = own ? (own.boundBy ?? own) : undefined;
+  if (!origin?.ownedInbox) return undefined;
+  return AbortSignal.any([endedSignal(origin), ...(origin.callSignal ? [origin.callSignal] : [])]);
+}
+
 export interface CallRecord {
   plugin: string;
   generation: number;
@@ -3298,7 +3309,7 @@ export class PluginHost {
         return { target: targets[0]! };
       };
       // Bound to that call's lifetime: its settling or its own signal stops the run's waits, its screen and its spawn.
-      const lifetime = readsInbox && origin ? AbortSignal.any([endedSignal(origin), ...(origin.callSignal ? [origin.callSignal] : [])]) : undefined;
+      const lifetime = readsInbox ? inboxCallLifetime(own) : undefined;
       const running = processes.run({
         plugin: entry.id, id, options,
         program: typeof id === "string" ? programs.find((each) => each.id === id) : undefined,
@@ -3585,7 +3596,10 @@ export class PluginHost {
         // A timer's call carrying a poll's binding: over once that poll settled, as the poll's own continuations.
         const over = own !== undefined && (own.settled || own.boundBy?.settled === true);
         const targets = draft ?? (bound ? (over ? [] : bound()) : seam.ownedTargets(kinds));
-        const signal = init?.signal instanceof AbortSignal ? AbortSignal.any([init.signal, gen.controller.signal]) : gen.controller.signal;
+        // Bound to the inbox source's call it is for (its originating poll or test): once that settles or core gives it up,
+        // a request still screening or waiting is never sent (as a run of its program, `inboxCallLifetime`).
+        const lifetime = inboxCallLifetime(own);
+        const signal = AbortSignal.any([gen.controller.signal, ...(init?.signal instanceof AbortSignal ? [init.signal] : []), ...(lifetime ? [lifetime] : [])]);
         try {
           return await ownedFetch(this.outbound.dialer, targets, url, { ...init, signal }, {
             dispatched: () => { counts.dispatched++; if (record?.plugin === entry.id && record.generation === gen.id) record.ledger.dispatched++; },
