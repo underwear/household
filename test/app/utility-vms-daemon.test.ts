@@ -406,7 +406,7 @@ test("one deadline for the stop's VM work: a renewal VM's first removal that nev
   f.runtime.output = () => "READY";
   await dueRenewal(f);
   const boot = holdBoots(f);
-  const daemon = await f.start({ stopVmBudgetMs: 2000 });
+  const daemon = await f.start({ stopLeaseWaitMs: 2000 });
   let stopped = false;
   try {
     await waitFor(() => utilitySpecs(f).some((spec) => spec.env!.HOUSEHOLD_UTILITY === "renew"), 10_000);
@@ -435,7 +435,7 @@ test("a sign-in request whose VM's removal is held unwinds at the stop's deadlin
   const f = await householdFixture();
   f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?code=true&state=fixture" : "READY");
   const boot = holdBoots(f);
-  const daemon = await f.start({ stopVmBudgetMs: 2000 });
+  const daemon = await f.start({ stopLeaseWaitMs: 2000 });
   let stopped = false;
   try {
     const request = f.api("POST", "/api/sources/claude-signin/signin", { key: "claude-fixture" }).then((answer) => answer, (error: Error) => error);
@@ -463,7 +463,7 @@ test("a plugin's renewal VM still booting when the stop comes is drained: the st
     f.runtime.output = () => "READY";
     const signer: Signer = { activations: 0 };
     const boot = holdBoots(f);
-    const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), signerBundled(signer)] }, stopVmBudgetMs: 3000 });
+    const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), signerBundled(signer)] }, stopLeaseWaitMs: 3000 });
     let stopped = false;
     try {
       const asked = signer.ctx!.agents!.utility("fixture-signin", "renew").then(() => "handed", (error: Error) => error.message);
@@ -512,7 +512,7 @@ test("an active built-in renewal exchange still saves at a stop: its rotated tok
     if (words.includes("claude auth status")) return { ok: true, output: JSON.stringify({ loggedIn: true, authMethod: "claude.ai", orgId: "org-1" }) };
     return { ok: true, output: "" };
   };
-  const daemon = await f.start({ stopVmBudgetMs: 10_000 });
+  const daemon = await f.start({ stopLeaseWaitMs: 10_000 });
   let stopped = false;
   try {
     await waitFor(() => inExchange, 10_000);
@@ -564,7 +564,7 @@ test("the renewal wait takes what is left of the one deadline: a slow close befo
     if (container.startsWith("household-utility-") && command.join(" ").startsWith("sh -c")) { inExchange = true; return new Promise(() => {}); }
     return exec(container, command, stdin, timeoutMs, still, options);
   };
-  const daemon = await f.start({ stopVmBudgetMs: 4000 });
+  const daemon = await f.start({ stopLeaseWaitMs: 4000 });
   let stopped = false;
   try {
     await waitFor(() => inExchange, 10_000);

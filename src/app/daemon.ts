@@ -5,7 +5,7 @@ import { approvalRoutes, unreadableApprovalCount } from "./approval-routes";
 import { approvalRunFile, basisBlobs, basisPreview, runLineageFile, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
 import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-store";
 import { holdInstanceLock } from "../infra/instance-lock";
-import { STOP_RENEWAL_WAIT_MS } from "../core/stop-bounds";
+import { STOP_LEASE_WAIT_MS } from "../core/stop-bounds";
 import { approvalCards } from "./approval-cards";
 import { connectorWriteTools } from "./connector-write-tools";
 import { buildConnectors, ConnectorNotWorking, connectionGone, connectorAccessRoutes, connectorKinds, LEGACY_CONNECTOR_ADOPTION, LEGACY_CONNECTOR_LISTS, LEGACY_CONNECTOR_REVISIONS, connectorToolProviders, declaredApprovals, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
@@ -175,6 +175,7 @@ import type { PluginRecords } from "../infra/plugin-store";
 import type { PluginStorage } from "../infra/plugin-sql";
 import { savedGatewayPorts } from "../infra/gateway-ports";
 import { QueueJobs } from "./queue-jobs";
+import { armHardStop } from "./stop-ladder";
 import { UtilityVms, type UtilityPhase } from "./utility-vms";
 import { HOUSE_FEATURES, KEPT_SWITCHES, type KeptSwitch } from "../core/house-features";
 
@@ -287,8 +288,8 @@ export interface DaemonDeps {
   harnesses?: HarnessRegistry;
   /** How long a plugin's purge of a deleted bot's data may keep failing before it is left pending (a day unless given: tests). */
   purgeGiveUpMs?: number;
-  /** The stop's deadline for everything of the sign-in VMs, from the stop's start (`STOP_RENEWAL_WAIT_MS` unless given: tests). */
-  stopVmBudgetMs?: number;
+  /** The stop's deadline for the sign-ins' renewals, leases and VMs, after its signal (`STOP_LEASE_WAIT_MS` unless given: tests). */
+  stopLeaseWaitMs?: number;
   /**
    * What plugins' `ctx.net` connects with (grant `outbound`, app/plugin-net.ts): the resolver and the dialer (tests
    * replace these only, below every rule), and the local test servers `HOUSEHOLD_OUTBOUND_ORIGINS` sends named hosts
@@ -3592,7 +3593,7 @@ export async function startDaemon(deps: DaemonDeps) {
     await chatWatches.stopAll();
     onboarding.stopAll();
     sourceSignins.stopAll();
-    await utilityVms.stop(Date.now() + (deps.stopVmBudgetMs ?? STOP_RENEWAL_WAIT_MS));
+    await utilityVms.stop(Date.now() + (deps.stopLeaseWaitMs ?? STOP_LEASE_WAIT_MS));
     await plugins.stopAll().catch(() => {});
     await monitoring?.stop();
     await networkRequests.stop();
@@ -3717,14 +3718,15 @@ export async function startDaemon(deps: DaemonDeps) {
         void enqueue(() => plugins.strayError(id, ref)).then((made) => { if (made === "failed" && plugins.installedHarnesses().some((each) => each.plugin === id)) retryReload(); }).catch(() => {});
       },
     },
-    async stop() {
+    /** `signalledAt`: when the stop's signal came (now unless said): every deadline of the stop counts from it. */
+    async stop(signalledAt: number = Date.now()) {
       // No sign-in renewal starts from here: the wait below is for those already under way, and nothing would wait for
       // one that started during it.
       sourceValues.closeRenewals();
-      // One deadline for everything of the sign-in VMs (the renewal wait, closing what is left, the removals under way,
-      // sign-in requests unwinding), from here: each step takes what is left of it; the rest of the stop has its own half
-      // minute within the service manager's timeout (`SERVICE_STOP_TIMEOUT_S`).
-      const vmDeadline = Date.now() + (deps.stopVmBudgetMs ?? STOP_RENEWAL_WAIT_MS);
+      // One deadline for everything of the sign-ins and their VMs (the renewal wait, closing what is left, the removals
+      // and boots under way, sign-in requests unwinding), counted from the signal (core/stop-bounds.ts): each step takes
+      // what is left of it; the rest of the stop fits under the hard bound after it (signal + 120 s, `runDaemon`).
+      const vmDeadline = signalledAt + (deps.stopLeaseWaitMs ?? STOP_LEASE_WAIT_MS);
       // No sign-in VM starts either: those waiting for a place are refused (a queued renewal has handed nothing in yet),
       // and the sign-in VMs are closed; a renewal's VM stays for the exchange the wait below is for.
       await utilityVms.stop(vmDeadline);
@@ -3755,6 +3757,8 @@ export async function startDaemon(deps: DaemonDeps) {
       // Then every sign-in VM left (a plugin's renewal VM with no exchange under way) is closed, and the boots that may
       // have a VM and the removals under way are waited for, until the same deadline: none is cut by the runtime's cancel.
       let vmsDone = await utilityVms.drain();
+      // The rest of the stop is measured from here (the bound ladder's margin, core/stop-bounds.ts).
+      const afterWait = Date.now();
       await queue; // an in-flight reload finishes (and answers) before the gateway goes away
       // A list of a bot's chats and a setup's wait read through a messenger plugin's code: ended before the plugins are.
       await chatWatches.stopAll();
@@ -3777,6 +3781,7 @@ export async function startDaemon(deps: DaemonDeps) {
       denies.stop();
       await closed;
       approvalBlobs?.close();
+      events.info(`stopping: the rest of the stop took ${Date.now() - afterWait} ms`);
       events.info("stopped");
     },
   };
@@ -3874,9 +3879,15 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   const config = daemonConfig(paths.configFile, () => store.agentRecords, (house) => pets.resourceAllocations(house), (household) => [...configCheck(harnessRegistry.agents, undefined, channelRegistry.platforms, channelRegistry.kinds)(household), ...ports.problems(household.daemon, (id) => id)], channelRegistry.kinds);
   const signalled = Promise.withResolvers<void>();
   let stopping = false;
+  /** When the stop's signal came: every deadline of the stop counts from it (core/stop-bounds.ts). */
+  let signalledAt: number | undefined;
+  /** The hard stop armed at the signal (signal + 120 s: exit 1), cancelled once the stop is done. */
+  let cancelHardStop: (() => void) | undefined;
   const onSignal = (name: string) => {
     if (stopping) return events.info(`${name}: already stopping`);
     stopping = true;
+    signalledAt = Date.now();
+    cancelHardStop = armHardStop({ signalledAt, log: (line) => events.error(line), exit: () => { runtime.cancel(true); process.exit(1); } });
     // Before anything else: a start or a plugin's phase this stop interrupts is no death, even if a SIGKILL follows.
     if (name !== "unexpected errors") { try { marker.signalled(); } catch { /* the marker cannot be written */ } }
     events.info(`${name}: stopping`);
@@ -3989,11 +4000,12 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   settledRun.unref?.();
   await signalled.promise;
   try {
-    await daemon.stop();
+    await daemon.stop(signalledAt);
     // A stop for unexpected errors (a crash loop: exit 1) is no clean one: the exit it just recorded must stay, so two in
     // a row soon after starting keep the plugins they point at off (p3-design.md §3.6).
     if (exitCode === 0) try { marker.stoppedCleanly(); } catch { /* a quick exit before it may count once more */ }
   } finally {
+    cancelHardStop?.();
     runtime.cancel(true); // a renewal still running past the stop's wait (or a stop that failed): nothing saves its tokens now
     strays.remove();
     history.stop();
