@@ -438,21 +438,17 @@ export async function pollSource(get: Get, lib: Pick<PluginLib, "z" | "xml" | "u
   }
 }
 
-/** Redirects are never followed by an inbox's request (its address is the one the owner typed). */
-const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 
 /**
- * The kinds' contributions (grant inbox-source): each poll and connection test over `fetchOwned` (the addresses the
- * owner typed for this plugin's kinds' inboxes, screened and pinned by Household; a test's draft for its call alone).
+ * The kinds' contributions (grant inbox-source): each poll and connection test over `fetchOwned` (the address the owner
+ * typed for the inbox polled, screened and pinned by Household; a test's draft for its call alone).
  * A health check's test checks once and says how it answered (its state untouched, as a first check that counts one
  * failure as down); any other reads without acknowledging.
  */
 export function inboxSources(fetchOwned: (url: string | URL, init: { headers: Record<string, string>; signal: AbortSignal; timeoutMs: number }) => Promise<Response>, lib: Pick<PluginLib, "z" | "xml" | "userError">): InboxSourceContribution[] {
-  const get: Get = async (url, init) => {
-    const response = await fetchOwned(url, { headers: init.headers, signal: init.signal, timeoutMs: 300_000 });
-    if (REDIRECTS.has(response.status)) { await response.body?.cancel().catch(() => {}); throw new Error("the source answered with a redirect, which inbox checks never follow"); }
-    return response;
-  };
+  // Never a redirect followed (fetchOwned gives a 3xx back): each kind judges the status it got, as it judges any (a
+  // feed "Source returned HTTP 301"; a health check against its expected status), never a failure of the plugin's.
+  const get: Get = (url, init) => fetchOwned(url, { headers: init.headers, signal: init.signal, timeoutMs: 300_000 });
   return HTTP_KINDS.map((kind): InboxSourceContribution => ({
     kind,
     poll: (source, cursor, initial, signal, name, scope) => pollSource(get, lib, source as Fields, cursor, initial, signal, name, scope),

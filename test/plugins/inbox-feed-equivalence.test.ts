@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { pluginLib } from "../../src/app/plugin-host";
-import { pollFeed } from "../../src/plugins/inbox/sources";
-import { pollFeed as before } from "../fixtures/inbox-pollers-p55/watchers";
+import { HouseholdError } from "../../src/core/errors";
+import { inboxSources, pollFeed, pollHealth, pollJsonWatch } from "../../src/plugins/inbox/sources";
+import { pollFeed as before, pollHealth as beforeHealth, pollJsonWatch as beforeJson } from "../fixtures/inbox-pollers-p55/watchers";
 
 /*
  * Plugin Inboxes reads feeds over Household's XML reading (`lib.xml`, an `XmlNode` tree) where core read them over the
@@ -61,4 +62,32 @@ test("what the old reading refused, the plugin's refuses with the same words", a
     const now = await pollFeed(answer(xml), lib.xml, source, undefined, "new", signal).then(() => "ok", (error: Error) => error.message);
     expect([xml, now]).toEqual([xml, old]);
   }
+});
+
+test("a source answering with a redirect is judged as any status, as before: never followed, never the plugin's failure (Opus M1)", async () => {
+  const redirect = (status: number) => async () => new Response(null, { status, headers: { location: "https://elsewhere.example/" } });
+  const signal = new AbortController().signal;
+  for (const status of [301, 302, 307, 308]) {
+    // A feed and a JSON watcher: "Source returned HTTP <n>", the same words as before.
+    const old = await before(source, undefined, "new", signal, undefined, undefined, redirect(status)).then(() => "ok", (error: Error) => error.message);
+    const now = await pollFeed(redirect(status), lib.xml, source, undefined, "new", signal).then(() => "ok", (error: Error) => error.message);
+    expect([status, now]).toEqual([status, old]);
+    const json = { kind: "json-watch" as const, url: "https://example.com/state", headers: {}, pointers: [] };
+    const oldJson = await beforeJson(json, undefined, "new", signal, "W", undefined, redirect(status)).then(() => "ok", (error: Error) => error.message);
+    const nowJson = await pollJsonWatch(redirect(status), json, undefined, "new", signal, "W").then(() => "ok", (error: Error) => error.message);
+    expect([status, nowJson]).toEqual([status, oldJson]);
+    // A health check: against its expected status (302 expected: healthy; 200 expected: down, by its status), as before.
+    for (const expectedStatus of [302, 200]) {
+      const health = { kind: "health" as const, url: "https://example.com/health", headers: {}, timeoutMs: 1000, failures: 1, expectedStatus };
+      const strip = (result: { items: { metadata?: Record<string, unknown> }[] }) => JSON.stringify({ ...result, items: result.items.map((item) => ({ ...item, metadata: { ...item.metadata, latencyMs: 0 }, text: "" })) });
+      const oldHealth = await beforeHealth(health, undefined, "latest", signal, "Site", undefined, redirect(status));
+      const nowHealth = await pollHealth(redirect(status), health, undefined, "latest", signal, "Site");
+      expect([status, expectedStatus, strip(nowHealth)]).toEqual([status, expectedStatus, strip(oldHealth)]);
+    }
+  }
+  // Through its contribution (what Household calls): a user error in the owner's words, never another failure.
+  const [rss] = inboxSources(redirect(301), lib);
+  const error = await rss!.poll({ ...source }, undefined, "new", signal, "Feed", "").then(() => undefined, (failure: unknown) => failure);
+  expect(error).toBeInstanceOf(HouseholdError);
+  expect((error as Error).message).toBe("Source returned HTTP 301");
 });

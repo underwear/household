@@ -45,6 +45,9 @@ test("HTTP contract sends cursor, limit and authorization; rejects redirects and
     for (mode of ["redirect", "invalid", "large", "error"]) {
       await expect(pollInbox(source, undefined, "new", new AbortController().signal)).rejects.toThrow();
     }
+    // A redirect is never followed, and said as any status is (Opus M1).
+    mode = "redirect";
+    await expect(pollInbox(source, undefined, "new", new AbortController().signal)).rejects.toThrow("Source returned HTTP 302");
   } finally { server.stop(true); }
 });
 test("monitor transitions are quiet when unchanged, include recovery, and drain batches over 50", () => {
