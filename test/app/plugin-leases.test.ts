@@ -1017,34 +1017,35 @@ test("N3: a broken section fixed while the failure's window is open turns it on 
   expect(r.state().state).toBe("active");
 });
 
-test("N3: past its absolute lease deadline, a failed run's renewal can write nothing (kv, its out), whatever the wait's timers have done yet", async () => {
-  let clock = Date.now();
-  const r = rig({ leaseCap: 1000, now: () => clock });
-  await r.start();
-  const ctx = r.seen.ctx!;
-  const [source] = r.host.keySources();
-  const told: string[] = [];
-  await source!.keep(1, [], { publish: (_ref, value) => { told.push(value); }, withdraw: () => {}, renewing: () => {}, ended: () => {}, committed: Promise.resolve(true), reloaded: Promise.resolve(true) }, { keys: [], log: () => {}, mayRenew: () => true });
-  const out = r.seen.out!;
-  let resume!: () => void;
-  const gate = new Promise<void>((resolve) => { resume = resolve; });
-  const wrote: string[] = [];
-  const renewal = r.host.call("signer", genOf(r.host), "a renewal", async () => {
-    ctx.drain!.lease("renewal of key k");
-    await gate;
-    try { ctx.kv!.set("p.signer.late", "x"); wrote.push("kv"); } catch { wrote.push("kv refused"); }
-    out.publish({ target: "key", key: "k", account: "" }, "late");
+for (const write of ["kv", "out"] as const) {
+  test(`N3: past its absolute lease deadline, a failed run's renewal can write nothing (${write === "kv" ? "its kv" : "its source's out"}), whatever the wait's timers have done yet`, async () => {
+    let clock = Date.now();
+    const r = rig({ leaseCap: 1000, now: () => clock });
+    await r.start();
+    const ctx = r.seen.ctx!;
+    const [source] = r.host.keySources();
+    const told: string[] = [];
+    await source!.keep(1, [], { publish: (_ref, value) => { told.push(value); }, withdraw: () => {}, renewing: () => {}, ended: () => {}, committed: Promise.resolve(true), reloaded: Promise.resolve(true) }, { keys: [], log: () => {}, mayRenew: () => true });
+    const out = r.seen.out!;
+    let resume!: () => void;
+    const gate = new Promise<void>((resolve) => { resume = resolve; });
+    const wrote: string[] = [];
+    const renewal = r.host.call("signer", genOf(r.host), "a renewal", async () => {
+      ctx.drain!.lease("renewal of key k");
+      await gate;
+      if (write === "kv") { try { ctx.kv!.set("p.signer.late", "x"); wrote.push("kv"); } catch { wrote.push("kv refused"); } }
+      else out.publish({ target: "key", key: "k", account: "" }, "late");
+    });
+    await Bun.sleep(10);
+    await tripBreaker(r);
+    clock += 2000;
+    resume();
+    await renewal;
+    if (write === "kv") expect([wrote, r.store.get("p.signer.late")]).toEqual([["kv refused"], undefined]);
+    else expect(told).toEqual([]);
+    await r.host.finishing("signer");
   });
-  await Bun.sleep(10);
-  await tripBreaker(r);
-  clock += 2000;
-  resume();
-  await renewal;
-  expect(wrote).toEqual(["kv refused"]);
-  expect(told).toEqual([]);
-  expect(r.store.get("p.signer.late")).toBeUndefined();
-  await r.host.finishing("signer");
-});
+}
 
 test("a retry asked while a broken section's failure was seen through is no retry of a later failure: that one stays failed", async () => {
   let open!: () => void;
