@@ -35,7 +35,7 @@ function signer(seen: Signer, options: { since?: string; outbound?: boolean } = 
 /** A VM core boots for the plugin (a fake): each exec waits for its gate when the test sets one, and sees its lease's signal. */
 interface FakeVm { pet: string; closed: boolean; execs: { command: string[]; signal?: AbortSignal; aborted?: boolean }[] }
 
-function rig(options: { leaseCap?: number; inFlight?: number; network?: () => Promise<void>; since?: string; outbound?: boolean; throwingWarn?: boolean; records?: (records: SqliteStore["plugins"]) => SqliteStore["plugins"] } = {}) {
+function rig(options: { leaseCap?: number; inFlight?: number; network?: () => Promise<void>; since?: string; outbound?: boolean; throwingWarn?: boolean; records?: (records: SqliteStore["plugins"]) => SqliteStore["plugins"]; redact?: (text: string) => string } = {}) {
   const seen: Signer = { deactivated: 0, order: [] };
   const vms: FakeVm[] = [];
   const lines: string[] = [];
@@ -63,7 +63,7 @@ function rig(options: { leaseCap?: number; inFlight?: number; network?: () => Pr
   let reloads = 0;
   const host = new PluginHost({
     stateDir, version: "0.23.0", bundled: [signer(seen, { ...(options.since ? { since: options.since } : {}), ...(options.outbound ? { outbound: true } : {}) })], records: options.records ? options.records(store.plugins) : store.plugins, kv: store,
-    log: { info: (line) => lines.push(line), warn: (line) => { lines.push(line); if (options.throwingWarn) throw new Error("the log can't be written"); }, error: (line) => lines.push(line) }, redact: (text) => text,
+    log: { info: (line) => lines.push(line), warn: (line) => { lines.push(line); if (options.throwingWarn) throw new Error("the log can't be written"); }, error: (line) => lines.push(line) }, redact: options.redact ?? ((text) => text),
     reservedIds: () => [], coreNames: () => ({ kinds: [], platforms: [], credentialSources: [] }), houses: () => [], ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)), loader: async () => ({}),
     timeouts: { describe: 500, activate: 500, deactivate: 500, inFlight: options.inFlight ?? 200, refreshWindow: 0, leaseCap: options.leaseCap ?? 60_000 },
     credentialSources: { register: () => {}, ended: () => {} },
@@ -420,4 +420,41 @@ test("at a stop a claimed change's execute drains no further than the stop's dra
   const started = Date.now();
   await r.host.stopAll();
   expect(Date.now() - started).toBeLessThan(2000);
+});
+
+test("step 4 runs again as leases end: an idle VM kept while a lease not yet used was open closes once that lease ends, the leased one kept", async () => {
+  const r = rig({ leaseCap: 60_000 });
+  await r.start();
+  const ctx = r.seen.ctx!;
+  const idle = await ctx.agents!.utility("fixture-signin", "signin");
+  const { lease } = await heldRenewal(r);
+  // A second lease, not used on any VM yet: every VM is kept at step 4 (it may be about to be).
+  const unused = ctx.drain!.lease("renewal of key j")!;
+  await r.host.reconcile(OFF);
+  await Bun.sleep(300);
+  const idleVm = r.vms.find((each) => each.execs.length === 0)!;
+  expect(idleVm.closed).toBe(false);
+  unused.end();
+  await waitFor(() => idleVm.closed, 2000);
+  expect(r.vms.find((each) => each.execs.length === 1)!.closed).toBe(false);
+  lease().end();
+  await r.host.finishing("signer");
+  void idle;
+});
+
+test("a lease's label is redacted whole before it is clipped: a marked value in it never shows in part", async () => {
+  const secret = "sk-fixture-0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghij";
+  const r = rig({ leaseCap: 300, redact: (text) => text.replaceAll(secret, "[redacted]") });
+  await r.start();
+  const ctx = r.seen.ctx!;
+  const vm = await ctx.agents!.utility("fixture-signin", "renew");
+  r.hold(new Promise<void>(() => {}));
+  const lease = ctx.drain!.lease(`key ${secret}`)!;
+  void vm.exec(["sh", "-c", "renew"], "token", 30_000, lease);
+  await waitFor(() => r.vms[0]!.execs.length === 1);
+  await r.host.reconcile(OFF);
+  await r.host.finishing("signer");
+  const line = r.lines.find((each) => each.includes("did not finish before the plugin was turned off"))!;
+  expect(line).toContain("a renewal (key [redacted])");
+  expect(line).not.toContain(secret.slice(0, 12));
 });

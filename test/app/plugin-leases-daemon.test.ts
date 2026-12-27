@@ -133,6 +133,10 @@ test("stopAll after a disable: turned off while a renewal holds a lease (the own
     expect((answer!.body as { done: string }).done).toMatch(/^turning off: a sign-in renewal is finishing \(\d+ s\)$/);
     const listed = ((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string }[] }).plugins.find((each) => each.id === "signer")!;
     expect(listed.state).toBe("disabling");
+    // Turned on again meanwhile: deferred, said so (never "turned on" while it is turning off).
+    const again = await f.api("POST", "/api/plugins/signer/enable", {});
+    expect(again!.body).toMatchObject({ done: "turns on once its previous run has finished", plugin: { state: "disabling" } });
+    await f.api("POST", "/api/plugins/signer/disable", {});
     // A bot edit applies meanwhile (the disable waits outside the queue): a new bot is placed within one reload.
     await f.config.addPet(FIXTURE.house, "helper", { title: "Helper", agent: "fake-harness" as never, key: "fake" });
     const reloading = Date.now();
