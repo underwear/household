@@ -505,7 +505,10 @@ test("the marker is read as a whole: a pre-restore name that is not one, an aban
     return { paths, P };
   };
   await mangle((marker) => { marker.pre = marker.backup; });
+  await mangle((marker) => { marker.pre = "paired-20261202T000000Z"; }); // a backup, but no pre-restore copy
   await mangle((marker) => { marker.lineage = "restore"; });
+  // An abandon's record naming another backup than its pre-restore pair (its digests the pair's, as bound).
+  await mangle((marker) => { marker.lineage = "restore"; marker.digests = { config: (marker.preDigests as Record<string, unknown>).config, database: (marker.preDigests as Record<string, unknown>).database }; });
   await mangle((marker) => { marker.mode = "database-only"; });
   for (const place of ["dangling", "folder"] as const) {
     const stateDir = tempDir();
