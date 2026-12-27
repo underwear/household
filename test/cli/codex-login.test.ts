@@ -127,7 +127,10 @@ test("with a daemon running, a sign-in that fails there fails the command with i
   } finally { await daemon.stop(); }
 }, 20_000);
 
-/** A fake Codex that prints its prompt, then waits for `<CODEX_HOME>/../go-<tag>` before writing `tokens`' auth.json and exiting. */
+/**
+ * A fake Codex that prints its prompt, then waits for `<CODEX_HOME>/../go-<tag>` before writing `tokens`' auth.json and
+ * exiting; one never let go exits on its own after 20 s (never left behind by a test that failed).
+ */
 function gatedFake(setup: ReturnType<typeof setupLogin>) {
   setup.fake(`import {existsSync, writeFileSync} from 'node:fs';
 import {dirname, join} from 'node:path';
@@ -135,7 +138,8 @@ const home = process.env.CODEX_HOME;
 console.log('Open https://auth.openai.com/codex/device and enter ABCD-EFGHI');
 writeFileSync(join(home, 'started'), '1');
 const go = () => { const tags = ['a', 'b']; for (const tag of tags) if (existsSync(join(dirname(home), 'go-' + tag)) && existsSync(join(home, 'tag-' + tag))) return tag; return undefined; };
-const wait = async () => { for (;;) { const tag = go(); if (tag) { writeFileSync(join(home, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', tokens: { account_id: 'own-account', access_token: 'e30.' + Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url') + '.sig-' + tag, refresh_token: 'refresh-' + tag } })); return; } await new Promise((r) => setTimeout(r, 20)); } };
+const until = Date.now() + 20000;
+const wait = async () => { for (;;) { if (Date.now() > until) process.exit(1); const tag = go(); if (tag) { writeFileSync(join(home, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', tokens: { account_id: 'own-account', access_token: 'e30.' + Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url') + '.sig-' + tag, refresh_token: 'refresh-' + tag } })); return; } await new Promise((r) => setTimeout(r, 20)); } };
 await wait();`);
 }
 
