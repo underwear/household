@@ -9,7 +9,13 @@ import { AGENT_API_SECRET } from "../../src/app/gateway";
 import type { PetKeys, SubjectSpec } from "../../src/app/gateway";
 import { ensureCertificates } from "../../src/infra/certificates";
 import { PetTokenRegistry } from "../../src/infra/pet-token-registry";
-import { SOURCE_NOT_FOR_HOST } from "../../src/infra/mitm-server";
+import { SIGNIN_ENDED, SIGNIN_SOURCE_OFF, SOURCE_NOT_FOR_HOST, TOKEN_UNAVAILABLE } from "../../src/infra/mitm-server";
+import { keeperSource } from "../../src/app/credential-sources";
+import type { AgentAdapter } from "../../src/core/agent";
+import type { KeeperOptions, SigninVm } from "../../src/core/credential-source";
+import { claudeSignin, SigninState, SigninStore, startClaudeRefresh } from "../../src/agent-adapters/claude-code-tmux/credential-source";
+import { credentialsFile } from "../../src/agent-adapters/claude-code-tmux/signin";
+import type { KeySource } from "../../src/app/source-values";
 import { petKeys } from "../../src/app/keys";
 import type { PlacedPet } from "../../src/app/agents";
 import { SourceValues, type SourceProvider } from "../../src/app/source-values";
@@ -686,3 +692,189 @@ test("H18: a source's bound secret through the real interceptor: its rule's bind
     expect(env.log()).not.toContain("bound-token");
   } finally { values?.stop(); await env.stop(); }
 });
+
+test("a sign-in's key through the real interceptor, from SourceValues: its token swapped in; between tokens held while a renewal is under way (5 s at most), then 503 with retry-after 10; 403 once it ended, or its source is off", async () => {
+  let values: SourceValues | undefined;
+  const env = await setup(undefined, { tokenComing: (secret, signal, binding) => values!.outlook(secret, signal, binding) });
+  try {
+    let on = true;
+    let keeper!: KeeperOptions;
+    const source = keeperSource("hold-signin", async (options) => { keeper = options; await options.onToken("sub", "live-token-0123456789"); return { stop() {} }; }, "harness holder");
+    values = new SourceValues({ directory: env.options.gatewaySecretsDir, sources: () => [], log: { info: () => {}, warn: () => {}, error: () => {} }, mark: () => {}, keySources: [{ ...source, active: () => on }] });
+    const wire = [{ target: env.target, header: "authorization" as const, prefix: "Bearer " }];
+    const agent = { credentialHeaders: [], accepts: [{ source: "hold-signin", marker: { prefix: "hold-signin:", account: (value: string) => value.slice("hold-signin:".length) || undefined, label: "Hold sign-in" }, kind: "sign-in", env: () => ({}), wire, withoutToken: "empty" }] } as unknown as AgentAdapter;
+    const placed = [{ house: "work", pet: "sibling", agent, key: "sub", keyUse: { kind: "sign-in", env: {}, wire }, model: "fixture" }] as unknown as PlacedPet[];
+    const keys = [{ name: "sub", provider: "anthropic" as const, value: "hold-signin:acct-1" }];
+    const stage = values.prepare([], undefined, undefined, { placed, keys });
+    const { credentials } = await stage.signins;
+    const published = credentials(placed);
+    expect(published.pets[0]!.credentials).toEqual([{ target: env.target, header: "authorization", prefix: "Bearer ", secret: "key.sub", strip: ["authorization"], managed: true }]);
+    await env.reconcile([env.spec], published);
+    stage.commit(published);
+    const answer = async () => {
+      const response = await env.call(env.sibling, "/v1/messages");
+      return { status: response.status, retryAfter: response.headers.get("retry-after"), body: await response.text() };
+    };
+    // A token: swapped in.
+    env.seen.length = 0;
+    expect((await answer()).status).toBe(200);
+    // Withdrawn while a renewal is under way: held, and sent with the token the renewal brings.
+    await keeper.onToken("sub", undefined);
+    keeper.renewing!("sub", true);
+    setTimeout(() => { void keeper.onToken("sub", "renewed-token-0123456789"); }, 100);
+    expect((await answer()).status).toBe(200);
+    keeper.renewing!("sub", false);
+    expect(env.seen.map(({ headers }) => headers.authorization)).toEqual(["Bearer live-token-0123456789", "Bearer renewed-token-0123456789"]);
+    // A renewal that does not end in time: held 5 s, no longer, then 503 with when to try again.
+    await keeper.onToken("sub", undefined);
+    keeper.renewing!("sub", true);
+    const unavailable = { status: 503, retryAfter: "10", body: `Household gateway: ${TOKEN_UNAVAILABLE}\n` };
+    let started = Date.now();
+    expect(await answer()).toEqual(unavailable);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(4900);
+    expect(Date.now() - started).toBeLessThan(9000);
+    keeper.renewing!("sub", false);
+    await Bun.sleep(0);
+    // None under way: told at once.
+    started = Date.now();
+    expect(await answer()).toEqual(unavailable);
+    expect(Date.now() - started).toBeLessThan(2000);
+    // Ended: refused at once, not told to try again.
+    keeper.ended!("sub");
+    expect(await answer()).toEqual({ status: 403, retryAfter: null, body: `Household gateway: ${SIGNIN_ENDED}\n` });
+    // Its source off: refused at once, in its own words.
+    on = false;
+    expect(await answer()).toEqual({ status: 403, retryAfter: null, body: `Household gateway: ${SIGNIN_SOURCE_OFF}\n` });
+    // Nothing of the refusals reached upstream.
+    expect(env.seen).toHaveLength(2);
+    expect(env.log()).not.toContain("token-0123456789");
+  } finally { values?.stop(); await env.stop(); }
+}, 20_000);
+
+test("a sign-in's key whose source is turned off through the real interceptor: a token in force is refused at once (never sent), and a request held for a renewal is refused once the hold ends, never sent with what came late", async () => {
+  let values: SourceValues | undefined;
+  const env = await setup(undefined, { tokenComing: (secret, signal, binding) => values!.outlook(secret, signal, binding) });
+  try {
+    let on = true;
+    let keeper!: KeeperOptions;
+    const source = keeperSource("hold-signin", async (options) => { keeper = options; await options.onToken("sub", "live-token-0123456789"); return { stop() {} }; }, "harness holder");
+    values = new SourceValues({ directory: env.options.gatewaySecretsDir, sources: () => [], log: { info: () => {}, warn: () => {}, error: () => {} }, mark: () => {}, keySources: [{ ...source, active: () => on }] });
+    const wire = [{ target: env.target, header: "authorization" as const, prefix: "Bearer " }];
+    const agent = { credentialHeaders: [], accepts: [{ source: "hold-signin", marker: { prefix: "hold-signin:", account: (value: string) => value.slice("hold-signin:".length) || undefined, label: "Hold sign-in" }, kind: "sign-in", env: () => ({}), wire, withoutToken: "empty" }] } as unknown as AgentAdapter;
+    const placed = [{ house: "work", pet: "sibling", agent, key: "sub", keyUse: { kind: "sign-in", env: {}, wire }, model: "fixture" }] as unknown as PlacedPet[];
+    const stage = values.prepare([], undefined, undefined, { placed, keys: [{ name: "sub", provider: "anthropic" as const, value: "hold-signin:acct-1" }] });
+    const published = (await stage.signins).credentials(placed);
+    await env.reconcile([env.spec], published);
+    stage.commit(published);
+    const answer = async () => {
+      const response = await env.call(env.sibling, "/v1/messages");
+      return { status: response.status, body: await response.text() };
+    };
+    env.seen.length = 0;
+    expect((await answer()).status).toBe(200);
+    // Live, then off: its file still holds the token, which is never sent.
+    on = false;
+    expect(await answer()).toEqual({ status: 403, body: `Household gateway: ${SIGNIN_SOURCE_OFF}\n` });
+    // Held, then off: a renewal under way holds the request; the source goes off and the renewal ends with a token.
+    on = true;
+    await keeper.onToken("sub", undefined);
+    keeper.renewing!("sub", true);
+    setTimeout(() => { on = false; void Promise.resolve(keeper.onToken("sub", "late-token-0123456789")).then(() => keeper.renewing!("sub", false)); }, 200);
+    const started = Date.now();
+    expect(await answer()).toEqual({ status: 403, body: `Household gateway: ${SIGNIN_SOURCE_OFF}\n` });
+    expect(Date.now() - started).toBeLessThan(4000);
+    expect(env.seen.map(({ headers }) => headers.authorization)).toEqual(["Bearer live-token-0123456789"]);
+    expect(env.log()).not.toContain("token-0123456789");
+  } finally { values?.stop(); await env.stop(); }
+}, 20_000);
+
+/** A bot on key "sub" of source `source` (marker `prefix`), its wire this setup's upstream; and one placement of it as the daemon makes it. */
+function signinPlacement(env: Awaited<ReturnType<typeof setup>>, values: SourceValues, source: string, marker: { prefix: string; account(value: string): string | undefined; label: string }, value: string) {
+  const wire = [{ target: env.target, header: "authorization" as const, prefix: "Bearer " }];
+  const agent = { credentialHeaders: [], accepts: [{ source, marker, kind: "sign-in", env: () => ({}), wire, withoutToken: "empty" }] } as unknown as AgentAdapter;
+  const placed = [{ house: "work", pet: "sibling", agent, key: "sub", keyUse: { kind: "sign-in", env: {}, wire }, model: "fixture" }] as unknown as PlacedPet[];
+  const keys = [{ name: "sub", provider: "anthropic" as const, value }];
+  return async (between?: () => Promise<void> | void) => {
+    const stage = values.prepare([], undefined, undefined, { placed, keys });
+    const published = (await stage.signins).credentials(placed);
+    await env.reconcile([env.spec], published);
+    await between?.();
+    stage.commit(published);
+  };
+}
+
+test("a sign-in's token that ran out by the commit, whose corrective write fails, is never sent from the file the apply left: 503 until a token comes, 403 once its sign-in ended", async () => {
+  let values: SourceValues | undefined;
+  const env = await setup(undefined, { tokenComing: (secret, signal, binding, value) => values!.outlook(secret, signal, binding, value) });
+  try {
+    let out!: SourceOut;
+    const source: KeySource = { id: "hold-signin", keep: (_generation, refs, given) => { out = given; given.publish(refs[0]!, "short-token-0123456789", Date.now() + 600); }, stop: () => {} };
+    values = new SourceValues({ directory: env.options.gatewaySecretsDir, sources: () => [], log: { info: () => {}, warn: () => {}, error: () => {} }, mark: () => {}, keySources: [source], writeRetryMs: { base: 100, max: 100 } });
+    const place = signinPlacement(env, values, "hold-signin", { prefix: "hold-signin:", account: (value) => value.slice("hold-signin:".length) || undefined, label: "Hold sign-in" }, "hold-signin:acct-1");
+    const blocker = join(env.options.gatewaySecretsDir, ".key.sub.tmp");
+    // The apply writes the snapshot's token; it runs out before the commit, whose own write fails.
+    await place(async () => { await Bun.sleep(800); mkdirSync(blocker, { recursive: true }); });
+    const file = () => readFileSync(join(env.options.gatewaySecretsDir, "key.sub"), "utf8");
+    const answer = async () => {
+      const response = await env.call(env.sibling, "/v1/messages");
+      return { status: response.status, retryAfter: response.headers.get("retry-after"), body: await response.text() };
+    };
+    try {
+      expect([file(), values.hasToken("sub")]).toEqual(["short-token-0123456789", false]);
+      env.seen.length = 0;
+      expect(await answer()).toEqual({ status: 503, retryAfter: "10", body: `Household gateway: ${TOKEN_UNAVAILABLE}\n` });
+      out.ended({ target: "key", key: "sub", account: "acct-1" });
+      expect(await answer()).toEqual({ status: 403, retryAfter: null, body: `Household gateway: ${SIGNIN_ENDED}\n` });
+    } finally { rmSync(blocker, { recursive: true, force: true }); }
+    // Tried again until it can: the file corrected, still refused.
+    await waitFor(() => file() === "", 3000);
+    expect((await answer()).status).toBe(403);
+    expect(env.seen).toEqual([]);
+  } finally { values?.stop(); await env.stop(); }
+}, 20_000);
+
+test("Claude's own renewal VM placing itself (a reload) keeps the hold on that renewal: a request just after its commit is held, then sent with the renewed token", async () => {
+  let values: SourceValues | undefined;
+  const env = await setup(undefined, { tokenComing: (secret, signal, binding, value) => values!.outlook(secret, signal, binding, value) });
+  try {
+    const account = { email: "me@example.com", orgId: "org-1" };
+    const credentials = (access: string, expiresAt: number) => ({ accessToken: `sk-ant-oat01-${access}`, refreshToken: `sk-ant-ort01-${access}`, expiresAt, refreshTokenExpiresAt: Date.now() + 20 * 24 * 3_600_000, scopes: ["user:inference"] });
+    const store = new SigninStore(join(tempDir(), "claude-auth"));
+    // Its token has run out: the keeper in force renews it.
+    await store.save("sub", credentials("old", Date.now() - 1000), account);
+    let launched = 0;
+    let placedAgain = false;
+    let place!: (between?: () => Promise<void> | void) => Promise<void>;
+    const launch = async (): Promise<SigninVm> => {
+      launched++;
+      // As the daemon boots a sign-in VM: its network subject placed first, by a reload of its own.
+      await place();
+      placedAgain = true;
+      return {
+        exec: async (command) => {
+          const words = command.join(" ");
+          if (words.startsWith("sh -c")) return { ok: true, output: "" };
+          if (command[0] === "cat") { await Bun.sleep(400); return { ok: true, output: credentialsFile(credentials("new", Date.now() + 8 * 3_600_000)) }; }
+          if (words.includes("claude auth status")) return { ok: true, output: JSON.stringify({ loggedIn: true, authMethod: "claude.ai", ...account }) };
+          return { ok: false, output: "" };
+        },
+        close: async () => { await Bun.sleep(1200); },
+      };
+    };
+    const state = new SigninState();
+    values = new SourceValues({
+      directory: env.options.gatewaySecretsDir, sources: () => [], log: { info: () => {}, warn: () => {}, error: () => {} }, mark: () => {},
+      keySources: [keeperSource(claudeSignin.id, (options: KeeperOptions) => startClaudeRefresh(options, { store, state, launch }), "harness claude-code-tmux")],
+    });
+    place = signinPlacement(env, values, claudeSignin.id, claudeSignin.marker, "claude-signin:org-1");
+    await place();
+    await waitFor(() => placedAgain, 5000);
+    env.seen.length = 0;
+    const started = Date.now();
+    const response = await env.call(env.sibling, "/v1/messages");
+    expect(response.status).toBe(200);
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(env.seen.map(({ headers }) => headers.authorization)).toEqual(["Bearer sk-ant-oat01-new"]);
+    expect(launched).toBe(1);
+  } finally { values?.stop(); await env.stop(); }
+}, 20_000);

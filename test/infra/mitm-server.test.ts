@@ -208,7 +208,8 @@ test("a sign-in's key between tokens: 503 with when to try again, never sent; he
     const started = Date.now();
     expect(await answer()).toEqual(unavailable);
     expect(Date.now() - started).toBeLessThan(3000);
-    expect([asked, calledOff]).toEqual([["key.sub"], true]);
+    // Asked again after the hold (a source turned off meanwhile is refused), without waiting a second time.
+    expect([asked, calledOff]).toEqual([["key.sub", "key.sub"], true]);
     // A sign-in that ended: no token comes by waiting, refused at once, not told to try again.
     coming = () => ({ ended: true });
     expect(await answer()).toEqual({ status: 403, retryAfter: null, body: `Household gateway: ${SIGNIN_ENDED}\n` });

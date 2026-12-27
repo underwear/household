@@ -9,7 +9,7 @@ export type {
   PluginHousehold, PluginProcess, PluginProcessRun, PluginTurns, TurnEvent, TurnStatus, TurnTarget, TurnTask,
   DescribedHarness, HarnessDriver, HarnessKeyKind, HarnessSourceUse, HarnessWire,
   ConnectAccess, ConnectFlowKind, ConnectFlowSpec, ConnectHandlers, ConnectionView, ConnectorContribution, ConnectorOperationSpec, DescribedConnector, FormField, NewConnection, OperationCall, PluginConnectors,
-  CredentialSourceContribution, DescribedCredentialSource, SourceOut, SourceRef,
+  CredentialSourceContribution, DescribedCredentialSource, KeyRef, SecretRef, SourceOut, SourceRef,
   DescribedInboxSource, InboxEnvelope, InboxSourceContribution, PluginInboxes,
 } from "../core/plugin";
 // An inbox's items as a source gives them and its consumer reads them (p5-design.md §3.7).

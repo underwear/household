@@ -211,7 +211,7 @@ export class HostNetworkPlane {
         // Read through to the meter on every request: the one the daemon gave at reset, whatever interceptor is live.
         guard: (pet, target) => this.meter.guard?.(pet, target),
         observe: (pet, target, headers) => this.meter.observe?.(pet, target, headers),
-        tokenComing: (secret, signal, binding) => this.meter.tokenComing?.(secret, signal, binding) ?? {},
+        tokenComing: (secret, signal, binding, value) => this.meter.tokenComing?.(secret, signal, binding, value) ?? {},
       });
       interceptor = created;
     }
