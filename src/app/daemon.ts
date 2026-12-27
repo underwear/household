@@ -1159,9 +1159,11 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       ...(progress ? { progress: (phase: UtilityPhase) => { if (phase !== "queued") progress(phase); } } : {}),
     });
   };
-  const credentialKeys = configKeys(config);
+  // A source's new sign-in of a name (its save under its lock, its key written under the config's) calls off a removed
+  // key's pending deletion of that name there (p6-design.md §4.11; `keyDeletions` is made below, asked only later).
   const sources = startCredentialSources(knownCredentialSources(), paths.configFile, (source) => ({
-    keys: credentialKeys,
+    keys: configKeys(config, (name) => keyDeletions.cancel(source.id, name)),
+    claimed: (name: string) => keyDeletions.cancel(source.id, name),
     ...(source.vmHosts ? { launch: launchSigninVm(source) } : {}),
     // A key a sign-in saved takes effect.
     apply: async () => { await applyConfig(); },
@@ -1199,14 +1201,19 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   liveSourceValues = () => sourceValues.values();
   /** Ends every source's sign-ins under way. */
   const stopSignins = async () => { for (const { live } of sources) await live.stop?.(); };
-  // A removed key's sign-in, deleted after any renewal of it, outside the reload queue, its pending record kept until it
-  // is done (p6-design.md §4.11): the built-in sources are always on, each deleting through its own `forget`.
+  // A removed key's sign-in, deleted after any renewal of it (held, then ended past the cap), outside the reload queue,
+  // decided under each source's own lock, its pending records written with the removal (p6-design.md §4.11). The
+  // built-in sources are always on, each deleting through its own `forget`.
   const keyDeletions = new KeyDeletions({
     records,
-    sources: () => sources.map(({ source, live }) => ({ id: source.id, on: () => true, ...(live.forget ? { forget: (key: string) => live.forget!(key) } : {}), root: credentialRoot(paths.configFile, source) })),
+    sources: () => sources.map(({ source, live }) => ({
+      id: source.id, names: (key) => namesSource(source, key), on: () => true, root: credentialRoot(paths.configFile, source),
+      ...(live.hold ? { hold: (key: string) => live.hold!(key) } : {}),
+      ...(live.forget ? { forget: (key: string, still: () => Promise<boolean>) => live.forget!(key, still) } : {}),
+    })),
     renewing: (key) => sourceValues.renewalUnderway(key),
     quiet: (key, signal) => sourceValues.keyQuiet(key, signal),
-    present: async (key) => (await config.load()).keys.some((each) => each.name === key),
+    keys: async () => (await config.load()).keys,
     log: { info: (text) => events.info(text), warn: (text) => events.warn(text) },
   });
   // What each subscription key has left, read off the gateway; a used-up key's requests stop there (keys.<k>.allowOverage lets them go on).
@@ -3413,7 +3420,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         // Whose each sign-in is, from the first source that holds one of that name.
         signins: (key) => signinInfo(sources, key),
         // Deleted in a task of its own after any renewal of it (the answer never waits for that renewal).
-        removeSignin: (key) => keyDeletions.remove(key),
+        removeSignin: (key, edit) => keyDeletions.remove(key, edit),
         credentialTimes,
         generatedTokens,
         secretValues: () => savedSecrets(),

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { petCredentials } from "../../src/app/gateway";
 import type { SubjectRule } from "../../src/core/egress";
 import { ensureCertificates } from "../../src/infra/certificates";
-import { SIGNIN_ENDED, signinSourceFailed, SOURCE_NOT_FOR_HOST, SOURCE_UNAVAILABLE, SOURCE_VALUE_UNAVAILABLE, startInterceptor, TOKEN_UNAVAILABLE, WEBSOCKET_REFUSED, type Interceptor, type TokenOutlook } from "../../src/infra/mitm-server";
+import { SIGNIN_ENDED, SIGNIN_SOURCE_OFF, signinSourceFailed, SOURCE_NOT_FOR_HOST, SOURCE_UNAVAILABLE, SOURCE_VALUE_UNAVAILABLE, startInterceptor, TOKEN_UNAVAILABLE, WEBSOCKET_REFUSED, type Interceptor, type TokenOutlook } from "../../src/infra/mitm-server";
 import type { GatewayPolicy } from "../../src/infra/gateway-policy";
 import { startProxy, type ProxyLogEntry } from "../../src/infra/proxy-server";
 import { tempDir } from "../helpers";
@@ -249,7 +249,10 @@ test("a sign-in's key whose source's plugin is not working, past its hold: 403 n
     // Words a label could smuggle (a line break, markup) are never quoted.
     coming = () => ({ ended: "source-failed", label: "x\nGET / HTTP/1.1" });
     expect((await answer()).body).toBe(`Household gateway: ${signinSourceFailed(undefined)}\n`);
-    expect(signinSourceFailed("<b>Signer</b>")).toContain("from plugin a plugin, which");
+    expect(signinSourceFailed("<b>Signer</b>")).toBe("the key's sign-in comes from a credential source that is not working: it gets no token until that source works again");
+    // Off names its plugin the same way.
+    coming = () => ({ ended: "source-off", label: "Fixture sign-in" });
+    expect((await answer()).body).toBe("Household gateway: the key's sign-in comes from plugin Fixture sign-in, which is off: it gets no token until that plugin is on again\n");
     expect(seen).toEqual([]);
   } finally {
     coming = undefined;
@@ -525,4 +528,36 @@ test("an owner's secret a credential source keeps: held while a value is under w
   // The log never names the value, the secret's file or its source.
   expect(JSON.stringify(logs)).not.toContain("MINTED");
   expect(JSON.stringify(logs)).not.toContain("secret.work.vault");
+});
+
+test("a managed value is asked again right before the request goes: a source turned off while its body was still coming in is refused, never sent", async () => {
+  seen.length = 0;
+  secrets["key.sub"] = "HELD-TOKEN";
+  let send!: () => void;
+  const ready = new Promise<void>((resolve) => { send = resolve; });
+  const body = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      controller.enqueue(new TextEncoder().encode("{\"part\":"));
+      await ready;
+      controller.enqueue(new TextEncoder().encode("1}"));
+      controller.close();
+    },
+  });
+  try {
+    at("signed");
+    coming = () => ({});
+    const answer = fetch(`https://localhost:${upstream.port}/v1/messages`, { method: "POST", proxy: proxyUrl, tls: { ca }, headers: { authorization: "Bearer placeholder", "content-type": "application/json" }, body, keepalive: false });
+    await Bun.sleep(200);
+    // Turned off meanwhile.
+    coming = () => ({ ended: "source-off" });
+    send();
+    const response = await answer;
+    expect(response.status).toBe(403);
+    expect(await response.text()).toBe(`Household gateway: ${SIGNIN_SOURCE_OFF}\n`);
+    expect(seen).toEqual([]);
+  } finally {
+    coming = undefined;
+    delete secrets["key.sub"];
+    at("sibling");
+  }
 });

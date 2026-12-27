@@ -116,7 +116,21 @@ export interface CredentialSourceDeps {
   launch?(mode: SigninVmMode, progress?: (phase: SigninPhase) => void): Promise<SigninVm>;
   /** A key it saved takes effect (a reload); absent: the caller sees to it. */
   apply?(): Promise<void>;
+  /**
+   * Called under its own lock for key `key` (p6-design.md §4.11) as a new sign-in of that name begins to keep data in
+   * its folder (saved, or a login writing there): a pending deletion of a removed key of that name is called off, so
+   * it never deletes the new sign-in.
+   */
+  claimed?(key: string): void;
   now?: () => number;
+}
+
+/** A removed key's renewals held by its deletion (`LiveCredentialSource.hold`). */
+export interface RenewalHold {
+  /** Ends the renewal of the key under way now (its VM or process closed): a deletion's cap has passed. */
+  abort(): void;
+  /** Renewals of the key may start again (the deletion is over, done or called off). */
+  release(): void;
 }
 
 /** A sign-in under way that gives a link and waits for the code the person brings back. */
@@ -164,10 +178,17 @@ export interface LiveCredentialSource {
   info(key: string): SigninInfo | undefined;
   mint?: SigninMint;
   /**
-   * Forgets what it holds for a key that was removed (after any renewal of it): its folder in the source's, tokens
-   * and all. Refuses a name that is no key's, never a path outside its folder.
+   * Forgets what it holds for a key that was removed: its folder in the source's, tokens and all, under its own lock
+   * for that key (after any renewal of it; no new sign-in's save meanwhile). `still`, asked inside that lock: nothing is
+   * deleted unless it says so (a key added back, a deletion called off). Resolves whether it deleted. Refuses a name
+   * that is no key's, never a path outside its folder.
    */
-  forget?(key: string): Promise<void>;
+  forget?(key: string, still?: () => Promise<boolean>): Promise<boolean>;
+  /**
+   * Holds key `key`'s renewals for its deletion (p6-design.md §4.11): none starts until released, and a renewal whose
+   * VM is booting is closed before it hands anything in; `abort` ends the one under way.
+   */
+  hold?(key: string): RenewalHold;
   /** Every job of it under way has ended (a shutdown waits: a renewal's tokens may be the only live ones until saved). */
   idle?(): Promise<void>;
   stop?(): Promise<void>;

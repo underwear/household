@@ -92,11 +92,24 @@ export const SIGNIN_ENDED = "the key's sign-in has ended: it gets no token until
 /** What one on a key whose credential source is off is told (403), fixed: it names no key, source or file. */
 export const SIGNIN_SOURCE_OFF = "the key's sign-in comes from a credential source that is off: it gets no token until that source is on again";
 /**
- * What one on a key whose source's plugin is not working is told (403), once what it held is gone (p6-design.md §4.8):
- * the plugin's label as the owner sees it (plain words only: anything else is "a plugin"), never a key, source or file.
+ * Where a key's sign-in comes from, as a 403 names it (p6-design.md §4.8): its plugin by the label the owner sees (a
+ * bundled manifest's display name; plain words only), else "a credential source". Never a key, a source id or a file.
  */
-export const signinSourceFailed = (label: string | undefined) =>
-  `the key's sign-in comes from plugin ${label !== undefined && /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,63}$/u.test(label) ? label : "a plugin"}, which is not working: it gets no token until that plugin works again`;
+const signinFrom = (label: string | undefined) =>
+  label !== undefined && /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,63}$/u.test(label) ? { noun: `plugin ${label}`, it: "that plugin" } : undefined;
+
+/** What one on a key whose source is off is told (403): its plugin named when it is one (`SIGNIN_SOURCE_OFF` else). */
+export const signinSourceOff = (label: string | undefined) => {
+  const from = signinFrom(label);
+  return from ? `the key's sign-in comes from ${from.noun}, which is off: it gets no token until ${from.it} is on again` : SIGNIN_SOURCE_OFF;
+};
+
+/** What one on a key whose source is not working is told (403), once what it held is gone (p6-design.md §4.8). */
+export const signinSourceFailed = (label: string | undefined) => {
+  const from = signinFrom(label);
+  return from ? `the key's sign-in comes from ${from.noun}, which is not working: it gets no token until ${from.it} works again`
+    : "the key's sign-in comes from a credential source that is not working: it gets no token until that source works again";
+};
 /**
  * What a request carrying the placeholder of an owner's secret a credential source keeps is told while the source has
  * no value for it (503), fixed: it names no secret, source or file.
@@ -182,16 +195,19 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
         const owned = found.filter((credential) => credential.match !== undefined);
         const headers = new Headers(request.headers);
         for (const name of DROPPED_REQUEST_HEADERS) headers.delete(name);
+        const endedWords = (said: readonly TokenOutlook[]) => {
+          const failed = said.find((outlook) => "ended" in outlook && outlook.ended === "source-failed");
+          if (failed) return signinSourceFailed("label" in failed ? failed.label : undefined);
+          const off = said.find((outlook) => "ended" in outlook && outlook.ended === "source-off");
+          return off ? signinSourceOff("label" in off ? off.label : undefined) : SIGNIN_ENDED;
+        };
+        /** The managed values this request is about to carry: asked again right before it goes (a body read in between). */
+        const managed: { secret: string; value?: string; binding?: string; key: boolean }[] = [];
         if (keys.length > 0) {
           const read = () => keys.map((credential) => ({ credential, secret: options.readSecret(credential.secret) }));
           let secrets = read();
           const missing = () => secrets.filter(({ secret }) => secret === undefined).map(({ credential }) => credential);
           if (missing().some((credential) => !credential.managed)) return refuse("the caller's key is not available on the gateway");
-          const endedWords = (said: readonly TokenOutlook[]) => {
-            const failed = said.find((outlook) => "ended" in outlook && outlook.ended === "source-failed");
-            if (failed) return signinSourceFailed("label" in failed ? failed.label : undefined);
-            return said.some((outlook) => "ended" in outlook && outlook.ended === "source-off") ? SIGNIN_SOURCE_OFF : SIGNIN_ENDED;
-          };
           /**
            * Whoever keeps each managed key is asked before its file is used, with what the file holds: a copy that is not
            * its current token (one run out or withdrawn that a write could not correct) is as none (`none`); its source
@@ -228,7 +244,10 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
           const strip = [...new Set(keys.flatMap((credential) => [credential.header, ...credential.strip]))];
           if (!strip.some((name) => request.headers.has(name))) return refuse("the request carries no credential to replace");
           for (const name of strip) headers.delete(name);
-          for (const { credential, secret } of secrets) headers.set(credential.header, `${credential.prefix}${secret}`);
+          for (const { credential, secret } of secrets) {
+            headers.set(credential.header, `${credential.prefix}${secret}`);
+            if (credential.managed) managed.push({ secret: credential.secret, ...(secret === undefined ? {} : { value: secret }), key: true });
+          }
           swapped = true;
           keyed = true;
         }
@@ -259,6 +278,7 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
             }
             hold.abort();
             if (value === undefined) return refuse(SOURCE_VALUE_UNAVAILABLE, 503, { "retry-after": String(TOKEN_RETRY_AFTER_S) });
+            managed.push({ secret: credential.secret, ...(credential.binding === undefined ? {} : { binding: credential.binding }), key: false });
           }
           const filled = fillPlaceholder(sent, credential.match, value);
           if (filled === undefined) continue;
@@ -269,6 +289,18 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
           const held = options.guard?.(session.pet, session.target);
           if (held) return refuse(held.reason, 429, { "retry-after": String(Math.max(1, Math.ceil((held.retryAfterMs ?? 60_000) / 1000))) });
         }
+        // The body first (it may take a while), then every managed value this request carries asked once more, right
+        // before it goes: a source turned off, failed past its hold, or a token run out meanwhile is never sent.
+        const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer();
+        if (managed.length > 0) {
+          const now = new AbortController();
+          now.abort();
+          for (const used of managed) {
+            const said = options.tokenComing?.(used.secret, now.signal, used.binding, used.key ? used.value : undefined) ?? {};
+            if ("ended" in said) return refuse(used.key ? endedWords([said]) : "elsewhere" in said && said.elsewhere ? SOURCE_NOT_FOR_HOST : SOURCE_UNAVAILABLE);
+            if (said.none) return refuse(used.key ? TOKEN_UNAVAILABLE : SOURCE_VALUE_UNAVAILABLE, 503, { "retry-after": String(TOKEN_RETRY_AFTER_S) });
+          }
+        }
         const standIn = options.upstreamAt?.(session.target);
         const address = standIn?.address ?? session.address;
         const upstreamHost = address?.includes(":") ? `[${address}]` : address ?? session.target.host;
@@ -276,7 +308,7 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
         upstream = await fetch(`https://${upstreamHost}:${standIn?.port ?? session.target.port}${url.pathname}${url.search}`, {
           method: request.method,
           headers,
-          body: request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer(),
+          body,
           redirect: "manual",
           signal: request.signal, // the pet hung up (Esc mid-stream): stop the upstream request too
           tls: { ...(options.upstreamCa ? { ca: options.upstreamCa } : {}), ...(address ? { serverName: session.target.host } : {}) },

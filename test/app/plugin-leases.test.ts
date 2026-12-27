@@ -6,6 +6,7 @@ import { QueueJobs } from "../../src/app/queue-jobs";
 import { UtilityVms } from "../../src/app/utility-vms";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import type { HouseholdPlugin, Lease, PluginContext, PluginUtilityVm } from "../../src/plugin-api";
+import type { SourceOut } from "../../src/core/plugin";
 import { tempDir, waitFor } from "../helpers";
 
 /*
@@ -17,12 +18,12 @@ import { tempDir, waitFor } from "../helpers";
 
 const UTILITY = { image: { harness: "claude-code-tmux" }, home: "/home/agent", hosts: ["login.fixture-provider.com"] };
 
-interface Signer { ctx?: PluginContext; deactivated: number; order: string[] }
+interface Signer { ctx?: PluginContext; deactivated: number; order: string[]; out?: SourceOut }
 
 function signer(seen: Signer, options: { since?: string; outbound?: boolean } = {}): BundledPlugin {
   const plugin: HouseholdPlugin = {
     describe: () => ({ credentialSources: [{ id: "fixture-signin", label: "Fixture sign-in", target: "key", connect: [] }] }),
-    activate: (ctx) => { seen.ctx = ctx; return { credentialSources: [{ id: "fixture-signin", flows: {}, accounts: () => [], keep: () => {} }] }; },
+    activate: (ctx) => { seen.ctx = ctx; return { credentialSources: [{ id: "fixture-signin", flows: {}, accounts: () => [], keep: (_generation, _refs, out) => { seen.out = out; } }] }; },
     deactivate: () => { seen.deactivated++; seen.order.push("deactivate"); },
   };
   return {
@@ -35,7 +36,7 @@ function signer(seen: Signer, options: { since?: string; outbound?: boolean } = 
 /** A VM core boots for the plugin (a fake): each exec waits for its gate when the test sets one, and sees its lease's signal. */
 interface FakeVm { pet: string; closed: boolean; execs: { command: string[]; signal?: AbortSignal; aborted?: boolean }[] }
 
-function rig(options: { leaseCap?: number; inFlight?: number; network?: () => Promise<void>; since?: string; outbound?: boolean; throwingWarn?: boolean; records?: (records: SqliteStore["plugins"]) => SqliteStore["plugins"]; redact?: (text: string) => string; now?: () => number } = {}) {
+function rig(options: { leaseCap?: number; inFlight?: number; network?: () => Promise<void>; since?: string; outbound?: boolean; throwingWarn?: boolean; records?: (records: SqliteStore["plugins"]) => SqliteStore["plugins"]; redact?: (text: string) => string; now?: () => number; refreshWindow?: number; bundled?: BundledPlugin[] } = {}) {
   const seen: Signer = { deactivated: 0, order: [] };
   const vms: FakeVm[] = [];
   const lines: string[] = [];
@@ -63,10 +64,10 @@ function rig(options: { leaseCap?: number; inFlight?: number; network?: () => Pr
   let reloads = 0;
   const ended: string[] = [];
   const host = new PluginHost({
-    stateDir, version: "0.23.0", bundled: [signer(seen, { ...(options.since ? { since: options.since } : {}), ...(options.outbound ? { outbound: true } : {}) })], records: options.records ? options.records(store.plugins) : store.plugins, kv: store,
+    stateDir, version: "0.23.0", bundled: [signer(seen, { ...(options.since ? { since: options.since } : {}), ...(options.outbound ? { outbound: true } : {}) }), ...(options.bundled ?? [])], records: options.records ? options.records(store.plugins) : store.plugins, kv: store,
     log: { info: (line) => lines.push(line), warn: (line) => { lines.push(line); if (options.throwingWarn) throw new Error("the log can't be written"); }, error: (line) => lines.push(line) }, redact: options.redact ?? ((text) => text),
     reservedIds: () => [], coreNames: () => ({ kinds: [], platforms: [], credentialSources: [] }), houses: () => [], ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)), loader: async () => ({}),
-    timeouts: { describe: 500, activate: 500, deactivate: 500, inFlight: options.inFlight ?? 200, refreshWindow: 0, leaseCap: options.leaseCap ?? 60_000 },
+    timeouts: { describe: 500, activate: 500, deactivate: 500, inFlight: options.inFlight ?? 200, refreshWindow: options.refreshWindow ?? 0, leaseCap: options.leaseCap ?? 60_000 },
     credentialSources: { register: () => {}, ended: (plugin, how) => { ended.push(`${plugin}:${how}`); } },
     utilityVms: utility,
     disabled: () => { reloads++; },
@@ -854,8 +855,10 @@ test("N3: the owner tries a failed key source again while its lease is waited fo
   await tripBreaker(r);
   r.host.retry("signer");
   await r.host.reconcile(ON);
-  // Still its old run finishing: never two runs at once.
+  // Still its old run finishing: never two runs at once; said as turning on once it has.
   expect(r.state().state).toBe("disabling");
+  expect(r.state().reason).toMatch(/^turning on once its previous run has finished \(a sign-in renewal is finishing, \d+ s\)$/);
+  expect(r.state().finishing).toBe(true);
   expect(r.seen.deactivated).toBe(0);
   lease().end();
   await r.host.finishing("signer");
@@ -863,4 +866,120 @@ test("N3: the owner tries a failed key source again while its lease is waited fo
   await r.host.reconcile(ON);
   expect(r.state().state).toBe("active");
   expect(r.seen.deactivated).toBe(1);
+});
+
+test("N3: a failure refuses every other call of the run at once (no drain, no refresh window); only the leased renewal's own code goes on, and not once its lease has ended", async () => {
+  const r = rig({ inFlight: 5000, refreshWindow: 60_000 });
+  await r.start();
+  const ctx = r.seen.ctx!;
+  const { lease } = await heldRenewal(r);
+  // Another call of the run, parked across the failure.
+  let release!: () => void;
+  const parked = new Promise<void>((resolve) => { release = resolve; });
+  const other = r.host.call("signer", genOf(r.host), "another call", async () => {
+    await parked;
+    const said: string[] = [];
+    try { ctx.kv!.set("p.signer.other", "late"); said.push("kv"); } catch { said.push("kv refused"); }
+    try { await ctx.timers.sleep(1); said.push("sleep"); } catch { said.push("sleep refused"); }
+    return said;
+  });
+  await tripBreaker(r);
+  release();
+  expect(await other).toEqual(["kv refused", "sleep refused"]);
+  expect(r.store.get("p.signer.other")).toBeUndefined();
+  lease().end();
+  await r.host.finishing("signer");
+});
+
+test("N3: after a key source's failure its id waits out the refresh window before it runs again (its renewal wrote until its lease ended)", async () => {
+  const r = rig({ refreshWindow: 400 });
+  await r.start();
+  const { lease } = await heldRenewal(r);
+  await tripBreaker(r);
+  lease().end();
+  await r.host.finishing("signer");
+  r.host.retry("signer");
+  await r.host.reconcile(ON);
+  expect(r.state().state).not.toBe("active");
+  await Bun.sleep(500);
+  await r.host.reconcile(ON);
+  expect(r.state().state).toBe("active");
+});
+
+test("N3: an explicit off during the wait drops the held values at once, whatever was wanted before (a broken section that failed it)", async () => {
+  const r = rig();
+  await r.start();
+  const { lease } = await heldRenewal(r);
+  await r.host.reconcile({ signer: { enabled: "maybe" } });
+  expect(r.ended).toEqual(["signer:failed"]);
+  await r.host.reconcile(OFF);
+  expect(r.ended).toEqual(["signer:failed", "signer:off"]);
+  lease().end();
+  await r.host.finishing("signer");
+  expect(r.state()).toMatchObject({ state: "disabled", enabled: false });
+});
+
+test("N3: what a failed key source's run says to its keys counts only from its leased renewal's code: a stale continuation's publication goes nowhere", async () => {
+  const r = rig();
+  await r.start();
+  const [source] = r.host.keySources();
+  const told: string[] = [];
+  const out = { publish: (_ref: unknown, value: string) => { told.push(value); }, withdraw: () => { told.push("withdrawn"); }, renewing: () => {}, ended: () => {}, committed: Promise.resolve(true), reloaded: Promise.resolve(true) };
+  // The plugin keeps the out it was given (its keep), as a source does.
+  await source!.keep(1, [], out, { keys: [], log: () => {}, mayRenew: () => true });
+  const kept = r.seen.out;
+  const ref = { target: "key" as const, key: "k", account: "" };
+  kept!.publish(ref, "while on");
+  const ctx = r.seen.ctx!;
+  const vm = await ctx.agents!.utility("fixture-signin", "renew");
+  let open!: () => void;
+  r.hold(new Promise<void>((resolve) => { open = resolve; }));
+  const renewal = r.host.call("signer", genOf(r.host), "a renewal", async () => {
+    const lease = ctx.drain!.lease("renewal of key k")!;
+    await vm.exec(["sh", "-c", "renew"], "token", 30_000, lease);
+    // Its own code, its lease still open: counts.
+    kept!.publish(ref, "from the lease");
+    lease.end();
+  });
+  await waitFor(() => r.vms[0]!.execs.length === 1);
+  await tripBreaker(r);
+  // A continuation outside the lease (a stale timer): nothing.
+  kept!.publish(ref, "stale");
+  kept!.withdraw(ref);
+  expect(told).toEqual(["while on"]);
+  open();
+  await renewal;
+  await r.host.finishing("signer");
+  expect(told).toEqual(["while on", "from the lease"]);
+});
+
+/** A plain plugin (no key source): its deactivate waits for `gate.wait`. */
+function plain(gate: { wait?: Promise<void> }, seen: { deactivated: number }): BundledPlugin {
+  const plugin: HouseholdPlugin = { describe: () => ({}), activate: () => ({}), deactivate: async () => { await gate.wait; seen.deactivated++; } };
+  return { manifest: { name: "household-plugin-plain", version: "1.0.0", type: "module", private: true, household: { id: "plain", label: "Plain", description: "A plain fixture.", entry: { daemon: "./daemon.ts" }, defaultEnabled: true, grants: ["storage"], provides: {} } }, load: async () => plugin };
+}
+
+test("any other plugin's failure is turning off until its finish is over (never failed before it); the owner trying it again meanwhile turns it on after, never as if turned off", async () => {
+  let open!: () => void;
+  const gate = { wait: new Promise<void>((resolve) => { open = resolve; }) };
+  const seen = { deactivated: 0 };
+  const r = rig({ bundled: [plain(gate, seen)] });
+  await r.start();
+  const shown = () => r.host.list().find((each) => each.id === "plain")!;
+  const failing = r.host.strayError("plain", "r0", r.host.liveRun("plain"));
+  await waitFor(() => shown().state === "disabling");
+  r.host.retry("plain");
+  expect(shown()).toMatchObject({ state: "disabling", reason: "turning on once its previous run has finished" });
+  open();
+  expect(await failing).toBe("failed");
+  expect(seen.deactivated).toBe(1);
+  // Off now, a reload asked for, which turns it on.
+  expect(shown().state).toBe("disabled");
+  expect(r.reloads()).toBe(1);
+  await r.host.reconcile({ ...ON, plain: { enabled: true } });
+  expect(shown().state).toBe("active");
+  // Not tried again: failed once its finish is over, as before.
+  const again = r.host.strayError("plain", "r1", r.host.liveRun("plain"));
+  expect(await again).toBe("failed");
+  expect(shown().state).toBe("failed");
 });

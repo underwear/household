@@ -112,7 +112,8 @@ test("the first-look rule: a token due at the first look is renewed once the rel
   let commit!: (committed: boolean) => void;
   const keeper = await startClaudeRefresh({ keys, onToken: (_, token) => void published.push(token), committed: new Promise<boolean>((done) => { commit = done; }) }, { store, state: new SigninState(), launch: vm.launch });
   expect(published).toEqual(["sk-ant-oat01-old"]);
-  await Bun.sleep(1500);
+  // Past when its timer renews (a second at the soonest; RENEWED_WITHIN_MS on a busy machine).
+  await Bun.sleep(RENEWED_WITHIN_MS);
   expect(vm.used.launched).toBe(0);
   commit(true);
   await waitFor(() => published.length === 2, RENEWED_WITHIN_MS);
@@ -417,4 +418,63 @@ test("finishing closes the VM before the key is saved (saving reloads, which may
   const started = await signins.start("claude");
   await signins.finish(started.id, "Abcdefgh1234#Ijklmnop5678");
   expect(order).toEqual(["close", "save"]);
+});
+
+test("a new sign-in's save calls off a pending deletion of its name under the key's lock, right before it saves (p6-design.md §4.11)", async () => {
+  const store = new SigninStore(join(tempDir(), "claude-auth"));
+  const state = new SigninState();
+  const order: string[] = [];
+  let typed = false;
+  const signins = new ClaudeSignins({
+    store, state,
+    launch: async () => ({
+      exec: async (command) => {
+        const words = command.join(" ");
+        if (words.startsWith("tmux capture-pane")) return { ok: true, output: "visit: https://claude.com/cai/oauth/authorize?code=true&state=x" };
+        if (words.startsWith("tmux send-keys")) { typed = true; return { ok: true, output: "" }; }
+        if (command[0] === "cat") return typed ? { ok: true, output: credentialsFile(credentials("a", Date.now() + 8 * HOUR)) } : { ok: false, output: "" };
+        if (words.includes("claude auth status")) return { ok: true, output: status };
+        return { ok: false, output: "" };
+      },
+      close: async () => {},
+    }),
+    claimed: (name) => order.push(`claimed ${name} (saved: ${store.infoNow(name) !== undefined})`),
+    saveKey: async (name) => { order.push(`key ${name}`); },
+  });
+  const started = await signins.start("claude");
+  // The key's lock is busy (a renewal, a deletion): the save waits for it, and calls off only once it holds it.
+  let release!: () => void;
+  void state.lock("claude", () => new Promise<void>((resolve) => { order.push("busy"); release = resolve; }));
+  const finishing = signins.finish(started.id, "Abcdefgh1234#Ijklmnop5678");
+  await Bun.sleep(30);
+  expect(order).toEqual(["busy"]);
+  release();
+  await finishing;
+  expect(order).toEqual(["busy", "claimed claude (saved: false)", "key claude"]);
+});
+
+test("a key's renewals held by its deletion: a due token boots no VM; one booting closes unused; `abort` closes the VM of the one under way", async () => {
+  const store = new SigninStore(join(tempDir(), "claude-auth"));
+  await store.save("claude", credentials("old", Date.now() + 30 * 60_000), account);
+  const state = new SigninState();
+  const hold = state.hold("claude");
+  const vm = renewingVm(credentials("new", Date.now() + 8 * HOUR));
+  const keeper = await startClaudeRefresh({ keys: [{ name: "claude", value: "claude-signin:org-1" }], onToken: () => {}, committed: Promise.resolve(true), reloaded: Promise.resolve(true) }, { store, state, launch: vm.launch });
+  // Past when its timer renews (a second at the soonest; RENEWED_WITHIN_MS on a busy machine).
+  await Bun.sleep(RENEWED_WITHIN_MS);
+  expect(vm.used.launched).toBe(0);
+  expect((await store.credentials("claude")).refreshToken).toBe("sk-ant-ort01-old");
+  keeper.stop();
+  hold.release();
+  expect(state.held("claude")).toBe(false);
+  // Under way: its VM registered while it runs; `abort` closes it.
+  const again = state.hold("claude");
+  let closed = 0;
+  const done = state.running("claude", { exec: async () => ({ ok: true, output: "" }), close: async () => { closed++; } });
+  again.abort();
+  expect(closed).toBe(1);
+  done();
+  again.release();
+  again.release();
+  expect(state.held("claude")).toBe(false);
 });

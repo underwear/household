@@ -123,6 +123,11 @@ export interface KeySource {
    */
   readonly plugin?: { readonly id: string; readonly label: string };
   /**
+   * Whether its plugin is failed now (in this run, or at its start before anything was registered): its keys are told
+   * it is not working, never that it is off. Absent: never.
+   */
+  failed?(): boolean;
+  /**
    * Whether it is on now; absent: always. While it is off it is told nothing, what it publishes goes nowhere, and its
    * keys are told `source-off` (before a token is used, too).
    */
@@ -292,6 +297,12 @@ export class SourceValues {
   /** When key source `source`'s plugin failed in this run, while its tokens are held (N3); none while it is on, or off. */
   private failedSince(source: KeySource): number | undefined {
     return source.plugin ? this.failedSources.get(source.plugin.id) : undefined;
+  }
+
+  /** Whether key source `source` is failed now: holding what it published (N3), or failed with nothing ever held. */
+  private failedNow(source: KeySource): boolean {
+    if (this.failedSince(source) !== undefined) return true;
+    try { return source.failed?.() === true; } catch { return false; }
   }
 
   private now(): number { return this.deps.now?.() ?? Date.now(); }
@@ -497,6 +508,8 @@ export class SourceValues {
      */
     const targets = (ref: KeyRef): KeyGeneration[] => {
       if (this.failedSince(source) === undefined) return this.keySourceOn(source) && (stage.state === "pending" || stage.state === "live") ? [stage] : [];
+      // A generation whose reload failed or was replaced before its commit never counted: nothing of its out does now.
+      if (stage.state === "cancelled") return [];
       const gives = (of: KeyGeneration | undefined): of is KeyGeneration => of !== undefined && (of.state === "pending" || of.state === "live")
         && of.managed.some((each) => each.source === source.id && each.key.name === ref.key && each.account === ref.account);
       return [...new Set([stage, this.keysInForce, this.keysPending])].filter(gives);
@@ -745,8 +758,8 @@ export class SourceValues {
   private keyOutlook(key: string, signal?: AbortSignal, value?: string): { ended: true | "source-off" | "source-failed"; label?: string } | { renewal?: Promise<void>; none?: true } {
     const source = this.keySourceOf(key);
     // A failed plugin's source (N3) is neither on nor off: what it holds is used until its hold ends, then refused.
-    const failed = source && this.failedSince(source) !== undefined ? source.plugin : undefined;
-    if (source && !failed && !this.keySourceOn(source)) return { ended: "source-off" };
+    const failed = source && this.failedNow(source) ? source : undefined;
+    if (source && !failed && !this.keySourceOn(source)) return { ended: "source-off", ...(source.plugin ? { label: source.plugin.label } : {}) };
     // The keys' generations decide, never a file alone: what the gateway found in it (`value`) is used only while it is
     // a current token of the generation in force, or of the one its reload is applying now (the snapshot its apply wrote).
     if (value !== undefined && (value === this.currentToken(this.keysInForce, key) || value === this.currentToken(this.keysPending, key))) return {};
@@ -756,7 +769,7 @@ export class SourceValues {
     const ended = this.keysInForce?.ended.has(key) === true && this.currentToken(this.keysInForce, key) === undefined;
     // A failed source's key with no token held any more, and no renewal finishing under its lease: refused in its own words.
     const held = this.currentToken(this.keysInForce, key) !== undefined || this.currentToken(this.keysPending, key) !== undefined;
-    if (!renewal || this.liveRenewals(key) === 0) return failed && !held ? { ended: "source-failed", label: failed.label } : ended ? { ended: true } : none;
+    if (!renewal || this.liveRenewals(key) === 0) return failed && !held ? { ended: "source-failed", ...(failed.plugin ? { label: failed.plugin.label } : {}) } : ended ? { ended: true } : none;
     if (signal?.aborted) return none;
     return {
       ...none,
@@ -1073,20 +1086,38 @@ export class SourceValues {
     if (how !== "failed") this.failedSources.delete(plugin);
     if (!own.length || how === "stop") return;
     const ids = new Set(own.map((each) => each.id));
-    if (how === "failed") this.failedSources.set(plugin, this.now());
+    // One failure instant, one deadline for every token (never a clock read per key).
+    const at = this.now();
+    const deadline = at + FAILED_SOURCE_HOLD_MS;
+    if (how === "failed") this.failedSources.set(plugin, at);
     let held = 0;
     let dropped = 0;
     for (const stage of [this.keysInForce, this.keysPending]) {
       if (!stage || (stage.state !== "live" && stage.state !== "pending")) continue;
+      const touched: string[] = [];
+      const gone: string[] = [];
       for (const { key: { name }, source } of stage.managed) {
-        if (!ids.has(source) || !stage.tokens.has(name)) continue;
-        const until = stage.until.get(name);
-        if (how === "failed" && until !== undefined) { this.setKeyToken(stage, name, stage.tokens.get(name), Math.min(until, this.now() + FAILED_SOURCE_HOLD_MS)); if (stage === this.keysInForce) held++; continue; }
-        this.setKeyToken(stage, name, undefined);
-        if (stage === this.keysInForce) dropped++;
-        // Turned off: a request held for its renewal hears it now, and is told the source is off.
+        if (!ids.has(source)) continue;
+        // Turned off: whoever waits on its renewal hears it now (told the source is off), token or none.
         if (how === "off") for (const done of [...this.keyRenewals.get(name)?.waiting ?? []]) done();
+        if (!stage.tokens.has(name)) continue;
+        touched.push(name);
+        const until = stage.until.get(name);
+        if (how === "failed" && until !== undefined) {
+          stage.until.set(name, Math.min(until, deadline));
+          if (stage === this.keysInForce) held++;
+          continue;
+        }
+        stage.tokens.delete(name);
+        stage.until.delete(name);
+        gone.push(name);
+        if (stage === this.keysInForce) dropped++;
       }
+      // In force: its expiries watched again and its files written once, then each withdrawn token said and told.
+      if (stage.state !== "live" || !touched.length) continue;
+      for (const name of touched) this.watchKeyExpiry(stage, name);
+      this.writeKeysSafely(stage);
+      for (const name of gone) { this.keyLog(tokenWithdrawn(name)); this.deps.changed?.(name, false); }
     }
     if (!held && !dropped) return;
     const label = own[0]!.plugin!.label;
@@ -1095,6 +1126,7 @@ export class SourceValues {
       : `not working: the tokens of its keys' sign-ins are kept until they run out, at most ${FAILED_SOURCE_HOLD_MS / 3_600_000} hours${dropped ? " (those with no end were withdrawn)" : ""}; turn it on again to renew them`;
     try { this.deps.log.warn(`plugin ${label}: ${words}`); } catch { /* never the protocol's failure */ }
   }
+
 
   /**
    * What the gateway may do with the secret in gateway file `file` (`TokenOutlook`), asked before it reads the file: ended

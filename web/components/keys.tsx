@@ -46,10 +46,12 @@ export function KeysSection({ keys, houses, providers, setup, noteMax, refresh, 
   const [editing, setEditing] = useState<KeyView>();
   /** A key being added ("new"), or a signed-in one signed in again. */
   const [adding, setAdding] = useState<KeyView | "new">();
-  const save = async (write: Promise<unknown>, done: string | (() => string)) => {
+  const save = async (write: Promise<unknown>, done: string | (() => string), kept?: () => string | undefined) => {
     try {
       const warning = await written(write);
-      notify(warning ?? (typeof done === "function" ? done() : done), warning !== undefined);
+      // What must be said whatever else is (a removal's deletion after a renewal), beside a still-applying warning.
+      const notice = kept?.();
+      notify(warning !== undefined && notice ? `${notice} ${warning}` : warning ?? (typeof done === "function" ? done() : done), warning !== undefined);
     } finally {
       await refresh();
     }
@@ -64,7 +66,7 @@ export function KeysSection({ keys, houses, providers, setup, noteMax, refresh, 
       onConfirm: () => {
         let removal: string | undefined;
         const write = api.removeKey(key.name).then((view) => { removal = view.removal; return view; });
-        return save(write, () => (removal ? `Key ${key.name} removed; ${removal}` : `Key ${key.name} removed`));
+        return save(write, () => (removal ? `Key ${key.name} removed; ${removal}` : `Key ${key.name} removed`), () => (removal ? `Key ${key.name} removed; ${removal}.` : undefined));
       },
     });
   return (

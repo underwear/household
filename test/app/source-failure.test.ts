@@ -29,6 +29,7 @@ const ref: KeyRef = { target: "key", key: "codex", account: "account" };
 /** A clock and its timers, moved by hand: each timer due by then fires, in order. */
 function clock(start = 1_900_000_000_000) {
   let now = start;
+  let drifting = 0;
   const timers = new Set<{ at: number; fn: () => void }>();
   return {
     now: () => now,
@@ -37,26 +38,31 @@ function clock(start = 1_900_000_000_000) {
       now += ms;
       for (const timer of [...timers].sort((a, b) => a.at - b.at)) if (timer.at <= now && timers.delete(timer)) timer.fn();
     },
+    /** To the earliest timer's time, firing every timer due by then. */
+    next() { const at = Math.min(...[...timers].map((timer) => timer.at)); this.advance(at - now); },
+    /** Each read of the clock from here moves it on by `ms` (a busy machine), until called with 0. */
+    drift(ms: number) { drifting = ms; },
+    read: () => { now += drifting; return now; },
   };
 }
 
 /** A plugin's key source (`PluginHost.keySources`' shape): on while `on()`, each keep recorded. */
-function pluginSource(on: () => boolean) {
+function pluginSource(on: () => boolean, failed?: () => boolean) {
   const keeps: { generation: number; out: SourceOut }[] = [];
-  const source: KeySource = { id: SOURCE, plugin: { id: "signer", label: "Signer" }, active: on, keep: (generation, _refs, out) => { keeps.push({ generation, out }); }, off: () => {}, stop: () => {} };
+  const source: KeySource = { id: SOURCE, plugin: { id: "signer", label: "Signer" }, active: on, ...(failed ? { failed } : {}), keep: (generation, _refs, out) => { keeps.push({ generation, out }); }, off: () => {}, stop: () => {} };
   return { source, keeps };
 }
 
-function rig(options: { on?: () => boolean } = {}) {
+function rig(options: { on?: () => boolean; failed?: () => boolean } = {}) {
   const c = clock();
   let on = true;
-  const keyed = pluginSource(options.on ?? (() => on));
+  const keyed = pluginSource(options.on ?? (() => on), options.failed);
   const directory = tempDir();
   const lines: string[] = [];
   const changes: [string, boolean][] = [];
   const values = new SourceValues({
     directory, sources: () => [], mark: () => {}, log: { info: (text) => lines.push(text), warn: (text) => lines.push(text), error: (text) => lines.push(text) },
-    now: c.now, timers: c.timers, pluginKeySources: () => [keyed.source], changed: (name, has) => changes.push([name, has]),
+    now: c.read, timers: c.timers, pluginKeySources: () => [keyed.source], changed: (name, has) => changes.push([name, has]),
   });
   const file = () => readFileSync(join(directory, keySecret("codex")), "utf8");
   const outlook = (signal?: AbortSignal) => values.outlook(keySecret("codex"), signal);
@@ -167,7 +173,7 @@ test("N3: turning a failed source off drops its held tokens and empties their fi
   expect(r.file()).toBe("eyJ-held");
   r.values.ended("signer", "off");
   expect([r.file(), r.values.tokens()]).toEqual(["", []]);
-  expect(r.outlook()).toEqual({ ended: "source-off" });
+  expect(r.outlook()).toEqual({ ended: "source-off", label: "Signer" });
   expect(r.lines).toContain("plugin Signer: turned off: the tokens of its keys' sign-ins were withdrawn");
   // A late publication of its run (a lease's) goes nowhere now.
   r.keyed.keeps[0]!.out.publish(ref, "eyJ-late", r.c.now() + HOUR);
@@ -188,7 +194,7 @@ test("N3: a source turned off (not failed) has its key's token withdrawn at its 
   r.keyed.keeps[0]!.out.publish(ref, "eyJ-live", r.c.now() + 10 * HOUR);
   first.commit();
   r.turnOff();
-  expect([r.file(), r.outlook()]).toEqual(["", { ended: "source-off" }]);
+  expect([r.file(), r.outlook()]).toEqual(["", { ended: "source-off", label: "Signer" }]);
   r.values.stop();
 });
 
@@ -199,7 +205,7 @@ test("N3 within one run only: a restart with the source failing again publishes 
   expect(staged.tokens.size).toBe(0);
   staged.commit();
   expect(r.file()).toBe("");
-  expect(r.outlook()).toEqual({ ended: "source-off" });
+  expect(r.outlook()).toEqual({ ended: "source-off", label: "Signer" });
   r.values.stop();
 });
 
@@ -227,4 +233,100 @@ test("a removed key's deletion hears when no renewal of it is under way: at once
   await tick();
   expect([quiet, r.values.renewalUnderway("codex")]).toEqual([true, false]);
   r.values.stop();
+});
+
+const second = { name: "codex2", provider: "openai" as const, value: "codex-chatgpt:account2" };
+const secondPet: PlacedPet = { ...pet, pet: "other", key: second.name };
+const secondRef: KeyRef = { target: "key", key: "codex2", account: "account2" };
+
+test("N3: one failure instant, one deadline for every held token, however long the clock takes to read", async () => {
+  const r = rig();
+  const first = await stageSignins(r.values, [pet, secondPet], [key, second]);
+  r.keyed.keeps[0]!.out.publish(ref, "eyJ-one", r.c.now() + 10 * HOUR);
+  r.keyed.keeps[0]!.out.publish(secondRef, "eyJ-two", r.c.now() + 10 * HOUR);
+  first.commit();
+  r.c.drift(1000);
+  r.fail();
+  r.c.drift(0);
+  // The first deadline: both go at it, never one a moment after the other.
+  r.c.next();
+  expect(r.values.tokens()).toEqual([]);
+  r.values.stop();
+});
+
+test("N3: a reload's generation that never committed (cancelled) can't replace a held token, nor withdraw it, after the failure", async () => {
+  const r = rig();
+  const a = await stageSignins(r.values, [pet], [key]);
+  r.keyed.keeps[0]!.out.publish(ref, "eyJ-a", r.c.now() + 10 * HOUR);
+  a.commit();
+  const b = await stageSignins(r.values, [pet], [key]);
+  b.cancel();
+  r.fail();
+  r.keyed.keeps[1]!.out.publish(ref, "eyJ-b", r.c.now() + HOUR);
+  r.keyed.keeps[1]!.out.withdraw(ref);
+  expect([r.file(), r.values.tokens()]).toEqual(["eyJ-a", ["eyJ-a"]]);
+  r.values.stop();
+});
+
+test("N3: a held token is carried only for the same account: a key now bound to another account gets none of it", async () => {
+  const r = rig();
+  const first = await stageSignins(r.values, [pet], [key]);
+  r.keyed.keeps[0]!.out.publish(ref, "eyJ-account", r.c.now() + 10 * HOUR);
+  first.commit();
+  r.fail();
+  const moved = { ...key, value: "codex-chatgpt:another" };
+  const edit = await stageSignins(r.values, [pet], [moved]);
+  expect(edit.tokens.size).toBe(0);
+  r.values.stop();
+});
+
+test("N3: a renewal finishing under its lease while a reload is between prepare and commit lands in that reload's generation too, never lost at its commit", async () => {
+  const r = rig();
+  const first = await stageSignins(r.values, [pet], [key]);
+  r.keyed.keeps[0]!.out.publish(ref, "eyJ-before", r.c.now() + 10 * HOUR);
+  first.commit();
+  r.fail();
+  const pending = await stageSignins(r.values, [pet], [key]);
+  r.keyed.keeps[0]!.out.publish(ref, "eyJ-rotated", r.c.now() + 10 * HOUR);
+  pending.commit();
+  expect(r.file()).toBe("eyJ-rotated");
+  r.values.stop();
+});
+
+test("N3: a source whose plugin failed at its start (nothing ever held) is refused as not working, never as off", async () => {
+  const r = rig({ on: () => false, failed: () => true });
+  const staged = await stageSignins(r.values, [pet], [key]);
+  staged.commit();
+  expect(r.outlook()).toEqual({ ended: "source-failed", label: "Signer" });
+  r.values.stop();
+});
+
+test("turned off, whoever waits on a key's renewal hears it at once, token or none (one run out already)", async () => {
+  const r = rig();
+  const first = await stageSignins(r.values, [pet], [key]);
+  r.keyed.keeps[0]!.out.publish(ref, "eyJ-short", r.c.now() + HOUR);
+  first.commit();
+  r.keyed.keeps[0]!.out.renewing(ref, new Promise<void>(() => {}));
+  r.c.advance(HOUR + 1);
+  const said = r.outlook(new AbortController().signal);
+  let heard = false;
+  if ("renewal" in said && said.renewal) void said.renewal.then(() => { heard = true; });
+  r.turnOff();
+  await tick();
+  expect(heard).toBe(true);
+  r.values.stop();
+});
+
+test("the stop lets go of whoever waits for a key's renewal to end (a removal's deletion)", async () => {
+  const r = rig();
+  const first = await stageSignins(r.values, [pet], [key]);
+  first.commit();
+  r.keyed.keeps[0]!.out.renewing(ref, new Promise<void>(() => {}));
+  let quiet = false;
+  void r.values.keyQuiet("codex").then(() => { quiet = true; });
+  await tick();
+  expect(quiet).toBe(false);
+  r.values.stop();
+  await tick();
+  expect(quiet).toBe(true);
 });

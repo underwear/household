@@ -175,6 +175,7 @@ const TURNING_OFF_REFRESH_MS = 3000;
 function stateWords(plugin: PluginView): string {
   if (plugin.state === "active") return "On";
   if (plugin.state === "disabled") return plugin.enabled ? "Turning on" : "Off";
+  if (plugin.state === "disabling" && plugin.reason?.startsWith("turning on once")) return `Turning on once its previous run has finished${plugin.reason.slice("turning on once its previous run has finished".length)}`;
   if (plugin.state === "disabling") return `Turning off${plugin.reason?.startsWith("turning off: ") ? `: ${plugin.reason.slice("turning off: ".length)}` : ""}`;
   if (plugin.state === "degraded") return `Not working fully: ${plugin.reason ?? "see the log"}`;
   return `Failed: ${plugin.reason ?? "see the log"}`;
@@ -248,9 +249,9 @@ export function PluginsSection({ notify }: { notify: (text: string, warning?: bo
     }
   }, []);
   useEffect(() => { void load(); }, [load]);
-  // A plugin turning off (its finish outside the reload, a sign-in renewal under a lease for up to 3 minutes) is shown
-  // as it goes: the rows are read again every few seconds until none is turning off.
-  const turningOff = (plugins ?? []).some((plugin) => plugin.state === "disabling");
+  // A plugin turning off, or failed while a sign-in renewal finishes under its lease (its finish outside the reload, up
+  // to 3 minutes), is shown as it goes: the rows are read again every few seconds until none is finishing.
+  const turningOff = (plugins ?? []).some((plugin) => plugin.state === "disabling" || plugin.finishing);
   useEffect(() => {
     if (!turningOff) return undefined;
     const timer = setInterval(() => { void load(); }, TURNING_OFF_REFRESH_MS);

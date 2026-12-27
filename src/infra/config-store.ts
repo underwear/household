@@ -757,7 +757,7 @@ export class ConfigStore {
   }
 
   /** Adds a key the pets may run on (`keys.<name>`, before the houses); its value is written as given (trimmed). */
-  async addKey(name: string, { provider, value, note, houses, allowOverage }: KeyFields): Promise<Household> {
+  async addKey(name: string, { provider, value, note, houses, allowOverage }: KeyFields, options: EditOptions = {}): Promise<Household> {
     return this.edit((doc, household) => {
       assertName("key", name);
       if (household.keys.some((key) => key.name === name)) throw new HouseholdError(`key '${name}' already exists`);
@@ -765,7 +765,7 @@ export class ConfigStore {
       keysFirst(doc);
       setIn(doc, ["keys", name], doc.createNode({ provider: providerOf(provider), value: value.trim() }));
       setFields(doc, ["keys", name], { note, houses: housesOf(household, houses), allowOverage: allowOverage || null });
-    });
+    }, false, options);
   }
 
   /**
@@ -773,7 +773,7 @@ export class ConfigStore {
    * write-only: a blank one keeps the key's, but only for the same provider; another provider takes the value again.
    * Its provider given as it is keeps it, whatever it is (one no harness of this build takes, written by hand).
    */
-  async updateKey(name: string, { provider, value, note, houses, allowOverage }: KeyFields): Promise<Household> {
+  async updateKey(name: string, { provider, value, note, houses, allowOverage }: KeyFields, options: EditOptions = {}): Promise<Household> {
     return this.edit((doc, household) => {
       const current = knownKey(household, name);
       const given = value?.trim() || undefined;
@@ -781,7 +781,7 @@ export class ConfigStore {
       if (to !== undefined && to !== current.provider && given === undefined) throw new HouseholdError(KEY_MOVED);
       // Off is the default: written only when on.
       setFields(doc, ["keys", name], { provider: to, value: given, note, houses: housesOf(household, houses), allowOverage: allowOverage === undefined ? undefined : allowOverage || null });
-    });
+    }, false, options);
   }
 
   /** Adds an owner's secret (`houses.<house>.secrets.<name>`); its pets get its placeholder from their next VM. */
@@ -851,8 +851,8 @@ export class ConfigStore {
     });
   }
 
-  /** Removes a key; refused while a pet names it (every pet names its key). */
-  async removeKey(name: string): Promise<Household> {
+  /** Removes a key; refused while a pet names it (every pet names its key). `options.beforeWrite`: under the lock, before the file (a removal's pending deletions recorded). */
+  async removeKey(name: string, options: EditOptions = {}): Promise<Household> {
     return this.edit((doc, household) => {
       knownKey(household, name);
       const users = household.houses.flatMap((house) => [
@@ -863,7 +863,7 @@ export class ConfigStore {
       ]);
       if (users.length > 0) throw new HouseholdError(`key '${name}' is in use by ${users.join(", ")}: give ${users.length > 1 ? "them" : "it"} another key first`);
       doc.deleteIn(["keys", name]);
-    });
+    }, false, options);
   }
 
   /**

@@ -1,4 +1,4 @@
-import { chmodSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { codexAuthEnvironment, CodexRefresher, readLocalCodexAuth, startCodexRefresh, type LocalCodexAuth, type RefreshFailures, type RefreshReservations } from "./host-auth";
@@ -76,8 +76,29 @@ export function deviceLoginPrompt(output: string): { url: string; code: string }
  * prints (a link and a code) is handed back for the web or the terminal to show. Resolves once both are known; `done`
  * says how the sign-in ended (after 15 minutes Codex gives up by itself).
  */
-export async function startDeviceLogin(root: string, keys: CredentialKeys, name: string, note?: string): Promise<DeviceLogin> {
+/**
+ * Runs `job` holding store `home` as the refreshes do (`reservations`: one job of a store at a time, a renewal, a
+ * removal's deletion, a new sign-in's start or save), once every one before it has ended.
+ */
+async function withStore<T>(reservations: RefreshReservations | undefined, home: string, job: () => Promise<T>): Promise<T> {
+  if (!reservations) return job();
+  for (let held = reservations.get(home); held; held = reservations.get(home)) await held.catch(() => {});
+  let release!: () => void;
+  reservations.set(home, new Promise<void>((done) => { release = done; }));
+  try { return await job(); } finally {
+    reservations.delete(home);
+    release();
+  }
+}
+
+export async function startDeviceLogin(root: string, keys: CredentialKeys, name: string, note?: string, store: { reservations?: RefreshReservations; claimed?: (name: string) => void } = {}): Promise<DeviceLogin> {
   const { existing, home, file } = await dedicatedHome(root, keys, name);
+  // Holding the store: a removed key's deletion of this name is called off (the login writes here from now on), and
+  // what a removed key of that name left (no key names it now) goes before the login starts (p6-design.md §4.11).
+  await withStore(store.reservations, home, async () => {
+    store.claimed?.(name);
+    if (!existing && existsSync(file)) await rm(file, { force: true });
+  });
   let child: ReturnType<typeof Bun.spawn<"ignore", "pipe", "pipe">>;
   try {
     child = Bun.spawn([hostCodex(), "-c", 'forced_login_method="chatgpt"', "-c", 'cli_auth_credentials_store="file"', "login", "--device-auth"], {
@@ -109,7 +130,10 @@ export async function startDeviceLogin(root: string, keys: CredentialKeys, name:
   const done = (async () => {
     if (await child.exited !== 0) throw new HouseholdError("the ChatGPT sign-in did not finish; no key was saved");
     const auth = await readLocalCodexAuth(undefined, { home });
-    await saveSubscription(keys, name, file, auth, note ?? "Household ChatGPT subscription", existing);
+    await withStore(store.reservations, home, async () => {
+      store.claimed?.(name);
+      await saveSubscription(keys, name, file, auth, note ?? "Household ChatGPT subscription", existing);
+    });
   })();
   done.catch(() => undefined);
   return { ...prompt, done, cancel: () => child.kill("SIGTERM") };
@@ -141,10 +165,11 @@ export function codexSigninInfo(root: string, name: string): SigninInfo | undefi
 }
 
 /** The keeper of the subscriptions whose stores are in `root` (one folder per key), all of them on `refresher`. */
-export function codexKeeper(root: string, refresher: LoginRefresher): Keeper {
+export function codexKeeper(root: string, refresher: LoginRefresher, held: { has(home: string): boolean } = { has: () => false }): Keeper {
   return (options) => startCodexRefresh(
     { ...options, keys: options.keys.map((key) => ({ ...key, home: join(root, key.name) })) },
-    { refresh: (home) => refresher.refresh(home), ...(refresher.failures ? { failures: refresher.failures } : {}), ...(refresher.reservations ? { reservations: refresher.reservations } : {}) },
+    // A store a removal's deletion holds is never refreshed (its refresh token is never exchanged again).
+    { refresh: (home) => (held.has(home) ? Promise.resolve() : refresher.refresh(home)), ...(refresher.failures ? { failures: refresher.failures } : {}), ...(refresher.reservations ? { reservations: refresher.reservations } : {}) },
   );
 }
 
@@ -152,11 +177,15 @@ export function codexKeeper(root: string, refresher: LoginRefresher): Keeper {
  * Subscription `name`'s store goes with its key (its refresh token too), once any renewal of it has its outcome: a
  * link in its place goes, never what it points to.
  */
-async function forgetSubscription(root: string, name: string, refresher: LoginRefresher): Promise<void> {
+async function forgetSubscription(root: string, name: string, refresher: LoginRefresher, still?: () => Promise<boolean>): Promise<boolean> {
   assertName("key", name); // before a name can become a path
   const home = join(root, name);
-  for (let held = refresher.reservations?.get(home); held; held = refresher.reservations?.get(home)) await held.catch(() => {});
-  await rm(home, { recursive: true, force: true });
+  // Holding the store (after any renewal of it, never beside a new sign-in's start or save), and only while `still` says so.
+  return withStore(refresher.reservations, home, async () => {
+    if (still && !(await still())) return false;
+    await rm(home, { recursive: true, force: true });
+    return true;
+  });
 }
 
 /** Household's ChatGPT subscriptions, as their harness declares them. */
@@ -185,12 +214,23 @@ export const codexSubscription: CredentialSource = {
  * never overlap (each rotates its refresh token). Another process's refreshes are not seen.
  */
 export function startCodexSubscriptions(deps: CredentialSourceDeps, refresher: LoginRefresher): LiveCredentialSource {
+  /** The stores whose refreshes a removal's deletion holds, each with how many holds. */
+  const holds = new Map<string, number>();
+  const held = { has: (home: string) => (holds.get(home) ?? 0) > 0 };
   return {
-    refresh: codexKeeper(deps.root, refresher),
+    refresh: codexKeeper(deps.root, refresher, held),
     info: (key) => codexSigninInfo(deps.root, key),
-    forget: (key) => forgetSubscription(deps.root, key, refresher),
+    forget: (key, still) => forgetSubscription(deps.root, key, refresher, still),
+    // A refresh is a host process bounded by its own timeout: held, none starts; the one under way is waited for.
+    hold: (key) => {
+      assertName("key", key);
+      const home = join(deps.root, key);
+      holds.set(home, (holds.get(home) ?? 0) + 1);
+      let released = false;
+      return { abort: () => {}, release: () => { if (released) return; released = true; const left = (holds.get(home) ?? 1) - 1; if (left > 0) holds.set(home, left); else holds.delete(home); } };
+    },
     mint: { kind: "device", flow: {
-      start: (name, note) => startDeviceLogin(deps.root, deps.keys, name, note),
+      start: (name, note) => startDeviceLogin(deps.root, deps.keys, name, note, { ...(refresher.reservations ? { reservations: refresher.reservations } : {}), ...(deps.claimed ? { claimed: deps.claimed } : {}) }),
     } },
   };
 }

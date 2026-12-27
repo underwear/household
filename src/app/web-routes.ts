@@ -222,7 +222,7 @@ export interface WebRoutesDeps {
    * A removed key's sign-in deleted, in a task of its own, after any renewal of it under way (p6-design.md §4.11):
    * `renewing` whether one was (the answer says the deletion finishes after it), `done` once the deletion is over.
    */
-  removeSignin?: (key: string) => { renewing: boolean; done: Promise<void> };
+  removeSignin?: <T>(key: string, edit: (options: EditOptions) => Promise<T>) => Promise<{ value: T; renewing: boolean; done: Promise<void> }>;
   /** Every stored credential's value (keys, secrets, tokens, passwords): masked in what an unexpected error logs. */
   secretValues?: () => readonly string[];
   /** When each key and secret was added and last replaced (noted at each look); none: no times shown. */
@@ -610,9 +610,10 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   };
 
   /** After a write to the keys: the reload, and the keys as written. */
-  const keysWritten = async (household: Household, what: string, status = 200, said: Pick<KeysView, "removal"> = {}): Promise<Response> => {
+  const keysWritten = async (household: Household, what: string, status = 200, said: Pick<KeysView, "removal"> = {}, atOnce = false): Promise<Response> => {
     events.info(`web: key ${what}${said.removal ? `; ${said.removal}` : ""}`);
-    const state = await applied();
+    // `atOnce`: the reload queued, never waited for (said as still applying).
+    const state = await applied(deps.apply, atOnce ? Promise.resolve() : undefined);
     return json({ keys: keysOf(household), ...said, ...state } satisfies KeysView, status);
   };
 
@@ -1203,12 +1204,13 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["DELETE", /^\/api\/keys\/([^/]+)$/, async ({ params: [name] }) => {
       const active = (await loadEffective()).houses.flatMap(house => house.pets.filter(pet => roleOf(pet) === "sideworker" && pet.key === name).map(pet => `${house.name}/${pet.name}`));
       if (active.length) throw new HouseholdError(`key '${name}' is used by sideworkers: ${active.join(", ")}; close them first`);
-      const removed = await config.removeKey(name!);
-      // A sign-in's tokens go with its key, after any renewal of it, in a task of its own: the answer never waits for a
-      // renewal (one with none under way is waited for briefly, so "removed" means gone).
-      const deletion = deps.removeSignin?.(name!);
-      if (deletion && !deletion.renewing) await Promise.race([deletion.done, Bun.sleep(REMOVAL_ANSWER_WAIT_MS)]);
-      return keysWritten(removed, `${name} removed`, 200, deletion?.renewing ? { removal: deletedAfterRenewal() } : {});
+      // A sign-in's tokens go with its key: its pending deletion recorded with the removal (under the config's lock), then
+      // deleted after any renewal of it, in a task of its own. With a renewal under way the answer comes at once (the
+      // reload queued, not waited for); with none, the deletion is waited for briefly, so "removed" means gone.
+      const edit = (options: EditOptions) => config.removeKey(name!, options);
+      const { value: removed, renewing, done } = deps.removeSignin ? await deps.removeSignin(name!, edit) : { value: await edit({}), renewing: false, done: Promise.resolve() };
+      if (!renewing) await Promise.race([done, Bun.sleep(REMOVAL_ANSWER_WAIT_MS)]);
+      return keysWritten(removed, `${name} removed`, 200, renewing ? { removal: deletedAfterRenewal() } : {}, renewing);
     }],
     ["GET", /^\/api\/houses\/([^/]+)\/secrets$/, async ({ params: [houseName] }) => {
       const household = await config.load();

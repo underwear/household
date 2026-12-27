@@ -42,7 +42,7 @@ import { fieldErrors, webRoutes, withoutPaths, type WebRoutesDeps } from "../../
 import { houseInboxSchema } from "../../src/core/house-inboxes";
 import { FeatureRegistry } from "../../src/core/house-features";
 import type { HouseView, KeysView, KeyView, MeView, WriteView } from "../../src/app/web-views";
-import { ConfigStore } from "../../src/infra/config-store";
+import { ConfigStore, type EditOptions } from "../../src/infra/config-store";
 import { HouseholdError } from "../../src/core/errors";
 import { EventLog } from "../../src/infra/event-log";
 import { SqliteStore } from "../../src/infra/sqlite-store";
@@ -2676,35 +2676,41 @@ test("an inbox edited through Household with no live generation (one a cleanup j
   await inboxes.stop();
 });
 
-test("removing a key while its sign-in is being renewed answers at once, saying its sign-in is deleted once that renewal finishes; with none under way the deletion is over by the answer (p6-design.md §4.11)", async () => {
+test("removing a key while its sign-in is being renewed answers at once, saying its sign-in is deleted once that renewal finishes, even with a reload holding up the queue; with none under way the deletion is over by the answer (p6-design.md §4.11)", async () => {
   let finish!: () => void;
   const renewal = new Promise<void>((resolve) => { finish = resolve; });
   const asked: string[] = [];
   let idleDone = false;
-  const removeSignin = (key: string) => {
+  const removeSignin = async <T,>(key: string, edit: (options: EditOptions) => Promise<T>) => {
     asked.push(key);
-    if (key === "renewing") return { renewing: true, done: renewal };
-    return { renewing: false, done: Bun.sleep(50).then(() => { idleDone = true; }) };
+    const value = await edit({});
+    if (key === "renewing") return { value, renewing: true, done: renewal };
+    return { value, renewing: false, done: Bun.sleep(50).then(() => { idleDone = true; }) };
   };
   const env = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ removeSignin }));
   await env.store.addKey("renewing", { provider: "anthropic", value: "sk-ant-api03-renewing-key-of-the-test" });
   await env.store.addKey("idle", { provider: "anthropic", value: "sk-ant-api03-idle-key-of-the-test" });
   await env.signIn();
+  let unhold!: () => void;
   try {
+    // A reload that takes its time (a bot starting): the renewing removal never waits for it.
+    env.holdApply(new Promise<void>((resolve) => { unhold = resolve; }));
     const started = Date.now();
     const answer = await env.call("DELETE", "/api/keys/renewing");
     expect(answer.status).toBe(200);
     const view = (await answer.json()) as KeysView;
-    // Never waiting for the renewal (it never ends here).
     expect(Date.now() - started).toBeLessThan(1500);
     expect(view.removal).toBe("its sign-in is deleted once the renewal under way finishes (at most 3 min)");
+    expect(view.applying).toBe(true);
     expect(view.keys.map(({ name }) => name)).not.toContain("renewing");
     expect(env.logged.some((line) => line.includes("web: key renewing removed; its sign-in is deleted once the renewal under way finishes (at most 3 min)"))).toBe(true);
+    unhold();
     const idle = (await (await env.call("DELETE", "/api/keys/idle")).json()) as KeysView;
     expect(idle.removal).toBeUndefined();
     expect(idleDone).toBe(true);
     expect(asked).toEqual(["renewing", "idle"]);
   } finally {
+    unhold?.();
     finish();
   }
 });
