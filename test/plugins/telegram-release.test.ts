@@ -40,70 +40,84 @@ function slowFetch(api: string, reservations: BotReservations, lagMs: number) {
   return { runtime: { ...base, fetch }, active };
 }
 
+/** How long the fake Bot API keeps a poll waiting: far past every cap and lag here, so only a cancellation settles one. */
+const ANSWER_MS = 60_000;
+
 async function polling(lagMs: number, releaseCapMs: number) {
   const api = fakeTelegram(TOKEN);
   stops.push(api.stop);
-  api.slow("getUpdates", 3_000);
+  api.slow("getUpdates", ANSWER_MS);
   const reservations = new BotReservations(50);
   const { runtime, active } = slowFetch(api.url, reservations, lagMs);
   const bot = new TelegramBot({ name: "workspace work", token: TOKEN, runtime, pollSeconds: 1, releaseCapMs });
   const chat = { take: async () => {} };
   bot.add(1, chat);
   bot.listen(chat);
-  await waitFor(() => reservations.holderOf(KEY)?.kind === "channel" && active.now === 1, 3_000);
+  await waitFor(() => reservations.holderOf(KEY)?.kind === "channel" && active.now === 1, 10_000);
   return { bot, chat, reservations, active };
 }
 
+/*
+ * Timing, load-proof: what must not wait is checked by order (stopping is over before the slow cancellation or the cap
+ * could have let the request or the bot go), what must wait by lower bounds no load can break (a timer never fires
+ * early), and every upper bound is generous (a busy CI machine) yet still short of what it tells apart.
+ */
+
 test("a live poller stopped mid-poll lets its bot go once the cancelled request settled: the next reader waits for it, never beside it (tg-release review M1 a)", async () => {
-  const { bot, chat, reservations, active } = await polling(300, 60_000);
+  const LAG = 2_000;
+  const { bot, chat, reservations, active } = await polling(LAG, 60_000);
   const started = Date.now();
   await bot.leave(chat);
-  expect(Date.now() - started).toBeLessThan(100); // stopping waits on no slow cancellation
+  // Stopped before its cancelled poll was let go: stopping waits on no slow cancellation.
+  expect(active.settled).toEqual([]);
+  expect(reservations.holderOf(KEY)?.kind).toBe("channel");
   // The inbox taking the bot over: granted only once the cancelled poll has been let go by its transport.
-  const release = await reservations.hold(KEY, { kind: "inbox", words: () => "workspace work's inbox updates" }, AbortSignal.timeout(5_000));
+  const release = await reservations.hold(KEY, { kind: "inbox", words: () => "workspace work's inbox updates" }, AbortSignal.timeout(30_000));
   const granted = Date.now();
   expect(active.settled.length).toBe(1);
   expect(granted).toBeGreaterThanOrEqual(active.settled[0]!);
-  expect(granted - started).toBeGreaterThanOrEqual(250);
+  expect(granted - started).toBeGreaterThanOrEqual(LAG - 50);
+  // Its settling, not the cap (a minute), let it go.
+  expect(granted - started).toBeLessThan(30_000);
   expect(active.peak).toBe(1);
   release!();
-});
+}, 60_000);
 
 test("a live poller whose cancelled request is never let go keeps its bot only until the cap: then the next reader gets it (tg-release review M1 b)", async () => {
-  const { bot, chat, reservations, active } = await polling(Number.POSITIVE_INFINITY, 400);
+  const CAP = 2_000;
+  const { bot, chat, reservations, active } = await polling(Number.POSITIVE_INFINITY, CAP);
   const started = Date.now();
   await bot.leave(chat);
-  expect(Date.now() - started).toBeLessThan(100);
-  // Not before the cap (no 409 for the next reader), and at it.
-  await Bun.sleep(250);
-  expect(reservations.holderOf(KEY)?.kind).toBe("channel");
-  const release = await reservations.hold(KEY, { kind: "inbox", words: () => "workspace work's inbox updates" }, AbortSignal.timeout(5_000));
+  expect(reservations.holderOf(KEY)?.kind).toBe("channel"); // stopping is over before the cap
+  const release = await reservations.hold(KEY, { kind: "inbox", words: () => "workspace work's inbox updates" }, AbortSignal.timeout(30_000));
   const granted = Date.now() - started;
-  expect(granted).toBeGreaterThanOrEqual(380);
-  expect(granted).toBeLessThan(1_500);
-  expect(active.settled).toEqual([]); // still never let go: the cap, not the request, freed the bot
+  // Not before the cap (no 409 for the next reader), and by it: its request still never let go (the fake answers only
+  // after a minute), so the cap, not the request, freed the bot.
+  expect(granted).toBeGreaterThanOrEqual(CAP - 50);
+  expect(granted).toBeLessThan(ANSWER_MS / 2);
+  expect(active.settled).toEqual([]);
   release!();
-});
+}, 60_000);
 
 test("the setup's wait stopped while its request is never let go: it ends at once, and its bot goes at the cap, not before (tg-release review, round 3)", async () => {
+  const CAP = 2_000;
   const api = fakeTelegram(TOKEN);
   stops.push(api.stop);
-  api.slow("getUpdates", 3_000);
+  api.slow("getUpdates", ANSWER_MS);
   const reservations = new BotReservations(50);
   const { runtime, active } = slowFetch(api.url, reservations, Number.POSITIVE_INFINITY);
-  const setup = telegramSetup(runtime, { releaseCapMs: 400 });
+  const setup = telegramSetup(runtime, { releaseCapMs: CAP });
   const stop = new AbortController();
   const watching = setup.watch!(TOKEN, { kind: "telegram-dm", group: false, signal: stop.signal, timeoutMs: 60_000, onContact: () => {}, onGroup: () => {} });
-  await waitFor(() => reservations.holderOf(KEY)?.kind === "setup" && active.now === 1, 3_000);
+  await waitFor(() => reservations.holderOf(KEY)?.kind === "setup" && active.now === 1, 10_000);
   const started = Date.now();
   stop.abort();
   await watching.catch(() => undefined);
-  expect(Date.now() - started).toBeLessThan(100);
-  await Bun.sleep(250);
-  expect(reservations.holderOf(KEY)?.kind).toBe("setup");
-  const release = await reservations.hold(KEY, { kind: "channel", words: () => "workspace work's channel DM" }, AbortSignal.timeout(5_000));
+  expect(reservations.holderOf(KEY)?.kind).toBe("setup"); // it ended before the cap: never waited on
+  const release = await reservations.hold(KEY, { kind: "channel", words: () => "workspace work's channel DM" }, AbortSignal.timeout(30_000));
   const granted = Date.now() - started;
-  expect(granted).toBeGreaterThanOrEqual(380);
-  expect(granted).toBeLessThan(1_500);
+  expect(granted).toBeGreaterThanOrEqual(CAP - 50);
+  expect(granted).toBeLessThan(ANSWER_MS / 2);
+  expect(active.settled).toEqual([]);
   release!();
-});
+}, 60_000);
