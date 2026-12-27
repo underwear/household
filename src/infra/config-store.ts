@@ -378,7 +378,7 @@ export class ConfigStore {
     return (await this.read()).doc;
   }
 
-  async putInbox(house: string, input: HouseInbox | { name: string; resolve(saved: HouseInbox | undefined): HouseInbox }, create = false): Promise<Household> {
+  async putInbox(house: string, input: HouseInbox | { name: string; resolve(saved: HouseInbox | undefined): HouseInbox }, create = false, options: EditOptions = {}): Promise<Household> {
     return this.edit((doc, household) => {
       const h = knownHouse(household, house);
       const current = h.inboxes ?? [];
@@ -390,7 +390,7 @@ export class ConfigStore {
       if (!channel) throw new HouseholdError("Choose a channel in this workspace");
       if (inbox.pets.some(name => !h.pets.some(p => p.name === name && roleOf(p) === "bot") || !channel.pets.includes(name))) throw new HouseholdError("Subscribers must be bots placed in the selected channel");
       setIn(doc, ["houses", house, "inboxes"], doc.createNode(exists ? current.map(i => i.name === inbox.name ? inbox : i) : [...current, inbox]));
-    });
+    }, false, options);
   }
 
   /** One pet's subscription to an inbox, from its own page: subscribed or not, and quiet (history only) or woken. */
@@ -413,12 +413,12 @@ export class ConfigStore {
     });
   }
 
-  async removeInbox(house: string, name: string): Promise<Household> {
+  async removeInbox(house: string, name: string, options: EditOptions = {}): Promise<Household> {
     return this.edit((doc, household) => {
       const current = knownHouse(household, house).inboxes ?? [];
       if (!current.some(i => i.name === name)) throw new NotFoundError("Inbox not found");
       setIn(doc, ["houses", house, "inboxes"], doc.createNode(current.filter(i => i.name !== name)));
-    });
+    }, false, options);
   }
 
   /**

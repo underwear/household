@@ -442,10 +442,10 @@ test("import refuses what is not a backup this Household can restore, before any
   expect(
     await refuse((dir) => {
       const db = new Database(join(dir, "household.db"));
-      db.run("UPDATE owner_versions SET version = 7 WHERE owner = 'core'");
+      db.run(`UPDATE owner_versions SET version = ${CORE_MIGRATIONS.length + 1} WHERE owner = 'core'`);
       db.close();
     }),
-  ).toBe(`the backup's database has Household's own data at version 7, newer than this Household knows (${CORE_MIGRATIONS.length}): update Household first`);
+  ).toBe(`the backup's database has Household's own data at version ${CORE_MIGRATIONS.length + 1}, newer than this Household knows (${CORE_MIGRATIONS.length}): update Household first`);
   expect(await refuse((dir) => writeFileSync(join(dir, "manifest.json"), '{"format":1}'))).toBe(
     "archive format 1 is from before secrets were included; export again",
   );

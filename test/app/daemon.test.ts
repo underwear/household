@@ -34,9 +34,15 @@ import { EventLog } from "../../src/infra/event-log";
 import { resolvePaths, type Paths } from "../../src/infra/paths";
 import { CRASH_LOOP_LINE } from "../../src/app/stray-errors";
 import { SqliteStore } from "../../src/infra/sqlite-store";
+import { MigrationRegistry } from "../../src/infra/migration-registry";
+import { coreMigrations } from "../../src/infra/sqlite-schema";
+import { pluginHostMigrations } from "../../src/infra/plugin-store";
+import { connectorHostMigrations } from "../../src/infra/connector-binding-store";
+import { sourceHostMigrations } from "../../src/infra/source-house-store";
+import { INBOX_HOST_OWNER } from "../../src/infra/inbox-host-store";
 import { MemoryStore } from "../../src/plugins/memory/store";
 import { bundledPlugins } from "../../src/app/plugins";
-import { fakeClock, tempDir, waitFor } from "../helpers";
+import { fakeClock, publicResolve, tempDir, waitFor } from "../helpers";
 import { approvalRunFile } from "../../src/infra/approval-store";
 import { holdInstanceLock, instanceLockFile } from "../../src/infra/instance-lock";
 import { withBackupLocks } from "../../src/app/backup-guard";
@@ -134,6 +140,8 @@ function setup() {
     channels: registry,
     sessions: store,
     webAssets: async () => new Map([["/index.html", { body: new TextEncoder().encode("<!doctype html><title>Household</title>"), type: "text/html;charset=utf-8" }]]),
+    // Inboxes' names are classified as owner destinations (p5-design.md §3.6): never by the network here.
+    outbound: { resolve: publicResolve },
   };
   return { paths, config, runtime, lines, deps, network, channels, services };
 }
@@ -1972,8 +1980,8 @@ test("a workspace whose config cannot apply at the start is paused: its bots una
     yaml.houses.work.network.allow = ["b.example.com"];
     yaml.houses.work.inboxes[0].enabled = false;
     await Bun.write(paths.configFile, (await import("yaml")).stringify(yaml));
-    // An inbox event queued for its bot from before.
-    deps.records.add("work", "sibling", { text: "External inbox event.\n{\"title\":\"queued before\"}", origin: "inbox", ref: "house-inbox:feed:e1:sibling" as never });
+    // An inbox event queued for its bot from before (of its inbox's incarnation, as this Household queues one).
+    deps.records.add("work", "sibling", { text: "External inbox event.\n{\"title\":\"queued before\"}", origin: "inbox", ref: "house-inbox:feed:e1:sibling" as never, inboxGeneration: deps.records.inboxGeneration("work", "feed")! });
     // Each workspace Chat opened, with the kinds of the channels it opened of it.
     const opened: string[][] = [];
     runtime.calls = [];
@@ -2246,6 +2254,115 @@ test("a recovery that fails after its publication (its channels not opened) keep
     await daemon.stop();
   }
 }, 20_000);
+
+test("an inbox added by hand, its reload failing once to open a channel and retried: after that one reload it is checked by its timer and by hand (GPT round 9)", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude", cpus: 2 });
+  await connect(config, "work");
+  await config.setHouseFeatures("work", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  let polls = 0;
+  let openFails = false;
+  const daemon = await startDaemon({ ...deps, inboxPoller: async () => { polls++; return { items: [] }; }, openChannels: (houses: House[]) => {
+    if (openFails) { openFails = false; throw new Error("a channel could not be opened"); }
+    return deps.openChannels(houses);
+  } });
+  try {
+    // Added by hand (not through Household): its reload fails to open a channel once, and is retried.
+    await config.putInbox("work", { name: "feed", title: "Feed", enabled: true, intervalSeconds: 86400, channel: "1", pets: ["sibling"], quiet: [], delivery: "announce", initial: "new", source: { kind: "rss", url: "https://example.com/feed/rss", headers: {} } }, true);
+    openFails = true;
+    await expect(callControl(paths.socket, "/reload")).rejects.toThrow("internal error");
+    await callControl<ReloadReport>(paths.socket, "/reload");
+    // Checked by its timer (due at once), and by hand.
+    await waitFor(() => polls >= 1, 5_000);
+    const manual = (await callControl<ApiAnswer>(paths.socket, "/api", { method: "POST", path: "/api/houses/work/inboxes/feed/poll" }))!;
+    expect(manual.status).toBe(200);
+    expect(polls).toBeGreaterThanOrEqual(2);
+  } finally {
+    await daemon.stop();
+  }
+}, 20_000);
+
+test("an inbox resumed, and a bot taken off quiet, in a reload: what their inboxes deliver before that reload places the bots reaches the bot, judged by the config being applied (round 12)", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude", cpus: 2 });
+  await connect(config, "work");
+  await config.setHouseFeatures("work", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  const inbox = (name: string, more: object) => ({ name, title: name, enabled: true, intervalSeconds: 86400, channel: "1", pets: ["sibling"], quiet: [], delivery: "announce" as const, initial: "latest" as const, source: { kind: "rss" as const, url: `https://example.com/${name}/rss`, headers: {} }, ...more });
+  await config.putInbox("work", inbox("resumed", { enabled: false }), true);
+  await config.putInbox("work", inbox("heard", { quiet: ["sibling"] }), true);
+  let polls = 0;
+  const daemon = await startDaemon({ ...deps, inboxPoller: async (source: { url?: string }) => { polls++; return { items: [{ id: `${polls}`, title: `news of ${new URL(source.url!).pathname.split("/")[1]} ${polls}`, text: "x" }], cursor: `${polls}` }; } });
+  const plane = planes.get(paths.stateDir)!;
+  const reconcile = plane.reconcile.bind(plane);
+  const { promise: held, resolve: letGo } = Promise.withResolvers<void>();
+  let hold = false;
+  let holding = false;
+  spyOn(plane, "reconcile").mockImplementation(async (...args) => { if (hold) { holding = true; await held; } return reconcile(...args); });
+  const typed = (words: string) => runtime.execs.some((exec) => exec.includes("load-buffer") && exec.includes(words));
+  try {
+    await waitFor(() => polls >= 1, 5_000);
+    // Resumed, and off quiet, by hand; its reload held in its placement, after its early pass.
+    const YAML = await import("yaml");
+    const yaml = YAML.parse(await Bun.file(paths.configFile).text());
+    yaml.houses.work.inboxes[0].enabled = true;
+    yaml.houses.work.inboxes[1].quiet = [];
+    await Bun.write(paths.configFile, YAML.stringify(yaml));
+    hold = true;
+    const reloading = callControl<ReloadReport>(paths.socket, "/reload");
+    await waitFor(() => holding, 5_000);
+    // Meanwhile: the resumed inbox's timer check, and a check of the other by hand; each delivery attempted to the end.
+    const manual = (await callControl<ApiAnswer>(paths.socket, "/api", { method: "POST", path: "/api/houses/work/inboxes/heard/poll" }))!;
+    expect(manual.status).toBe(200);
+    await waitFor(() => typed("news of resumed") && typed("news of heard"), 8_000);
+    hold = false;
+    letGo();
+    await reloading;
+  } finally {
+    letGo();
+    await daemon.stop();
+  }
+}, 30_000);
+
+test("inboxes whose records could not be upgraded judge nothing queued: turned off and on, paused and resumed, the held event stays waiting (round 12)", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  const failing = new SqliteStore(":memory:", new MigrationRegistry([coreMigrations(), pluginHostMigrations(), connectorHostMigrations(), sourceHostMigrations(), { owner: INBOX_HOST_OWNER, migrations: [() => { throw new Error("disk full"); }] }]));
+  const failed = { ...deps, messages: failing, records: failing, turns: { store: failing.turns, targets: failing.turnTargets, commits: failing.commits }, plugins: { ...deps.plugins, records: failing.plugins, storage: failing.pluginStorage(() => "aside") } };
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude", cpus: 2 });
+  await connect(config, "work");
+  await config.setHouseFeatures("work", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  // Paused as Household starts: its bot's queue is taken up then, and judged by nothing.
+  await config.putInbox("work", { name: "feed", title: "Feed", enabled: false, intervalSeconds: 86400, channel: "1", pets: ["sibling"], quiet: [], delivery: "announce", initial: "new", source: { kind: "rss", url: "https://example.com/feed/rss", headers: {} } }, true);
+  const EVENT = "house-inbox:feed:e1:sibling";
+  failing.add("work", "sibling", { text: "External inbox event.\n{\"title\":\"held\"}", origin: "inbox", ref: EVENT as never });
+  const status = () => failing.byRef("work", EVENT as never)?.status;
+  const daemon = await startDaemon(failed);
+  const YAML = await import("yaml");
+  const edit = async (change: (yaml: { houses: { work: { features: { inboxes: boolean }; inboxes: { enabled: boolean }[] } } }) => void) => {
+    const yaml = YAML.parse(await Bun.file(paths.configFile).text());
+    change(yaml);
+    await Bun.write(paths.configFile, YAML.stringify(yaml));
+    await callControl<ReloadReport>(paths.socket, "/reload");
+  };
+  try {
+    expect(status()).toBe("received");
+    await edit((yaml) => { yaml.houses.work.inboxes[0]!.enabled = true; });
+    await edit((yaml) => { yaml.houses.work.features.inboxes = false; });
+    await edit((yaml) => { yaml.houses.work.features.inboxes = true; });
+    await edit((yaml) => { yaml.houses.work.inboxes[0]!.enabled = false; });
+    await edit((yaml) => { yaml.houses.work.inboxes[0]!.enabled = true; });
+    await Bun.sleep(100);
+    expect(status()).toBe("received");
+    expect(runtime.execs.some((exec) => exec.includes("load-buffer") && exec.includes("held"))).toBe(false);
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
 
 test("a save into a paused workspace that adds no problem is taken, and its answer says the workspace stays paused, and why: the API and the CLI", async () => {
   const { paths, config, runtime, deps } = setup();
@@ -2758,13 +2875,15 @@ test("the CLI's budget, HTTP endpoint, inbox and connector commands go through t
     const inbox = (await house()).inboxes![0]!;
     expect(inbox.title).toBe("HTTP source 1");
     expect(inbox.pets).toEqual(["sibling"]);
-    expect(said.at(-1)).toBe(`inbox ${inbox.name} ("HTTP source 1") added to workspace 'work'`);
+    // With how its address is reached, as the save classified it (p5-design.md §3.6): a literal of this computer.
+    expect(said.at(-1)).toBe(`inbox ${inbox.name} ("HTTP source 1") added to workspace 'work'; reached at this computer only`);
     await runInboxes(paths, "inbox", ["show", "work", inbox.name]);
     expect(JSON.parse(said.at(-1)!)).toMatchObject({ bots: ["sibling"] });
     expect(said.at(-1)).not.toContain('"pets"');
     writeFileSync(form, JSON.stringify({ ...inbox, intervalSeconds: 900 }));
     await runInboxes(paths, "inbox", ["set", "work", inbox.name, form]);
     expect((await house()).inboxes![0]!.intervalSeconds).toBe(900);
+    expect(said.at(-1)).toBe(`inbox ${inbox.name} of workspace 'work' changed; reached at this computer only`);
     await runInboxes(paths, "inbox", ["run", "work", inbox.name]);
     expect(said.at(-1)).toMatch(new RegExp(`^inbox ${inbox.name}: checked `));
     await runInboxes(paths, "inbox", ["ls", "work"]);
@@ -4921,4 +5040,47 @@ test("a sign-in renewal's commands are lasting (a stop's cancel spares them), wh
     expect(signin.length).toBeGreaterThan(0);
     expect(runtime.lastingExecs.some((exec) => signin.includes(utility(exec)))).toBe(false);
   } finally { await daemon.stop(); }
+}, 20_000);
+
+test("an inbox edit through the API while its workspace is paused withdraws nothing queued: the workspace's queue waits for it to run (P5.5)", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude", cpus: 2 });
+  await connect(config, "work");
+  await config.setHouseFeatures("work", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  const inbox = (name: string) => ({ name, title: name, enabled: true, intervalSeconds: 86400, channel: "1", pets: ["sibling"], quiet: [], delivery: "announce" as const, initial: "new" as const, source: { kind: "rss" as const, url: `https://example.com/${name}/rss`, headers: {} } });
+  await config.putInbox("work", inbox("feed"), true);
+  await config.putInbox("work", inbox("news"), true);
+  await budgetByHand(paths, 1);
+  const EVENT = "house-inbox:feed:e1:sibling";
+  deps.records.add("work", "sibling", { text: "External inbox event.\n{\"title\":\"queued before\"}", origin: "inbox", ref: EVENT as never });
+  const queued = () => deps.messages.unfinished("work", "sibling").filter(({ ref }) => ref === EVENT).map(({ status }) => status);
+  const daemon = await startDaemon({ ...deps, inboxPoller: async () => ({ items: [] }) });
+  const api = (method: string, path: string, body?: object) => callControl<ApiAnswer>(paths.socket, "/api", { method, path, body });
+  try {
+    expect(await pausedOf(paths)).toEqual(["work"]);
+    // By hand meanwhile: feed paused in its config (its reload would withdraw the event, but the workspace is paused).
+    const YAML = await import("yaml");
+    const yaml = YAML.parse(await Bun.file(paths.configFile).text());
+    yaml.houses.work.inboxes[0].enabled = false;
+    await Bun.write(paths.configFile, YAML.stringify(yaml));
+    // An unrelated edit of news through the API: feed's queued event is left alone.
+    const news = ((await api("GET", "/api/houses/work/inboxes"))!.body as InboxView[]).find(({ inbox: each }) => each.name === "news")!.inbox;
+    expect((await api("PUT", "/api/houses/work/inboxes/news", { ...news, title: "News 2" }))!.status).toBe(200);
+    expect(queued()).toEqual(["received"]);
+    // An edit of feed itself (its title, its config paused by hand): still nothing withdrawn while the workspace is paused.
+    const feed = ((await api("GET", "/api/houses/work/inboxes"))!.body as InboxView[]).find(({ inbox: each }) => each.name === "feed")!.inbox;
+    expect((await api("PUT", "/api/houses/work/inboxes/feed", { ...feed, title: "Feed 2" }))!.status).toBe(200);
+    expect(queued()).toEqual(["received"]);
+    // feed resumed again before the workspace runs: its event is still there, delivered once it runs.
+    expect((await api("PUT", "/api/houses/work/inboxes/feed/enabled", { enabled: true }))!.status).toBe(200);
+    expect(queued()).toEqual(["received"]);
+    await budgetByHand(paths, 4);
+    await callControl<ReloadReport>(paths.socket, "/reload");
+    expect(await pausedOf(paths)).toEqual([]);
+    await waitFor(() => runtime.execs.some((exec) => exec.includes("External inbox event.")), 5_000);
+  } finally {
+    await daemon.stop();
+  }
 }, 20_000);

@@ -8,7 +8,7 @@ import { Link } from "./link";
 import { relative } from "./bot-crons";
 import { written } from "./section";
 import { workspacePath, botPath } from "../router";
-import { defaultInboxTitle } from "../../src/core/house-inboxes";
+import { defaultInboxTitle, destinationWords, type InboxDestinationView } from "../../src/core/house-inboxes";
 import { credentialWords } from "../../src/core/credentials";
 
 type Kind = WorkspaceInbox["source"]["kind"];
@@ -176,7 +176,11 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
                     <button className="text-btn plain" disabled={working} onClick={() => setEditing(view)}>
                       Edit
                     </button>
-                    <button className="text-btn plain" disabled={working} onClick={() => void action(inbox.name, () => written(api.updateInbox(house.name, { ...inbox, enabled: !inbox.enabled })))}>
+                    <button className="text-btn plain" disabled={working} onClick={() => void action(inbox.name, async () => {
+                      // Its warning said where the owner looks (still applying, an address not kept), never dropped.
+                      const warning = await written(api.setInboxEnabled(house.name, inbox.name, !inbox.enabled));
+                      if (warning) notify(warning, true);
+                    })}>
                       {inbox.enabled ? "Pause" : "Resume"}
                     </button>
                     <button
@@ -189,8 +193,10 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
                           confirmLabel: "Remove inbox",
                           danger: true,
                           onConfirm: async () => {
-                            await written(api.removeInbox(house.name, inbox.name));
+                            // Still applying, said (it may be checked once more until then), never dropped.
+                            const warning = await written(api.removeInbox(house.name, inbox.name));
                             await refresh();
+                            if (warning) notify(warning, true);
                           },
                         })
                       }
@@ -232,6 +238,11 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
                     {status.waiting && inbox.enabled && (
                       <span className="inbox-problem">
                         <span className="faint">{status.waiting}: it reads the moment that stops.</span>
+                      </span>
+                    )}
+                    {view.destination && (view.destination.state !== "classified" || view.destination.class === "local") && (
+                      <span className="inbox-problem">
+                        <span className={view.destination.state === "unavailable" ? "error" : "faint"}>{destinationWords(view.destination)}{view.destination.state === "unavailable" ? ": not checked until you save it with an address Household can reach." : view.destination.state === "waiting" ? ": its name did not resolve yet; it is checked once it does." : "."}</span>
                       </span>
                     )}
                     {status.error && inbox.enabled && (
@@ -298,9 +309,13 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
           taken={(items ?? []).map(({ inbox }) => inbox.title)}
           onClose={() => setEditing(undefined)}
           save={async (inbox) => {
-            const warning = await written(editing === "new" ? api.addInbox(house.name, inbox) : api.updateInbox(house.name, inbox));
+            let destination: InboxDestinationView | undefined;
+            const saving = (editing === "new" ? api.addInbox(house.name, inbox) : api.updateInbox(house.name, inbox)).then((answer) => { destination = answer.destination; return answer; });
+            // Its warnings (still applying, an address whose class could not be kept) from written(), each once.
+            const warning = await written(saving);
             await refresh();
-            notify(warning ?? `${inbox.title} saved`, warning !== undefined);
+            // How its address is reached now, as this save classified and kept it (p5-design.md §3.6).
+            notify(warning ?? `${inbox.title} saved${destination ? `: ${destinationWords(destination)}` : ""}`, warning !== undefined);
           }}
         />
       )}
@@ -344,7 +359,7 @@ export function BotInboxes({ house, pet, inboxes: { items, error, refresh }, not
   const pause = async (inbox: WorkspaceInbox) => {
     setBusy(inbox.name);
     try {
-      const warning = await written(api.updateInbox(house.name, { ...inbox, enabled: !inbox.enabled }));
+      const warning = await written(api.setInboxEnabled(house.name, inbox.name, !inbox.enabled));
       notify(warning ?? `${inbox.title} ${inbox.enabled ? "paused: nothing is checked or delivered until it is resumed" : "resumed"}`, warning !== undefined);
     } catch (e) {
       notify((e as Error).message, true);

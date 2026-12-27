@@ -12,7 +12,7 @@ import { EventLog } from "../../src/infra/event-log";
 import { resolvePaths } from "../../src/infra/paths";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { approvalBlobsFile } from "../../src/infra/approval-blob-store";
-import { tempDir } from "../helpers";
+import { publicResolve, tempDir } from "../helpers";
 import { FakeChannel } from "./fake-channel";
 import { FakeRuntime } from "./fake-runtime";
 import { testServices } from "./test-services";
@@ -155,7 +155,7 @@ export async function householdFixture(options: { database?: string; blobs?: str
       },
       channelChecks: new Map(),
       // The Telegram plugin's Bot API, should anything ask it, is a port where nothing answers: never Telegram's.
-      outbound: { origins: telegramOrigins("http://127.0.0.1:1") },
+      outbound: { origins: telegramOrigins("http://127.0.0.1:1"), resolve: publicResolve },
       ...(registry ? { channels: registry, reservedPorts } : {}),
       webAssets: async () => new Map([["/index.html", { body: new TextEncoder().encode("<!doctype html><title>Household</title>"), type: "text/html;charset=utf-8" }]]),
     };

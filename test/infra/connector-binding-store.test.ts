@@ -28,7 +28,7 @@ const binding = (connection: string, extra: Partial<StoredBinding> = {}): Stored
 });
 
 test("an optional owner after core and the plugin host: both tables made once, its version 1, core's untouched", () => {
-  expect(householdRegistry().owners()).toEqual(["core", "plugin-host", CONNECTOR_HOST_OWNER, "source-host"]);
+  expect(householdRegistry().owners()).toEqual(["core", "plugin-host", CONNECTOR_HOST_OWNER, "source-host", "inbox-host"]);
   expect(connectorHostMigrations().required).toBeUndefined();
   const path = join(tempDir(), "household.db");
   new SqliteStore(path).close();

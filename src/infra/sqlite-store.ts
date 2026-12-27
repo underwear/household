@@ -18,6 +18,7 @@ import { pluginHostMigrations, SqlitePluginRecords } from "./plugin-store";
 import { forgetLegacyBotRows, hasLegacyBotRows, legacyBotNames, type LegacyBotRows } from "./legacy-bot-rows";
 import { connectorHostMigrations, SqliteConnectorBindingStore } from "./connector-binding-store";
 import { SqliteSourceHouseStore, sourceHostMigrations } from "./source-house-store";
+import { inboxHostMigrations, inboxHostReadable } from "./inbox-host-store";
 import { SqlitePluginStorage } from "./plugin-sql";
 import { MessageStatusListeners } from "./message-status";
 import { TurnTargetStore } from "./turn-targets";
@@ -91,6 +92,7 @@ export const BOT_TABLES_KEPT: Readonly<Record<string, string>> = {
   approvals: "the owner's record of what bots asked to do outside: a deletion withdraws those still waiting (`ConnectorWrites.forgetBot`) and keeps the rest under the deleted incarnation, so a bot made again under the name never sees or replays them",
   plugin_pending: "a deleted bot's data a plugin that was off still holds (P3.5): the row is that deletion's own record, by incarnation, drained when the plugin is next on",
   connector_bindings: "which bots use each connection, each by its incarnation (P4.4): not the records' own to clear; a deletion takes the bot off every connection through the scope `connector bindings` (each connector's `forgetBot`, `ConnectorBindings.forget`), and a bot made again under its name never matches its incarnation",
+  inbox_message_generations: "the inbox generation each inbox event queued for a bot came from, by message (owner inbox-host, P5.5): a deletion fails the bot's queue, so a kept row names a message no bot is ever given again",
 };
 
 /**
@@ -191,6 +193,43 @@ export interface KeyValueStore {
   get(key: string): string | undefined;
   set(key: string, value: string): void;
   delete(key: string): void;
+}
+
+/**
+ * Inboxes' incarnations (owner `inbox-host`, `infra/inbox-host-store.ts`): what Household keeps for an inbox (its polling
+ * state under `house.inboxes.v1.<house>/<name>`) belongs to one generation of its id, handed out once and never again.
+ * The state is written only while that generation is live, and goes with it; an inbox event queued for a bot records the
+ * generation it came from. While `inboxesProblem` says why, none of the rest may be used: inboxes are unavailable.
+ */
+export interface InboxIncarnationStore {
+  /** Why inboxes are unavailable now (their owner's records could not be upgraded, or a newer Household's are kept); none: usable. */
+  inboxesProblem(): string | undefined;
+  /** The live generation of inbox `inbox` of `house`, if it has one. */
+  inboxGeneration(house: string, inbox: string): number | undefined;
+  /** Whether generation `generation` keeps the event ids its inbox had before generations were kept (one the upgrade gave it). */
+  inboxLegacyIds(generation: number): boolean;
+  /** A generation for an inbox with none live (its state as kept, if any, stays its); the live one otherwise. */
+  ensureInboxGeneration(house: string, inbox: string): number;
+  /**
+   * A new generation, in one transaction: the live one (if any) retired (`retireInbox`, `ended`), whatever else is kept
+   * under its id (a state) gone, and its events queued before generations were kept, not finished yet (waiting, or
+   * given and not answered), withdrawn (`rejected`): the inbox made now is not theirs.
+   */
+  newInboxGeneration(house: string, inbox: string): { generation: number; ended?: number };
+  /** Writes the inbox's state only while `generation` is live, in one statement; false when it is not (nothing written). */
+  saveInboxState(house: string, inbox: string, generation: number, value: string): boolean;
+  /**
+   * Ends the inbox's live generation if it is at most `atMost`, in one transaction with its state; the generation it
+   * ended, if any. Its events queued for bots are not touched here: one being given finishes, the rest are withdrawn
+   * by the mailboxes (no longer of a live generation).
+   */
+  retireInbox(house: string, inbox: string, atMost: number): number | undefined;
+  /** Every live generation. */
+  inboxGenerations(): { house: string; inbox: string; generation: number }[];
+  /** The highest generation ever handed out (0: none): any handed out after this read is higher. */
+  inboxGenerationMark(): number;
+  /** The generation inbox event `message` came from, as kept beside it; none when it has none (or is no inbox event). */
+  messageInboxGeneration(message: number): number | undefined;
 }
 
 /** Moves what Household keeps of an inbox to a new name (`SqliteStore.renameInbox`); suppresses what it kept (`suppressInbox`). */
@@ -350,10 +389,10 @@ export function privateFiles(path: string, chmod: (path: string, mode: number) =
  * used, `SourceAccounts.hidden`). The optional owners are unknown to older Households (`source-host` to 0.23 and before),
  * which leave their tables alone: a downgrade still opens it.
  */
-export const householdRegistry = () => new MigrationRegistry([coreMigrations(), pluginHostMigrations(), connectorHostMigrations(), sourceHostMigrations()]);
+export const householdRegistry = () => new MigrationRegistry([coreMigrations(), pluginHostMigrations(), connectorHostMigrations(), sourceHostMigrations(), inboxHostMigrations()]);
 
 /** SQLite in the state dir (`:memory:` in tests). Only the daemon opens it: the control socket keeps it single. */
-export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, InboxRenaming, ChatRecords, ChatIds, SessionStore, BotRecords {
+export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, InboxIncarnationStore, InboxRenaming, ChatRecords, ChatIds, SessionStore, BotRecords {
   private readonly db: Database;
   readonly inboxEvents: InboxEventStore;
   readonly whatsapp: WhatsAppStore;
@@ -478,14 +517,18 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
 
   turnEvent(ids: number[], event: AgentEvent) { this.turns.agentEvent(ids, event); }
 
-  add(house: string, pet: string, { text, origin, ref, edits, header, place, facts, attachments }: MessageDraft, status: MessageStatus = "received"): Message {
-    // The header is kept in the column `meta`, so a redelivered message has the same one.
-    const row = this.db
-      .query<Row, [string, string, string, string, string, string | null, string | null, string | null, string | null, string | null, string | null]>(
-        "INSERT INTO messages (house, pet, text, status, origin, ref, edits, meta, place, facts, attachments) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
-      )
-      .get(house, pet, text, status, origin, ref ?? null, edits ?? null, header ? JSON.stringify(header) : null, place ?? null, facts ? JSON.stringify(facts) : null, attachments?.length ? JSON.stringify(attachments) : null)!;
-    return toMessage(row);
+  add(house: string, pet: string, { text, origin, ref, edits, header, place, facts, attachments, inboxGeneration }: MessageDraft, status: MessageStatus = "received"): Message {
+    // The header is kept in the column `meta`, so a redelivered message has the same one. An inbox event's generation
+    // beside it (owner `inbox-host`), in the same transaction.
+    return this.commits.run(() => {
+      const row = this.db
+        .query<Row, [string, string, string, string, string, string | null, string | null, string | null, string | null, string | null, string | null]>(
+          "INSERT INTO messages (house, pet, text, status, origin, ref, edits, meta, place, facts, attachments) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+        )
+        .get(house, pet, text, status, origin, ref ?? null, edits ?? null, header ? JSON.stringify(header) : null, place ?? null, facts ? JSON.stringify(facts) : null, attachments?.length ? JSON.stringify(attachments) : null)!;
+      if (inboxGeneration !== undefined) this.db.run("INSERT INTO inbox_message_generations (message, generation) VALUES (?, ?)", [row.id, inboxGeneration]);
+      return toMessage(row);
+    });
   }
 
   setStatus(id: number, status: MessageStatus, expected?: MessageStatus): boolean {
@@ -737,6 +780,73 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     this.db.run("DELETE FROM state WHERE key = ?", [key]);
   }
 
+  inboxesProblem(): string | undefined {
+    // Read once: the owner's steps run as the database opens, so the answer holds for as long as it is open.
+    if (this.inboxProblem === undefined) this.inboxProblem = inboxHostReadable(this.db) ? null : "Inboxes are unavailable: Household could not bring their records up to this version (house doctor says why); nothing of them is checked or delivered meanwhile";
+    return this.inboxProblem ?? undefined;
+  }
+  /** `inboxesProblem`'s answer, once read (null: usable). */
+  private inboxProblem?: string | null;
+
+  inboxGeneration(house: string, inbox: string): number | undefined {
+    return this.db.query<{ generation: number }, [string, string]>("SELECT generation FROM inbox_incarnations WHERE house = ? AND inbox = ?").get(house, inbox)?.generation;
+  }
+
+  inboxLegacyIds(generation: number): boolean {
+    return this.db.query<{ legacy: number }, [number]>("SELECT legacy_ids AS legacy FROM inbox_incarnations WHERE generation = ?").get(generation)?.legacy === 1;
+  }
+
+  ensureInboxGeneration(house: string, inbox: string): number {
+    this.db.run("INSERT OR IGNORE INTO inbox_incarnations (house, inbox) VALUES (?, ?)", [house, inbox]);
+    return this.inboxGeneration(house, inbox)!;
+  }
+
+  newInboxGeneration(house: string, inbox: string): { generation: number; ended?: number } {
+    return this.commits.run(() => {
+      const ended = this.retireInbox(house, inbox, Number.MAX_SAFE_INTEGER);
+      this.delete(`house.inboxes.v1.${house}/${inbox}`);
+      // Its events queued before generations were kept, not finished yet, are not the new inbox's: withdrawn for good.
+      const prefix = `house-inbox:${inbox}:`;
+      const legacy = this.db.query<{ id: number; status: MessageStatus }, [string, number, string]>(
+        `SELECT id, status FROM messages WHERE house = ? AND origin = 'inbox' AND status IN ('received', 'delivered') AND substr(ref, 1, ?) = ?
+          AND id NOT IN (SELECT message FROM inbox_message_generations)`,
+      ).all(house, prefix.length, prefix);
+      for (const { id, status } of legacy) this.setStatus(id, "rejected", status);
+      return { generation: this.ensureInboxGeneration(house, inbox), ...(ended === undefined ? {} : { ended }) };
+    });
+  }
+
+  saveInboxState(house: string, inbox: string, generation: number, value: string): boolean {
+    return this.db.run(
+      `INSERT INTO state (key, value) SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM inbox_incarnations WHERE house = ?3 AND inbox = ?4 AND generation = ?5)
+        ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+      [`house.inboxes.v1.${house}/${inbox}`, value, house, inbox, generation],
+    ).changes > 0;
+  }
+
+  retireInbox(house: string, inbox: string, atMost: number): number | undefined {
+    return this.commits.run(() => {
+      const generation = this.db.query<{ generation: number }, [string, string, number]>("SELECT generation FROM inbox_incarnations WHERE house = ? AND inbox = ? AND generation <= ?").get(house, inbox, atMost)?.generation;
+      if (generation === undefined) return undefined;
+      this.db.run("DELETE FROM inbox_incarnations WHERE generation = ?", [generation]);
+      this.delete(`house.inboxes.v1.${house}/${inbox}`);
+      return generation;
+    });
+  }
+
+  inboxGenerations(): { house: string; inbox: string; generation: number }[] {
+    return this.db.query<{ house: string; inbox: string; generation: number }, []>("SELECT house, inbox, generation FROM inbox_incarnations ORDER BY generation").all();
+  }
+
+  inboxGenerationMark(): number {
+    return this.db.query<{ seq: number }, []>("SELECT seq FROM sqlite_sequence WHERE name = 'inbox_incarnations'").get()?.seq ?? 0;
+  }
+
+  messageInboxGeneration(message: number): number | undefined {
+    return this.db.query<{ generation: number }, [number]>("SELECT generation FROM inbox_message_generations WHERE message = ?").get(message)?.generation;
+  }
+
+
   /**
    * Moves everything Household keeps of inbox `from` of `house` to the name `to`, in one transaction: its polling
    * state (`house.inboxes.v1.<house>/<name>`, kept as it is when `to` has one already), its event history, the refs
@@ -751,6 +861,12 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
       if (state !== undefined) {
         if (this.get(`house.inboxes.v1.${house}/${to}`) === undefined) this.set(`house.inboxes.v1.${house}/${to}`, state);
         this.delete(`house.inboxes.v1.${house}/${from}`);
+      }
+      // Its incarnation goes with its state: `to`'s own when it has one already, `from`'s moved to `to` otherwise
+      // (none to move while inboxes are unavailable: their records are left as they are).
+      if (this.inboxesProblem() === undefined) {
+        if (this.inboxGeneration(house, to) === undefined) this.db.run("UPDATE inbox_incarnations SET inbox = ? WHERE house = ? AND inbox = ?", [to, house, from]);
+        else this.db.run("DELETE FROM inbox_incarnations WHERE house = ? AND inbox = ?", [house, from]);
       }
       this.db.run("UPDATE inbox_events SET inbox = ? WHERE house = ? AND inbox = ?", [to, house, from]);
       for (const table of ["messages", "chat_refs", "chat_messages"]) {
