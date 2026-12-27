@@ -45,8 +45,11 @@ import { HEALTH_SECRET, IMAP_PASSWORD, INBOX_TOKEN, RSS_TOKEN, V024_FEED, V024_S
  *                                            event; doctor, export, house_send and shared folders: P5.12a's zero row)
  *   Holds as a mask (P5.12b)                 "Holds as a mask: …" (four: failed through the stray-error boundary, with a
  *                                            handled tick failure and a VM restart while held; 50 as one digest, its first
- *                                            flush parked on the idle look across the off, so masked while a flush awaits
- *                                            too; an unsubscribe while held; the switch off through YAML and features, n3)
+ *                                            flush parked on the idle look across the off: the event it picked is not handed
+ *                                            out; an unsubscribe while held; the switch off through YAML and features, n3).
+ *                                            The flush's own re-check of the mask after its await is not the only guard on
+ *                                            that daemon path (reverted, the row still holds): delivery.test.ts "an inbox
+ *                                            event masked while its flush waits on the idle probe …" pins that re-check
  *   Each off under load (inbox, preview)     "Each off under load: …" (two: a poll parked at the source; the Telegram bot's
  *                                            lock, Household's own reservations); preview off: "Owner requests (D13): …"
  *   Draining (M4)                            "Draining (M4), previews: …", "Draining (M4), inboxes: …"
@@ -229,7 +232,10 @@ test("Holds as a mask: 50 events picked while A was idle, the flush of the first
   g.feed.add(...titles.map((title) => ({ id: title.toLowerCase().replaceAll(" ", "-"), title })));
   await g.inboxTick(61_000);
   await until(() => g.idleLook.reached && g.inboxMessages(A).filter((message) => message.status === "received").length === 50);
+  const mark = g.lines.length;
   expect((await g.api("POST", "/api/plugins/inbox/disable", {}))!.status).toBe(200);
+  // The off's reload over (the bots placed again: nothing paused), the flush still waiting on its look.
+  await until(() => { const since = g.linesSince(mark); const off = since.findIndex((line) => line.includes("plugins: plugin inbox: turned off")); return off >= 0 && since.slice(off).some((line) => line.includes("reconciled:")); });
   const cursor = g.deliveries();
   // A says it is idle now: the flush checks the mask again and hands out nothing.
   look(true);
