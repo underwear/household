@@ -274,6 +274,26 @@ test("the first change of a config whose folder isn't there yet, named by a rela
   expect(readFileSync(join(real, "new", "household.yaml"), "utf8")).toContain("lab:");
 }, 30_000);
 
+test("a scope begun before the config's folder is there admits its later changes after it is made: through a link among its folders, or by a relative path, one path for both", async () => {
+  const real = tempDir(), links = tempDir();
+  symlinkSync(real, join(links, "linked"));
+  const cwd = tempDir();
+  for (const [dir, written] of [[join(links, "linked", "new"), join(real, "new", "household.yaml")], ["rel/cfg", join(cwd, "rel", "cfg", "household.yaml")]] as const) {
+    const before = process.cwd();
+    process.chdir(cwd);
+    try {
+      const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: dir, HOUSEHOLD_STATE_DIR: join(tempDir(), "state") });
+      const path = canonicalConfigPath(paths.configFile);
+      await editOrRoute({ paths, store: (gate) => new ConfigStore(paths.configFile, knownChannelKinds, [], undefined, undefined, undefined, gate) }, { daemon: "unused", here: async (config) => {
+        await config.createHouse("lab"); // makes the folder
+        await config.createHouse("den"); // admitted after it is there
+      } });
+      expect([dir, canonicalConfigPath(paths.configFile)]).toEqual([dir, path]);
+      expect(readFileSync(written, "utf8")).toMatch(/lab:[\s\S]*den:/);
+    } finally { process.chdir(before); }
+  }
+}, 30_000);
+
 async function run(cwd: string, dirs: Record<string, string>, ...args: string[]) {
   const proc = Bun.spawn([process.execPath, join(import.meta.dir, "..", "..", "src", "cli", "main.ts"), ...args], { cwd, env: { ...process.env, ...dirs }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
