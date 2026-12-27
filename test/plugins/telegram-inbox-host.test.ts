@@ -461,3 +461,87 @@ test("an async one-shot timer of a pending lease takes the inbox's own bot after
   expect((reservations.holderOf(BOT) as { words(): string }).words()).toBe("workspace work's inbox updates");
   expect(kit.host.list().find((each) => each.id === "telegram")?.state).toBe("active");
 });
+
+/** A Telegram channel on the inbox's bot (its DM), opened by the plugin's messenger as core opens one, and started. */
+function openChannel(kit: ReturnType<typeof setup>["kit"]) {
+  const messenger = kit.host.messengerMap().get("telegram-dm")!;
+  const opened = messenger.reconcile([{ id: "work/dm", house: work([]), key: "dm", config: { kind: "telegram-dm", token: TOKEN, chat: "9", pets: [] } }], new Set());
+  const channel = [...opened.values()][0]!.channel!;
+  channel.start(async () => {});
+  return { messenger, channel };
+}
+
+/** What a Telegram channel and its bot's next reader may never do: read the bot at once, or meet a 409. */
+const oneReader = (slow: ReturnType<typeof slowCancelDialer>, api: ReturnType<typeof fakeTelegram>) => ({ peak: slow.peak("4242"), conflicts: api.conflicts.filter((bot) => bot === "4242") });
+
+test("a live channel giving its bot to an inbox: the bot goes once the channel's cancelled poll has been let go by its transport; one reader at a time, no failure (merge check M1)", async () => {
+  const slow = slowCancelDialer(400);
+  const { kit, reservations, api } = setup({ inboxes: [], dialer: slow.dialer });
+  api.slow("getUpdates", 1500, "4242");
+  await kit.start();
+  const { messenger, channel } = openChannel(kit);
+  await waitFor(() => reservations.holderOf(BOT)?.kind === "channel" && slow.active("4242") === 1, 3_000);
+  // The bot moves on (a reload): the channel is stopped and closed, as core does, and the inbox takes the bot.
+  const started = Date.now();
+  await channel.stop();
+  messenger.reconcile([], new Set());
+  expect(Date.now() - started).toBeLessThan(200); // no reload waits on a slow cancellation
+  kit.setHouses([work([updates])]);
+  await leased(reservations);
+  expect(slow.settled.length).toBeGreaterThanOrEqual(1);
+  await kit.tick(3600_000);
+  await waitFor(() => api.calls.filter((call) => call.method === "getUpdates" && call.bot === "4242" && Array.isArray(call.params.allowed_updates) && call.params.allowed_updates.length === 0).length >= 1, 5_000);
+  await Bun.sleep(300);
+  expect(oneReader(slow, api)).toEqual({ peak: 1, conflicts: [] });
+  expect(JSON.parse(kit.store.get("house.inboxes.v1.work/updates") ?? "{}").failures ?? 0).toBe(0);
+}, 30_000);
+
+test("Telegram failing while its channel polls, on again at once with the bot given to an inbox: the host keeps the bot until the channel's read has been let go; one reader at a time, no failure (merge check M1)", async () => {
+  const slow = slowCancelDialer(400);
+  const { kit, reservations, api } = setup({ inboxes: [], dialer: slow.dialer });
+  api.slow("getUpdates", 1500, "4242");
+  await kit.start();
+  openChannel(kit);
+  await waitFor(() => reservations.holderOf(BOT)?.kind === "channel" && slow.active("4242") === 1, 3_000);
+  kit.setHouses([work([updates])]);
+  const started = Date.now();
+  await kit.host.reconcile({ telegram: { enabled: "not a switch" } });
+  expect(kit.host.list().find((each) => each.id === "telegram")?.state).toBe("failed");
+  await kit.host.reconcile({ telegram: { enabled: true } });
+  expect(Date.now() - started).toBeLessThan(1_000); // the failure and the recovery wait on no slow cancellation
+  expect(kit.host.list().find((each) => each.id === "telegram")?.state).toBe("active");
+  await leased(reservations);
+  expect(slow.settled.length).toBeGreaterThanOrEqual(1);
+  await kit.tick(3600_000);
+  await waitFor(() => api.calls.filter((call) => call.method === "getUpdates" && call.bot === "4242" && Array.isArray(call.params.allowed_updates) && call.params.allowed_updates.length === 0).length >= 1, 5_000);
+  await Bun.sleep(300);
+  expect(oneReader(slow, api)).toEqual({ peak: 1, conflicts: [] });
+  expect(JSON.parse(kit.store.get("house.inboxes.v1.work/updates") ?? "{}").failures ?? 0).toBe(0);
+}, 30_000);
+
+test("a plugin letting go of its bot itself as its run ends lets go of nothing: the host's own release, once its dispatched reads settled, is the one that counts (merge check M1)", async () => {
+  const news = { ...updates, name: "news", title: "News" };
+  // A plugin that lets its lock go the moment its run ends (as a reader that gives up on its request at once would);
+  // while it lives, core lets the lock go once the read settled.
+  const plugin = leasing((ctx, real, source, signal, waiting) => Promise.resolve(real.lease!(source, signal, waiting)).then((release) => {
+    ctx.signal.addEventListener("abort", () => { if (typeof release === "function") release(); }, { once: true });
+    return release ?? undefined;
+  }));
+  const slow = slowCancelDialer(400);
+  const { kit, reservations, api } = setup({ plugin, dialer: slow.dialer });
+  api.slow("getUpdates", 1500, "4242");
+  await kit.start();
+  await leased(reservations);
+  await kit.tick(3600_000);
+  await waitFor(() => slow.active("4242") === 1, 2_000);
+  kit.setHouses([work([news])]);
+  await kit.host.reconcile({ telegram: { enabled: "not a switch" } });
+  await kit.host.reconcile({ telegram: { enabled: true } });
+  await waitFor(() => (reservations.holderOf(BOT) as { words?: () => string } | undefined)?.words?.() === "workspace work's inbox news", 5_000);
+  expect(slow.settled.length).toBeGreaterThanOrEqual(1);
+  await Bun.sleep(30);
+  await kit.tick(3600_000);
+  await waitFor(() => api.calls.filter((call) => call.method === "getUpdates" && call.bot === "4242").length >= 2, 5_000);
+  await Bun.sleep(300);
+  expect(oneReader(slow, api)).toEqual({ peak: 1, conflicts: [] });
+}, 30_000);

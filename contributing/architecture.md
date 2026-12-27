@@ -871,7 +871,9 @@ source is refused: never read without its lock. The reader marks every token it 
 goes at step 1 (`disabling`: its generation ends, `inboxSourcesChanged` fires from `markOrigins("hold")` there), so the
 kind gate and the administrative stop act at step 1; its bots' locks are let go at the finish (step 6, outside the reload
 queue), and only once the requests it dispatched have settled (`Generation.dispatching`); an async timer's failure
-counts only for the live run it came from. Its skill `household-telegram-widgets` (with its
+counts only for the live run it came from. A lock's letting go the plugin calls is honoured only while its generation
+lives; from its end on the host's release at the finish is the only one. Telegram's channel poller lets its bot go once
+its requests have been let go by their transport (`BotApi.settled`), off the reload and stop paths. Its skill `household-telegram-widgets` (with its
 `assets/`) comes and goes with the plugin. `house doctor` no longer asks Telegram about
 the configured bots (only the daemon runs a plugin's code): a token Telegram refuses is the channel's problem in the
 daemon (`TelegramBot.problem`), which `house status` and a doctor with the daemon running say; the same holds for Slack's

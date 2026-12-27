@@ -3336,11 +3336,15 @@ export class PluginHost {
       if (typeof fn !== "function" || !gen.alive) return;
       try { this.call(entry.id, gen, what, () => (fn as (text: string) => unknown)(text)); } catch { /* its own failure: said by the call */ }
     };
+    // What the plugin is handed to let a lock go: honoured while its generation lives (a channel or inbox it stops, once
+    // its last read has settled, as the contract says). From its end on (step 1), the host's own release at its finish,
+    // once the requests it dispatched have settled (or the cap), is the one that counts: a reader it stops then lets go
+    // of nothing, so a cancelled read still on the way never meets the bot's next reader (P5.7 merge check, M1).
     const keep = (release: () => void) => {
       let done = false;
       const once = () => { if (done) return; done = true; held.delete(once); release(); };
       held.add(once);
-      return once;
+      return () => { if (gen.alive) once(); };
     };
     return Object.freeze({
       holdBot: async (bot: PluginBot, reader: PluginBotReader, signal: AbortSignal, waiting?: (holder: string) => void) => {

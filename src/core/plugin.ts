@@ -979,7 +979,9 @@ export interface PluginMessenger {
   /**
    * `reader`, for good, takes `bot`'s lock, waiting for whoever holds it with no end but `signal` (a reader for a while
    * is stopped for it); `waiting` is told who holds it once it has waited a while, and whenever that changes. Resolves to
-   * the letting go (call it once the last read has settled), or undefined when `signal` stopped it first.
+   * the letting go (call it once the last read has settled: its requests let go by their transport, a cancelled one
+   * too), or undefined when `signal` stopped it first. From the plugin's end on, calling it lets go of nothing: the host
+   * lets its locks go at its finish, once the requests it dispatched have settled.
    */
   holdBot(bot: PluginBot, reader: PluginBotReader, signal: AbortSignal, waiting?: (holder: string) => void): Promise<(() => void) | undefined>;
   /**

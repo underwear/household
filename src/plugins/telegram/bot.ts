@@ -152,7 +152,11 @@ export class TelegramBot {
     } catch {
       // Its loop catches everything it can; what is left (the plugin turned off under it) ends the read, quietly.
     } finally {
-      release();
+      // Its poll ends now (no one waits on a slow cancellation: not a reload, not a stop), but the bot's lock goes only
+      // once its requests have been let go by their transport, a cancelled getUpdates too: the bot's next reader (an
+      // inbox, another channel) never reads beside one still on its way to Telegram.
+      const letGo = release;
+      void this.api.settled().then(letGo, letGo);
     }
   }
 
