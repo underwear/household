@@ -24,7 +24,7 @@ export const INBOX_HOST_MIGRATIONS: readonly string[] = [
     FROM (SELECT key, substr(key, 18) AS rest FROM state WHERE substr(key, 1, 17) = 'house.inboxes.v1.')
     WHERE instr(rest, '/') > 1 AND length(rest) > instr(rest, '/') ORDER BY key;`,
   // The generation each inbox event queued for a bot came from, by message. One with none (queued before, or by an
-  // older Household) is taken by its inbox's live generation at a start whose config has the inbox (`adoptLegacy`).
+  // older Household after a downgrade) is judged by the old rules alone: its inbox's id and subscription.
   `CREATE TABLE inbox_message_generations (message INTEGER PRIMARY KEY, generation INTEGER NOT NULL);`,
 ];
 

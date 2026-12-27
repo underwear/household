@@ -177,24 +177,6 @@ export class HouseInboxes {
     if (!this.current) { clean(configured); return Promise.resolve(); }
     return this.current((now) => clean(now));
   }
-  /**
-   * Once a start, before any mailbox is opened (the daemon's first reload): each inbox event with no generation (queued
-   * before generations were kept, or by an older Household this database went back to) takes its inbox's live
-   * generation, if `houses` (the config this reload applies) has the inbox; one it has with none live gets one now,
-   * recorded on `read` (`setHouses` binds it the same). Any other stays as it was, judged as before.
-   */
-  adoptLegacy(houses: readonly House[], read: InboxRead): void {
-    if (this.unavailable() !== undefined) return;
-    for (const house of houses) for (const inbox of house.inboxes ?? []) {
-      const key = stateKey(house.name, inbox.name);
-      let generation = this.store.inboxGeneration(house.name, inbox.name);
-      if (generation === undefined) {
-        generation = this.store.ensureInboxGeneration(house.name, inbox.name);
-        read.generations.set(key, generation);
-      }
-      this.store.adoptLegacyInboxEvents(house.name, inbox.name, generation);
-    }
-  }
   /** Why inboxes are unavailable now (`InboxIncarnationStore.inboxesProblem`); none: usable. */
   unavailable(): string | undefined { return this.store.inboxesProblem(); }
   /**

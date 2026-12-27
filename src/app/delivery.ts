@@ -210,8 +210,18 @@ export class Delivery {
     this.generationGone = options.generationGone ?? (() => false);
   }
   private readonly generationGone: (house: string, message: Message) => boolean;
-  /** What the last `setPets` said is still for each bot (the config it was placed by): part of `withdrawnNow`. */
+  /**
+   * What is still for each bot by the config being applied (`setEligible`, a reload's early pass; else the last
+   * `setPets`'): part of `withdrawnNow`.
+   */
   private eligible?: (house: string, pet: string, message: Message) => boolean;
+  /**
+   * A reload's eligibility, from its early pass on (as its inboxes take the config it applies, before its bots are
+   * placed): `withdrawnNow` never judges by the config the bots were placed by before it.
+   */
+  setEligible(eligible: (house: string, pet: string, message: Message) => boolean): void {
+    this.eligible = eligible;
+  }
 
   /**
    * Bots a backup has frozen for the copy of a home they write (`pauseForBackup`), each with what its thaw resolves: no

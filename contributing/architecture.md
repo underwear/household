@@ -1303,13 +1303,16 @@ turned on, before it counts as on; each deletion followed by a WAL checkpoint), 
     config no longer names, only those at or below its mark, and sweeps destination records no generation stands for,
     but first reads the config as written now under its lock (`current`). Retiring touches no message: the mailboxes
     are told (`withdrawn` → `Delivery.withdrawAll`), and Delivery's one check `withdrawnNow` (generation not live,
-    `rejected` in the store, or not for the bot by the config it was placed by: paused, unsubscribed, off) runs wherever a
+    `rejected` in the store, or not for the bot by the config being applied: paused, unsubscribed, off; a reload hands
+    Delivery its eligibility at its early pass, as its inboxes take the config, `Delivery.setEligible`) runs wherever a
     message (re)enters a queue: at the pick, when a refused send goes back to waiting, as a queue is taken up and after
     a VM restart. A message handed to the harness finishes and is kept as what happened. Events with no generation
-    (queued before, or by an older Household after a downgrade) take their inbox's live one at a start whose config has
-    the inbox (`adoptLegacy`, before any mailbox opens); a create through Household withdraws its id's unfinished ones.
-    If the owner's steps fail, inboxes are unavailable with words (`inboxesProblem`): nothing is checked, saved or
-    retired, and their queued events are held (`Delivery.holdOrigin("inbox")`), never judged.
+    (queued before, or by an older Household after a downgrade) are judged by the old rules alone, by id and
+    subscription, as v0.24 judges them; the config withdrawal passes take them out when their inbox goes, and a create
+    through Household withdraws its id's unfinished ones. If the owner's steps fail, inboxes are unavailable with words
+    (`inboxesProblem`, read once as the database opens): nothing is checked, saved or retired, nothing queued is judged
+    (no generation check, no eligibility, no withdrawal pass), and their queued events are held
+    (`Delivery.holdOrigin("inbox")`).
   - **P5.6 must carry** (the inbox consumer moving out to a plugin): `InboxEnvelope` and `ctx.inbox.deliver` carry the
     generation (today a plugin's delivery is stamped with the live one); the plugin's `ctx.kv` writes under
     `house.inboxes.v1.*` are generation-checked as `saveInboxState` is; and inboxes whose plugin is off stay in the parsed

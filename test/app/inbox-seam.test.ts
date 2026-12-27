@@ -621,25 +621,6 @@ test("an inbox that goes on through the upgrade keeps the event ids it had, so a
   await service.stop();
 });
 
-test("a start gives inbox events with no generation their inbox's live one only if its config has the inbox; one it has with none gets one, bound the same by that reload (round 10)", async () => {
-  const store = new SqliteStore(":memory:");
-  const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], source: { kind: "rss", url: "https://feeds.example.com/rss" } });
-  const fresh = { ...feed, name: "fresh", title: "Fresh" };
-  const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), () => 1_000_000, undefined, KEY);
-  const generation = store.ensureInboxGeneration("work", "feed");
-  store.ensureInboxGeneration("work", "gone");
-  const queued = (inbox: string) => store.add("work", "alice", { text: inbox, origin: "inbox", ref: `house-inbox:${inbox}:e1:alice` as never });
-  const [ofFeed, ofFresh, ofGone] = [queued("feed"), queued("fresh"), queued("gone")];
-  const read = service.readPoint();
-  service.adoptLegacy([work([feed, fresh])], read);
-  const freshGeneration = store.inboxGeneration("work", "fresh")!;
-  expect([store.messageInboxGeneration(ofFeed.id), store.messageInboxGeneration(ofFresh.id), store.messageInboxGeneration(ofGone.id)]).toEqual([generation, freshGeneration, undefined]);
-  // The generation the sweep gave is that reload's own: its entries bind it, so it is checked.
-  void service.applied([work([feed, fresh])], [work([feed, fresh])], read);
-  await service.run("work", "fresh");
-  await service.stop();
-});
-
 test("inboxes whose records could not be upgraded are unavailable, with words: nothing checked, polled, saved or retired (round 10)", async () => {
   const { MigrationRegistry } = await import("../../src/infra/migration-registry");
   const { coreMigrations } = await import("../../src/infra/sqlite-schema");
@@ -649,7 +630,6 @@ test("inboxes whose records could not be upgraded are unavailable, with words: n
   const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], source: { kind: "rss", url: "https://feeds.example.com/rss" } });
   const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => { polls++; return { items: [] }; }, () => 1_000_000, undefined, KEY);
   await service.applied([work([feed])], [work([feed])], service.readPoint());
-  service.adoptLegacy([work([feed])], service.readPoint());
   service.tick();
   await Bun.sleep(20);
   expect(polls).toBe(0);

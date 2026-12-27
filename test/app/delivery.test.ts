@@ -3776,3 +3776,14 @@ test("an inbox event in flight when its inbox is paused or its bot unsubscribed:
     } finally { delivery.stop(); }
   }
 });
+
+test("an inbox event with no generation (queued before generations were kept, or by v0.24 after a downgrade) is judged by the old rules alone: given while its inbox goes on, even with a live generation (round 12)", async () => {
+  const store = new SqliteStore(":memory:");
+  const { delivery, sent } = setup({ store, generationGone: goneIn(store) });
+  try {
+    store.ensureInboxGeneration("work", "feed");
+    delivery.send("work", "sibling", { text: "from before", origin: "inbox", ref: "house-inbox:feed:a:sibling" as MessageRef });
+    await waitFor(() => sent.length === 1);
+    expect(sent[0]!.text).toContain("from before");
+  } finally { delivery.stop(); }
+});

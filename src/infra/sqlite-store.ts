@@ -230,11 +230,6 @@ export interface InboxIncarnationStore {
   inboxGenerationMark(): number;
   /** The generation inbox event `message` came from, as kept beside it; none when it has none (or is no inbox event). */
   messageInboxGeneration(message: number): number | undefined;
-  /**
-   * The inbox events of `inbox` not finished yet (waiting, or given and not answered) that have no generation (queued
-   * before generations were kept, or by an older Household) take `generation`. How many.
-   */
-  adoptLegacyInboxEvents(house: string, inbox: string, generation: number): number;
 }
 
 /** Moves what Household keeps of an inbox to a new name (`SqliteStore.renameInbox`); suppresses what it kept (`suppressInbox`). */
@@ -786,8 +781,12 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
   }
 
   inboxesProblem(): string | undefined {
-    return inboxHostReadable(this.db) ? undefined : "Inboxes are unavailable: Household could not bring their records up to this version (house doctor says why); nothing of them is checked or delivered meanwhile";
+    // Read once: the owner's steps run as the database opens, so the answer holds for as long as it is open.
+    if (this.inboxProblem === undefined) this.inboxProblem = inboxHostReadable(this.db) ? null : "Inboxes are unavailable: Household could not bring their records up to this version (house doctor says why); nothing of them is checked or delivered meanwhile";
+    return this.inboxProblem ?? undefined;
   }
+  /** `inboxesProblem`'s answer, once read (null: usable). */
+  private inboxProblem?: string | null;
 
   inboxGeneration(house: string, inbox: string): number | undefined {
     return this.db.query<{ generation: number }, [string, string]>("SELECT generation FROM inbox_incarnations WHERE house = ? AND inbox = ?").get(house, inbox)?.generation;
@@ -847,15 +846,6 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     return this.db.query<{ generation: number }, [number]>("SELECT generation FROM inbox_message_generations WHERE message = ?").get(message)?.generation;
   }
 
-  adoptLegacyInboxEvents(house: string, inbox: string, generation: number): number {
-    const prefix = `house-inbox:${inbox}:`;
-    return this.db.run(
-      `INSERT INTO inbox_message_generations (message, generation)
-        SELECT id, ? FROM messages WHERE house = ? AND origin = 'inbox' AND status IN ('received', 'delivered') AND substr(ref, 1, ?) = ?
-          AND id NOT IN (SELECT message FROM inbox_message_generations)`,
-      [generation, house, prefix.length, prefix],
-    ).changes;
-  }
 
   /**
    * Moves everything Household keeps of inbox `from` of `house` to the name `to`, in one transaction: its polling

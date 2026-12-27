@@ -33,6 +33,7 @@ import { agentSubjects } from "./agents";
 import { keptConnectorKinds, legacyConnectorKey } from "../core/connector-lists";
 import { FeatureRegistry } from "../core/house-features";
 import { inboxOfQueued, inboxStillFor, queuedInboxGone } from "../core/house-inboxes";
+import type { Message } from "../core/message";
 import { endedWords } from "./owner-requests";
 import type { FolderIdentities } from "../infra/microsandbox-paths";
 import type { MsbReach } from "../infra/microsandbox-isolation";
@@ -942,6 +943,8 @@ export async function startDaemon(deps: DaemonDeps) {
   /** Starts a harness that stopped inside its running VM again (`HarnessWatch`); made once the services it asks are. */
   let harnessWatch: HarnessWatch | undefined;
   // Delivery reports to the chat, the chat queues through Delivery; the report only comes once both exist.
+  /** Why inboxes are unavailable (their records could not be upgraded), as the database opened; none: usable. */
+  const inboxesProblem = records.inboxesProblem();
   const delivery = new Delivery({
     events,
     execIn: (house, pet) => pets.exec(house, pet),
@@ -975,11 +978,10 @@ export async function startDaemon(deps: DaemonDeps) {
     refused: (house, pet) => harnessWatch?.nudge(house, pet),
     // An inbox event of an incarnation no longer live (its inbox removed or made again since) is never given again. While
     // inboxes are unavailable (their records not upgraded) none is judged: their events are held (below), never guessed at.
-    generationGone: (house, message) => records.inboxesProblem() === undefined
+    generationGone: (house, message) => inboxesProblem === undefined
       && queuedInboxGone({ origin: message.origin, ref: message.ref, inboxGeneration: records.messageInboxGeneration(message.id) }, (inbox) => records.inboxGeneration(house, inbox)),
   });
   // Inboxes unavailable: what they queued for bots waits (held), neither given nor withdrawn, until they are again.
-  const inboxesProblem = records.inboxesProblem();
   if (inboxesProblem !== undefined) {
     delivery.holdOrigin("inbox");
     events.error(inboxesProblem);
@@ -2173,6 +2175,8 @@ export async function startDaemon(deps: DaemonDeps) {
   /** `loaded`: the config at the start. Resolves to the channels that could not open, one line each. */
   /** What inboxes queued for a bot that has left them, or that are paused or gone, is not to come any more. */
   const withdrawInboxEvents = (houses: Household["houses"]) => {
+    // Inboxes unavailable (their records not upgraded): nothing is judged, everything stays queued, held.
+    if (inboxesProblem !== undefined) return;
     for (const house of houses) for (const pet of house.pets) {
       const withdrawn = delivery.withdraw(house.name, pet.name, (message) => message.origin === "inbox" && !inboxStillFor(house, pet.name, message.ref));
       if (withdrawn) events.info(`bot ${house.name}/${pet.name}: ${withdrawn} queued inbox event(s) withdrawn: no longer for it`);
@@ -2603,8 +2607,6 @@ export async function startDaemon(deps: DaemonDeps) {
    * job's own, set as it starts and read as it ends (jobs run one at a time on the queue). None outside a job.
    */
   let jobPreviewsClosed: Map<string, number> | undefined;
-  /** Whether this start's first reload gave inbox events with no generation their inbox's (`HouseInboxes.adoptLegacy`). */
-  let inboxLegacySwept = false;
   const reload = async (options: { unlessFailed?: boolean } = {}) => (await reloadReporting(options)).warnings;
   /** A reload, and what its own job did to previews: per workspace, how many it closed (none for a job skipped). */
   const reloadReporting = async (options: { unlessFailed?: boolean } = {}): Promise<{ warnings: string[]; previewsClosed: ReadonlyMap<string, number> }> => {
@@ -2821,6 +2823,16 @@ export async function startDaemon(deps: DaemonDeps) {
        * completes (`withdrawInboxEvents` at its end, before anything is flushed to them).
        */
       const recovering = new Map([...houseInboxes.pausedReasons(), ...heldHouses, ...holding]);
+      /**
+       * Whether an inbox event queued for a bot is still for it by this reload's config (`Delivery.withdrawnNow`, from its
+       * early pass on). A recovering workspace's bots keep theirs, unchecked, until this reload completes (judged at its
+       * end); while inboxes are unavailable nothing is judged at all: everything stays queued, held.
+       */
+      const eligibleNow = (house: string, pet: string, message: Message) => {
+        if (inboxesProblem !== undefined || recovering.has(house)) return true;
+        const found = houses.find((each) => each.name === house);
+        return !!found && inboxStillFor(found, pet, message.ref);
+      };
       const wasPlaced = new Set(placed.map((pet) => `${pet.house}/${pet.pet}`));
       // Failed before its publication completed: what this paused is let go again (`rollBack`), as there.
       for (const { house, pet, state } of effective.unavailable) notStarted.set(`${house}/${pet}`, `unavailable: needs its ${state.needs}: ${state.reason}`);
@@ -2847,12 +2859,9 @@ export async function startDaemon(deps: DaemonDeps) {
         // completes: one that fails leaves them unread, shown paused, and whatever was queued for its bots is kept,
         // nothing withdrawn by its config, until then.
         const settled = (list: House[]) => list.filter((house) => !recovering.has(house.name));
-        // Once a start, before any mailbox is opened: inbox events with no generation (queued before generations were
-        // kept, or by an older Household) take their inbox's live one, if this config has the inbox (`adoptLegacy`).
-        if (!inboxLegacySwept) {
-          houseInboxes.adoptLegacy(written.houses, inboxGenerationsRead);
-          inboxLegacySwept = true;
-        }
+        // Delivery judges by the config this reload applies from here on, as its inboxes do (resumed, subscribed, off
+        // quiet: given; left, paused, removed: withdrawn), never by the one its bots were placed by before.
+        delivery.setEligible(eligibleNow);
         houseInboxes.setHouses(settled(running(houses)).map((house) => {
           const before = appliedHousehold?.houses.find(({ name }) => name === house.name)?.inboxes ?? [];
           return { ...house, inboxes: (house.inboxes ?? []).filter((inbox) => before.some((old) => old.name === inbox.name && old.channel === inbox.channel)) };
@@ -2909,12 +2918,7 @@ export async function startDaemon(deps: DaemonDeps) {
       }), ...stillKept.map((each) => {
         const agent = wanted.find((pet) => same(pet, each))?.agent;
         return { house: each.house, pet: each.pet, ...(agent ? { agent } : {}), fence: fenceOf(each), runsOn: true as const };
-      })], { flush: false, frozen, eligible: (house, pet, message) => {
-        // A recovering workspace's bots keep theirs, unchecked, until this reload completes (judged at its end).
-        if (recovering.has(house)) return true;
-        const found = houses.find((each) => each.name === house);
-        return !!found && inboxStillFor(found, pet, message.ref);
-      } });
+      })], { flush: false, frozen, eligible: eligibleNow });
       // A paused workspace keeps its channels as configured, but only its web chat opens (built in, on this host): its
       // owner reads its history and writes there, what they write kept for its bots, which wait as any that can't run.
       await pets.progress.run("opening chat channels", () => chat.setHouses(houses, frozen));

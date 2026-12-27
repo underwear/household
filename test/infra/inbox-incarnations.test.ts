@@ -9,6 +9,7 @@ import { connectorHostMigrations } from "../../src/infra/connector-binding-store
 import { pluginHostMigrations } from "../../src/infra/plugin-store";
 import { sourceHostMigrations } from "../../src/infra/source-house-store";
 import { tempDir } from "../helpers";
+import { queuedInboxGone } from "../../src/core/house-inboxes";
 
 const KEY = (house: string, inbox: string) => `house.inboxes.v1.${house}/${inbox}`;
 
@@ -61,20 +62,17 @@ test("a renamed inbox's incarnation goes with its state (P5.5)", () => {
   store.close();
 });
 
-test("an inbox made through Household withdraws its id's events with no generation not finished yet, waiting or given and unanswered; one that goes on takes them at a start (P5.5)", () => {
+test("an inbox made through Household withdraws its id's events with no generation not finished yet, waiting or given and unanswered; a first generation takes none: they keep no generation, judged by the old rules (P5.5)", () => {
   const store = new SqliteStore(":memory:");
   const add = (inbox: string, status: "received" | "delivered" | "answered" = "received") => store.add("work", "alice", { text: inbox, origin: "inbox", ref: `house-inbox:${inbox}:e-${status}:alice` as never }, status);
-  // Going on: a start's sweep gives them its live generation (not the answered one); a first generation alone takes nothing.
+  // Going on: its first generation takes nothing; they stay as they are, judged by id and subscription.
   const [waiting, given, answered] = [add("kept"), add("kept", "delivered"), add("kept", "answered")];
-  const generation = store.ensureInboxGeneration("work", "kept");
-  expect([waiting, given, answered].map((message) => store.messageInboxGeneration(message.id))).toEqual([undefined, undefined, undefined]);
-  expect(store.adoptLegacyInboxEvents("work", "kept", generation)).toBe(2);
-  expect([waiting, given, answered].map((message) => store.messageInboxGeneration(message.id))).toEqual([generation, generation, undefined]);
-  // Made through Household: both unfinished ones withdrawn, the answered one as it was, nothing taken.
+  store.ensureInboxGeneration("work", "kept");
+  expect([waiting, given, answered].map((message) => [store.messageInboxGeneration(message.id), store.byRef("work", message.ref!)?.status])).toEqual([[undefined, "received"], [undefined, "delivered"], [undefined, "answered"]]);
+  // Made through Household: both unfinished ones withdrawn, the answered one as it was.
   const [oldWaiting, oldGiven, oldAnswered] = [add("made"), add("made", "delivered"), add("made", "answered")];
-  const made = store.newInboxGeneration("work", "made").generation;
+  store.newInboxGeneration("work", "made");
   expect([oldWaiting, oldGiven, oldAnswered].map((message) => store.byRef("work", message.ref!)?.status)).toEqual(["rejected", "rejected", "answered"]);
-  expect(store.adoptLegacyInboxEvents("work", "made", made)).toBe(0);
   store.close();
 });
 
@@ -98,8 +96,8 @@ test("a database this Household wrote opens in v0.24 and v0.23 (core at their fi
   expect([again.dataProblems, again.inboxesProblem(), again.inboxGeneration("work", "feed")]).toEqual([[], undefined, generation]);
   const legacy = again.unfinished("work", "alice").filter((message) => again.messageInboxGeneration(message.id) === undefined);
   expect(legacy).toHaveLength(2);
-  // Back up: a start's sweep gives them the live generation (`HouseInboxes.adoptLegacy`), so none is dropped.
-  expect(again.adoptLegacyInboxEvents("work", "feed", generation)).toBe(2);
+  // Back up: they are judged by the old rules alone (no generation: never taken for a retired one), as v0.24 judged them.
+  for (const message of legacy) expect(queuedInboxGone({ origin: message.origin, ref: message.ref }, (inbox) => again.inboxGeneration("work", inbox))).toBe(false);
   again.close();
 });
 
