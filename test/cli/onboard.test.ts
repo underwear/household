@@ -8,12 +8,15 @@ import { describedHarnesses, readBundled } from "../../src/app/bundled-kinds";
 import { bundledPlugins } from "../../src/app/plugins";
 import { offHarnessWords } from "../../src/core/onboarding";
 import { withBundledKinds, withBundledPlatforms } from "../plugins/http-channel-kit";
-import { onboard, runnableNow, setupThroughDaemon, type OnboardDeps, type SetupPlan } from "../../src/cli/onboard";
+import { onboard, onboardingStart, runnableNow, setupThroughDaemon, type OnboardDeps, type SetupPlan } from "../../src/cli/onboard";
 import type { Terminal } from "../../src/cli/terminal";
 import { houseFeatures } from "../../src/core/house-features";
 import { ConfigStore, type WriteGate } from "../../src/infra/config-store";
-import { editOrRoute } from "../../src/app/config-writes";
-import { changeStore, pluginFacts, readerWith } from "../../src/cli/stores";
+import { editOrRoute, type EditPlan } from "../../src/app/config-writes";
+import { holdInstanceLock } from "../../src/infra/instance-lock";
+import { restoreMarkerFile } from "../../src/infra/restore-marker";
+import { existsSync, writeFileSync } from "node:fs";
+import { changeStore, pluginFacts, readerWith, type Facts } from "../../src/cli/stores";
 import { resolvePaths } from "../../src/infra/paths";
 import { tempDir } from "../helpers";
 import { signInThroughDaemon } from "../../src/cli/signin";
@@ -557,7 +560,7 @@ test("written through the running Household: its answer says whether it is still
 });
 
 /** Setup's write as the `house` command makes it with Household stopped: the daemon's lock, then a store made in its scope. */
-const offlineVia = (paths: ReturnType<typeof resolvePaths>, store: (gate: WriteGate) => ConfigStore): OnboardDeps["commit"] =>
+const offlineVia = (paths: ReturnType<typeof resolvePaths>, store: (gate: WriteGate) => ConfigStore | Promise<ConfigStore>): OnboardDeps["commit"] =>
   async (plan, offline) => (await editOrRoute({ paths, store }, { daemon: setupThroughDaemon(plan), here: offline })).value;
 
 test("run again with Household stopped, through the command's own stores (a reader with the kinds it offers, a writer made under the lock): a workspace there is, with its Telegram channel, is the same one to both, kept", async () => {
@@ -616,4 +619,54 @@ test("a harness that can't start (an older Household's local copy of its plugin'
   const off = setup({ setup: setupCatalogOf(none), agents: none });
   await expect(off.run([])).rejects.toThrow(`No harness runs bots now: turn Codex on in Settings → Plugins (\`house plugin enable codex\`) first; or: ${words}.`);
   expect(offHarnessWords(setupCatalogOf(none).providers.find((each) => each.id === "anthropic")!)).toBe(`Claude Code does not run bots now: ${words}; then set up the bot.`);
+});
+
+/** The CLI's start of onboarding (`onboardingStart`) as `house onboard` wires it: its edit, the facts of the store made there. */
+function startedAs(paths: ReturnType<typeof resolvePaths>) {
+  const facts = new WeakMap<ConfigStore, Facts>();
+  const made: string[] = [];
+  const writer = async (gate: WriteGate) => {
+    made.push("store");
+    const fresh = await pluginFacts(paths.configFile, paths.database);
+    const store = changeStore(paths.configFile, fresh, gate);
+    facts.set(store, fresh);
+    return store;
+  };
+  const edit = <T,>(plan: EditPlan<T>) => editOrRoute({ paths, store: writer }, plan);
+  const start = () => onboardingStart(edit, (scope) => facts.get(scope)!, async () => { made.push("display"); return pluginFacts(paths.configFile); }, async () => { throw new Error("asked a Household that is stopped"); });
+  return { facts, made, writer, start };
+}
+
+test("house onboard with Household stopped starts from one read under the daemon's lock (waited for): a harness turned on while another command held it is offered and the bot made on it; nothing read before", async () => {
+  const { config, run, paths } = setup();
+  await config.addKey("claude", { provider: "anthropic", value: "sk-ant-oat01-saved-0123456789" });
+  await config.setPlugin("claude-code", { enabled: false });
+  await config.setPlugin("codex", { enabled: false });
+  // Another command (a migration) holds the lock; Claude Code is turned on under it, then the lock let go.
+  const held = await holdInstanceLock(paths.stateDir, { holder: "cli" });
+  const { made, facts, writer, start } = startedAs(paths);
+  const starting = start();
+  await Bun.sleep(300);
+  expect(made).toEqual([]);
+  await config.setPlugin("claude-code", { enabled: true });
+  held.release();
+  const { display, setup: offered } = await starting;
+  expect(made).toEqual(["store"]);
+  expect(offered.providers.find((each) => each.id === "anthropic")).toMatchObject({ runnable: true });
+  // Offered, and accepted: the bot is made on it (the facts asked as it is written are the ones it was offered with).
+  await run(["", ...FIRST.slice(3)], {
+    setup: offered, agents: display.harnesses.agents, config: readerWith(paths.configFile, display),
+    commit: offlineVia(paths, writer),
+    harnessesIn: (scope) => facts.get(scope)!.harnesses.agents,
+  });
+  expect((await config.load()).houses[0]!.pets).toMatchObject([{ agent: "claude-code-tmux", key: "claude" }]);
+}, 20_000);
+
+test("house onboard with a migration restore not finished: refused before anything is read (household.yaml or the database), neither store made", async () => {
+  const { paths } = setup();
+  writeFileSync(paths.configFile, "houses: {}\n");
+  writeFileSync(restoreMarkerFile(paths.stateDir), "{ not finished");
+  const { made, start } = startedAs(paths);
+  await expect(start()).rejects.toThrow("a migration restore did not finish");
+  expect([made, existsSync(paths.database)]).toEqual([[], false]);
 });

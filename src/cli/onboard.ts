@@ -16,6 +16,7 @@ import type { AlsoChannel, ConfigStore } from "../infra/config-store";
 import type { EditPlan, Routed } from "../app/config-writes";
 import { askOr, bold, choose, confirm, dim, green, until, yellow, type Terminal } from "./terminal";
 import { inline } from "./print";
+import type { Facts } from "./stores";
 
 export interface OnboardDeps {
   terminal: Terminal;
@@ -611,15 +612,19 @@ export function setupThroughDaemon(plan: SetupPlan): ((send: (call: Routed) => P
 }
 
 /**
- * What setup offers for a model as Household decides it, never from household.yaml alone: the running Household's own
- * (`me`: its `/api/me`), or with it stopped, what the harnesses of a store made under the daemon's lock say
- * (`harnessesIn`: the database read too, so a harness an older Household's local copy of its plugin's id keeps from
- * starting is not offered, and its plugin's words say the way out).
+ * What onboarding starts from, as Household decides it, never from household.yaml read on its own: the way first (the
+ * daemon's lock: a restore not finished refuses before anything is read), then
+ * - with Household running: its own setup catalog (`me`: its `/api/me`), and household.yaml's plugins for what is shown
+ *   (`readDisplay`);
+ * - with it stopped: one read under the lock, of the store made there (`factsIn`: the database read too, so a harness an
+ *   older Household's local copy of its plugin's id keeps from starting is not offered), both the facts onboarding reads
+ *   and checks with and the catalog from them, so what is offered is what the bot is checked against.
+ * Nothing is written; the lock is let go before any question (the commit checks again, under it).
  */
-export async function setupAsDecided(edit: <T>(plan: EditPlan<T>) => Promise<{ via: "daemon" | "here"; value: T }>, harnessesIn: (scope: ConfigStore) => HarnessMap, me: () => Promise<SetupCatalog>): Promise<SetupCatalog> {
-  // Nothing is written either way: the lock only makes the read the one a change would make.
-  const { value } = await edit<SetupCatalog | undefined>({ daemon: async () => undefined, here: async (scope) => setupCatalogOf(harnessesIn(scope)) });
-  return value ?? me();
+export async function onboardingStart(edit: <T>(plan: EditPlan<T>) => Promise<{ via: "daemon" | "here"; value: T }>, factsIn: (scope: ConfigStore) => Facts, readDisplay: () => Promise<Facts>, me: () => Promise<SetupCatalog>): Promise<{ display: Facts; setup: SetupCatalog }> {
+  const { value } = await edit<Facts | undefined>({ daemon: async () => undefined, here: async (scope) => factsIn(scope) });
+  if (value) return { display: value, setup: setupCatalogOf(value.harnesses.agents) };
+  return { display: await readDisplay(), setup: await me() };
 }
 
 /** Refuses, in words, when the harness of `provider`'s keys runs no bots now, as asked afresh (`OnboardDeps.runnable`). */
