@@ -832,11 +832,11 @@ export interface PluginHostDeps {
    */
   holds?: { hold(origin: string): void; release(origin: string): void };
   /**
-   * The inbox source kinds on changed (p5-design.md §3.7 b): a plugin that provides some is on now (after its drain,
+   * The inbox source kinds on changed (p5-design.md §3.7 b): a plugin that provides `kinds` is on now (after its drain,
    * before it registers), or was turned off or failed (disable step 2). Core's inboxes take or let go of the locks their
    * sources read under at once (`HouseInboxes`).
    */
-  inboxSourcesChanged?(): void;
+  inboxSourcesChanged?(kinds: readonly string[]): void;
   /**
    * Scheduled turns, core's side (app/turns.ts): what `ctx.turns` asks of core for a plugin with the registry grant
    * `bot-turns` and an origin Household's registry gives it. None: such a plugin fails as it is turned on.
@@ -1578,7 +1578,8 @@ export class PluginHost {
   private markOrigins(entry: Entry, how: "hold" | "release"): void {
     for (const origin of this.registryOf(entry)?.origins ?? []) this.deps.holds?.[how](origin);
     // Its inbox source kinds come and go at the same two points: core's inboxes follow (their bots' locks).
-    if (entry.manifest?.provides.inboxSources?.length) { try { this.deps.inboxSourcesChanged?.(); } catch { /* the next check asks again */ } }
+    const kinds = entry.manifest?.provides.inboxSources ?? [];
+    if (kinds.length) { try { this.deps.inboxSourcesChanged?.(kinds); } catch { /* the next check asks again */ } }
   }
 
   /**

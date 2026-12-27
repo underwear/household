@@ -2515,6 +2515,78 @@ test("Inboxes turned on in the edit that takes a bot off quiet, the reload slow 
   } finally { await s.daemon.stop(); }
 }, 60_000);
 
+/**
+ * A due Telegram bot inbox while the Telegram plugin is off (Inboxes on), then one edit that turns Telegram on and pauses
+ * the inbox, its reload held up before its early pass (the config read again after the plugins came on takes
+ * `delayMs`, or fails): what the plugin's timer, and the owner's Check now, may read meanwhile (P5.7 review H1).
+ */
+async function telegramTurnedOnWith(delayMs: number, fail = false) {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude", cpus: 2 });
+  await connect(config, "work");
+  await config.setHouseFeatures("work", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  await config.putInbox("work", { name: "updates", title: "Updates", enabled: true, intervalSeconds: 60, channel: "1", pets: ["sibling"], quiet: [], delivery: "announce", initial: "latest", source: { kind: "telegram-bot", token: `5150:${"U".repeat(30)}` } }, true);
+  const YAML = await import("yaml");
+  const edit = async (each: (yaml: Record<string, any>) => void) => { const yaml = YAML.parse(await Bun.file(paths.configFile).text()); each(yaml); await Bun.write(paths.configFile, YAML.stringify(yaml)); };
+  await edit((yaml) => { yaml.plugins = { ...yaml.plugins, telegram: { enabled: false } }; });
+  let reads = 0;
+  const daemon = await startDaemon({ ...deps, inboxPoller: async (source) => { if (source.kind === "telegram-bot") reads++; return { items: [{ id: "u1", title: "Update", text: "from the bot" }], cursor: "2" }; } });
+  const db = (deps.records as unknown as { db: import("bun:sqlite").Database }).db;
+  const kept = () => (deps.records as unknown as { get(key: string): string | undefined }).get("house.inboxes.v1.work/updates");
+  const journal = () => db.query<{ n: number }, []>("SELECT count(*) AS n FROM inbox_events").get()!.n;
+  await waitFor(() => runtime.execs.some((exec) => exec.includes("sibling")), 10_000);
+  await Bun.sleep(1200);
+  const before = { reads, kept: kept(), journal: journal() };
+  expect(before.reads).toBe(0);
+  const load = config.loadWithDigest.bind(config);
+  let loads = 0;
+  const slow = spyOn(config, "loadWithDigest").mockImplementation(async () => {
+    if (++loads === 2) { await Bun.sleep(delayMs); if (fail) throw new HouseholdError("the config could not be read"); }
+    return load();
+  });
+  await edit((yaml) => { yaml.plugins.telegram.enabled = true; yaml.houses.work.inboxes[0].enabled = false; });
+  const reloading = callControl<ReloadReport>(paths.socket, "/reload");
+  await Bun.sleep(delayMs / 2);
+  const manual = (await callControl<ApiAnswer>(paths.socket, "/api", { method: "POST", path: "/api/houses/work/inboxes/updates/poll" }))!;
+  const during = { reads, kept: kept(), journal: journal(), manual: manual.status, words: JSON.stringify(manual.body) };
+  const reloaded = (await reloading.catch((error: Error) => ({ warnings: [error.message] })))!;
+  slow.mockRestore();
+  return { daemon, before, during, reloaded, reads: () => reads, kept, journal, socket: paths.socket, edit };
+}
+
+test("Telegram turned on in the edit that pauses its bot's inbox, the reload slow before its early pass: nothing is read, journaled or advanced by the settings before (P5.7 review H1)", async () => {
+  const s = await telegramTurnedOnWith(2500);
+  try {
+    expect(s.reloaded.warnings).toEqual([]);
+    expect([s.during.reads, s.during.kept, s.during.journal]).toEqual([0, s.before.kept, s.before.journal]);
+    expect(s.during.manual).not.toBe(200);
+    expect(s.during.words).toContain("just came on or went");
+    await Bun.sleep(2500);
+    expect([s.reads(), s.kept(), s.journal()]).toEqual([0, s.before.kept, s.before.journal]);
+  } finally { await s.daemon.stop(); }
+}, 60_000);
+
+test("Telegram turned on by a reload that fails before its early pass: its inbox's checks stay refused until a reload applies the config (P5.7 review H1)", async () => {
+  const s = await telegramTurnedOnWith(1000, true);
+  try {
+    expect(s.reloaded.warnings).not.toEqual([]);
+    await Bun.sleep(2500);
+    expect([s.during.reads, s.reads(), s.kept(), s.journal()]).toEqual([0, 0, s.before.kept, s.before.journal]);
+    const refused = (await callControl<ApiAnswer>(s.socket, "/api", { method: "POST", path: "/api/houses/work/inboxes/updates/poll" }))!;
+    expect(refused.status).not.toBe(200);
+    expect(JSON.stringify(refused.body)).toContain("just came on or went");
+    // The next reload applies it (the inbox paused, as the edit said): still nothing read; resumed, it is read.
+    expect((await callControl<ReloadReport>(s.socket, "/reload"))!.warnings).toEqual([]);
+    await Bun.sleep(1500);
+    expect(s.reads()).toBe(0);
+    await s.edit((yaml) => { yaml.houses.work.inboxes[0].enabled = true; });
+    expect((await callControl<ReloadReport>(s.socket, "/reload"))!.warnings).toEqual([]);
+    await waitFor(() => s.reads() > 0, 15_000);
+  } finally { await s.daemon.stop(); }
+}, 60_000);
+
 test("Inboxes turned on in the edit that adds a bot and subscribes it, its placement held: its first event waits for it and reaches it at the retry, beside the first bot's (P5.6 re-check 2, H1)", async () => {
   const { paths, config, runtime, deps } = setup();
   runtime.output = () => READY;

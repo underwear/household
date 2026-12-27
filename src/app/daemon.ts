@@ -971,7 +971,21 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
    * (`HouseInboxes.gateChecks`) until that same early pass, so nothing is posted to a channel, delivered or advanced by the
    * config before; a reload that fails before it keeps them refused.
    */
-  const inboxRelease = { inReload: false, deferred: false };
+  const inboxRelease = { inReload: false, deferred: false, kindsGated: false };
+  /**
+   * A provider of inbox source kinds came or went in a reload (P5.7 review H1, the same gate on the provider's side): the
+   * checks of inboxes of its kinds are refused until that reload's early pass has given core the new inboxes (`openKinds`
+   * there), so a provider that came on in the edit that pauses, unsubscribes or quiets one of its inboxes reads nothing by
+   * the settings before; a reload that fails first keeps them refused, until one applies. Outside a reload (the start,
+   * before any inbox is set) nothing waits.
+   */
+  const providersChanged = (kinds: readonly string[]) => {
+    if (inboxRelease.inReload) {
+      inboxRelease.kindsGated = true;
+      houseInboxes.gateKinds(kinds, "The plugin that reads this inbox's source just came on or went: this inbox is checked once the settings being applied are in force; try again shortly");
+    }
+    queueMicrotask(() => houseInboxes.consumerChanged());
+  };
   /** A release a reload deferred: let go now, if the plugin that owns the origin still runs; its checks admitted again. */
   const releaseDeferredInbox = () => {
     if (!inboxRelease.deferred) return;
@@ -1510,7 +1524,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     skillsGone: (plugin) => guestSkills.removeOf(plugin),
     // A plugin providing inbox source kinds on, off or failed: the inboxes of those kinds take or let go of their bots'
     // locks at once (Telegram's inboxes), once its state is set.
-    inboxSourcesChanged: () => queueMicrotask(() => houseInboxes.consumerChanged()),
+    inboxSourcesChanged: (kinds) => providersChanged(kinds),
     // A plugin that owns a message origin turned off or failed: its messages are held in the mailboxes, kept (p5-design.md §3.4).
     holds: {
       hold: (origin) => {
@@ -2987,9 +3001,11 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
           return { ...house, inboxes: (house.inboxes ?? []).filter((inbox) => before.some((old) => old.name === inbox.name && old.channel === inbox.channel)) };
         }), inboxGenerationsRead);
         withdrawInboxEvents(settled(running(houses)));
-        // Judged by this config now: a release its plugin's coming on deferred goes (H1).
+        // Judged by this config now: a release its plugin's coming on deferred goes (H1), and the inboxes of kinds whose
+        // provider came or went are checked again (P5.7 H1).
         inboxRelease.inReload = false;
         releaseDeferredInbox();
+        if (inboxRelease.kindsGated) { inboxRelease.kindsGated = false; houseInboxes.openKinds(); }
         // A paused workspace's inboxes, as written, for its owner to see and edit: none of them is checked meanwhile.
         houseInboxes.setPaused(pausedInboxes(recovering));
         for (const pet of configuredWanted) if (pet.enabled === false) await delivery.suspend(pet.house, pet.pet);
