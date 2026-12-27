@@ -614,6 +614,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const shown = { inbox: inbox.name, source: inbox.source.kind, inboxTitle: inbox.title, eventTitle: item.title, ...(item.occurredAt ? { occurredAt: item.occurredAt } : {}) };
     // Each subscriber in the life it had when the event went out: one replaced meanwhile gets none of it.
     const journals = audience.filter(({ name, life }) => this.bind(house, name).life === life).map(({ name }) => name);
+    // plugin-ids: the record's look (an inbox's post) and its kind are Household's chat records', not the plugin `inbox`
     this.records.remember(house, { refs: [...refs, ref], place: place.id, pet: journals[0] ?? "", journals, sender: { kind: "household" }, text, excerpt: headAndTail(text), relayed: true, facts: { shown }, look: { ...this.channels.initialLook(house, key, refs), kind: "inbox" } });
   }
 

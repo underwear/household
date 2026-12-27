@@ -163,9 +163,11 @@ export const inboxResource = (house: string, name: string) => `inbox:${house}/${
  * plugin's run names, so core can tell whose it is (p5-design.md §3.8, n7). Undefined for anything else. A connection's
  * name is the rest of the resource after its workspace (it may hold `/`); no part is empty.
  */
+// plugin-ids: a destination's resource kind (core's owner destinations), not the plugin `inbox`
 export function parseResource(resource: string): { kind: "inbox"; house: string; name: string } | { kind: "connector"; connector: string; house: string; connection: string } | undefined {
   if (resource.length > 600 || /[\p{Cc}\p{Cf}]/u.test(resource)) return undefined;
   const inbox = /^inbox:([^/]+)\/(.+)$/.exec(resource);
+  // plugin-ids: a destination's resource kind (core's owner destinations), not the plugin `inbox`
   if (inbox) return { kind: "inbox", house: inbox[1]!, name: inbox[2]! };
   const connector = /^connector:([^/]+)\/([^/]+)\/(.+)$/.exec(resource);
   if (connector) return { kind: "connector", connector: connector[1]!, house: connector[2]!, connection: connector[3]! };

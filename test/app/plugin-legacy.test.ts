@@ -21,8 +21,12 @@ const sources = (dir: string): string[] => readdirSync(dir).flatMap((name) => {
   return statSync(path).isDirectory() ? sources(path) : /\.tsx?$/.test(name) ? [path] : [];
 });
 
-/** Where a granted name may be written: the plugins themselves and their registry. */
-const EXEMPT = [join("src", "plugins") + sep, join("src", "app", "plugins.ts")];
+/**
+ * Where a granted name may be written: the plugins themselves and their registry; and the one module of core's that
+ * still reaches the inboxes' journal, each statement for a reason it says (a deleted bot's audience rows, which an older
+ * Household reads by name; the upgrade's one-time state migrations from before the plugin), P5.6.
+ */
+const EXEMPT = [join("src", "plugins") + sep, join("src", "app", "plugins.ts"), join("src", "infra", "inbox-journal-rows.ts")];
 const SCHEMA = join("src", "infra", "sqlite-schema.ts");
 
 /**

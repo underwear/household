@@ -145,7 +145,7 @@ export async function householdFixture(options: { database?: string; blobs?: str
     return {
       paths, config, agents, pets: services.pets, revocations: services.revocations, events,
       messages: store, records: store, sessions: store,
-      householdClock: true, turns: { store: store.turns, targets: store.turnTargets, commits: store.commits }, inboxEvents: store.inboxEvents, whatsapp: store.whatsapp,
+      householdClock: true, turns: { store: store.turns, targets: store.turnTargets, commits: store.commits }, whatsapp: store.whatsapp,
       history: { search: async () => ({ records: [], more: false }) },
       openChannels: (houses: House[]) => {
         if (!real) return new Map(houses.map((house) => [house.name, new Map(house.channels.map((channel) => fake(house, channel)))]));

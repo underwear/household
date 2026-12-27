@@ -120,7 +120,7 @@ export async function upgradeInboxes(context: StateContext): Promise<void> {
  * database first (its state, history, the refs of its posts and queued deliveries: `SqliteStore.renameInbox`), then
  * the config. Planned once, from the config as it was, and the plan kept before anything moves: a crash between the
  * steps runs the same plan again on the next start, each step finding done what was done, and nothing is left under
- * either name alone. The old id stays an alias bots may still use (`HouseInboxes.currentName`).
+ * either name alone. The old id stays an alias bots may still use (the inboxes plugin's tools read it).
  */
 export async function renameUrlInboxes({ records, config, key }: StateContext): Promise<void> {
   // What each inbox watches by a keyed fingerprint (this install's key), never itself: what the config step checks.

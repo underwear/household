@@ -71,6 +71,7 @@ function authorOf(record: ChatRecord, ctx: ChatViewContext): ChatAuthor {
         case "notice": return { kind: "household", as: "notice" };
         case "card": return { kind: "household", as: "card" };
         case "peer": return { kind: "quoted", source: "peer", name: "Bots" };
+        // plugin-ids: a chat record's look (an inbox's post), Household's, not the plugin `inbox`
         case "inbox": {
           const title = record.facts?.shown?.inboxTitle;
           return { kind: "quoted", source: "inbox", name: typeof title === "string" ? title : "Inbox" };

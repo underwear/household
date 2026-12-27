@@ -1,5 +1,5 @@
 import { BotPreviews } from "./bot-previews";
-import { houseFeatures, previewSwitch } from "../../src/core/house-features";
+import { inboxesSwitch, previewSwitch } from "../../src/core/house-features";
 import { closeWorkerDialog } from "./bot-sideworkers";
 import { BotUsage } from "./bot-monitoring";
 import { SkillsPage } from "./skills";
@@ -67,7 +67,7 @@ export function BotDetailPage({ house, pet, tab = "overview", agents, keys, capa
   // "1 running · 1 busy": each state its workers are in, by how many.
   const workerStates = Object.entries(Object.groupBy(workers, (each) => petState(each.state).label)).map(([state, list]) => `${list!.length} ${state.toLowerCase()}`).join(" · ");
   const crons = useBotCrons(house.name, pet.name, !worker);
-  const inboxesOn = houseFeatures(house).inboxes;
+  const inboxesOn = inboxesSwitch(house);
   const inboxes = useWorkspaceInboxes(house.name, !worker && inboxesOn);
   const channels = house.channels.filter((channel) => channel.pets.includes(worker?.parent ?? pet.name));
   const defaults = channels.filter((channel) => channel.default === pet.name || channel.pets.length === 1).length;

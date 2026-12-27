@@ -50,9 +50,7 @@ import { PetInstructions } from "../infra/pet-instructions";
 import { PetInboxFiles } from "../infra/pet-inbox";
 import { AttachmentFetcher, sweepInboxes } from "./attachments";
 import { householdTimezone } from "../core/timezone";
-import { inboxTools } from "./inbox-tools";
 import { diskStatusTool } from "./storage-tools";
-import type { InboxEventStore } from "../infra/inbox-event-store";
 import { Turns, type TurnReadiness } from "./turns";
 import type { ScheduledTurns } from "../infra/scheduled-turns";
 import type { TurnTargetStore } from "../infra/turn-targets";
@@ -208,7 +206,6 @@ export interface DaemonDeps {
    * None: no plugin starts scheduled turns (one with `bot-turns` fails as it is turned on).
    */
   turns?: { store: ScheduledTurns; targets: TurnTargetStore; commits?: Pick<AfterCommit, "reportFailures"> };
-  inboxEvents?: InboxEventStore;
   /** What checks the inboxes' sources (`pollInbox` unless given). */
   inboxPoller?: Poller;
   /**
@@ -1260,13 +1257,14 @@ export async function startDaemon(deps: DaemonDeps) {
     // An adoption keeps a class only while the config as it is now holds that destination (under its lock, as saves).
     current: (work) => config.withCurrent((household) => work(household.houses)),
   });
-  const houseInboxes = new HouseInboxes(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at, generation) => chat.deliverInbox(h, i, p, e, at, generation) }, deps.inboxPoller, undefined, deps.inboxEvents, credentialKey, {
+  const houseInboxes = new HouseInboxes(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at, generation) => chat.deliverInbox(h, i, p, e, at, generation) }, deps.inboxPoller, credentialKey, {
     of: (house, pet) => records.incarnations.current(house, pet)?.id,
     // Live, and no deletion of it in force: a bot being deleted takes nothing more in (its retirement waits for its VM).
     live: active.incarnation,
   }, (source, inbox, signal, waiting) => {
     // A source that reads a messenger's bot holds the bot's one lock for the inbox's whole run (`BotReservations`).
     const bot = inboxBotKey(source);
+    // plugin-ids: a kind of reader of a messenger bot (core's inbox checks), not the plugin `inbox`
     return bot === undefined ? null : reservations.hold(bot, { kind: "inbox", words: () => `workspace ${inbox.house}'s inbox ${inbox.name}` }, signal, waiting);
   }, {
     // Core's own kinds reach their owner destinations screened and pinned (p5-design.md §3.6, PB2).
@@ -1275,6 +1273,8 @@ export async function startDaemon(deps: DaemonDeps) {
     plugins: () => plugins.inboxProviders(),
     // A cleanup re-reads the config as written now, under its lock, before it deletes anything of an inbox.
     current: (work) => config.withCurrent((household) => work(household.houses)),
+    // The inboxes' consumer (plugin Inboxes): whether anything is checked, and what the owner's "Check now" runs.
+    consumer: () => plugins.inboxConsumerNow(),
     // A generation ended: its events (and those queued before generations were kept) leave the bots' mailboxes now.
     withdrawn: (house, name, ended) => {
       const count = delivery.withdrawAll(house, (message) => {
@@ -1473,7 +1473,19 @@ export async function startDaemon(deps: DaemonDeps) {
     // A plugin turned off or failed: its skills leave the folder VMs mount (disable step 5).
     skillsGone: (plugin) => guestSkills.removeOf(plugin),
     // A plugin that owns a message origin turned off or failed: its messages are held in the mailboxes, kept (p5-design.md §3.4).
-    holds: { hold: (origin) => delivery.holdOrigin(origin), release: (origin) => delivery.releaseOrigin(origin) },
+    holds: {
+      hold: (origin) => {
+        delivery.holdOrigin(origin);
+        // The inboxes' consumer off or failed: the locks it read bots under go, once its state is set (P5.6).
+        if (origin === "inbox") queueMicrotask(() => houseInboxes.consumerChanged());
+      },
+      release: (origin) => {
+        // Inboxes unavailable (their records not upgraded): their events stay held whoever is on (P5.5), never guessed at.
+        if (origin === "inbox" && inboxesProblem !== undefined) return;
+        delivery.releaseOrigin(origin);
+        if (origin === "inbox") queueMicrotask(() => houseInboxes.consumerChanged());
+      },
+    },
     // Bots' scheduled turns for a plugin with the registry grant `bot-turns` (p5-design.md §3.4), and the household's
     // timezone (as applied, or as the start read it before the first reload applies it).
     ...(turns ? { turns } : {}),
@@ -1493,7 +1505,7 @@ export async function startDaemon(deps: DaemonDeps) {
     reservations,
     // Core's inbox seams (p5-design.md §3.7): the consumer side for `ctx.inbox` (registry grant inbox-delivery), and the
     // owner destinations of a provider's kinds for its `ctx.net.fetchOwned` (grant owner-outbound).
-    inboxes: houseInboxes.seam,
+    inboxes: houseInboxes.consumer,
     ...(deps.plugins?.storage ? { storage: deps.plugins.storage } : {}),
     // A plugin's deleted bots' data, drained through its hook as it is turned on and at each reload while it is on:
     // into the archive each row names (a new one of the name when that was moved or deleted since its deletion ended).
@@ -3474,7 +3486,6 @@ export async function startDaemon(deps: DaemonDeps) {
         { id: "chat", tools: () => chatTools(chat, histories) },
         { id: "connector-writes", tools: () => connectorWriteTools(connectorWrites, caller => allConnectors().flatMap(connector => connector.accounts(caller).map(c => ({ provider: connector.provider, id: c.id })))) },
         ...connectorToolProviders(connectors),
-        { id: "inboxes", feature: "inboxes", tools: () => inboxTools(deps.inboxEvents, houseInboxes) },
         { id: "scout-secrets", feature: "scouts", tools: () => [scoutSecretRequests.tool()] },
         { id: "capabilities", tools: () => capabilityTools(capabilities, (house, secret) => appliedHousehold?.houses.find(item => item.name === house)?.secrets?.find(item => item.name === secret)?.env, drafting) },
         { id: "scout-drafts", tools: () => scoutDraftTools(scoutDrafts, drafting) },
@@ -3655,7 +3666,6 @@ export async function startDaemon(deps: DaemonDeps) {
   scouts.start();
   monitoring?.start();
   harnessWatch.start();
-  houseInboxes.start();
   lifecycles?.start();
   const stopSweeping = sweepInboxes(inboxes, events);
   // A sign-in's last days are said in its bots' chats, once a day (one bot per workspace says it), for a source that
@@ -3918,7 +3928,6 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       messages: store,
       householdClock: true,
       turns: { store: store.turns, targets: store.turnTargets, commits: store.commits },
-      inboxEvents: store.inboxEvents,
       whatsapp: store.whatsapp,
       records: store,
       history,

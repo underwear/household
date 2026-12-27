@@ -110,9 +110,10 @@ export interface InboxView {
   credentials: Record<string, CredentialView>;
   /**
    * `waiting`: it waits for its messenger bot, still read by another reader of this Household (said once that has taken
-   * a while). `paused`: its workspace is paused, and why: it is not checked until that is fixed.
+   * a while). `paused`: its workspace is paused, and why: it is not checked until that is fixed. `off`: the Inboxes
+   * plugin is off or not working, in the owner's words: nothing is checked; its settings and events are kept.
    */
-  status: Omit<InboxState, "cursor" | "seen" | "pending" | "fingerprint" | "notifications"> & { pendingCount: number; running: boolean; waiting?: string; paused?: string };
+  status: Omit<InboxState, "cursor" | "seen" | "pending" | "fingerprint" | "notifications"> & { pendingCount: number; running: boolean; waiting?: string; paused?: string; off?: string };
 }
 
 /**

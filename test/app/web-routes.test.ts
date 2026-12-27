@@ -1,4 +1,5 @@
 import { metricGap } from "../../src/core/metrics";
+import { inboxesFor } from "../plugins/inbox-kit";
 import { claudeAgents, withClaudeCode } from "../plugins/claude-code-kit";
 import type { FieldCheck } from "../../src/core/channels";
 import { HomeAccess } from "../../src/app/homes";
@@ -6,7 +7,6 @@ import { guardedHomes, HomeLocks } from "../../src/app/home-locks";
 import { diskStatusTool } from "../../src/app/storage-tools";
 import { Deletions, outcomeOf, type KeptVm } from "../../src/app/deletions";
 import { oauthCookie } from "../../src/core/connect-flows";
-import { HouseInboxes } from "../../src/app/house-inboxes";
 import { Sideworkers } from "../../src/app/sideworkers";
 import { PetInstructions } from "../../src/infra/pet-instructions";
 import { pluginOwnerApi } from "../../src/app/plugin-routes";
@@ -119,7 +119,7 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
   const store = new ConfigStore(configFile, withHttpKinds, reservedEnvOf(claudeAgents()), configCheck(claudeAgents(), HOST, withHttpPlatforms));
   const inboxPosts: string[] = [];
   const inboxPets: string[] = [];
-  const houseInboxes = new HouseInboxes(new SqliteStore(":memory:"), { post: async (_h, _i, event) => { inboxPosts.push(event.title); }, pet: (_h, _i, pet) => { inboxPets.push(pet); } });
+  const houseInboxes = inboxesFor(new SqliteStore(":memory:"), { post: async (_h, _i, event) => { inboxPosts.push(event.title); }, pet: (_h, _i, pet) => { inboxPets.push(pet); } });
   /**
    * A connector kind's routes as core's frame answers them (a plugin's, Google's), reduced to what the web layer decides:
    * which requests reach them. Its sign-in sets the callback's own cookie; its callback refuses a state it never made.
@@ -1366,9 +1366,9 @@ test("the features list comes from the registry: Household's own in the owner's 
   expect((await env.call("GET", "/api/features")).status).toBe(401);
   await env.signIn();
   const listed = await (await env.call("GET", "/api/features")).json() as { name: string; plugin?: string }[];
-  // Then the switch Household keeps reading though a plugin brings it (`preview`), its plugin not on here.
-  expect(listed.map((feature) => feature.name)).toEqual(["sideworkers", "scouts", "inboxes", "notes", "preview"]);
-  expect(listed.at(-2)).toEqual(contributed[0]!);
+  // Then the switches Household keeps reading though a plugin brings each (`preview`, `inboxes`), their plugins not on here.
+  expect(listed.map((feature) => feature.name)).toEqual(["sideworkers", "scouts", "notes", "preview", "inboxes"]);
+  expect(listed.at(-3)).toEqual(contributed[0]!);
   const house = async () => ((await (await env.call("GET", "/api/houses")).json()) as HouseView[]).find((each) => each.name === "work")!;
   expect((await house()).features).toMatchObject({ notes: true, sideworkers: true });
   const preview = { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" };
@@ -2496,7 +2496,7 @@ async function inboxRig() {
   let config!: ConfigStore;
   const current = <T,>(work: (houses: readonly House[]) => T) => config.withCurrent((household) => work(household.houses));
   const inboxDestinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } }, current });
-  const inboxes = new HouseInboxes(kv, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), Date.now, undefined, new Uint8Array(), undefined, undefined, { destinations: inboxDestinations, current });
+  const inboxes = inboxesFor(kv, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), Date.now, undefined, new Uint8Array(), undefined, undefined, { destinations: inboxDestinations, current });
   let queue: Promise<void> = Promise.resolve();
   const reload = (gate: Promise<void> = Promise.resolve()) => (queue = queue.then(async () => {
     const read = inboxes.readPoint();

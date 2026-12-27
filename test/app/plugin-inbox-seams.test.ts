@@ -9,7 +9,9 @@ import { PluginHost, PortBook, type LegacyGrant } from "../../src/app/plugin-hos
 import { loadLocalPlugin } from "../../src/app/plugin-loader";
 import type { BundledPlugin } from "../../src/app/plugins";
 import { InboxDestinations } from "../../src/app/inbox-destinations";
-import { coreProviders, InboxSeam } from "../../src/app/inbox-seam";
+import { HouseInboxes } from "../../src/app/house-inboxes";
+import { SqliteStore } from "../../src/infra/sqlite-store";
+import { coreProviders, InboxSeam, type InboxConsumerSide } from "../../src/app/inbox-seam";
 import { householdPorts, OwnerDestinations } from "../../src/app/owner-destinations";
 import type { DialRequest, OutboundDialer, PinnedTarget } from "../../src/infra/outbound";
 import type { PluginRecord, PluginRecords } from "../../src/infra/plugin-store";
@@ -24,6 +26,23 @@ import { fakeClock, tempDir } from "../helpers";
  */
 
 const VERSION = "0.21.3";
+/** What a post or a delivery names here: the incarnation of a check (core's admission of checks is tried in house-inboxes.test.ts). */
+const G = { generation: 1 };
+
+/**
+ * The seam as `ctx.inbox` stands on it, without core's admission of checks (`HouseInboxes`, tried with the plugin's loop in
+ * the inbox suites): what this file asks is the host's part, the grant and the plugin's end, and the seam's masking.
+ */
+function seamSide(seam: InboxSeam): InboxConsumerSide {
+  return {
+    houses: () => ["work"], list: (house) => seam.list(house), audience: (house, name) => seam.audience(house, name),
+    poll: (house, name, cursor, signal) => seam.poll(house, name, cursor, signal), lease: (house, name, signal, waiting) => seam.lease(house, name, signal, waiting),
+    check: (_house, _name, work) => work({ generation: 1, legacyIds: false, fingerprint: "f", signal: new AbortController().signal }), save: () => true,
+    post: (house, name, item, options) => seam.postItem(house, name, item, options.delivery),
+    deliver: (house, name, pet, item, receivedAt, options) => seam.deliverItem(house, name, pet, item, receivedAt, options.delivery, options.generation),
+    ownedTargets: (kinds) => seam.ownedTargets(kinds), ended: () => {},
+  };
+}
 const manifest = (id: string, household: Record<string, unknown> = {}) => ({
   name: `household-plugin-${id}`, version: "1.0.0", type: "module", private: true, engines: { household: ">=0.21.0 <0.22.0" },
   household: { id, label: id.charAt(0).toUpperCase() + id.slice(1), description: `The ${id} fixture.`, entry: { daemon: "./daemon.ts" }, grants: ["bot-tools"], ...household },
@@ -103,7 +122,7 @@ function setup(options: { poll?: InboxSourceContribution["poll"]; table?: Record
     ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
     timeouts: { describe: 500, activate: 500, deactivate: 500, inFlight: 200 },
     outbound: { dialer },
-    inboxes: seam,
+    inboxes: seamSide(seam),
   });
   late.host = host;
   return { host, seam, seen, owner, destinations, dialed, posted, delivered };
@@ -121,7 +140,7 @@ describe("N3, T27: the consumer's members only with the registry grant inbox-del
     await start(s.host);
     expect(s.host.list().map((each) => [each.id, each.state])).toEqual([["feeds", "active"], ["notesrc", "active"]]);
     expect(s.seen.consumer!.inbox).toBeDefined();
-    expect(Object.keys(s.seen.consumer!.inbox!).sort()).toEqual(["audience", "deliver", "lease", "list", "poll", "post"]);
+    expect(Object.keys(s.seen.consumer!.inbox!).sort()).toEqual(["audience", "check", "deliver", "houses", "lease", "list", "poll", "post", "save"]);
     expect(s.seen.provider!.inbox).toBeUndefined();
     expect(Object.keys(s.seen.provider!.net!)).toEqual(["fetchOwned"]);
     // The consumer has no owner-outbound: no fetchOwned, no net at all.
@@ -159,12 +178,12 @@ describe("N3, T27: the consumer's members only with the registry grant inbox-del
     const s = setup();
     await start(s.host);
     const inbox = s.seen.consumer!.inbox!;
-    await inbox.post("work", "notes", { id: "1", title: "t", text: "quoting notes-token-1234" });
-    inbox.deliver("work", "notes", "sibling", { id: "1", title: "t", text: "quoting notes-token-1234" });
+    await inbox.post("work", "notes", { id: "1", title: "t", text: "quoting notes-token-1234" }, G);
+    inbox.deliver("work", "notes", "sibling", { id: "1", title: "t", text: "quoting notes-token-1234" }, undefined, G);
     expect(JSON.stringify([s.posted, s.delivered])).not.toContain("notes-token-1234");
-    expect(() => inbox.deliver("work", "notes", "chair", { id: "1", title: "t", text: "x" })).toThrow("not an audience");
-    expect(() => inbox.deliver("other", "notes", "sibling", { id: "1", title: "t", text: "x" })).toThrow("Inbox not found");
-    expect(() => inbox.deliver("work", "notes", "sibling", { id: "1", title: "t", text: "x", trust: "owner" } as unknown as InboxItem)).toThrow("nothing else");
+    expect(() => inbox.deliver("work", "notes", "chair", { id: "1", title: "t", text: "x" }, undefined, G)).toThrow("not an audience");
+    expect(() => inbox.deliver("other", "notes", "sibling", { id: "1", title: "t", text: "x" }, undefined, G)).toThrow("Inbox not found");
+    expect(() => inbox.deliver("work", "notes", "sibling", { id: "1", title: "t", text: "x", trust: "owner" } as unknown as InboxItem, undefined, G)).toThrow("nothing else");
     expect(s.delivered.map(({ pet }) => pet)).toEqual(["sibling"]);
   });
 });
@@ -237,8 +256,8 @@ describe("refused from the plugin's end on (M4, §9 Draining)", () => {
     await disabling;
     // Whether the poll came back (its provider still on) or was cut at the consumer's finish, nothing of it is delivered.
     const item = result instanceof Error ? { id: "p", title: "late", text: "x" } : result.items[0]!;
-    expect(() => inbox.deliver("work", "notes", "sibling", item)).toThrow("turned off");
-    await expect(inbox.post("work", "notes", item)).rejects.toThrow("turned off");
+    expect(() => inbox.deliver("work", "notes", "sibling", item, undefined, G)).toThrow("turned off");
+    await expect(inbox.post("work", "notes", item, G)).rejects.toThrow("turned off");
     // A new poll after the end parks, then refuses.
     await expect(inbox.poll("work", "notes", undefined, AbortSignal.timeout(5000))).rejects.toThrow("turned off");
     expect(() => inbox.lease("work", "notes", AbortSignal.timeout(100), () => {})).toThrow("turned off");
@@ -317,8 +336,8 @@ describe("review minors", () => {
     await start(s.host);
     const inbox = s.seen.consumer!.inbox!;
     for (const id of ["e1:chair", "a b", "", "x".repeat(300)]) {
-      await expect(inbox.post("work", "notes", { id, title: "t", text: "x" })).rejects.toThrow("an inbox event's id is one word");
-      expect(() => inbox.deliver("work", "notes", "sibling", { id, title: "t", text: "x" })).toThrow("an inbox event's id is one word");
+      await expect(inbox.post("work", "notes", { id, title: "t", text: "x" }, G)).rejects.toThrow("an inbox event's id is one word");
+      expect(() => inbox.deliver("work", "notes", "sibling", { id, title: "t", text: "x" }, undefined, G)).toThrow("an inbox event's id is one word");
     }
     expect([s.posted, s.delivered]).toEqual([[], []]);
   });
@@ -326,8 +345,12 @@ describe("review minors", () => {
   test("a refused address reaches the consumer in words that name no address", async () => {
     const s = setup({ table: {} });
     await start(s.host);
-    // imap.example.com does not resolve: waiting for its address, the owner's words name it; the consumer's don't.
-    const error = await s.seen.consumer!.inbox!.poll("work", "mail", undefined, AbortSignal.timeout(2000)).then(() => undefined, (failure: Error) => failure);
+    // imap.example.com does not resolve: waiting for its address, the owner's words name it; the consumer's don't. What
+    // `ctx.inbox` stands on is core's owner side (`HouseInboxes`): its poll within a check says it so.
+    const store = new SqliteStore(":memory:");
+    const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), new Uint8Array([9]), undefined, undefined, { destinations: s.destinations, consumer: () => ({ state: "on" }) });
+    service.setHouses([HOUSE]);
+    const error = await service.consumer.check("work", "mail", () => service.consumer.poll("work", "mail", undefined, AbortSignal.timeout(2000))).then(() => undefined, (failure: Error) => failure);
     expect(error?.message).toBe("Its address can't be reached as it was saved; the owner sees why in the workspace's Inboxes.");
     expect(error?.message).not.toContain("imap.example.com");
   });

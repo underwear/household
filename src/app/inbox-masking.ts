@@ -69,7 +69,7 @@ export function suppressItem<T extends Record<string, unknown>>(item: T): T {
   return { ...kept, ...(typeof item.title === "string" ? { title: HIDDEN } : {}), ...(typeof item.text === "string" ? { text: HIDDEN } : {}) } as T;
 }
 
-/** An archived event (`inbox_events`) suppressed: the inbox's title as it is now, the event's title and text `HIDDEN`, no metadata, no link. */
+/** An archived event (a row of the inbox events' journal) suppressed: the inbox's title as it is now, the event's title and text `HIDDEN`, no metadata, no link. */
 export function suppressEventRow<T extends { inbox_title: string; title: string; text: string; metadata: string; url: string | null }>(row: T, inboxTitle: string): T {
   return { ...row, inbox_title: inboxTitle, title: HIDDEN, text: HIDDEN, metadata: "{}", url: null };
 }

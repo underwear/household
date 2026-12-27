@@ -41,6 +41,8 @@ export function everyWords(seconds: number): string {
 export function inboxState({ inbox, status }: InboxView): { tone: string; label: string } {
   // Its workspace is paused (the banner above says why): not checked until that is fixed.
   if (status.paused !== undefined) return { tone: "off", label: "Workspace paused" };
+  // The Inboxes plugin is off or not working: nothing is checked; settings and events are kept.
+  if (status.off !== undefined) return { tone: "off", label: "Not checked" };
   if (!inbox.enabled) return { tone: "off", label: "Paused" };
   if (status.running) return { tone: "busy", label: "Checking…" };
   // Its messenger bot is still read by another part of Household: it reads the moment that stops.
@@ -161,7 +163,7 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
                 key={inbox.name}
                 actions={
                   <>
-                    {inbox.enabled && status.paused === undefined && <button
+                    {inbox.enabled && status.paused === undefined && status.off === undefined && <button
                       className="text-btn plain"
                       disabled={working || status.running}
                       onClick={() =>
@@ -233,6 +235,11 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
                     {status.paused !== undefined && (
                       <span className="inbox-problem">
                         <span className="faint">Not checked while the workspace is paused: {status.paused}. It goes on once that is fixed.</span>
+                      </span>
+                    )}
+                    {status.off !== undefined && (
+                      <span className="inbox-problem">
+                        <span className="faint">{status.off.charAt(0).toUpperCase() + status.off.slice(1)}. Turn it on in Settings → Plugins.</span>
                       </span>
                     )}
                     {status.waiting && inbox.enabled && (

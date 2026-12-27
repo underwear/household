@@ -1,6 +1,7 @@
 // Deleting a bot deletes its data (B6): once its VM is confirmed gone, its memory, scheduled tasks, queue and last
 // place go, and its home is archived (with its memory as memory.md) or deleted, as the owner chose; each step is
 // recorded, so a crash anywhere resumes, and a bot added again under the name inherits nothing.
+import { journalOf } from "../plugins/inbox-kit";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -441,7 +442,7 @@ test("every store and service that keeps something of a bot by its name is regis
     // it was an audience of, its sideworker's private home, its token.
     await f.channel!.say(text("hello, sibling"));
     const inbox = houseInboxSchema.parse({ name: "alerts", title: "Alerts", channel: FIXTURE_CHANNEL, pets: [FIXTURE.bot], source: { kind: "http", url: "https://example.com" } });
-    f.read((store) => store.inboxEvents.record(FIXTURE.house, inbox, { id: "a", title: "CPU spike", text: "high" }));
+    f.read((store) => journalOf(store).recordInbox(FIXTURE.house, inbox, { id: "a", title: "CPU spike", text: "high" }));
     mkdirSync(join(homeOf(f, FIXTURE.worker), "work"), { recursive: true });
     writeFileSync(join(homeOf(f, FIXTURE.worker), "work", "notes.md"), "the worker's notes");
     // A capability it drafted, through its own tool.

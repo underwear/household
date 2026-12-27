@@ -317,29 +317,74 @@ export interface InboxEnvelope {
   delivery: "announce" | "silent";
   initial: "new" | "latest";
   kind: string;
-  fingerprint: string;
+  /**
+   * Core's fingerprint of its source: what its kept state is keyed by (a change resets it). Null while no one describes
+   * its kind (its provider off and Household keeping no description of it): what is kept of it is then left as it is.
+   */
+  fingerprint: string | null;
   available: boolean;
+  /**
+   * The incarnation of the inbox its running entry is bound to (p5-design.md §3.7, P5.5 generations), while that is live:
+   * every check, save, post and delivery of it is for that one. None: it is not checked now (removed or made again and
+   * not applied yet, or inboxes unavailable).
+   */
+  generation?: number;
+}
+
+/**
+ * One check of an inbox, admitted by core (`ctx.inbox.check`): the incarnation everything of it is for (`save`, `post`,
+ * `deliver` name it), whether that incarnation keeps the event ids its inbox had before incarnations were kept (an inbox
+ * the upgrade gave one: its ids are made without it, so nothing is posted again), core's fingerprint of its source now,
+ * and a signal core aborts when the check is to stop (the owner editing or removing it, its source changed, Household
+ * stopping, the plugin's run ending).
+ */
+export interface InboxCheck {
+  readonly generation: number;
+  readonly legacyIds: boolean;
+  readonly fingerprint: string;
+  readonly signal: AbortSignal;
+}
+
+/** What a post or a delivery is of: the incarnation its event came from (its check's), and the mode it was received under. */
+export interface InboxDeliveryOptions {
+  generation: number;
+  /** As the inbox was set when the event came in (an edit since does not change it); none: as it is set now. */
+  delivery?: "announce" | "silent";
 }
 
 /**
  * `ctx.inbox` (registry grant `inbox-delivery`): the inboxes' one consumer. It reads envelopes, polls an inbox by its
  * name (core calls the kind's provider with the source and masks what comes back), and hands events to core, which
- * checks the workspace, the switch and the audience, masks again, and sets the sender (`trust: "guest"`), `relayed` and
- * the frame itself. Every member refuses once the plugin's run ends (disable step 1).
+ * checks the workspace, the switch, the incarnation and the audience, masks again, and sets the sender
+ * (`trust: "guest"`), `relayed` and the frame itself. Every member refuses once the plugin's run ends (disable step 1).
  */
 export interface PluginInboxes {
+  /** The running workspaces whose inboxes are on (their `inboxes` switch, as core reads it). */
+  houses(): string[];
   list(house: string): InboxEnvelope[];
   /** The subscribers admitted now: subscribed in the owner's config at the incarnation they had when it was applied. */
   audience(house: string, inbox: string): string[];
   /**
-   * Its items masked. An inbox whose address Household refuses (unavailable, moved, waiting for it) rejects with words
-   * that name no address, fit for bots; the owner reads why on the inbox's page.
+   * Its items masked. A failure rejects with words fit for the owner and the bots alike (masked; an address Household
+   * refuses is said without the address: the owner reads why on the inbox's page).
    */
   poll(house: string, inbox: string, cursor: string | undefined, signal: AbortSignal): Promise<PollResult>;
   lease(house: string, inbox: string, signal: AbortSignal, waiting: (holder: string) => void): Promise<(() => void) | undefined> | null;
+  /**
+   * Runs `work` as one check of the inbox, once core admits it (refused in words otherwise: removed, paused, its
+   * workspace's inboxes off, its source unavailable, being edited, already being checked, four others under way, its
+   * messenger bot read by someone else, Household stopping). The owner's edit of the inbox waits for it to finish.
+   */
+  check<T>(house: string, inbox: string, work: (check: InboxCheck) => Promise<T>): Promise<T>;
+  /**
+   * Saves the inbox's polling state (JSON text, kept under `house.inboxes.v1.<house>/<inbox>`) for incarnation
+   * `generation`, in one conditional statement: only while that incarnation is live, its kind described, its `fingerprint`
+   * core's of the source now, and no edit of the inbox under way outside a check. False: nothing was written.
+   */
+  save(house: string, inbox: string, generation: number, state: string): boolean;
   /** `item.id`: one word of letters, digits and `. _ ~ -`, no colon (it goes into core's refs). */
-  post(house: string, inbox: string, item: InboxItem): Promise<void>;
-  deliver(house: string, inbox: string, bot: string, item: InboxItem, receivedAt?: string): void;
+  post(house: string, inbox: string, item: InboxItem, options: InboxDeliveryOptions): Promise<void>;
+  deliver(house: string, inbox: string, bot: string, item: InboxItem, receivedAt: string | undefined, options: InboxDeliveryOptions): void;
 }
 
 // ---- harnesses (p6-design.md §2) ----------------------------------------------------------------------------------
@@ -1289,6 +1334,11 @@ export interface Contributions {
   credentialSources?: CredentialSourceContribution[];
   /** Its inbox source kinds (grant `inbox-source`), one per kind it describes (`InboxSourceContribution`). */
   inboxSources?: InboxSourceContribution[];
+  /**
+   * Registry grant `inbox-delivery`: what the owner's "Check now" of an inbox runs (`POST …/inboxes/:name/poll`, core's
+   * path and answer): one check of it now, through `ctx.inbox.check`, settled once it is done; a refusal in words.
+   */
+  inboxes?: { checkNow(house: string, inbox: string): Promise<void> };
   /**
    * Registry grant `bot-turns` (p5-design.md §3.4, N2): `afterDrain` runs once each time it is turned on, after core
    * cleared the deleted bots' data it kept (its `botData`) and before anything of it is registered, under the activation's

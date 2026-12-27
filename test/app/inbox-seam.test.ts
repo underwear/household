@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { inboxesFor } from "../plugins/inbox-kit";
 import { z } from "zod";
 import { HouseInboxes } from "../../src/app/house-inboxes";
 import { InboxDestinations } from "../../src/app/inbox-destinations";
@@ -154,7 +155,7 @@ test("HouseInboxes reads through the seam: a destination refused stops the poll 
   let polled = 0;
   const notices: InboxItem[] = [];
   const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], initial: "latest", source: { kind: "rss", url: "https://rebound.example.com/rss" } });
-  const service = new HouseInboxes(store, { post: async (_h, _i, item) => { notices.push(item); }, pet: () => {} }, Object.assign(async (...args: Parameters<typeof pollInbox>) => { polled++; return pollInbox(...args); }), () => Date.now(), undefined, KEY, undefined, undefined, { destinations });
+  const service = inboxesFor(store, { post: async (_h, _i, item) => { notices.push(item); }, pet: () => {} }, Object.assign(async (...args: Parameters<typeof pollInbox>) => { polled++; return pollInbox(...args); }), () => Date.now(), undefined, KEY, undefined, undefined, { destinations });
   service.setHouses([work([feed])]);
   for (let n = 0; n < 3; n++) {
     const view = await service.run("work", "feed");
@@ -177,13 +178,13 @@ test("a connection that fails is the source's own failure, said without the addr
   const destinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer });
   const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], source: { kind: "rss", url: "https://feeds.example.com/rss" } });
   await destinations.save("work", feed);
-  const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, pollInbox, () => Date.now(), undefined, KEY, undefined, undefined, { destinations });
+  const service = inboxesFor(store, { post: async () => {}, pet: () => {} }, pollInbox, () => Date.now(), undefined, KEY, undefined, undefined, { destinations });
   service.setHouses([work([feed])]);
   const failed = await service.run("work", "feed");
   expect(failed.status.error).toBe("Poll failed. Check connection, credentials and source format.");
   // The name, saved public, now answers this computer: refused at its request, with the owner's words.
   const rebound = new OwnerDestinations({ kv: store, resolve: async () => ["127.0.0.1"], own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
-  const again = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, pollInbox, () => Date.now() + 10 ** 9, undefined, KEY, undefined, undefined, { destinations: new InboxDestinations({ owner: rebound, kind: coreInboxKind, dialer }) });
+  const again = inboxesFor(store, { post: async () => {}, pet: () => {} }, pollInbox, () => Date.now() + 10 ** 9, undefined, KEY, undefined, undefined, { destinations: new InboxDestinations({ owner: rebound, kind: coreInboxKind, dialer }) });
   again.setHouses([work([feed])]);
   const view = await again.run("work", "feed");
   expect(view.status.error).toBe("feeds.example.com now resolves to an address outside the internet: save the inbox again to check it");
@@ -201,7 +202,7 @@ test("an inbox whose kind's provider is off is never checked, and what it kept s
   };
   const providers = new Map<string, SourceProvider>([["notes", provider]]);
   let now = 1_000_000;
-  const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), () => now, undefined, KEY, undefined, undefined, { plugins: () => providers });
+  const service = inboxesFor(store, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), () => now, undefined, KEY, undefined, undefined, { plugins: () => providers });
   service.setHouses([work([notes])]);
   await service.run("work", "notes");
   const kept = store.get("house.inboxes.v1.work/notes");
@@ -234,7 +235,7 @@ test("a name that fails to resolve for one check of a classified health check is
   await destinations.save("work", monitor);
   const posted: string[] = [];
   let now = 1_000_000;
-  const service = new HouseInboxes(store, { post: async (_h, _i, item) => { posted.push(item.title); }, pet: () => {} }, pollInbox, () => now, undefined, KEY, undefined, undefined, { destinations });
+  const service = inboxesFor(store, { post: async (_h, _i, item) => { posted.push(item.title); }, pet: () => {} }, pollInbox, () => now, undefined, KEY, undefined, undefined, { destinations });
   service.setHouses([work([monitor])]);
   lookups = 0;
   await service.run("work", "site");
@@ -256,7 +257,7 @@ test("a name that fails to resolve for one check of a classified health check is
   expect(dials).toBe(2);
   // Its name moved onto this computer: a refusal, not a site down: the owner's words, no event for the bots.
   const moved = new OwnerDestinations({ kv: store, resolve: async () => ["127.0.0.1"], own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
-  const watching = new HouseInboxes(store, { post: async (_h, _i, item) => { posted.push(item.title); }, pet: () => {} }, pollInbox, () => now + 60_000, undefined, KEY, undefined, undefined, { destinations: new InboxDestinations({ owner: moved, kind: coreInboxKind, dialer }) });
+  const watching = inboxesFor(store, { post: async (_h, _i, item) => { posted.push(item.title); }, pet: () => {} }, pollInbox, () => now + 60_000, undefined, KEY, undefined, undefined, { destinations: new InboxDestinations({ owner: moved, kind: coreInboxKind, dialer }) });
   watching.setHouses([work([monitor])]);
   expect((await watching.run("work", "site")).status.error).toBe("status.example.com now resolves to an address outside the internet: save the inbox again to check it");
   expect(posted).toHaveLength(2);
@@ -283,7 +284,7 @@ test("a health check's budget covers its first classification; a wait on a mailb
   const destinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer });
   const monitor = houseInboxSchema.parse({ name: "site", title: "Site", channel: "1", pets: ["alice"], source: { kind: "health", url: "https://slow.example.com/health", failures: 1, timeoutMs: 100 } });
   const posted: string[] = [];
-  const service = new HouseInboxes(store, { post: async (_h, _i, item) => { posted.push(item.title); }, pet: () => {} }, pollInbox, () => Date.now(), undefined, KEY, undefined, undefined, { destinations });
+  const service = inboxesFor(store, { post: async (_h, _i, item) => { posted.push(item.title); }, pet: () => {} }, pollInbox, () => Date.now(), undefined, KEY, undefined, undefined, { destinations });
   service.setHouses([work([monitor])]);
   const started = Date.now();
   await service.run("work", "site");
@@ -316,7 +317,7 @@ test("a plugin kind's poll failure is counted with its masks: a rejected poll, a
   };
   const providers = new Map<string, SourceProvider>([["notes", provider]]);
   let now = 1_000_000;
-  const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), () => now, undefined, KEY, undefined, undefined, { plugins: () => providers });
+  const service = inboxesFor(store, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), () => now, undefined, KEY, undefined, undefined, { plugins: () => providers });
   service.setHouses([work([notes])]);
   const failed = await service.run("work", "notes");
   expect(failed.status.failures).toBe(1);
@@ -341,7 +342,7 @@ test("a mailbox's server is screened before its helper runs: a rebinding onto th
   await destinations.save("work", imap);
   let helper = 0;
   let now = 1_000_000;
-  const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => { helper++; return { items: [] }; }, () => now, undefined, KEY, undefined, undefined, { destinations });
+  const service = inboxesFor(store, { post: async () => {}, pet: () => {} }, async () => { helper++; return { items: [] }; }, () => now, undefined, KEY, undefined, undefined, { destinations });
   service.setHouses([work([imap])]);
   await service.run("work", "mail");
   expect(helper).toBe(1);
@@ -367,7 +368,7 @@ test("with pending events, a source change is refused while its kind's provider 
     poll: async () => ({ items: [{ id: "n1", title: "note", text: "x" }] }),
   };
   const providers = new Map<string, SourceProvider>([["notes", provider]]);
-  const service = new HouseInboxes(store, { post: async () => { throw new Error("channel down"); }, pet: () => {} }, async () => ({ items: [] }), () => 1_000_000, undefined, KEY, undefined, undefined, { plugins: () => providers });
+  const service = inboxesFor(store, { post: async () => { throw new Error("channel down"); }, pet: () => {} }, async () => ({ items: [] }), () => 1_000_000, undefined, KEY, undefined, undefined, { plugins: () => providers });
   const latest = { ...notes, initial: "latest" as const };
   service.setHouses([work([latest])]);
   await service.run("work", "notes");
@@ -411,7 +412,7 @@ test("once an inbox's removal is written, its old running config checks nothing 
   const store = new SqliteStore(":memory:");
   let polls = 0;
   const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], source: { kind: "rss", url: "https://feeds.example.com/rss" } });
-  const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => { polls++; throw new InboxPollError("Source returned HTTP 503"); }, () => 1_000_000, undefined, KEY);
+  const service = inboxesFor(store, { post: async () => {}, pet: () => {} }, async () => { polls++; throw new InboxPollError("Source returned HTTP 503"); }, () => 1_000_000, undefined, KEY);
   reloaded(service, [feed]);
   await service.run("work", "feed");
   expect(JSON.parse(store.get("house.inboxes.v1.work/feed")!)).toMatchObject({ failures: 1 });
@@ -438,7 +439,7 @@ test("a check under way when its inbox is retired, or made again, saves nothing 
     let open!: () => void;
     const gate = new Promise<void>((resolve) => { open = resolve; });
     const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], source: { kind: "rss", url: "https://feeds.example.com/rss" } });
-    const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => { await gate; throw new InboxPollError("Source returned HTTP 503"); }, () => 1_000_000, undefined, KEY);
+    const service = inboxesFor(store, { post: async () => {}, pet: () => {} }, async () => { await gate; throw new InboxPollError("Source returned HTTP 503"); }, () => 1_000_000, undefined, KEY);
     reloaded(service, [feed]);
     const running = service.run("work", "feed").catch(() => undefined);
     await Bun.sleep(10);
@@ -455,7 +456,7 @@ test("a check under way when its inbox is retired, or made again, saves nothing 
 test("an inbox made through Household starts clean whatever was kept under its id: a hand deletion no reload applied yet (round 7)", async () => {
   const store = new SqliteStore(":memory:");
   const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], source: { kind: "rss", url: "https://feeds.example.com/rss" } });
-  const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => { throw new InboxPollError("Source returned HTTP 503"); }, () => 1_000_000, undefined, KEY);
+  const service = inboxesFor(store, { post: async () => {}, pet: () => {} }, async () => { throw new InboxPollError("Source returned HTTP 503"); }, () => 1_000_000, undefined, KEY);
   reloaded(service, [feed]);
   await service.run("work", "feed");
   const before = store.inboxGeneration("work", "feed")!;
@@ -476,7 +477,7 @@ test("the first reload after a restart retires what the config no longer has, fr
   const first = new SqliteStore(path);
   const owner = new OwnerDestinations({ kv: first, resolve: async () => ["93.184.215.14"], own: () => [], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
   const destinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: {} as OutboundDialer });
-  const before = new HouseInboxes(first, { post: async () => {}, pet: () => {} }, failing, () => 1_000_000, undefined, KEY, undefined, undefined, { destinations });
+  const before = inboxesFor(first, { post: async () => {}, pet: () => {} }, failing, () => 1_000_000, undefined, KEY, undefined, undefined, { destinations });
   reloaded(before, [feed, other]);
   await before.run("work", "feed");
   await destinations.save("work", feed);
@@ -489,7 +490,7 @@ test("the first reload after a restart retires what the config no longer has, fr
   first.close();
   const second = new SqliteStore(path);
   const ownerAgain = new OwnerDestinations({ kv: second, resolve: async () => ["93.184.215.14"], own: () => [], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
-  const after = new HouseInboxes(second, { post: async () => {}, pet: () => {} }, failing, () => 1_000_000, undefined, KEY, undefined, undefined, { destinations: new InboxDestinations({ owner: ownerAgain, kind: coreInboxKind, dialer: {} as OutboundDialer }) });
+  const after = inboxesFor(second, { post: async () => {}, pet: () => {} }, failing, () => 1_000_000, undefined, KEY, undefined, undefined, { destinations: new InboxDestinations({ owner: ownerAgain, kind: coreInboxKind, dialer: {} as OutboundDialer }) });
   // Its first reload marks, reads the config without it; "other" is made again through Household before it applies.
   const read = after.readPoint();
   const mark = read.mark;
@@ -515,7 +516,7 @@ test("removed through Household, an old check fails, the reload fails, Household
   let calls = 0;
   const poll = async () => { if (++calls > 1) await gate; throw new InboxPollError("Source returned HTTP 503"); };
   const first = new SqliteStore(path);
-  const before = new HouseInboxes(first, { post: async () => {}, pet: () => {} }, poll, () => 1_000_000, undefined, KEY);
+  const before = inboxesFor(first, { post: async () => {}, pet: () => {} }, poll, () => 1_000_000, undefined, KEY);
   reloaded(before, [feed]);
   await before.run("work", "feed");
   // An old check under way as the removal is written: it ends after (its generation retired meanwhile).
@@ -530,7 +531,7 @@ test("removed through Household, an old check fails, the reload fails, Household
   await before.stop();
   first.close();
   const second = new SqliteStore(path);
-  const after = new HouseInboxes(second, { post: async () => {}, pet: () => {} }, poll, () => 1_000_000, undefined, KEY);
+  const after = inboxesFor(second, { post: async () => {}, pet: () => {} }, poll, () => 1_000_000, undefined, KEY);
   reloaded(after, []);
   after.created("work", "feed");
   reloaded(after, [feed]);
@@ -545,7 +546,7 @@ test("the old running inbox, bound to the generation its read could see, checks 
     const store = new SqliteStore(":memory:");
     let polls = 0;
     const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], intervalSeconds: 60, source: { kind: "rss", url: "https://feeds.example.com/rss" } });
-    const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => { polls++; throw new InboxPollError("Source returned HTTP 503"); }, () => 1_000_000, undefined, KEY);
+    const service = inboxesFor(store, { post: async () => {}, pet: () => {} }, async () => { polls++; throw new InboxPollError("Source returned HTTP 503"); }, () => 1_000_000, undefined, KEY);
     reloaded(service, [feed]);
     // A reload reads the config before the removal (its read point taken), and applies after the inbox was made again.
     const stale = service.readPoint();
@@ -571,7 +572,7 @@ test("a cleanup keeps what the config as written now has, read under its lock: a
   const destinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: {} as OutboundDialer });
   const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], source: { kind: "rss", url: "https://feeds.example.com/rss" } });
   let written: House[] = [work([feed])];
-  const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), () => 1_000_000, undefined, KEY, undefined, undefined, { destinations, current: async (work) => work(written) });
+  const service = inboxesFor(store, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), () => 1_000_000, undefined, KEY, undefined, undefined, { destinations, current: async (work) => work(written) });
   await destinations.save("work", feed);
   expect(store.inboxGeneration("work", "feed")).toBeUndefined();
   // A reload read the config without it; as it applies, the config as written has it (put back by hand): kept.
@@ -602,7 +603,7 @@ test("an inbox that goes on through the upgrade keeps the event ids it had, so a
   expect(store.inboxLegacyIds(generation)).toBe(true);
   const posted: string[] = [];
   let items = [{ id: "1", title: "seen before", text: "x" }, { id: "2", title: "new", text: "y" }];
-  const service = new HouseInboxes(store, { post: async (_h, _i, item) => { posted.push(`${item.title}:${item.id}`); }, pet: () => {} }, async () => ({ items, cursor: "c" }), () => 1_000_000, undefined, KEY);
+  const service = inboxesFor(store, { post: async (_h, _i, item) => { posted.push(`${item.title}:${item.id}`); }, pet: () => {} }, async () => ({ items, cursor: "c" }), () => 1_000_000, undefined, KEY);
   reloaded(service, [feed]);
   await service.run("work", "feed");
   // The new item has the id it would always have had: the one its channel post and history know it by.
@@ -628,7 +629,7 @@ test("inboxes whose records could not be upgraded are unavailable, with words: n
   const store = new SqliteStore(":memory:", new MigrationRegistry([coreMigrations(), { owner: INBOX_HOST_OWNER, migrations: [() => { throw new Error("disk full"); }] }]));
   let polls = 0;
   const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], source: { kind: "rss", url: "https://feeds.example.com/rss" } });
-  const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => { polls++; return { items: [] }; }, () => 1_000_000, undefined, KEY);
+  const service = inboxesFor(store, { post: async () => {}, pet: () => {} }, async () => { polls++; return { items: [] }; }, () => 1_000_000, undefined, KEY);
   await service.applied([work([feed])], [work([feed])], service.readPoint());
   service.tick();
   await Bun.sleep(20);

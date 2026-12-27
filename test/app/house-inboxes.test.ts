@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
+import { inboxesFor, journalOf } from "../plugins/inbox-kit";
 import { activity, Deletions } from "../../src/app/deletions";
-import { HouseInboxes, inboxLinkRedactor, inboxRedactor } from "../../src/app/house-inboxes";
+import { inboxLinkRedactor, inboxRedactor } from "../../src/app/house-inboxes";
 import { defaultInboxTitle, houseInboxSchema, InboxPollError, type InboxItem } from "../../src/core/house-inboxes";
 import type { House } from "../../src/core/household";
 import { SqliteStore } from "../../src/infra/sqlite-store";
@@ -14,7 +15,7 @@ function setup(poll: Poller, initial: "new" | "latest" = "new", store = new Sqli
   let fail: string | undefined;
   const source = { ...inbox(), initial };
   const house: House = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "alice" }, { name: "bob" }], channels: [], people: { owners: [] }, features: { inboxes: true }, inboxes: [source] };
-  const service = new HouseInboxes(store, {
+  const service = inboxesFor(store, {
     post: async (_h, _i, e) => { if (fail === "post") throw Error("private token"); posted.push(e); },
     pet: (_h, _i, p) => { if (fail === p) throw Error("private token"); delivered.push(p); },
   }, poll, () => now);
@@ -140,7 +141,7 @@ test("pending event captures delivery mode across edits and restart", async () =
   expect(raw.pending[0].delivery).toBe("silent");
   s.source.delivery = "announce";
   const modes: string[] = [];
-  const restarted = new HouseInboxes(s.store, {post: async (_h,i) => {modes.push(i.delivery);}, pet: (_h,i) => {modes.push(i.delivery);}}, async () => ({items: []}));
+  const restarted = inboxesFor(s.store, {post: async (_h,i) => {modes.push(i.delivery);}, pet: (_h,i) => {modes.push(i.delivery);}}, async () => ({items: []}));
   restarted.setHouses([s.house]);
   await restarted.run("work", "mail");
   expect(modes).toEqual(["silent", "silent", "silent"]);
@@ -158,17 +159,17 @@ test("archive persists redacted content and nested metadata before delivery, sur
   s.source.source={kind:"telegram-bot",token:"12345:ABCDEFGHIJKLMNOPQRSTUVWXYZ_test"};
   const secret=s.source.source.token;
   const poll: Poller=async()=>({items:[{id:"one",title:"New",text:secret,metadata:{nested:{auth:secret},list:[secret],event:42},occurredAt:"2026-11-08T12:00:00Z"}]});
-  const service=new HouseInboxes(s.store,{post:async()=>{throw Error('offline');},pet:()=>{}},poll,()=>Date.parse("2026-11-09T12:00:00Z"),s.store.inboxEvents);
+  const service=inboxesFor(s.store,{post:async()=>{throw Error('offline');},pet:()=>{}},poll,()=>Date.parse("2026-11-09T12:00:00Z"), true);
   service.setHouses([s.house]);
   await service.run('work','mail');
-  const archive=s.store.inboxEvents.find('work','alice',{});
+  const archive=journalOf(s.store).find('work','alice',{});
   expect(archive.events).toHaveLength(1);
   expect(JSON.stringify(archive)).not.toContain(secret);
-  expect(archive.events[0]!.metadata.nested.auth).toBe('[redacted credential]');
+  expect((archive.events[0]!.metadata as { nested: { auth: string } }).nested.auth).toBe('[redacted credential]');
   expect(service.list('work')[0]!.status.pendingCount).toBe(1);
-  await service.run('work','mail');expect(s.store.inboxEvents.find('work','alice',{}).events).toHaveLength(1);
+  await service.run('work','mail');expect(journalOf(s.store).find('work','alice',{}).events).toHaveLength(1);
   await service.edit('work','mail',async()=>{service.removed('work','mail');service.setHouses([]);});
-  expect(s.store.inboxEvents.find('work','alice',{}).events).toHaveLength(1);
+  expect(journalOf(s.store).find('work','alice',{}).events).toHaveLength(1);
 });
 
 test("Telegram token rotation preserves cursor and the probe uses its non-consuming test hook", async()=>{
@@ -209,16 +210,16 @@ test("three consecutive failures notify once across restart, recovery and a new 
 test("operational notices bypass blocked channel announcements and archive for offline pets", async () => {
   const s = setup(async () => ({ items: [event("one")] }), "latest");
   const notifications: string[] = [];
-  const service = new HouseInboxes(s.store, {
+  const service = inboxesFor(s.store, {
     post: async (_h, i) => { if (i.delivery !== "silent") throw Error("channel unavailable"); },
     pet: (_h, _i, pet, item) => notifications.push(`${pet}:${item.metadata?.status}`),
-  }, async () => ({ items: [event("one")] }), Date.now, s.store.inboxEvents);
+  }, async () => ({ items: [event("one")] }), Date.now, true);
   service.setHouses([s.house]);
   for (let n = 0; n < 4; n++) await service.run("work", "mail");
   expect(notifications).toEqual(["alice:failed", "bob:failed"]);
   expect(service.list("work")[0]!.status.pendingCount).toBe(1);
-  const history = s.store.inboxEvents.find("work", "alice", {}).events;
-  expect(history.some(e => e.metadata.kind === "poller_status" && e.metadata.status === "failed")).toBe(true);
+  const history = journalOf(s.store).find("work", "alice", {}).events;
+  expect(history.some(e => (e.metadata as Record<string, unknown>).kind === "poller_status" && (e.metadata as Record<string, unknown>).status === "failed")).toBe(true);
 });
 
 test("failed notification fanout retries only unfinished pets and keeps recovery order", async () => {
@@ -250,12 +251,12 @@ test("a quiet subscriber gets the event in its history without being woken", asy
   const s = setup(async () => ({ items: [event("one")], cursor: "1" }), "latest");
   s.source.quiet = ["bob"];
   const woken: string[] = [];
-  const service = new HouseInboxes(s.store, { post: async () => {}, pet: (_h, _i, pet) => woken.push(pet) }, async () => ({ items: [event("one")], cursor: "1" }), Date.now, s.store.inboxEvents);
+  const service = inboxesFor(s.store, { post: async () => {}, pet: (_h, _i, pet) => woken.push(pet) }, async () => ({ items: [event("one")], cursor: "1" }), Date.now, true);
   service.setHouses([s.house]);
   await service.run("work", "mail");
   expect(woken).toEqual(["alice"]);
   expect(service.list("work")[0]!.status.pendingCount).toBe(0);
-  expect(s.store.inboxEvents.find("work", "bob", {}).events.map(e => e.title)).toEqual(["New one"]);
+  expect(journalOf(s.store).find("work", "bob", {}).events.map(e => e.title)).toEqual(["New one"]);
 });
 test("quiet pets must be subscribers", () => {
   expect(houseInboxSchema.safeParse({ ...inbox(), quiet: ["carol"] }).success).toBe(false);
@@ -409,11 +410,11 @@ async function feedInbox(path: string, xml: string) {
   const s = setup(pollInbox, "latest", store);
   const url = `http://127.0.0.1:${port}${path}`;
   Object.assign(s.source, { source: { kind: "rss", url, headers: {} } });
-  const service = new HouseInboxes(store, { post: async (_h, _i, e) => { s.posted.push(e); }, pet: () => {} }, pollInbox, () => 1_000_000, store.inboxEvents);
+  const service = inboxesFor(store, { post: async (_h, _i, e) => { s.posted.push(e); }, pet: () => {} }, pollInbox, () => 1_000_000, true);
   service.setHouses([s.house]);
   await service.run("work", "mail");
   server.stop(true);
-  const history = store.inboxEvents.find("work", "alice", {}).events;
+  const history = journalOf(store).find("work", "alice", {}).events;
   return { url, port, service, posted: s.posted, history, everything: JSON.stringify([s.posted, service.list("work"), history, store.get("house.inboxes.v1.work/mail")]) };
 }
 const rss = (items: string, site = "") => `<rss version="2.0"><channel><title>Feed</title>${site ? `<link>${site}</link>` : ""}${items}</channel></rss>`;
@@ -443,10 +444,10 @@ test("what a feed echoes of its own address is masked: the whole URL, its encode
     const store = new SqliteStore(":memory:");
     const s = setup(pollInbox, "latest", store);
     Object.assign(s.source, { source: { kind: "rss", url: `http://127.0.0.1:${server.port}${path}?access_token=${token}`, headers: {} } });
-    const service = new HouseInboxes(store, { post: async (_h, _i, e) => { s.posted.push(e); }, pet: () => {} }, pollInbox, () => 1_000_000, store.inboxEvents);
+    const service = inboxesFor(store, { post: async (_h, _i, e) => { s.posted.push(e); }, pet: () => {} }, pollInbox, () => 1_000_000, true);
     service.setHouses([s.house]);
     await service.run("work", "mail");
-    const everything = JSON.stringify([s.posted, store.inboxEvents.find("work", "alice", {}), store.get("house.inboxes.v1.work/mail")]);
+    const everything = JSON.stringify([s.posted, journalOf(store).find("work", "alice", {}), store.get("house.inboxes.v1.work/mail")]);
     for (const word of ["secretword", token, `127.0.0.1:${server.port}`, encodeURIComponent(path)]) expect(everything).not.toContain(word);
     expect(s.posted[0]!.url).toBeUndefined();
   } finally { server.stop(true); }
@@ -500,7 +501,7 @@ test("masking touches content only: a 1-character credential in an id's digest l
   const store = new SqliteStore(":memory:");
   const s = setup(poll, "latest", store);
   s.source.source = { kind: "imap", host: "imap.example.com", port: 993, username: "me", password: "e", mailbox: "INBOX" };
-  const service = new HouseInboxes(store, { post: async (_h, _i, e) => { s.posted.push(e); }, pet: (_h, _i, p) => { s.delivered.push(p); } }, poll, () => 1_000_000, store.inboxEvents);
+  const service = inboxesFor(store, { post: async (_h, _i, e) => { s.posted.push(e); }, pet: (_h, _i, p) => { s.delivered.push(p); } }, poll, () => 1_000_000, true);
   service.setHouses([s.house]);
   await service.run("work", "mail");
   await service.run("work", "mail"); // seen already: nothing new, nothing doubled
@@ -511,7 +512,7 @@ test("masking touches content only: a 1-character credential in an id's digest l
   const masked = "[redacted credential]";
   // The key that is the credential is no content to rewrite: that entry goes, the rest masked in place.
   expect(s.posted.map((item) => [item.title, item.metadata])).toEqual([[`Login ${masked} ok`, { a: { b: [masked, "c"] } }]]);
-  const archive = store.inboxEvents.find("work", "alice", {}).events;
+  const archive = journalOf(store).find("work", "alice", {}).events;
   expect(archive).toHaveLength(1);
   expect(archive[0]!.metadata).toEqual({ a: { b: [masked, "c"] } });
   const state = JSON.parse(store.get("house.inboxes.v1.work/mail")!);
@@ -539,7 +540,7 @@ test("the upgrade makes an alert snapshot's kept cursor opaque (its keys, states
     const s = setup(pollInbox, "latest", store);
     const url = `http://127.0.0.1:${server.port}`;
     Object.assign(s.source, { source: { kind: "grafana", url, headers: { Authorization: "Bearer graf-token-0001" } } });
-    const service = new HouseInboxes(store, { post: async (_h, _i, e) => { s.posted.push(e); }, pet: () => {} }, pollInbox, () => 1_000_000, store.inboxEvents);
+    const service = inboxesFor(store, { post: async (_h, _i, e) => { s.posted.push(e); }, pet: () => {} }, pollInbox, () => 1_000_000, true);
     service.setHouses([s.house]);
     await service.run("work", "mail");
     const key = "house.inboxes.v1.work/mail";
@@ -551,7 +552,7 @@ test("the upgrade makes an alert snapshot's kept cursor opaque (its keys, states
     const custom = JSON.stringify({ entries: { a: { state: "x", title: "keep me" } }, next: 7 });
     store.set("house.inboxes.v1.work/custom", JSON.stringify({ fingerprint: "f", cursor: custom }));
     const http = { ...s.source, name: "custom", source: { kind: "http" as const, url: "https://example.com/inbox", headers: {} } };
-    store.inboxEvents.record("work", http, { id: "x", title: "t", text: "t" });
+    journalOf(store).recordInbox("work", http, { id: "x", title: "t", text: "t" });
     await suppressPreUpgradeInboxText({ records: store, config: { load: async () => ({ houses: [{ ...s.house, inboxes: [s.source, http] }], keys: [] }) as never, document: async () => { throw new Error("unused"); }, renameInbox: async () => {} }, key: new Uint8Array(32) });
     for (const word of ["Disk full", "graf-token-0001", "f1:2026"]) expect(store.get(key)).not.toContain(word);
     expect(JSON.parse(store.get("house.inboxes.v1.work/custom")!).cursor).toBe(custom);
@@ -600,7 +601,7 @@ test("an alert's id is the install key's, per workspace and inbox: the same aler
     const alertOf = async (key: Uint8Array, name: string, token: string) => {
       const s = setup(pollInbox, "latest");
       Object.assign(s.source, { name, source: { kind: "grafana", url, headers: { Authorization: `Bearer ${token}` } } });
-      const service = new HouseInboxes(s.store, { post: async (_h, _i, e) => { s.posted.push(e); }, pet: () => {} }, pollInbox, () => 1_000_000, undefined, key);
+      const service = inboxesFor(s.store, { post: async (_h, _i, e) => { s.posted.push(e); }, pet: () => {} }, pollInbox, () => 1_000_000, undefined, key);
       service.setHouses([s.house]);
       await service.run("work", name);
       return String(s.posted[0]!.metadata!.alert);
@@ -625,7 +626,7 @@ test("the upgrade converts a kept alert cursor with the ids its polls make: an a
     const store = new SqliteStore(":memory:");
     const s = setup(pollInbox, "latest", store);
     Object.assign(s.source, { source: { kind: "grafana", url: `http://127.0.0.1:${server.port}`, headers: {} } });
-    const service = new HouseInboxes(store, { post: async (_h, _i, e) => { s.posted.push(e); }, pet: () => {} }, pollInbox, () => 1_000_000, store.inboxEvents, key);
+    const service = inboxesFor(store, { post: async (_h, _i, e) => { s.posted.push(e); }, pet: () => {} }, pollInbox, () => 1_000_000, true, key);
     service.setHouses([s.house]);
     await service.run("work", "mail");
     // As the previous version kept it: the alert by the source's own key and state.
@@ -673,20 +674,20 @@ test("an event's audience is each subscriber's incarnation as the config was tak
   const woken: string[] = [];
   const s = setup(async () => ({ items: [] }), "latest", store);
   let items = [event("one")];
-  const service = new HouseInboxes(store, { post: async () => {}, pet: (_h, _i, pet) => woken.push(pet) }, async () => ({ items, cursor: String(items.length) }), Date.now, store.inboxEvents, undefined, { of: (house, pet) => incarnations.current(house, pet)?.id, live: (id) => incarnations.live(id) });
+  const service = inboxesFor(store, { post: async () => {}, pet: (_h, _i, pet) => woken.push(pet) }, async () => ({ items, cursor: String(items.length) }), Date.now, true, undefined, { of: (house, pet) => incarnations.current(house, pet)?.id, live: (id) => incarnations.live(id) });
   service.setHouses([s.house]); // alice subscribed, as she was
   // Her deletion starts (retired), and a replacement under her name is live before the config is taken again.
   incarnations.retire(alice.id);
   incarnations.ensure("work", "alice", "bot");
   await service.run("work", "mail");
   expect(woken).toEqual(["bob"]);
-  expect(store.inboxEvents.find("work", "alice", {}).events).toEqual([]);
+  expect(journalOf(store).find("work", "alice", {}).events).toEqual([]);
   // Once the config is taken again, the replacement is an audience of what comes after.
   service.setHouses([s.house]);
   items = [event("one"), event("two")];
   await service.run("work", "mail");
   expect(woken).toEqual(["bob", "alice", "bob"]);
-  expect(store.inboxEvents.find("work", "alice", {}).events.map((e) => e.title)).toEqual(["New two"]);
+  expect(journalOf(store).find("work", "alice", {}).events.map((e) => e.title)).toEqual(["New two"]);
 });
 
 test("a bot whose deletion is in force takes no inbox event in, its identity still live until its VM is gone; one whose deletion is over or never came takes them", async () => {
@@ -698,7 +699,7 @@ test("a bot whose deletion is in force takes no inbox event in, its identity sti
   const woken: string[] = [];
   const s = setup(async () => ({ items: [] }), "latest", store);
   let items = [event("one")];
-  const service = new HouseInboxes(store, { post: async () => {}, pet: (_h, _i, pet) => woken.push(pet) }, async () => ({ items, cursor: String(items.length) }), Date.now, store.inboxEvents, undefined, { of: (house, pet) => incarnations.current(house, pet)?.id, live: activity(incarnations, deletions).incarnation });
+  const service = inboxesFor(store, { post: async () => {}, pet: (_h, _i, pet) => woken.push(pet) }, async () => ({ items, cursor: String(items.length) }), Date.now, true, undefined, { of: (house, pet) => incarnations.current(house, pet)?.id, live: activity(incarnations, deletions).incarnation });
   service.setHouses([s.house]);
   // Her deletion asked (in force), her VM not gone yet: still live, but nothing more comes in.
   const id = deletions.requestFiles("work", "alice", "delete");
@@ -741,7 +742,7 @@ test("shutdown fences the inboxes: a check started while it drains is refused, n
   };
   const bot = houseInboxSchema.parse({ name: "updates", title: "Updates", source: { kind: "telegram-bot", token: "12345:ABCDEFGHIJKLMNOPQRSTUVWXYZ_test" }, channel: "one", pets: [], intervalSeconds: 60 });
   const house: House = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [], channels: [], people: { owners: [] }, features: { inboxes: true }, inboxes: [bot] };
-  const service = new HouseInboxes(new SqliteStore(":memory:"), { post: async () => {}, pet: () => {} }, poll, Date.now, undefined, new Uint8Array(), undefined,
+  const service = inboxesFor(new SqliteStore(":memory:"), { post: async () => {}, pet: () => {} }, poll, Date.now, undefined, new Uint8Array(), undefined,
     (_source, inbox, signal, waiting) => reservations.hold("telegram:12345", { kind: "inbox", words: () => `workspace ${inbox.house}'s inbox ${inbox.name}` }, signal, waiting));
   service.setHouses([house]);
   await Bun.sleep(5);
@@ -773,7 +774,7 @@ test("an inbox reads its bot only under the bot's lock, held for that very sourc
   // Another reader holds the bot: the inbox waits, and a check is refused, never read.
   const other = new AbortController();
   const release = await reservations.hold("telegram:12345", { kind: "channel", words: () => "workspace work's channel DM" }, other.signal);
-  const service = new HouseInboxes(new SqliteStore(":memory:"), { post: async () => {}, pet: () => {} }, poll, Date.now, undefined, new Uint8Array(), undefined,
+  const service = inboxesFor(new SqliteStore(":memory:"), { post: async () => {}, pet: () => {} }, poll, Date.now, undefined, new Uint8Array(), undefined,
     (_source, inbox, signal, waiting) => reservations.hold("telegram:12345", { kind: "inbox", words: () => `workspace ${inbox.house}'s inbox ${inbox.name}` }, signal, waiting));
   service.setHouses([house]);
   await expect(service.run("work", "updates")).rejects.toThrow("waits for its bot");

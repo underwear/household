@@ -4,7 +4,7 @@ import { inboxesSwitch } from "../core/house-features";
 import { InboxPollError, inboxItemSchema, pollResultSchema, type HouseInbox, type InboxItem, type PollResult, type PollSource } from "../core/house-inboxes";
 import type { House } from "../core/household";
 import { CORE_INBOX_KINDS, fingerprintInput, parseKindFields, type SourceFields } from "../core/inbox-kinds";
-import type { DescribedInboxSource, InboxEnvelope } from "../core/plugin";
+import type { DescribedInboxSource, InboxCheck, InboxDeliveryOptions, InboxEnvelope } from "../core/plugin";
 import type { Poller, SourceFetch } from "../infra/inbox-pollers";
 import type { InboxDestinations } from "./inbox-destinations";
 import { OwnedRefused, type OwnedTarget } from "./owned-fetch";
@@ -38,7 +38,9 @@ export interface SourceProvider {
 
 /** An inbox's destination refused (unavailable, moved, waiting for its address): the owner's words, and the bots' (no address in them). */
 export class InboxDestinationError extends InboxPollError {
-  readonly botWords = "Its address can't be reached as it was saved; the owner sees why in the workspace's Inboxes.";
+  /** What bots are told of it (and what the consumer keeps): no address in it. */
+  static readonly BOT_WORDS = "Its address can't be reached as it was saved; the owner sees why in the workspace's Inboxes.";
+  readonly botWords = InboxDestinationError.BOT_WORDS;
 }
 
 /** `promise`, or a rejection with `words` as soon as `signal` aborts (what it would give is then not waited for). */
@@ -79,6 +81,26 @@ export function coreProviders(poll: Poller): ReadonlyMap<string, SourceProvider>
     // acknowledging (a Telegram bot's updates are left for its next poll).
     test: (source, signal, name, get) => (poll.test ?? poll)(source.kind === "health" ? { ...(source as PollSource), failures: 1 } as PollSource : source as PollSource, undefined, source.kind === "health" ? "latest" : "new", signal, name, undefined, get),
   } satisfies SourceProvider]));
+}
+
+/**
+ * The consumer's side of the seams as `ctx.inbox` reaches it (app/plugin-host.ts adds the plugin's own checks: its run
+ * alive, names, ref-shaped ids): core's owner side (`HouseInboxes`) over the seam, so every check is admitted by core,
+ * and everything of it (read, save, post, delivery) happens within it, for its incarnation. `ended`: the consumer's run
+ * ended (its checks let go); `ownedTargets`: what a provider's `ctx.net.fetchOwned` may reach.
+ */
+export interface InboxConsumerSide {
+  houses(): string[];
+  list(house: string): InboxEnvelope[];
+  audience(house: string, name: string): string[];
+  poll(house: string, name: string, cursor: string | undefined, signal: AbortSignal): Promise<PollResult>;
+  lease(house: string, name: string, signal: AbortSignal, waiting: (holder: string) => void): Promise<(() => void) | undefined> | null;
+  check<T>(house: string, name: string, work: (check: InboxCheck) => Promise<T>): Promise<T>;
+  save(house: string, name: string, generation: number, state: string): boolean;
+  post(house: string, name: string, item: unknown, options: InboxDeliveryOptions): Promise<void>;
+  deliver(house: string, name: string, pet: string, item: unknown, receivedAt: string | undefined, options: InboxDeliveryOptions): void;
+  ownedTargets(kinds: readonly string[]): OwnedTarget[];
+  ended(): void;
 }
 
 export interface InboxSeamDeps {
@@ -197,7 +219,8 @@ export class InboxSeam {
     return {
       name: inbox.name, title: inbox.title, enabled: inbox.enabled, intervalSeconds: inbox.intervalSeconds, channel: inbox.channel,
       pets: [...inbox.pets], quiet: [...inbox.quiet], delivery: inbox.delivery, initial: inbox.initial,
-      kind: inbox.source.kind, fingerprint: this.fingerprint(inbox.source), available: this.available(inbox),
+      // A kind no one describes now has no fingerprint (null): what is kept of it is left as it is (P5.6, open item 2).
+      kind: inbox.source.kind, fingerprint: this.described(inbox.source.kind) ? this.fingerprint(inbox.source) : null, available: this.available(inbox),
     };
   }
 

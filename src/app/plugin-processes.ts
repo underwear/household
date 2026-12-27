@@ -128,6 +128,7 @@ export interface ProcessCall {
   /** Its options as the plugin gave them (unchecked). */
   options: unknown;
   /** Whether `resource` is the plugin's own: undefined when it is, else the words. */
+  // plugin-ids: a destination's resource kind (core's owner destinations), not the plugin `inbox`
   owns(resource: { kind: "inbox"; house: string; name: string } | { kind: "connector"; connector: string; house: string; connection: string }): string | undefined;
   /** The plugin's end (its generation's signal): stops the wait and the run. */
   signal: AbortSignal;

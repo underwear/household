@@ -1,18 +1,17 @@
 import { Database } from "bun:sqlite";
+import { inboxesFor } from "../plugins/inbox-kit";
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { telegramPrivate } from "../plugins/telegram-kit";
 import { Chat } from "../../src/app/chat";
 import { Dialogs } from "../../src/app/dialogs";
 import { History, HISTORY_LIMITS } from "../../src/app/history";
-import { HouseInboxes } from "../../src/app/house-inboxes";
-import { inboxTools } from "../../src/app/inbox-tools";
 import { channelKey, type ChannelConfig } from "../../src/core/channels";
 import { defaultInboxTitle, houseInboxSchema, type PollSource } from "../../src/core/house-inboxes";
 import type { House } from "../../src/core/household";
 import { inboxDigest } from "../../src/core/inbox-digest";
 import { promptText, type Message, type MessageDraft } from "../../src/core/message";
-import type { PetIdentity } from "../../src/infra/agent-api";
+import type { ToolCaller } from "../../src/core/plugin";
 import { EventLog } from "../../src/infra/event-log";
 import { searchHistory } from "../../src/infra/history-store";
 import { pollInbox } from "../../src/infra/inbox-pollers";
@@ -73,7 +72,7 @@ test("no inbox address reaches a bot: not its URL, its host and path, its path w
   const house: House = { name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "sibling" }], people: { owners: [{ platform: "telegram", id: "1" }] }, channels: [dm], features: { inboxes: true }, inboxes: [...sources.map(({ inbox }) => inbox), lost] };
   await chat.setHouses([house]);
   let now = 1_000_000;
-  const inboxes = new HouseInboxes(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at) => chat.deliverInbox(h, i, p, e, at) }, pollInbox, () => now, records.inboxEvents);
+  const inboxes = inboxesFor(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at) => chat.deliverInbox(h, i, p, e, at) }, pollInbox, () => now, true);
   inboxes.setHouses([house]);
   try {
     for (const each of sources) {
@@ -89,9 +88,9 @@ test("no inbox address reaches a bot: not its URL, its host and path, its path w
     }
     for (let i = 0; i < 3; i++) { await inboxes.run("work", "lost").catch(() => {}); now += 60_000; }
     // Everything a bot can ask: its inbox tools, its history.
-    const caller = { house: "work", pet: "sibling" } as PetIdentity;
+    const caller: ToolCaller = { house: "work", bot: "sibling", agent: "sibling", role: "bot", agentIncarnation: undefined, botIncarnation: undefined, signal: new AbortController().signal };
     // A fresh set of tools for each question: their rate limit is not what this asks about.
-    const tool = (name: string, args: Record<string, unknown>) => inboxTools(records.inboxEvents, inboxes).find((each) => each.name === name)!.call(caller, args) as Promise<string>;
+    const tool = (name: string, args: Record<string, unknown>) => inboxes.tools().find((each) => each.name === name)!.call(caller, args);
     const db = new Database(path);
     db.run("PRAGMA query_only = ON");
     const history = new History((h, p) => chat.conversation(h, p), records, { search: async (filter) => searchHistory(db, filter) }, { ...HISTORY_LIMITS, burst: 1000 });
