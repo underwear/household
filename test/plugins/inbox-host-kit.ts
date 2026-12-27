@@ -74,6 +74,7 @@ export function inboxHostKit(options: InboxHostOptions) {
   const state: { scheduler?: InboxScheduler; ctx?: PluginContext } = {};
   let houses = options.houses;
   const holder: { host?: PluginHost } = {};
+  const standIns = new WeakMap<SourceProvider, SourceProvider>();
   const incarnations = options.incarnations;
   const inboxes = new HouseInboxes(store, {
     post: async (house, inbox: HouseInbox, item) => { await options.postGate?.(); posted.push({ house, inbox: inbox.name, item, delivery: inbox.delivery }); },
@@ -84,7 +85,12 @@ export function inboxHostKit(options: InboxHostOptions) {
       const providers = holder.host!.inboxProviders();
       const reads = options.pluginReads;
       if (!reads) return providers;
-      return new Map([...providers].map(([kind, provider]) => [kind, { ...provider, poll: (source, cursor, initial, signal, name, scope) => reads(source as PollSource, cursor, initial, signal, name, scope) } satisfies SourceProvider]));
+      // One stand-in per activation of a provider (its locks are kept by the provider's identity).
+      return new Map([...providers].map(([kind, provider]) => {
+        const known = standIns.get(provider) ?? { ...provider, poll: (source, cursor, initial, signal, name, scope) => reads(source as PollSource, cursor, initial, signal, name, scope) } satisfies SourceProvider;
+        standIns.set(provider, known);
+        return [kind, known];
+      }));
     },
     ...options.options,
     consumer: () => holder.host!.inboxConsumerNow(),

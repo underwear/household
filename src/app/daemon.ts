@@ -1278,6 +1278,8 @@ export async function startDaemon(deps: DaemonDeps) {
     // An adoption keeps a class only while the config as it is now holds that destination (under its lock, as saves).
     current: (work) => config.withCurrent((household) => work(household.houses)),
   });
+  /** Each plugin provider's stand-in, one per activation of it (what its locks are kept by: the provider's identity). */
+  const standIns = new WeakMap<InboxSourceProvider, InboxSourceProvider>();
   const houseInboxes = new HouseInboxes(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at, generation) => chat.deliverInbox(h, i, p, e, at, generation) }, deps.inboxPoller, credentialKey, {
     of: (house, pet) => records.incarnations.current(house, pet)?.id,
     // Live, and no deletion of it in force: a bot being deleted takes nothing more in (its retirement waits for its VM).
@@ -1292,7 +1294,7 @@ export async function startDaemon(deps: DaemonDeps) {
     destinations: inboxDestinations,
     // The kinds the plugins on provide (p5-design.md §3.7 b): their sources read through the same seam (a test's
     // stand-in reading them instead, when it gives one).
-    plugins: () => (deps.inboxPoller ? standInProviders(plugins.inboxProviders(), deps.inboxPoller) : plugins.inboxProviders()),
+    plugins: () => (deps.inboxPoller ? standInProviders(plugins.inboxProviders(), deps.inboxPoller, standIns) : plugins.inboxProviders()),
     // A cleanup re-reads the config as written now, under its lock, before it deletes anything of an inbox.
     current: (work) => config.withCurrent((household) => work(household.houses)),
     // The inboxes' consumer (plugin Inboxes): whether anything is checked, and what the owner's "Check now" runs.
@@ -4046,10 +4048,17 @@ export function launchWords(changed: readonly string[] | undefined): string {
  * The plugins' inbox source kinds, each read by a test's stand-in (`DaemonDeps.inboxPoller`) instead of the plugin's code:
  * their descriptions and their owners kept (so the seam checks their destinations and masks what comes back as ever).
  */
-function standInProviders(providers: ReadonlyMap<string, InboxSourceProvider>, poll: Poller): ReadonlyMap<string, InboxSourceProvider> {
-  return new Map([...providers].map(([kind, provider]) => [kind, {
-    ...provider,
-    poll: (source, cursor, initial, signal, name, scope) => poll(source as PollSource, cursor, initial, signal, name, scope),
-    test: (source, signal, name) => (poll.test ?? poll)(source as PollSource, undefined, "new", signal, name),
-  } satisfies InboxSourceProvider]));
+function standInProviders(providers: ReadonlyMap<string, InboxSourceProvider>, poll: Poller, made: WeakMap<InboxSourceProvider, InboxSourceProvider>): ReadonlyMap<string, InboxSourceProvider> {
+  return new Map([...providers].map(([kind, provider]) => {
+    // The same stand-in for the same activation: a lock kept by the provider's identity stays kept.
+    const known = made.get(provider);
+    if (known) return [kind, known];
+    const standIn: InboxSourceProvider = {
+      ...provider,
+      poll: (source, cursor, initial, signal, name, scope) => poll(source as PollSource, cursor, initial, signal, name, scope),
+      test: (source, signal, name) => (poll.test ?? poll)(source as PollSource, undefined, "new", signal, name),
+    };
+    made.set(provider, standIn);
+    return [kind, standIn];
+  }));
 }

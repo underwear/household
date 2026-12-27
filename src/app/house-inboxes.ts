@@ -54,6 +54,8 @@ interface Check {
 /** An inbox's hold of its bot's lock: the source it holds it for; who it has waited a while for; its letting go once held. */
 interface Lease {
   source: string;
+  /** The provider (one activation of it: its own object) the lock was asked of: another one asks again (review M2). */
+  provider: SourceProvider | undefined;
   abort: AbortController;
   waiting?: string;
   release?: () => void;
@@ -77,7 +79,7 @@ export class HouseInboxes {
   /** The source read under way, by inbox: what a lease that ends waits for before it lets its bot go. */
   private readonly reads = new Map<string, Promise<unknown>>();
   /** The sources found to read no messenger's bot, by inbox: read with no lock. */
-  private readonly noBot = new Map<string, string>();
+  private readonly noBot = new Map<string, { source: string; provider: SourceProvider | undefined }>();
   /** Set first by `stop`: nothing is checked, admitted or locked any more. */
   private stopped = false;
   /** The checks under way, by inbox (`check`). */
@@ -297,10 +299,12 @@ export class HouseInboxes {
   private lease(houses: House[]): void {
     if (this.stopped) return; // stopped: no lock is taken again (a reload still under way)
     // While the consumer is off or not working nothing is read: every lock held for an inbox is let go (§4.3, Off).
-    const wanted = !this.consumerOn() ? new Map<string, { house: string; inbox: HouseInbox }>() : new Map(houses.filter(h => inboxesSwitch(h)).flatMap(h => (h.inboxes ?? []).filter(i => i.enabled).map(i => [stateKey(h.name, i.name), { house: h.name, inbox: i }] as const)));
+    // A source its provider can't read now (off, or settings it does not take) holds no lock either (review M3).
+    const wanted = !this.consumerOn() ? new Map<string, { house: string; inbox: HouseInbox }>() : new Map(houses.filter(h => inboxesSwitch(h)).flatMap(h => (h.inboxes ?? []).filter(i => i.enabled && this.seam.available(i)).map(i => [stateKey(h.name, i.name), { house: h.name, inbox: i }] as const)));
     for (const [key, lease] of this.leases) {
       const want = wanted.get(key);
-      if (want && JSON.stringify(want.inbox.source) === lease.source) continue;
+      // The same source, of the same activation of its provider: kept. Another activation asks for its own lock (M2).
+      if (want && JSON.stringify(want.inbox.source) === lease.source && this.seam.provider(want.inbox.source.kind) === lease.provider) continue;
       this.leases.delete(key);
       lease.abort.abort();
       const pending = this.reads.get(key);
@@ -312,11 +316,15 @@ export class HouseInboxes {
     if (!this.seam.leasing) return;
     for (const [key, { house, inbox }] of wanted) {
       if (this.leases.has(key)) continue;
+      const provider = this.seam.provider(inbox.source.kind);
       const abort = new AbortController();
-      const lease: Lease = { source: JSON.stringify(inbox.source), abort };
-      const taking = this.seam.leaseFor(house, inbox, abort.signal, (holder) => { lease.waiting = holder; });
+      const lease: Lease = { source: JSON.stringify(inbox.source), provider, abort };
+      let taking: Promise<(() => void) | undefined> | null;
+      // One inbox's lock that can't be asked for (its provider refusing what it is given) holds up no other inbox and no
+      // reload: it holds no lock, reads nothing, and is asked again at the next pass (review M3).
+      try { taking = this.seam.leaseFor(house, inbox, abort.signal, (holder) => { lease.waiting = holder; }); } catch { continue; }
       if (taking === null) { // it reads no messenger's bot
-        this.noBot.set(key, lease.source);
+        this.noBot.set(key, { source: lease.source, provider });
         continue;
       }
       this.leases.set(key, lease);
@@ -325,6 +333,9 @@ export class HouseInboxes {
         if (abort.signal.aborted) return release();
         lease.release = release;
         lease.waiting = undefined;
+      }, () => {
+        // Refused asynchronously: no lock, nothing read; the next pass asks again.
+        if (this.leases.get(key) === lease) this.leases.delete(key);
       });
     }
   }
@@ -335,9 +346,20 @@ export class HouseInboxes {
    */
   private mayRead(key: string, source: PollSource): boolean {
     if (this.stopped) return false;
+    const provider = this.seam.provider(source.kind);
     const lease = this.leases.get(key);
-    if (lease) return lease.release !== undefined && lease.source === JSON.stringify(source);
-    return !this.seam.leasing || this.noBot.get(key) === JSON.stringify(source);
+    if (lease) {
+      // Asked of another activation of its provider (turned off and on since): it waits for its own lock, asked now (M2).
+      if (lease.provider !== provider) { this.lease(this.houses); return false; }
+      return lease.release !== undefined && lease.source === JSON.stringify(source);
+    }
+    if (!this.seam.leasing) return true;
+    const none = this.noBot.get(key);
+    if (none?.source === JSON.stringify(source) && none.provider === provider) return true;
+    // Not asked yet (its provider came on since the last pass): asked now, read once it is settled.
+    this.lease(this.houses);
+    const settled = this.noBot.get(key);
+    return settled?.source === JSON.stringify(source) && settled.provider === provider;
   }
 
   /** The inbox as set to run; `orPaused`: or as written in a paused workspace (for an owner's edit, never a check). */

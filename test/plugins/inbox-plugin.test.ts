@@ -333,3 +333,70 @@ describe("the loop's slots (P5.6 review M1, Opus m5)", () => {
     await service.stop();
   });
 });
+
+describe("a source provider's locks across its activations (P5.6 review M2, M3)", () => {
+  const notesKind = async () => {
+    const { z } = await import("zod");
+    return { kind: "notes", label: "Notes", schema: z.strictObject({ server: z.string(), token: z.string() }), credentials: ["token"], messengerBot: "token", identity: { omit: ["token"] } };
+  };
+  const notes = { name: "notes", title: "Notes", enabled: true, intervalSeconds: 60, channel: "1", pets: ["alice"], quiet: [], delivery: "announce", initial: "new", source: { kind: "notes", server: "notes.example.com", token: "t-1" } } as never;
+
+  test("a provider turned off and on again with the same settings asks for its own lock: nothing is read under the old activation's", async () => {
+    const { inboxesFor } = await import("./inbox-kit");
+    const { SqliteStore } = await import("../../src/infra/sqlite-store");
+    const described = await notesKind();
+    const asked: number[] = [];
+    let polls = 0;
+    const grants: (() => void)[] = [];
+    const provider = (activation: number) => ({
+      owner: "notesrc", described,
+      poll: async () => { polls++; return { items: [] }; },
+      lease: () => { asked.push(activation); return new Promise<(() => void) | undefined>((resolve) => { grants.push(() => resolve(() => {})); }); },
+    });
+    const providers = new Map([["notes", provider(1)]]);
+    const service = inboxesFor(new SqliteStore(":memory:"), { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), Date.now, undefined, new Uint8Array(), undefined, undefined, { plugins: () => providers });
+    service.setHouses([house({ inboxes: [notes] })]);
+    expect(asked).toEqual([1]);
+    grants.shift()!();
+    await Bun.sleep(5);
+    await service.run("work", "notes");
+    expect(polls).toBe(1);
+    // Turned off and on again: another activation, the same settings. Its lock is asked anew, and nothing is read before.
+    providers.set("notes", provider(2));
+    await expect(service.run("work", "notes")).rejects.toThrow("waits for its bot");
+    expect(asked).toEqual([1, 2]);
+    expect(polls).toBe(1);
+    service.setHouses([house({ inboxes: [notes] })]);
+    expect(asked).toEqual([1, 2]);
+    grants.shift()!();
+    await Bun.sleep(5);
+    await service.run("work", "notes");
+    expect(polls).toBe(2);
+    await service.stop();
+  });
+
+  test("a kept source its provider no longer takes holds no lock and fails no reload: the other workspace applies, and fixing it asks again", async () => {
+    const { inboxesFor } = await import("./inbox-kit");
+    const { SqliteStore } = await import("../../src/infra/sqlite-store");
+    const { z } = await import("zod");
+    // The new version wants a number where the kept settings have text.
+    const described = { ...(await notesKind()), schema: z.strictObject({ server: z.number(), token: z.string() }) };
+    const asked: unknown[] = [];
+    const providers = new Map([["notes", { owner: "notesrc", described, poll: async () => ({ items: [] }), lease: (source: unknown) => { asked.push(source); return Promise.reject(new Error("refused")); } }]]);
+    const service = inboxesFor(new SqliteStore(":memory:"), { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), Date.now, undefined, new Uint8Array(), undefined, undefined, { plugins: () => providers, consumer: () => ({ state: "on" as const }) });
+    const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], source: { kind: "http", url: "https://example.com/f" } });
+    const other: House = { ...house({ inboxes: [feed] }), name: "home" };
+    expect(() => service.setHouses([house({ inboxes: [notes] }), other])).not.toThrow();
+    expect(asked).toEqual([]);
+    expect(service.list("home").map((view) => view.inbox.name)).toEqual(["feed"]);
+    // Fixed (a number now): asked again; refused asynchronously, contained.
+    const fixed = { ...(notes as object), source: { kind: "notes", server: 7, token: "t-1" } } as never;
+    expect(() => service.setHouses([house({ inboxes: [fixed] }), other])).not.toThrow();
+    await Bun.sleep(5);
+    expect(asked).toEqual([{ kind: "notes", server: 7, token: "t-1" }]);
+    service.setHouses([house({ inboxes: [fixed] }), other]);
+    await Bun.sleep(5);
+    expect(asked).toHaveLength(2);
+    await service.stop();
+  });
+});
