@@ -11,6 +11,7 @@ import type { PollSource } from "../../src/core/house-inboxes";
 import type { OutboundDialer } from "../../src/infra/outbound";
 import { describedSources, inboxSources } from "../../src/plugins/inbox/sources";
 import { BOT_UPDATES_SOURCE } from "../../src/core/inbox-kinds/telegram";
+import { describedMailboxes } from "../../src/plugins/mail/sources";
 import type { SqliteStore } from "../../src/infra/sqlite-store";
 import { Journal } from "../../src/plugins/inbox/journal";
 import { InboxScheduler } from "../../src/plugins/inbox/scheduler";
@@ -102,6 +103,20 @@ export function telegramProvider(poll?: Poller, hold?: (source: PollSource, inbo
   };
 }
 
+/**
+ * The Mail plugin's `imap` and `pop3` kinds as core's seam calls them (P5.9), as the plugin host would make them: read by
+ * `poll` (a test's fake for every kind, given), else nothing new. The plugin's own reader (its program, through
+ * `ctx.process`) is the Mail plugin's tests' (test/plugins/mail-*.test.ts).
+ */
+export function mailProviders(poll?: Poller): Map<string, SourceProvider> {
+  const read: Poller = poll && poll !== pollInbox && !(poll as { real?: unknown }).real ? poll : async () => ({ items: [] });
+  return new Map(describedMailboxes(pluginLib()).map((described) => [described.kind, {
+    owner: "mail", described,
+    poll: (fields, cursor, initial, signal, name, scope) => read(fields as PollSource, cursor, initial, signal, name, scope),
+    test: (fields, signal, name) => (read.test ?? read)(fields as PollSource, undefined, "new", signal, name),
+  } satisfies SourceProvider] as const));
+}
+
 /** An inbox service as core and the plugin make it together: core's `HouseInboxes`, its checks run by the plugin's loop. */
 export type InboxService = HouseInboxes & {
   /** One tick of the plugin's loop (each inbox due checked, at most four at once). */
@@ -137,10 +152,12 @@ export function inboxesFor(
   const given = options.plugins;
   // Telegram's kind, the Telegram plugin's since P5.7: read by the test's `poll`, its lock the test's `hold`.
   const telegram = telegramProvider(poll && poll !== pollInbox && !(poll as { real?: unknown }).real ? poll : undefined, hold);
+  // Mailboxes, the Mail plugin's since P5.9: read by the test's `poll`.
+  const mail = mailProviders(poll);
   const service = new HouseInboxes(store, deliver, poll, key, incarnations, undefined, {
     consumer: () => ({ state: "on", checkNow: (house, name) => holder.scheduler!.run(house, name) }),
     ...options,
-    plugins: () => new Map([...http, ["telegram-bot", telegram] as const, ...(given?.() ?? [])]),
+    plugins: () => new Map([...http, ["telegram-bot", telegram] as const, ...mail, ...(given?.() ?? [])]),
   });
   holder.service = service;
   const journal = history ? journalOf(store) : undefined;

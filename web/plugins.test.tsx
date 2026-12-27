@@ -166,3 +166,11 @@ test("a connector plugin's connections of removed workspaces still to forget are
   expect(renderToStaticMarkup(<ConnectorForgets rows={[...rows, { ...rows[0]!, connection: "conn-2" }]} on />)).toContain("2 connections of removed workspaces, tried again at each reload");
   expect(renderToStaticMarkup(<ConnectorForgets rows={[]} on />)).toBe("");
 });
+
+test("the plugins page says which python3 Household runs plugins' programs with, the words `house status` uses", async () => {
+  const { PythonLine } = await import("./components/plugins");
+  const { pythonLine } = await import("../src/core/plugin");
+  expect(renderToStaticMarkup(<PythonLine python={pythonLine("/usr/local/bin/python3")} />)).toContain("python3 for plugins&#x27; programs: /usr/local/bin/python3");
+  expect(renderToStaticMarkup(<PythonLine python={pythonLine(null)} />)).toContain("not found where Household runs");
+  expect(renderToStaticMarkup(<PythonLine python={pythonLine(undefined)} />)).toBe("");
+});

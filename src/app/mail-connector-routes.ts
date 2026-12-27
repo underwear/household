@@ -16,6 +16,7 @@ export const MAIL_CONNECTOR_ROUTES: readonly RouteEntry[] = [
 
 export function mailConnectorRoutes(connectors: MailConnectors) {
   const summary = (house: string): ConnectorSummary => ({
+    // plugin-ids: the core-side connector kind of Email connections, not plugin Mail (it reads mailboxes as inboxes only)
     kind: "mail", label: "Email", ready: true, connect: "form",
     accounts: connectors.list(house).connections.map((c) => ({ id: c.id, account: c.email, bots: c.pets, access: mailWritePolicy(c), needsReconnect: false })),
   });

@@ -2,18 +2,20 @@ import { HouseholdError } from "../core/errors";
 import { PROCESS_STDIN_MAX_BYTES, type ProcessLedger } from "../core/plugin";
 import type { ManifestProcess } from "../core/plugin-manifest";
 import { parseResource } from "../core/owner-destinations";
-import { runScript, runsRoot, sweepRuns, type RunOutcome, type RunSpec } from "../infra/plugin-process";
+import { runScript, runsRoot, sweepRuns, type RunCertificates, type RunOutcome, type RunSpec } from "../infra/plugin-process";
 
 /*
  * Plugins' programs, core's side (p5-design.md §3.8, M9, n7): what a run of `ctx.process` goes through before and around
  * the IO (infra/plugin-process.ts). In order, each refusal before anything is started:
  * 1. the program is one its manifest declares, and python3 is installed;
  * 2. its bounds (deadline, output cap) clamped, its input JSON;
- * 3. every destination it names is the plugin's own (a connection of a connector kind it provides; an inbox whose
- *    source kind it provides, which no plugin can be yet), checked before it waits for anything;
+ * 3. every destination it names is the plugin's own, checked before it waits for anything: a connection of a connector
+ *    kind it provides, or `inbox`, the inbox the call reads (its kind's poll or test, as core's seam called it for that
+ *    inbox: never one named by a resource, P5.9);
  * 4. a slot: its program's (`concurrency`) and one of `HOST_PROCESS_CAP` host-wide, waited for within its deadline;
- * 5. each destination screened by the class the owner's save fixed and pinned to one address (`screen`), just before
- *    it starts, and handed to the script as `household.connect`;
+ * 5. each destination screened by the class the owner's save fixed (a test's draft: the class it was given for that
+ *    call) and pinned to one address, just before it starts, and handed to the script as `household.connect`; one
+ *    refused throws `ProcessDestinationRefused` with the owner's words;
  * 6. the run, counted in its plugin's ledger (its error output's size alone).
  */
 
@@ -36,8 +38,37 @@ const TOO_LARGE = `its stdin is larger than ${PROCESS_STDIN_MAX_BYTES / 1024 / 1
 export interface Connect {
   host: string;
   port: number;
+  /** The address to connect to (an IPv4 one when there is one). */
   address: string;
+  /**
+   * Every address its screen approved for this host and port, in resolver order (`address` among them): the script may
+   * try them in that order within its one deadline, never anything outside them. Absent: `address` alone.
+   */
+  addresses?: string[];
 }
+
+/** A destination's screen as a run awaits it: where it may connect, refused by its rule, or no longer the call's to reach. */
+export type Screened = Connect | { refused: string; transient?: true; unbound?: true };
+
+/** The destination a run names for the inbox its call reads (`{ resource: "inbox" }`): never a resource string of one. */
+export const BOUND_INBOX = "inbox";
+
+/**
+ * A run refused because a destination it names was refused by its screen (unavailable, moved since its save, waiting for
+ * its address; `transient`: its name did not resolve just now): the owner's words, which name its host. The host tells
+ * an inbox's read of it apart from any other failure (bots never get the host).
+ */
+export class ProcessDestinationRefused extends HouseholdError {
+  constructor(message: string, readonly transient = false) { super(message); }
+}
+
+/** Where the inbox a call reads may be reached now (its saved record's screen, or a test's draft's), or why there is none. */
+/**
+ * `screen`: the binding checked again just before the run starts (its call still live, its inbox still the one to read,
+ * at the same host and port: else `unbound`), then the destination screened. `lifetime`: aborted once the call that
+ * authorized the run is over (settled, or its own signal aborted), which stops its waits, its screen and its spawn.
+ */
+export type BoundInbox = { screen(): Promise<{ address: string; addresses?: string[] } | { refused: string; transient?: true; unbound?: true }>; host: string; port: number } | { refused: string };
 
 /** A pool of slots, given in the order asked; a wait gives up at its deadline or its signal, and expired work is never handed one. */
 export class Slots {
@@ -103,8 +134,15 @@ const envelopeBytes = (destinations: number) => Buffer.byteLength(`{"input":,"ho
 export interface PluginProcessesDeps {
   /** The runs' folder (`<stateDir>/plugins/.run/`). */
   root: string;
-  /** python3 as resolved once at the host's start (an absolute path); none: not installed. */
+  /** python3 as resolved once at the host's start (an absolute path); none: not installed (looked up again, `findPython`). */
   python: string | undefined;
+  /**
+   * Looks python3 up again (where the daemon started, as at its start): asked at a run while none is known, so one
+   * installed after Household started is taken at the next run; once found, that path is kept while it works.
+   */
+  findPython?: () => string | undefined;
+  /** The daemon's own `SSL_CERT_FILE`/`SSL_CERT_DIR` (`certificatesOf`), given to every run as they are; never a plugin's. */
+  certificates?: RunCertificates;
   /**
    * A destination screened and pinned by its resource (`OwnerDestinations.screenResource`), its name resolved within
    * `withinMs` at most (what is left of the run's deadline). None: every destination refused.
@@ -130,8 +168,19 @@ export interface ProcessCall {
   /** Whether `resource` is the plugin's own: undefined when it is, else the words. */
   // plugin-ids: a destination's resource kind (core's owner destinations), not the plugin `inbox`
   owns(resource: { kind: "inbox"; house: string; name: string } | { kind: "connector"; connector: string; house: string; connection: string }): string | undefined;
-  /** The plugin's end (its generation's signal): stops the wait and the run. */
+  /** The inbox the call reads (`BOUND_INBOX`): its destination as it stands now, or the words why the call reads none. */
+  inbox?(): BoundInbox;
+  /**
+   * The plugin's end (its generation's signal), and for a run reaching the inbox its call reads that call's lifetime too
+   * (the host's): stops the waits, the screens and the run.
+   */
   signal: AbortSignal;
+  /**
+   * The run is bound to the lifetime of the call that authorized it (`signal` carries it): its waits for a slot are bounded
+   * by that lifetime (and `PROCESS_TIMEOUT_MAX_MS` at most), and its deadline (`timeoutMs`) counts from when it has its
+   * slots: the screen and the run, never the wait. Otherwise the deadline covers the wait too.
+   */
+  bound?: boolean;
   /** Told the child's exit as soon as it is spawned: what its generation awaits at its stop. */
   started(exited: Promise<unknown>): void;
   /** Told once it is spawned, and only then (the call's ledger: something may have happened from here on). */
@@ -151,6 +200,8 @@ export class PluginProcesses {
   private readonly now: () => number;
   /** The runs' folder, absolute: resolved once, against the daemon's working folder. */
   private readonly root: string;
+  /** python3 found by a run after the host's start (`resolvePython`). */
+  private found: string | undefined;
 
   constructor(private readonly deps: PluginProcessesDeps) {
     this.now = deps.now ?? Date.now;
@@ -158,8 +209,17 @@ export class PluginProcesses {
     this.root = runsRoot(deps.root);
   }
 
-  /** Whether python3 is installed (resolved at the host's start): a plugin with programs is degraded without it. */
-  get python(): string | undefined { return this.deps.python; }
+  /** python3 as found (at the host's start, or by a run since): a plugin with programs is degraded without it. */
+  get python(): string | undefined { return this.found ?? this.deps.python; }
+
+  /** python3, looked up again when none is known yet (`findPython`): what a run starts with. */
+  resolvePython(): string | undefined {
+    if (this.python) return this.python;
+    let found: string | undefined;
+    try { found = this.deps.findPython?.(); } catch { found = undefined; }
+    if (found) this.found = found;
+    return this.python;
+  }
 
   /** Empties the runs' folder: at the host's start, before any plugin activates (n7). False when it could not be. */
   sweep(): boolean { return sweepRuns(this.root); }
@@ -189,7 +249,7 @@ export class PluginProcesses {
     const refuse = (words: string): never => { ledger.refused++; throw new HouseholdError(words); };
     const shown = JSON.stringify(String(call.id).slice(0, 40));
     if (typeof call.id !== "string" || !call.program) return refuse(`it declares no program ${shown} (household.processes)`);
-    const python = this.deps.python;
+    const python = this.resolvePython();
     if (!python) return refuse(NO_PYTHON);
     if (call.script === undefined) return refuse(`its program ${call.id} has no script loaded`);
     const options = call.options && typeof call.options === "object" ? call.options as Record<string, unknown> : refuse("a run takes its options ({ stdin, destinations, timeoutMs, maxStdout, signal })");
@@ -207,42 +267,65 @@ export class PluginProcesses {
     const named = options.destinations ?? [];
     if (!Array.isArray(named) || named.length > PROCESS_DESTINATIONS_MAX) return refuse(`destinations must be a list of at most ${PROCESS_DESTINATIONS_MAX} ({ resource })`);
     const resources = named.map((each) => (each && typeof each === "object" ? (each as { resource?: unknown }).resource : undefined));
+    // How each is screened just before it starts, by its kind: a resource's record, or the bound inbox's own target.
+    const screens: ((leftMs: number) => Promise<Screened>)[] = [];
     for (const resource of resources) {
+      if (resource === BOUND_INBOX) {
+        const bound = call.inbox?.() ?? { refused: "a program reaches an inbox's address only while it reads that inbox (its kind's poll or test)" };
+        if ("refused" in bound) return refuse(bound.refused);
+        screens.push(async () => {
+          const screened = await bound.screen();
+          return "refused" in screened ? screened : { host: bound.host, port: bound.port, address: screened.address, ...(screened.addresses ? { addresses: [...screened.addresses] } : {}) };
+        });
+        continue;
+      }
       const parsed = typeof resource === "string" ? parseResource(resource) : undefined;
-      if (!parsed) return refuse(`a destination must name its resource (connector:<kind>/<workspace>/<connection>)`);
+      if (!parsed) return refuse(`a destination must name its resource (connector:<kind>/<workspace>/<connection>, or ${BOUND_INBOX}: the inbox its call reads)`);
+      // An inbox is reached only as the one its call reads, never named (no program knows another inbox's workspace).
+      // plugin-ids: a destination's resource kind (core's owner destinations), not the plugin `inbox`
+      if (parsed.kind === "inbox") return refuse(`a program reaches an inbox only as the one its call reads (${BOUND_INBOX}), never by its name`);
       const refusal = call.owns(parsed);
       if (refusal !== undefined) return refuse(refusal);
+      const screen = this.deps.screen;
+      screens.push((left) => (screen ? screen(resource as string, left) : Promise.resolve({ refused: `${resource as string}: no destination can be reached` })));
     }
     // Its size before it waits for anything: its input in the envelope its destinations make at the least (exact with
     // none); the whole stdin is checked again once their addresses are known.
     if (Buffer.byteLength(input) + envelopeBytes(resources.length) > PROCESS_STDIN_MAX_BYTES) return refuse(TOO_LARGE);
-    const deadline = this.now() + timeoutMs;
+    // A run bound to its call's lifetime waits for its slots as long as that call lives (at most the longest run), its
+    // deadline counted from when it has them; any other waits within its deadline.
+    const waitMs = call.bound ? PROCESS_TIMEOUT_MAX_MS : timeoutMs;
+    const waitUntil = this.now() + waitMs;
+    let deadline = waitUntil;
     const signal = given ? AbortSignal.any([call.signal, given]) : call.signal;
     const id = call.id;
     // Never started (its deadline, its signal, waiting for a slot or for a destination's address): a refusal, never a
     // run, nothing dispatched.
-    const unstarted = (what: string) => refuse(signal.aborted ? `its program ${id} was stopped before it started` : `its program ${id} didn't start within ${timeoutMs / 1000} s (${what})`);
-    const own = await this.slotsOf(call.plugin, call.program).take(deadline, signal);
-    if (!own) return unstarted(`no free slot: at most ${call.program.concurrency} of it run at once`);
+    const unstarted = (what: string, within = timeoutMs) => refuse(signal.aborted ? `its program ${id} was stopped before it started` : `its program ${id} didn't start within ${within / 1000} s (${what})`);
+    const own = await this.slotsOf(call.plugin, call.program).take(waitUntil, signal);
+    if (!own) return unstarted(`no free slot: at most ${call.program.concurrency} of it run at once`, waitMs);
     try {
-      const slot = await this.host.take(deadline, signal);
-      if (!slot) return unstarted(`no free slot: at most ${this.host.size} programs run at once on this computer`);
+      const slot = await this.host.take(waitUntil, signal);
+      if (!slot) return unstarted(`no free slot: at most ${this.host.size} programs run at once on this computer`, waitMs);
       try {
+        if (call.bound) deadline = this.now() + timeoutMs;
         // Screened and pinned just before it starts (an address checked is the one it connects to), each within what is
         // left of its deadline and its signal: past them, it stops before the next lookup and frees its slots.
         const connect: Connect[] = [];
-        for (const resource of resources as string[]) {
-          const screen = this.deps.screen;
-          const screened = screen ? await within((left) => screen(resource, left), deadline, signal, this.now) : { refused: `${resource}: no destination can be reached` };
+        for (const screen of screens) {
+          const screened = await within(screen, deadline, signal, this.now);
           if (!screened) return unstarted("its destinations' addresses were being checked");
-          if ("refused" in screened) return refuse(screened.refused);
-          connect.push({ host: screened.host, port: screened.port, address: screened.address });
+          // No longer the call's to reach (it ended, its inbox paused or changed meanwhile): refused, no destination's words.
+          if ("refused" in screened && screened.unbound) return refuse(screened.refused);
+          if ("refused" in screened) { ledger.refused++; throw new ProcessDestinationRefused(screened.refused, screened.transient === true); }
+          connect.push({ host: screened.host, port: screened.port, address: screened.address, ...(screened.addresses ? { addresses: [...screened.addresses] } : {}) });
         }
         const stdin = `{"input":${input},"household":${JSON.stringify({ connect })}}`;
         if (Buffer.byteLength(stdin) > PROCESS_STDIN_MAX_BYTES) return refuse(TOO_LARGE);
         if (signal.aborted || this.now() >= deadline) return unstarted("before it started");
         const outcome = await (this.deps.run ?? runScript)({
           python, root: this.root, plugin: call.plugin, script: call.script, stdin, deadline, maxStdout, signal, now: this.now,
+          ...(this.deps.certificates ? { certificates: { ...this.deps.certificates } } : {}),
           // Spawned: a run from here on, and something may have happened (the call's ledger). Never before.
           started: (exited) => { ledger.runs++; call.dispatched(); call.started(exited); },
         });

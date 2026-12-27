@@ -43,7 +43,7 @@ import { sourceHostMigrations } from "../../src/infra/source-house-store";
 import { INBOX_HOST_OWNER } from "../../src/infra/inbox-host-store";
 import { MemoryStore } from "../../src/plugins/memory/store";
 import { bundledPlugins } from "../../src/app/plugins";
-import { fakeClock, publicResolve, tempDir, waitFor } from "../helpers";
+import { fakeClock, publicResolve, tempDir, waitFor, PYTHON } from "../helpers";
 import { approvalRunFile } from "../../src/infra/approval-store";
 import { holdInstanceLock, instanceLockFile } from "../../src/infra/instance-lock";
 import { withBackupLocks } from "../../src/app/backup-guard";
@@ -121,7 +121,7 @@ function setup() {
     turns: { store: store.turns, targets: store.turnTargets, commits: store.commits },
     // The bundled plugins but memory (what these tests send bots carries no memory block), and plugins' data in the
     // database as `runDaemon` gives it. Memory in a running Household: test/app/memory-daemon.test.ts.
-    plugins: { bundled: bundledPlugins().filter((plugin) => (plugin.manifest as { household: { id: string } }).household.id !== "memory"), records: store.plugins, storage: store.pluginStorage(() => "aside") } as NonNullable<DaemonDeps["plugins"]>,
+    plugins: { bundled: bundledPlugins().filter((plugin) => (plugin.manifest as { household: { id: string } }).household.id !== "memory"), records: store.plugins, storage: store.pluginStorage(() => "aside"), ...PYTHON } as NonNullable<DaemonDeps["plugins"]>,
     history: { search: async () => ({ records: [], more: false }) },
     openChannels: (houses: House[]) =>
       new Map(

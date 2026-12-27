@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, ApiError, type ConnectorPendingView, type WorkspaceAccountsView, type PluginSettingsView, type PluginView } from "../api";
 import { checkSettings, issueWords, settingFromText, type SettingField } from "../../src/core/plugin-settings";
-import { outboundWords, processWords } from "../../src/core/plugin";
+import { outboundWords, processWords, pythonLine } from "../../src/core/plugin";
 import { accountsLine, outcomeLines } from "../../src/core/secret-sources";
 import { useDialog } from "./dialog";
 import { Fold, SelectField, Switch, TextField } from "./fields";
@@ -227,6 +227,11 @@ export function PluginRow({ plugin, onToggle, onFinish, notify }: { plugin: Plug
   );
 }
 
+/** The python3 Household runs plugins' programs with, as `house status` says it (`pythonLine`), when the daemon says. */
+export function PythonLine({ python }: { python: string | undefined }) {
+  return python ? <p className="muted" data-python>{python}</p> : null;
+}
+
 /**
  * Settings → Plugins (p3-design.md §8): every plugin, built in or local, with what it may do and whether it is on; a
  * switch turns one on or off (and tries a failed one again), after a confirmation. Adding a local plugin is done on
@@ -235,6 +240,7 @@ export function PluginRow({ plugin, onToggle, onFinish, notify }: { plugin: Plug
 export function PluginsSection({ notify }: { notify: (text: string, warning?: boolean) => void }) {
   const [plugins, setPlugins] = useState<PluginView[]>();
   const [unknownLocal, setUnknownLocal] = useState<string>();
+  const [python, setPython] = useState<string>();
   const [error, setError] = useState("");
   const dialog = useDialog();
   const load = useCallback(async () => {
@@ -242,6 +248,7 @@ export function PluginsSection({ notify }: { notify: (text: string, warning?: bo
       const view = await api.plugins();
       setPlugins(view.plugins);
       setUnknownLocal(view.unknownLocal);
+      setPython(pythonLine(view.python));
       setError("");
     } catch (e) {
       setError((e as Error).message);
@@ -306,6 +313,7 @@ export function PluginsSection({ notify }: { notify: (text: string, warning?: bo
         {plugins?.map((plugin) => <PluginRow key={plugin.id} plugin={plugin} onToggle={(on) => toggle(plugin, on)} onFinish={() => finish(plugin)} notify={notify} />)}
       </ul>
       {unknownLocal && <p className="error">Local plugins are unknown now: {unknownLocal}</p>}
+      <PythonLine python={python} />
       <SourceOrphans notify={notify} confirm={dialog.open} />
       <p className="muted">To add a local plugin, run <code>house plugin add &lt;folder&gt;</code> on this computer: its folder is copied once and shown before you confirm.</p>
       {dialog.element}

@@ -12,7 +12,7 @@ import { InboxDestinations } from "../../src/app/inbox-destinations";
 import { HouseInboxes } from "../../src/app/house-inboxes";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { coreProviders, InboxSeam, type InboxConsumerSide } from "../../src/app/inbox-seam";
-import { httpProviders, telegramProvider } from "../plugins/inbox-kit";
+import { httpProviders, mailProviders, telegramProvider } from "../plugins/inbox-kit";
 import { householdPorts, OwnerDestinations } from "../../src/app/owner-destinations";
 import type { DialRequest, OutboundDialer, PinnedTarget } from "../../src/infra/outbound";
 import type { PluginRecord, PluginRecords } from "../../src/infra/plugin-store";
@@ -98,11 +98,11 @@ function fixtures(seen: Seen, poll?: InboxSourceContribution["poll"], testHook?:
   return [consumer, provider];
 }
 
-function setup(options: { poll?: InboxSourceContribution["poll"]; table?: Record<string, string[]>; test?: (ctx: PluginContext) => InboxSourceContribution["test"] } = {}) {
+function setup(options: { poll?: InboxSourceContribution["poll"]; table?: Record<string, string[]>; test?: (ctx: PluginContext) => InboxSourceContribution["test"]; resolve?: (host: string) => Promise<string[]> } = {}) {
   const seen: Seen = { polls: [], tests: [] };
   const stateDir = tempDir();
   const table = options.table ?? { "notes.example.com": ["93.184.215.20"], "feeds.example.com": ["93.184.215.21"], "draft.example.com": ["93.184.215.22"], "other.example.com": ["93.184.215.23"], "imap.example.com": ["93.184.215.24"] };
-  const owner = new OwnerDestinations({ kv: memoryKv(), resolve: async (host) => { const found = table[host]; if (!found) throw new Error("ENOTFOUND"); return found; }, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
+  const owner = new OwnerDestinations({ kv: memoryKv(), resolve: options.resolve ?? (async (host) => { const found = table[host]; if (!found) throw new Error("ENOTFOUND"); return found; }), own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
   const dialed: { target: PinnedTarget; request: DialRequest }[] = [];
   const dialer: OutboundDialer = { fetch: async (target, request) => { dialed.push({ target, request }); return new Response("ok"); }, socket: () => { throw new Error("no"); } };
   const posted: InboxItem[] = [], delivered: { pet: string; item: InboxItem }[] = [];
@@ -115,7 +115,7 @@ function setup(options: { poll?: InboxSourceContribution["poll"]; table?: Record
   // Telegram's kind is the Telegram plugin's (P5.7): as its host would hand it, its updates echoing the bot's token.
   const telegram = telegramProvider(async (source) => ({ items: [{ id: "u1", title: "update", text: `read with ${(source as { token: string }).token}` }] }));
   const seam = new InboxSeam({
-    core: coreProviders(async () => ({ items: [] })), plugins: () => new Map([...http, ["telegram-bot", telegram] as const, ...late.host!.inboxProviders()]), destinations, key: new Uint8Array([9]),
+    core: coreProviders(async () => ({ items: [] })), plugins: () => new Map([...http, ["telegram-bot", telegram] as const, ...mailProviders(), ...late.host!.inboxProviders()]), destinations, key: new Uint8Array([9]),
     deliver: { post: async (_h, _i, item) => { posted.push(item); }, pet: (_h, _i, pet, item) => { delivered.push({ pet, item }); } },
   });
   holder.seam = seam;
@@ -432,9 +432,9 @@ describe("leases (review M3)", () => {
 
 describe("names and grants (§3.0, §5.4)", () => {
   const context = { version: VERSION, reservedIds: new Set<string>(), bundled: false };
-  test("a plugin claiming a kind core reads is refused, whatever it is (imap, pop3); the http family is plugin Inboxes' (P5.6), telegram-bot Telegram's (P5.7)", () => {
+  test("no kind is core's own since P5.9: imap and pop3 pass a manifest alone (the host refuses them for any id but mail's, below)", () => {
     for (const kind of ["imap", "pop3"]) {
-      expect(() => validateManifest(manifest("grab", { grants: ["inbox-source"], provides: { inboxSources: [kind] } }), context)).toThrow(`the inbox source kind ${kind} is Household's own`);
+      expect(validateManifest(manifest("grab", { grants: ["inbox-source"], provides: { inboxSources: [kind] } }), context).provides.inboxSources).toEqual([kind]);
     }
   });
   test("inbox-source needs its kinds; owner-outbound needs inbox sources; a kind named twice is refused", () => {
@@ -465,6 +465,11 @@ describe("names and grants (§3.0, §5.4)", () => {
     // itself passes (no longer a kind core reads), the host refuses the name.
     const telegram = validateManifest(manifest("grab", { grants: ["inbox-source"], provides: { inboxSources: ["telegram-bot"] } }), context);
     expect(host.nameClash(telegram, [])).toBe("the inbox source kind telegram-bot is reserved for plugin telegram");
+    // Mailboxes, core's until P5.9: plugin Mail's alone, with it installed or not.
+    for (const kind of ["imap", "pop3"]) {
+      const mail = validateManifest(manifest("grab", { grants: ["inbox-source"], provides: { inboxSources: [kind] } }), context);
+      expect(host.nameClash(mail, [])).toBe(`the inbox source kind ${kind} is reserved for plugin mail`);
+    }
     expect(host.nameClash(validateManifest(manifest("grab", { grants: ["inbox-source"], provides: { inboxSources: ["notes"] } }), context), [])).toBeUndefined();
   });
 });
@@ -500,7 +505,7 @@ describe("review minors", () => {
     // imap.example.com does not resolve: waiting for its address, the owner's words name it; the consumer's don't. What
     // `ctx.inbox` stands on is core's owner side (`HouseInboxes`): its poll within a check says it so.
     const store = new SqliteStore(":memory:");
-    const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), new Uint8Array([9]), undefined, undefined, { destinations: s.destinations, consumer: () => ({ state: "on" }) });
+    const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), new Uint8Array([9]), undefined, undefined, { destinations: s.destinations, consumer: () => ({ state: "on" }), plugins: () => mailProviders() });
     service.setHouses([HOUSE]);
     const error = await service.consumer.check("work", "mail", () => service.consumer.poll("work", "mail", undefined, AbortSignal.timeout(2000))).then(() => undefined, (failure: Error) => failure);
     expect(error?.message).toBe("Its address can't be reached as it was saved; the owner sees why in the workspace's Inboxes.");
@@ -548,4 +553,75 @@ describe("redaction of an off plugin kind (Opus re-check minor 3)", () => {
     // The web chat's path takes the descriptions too.
     expect(chatSecrets(household, knownChannelKinds(), [], (kind) => s.host.inboxSecretPaths(kind))).toContain("notes-token-1234abcd");
   });
+});
+
+describe("a request a timer starts is bound to the inbox source's call it is for (P5.9a re-check)", () => {
+  /**
+   * A timer of a test (of an unsaved draft) or of a poll (of a saved inbox) asks `fetchOwned` while that call runs; its
+   * address's screen is held, and released once the call is still live, has returned, or core gave it up. The dials then.
+   */
+  async function held(kind: "test" | "poll", end: "live" | "returned" | "aborted") {
+    let holding = false, release!: () => void, screening!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const screened = new Promise<void>((resolve) => { screening = resolve; });
+    const table: Record<string, string[]> = { "held.example.com": ["93.184.215.30"], "notes.example.com": ["93.184.215.20"], "feeds.example.com": ["93.184.215.21"], "imap.example.com": ["93.184.215.24"] };
+    const resolve = async (host: string) => {
+      if (host === "held.example.com" && holding) { screening(); await gate; }
+      const found = table[host];
+      if (!found) throw new Error("ENOTFOUND");
+      return found;
+    };
+    const state: { later?: Promise<string> } = {};
+    const body = async () => {
+      const ctx = s.seen.provider!;
+      await new Promise<void>((fired) => ctx.timers.timeout(() => { state.later = ctx.net!.fetchOwned!("https://held.example.com/x").then((response) => `ok ${response.status}`, (error: Error) => error.message); fired(); }, 0));
+      await screened;
+      if (end === "live") await state.later;
+      else if (end === "aborted") await new Promise(() => {});
+      return { items: [] };
+    };
+    const s = setup({ resolve, poll: () => body(), test: () => () => body() });
+    await start(s.host);
+    const inbox = { ...notes, name: "held", title: "Held", source: { kind: "notes", url: "https://held.example.com/x", token: "held-token-1234" } } as unknown as HouseInbox;
+    if (kind === "poll") { await s.destinations.save("work", inbox); s.seam.setHouses([{ ...HOUSE, inboxes: [inbox] }]); }
+    holding = true;
+    const core = new AbortController();
+    const signal = end === "aborted" ? core.signal : AbortSignal.timeout(5000);
+    const call = kind === "test" ? s.seam.test("work", { ...inbox, name: "draft" }, signal) : s.seam.poll("work", "held", undefined, signal);
+    await screened;
+    if (end === "live") release();
+    if (end === "aborted") core.abort();
+    // A poll core gave up is let go of by core's check (the seam awaits its provider); a test's answer is the seam's.
+    const settled = kind === "poll" && end === "aborted" ? "let go" : await call.then(() => "answered", (error: Error) => error.message);
+    release();
+    const later = await state.later!;
+    return { dials: s.dialed.length, later, settled };
+  }
+
+  for (const kind of ["test", "poll"] as const) {
+    test(`a ${kind}'s timer, its screen released while the ${kind} is live: sent`, async () => {
+      expect(await held(kind, "live")).toMatchObject({ dials: 1, later: "ok 200", settled: "answered" });
+    });
+    test(`a ${kind}'s timer, its screen released once the ${kind} returned: never sent`, async () => {
+      const returned = await held(kind, "returned");
+      expect(returned).toMatchObject({ dials: 0, settled: "answered" });
+      expect(returned.later).not.toContain("ok");
+    });
+    test(`a ${kind}'s timer, its screen released once core gave the ${kind} up: never sent`, async () => {
+      const aborted = await held(kind, "aborted");
+      expect(aborted.dials).toBe(0);
+      expect(aborted.later).not.toContain("ok");
+    });
+  }
+});
+
+test("a request whose caller stops it just as its address's screen answers is never dispatched or dialed (the check right before the dial)", async () => {
+  const { ownedFetch } = await import("../../src/app/owned-fetch");
+  const stop = new AbortController();
+  let dials = 0, dispatched = 0;
+  const dialer: OutboundDialer = { fetch: async () => { dials++; return new Response("ok"); }, socket: () => { throw new Error("no"); } };
+  // The screen answers; the caller's stop lands after the screen's answer is taken, before the request goes on.
+  const target = { scheme: "https:" as const, host: "late.example.com", port: 443, screen: async () => { queueMicrotask(() => queueMicrotask(() => stop.abort())); return { address: "93.184.215.40", addresses: ["93.184.215.40"] }; } };
+  await expect(ownedFetch(dialer, [target], "https://late.example.com/x", { signal: stop.signal }, { dispatched: () => { dispatched++; }, refused: () => {} })).rejects.toBeDefined();
+  expect([dials, dispatched]).toEqual([0, 0]);
 });

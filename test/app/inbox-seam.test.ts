@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { countedReal, httpProviders, inboxesFor, telegramProvider } from "../plugins/inbox-kit";
+import { countedReal, httpProviders, inboxesFor, mailProviders, telegramProvider } from "../plugins/inbox-kit";
 import { z } from "zod";
 import { HouseInboxes } from "../../src/app/house-inboxes";
 import { InboxDestinations } from "../../src/app/inbox-destinations";
@@ -42,7 +42,7 @@ function seam(options: { poll?: Poller; plugins?: Map<string, SourceProvider>; l
   const telegram = options.telegram === false ? [] : [["telegram-bot", telegramProvider(options.poll)] as const];
   const instance = new InboxSeam({
     core: coreProviders(options.poll ?? (async () => ({ items: [] }))),
-    plugins: () => new Map([...http, ...telegram, ...(options.plugins ?? [])]),
+    plugins: () => new Map([...http, ...telegram, ...mailProviders(options.poll ?? (async () => ({ items: [] }))), ...(options.plugins ?? [])]),
     deliver: { post: async (_h, inbox, item) => { posted.push({ inbox, item }); }, pet: (_h, inbox, pet, item, at) => { delivered.push({ inbox, pet, item, ...(at ? { at } : {}) }); } },
     key: KEY,
     incarnations: { of: (house, pet) => `${house}/${pet}#1`, live: options.live ?? (() => true) },
@@ -310,7 +310,7 @@ test("a health check's budget covers its first classification; a wait on a mailb
   await service.stop();
   // A mailbox's (screened before its helper runs): the poll's abort cuts the wait.
   const hanging = new OwnerDestinations({ kv: new SqliteStore(":memory:"), resolve: () => new Promise(() => {}), own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
-  const seamed = new InboxSeam({ core: coreProviders(async () => ({ items: [] })), destinations: new InboxDestinations({ owner: hanging, kind: knownInboxKind, dialer }), key: KEY, deliver: { post: async () => {}, pet: () => {} } });
+  const seamed = new InboxSeam({ core: coreProviders(async () => ({ items: [] })), plugins: () => mailProviders(), destinations: new InboxDestinations({ owner: hanging, kind: knownInboxKind, dialer }), key: KEY, deliver: { post: async () => {}, pet: () => {} } });
   seamed.setHouses([work([imap])]);
   const abort = new AbortController();
   setTimeout(() => abort.abort(), 50);
@@ -407,7 +407,9 @@ test("a draft's test: a mailbox at one of Household's ports refused before its h
     poll: async () => ({ items: [] }),
     test: async () => { hooks++; return { items: [] }; },
   };
-  const s = new InboxSeam({ core: coreProviders(Object.assign(async () => { helper++; return { items: [] }; }, { test: async () => { helper++; return { items: [] }; } })), plugins: () => new Map([["notes", hosted]]), destinations, key: KEY, deliver: { post: async () => {}, pet: () => {} } });
+  // Mailboxes are plugin Mail's (P5.9): its provider stands for its helper.
+  const mail = mailProviders(Object.assign(async () => { helper++; return { items: [] }; }, { test: async () => { helper++; return { items: [] }; } }));
+  const s = new InboxSeam({ core: coreProviders(async () => ({ items: [] })), plugins: () => new Map([...mail, ["notes", hosted]]), destinations, key: KEY, deliver: { post: async () => {}, pet: () => {} } });
   s.setHouses([work([])]);
   const bridge = houseInboxSchema.parse({ name: "bridge", title: "Bridge", channel: "1", pets: [], source: { kind: "imap", host: "127.0.0.1", port: 7080, username: "me", password: "pw" } });
   await expect(s.test("work", bridge, AbortSignal.timeout(2000))).rejects.toThrow("port 7080 on this computer is Household's own");

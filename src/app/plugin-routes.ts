@@ -32,6 +32,8 @@ export interface PluginsView {
   plugins: PluginView[];
   /** Why local plugins are unknown now (their records cannot be read), if they are. */
   unknownLocal?: string;
+  /** The python3 Household runs plugins' programs with (`pythonLine`): its path, or null when it found none. */
+  python?: string | null;
 }
 
 /** What turning a plugin on or off came to: it on its own row, and what was done ("tried again": the breaker's mark cleared). */
@@ -120,6 +122,8 @@ const finishBody = z.strictObject({ withoutArchive: z.literal(true), rows: z.arr
 export interface PluginRoutesDeps {
   host: Pick<PluginHost, "list" | "retry" | "label" | "knows" | "unknownLocal" | "manifestOf" | "pending" | "pendingDecided" | "isOn"> & Partial<Pick<PluginHost, "legacyBlocked" | "finishing">>;
   installs: Pick<PluginInstalls, "preview" | "confirm" | "remove">;
+  /** The python3 plugins' programs run with as found now (null: none); none: not said. */
+  python?(): string | null;
   /** A plugin's connector kinds' connections of removed workspaces still to forget (none: it has none). */
   connectorPending?(plugin: string): ConnectorPendingView[];
   /** Where the owner's choice on pending rows is recorded (none: there are no rows to finish). */
@@ -159,7 +163,7 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
       if (rawId === undefined) {
         if (request.method === "GET") {
           const unknown = deps.host.unknownLocal();
-          return json({ plugins: deps.host.list(), ...(unknown ? { unknownLocal: unknown } : {}) } satisfies PluginsView);
+          return json({ plugins: deps.host.list(), ...(unknown ? { unknownLocal: unknown } : {}), ...(deps.python ? { python: deps.python() } : {}) } satisfies PluginsView);
         }
         if (surface !== "cli") return json({ error: `a plugin is added on this computer, with \`${ADD_COMMAND}\`` }, 403);
         const body = addBody.safeParse(await request.json().catch(() => undefined));

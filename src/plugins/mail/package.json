@@ -1,0 +1,17 @@
+{
+  "name": "household-plugin-mail",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "household": {
+    "id": "mail",
+    "label": "Mail",
+    "description": "Reads the mailboxes you set up as inboxes (IMAP or POP3), so their new emails reach the bots you subscribe. Your Email connections are not part of it yet.",
+    "defaultEnabled": true,
+    "entry": { "daemon": "./daemon.ts" },
+    "grants": ["process", "inbox-source"],
+    "provides": { "inboxSources": ["imap", "pop3"] },
+    "processes": [{ "id": "inbox", "run": "python3", "script": "./inbox-mail.py", "concurrency": 2 }]
+  }
+}

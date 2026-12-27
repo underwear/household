@@ -69,6 +69,8 @@ export interface DoctorDeps {
    * Household (its state folder) are. None: not checked.
    */
   services?: { home: string; platform: NodeJS.Platform };
+  /** Where a command is found on this process's PATH (the CLI passes `Bun.which`): the python3 doctor shows; none: not shown. */
+  which?: (command: string) => string | undefined;
 }
 
 /**
@@ -126,7 +128,7 @@ const firstLine = (text: string) => text.split("\n")[0]!.trim();
  * Checks what Household needs, in plain words: Docker (only to build images the release does not publish), openssl, the config (only its owner may read it: it holds
  * the keys and bot tokens; each pet has a key), each configured bot with its messenger (the only network calls), the daemon.
  */
-export async function doctor({ paths, config, agents = knownAgents(), run, images = async () => ({ kind: "build" }), microsandbox = {}, msb = (args) => microvmRuntime(paths).invoke(args), systemTmp, bundled = bundledPlugins(), services }: DoctorDeps): Promise<Finding[]> {
+export async function doctor({ paths, config, agents = knownAgents(), run, images = async () => ({ kind: "build" }), microsandbox = {}, msb = (args) => microvmRuntime(paths).invoke(args), systemTmp, bundled = bundledPlugins(), services, which = () => undefined }: DoctorDeps): Promise<Finding[]> {
   const findings: Finding[] = [];
   // A migration restore not finished, before either store is read: nothing else is checked until it is (the database
   // and the config may be half one backup's).
@@ -167,7 +169,18 @@ export async function doctor({ paths, config, agents = knownAgents(), run, image
   }
   findings.push(...microsandboxStorage(microsandbox.env, microsandbox));
   const python = await run(["python3", "--version"]);
-  findings.push({ ok: python.ok, text: python.ok ? "python3: ready (skills, instructions and inbox files)" : "python3: required for shared skills, bots' instructions and inbox files" });
+  if (running && running.python !== undefined) {
+    // A running Household says which python3 it runs plugins' programs with (or that it found none): that one, never this
+    // command's, whose PATH may be another.
+    findings.push(running.python
+      ? { ok: true, text: `python3: ready (${running.python}, as the running Household found it) (skills, instructions, inbox files and plugins' programs)` }
+      : { ok: false, text: "python3: not found by the running Household: plugins' programs (Mail's mailbox checks) can't run until it is; it looks again at each run" });
+  } else {
+    // Household stopped, or one too old to say: this command's own probe, said as such.
+    const where = which("python3");
+    const said = where ? ` (this command finds ${where}${running ? "; the running Household doesn't say which one it uses" : ""})` : "";
+    findings.push({ ok: python.ok, text: python.ok ? `python3: ready${said} (skills, instructions, inbox files and plugins' programs)` : "python3: required for shared skills, bots' instructions, inbox files and plugins' programs (Mail's mailbox checks)" });
+  }
   const openssl = await run(["openssl", "version"]);
   findings.push(
     openssl.ok
