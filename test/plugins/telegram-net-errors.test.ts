@@ -174,29 +174,88 @@ test("a timeout, or the caller's abort, is still no answer in time; with how lon
   expect(api.paths.length).toBe(2);
 });
 
-test("only ctx.net's own failure words are read, and lose this bot's token all the same; anything else says nothing but the time", async () => {
+test("why a call got no answer is rebuilt from known parts only: ctx.net's forms, Telegram's host, a transport code; anything else says nothing but the time", async () => {
   const lib = pluginLib();
-  // A token whose secret part fits a host's letters: ctx.net-shaped words could carry it.
+  // A token whose secret part fits a host's letters: words in ctx.net's shape could carry it, in any case or encoding.
   const token = "6161:abcdefghijklmnopqrstuvwxyz0123456789", secret = token.slice(token.indexOf(":") + 1);
   let thrown: unknown;
   const runtime = testRuntime("http://127.0.0.1:1", { fetch: async () => { throw thrown; } });
   const call = async (error: unknown) => { thrown = error; return failure(new BotApi(runtime, token).call("getMe", {})); };
 
-  // ctx.net's words, read after its label; what is not this bot's token kept.
-  const reset = await call(lib.userError("plugin Telegram could not reach api.telegram.org (ECONNRESET)"));
-  expect(reset.message).toMatch(/^Telegram getMe failed: unreachable \(could not reach api\.telegram\.org \(ECONNRESET\), after 0\.\d s\)$/);
-  // Words in ctx.net's shape with the token in them (as no ctx.net words are): redacted, as is and its secret part alone.
-  const echoed = await call(lib.userError(`plugin Telegram could not reach api.telegram.org: ${secret} ${secret}`));
-  expect(echoed.reason).toBe("could not reach api.telegram.org: [redacted] [redacted]");
-  expect(echoed.message).not.toContain(secret);
-  const host = await call(lib.userError(`plugin Telegram could not reach ${secret}.example.org (ECONNRESET)`));
-  expect(host.reason).toBe("could not reach [redacted].example.org (ECONNRESET)");
-  // Not ctx.net's: a raw error in its shape, a user error quoting the URL, a fetch error carrying it (Bun's `path`).
+  // ctx.net's forms, told as they are, naming Telegram's host whatever host the words say.
+  const told = async (message: string) => (await call(lib.userError(message))).reason;
+  expect((await call(lib.userError("plugin Telegram could not reach api.telegram.org (ECONNRESET)"))).message).toMatch(/^Telegram getMe failed: unreachable \(could not reach api\.telegram\.org \(ECONNRESET\), after 0\.\d s\)$/);
+  expect(await told(`plugin Telegram could not reach ${secret}.example.org (ECONNRESET)`)).toBe("could not reach api.telegram.org (ECONNRESET)");
+  expect(await told("plugin Telegram could not reach api.telegram.org: its name does not resolve")).toBe("could not reach api.telegram.org: its name does not resolve");
+  expect(await told("plugin Telegram could not reach api.telegram.org: the request took longer than 35 s")).toBe("could not reach api.telegram.org: the request took longer than 35 s");
+  expect(await told("plugin Telegram may not reach api.telegram.org: it resolves to an address that is not public")).toBe("may not reach api.telegram.org: it resolves to an address that is not public");
+  expect(await told("plugin Telegram could not read api.telegram.org: its answer is larger than 1048576 bytes")).toBe("could not read api.telegram.org: its answer is larger than 1048576 bytes");
+  // In ctx.net's shape but not one of its forms, a code that is no transport's, a number out of bounds: nothing.
+  const hex = Buffer.from(secret).toString("hex");
+  for (const message of [
+    `plugin Telegram could not reach api.telegram.org: ${secret}`, `plugin Telegram could not reach api.telegram.org: ${hex}`, `plugin Telegram could not reach api.telegram.org (${secret.toUpperCase()})`,
+    "plugin Telegram could not reach api.telegram.org (ECONNRESET): more", "plugin Telegram could not reach api.telegram.org: the request took longer than 123456789 s",
+    "plugin Telegram could not reach api.telegram.org", `plugin Telegram could not reach ${BOT_API}/bot${token}/getMe`,
+  ]) expect(await told(message)).toBeUndefined();
+  // Not ctx.net's: a raw error in its shape, a fetch error carrying the URL (Bun's `path`), a string, nothing.
   const raw = Object.assign(new TypeError(`ECONNRESET: The socket connection was closed unexpectedly`), { code: "ECONNRESET", path: `${BOT_API}/bot${token}/getMe` });
-  for (const error of [new Error("plugin Telegram could not reach api.telegram.org (ECONNRESET)"), lib.userError(`plugin Telegram could not reach ${BOT_API}/bot${token}/getMe`), raw, "a string", undefined]) {
-    const told = await call(error);
-    expect(told.message).toMatch(/^Telegram getMe failed: unreachable \(after 0\.\d s\)$/);
-    expect(told.reason).toBeUndefined();
+  for (const error of [new Error("plugin Telegram could not reach api.telegram.org (ECONNRESET)"), raw, "a string", undefined]) {
+    const failed = await call(error);
+    expect(failed.message).toMatch(/^Telegram getMe failed: unreachable \(after 0\.\d s\)$/);
+    expect(failed.reason).toBeUndefined();
+  }
+});
+
+/** `text` with the secret in none of its forms: as is, upper or lower case, hex. */
+const showsSecret = (text: string, secret: string) => [secret, secret.toUpperCase(), secret.toLowerCase(), Buffer.from(secret).toString("hex"), Buffer.from(secret).toString("hex").toUpperCase()].some((form) => text.includes(form));
+
+test("a connection error whose code is the token's secret upper-cased (through the host and the real ctx.net): neither the log nor the event file shows it", async () => {
+  const upper = SECRET.toUpperCase();
+  expect(upper).toMatch(/^[A-Z0-9_]{1,40}$/); // a code ctx.net passes on as one
+  const dialer = { fetch: async () => { throw Object.assign(new Error("connection failed"), { code: upper }); }, socket: () => { throw new Error("no sockets here"); } };
+  const api = await rawTelegram(() => "hold");
+  const { lines, printed, eventLog } = await polling(api.url, { dialer });
+  await waitFor(() => lines.some((line) => line.includes("polling failed")), 10_000);
+  expect(lines.find((line) => line.includes("polling failed"))).toMatch(/polling failed \(Telegram getUpdates failed: unreachable \(after \d+\.\d s\)\); retrying$/);
+  const log = eventLog();
+  expect(log).toContain("polling failed");
+  // The positive control: the check finds the code where it is.
+  expect(showsSecret(`(${upper})`, SECRET)).toBe(true);
+  for (const text of [log, ...lines, ...printed]) expect(showsSecret(text, SECRET)).toBe(false);
+}, 20_000);
+
+test("a token check whose failure words carry the secret lower-cased or in hex: the owner's words show neither", async () => {
+  const lib = pluginLib();
+  const token = "7171:AAH4xMixedCaseSecretValue0123456789ab", secret = token.slice(token.indexOf(":") + 1);
+  let thrown: unknown;
+  const check = telegramBotToken(testRuntime("http://127.0.0.1:1", { fetch: async () => { throw thrown; } }), () => Date.now(), false);
+  const hex = Buffer.from(secret).toString("hex");
+  for (const suffix of [`: ${secret.toLowerCase()}`, `: ${hex}`, ` (${secret.toUpperCase()})`]) {
+    thrown = lib.userError(`plugin Telegram could not reach api.telegram.org${suffix}`);
+    const told = await check.accept(token).then(() => "accepted", (error: unknown) => (error as Error).message);
+    expect(told).toMatch(/^Telegram could not be asked about the token: Telegram getMe failed: unreachable \(after \d+\.\d s\); try again$/);
+    expect(showsSecret(told, secret)).toBe(false);
+  }
+  expect(showsSecret(`x ${hex}`, secret)).toBe(true);
+});
+
+test("a call its caller cancels says no reason, whatever the cancellation carries: getFile and the file itself", async () => {
+  const lib = pluginLib();
+  const token = "8181:AAH4xAbortedCallSecret00000000000000", secret = token.slice(token.indexOf(":") + 1);
+  const runtime = testRuntime("http://127.0.0.1:1", { fetch: () => new Promise<never>(() => {}) });
+  const shaped = () => lib.userError(`plugin Telegram could not reach api.telegram.org (ECONNRESET): ${secret.toLowerCase()}`);
+  const plain = () => lib.userError("plugin Telegram could not reach api.telegram.org (ECONNRESET)");
+  for (const reason of [shaped, plain]) {
+    const getFile = new AbortController();
+    setTimeout(() => getFile.abort(reason()), 50);
+    const asked = await failure(new BotApi(runtime, token).call("getFile", { file_id: "x" }, { signal: getFile.signal }));
+    expect(asked.message).toMatch(/^Telegram getFile failed: no answer in time \(after 0\.\d s\)$/);
+    expect(asked.reason).toBeUndefined();
+    const file = new AbortController();
+    setTimeout(() => file.abort(reason()), 50);
+    const read = await failure(new BotApi(runtime, token).file("photos/file_1.jpg", 1024, file.signal));
+    expect(read.message).toMatch(/^Telegram file failed: no answer in time \(after 0\.\d s\)$/);
+    expect(showsSecret(`${asked.message} ${read.message}`, secret)).toBe(false);
   }
 });
 
