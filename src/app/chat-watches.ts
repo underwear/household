@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { SeenChat } from "../core/channel";
 import { shownChatTitle, type WatchChats } from "../core/channels";
 import { HouseholdError } from "../core/errors";
+import { NET_TIMEOUT_MAX_MS } from "../core/plugin";
 import { redactValues } from "../core/redact";
 import { NotFoundError } from "../infra/config-store";
 import type { BotReservations } from "./bot-reservations";
@@ -57,6 +58,8 @@ export interface ChatWatchDeps {
   /** The ids of the house's owners on `platform`: the groups they brought the bot to come first. */
   owners: (house: string, platform: string) => readonly string[];
   now?: () => number;
+  /** The most a watch that ended keeps its bot for reads not let go yet (`NET_TIMEOUT_MAX_MS` unless given: a test's). */
+  releaseCapMs?: number;
   /** How often what nobody asks about is swept (tests: shorter). */
   sweepMs?: number;
 }
@@ -167,7 +170,9 @@ export class ChatWatches {
       delete watch.token;
       return release();
     }
-    watch.running = watcher(token, { signal, timeoutMs: WATCH_MS, maxUpdates: WATCH_UPDATES, seen: (chats) => { if (!signal.aborted) watch.chats = chats; } }).then(
+    // When its reads have been let go by their transport, as the watcher says it ends (none said: as it ends).
+    let settling: Promise<unknown> | undefined;
+    watch.running = watcher(token, { signal, timeoutMs: WATCH_MS, maxUpdates: WATCH_UPDATES, seen: (chats) => { if (!signal.aborted) watch.chats = chats; }, settled: (given) => { settling = given; } }).then(
       () => { if (watch.status === "watching") watch.status = "ended"; },
       (error) => {
         if (watch.status !== "watching") return;
@@ -177,7 +182,12 @@ export class ChatWatches {
       },
     ).finally(() => {
       delete watch.token;
-      release();
+      // The watch is over now (a reload, a stop, the form's close wait on nothing more); the bot is handed on once its
+      // reads have been let go by their transport, or at the cap, in the background: never beside one still on its way.
+      const capMs = this.deps.releaseCapMs ?? NET_TIMEOUT_MAX_MS;
+      let bound: ReturnType<typeof setTimeout> | undefined;
+      const capped = new Promise<void>((resolve) => { bound = setTimeout(resolve, capMs); bound.unref?.(); });
+      void Promise.race([(settling ?? Promise.resolve()).then(() => undefined, () => undefined), capped]).then(() => { clearTimeout(bound); release(); });
     });
   }
 
