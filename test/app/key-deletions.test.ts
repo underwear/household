@@ -27,7 +27,7 @@ import { stageSignins } from "./signin-values";
 const SIGNIN = "claude-signin:org-1";
 
 /** A Claude-like source: one folder per key, one job per key at a time (`SigninState`), its renewals held as Claude's. */
-function claudeLike(root: string, options: { on?: () => boolean; failing?: boolean } = {}) {
+function claudeLike(root: string, options: { on?: () => boolean; failing?: boolean; failOnce?: boolean } = {}) {
   const state = new SigninState();
   const forgotten: string[] = [];
   const source: DeletionSource = {
@@ -38,7 +38,7 @@ function claudeLike(root: string, options: { on?: () => boolean; failing?: boole
     forget: (key, still) => state.lock(key, async () => {
       if (!(await still())) return false;
       forgotten.push(key);
-      if (options.failing) throw new Error(`could not remove /secret/store/${key}: token sk-ant-oat01-leak`);
+      if (options.failing || (options.failOnce && forgotten.length === 1)) throw new Error(`could not remove /secret/store/${key}: token sk-ant-oat01-leak`);
       await removeKeyFolder(root, key);
       return true;
     }),
@@ -57,14 +57,14 @@ function signedIn(root: string, key: string, tokens = "old"): string {
 
 const tokensIn = (folder: string) => (existsSync(join(folder, ".credentials.json")) ? (JSON.parse(readFileSync(join(folder, ".credentials.json"), "utf8")) as { tokens: string }).tokens : undefined);
 
-async function rig(options: { on?: () => boolean; capMs?: number; failing?: boolean; records?: (store: SqliteStore) => SqliteStore; ids?: string[] } = {}) {
+async function rig(options: { on?: () => boolean; capMs?: number; failing?: boolean; failOnce?: boolean; records?: (store: SqliteStore) => SqliteStore; ids?: string[] } = {}) {
   const dir = tempDir();
   const root = join(dir, "claude-auth");
   const config = new ConfigStore(join(dir, "household.yaml"), knownChannelKinds, []);
   await config.addKey("k", { provider: "anthropic", value: SIGNIN });
   const store = new SqliteStore(":memory:");
   const records = options.records ? options.records(store) : store;
-  const claude = claudeLike(root, { ...(options.on ? { on: options.on } : {}), ...(options.failing ? { failing: true } : {}) });
+  const claude = claudeLike(root, { ...(options.on ? { on: options.on } : {}), ...(options.failing ? { failing: true } : {}), ...(options.failOnce ? { failOnce: true } : {}) });
   /** A renewal of a key under way, by key (its end resolves it): what the deletion waits for. */
   const renewals = new Map<string, Promise<void>>();
   const lines: string[] = [];
@@ -220,10 +220,9 @@ test("each removal has its own identity: removed, added back, removed again whil
   expect([existsSync(folder), r.claude.forgotten, record(r)]).toEqual([false, ["k"], undefined]);
 });
 
-test("an older removal never clears a later one's record: the later one failing keeps it for the next start", async () => {
-  const ids = ["first", "second"];
-  const r = await rig({ ids, failing: true });
-  signedIn(r.root, "k");
+test("an older removal never clears a later one's record, nor deletes for it: the later one's deletion failing (once) keeps its record for the next start", async () => {
+  const r = await rig({ ids: ["first", "second"], failOnce: true });
+  const folder = signedIn(r.root, "k");
   const renewal = r.renewing("k");
   await Bun.sleep(10);
   const first = await r.remove();
@@ -231,9 +230,17 @@ test("an older removal never clears a later one's record: the later one failing 
   const second = await r.remove();
   renewal.finish();
   await Promise.all([first.done, second.done]);
+  // The first removal's task found the record no longer its own: it did nothing. The second's deletion failed (the
+  // source's first try): its record stays, the folder with it, for the next start.
+  expect(r.claude.forgotten).toEqual(["k"]);
   expect(JSON.parse(record(r)!)).toMatchObject({ id: "second" });
+  expect(existsSync(folder)).toBe(true);
   expect(r.lines).toContain("key k: its sign-in in claude-signin could not be deleted (error); tried again at the next start");
   expect(r.lines.join("\n")).not.toContain("sk-ant");
+  // The next start finishes it.
+  r.deletions.resume();
+  await r.deletions.settled(Date.now() + 5000);
+  expect([existsSync(folder), record(r)]).toEqual([false, undefined]);
 });
 
 test("Claude's ordering: a new sign-in's save under the source's lock, then its key added to household.yaml, racing the deletion: the save calls the deletion off, the new tokens stay", async () => {
