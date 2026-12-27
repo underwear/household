@@ -560,3 +560,16 @@ test("a stop's drain waits for a boot that may have a VM (its image ready, not h
     expect(((await opening) as Error).message).toBe(STOPPING_WORDS);
   }
 });
+
+test("a leased command (p6-design.md §4.7): PetPlane asks its lease again right before it is spawned (ended: nothing runs), and runs it on the lease's own signal", async () => {
+  const runtime = new FakeRuntime();
+  runtime.output = () => "READY";
+  const plane = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, { host: "h", proxyPort: 1, relayPort: 2, tokenFor: () => "t" });
+  const vm = await plane.runUtility({ name: "fixture-harness", home: "/home/agent" }, { house: "household-auth", pet: "u-1" }, {}, { utility: "renew", lasting: true });
+  const lease = new AbortController();
+  expect(await vm.exec(["sh", "-c", "renew"], "token", 60_000, { still: () => true, signal: lease.signal })).toMatchObject({ ok: true });
+  expect(runtime.leasedExecs).toEqual(["household-utility-u-1: sh -c renew < token"]);
+  const before = runtime.execs.length;
+  expect(await vm.exec(["sh", "-c", "renew"], "token", 60_000, { still: () => false, signal: lease.signal })).toMatchObject({ ok: false });
+  expect(runtime.execs.length).toBe(before);
+});

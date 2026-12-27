@@ -102,7 +102,8 @@ test("the stop's lease deadline counts from the signal, however long the steps b
     const started = Date.now();
     await daemon.stop(Date.now() - 2000);
     stopped = true;
-    expect(Date.now() - started).toBeLessThan(1000 + 3000);
+    // About the 1 s left, never the full wait again (3 s).
+    expect(Date.now() - started).toBeLessThan(2500);
     expect(await ran).toEqual({ ok: false, output: "" });
     expect(f.lines.filter((line) => line.includes("a renewal (renewal of key k) did not finish before Household stopped; if its bots get no answers, sign in again"))).toHaveLength(1);
   } finally {
