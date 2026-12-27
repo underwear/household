@@ -61,7 +61,7 @@ Inboxes you had before this version were checked once at the upgrade, as if you 
 - **Health check** sends one "down" event after a few failures in a row, then "recovered".
 - **JSON watcher** sends an event when a JSON answer changes, or only the fields you pick, such as `/price`.
 - **Alerts** from Grafana or Datadog: their state changes. Give their tokens read access only.
-- **Telegram Bot Updates** delivers what people send to a Telegram bot, such as a public feedback bot. Make one with BotFather just for this: an inbox takes all of a bot's updates, so don't reuse a bot from your channels.
+- **Telegram Bot Updates** delivers what people send to a Telegram bot, such as a public feedback bot. Make one with BotFather just for this: an inbox takes all of a bot's updates, so don't reuse a bot from your channels. The [Telegram](../plugins/#built-in-plugins) plugin reads it: with that plugin off, such an inbox isn't checked and says so, its settings and events kept, and the bot's token never reaches the Inboxes plugin.
 - **Custom HTTP** reads your own app's events from an endpoint you run (format below).
 
 <details>

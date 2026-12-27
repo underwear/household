@@ -29,11 +29,14 @@ their settings.
   talked through Telegram before keeps doing so with nothing to change: the same bot tokens, the same chats, its bots'
   threads and topics, and its place in each bot's messages, so nothing is read twice or lost. It connects only to
   Telegram's own servers (`api.telegram.org`), and each bot keeps one reader: a Telegram channel and an inbox never read
-  the same bot at once. Turned off, its channels stay in your configuration and show that they need the plugin, its
-  bots stop reading (Telegram keeps their messages until it is on again), owners on Telegram are nobody's owner
+  the same bot at once. It also reads the inboxes of kind **Telegram Bot Updates** (a bot's token reaches this plugin
+  alone, never Inboxes) and gives bots their skill for Telegram widgets. Turned off, its channels stay in your
+  configuration and show that they need the plugin, its bots stop reading (Telegram keeps their messages until it is on
+  again), its inboxes aren't checked and say they need it (their settings and events kept, their name, bots and
+  delivery still yours to edit), bots lose the widgets skill at their next start, owners on Telegram are nobody's owner
   meanwhile, and cards waiting for you are decided in **Approvals** in the admin or with `house approvals`. Turned on
-  again, each bot reads on from where it stopped. No other plugin may take its names (the `telegram` owners, its kinds
-  of channel) while it is installed, on or off.
+  again, each bot and inbox reads on from where it stopped. No other plugin may take its names (the `telegram` owners,
+  its kinds of channel, the `telegram-bot` inbox source) while it is installed, on or off.
 - **Slack** brings [Slack DMs](../channels/#slack): your direct messages with a Slack app of yours, a thread per bot. It
   is on by default, so a household that talked through Slack before keeps doing so with nothing to change: the same
   tokens, the same DM, each bot's thread, the cards it posted, and the events it has seen, so none comes twice. It
@@ -98,7 +101,8 @@ their settings.
   so a household that had inboxes keeps them with nothing to change: the same inboxes, their histories and the events
   still waiting, checked as before; the first check after the update goes on from where the last one stopped, bringing
   nothing again and skipping nothing. It also reads the feeds, health checks, JSON watchers, HTTP sources, Grafana
-  alerts and Datadog monitors; a Telegram bot's updates and mailboxes are still read by Household itself. The workspace
+  alerts and Datadog monitors; a Telegram bot's updates are the Telegram plugin's, and mailboxes are still read by
+  Household itself. The workspace
   switch **Inboxes** is still yours (off until you turn it on). The inboxes' settings and the "Test connection" stay
   Household's, and so do where an inbox may reach, what is masked of what a source says, who gets an event and how a bot
   is told it comes from outside.
@@ -252,14 +256,14 @@ own homes, or from Household's own folders.
 
 A plugin may bring a kind of [inbox](../inboxes/) source ("reads sources for inboxes (notes)"). The bundled plugin
 Inboxes is one: it reads the feeds, health checks, JSON watchers, HTTP sources, Grafana alerts and Datadog monitors,
-and Household reads mailboxes and a Telegram bot's updates itself. A kind another plugin brings is coming: in this
+the Telegram plugin a Telegram bot's updates, and Household reads mailboxes itself. A kind another plugin brings is coming: in this
 version an inbox of such a kind can't be set up in the admin or with `house` yet. Household keeps the
 inbox itself: its name, its channel, its bots and how they get its events, the source's passwords and tokens (written
 once, never shown back) and who gets each event. The plugin's code reads the source and nothing else: Household hands
 it one inbox's own source settings at a time, never another inbox's, and masks what it returns before anyone reads it,
 so a source that repeats its address or its credentials doesn't pass them on. Its kinds are its own: it can't take a
-kind Household reads itself (mail, the Telegram bot), one kept for the plugin Inboxes (RSS and the others it reads,
-even with Inboxes off or removed) or one another plugin brings.
+kind Household reads itself (mail), one kept for the plugin that read it first (RSS and the others Inboxes reads, a
+Telegram bot's updates for Telegram, even with that plugin off or removed) or one another plugin brings.
 
 When such a source reaches an address you type into the inbox ("connects from this computer to addresses you enter in
 its settings, as they were when you saved them"), the plugin's requests go only to the addresses of your inboxes of its
