@@ -134,6 +134,11 @@ test("m10: a workspace deletion's refusal says what was done once, in the daemon
   // Nothing left, accounts removed: its words, and a fresh review asked (its consent is spent).
   const done = new ApiError("removed vault acct-1; workspace work was not deleted: Household is applying a change now; try again in a moment", 409, { outcome: { removed: [{ source: "vault", account: "acct-1" }] } });
   expect((deletionError(done) as Error).message).toBe("removed vault acct-1; workspace work was not deleted: Household is applying a change now; try again in a moment. Its accounts are read again: review them before trying again.");
+  // The first removal failed (nothing removed): its consent is spent all the same; a fresh review is asked.
+  const failedFirst = new ApiError("vault acct-1 could not be removed: it failed; workspace work was not deleted", 409, { outcome: { removed: [], failed: { source: "vault", account: "acct-1", why: "it failed" } } });
+  expect((deletionError(failedFirst) as Error).message).toEndWith("Its accounts are read again: review them before trying again.");
+  const uncertain = new ApiError("no removal was confirmed; workspace work was not deleted", 409, { outcome: { removed: [], uncertain: [{ source: "vault", account: "acct-1", why: "it did not answer in time" }] } });
+  expect((deletionError(uncertain) as Error).message).toEndWith("Its accounts are read again: review them before trying again.");
   // Nothing removed, nothing left: as it is.
   const plain = new ApiError("workspace work was deleted or made again since this was asked: nothing was done; look again", 409, { outcome: { removed: [] } });
   expect(deletionError(plain)).toBe(plain);

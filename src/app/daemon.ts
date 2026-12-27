@@ -1083,9 +1083,14 @@ export async function startDaemon(deps: DaemonDeps) {
   // Every workspace name's revision as the config was last applied (`reconcile`): a secret of a workspace made again
   // under its name is never merged into what its earlier namesake's bots still run with (`applySecrets`).
   let appliedRevisions = new Map<string, string>();
+  // Every account's revision taken right before the config in force was read (`SourceAccounts.identities`): what any
+  // placement reusing that read confirms its markers against (a reload or `applySecrets` gives its own read's).
+  let appliedIdentities: ReadonlyMap<string, string> = new Map();
+  let sourceIdentity: (provider: { plugin: string; id: string }, house: string, account: string) => string | undefined = () => undefined;
   const sourceValues = new SourceValues({
     directory: paths.gatewaySecretsDir,
     binding: (provider, house, secret, account) => sourceBinding(provider, house, secret, account),
+    identity: (provider, house, account) => sourceIdentity(provider, house, account),
     sources: () => plugins.credentialSources(),
     log: { info: (text) => events.info(text), warn: (text) => events.warn(text) },
     mark: (plugin, slot, value, expiresAt) => plugins.markFor(plugin, slot, value, expiresAt),
@@ -1520,6 +1525,7 @@ export async function startDaemon(deps: DaemonDeps) {
     refresh: () => { if (appliedHousehold) void applySecrets().catch(() => undefined); },
   });
   sourceBinding = (provider, house, secret, account) => sourceAccounts.binding(provider, house, secret, account);
+  sourceIdentity = (provider, house, account) => sourceAccounts.identityOf(provider, house, account);
   /**
    * Status's lines on credential source accounts: orphans against household.yaml as it is now (never a config applied
    * earlier), or why they can't be listed; and plugin calls holding a workspace's turn.
@@ -1657,7 +1663,7 @@ export async function startDaemon(deps: DaemonDeps) {
    * the reload that stops its VMs. A publication that fails leaves the old one in force: an agent paused here that ran on
    * it goes on, and one found unready stays held, said so. Resolves to the agents placed.
    */
-  const applyPlacement = async (household: Household, candidates: PlacedPet[], held: readonly UnplacedPet[] = [], options: { grow?: boolean; pausing?: Pausing; paused?: ReadonlySet<string> } = {}): Promise<PlacedPet[]> => {
+  const applyPlacement = async (household: Household, candidates: PlacedPet[], held: readonly UnplacedPet[] = [], options: { grow?: boolean; pausing?: Pausing; paused?: ReadonlySet<string>; identities?: ReadonlyMap<string, string> } = {}): Promise<PlacedPet[]> => {
     const before = placed;
     const was = (each: { house: string; pet: string }) => before.some((pet) => pet.house === each.house && pet.pet === each.pet);
     const offered = options.grow ? candidates : candidates.filter(was);
@@ -1673,7 +1679,9 @@ export async function startDaemon(deps: DaemonDeps) {
       // The secrets plugins' credential sources keep: resolved in their own workspaces, each source told to keep those an
       // agent about to be placed holds.
       const candidates = [...offered, ...keylessNow().filter((pet) => !offered.some((each) => same(each, pet)))];
-      const sourced = sourceValues.prepare(household.houses, (house, secret) => candidates.some((pet) => pet.house === house && (pet.secrets ?? []).some((each) => each.name === secret)));
+      // Its markers confirmed against the accounts as they were right before its config was read (`identities`, else the
+      // read in force's): an account changed since gives nothing from that read.
+      const sourced = sourceValues.prepare(household.houses, (house, secret) => candidates.some((pet) => pet.house === house && (pet.secrets ?? []).some((each) => each.name === secret)), options.identities ?? appliedIdentities);
       staged = await subscriptionKeys.prepare(candidates, household.keys, household.houses, sourced);
       sourcedNow = sourced;
       ({ ready: wanted, unready } = readiness(offered, household.keys, staged.tokens));
@@ -1927,6 +1935,8 @@ export async function startDaemon(deps: DaemonDeps) {
   // Secrets affect gateway substitution immediately. Placeholder env vars refresh at the next VM start.
   const applySecrets = () => enqueue(async () => {
     if (!appliedHousehold) throw new HouseholdError("Household is not ready");
+    // Every account's revision right before the config is read: its markers are confirmed against them.
+    const identities = sourceAccounts.identities();
     const written = await config.load();
     lastRead = written;
     seeConfig(written);
@@ -1950,8 +1960,9 @@ export async function startDaemon(deps: DaemonDeps) {
     const refreshed = placeEffective(agents, scouts.expanded(sideworkers.expanded(placeable(latest).household)), channelRegistry.kinds(), lastOf, promptSections).placed;
     // One kept as it is (its harness not working) is not in `refreshed`: it keeps those of its secrets its config still has as they were.
     const wanted = placed.map(pet => ({ ...pet, secrets: remade.has(pet.house) ? [] : refreshed.find(p=>p.house===pet.house&&p.pet===pet.pet)?.secrets ?? (keptNow.some((each) => same(each, pet)) ? keptSecrets(pet, latest.houses.find((house) => house.name === pet.house)) : []) }));
-    await applyPlacement(household, wanted);
+    await applyPlacement(household, wanted, [], { identities });
     appliedHousehold = household;
+    appliedIdentities = identities;
     seeConfig(household);
   });
   const { networkRequests, secretRequests, volumeRequests, scoutSecretRequests, previews } = wireRequests({
@@ -2606,6 +2617,8 @@ export async function startDaemon(deps: DaemonDeps) {
       // this read applies (a later `applySecrets` sees it moved).
       const revisionsBefore = (): Map<string, string> => { try { return sourceAccounts.revisions(); } catch { return new Map(); } };
       let revisionsRead = revisionsBefore();
+      // Every account's revision likewise, kept with this read through its placement.
+      let identitiesRead = sourceAccounts.identities();
       let { household: written, digest } = await config.loadWithDigest();
       lastRead = written;
       seeConfig(written);
@@ -2617,6 +2630,7 @@ export async function startDaemon(deps: DaemonDeps) {
       for (const line of pluginChanges) events.info(line);
       if (pluginChanges.length) {
         revisionsRead = revisionsBefore();
+        identitiesRead = sourceAccounts.identities();
         ({ household: written, digest } = await config.loadWithDigest());
         lastRead = written;
         seeConfig(written);
@@ -2836,7 +2850,7 @@ export async function startDaemon(deps: DaemonDeps) {
         await Promise.all(pausing.holds);
         throw error;
       }
-      const wanted = await applyPlacement(household, configuredWanted, effective.unavailable, { grow: true, pausing, paused: frozen });
+      const wanted = await applyPlacement(household, configuredWanted, effective.unavailable, { grow: true, pausing, paused: frozen, identities: identitiesRead });
       await Promise.all(keptHolds);
       // Kept, unless found unready meanwhile (its sign-in's token gone: unavailable, as any bot is): one state each.
       const stillKept = enabledKept.filter((each) => !unavailable.some((other) => same(other, each)));
@@ -2848,6 +2862,7 @@ export async function startDaemon(deps: DaemonDeps) {
       plugins.timezoneChanged();
       appliedHousehold = household;
       appliedRevisions = revisionsRead;
+      appliedIdentities = identitiesRead;
       // Rows of plugins' scheduled tasks without a target of a bot configured now (put back, revived): taken over now,
       // as applied, this reload's deletions cleared first (P5.4 review, M4).
       await plugins.adoptTargetless();

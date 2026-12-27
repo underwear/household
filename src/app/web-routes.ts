@@ -568,13 +568,14 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   /**
    * A write's reload, waited for a few seconds: reloads run one at a time, and one that starts a bot waits until it
    * is up (minutes, for a first image), so a page would hang on it. Past the wait, "applying": the reload goes on,
-   * and a failure of it is the daemon log's (it logs it). A failure within the wait is NotApplied.
+   * and a failure of it is the daemon log's (it logs it). A failure within the wait is NotApplied. `deadline`: a wait
+   * already under way that this one shares (what is left of it), instead of a fresh one.
    */
-  const applied = async (apply: () => Promise<unknown> = deps.apply): Promise<{ applying?: true }> => {
+  const applied = async (apply: () => Promise<unknown> = deps.apply, deadline?: Promise<unknown>): Promise<{ applying?: true }> => {
     const run = apply().then(() => ({}), () => { throw new NotApplied(); });
     run.catch(() => undefined);
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const waited = new Promise<{ applying: true }>((resolve) => { timer = setTimeout(() => resolve({ applying: true }), deps.applyWaitMs ?? 5000); });
+    const waited = (deadline ?? new Promise<void>((resolve) => { timer = setTimeout(resolve, deps.applyWaitMs ?? 5000); })).then((): { applying: true } => ({ applying: true }));
     try {
       return await Promise.race([run, waited]);
     } finally {
@@ -635,10 +636,17 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     // held by a plugin call, a reload that starts meanwhile), even with nothing queued now.
     const behind = bounded || (deps.removal.busy?.() ?? false);
     const running = removal();
-    if (behind) {
+    // One wait for both (the queue, then its reload): what is left of it once the edit is in goes to the reload.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = behind ? new Promise<true>((resolve) => { timer = setTimeout(() => resolve(true), deps.applyWaitMs ?? 5000); }) : undefined;
+    try {
+      return await removedWithin(running, name, what, deadline);
+    } finally { clearTimeout(timer); }
+  };
+  const removedWithin = async (running: Promise<Removal & { accounts?: AccountsOutcome }>, name: string, what: string, deadline: Promise<true> | undefined): Promise<Response> => {
+    if (deadline) {
       running.catch(() => undefined);
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const waited = await Promise.race([running.then(() => false, () => false), new Promise<true>((resolve) => { timer = setTimeout(() => resolve(true), deps.applyWaitMs ?? 5000); })]).finally(() => clearTimeout(timer));
+      const waited = await Promise.race([running.then(() => false, () => false), deadline]);
       if (waited) {
         void running.then(async () => { events.info(`web: workspace ${name} ${what}`); await deps.apply(); })
           .catch((error: unknown) => events.error(`web: workspace ${name}: ${what} failed after waiting for a reload: ${error instanceof HouseholdError ? error.message : "see the log"}`));
@@ -648,7 +656,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     const { household, deleting, intents = [], unconfirmed = [], accounts } = await running;
     events.info(`web: workspace ${name} ${what}`);
     // Its accounts' removal done before the edit: said beside a reload that failed after it, never lost.
-    const state = await applied().catch((error: unknown) => {
+    const state = await applied(deps.apply, deadline).catch((error: unknown) => {
       if (error instanceof NotApplied && accounts?.removed.length) throw new NotApplied(`credential source accounts removed: ${accounts.removed.map((one) => `${one.source} ${one.account}`).join(", ")}`);
       throw error;
     });

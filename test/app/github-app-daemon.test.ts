@@ -521,7 +521,7 @@ test("M29: after a deletion that removed the installation but kept the workspace
     expect((kept.body as { outcome: { removed: unknown[]; broken?: string[] } }).outcome).toMatchObject({ removed: [{ source: "github-app", account: INSTALLATION }], broken: ["gh"] });
     release();
     gateway.reconcile = reconcile;
-    const words = `secret gh (account ${INSTALLATION}) of workspace lab still names GitHub App account it no longer has: remove that secret, or add it again from an account it has, before adding a GitHub App account: nothing was added`;
+    const words = `secret gh (account ${INSTALLATION}) of workspace lab still names GitHub App account it no longer has: remove that secret first (its name is free then, to add it again from an account the workspace has), then add the GitHub App account: nothing was added`;
     // The account alone, and with another secret (broader): refused, nothing added.
     const alone = (await f.api("POST", "/api/houses/lab/sources/github-app/accounts", { revision: await rev("lab"), fields: { ...form, repositories: "web, docs" } }))!;
     expect([alone.status, (alone.body as { error: string }).error]).toEqual([400, words]);
@@ -589,3 +589,85 @@ test("M28: an installation added with a secret whose name was taken meanwhile, i
     expect(error).toBe(`GitHub App account ${INSTALLATION} (acme (installation ${INSTALLATION})) was added, but secret late was not saved: secret 'late' already exists. Household could not record how the last change of account ${INSTALLATION} ended: its secrets get nothing until it does; turn its plugin off and on to settle it, or remove the account (and the secrets that use it) and add it again`);
   } finally { await daemon.stop(); }
 }, 60_000);
+
+/**
+ * M29's race: a reload that read household.yaml (an old marker in it), held before its sources are prepared, while the
+ * owner removes that secret and adds the installation again, broader. Its first publication once let go is checked
+ * (never only after the queue drained): no rule of the old secret carries the new account's binding.
+ */
+async function staleReload(f: Awaited<ReturnType<typeof householdFixture>>, meanwhile: () => Promise<void>) {
+  const config = f.config as unknown as { loadWithDigest: (...args: unknown[]) => Promise<unknown> };
+  const load = config.loadWithDigest.bind(f.config);
+  let reached = false;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  config.loadWithDigest = async (...args: unknown[]) => {
+    const read = await load(...args);
+    config.loadWithDigest = load;
+    reached = true;
+    await gate;
+    return read;
+  };
+  const reloading = f.reload().catch(() => undefined);
+  await waitFor(() => reached, 10_000);
+  await meanwhile();
+  // Its first publication, as the gateway is given it, and the secret's file at that moment.
+  const gateway = f.gateway as unknown as { reconcile: (specs: unknown, keys: { pets: { house: string; pet: string; credentials: { secret: string; binding?: string }[] }[] }, access: unknown) => Promise<unknown> };
+  const reconcile = gateway.reconcile.bind(f.gateway);
+  let first: { rules: { secret: string; binding?: string }[]; file: boolean } | undefined;
+  gateway.reconcile = async (specs, keys, access) => {
+    if (!first) first = { rules: keys.pets.find((pet) => pet.house === FIXTURE.house && pet.pet === FIXTURE.bot)?.credentials.filter((rule) => rule.secret === "secret.work.gh") ?? [], file: existsSync(join(f.paths.gatewaySecretsDir, "secret.work.gh")) };
+    return reconcile(specs, keys, access);
+  };
+  release();
+  try {
+    await waitFor(() => first !== undefined, 10_000);
+  } finally {
+    gateway.reconcile = reconcile;
+    await reloading;
+  }
+  return first!;
+}
+
+test("M29 race: after a deletion that removed the installation (409), a reload that read the old secret, then the secret removed and the installation added again broader: its first publication binds nothing of the old secret", async () => {
+  const { f, daemon, ok, rev, add, form } = await appOn();
+  const at = `/api/houses/${FIXTURE.house}`;
+  const gateway = f.gateway as unknown as { reconcile: (...args: unknown[]) => Promise<unknown> };
+  const reconcile = gateway.reconcile.bind(f.gateway);
+  try {
+    expect((await f.api("POST", `${at}/secrets`, { name: "gh", env: "GH_TOKEN", from: { source: "github-app", revision: await rev(FIXTURE.house), fields: { ...form, repositories: "web" } } }))!.status).toBe(201);
+    const view = await ok("GET", `${at}/source-accounts`) as WorkspaceAccountsView;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    gateway.reconcile = async (...args: unknown[]) => { await held; return reconcile(...args); };
+    const kept = (await f.api("DELETE", `${at}?files=keep&accounts=remove&revision=${encodeURIComponent(view.revision)}&consent=${encodeURIComponent(view.consent)}`))!;
+    expect([kept.status, (kept.body as { outcome: { broken?: string[] } }).outcome.broken]).toEqual([409, ["gh"]]);
+    release();
+    gateway.reconcile = reconcile;
+    await waitFor(() => !existsSync(join(f.paths.gatewaySecretsDir, "secret.work.gh")), 10_000);
+    const first = await staleReload(f, async () => {
+      expect((await f.api("DELETE", `${at}/secrets/gh`))!.status).toBe(200);
+      await add(FIXTURE.house, { ...form, repositories: "web, docs" });
+    });
+    expect(first.rules.filter((rule) => rule.binding !== undefined)).toEqual([]);
+    expect(first.file).toBe(false);
+  } finally {
+    gateway.reconcile = reconcile;
+    await daemon.stop();
+  }
+}, 90_000);
+
+test("M29 race: a reload that read a secret, then that secret removed, its installation removed and added again broader: its first publication binds nothing of the old secret", async () => {
+  const { f, daemon, ok, rev, add, form, version } = await appOn();
+  const at = `/api/houses/${FIXTURE.house}`;
+  try {
+    expect((await f.api("POST", `${at}/secrets`, { name: "gh", env: "GH_TOKEN", from: { source: "github-app", revision: await rev(FIXTURE.house), fields: { ...form, repositories: "web" } } }))!.status).toBe(201);
+    await waitFor(() => existsSync(join(f.paths.gatewaySecretsDir, "secret.work.gh")), 10_000);
+    const first = await staleReload(f, async () => {
+      expect((await f.api("DELETE", `${at}/secrets/gh`))!.status).toBe(200);
+      await ok("DELETE", `${at}/sources/github-app/accounts/${INSTALLATION}?revision=${encodeURIComponent(await rev(FIXTURE.house))}&version=${encodeURIComponent(await version(FIXTURE.house))}`);
+      await add(FIXTURE.house, { ...form, repositories: "web, docs" });
+    });
+    expect(first.rules.filter((rule) => rule.binding !== undefined)).toEqual([]);
+  } finally { await daemon.stop(); }
+}, 90_000);

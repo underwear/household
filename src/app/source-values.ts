@@ -68,6 +68,11 @@ export interface SourceValuesDeps {
    * one binding for all (tests of other things).
    */
   binding?(provider: Pick<SourceProvider, "plugin" | "id">, house: string, secret: string, account: string): string;
+  /**
+   * Account `account`'s revision now (`SourceAccounts.identityOf`), compared at `prepare` with the one taken right before
+   * the config it places was read: one that moved since (or had none then) is served nothing from that read.
+   */
+  identity?(provider: Pick<SourceProvider, "plugin" | "id">, house: string, account: string): string | undefined;
   /** Told each value as it comes: the owner's log keeps it out of its lines once it has rotated too. */
   seen?(value: string): void;
   now?(): number;
@@ -111,6 +116,9 @@ interface Resolved {
   house?: string;
   secret?: string;
 }
+
+/** An account's key in a snapshot of every account's revision (`SourceAccounts.identities`). */
+export const accountIdentityKey = (provider: Pick<SourceProvider, "plugin" | "id">, house: string, account: string) => `${provider.plugin}\n${provider.id}\n${house}\n${account}`;
 
 /**
  * A value as published: for which binding, and in which epoch of its account's workspace and source (one that ended as
@@ -167,7 +175,7 @@ export class SourceValues {
    * (`keep`, a new generation): those some agent about to be placed holds (`uses`; none given: every one). What this
    * reload's credentials take (`of`), and its commit.
    */
-  prepare(houses: readonly Pick<House, "name" | "secrets">[], uses: (house: string, secret: string) => boolean = () => true): SourceStage {
+  prepare(houses: readonly Pick<House, "name" | "secrets">[], uses: (house: string, secret: string) => boolean = () => true, identities?: ReadonlyMap<string, string>): SourceStage {
     const generation = ++this.generation;
     const providers = this.providers();
     const resolved = new Map<string, Resolved>();
@@ -190,7 +198,7 @@ export class SourceValues {
     for (const house of houses) {
       for (const secret of house.secrets ?? []) {
         if (!isSourceManaged(secret.value)) continue;
-        const { entry, handed } = this.resolve(house.name, secret, providers, accountsOf, problems);
+        const { entry, handed } = this.resolve(house.name, secret, providers, accountsOf, problems, identities);
         resolved.set(`${house.name}\n${secret.name}`, entry);
         if (handed && uses(house.name, secret.name)) {
           refs.set(handed.provider, [...(refs.get(handed.provider) ?? []), handed.ref]);
@@ -228,7 +236,7 @@ export class SourceValues {
   }
 
   /** One source's secret of workspace `house`, resolved there; what is wrong with it said in `problems`. */
-  private resolve(house: string, secret: Pick<Secret, "name" | "value" | "hosts">, providers: readonly SourceProvider[], accountsOf: (provider: SourceProvider, house: string) => readonly string[] | undefined, problems: string[]): { entry: Resolved; handed?: { provider: SourceProvider; ref: SourceRef; binding?: string } } {
+  private resolve(house: string, secret: Pick<Secret, "name" | "value" | "hosts">, providers: readonly SourceProvider[], accountsOf: (provider: SourceProvider, house: string) => readonly string[] | undefined, problems: string[], identities?: ReadonlyMap<string, string>): { entry: Resolved; handed?: { provider: SourceProvider; ref: SourceRef; binding?: string } } {
     const at = `${house}/${secret.name}`;
     const base = { file: ownSecret(house, secret.name), at, hosts: [] as Endpoint[] };
     // Refused everywhere the secret goes: its placeholder is never sent on unfilled.
@@ -252,6 +260,13 @@ export class SourceValues {
     let binding: string | undefined;
     // Its account unsettled, or the records unreadable: refused in those very words.
     try { binding = this.deps.binding?.(provider, house, secret.name, marker.account); } catch (error) { return refused(error instanceof HouseholdError ? error.message : "Household's records of its source's accounts can't be read now", provider); }
+    // The config placed was read before its account moved (removed and added again, settled since, or none then): its
+    // marker was never confirmed for the account there now. Withheld until a read after that change confirms it (every
+    // settlement asks one).
+    if (identities && this.deps.identity) {
+      const then = identities.get(accountIdentityKey(provider, house, marker.account));
+      if (then === undefined || then !== this.deps.identity(provider, house, marker.account)) return refused(`account ${marker.account} of ${provider.label} changed since household.yaml was read: it gets nothing until Household reads it again`, provider);
+    }
     const ref: SourceRef = { target: "secret", house, secret: secret.name, account: marker.account };
     return { entry: { ...base, plugin: provider.plugin, label: provider.label, key: refKey(provider.id, ref), hosts, ...(binding === undefined ? {} : { binding }), scope: scopeOf(provider, house, marker.account), source: provider.id, account: marker.account, house, secret: secret.name }, handed: { provider, ref, ...(binding === undefined ? {} : { binding }) } };
   }

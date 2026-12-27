@@ -31,8 +31,9 @@ reason. An account is never changed in place, and an installation a workspace ha
 To change its repositories, its permissions or its key: remove the secrets that use it, remove the account, then add it
 again as you want it now (and the secrets). Its secrets never get a token made for what it was before. While a secret
 still names an installation the workspace no longer has (its account removed, the secret left), no GitHub App account
-can be added there: remove that secret, or add it again from an account the workspace has, first. So a secret never
-follows an account it was not made for.
+can be added there: remove that secret first. Its name is free then, to add it again from an account the workspace
+has once there is one. So a secret never follows an account it was not made for, not even for a moment while Household
+applies the change.
 
 While an account is being added or removed, its secrets get no token. If Household couldn't record how that ended
 (for example, a full disk), it says so on the account's row, in `house status` and in `house doctor`, and that account's

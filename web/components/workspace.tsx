@@ -315,10 +315,14 @@ function DeleteSection({ house, refresh, notify }: DeleteProps) {
 export function deletionError(error: unknown): unknown {
   const outcome = refusalOutcome(error);
   const left = outcome ? outcomeLines(outcome).find((line) => line.startsWith("left: ")) : undefined;
-  // Accounts removed already: the consent it carried is spent, so trying again starts from a fresh review.
-  const again = outcome?.removed.length ? " Its accounts are read again: review them before trying again." : "";
+  // A removal attempted (done, failed or uncertain): the consent it carried is spent, so trying again starts from a
+  // fresh review.
+  const again = spentConsent(outcome) ? " Its accounts are read again: review them before trying again." : "";
   return left || again ? new Error(`${error instanceof Error ? error.message : ""}.${left ? ` ${left[0]!.toUpperCase()}${left.slice(1)}.` : ""}${again}`) : error;
 }
+
+/** Whether a refusal's outcome shows a removal was attempted (removed, failed or uncertain): its consent is spent then. */
+const spentConsent = (outcome: AccountsOutcome | undefined): boolean => Boolean(outcome && (outcome.removed.length || outcome.failed || outcome.uncertain?.length));
 
 /** What a workspace deletion's refusal did, as its data says (`AccountsOutcome`). */
 const refusalOutcome = (error: unknown): AccountsOutcome | undefined => (error instanceof ApiError ? (error.data as { outcome?: AccountsOutcome } | undefined)?.outcome : undefined);
@@ -354,7 +358,7 @@ export function DeleteWorkspaceDialog({ house, onClose, onDeleted }: { house: Wo
       try {
         return await onDeleted(await written(api.deleteWorkspace(pinned.name, files, view, choice)));
       } catch (error) {
-        if (refusalOutcome(error)?.removed.length) { setView(undefined); setAccounts(""); setReads((n) => n + 1); }
+        if (spentConsent(refusalOutcome(error))) { setView(undefined); setAccounts(""); setReads((n) => n + 1); }
         throw deletionError(error);
       }
     }}

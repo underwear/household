@@ -44,7 +44,7 @@ async function household(secrets: { house: string; name: string; value: string; 
 }
 
 /** A source "vault" of plugin "vault" (its accounts by workspace), and the frame over it. */
-function frame(options: { accounts?: Map<string, string[]>; binding?: SourceValuesDeps["binding"]; timers?: SourceValuesDeps["timers"]; writeRetryMs?: { base: number; max: number } } = {}) {
+function frame(options: { accounts?: Map<string, string[]>; binding?: SourceValuesDeps["binding"]; identity?: SourceValuesDeps["identity"]; timers?: SourceValuesDeps["timers"]; writeRetryMs?: { base: number; max: number } } = {}) {
   const directory = tempDir();
   const lines: string[] = [];
   const marks: { plugin: string; slot: string; value: string; expiresAt?: number }[] = [];
@@ -63,6 +63,7 @@ function frame(options: { accounts?: Map<string, string[]>; binding?: SourceValu
     mark: (plugin, slot, value, expiresAt) => marks.push({ plugin, slot, value, ...(expiresAt === undefined ? {} : { expiresAt }) }),
     now: () => now,
     ...(options.binding ? { binding: options.binding } : {}),
+    ...(options.identity ? { identity: options.identity } : {}),
     ...(options.timers ? { timers: options.timers } : {}),
     ...(options.writeRetryMs ? { writeRetryMs: options.writeRetryMs } : {}),
   });
@@ -596,4 +597,26 @@ test("H17: the live rule is served only while its binding is the account's as it
   f.apply(config);
   expect(f.values.warnings().join("\n")).toContain("could not record how the last change");
   expect(f.values.warnings().join("\n")).not.toContain("can't be read now");
+});
+
+test("M29: a marker is served only from the account as it was right before its config was read: one that had none then, or another since, is withheld (said), the same one served", async () => {
+  let revision: string | undefined = "r1";
+  const f = frame({ binding: (provider, house, secret, account) => `${house}/${provider.plugin}/${account}#${revision}/${secret}`, identity: () => revision });
+  const config = await household([{ house: "work", name: "gh", value: "household-source:vault:acct-1", hosts: ["api.vault-fixture.com"] }]);
+  const ruleOf = (identities: ReadonlyMap<string, string>) => {
+    const stage = f.values.prepare(config.houses, () => true, identities);
+    const credentials = petKeys(placePets(withClaudeCode(), config).placed, config.keys, new Map(), config.houses, stage);
+    stage.commit(credentials);
+    return credentials.pets.flatMap((pet) => pet.credentials).find((rule) => rule.secret === GH);
+  };
+  const key = "vault\nvault\nwork\nacct-1";
+  // The same incarnation: bound.
+  expect(ruleOf(new Map([[key, "r1"]]))?.binding).toBe("work/vault/acct-1#r1/gh");
+  // Another since the read (removed and added again), or none then: withheld, said.
+  revision = "r2";
+  expect(ruleOf(new Map([[key, "r1"]]))?.binding).toBeUndefined();
+  expect(f.values.warnings().join("\n")).toContain("account acct-1 of Vault changed since household.yaml was read: it gets nothing until Household reads it again");
+  expect(ruleOf(new Map())?.binding).toBeUndefined();
+  // A read after the change: bound again.
+  expect(ruleOf(new Map([[key, "r2"]]))?.binding).toBe("work/vault/acct-1#r2/gh");
 });

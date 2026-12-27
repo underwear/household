@@ -84,6 +84,8 @@ export interface SourceHouseStore {
   pendingAccounts(): { owner: string; source: string; house: string; account: string }[];
   /** The accounts of `owner`'s source `source` in `house` with a revision recorded (pending or settled). */
   recordedAccounts(owner: string, source: string, house: string): string[];
+  /** Every account's revision now (pending or settled). */
+  accountRevisions(): { owner: string; source: string; house: string; account: string; revision: string }[];
 }
 
 /** The revision of a name or an account Household never created, deleted, added or removed: never one a bump makes. */
@@ -168,6 +170,10 @@ export class SqliteSourceHouseStore implements SourceHouseStore {
   recordedAccounts(owner: string, source: string, house: string): string[] {
     return this.db.query<{ account: string }, [string, string, string]>("SELECT account FROM source_account_revisions WHERE owner = ? AND source = ? AND house = ? ORDER BY account").all(owner, source, house).map((row) => row.account);
   }
+
+  accountRevisions(): { owner: string; source: string; house: string; account: string; revision: string }[] {
+    return this.db.query<{ owner: string; source: string; house: string; account: string; revision: string }, []>("SELECT owner, source, house, account, revision FROM source_account_revisions").all();
+  }
 }
 
 /** The same records held in memory (tests, and a Household with no database). */
@@ -199,6 +205,9 @@ export class MemorySourceHouseStore implements SourceHouseStore {
   }
   recordedAccounts(owner: string, source: string, house: string): string[] {
     return [...this.accounts.keys()].filter((key) => key.startsWith(`${owner}\n${source}\n${house}\n`)).map((key) => key.split("\n")[3]!).sort();
+  }
+  accountRevisions(): { owner: string; source: string; house: string; account: string; revision: string }[] {
+    return [...this.accounts].map(([key, revision]) => { const [owner, source, house, account] = key.split("\n") as [string, string, string, string]; return { owner, source, house, account, revision }; });
   }
 }
 

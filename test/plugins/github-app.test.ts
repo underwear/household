@@ -574,7 +574,7 @@ test("M21: an installation added, or added again, whose settlement can't be writ
   store.bumpAccount = (owner, source, house, account, pending) => { if (failing === "all" || (failing === "settled" && !pending)) throw new Error("disk full"); return bump(owner, source, house, account, pending); };
   // A failed first add (no record of it written at all: never the store's first revision taken as settled): the account
   // kept, the owner told, nothing served.
-  expect((await kit.add("work", form(pem))).warning).toBe(`Household could not record how the last change of account ${INSTALLATION} ended: its secrets get nothing until it does; turn its plugin off and on to settle it, or remove the account (and the secrets that use it) and add it again`);
+  expect((await kit.add("work", form(pem))).warning).toBe(`Household holds no record of account ${INSTALLATION} (how its add ended was never recorded): its secrets get nothing; remove the account (and the secrets that use it) and add it again`);
   await secretFrom(kit, "work", "gh");
   await kit.apply();
   expect(kit.outlook("secret.work.gh")).not.toEqual({});

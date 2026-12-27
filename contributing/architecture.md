@@ -1251,13 +1251,13 @@ refusals:
   accounts waits for the workspace's turn and for a reload under way `READ_WAIT_MS` at most each (`exclusiveWithin`, only
   the wait for the turn bounded; `RemovalDeps.idleWithin`): before removing, past it, busy and nothing done; after
   removing, past it, refused with what was removed and "the workspace was not deleted: try again". One that removes none
-  (`accounts=keep`, or no accounts) answers within `applyWaitMs` whatever it waits behind (the turn, a reload), 202 when
-  still queued. After the edit, a slow or failed
+  (`accounts=keep`, or no accounts) answers within one `applyWaitMs` whatever it waits behind (the turn, a reload), 202 when
+  still queued; its reload gets only what is left of that wait. After the edit, a slow or failed
   reload's answer keeps the accounts removed beside its warning. Every exit once removal began is answered by one builder
   (`deleteWithAccounts`' `refusal`: 409 with `AccountsOutcome`: what was removed, what failed, what is left, the secrets
   whose markers broke, or that household.yaml couldn't be read to tell), its words formatted once by the daemon
   (`outcomeLines`); the list of what is left only in `left`, which the clients add as one line. After a refusal that
-  removed accounts the web dialog reads the view again (the consent is spent). `accounts=keep` records every source listed with accounts (`keepRecords`), then deletes it and keeps
+  attempted a removal (removed, failed or uncertain) the web dialog resets its choice and reads the view again (the consent is spent). `accounts=keep` records every source listed with accounts (`keepRecords`), then deletes it and keeps
   them as orphans. The config edit's `beforeWrite` (`deleteGuard`) checks the revision and that no record is left (unless
   kept), then bumps the revision, taken back (`notWritten`, `restore`) when the edit is not written after all. The
   web dialog can be confirmed only once its accounts' view was read for the page's revision (`HouseView.revision`), and
@@ -1299,8 +1299,12 @@ refusals:
   a deferred variant would have to settle each row in the workspace's turn): listed, a fresh settled revision; gone,
   forgotten. Before an add's submit, rows of ids its strict list lacks are forgotten (refused if that can't be written),
   and the add is refused while the workspace's secrets name an account of that source it no longer has (`secretsOf`),
-  so no old marker follows a new account of the id. An account with no row is told apart in `version` by the source's
-  mutation revision. Every settlement, a refusal's included, asks `refresh` (an `applySecrets`); its warning travels
+  so no old marker follows a new account of the id. Every account's revision is taken right before household.yaml is
+  read (`SourceAccounts.identities`, by the reload, `applySecrets`, and kept as `appliedIdentities` for placements that
+  reuse the read in force) and handed to `SourceValues.prepare`: a marker whose account had none then, or another since
+  (`identity`), is withheld until a read after that change confirms it (its settlement's refresh is one). An account with
+  no row is told apart in `version` by the source's mutation revision; one with no row while an add is under way
+  (`addsInFlight`) is not trouble yet. Every settlement, a refusal's included, asks `refresh` (an `applySecrets`); its warning travels
   with any error, in the refusal's own words.
 - **Gateway bindings (G1)**: a managed rule carries `binding` (`SourceAccounts.binding`: the workspace's revision, the
   plugin, the account and its own settled revision, the secret: stable across a sibling's change). `SourceValues.outlook`

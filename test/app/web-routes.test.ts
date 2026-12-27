@@ -630,6 +630,24 @@ test("removing a bot or a workspace asks for their VMs' deletion; a kept VM is d
   expect(deletions.active().map(({ pet, files }) => `${pet}: ${files ?? "VM only"}`)).toEqual(["old: keep", "older: keep", "desk: VM only", "sibling: keep"]);
 });
 
+test("M30: a removal behind a reload shares one wait with its own reload: queued past it (202); in just inside it, its reload gets only what is left", async () => {
+  const { call, signIn, kept, removalQueue, holdApply } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ applyWaitMs: 1000 }));
+  await signIn();
+  kept.push({ house: "work", pet: "old", state: "stopped", vm: "id:o" });
+  let release!: () => void;
+  removalQueue.busy = true;
+  removalQueue.hold = new Promise<void>((resolve) => { release = resolve; });
+  holdApply(new Promise<void>(() => {}));
+  // Out of the queue at 0.8 s of its 1 s, its reload held: answered at about 1 s ("applying"), never 1.8 s.
+  const started = performance.now();
+  setTimeout(release, 800);
+  const answer = await call("DELETE", "/api/houses/work/pets/old?files=keep");
+  const took = performance.now() - started;
+  expect(answer.status).toBe(200);
+  expect(await answer.json()).toMatchObject({ applying: true });
+  expect(took).toBeLessThan(1500);
+});
+
 test("a removal behind a reload under way answers that it waits (202), then runs; one not behind a reload answers what it did", async () => {
   const { call, signIn, text, kept, deletions, removalQueue, applied } = setup();
   await signIn();
