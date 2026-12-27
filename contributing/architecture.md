@@ -679,7 +679,9 @@ Three checks, each in its own place:
   (in line before its `queued` listener is told), a place let go only once the runtime confirms the VM gone (a removal
   it can't confirm is retried on its own timer, doubling from 1 s to 60 s, never through the queue); a stop
   (`UtilityVms.stop`, first in the daemon's stop) refuses new VMs, cancels those waiting and closes every VM but a
-  renewal's, whose exchange the stop waits for; a lifetime from its boot (20 min for a sign-in, 5 for a renewal),
+  renewal's, whose exchange the stop waits for; after that wait `UtilityVms.drain` closes what is left and waits (at
+  most `STOP_REMOVAL_WAIT_MS`, 15 s) for every first removal under way, so the runtime's last cancel cuts none (a boot
+  that failed or is no longer wanted is refused only after its first removal); a lifetime from its boot (20 min for a sign-in, 5 for a renewal),
   past which its exec resolves `ok: false`; refused at once while the queue job its caller belongs to runs
   (`QueueJobs`, an AsyncLocalStorage record that `enqueue` sets and timers carry: its network would wait behind that
   job); whoever asked is asked again after the network, the image and the boot (`alive`: a plugin's generation), and a

@@ -35,6 +35,11 @@ export const UTILITY_LIFETIME_MS: Readonly<Record<UtilityPurpose, number>> = { s
 export const UTILITY_REMOVAL_RETRY_MS = { base: 1_000, max: 60_000 } as const;
 /** The refusal of a utility VM asked from inside a reload (the first-look rule, M5). */
 export const INSIDE_RELOAD_WORDS = "a sign-in VM can't start inside a reload; schedule it after";
+/**
+ * How long the end of a stop waits for the removals of utility VMs under way (`drain`): within the half minute the stop
+ * leaves after its renewal wait (`SERVICE_STOP_TIMEOUT_S`). A removal takes seconds.
+ */
+export const STOP_REMOVAL_WAIT_MS = 15_000;
 /** The refusal of a utility VM asked for, or still waiting for a place, once Household is stopping. */
 export const STOPPING_WORDS = "Household is stopping: no sign-in VM starts now";
 
@@ -114,6 +119,8 @@ export class UtilityVms {
   private readonly running = new Set<Running>();
   /** Removals the runtime could not confirm, by VM name: tried again on a timer, their places held meanwhile. */
   private readonly retrying = new Map<string, unknown>();
+  /** First removal attempts under way (a close, a boot that failed or was no longer wanted): what a stop drains. */
+  private readonly removing = new Set<Promise<void>>();
   private stopped = false;
   constructor(private readonly deps: UtilityVmsDeps) {}
 
@@ -172,7 +179,9 @@ export class UtilityVms {
     } catch (error) {
       this.dropSubject(pet);
       // A failed partial boot, or a caller gone after the boot: its place is held until the VM is confirmed gone.
-      if (asked) void this.retire(pet, letGo); else letGo();
+      // Its first removal awaited before the caller hears: a renewal's keeper holds its key until then, so a stop waiting
+      // for renewals waits for this too (and `drain` for whatever else is left).
+      if (asked) await this.retire(pet, letGo); else letGo();
       throw error;
     }
     return this.handOut(ask, pet, booted, letGo);
@@ -189,6 +198,21 @@ export class UtilityVms {
     await Promise.all([...this.running].filter((vm) => !vm.lasting).map((vm) => vm.close().catch(() => {})));
     for (const handle of this.retrying.values()) this.timers.clear(handle);
     this.retrying.clear();
+  }
+
+  /**
+   * The end of a stop, after its wait for renewals (whose VMs `stop` spared): every VM still handed out is closed (a
+   * plugin's renewal VM with no exchange left, say), and the first removal attempts under way are waited for, within
+   * `ms`, so none is cut by the runtime's last cancel. Retries and the reloads that drop subjects are not waited for.
+   * Resolves to whether all of them settled in time.
+   */
+  async drain(ms: number = STOP_REMOVAL_WAIT_MS): Promise<boolean> {
+    this.stopped = true;
+    const closing = [...this.running].map((vm) => vm.close().catch(() => {}));
+    const all = Promise.all([...closing, ...this.removing]).then(() => true);
+    let timer: unknown;
+    const late = new Promise<boolean>((resolve) => { timer = this.timers.set(() => resolve(false), ms); });
+    try { return await Promise.race([all, late]); } finally { this.timers.clear(timer); }
   }
 
   /** The VM booted for `ask`, its lifetime counted from now. */
@@ -233,7 +257,16 @@ export class UtilityVms {
    * threw, or said it could not) keeps its place and is tried again, the waits doubling, on a timer of its own: never
    * through the reload queue. Resolves after the first attempt.
    */
-  private async retire(pet: string, letGo: () => void, wait: number = UTILITY_REMOVAL_RETRY_MS.base): Promise<void> {
+  private retire(pet: string, letGo: () => void): Promise<void> {
+    // Its first attempt is a removal a stop waits for (`drain`); a retry after it is not.
+    const first = this.attempt(pet, letGo, UTILITY_REMOVAL_RETRY_MS.base);
+    this.removing.add(first);
+    void first.finally(() => this.removing.delete(first));
+    return first;
+  }
+
+  /** One attempt at removing VM `pet` (`retire`): confirmed, its place goes; not, another is scheduled after `wait`. */
+  private async attempt(pet: string, letGo: () => void, wait: number): Promise<void> {
     let gone = false;
     try { gone = await this.deps.remove(pet); } catch { gone = false; }
     if (gone) {
@@ -243,7 +276,7 @@ export class UtilityVms {
     }
     if (this.stopped) { this.retrying.delete(pet); return; }
     try { this.deps.log?.(`sign-in VM household-utility-${pet}: its removal could not be confirmed; tried again in ${Math.round(wait / 1000)} s, its place held until it is gone`); } catch { /* the log's failure is never the retry's */ }
-    this.retrying.set(pet, this.timers.set(() => { void this.retire(pet, letGo, Math.min(wait * 2, UTILITY_REMOVAL_RETRY_MS.max)); }, wait));
+    this.retrying.set(pet, this.timers.set(() => { void this.attempt(pet, letGo, Math.min(wait * 2, UTILITY_REMOVAL_RETRY_MS.max)); }, wait));
   }
 
   /**

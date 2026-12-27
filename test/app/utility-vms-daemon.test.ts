@@ -312,3 +312,73 @@ test("a stop with two sign-ins waiting for their codes and a renewal queued behi
     if (!stopped) await daemon.stop();
   }
 }, 60_000);
+
+/** Holds the runtime's conditional removal of sign-in VMs until released; how many were asked. */
+function holdRemovals(f: HouseholdFixture) {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const asked: string[] = [];
+  const remove = f.runtime.removeContainerIf!.bind(f.runtime);
+  f.runtime.removeContainerIf = async (name, expected, still) => {
+    if (name.startsWith("household-utility-")) { asked.push(name); await gate; }
+    return remove(name, expected, still);
+  };
+  return { release, asked };
+}
+
+test("a stop waits for the removal of a renewal VM whose boot it interrupted: the keeper's key is held until that first removal ends, and nothing is left running", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  await new SigninStore(credentialRoot(f.paths.configFile, claudeSignin)).save("sub", { accessToken: "sk-ant-oat01-due", refreshToken: "sk-ant-ort01-due", expiresAt: Date.now() + 30 * 60_000, refreshTokenExpiresAt: Date.now() + 20 * 86_400_000, scopes: ["user:inference"] }, { orgId: "org-1" }, Date.now());
+  await f.config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
+  await f.config.addPet(FIXTURE.house, "chair", { title: "Chair", agent: "claude-code-tmux", key: "sub" });
+  // The renewal's VM is created, then its boot waits.
+  let boot!: () => void;
+  const booting = new Promise<void>((resolve) => { boot = resolve; });
+  const run = f.runtime.runContainer.bind(f.runtime);
+  f.runtime.runContainer = async (spec) => { await run(spec); if (spec.name.startsWith("household-utility-")) await booting; };
+  const daemon = await f.start();
+  let stopped = false;
+  try {
+    await waitFor(() => utilitySpecs(f).some((spec) => spec.env!.HOUSEHOLD_UTILITY === "renew"), 10_000);
+    const name = utilitySpecs(f)[0]!.name;
+    expect(f.runtime.containers.has(name)).toBe(true);
+    const removals = holdRemovals(f);
+    const stopping = daemon.stop().then(() => { stopped = true; });
+    await Bun.sleep(100);
+    // The boot comes back after the stop began: the VM is no longer wanted, and its removal is held.
+    boot();
+    await waitFor(() => removals.asked.length === 1, 5000);
+    await Bun.sleep(600);
+    expect(stopped).toBe(false);
+    removals.release();
+    await stopping;
+    expect(f.runtime.containers.has(name)).toBe(false);
+  } finally {
+    boot();
+    if (!stopped) await daemon.stop().catch(() => {});
+  }
+}, 60_000);
+
+test("a stop closes a plugin's renewal VM that has no exchange under way, and waits for its removal before it returns", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  const signer: Signer = { activations: 0 };
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), signerBundled(signer)] } });
+  let stopped = false;
+  try {
+    await signer.ctx!.agents!.utility("fixture-signin", "renew");
+    const name = utilitySpecs(f)[0]!.name;
+    const removals = holdRemovals(f);
+    const stopping = daemon.stop().then(() => { stopped = true; });
+    await waitFor(() => removals.asked.length === 1, 5000);
+    await Bun.sleep(600);
+    expect(stopped).toBe(false);
+    expect(f.runtime.containers.has(name)).toBe(true);
+    removals.release();
+    await stopping;
+    expect(f.runtime.containers.has(name)).toBe(false);
+  } finally {
+    if (!stopped) await daemon.stop().catch(() => {});
+  }
+}, 60_000);

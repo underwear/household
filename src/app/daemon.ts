@@ -3747,12 +3747,16 @@ export async function startDaemon(deps: DaemonDeps) {
       // keeper's (each says when a renewal starts and ends) and any source's own jobs. The two minutes count from here,
       // not from the signal (what stops before takes a moment): deadlines from the signal are P6.3's (p6-design §4.7).
       await Promise.race([Promise.all([sourceValues.settled(), ...sources.map(({ live }) => live.idle?.())]), Bun.sleep(STOP_RENEWAL_WAIT_MS)]);
+      // Then every sign-in VM left (a plugin's renewal VM with no exchange under way) is closed, and the removals under
+      // way are waited for (bounded): none is cut by the runtime's cancel as the process exits.
+      if (!(await utilityVms.drain())) events.warn("stopping: a sign-in VM's removal did not finish in time; the next start removes it");
       await queue; // an in-flight reload finishes (and answers) before the gateway goes away
       // A list of a bot's chats and a setup's wait read through a messenger plugin's code: ended before the plugins are.
       await chatWatches.stopAll();
       onboarding.stopAll();
       sourceSignins.stopAll();
       await plugins.stopAll(); // each plugin's disable protocol: its servers and timers closed
+      await utilityVms.drain(); // whatever a plugin's finish closed (none should be left by now)
       sourceValues.stop();
       stopLapses();
       await stopSignins();

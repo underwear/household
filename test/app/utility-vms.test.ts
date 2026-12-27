@@ -437,3 +437,62 @@ test("stop: a VM waiting for a place two renewals hold is refused at once (its w
   expect(r.removed.length).toBe(1);
   for (const vm of renewals) await vm.close();
 });
+
+/** A rig whose removals wait for `release` (each one asked is counted). */
+function heldRemovals(overrides: Partial<UtilityVmsDeps> = {}) {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const asked: string[] = [];
+  const r = rig({ ...overrides, remove: async (pet) => { asked.push(pet); await gate; for (const entry of r.booted) if (entry.pet === pet) entry.closed = true; return true; } });
+  return { r, asked, release: () => release() };
+}
+
+test("a boot that failed (or is no longer wanted) is refused only once its first removal has ended: its caller holds whatever it holds until then", async () => {
+  const { r, asked, release } = heldRemovals({ boot: async () => { throw new Error("msb run failed half way"); } });
+  let settled = false;
+  const opening = r.vms.open(ask()).catch((error: Error) => { settled = true; return error; });
+  await waitFor(() => asked.length === 1);
+  await Bun.sleep(50);
+  expect(settled).toBe(false);
+  release();
+  expect(((await opening) as Error).message).toBe("msb run failed half way");
+});
+
+test("drain: VMs still handed out are closed, and every first removal under way is waited for (one a close started before it too), within its bound", async () => {
+  // A removal a close started before the drain, with nothing handed out any more: waited for.
+  {
+    const { r, asked, release } = heldRemovals();
+    const closedEarlier = await r.vms.open(ask({ lasting: true }));
+    void closedEarlier.close();
+    await waitFor(() => asked.length === 1);
+    let drained: boolean | undefined;
+    const draining = r.vms.drain().then((done) => { drained = done; });
+    await Bun.sleep(50);
+    expect(drained).toBeUndefined();
+    release();
+    await draining;
+    expect(drained).toBe(true);
+    expect(r.booted.map(({ closed }) => closed)).toEqual([true]);
+  }
+  // A VM still handed out (a renewal's the stop spared): closed by the drain, its removal waited for.
+  {
+    const { r, asked, release } = heldRemovals();
+    await r.vms.open(ask({ lasting: true }));
+    let drained: boolean | undefined;
+    const draining = r.vms.drain().then((done) => { drained = done; });
+    await waitFor(() => asked.length === 1);
+    await Bun.sleep(50);
+    expect(drained).toBeUndefined();
+    release();
+    await draining;
+    expect(drained).toBe(true);
+    expect(r.booted.map(({ closed }) => closed)).toEqual([true]);
+  }
+  // Its bound: a removal that never ends is given up on, said false.
+  const stuck = rig({ remove: () => new Promise<boolean>(() => {}) });
+  await stuck.vms.open(ask({ lasting: true }));
+  const bounded = stuck.vms.drain(1000);
+  await waitFor(() => stuck.timers.set.some(({ ms }) => ms === 1000));
+  stuck.timers.set.find(({ ms }) => ms === 1000)!.fn();
+  expect(await bounded).toBe(false);
+});
