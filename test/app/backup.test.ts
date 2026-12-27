@@ -22,6 +22,7 @@ import { resolvePaths } from "../../src/infra/paths";
 import { runCommand } from "../../src/infra/process";
 import { SCHEMA_VERSION, SqliteStore } from "../../src/infra/sqlite-store";
 import { packDir, unpackFile } from "../../src/infra/tarball";
+import { sha256File } from "../../src/infra/pair-snapshot";
 import { tarArchive, tempDir, waitFor } from "../helpers";
 import { FIXTURE, FIXTURE_CHANNEL, householdFixture } from "./household-fixture";
 import { channelKey, parsePlaceKey } from "../../src/core/channels";
@@ -101,14 +102,29 @@ async function exported() {
   return { ...setup, file };
 }
 
-/** Changes an archive: unpacked into a dir, `change`d there, packed again. */
-async function altered(file: string, change: (dir: string) => void): Promise<string> {
+/**
+ * Changes an archive: unpacked into a dir, `change`d there, packed again. Its pair's proof made to match what it then
+ * holds (`reseal`, unless off): what such a test checks is another check; one of an older format has none.
+ */
+async function altered(file: string, change: (dir: string) => void, { reseal = true }: { reseal?: boolean } = {}): Promise<string> {
   const dir = tempDir();
   await unpackFile(file, dir, 1e9);
   change(dir);
+  if (reseal) resealed(dir);
   const out = join(tempDir(), "altered.tar.gz");
   await packDir(dir, out);
   return out;
+}
+
+/** An unpacked archive's pair record made to match its config and database (none in a format before 5). */
+function resealed(dir: string): void {
+  const path = join(dir, "manifest.json");
+  let manifest: Record<string, unknown>;
+  try { manifest = JSON.parse(readFileSync(path, "utf8")); } catch { return; }
+  if (!manifest || typeof manifest !== "object" || !("pair" in manifest)) return;
+  if (manifest.format !== 5) delete manifest.pair;
+  else if (existsSync(join(dir, "household.yaml")) && existsSync(join(dir, "household.db"))) manifest.pair = { config: sha256File(join(dir, "household.yaml")), database: sha256File(join(dir, "household.db")) };
+  writeFileSync(path, JSON.stringify(manifest));
 }
 
 const fails = async (promise: Promise<unknown>) => {
@@ -160,6 +176,8 @@ test("export: one archive (mode 600) of the manifest, the config (keys and token
     parked: [],
     // The plugins it ships (no local one here), with their data's versions (p4-design.md §7.5).
     plugins: bundledPlugins().map(({ manifest }) => ({ id: (manifest as { household: { id: string } }).household.id, version: (manifest as { version: string }).version, source: "bundled" as const, dataVersion: expect.any(Number) })).sort((a, b) => a.id.localeCompare(b.id)),
+    // The pair's proof: the digests of the config and the database as the archive holds them.
+    pair: { config: sha256File(join(dir, "household.yaml")), database: sha256File(join(dir, "household.db")) },
   });
   expect(statSync(join(dir, "household.yaml")).mode & 0o777).toBe(0o600);
   expect(statSync(join(dir, "tls", "ca.crt")).mode & 0o777).toBe(0o600);
@@ -797,7 +815,7 @@ test("shared skills roundtrip once per house, retain scripts/assets, and old bac
   expect((await restored.read("work", "review/scripts/check.sh")).content).toBe("echo check\n");
   const dir = tempDir(); await unpackFile(file, dir, 1e9);
   const manifestPath = join(dir, "manifest.json");
-  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")); manifest.format = 3;
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")); manifest.format = 3; delete manifest.pair;
   writeFileSync(manifestPath, JSON.stringify(manifest)); rmSync(join(dir, "skills"), {recursive:true});
   const old = join(tempDir(), "old.tar.gz"); await packDir(dir, old);
   const legacy = blank(); await importHousehold(legacy.deps, old);

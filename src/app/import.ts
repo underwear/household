@@ -9,6 +9,8 @@ import { HouseholdError } from "../core/errors";
 import { installKeyFile, installKeyProblem } from "../infra/secrets";
 import { householdConfig } from "./kinds";
 import { schemaVersion } from "../infra/db-snapshot";
+import { sha256File } from "../infra/pair-snapshot";
+import { preflightConfigCount, replaceConfigWhole } from "../infra/config-count";
 import { copyPlainTree } from "../infra/plain-tree";
 import { householdRegistry, SCHEMA_VERSION } from "../infra/sqlite-store";
 import { CORE_OWNER } from "../infra/migration-registry";
@@ -333,6 +335,12 @@ async function importHeld(
     if (holding) log(holding);
     const config = entry(BACKUP.config);
     const database = entry(BACKUP.database);
+    // The pair's proof, checked before anything here reads or changes either copy: an archive made since records it.
+    if (manifest.pair) {
+      if (sha256File(config) !== manifest.pair.config || sha256File(database) !== manifest.pair.database) {
+        throw new HouseholdError("not a Household backup as it was made: its config and database are not the pair it was exported with (one was changed or replaced since); nothing was restored");
+      }
+    } else log("this archive was made before Household recorded its config and database as a pair: they are not checked as one");
     const tars = new Set(readdirSync(entry(BACKUP.volumes, "dir")));
     // Each checked whole by copying it (a link anywhere is refused): what is restored later is that clean copy.
     /** A dotfile in a folder copied for parking: never Household's, left out, said. */
@@ -512,6 +520,8 @@ async function importHeld(
     }
 
     signal?.throwIfAborted();
+    // The config's write count, checked before anything moves: a damaged one, or one with no room left, refuses here.
+    preflightConfigCount(paths.configFile);
     // The parked store's lock, taken before the commit (a wait or a refusal here changes nothing), held through it.
     const parkedHold = parkIndex || carried.length ? await holdFileLock(parkedLock(paths.stateDir), 30_000) : undefined;
     const restored: string[] = [];
@@ -544,8 +554,8 @@ async function importHeld(
         log(`moved aside: ${path} → ${to}`);
       }
       mkdirSync(dirname(paths.configFile), { recursive: true });
-      copyFileSync(config, paths.configFile);
-      chmodSync(paths.configFile, 0o600); // it holds the keys and bot tokens
+      // A counted write (infra/config-count.ts), whole, 600 (it holds the keys and bot tokens).
+      replaceConfigWhole(paths.configFile, readFileSync(config));
       done("written", paths.configFile);
       restored.push("config");
       log(`config: ${paths.configFile}`);

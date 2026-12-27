@@ -88,6 +88,12 @@ export interface Manifest {
    * of `plugins`: Household 0.22 and 0.23 read past an unknown top-level key, and would refuse an unknown member there.
    */
   pluginsHoldingSecrets?: string[];
+  /**
+   * The config's and the database's digests as the archive holds them (pairs-design-v3.md §2): what an import checks
+   * before it changes anything. Within format 5 (a top-level key an older Household reads past); none in an archive made
+   * before it.
+   */
+  pair?: { config: string; database: string };
 }
 
 /** Where a volume's tar is in the archive. */
@@ -105,6 +111,7 @@ const formatFive = z.object({
     id: z.string().regex(PLUGIN_ID), version: z.string().regex(SAFE), source: z.enum(["bundled", "local"]), dataVersion: z.number().int().min(0).max(1_000_000),
   }).strict()).max(256).optional(),
   pluginsHoldingSecrets: z.array(z.string().regex(PLUGIN_ID)).max(256).optional(),
+  pair: z.strictObject({ config: z.string().regex(/^[0-9a-f]{64}$/), database: z.string().regex(/^[0-9a-f]{64}$/) }).optional(),
 });
 
 /** What of contributor `contributor`'s declaration a manifest would not take (its import would refuse it); none: undefined. */
@@ -137,6 +144,10 @@ export function parseManifest(text: string): Manifest {
     throw new HouseholdError("not a Household backup: manifest.json lacks its time, Household version or schema");
   }
   const base = { format, created, household: { version: household.version, commit }, schema } as const;
+  // A pair's proof is format 5's: one in an older format, or one present but not as Household writes it, is no backup.
+  if (Object.hasOwn(manifest!, "pair") && (format !== BACKUP.format || !formatFive.shape.pair.safeParse((manifest as { pair?: unknown }).pair).success || (manifest as { pair?: unknown }).pair === undefined)) {
+    throw new HouseholdError("not a Household backup: manifest.json has a pair record that is not one Household writes");
+  }
   if (format !== BACKUP.format) return { ...base, data: [], excluded: [], parked: [] };
   const added = formatFive.safeParse(manifest);
   if (!added.success) throw new HouseholdError("not a Household backup: manifest.json does not list its data, what it leaves out and what is parked as Household writes them");
@@ -161,6 +172,8 @@ export interface BackupDeps {
   now?: () => Date;
   /** The backup lock (app/backup-guard.ts), taken by the caller before it asked for a daemon; else export or import takes it. */
   lock?: HeldLock;
+  /** Told at named steps (tests: a change made, or a kill, at that point): an export's `before-snapshot`, `snapshot`. */
+  step?: (name: string) => void | Promise<void>;
   /** The bytes free on the disk of a folder (the system's word unless given: tests give less). */
   freeBytes?: (path: string) => number;
   /** How often the lock's heartbeat is written (`HEARTBEAT_MS` unless given: tests make it short). */

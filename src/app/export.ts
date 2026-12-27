@@ -8,7 +8,7 @@ import { BackupHolds, targetWords, type HoldTarget } from "./backup-holds";
 import { join, resolve } from "node:path";
 import { HouseholdError } from "../core/errors";
 import { householdConfig } from "./kinds";
-import { snapshotDatabase } from "../infra/db-snapshot";
+import { sha256File, snapshotPair } from "../infra/pair-snapshot";
 import { scrubExportedApprovals } from "../infra/approval-store";
 import { packDir } from "../infra/tarball";
 import { installKeyFile } from "../infra/secrets";
@@ -59,7 +59,7 @@ export async function exportHousehold(deps: BackupDeps, file?: string, signal?: 
       ? { kind: "daemon", save: (target, into, owner) => saveThroughDaemon(paths.socket, { nonce: lock.nonce, target, ...(owner ? { owner } : {}) }, into, stop) }
       : { kind: "standalone", holds: standaloneHolds(deps, freezer) };
     try {
-      return await exportHeld(deps, copier, file, stop, lock.nonce);
+      return await exportHeld(deps, copier, file, stop, lock.nonce, lock);
     } finally {
       if (copier.kind === "standalone") copier.holds.stop();
     }
@@ -111,18 +111,18 @@ export async function saveThroughDaemon(socket: string, request: { nonce: string
 
 /** The export itself, its lock held: each target copied by `copier`, held. */
 async function exportHeld(
-  { paths, runtime, log, now = () => new Date(), contributors = backupContributors(knownCredentialSources()), bundled = bundledPlugins() }: BackupDeps,
+  { paths, runtime, log, now = () => new Date(), contributors = backupContributors(knownCredentialSources()), bundled = bundledPlugins(), step }: BackupDeps,
   copier: Copier,
   file: string | undefined,
   signal: AbortSignal,
   nonce: string,
+  lock?: { update(patch: Record<string, never>): void },
 ): Promise<{ file: string; bytes: number }> {
   const created = now();
   const target = resolve(file ?? `household-${stamp(created)}.tar.gz`);
   for (const [what, path] of [["config", paths.configFile], ["database", paths.database]] as const) {
     if (!existsSync(path)) throw new HouseholdError(`nothing to export: no ${what} at ${path}`);
   }
-  const household = await householdConfig(paths.configFile).load();
   const exists = () => new HouseholdError(`${target} exists; give another file name`);
   if (lstatSync(target, { throwIfNoEntry: false })) throw exists();
   // Written beside it until whole, made here by this process only, never readable by others (private history): one
@@ -138,9 +138,16 @@ async function exportHeld(
   const cancelSkills = () => skillStorage.cancel();
   signal?.addEventListener("abort", cancelSkills, { once: true });
   try {
-    copyFileSync(paths.configFile, join(staging, BACKUP.config));
-    chmodSync(join(staging, BACKUP.config), 0o600);
-    const schema = snapshotDatabase(paths.database, join(staging, BACKUP.database));
+    await step?.("before-snapshot");
+    // The config and the database as they were at one instant (infra/pair-snapshot.ts), and everything else the archive
+    // holds named by those copies alone: never by a read of the config before or after them.
+    const staged = snapshotPair(paths, staging);
+    for (const [what, there, path] of [["config", staged.config, paths.configFile], ["database", staged.database, paths.database]] as const) {
+      if (!there) throw new HouseholdError(`nothing to export: no ${what} at ${path}`);
+    }
+    const schema = staged.database!.schema;
+    await step?.("snapshot");
+    const household = householdConfig(join(staging, BACKUP.config)).loadSync();
     log(`database: snapshot, schema ${schema}`);
     // No change waiting for approval leaves with an export: cancelled in its copy, nothing of what it would do kept.
     const scrubbed = scrubExportedApprovals(join(staging, BACKUP.database), Date.now());
@@ -218,7 +225,10 @@ async function exportHeld(
     const holders = secretHolders(plugins, bundled, locals);
     const holding = holdsSecretsNote(holders, (id) => pluginLabel(bundled, id) ?? locals(id)?.label);
     if (holding) log(holding);
-    const manifest: Manifest = { format: BACKUP.format, created: created.toISOString(), household: await householdVersion(), schema, data, excluded, parked, plugins, ...(holders.length ? { pluginsHoldingSecrets: holders } : {}) };
+    // The pair's proof: each file's digest as the archive holds it (the database's after its scrub, closed), checked by an
+    // import before it changes anything. It shows the two belong together; it authenticates neither.
+    const pair = { config: sha256File(join(staging, BACKUP.config)), database: sha256File(join(staging, BACKUP.database)) };
+    const manifest: Manifest = { format: BACKUP.format, created: created.toISOString(), household: await householdVersion(), schema, data, excluded, parked, plugins, ...(holders.length ? { pluginsHoldingSecrets: holders } : {}), pair };
     // Read back as an import reads it: a backup this Household's own import would refuse is none.
     try { parseManifest(JSON.stringify(manifest)); } catch (error) {
       throw new HouseholdError(`this Household made a backup its own import would refuse (${(error as Error).message}): nothing was written`);
@@ -226,6 +236,9 @@ async function exportHeld(
     writeFileSync(join(staging, BACKUP.manifest), `${JSON.stringify(manifest)}\n`);
     await packDir(staging, partial);
     const bytes = statSync(partial).size;
+    // Still this export's lock, read under the takeover's mutex: a live export's is never taken over (its pid there), so
+    // this only catches one that was (failed, or its process gone and back): nothing published then.
+    lock?.update({});
     // Never over a file that came under its name meanwhile.
     try { finishArchive(paths.stateDir, nonce, partial, target); } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "EEXIST") throw exists();

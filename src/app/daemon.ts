@@ -152,6 +152,7 @@ import { Onboarding } from "./onboarding";
 import { signinReminder } from "./signin-reminders";
 import { readPetLog } from "./pet-logs";
 import { backUpBeforeMigrating, backUpDatabase, migrateHousehold } from "./migrations";
+import { sweepRestoreTemporaries } from "./migrate-restore";
 import { volumeRequestTool, withoutOverlappingVolumes } from "./volumes";
 import { protectedFolderList, protectedFolders } from "../infra/volume-folders";
 import { DenyFolding } from "./deny-folding";
@@ -3683,6 +3684,8 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   // Household not to run, or after a restore cut off midway (nothing written, no database opened or migrated, no msb
   // run; this lock given up again). Checked again, with its cleanup, once this is the one daemon (`afterBind`).
   try { refuseStartForBackup(paths.stateDir); } catch (error) { instance.release(); throw error; }
+  // A migration restore's private copies a restore cut off left (no restore is marked: the check above refused one).
+  sweepRestoreTemporaries(paths);
   const events = new EventLog(paths.eventLog, console.log);
   const { runtime, network, pets, revocations, freezes, petTokens } = services();
   // Before the database opens (its schema migrates then): what is to be migrated is copied aside first.

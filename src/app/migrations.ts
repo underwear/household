@@ -1,8 +1,8 @@
 import { Database } from "bun:sqlite";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseDocument } from "yaml";
-import { createHmac } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { isMap, isSeq } from "yaml";
 import { archivedInboxRename, CONFIG_MIGRATIONS, CONFIG_VERSION, inboxRenames, type ConfigMigration } from "../infra/config-migrations";
 import { alertScope, INBOX_RENAMES_KEY } from "./house-inboxes";
@@ -10,7 +10,10 @@ import { DELETIONS_KEY } from "./deletions";
 import { inboxSuppression } from "./inbox-masking";
 import { upgradeAlertCursor } from "../infra/inbox-pollers";
 import type { ConfigStore } from "../infra/config-store";
-import { snapshotDatabase } from "../infra/db-snapshot";
+import { schemaVersion, snapshotDatabase } from "../infra/db-snapshot";
+import { entryOf, PAIR, snapshotPair, writeProof, type PairProof, type StagedPair } from "../infra/pair-snapshot";
+import { readRestoreMarker } from "../infra/restore-marker";
+import { approvalRunFile } from "../infra/approval-store";
 import type { Paths } from "../infra/paths";
 import type { InboxRenaming, KeyListing, KeyValueStore } from "../infra/sqlite-store";
 import type { IncarnationStore } from "../infra/incarnation-store";
@@ -260,19 +263,36 @@ export interface MigrationReport {
  * (a plugin's) do not: the database still opens, without them (`SqliteStore.dataProblems`). A required owner's do.
  */
 export function inspectMigrations(paths: Pick<Paths, "configFile" | "database">, dir: string, migrations: readonly Migration[] = MIGRATIONS, registry = householdRegistry()): MigrationReport {
-  let config: MigrationReport["config"] = null, database: MigrationReport["database"] = null, applied: AppliedMigration[] = [];
-  let owners: ReturnType<MigrationRegistry["pending"]> = [];
-  if (existsSync(paths.configFile)) {
-    const version = configVersionOf(parseDocument(readFileSync(paths.configFile, "utf8")));
-    if (version > CONFIG_VERSION) throw new HouseholdError(`this config (${paths.configFile}) is from a newer Household (config version ${version}); update Household`);
-    config = { version, latest: CONFIG_VERSION };
-  }
+  const text = existsSync(paths.configFile) ? readFileSync(paths.configFile, "utf8") : undefined;
+  if (text !== undefined) configVersionChecked(text, paths.configFile);
+  let snapshot: string | undefined;
   if (existsSync(paths.database)) {
-    const target = join(dir, "household.db");
-    const schema = snapshotDatabase(paths.database, target);
-    if (schema > SCHEMA_VERSION) throw newerDatabase(paths.database, `schema ${schema}`);
-    database = { schema, latest: SCHEMA_VERSION };
-    const db = new Database(target, { readonly: true });
+    snapshot = join(dir, "household.db");
+    snapshotDatabase(paths.database, snapshot);
+  }
+  return inspectStaged({ text, label: paths.configFile }, { snapshot, label: paths.database }, migrations, registry);
+}
+
+/** A config's version, refused when it is from a newer Household (`label`: the file it was read from, as said). */
+function configVersionChecked(text: string, label: string): number {
+  const version = configVersionOf(parseDocument(text));
+  if (version > CONFIG_VERSION) throw new HouseholdError(`this config (${label}) is from a newer Household (config version ${version}); update Household`);
+  return version;
+}
+
+/**
+ * `inspectMigrations` of a config's text (none: no config) and a database snapshot already taken (none: no database),
+ * each said by `label` (the live file it was taken from).
+ */
+function inspectStaged(config: { text: string | undefined; label: string }, database: { snapshot: string | undefined; label: string }, migrations: readonly Migration[], registry: MigrationRegistry): MigrationReport {
+  let report: MigrationReport["config"] = null, schemaReport: MigrationReport["database"] = null, applied: AppliedMigration[] = [];
+  let owners: ReturnType<MigrationRegistry["pending"]> = [];
+  if (config.text !== undefined) report = { version: configVersionChecked(config.text, config.label), latest: CONFIG_VERSION };
+  if (database.snapshot !== undefined) {
+    const schema = schemaVersion(database.snapshot);
+    if (schema > SCHEMA_VERSION) throw newerDatabase(database.label, `schema ${schema}`);
+    schemaReport = { schema, latest: SCHEMA_VERSION };
+    const db = new Database(database.snapshot, { readonly: true });
     try {
       owners = registry.pending(registry.versions(db));
       applied = appliedMigrations({ get: (key) => db.query<{ value: string }, [string]>("SELECT value FROM state WHERE key = ?").get(key)?.value });
@@ -280,88 +300,184 @@ export function inspectMigrations(paths: Pick<Paths, "configFile" | "database">,
       db.close();
     }
     const core = owners.find((owner) => owner.newer && owner.owner === CORE_OWNER);
-    if (core) throw newerDatabase(paths.database, `Household's own data at version ${core.version}`);
+    if (core) throw newerDatabase(database.label, `Household's own data at version ${core.version}`);
   }
   const pending: MigrationReport["pending"] = [];
-  if (database && database.schema < database.latest) pending.push({ id: database.latest, store: "database", name: `database schema ${database.schema} → ${database.latest}` });
+  if (schemaReport && schemaReport.schema < schemaReport.latest) pending.push({ id: schemaReport.latest, store: "database", name: `database schema ${schemaReport.schema} → ${schemaReport.latest}` });
   for (const { owner, version, latest, newer } of owners) {
     if (!newer) pending.push({ id: latest, store: "database", name: `database tables of ${owner === CORE_OWNER ? "Household" : owner} ${version} → ${latest}` });
   }
   // No config, no database: nothing to migrate (a new Household writes both at the latest).
-  if (config || database) {
-    for (const migration of pendingOf(migrations, config?.version ?? CONFIG_VERSION, applied)) {
-      if (migration.store === "state" && !database) continue; // no records yet
+  if (report || schemaReport) {
+    for (const migration of pendingOf(migrations, report?.version ?? CONFIG_VERSION, applied)) {
+      if (migration.store === "state" && !schemaReport) continue; // no records yet
       pending.push({ id: migration.id, store: migration.store, name: migration.name });
     }
   }
-  return { config, database, pending };
+  return { config: report, database: schemaReport, pending };
 }
 
 /** A moment as backups are named: readable, in UTC, to the second (20261219T000400Z). */
 export const backupStamp = (at: Date): string => at.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
 
 export const backupsDir = (paths: Pick<Paths, "stateDir">) => join(paths.stateDir, "backups");
-const BACKUP_PREFIX = "pre-migrate-";
-/** How many migration backups are kept, of Household's own and of plugins' each: the oldest go. */
+/** How many migration backups each pool keeps (Household's own at a start, plugins' before their data is upgraded, the copies a restore takes first): the oldest go. */
 const KEEP_BACKUPS = 5;
-/** Whether a migration backup is one taken before a plugin's data was upgraded (`backUpDatabase` with `plugin-<id>`). */
-const pluginBackup = (name: string) => /^pre-migrate-\d{8}T\d{6}Z-plugin-/.test(name);
 
-/**
- * Copies the config and the database aside when something is to be migrated (`backups/pre-migrate-<time>`, mode
- * 700): a migration is never undone, this is restored (`house migrate restore`). Nothing is kept when nothing is
- * pending. Resolves to the backup's directory, if one was kept, and what is pending.
+/*
+ * Migration backups (pairs-design-v3.md §4), each one folder of `backups/`: the config and the database as they were at
+ * one instant (`snapshotPair`), with `pair.json`, its proof, written last: each file's digest, or that it was not there.
+ * Made under a dotted name (`.<name>.partial`) and renamed to its own once whole, so a crash leaves nothing that looks
+ * like a backup. Names, by what took them: `paired-<time>[-n]` before a start migrates, `paired-<time>[-n]-plugin-<id>`
+ * before a plugin's data is upgraded, `pre-restore-<time>[-n]` before a restore replaces both. An older Household's
+ * `pre-migrate-<time>…` (no proof) are listed and restored as theirs: unverified.
  */
-export function backUpBeforeMigrating(paths: Pick<Paths, "configFile" | "database" | "stateDir">, { migrations = MIGRATIONS, registry, now = new Date() }: { migrations?: readonly Migration[]; registry?: MigrationRegistry; now?: Date } = {}): { dir?: string; report: MigrationReport } {
+
+/** What took a backup: a start migrating, a plugin's upgrade, or a restore (what it replaced). */
+export type BackupKind = "start" | "plugin" | "pre-restore";
+
+/** A backup's name read: whose family (paired, or an older Household's), what took it, its time and collision number. */
+export interface BackupName { name: string; family: "paired" | "older"; kind: BackupKind; stamp: string; n: number }
+
+const STAMP = "(\\d{8}T\\d{6}Z)";
+const NAMES: { family: BackupName["family"]; pattern: RegExp; kind: (label: string | undefined) => BackupKind; groups: { n: number; label?: number } }[] = [
+  { family: "paired", pattern: new RegExp(`^paired-${STAMP}(?:-(\\d+))?(?:-(plugin-[a-z0-9][a-z0-9-]*))?$`), kind: (label) => (label ? "plugin" : "start"), groups: { n: 2, label: 3 } },
+  { family: "paired", pattern: new RegExp(`^pre-restore-${STAMP}(?:-(\\d+))?$`), kind: () => "pre-restore", groups: { n: 2 } },
+  { family: "older", pattern: new RegExp(`^pre-migrate-${STAMP}(?:-([a-z][a-z0-9-]*?))?(?:-(\\d+))?$`), kind: (label) => (label ? "plugin" : "start"), groups: { n: 3, label: 2 } },
+];
+
+/** A backup's name read (`BackupName`); undefined for anything else in `backups/`. */
+export function parseBackupName(name: string): BackupName | undefined {
+  for (const { family, pattern, kind, groups } of NAMES) {
+    const found = pattern.exec(name);
+    if (!found) continue;
+    return { name, family, kind: kind(groups.label === undefined ? undefined : found[groups.label]), stamp: found[1]!, n: Number(found[groups.n] ?? "1") };
+  }
+  return undefined;
+}
+
+/** Newest first: by time, then by collision number (two in one second). */
+const newestFirst = (a: BackupName, b: BackupName) => b.stamp.localeCompare(a.stamp) || b.n - a.n;
+
+/** The free name of a new backup of `kind` at `now` (`label`: a plugin's), with no backup nor one being made under it. */
+function freeName(root: string, kind: BackupKind, now: Date, label?: string): string {
+  const base = `${kind === "pre-restore" ? "pre-restore" : "paired"}-${backupStamp(now)}`;
+  for (let n = 1; ; n++) {
+    const name = `${base}${n === 1 ? "" : `-${n}`}${label ? `-${label}` : ""}`;
+    if (!lstatSync(join(root, name), { throwIfNoEntry: false }) && !lstatSync(join(root, `.${name}.partial`), { throwIfNoEntry: false })) return name;
+  }
+}
+
+/** The folder of backups, made (700). */
+function backupsRoot(paths: Pick<Paths, "stateDir">): string {
   const root = backupsDir(paths);
   mkdirSync(root, { recursive: true, mode: 0o700 });
   chmodSync(root, 0o700);
-  privateBackups(root);
-  // Named by the second; one of that second there already (a start that died within it, restarted at once by its
-  // service manager) is never written over: the next free name of it.
-  let dir = join(root, `${BACKUP_PREFIX}${backupStamp(now)}`);
-  for (let n = 2; existsSync(dir); n++) dir = join(root, `${BACKUP_PREFIX}${backupStamp(now)}-${n}`);
-  mkdirSync(dir, { mode: 0o700 });
+  return root;
+}
+
+/**
+ * Removes what a crash left in `backups/`: a backup being made (`.<name>.partial`) or being pruned (`.deleting-…`). Only
+ * where nothing makes one meanwhile: under the daemon's lock, with no daemon (a start before it runs anything, a
+ * migration, a restore).
+ */
+export function sweepBackups(paths: Pick<Paths, "stateDir">): void {
+  const root = backupsDir(paths);
+  let names: string[];
+  try { names = readdirSync(root); } catch { return; }
+  for (const name of names) {
+    if (!/^\..+\.partial$/.test(name) && !name.startsWith(".deleting-")) continue;
+    if (lstatSync(join(root, name)).isDirectory()) rmSync(join(root, name), { recursive: true, force: true });
+  }
+}
+
+/**
+ * Keeps the newest KEEP_BACKUPS of `kind`'s pool (both families), never one of `keep` (the one just made) nor one a
+ * restore not finished names (its marker): each other one renamed out of the listed names first, then removed, so a crash
+ * midway leaves no half a backup under a backup's name.
+ */
+function prune(paths: Pick<Paths, "stateDir">, kind: BackupKind, keep: readonly string[]): void {
+  const root = backupsDir(paths);
+  const marked = readRestoreMarker(paths.stateDir);
+  const kept = new Set([...keep, ...(marked && "marker" in marked ? [marked.marker.backup, marked.marker.pre] : [])]);
+  const pool = listBackups(paths).filter((each) => each.kind === kind);
+  for (const old of pool.slice(KEEP_BACKUPS)) {
+    if (kept.has(old.name)) continue;
+    const aside = join(root, `.deleting-${old.name}-${randomBytes(4).toString("hex")}`);
+    renameSync(join(root, old.name), aside);
+    rmSync(aside, { recursive: true, force: true });
+  }
+}
+
+/**
+ * A paired backup of the config and the database now (`snapshotPair`), made as described above under a new name of
+ * `kind`'s; with `lineage`, the approval lineage beside them too (a pre-restore backup: what an abandon puts back).
+ * `inspect` may find nothing worth keeping (no backup then). Resolves to its folder, and what `inspect` made of it.
+ */
+function pairedBackup<T>(paths: Pick<Paths, "configFile" | "database" | "stateDir">, kind: BackupKind, { now = new Date(), label, lineage = false, inspect }: { now?: Date; label?: string; lineage?: boolean; inspect?: (staged: StagedPair, dir: string) => { keep: boolean; value: T } } = {}): { dir?: string; name?: string; value?: T } {
+  const root = backupsRoot(paths);
+  const name = freeName(root, kind, now, label);
+  const partial = join(root, `.${name}.partial`);
+  mkdirSync(partial, { mode: 0o700 });
   try {
-    const report = inspectMigrations(paths, dir, migrations, registry);
-    if (report.pending.length === 0) {
-      rmSync(dir, { recursive: true, force: true });
-      return { report };
+    const staged = snapshotPair(paths, partial);
+    const looked = inspect?.(staged, partial);
+    if (looked && !looked.keep) {
+      rmSync(partial, { recursive: true, force: true });
+      return { value: looked.value };
     }
-    if (existsSync(paths.configFile)) {
-      copyFileSync(paths.configFile, join(dir, "household.yaml"));
-      chmodSync(join(dir, "household.yaml"), 0o600);
+    const proof: PairProof = { format: 1, config: entryOf(partial, PAIR.config), database: entryOf(partial, PAIR.database), schema: staged.database?.schema ?? null, writes: staged.writes, taken: now.toISOString() };
+    if (lineage) {
+      const run = approvalRunFile(paths.stateDir);
+      if (lstatSync(run, { throwIfNoEntry: false })) writeFileSync(join(partial, PAIR.lineage), readFileSync(run), { mode: 0o600, flag: "wx" });
+      proof.lineage = entryOf(partial, PAIR.lineage);
     }
-    for (const old of listBackups(paths).filter((each) => !pluginBackup(each.name)).slice(KEEP_BACKUPS)) rmSync(join(root, old.name), { recursive: true, force: true });
-    return { dir, report };
+    writeProof(partial, proof);
+    const dir = join(root, name);
+    renameSync(partial, dir);
+    prune(paths, kind, [name]);
+    return { dir, name, ...(looked ? { value: looked.value } : {}) };
   } catch (error) {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(partial, { recursive: true, force: true });
     throw error;
   }
 }
 
 /**
- * Copies the database aside before a plugin's data is upgraded (`backups/pre-migrate-<time>-<label>`, mode 700, a
- * consistent snapshot while the daemon writes it): restored as any migration backup (`house migrate restore`). Resolves
- * to its directory.
+ * Copies the config and the database aside, paired, when something is to be migrated (`backups/paired-<time>`, mode
+ * 700): a migration is never undone, this is restored (`house migrate restore`). Nothing is kept when nothing is
+ * pending. Resolves to the backup's directory, if one was kept, and what is pending (of the copies taken: one look).
+ * Run under the daemon's lock with no daemon running: it also clears what a crash left in `backups/`.
  */
-export function backUpDatabase(paths: Pick<Paths, "database" | "stateDir">, label: string, now = new Date()): string {
-  if (!/^[a-z][a-z0-9-]{0,60}$/.test(label)) throw new Error("invalid backup label");
-  const root = backupsDir(paths);
-  mkdirSync(root, { recursive: true, mode: 0o700 });
-  chmodSync(root, 0o700);
-  let dir = join(root, `${BACKUP_PREFIX}${backupStamp(now)}-${label}`);
-  for (let n = 2; existsSync(dir); n++) dir = join(root, `${BACKUP_PREFIX}${backupStamp(now)}-${label}-${n}`);
-  mkdirSync(dir, { mode: 0o700 });
-  try {
-    snapshotDatabase(paths.database, join(dir, "household.db"));
-  } catch (error) {
-    rmSync(dir, { recursive: true, force: true });
-    throw error;
-  }
-  // Only plugins' copies count against each other: Household's own pre-migrate copies are never pruned by them.
-  for (const old of listBackups(paths).filter((each) => pluginBackup(each.name)).slice(KEEP_BACKUPS)) rmSync(join(root, old.name), { recursive: true, force: true });
-  return dir;
+export function backUpBeforeMigrating(paths: Pick<Paths, "configFile" | "database" | "stateDir">, { migrations = MIGRATIONS, registry = householdRegistry(), now = new Date() }: { migrations?: readonly Migration[]; registry?: MigrationRegistry; now?: Date } = {}): { dir?: string; report: MigrationReport } {
+  privateBackups(backupsRoot(paths));
+  sweepBackups(paths);
+  const { dir, value } = pairedBackup<MigrationReport>(paths, "start", {
+    now,
+    inspect: (staged, partial) => {
+      const report = inspectStaged({ text: staged.config?.toString("utf8"), label: paths.configFile }, { snapshot: staged.database ? join(partial, PAIR.database) : undefined, label: paths.database }, migrations, registry);
+      return { keep: report.pending.length > 0, value: report };
+    },
+  });
+  return { ...(dir ? { dir } : {}), report: value! };
+}
+
+/**
+ * Copies the config and the database aside, paired, before a plugin's data is upgraded
+ * (`backups/paired-<time>[-n]-<label>`, mode 700), while the daemon may write either: restored as any migration backup
+ * (`house migrate restore`). Resolves to its directory.
+ */
+export function backUpDatabase(paths: Pick<Paths, "configFile" | "database" | "stateDir">, label: string, now = new Date()): string {
+  if (!/^plugin-[a-z0-9][a-z0-9-]{0,60}$/.test(label)) throw new Error("invalid backup label");
+  return pairedBackup(paths, "plugin", { now, label }).dir!;
+}
+
+/**
+ * The pair a restore replaces, backed up first (`backups/pre-restore-<time>[-n]`), the approval lineage with it: what its
+ * abandon puts back. Resolves to its name.
+ */
+export function pairedBackupBeforeRestore(paths: Pick<Paths, "configFile" | "database" | "stateDir">, now = new Date()): string {
+  return pairedBackup(paths, "pre-restore", { now, lineage: true }).name!;
 }
 
 /**
@@ -383,33 +499,20 @@ function privateBackups(root: string): void {
   }
 }
 
-/** Migration backups, newest first. */
-export function listBackups(paths: Pick<Paths, "stateDir">): { name: string; at: Date; files: string[] }[] {
-  const root = backupsDir(paths);
-  if (!existsSync(root)) return [];
-  return readdirSync(root)
-    .filter((name) => name.startsWith(BACKUP_PREFIX) && statSync(join(root, name)).isDirectory())
-    .map((name) => ({ name, at: statSync(join(root, name)).mtime, files: readdirSync(join(root, name)).sort() }))
-    .sort((a, b) => b.name.localeCompare(a.name));
-}
+/** A migration backup as listed: its name read, when, its files, and whether it proves its pair (`paired`) or is an older Household's. */
+export interface ListedBackup extends BackupName { at: Date; files: string[] }
 
-/**
- * Puts a migration backup back (the daemon stopped): its config and database replace the current ones, which are
- * moved aside first (`backups/replaced-<time>`), so a restore is undone the same way.
- */
-export function restoreBackup(paths: Pick<Paths, "configFile" | "database" | "stateDir">, name: string, now = new Date()): string {
-  const source = join(backupsDir(paths), name);
-  if (!name.startsWith(BACKUP_PREFIX) || name.includes("/") || !existsSync(source)) throw new Error(`no migration backup '${name}' (house migrate backups lists them)`);
-  const aside = join(backupsDir(paths), `replaced-${backupStamp(now)}`);
-  mkdirSync(aside, { mode: 0o700 });
-  const files: [string, string][] = [["household.yaml", paths.configFile], ["household.db", paths.database]];
-  for (const [file, current] of files) {
-    if (!existsSync(join(source, file))) continue;
-    if (existsSync(current)) renameSync(current, join(aside, file));
-    // A database's write-ahead log belongs to the database it replaces.
-    if (file === "household.db") for (const suffix of ["-wal", "-shm"]) if (existsSync(current + suffix)) renameSync(current + suffix, join(aside, file + suffix));
-    copyFileSync(join(source, file), current);
-    chmodSync(current, 0o600);
-  }
-  return aside;
+/** Migration backups, newest first (both families; a link, or anything not named as one, is left out). */
+export function listBackups(paths: Pick<Paths, "stateDir">): ListedBackup[] {
+  const root = backupsDir(paths);
+  let names: string[];
+  try { names = readdirSync(root); } catch { return []; }
+  return names
+    .flatMap((name) => {
+      const parsed = parseBackupName(name);
+      if (!parsed || !lstatSync(join(root, name)).isDirectory()) return [];
+      const at = new Date(`${parsed.stamp.slice(0, 4)}-${parsed.stamp.slice(4, 6)}-${parsed.stamp.slice(6, 8)}T${parsed.stamp.slice(9, 11)}:${parsed.stamp.slice(11, 13)}:${parsed.stamp.slice(13, 15)}Z`);
+      return [{ ...parsed, at, files: readdirSync(join(root, name)).sort() }];
+    })
+    .sort(newestFirst);
 }

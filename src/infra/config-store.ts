@@ -7,7 +7,7 @@ import { DEFAULT_WORKSPACE_RESOURCES, budgetProblems, gib, liveBudgetExcess, wor
 import type { SideworkerProfile } from "../core/household";
 import { nestingIn, volumeFieldsSchema, volumeNameSchema, volumePathProblem, type Volume, type VolumeFields } from "../core/volumes";
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { isMap, isNode, isScalar, isSeq, Pair, parseDocument, Scalar, type Document } from "yaml";
@@ -25,6 +25,7 @@ import { allowEntryError, formatAllowEntry, parseAllowEntry, parseEndpoint, same
 import { workspaceProblems } from "../core/workspace-problems";
 import { ConfigInvalid, issuesText, ownerIdOf, parseHousehold, problemsInvalid, unknownKindIssue, sideworkerProfilesSchema, scoutDefinitionSchema, scoutLimitsSchema, scoutAgentSchema, configSchemas, type ConfigSchemas } from "./config-schema";
 import { withFileLock } from "./file-lock";
+import { canonicalConfigPath, countFileOf, nextConfigCount, readConfigCount, readConfigCountAsync } from "./config-count";
 import { CONFIG_MIGRATIONS, CONFIG_VERSION, type ConfigMigration } from "./config-migrations";
 import { configVersionOf, setConfigVersion, setIn, unshared } from "./yaml-doc";
 
@@ -207,7 +208,7 @@ export class ConfigStore {
    * a store given a link to it and one given the file count (and lock) as one (`canonicalPath`).
    */
   private get countFile(): string {
-    return `${this.canonicalPath()}.writes`;
+    return countFileOf(this.path);
   }
 
   /**
@@ -216,20 +217,17 @@ export class ConfigStore {
    * one lock and count one revision. Writing still goes through the path given (`writeWhole` follows it).
    */
   private canonicalPath(): string {
-    try { return realpathSync(this.path); } catch { /* not there yet: its folder, followed */ }
-    try { return join(realpathSync(dirname(this.path)), basename(this.path)); } catch { return this.path; }
+    return canonicalConfigPath(this.path);
   }
 
-  /** How many writes the file has had (`countFile`); 0 before any. */
+  /** How many writes the file has had (`countFile`); 0 before any. A damaged count refuses (infra/config-count.ts). */
   private async writeCount(): Promise<number> {
-    const file = Bun.file(this.countFile);
-    const count = (await file.exists()) ? Number((await file.text()).trim()) : 0;
-    return Number.isSafeInteger(count) && count >= 0 ? count : 0;
+    return readConfigCountAsync(this.path);
   }
 
   /** One more write of the file, counted before it is made (under the config's lock): an id given before is stale either way. */
   private async countWrite(): Promise<number> {
-    const count = (await this.writeCount()) + 1;
+    const count = nextConfigCount(this.path, await this.writeCount());
     await writeWhole(this.countFile, `${count}\n`);
     return count;
   }
@@ -309,7 +307,7 @@ export class ConfigStore {
    */
   loadSync(): Household {
     const text = existsSync(this.path) ? readFileSync(this.path, "utf8") : "";
-    const count = existsSync(this.countFile) ? Number(readFileSync(this.countFile, "utf8").trim()) || 0 : 0;
+    const count = readConfigCount(this.path);
     const doc = parseDocument(text);
     if (doc.errors.length > 0) throw new OwnerError(`invalid YAML in ${this.path}: ${doc.errors[0]!.message.split("\n")[0]}`);
     if (configVersionOf(doc) > CONFIG_VERSION) throw new OwnerError(`${this.path} is from a newer Household`);

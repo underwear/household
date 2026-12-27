@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { chmodSync, existsSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { backfillIncarnations, backUpBeforeMigrating, backUpDatabase, inspectMigrations, listBackups, MIGRATIONS, migrateHousehold, restoreBackup, appliedMigrations, renameUrlInboxes, suppressPreUpgradeInboxText, type Migration } from "../../src/app/migrations";
+import { backfillIncarnations, backUpBeforeMigrating, backUpDatabase, inspectMigrations, listBackups, MIGRATIONS, migrateHousehold, appliedMigrations, renameUrlInboxes, suppressPreUpgradeInboxText, type Migration } from "../../src/app/migrations";
 import { INBOX_RENAMES_KEY } from "../../src/app/house-inboxes";
 import { HIDDEN } from "../../src/app/inbox-masking";
 import { inboxSuppression } from "../../src/app/inbox-masking";
@@ -14,6 +14,7 @@ import { ConfigStore } from "../../src/infra/config-store";
 import { SCHEMA_VERSION, SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir } from "../helpers";
 import { HouseholdError } from "../../src/core/errors";
+import { restoreMigrationBackup } from "../../src/app/migrate-restore";
 import { setWorkers } from "../agent-records-helpers";
 import { CORE_MIGRATIONS } from "../../src/infra/sqlite-schema";
 
@@ -163,7 +164,7 @@ test("a database from a newer Household (its schema, or Household's own data) is
   expect(refusal(() => new SqliteStore(paths.database))).toBeInstanceOf(HouseholdError);
 });
 
-test("before a plugin's data is upgraded, the database is copied aside as a migration backup, the owner's alone, restorable", () => {
+test("before a plugin's data is upgraded, the config and the database are copied aside as a paired migration backup, the owner's alone, restorable", () => {
   const paths = household();
   const store = new SqliteStore(paths.database);
   store.set("before", "the plugin");
@@ -171,9 +172,11 @@ test("before a plugin's data is upgraded, the database is copied aside as a migr
   const dir = backUpDatabase(paths, "plugin-notes", at);
   const again = backUpDatabase(paths, "plugin-notes", at); // the same second: a folder of its own
   store.close();
-  expect(dir).toEndWith("backups/pre-migrate-20261224T100000Z-plugin-notes");
-  expect(again).toEndWith("backups/pre-migrate-20261224T100000Z-plugin-notes-2");
-  expect(listBackups(paths).map((each) => [each.name, each.files])).toEqual([["pre-migrate-20261224T100000Z-plugin-notes-2", ["household.db"]], ["pre-migrate-20261224T100000Z-plugin-notes", ["household.db"]]]);
+  expect(dir).toEndWith("backups/paired-20261224T100000Z-plugin-notes");
+  expect(again).toEndWith("backups/paired-20261224T100000Z-2-plugin-notes");
+  // No config yet: recorded as none in its proof, not left out unsaid.
+  expect(listBackups(paths).map((each) => [each.name, each.files])).toEqual([["paired-20261224T100000Z-2-plugin-notes", ["household.db", "pair.json"]], ["paired-20261224T100000Z-plugin-notes", ["household.db", "pair.json"]]]);
+  expect(JSON.parse(readFileSync(join(dir, "pair.json"), "utf8")).config).toEqual({ absent: true });
   expect(statSync(join(dir, "household.db")).mode & 0o777).toBe(0o600);
   const copy = new Database(join(dir, "household.db"), { readonly: true });
   try { expect(copy.query("SELECT value FROM state WHERE key = 'before'").get()).toEqual({ value: "the plugin" }); } finally { copy.close(); }
@@ -187,8 +190,8 @@ test("two starts within one second that each have something to migrate keep two 
   const now = new Date("2026-12-24T11:57:19Z");
   const first = backUpBeforeMigrating(paths, { now }).dir!;
   const second = backUpBeforeMigrating(paths, { now }).dir!;
-  expect([first, second].map((dir) => dir.split("/").at(-1))).toEqual(["pre-migrate-20261224T115719Z", "pre-migrate-20261224T115719Z-2"]);
-  expect(listBackups(paths).map((each) => [each.name, each.files])).toEqual([["pre-migrate-20261224T115719Z-2", ["household.db", "household.yaml"]], ["pre-migrate-20261224T115719Z", ["household.db", "household.yaml"]]]);
+  expect([first, second].map((dir) => dir.split("/").at(-1))).toEqual(["paired-20261224T115719Z", "paired-20261224T115719Z-2"]);
+  expect(listBackups(paths).map((each) => [each.name, each.files])).toEqual([["paired-20261224T115719Z-2", ["household.db", "household.yaml", "pair.json"]], ["paired-20261224T115719Z", ["household.db", "household.yaml", "pair.json"]]]);
 });
 
 test("plugins' database copies never prune Household's own pre-migrate backups away; each kind keeps its newest five", () => {
@@ -215,10 +218,10 @@ async function backUpAndRestore() {
   expect(report.config).toEqual({ version: 0, latest: CONFIG_VERSION });
   expect(report.database).toEqual({ schema: SCHEMA_VERSION, latest: SCHEMA_VERSION });
   expect(report.pending.map((each) => each.id)).toEqual(MIGRATIONS.map((each) => each.id));
-  expect(dir).toEndWith("backups/pre-migrate-20261108T100000Z");
-  expect(listBackups(paths)[0]!.files).toEqual(["household.db", "household.yaml"]);
+  expect(dir).toEndWith("backups/paired-20261108T100000Z");
+  expect(listBackups(paths)[0]!.files).toEqual(["household.db", "household.yaml", "pair.json"]);
   // Its owner's alone, as the files it copies: whatever the umask (a 0700 folder is not the only guard).
-  for (const file of ["household.db", "household.yaml"]) expect([file, statSync(join(dir!, file)).mode & 0o777]).toEqual([file, 0o600]);
+  for (const file of ["household.db", "household.yaml", "pair.json"]) expect([file, statSync(join(dir!, file)).mode & 0o777]).toEqual([file, 0o600]);
 
   const store = new SqliteStore(paths.database);
   await migrateHousehold({ config: new ConfigStore(paths.configFile, knownChannelKinds, []), records: store, key: KEY });
@@ -240,13 +243,14 @@ async function backUpAndRestore() {
   rmSync(join(dir!, "..", "linked-backup"));
   expect(listBackups(paths)).toHaveLength(1);
 
-  const aside = restoreBackup(paths, "pre-migrate-20261108T100000Z", new Date("2026-11-08T12:00:00Z"));
+  const { pre } = restoreMigrationBackup({ paths, now: () => new Date("2026-11-08T12:00:00Z") }, "paired-20261108T100000Z");
   expect(readFileSync(paths.configFile, "utf8")).toBe(OLD);
   const restored = new SqliteStore(paths.database);
   expect(restored.get("after")).toBeUndefined();
   restored.close();
-  expect(existsSync(join(aside, "household.yaml"))).toBe(true); // what it replaced
-  expect(() => restoreBackup(paths, "../etc")).toThrow("no migration backup");
+  expect(pre).toBe("pre-restore-20261108T120000Z");
+  expect(existsSync(join(dir!, "..", pre, "household.yaml"))).toBe(true); // what it replaced, paired
+  expect(() => restoreMigrationBackup({ paths }, "../etc")).toThrow("no migration backup");
 }
 
 test("only the newest five backups are kept", () => {
@@ -255,7 +259,7 @@ test("only the newest five backups are kept", () => {
     writeFileSync(paths.configFile, OLD);
     backUpBeforeMigrating(paths, { now: new Date(`2026-11-08T${hour}:00:00Z`) });
   }
-  expect(listBackups(paths).map((each) => each.name)).toEqual([16, 15, 14, 13, 12].map((hour) => `pre-migrate-20261108T${hour}0000Z`));
+  expect(listBackups(paths).map((each) => each.name)).toEqual([16, 15, 14, 13, 12].map((hour) => `paired-20261108T${hour}0000Z`));
 });
 
 test("migration 3: browser and dev capabilities left as their templates made them get Node.js 22; edited ones stay", async () => {
