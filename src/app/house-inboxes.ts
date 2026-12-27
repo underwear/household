@@ -18,6 +18,8 @@ const empty = (fingerprint: string): InboxState => ({ fingerprint, initialized: 
 /** What a source's failed request says (its connection, its time): as core's pollers always said it, without the address. */
 const POLL_FAILED = "Poll failed. Check connection, credentials and source format.";
 /** What a failed check says when nothing more particular may be said (it names nothing of the source). */
+/** An address refused at the last check, its words lost with a restart and its record not saying why now. */
+const REFUSED_UNKNOWN = "Its address could not be reached as it was saved at the last check; the next check says why.";
 export const GENERIC_FAILURE = "Check or delivery failed. Verify credentials, source format, channel and bot placement; pending events will retry.";
 const stateKey = (house: string, name: string) => `house.inboxes.v1.${house}/${name}`;
 
@@ -398,8 +400,10 @@ export class HouseInboxes {
     return inboxes.map(inbox => {
       // Served as kept: masked once, as it came in (`redact`).
       const { cursor, seen, pending, fingerprint, notifications, ...kept } = this.state(house, inbox);
-      // An address refused: the owner reads why (its host), where the state keeps the bots' words.
-      const refusal = kept.error === InboxDestinationError.BOT_WORDS ? this.refused.get(stateKey(house, inbox.name)) : undefined;
+      // An address refused: the owner reads why (its host), where the state keeps the bots' words. The check's own words
+      // are in memory only (no host in the plugin's state): after a restart, what the destination's record says now, or
+      // that the next check says why (review m4).
+      const refusal = kept.error === InboxDestinationError.BOT_WORDS ? this.refusalWords(house, inbox) : undefined;
       // Its source unreadable now (its provider off, or settings it no longer takes): said, its counts kept (review M6).
       const unavailable = off === undefined ? this.seam.unavailableWords(inbox) : undefined;
       const status = refusal === undefined ? kept : { ...kept, error: refusal };
@@ -587,6 +591,15 @@ export class HouseInboxes {
     const check = this.checks.get(stateKey(house, name));
     if (!check || check.generation !== generation) throw new HouseholdError("An inbox is read, saved and delivered from within its check (ctx.inbox.check) and for its incarnation only");
     return check;
+  }
+
+  /** The owner's words of inbox `inbox`'s refused address: the last check's, else its record's now, else a pointer to the next check. */
+  private refusalWords(house: string, inbox: HouseInbox): string {
+    const known = this.refused.get(stateKey(house, inbox.name));
+    if (known !== undefined) return known;
+    const recorded = this.seam.refusal(house, inbox);
+    if (recorded !== undefined) return this.errorWords(inbox, new InboxPollError(recorded), REFUSED_UNKNOWN);
+    return REFUSED_UNKNOWN;
   }
 
   /**

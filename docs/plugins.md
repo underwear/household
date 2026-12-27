@@ -250,13 +250,16 @@ own homes, or from Household's own folders.
 
 ### A plugin that reads sources for inboxes
 
-A plugin may bring a kind of [inbox](../inboxes/) source ("reads sources for inboxes (notes)"). This is coming: in
-this version Household still reads every kind of inbox itself, and an inbox of a plugin's kind can't be set up yet. Household keeps the
+A plugin may bring a kind of [inbox](../inboxes/) source ("reads sources for inboxes (notes)"). The bundled plugin
+Inboxes is one: it reads the feeds, health checks, JSON watchers, HTTP sources, Grafana alerts and Datadog monitors,
+and Household reads mailboxes and a Telegram bot's updates itself. A kind another plugin brings is coming: in this
+version an inbox of such a kind can't be set up in the admin or with `house` yet. Household keeps the
 inbox itself: its name, its channel, its bots and how they get its events, the source's passwords and tokens (written
 once, never shown back) and who gets each event. The plugin's code reads the source and nothing else: Household hands
 it one inbox's own source settings at a time, never another inbox's, and masks what it returns before anyone reads it,
 so a source that repeats its address or its credentials doesn't pass them on. Its kinds are its own: it can't take a
-kind Household reads itself (RSS, mail, the Telegram bot, the others of the list) or one another plugin brings.
+kind Household reads itself (mail, the Telegram bot), one kept for the plugin Inboxes (RSS and the others it reads,
+even with Inboxes off or removed) or one another plugin brings.
 
 When such a source reaches an address you type into the inbox ("connects from this computer to addresses you enter in
 its settings, as they were when you saved them"), the plugin's requests go only to the addresses of your inboxes of its

@@ -55,7 +55,34 @@ test("bounded: its size, its depth and its count of elements", () => {
   const deep = (levels: number) => "<a>".repeat(levels) + "</a>".repeat(levels);
   expect(() => parse(deep(64))).not.toThrow();
   expect(() => parse(deep(66))).toThrow("deeper than 64 levels");
-  expect(() => parse(`<r>${"<i/>".repeat(100_001)}</r>`)).toThrow("more than 100000 elements");
+  expect(() => parse(deep(65))).toThrow("deeper than 64 levels");
+  // Past the parser's own limit, well-formed: the same words, a HouseholdError, never the parser's (review m1).
+  for (const levels of [66, 110, 5_000]) {
+    const error = (() => { try { parse(deep(levels), 4_000_000); } catch (failure) { return failure; } })();
+    expect(error).toBeInstanceOf(HouseholdError);
+    expect((error as Error).message).toBe("The XML is nested deeper than 64 levels");
+  }
+  // The count, exact at its bound: the document node and the root count too.
+  expect(() => parse(`<r>${"<i/>".repeat(999_998)}</r>`, 8_000_000)).not.toThrow();
+  expect(() => parse(`<r>${"<i/>".repeat(999_999)}</r>`, 8_000_000)).toThrow("more than 1000000 elements");
+});
+
+test("a large feed the inboxes read before (5 000 entries of 20 elements, 2 MB at most) is read whole", () => {
+  const entry = (n: number) => `<item>${Array.from({ length: 19 }, (_, i) => `<f${i}>${n}</f${i}>`).join("")}</item>`;
+  const feed = `<rss><channel><title>t</title>${Array.from({ length: 5_000 }, (_, n) => entry(n)).join("")}</channel></rss>`;
+  const channel = child(child(parse(feed, 8_000_000), "rss")!, "channel")!;
+  expect(channel.children.filter((each) => each.name === "item")).toHaveLength(5_000);
+  // The least elements 2 MB holds: under the bound.
+  expect(() => parse(`<r>${"<i/>".repeat(499_990)}</r>`, 2_000_000)).not.toThrow();
+});
+
+test("a name the parser won't take is refused in fixed words, a HouseholdError", () => {
+  for (const text of ["<constructor>x</constructor>", "<rss><channel><constructor/></channel></rss>", "<rss><__proto__>x</__proto__></rss>"]) {
+    const error = (() => { try { return parse(text); } catch (failure) { return failure; } })();
+    expect([error instanceof HouseholdError, (error as Error).message]).toEqual([true, XML_REFUSED]);
+  }
+  // Handed to a plugin: a lib.userError (a HouseholdError), never a failure of the plugin.
+  expect(() => pluginLib().xml.parse("<constructor/>", { maxBytes: 100 })).toThrow(XML_REFUSED);
 });
 
 test("hostile input is refused or read within its time", () => {

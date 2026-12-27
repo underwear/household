@@ -408,6 +408,21 @@ describe("review minors", () => {
     const error = await service.consumer.check("work", "mail", () => service.consumer.poll("work", "mail", undefined, AbortSignal.timeout(2000))).then(() => undefined, (failure: Error) => failure);
     expect(error?.message).toBe("Its address can't be reached as it was saved; the owner sees why in the workspace's Inboxes.");
     expect(error?.message).not.toContain("imap.example.com");
+    // The owner reads why, its host in it; kept with the bots' words in the state, as the consumer saves it.
+    const key = "house.inboxes.v1.work/mail";
+    store.set(key, JSON.stringify({ initialized: true, cursor: undefined, seen: [], pending: [], failures: 1, fingerprint: service.seam.fingerprint(imap.source), error: error?.message }));
+    const owners = (each: HouseInboxes, name: string) => each.list("work").find((view) => view.inbox.name === name)!.status.error;
+    expect(owners(service, "mail")).toContain("imap.example.com");
+    // After a restart the check's words are gone (no host in the plugin's state): the owner is told the next check says
+    // why, never pointed to the page they are on (review m4).
+    const restarted = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), new Uint8Array([9]), undefined, undefined, { destinations: s.destinations, consumer: () => ({ state: "on" }) });
+    restarted.setHouses([HOUSE]);
+    expect(owners(restarted, "mail")).toBe("Its address could not be reached as it was saved at the last check; the next check says why.");
+    // An address its record refuses now: the record's words.
+    const ftp = { ...rss, source: { ...rss.source, url: "ftp://feed.example.com/list" } } as HouseInbox;
+    restarted.setHouses([{ ...HOUSE, inboxes: [ftp] }]);
+    store.set(`house.inboxes.v1.work/${rss.name}`, JSON.stringify({ initialized: true, seen: [], pending: [], failures: 1, fingerprint: restarted.seam.fingerprint(ftp.source), error: error?.message }));
+    expect(owners(restarted, rss.name)).toBe("its URL is no http or https address");
   });
 
   test("a provider without a test of its own: testing a draft is unsupported, never a poll in its place", async () => {

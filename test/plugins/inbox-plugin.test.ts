@@ -57,6 +57,11 @@ describe("on", () => {
     expect(() => kv.set("house.inboxes.v1.work/feed", "{}")).toThrow("may not write the key");
     expect(() => kv.delete("house.inboxes.v1.work/feed")).toThrow("may not write the key");
     expect(kv.list("house.inboxes.v1.work/").map((row) => row.key)).toEqual(["house.inboxes.v1.work/feed"]);
+    // Inboxes' former names: read, never written (a state migration writes them; review m6).
+    kit.store.set("inboxes.renames.v1", JSON.stringify([{ house: "work", from: "old", to: "feed" }]));
+    expect(kv.get("inboxes.renames.v1")).toContain("old");
+    expect(() => kv.set("inboxes.renames.v1", "[]")).toThrow("may not write the key");
+    expect(() => kv.delete("inboxes.renames.v1")).toThrow("may not write the key");
     const generation = kit.store.inboxGeneration("work", "feed")!;
     expect(() => kit.ctx!.inbox!.save("work", "feed", generation, kept)).toThrow("within its check");
     // Within a check: only its own incarnation, only a state of its fingerprint.

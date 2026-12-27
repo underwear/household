@@ -147,6 +147,17 @@ export class InboxSeam {
     try { return this.deps.destinations?.recorded() ?? []; } catch { return []; }
   }
 
+  /**
+   * Why inbox `inbox`'s address can't be used now, as its destination's record says (its host in it: the owner's words
+   * alone), or undefined: none refused as recorded (a refusal at a request's own time is known only to the check that met it).
+   */
+  refusal(house: string, inbox: HouseInbox): string | undefined {
+    try {
+      const view = this.deps.destinations?.view(house, inbox);
+      return view?.state === "unavailable" ? view.reason : undefined;
+    } catch { return undefined; }
+  }
+
   /** An inbox retired (its deletion applied): its destination's record goes too. */
   retired(house: string, name: string): void {
     try { this.deps.destinations?.forget(house, name); } catch { /* removed at its next save, or void by the match rule */ }

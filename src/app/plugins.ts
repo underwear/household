@@ -161,7 +161,7 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
   // Inboxes, as Household kept them before they were a plugin (p5-design.md §4.3, §5.2): the events' journal (its tables,
   // their names kept, with their indexes and the triggers that keep its search index), each inbox's polling state (read
   // and listed, written only through `ctx.inbox.save`, bound to the inbox's incarnation) and the former names bots may
-  // still use, the workspace switch household.yaml has always had (`inboxes`: core still reads it for what it decides of
+  // still use (read only: a state migration writes them), the workspace switch household.yaml has always had (`inboxes`: core still reads it for what it decides of
   // inbox events, so it is kept listed and writable while the plugin is off; it gates the plugin's tools, a workspace's
   // bots only, and its section of the instructions), the origin of the messages it queues for bots (`inbox`: held while
   // the plugin is off or failed, released as one catch-up digest per place), and the registry grant to be the inboxes'
@@ -170,7 +170,7 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
   inbox: {
     tables: ["inbox_events", "inbox_event_pets", "inbox_event_search"],
     objects: ["inbox_events_received", "inbox_events_occurred", "inbox_events_source", "inbox_event_pet", "inbox_event_insert", "inbox_event_delete"],
-    kv: { prefixes: ["house.inboxes.v1."], keys: ["inboxes.renames.v1"], readOnly: ["house.inboxes.v1."] },
+    kv: { prefixes: ["house.inboxes.v1."], keys: ["inboxes.renames.v1"], readOnly: ["house.inboxes.v1.", "inboxes.renames.v1"] },
     features: ["inboxes"],
     toolSwitch: "inboxes",
     promptSwitch: "inboxes",

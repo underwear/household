@@ -515,8 +515,9 @@ export interface LegacyGrant {
     keys?: readonly string[];
     prefixes?: readonly string[];
     /**
-     * Prefixes of those it reads and lists but never writes through `ctx.kv` (`house.inboxes.v1.`, the inboxes' states):
-     * core writes them, each bound to what owns it (an inbox's state through `ctx.inbox.save`, for its incarnation).
+     * Those it reads and lists but never writes through `ctx.kv`, each a prefix or a whole key (`house.inboxes.v1.`, the
+     * inboxes' states; `inboxes.renames.v1`, inboxes' former names): core writes them, each bound to what owns it (an
+     * inbox's state through `ctx.inbox.save`, for its incarnation; the former names by a state migration).
      */
     readOnly?: readonly string[];
   };
@@ -3137,7 +3138,7 @@ export class PluginHost {
     };
     // Read and listed, never written here: core writes them, bound to what owns each (an inbox's state to its incarnation).
     const writable = (name: string) => {
-      if (readOnly.some((prefix) => name.startsWith(prefix))) throw refused(`may not write the key ${shown(name)} through ctx.kv: Household writes it (an inbox's state is saved through ctx.inbox.save, for its incarnation)`);
+      if (readOnly.some((prefix) => name.startsWith(prefix))) throw refused(`may not write the key ${shown(name)} through ctx.kv: Household writes it${name.startsWith("house.inboxes.v1.") ? " (an inbox's state is saved through ctx.inbox.save, for its incarnation)" : ""}`);
       return name;
     };
     return Object.freeze({

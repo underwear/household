@@ -175,7 +175,7 @@ export interface PluginLib {
   /**
    * Household's one reading of XML (p5-design.md §3.5), as its inbox feeds were read before they were a plugin's: `parse`
    * gives the document as an `XmlNode` tree under a document node (name ""), or refuses with a `lib.userError` (a DTD or
-   * an entity declaration, malformed XML, more than `maxBytes`, deeper than 64 levels, more than 100 000 elements). Its
+   * an entity declaration, malformed XML, more than `maxBytes`, deeper than 64 levels, more than 1 000 000 elements). Its
    * behaviour is part of the plugin API (fast-xml-parser, pinned).
    */
   xml: { parse(text: string, options: { maxBytes: number }): XmlNode };
@@ -378,8 +378,10 @@ export interface PluginInboxes {
   check<T>(house: string, inbox: string, work: (check: InboxCheck) => Promise<T>): Promise<T>;
   /**
    * Saves the inbox's polling state (JSON text, kept under `house.inboxes.v1.<house>/<inbox>`) for incarnation
-   * `generation`, in one conditional statement: only while that incarnation is live, its kind described, its `fingerprint`
-   * core's of the source now, and no edit of the inbox under way outside a check. False: nothing was written.
+   * `generation`, in one conditional statement. Only from within an admitted check of that inbox and incarnation (`check`;
+   * outside one it throws), and only a state whose `fingerprint` is the check's (`InboxCheck.fingerprint`, core's of the
+   * source as the check was admitted, kept if its provider stops while the check runs), while that incarnation is live
+   * and inboxes are available. False: nothing was written.
    */
   save(house: string, inbox: string, generation: number, state: string): boolean;
   /** `item.id`: one word of letters, digits and `. _ ~ -`, no colon (it goes into core's refs). */
