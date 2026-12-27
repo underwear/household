@@ -190,3 +190,14 @@ test("a plugin kind's field checks run as its code when a channel is saved; its 
     await daemon.stop();
   }
 }, 20_000);
+
+test("no python3 found where Household runs: status and the plugins' view say so (null), never a path", async () => {
+  const { paths, deps } = setup([]);
+  const daemon = await startDaemon({ ...deps, plugins: { ...deps.plugins, python: undefined, findPython: () => undefined } });
+  try {
+    expect((await callControl<StatusReport>(paths.socket, "/status"))!.python).toBeNull();
+    expect(((await callControl<{ status: number; body: { python?: string | null } }>(paths.socket, "/api", { method: "GET", path: "/api/plugins" }))!.body).python).toBeNull();
+  } finally {
+    await daemon.stop();
+  }
+});
