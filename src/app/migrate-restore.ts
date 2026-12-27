@@ -24,7 +24,7 @@ import { backupsDir, backupStamp, parseBackupName, pairedBackupBeforeRestore, sw
 type RestorePaths = Pick<Paths, "configFile" | "database" | "stateDir">;
 
 /** Where a restore is cut off in a test, each after its step. */
-export type RestoreStep = "pre-restore" | "marker" | "abandon-marker" | "config-temp" | "config-count" | "config" | "database-temp" | "sidecars" | "database" | "lineage";
+export type RestoreStep = "pre-restore-partial" | "pre-restore" | "marker" | "abandon-marker" | "config-temp" | "config-count" | "config" | "database-temp" | "sidecars" | "database" | "lineage";
 
 export interface RestoreDeps {
   paths: RestorePaths;
@@ -205,7 +205,7 @@ export function restoreMigrationBackup(deps: RestoreDeps, name: string, { databa
   const plan = planOf(paths, name, databaseOnly);
   sweepBackups(paths);
   sweepRestoreTemporaries({ configFile: where.config, database: where.database });
-  const pre = pairedBackupBeforeRestore(paths, now());
+  const pre = pairedBackupBeforeRestore(paths, now(), () => step("pre-restore-partial"));
   step("pre-restore");
   const begun: RestoreMarker = {
     format: 1, backup: name, mode, lineage: "reset", pre, config: where.config, database: where.database,

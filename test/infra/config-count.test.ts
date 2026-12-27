@@ -1,0 +1,65 @@
+import { expect, test } from "bun:test";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { knownChannelKinds } from "../../src/app/kinds";
+import { bumpConfigCount, COUNT_HEADROOM, countFileOf, parseConfigCount, preflightConfigCount, readConfigCount, readConfigCountAsync, replaceConfigWhole } from "../../src/infra/config-count";
+import { ConfigStore } from "../../src/infra/config-store";
+import { tempDir } from "../helpers";
+
+const config = () => join(tempDir(), "household.yaml");
+
+test("a write count is read by one strict rule: a whole number (a newline after it), safe; nothing else", () => {
+  for (const [text, count] of [["0", 0], ["0\n", 0], ["7", 7], ["123\n", 123], [`${Number.MAX_SAFE_INTEGER}`, Number.MAX_SAFE_INTEGER]] as const) expect([text, parseConfigCount(text)]).toEqual([text, count]);
+  for (const text of ["", "\n", "-1", "1.5", "1.0", "1e3", " 3", "3 ", "3\n\n", "03", "0x10", "abc", "9007199254740993", "99999999999999999999"]) {
+    expect([text, typeof parseConfigCount(text)]).toEqual([text, "object"]);
+  }
+});
+
+test("only a count file that is not there reads as 0: an empty, damaged or unreadable one refuses, sync and async alike, never guessed", async () => {
+  const path = config();
+  expect(readConfigCount(path)).toBe(0);
+  expect(await readConfigCountAsync(path)).toBe(0);
+  for (const text of ["", "-2", "4.5", "12abc", "9007199254740993"]) {
+    writeFileSync(countFileOf(path), text);
+    expect(() => readConfigCount(path)).toThrow("(the config's write count) is damaged");
+    await expect(readConfigCountAsync(path)).rejects.toThrow("(the config's write count) is damaged");
+  }
+  // One that cannot be read at all (a folder in its place).
+  const other = config();
+  mkdirSync(countFileOf(other));
+  expect(() => readConfigCount(other)).toThrow("it cannot be read");
+  await expect(readConfigCountAsync(other)).rejects.toThrow("it cannot be read");
+});
+
+test("a store refuses to read or write over a damaged count; its writes count from the count there", async () => {
+  const path = config();
+  const store = new ConfigStore(path, knownChannelKinds, []);
+  await store.createHouse("work");
+  expect(readFileSync(countFileOf(path), "utf8")).toBe("1\n");
+  writeFileSync(countFileOf(path), "two");
+  await expect(store.createHouse("home")).rejects.toThrow("is damaged");
+  expect(() => store.loadSync()).toThrow("is damaged");
+  await expect(store.load()).rejects.toThrow("is damaged");
+  writeFileSync(countFileOf(path), "41\n");
+  await store.createHouse("home");
+  expect(readFileSync(countFileOf(path), "utf8")).toBe("42\n");
+});
+
+test("a whole replacement counts a write, a removal too; no room left refuses before anything changes", () => {
+  const path = config();
+  writeFileSync(path, "houses: {}\n");
+  replaceConfigWhole(path, new TextEncoder().encode("version: 1\n"));
+  expect([readFileSync(path, "utf8"), readConfigCount(path)]).toEqual(["version: 1\n", 1]);
+  replaceConfigWhole(path, undefined);
+  expect(() => readFileSync(path)).toThrow();
+  expect(readConfigCount(path)).toBe(2);
+  writeFileSync(countFileOf(path), `${Number.MAX_SAFE_INTEGER - COUNT_HEADROOM}\n`);
+  expect(() => preflightConfigCount(path)).toThrow("no room for more writes");
+  writeFileSync(countFileOf(path), `${Number.MAX_SAFE_INTEGER}\n`);
+  writeFileSync(path, "kept\n");
+  expect(() => replaceConfigWhole(path, new TextEncoder().encode("lost\n"))).toThrow("no room for more writes");
+  expect(readFileSync(path, "utf8")).toBe("kept\n");
+  writeFileSync(countFileOf(path), "3\n");
+  expect(bumpConfigCount(path)).toBe(4);
+  preflightConfigCount(path);
+});

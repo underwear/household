@@ -13,7 +13,7 @@ import { exportHousehold } from "../../src/app/export";
 import { importHousehold } from "../../src/app/import";
 import { approvalRunFile, runLineageFile } from "../../src/infra/approval-store";
 import { instanceId } from "../../src/app/pet-plane";
-import { homesRoot } from "../../src/app/homes";
+import { homesRoot, homeVolume } from "../../src/app/homes";
 import { REPO_ROOT, VERSION } from "../../src/app/version";
 import { checkoutCommit } from "../../src/infra/git";
 import { ConfigStore } from "../../src/infra/config-store";
@@ -23,6 +23,7 @@ import { runCommand } from "../../src/infra/process";
 import { SCHEMA_VERSION, SqliteStore } from "../../src/infra/sqlite-store";
 import { packDir, unpackFile } from "../../src/infra/tarball";
 import { sha256File } from "../../src/infra/pair-snapshot";
+import { parseManifestV023 } from "../fixtures/backup-readers/v023";
 import { tarArchive, tempDir, waitFor } from "../helpers";
 import { FIXTURE, FIXTURE_CHANNEL, householdFixture } from "./household-fixture";
 import { channelKey, parsePlaceKey } from "../../src/core/channels";
@@ -2055,4 +2056,100 @@ test("import: what an archive left waiting for approval is never decided after i
   const claimed = store.approvals.claimStart({ lineage, now: Date.now(), provider: () => true, operation: () => true, blobs: () => true });
   expect(claimed.ended).toEqual([{ id: "a-waiting", state: "cancelled", reason: "lineage" }]);
   store.close();
+});
+
+// Paired snapshots (pairs-design-v3.md §2): the config and the database at one instant, everything else named by them.
+
+test("export names everything by its staged config: a config that changed before the snapshot is the one copied (not what a read before it saw), and one changed after it is not", async () => {
+  const setup = await household();
+  const { paths, runtime, deps } = setup;
+  const config = new ConfigStore(paths.configFile, withBundledKinds, []);
+  runtime.volumes.set(homeVolume("work", "second"), { "memory.md": "second's" });
+  runtime.volumes.set(homeVolume("work", "third"), { "memory.md": "third's" });
+  const file = join(tempDir(), "staged.tar.gz");
+  await exportHousehold({
+    ...deps,
+    step: async (name) => {
+      if (name === "before-snapshot") await config.addPet("work", "second", { key: "claude" }); // B: what is copied
+      if (name === "snapshot") { await config.removePet("work", "second"); await config.addPet("work", "third", { key: "claude" }); } // C: after it
+    },
+  }, file);
+  const dir = tempDir();
+  await unpackFile(file, dir, 1e9);
+  const archived = readFileSync(join(dir, "household.yaml"), "utf8");
+  expect([archived.includes("second"), archived.includes("third")]).toEqual([true, false]);
+  expect(readdirSync(join(dir, "volumes")).sort()).toEqual([`${homeVolume("work", "second")}.tar`, `${HOME}.tar`].sort());
+});
+
+test("a change waiting for approval goes out scrubbed and the archive still imports: its database's digest is of what the archive holds", async () => {
+  const { paths, deps } = await household();
+  const store = new SqliteStore(paths.database);
+  const now = Date.now();
+  store.approvals.insert({
+    id: "a-waiting", provider: "connector:google", operation: "calendar.events.insert", operationVersion: 1, house: "work", agent: "sibling", incarnation: "life-1",
+    accountId: "s", account: "me@example.org", policy: "approval", durable: true, keyNamespace: "writes", idempotencyKey: "k", requestHash: "h", params: {},
+    basis: '{"v":1}', fingerprint: "f", state: "pending", cards: [], run: "run-00000000-0000-4000-8000-000000000001", createdAt: now, updatedAt: now, expiresAt: now + 600_000, data: {},
+  });
+  store.close();
+  const file = join(tempDir(), "scrubbed.tar.gz");
+  await exportHousehold(deps, file);
+  const target = blank();
+  await importHousehold(target.deps, file);
+  expect(target.lines.some((line) => line.includes("not checked as one"))).toBe(false);
+});
+
+test("import checks the pair's proof before any change: an archive whose config or database is not the one exported refuses; a proof not as Household writes it, or on format 4, is no backup; one made before proofs imports, said", async () => {
+  const { file } = await exported();
+  const untouched = async (archive: string) => {
+    const target = blank();
+    const message = await fails(importHousehold(target.deps, archive));
+    expect(existsSync(target.paths.configFile)).toBe(false);
+    return message;
+  };
+  const swapped = await altered(file, (dir) => writeFileSync(join(dir, "household.yaml"), `${readFileSync(join(dir, "household.yaml"), "utf8")}# by hand\n`), { reseal: false });
+  expect(await untouched(swapped)).toBe("not a Household backup as it was made: its config and database are not the pair it was exported with (one was changed or replaced since); nothing was restored");
+  const otherDb = await altered(file, (dir) => { const db = new Database(join(dir, "household.db")); db.run("CREATE TABLE extra (x)"); db.close(); }, { reseal: false });
+  expect(await untouched(otherDb)).toContain("not the pair it was exported with");
+  for (const pair of [{ config: "x", database: "y" }, { config: "0".repeat(64) }, null, "pair"]) {
+    const archive = await altered(file, (dir) => { const path = join(dir, "manifest.json"); writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), pair })); }, { reseal: false });
+    expect(await untouched(archive)).toBe("not a Household backup: manifest.json has a pair record that is not one Household writes");
+  }
+  const four = await altered(file, (dir) => {
+    const path = join(dir, "manifest.json");
+    const manifest = JSON.parse(readFileSync(path, "utf8"));
+    manifest.format = 4; delete manifest.data; delete manifest.excluded; delete manifest.parked;
+    writeFileSync(path, JSON.stringify(manifest));
+  }, { reseal: false });
+  expect(await untouched(four)).toBe("not a Household backup: manifest.json has a pair record that is not one Household writes");
+  const before = await withManifest(file, (manifest) => { delete manifest.pair; });
+  const target = blank();
+  await importHousehold(target.deps, before);
+  expect(target.lines).toContain("this archive was made before Household recorded its config and database as a pair: they are not checked as one");
+});
+
+test("an archive made now is read by Household 0.22 to 0.23 (it reads past the pair's proof)", async () => {
+  const { file } = await exported();
+  const dir = tempDir();
+  await unpackFile(file, dir, 1e9);
+  const text = readFileSync(join(dir, "manifest.json"), "utf8");
+  expect(JSON.parse(text).pair).toBeDefined();
+  expect(parseManifestV023(text)).toMatchObject({ format: 5 });
+  expect(parseManifestV023(text)).not.toHaveProperty("pair");
+});
+
+test("an export stopped long past its heartbeat is not taken over while its process is there: it goes on and publishes its archive, once", async () => {
+  const { paths, deps } = await household();
+  const file = join(tempDir(), "slept.tar.gz");
+  let refusal = "";
+  await exportHousehold({
+    ...deps,
+    step: (name) => {
+      if (name !== "snapshot") return;
+      // Hours later, by its clock: another backup or restore tries to take the lock, and is refused.
+      try { BackupLock.acquire(paths.stateDir, "import", "pending", { now: () => Date.now() + 10 * 60 * 60_000, settleMs: 0 }); } catch (error) { refusal = (error as Error).message; }
+    },
+  }, file);
+  expect(refusal).toContain("a backup is running");
+  expect(existsSync(file)).toBe(true);
+  expect(readdirSync(join(file, "..")).filter((name) => name.includes("partial"))).toEqual([]);
 });

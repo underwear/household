@@ -414,13 +414,14 @@ function prune(paths: Pick<Paths, "stateDir">, kind: BackupKind, keep: readonly 
  * `kind`'s; with `lineage`, the approval lineage beside them too (a pre-restore backup: what an abandon puts back).
  * `inspect` may find nothing worth keeping (no backup then). Resolves to its folder, and what `inspect` made of it.
  */
-function pairedBackup<T>(paths: Pick<Paths, "configFile" | "database" | "stateDir">, kind: BackupKind, { now = new Date(), label, lineage = false, inspect }: { now?: Date; label?: string; lineage?: boolean; inspect?: (staged: StagedPair, dir: string) => { keep: boolean; value: T } } = {}): { dir?: string; name?: string; value?: T } {
+function pairedBackup<T>(paths: Pick<Paths, "configFile" | "database" | "stateDir">, kind: BackupKind, { now = new Date(), label, lineage = false, inspect, staged: told }: { now?: Date; label?: string; lineage?: boolean; inspect?: (staged: StagedPair, dir: string) => { keep: boolean; value: T }; staged?: () => void } = {}): { dir?: string; name?: string; value?: T } {
   const root = backupsRoot(paths);
   const name = freeName(root, kind, now, label);
   const partial = join(root, `.${name}.partial`);
   mkdirSync(partial, { mode: 0o700 });
   try {
     const staged = snapshotPair(paths, partial);
+    told?.();
     const looked = inspect?.(staged, partial);
     if (looked && !looked.keep) {
       rmSync(partial, { recursive: true, force: true });
@@ -476,8 +477,8 @@ export function backUpDatabase(paths: Pick<Paths, "configFile" | "database" | "s
  * The pair a restore replaces, backed up first (`backups/pre-restore-<time>[-n]`), the approval lineage with it: what its
  * abandon puts back. Resolves to its name.
  */
-export function pairedBackupBeforeRestore(paths: Pick<Paths, "configFile" | "database" | "stateDir">, now = new Date()): string {
-  return pairedBackup(paths, "pre-restore", { now, lineage: true }).name!;
+export function pairedBackupBeforeRestore(paths: Pick<Paths, "configFile" | "database" | "stateDir">, now = new Date(), staged?: () => void): string {
+  return pairedBackup(paths, "pre-restore", { now, lineage: true, ...(staged ? { staged } : {}) }).name!;
 }
 
 /**

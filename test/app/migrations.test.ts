@@ -1,7 +1,8 @@
 import { knownChannelKinds } from "../../src/app/kinds";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { chmodSync, existsSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { writeRestoreMarker } from "../../src/infra/restore-marker";
 import { join } from "node:path";
 import { backfillIncarnations, backUpBeforeMigrating, backUpDatabase, inspectMigrations, listBackups, MIGRATIONS, migrateHousehold, appliedMigrations, renameUrlInboxes, suppressPreUpgradeInboxText, type Migration } from "../../src/app/migrations";
 import { INBOX_RENAMES_KEY } from "../../src/app/house-inboxes";
@@ -802,4 +803,50 @@ test("incarnations are backfilled once: each bot and running sideworker its own 
     expect([incarnations.current("work", "sibling")!.id, incarnations.current("work", "sw-one")!.id]).toEqual([sibling.id, worker.id]);
     expect(incarnations.children(sibling.id)).toHaveLength(1);
   } finally { store.close(); }
+});
+
+/** A backup folder made by hand under `name` (an older Household's, or one to prune), with a database in it. */
+function handMade(paths: { stateDir: string }, name: string): void {
+  mkdirSync(join(paths.stateDir, "backups", name), { recursive: true });
+  writeFileSync(join(paths.stateDir, "backups", name, "household.db"), "x");
+}
+
+test("retention: both families in one pool per kind, newest first by time then collision number; the copy just made is never pruned, nor one a restore not finished names", () => {
+  const paths = household();
+  new SqliteStore(paths.database).close();
+  writeFileSync(paths.configFile, OLD);
+  // Five older start copies, newer than the clock now says: the new one is the oldest of the pool, and kept.
+  for (let day = 10; day < 15; day++) handMade(paths, `pre-migrate-202612${day}T000000Z`);
+  for (let day = 10; day < 16; day++) handMade(paths, `pre-migrate-202612${day}T000000Z-plugin-notes`);
+  const fresh = backUpBeforeMigrating(paths, { now: new Date("2026-12-01T00:00:00Z") }).dir!.split("/").at(-1)!;
+  const start = listBackups(paths).filter((each) => each.kind === "start").map((each) => each.name);
+  expect(start).toEqual([14, 13, 12, 11, 10].map((day) => `pre-migrate-202612${day}T000000Z`).concat(fresh));
+  // A plugin's copy prunes its own pool only (both families), never the start pool.
+  backUpDatabase(paths, "plugin-notes", new Date("2026-12-20T00:00:00Z"));
+  expect(listBackups(paths).filter((each) => each.kind === "plugin").map((each) => each.name)).toEqual(["paired-20261220T000000Z-plugin-notes", ...[15, 14, 13, 12].map((day) => `pre-migrate-202612${day}T000000Z-plugin-notes`)]);
+  expect(listBackups(paths).filter((each) => each.kind === "start")).toHaveLength(6);
+  // Two in one second: the later one (its collision number) first.
+  const again = household();
+  new SqliteStore(again.database).close();
+  writeFileSync(again.configFile, OLD);
+  for (let n = 0; n < 3; n++) backUpBeforeMigrating(again, { now: new Date("2026-12-24T11:57:19Z") });
+  expect(listBackups(again).map((each) => each.name)).toEqual(["paired-20261224T115719Z-3", "paired-20261224T115719Z-2", "paired-20261224T115719Z"]);
+  // A restore not finished names its backup and its pre-restore pair: neither is pruned while it is marked.
+  writeRestoreMarker(again.stateDir, { format: 1, backup: "paired-20261224T115719Z", mode: "pair", lineage: "reset", pre: "paired-20261224T115719Z-2", config: "/x/household.yaml", database: "/x/household.db", digests: { database: { absent: true } }, stamp: "x" });
+  for (let hour = 12; hour < 19; hour++) backUpBeforeMigrating(again, { now: new Date(`2026-12-24T${hour}:00:00Z`) });
+  const left = listBackups(again).map((each) => each.name);
+  expect(left).toContain("paired-20261224T115719Z");
+  expect(left).toContain("paired-20261224T115719Z-2");
+  expect(left).not.toContain("paired-20261224T115719Z-3");
+});
+
+test("what a crash left in the backups' folder (a copy being made, one being pruned) is never listed, and the next start's backup clears it", () => {
+  const paths = household();
+  new SqliteStore(paths.database).close();
+  writeFileSync(paths.configFile, OLD);
+  handMade(paths, ".paired-20261201T000000Z.partial");
+  handMade(paths, ".deleting-paired-20261130T000000Z-0a0b0c0d");
+  expect(listBackups(paths)).toEqual([]);
+  backUpBeforeMigrating(paths, { now: new Date("2026-12-02T00:00:00Z") });
+  expect(readdirSync(join(paths.stateDir, "backups")).sort()).toEqual(["paired-20261202T000000Z"]);
 });
