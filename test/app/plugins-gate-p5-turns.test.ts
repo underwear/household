@@ -722,7 +722,7 @@ test("Guest skills (m6): the folder bots' VMs mount, read-only and alone, holds 
   const hardy = skilledBundled("hardy", "household-hardy", (dir) => linkSync(join(dir, "SKILL.md"), join(tempDir(), "SKILL.md")));
   const daemon = kept(await p5Started(g, { plugins: { bundled: [...g.bundled(), linky, hardy] } }));
   const core = readdirSync(BUILTIN_SKILLS).filter((name) => name.startsWith("household-"));
-  expect(g.skills()).toEqual([...core, "household-memory", "household-preview", "household-schedule"].sort());
+  expect(g.skills()).toEqual([...core, "household-memory", "household-preview", "household-schedule", "household-telegram-widgets"].sort());
   expect(readFileSync(join(guestSkillsRoot(g.paths.stateDir), "household-schedule", "SKILL.md"), "utf8")).toBe(readFileSync(join(import.meta.dir, "..", "..", "src", "plugins", "cron", "skills", "household-schedule", "SKILL.md"), "utf8"));
   for (const id of ["linky", "hardy"]) expect(g.lines.some((line) => line.includes("skills:") && line.includes(`Fixture ${id}`))).toBe(true);
   const listed = async () => ((await g.api("GET", "/api/builtin-skills"))!.body as { name: string; plugin?: { id: string } }[]);
