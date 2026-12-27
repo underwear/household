@@ -167,14 +167,14 @@ export class OwnerDestinations {
 
   /**
    * `screenOwned`: where a request to a destination may connect now, by its class and the always-refused list, every
-   * address screened again and a name resolved once (the address to connect to is the one checked). Never reached
-   * while unclassified or unavailable.
+   * address screened again and a name resolved once (the address to connect to is the one checked), within `withinMs`
+   * when given (else the resolver's bound). Never reached while unclassified or unavailable.
    */
-  async screen(destination: Destination): Promise<Screen> {
+  async screen(destination: Destination, withinMs?: number): Promise<Screen> {
     const standing = this.state(destination);
     if (standing.state === "unclassified") return { refused: `${destination.host}: ${WAITING}` };
     if (standing.state === "unavailable") return { refused: `unavailable: ${standing.reason}` };
-    return this.screenRecord(standing.record);
+    return this.screenRecord(standing.record, true, withinMs);
   }
 
   /**
@@ -187,12 +187,13 @@ export class OwnerDestinations {
     return this.screenRecord({ ...destination, ...classified, savedAt: this.now() }, false);
   }
 
-  private async screenRecord(record: ClassifiedRecord, note = true): Promise<Screen> {
+  private async screenRecord(record: ClassifiedRecord, note = true, withinMs?: number): Promise<Screen> {
     let answers: string[] | undefined;
     if (record.class === "public" || record.class === "local") {
       const name = ownerHost(record.host);
       if (!("name" in name)) return { refused: `${record.host}: ${WAITING}` };
-      const resolved = await resolveWithin(name.name, this.deps.resolve, this.deps.resolveTimeoutMs);
+      const bound = this.deps.resolveTimeoutMs ?? 10_000;
+      const resolved = await resolveWithin(name.name, this.deps.resolve, withinMs === undefined ? bound : Math.max(1, Math.min(bound, Math.floor(withinMs))));
       if ("failed" in resolved) return { refused: resolved.failed, transient: true };
       answers = resolved.addresses;
     }
@@ -201,6 +202,18 @@ export class OwnerDestinations {
     if (record.class === "local" && "refused" in screened && answers) this.moved.set(record.resource, screened.refused);
     else if (!("refused" in screened)) this.moved.delete(record.resource);
     return screened;
+  }
+
+  /**
+   * `screenOwned` for a destination known only by its resource (a plugin's run names one, p5-design.md §3.8): its record
+   * as the owner's save (or the adoption) kept it, its host and port, screened as `screen` does; the host to check TLS
+   * by, the port, and the one address to connect to. Without a record: waiting for its address, never reached.
+   */
+  async screenResource(resource: string, withinMs?: number): Promise<{ host: string; port: number; address: string } | { refused: string }> {
+    const record = this.read(resource);
+    if (!record) return { refused: `${resourceLabel(resource)}: ${WAITING}` };
+    const screened = await this.screen({ resource, host: record.host, port: record.port }, withinMs);
+    return "refused" in screened ? screened : { host: record.host, port: record.port, address: screened.address };
   }
 
   /** A destination's user removed it (an inbox or a connection deleted): its record goes. */

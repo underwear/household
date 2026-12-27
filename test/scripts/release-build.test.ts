@@ -165,3 +165,15 @@ test("the release copies each bundled plugin's skills into share/plugins/<id>/, 
   symlinkSync("/etc/hosts", join(plugins, "notes", "skills", "household-notes", "hosts.md"));
   expect(() => copyPluginSkills(plugins, tempDir())).toThrow("a link");
 });
+
+test("a bundled plugin's script, named by a text import thunk as the registry names it, is in the compiled binary and reads back byte for byte", () => {
+  const out = tempDir();
+  const binary = join(out, "script-probe");
+  const argv = releaseBuildArgv({ target: "bun", googleSecret: "", outfile: binary, entry: "test/fixtures/plugin-script/entry.ts" });
+  expect(Bun.spawnSync(argv, { cwd: REPO, env: { ...process.env, ...RELEASE_BUILD_ENV }, stdout: "pipe", stderr: "pipe" }).exitCode).toBe(0);
+  const script = readFileSync(join(REPO, "test/fixtures/plugin-script/driver.py"), "utf8");
+  expect(readFileSync(binary).includes(script)).toBe(true);
+  // Run from elsewhere: the binary carries it, no file beside it is read.
+  const run = Bun.spawnSync([binary], { cwd: out, stdout: "pipe", stderr: "pipe", timeout: 30_000 });
+  expect({ code: run.exitCode, stdout: run.stdout.toString() }).toEqual({ code: 0, stdout: script });
+}, 60_000);
