@@ -283,6 +283,7 @@ async function checkUp(paths: Paths, config: ConfigStore): Promise<void> {
   const findings = await doctor({
     paths, config, run: runCommand,
     images: imageSources(), systemTmp: tmpdir(), services: { home: homedir(), platform: process.platform },
+    which: (command) => Bun.which(command) ?? undefined,
   });
   for (const { ok, text, warning } of findings) say(`${warning ? "!" : ok ? "✓" : "✗"} ${text}`);
   process.exitCode = findings.every((finding) => finding.ok) ? 0 : 1;

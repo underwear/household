@@ -50,7 +50,7 @@ test("all good: every check passes (the daemon may be down); each key with its p
     { ok: true, text: "images built here: this is a development checkout (claude-code-tmux, codex-app-server)" },
     { ok: true, text: "docker: OrbStack, Docker 29.4.0" },
     { ok: true, text: "microsandbox: 0.7.13, virtualization ready" },
-    { ok: true, text: "python3: ready (skills, instructions and inbox files)" },
+    { ok: true, text: "python3: ready (skills, instructions, inbox files and plugins' programs)" },
     { ok: true, text: "openssl: OpenSSL 4.0.3 29 Sep 2026" },
     { ok: true, text: `config: valid, workspaces: work, bots: 1 (${paths.configFile})` },
     { ok: true, text: "key claude (subscription): bots work/sibling" },
@@ -90,7 +90,7 @@ test("each problem is said in plain words: no docker or openssl, a config others
   expect(findings.filter((finding) => finding.ok === false).map((finding) => finding.text)).toEqual([
     "docker: not reachable (failed to connect to the docker API at unix:///x); start OrbStack (or Docker)",
     "microsandbox: requires 0.7.13; install the pinned runtime",
-    "python3: required for shared skills, bots' instructions and inbox files",
+    "python3: required for shared skills, bots' instructions, inbox files and plugins' programs (Mail's mailbox checks)",
     "openssl: not found; Household makes its certificates with it, install it",
     `config: others can read it (mode 644), and it holds keys and bot tokens; chmod 600 ${paths.configFile}`,
   ]);
@@ -217,7 +217,7 @@ test("Telegram's bots and Slack's apps, plugins', are the daemon's to check: non
       { ok: true, text: "images built here: this is a development checkout (claude-code-tmux, codex-app-server)" },
       { ok: true, text: "docker: OrbStack, Docker 29.4.0" },
       { ok: true, text: "microsandbox: 0.7.13, virtualization ready" },
-      { ok: true, text: "python3: ready (skills, instructions and inbox files)" },
+      { ok: true, text: "python3: ready (skills, instructions, inbox files and plugins' programs)" },
       { ok: true, text: "openssl: OpenSSL 4.0.3 29 Sep 2026" },
       { ok: true, text: `config: valid, workspaces: work, home, bots: 2 (${paths.configFile})` },
       { ok: true, warning: true, text: "channel Telegram Bot DM (threaded) of workspace home: its chat 2 is not among the owners, so its person is a guest there (`house owner add home telegram 2` if they are yours)" },
@@ -521,4 +521,15 @@ test("a plugin's doctor check runs only while the plugin is on, whatever it desc
   expect(pluginDoctorFindings(read(false), houses, knownChannelKinds())).toEqual([]);
   expect(ran).toBe(0);
   expect(pluginDoctorFindings(read(true), houses, knownChannelKinds())).toEqual(["channel room-chat of workspace work: say this"]);
+});
+
+test("python3: the path a running Household resolved for plugins' programs, else where this command finds it", async () => {
+  const { paths, config } = await setup(healthy);
+  await house(config);
+  const line = (findings: { text: string }[]) => findings.find((finding) => finding.text.startsWith("python3:"))?.text;
+  expect(line(await doctor({ paths, config, agents: knownAgents(), run: healthy, msb, which: () => "/opt/here/bin/python3" }))).toBe("python3: ready (/opt/here/bin/python3) (skills, instructions, inbox files and plugins' programs)");
+  const daemon = Bun.serve({ unix: paths.socket, fetch: () => Response.json({ result: { state: "running", pets: [], subjects: [], python: "/usr/local/bin/python3" } }) });
+  try {
+    expect(line(await doctor({ paths, config, agents: knownAgents(), run: healthy, msb, which: () => "/opt/here/bin/python3" }))).toBe("python3: ready (/usr/local/bin/python3) (skills, instructions, inbox files and plugins' programs)");
+  } finally { void daemon.stop(true); }
 });

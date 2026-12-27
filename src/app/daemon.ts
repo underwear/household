@@ -96,7 +96,7 @@ import { householdPorts, OwnerDestinations } from "./owner-destinations";
 import { InboxDestinations } from "./inbox-destinations";
 import { knownInboxKind } from "../core/inbox-kinds";
 import { PluginProcesses } from "./plugin-processes";
-import { runsDir } from "../infra/plugin-process";
+import { certificatesOf, runsDir, type RunCertificates } from "../infra/plugin-process";
 import type { OutboundDialer } from "../infra/outbound";
 import { outboundOverridesLine, parseOutboundOrigins, type OutboundOrigin } from "../core/outbound";
 import { CredentialTimes, GeneratedTokens, reconcileCredentials } from "./credentials";
@@ -314,15 +314,21 @@ export interface DaemonDeps {
     legacy?: Readonly<Record<string, LegacyGrant>>;
     /** python3 for plugins' programs (`ctx.process`), resolved once where the daemon starts: an absolute path; none: not installed. */
     python?: string;
+    /**
+     * The daemon's own `SSL_CERT_FILE`/`SSL_CERT_DIR` (`certificatesOf`), read where it starts: given to every plugin
+     * program as they are (a Python that finds its trust store only through them verifies servers); never a plugin's.
+     */
+    certificates?: RunCertificates;
     /** The most programs run at once host-wide (`HOST_PROCESS_CAP` unless given: tests). */
     processCap?: number;
   };
 }
 
 /** python3 for plugins' programs as `env`'s `PATH` finds it, resolved once where the daemon starts (doctor shows it). */
-function pythonOf(env: Readonly<Record<string, string | undefined>>): { python?: string } {
+function pythonOf(env: Readonly<Record<string, string | undefined>>): { python?: string; certificates?: RunCertificates } {
   const found = Bun.which("python3", { PATH: env.PATH ?? "" });
-  return found ? { python: found } : {};
+  const certificates = certificatesOf(env);
+  return { ...(found ? { python: found } : {}), ...(Object.keys(certificates).length ? { certificates } : {}) };
 }
 
 /** No local plugin records (a daemon given none: tests): nothing installed, and nothing can be. */
@@ -477,6 +483,8 @@ export interface StatusReport {
   unreadableAgents?: number;
   /** How many unexpected errors were logged since the start, each under a ref (`house doctor`); none when there were none. */
   strayErrors?: number;
+  /** python3 as this daemon resolved it at its start for plugins' programs (`ctx.process`), an absolute path; none: not installed. */
+  python?: string;
   /**
    * The owner destinations to look at (`OwnerDestinations.notes`), one line each: a `local` one classified at the upgrade,
    * an unavailable one, a `local` name that now resolves elsewhere.
@@ -1464,6 +1472,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       ...(() => { const backup = [...backupFindings(paths.stateDir).map(({ text }) => text), ...(holds?.status() ?? [])]; return backup.length ? { backup } : {}; })(),
       ...(() => { const count = unreadableAgentCount(records); return count ? { unreadableAgents: count } : {}; })(),
       ...(() => { const count = deps.strayErrors?.() ?? 0; return count ? { strayErrors: count } : {}; })(),
+      ...(deps.plugins?.python ? { python: deps.plugins.python } : {}),
       ...(() => { const lines = connectorRecordLines(connectorBindings, (provider) => allConnectors().find((each) => each.provider === provider)?.label ?? provider); return lines.problem || lines.warnings.length || lines.notes.length ? { connectorRecords: lines } : {}; })(),
       ...(() => { const lines = sourceValues.warnings(); return lines.length ? { sourceSecrets: lines } : {}; })(),
       ...(() => { const lines = inboxDestinations.notes(appliedHousehold?.houses ?? []); return lines.length ? { destinations: lines } : {}; })(),
@@ -1520,6 +1529,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   // (`ownerDestinations`, above).
   const pluginProcesses = new PluginProcesses({
     root: runsDir(pluginsDir(paths.stateDir)), python: deps.plugins?.python,
+    ...(deps.plugins?.certificates ? { certificates: deps.plugins.certificates } : {}),
     ...(deps.plugins?.processCap ? { hostCap: deps.plugins.processCap } : {}),
     screen: (resource, withinMs) => ownerDestinations.screenResource(resource, withinMs),
   });

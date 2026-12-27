@@ -11,7 +11,9 @@ import { dirname, join, resolve } from "node:path";
  * - `-I`: no `PYTHON*` variable, no user site-packages, neither the working folder nor the script's on the import path;
  * - `-X utf8`: its standard input and output are UTF-8 whatever the locale (none is passed);
  * - an environment of exactly `PATH` (a fixed system path and the interpreter's folder), `HOME` and `TMPDIR` (the run
- *   folder), nothing of the daemon's: no `HOUSEHOLD_*`, no plugin's or secret's variable, no `SSL_CERT_*` or proxy;
+ *   folder), and OpenSSL's `SSL_CERT_FILE` and `SSL_CERT_DIR` when Household itself runs with them (core's own values,
+ *   `RunCertificates`: a Python whose system trust store is only found through them verifies servers as Household's
+ *   own scripts do); nothing else of the daemon's: no `HOUSEHOLD_*`, no plugin's or secret's variable, no proxy;
  * - its working folder is the run folder, removed with everything in it once it has exited.
  * It is stopped with `SIGKILL` at its deadline, when its signal aborts, or once its output passes its cap, and always
  * awaited: no direct child outlives its run. What it writes to its standard error is read to its end and counted,
@@ -52,6 +54,25 @@ export type RunOutcome = (
   | { ended: "unstarted"; why: "timeout" | "signal" | "failed"; reason: string }
 ) & { leftover?: true };
 
+/**
+ * Where OpenSSL finds its trusted certificates, as the daemon itself was started with them (`certificatesOf`): absolute
+ * paths core chose, never a plugin's; none when the daemon has none.
+ */
+export interface RunCertificates {
+  SSL_CERT_FILE?: string;
+  SSL_CERT_DIR?: string;
+}
+
+/** The daemon's own `SSL_CERT_FILE` and `SSL_CERT_DIR` from `env` (where it starts): each only as an absolute path of plain characters. */
+export function certificatesOf(env: Readonly<Record<string, string | undefined>>): RunCertificates {
+  const out: RunCertificates = {};
+  for (const name of ["SSL_CERT_FILE", "SSL_CERT_DIR"] as const) {
+    const value = env[name];
+    if (value && value.startsWith("/") && value.length <= 4096 && !/[\0-\x1f\x7f]/.test(value)) out[name] = value;
+  }
+  return out;
+}
+
 export interface RunSpec {
   /** The interpreter, an absolute path (resolved once at the host's start). */
   python: string;
@@ -71,11 +92,14 @@ export interface RunSpec {
    * happened (the call's ledger), and the generation awaits it at its stop.
    */
   started?: (exited: Promise<unknown>) => void;
+  /** Core's own `SSL_CERT_FILE`/`SSL_CERT_DIR` (`certificatesOf`), passed as they are; none: neither. */
+  certificates?: RunCertificates;
 }
 
-/** The environment a run gets: nothing of the daemon's. */
-export function runEnvironment(python: string, folder: string): Record<string, string> {
-  return { PATH: `${dirname(python)}:${RUN_PATH}`, HOME: folder, TMPDIR: folder };
+/** The environment a run gets: its own folder and core's certificate paths, nothing else of the daemon's. */
+export function runEnvironment(python: string, folder: string, certificates: RunCertificates = {}): Record<string, string> {
+  const trust = Object.fromEntries((["SSL_CERT_FILE", "SSL_CERT_DIR"] as const).flatMap((name) => (certificates[name] ? [[name, certificates[name]]] : [])));
+  return { PATH: `${dirname(python)}:${RUN_PATH}`, HOME: folder, TMPDIR: folder, ...trust };
 }
 
 /** The argv of a run: the interpreter, its flags, the script's path. */
@@ -126,7 +150,7 @@ async function runIn(folder: string, spec: RunSpec): Promise<RunOutcome> {
   let child: ReturnType<typeof Bun.spawn<Blob, "pipe", "pipe">>;
   try {
     // Its input as one blob Bun feeds it: a script that exits without reading it is no failure.
-    child = Bun.spawn(runArgv(spec.python, folder), { cwd: folder, env: runEnvironment(spec.python, folder), stdin: new Blob([spec.stdin]), stdout: "pipe", stderr: "pipe" });
+    child = Bun.spawn(runArgv(spec.python, folder), { cwd: folder, env: runEnvironment(spec.python, folder, spec.certificates), stdin: new Blob([spec.stdin]), stdout: "pipe", stderr: "pipe" });
   } catch {
     return { ended: "unstarted", why: "failed", reason: "python3 could not be started" };
   }

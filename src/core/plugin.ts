@@ -23,8 +23,9 @@ export type PluginGrant = (typeof PLUGIN_GRANTS)[number];
 /**
  * The grants that act in a bot's or an inbox's name (p5-design.md D17): only Household's registry gives them
  * (`LegacyGrant.grants`), to the plugin of a bundled id or a local one added over it with `--override`. A manifest that
- * asks for one without the registry's grant is refused, at add and at every load. And `process` (`ctx.process`, §3.8),
- * not open to other plugins until mail uses it (P5.9, n8 c): until then the registry's too.
+ * asks for one without the registry's grant is refused, at add and at every load. And `process` (`ctx.process`, §3.8):
+ * the registry's too, given to `mail` alone, and refused to every local plugin, one added with `--override` included,
+ * until step 8 at the earliest (P5.9 decision).
  */
 export const REGISTRY_GRANTS: readonly PluginGrant[] = ["bot-turns", "inbox-delivery", "owner-requests", "process"];
 
@@ -1046,10 +1047,12 @@ export interface PluginProcessRun {
    */
   stdin: unknown;
   /**
-   * The owner destinations the script connects to, each by its resource (`connector:<kind>/<workspace>/<connection>`):
-   * each must be the plugin's own (a connection of a connector kind it provides), is screened by the class the owner's
-   * save fixed and pinned to one address, given to the script in order as `household.connect[i]`, `{host, port,
-   * address}`: it connects to `address` and checks TLS by `host`. One refused starts nothing: the run throws its words.
+   * The owner destinations the script connects to, each by its resource: `connector:<kind>/<workspace>/<connection>`, a
+   * connection of a connector kind it provides; or `inbox`, the inbox its call reads (its inbox source's poll or test,
+   * and a timer that call scheduled while the call runs), never an inbox by name. Each is screened by the class the
+   * owner's save fixed (a test's draft: as classified for that call) and pinned to one address, given to the script in
+   * order as `household.connect[i]`, `{host, port, address}`: it connects to `address` and checks TLS by `host`. One
+   * refused starts nothing: the run throws the words (for `inbox`, as `ctx.net.fetchOwned` does: hand it on untouched).
    */
   destinations?: readonly { resource: string }[];
   /** Its deadline, the wait for a slot included: 60 s unless given, at most 180 s. */
@@ -1063,7 +1066,8 @@ export interface PluginProcessRun {
 /**
  * Its programs (grant `process`, p5-design.md §3.8): the scripts its manifest declares (`household.processes`), each run
  * as `python3 -I -X utf8 <run folder>/script.py` in an empty folder of its own, with an environment of `PATH`, `HOME`
- * and `TMPDIR` only (the run folder), never Household's. No sandbox: a script runs as Household, with its files. A run
+ * and `TMPDIR` (the run folder), and Household's own `SSL_CERT_FILE`/`SSL_CERT_DIR` when it runs with them; nothing else
+ * of Household's. No sandbox: a script runs as Household, with its files. A run
  * waits for a slot (its id's `concurrency`, and 16 host-wide) within its deadline, and is stopped with `SIGKILL` at its
  * deadline, its signal, an output past its cap, and its plugin's end (the drain's end, a failure, Household stopping).
  * Refused in `describe` and `activate`: a run belongs to a call, a timer or a route. A non-zero exit is no throw: `code`

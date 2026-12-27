@@ -204,9 +204,9 @@ describe.if(!!PYTHON)("ctx.process (P5.8)", () => {
     expect(view(host, "ledger").state).toBe("active");
     await destinations.save({ resource: "connector:ledger/work/books", host: "mail.example.test", port: 993 });
     const other = fixture.contexts[0]!;
-    for (const resource of ["connector:ledger/work/books", "inbox:work/news"]) {
-      expect(await reason(other.process!.run("driver", { stdin: {}, destinations: [{ resource }] }))).toStartWith("the destination ");
-    }
+    expect(await reason(other.process!.run("driver", { stdin: {}, destinations: [{ resource: "connector:ledger/work/books" }] }))).toStartWith("the destination ");
+    // An inbox only as the one its call reads (P5.9a), never by its name.
+    expect(await reason(other.process!.run("driver", { stdin: {}, destinations: [{ resource: "inbox:work/news" }] }))).toContain("never by its name");
     expect(await reason(other.process!.run("driver", { stdin: {}, destinations: [{ resource: "mail.example.test:993" }] }))).toContain("must name its resource");
     const own = contexts[0]!;
     // Its own kind in a workspace that is not there, or a connection with no destination kept: refused all the same.

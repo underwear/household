@@ -66,7 +66,7 @@ import type { InboxSecretPaths } from "../core/redact";
 import type { InboxConsumerSide, SourceProvider as InboxSourceProvider } from "./inbox-seam";
 import { ownedFetch, OwnedRefused, OwnedRequestError, type OwnedTarget } from "./owned-fetch";
 import type { InstalledHarness } from "./agents";
-import { NO_PYTHON, type PluginProcesses } from "./plugin-processes";
+import { BOUND_INBOX, NO_PYTHON, ProcessDestinationRefused, type BoundInbox, type PluginProcesses } from "./plugin-processes";
 import { composeHarness, type DriverBounds } from "./plugin-harnesses";
 import { harnessImageOf } from "./harness-images";
 import { legacyBlock } from "./plugin-inherited";
@@ -3247,6 +3247,7 @@ export class PluginHost {
    * drain's end, a failure, Household's stop) and waited for as it lets go. What it starts counts in the call's ledger.
    */
   private processOf(entry: Entry, activation: Activation): PluginProcess {
+    const NOT_READING = "a program reaches an inbox's address only while it reads that inbox (its kind's poll or test)";
     const { gen } = activation;
     const processes = this.deps.processes!;
     const programs = entry.manifest!.processes ?? [];
@@ -3255,13 +3256,30 @@ export class PluginHost {
       if (!this.admits(entry, gen, "net")) return this.park(new HouseholdError(offWords(entry.label)));
       const record = this.calls.getStore();
       if (record && activation.starting.has(record)) return Promise.reject(new HouseholdError("a program runs for a call, a timer or a route, never as the plugin is turned on (activate)"));
-      return processes.run({
+      // The call it runs for, when it is this generation's own: what binds the inbox it may reach (P5.9).
+      const own = record?.plugin === entry.id && record.generation === gen.id ? record : undefined;
+      const given: unknown = options && typeof options === "object" ? (options as { destinations?: unknown }).destinations : undefined;
+      const named: readonly unknown[] = Array.isArray(given) ? given : [];
+      const readsInbox = named.some((each) => each && typeof each === "object" && (each as { resource?: unknown }).resource === BOUND_INBOX);
+      const running = processes.run({
         plugin: entry.id, id, options,
         program: typeof id === "string" ? programs.find((each) => each.id === id) : undefined,
         script: typeof id === "string" ? activation.scripts.get(id) : undefined,
-        // Its own only (n7, T28): a connection of a connector kind it provides, in a workspace there is. An inbox's
-        // destination is reached by its kind's provider through `ctx.net.fetchOwned` (P5.5), never by a program: no inbox
-        // is any program's.
+        // The inbox its call reads, as `fetchOwned` reaches one (P5.6 review H2, re-check 2): a test's draft while its call
+        // runs; a poll's own inbox as it stands now (none once it is paused, changed or removed), and nothing once that
+        // poll settled (a timer it scheduled carries its binding: over with it). Outside an inbox source's call, none.
+        inbox: (): BoundInbox => {
+          if (!own) return { refused: NOT_READING };
+          const draft = !own.settled ? own.ownedDraft : undefined;
+          if (!draft && !own.ownedInbox) return { refused: NOT_READING };
+          if (!draft && (own.settled || own.boundBy?.settled === true)) return { refused: "the inbox read this program was for is over" };
+          const targets = draft ?? own.ownedInbox!();
+          if (targets.length !== 1) return { refused: "the inbox it reads is not one to read now (paused, changed or removed)" };
+          const target = targets[0]!;
+          return { host: target.host, port: target.port, screen: () => target.screen() };
+        },
+        // Its own only (n7, T28): a connection of a connector kind it provides, in a workspace there is. An inbox is
+        // reached only as the one its call reads (`inbox` above), never by a resource.
         owns: (resource) => {
           // plugin-ids: a destination's resource kind (core's owner destinations), not the plugin `inbox`
           const words = `the destination ${resource.kind === "inbox" ? `inbox ${resource.house}/${resource.name}` : `${resource.connector} connection ${resource.house}/${resource.connection}`} is not one of plugin ${entry.label}'s`;
@@ -3275,6 +3293,15 @@ export class PluginHost {
           void child.then(() => activation.children.delete(child));
         },
         dispatched: () => { if (record?.plugin === entry.id && record.generation === gen.id) record.ledger.dispatched++; },
+      });
+      if (!readsInbox) return running;
+      // The inbox's address refused by its screen: in the owner's words, naming its host (its page shows them), as
+      // `fetchOwned` says it, so what a check tells bots of it is core's (`HouseInboxes`), never these words.
+      return running.catch((error: unknown) => {
+        if (!(error instanceof ProcessDestinationRefused)) throw error;
+        let words: string;
+        try { words = this.redact(error.message); } catch { words = "could not reach an address"; }
+        throw new OwnedRequestError(`plugin ${entry.label} ${words}`, !error.transient, words);
       });
     };
     return Object.freeze({ run });
