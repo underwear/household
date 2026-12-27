@@ -1,7 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { HouseInboxes, type InboxOptions } from "../../src/app/house-inboxes";
 import { pluginLib } from "../../src/app/plugin-host";
-import type { House } from "../../src/core/household";
 import type { HouseInbox, InboxItem } from "../../src/core/house-inboxes";
 import type { PluginInboxes, PluginSql } from "../../src/core/plugin";
 import { pollInbox, type Poller } from "../../src/infra/inbox-pollers";
@@ -125,12 +124,9 @@ export function inboxesFor(
     plugins: () => new Map([...http, ...(given?.() ?? [])]),
   });
   holder.service = service;
-  let houses: House[] = [];
-  const setHouses = service.setHouses.bind(service);
-  service.setHouses = (next, read) => { houses = next; setHouses(next, read); };
   const journal = history ? journalOf(store) : undefined;
   const inbox = service.consumer as unknown as PluginInboxes;
-  const scheduler = new InboxScheduler({ inbox, kv: store, ...(journal ? { journal } : {}), bot: (house, pet) => houses.some((each) => each.name === house && each.pets.some((one) => one.name === pet)), now });
+  const scheduler = new InboxScheduler({ inbox, kv: store, ...(journal ? { journal } : {}), now });
   holder.scheduler = scheduler;
   return Object.assign(service, {
     tick: () => scheduler.tick(),

@@ -2508,6 +2508,60 @@ test("Inboxes turned on in the edit that takes a bot off quiet, the reload slow 
   } finally { await s.daemon.stop(); }
 }, 60_000);
 
+test("Inboxes turned on in the edit that adds a bot and subscribes it, its placement held: its first event waits for it and reaches it at the retry, beside the first bot's (P5.6 re-check 2, H1)", async () => {
+  const { paths, config, runtime, deps } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude", cpus: 2 });
+  await connect(config, "work");
+  await config.setHouseFeatures("work", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  await config.putInbox("work", { name: "feed", title: "Feed", enabled: true, intervalSeconds: 86400, channel: "1", pets: ["sibling"], quiet: [], delivery: "announce", initial: "latest", source: { kind: "rss", url: "https://example.com/feed/rss", headers: {} } }, true);
+  const YAML = await import("yaml");
+  const edit = async (each: (yaml: Record<string, any>) => void) => { const yaml = YAML.parse(await Bun.file(paths.configFile).text()); each(yaml); await Bun.write(paths.configFile, YAML.stringify(yaml)); };
+  await edit((yaml) => { yaml.plugins = { ...yaml.plugins, inbox: { enabled: false } }; });
+  let polls = 0;
+  const daemon = await startDaemon({ ...deps, inboxPoller: async () => { polls++; return { items: [{ id: "f1", title: "First news", text: "x" }], cursor: "1" }; } });
+  const plane = planes.get(paths.stateDir)!;
+  const reconcile = plane.reconcile.bind(plane);
+  const { promise: held, resolve: letGo } = Promise.withResolvers<void>();
+  let hold = false;
+  let holding = false;
+  spyOn(plane, "reconcile").mockImplementation(async (...args) => { if (hold) { holding = true; await held; } return reconcile(...args); });
+  const db = (deps.records as unknown as { db: import("bun:sqlite").Database }).db;
+  const rows = () => db.query<{ pet: string; ref: string }, []>("SELECT pet, ref FROM messages WHERE origin = 'inbox' ORDER BY id").all();
+  try {
+    await waitFor(() => runtime.execs.some((exec) => exec.includes("sibling")), 10_000);
+    // One edit: Inboxes on, a bot added to the workspace and the channel, and subscribed beside the first.
+    await edit((yaml) => {
+      yaml.plugins.inbox.enabled = true;
+      yaml.houses.work.pets.owl = { cpus: 2, key: "claude" };
+      yaml.houses.work.channels[0].pets = ["sibling", "owl"];
+      yaml.houses.work.channels[0].default = "sibling";
+      yaml.houses.work.inboxes[0].pets = ["sibling", "owl"];
+    });
+    hold = true;
+    const reloading = callControl<ReloadReport>(paths.socket, "/reload");
+    await waitFor(() => holding, 10_000);
+    // Checked by the plugin's timer while the new bot is still being placed: the first bot has it; the new one's waits.
+    await waitFor(() => rows().some((row) => row.pet === "sibling"), 10_000);
+    expect(polls).toBeGreaterThanOrEqual(1);
+    expect(rows().filter((row) => row.pet === "owl")).toEqual([]);
+    hold = false;
+    letGo();
+    expect((await reloading)!.warnings).toEqual([]);
+    // The retry (Check now): the waiting delivery goes to the new bot, the first item, once.
+    const manual = (await callControl<ApiAnswer>(paths.socket, "/api", { method: "POST", path: "/api/houses/work/inboxes/feed/poll" }))!;
+    expect(manual.status).toBe(200);
+    await waitFor(() => rows().some((row) => row.pet === "owl"), 10_000);
+    const first = (pet: string) => rows().filter((row) => row.pet === pet && row.ref.startsWith("house-inbox:feed:") && row.ref.endsWith(`:${pet}`));
+    expect([first("sibling").length, first("owl").length]).toEqual([1, 1]);
+    expect(first("owl")[0]!.ref.replace(/:owl$/, "")).toBe(first("sibling")[0]!.ref.replace(/:sibling$/, ""));
+  } finally {
+    letGo();
+    await daemon.stop();
+  }
+}, 60_000);
+
 test("an inbox resumed, and a bot taken off quiet, in a reload: what their inboxes deliver before that reload places the bots reaches the bot, judged by the config being applied (round 12)", async () => {
   const { paths, config, runtime, deps } = setup();
   runtime.output = () => READY;

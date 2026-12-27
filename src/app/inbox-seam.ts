@@ -277,9 +277,15 @@ export class InboxSeam {
     return (this.houses.find((each) => each.name === house)?.inboxes ?? []).map((inbox) => this.envelope(inbox));
   }
 
-  /** An inbox's audience now (§3.7 c): subscribed in the owner's config, at the incarnation they had when it was taken. */
+  /**
+   * An inbox's audience now (§3.7 c): subscribed in the owner's config, at the incarnation they had when it was taken,
+   * and bots of the workspace in that very config (the inbox's own snapshot, as P5.5 judged them; never the one bots were
+   * placed by before, which a reload passes only once it has placed them: re-check 2, H1). One still being placed is
+   * in it: its delivery waits, refused by the channel, and goes at a retry.
+   */
   audience(house: string, name: string): string[] {
-    return this.audienceOf(house, this.config(house, name).pets);
+    const bots = this.houses.find((each) => each.name === house)?.pets ?? [];
+    return this.audienceOf(house, this.config(house, name).pets).filter((pet) => bots.some((each) => each.name === pet));
   }
 
   /**

@@ -78,7 +78,7 @@ export function activateWith(ctx: PluginContext, clock: InboxClock = { now: () =
   if (!inbox) throw ctx.lib.userError("Household gives it no inboxes to check");
   if (!fetchOwned) throw ctx.lib.userError("Household gives it no requests to the addresses entered for inboxes");
   const journal = new Journal(storage, ctx.lib);
-  const scheduler = new InboxScheduler({ inbox, kv, journal, bot: (house, pet) => ctx.houses.bot(house, pet) !== undefined, now: () => clock.now() });
+  const scheduler = new InboxScheduler({ inbox, kv, journal, now: () => clock.now() });
   const tick = () => {
     try { scheduler.tick(); } catch (error) { ctx.log.error(`inboxes: ${error instanceof Error ? error.message : String(error)}`); }
   };

@@ -23,8 +23,6 @@ export interface SchedulerDeps {
   inbox: PluginInboxes;
   kv: Pick<PluginKv, "get">;
   journal?: Journal;
-  /** Whether `pet` is a bot of workspace `house` now (one no longer configured is passed over, as delivered). */
-  bot(house: string, pet: string): boolean;
   now(): number;
 }
 
@@ -200,7 +198,9 @@ export class InboxScheduler {
         if (pending.delivered.includes(pet) || !envelope.pets.includes(pet) || !admitted.has(pet)) continue;
         // A quiet subscriber has the event in its history (recorded above) and is not woken for it.
         if (envelope.quiet.includes(pet)) { pending.delivered.push(pet); save(); continue; }
-        if (!this.deps.bot(house, pet)) { pending.delivered.push(pet); save(); continue; }
+        // Whose it is, Household's audience says, by the inbox's own config (a bot no longer of the workspace is not in it):
+        // never the workspace as its bots were last placed, which a reload still placing them has not passed yet. One
+        // being placed is in it: the channel refuses its delivery until then, and the check retries it (re-check 2, H1).
         // Through Household's seam too: the audience checked again there (subscribed, not quiet, its incarnation live).
         inbox.deliver(house, name, pet, wire, pending.receivedAt ?? state.recent.find(e => e.id === pending.item.id)?.at, { generation, delivery });
         pending.delivered.push(pet); save();
