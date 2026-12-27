@@ -113,34 +113,33 @@ web (own package) ──► /api of the daemon; types from src/
   and `fail()` with a lease open) runs step 1 without a drain and returns (`failing`), its finish waiting for its open
   leases (the cap, outside the queue), then leaving the refresh window and asking for a reload. `admits` refuses every
   call of a failed run but its open leases' own code; its sources' `out`s are bound to the run the same way
-  (`boundOut`). The owner's off (whatever was wanted before) or retry during the wait is taken up at its end
-  (`offAfterFinish`, `retryAfterFinish`); any other failure is `disabling` until its awaited finish is over. Its key sources (`PluginHost.keySources`, `SourceValues`' key
+  (`boundOut`). The owner's off during the wait (whatever was wanted before) withdraws at once and is taken up at its
+  end (`offAfterFinish`); turning it on again meanwhile is refused (`stillFinishingWords`); any other failure is
+  `disabling` until its awaited finish is over. Its key sources (`PluginHost.keySources`, `SourceValues`' key
   sources with `plugin`) hold each token until `min(expiresAt, failure + FAILED_SOURCE_HOLD_MS)` (8 h; one with no end
   goes at once), carried across reloads (`carryHeld`); a renewal finishing under its lease publishes into the
   generations that carried its key. Past the hold the gateway answers 403 "the key's sign-in comes from plugin <label>,
   which is not working" (`signinSourceFailed`). Turned off (also during that wait, `offAfterFinish`), its tokens go at
   once. Memory only: a restart forgets the hold.
 - **A removed key's sign-in** (`app/key-deletions.ts`, p6-design.md §4.11): `DELETE /api/keys/:name` removes the key
-  through `KeyDeletions.remove`, which writes every source's `<source>.delete.v1.<key>` record (`{id, at}`, one id per
-  removal) in the edit's `beforeWrite`, under the config's lock before household.yaml is written (a record that can't be
-  written refuses the removal). While a record of a name exists, the name is refused (`refusal`, `stillRemovingWords`):
-  to every key added to household.yaml (`ConfigStore.guardKeys`, under its lock) and to a source's sign-in
-  (`CredentialSourceDeps.removing`, at its start and again under the source's own lock right before it saves). A source
+  through `KeyDeletions.remove`. A key that is a source's sign-in gets that source's `<source>.delete.v1.<key>` record
+  (`{id, at}`, nothing of its value) in the edit's `beforeWrite`, under the config's lock before household.yaml is
+  written (a record that can't be written refuses the removal); a pasted key gets none. While a record of a name exists
+  the name is refused (`refusal`): to every key added (`ConfigStore.guardKeys`, under its lock) and to a source's
+  sign-in (`CredentialSourceDeps.removing`, at its start and again under its own lock right before it saves). A source
   saves a sign-in's data and its key in one step under that lock (Claude's `state.lock`, Codex's store reservation, a
   Codex attempt writing into a folder of its own until it is promoted), the lock its `forget` takes, so the deletion
-  always deletes. The task holds the key's renewals (`LiveCredentialSource.hold`), waits for the one under way
-  (`SourceValues.keyQuiet`, at most the lease cap, then `abort` ends it, waiting for a VM's place, booting, or running:
-  `UtilityAsk.signal`), deletes in each source, and retires its own record once that succeeded (a failure is tried
-  again, the waits doubling). The answer waits for none (with no renewal, up to 2 s for the deletion; with one, the
-  reload is not waited for either) and says when it waits for one. The stop waits for the deletions after its lease
-  wait (same deadline); a record left is done at the next start (`resume`): it names the key it removed by a digest of
-  its provider and value (`keyDigest`, never the value), so it is dropped only if household.yaml still has that very key
-  (its removal never written); another key under the name (added while Household was stopped) keeps itself and the old
-  sign-in is deleted. With Household stopped, the CLI's changes refuse such a name too (`pendingKeyRemoval`, under the
-  daemon's lock). Records are retired only by their task holding their exact text, a failed retirement tried again; an
-  unreadable record keeps the name refused and is adopted at the next start as a removal of unknown key.
-  The gateway asks every managed value again after a request's body is read: its rule still the bot's for that host and
-  the value in its header still the current one, else 503 (never filled again late).
+  always deletes. The task holds the key's renewals and ends the one under way at once (`LiveCredentialSource.hold`;
+  Claude's renewal holds its lock only to look and for the exchange, never across a VM's place, image, boot or
+  removal), deletes in each source on its own (tried again while it fails), and retires its own record once that
+  succeeded (tried again on its own). The answer never waits for it. The stop waits for the deletions after its lease
+  wait (same deadline). At the next start (`resume`, its reads tried again while they fail) a record whose name
+  household.yaml still has as a sign-in of the same source is dropped (its removal never written); any other is
+  deleted (no key, a pasted one, another source's, added while Household was stopped). An unreadable record keeps the
+  name refused with "can't be checked right now".
+  The gateway asks every value it filled again after a request's body is read: its rule still the bot's for that host
+  and the value in its header still the current one (a managed value's keeper asked too), else 503 (never filled again
+  late).
 - **The stop's bound ladder** (`core/stop-bounds.ts`; every deadline from the signal, which `runDaemon` records and
   passes to `stop`): a renewal's exec (60 s) < the **lease wait** at signal + 100 s (`STOP_LEASE_WAIT_MS`: built-in
   renewals, plugin leases, then the sign-in VMs' drains, one deadline; `closeLeases` shuts the lease gate at its start,

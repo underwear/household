@@ -282,8 +282,6 @@ export class SourceValues {
   private renewalsOpen = true;
   /** By plugin, when it failed in this run (`ended(…, "failed")`): its key sources' tokens are held (N3) until it is on or off. */
   private readonly failedSources = new Map<string, number>();
-  /** By key, whoever waits for no renewal of it to be under way (`keyQuiet`: a removed key's deletion). */
-  private readonly keyQuietWaiters = new Map<string, Set<() => void>>();
 
   constructor(private readonly deps: SourceValuesDeps) {}
 
@@ -691,32 +689,7 @@ export class SourceValues {
     const renewal = this.keyRenewals.get(key);
     if (!renewal) return;
     if (this.liveRenewals(key) === 0 || this.keysInForce?.tokens.has(key)) for (const done of [...renewal.waiting]) done();
-    if (renewal.underway.size === 0) { this.keyRenewals.delete(key); this.keyQuieted(key); }
-  }
-
-  /** Whoever waits for key `key` to have no renewal under way (`keyQuiet`) hears it. */
-  private keyQuieted(key: string): void {
-    const waiters = this.keyQuietWaiters.get(key);
-    this.keyQuietWaiters.delete(key);
-    for (const done of waiters ?? []) done();
-  }
-
-  /** Whether a renewal of key `key` is under way now, whichever generation said it: a removal's deletion waits for it. */
-  renewalUnderway(key: string): boolean { return (this.keyRenewals.get(key)?.underway.size ?? 0) > 0; }
-
-  /**
-   * Settles once no renewal of key `key` is under way (whichever generation said it; at once when none is), or `signal`
-   * aborts (its caller's bound), or Household stops: a removed key's deletion waits for it (p6-design.md §4.11).
-   */
-  keyQuiet(key: string, signal?: AbortSignal): Promise<void> {
-    if (!this.renewalUnderway(key) || this.stopped || signal?.aborted) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      const waiters = this.keyQuietWaiters.get(key) ?? new Set<() => void>();
-      this.keyQuietWaiters.set(key, waiters);
-      const done = () => { waiters.delete(done); signal?.removeEventListener("abort", done); resolve(); };
-      waiters.add(done);
-      signal?.addEventListener("abort", done, { once: true });
-    });
+    if (renewal.underway.size === 0) this.keyRenewals.delete(key);
   }
 
   private keysUnderway(): boolean { return [...this.keyRenewals.values()].some((renewal) => renewal.underway.size > 0); }
@@ -1194,7 +1167,6 @@ export class SourceValues {
     for (const source of this.keySources()) { try { source.stop(); } catch { /* the others still stop */ } }
     for (const renewal of this.keyRenewals.values()) for (const done of [...renewal.waiting]) done();
     this.keyRenewals.clear();
-    for (const key of [...this.keyQuietWaiters.keys()]) this.keyQuieted(key);
     for (const timer of this.keysInForce?.expiries.values() ?? []) this.clearTimer(timer);
     if (this.keyWriteRetry) this.clearTimer(this.keyWriteRetry.handle);
     this.hushed();

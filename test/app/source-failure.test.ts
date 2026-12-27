@@ -209,31 +209,6 @@ test("N3 within one run only: a restart with the source failing again publishes 
   r.values.stop();
 });
 
-test("a removed key's deletion hears when no renewal of it is under way: at once with none, once the last one settles, or at its bound", async () => {
-  const r = rig();
-  const first = await stageSignins(r.values, [pet], [key]);
-  first.commit();
-  expect(r.values.renewalUnderway("codex")).toBe(false);
-  await r.values.keyQuiet("codex");
-  let finish!: () => void;
-  r.keyed.keeps[0]!.out.renewing(ref, new Promise<void>((resolve) => { finish = resolve; }));
-  expect(r.values.renewalUnderway("codex")).toBe(true);
-  let quiet = false;
-  void r.values.keyQuiet("codex").then(() => { quiet = true; });
-  const bound = new AbortController();
-  let cut = false;
-  void r.values.keyQuiet("codex", bound.signal).then(() => { cut = true; });
-  await tick();
-  expect([quiet, cut]).toEqual([false, false]);
-  bound.abort();
-  await tick();
-  expect([quiet, cut]).toEqual([false, true]);
-  finish();
-  await tick();
-  await tick();
-  expect([quiet, r.values.renewalUnderway("codex")]).toEqual([true, false]);
-  r.values.stop();
-});
 
 const second = { name: "codex2", provider: "openai" as const, value: "codex-chatgpt:account2" };
 const secondPet: PlacedPet = { ...pet, pet: "other", key: second.name };
@@ -317,16 +292,3 @@ test("turned off, whoever waits on a key's renewal hears it at once, token or no
   r.values.stop();
 });
 
-test("the stop lets go of whoever waits for a key's renewal to end (a removal's deletion)", async () => {
-  const r = rig();
-  const first = await stageSignins(r.values, [pet], [key]);
-  first.commit();
-  r.keyed.keeps[0]!.out.renewing(ref, new Promise<void>(() => {}));
-  let quiet = false;
-  void r.values.keyQuiet("codex").then(() => { quiet = true; });
-  await tick();
-  expect(quiet).toBe(false);
-  r.values.stop();
-  await tick();
-  expect(quiet).toBe(true);
-});

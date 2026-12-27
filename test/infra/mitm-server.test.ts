@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { petCredentials } from "../../src/app/gateway";
 import type { SubjectRule } from "../../src/core/egress";
 import { ensureCertificates } from "../../src/infra/certificates";
-import { SIGNIN_ENDED, SIGNIN_SOURCE_OFF, signinSourceFailed, SOURCE_NOT_FOR_HOST, SOURCE_UNAVAILABLE, SOURCE_VALUE_UNAVAILABLE, startInterceptor, TOKEN_UNAVAILABLE, WEBSOCKET_REFUSED, type Interceptor, type TokenOutlook } from "../../src/infra/mitm-server";
+import { CREDENTIAL_NO_LONGER_ALLOWED, CREDENTIAL_REPLACED, SIGNIN_ENDED, SIGNIN_SOURCE_OFF, signinSourceFailed, SOURCE_NOT_FOR_HOST, SOURCE_UNAVAILABLE, SOURCE_VALUE_UNAVAILABLE, startInterceptor, TOKEN_UNAVAILABLE, WEBSOCKET_REFUSED, type Interceptor, type TokenOutlook } from "../../src/infra/mitm-server";
 import type { GatewayPolicy } from "../../src/infra/gateway-policy";
 import { startProxy, type ProxyLogEntry } from "../../src/infra/proxy-server";
 import { tempDir } from "../helpers";
@@ -612,13 +612,35 @@ test("a value renewed, or a host the secret no longer names, while the request's
     expect(seen).toEqual([]);
     expect((await once("sourced", SOURCED)).status).toBe(200);
     expect(seen.map(({ headers }) => headers.authorization)).toEqual(["VALUE-TWO"]);
-    // This host taken off the secret while the body comes in (its value unchanged): nothing sent.
+    // This host taken off the secret while the body comes in (its value unchanged): nothing sent, said so.
     const narrowed = await send("sourced", SOURCED);
     await Bun.sleep(200);
     policy = { ...policy, keys: (keys ?? []).map((entry) => (entry.pet === "sourced" ? { ...entry, credentials: [] } : entry)) };
     narrowed.go();
-    expect((await narrowed.answer).status).toBe(503);
+    const refusedThere = await narrowed.answer;
+    expect([refusedThere.status, await refusedThere.text()]).toEqual([503, `Household gateway: ${CREDENTIAL_NO_LONGER_ALLOWED}\n`]);
     expect(seen).toEqual([]);
+    policy = { ...policy, keys };
+    // A pasted owner's secret likewise: its host taken off it while the body comes in, nothing sent; its value replaced
+    // meanwhile, nothing sent; tried again, the value of then.
+    const pasted = await send("coder", PLACEHOLDER);
+    await Bun.sleep(200);
+    policy = { ...policy, keys: (keys ?? []).map((entry) => (entry.pet === "coder" ? { ...entry, credentials: [] } : entry)) };
+    pasted.go();
+    expect((await pasted.answer).status).toBe(503);
+    expect(seen).toEqual([]);
+    policy = { ...policy, keys };
+    const before = secrets["secret.github"];
+    const replaced = await send("coder", PLACEHOLDER);
+    await Bun.sleep(200);
+    secrets["secret.github"] = "ghp_replaced-meanwhile-value";
+    replaced.go();
+    const answered = await replaced.answer;
+    expect([answered.status, await answered.text()]).toEqual([503, `Household gateway: ${CREDENTIAL_REPLACED}\n`]);
+    expect(seen).toEqual([]);
+    expect((await once("coder", PLACEHOLDER)).status).toBe(200);
+    expect(seen.map(({ headers }) => headers.authorization)).toEqual(["ghp_replaced-meanwhile-value"]);
+    if (before === undefined) delete secrets["secret.github"]; else secrets["secret.github"] = before;
   } finally {
     policy = { ...policy, keys };
     coming = undefined;

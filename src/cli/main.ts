@@ -49,8 +49,6 @@ import { CAPABILITY_USAGE, FEATURES_USAGE, SCOUT_USAGE, runScouts } from "./scou
 import { MIGRATE_USAGE, runMigrate } from "./migrate";
 import { editOrRoute, type EditPlan } from "../app/config-writes";
 import { changeStore, pluginFacts, readerWith, readingStore, type Facts } from "./stores";
-import { pendingKeyRemoval } from "../infra/key-removal-records";
-import { stillRemovingWords } from "../app/key-deletions";
 import type { WriteGate } from "../infra/config-store";
 import { restoreMarkerProblem } from "../app/migrate-restore";
 import { holdInstanceLock } from "../infra/instance-lock";
@@ -193,13 +191,6 @@ async function dashboard(paths: Paths, open: boolean): Promise<void> {
  * A new workspace's name refused, offline (no daemon to ask), while the database's records say a workspace of that
  * name was deleted keeping its credential source accounts; and when they can't be read: start Household first.
  */
-/** Why key `name` can't be added with Household stopped: its removed key's sign-in is still to be deleted, or that can't be told. */
-function keyRemovalRefusal(paths: Paths, name: string): string | undefined {
-  const found = pendingKeyRemoval(paths.database, name, knownCredentialSources().map((source) => source.id));
-  if ("unknown" in found) return `whether key '${name}' is still being removed can't be told (${found.unknown}): start Household first (house start), then add it`;
-  return found.pending ? stillRemovingWords(name) : undefined;
-}
-
 function refuseOrphanedName(paths: Paths, name: string): void {
   const recorded = recordedSources(paths.database, name);
   if ("unknown" in recorded) throw new HouseholdError(`whether a workspace named ${name} left credential source accounts behind can't be told (${recorded.unknown}): start Household first (house start), then create it`);
@@ -512,8 +503,6 @@ async function main(argv: string[]): Promise<void> {
     const store = changeStore(paths.configFile, fresh, gate);
     // A new workspace's name, under the lock, checked against the database as it is (G2): every creation here asks it.
     store.onCreate((name) => refuseOrphanedName(paths, name));
-    // A key of a name whose removed key's sign-in is still to be deleted: refused here as the daemon refuses it.
-    store.guardKeys((name) => keyRemovalRefusal(paths, name));
     factsOf.set(store, fresh);
     return store;
   };
@@ -649,6 +638,7 @@ async function main(argv: string[]): Promise<void> {
   }
   if (command === "key" && args[0] === "rm" && args.length === 2) {
     const where = await keyRemove(keys, args[1]!);
+    say(`key '${args[1]}' removed`);
     return where === "here" ? notifyDaemon(paths) : undefined;
   }
   if (command === "ls" && args.length === 0) return list(paths, registry, await facts());

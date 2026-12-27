@@ -848,21 +848,18 @@ test("the plugins' key sources: one per source with sign-in VMs, known by its pl
   expect(r.host.keySources().map((each) => each.active?.())).toEqual([false]);
 });
 
-test("N3: the owner tries a failed key source again while its lease is waited for: said as turning on once its previous run has finished, then on by the reload that finish asks for", async () => {
+test("N3: turning a failed key source on again while its lease is waited for is refused in plain words (never queued behind that run); once it has stopped, it turns on", async () => {
   const r = rig();
   await r.start();
   const { lease } = await heldRenewal(r);
   await tripBreaker(r);
-  r.host.retry("signer");
-  await r.host.reconcile(ON);
-  // Still its old run finishing: never two runs at once; said as turning on once it has.
-  expect(r.state().state).toBe("disabling");
-  expect(r.state().reason).toMatch(/^turning on once its previous run has finished \(a sign-in renewal is finishing, \d+ s\)$/);
+  expect(() => r.host.retry("signer")).toThrow("plugin Signer is still finishing its previous run (a sign-in renewal may take up to 3 minutes): turn it on again once it has stopped");
+  expect(r.state().state).toBe("failed");
   expect(r.state().finishing).toBe(true);
   expect(r.seen.deactivated).toBe(0);
   lease().end();
   await r.host.finishing("signer");
-  expect(r.reloads()).toBe(1);
+  r.host.retry("signer");
   await r.host.reconcile(ON);
   expect(r.state().state).toBe("active");
   expect(r.seen.deactivated).toBe(1);
@@ -959,7 +956,7 @@ function plain(gate: { wait?: Promise<void> }, seen: { deactivated: number }): B
   return { manifest: { name: "household-plugin-plain", version: "1.0.0", type: "module", private: true, household: { id: "plain", label: "Plain", description: "A plain fixture.", entry: { daemon: "./daemon.ts" }, defaultEnabled: true, grants: ["storage"], provides: {} } }, load: async () => plugin };
 }
 
-test("any other plugin's failure is turning off until its finish is over (never failed before it); the owner trying it again meanwhile turns it on after, never as if turned off", async () => {
+test("any other plugin's failure is turning off until its finish is over (never failed before it); turning it on again meanwhile is refused, and works once it has stopped", async () => {
   let open!: () => void;
   const gate = { wait: new Promise<void>((resolve) => { open = resolve; }) };
   const seen = { deactivated: 0 };
@@ -968,20 +965,14 @@ test("any other plugin's failure is turning off until its finish is over (never 
   const shown = () => r.host.list().find((each) => each.id === "plain")!;
   const failing = r.host.strayError("plain", "r0", r.host.liveRun("plain"));
   await waitFor(() => shown().state === "disabling");
-  r.host.retry("plain");
-  expect(shown()).toMatchObject({ state: "disabling", reason: "turning on once its previous run has finished" });
+  expect(() => r.host.retry("plain")).toThrow("plugin Plain is still finishing its previous run");
   open();
   expect(await failing).toBe("failed");
   expect(seen.deactivated).toBe(1);
-  // Off now, a reload asked for, which turns it on.
-  expect(shown().state).toBe("disabled");
-  expect(r.reloads()).toBe(1);
+  expect(shown().state).toBe("failed");
+  r.host.retry("plain");
   await r.host.reconcile({ ...ON, plain: { enabled: true } });
   expect(shown().state).toBe("active");
-  // Not tried again: failed once its finish is over, as before.
-  const again = r.host.strayError("plain", "r1", r.host.liveRun("plain"));
-  expect(await again).toBe("failed");
-  expect(shown().state).toBe("failed");
 });
 
 test("N3: an explicit off after a retry within its window (shown off, not running) still withdraws the held values, once", async () => {
@@ -1047,7 +1038,7 @@ for (const write of ["kv", "out"] as const) {
   });
 }
 
-test("a retry asked while a broken section's failure was seen through is no retry of a later failure: that one stays failed", async () => {
+test("turning a plugin on while its broken section's failure is seen through is refused; a later failure after it is fixed stays failed", async () => {
   let open!: () => void;
   const gate = { wait: new Promise<void>((resolve) => { open = resolve; }) };
   const seen = { deactivated: 0 };
@@ -1056,7 +1047,7 @@ test("a retry asked while a broken section's failure was seen through is no retr
   const shown = () => r.host.list().find((each) => each.id === "plain")!;
   const broken = r.host.reconcile({ ...ON, plain: { enabled: "maybe" } });
   await waitFor(() => shown().state === "disabling");
-  r.host.retry("plain");
+  expect(() => r.host.retry("plain")).toThrow("is still finishing its previous run");
   open();
   await broken;
   expect(shown().state).toBe("failed");

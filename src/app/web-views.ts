@@ -174,8 +174,6 @@ export interface SourceSigninStateView {
 /** A write to the keys' answer: the keys after it. */
 export interface KeysView {
   keys: KeyView[];
-  /** A removed key's sign-in is deleted only once the renewal of it under way finishes: said so (p6-design.md §4.11). */
-  removal?: string;
   /** Saved, but Household is still applying it (a bot starting holds every reload); it goes on by itself. */
   applying?: true;
 }

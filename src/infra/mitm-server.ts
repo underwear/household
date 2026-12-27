@@ -87,6 +87,10 @@ export type TokenOutlook = { ended: true | "source-off" | "source-failed"; label
 
 /** What a request on a managed key without a token now is told (503), fixed: it names no key, file or secret. */
 export const TOKEN_UNAVAILABLE = "the key's sign-in has no token right now (it is being renewed); try again shortly";
+/** What a request is told when the rule that filled its credential no longer allows it for this host (503: try again). */
+export const CREDENTIAL_NO_LONGER_ALLOWED = "the request's credential is no longer allowed for this host: try again";
+/** What one is told when the value it carried was replaced while it came in (503: try again with the new one). */
+export const CREDENTIAL_REPLACED = "the request's credential was replaced while it came in: try again";
 /** What one on a sign-in that ended is told (403), fixed. */
 export const SIGNIN_ENDED = "the key's sign-in has ended: it gets no token until it is signed in again";
 /** What one on a key whose credential source is off is told (403), fixed: it names no key, source or file. */
@@ -202,10 +206,10 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
           return off ? signinSourceOff("label" in off ? off.label : undefined) : SIGNIN_ENDED;
         };
         /**
-         * The managed values this request is about to carry, each the exact value put into its header with the rule it
-         * was put in by: asked again right before it goes (a body read in between), never filled again.
+         * Every value this request is about to carry, each the exact value put into its header with the rule it was put
+         * in by: asked again right before it goes (a body read in between), never filled again.
          */
-        const managed: { key: boolean; rule: CredentialRule; value: string }[] = [];
+        const filledIn: { key: boolean; rule: CredentialRule; value: string }[] = [];
         if (keys.length > 0) {
           const read = () => keys.map((credential) => ({ credential, secret: options.readSecret(credential.secret) }));
           let secrets = read();
@@ -249,7 +253,7 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
           for (const name of strip) headers.delete(name);
           for (const { credential, secret } of secrets) {
             headers.set(credential.header, `${credential.prefix}${secret}`);
-            if (credential.managed && secret !== undefined) managed.push({ key: true, rule: credential, value: secret });
+            if (secret !== undefined) filledIn.push({ key: true, rule: credential, value: secret });
           }
           swapped = true;
           keyed = true;
@@ -281,10 +285,10 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
             }
             hold.abort();
             if (value === undefined) return refuse(SOURCE_VALUE_UNAVAILABLE, 503, { "retry-after": String(TOKEN_RETRY_AFTER_S) });
-            managed.push({ key: false, rule: credential, value });
           }
           const filled = fillPlaceholder(sent, credential.match, value);
           if (filled === undefined) continue;
+          filledIn.push({ key: false, rule: credential, value });
           headers.set(credential.header, filled);
           swapped = true;
         }
@@ -292,19 +296,25 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
           const held = options.guard?.(session.pet, session.target);
           if (held) return refuse(held.reason, 429, { "retry-after": String(Math.max(1, Math.ceil((held.retryAfterMs ?? 60_000) / 1000))) });
         }
-        // The body first (it may take a while), then every managed value this request carries asked once more, right
-        // before it goes, as it was put in: its rule still the bot's for this host, and the value in its header still
-        // the current one for it. Anything else (a host the secret no longer names, a value renewed, withdrawn or run out
-        // meanwhile) is 503: tried again, the request gets the rules and values as they are then. Never filled again late.
+        // The body first (it may take a while), then every value this request carries asked once more, right before it
+        // goes, as it was put in: its rule still the bot's for this host, and the value in its header still the current
+        // one (a managed one's keeper asked too). Anything else (a host the secret no longer names, a value renewed,
+        // replaced, withdrawn or run out meanwhile) is 503: tried again, the request gets the rules and values as they are
+        // then. Never filled again late.
         const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer();
-        if (managed.length > 0) {
+        if (filledIn.length > 0) {
           const now = new AbortController();
           now.abort();
-          const unavailable = (key: boolean) => refuse(key ? TOKEN_UNAVAILABLE : SOURCE_VALUE_UNAVAILABLE, 503, { "retry-after": String(TOKEN_RETRY_AFTER_S) });
+          const later = (reason: string) => refuse(reason, 503, { "retry-after": String(TOKEN_RETRY_AFTER_S) });
+          const unavailable = (key: boolean) => later(key ? TOKEN_UNAVAILABLE : SOURCE_VALUE_UNAVAILABLE);
           const rules = options.credentials(session.pet, session.target);
           const same = (a: CredentialRule, b: CredentialRule) => a.secret === b.secret && a.header === b.header && a.prefix === b.prefix && a.match === b.match && a.binding === b.binding && a.managed === b.managed;
-          for (const used of managed) {
-            if ("refused" in rules || !rules.some((rule) => same(rule, used.rule))) return unavailable(used.key);
+          for (const used of filledIn) {
+            if ("refused" in rules || !rules.some((rule) => same(rule, used.rule))) return later(CREDENTIAL_NO_LONGER_ALLOWED);
+            if (!used.rule.managed) {
+              if (options.readSecret(used.rule.secret) !== used.value) return later(CREDENTIAL_REPLACED);
+              continue;
+            }
             if (used.key) {
               const said = options.tokenComing?.(used.rule.secret, now.signal, undefined, used.value) ?? {};
               if ("ended" in said) return refuse(endedWords([said]));

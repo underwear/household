@@ -57,7 +57,6 @@ import type { AgentView, FeatureView, ChannelKindView, ChatWatchStartView, CodeS
 import type { SigninAccount } from "../core/credential-source";
 import type { SourceSignins } from "./source-signins";
 import type { KeySignin } from "./keys";
-import { deletedAfterRenewal } from "./key-deletions";
 import type { Onboarding } from "./onboarding";
 import type { ChatWatches } from "./chat-watches";
 import { DEFAULT_BOT, SETUP_FEATURES, defaultBotSize, offHarnessWords, setupCatalog, type SetupCatalog } from "../core/onboarding";
@@ -75,9 +74,6 @@ import { join } from "node:path";
 import type { PetAvailability, VolumesView } from "./web-views";
 import { removeBot, removeKeptVm, removeWorkspace, StaleRemovalError, type DeletionOutcome, type FilesChoice, type Removal, type RemovalDeps } from "./deletions";
 import { homeVolume } from "./homes";
-
-/** How long a key's removal waits for its sign-in's deletion when no renewal of it is under way (else it answers at once). */
-const REMOVAL_ANSWER_WAIT_MS = 2000;
 
 /** A connector kind's sign-in callback (core's frame for plugins' kinds, p4-design.md §3.3). */
 const CALLBACK_PATH = new RegExp(`^/api/connectors/${CONNECTOR_KIND_SEGMENT}/callback$`);
@@ -217,12 +213,11 @@ export interface WebRoutesDeps {
   setup?: SetupCatalog | (() => SetupCatalog);
   /** A key's sign-in as its source last saved it (whose, until when); undefined for a pasted key. */
   signins?: (key: string) => KeySignin | undefined;
-  /** Removes what the credential sources hold for a key, if any. */
   /**
-   * A removed key's sign-in deleted, in a task of its own, after any renewal of it under way (p6-design.md §4.11):
-   * `renewing` whether one was (the answer says the deletion finishes after it), `done` once the deletion is over.
+   * Removes a key through `edit` (given the options to pass on), its sign-in's data deleted in a task of its own, any
+   * renewal of it ended first (p6-design.md §4.11): `done` once that deletion is over.
    */
-  removeSignin?: <T>(key: string, edit: (options: EditOptions) => Promise<T>) => Promise<{ value: T; renewing: boolean; done: Promise<void> }>;
+  removeSignin?: <T>(key: string, edit: (options: EditOptions) => Promise<T>) => Promise<{ value: T; done: Promise<void> }>;
   /** Every stored credential's value (keys, secrets, tokens, passwords): masked in what an unexpected error logs. */
   secretValues?: () => readonly string[];
   /** When each key and secret was added and last replaced (noted at each look); none: no times shown. */
@@ -610,11 +605,10 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   };
 
   /** After a write to the keys: the reload, and the keys as written. */
-  const keysWritten = async (household: Household, what: string, status = 200, said: Pick<KeysView, "removal"> = {}, atOnce = false): Promise<Response> => {
-    events.info(`web: key ${what}${said.removal ? `; ${said.removal}` : ""}`);
-    // `atOnce`: the reload queued, never waited for (said as still applying).
-    const state = await applied(deps.apply, atOnce ? Promise.resolve() : undefined);
-    return json({ keys: keysOf(household), ...said, ...state } satisfies KeysView, status);
+  const keysWritten = async (household: Household, what: string, status = 200): Promise<Response> => {
+    events.info(`web: key ${what}`);
+    const state = await applied();
+    return json({ keys: keysOf(household), ...state } satisfies KeysView, status);
   };
 
   /**
@@ -1205,12 +1199,10 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const active = (await loadEffective()).houses.flatMap(house => house.pets.filter(pet => roleOf(pet) === "sideworker" && pet.key === name).map(pet => `${house.name}/${pet.name}`));
       if (active.length) throw new HouseholdError(`key '${name}' is used by sideworkers: ${active.join(", ")}; close them first`);
       // A sign-in's tokens go with its key: its pending deletion recorded with the removal (under the config's lock), then
-      // deleted after any renewal of it, in a task of its own. With a renewal under way the answer comes at once (the
-      // reload queued, not waited for); with none, the deletion is waited for briefly, so "removed" means gone.
+      // deleted in a task of its own (any renewal of it ended first). The answer never waits for it.
       const edit = (options: EditOptions) => config.removeKey(name!, options);
-      const { value: removed, renewing, done } = deps.removeSignin ? await deps.removeSignin(name!, edit) : { value: await edit({}), renewing: false, done: Promise.resolve() };
-      if (!renewing) await Promise.race([done, Bun.sleep(REMOVAL_ANSWER_WAIT_MS)]);
-      return keysWritten(removed, `${name} removed`, 200, renewing ? { removal: deletedAfterRenewal() } : {}, renewing);
+      const removed = deps.removeSignin ? (await deps.removeSignin(name!, edit)).value : await edit({});
+      return keysWritten(removed, `${name} removed`);
     }],
     ["GET", /^\/api\/houses\/([^/]+)\/secrets$/, async ({ params: [houseName] }) => {
       const household = await config.load();

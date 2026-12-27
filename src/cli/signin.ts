@@ -245,21 +245,17 @@ export async function keySignin(deps: KeyCommandDeps, source: string, key: strin
 
 /**
  * `house key rm <key>`: the daemon's lock first. A running daemon removes it (it also knows which sideworkers still use
- * it, and deletes its sign-in after a renewal of it under way); with none, here, holding the lock: the key leaves the config, then its
- * folder in each source's folder goes (`removeSigninFolders`), no source started. Says it, and when the daemon deletes
- * the sign-in only once a renewal under way finishes, that too. Resolves to where it ran.
+ * it, and waits for a renewal of it under way); with none, here, holding the lock: the key leaves the config, then its
+ * folder in each source's folder goes (`removeSigninFolders`), no source started. Resolves to where it ran.
  */
 export async function keyRemove(deps: KeyCommandDeps, key: string): Promise<"daemon" | "here"> {
   assertName("key", key); // before it can become a path
-  const { via, value: removal } = await deps.edit<string | undefined>({
-    // A sign-in deleted only after the renewal of it under way: the answer says so (p6-design.md §4.11).
-    daemon: async (send) => { const answer = await send({ method: "DELETE", path: `/api/keys/${enc(key)}`, expects: "keys" }); return typeof answer.removal === "string" ? answer.removal : undefined; },
+  const { via } = await deps.edit({
+    daemon: async (send) => { await send({ method: "DELETE", path: `/api/keys/${enc(key)}`, expects: "keys" }); },
     here: async (config) => {
       await config.removeKey(key);
       await removeSigninFolders(deps.sources(), deps.paths.configFile, key); // a sign-in's tokens go with its key
-      return undefined;
     },
   });
-  deps.io.say(`key '${key}' removed${removal ? `; ${inline(removal)}` : ""}`);
   return via;
 }

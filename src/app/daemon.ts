@@ -1216,18 +1216,16 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   liveSourceValues = () => sourceValues.values();
   /** Ends every source's sign-ins under way. */
   const stopSignins = async () => { for (const { live } of sources) await live.stop?.(); };
-  // A removed key's sign-in, deleted after any renewal of it (held, then ended past the cap), outside the reload queue,
-  // decided under each source's own lock, its pending records written with the removal (p6-design.md §4.11). The
-  // built-in sources are always on, each deleting through its own `forget`.
+  // A removed key's sign-in, deleted with it (its renewal cut at once), outside the reload queue, under its source's own
+  // lock, its pending record written with the removal (p6-design.md §4.11). The built-in sources are always on, each
+  // deleting through its own `forget`.
   const keyDeletions = new KeyDeletions({
     records,
     sources: () => sources.map(({ source, live }) => ({
-      id: source.id, on: () => true, root: credentialRoot(paths.configFile, source),
+      id: source.id, names: (key) => namesSource(source, key), on: () => true, root: credentialRoot(paths.configFile, source),
       ...(live.hold ? { hold: (key: string) => live.hold!(key) } : {}),
       ...(live.forget ? { forget: (key: string) => live.forget!(key) } : {}),
     })),
-    renewing: (key) => sourceValues.renewalUnderway(key),
-    quiet: (key, signal) => sourceValues.keyQuiet(key, signal),
     keys: async () => (await config.load()).keys,
     log: { info: (text) => events.info(text), warn: (text) => events.warn(text) },
   });
@@ -3440,7 +3438,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         setup: () => setupCatalogOf(agents),
         // Whose each sign-in is, from the first source that holds one of that name.
         signins: (key) => signinInfo(sources, key),
-        // Deleted in a task of its own after any renewal of it (the answer never waits for that renewal).
+        // Its sign-in's data deleted in a task of its own, its renewal cut first (the answer never waits for it).
         removeSignin: (key, edit) => keyDeletions.remove(key, edit),
         credentialTimes,
         generatedTokens,

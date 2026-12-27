@@ -333,11 +333,6 @@ export class ConfigStore {
   }
 
   /**
-   * `listener` hears each config this store writes, as written, still under the config's lock: what it derives
-   * from the config (when a credential changed, which token Household generated) follows writes in their order, never
-   * an older snapshot. A listener that throws does not undo the write.
-   */
-  /**
    * `guard` is asked, under the config's lock, in every edit that adds a key (its name): words it gives refuse the
    * edit (a removed key's sign-in still being deleted, p6-design.md §4.11). Returns what lets it go.
    */
@@ -346,6 +341,11 @@ export class ConfigStore {
     return () => { this.keyGuards.delete(guard); };
   }
 
+  /**
+   * `listener` hears each config this store writes, as written, still under the config's lock: what it derives
+   * from the config (when a credential changed, which token Household generated) follows writes in their order, never
+   * an older snapshot. A listener that throws does not undo the write.
+   */
   onWrite(listener: (household: Household) => void): void {
     this.written.push(listener);
   }

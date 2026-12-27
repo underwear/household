@@ -175,7 +175,6 @@ const TURNING_OFF_REFRESH_MS = 3000;
 function stateWords(plugin: PluginView): string {
   if (plugin.state === "active") return "On";
   if (plugin.state === "disabled") return plugin.enabled ? "Turning on" : "Off";
-  if (plugin.state === "disabling" && plugin.reason?.startsWith("turning on once")) return `Turning on once its previous run has finished${plugin.reason.slice("turning on once its previous run has finished".length)}`;
   if (plugin.state === "disabling") return `Turning off${plugin.reason?.startsWith("turning off: ") ? `: ${plugin.reason.slice("turning off: ".length)}` : ""}`;
   if (plugin.state === "degraded") return `Not working fully: ${plugin.reason ?? "see the log"}`;
   return `Failed: ${plugin.reason ?? "see the log"}`;
