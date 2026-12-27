@@ -1,7 +1,7 @@
 import { configCheck, knownChannelKinds } from "../../src/app/kinds";
 import { expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { configKeys, credentialRoot } from "../../src/app/credential-sources";
 import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
 import { ConfigStore } from "../../src/infra/config-store";
