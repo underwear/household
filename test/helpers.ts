@@ -1,4 +1,4 @@
-import { afterAll, mock } from "bun:test";
+import { afterAll, mock, setDefaultTimeout } from "bun:test";
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
 import osDefault, * as osModule from "node:os";
 import { homedir, tmpdir } from "node:os";
@@ -9,6 +9,11 @@ import type { Clock } from "../src/core/clock";
 import { HouseholdError } from "../src/core/errors";
 import type { Household } from "../src/core/household";
 import { MicrosandboxStorageWatch } from "../src/infra/microsandbox-paths";
+
+// Preloaded (bunfig.toml) for every run, local and CI alike: a test with no timeout of its own may take 25 s, not bun's
+// default 5 s (heavy ones, spawning processes or booting a fake daemon, pass the 5 s on a slow CI runner). A real hang
+// still fails, at this bound. Bun 1.4 does not read a timeout from bunfig.toml's [test], so it is set here.
+setDefaultTimeout(25_000);
 
 // Tests must not see the environment of the machine running them: inside a Household bot's VM, its proxy
 // would capture the tests' local HTTPS servers and its HOUSEHOLD_* launch settings would reach the bridges
