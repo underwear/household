@@ -575,3 +575,71 @@ test("one renewal of a key at a time across keepers: a successor keeper looking 
   first.stop();
   second.stop();
 }, 20_000);
+
+/** `SigninState` that says whether a job of a key's lock is running now (`inside`). */
+class ProbedState extends SigninState {
+  inside = false;
+  override lock<T>(key: string, job: () => Promise<T>): Promise<T> {
+    return super.lock(key, async () => { this.inside = true; try { return await job(); } finally { this.inside = false; } });
+  }
+}
+
+test("a removal that begins while a keeper reads the store under the key's lock: that keeper starts no renewal; the name signed in again for another organization renews, and a reload publishes its new token", async () => {
+  const root = join(tempDir(), "claude-auth");
+  const state = new ProbedState();
+  let pause: Promise<void> | undefined;
+  let paused = false;
+  class PausedStore extends SigninStore {
+    override async credentials(name: string): Promise<ClaudeCredentials> {
+      if (pause && state.inside) { paused = true; await pause; }
+      return super.credentials(name);
+    }
+  }
+  const store = new PausedStore(root);
+  await store.save("claude", credentials("a", Date.now() + 30 * 60_000), account);
+  let release!: () => void;
+  pause = new Promise<void>((resolve) => { release = resolve; });
+  const vm = renewingVm(credentials("fresh", Date.now() + 8 * HOUR), "org-2");
+  const old = await startClaudeRefresh({ keys: [{ name: "claude", value: "claude-signin:org-1" }], onToken: () => {}, committed: Promise.resolve(true), reloaded: Promise.resolve(true) }, { store, state, launch: vm.launch });
+  await waitFor(() => paused, RENEWED_WITHIN_MS);
+  // Removed now: its renewals held (nothing registered to end yet), its store deleted under the lock once it is free.
+  const hold = state.hold("claude");
+  hold.abort();
+  const removed = state.lock("claude", () => store.remove("claude"));
+  pause = undefined;
+  release();
+  await removed;
+  hold.release();
+  // Signed in again under that name, for another organization, its token already due.
+  const other = { ...account, orgId: "org-2" };
+  await store.save("claude", credentials("b", Date.now() + 30 * 60_000), other);
+  state.reset("claude");
+  const published: (string | undefined)[] = [];
+  const keeper = await startClaudeRefresh({ keys: [{ name: "claude", value: "claude-signin:org-2" }], onToken: (_, token) => void published.push(token), committed: Promise.resolve(true), reloaded: Promise.resolve(true) }, { store, state, launch: vm.launch });
+  await waitFor(() => published.includes("sk-ant-oat01-fresh"), RENEWED_WITHIN_MS * 2);
+  // One boot: the new sign-in's; none of the removed key's keeper.
+  expect(vm.used.launched).toBe(1);
+  expect(state.foreign.has("claude")).toBe(false);
+  // A reload's keeper publishes the new token.
+  const again: (string | undefined)[] = [];
+  const reloaded = await startClaudeRefresh({ keys: [{ name: "claude", value: "claude-signin:org-2" }], onToken: (_, token) => void again.push(token), committed: Promise.resolve(true), reloaded: Promise.resolve(true) }, { store, state, launch: vm.launch });
+  expect(again).toEqual(["sk-ant-oat01-fresh"]);
+  old.stop();
+  keeper.stop();
+  reloaded.stop();
+}, 30_000);
+
+test("a renewal of another sign-in under the same name (a removed key's, still unwinding) is never waited for: the new sign-in renews", async () => {
+  const store = new SigninStore(join(tempDir(), "claude-auth"));
+  await store.save("claude", credentials("b", Date.now() + 30 * 60_000), { ...account, orgId: "org-2" });
+  const state = new SigninState();
+  // The removed key's renewal, for organization org-1, not over yet.
+  const obsolete = state.running("claude", () => {}, "org-1");
+  const vm = renewingVm(credentials("fresh", Date.now() + 8 * HOUR), "org-2");
+  const published: (string | undefined)[] = [];
+  const keeper = await startClaudeRefresh({ keys: [{ name: "claude", value: "claude-signin:org-2" }], onToken: (_, token) => void published.push(token), committed: Promise.resolve(true), reloaded: Promise.resolve(true) }, { store, state, launch: vm.launch });
+  await waitFor(() => published.includes("sk-ant-oat01-fresh"), RENEWED_WITHIN_MS * 2);
+  expect(vm.used.launched).toBe(1);
+  obsolete();
+  keeper.stop();
+}, 30_000);
