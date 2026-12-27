@@ -50,6 +50,8 @@ export interface InboxHostOptions {
   incarnations?: Map<string, string>;
   options?: InboxOptions;
   legacy?: Readonly<Record<string, LegacyGrant>>;
+  /** What each post into the channel waits for first (a slow messenger), if anything. */
+  postGate?: () => Promise<void> | undefined;
   /** Its activation throws (a broken build): the plugin is failed. */
   failActivate?: boolean;
   /**
@@ -74,7 +76,7 @@ export function inboxHostKit(options: InboxHostOptions) {
   const holder: { host?: PluginHost } = {};
   const incarnations = options.incarnations;
   const inboxes = new HouseInboxes(store, {
-    post: async (house, inbox: HouseInbox, item) => { posted.push({ house, inbox: inbox.name, item, delivery: inbox.delivery }); },
+    post: async (house, inbox: HouseInbox, item) => { await options.postGate?.(); posted.push({ house, inbox: inbox.name, item, delivery: inbox.delivery }); },
     pet: (house, inbox, pet, item, _at, generation) => { delivered.push({ house, inbox: inbox.name, pet, item, ...(generation === undefined ? {} : { generation }) }); },
   }, options.poll ?? (async () => ({ items: [] })), new Uint8Array([7]), incarnations ? { of: (house, pet) => incarnations.get(`${house}/${pet}`), live: (id) => [...incarnations.values()].includes(id) } : undefined, undefined, {
     // As the daemon wires it: the kinds the plugins on provide (the inbox plugin's http family), read through the seam.

@@ -78,8 +78,8 @@ export class InboxScheduler {
     if (!envelope) throw new Error("Inbox not found");
     const state = readState(this.deps.kv, house, name, check.fingerprint);
     const generation = check.generation;
-    // Retired while it runs (removed, or made again): its incarnation is no longer live, and nothing is written.
-    const save = () => { inbox.save(house, name, generation, JSON.stringify(state)); };
+    // Retired while it runs (removed, or made again): its incarnation is no longer live, and nothing is written (false).
+    const save = () => inbox.save(house, name, generation, JSON.stringify(state));
     const current = () => {
       check.signal.throwIfAborted();
       const now = this.envelope(house, name);
@@ -99,6 +99,9 @@ export class InboxScheduler {
       current();
       const baseline = !state.initialized && envelope.initial === "new" && !result.baselineHandled;
       const seen = new Set(state.seen);
+      // Recorded in the journal only once the state that queues them is saved (H3): never a history row without its
+      // pending delivery, its seen id and the cursor past it.
+      const received: { item: InboxItem; at: number; pets: string[] }[] = [];
       for (const raw of result.items) {
         // Its id is its incarnation's (the generation, its source's fingerprint, the source's own id): what a removed
         // inbox of the same id posted, queued or withdrew is never taken for it. An incarnation the upgrade gave an inbox
@@ -109,10 +112,10 @@ export class InboxScheduler {
         if (baseline) continue;
         // Masked as the seam took it in: masking it again would change nothing. Source ids never reach a VM.
         const item = { ...raw, id };
-        const received = this.deps.now();
+        const at = this.deps.now();
         const pets = inbox.audience(house, name);
-        journal?.record(house, { name, title: envelope.title, kind: envelope.kind, channel: envelope.channel, delivery: envelope.delivery, pets }, item, received);
-        state.pending.push({ receivedAt: new Date(received).toISOString(), item, channel: envelope.channel, pets, delivery: envelope.delivery, delivered: [] });
+        received.push({ item, at, pets });
+        state.pending.push({ receivedAt: new Date(at).toISOString(), item, channel: envelope.channel, pets, delivery: envelope.delivery, delivered: [] });
         state.recent.unshift({ id, title: item.title, at: new Date(this.deps.now()).toISOString(), status: "queued" });
       }
       state.seen = [...seen].slice(-5000);
@@ -120,7 +123,7 @@ export class InboxScheduler {
       state.cursor = result.cursor;
       state.initialized = true;
       state.lastSuccess = new Date(this.deps.now()).toISOString();
-      save();
+      if (save()) for (const { item, at, pets } of received) journal?.record(house, { name, title: envelope.title, kind: envelope.kind, channel: envelope.channel, delivery: envelope.delivery, pets }, item, at);
       await this.drain(house, envelope, state, save, current, generation);
       if (state.incident) this.notifyProblem(house, envelope, state, "recovered");
       state.error = undefined;

@@ -2764,7 +2764,11 @@ export class PluginHost {
         if (!gen.alive) return this.park(off());
         if (cursor !== undefined && typeof cursor !== "string") throw new HouseholdError(`plugin ${entry.label}: a cursor is text`);
         // Its failure in words fit for the owner and the bots (masked; an address refused said without it): core's.
-        return await seam.poll(name(house, "a workspace"), name(inbox, "an inbox"), cursor, signalOf(signal));
+        const result = await seam.poll(name(house, "a workspace"), name(inbox, "an inbox"), cursor, signalOf(signal));
+        // Its run ended while the read was under way (disable step 1): what came back is not handed over, so nothing of it
+        // is recorded that its state can no longer keep; the next check reads it again (P5.6 review H3).
+        if (!gen.alive) throw off();
+        return result;
       },
       save: (house: string, inbox: string, generation: number, state: string) => {
         strict();

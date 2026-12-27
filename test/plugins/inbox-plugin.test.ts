@@ -244,3 +244,59 @@ describe("notices and locks across the move", () => {
     await service.stop();
   });
 });
+
+describe("turned off mid-check (P5.6 review H3)", () => {
+  test("a core source's read that comes back after the plugin was turned off is not taken: nothing in the journal, nothing queued; on again it comes once", async () => {
+    const { journalOf } = await import("./inbox-kit");
+    let release: (() => void) | undefined;
+    let gate: Promise<void> | undefined = new Promise<void>((resolve) => { release = resolve; });
+    const kit = inboxHostKit({ houses: [house()], poll: async () => { await gate; return { items: [item("late")], cursor: "c" }; } });
+    await kit.start();
+    kit.scheduler!.tick();
+    await Bun.sleep(10);
+    expect(kit.inboxes.list("work")[0]!.status.running).toBe(true);
+    // Turned off while the read is under way; the read comes back while the plugin drains.
+    const off = kit.set(false);
+    await Bun.sleep(20);
+    release!();
+    await off;
+    expect(journalOf(kit.store).find("work", "alice", {}).events).toEqual([]);
+    const kept = JSON.parse(kit.store.get("house.inboxes.v1.work/feed")!) as { seen: string[]; pending: unknown[]; cursor?: string };
+    expect([kept.seen, kept.pending, kept.cursor]).toEqual([[], [], undefined]);
+    expect(kit.posted).toEqual([]);
+    // On again: read again, posted, delivered and recorded once.
+    gate = undefined;
+    await kit.set(true);
+    await kit.tick(61_000);
+    expect(kit.posted.map((each) => each.item.title)).toEqual(["Event late"]);
+    expect(kit.delivered.map((each) => each.pet)).toEqual(["alice"]);
+    expect(journalOf(kit.store).find("work", "alice", {}).events.map((event) => event.title)).toEqual(["Event late"]);
+  });
+
+  test("turned off while a post awaits its messenger: the journal and the pending event stay together; on again it is delivered once", async () => {
+    const { journalOf } = await import("./inbox-kit");
+    let release: (() => void) | undefined;
+    let gate: Promise<void> | undefined = new Promise<void>((resolve) => { release = resolve; });
+    const kit = inboxHostKit({ houses: [house()], poll: source(() => [item("slow")]), postGate: () => gate });
+    await kit.start();
+    kit.scheduler!.tick();
+    await Bun.sleep(10);
+    const off = kit.set(false);
+    await Bun.sleep(20);
+    release!();
+    await off;
+    // Recorded with its state: in the journal, and still pending (its post not counted as done), none delivered.
+    expect(journalOf(kit.store).find("work", "alice", {}).events.map((event) => event.title)).toEqual(["Event slow"]);
+    const kept = JSON.parse(kit.store.get("house.inboxes.v1.work/feed")!) as { pending: { item: { id: string }; posted?: boolean }[]; seen: string[] };
+    expect(kept.pending).toHaveLength(1);
+    expect(kept.seen).toEqual([kept.pending[0]!.item.id]);
+    expect(kit.delivered).toEqual([]);
+    // On again: the post asked again under the same id (Chat's post is idempotent by its ref), the bot told once.
+    gate = undefined;
+    await kit.set(true);
+    await kit.tick(61_000);
+    expect(new Set(kit.posted.map((each) => each.item.id))).toEqual(new Set([kept.pending[0]!.item.id]));
+    expect(kit.delivered.map((each) => [each.item.id, each.pet])).toEqual([[kept.pending[0]!.item.id, "alice"]]);
+    expect(journalOf(kit.store).find("work", "alice", {}).events).toHaveLength(1);
+  });
+});
