@@ -94,7 +94,7 @@ test("overlap is refused and edits wait for cancellation before deleting state",
   });
   const run = s.service.run("work", "mail"); await ready;
   await expect(s.service.run("work", "mail")).rejects.toThrow("already");
-  await s.service.edit("work", "mail", async () => { s.service.setHouses([]); }, true);
+  await s.service.edit("work", "mail", async () => { s.service.removed("work", "mail"); s.service.setHouses([]); });
   await run;
   expect(s.store.get("house.inboxes.v1.work/mail")).toBeUndefined();
 });
@@ -167,7 +167,7 @@ test("archive persists redacted content and nested metadata before delivery, sur
   expect(archive.events[0]!.metadata.nested.auth).toBe('[redacted credential]');
   expect(service.list('work')[0]!.status.pendingCount).toBe(1);
   await service.run('work','mail');expect(s.store.inboxEvents.find('work','alice',{}).events).toHaveLength(1);
-  await service.edit('work','mail',async()=>service.setHouses([]),true);
+  await service.edit('work','mail',async()=>{service.removed('work','mail');service.setHouses([]);});
   expect(s.store.inboxEvents.find('work','alice',{}).events).toHaveLength(1);
 });
 

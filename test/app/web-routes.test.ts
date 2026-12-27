@@ -16,7 +16,7 @@ import { memoryHost } from "./memory-plugin";
 import { cronKit, World } from "../plugins/cron-kit";
 import { HouseSkills, PetSkills } from "../../src/infra/house-skills";
 import { petEnvironment, type PetEnvironment } from "../../src/app/environment";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownAgents, reservedEnvOf, setupCatalogOf, type Agents } from "../../src/app/agents";
@@ -2335,4 +2335,263 @@ test("the Approvals over the web: signed in only, a decision from this origin on
   expect((await call("POST", "/api/approvals/appr-web-1/decision", { decision: "deny", fingerprint: "" })).status).toBe(200);
   expect(records.approvals.get("appr-web-1")).toMatchObject({ state: "denied", decidedBy: { via: "admin" } });
   expect(surfaces.every((each) => each === "admin")).toBe(true);
+});
+
+test("an inbox's destination is kept only with the inbox written: a refused edit or a duplicate create leaves the record and the page as they were (P5.5 review)", async () => {
+  const { InboxDestinations } = await import("../../src/app/inbox-destinations");
+  const { OwnerDestinations, householdPorts } = await import("../../src/app/owner-destinations");
+  const { PortBook } = await import("../../src/app/plugin-host");
+  const { coreInboxKind } = await import("../../src/core/inbox-kinds");
+  const kv = new SqliteStore(":memory:");
+  const table: Record<string, string[]> = { "feeds.example.com": ["93.184.215.14"], "other.example.com": ["93.184.215.15"] };
+  const owner = new OwnerDestinations({ kv, resolve: async (host) => { const found = table[host]; if (!found) throw new Error("ENOTFOUND"); return found; }, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: { now: () => 0, after: () => () => {} } as never });
+  const inboxDestinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
+  const s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ inboxDestinations }));
+  await s.signIn();
+  const path = "/api/houses/work/inboxes";
+  const body = { name: "feed", title: "Feed", channel: "100200300", pets: ["sibling"], source: { kind: "rss", url: "https://feeds.example.com/rss" } };
+  const created = await s.call("POST", path, body);
+  expect(created.status).toBe(201);
+  expect((await created.json()).destination).toEqual({ state: "classified", class: "public", addresses: ["93.184.215.14"] });
+  const record = kv.get("destinations.v1.inbox:work/feed");
+  expect(JSON.parse(record!)).toMatchObject({ host: "feeds.example.com" });
+  // A duplicate create pointing elsewhere: refused, the record as it was.
+  expect((await s.call("POST", path, { ...body, source: { kind: "rss", url: "https://other.example.com/rss" } })).status).toBe(400);
+  expect(kv.get("destinations.v1.inbox:work/feed")).toBe(record);
+  // An edit moving the host, refused under the config's lock (a bot that is none): the record and the page unchanged.
+  expect((await s.call("PUT", `${path}/feed`, { ...body, pets: ["missing"], source: { kind: "rss", url: "https://other.example.com/rss" } })).status).toBe(400);
+  expect(kv.get("destinations.v1.inbox:work/feed")).toBe(record);
+  s.houseInboxes.setHouses((await s.store.load()).houses);
+  expect((await (await s.call("GET", path)).json())[0].destination).toEqual({ state: "classified", class: "public", addresses: ["93.184.215.14"] });
+  // An edit that is written: its new class kept with it.
+  expect((await s.call("PUT", `${path}/feed`, { ...body, source: { kind: "rss", url: "https://other.example.com/rss" } })).status).toBe(200);
+  expect(JSON.parse(kv.get("destinations.v1.inbox:work/feed")!)).toMatchObject({ host: "other.example.com", addresses: ["93.184.215.15"] });
+});
+
+test("pausing an inbox changes only that and asks nothing of its address: it works while its name does not resolve; resuming checks it again (P5.5 review)", async () => {
+  const { InboxDestinations } = await import("../../src/app/inbox-destinations");
+  const { OwnerDestinations, householdPorts } = await import("../../src/app/owner-destinations");
+  const { PortBook } = await import("../../src/app/plugin-host");
+  const { coreInboxKind } = await import("../../src/core/inbox-kinds");
+  const kv = new SqliteStore(":memory:");
+  const table: Record<string, string[]> = { "feeds.example.com": ["93.184.215.14"] };
+  const owner = new OwnerDestinations({ kv, resolve: async (host) => { const found = table[host]; if (!found) throw new Error("ENOTFOUND"); return found; }, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: { now: () => 0, after: () => () => {} } as never });
+  const inboxDestinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
+  const s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ inboxDestinations }));
+  await s.signIn();
+  const path = "/api/houses/work/inboxes";
+  const body = { name: "feed", title: "Feed", channel: "100200300", pets: ["sibling"], intervalSeconds: 600, source: { kind: "rss", url: "https://feeds.example.com/rss", headers: { Authorization: "Bearer keep-me" } } };
+  expect((await s.call("POST", path, body)).status).toBe(201);
+  const record = kv.get("destinations.v1.inbox:work/feed");
+  delete table["feeds.example.com"]; // the outage: its name resolves no more
+  // A full save would be refused now (it classifies again); the pause goes through, nothing else changed.
+  expect((await s.call("PUT", `${path}/feed`, { ...body, enabled: false })).status).toBe(400);
+  expect((await s.call("PUT", `${path}/feed/enabled`, { enabled: false })).status).toBe(200);
+  const paused = (await s.store.load()).houses.find((house) => house.name === "work")!.inboxes![0]!;
+  expect(paused).toMatchObject({ enabled: false, intervalSeconds: 600, pets: ["sibling"], source: { url: "https://feeds.example.com/rss", headers: { Authorization: "Bearer keep-me" } } });
+  expect(kv.get("destinations.v1.inbox:work/feed")).toBe(record);
+  // Resuming checks the address first: refused while it does not resolve, the inbox still paused.
+  expect((await s.call("PUT", `${path}/feed/enabled`, { enabled: true })).status).toBe(400);
+  expect((await s.store.load()).houses.find((house) => house.name === "work")!.inboxes![0]!.enabled).toBe(false);
+  table["feeds.example.com"] = ["93.184.215.14"];
+  const resumed = await s.call("PUT", `${path}/feed/enabled`, { enabled: true });
+  expect(resumed.status).toBe(200);
+  expect((await resumed.json()).destination).toEqual({ state: "classified", class: "public", addresses: ["93.184.215.14"] });
+  expect((await s.store.load()).houses.find((house) => house.name === "work")!.inboxes![0]!.enabled).toBe(true);
+});
+
+
+test("a pause answered while its reload waits behind another says so (still applying); it takes effect once applied (P5.5)", async () => {
+  const s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ applyWaitMs: 50 }));
+  await s.signIn();
+  const path = "/api/houses/work/inboxes";
+  expect((await s.call("POST", path, { name: "feed", title: "Feed", channel: "100200300", pets: ["sibling"], source: { kind: "rss", url: "https://feeds.example.com/rss" } })).status).toBe(201);
+  let release!: () => void;
+  s.holdApply(new Promise<void>((resolve) => { release = resolve; }));
+  const paused = await s.call("PUT", `${path}/feed/enabled`, { enabled: false });
+  expect(paused.status).toBe(200);
+  expect((await paused.json() as WriteView).applying).toBe(true);
+  expect((await s.store.load()).houses.find((house) => house.name === "work")!.inboxes![0]!.enabled).toBe(false);
+  release();
+});
+
+test("an inbox's destination record is written inside the config's locked edit, just before the file: a record that can't be written refuses the save with nothing changed; a file write failing after leaves it safe, across a restart (P5.5)", async () => {
+  const { InboxDestinations } = await import("../../src/app/inbox-destinations");
+  const { OwnerDestinations, householdPorts } = await import("../../src/app/owner-destinations");
+  const { PortBook } = await import("../../src/app/plugin-host");
+  const { coreInboxKind } = await import("../../src/core/inbox-kinds");
+  const store = new SqliteStore(":memory:");
+  let failing = false;
+  const kv = { get: (key: string) => store.get(key), keysWithPrefix: (prefix: string) => store.keysWithPrefix(prefix), set: (key: string, value: string) => { if (failing) throw new Error("disk full"); store.set(key, value); }, delete: (key: string) => store.delete(key) };
+  const table: Record<string, string[]> = { "grafana.lan": ["192.168.1.20"], "grafana2.lan": ["192.168.1.30"] };
+  const owned = () => {
+    const owner = new OwnerDestinations({ kv, resolve: async (host) => { const found = table[host]; if (!found) throw new Error("ENOTFOUND"); return found; }, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: { now: () => 0, after: () => () => {} } as never });
+    return new InboxDestinations({ owner, kind: coreInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
+  };
+  const inboxDestinations = owned();
+  const s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ inboxDestinations }));
+  await s.signIn();
+  const path = "/api/houses/work/inboxes";
+  const body = { name: "graf", title: "Graf", channel: "100200300", pets: ["sibling"], source: { kind: "rss", url: "http://grafana.lan:3000/feed" } };
+  expect((await s.call("POST", path, body)).status).toBe(201);
+  const record = store.get("destinations.v1.inbox:work/graf");
+  const inboxNow = async () => (await s.store.load()).houses.find((house) => house.name === "work")!.inboxes![0]!;
+  // The record can't be written: the save refused, the config and the record as they were.
+  table["grafana.lan"] = ["192.168.1.21"];
+  failing = true;
+  const refused = await s.call("PUT", `${path}/graf`, { ...body, intervalSeconds: 600 });
+  expect(refused.status).toBe(400);
+  expect(((await refused.json()) as { error: string }).error).toContain("nothing was saved");
+  expect((await inboxNow()).intervalSeconds).toBe(300);
+  expect(store.get("destinations.v1.inbox:work/graf")).toBe(record);
+  failing = false;
+  // The config's file write failing after the record (inside the locked edit, every check passed): the same host, the
+  // record holds the address just classified.
+  const failingWrite = (async (_house: string, _input: unknown, _create?: boolean, options?: { beforeWrite?(evidence: { before: string; after: string }): void }) => {
+    options?.beforeWrite?.({ before: "", after: "" });
+    throw new Error("disk full");
+  }) as typeof s.store.putInbox;
+  const putInbox = spyOn(s.store, "putInbox").mockImplementationOnce(failingWrite);
+  expect((await s.call("PUT", `${path}/graf`, { ...body, intervalSeconds: 600 })).status).toBe(500);
+  expect((await inboxNow()).intervalSeconds).toBe(300);
+  expect(JSON.parse(store.get("destinations.v1.inbox:work/graf")!)).toMatchObject({ host: "grafana.lan", addresses: ["192.168.1.21"] });
+  // A changed host the same way: the record no longer matches the config, so the inbox waits; across a restart too.
+  putInbox.mockImplementationOnce(failingWrite);
+  expect((await s.call("PUT", `${path}/graf`, { ...body, source: { kind: "rss", url: "http://grafana2.lan:3000/feed" } })).status).toBe(500);
+  expect((await inboxNow()).source).toMatchObject({ url: "http://grafana.lan:3000/feed" });
+  expect(inboxDestinations.view("work", await inboxNow())).toEqual({ state: "waiting" });
+  expect(owned().view("work", await inboxNow())).toEqual({ state: "waiting" });
+  putInbox.mockRestore();
+});
+
+test("a write's apply is asked whatever its log line does: a log that refuses it never leaves the change unapplied (GPT re-check 4)", async () => {
+  const s = setup();
+  await s.signIn();
+  expect((await s.call("POST", "/api/houses/work/inboxes", { name: "feed", title: "Feed", channel: "100200300", pets: ["sibling"], source: { kind: "rss", url: "https://feeds.example.com/rss" } })).status).toBe(201);
+  const before = s.applied.length;
+  const info = EventLog.prototype.info;
+  const refusing = spyOn(EventLog.prototype, "info").mockImplementation(function (this: EventLog, line: string) {
+    if (line.startsWith("web: workspace")) throw new Error("disk full");
+    return info.call(this, line);
+  });
+  try {
+    expect((await s.call("PUT", "/api/houses/work/inboxes/feed/enabled", { enabled: false })).status).toBe(200);
+    expect(s.applied.length).toBe(before + 1);
+  } finally { refusing.mockRestore(); }
+});
+
+/**
+ * A workspace's inboxes as the daemon has them (their retirement forgets their destination's record, a cleanup re-reads
+ * the config under its lock), its reloads one at a time (`reload`: the read point taken, the config read, then, once its
+ * gate opens, applied and its destinations adopted), and a resolver answering `table`.
+ */
+async function inboxRig() {
+  const { InboxDestinations } = await import("../../src/app/inbox-destinations");
+  const { OwnerDestinations, householdPorts } = await import("../../src/app/owner-destinations");
+  const { PortBook } = await import("../../src/app/plugin-host");
+  const { coreInboxKind } = await import("../../src/core/inbox-kinds");
+  const kv = new SqliteStore(":memory:");
+  const table: Record<string, string[]> = { "grafana.lan": ["192.168.1.30"] };
+  const owner = new OwnerDestinations({ kv, resolve: async (host) => table[host] ?? [], own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: { now: () => 0, after: () => () => {} } as never });
+  let config!: ConfigStore;
+  const current = <T,>(work: (houses: readonly House[]) => T) => config.withCurrent((household) => work(household.houses));
+  const inboxDestinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } }, current });
+  const inboxes = new HouseInboxes(kv, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), Date.now, undefined, new Uint8Array(), undefined, undefined, { destinations: inboxDestinations, current });
+  let queue: Promise<void> = Promise.resolve();
+  const reload = (gate: Promise<void> = Promise.resolve()) => (queue = queue.then(async () => {
+    const read = inboxes.readPoint();
+    const { houses } = await config.load();
+    await gate;
+    await inboxes.applied(houses, houses, read);
+    await inboxDestinations.adopt(houses);
+  }));
+  const s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, (_api, store) => {
+    config = store;
+    return { inboxDestinations, houseInboxes: inboxes, applyWaitMs: 50, apply: () => reload() };
+  });
+  await s.signIn();
+  /** A reload held after its read, until `release`. */
+  const held = async () => {
+    let release!: () => void;
+    const done = reload(new Promise<void>((resolve) => { release = resolve; }));
+    await Bun.sleep(20);
+    return { release: async () => { release(); await done; } };
+  };
+  const pin = () => JSON.parse(kv.get("destinations.v1.inbox:work/graf") ?? "null") as { addresses: string[]; adopted?: true } | null;
+  return { s, kv, table, inboxes, reload, held, pin, config: () => config, settled: () => queue, path: "/api/houses/work/inboxes", body: { name: "graf", title: "Graf", channel: "100200300", pets: ["sibling"], source: { kind: "rss", url: "http://grafana.lan:3000/feed" } } };
+}
+
+test("a reload that read a hand deletion and applies after the same id was made again through Household leaves the new inbox's saved address alone, through adoption (GPT round 7)", async () => {
+  const { s, kv, table, inboxes, reload, held, config, settled, path, body } = await inboxRig();
+  expect((await s.call("POST", path, body)).status).toBe(201);
+  await settled();
+  // Deleted by hand; a reload reads that and is held before it applies it.
+  await config().removeInbox("work", "graf");
+  const stale = await held();
+  // Made again through Household meanwhile, at .30; then the name moves to .31 and the held reload goes on.
+  const made = await s.call("POST", path, body);
+  expect([made.status, ((await made.json()) as { destination?: unknown }).destination]).toEqual([201, { state: "classified", class: "local", addresses: ["192.168.1.30"] }]);
+  table["grafana.lan"] = ["192.168.1.31"];
+  await stale.release();
+  await reload();
+  // The address its save classified stands: never forgotten by the reload that could not see it, never adopted anew.
+  expect(JSON.parse(kv.get("destinations.v1.inbox:work/graf")!)).toMatchObject({ class: "local", addresses: ["192.168.1.30"] });
+  expect(JSON.parse(kv.get("destinations.v1.inbox:work/graf")!).adopted).toBeUndefined();
+  const view = (await (await s.call("GET", path)).json())[0];
+  expect([view.status.failures, view.destination]).toEqual([0, { state: "classified", class: "local", addresses: ["192.168.1.30"] }]);
+  await inboxes.stop();
+});
+
+test("an inbox added by hand, disabled, and resumed through Household before any reload gave it a generation keeps the address its resume pinned through a reload that read the config before it (GPT round 8)", async () => {
+  const { s, kv, table, inboxes, reload, held, pin, config, path, body } = await inboxRig();
+  const stale = await held();
+  // Added by hand, paused, after that reload read the config; resumed through Household before any reload applied it.
+  await config().putInbox("work", houseInboxSchema.parse({ ...body, enabled: false }), true);
+  expect(kv.inboxGeneration("work", "graf")).toBeUndefined();
+  const resumed = await s.call("PUT", `${path}/graf/enabled`, { enabled: true });
+  expect([resumed.status, ((await resumed.json()) as { destination?: unknown }).destination]).toEqual([200, { state: "classified", class: "local", addresses: ["192.168.1.30"] }]);
+  // Its incarnation given inside the resume's locked edit.
+  expect(kv.inboxGeneration("work", "graf")).toBeDefined();
+  table["grafana.lan"] = ["192.168.1.31"];
+  await stale.release();
+  await reload();
+  expect(pin()).toMatchObject({ addresses: ["192.168.1.30"] });
+  expect(pin()!.adopted).toBeUndefined();
+  await inboxes.stop();
+});
+
+test("an inbox deleted by hand, put back by hand and saved through Household keeps its new pin through the reload that read the deletion, its old generation under that reload's mark (GPT round 8)", async () => {
+  const { s, kv, table, inboxes, reload, held, pin, config, settled, path, body } = await inboxRig();
+  expect((await s.call("POST", path, body)).status).toBe(201);
+  await settled();
+  const generation = kv.inboxGeneration("work", "graf")!;
+  await config().removeInbox("work", "graf");
+  const stale = await held();
+  // Put back by hand, then saved through Household (its address pinned again, now at .30 still).
+  await config().putInbox("work", houseInboxSchema.parse(body), true);
+  table["grafana.lan"] = ["192.168.1.30"];
+  expect((await s.call("PUT", `${path}/graf`, { ...body, title: "Graf again" })).status).toBe(200);
+  expect(kv.inboxGeneration("work", "graf")).toBe(generation);
+  table["grafana.lan"] = ["192.168.1.31"];
+  await stale.release();
+  await reload();
+  // The config as written has it again: nothing of it was retired, its pin stands.
+  expect(kv.inboxGeneration("work", "graf")).toBe(generation);
+  expect(pin()).toMatchObject({ addresses: ["192.168.1.30"] });
+  expect(pin()!.adopted).toBeUndefined();
+  await inboxes.stop();
+});
+
+test("an inbox edited through Household with no live generation (one a cleanup just ended) has one from that save, given before its pin (GPT round 8)", async () => {
+  const { s, kv, inboxes, reload, held, config, path, body } = await inboxRig();
+  await config().putInbox("work", houseInboxSchema.parse(body), true);
+  await reload();
+  kv.retireInbox("work", "graf", Number.MAX_SAFE_INTEGER);
+  expect(kv.inboxGeneration("work", "graf")).toBeUndefined();
+  // Reloads held: what gives it one is the save itself, not a reload after it.
+  const holding = await held();
+  expect((await s.call("PUT", `${path}/graf`, { ...body, title: "Graf edited" })).status).toBe(200);
+  expect(kv.inboxGeneration("work", "graf")).toBeDefined();
+  await holding.release();
+  await inboxes.stop();
 });

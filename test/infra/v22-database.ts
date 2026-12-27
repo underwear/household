@@ -52,6 +52,9 @@ export function v22Database(path: string): ChatRecord[] {
   db.run("DROP TABLE source_houses"); // the credential sources' records (G2), an optional owner
   db.run("DROP TABLE source_revisions");
   db.run("DROP TABLE source_account_revisions");
+  db.run("DROP TABLE inbox_incarnations"); // inboxes' incarnations (P5.5), an optional owner
+  db.run("DROP TABLE inbox_message_generations");
+  db.run("DELETE FROM sqlite_sequence WHERE name = 'inbox_incarnations'");
   db.run("PRAGMA user_version = 22");
   db.close();
   return records;

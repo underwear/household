@@ -8,8 +8,11 @@ const updateSchema = z.looseObject({ update_id: z.number().int().nonnegative().s
 const webhookSchema = z.object({ url: z.string(), pending_update_count: z.number().int().nonnegative() });
 const cursorSchema = z.object({ offset: z.number().int().positive().safe().optional(), skip: z.number().int().nonnegative(), lastUpdateAt: z.number().optional() });
 
+/** Telegram's API as an inbox reads it: never through an environment proxy (`HTTP(S)_PROXY`), as no inbox check is. */
+const direct: Transport = (url, init) => fetch(url, { ...init, proxy: false });
+
 /** Only these three read methods are reachable; no send/edit/delete/webhook configuration methods. */
-export function createTelegramBotReader(transport: Transport = fetch) {
+export function createTelegramBotReader(transport: Transport = direct) {
   async function call(source: Source, method: "getMe" | "getWebhookInfo" | "getUpdates", signal: AbortSignal, params: Record<string, string> = {}): Promise<unknown> {
     try {
       const url = new URL(`https://api.telegram.org/bot${source.token}/${method}`);

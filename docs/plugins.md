@@ -227,6 +227,29 @@ says what is missing. The copy is made again at every start, so backups leave it
 Household never adds a plugin from a folder a bot can write to (a shared folder a bot has write access to), from bots'
 own homes, or from Household's own folders.
 
+### A plugin that reads sources for inboxes
+
+A plugin may bring a kind of [inbox](../inboxes/) source ("reads sources for inboxes (notes)"). This is coming: in
+this version Household still reads every kind of inbox itself, and an inbox of a plugin's kind can't be set up yet. Household keeps the
+inbox itself: its name, its channel, its bots and how they get its events, the source's passwords and tokens (written
+once, never shown back) and who gets each event. The plugin's code reads the source and nothing else: Household hands
+it one inbox's own source settings at a time, never another inbox's, and masks what it returns before anyone reads it,
+so a source that repeats its address or its credentials doesn't pass them on. Its kinds are its own: it can't take a
+kind Household reads itself (RSS, mail, the Telegram bot, the others of the list) or one another plugin brings.
+
+When such a source reaches an address you type into the inbox ("connects from this computer to addresses you enter in
+its settings, as they were when you saved them"), the plugin's requests go only to the addresses of your inboxes of its
+kinds, reached as they were when you saved each one, exactly as Household's own inbox checks (see
+[Where an inbox may reach](../inboxes/#where-an-inbox-may-reach)): no redirect followed, no proxy, never another
+inbox's address. Like every grant this guards what the plugin is given, not a sandbox around its code.
+
+Only Household's own plugins may read your inboxes for your bots and bring their events to them ("reads your inboxes,
+brings their events to the bots you subscribe, and keeps their history"), as only they may start bots' turns on a
+schedule or ask your approval for what bots request: these act in a bot's or an inbox's name, so a local plugin asking
+for one is refused ("Household doesn't open this to other plugins yet"), unless you add it in place of the built-in
+plugin of its id. Whatever reads them, an inbox's events reach a bot from an outside sender, framed as data, never as
+your words or a command.
+
 ### A plugin that asks you for something bots request
 
 Some requests carry their own decision: a preview of a bot's app, a folder of this computer shared with bots. A plugin

@@ -341,6 +341,8 @@ export const api = {
   testInbox: (house: string, inbox: WorkspaceInbox) => call<{ count: number; message: string }>("POST", `${housePath(house)}/inboxes/test`, inbox),
   addInbox: (house: string, inbox: WorkspaceInbox) => call<WriteView>("POST", `${housePath(house)}/inboxes`, inbox),
   updateInbox: (house: string, inbox: WorkspaceInbox) => call<WriteView>("PUT", under(house, "inboxes", inbox.name), inbox),
+  /** Pauses or resumes an inbox, nothing else changed (a paused one's address is not checked again). */
+  setInboxEnabled: (house: string, name: string, enabled: boolean) => call<WriteView>("PUT", `${under(house, "inboxes", name)}/enabled`, { enabled }),
   subscribeInbox: (house: string, name: string, pet: string, subscriber: { subscribed: boolean; quiet: boolean }) => call<WriteView>("PUT", `${under(house, "inboxes", name)}/subscribers/${encodeURIComponent(pet)}`, subscriber),
   removeInbox: (house: string, name: string) => call<WriteView>("DELETE", under(house, "inboxes", name)),
   pollInbox: (house: string, name: string) => call<InboxView>("POST", `${under(house, "inboxes", name)}/poll`),

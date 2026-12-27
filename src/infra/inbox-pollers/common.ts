@@ -1,9 +1,17 @@
 import { createHash } from "node:crypto";
 import { InboxPollError } from "../../core/house-inboxes";
 
+/**
+ * How a source's request is made: a GET with the source's headers. The app gives one screened and pinned to the inbox's
+ * owner destination, which follows no redirect (p5-design.md §3.6); alone (a test of a poller), `directFetch`.
+ */
+export type SourceFetch = (url: URL | string, init: { headers: Record<string, string>; signal: AbortSignal }) => Promise<Response>;
+/** A request as the pollers made it before owner destinations: no redirect followed (one fails the request). */
+export const directFetch: SourceFetch = (url, init) => fetch(url, { ...init, redirect: "error" });
+
 /** Bounded requests, no redirect credential forwarding; response bodies and auth never enter errors. */
-export async function jsonGet(url: URL, headers: Record<string, string>, signal: AbortSignal): Promise<unknown> {
-  const response = await fetch(url, { headers, redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]) });
+export async function jsonGet(url: URL, headers: Record<string, string>, signal: AbortSignal, get: SourceFetch = directFetch): Promise<unknown> {
+  const response = await get(url, { headers, signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]) });
   if (!response.ok) { await response.body?.cancel(); throw new InboxPollError(`Source returned HTTP ${response.status}`); }
   return readJson(response);
 }

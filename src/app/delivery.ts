@@ -110,6 +110,11 @@ export interface DeliveryOptions {
   incarnationOf?: (house: string, pet: string) => string | undefined;
   /** A message to the bot was refused and kept to retry (its harness not ready for input, say): whoever watches its harness looks. */
   refused?: (house: string, pet: string) => void;
+  /**
+   * Whether an inbox event is of an incarnation of its inbox no longer live (removed or made again since it was queued):
+   * part of `withdrawnNow`. None: every one is of a live one.
+   */
+  generationGone?: (house: string, message: Message) => boolean;
 }
 
 /**
@@ -202,6 +207,20 @@ export class Delivery {
     this.botErrors = options.botErrors ?? botErrorsOf(failureLog((text) => options.events.error(text)));
     this.incarnationOf = options.incarnationOf ?? (() => undefined);
     this.refused = options.refused ?? (() => {});
+    this.generationGone = options.generationGone ?? (() => false);
+  }
+  private readonly generationGone: (house: string, message: Message) => boolean;
+  /**
+   * What is still for each bot by the config being applied (`setEligible`, a reload's early pass; else the last
+   * `setPets`'): part of `withdrawnNow`.
+   */
+  private eligible?: (house: string, pet: string, message: Message) => boolean;
+  /**
+   * A reload's eligibility, from its early pass on (as its inboxes take the config it applies, before its bots are
+   * placed): `withdrawnNow` never judges by the config the bots were placed by before it.
+   */
+  setEligible(eligible: (house: string, pet: string, message: Message) => boolean): void {
+    this.eligible = eligible;
   }
 
   /**
@@ -289,6 +308,7 @@ export class Delivery {
   setPets(pets: PlacedPet[], held: readonly { house: string; pet: string; agent?: PlacedPet["agent"]; fence?: string; runsOn?: true }[] = [], options: { flush?: boolean; eligible?: (house: string, pet: string, message: Message) => boolean; frozen?: ReadonlySet<string> } = {}): void {
     const flush = options.flush !== false;
     for (const pet of pets) if (pet.enabled === false) this.suspended.add(key(pet.house, pet.pet));
+    if (options.eligible) this.eligible = options.eligible;
     const wanted = new Map(pets.map((pet) => [key(pet.house, pet.pet), pet]));
     const frozen = (name: string) => options.frozen?.has(name.slice(0, name.indexOf("/"))) === true;
     const kept = new Map(held.filter((each) => !wanted.has(key(each.house, each.pet))).map((each) => [key(each.house, each.pet), each]));
@@ -329,16 +349,16 @@ export class Delivery {
         existing.home = home;
         // One made before its bot had an incarnation (an upgrade) is that incarnation's from now on.
         existing.incarnation ??= this.incarnationOf(house, pet);
-        if (this.held.delete(name) && options.eligible) this.withdraw(house, pet, (message) => message.origin === "inbox" && !options.eligible!(house, pet, message));
+        if (this.held.delete(name) && options.eligible) this.withdraw(house, pet, (message) => this.withdrawnNow(house, pet, message));
         continue;
       }
       this.held.delete(name);
-      this.open(house, pet, agent, home, flush, options.eligible);
+      this.open(house, pet, agent, home, flush);
     }
   }
 
-  /** Makes a pet's mailbox and takes up its queue from the store (inbox events no longer `eligible` are rejected). */
-  private open(house: string, pet: string, agent: PlacedPet["agent"], home: string, flush: boolean, eligible?: (house: string, pet: string, message: Message) => boolean): void {
+  /** Makes a pet's mailbox and takes up its queue from the store (inbox events withdrawn now are rejected: `withdrawnNow`). */
+  private open(house: string, pet: string, agent: PlacedPet["agent"], home: string, flush: boolean): void {
     const name = key(house, pet);
     const onDropped = (count: number) => this.events.error(`bot ${house}/${pet}: dropped ${count} events over ${this.timing.eventsPerSecond}/s`);
     const box = new Mailbox(agent, this.timing, onDropped, this.clock);
@@ -349,7 +369,7 @@ export class Delivery {
     for (const origin of this.heldOrigins) box.inbox.hold(origin);
     const unfinished = this.store.unfinished(house, pet);
     for (const message of unfinished) if (message.origin === "inbox" && message.status !== "received") this.mark(message, "received");
-    const stale = eligible ? unfinished.filter((message) => message.origin === "inbox" && message.status === "received" && !eligible(house, pet, message)) : [];
+    const stale = unfinished.filter((message) => message.status === "received" && this.withdrawnNow(house, pet, message));
     for (const message of stale) this.mark(message, "rejected");
     this.restore(house, pet, box, unfinished.filter((message) => message.status === "received"));
     const interrupted = unfinished.filter((message) => message.status !== "received" && message.status !== "rejected");
@@ -673,14 +693,22 @@ export class Delivery {
       // Stored only (held with no mailbox yet): taken out in the store, so its mailbox never takes them up.
       if (!this.waiting.has(key(house, pet))) return 0;
       const taken = this.store.unfinished(house, pet).filter((message) => message.status === "received" && match(message));
-      return taken.filter((message) => this.mark(message, "rejected")).length;
+      return taken.filter((message) => this.markWithdrawn(house, message)).length;
     }
-    // What is being typed now is handed out already: it stays.
+    // What is being typed now is handed out already: it stays, and finishes as it does.
     const taken = box.inbox.withdraw((message) => !box.sending.some(({ id }) => id === message.id) && match(message));
-    for (const message of taken) this.mark(message, "rejected");
+    for (const message of taken) this.markWithdrawn(house, message);
     // What waited behind them may go now.
     if (taken.length) void this.flush(house, pet);
     return taken.length;
+  }
+
+  /** `withdraw` for every bot of `house` with a mailbox or a stored queue here. How many in all. */
+  withdrawAll(house: string, match: (message: Message) => boolean): number {
+    const pets = new Set([...this.boxes.keys(), ...this.waiting.keys()].filter((name) => name.startsWith(`${house}/`)).map((name) => name.slice(house.length + 1)));
+    let count = 0;
+    for (const pet of pets) count += this.withdraw(house, pet, match);
+    return count;
   }
 
   /**
@@ -905,7 +933,7 @@ export class Delivery {
     // keeps the activity it finds (a compaction mid-turn), so a turn cut off here would hold back scheduled prompts
     // for good.
     box.inbox.stopped();
-    this.recoverInbox(box);
+    this.recoverInbox(house, pet, box);
     // What its old session was resumed with is lost with it: its person, never told so yet, is told now.
     this.loseResumed(house, pet, box);
     for (const message of box.awaiting) this.mark(message, "failed");
@@ -919,9 +947,11 @@ export class Delivery {
   }
 
   /** An interrupted event may have been seen; summarize it instead of replaying its full body. */
-  private recoverInbox(box: Mailbox): void {
+  private recoverInbox(house: string, pet: string, box: Mailbox): void {
     for (const message of box.awaiting) if (message.origin === "inbox") {
       this.mark(message, "received");
+      // Withdrawn since it was given (`withdrawnNow`): not given again.
+      if (this.withdrawnNow(house, pet, message)) { this.markWithdrawn(house, message); continue; }
       box.inbox.push(message, true);
     }
     box.awaiting = box.awaiting.filter(message => message.origin !== "inbox");
@@ -1165,14 +1195,46 @@ export class Delivery {
     return box;
   }
 
+  /** A message typed to the bot: `delivered`, kept so even if it was withdrawn (`rejected`) while it was being typed. */
+  private submitted(message: Message): void {
+    if (this.mark(message, "delivered")) return;
+    if (this.store.setStatus(message.id, "delivered", "rejected")) {
+      message.status = "delivered";
+      this.events.info(`message ${message.id}: delivered as it was withdrawn; kept as delivered`);
+    }
+  }
+
+  /**
+   * The one check of whether a queued inbox event is no longer to be given, wherever it would (re)enter the bot's queue:
+   * at its pick, when a refused send's messages go back to waiting, as a queue is taken up (a start, a hold let go) and
+   * after its VM restarts. Withdrawn: its inbox's incarnation no longer live (`generationGone`), kept as `rejected` in the
+   * store, or no longer for its bot by the config it was placed by (paused, unsubscribed, quiet, gone, inboxes off:
+   * `eligible`). Never asked once a message is handed to the harness: that one finishes, as it does.
+   */
+  private withdrawnNow(house: string, pet: string, message: Message): boolean {
+    if (message.origin !== "inbox") return false;
+    if (this.generationGone(house, message) || (this.eligible !== undefined && !this.eligible(house, pet, message))) return true;
+    if (message.ref === undefined) return false;
+    const kept = this.store.byRef(house, message.ref, parsePlaceKey(message.place)?.channel);
+    return kept?.id === message.id && kept.status === "rejected";
+  }
+
+  /** A queued message taken out of the queue for good: `rejected` (one the store has so already is just taken, said nowhere). */
+  private markWithdrawn(house: string, message: Message): boolean {
+    if (this.mark(message, "rejected", true)) return true;
+    if (message.ref !== undefined && this.store.byRef(house, message.ref, parsePlaceKey(message.place)?.channel)?.status === "rejected") { message.status = "rejected"; return true; }
+    this.events.info(`message ${message.id}: not marked rejected: its status changed meanwhile`);
+    return false;
+  }
+
   /**
    * Moves a message on from the status it has: never from one it has been given meanwhile (its bot's deletion failing
-   * its queue), which stays. Whether it moved.
+   * its queue), which stays. Whether it moved. `quiet`: one the store has at `status` already moved (said nowhere).
    */
-  private mark(message: Message, status: MessageStatus): boolean {
+  private mark(message: Message, status: MessageStatus, quiet = false): boolean {
     if (message.status === status) return true;
     if (!this.store.setStatus(message.id, status, message.status)) {
-      this.events.info(`message ${message.id}: not marked ${status}: its status changed meanwhile`);
+      if (!quiet) this.events.info(`message ${message.id}: not marked ${status}: its status changed meanwhile`);
       return false;
     }
     message.status = status;
@@ -1265,12 +1327,12 @@ export class Delivery {
     if (visible.kind === "notification" && visible.audience === "chat") this.report({ kind: "notification", house, pet, text: visible.text });
     if (event.kind === "session-started" && !event.continues) {
       this.loseResumed(house, pet, box);
-      this.recoverInbox(box);
+      this.recoverInbox(house, pet, box);
       for (const message of box.awaiting) if (message.origin === "cron") this.mark(message, "failed");
       box.awaiting = box.awaiting.filter((message) => message.origin !== "cron");
       box.cronTurns.clear();
     }
-    if (event.kind === "turn-failed") this.recoverInbox(box);
+    if (event.kind === "turn-failed") this.recoverInbox(house, pet, box);
     if (event.kind === "turn-failed") this.report({ kind: "turn-lost", house, pet, why: "failed", ...turn });
     if (event.kind === "session-started" && !event.continues) this.report({ kind: "turn-lost", house, pet, why: "session" });
     if (event.kind === "dialog-opened") this.report({ kind: "dialog", house, pet, dialog: event.dialog, ...(event.input ? { input: event.input } : {}), ...(onScreen ? { screen: true as const } : {}) });
@@ -1554,6 +1616,12 @@ export class Delivery {
         // Picked before the probe, the quiet wait or the files: one withdrawn meanwhile, or of an origin held meanwhile,
         // is not sent (pick again: a held one is passed over, and stays queued).
         if (!box.inbox.holds(next.messages) || box.inbox.masks(next.messages)) continue;
+        // One no longer to be given at all (its inbox removed or made again since it was queued): withdrawn, pick again.
+        const gone = next.messages.filter((message) => this.withdrawnNow(house, pet, message));
+        if (gone.length) {
+          for (const message of box.inbox.withdraw((queued) => gone.some(({ id }) => id === queued.id))) this.markWithdrawn(house, message);
+          continue;
+        }
         const messages = next.messages as [Message, ...Message[]];
         box.sending = messages;
         const zone = this.timezone?.();
@@ -1603,6 +1671,9 @@ export class Delivery {
         if (!this.live(house, pet, box)) return;
         if (result.status !== "sent") box.typed = box.typed.filter((each) => each !== typed);
         if (result.status === "refused") {
+          // Nothing was typed: back to waiting, but what is withdrawn meanwhile (`withdrawnNow`) leaves the queue instead.
+          const dropped = messages.filter((message) => this.withdrawnNow(house, pet, message));
+          if (dropped.length) for (const message of box.inbox.withdraw((queued) => dropped.some(({ id }) => id === queued.id))) this.markWithdrawn(house, message);
           if (messages.some(m => m.origin === "inbox")) box.inbox.markInboxCatchup();
           for (const message of scheduled) this.mark(message, "received");
           if (result.reason !== box.refusal) this.events.info(`${name}: message kept in queue (${result.reason}); retrying`);
@@ -1625,7 +1696,9 @@ export class Delivery {
           continue;
         }
         if (memory && box.memoryEpoch === memoryEpoch) box.memoryRevision = memory.revision;
-        for (const message of messages) if (message.origin !== "cron" || message.status === "dispatching") this.mark(message, "delivered");
+        // Typed: delivered, as kept too, whatever withdrew it meanwhile (an inbox retired as it was being typed): what is
+        // kept says what happened.
+        for (const message of messages) if (message.origin !== "cron" || message.status === "dispatching") this.submitted(message);
         box.awaiting.push(...messages.filter(message => message.origin !== "cron"));
         this.events.info(`${name}: ${what} delivered (${box.inbox.size} left${heldNote(box.inbox, true)})`);
         this.report({ kind: "delivered", house, pet, messages });
