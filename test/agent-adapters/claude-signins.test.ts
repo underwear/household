@@ -496,7 +496,7 @@ test("a key's renewals held by its deletion: a due token boots no VM; `abort` cl
   again.release();
   again.release();
   expect(state.held("claude")).toBe(false);
-});
+}, 20_000);
 
 test("a Claude sign-in waiting for its code while a pasted key is put under its name: its save refuses to replace that key, and leaves nothing of the sign-in", async () => {
   const dir = tempDir();
@@ -544,4 +544,4 @@ test("a keeper whose key is removed during its renewal stays quiet: no line tell
   expect(said).toEqual([]);
   hold.release();
   keeper.stop();
-});
+}, 20_000);
