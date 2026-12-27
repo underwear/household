@@ -405,3 +405,48 @@ test("as a process: a start interrupted by the signal whose cleanup ends past th
     if (run.proc.exitCode === null) run.proc.kill("SIGKILL");
   }
 }, 30_000);
+
+test("a start that fails on its own begins the stop before any cleanup (no renewal may start from there), and a renewal already under way saves before the start rejects", async () => {
+  const { EventLog } = await import("../../src/infra/event-log");
+  const { ApprovalService } = await import("../../src/app/approvals");
+  const { SigninStore: Store, claudeSignin: source } = await import("../../src/agent-adapters/claude-code-tmux/credential-source");
+  const { credentialRoot } = await import("../../src/app/credential-sources");
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  await new Store(credentialRoot(f.paths.configFile, source)).save("sub", { accessToken: "sk-ant-oat01-fixture", refreshToken: "sk-ant-ort01-fixture", expiresAt: Date.now() + 8 * 3_600_000, refreshTokenExpiresAt: Date.now() + 20 * 86_400_000, scopes: ["user:inference"] }, { orgId: "org-1" }, Date.now());
+  await f.config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
+  await f.config.addPet(FIXTURE.house, "chair", { title: "Chair", agent: "claude-code-tmux", key: "sub" });
+  let keeper: import("../../src/core/credential-source").KeeperOptions | undefined;
+  let savedAt = 0;
+  const keepers = new Map([["claude-signin", async (options: import("../../src/core/credential-source").KeeperOptions) => {
+    keeper = options;
+    for (const { name } of options.keys) await options.onToken(name, "sk-ant-oat01-fixture");
+    // A renewal already under way (its exchange handed the refresh token in): its new tokens save 600 ms from now.
+    options.renewing!("sub", true);
+    setTimeout(() => { savedAt = Date.now(); options.renewing!("sub", false); }, 600);
+    return { stop() {} };
+  }]]);
+  // The start fails on its own after placement (its log write throws), with no signal; what the first cleanup step sees.
+  const info = EventLog.prototype.info;
+  const stopApprovals = ApprovalService.prototype.stop;
+  let mayRenewAtCleanup: boolean | undefined;
+  EventLog.prototype.info = function (this: InstanceType<typeof EventLog>, message: string) {
+    if (message.startsWith("reconciled:")) throw new Error("the log can't be written");
+    return info.call(this, message);
+  };
+  ApprovalService.prototype.stop = function (this: InstanceType<typeof ApprovalService>) {
+    mayRenewAtCleanup ??= keeper?.mayRenew?.();
+    return stopApprovals.call(this);
+  };
+  let rejectedAt = 0;
+  try {
+    await f.start({ keepers }).then(() => { throw new Error("started"); }, (error: Error) => { rejectedAt = Date.now(); expect(error.message).toContain("the log can't be written"); });
+  } finally {
+    EventLog.prototype.info = info;
+    ApprovalService.prototype.stop = stopApprovals;
+  }
+  // Every gate closed before the first cleanup step; the renewal under way saved before the start rejected.
+  expect(mayRenewAtCleanup).toBe(false);
+  expect(savedAt).toBeGreaterThan(0);
+  expect(rejectedAt).toBeGreaterThanOrEqual(savedAt);
+}, 60_000);

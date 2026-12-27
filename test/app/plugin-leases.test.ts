@@ -612,3 +612,86 @@ test("a sign-in VM closes at step 4 even while a lease not used yet is open; the
   void signin;
   void renewal;
 });
+
+test("one VM, one lease: a VM another call's lease is bound to refuses a command under a second lease (no binding moves to it)", async () => {
+  const r = rig({ leaseCap: 60_000 });
+  await r.start();
+  const ctx = r.seen.ctx!;
+  const vm = await ctx.agents!.utility("fixture-signin", "renew");
+  const a = await r.host.call("signer", genOf(r.host), "renewal A", async () => {
+    const lease = ctx.drain!.lease("renewal of key a")!;
+    await vm.exec(["sh", "-c", "renew"], "token", 30_000, lease);
+    return lease;
+  });
+  const refused = await r.host.call("signer", genOf(r.host), "renewal B", async () => {
+    const lease = ctx.drain!.lease("renewal of key b")!;
+    return vm.exec(["sh", "-c", "renew"], "token", 30_000, lease).then(() => "ran", (error: Error) => error.message).finally(() => lease.end());
+  });
+  expect(refused).toBe("plugin Signer: this sign-in VM is under another renewal's lease");
+  expect(r.vms[0]!.execs.length).toBe(1);
+  a.end();
+  await r.host.stopAll();
+});
+
+test("a lease ended at its deadline retires the VM it was used on: a read-back after that runs nothing", async () => {
+  const r = rig({ leaseCap: 60_000 });
+  await r.start();
+  const ctx = r.seen.ctx!;
+  const vm = await ctx.agents!.utility("fixture-signin", "renew");
+  let release!: () => void;
+  const later = new Promise<void>((resolve) => { release = resolve; });
+  const call = r.host.call("signer", genOf(r.host), "a renewal", async () => {
+    const lease = ctx.drain!.lease("renewal of key k")!;
+    await vm.exec(["sh", "-c", "renew"], "token", 30_000, lease);
+    await later;
+    return vm.exec(["cat", "store"]);
+  });
+  await waitFor(() => r.vms[0]!.execs.length === 1);
+  r.host.closeLeases(Date.now() + 100);
+  await waitFor(() => r.vms[0]!.closed, 2000);
+  release();
+  expect(await call).toEqual({ ok: false, output: "" });
+  expect(r.vms[0]!.execs.length).toBe(1);
+  await r.host.stopAll();
+});
+
+test("a disable's lease cap counts from step 1: during the drain before the lease wait, a command past the cap is refused, said once", async () => {
+  const r = rig({ leaseCap: 300, inFlight: 3000 });
+  await r.start();
+  const ctx = r.seen.ctx!;
+  const vm = await ctx.agents!.utility("fixture-signin", "renew");
+  let release!: () => void;
+  const later = new Promise<void>((resolve) => { release = resolve; });
+  // The renewal is a pending call: the finish drains it (up to 3 s) before the lease wait.
+  const call = r.host.call("signer", genOf(r.host), "a renewal", async () => {
+    const lease = ctx.drain!.lease("renewal of key k")!;
+    await later;
+    return vm.exec(["sh", "-c", "renew"], "token", 30_000, lease).then(() => "ran", (error: Error) => error.message);
+  });
+  await Bun.sleep(20);
+  await r.host.reconcile(OFF);
+  await Bun.sleep(400);
+  release();
+  expect(await call).toBe("plugin Signer: that renewal's lease has ended");
+  expect(r.vms[0]!.execs.length).toBe(0);
+  expect(r.lines.filter((line) => line.includes("did not finish before the plugin was turned off"))).toHaveLength(1);
+  await r.host.finishing("signer");
+});
+
+test("a plugin that exports only describe has a run: its errors are judged (counted against it), pinned to that run", async () => {
+  const stateDir = tempDir();
+  const store = new SqliteStore(":memory:");
+  const bundled: BundledPlugin = { manifest: { name: "household-plugin-plain", version: "1.0.0", type: "module", private: true, household: { id: "plain", label: "Plain", description: "Describes only.", entry: { daemon: "./daemon.ts" }, defaultEnabled: true, grants: [] } }, load: async () => ({ describe: () => ({}) }) };
+  const host = new PluginHost({
+    stateDir, version: "0.23.0", bundled: [bundled], records: store.plugins,
+    log: { info: () => {}, warn: () => {}, error: () => {} }, redact: (text) => text,
+    reservedIds: () => [], coreNames: () => ({ kinds: [], platforms: [], credentialSources: [] }), houses: () => [], ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)), loader: async () => ({}),
+  });
+  host.discover();
+  await host.prepare({});
+  await host.activateAll();
+  expect(host.list().find((each) => each.id === "plain")!.state).toBe("active");
+  const run = host.liveRun("plain");
+  expect(run).toBeDefined();
+  expect(await host.strayError("plain", "now", run)).toBe("failed");
+});

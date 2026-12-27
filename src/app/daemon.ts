@@ -1641,6 +1641,18 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       },
     },
   });
+  /**
+   * The stop's wait for what holds the only live tokens, then its VM drain, until `deadline` (the lease deadline), for a
+   * stop and a failed start alike: the built-in renewals under way (each keeper says when one starts and ends) and any
+   * source's own jobs, and plugins' open leases (p6-design.md §4.7 H1c), each until it ends; a lease still open then is
+   * ended, said with the stop's line; then every sign-in VM left is closed and the boots and removals under way waited
+   * for, so none is cut by the runtime's last cancel. Resolves to whether the VMs were all done in time.
+   */
+  const renewalsThenDrain = async (deadline: number): Promise<boolean> => {
+    await Promise.race([Promise.all([sourceValues.settled(), plugins.leasesSettled(), ...sources.map(({ live }) => live.idle?.())]), Bun.sleep(Math.max(0, deadline - Date.now()))]);
+    plugins.endOpenLeases();
+    return utilityVms.drain();
+  };
   /** The stop's lease deadline and drain cut for a signal at `at` (core/stop-bounds.ts): one ladder, from the signal. */
   const stopBounds = (at: number) => {
     const leases = at + (deps.stopLeaseWaitMs ?? STOP_LEASE_WAIT_MS);
@@ -3685,15 +3697,18 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     await reload();
     plugins.startFinished();
   } catch (error) {
+    // First of all, before any cleanup or await: a failed start begins the stop as the signal does (every gate: no
+    // renewal or lease starts, no plugin reload); one cut by the signal keeps the signal's budget.
+    stopControl.begin(Date.now());
+    const failedBounds = stopBounds(stopControl.signalledAt ?? Date.now());
     // Its approvals' timers first: an expiry scheduled by what the start had adopted never fires into a closed store.
     approvalService.stop();
     await chatWatches.stopAll();
     onboarding.stopAll();
     sourceSignins.stopAll();
-    // A failed start begins the stop as the signal does (the same gates); one cut by the signal keeps its budget.
-    stopControl.begin(Date.now());
-    const failedBounds = stopBounds(stopControl.signalledAt ?? Date.now());
     await utilityVms.stop(failedBounds.leases);
+    // What was under way saves first, as at a stop (the same bounded wait, the controller's deadline), then the VMs drain.
+    if (!(await renewalsThenDrain(failedBounds.leases).catch(() => false))) events.warn("stopping: a sign-in VM was still starting or being removed at the stop's deadline; the next start removes it");
     await plugins.stopAll().catch(() => {});
     await monitoring?.stop();
     await networkRequests.stop();
@@ -3863,15 +3878,9 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       sweepStop.abort(); // a removal of a set-aside home under way stops here; the next start resumes it
       const closed = control.stop();
       pets.stopWaiting();
-      // A renewal under way saves the only live tokens: waited for before anything stops, any keeper's (each says when a
-      // renewal starts and ends) and any source's own jobs, until the deadline. (Deadlines from the signal: P6.3b.)
-      // Plugins' open leases likewise (p6-design.md §4.7 H1c): each until its owner ends it, until the same deadline.
-      await Promise.race([Promise.all([sourceValues.settled(), plugins.leasesSettled(), ...sources.map(({ live }) => live.idle?.())]), Bun.sleep(Math.max(0, vmDeadline - Date.now()))]);
-      // Then every sign-in VM left (a plugin's renewal VM with no exchange under way) is closed, and the boots that may
-      // have a VM and the removals under way are waited for, until the same deadline: none is cut by the runtime's cancel.
-      // A plugin's lease still open at the deadline is ended now, said with the stop's line, before its VM goes below.
-      plugins.endOpenLeases();
-      let vmsDone = await utilityVms.drain();
+      // A renewal under way saves the only live tokens: waited for before anything stops, then the VMs drained, until the
+      // deadline (`renewalsThenDrain`, shared with a failed start).
+      let vmsDone = await renewalsThenDrain(vmDeadline);
       // The rest of the stop is measured from here (the bound ladder's margin, core/stop-bounds.ts).
       const afterWait = Date.now();
       await queue; // an in-flight reload finishes (and answers) before the gateway goes away

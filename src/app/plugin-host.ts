@@ -222,7 +222,7 @@ export class Generation {
  * only in flight. Its exec runs on its `signal` (never a stop's cancel); `vms`: the sign-in VMs it was used on (kept
  * past step 4). Ended once (`end`): by its owner, its VM's close, the disable's cap, the stop, or its generation's finish.
  */
-export interface OpenLease { readonly label: string; readonly signal: AbortSignal; readonly vms: Set<object>; readonly ended: boolean; end(): void; /** The call it was taken in: its code alone uses it after step 1. */ readonly record?: CallRecord }
+export interface OpenLease { readonly label: string; readonly signal: AbortSignal; readonly vms: Set<UtilityVm>; readonly ended: boolean; end(): void; /** The call it was taken in: its code alone uses it after step 1. */ readonly record?: CallRecord }
 
 /** Why a plugin's run ended: turned off (or removed) by the owner, failed, or Household stopping. */
 export type RunEnd = "off" | "failed" | "stop";
@@ -2793,7 +2793,7 @@ export class PluginHost {
         const record = this.calls.getStore();
         let ended = false;
         const open: OpenLease = {
-          label: shown, signal: controller.signal, vms: new Set<object>(), ...(record && record.plugin === entry.id && record.generation === gen.id ? { record } : {}),
+          label: shown, signal: controller.signal, vms: new Set<UtilityVm>(), ...(record && record.plugin === entry.id && record.generation === gen.id ? { record } : {}),
           get ended() { return ended; },
           end: () => {
             if (ended) return;
@@ -2834,9 +2834,13 @@ export class PluginHost {
     return false;
   }
 
-  /** Ends `lease` (its exec aborted), then says why: the end first, so a log that throws never keeps it open. */
+  /**
+   * Ends `lease` (its exec aborted) past its bound, and retires the VMs it was used on (closed: no read-back runs on one
+   * after it), then says why: the end first, so a log that throws never keeps it open.
+   */
   private endLease(entry: Pick<Entry, "label">, lease: OpenLease, before: "the plugin was turned off" | "Household stopped"): void {
     lease.end();
+    for (const vm of lease.vms) { try { void vm.close().catch(() => {}); } catch { /* closed at its run's finish */ } }
     this.say("warn", `plugin ${entry.label}: a renewal (${lease.label}) did not finish before ${before}; if its bots get no answers, sign in again`);
   }
 
@@ -2992,6 +2996,8 @@ export class PluginHost {
             // A command on a VM under an open lease runs under it (a read-back: its guard and signal kept, on or off), and
             // only for that renewal's own code; after step 1 nothing else runs on its VMs.
             const bound = [...gen.leases].find((each) => each.vms.has(vm));
+            // One VM, one lease: a VM another lease is bound to takes no command under this one (nor this one binds to it).
+            if (given && bound && bound !== given) throw new HouseholdError(`plugin ${entry.label}: this sign-in VM is under another renewal's lease`);
             if (!given && bound && bound.record !== caller) throw new HouseholdError(`plugin ${entry.label}: this sign-in VM is under another call's renewal`);
             const open = given ?? bound;
             if (gen.alive) live();
@@ -5002,6 +5008,8 @@ export class PluginHost {
     const endedAt = this.now();
     const until = endedAt + this.timeout("inFlight");
     if (activation) { activation.gen.drainUntil = until; activation.gen.exempt = how === "off"; }
+    // Its leases' cap counts from here (step 1): admission and dispatch see it during the drain, before the lease wait.
+    if (activation) activation.gen.leaseCapAt = endedAt + this.timeout("leaseCap");
     activation?.gen.endDraining(endedAt);
     own.describeGen?.endDraining(endedAt);
     // Off from here, as everything of Household reads it: `disabling` parses and places as off (its kinds, harnesses,
@@ -5052,8 +5060,7 @@ export class PluginHost {
         // Step 4: its sign-in VMs with no open lease close (their release never waits on the reload queue).
         try { activation.stepFour?.(); } catch { /* a VM that will not close goes at its finish */ }
         // Its open leases, each until its owner ends it, at most the cap (from step 1) or the stop's lease deadline.
-        activation.gen.leaseCapAt = endedAt + this.timeout("leaseCap");
-        await this.leaseWait(own, activation, activation.gen.leaseCapAt);
+        await this.leaseWait(own, activation, activation.gen.leaseCapAt ?? endedAt + this.timeout("leaseCap"));
       }
       // Step 5: what its grants gave is taken back. Its skills leave the folder bots' VMs mount (a VM sees that at its
       // next start).
@@ -5109,7 +5116,7 @@ export class PluginHost {
     let reason = `${came}; turn it on again to try it once more`;
     // Only the live run an error came from is judged (`run`: its generation when the error came, before it was queued):
     // a run turning off, over, failed already or replaced since is untouchable (p6-design.md §4.7). Any kind.
-    const live = entry.activation?.gen.alive && !entry.finishing && (entry.state === "active" || entry.state === "degraded") ? entry.activation.gen.id : undefined;
+    const live = this.liveRun(id);
     if (live === undefined || (run !== undefined && run !== live)) { this.say("warn", `plugin ${entry.label}: ${came}, from a run of it that is not on; it stays as it is`); return undefined; }
     if (entry.manifest?.grants.includes("harness")) {
       const now = this.now();
@@ -5277,7 +5284,8 @@ export class PluginHost {
   /** The generation of plugin `id`'s live run (on, not turning off), or none: what a stray error is pinned to as it comes. */
   liveRun(id: string): number | undefined {
     const entry = this.entries.get(id);
-    return entry?.activation?.gen.alive && !entry.finishing && (entry.state === "active" || entry.state === "degraded") ? entry.activation.gen.id : undefined;
+    // Its describe generation: every run has one (one that exports only `describe` too), made anew each time it is on.
+    return entry?.describeGen?.alive && !entry.finishing && (entry.state === "active" || entry.state === "degraded") ? entry.describeGen.id : undefined;
   }
 
   /**
