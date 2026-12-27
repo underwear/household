@@ -302,8 +302,12 @@ test("an inbox saved on a bot stops a list of it at the write, with no reload", 
 });
 
 test("a list ends at once, but the bot goes only once its reads have been let go by their transport, or at the cap (tg-release review, round 3)", async () => {
+  // Load-proof: what must not wait is checked by order (the close is over while the bot is still held), what must wait
+  // by lower bounds (a timer never fires early), and the upper bounds are generous yet short of what they tell apart.
   for (const settles of [true, false]) {
-    const { made, reservations } = watches(undefined, [], 400);
+    // Settling: a cap far away (it must not be what lets go); never settling: a cap of 2 s.
+    const cap = settles ? 60_000 : 2_000;
+    const { made, reservations } = watches(undefined, [], cap);
     let letGo!: () => void;
     const transport = new Promise<void>((resolve) => { letGo = resolve; });
     const watcher: WatchChats = async (_token, { signal, settled }) => {
@@ -314,12 +318,15 @@ test("a list ends at once, but the bot goes only once its reads have been let go
     const id = await made.start("work", of(watcher));
     const started = Date.now();
     await made.stop("work", id);
-    expect(Date.now() - started).toBeLessThan(100); // the form's close waits on none of it
-    if (settles) setTimeout(() => letGo(), 150);
-    const release = await reservations.hold(BOT, { kind: "channel", words: () => "workspace work's channel DM" }, AbortSignal.timeout(3_000));
-    const granted = Date.now() - started;
-    // Let go: right after its transport; never let go: at the cap, not before.
-    expect([settles, settles ? granted >= 140 && granted < 380 : granted >= 380 && granted < 1_500]).toEqual([settles, true]);
+    // The form's close is over, and the bot still held: it waited on none of it.
+    expect([settles, reservations.holderOf(BOT)?.kind]).toEqual([settles, "watch"]);
+    let letGoAt = Number.POSITIVE_INFINITY;
+    if (settles) setTimeout(() => { letGoAt = Date.now(); letGo(); }, 150);
+    const release = await reservations.hold(BOT, { kind: "channel", words: () => "workspace work's channel DM" }, AbortSignal.timeout(30_000));
+    const now = Date.now();
+    const granted = now - started;
+    // Let go: once its transport did, long before the cap; never let go: at the cap, not before.
+    expect([settles, settles ? now >= letGoAt && granted < cap / 2 : granted >= cap - 50 && granted < cap * 10]).toEqual([settles, true]);
     release!();
   }
-});
+}, 60_000);
