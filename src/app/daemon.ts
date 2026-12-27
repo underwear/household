@@ -956,12 +956,16 @@ export async function startDaemon(deps: DaemonDeps) {
    * new config's eligibility and withdrawn what it no longer has for its bots (paused, unsubscribed, quiet, removed, the
    * switch off): only then is anything held let go, and no event is typed by the config before. A reload that fails
    * before that keeps it held; the next one's early pass lets it go. At the start (no reload yet, no mailbox) it goes at once.
+   * Checks wait with it (P5.6 re-check H1): the plugin's timer and the owner's Check now are refused by core's admission
+   * (`HouseInboxes.gateChecks`) until that same early pass, so nothing is posted to a channel, delivered or advanced by the
+   * config before; a reload that fails before it keeps them refused.
    */
   const inboxRelease = { inReload: false, deferred: false };
-  /** A release a reload deferred: let go now, if the plugin that owns the origin still runs. */
+  /** A release a reload deferred: let go now, if the plugin that owns the origin still runs; its checks admitted again. */
   const releaseDeferredInbox = () => {
     if (!inboxRelease.deferred) return;
     inboxRelease.deferred = false;
+    houseInboxes.gateChecks(undefined);
     if (!plugins.originActive("inbox")) return;
     delivery.releaseOrigin("inbox");
     queueMicrotask(() => houseInboxes.consumerChanged());
@@ -1499,7 +1503,7 @@ export async function startDaemon(deps: DaemonDeps) {
     // A plugin that owns a message origin turned off or failed: its messages are held in the mailboxes, kept (p5-design.md §3.4).
     holds: {
       hold: (origin) => {
-        if (origin === "inbox") inboxRelease.deferred = false;
+        if (origin === "inbox") { inboxRelease.deferred = false; houseInboxes.gateChecks(undefined); }
         delivery.holdOrigin(origin);
         // The inboxes' consumer off or failed: the locks it read bots under go, once its state is set (P5.6).
         if (origin === "inbox") queueMicrotask(() => houseInboxes.consumerChanged());
@@ -1509,7 +1513,11 @@ export async function startDaemon(deps: DaemonDeps) {
         if (origin === "inbox" && inboxesProblem !== undefined) return;
         // Turned on by a reload: what waited is let go only once that reload's config judges it (its early pass), never
         // by the config before it (P5.6 review H1).
-        if (origin === "inbox" && inboxRelease.inReload) { inboxRelease.deferred = true; return; }
+        if (origin === "inbox" && inboxRelease.inReload) {
+          inboxRelease.deferred = true;
+          houseInboxes.gateChecks("Inboxes just came on: this inbox is checked once the settings being applied are in force; try again shortly");
+          return;
+        }
         delivery.releaseOrigin(origin);
         if (origin === "inbox") queueMicrotask(() => houseInboxes.consumerChanged());
       },

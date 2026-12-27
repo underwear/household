@@ -498,6 +498,16 @@ export class HouseInboxes {
    * None: no consumer known (a unit test of the owner's side alone): every inbox counts as one to read.
    */
   private readonly consumerState?: InboxOptions["consumer"];
+  /**
+   * Why no check is admitted now though the consumer runs, or undefined (P5.6 re-check H1): it came on in a reload that has
+   * not yet applied its config to inboxes (eligibility, the inboxes, the withdrawals: its early pass), so nothing is
+   * checked, posted or advanced by the config before; a reload that fails before that keeps it closed.
+   */
+  private gated: string | undefined;
+  /** Close (words) or open (undefined) the admission of checks while a reload turning the consumer on applies its config. */
+  gateChecks(words: string | undefined): void {
+    this.gated = words;
+  }
   /** Whether the consumer is on (none known: on). Off or failed, no lock is held for an inbox and nothing is checked. */
   private consumerOn(): boolean {
     const consumer = this.consumerState?.();
@@ -556,6 +566,8 @@ export class HouseInboxes {
     if (this.stopped) throw new HouseholdError("Household is stopping"); // nothing is admitted once it is
     const problem = this.unavailable();
     if (problem !== undefined) throw new HouseholdError(problem);
+    // Its consumer just turned on, by a reload not yet applied to inboxes: the settings before it check nothing (H1).
+    if (this.gated !== undefined) throw new HouseholdError(this.gated);
     const paused = this.pausedReason(house);
     if (paused !== undefined) throw new HouseholdError(`This workspace ${pausedWords(paused)}`);
     const inbox = this.config(house, name);

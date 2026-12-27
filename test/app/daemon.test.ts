@@ -2432,6 +2432,82 @@ test("an inbox event already being typed when an edit pauses its inbox finishes;
   }
 }, 60_000);
 
+/**
+ * A due inbox (announce, its news the latest entry) in a workspace whose Inboxes plugin is off, then one edit that turns
+ * the plugin on and changes the inbox, its reload held up before its early pass (the config read again after the plugins
+ * came on takes `delayMs`): what the plugin's timer, and the owner's Check now, may do meanwhile (P5.6 re-check H1).
+ */
+async function inboxTurnedOnWith(start: { quiet: string[] }, change: (inbox: Record<string, any>) => void, delayMs: number, fail = false) {
+  const { paths, config, runtime, deps, channels } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude", cpus: 2 });
+  await connect(config, "work");
+  await config.setHouseFeatures("work", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  await config.putInbox("work", { name: "feed", title: "Feed", enabled: true, intervalSeconds: 60, channel: "1", pets: ["sibling"], quiet: start.quiet, delivery: "announce", initial: "latest", source: { kind: "rss", url: "https://example.com/feed/rss", headers: {} } }, true);
+  const YAML = await import("yaml");
+  const edit = async (each: (yaml: Record<string, any>) => void) => { const yaml = YAML.parse(await Bun.file(paths.configFile).text()); each(yaml); await Bun.write(paths.configFile, YAML.stringify(yaml)); };
+  await edit((yaml) => { yaml.plugins = { ...yaml.plugins, inbox: { enabled: false } }; });
+  let polls = 0;
+  const daemon = await startDaemon({ ...deps, inboxPoller: async () => { polls++; return { items: [{ id: "f1", title: "Fresh news", text: "something happened" }], cursor: "1" }; } });
+  const posted = () => JSON.stringify(channels.get("work")?.calls ?? []).includes("Fresh news");
+  const typed = () => runtime.execs.some((exec) => exec.includes("load-buffer") && exec.includes("Fresh news"));
+  await waitFor(() => runtime.execs.some((exec) => exec.includes("sibling")), 10_000);
+  await Bun.sleep(1200);
+  expect([polls, posted()]).toEqual([0, false]);
+  // The reload held up before its early pass: the plugin is on, its timer ticks, the owner presses Check now.
+  const load = config.loadWithDigest.bind(config);
+  let reads = 0;
+  const slow = spyOn(config, "loadWithDigest").mockImplementation(async () => {
+    if (++reads === 2) { await Bun.sleep(delayMs); if (fail) throw new HouseholdError("the config could not be read"); }
+    return load();
+  });
+  await edit((yaml) => { yaml.plugins.inbox.enabled = true; change(yaml.houses.work.inboxes[0]); });
+  const reloading = callControl<ReloadReport>(paths.socket, "/reload");
+  await Bun.sleep(delayMs / 2);
+  const manual = (await callControl<ApiAnswer>(paths.socket, "/api", { method: "POST", path: "/api/houses/work/inboxes/feed/poll" }))!;
+  const during = { polls, posted: posted(), manual: manual.status };
+  const reloaded = (await reloading.catch((error: Error) => ({ warnings: [error.message] })))!;
+  slow.mockRestore();
+  return { daemon, during, reloaded, polls: () => polls, posted, typed, socket: paths.socket };
+}
+
+test("Inboxes turned on in the edit that pauses its inbox, the reload slow before its early pass: nothing is checked or posted by the settings before (P5.6 re-check H1)", async () => {
+  const s = await inboxTurnedOnWith({ quiet: [] }, (inbox) => { inbox.enabled = false; }, 2500);
+  try {
+    expect(s.reloaded.warnings).toEqual([]);
+    expect(s.during.polls).toBe(0);
+    expect(s.during.posted).toBe(false);
+    expect(s.during.manual).not.toBe(200);
+    await Bun.sleep(2500);
+    expect([s.polls(), s.posted(), s.typed()]).toEqual([0, false, false]);
+  } finally { await s.daemon.stop(); }
+}, 60_000);
+
+test("Inboxes turned on by a reload that fails before its early pass: checks stay refused until a reload applies the config (P5.6 re-check H1)", async () => {
+  const s = await inboxTurnedOnWith({ quiet: ["sibling"] }, (inbox) => { inbox.quiet = []; }, 1000, true);
+  try {
+    expect(s.reloaded.warnings).not.toEqual([]);
+    await Bun.sleep(2500);
+    expect([s.during.polls, s.polls(), s.posted()]).toEqual([0, 0, false]);
+    expect((await callControl<ApiAnswer>(s.socket, "/api", { method: "POST", path: "/api/houses/work/inboxes/feed/poll" }))!.status).not.toBe(200);
+    // The next reload applies it: checked by the settings now, the bot woken.
+    expect((await callControl<ReloadReport>(s.socket, "/reload"))!.warnings).toEqual([]);
+    await waitFor(() => s.typed(), 15_000);
+  } finally { await s.daemon.stop(); }
+}, 60_000);
+
+test("Inboxes turned on in the edit that takes a bot off quiet, the reload slow before its early pass: the bot is woken by its news (P5.6 re-check H1)", async () => {
+  const s = await inboxTurnedOnWith({ quiet: ["sibling"] }, (inbox) => { inbox.quiet = []; }, 2500);
+  try {
+    expect(s.reloaded.warnings).toEqual([]);
+    expect([s.during.polls, s.during.posted]).toEqual([0, false]);
+    // Applied: checked by the settings now, its news posted and the bot woken by it.
+    await waitFor(() => s.typed(), 15_000);
+    expect(s.posted()).toBe(true);
+  } finally { await s.daemon.stop(); }
+}, 60_000);
+
 test("an inbox resumed, and a bot taken off quiet, in a reload: what their inboxes deliver before that reload places the bots reaches the bot, judged by the config being applied (round 12)", async () => {
   const { paths, config, runtime, deps } = setup();
   runtime.output = () => READY;
