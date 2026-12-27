@@ -963,7 +963,7 @@ export class PetPlane {
    * a stop's cancel spares its commands (`ContainerRuntime.exec`), each bounded by its own timeout. `still`: asked once
    * the image is ready, right before the VM boots (an image's download can take long): false, and nothing boots.
    */
-  async runUtility(image: UtilityImage, identity: { house: string; pet: string }, env: Readonly<Record<string, string>>, { utility, progress, lasting = false, still }: { utility: string; progress?: (phase: "image" | "booting") => void; lasting?: boolean; still?: () => boolean }): Promise<{ exec: (command: string[], stdin?: string, timeoutMs?: number) => Promise<{ ok: boolean; output: string }>; close(): Promise<void> }> {
+  async runUtility(image: UtilityImage, identity: { house: string; pet: string }, env: Readonly<Record<string, string>>, { utility, progress, lasting = false, still }: { utility: string; progress?: (phase: "image" | "booting") => void; lasting?: boolean; still?: () => boolean }): Promise<{ exec: (command: string[], stdin?: string, timeoutMs?: number, guard?: { still?: () => boolean; signal?: AbortSignal }) => Promise<{ ok: boolean; output: string }>; close(): Promise<void> }> {
     const prepared = await this.image(image, () => progress?.("image"));
     if (still && !still()) throw new Error(`household-utility-${identity.pet}: no longer wanted once its image was ready`);
     progress?.("booting");
@@ -978,7 +978,8 @@ export class PetPlane {
     });
     let closed = false;
     return {
-      exec: (command, stdin, timeoutMs) => this.runtime.exec(name, command, stdin, timeoutMs, undefined, lasting ? { lasting } : undefined),
+      // A leased command (`guard`) is refused if its lease ended before it is spawned, and runs on its lease's signal.
+      exec: (command, stdin, timeoutMs, guard) => this.runtime.exec(name, command, stdin, timeoutMs, guard?.still, lasting || guard?.signal ? { ...(lasting ? { lasting } : {}), ...(guard?.signal ? { signal: guard.signal } : {}) } : undefined),
       close: async () => { if (!closed) { closed = true; await this.removeUtilityVm(name); } },
     };
   }

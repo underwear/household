@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { installedServices, systemdSeconds } from "../../src/infra/service-units";
 import { serviceStopFindings } from "../../src/app/doctor";
-import { SERVICE_STOP_TIMEOUT_S, STOP_RENEWAL_WAIT_MS } from "../../src/core/stop-bounds";
+import { SERVICE_STOP_TIMEOUT_S, STOP_BOUND_MS, STOP_LEASE_WAIT_MS } from "../../src/core/stop-bounds";
 import { tempDir } from "../helpers";
 
 const OPERATING = readFileSync(join(import.meta.dir, "..", "..", "docs", "operating.md"), "utf8");
@@ -14,7 +14,9 @@ const userUnits = (home: string) => { const dir = join(home, ".config", "systemd
 
 test("the stop bound a service must give covers the stop's wait for renewals, with a margin", () => {
   expect(SERVICE_STOP_TIMEOUT_S).toBe(150);
-  expect(SERVICE_STOP_TIMEOUT_S * 1000).toBeGreaterThan(STOP_RENEWAL_WAIT_MS);
+  // The ladder: lease wait < hard bound < the service manager's kill.
+  expect(STOP_LEASE_WAIT_MS).toBeLessThan(STOP_BOUND_MS);
+  expect(SERVICE_STOP_TIMEOUT_S * 1000).toBeGreaterThan(STOP_BOUND_MS);
 });
 
 test("the documented launchd agent and systemd unit give a stop enough time, and send it to Household alone: no warning", async () => {
@@ -45,10 +47,10 @@ test("a service from before (no stop timeout, systemd's signal to everything): a
   expect(linux$.map(({ file, timeoutS, set, signalsAll, stateDir }) => [file.split("/").pop(), timeoutS, set, signalsAll, stateDir])).toEqual([["household.service", 90, false, true, join(linux, "state")], ["short.service", 120, true, false, undefined]]);
   const texts = serviceStopFindings([...mac$, ...linux$]).map(({ ok, warning, text }) => ({ ok, warning, text: text.replace(/^service \/\S+\//, "service …/") }));
   expect(texts).toEqual([
-    { ok: true, warning: true, text: "service …/direct.plist: gives Household 60 s to stop, and a stop waits up to 2 minutes for a sign-in renewal to save its new tokens: add <key>ExitTimeOut</key><integer>150</integer>, then stop and start the service" },
-    { ok: true, warning: true, text: "service …/household.plist: gives Household launchd's own short default to stop, and a stop waits up to 2 minutes for a sign-in renewal to save its new tokens: add <key>ExitTimeOut</key><integer>150</integer>, then stop and start the service" },
-    { ok: true, warning: true, text: "service …/household.service: gives Household 90 s (systemd's default) to stop, and a stop waits up to 2 minutes for a sign-in renewal to save its new tokens; its stop signal reaches the commands Household waits for: add TimeoutStopSec=150 and KillMode=mixed under [Service], then systemctl --user daemon-reload" },
-    { ok: true, warning: true, text: "service …/short.service: gives Household 120 s to stop, and a stop waits up to 2 minutes for a sign-in renewal to save its new tokens: add TimeoutStopSec=150 under [Service], then systemctl --user daemon-reload" },
+    { ok: true, warning: true, text: "service …/direct.plist: gives Household 60 s to stop, and a stop may take up to 120 s after its signal (up to 100 s of it waiting for a sign-in renewal to save its new tokens): add <key>ExitTimeOut</key><integer>150</integer>, then stop and start the service" },
+    { ok: true, warning: true, text: "service …/household.plist: gives Household launchd's own short default to stop, and a stop may take up to 120 s after its signal (up to 100 s of it waiting for a sign-in renewal to save its new tokens): add <key>ExitTimeOut</key><integer>150</integer>, then stop and start the service" },
+    { ok: true, warning: true, text: "service …/household.service: gives Household 90 s (systemd's default) to stop, and a stop may take up to 120 s after its signal (up to 100 s of it waiting for a sign-in renewal to save its new tokens); its stop signal reaches the commands Household waits for: add TimeoutStopSec=150 and KillMode=mixed under [Service], then systemctl --user daemon-reload" },
+    { ok: true, warning: true, text: "service …/short.service: gives Household 120 s to stop, and a stop may take up to 120 s after its signal (up to 100 s of it waiting for a sign-in renewal to save its new tokens): add TimeoutStopSec=150 under [Service], then systemctl --user daemon-reload" },
   ]);
   // Nowhere to look on another system, or in a home with no services.
   expect([await installedServices(mac, "win32"), await installedServices(tempDir(), "darwin"), await installedServices(tempDir(), "linux")]).toEqual([[], [], []]);

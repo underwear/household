@@ -66,17 +66,20 @@ export interface UtilityAsk {
   closed?: () => void;
 }
 
+/** What a leased command runs under (p6-design.md §4.7): refused unless `still` right before it starts; run on `signal`. */
+export interface ExecGuard { still?: () => boolean; signal?: AbortSignal }
+
 /** A utility VM handed out: commands in it, and its end. */
 export interface UtilityVm {
   /** Runs `command`; once the VM is closed (its lifetime over, say) it resolves `ok: false`, whatever was running. */
-  exec(command: string[], stdin?: string, timeoutMs?: number): Promise<{ ok: boolean; output: string }>;
+  exec(command: string[], stdin?: string, timeoutMs?: number, guard?: ExecGuard): Promise<{ ok: boolean; output: string }>;
   /** Drops its subject (its reload scheduled, never waited for) and removes the VM; its place goes once it is gone. */
   close(): Promise<void>;
 }
 
 /** A VM as the runtime booted it (`PetPlane.runUtility`): commands in it (its removal is `UtilityVmsDeps.remove`'s). */
 export interface BootedUtility {
-  exec(command: string[], stdin?: string, timeoutMs?: number): Promise<{ ok: boolean; output: string }>;
+  exec(command: string[], stdin?: string, timeoutMs?: number, guard?: ExecGuard): Promise<{ ok: boolean; output: string }>;
 }
 
 export interface UtilityVmsDeps {
@@ -284,9 +287,10 @@ export class UtilityVms {
     }, UTILITY_LIFETIME_MS[ask.purpose]);
     this.running.add(own);
     return Object.freeze({
-      exec: async (command: string[], stdin?: string, timeoutMs?: number) => {
+      exec: async (command: string[], stdin?: string, timeoutMs?: number, guard?: ExecGuard) => {
         if (closing) return { ok: false, output: "" };
-        return Promise.race([booted.exec(command, stdin, timeoutMs), closed]);
+        if (guard?.still && !guard.still()) return { ok: false, output: "" };
+        return Promise.race([booted.exec(command, stdin, timeoutMs, guard), closed]);
       },
       close,
     });

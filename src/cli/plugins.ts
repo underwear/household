@@ -44,7 +44,7 @@ const pluginPath = (id: string) => `/api/plugins/${enc(id)}`;
 /** A plugin as `house plugin ls` shows it: one line, then what it may do. */
 export function pluginLines(view: PluginView): string[] {
   const where = view.source === "bundled" ? "built in" : view.override ? "local, replaces the built-in one" : "local";
-  const state = view.state === "active" ? "on" : view.state === "disabled" ? (view.enabled ? "off (turning on)" : "off") : `${view.state}: ${view.reason ?? "see the log"}`;
+  const state = view.state === "active" ? "on" : view.state === "disabled" ? (view.enabled ? "off (turning on)" : "off") : view.state === "disabling" ? (view.reason ?? "turning off") : `${view.state}: ${view.reason ?? "see the log"}`;
   return [
     `${view.id}  ${inline(view.label)} ${view.version} (${where})  ${state}${view.breaker ? ` — \`house plugin enable ${view.id}\` tries it again` : ""}`,
     ...(view.grants.length ? [`  may: ${view.grants.map((grant) => grant.words).join("; ")}`] : []),
@@ -242,7 +242,7 @@ export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlu
   }
   if (verb === "enable" && id && rest.length === 0) {
     const answer = await api<PluginToggleView>(paths, "POST", `${pluginPath(id)}/${verb}`);
-    const now = answer.plugin.state === "active" ? "on" : answer.plugin.state === "disabled" ? "off" : `${answer.plugin.state}: ${answer.plugin.reason ?? "see the log"}`;
+    const now = answer.plugin.state === "active" ? "on" : answer.plugin.state === "disabled" ? "off" : answer.plugin.state === "disabling" ? (answer.plugin.reason ?? "turning off") : `${answer.plugin.state}: ${answer.plugin.reason ?? "see the log"}`;
     say(`plugin ${inline(answer.plugin.label)}: ${answer.done}; now ${now}${answer.applying ? " (still applying: house status shows when it is done)" : ""}`);
     return true;
   }

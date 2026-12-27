@@ -113,12 +113,15 @@ export class FakeRuntime implements ContainerRuntime {
   execs: string[] = [];
   /** The execs a stop's cancel spares (`lasting`), as in `execs`. */
   lastingExecs: string[] = [];
+  /** The execs that ran on a lease's own signal (`exec`'s `signal`). */
+  leasedExecs: string[] = [];
 
-  async exec(container: string, command: string[], stdin?: string, _timeoutMs?: number, still?: () => boolean, options?: { lasting?: boolean }): Promise<{ ok: boolean; output: string; fenced?: true }> {
+  async exec(container: string, command: string[], stdin?: string, _timeoutMs?: number, still?: () => boolean, options?: { lasting?: boolean; signal?: AbortSignal }): Promise<{ ok: boolean; output: string; fenced?: true }> {
     // Its guard asked right before it would run, as the runtime does: refused, nothing runs.
     if (still && !still()) return { ok: false, output: "", fenced: true };
     this.execs.push(`${container}: ${command.join(" ")}${stdin === undefined ? "" : ` < ${stdin}`}`);
     if (options?.lasting) this.lastingExecs.push(this.execs.at(-1)!);
+    if (options?.signal) this.leasedExecs.push(this.execs.at(-1)!);
     return { ok: this.containers.has(container), output: command[0] === "tmux" && command[1] === "display-message" ? "0" : this.output(container) };
   }
 

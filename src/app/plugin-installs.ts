@@ -66,6 +66,8 @@ export class PluginInstalls {
     if (skills) throw new HouseholdError(`refused: ${skills}`);
     if (host.isBundled(manifest.id) && !override) throw new HouseholdError(`plugin ${manifest.id} is built into Household: add it with --override to replace it`);
     if (!host.isBundled(manifest.id) && override) throw new HouseholdError(`--override replaces a plugin built into Household, and ${manifest.id} is none`);
+    const finishing = host.stillTurningOff?.(manifest.id);
+    if (finishing) throw new HouseholdError(finishing);
     if (host.isOn(manifest.id)) throw new HouseholdError(`plugin ${host.label(manifest.id)} is on: turn it off, then add it again`);
     const clash = host.nameClash(manifest, host.installed());
     if (clash) throw new HouseholdError(`refused: ${clash}`);
@@ -149,6 +151,9 @@ export class PluginInstalls {
   remove(id: string): void {
     const record = this.deps.records.get(id);
     if (!record) throw new HouseholdError(`no local plugin ${id}: \`house plugin ls\` lists them`);
+    // Still turning off: one id never runs two generations at once, and its finish keeps its entry (p6-design.md §4.7).
+    const finishing = this.deps.host.stillTurningOff?.(id);
+    if (finishing) throw new HouseholdError(finishing);
     // On in household.yaml (running, or failed and tried again at each start): turned off first, so nothing asks for
     // code that is gone. Said as it is: a failed one is not "on".
     if (this.deps.host.isOn(id) || this.deps.host.isWanted(id)) {

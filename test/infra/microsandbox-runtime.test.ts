@@ -345,6 +345,38 @@ test("a lasting exec (a renewal's) outlives a stop's cancel, bounded by its own 
   expect(lasting.signal.aborted).toBe(true);
 });
 
+test("a leased exec (p6-design.md §4.7) runs on its lease's own signal: a stop's cancel spares it, its lease's end stops it, and cancel(true) at the end does too; a lease ended before it starts runs nothing", async () => {
+  const env = setup();
+  const held: { command: string[]; signal: AbortSignal }[] = [];
+  const runtime = new MicrosandboxRuntime({ storage: fixedStorage(), msb: "msb", builder: env.builder, homesDir: env.homesDir, proxyPort: 3128, relayPort: 8080, run: async (command, options) => {
+    if (command[1] === "--version") return { ok: true, stdout: "msb 0.7.13", stderr: "" };
+    held.push({ command, signal: options.signal! });
+    await new Promise<void>((done) => options.signal!.addEventListener("abort", () => done(), { once: true }));
+    return { ok: false, stdout: "", stderr: "" };
+  } });
+  // Its lease ends: it stops; a stop's cancel before that did not.
+  const first = new AbortController();
+  const leased = runtime.exec("household-utility-u-1", ["sh", "-c", "renew"], "token\n", 60_000, () => true, { lasting: true, signal: first.signal });
+  await waitFor(() => held.length === 1);
+  runtime.cancel();
+  await Bun.sleep(20);
+  expect(held[0]!.signal.aborted).toBe(false);
+  first.abort();
+  expect(await leased).toEqual({ ok: false, output: "" });
+  // The process's last cancel(true) ends one still running.
+  const second = new AbortController();
+  const late = runtime.exec("household-utility-u-1", ["sh", "-c", "renew"], "token\n", 60_000, () => true, { signal: second.signal });
+  await waitFor(() => held.length === 2);
+  runtime.cancel();
+  await Bun.sleep(20);
+  expect(held[1]!.signal.aborted).toBe(false);
+  runtime.cancel(true);
+  expect(await late).toEqual({ ok: false, output: "" });
+  // Ended before it is spawned (its guard asked right before): nothing runs.
+  expect(await runtime.exec("household-utility-u-1", ["sh", "-c", "renew"], "token\n", 60_000, () => false, { signal: new AbortController().signal })).toMatchObject({ ok: false, fenced: true });
+  expect(held.length).toBe(2);
+});
+
 test("adoption reports idle/dead-job VMs as exited and managed main jobs survive new runtime instances", async () => {
   const env = setup(); env.states.set("pet", "Running");
   expect(await env.runtime.isRunning("pet")).toBe(true);

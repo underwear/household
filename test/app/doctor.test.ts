@@ -76,7 +76,7 @@ test("a service of this Household that would kill a stop short is a warning afte
   const openssl = found.findIndex((finding) => finding.text.startsWith("openssl:"));
   expect(found.slice(openssl, openssl + 2)).toEqual([
     { ok: true, text: "openssl: OpenSSL 4.0.3 29 Sep 2026" },
-    { ok: true, warning: true, text: `service ${join(agents, "household.plist")}: gives Household launchd's own short default to stop, and a stop waits up to 2 minutes for a sign-in renewal to save its new tokens: add <key>ExitTimeOut</key><integer>150</integer>, then stop and start the service` },
+    { ok: true, warning: true, text: `service ${join(agents, "household.plist")}: gives Household launchd's own short default to stop, and a stop may take up to 120 s after its signal (up to 100 s of it waiting for a sign-in renewal to save its new tokens): add <key>ExitTimeOut</key><integer>150</integer>, then stop and start the service` },
   ]);
   expect(found.filter((finding) => finding.text.startsWith("service "))).toHaveLength(1);
   expect((await doctor(base)).some((finding) => finding.text.startsWith("service "))).toBe(false);

@@ -96,6 +96,32 @@ web (own package) ──► /api of the daemon; types from src/
   reload). A request to its own server never holds the drain. A stray error fails a plugin at once (`end`: no drain,
   no exemption); `stopAll` drains every plugin together within one bound, exempting nothing. A brand-carrying error
   passes a call as it is; brands and their fields are read as own data (`ownValue`), never through a getter.
+  **The disable outside the queue** (p6-design.md §4.7, every kind): a reload's turning off runs step 1 only
+  (`disable(…, { atStepOne })`): the generation ends, values are withdrawn, `described` goes and the state is
+  `disabling`, which every registry reads as off (its kinds, harnesses, switches, sources: `needs: "plugin"` from that
+  reload); the rest (`finishDisable`) runs as a host task, `finishing(id)`: the drain, step 4 (sign-in VMs with no open
+  lease close), the **lease wait** (`ctx.drain.lease`: until each open lease ends, at most `LEASE_CAP_MS`, 3 min, from
+  step 1, or the stop's lease deadline; those left are ended with a fixed line), then steps 5 and 6, `deactivate`, and
+  `disabled` asks for a reload (on again if wanted: a reconcile skips a plugin still finishing). A direct `disable`, a
+  failure and a stop await the whole protocol; a stop of one finishing joins it (`stopAll`). While a lease is open,
+  `admits` lets that generation's ctx reads, kv and storage writes and sleeps through (and `exec` on a VM the lease was
+  used on), never `ctx.net`, timers or new VMs; a leased exec runs on the lease's own signal (`ContainerRuntime.exec`'s
+  `signal`: a stop's `cancel()` spares it, `cancel(true)` at exit ends it). The owner's turn-off answers once the
+  plugin is off, or says "turning off: a sign-in renewal is finishing (N s)".
+- **The stop's bound ladder** (`core/stop-bounds.ts`; every deadline from the signal, which `runDaemon` records and
+  passes to `stop`): a renewal's exec (60 s) < the **lease wait** at signal + 100 s (`STOP_LEASE_WAIT_MS`: built-in
+  renewals, plugin leases, then the sign-in VMs' drains, one deadline; `closeLeases` shuts the lease gate at its start,
+  `endOpenLeases` ends what is left at it, with the stop's line) < the **hard stop** at signal + 120 s
+  (`STOP_BOUND_MS`, `armHardStop`: exit 1; a stop that ends past it is no clean stop either, checked before one is
+  recorded) < the service manager's kill at 150 s (`SERVICE_STOP_TIMEOUT_S`). From the signal on (`stopSignal`, even
+  during the start, and on a failed start's path) the plugins' lease gate is shut and their open leases end at the
+  lease deadline whatever the stop is doing. At a stop every plugin's drain, a claimed execute's too, is cut at the
+  lease deadline + 10 s (`STOP_DRAIN_CUT_MS`, +110 s), leaving its programs' exits (2 s), `deactivate` (5 s) and the
+  services the last 10 s. The rest of the stop after the lease wait is logged ("the rest of the stop took N ms"): about
+  5 ms idle and about 5 s busy (a lease open to the deadline and a plugin call draining to its 5 s bound) on the gate
+  fixture. The hard stop's timer runs on the daemon's own event loop: synchronous work that never yields delays it (it
+  is caught by the elapsed-time check after the stop, or by the service manager's kill); a strict wall-clock kill would
+  need a watchdog outside the process, which Household does not have. A crash stop (5 s) waits for no lease.
   `LEGACY_GRANTS` apply only to the bundled plugin of the id, or a local one added over it with `--override`.
   The grants that act in a bot's or an inbox's name (`REGISTRY_GRANTS`: `bot-turns`, `inbox-delivery`,
   `owner-requests`) come only from there (`LegacyGrant.grants`, with the `origins` of messages an id owns and the
@@ -682,8 +708,8 @@ Three checks, each in its own place:
   renewal's, whose exchange the stop waits for; after that wait `UtilityVms.drain` closes what is left and waits for
   every boot that may have a VM (from `still`'s yes, never an image download) and every first removal under way, so
   the runtime's last cancel cuts none (a boot that failed or is no longer wanted is refused only after its first
-  removal). All of it runs under **one deadline** set at the stop's start (`STOP_RENEWAL_WAIT_MS`, 120 s, inside
-  `SERVICE_STOP_TIMEOUT_S` with 30 s reserved for the rest): the renewal wait, `stop`'s closes, both drains, a close or
+  removal). All of it runs under **one deadline**, the stop's lease deadline (signal + `STOP_LEASE_WAIT_MS`, 100 s;
+  the bound ladder below): the renewal and lease wait, `stop`'s closes, both drains, a close or
   a refused boot waiting for its removal (a sign-in request unwinds then) each take what is left, never time of their
   own; what still runs at the deadline is said in one line and left to the next start's sweep (`removeUtilities`,
   this instance's label only); a lifetime from its boot (20 min for a sign-in, 5 for a renewal),

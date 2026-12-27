@@ -237,9 +237,11 @@ describe.if(!!PYTHON)("ctx.process (P5.8)", () => {
     const timed = await sleep(fixture.contexts[0]!, 1500);
     expect(await reason(timed.run)).toBe("its program sleeper did not finish within 1.5 s, and was stopped");
     expect(alive(timed.pid)).toBe(false);
-    // Turned off: killed at the drain's end, and exited by the time the disable returns.
+    // Turned off: killed at the drain's end, and exited by the time the disable is over (its finish, outside the
+    // reload: p6-design.md §4.7).
     const off = await sleep(fixture.contexts[0]!);
     await host.reconcile({ runner: { enabled: false } });
+    await host.finishing("runner");
     expect(alive(off.pid)).toBe(false);
     expect(await reason(off.run)).toBe("its program sleeper was stopped");
     // Failed.

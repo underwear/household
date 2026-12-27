@@ -238,6 +238,7 @@ describe("holds of the origins plugins own (P5.3a, p5-design.md §3.4)", () => {
     await host.reconcile(on("feeds"));
     expect(told).toEqual(["hold cron"]);
     told.length = 0;
+    await host.finishing("tasks"); // its finish runs outside the reload (p6-design.md §4.7): on again once it is over
     await host.reconcile(on("tasks", "feeds"));
     expect(told).toEqual(["release cron"]);
   });

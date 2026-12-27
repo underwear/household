@@ -37,7 +37,7 @@ import { strayErrorsLine } from "./stray-errors";
 import { overlapOf, protectedFolderList } from "../infra/volume-folders";
 import { defaultMicrosandboxPaths, microsandboxPaths, relocatedMicrosandboxPaths, type MicrosandboxPathOptions } from "../infra/microsandbox-paths";
 import { installedServices, type ServiceStop } from "../infra/service-units";
-import { SERVICE_STOP_TIMEOUT_S, STOP_RENEWAL_WAIT_MS } from "../core/stop-bounds";
+import { SERVICE_STOP_TIMEOUT_S, STOP_BOUND_MS, STOP_LEASE_WAIT_MS } from "../core/stop-bounds";
 
 /** One line of `house doctor`. */
 export interface Finding {
@@ -72,11 +72,12 @@ export interface DoctorDeps {
 }
 
 /**
- * The installed services of `house start` that would kill it before its stop is done (it waits up to two minutes for a
- * sign-in renewal to save its new tokens), or that send their stop signal to the commands it waits for: what to set.
+ * The installed services of `house start` that would kill it before its stop is done (its bound ladder, core/stop-bounds.ts:
+ * up to 120 s after the signal, 100 s of it for a sign-in renewal to save its new tokens), or that send their stop signal
+ * to the commands it waits for: what to set.
  */
 export function serviceStopFindings(services: readonly ServiceStop[]): Finding[] {
-  const wait = `a stop waits up to ${STOP_RENEWAL_WAIT_MS / 60_000} minutes for a sign-in renewal to save its new tokens`;
+  const wait = `a stop may take up to ${STOP_BOUND_MS / 1000} s after its signal (up to ${STOP_LEASE_WAIT_MS / 1000} s of it waiting for a sign-in renewal to save its new tokens)`;
   return services.flatMap(({ file, manager, timeoutS, set, signalsAll }): Finding[] => {
     const short = timeoutS === undefined || timeoutS < SERVICE_STOP_TIMEOUT_S;
     const given = timeoutS === undefined ? "launchd's own short default" : `${timeoutS} s${set ? "" : ` (${manager}'s default)`}`;

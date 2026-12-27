@@ -60,14 +60,15 @@ test("N3: turned off, its values are withdrawn at step 1, before a call still un
   // A call into its code still under way: the disable drains it (up to its bound) before letting the plugin go.
   let finish = () => {};
   const pending = source.run("keep", () => new Promise<void>((done) => { finish = done; }));
-  const off = plugins.reconcile({ vault: { enabled: false } });
+  // The reload returns at step 1 (p6-design.md §4.7): its finish drains outside it.
+  await plugins.reconcile({ vault: { enabled: false } });
   await Bun.sleep(50);
-  // Still draining (not off yet), and its values withdrawn already.
-  expect(state().state).toBe("active");
+  // Still draining (turning off, which counts as off), and its values withdrawn already.
+  expect(state().state).toBe("disabling");
   expect(told).toEqual(["register vault", "ended vault off"]);
   finish();
   await pending;
-  await off;
+  await plugins.finishing("vault");
   expect(state().state).toBe("disabled");
   expect(told).toEqual(["register vault", "ended vault off"]);
   // On again, then failed (an error nothing handled from its code): withdrawn at once.

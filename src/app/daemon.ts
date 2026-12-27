@@ -5,7 +5,7 @@ import { approvalRoutes, unreadableApprovalCount } from "./approval-routes";
 import { approvalRunFile, basisBlobs, basisPreview, runLineageFile, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
 import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-store";
 import { holdInstanceLock } from "../infra/instance-lock";
-import { STOP_RENEWAL_WAIT_MS } from "../core/stop-bounds";
+import { STOP_BOUND_MS, STOP_DRAIN_CUT_MS, STOP_LEASE_WAIT_MS } from "../core/stop-bounds";
 import { approvalCards } from "./approval-cards";
 import { connectorWriteTools } from "./connector-write-tools";
 import { buildConnectors, ConnectorNotWorking, connectionGone, connectorAccessRoutes, connectorKinds, LEGACY_CONNECTOR_ADOPTION, LEGACY_CONNECTOR_LISTS, LEGACY_CONNECTOR_REVISIONS, connectorToolProviders, declaredApprovals, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
@@ -174,6 +174,7 @@ import type { PluginRecords } from "../infra/plugin-store";
 import type { PluginStorage } from "../infra/plugin-sql";
 import { savedGatewayPorts } from "../infra/gateway-ports";
 import { QueueJobs } from "./queue-jobs";
+import { armHardStop, HARD_STOP_WORDS, StopController } from "./stop-ladder";
 import { UtilityVms, type UtilityPhase } from "./utility-vms";
 import { HOUSE_FEATURES, KEPT_SWITCHES, type KeptSwitch } from "../core/house-features";
 
@@ -289,8 +290,14 @@ export interface DaemonDeps {
   harnesses?: HarnessRegistry;
   /** How long a plugin's purge of a deleted bot's data may keep failing before it is left pending (a day unless given: tests). */
   purgeGiveUpMs?: number;
-  /** The stop's deadline for everything of the sign-in VMs, from the stop's start (`STOP_RENEWAL_WAIT_MS` unless given: tests). */
-  stopVmBudgetMs?: number;
+  /** The stop's deadline for the sign-ins' renewals, leases and VMs, after its signal (`STOP_LEASE_WAIT_MS` unless given: tests). */
+  stopLeaseWaitMs?: number;
+  /**
+   * The stop's one controller (`runDaemon`'s, app/stop-ladder.ts): begun synchronously at the signal, even during the
+   * start; this daemon's gates (plugins' reloads fenced, built-in renewals and plugin leases closed, the lease deadline's
+   * timer) close in its hook (p6-design.md §4.7 H1c). None: the daemon's own, begun by `stop`.
+   */
+  stopControl?: StopController;
   /**
    * What plugins' `ctx.net` connects with (grant `outbound`, app/plugin-net.ts): the resolver and the dialer (tests
    * replace these only, below every rule), and the local test servers `HOUSEHOLD_OUTBOUND_ORIGINS` sends named hosts
@@ -298,7 +305,7 @@ export interface DaemonDeps {
    */
   outbound?: { resolve?: Resolve; dialer?: OutboundDialer; ownAddresses?: () => string[]; origins?: ReadonlyMap<string, OutboundOrigin> };
   plugins?: {
-    bundled?: readonly BundledPlugin[]; records?: PluginRecords; storage?: PluginStorage; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number; refreshWindow?: number; executeDrain?: number; devicePoll?: number };
+    bundled?: readonly BundledPlugin[]; records?: PluginRecords; storage?: PluginStorage; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number; refreshWindow?: number; executeDrain?: number; devicePoll?: number; leaseCap?: number };
     /** The daemon's environment variables plugins may read (`ctx.hostEnv`), read where it starts (`pluginHostEnv`). */
     hostEnv?: Readonly<Record<string, string>>;
     /** A release: harness images are the lock's, by name (`harnessImageOf`). `COMPILED` unless a test says (a release-like build). */
@@ -1090,6 +1097,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   const utilities = new Map<string, SubjectSpec & { subject: AgentSubject }>();
   /** The reload queue's jobs (`enqueue`), each under a record its code and what it starts carry. */
   const queueJobs = new QueueJobs();
+  /** Household is stopping (`stop` began): a plugin's disable finishing then asks for no reload. */
+  let stoppingNow = false;
   const bundledHere = deps.plugins?.bundled ?? bundledPlugins();
   /**
    * The image a source's sign-in VM boots (its `utility`): the bundled plugin's whose manifest provides its harness (in a
@@ -1590,7 +1599,9 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     gate: revocations,
     ...(deps.plugins?.timeouts ? { timeouts: (({ devicePoll: _, ...host }) => host)(deps.plugins.timeouts) } : {}),
     // A plugin turned on while its previous run was still finishing (p4-design.md §2.6 c): a reload turns it on.
-    windowClosed: () => { void reload().catch((error: unknown) => logFailure(() => `plugins: the reload that turns a plugin on failed: ${loggable(error)}`)); },
+    windowClosed: () => { if (!stoppingNow) void reload({ unlessStopping: true }).catch((error: unknown) => logFailure(() => `plugins: the reload that turns a plugin on failed: ${loggable(error)}`)); },
+    // A plugin's disable finished outside the queue (p6-design.md §4.7): a reload takes up what it left (on again if wanted).
+    disabled: () => { if (!stoppingNow) void reload({ unlessStopping: true }).catch((error: unknown) => logFailure(() => `plugins: the reload after a plugin was turned off failed: ${loggable(error)}`)); },
     ...(deps.outbound ? { outbound: deps.outbound } : {}),
     ...(deps.plugins?.hostEnv ? { hostEnv: deps.plugins.hostEnv } : {}),
     // Household's key-value records for plugins' ctx.kv (grant storage), and the connector lists an older Household
@@ -1629,6 +1640,36 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         await previews.endPlugin(plugin, words);
       },
     },
+  });
+  /**
+   * The stop's wait for what holds the only live tokens, then its VM drain, until `deadline` (the lease deadline), for a
+   * stop and a failed start alike: the built-in renewals under way (each keeper says when one starts and ends) and any
+   * source's own jobs, and plugins' open leases (p6-design.md §4.7 H1c), each until it ends; a lease still open then is
+   * ended, said with the stop's line; then every sign-in VM left is closed and the boots and removals under way waited
+   * for, so none is cut by the runtime's last cancel. Resolves to whether the VMs were all done in time.
+   */
+  const renewalsThenDrain = async (deadline: number): Promise<boolean> => {
+    await Promise.race([Promise.all([sourceValues.settled(), plugins.leasesSettled(), ...sources.map(({ live }) => live.idle?.())]), Bun.sleep(Math.max(0, deadline - Date.now()))]);
+    plugins.endOpenLeases();
+    return utilityVms.drain();
+  };
+  /** The stop's lease deadline and drain cut for a signal at `at` (core/stop-bounds.ts): one ladder, from the signal. */
+  const stopBounds = (at: number) => {
+    const leases = at + (deps.stopLeaseWaitMs ?? STOP_LEASE_WAIT_MS);
+    // The drain cut keeps its distance from the lease deadline (10 s), a test's shorter lease wait included.
+    return { leases, drainCut: leases + (STOP_DRAIN_CUT_MS - STOP_LEASE_WAIT_MS) };
+  };
+  // From the signal on, whatever the start or the stop is doing: no plugin takes a lease, and those open end at the
+  // lease deadline (p6-design.md §4.7 H1c).
+  const stopControl = deps.stopControl ?? new StopController();
+  // Every gate of the stop, at its signal, at once (isolated from each other by the controller).
+  stopControl.onBegin((at) => {
+    // No plugin's reload turns a plugin on from here (a finish's, a window's, a harness's retry), in the job too.
+    stoppingNow = true;
+    // No built-in renewal starts (P-5), and no plugin takes a lease; open leases end at the lease deadline.
+    sourceValues.closeRenewals();
+    const bounds = stopBounds(at);
+    plugins.closeLeases(bounds.leases, bounds.drainCut);
   });
   // Inbox secrets by each kind's described credential paths: a plugin's kinds too, while it is on (p5-design.md §3.7 a).
   describeInboxKind = (kind) => plugins.inboxSecretPaths(kind);
@@ -2734,12 +2775,15 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
    * job's own, set as it starts and read as it ends (jobs run one at a time on the queue). None outside a job.
    */
   let jobPreviewsClosed: Map<string, number> | undefined;
-  const reload = async (options: { unlessFailed?: boolean } = {}) => (await reloadReporting(options)).warnings;
+  const reload = async (options: { unlessFailed?: boolean; unlessStopping?: boolean } = {}) => (await reloadReporting(options)).warnings;
   /** A reload, and what its own job did to previews: per workspace, how many it closed (none for a job skipped). */
-  const reloadReporting = async (options: { unlessFailed?: boolean } = {}): Promise<{ warnings: string[]; previewsClosed: ReadonlyMap<string, number> }> => {
+  const reloadReporting = async (options: { unlessFailed?: boolean; unlessStopping?: boolean } = {}): Promise<{ warnings: string[]; previewsClosed: ReadonlyMap<string, number> }> => {
     await refreshWritten();
     const { warnings, previewsClosed } = await enqueue(async () => {
       const closed = jobPreviewsClosed = new Map<string, number>();
+      // A plugin's reload (a turn-off's finish, a window closing) is none once the stop has begun: checked here, in the
+      // job, after the config lock was waited for, so it never turns on plugins the stop has turned off.
+      if (options.unlessStopping && stoppingNow) { jobPreviewsClosed = undefined; return { warnings: [] as string[], previewsClosed: closed }; }
       try {
         if (options.unlessFailed && failedOn !== undefined && failedOn === await config.digest()) return { warnings: [] as string[], previewsClosed: closed };
         return { warnings: await refreshWritten().then(() => reloadJob()).finally(() => { inboxRelease.inReload = false; return releaseGateHolds(); }), previewsClosed: closed };
@@ -3653,12 +3697,18 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     await reload();
     plugins.startFinished();
   } catch (error) {
+    // First of all, before any cleanup or await: a failed start begins the stop as the signal does (every gate: no
+    // renewal or lease starts, no plugin reload); one cut by the signal keeps the signal's budget.
+    stopControl.begin(Date.now());
+    const failedBounds = stopBounds(stopControl.signalledAt ?? Date.now());
     // Its approvals' timers first: an expiry scheduled by what the start had adopted never fires into a closed store.
     approvalService.stop();
     await chatWatches.stopAll();
     onboarding.stopAll();
     sourceSignins.stopAll();
-    await utilityVms.stop(Date.now() + (deps.stopVmBudgetMs ?? STOP_RENEWAL_WAIT_MS));
+    await utilityVms.stop(failedBounds.leases);
+    // What was under way saves first, as at a stop (the same bounded wait, the controller's deadline), then the VMs drain.
+    if (!(await renewalsThenDrain(failedBounds.leases).catch(() => false))) events.warn("stopping: a sign-in VM was still starting or being removed at the stop's deadline; the next start removes it");
     await plugins.stopAll().catch(() => {});
     await monitoring?.stop();
     await networkRequests.stop();
@@ -3778,19 +3828,32 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
        * An error nothing handled that `id`'s code threw: that plugin failed and turned off, on the reload queue (a harness
        * plugin's only degraded until its breaker trips). A harness plugin failed: a reload, which keeps its bots as they are.
        */
-      strayError: (id: string, ref: string | undefined) => {
-        void enqueue(() => plugins.strayError(id, ref)).then((made) => { if (made === "failed" && plugins.installedHarnesses().some((each) => each.plugin === id)) retryReload(); }).catch(() => {});
+      strayError: (id: string, ref: string | undefined): Promise<void> => {
+        // A run turning off is untouchable (p6-design.md §4.7): its late error is said and ignored, never queued behind
+        // (or ahead of) a reload, never joined.
+        // Its run as it was when the error came: one that is not the live one (turning off, over, never on) is untouchable.
+        const run = plugins.liveRun(id);
+        if (run === undefined || plugins.stillTurningOff(id)) { events.warn(`plugin ${plugins.label(id)}: an error nothing handled came from its code${ref ? ` (ref ${ref})` : ""}, from a run of it that is not on; it stays as it is`); return Promise.resolve(); }
+        // Resolves once its failure has been handled on the queue (the tests' boundary; the guard does not wait).
+        return enqueue(() => plugins.strayError(id, ref, run)).then((made) => {
+          // A harness failed: a reload keeps its bots as they are (a plugin's reload: none once the stop has begun).
+          if (made === "failed" && plugins.installedHarnesses().some((each) => each.plugin === id) && !stoppingNow) void reload({ unlessStopping: true }).catch(() => {});
+        }).catch(() => {});
       },
     },
-    async stop() {
+    /** `signalledAt`: when the stop's signal came (now unless said): every deadline of the stop counts from it. */
+    async stop(signalledAt: number = Date.now()) {
       // No sign-in renewal starts from here: the wait below is for those already under way, and nothing would wait for
       // one that started during it.
       sourceValues.closeRenewals();
       createChecked(); // this run's records no longer judge a creation through its config
-      // One deadline for everything of the sign-in VMs (the renewal wait, closing what is left, the removals under way,
-      // sign-in requests unwinding), from here: each step takes what is left of it; the rest of the stop has its own half
-      // minute within the service manager's timeout (`SERVICE_STOP_TIMEOUT_S`).
-      const vmDeadline = Date.now() + (deps.stopVmBudgetMs ?? STOP_RENEWAL_WAIT_MS);
+      // One deadline for everything of the sign-ins and their VMs (the renewal wait, closing what is left, the removals
+      // and boots under way, sign-in requests unwinding), counted from the signal (core/stop-bounds.ts): each step takes
+      // what is left of it; the rest of the stop fits under the hard bound after it (signal + 120 s, `runDaemon`).
+      // The stop's gates, if its signal has not closed them already (a stop asked directly): every deadline from it.
+      stopControl.begin(signalledAt);
+      const bounds = stopBounds(stopControl.signalledAt ?? signalledAt);
+      const vmDeadline = bounds.leases;
       // No sign-in VM starts either: those waiting for a place are refused (a queued renewal has handed nothing in yet),
       // and the sign-in VMs are closed; a renewal's VM stays for the exchange the wait below is for.
       await utilityVms.stop(vmDeadline);
@@ -3815,12 +3878,11 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       sweepStop.abort(); // a removal of a set-aside home under way stops here; the next start resumes it
       const closed = control.stop();
       pets.stopWaiting();
-      // A renewal under way saves the only live tokens: waited for before anything stops, any keeper's (each says when a
-      // renewal starts and ends) and any source's own jobs, until the deadline. (Deadlines from the signal: P6.3b.)
-      await Promise.race([Promise.all([sourceValues.settled(), ...sources.map(({ live }) => live.idle?.())]), Bun.sleep(Math.max(0, vmDeadline - Date.now()))]);
-      // Then every sign-in VM left (a plugin's renewal VM with no exchange under way) is closed, and the boots that may
-      // have a VM and the removals under way are waited for, until the same deadline: none is cut by the runtime's cancel.
-      let vmsDone = await utilityVms.drain();
+      // A renewal under way saves the only live tokens: waited for before anything stops, then the VMs drained, until the
+      // deadline (`renewalsThenDrain`, shared with a failed start).
+      let vmsDone = await renewalsThenDrain(vmDeadline);
+      // The rest of the stop is measured from here (the bound ladder's margin, core/stop-bounds.ts).
+      const afterWait = Date.now();
       await queue; // an in-flight reload finishes (and answers) before the gateway goes away
       // A list of a bot's chats and a setup's wait read through a messenger plugin's code: ended before the plugins are.
       await chatWatches.stopAll();
@@ -3843,6 +3905,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       denies.stop();
       await closed;
       approvalBlobs?.close();
+      events.info(`stopping: the rest of the stop took ${Date.now() - afterWait} ms`);
       events.info("stopped");
     },
   };
@@ -3887,7 +3950,7 @@ export interface DaemonServices {
   petTokens: NonNullable<DaemonDeps["petTokens"]>;
 }
 
-export async function runDaemon(paths: Paths, services: () => DaemonServices = () => runtimeServices(paths), options: { quickStopMs?: number } = {}): Promise<void> {
+export async function runDaemon(paths: Paths, services: () => DaemonServices = () => runtimeServices(paths), options: { quickStopMs?: number; stopBoundMs?: number } = {}): Promise<void> {
   mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
   // One daemon per state dir, decided before anything of it is read or written: a second start fails here, before the
   // database opens (its migration and the backup before it, every service's constructor), and changes nothing. So does
@@ -3940,15 +4003,34 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   const config = daemonConfig(paths.configFile, () => store.agentRecords, (house) => pets.resourceAllocations(house), (household) => [...configCheck(harnessRegistry.agents, undefined, channelRegistry.platforms, channelRegistry.kinds)(household), ...ports.problems(household.daemon, (id) => id)], channelRegistry.kinds);
   const signalled = Promise.withResolvers<void>();
   let stopping = false;
+  /** When the stop's signal came: every deadline of the stop counts from it (core/stop-bounds.ts). */
+  let signalledAt: number | undefined;
+  /** The hard stop armed at the signal (signal + 120 s: exit 1), cancelled once the stop is done. */
+  let cancelHardStop: (() => void) | undefined;
+  /** The stop's one controller (app/stop-ladder.ts): the daemon's gates close in its hook, at the signal. */
+  const stopControl = new StopController();
+  const boundMs = options.stopBoundMs ?? STOP_BOUND_MS;
+  /** What either exit path says and exits with once its stop is over: past the hard bound, no clean stop, exit 1. */
+  const overdue = () => {
+    if (!stopControl.overdue(boundMs)) return false;
+    try { events.error(HARD_STOP_WORDS); } catch { /* exit 1 all the same */ }
+    return true;
+  };
   const onSignal = (name: string) => {
-    if (stopping) return events.info(`${name}: already stopping`);
+    if (stopping) { try { events.info(`${name}: already stopping`); } catch { /* said as far as it can be */ } return; }
     stopping = true;
-    // Before anything else: a start or a plugin's phase this stop interrupts is no death, even if a SIGKILL follows.
-    if (name !== "unexpected errors") { try { marker.signalled(); } catch { /* the marker cannot be written */ } }
-    events.info(`${name}: stopping`);
-    runtime.cancel(); // an image build or a pull is not waited for
-    pets.stopWaiting();
+    signalledAt = Date.now();
+    // Before anything else, synchronously: every gate of the stop (plugins' reloads, renewals, leases, the lease deadline).
+    stopControl.begin(signalledAt);
+    // Then the signal is delivered, whatever follows: the stop runs on it.
     signalled.resolve();
+    // Each of the rest best-effort, none able to skip another.
+    try { cancelHardStop = armHardStop({ signalledAt, boundMs, log: (line) => events.error(line), exit: () => { try { runtime.cancel(true); } catch { /* exit 1 all the same */ } process.exit(1); } }); } catch { /* the elapsed check after the stop still decides */ }
+    // A start or a plugin's phase this stop interrupts is no death, even if a SIGKILL follows.
+    if (name !== "unexpected errors") { try { marker.signalled(); } catch { /* the marker cannot be written */ } }
+    try { events.info(`${name}: stopping`); } catch { /* the stop goes on unsaid */ }
+    try { runtime.cancel(); } catch { /* an image build or a pull is not waited for */ }
+    try { pets.stopWaiting(); } catch { /* nothing more to wake */ }
   };
   process.on("SIGINT", () => onSignal("SIGINT"));
   process.on("SIGTERM", () => onSignal("SIGTERM"));
@@ -4007,6 +4089,8 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       events,
       messages: store,
       householdClock: true,
+      // The signal, as soon as it comes (even during the start): the plugins' lease deadline counts from it.
+      stopControl,
       turns: { store: store.turns, targets: store.turnTargets, commits: store.commits },
       whatsapp: store.whatsapp,
       records: store,
@@ -4041,9 +4125,12 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
     store.close();
     instance.release();
     if (!stopping) throw error;
-    events.info(`stopped while starting (${(error as Error).message})`);
-    runtime.cancel(true); // a renewal of a start cut short: no msb command outlives the process
-    process.exit(0);
+    try { events.info(`stopped while starting (${(error as Error).message})`); } catch { /* exits all the same */ }
+    // The same decision as a stop's: past the hard bound, no clean stop, exit 1.
+    const code = overdue() ? 1 : 0;
+    cancelHardStop?.();
+    try { runtime.cancel(true); } catch { /* a renewal of a start cut short: no msb command outlives the process */ }
+    process.exit(code);
   }
   running = daemon;
   started = true;
@@ -4054,12 +4141,16 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   settledRun.unref?.();
   await signalled.promise;
   try {
-    await daemon.stop();
+    await daemon.stop(signalledAt);
+    // Past its hard bound (a stop held up by work the hard stop's timer could not interrupt): no clean stop, exit 1.
+    if (overdue()) exitCode = 1;
     // A stop for unexpected errors (a crash loop: exit 1) is no clean one: the exit it just recorded must stay, so two in
     // a row soon after starting keep the plugins they point at off (p3-design.md §3.6).
     if (exitCode === 0) try { marker.stoppedCleanly(); } catch { /* a quick exit before it may count once more */ }
   } finally {
-    runtime.cancel(true); // a renewal still running past the stop's wait (or a stop that failed): nothing saves its tokens now
+    cancelHardStop?.();
+    // Best-effort: nothing here keeps the exit code from being what the stop decided.
+    try { runtime.cancel(true); } catch { /* a renewal still running past the stop's wait (or a stop that failed): nothing saves its tokens now */ }
     strays.remove();
     history.stop();
     store.close();
