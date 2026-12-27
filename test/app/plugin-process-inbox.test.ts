@@ -39,7 +39,7 @@ class MemoryRecords implements PluginRecords {
 interface Seen { contexts: PluginContext[]; results: unknown[]; errors: unknown[]; timer?: Promise<unknown> }
 
 /** A bundled plugin that reads inboxes of kind `mbox` with its program `reader`, its poll's run as `run` says. */
-function reader(seen: Seen, run: (ctx: PluginContext, source: Record<string, unknown>) => Promise<unknown>): BundledPlugin {
+function reader(seen: Seen, run: (ctx: PluginContext, source: Record<string, unknown>) => Promise<unknown>, onActivate?: (ctx: PluginContext) => void): BundledPlugin {
   return {
     manifest: {
       name: "household-plugin-reader", version: "1.0.0", type: "module", private: true, engines: { household: ">=0.25.0 <0.27.0" },
@@ -52,6 +52,7 @@ function reader(seen: Seen, run: (ctx: PluginContext, source: Record<string, unk
       describe: (lib: PluginLib) => ({ inboxSources: [{ kind: "mbox", label: "Mailbox fixture", schema: lib.z.strictObject({ host: lib.z.string(), port: lib.z.number(), password: lib.z.string() }), credentials: ["password"], destination: { host: "host", port: "port" }, identity: { omit: ["password"] } }] }),
       activate: (ctx: PluginContext) => {
         seen.contexts.push(ctx);
+        onActivate?.(ctx);
         const read = async (source: unknown) => {
           try { const out = await run(ctx, source as Record<string, unknown>); seen.results.push(out); return { items: [] }; }
           catch (error) { seen.errors.push(error); throw error; }
@@ -118,6 +119,16 @@ describe.if(!!PYTHON)("ctx.process: the inbox its call reads (P5.9a)", () => {
     expect((await errorOf(seen.contexts[0]!.process!.run("reader", { stdin: {}, destinations: [{ resource: "inbox" }] }))).message).toContain("only while it reads that inbox");
     // The poll's inbox paused, changed or removed meanwhile: its binding gives no target.
     await expect(provider.poll(SOURCE, undefined, "new", new AbortController().signal, "Mail", "scope", undefined, () => [])).rejects.toThrow("not one to read now");
+    expect(spawned).toHaveLength(0);
+  });
+
+  test("a call of its own that reads no inbox (a timer it set as it was turned on): no inbox is its program's, nothing started", async () => {
+    const seen: Seen = { contexts: [], results: [], errors: [] };
+    const { host, spawned } = setup([reader(seen, async () => undefined, (ctx) => {
+      seen.timer = new Promise((resolve) => ctx.timers.timeout(() => { void ctx.process!.run("reader", { stdin: {}, destinations: [{ resource: "inbox" }] }).then(() => resolve("ran"), (error: Error) => resolve(error.message)); }, 20));
+    })]);
+    await start(host);
+    expect(await seen.timer).toContain("only while it reads that inbox");
     expect(spawned).toHaveLength(0);
   });
 
