@@ -7,7 +7,7 @@ import {
   type ClaudeAccount, type ClaudeCredentials,
 } from "./signin";
 import type { CodeSignin, CredentialSource, CredentialSourceDeps, LiveCredentialSource, PendingSignin, RenewalHold, SigninPhase, SigninProgress, SigninVm } from "../../core/credential-source";
-import { namesSource } from "../../core/credential-source";
+import { KeyKindChanged, namesSource } from "../../core/credential-source";
 import { MAX_TIMER_MS } from "../../core/clock";
 import { HouseholdError } from "../../core/errors";
 
@@ -376,8 +376,23 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
     const cancel = new AbortController();
     let running: SigninVm | undefined;
     const done = state.running(name, () => { cancel.abort(); if (running) void running.close().catch(() => {}); });
+    // Ended while it waits for its VM (a place, an image, a boot): the lock goes at once, since nothing of this renewal
+    // can be exchanged or written any more; a VM that comes late is closed when it does (its place, boot and removal
+    // tracked by core's utility VMs).
+    const launched = deps.launch(cancel.signal);
+    const ended = new Promise<never>((_, reject) => {
+      const quit = () => reject(new RenewalsClosed());
+      if (cancel.signal.aborted) quit();
+      else cancel.signal.addEventListener("abort", quit, { once: true });
+    });
+    ended.catch(() => {});
     let vm: SigninVm;
-    try { vm = await deps.launch(cancel.signal); } catch (error) { done(); throw error; }
+    try { vm = await Promise.race([launched, ended]); } catch (error) {
+      done();
+      void launched.then((late) => late.close()).catch(() => {});
+      if (cancel.signal.aborted) return;
+      throw error;
+    }
     running = vm;
     if (cancel.signal.aborted) void vm.close().catch(() => {});
     try {
@@ -390,7 +405,9 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
       if (account && account.orgId !== org) { state.foreign.add(name); throw new Error("another account"); }
     } finally {
       done();
-      await vm.close().catch(() => {});
+      // Ended by a deletion: its VM's removal is core's to finish, never the lock's to wait for.
+      if (cancel.signal.aborted) void vm.close().catch(() => {});
+      else await vm.close().catch(() => {});
     }
   });
 
@@ -503,7 +520,14 @@ function startClaudeSignins(deps: CredentialSourceDeps): LiveCredentialSource {
     // can't be added leaves none of its data behind.
     saveKey: async (name, value, account) => {
       const fields = { provider: claudeSignin.provider, value, note: `Claude sign-in: ${[account.email, account.orgName].filter(Boolean).join(" · ")}` };
-      if (await deps.keys.find(name)) { await deps.keys.update(name, fields); return; }
+      const existing = await deps.keys.find(name);
+      // A key put under its name while it waited (a pasted one): never replaced; nothing of the sign-in is left.
+      if (existing && !namesSource(claudeSignin, existing)) { await store.remove(name).catch(() => {}); throw new KeyKindChanged(name); }
+      if (existing) {
+        try { await deps.keys.update(name, fields, (current) => namesSource(claudeSignin, current)); }
+        catch (error) { if (error instanceof KeyKindChanged) await store.remove(name).catch(() => {}); throw error; }
+        return;
+      }
       try { await deps.keys.add(name, fields); } catch (error) { await store.remove(name).catch(() => {}); throw error; }
     },
     ...(deps.apply ? { apply: () => deps.apply!() } : {}),

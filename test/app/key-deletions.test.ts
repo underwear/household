@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { deletionRecord, KeyDeletions, type DeletionSource } from "../../src/app/key-deletions";
+import { deletionRecord, KeyDeletions, keyDigest, type DeletionSource } from "../../src/app/key-deletions";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { SourceValues } from "../../src/app/source-values";
 import { claudeSignin, ClaudeSignins, SigninState, SigninStore, startClaudeRefresh } from "../../src/agent-adapters/claude-code-tmux/credential-source";
@@ -357,23 +357,27 @@ test("removed while its Claude sign-in is being saved: the save's key is refused
   expect([store.infoNow("k"), record(r)]).toEqual([undefined, undefined]);
 });
 
-test("a renewal waiting for a sign-in VM's place (both taken) is ended at the cap: the deletion is done within its bound, the places still taken", async () => {
+/**
+ * Claude's real keeper renewing key "k" through real utility VMs (fake boots: `boot`, `remove`), and a deletion of "k"
+ * with a short cap: the renewal under way when the removal comes.
+ */
+async function renewalRig(options: { boot?: (still: () => boolean) => Promise<{ exec: () => Promise<{ ok: boolean; output: string }> }>; remove?: () => Promise<boolean>; occupy?: number }) {
   const dir = tempDir();
   const root = join(dir, "claude-auth");
   const store = new SigninStore(root);
   await store.save("k", { accessToken: "sk-ant-oat01-old", refreshToken: "sk-ant-ort01-old", expiresAt: Date.now() + 30 * 60_000, refreshTokenExpiresAt: Date.now() + 20 * 24 * 3_600_000, scopes: ["user:inference"] }, { email: "me@example.com", orgId: "org-1", orgName: "Home", subscriptionType: "max" });
+  let booting = 0;
   const utility = new UtilityVms({
     jobs: new QueueJobs(), subjects: new Map(), network: async () => {}, image: (each) => ({ name: each.image, home: each.home }),
-    boot: async () => ({ exec: async () => ({ ok: true, output: "" }) }),
-    remove: async () => true,
+    boot: async (_image, _identity, _env, given) => { booting++; return booting <= (options.occupy ?? 0) || !options.boot ? { exec: async () => ({ ok: true, output: "" }) } : options.boot(() => given?.still?.() ?? true); },
+    remove: async () => (booting <= (options.occupy ?? 0) || !options.remove ? true : options.remove()),
   });
   const ask = (purpose: "signin" | "renew", signal?: AbortSignal) => utility.open({ source: claudeSignin.id, service: "Claude", utility: { image: "claude-code-tmux", home: "/home/agent", env: {} }, hosts: [], purpose, ...(signal ? { signal } : {}) });
-  // Two sign-ins hold both places.
-  const held = [await ask("signin"), await ask("signin")];
+  const held: Awaited<ReturnType<typeof ask>>[] = [];
+  for (let at = 0; at < (options.occupy ?? 0); at++) held.push(await ask("signin"));
   const state = new SigninState();
   const renewing = new Set<string>();
   const keeper = await startClaudeRefresh({ keys: [{ name: "k", value: SIGNIN }], onToken: () => {}, committed: Promise.resolve(true), reloaded: Promise.resolve(true), renewing: (name, underway) => { if (underway) renewing.add(name); else renewing.delete(name); } }, { store, state, launch: (signal) => ask("renew", signal) });
-  await waitFor(() => utility.load(claudeSignin.id).waiting === 1, 5000);
   const config = new ConfigStore(join(dir, "household.yaml"), knownChannelKinds, []);
   await config.addKey("k", { provider: "anthropic", value: SIGNIN });
   const deletions = new KeyDeletions({
@@ -385,13 +389,114 @@ test("a renewal waiting for a sign-in VM's place (both taken) is ended at the ca
     log: { info: () => {}, warn: () => {} },
     capMs: 200,
   });
-  const started = Date.now();
-  const { renewing: said, done } = await deletions.remove("k", (options) => config.removeKey("k", options));
-  expect(said).toBe(true);
+  const removeWithin = async (bound: number) => {
+    const started = Date.now();
+    const { renewing: said, done } = await deletions.remove("k", (edit) => config.removeKey("k", edit));
+    expect(said).toBe(true);
+    await done;
+    expect(Date.now() - started).toBeLessThan(bound);
+    expect(store.infoNow("k")).toBeUndefined();
+  };
+  return { utility, store, renewing, keeper, held, removeWithin };
+}
+
+test("a renewal waiting for a sign-in VM's place (both taken) is ended at the cap: the deletion is done within its bound, the places still taken", async () => {
+  const r = await renewalRig({ occupy: 2 });
+  await waitFor(() => r.utility.load(claudeSignin.id).waiting === 1, 5000);
+  await r.removeWithin(2000);
+  expect(r.utility.load(claudeSignin.id)).toEqual({ held: 2, waiting: 0 });
+  r.keeper.stop();
+  for (const vm of r.held) await vm.close();
+});
+
+test("a renewal whose VM's boot stalls, or whose image takes long to get, is ended at the cap: the deletion is done within its bound, the boot left to core", async () => {
+  const stalled = await renewalRig({ boot: () => new Promise(() => {}) });
+  await waitFor(() => stalled.renewing.has("k"), 5000);
+  await Bun.sleep(50);
+  await stalled.removeWithin(2000);
+  stalled.keeper.stop();
+  const slow = await renewalRig({ boot: async (still) => { await Bun.sleep(3000); if (!still()) throw new Error("given up"); return { exec: async () => ({ ok: true, output: "" }) }; } });
+  await waitFor(() => slow.renewing.has("k"), 5000);
+  await Bun.sleep(50);
+  await slow.removeWithin(2000);
+  slow.keeper.stop();
+}, 20_000);
+
+test("a renewal whose VM's first removal stalls once it is closed is ended at the cap: the deletion is done within its bound, the removal left to core", async () => {
+  const r = await renewalRig({ boot: async () => ({ exec: () => new Promise(() => {}) }), remove: () => new Promise(() => {}) });
+  await waitFor(() => r.renewing.has("k"), 5000);
+  await Bun.sleep(50);
+  await r.removeWithin(2000);
+  r.keeper.stop();
+});
+
+test("a crash after household.yaml was written, then a pasted key of that name added while Household was not running: the next start deletes the old sign-in and keeps the pasted key", async () => {
+  const r = await rig();
+  const folder = signedIn(r.root, "k");
+  // The removal's records written with the edit; the process dies before deleting.
+  let written = "";
+  await r.config.removeKey("k", {
+    precondition: (household) => { const key = household.keys.find((each) => each.name === "k")!; written = JSON.stringify({ id: "crashed", at: 1, key: keyDigest(key) }); return undefined; },
+    beforeWrite: () => { r.store.set(deletionRecord(claudeSignin.id, "k"), written); },
+  });
+  // Added offline (no daemon guard in this store).
+  const offline = new ConfigStore(join(r.dir, "household.yaml"), knownChannelKinds, []);
+  await offline.addKey("k", { provider: "anthropic", value: "sk-ant-api03-pasted-key-of-the-test" });
+  r.deletions.resume();
+  await r.deletions.settled(Date.now() + 5000);
+  expect([existsSync(folder), record(r)]).toEqual([false, undefined]);
+  expect((await r.config.load()).keys.map(({ name, value }) => [name, value])).toEqual([["k", "sk-ant-api03-pasted-key-of-the-test"]]);
+});
+
+test("a crash before household.yaml was written (the record names the very key still there): the next start keeps the original sign-in and drops the record", async () => {
+  const r = await rig();
+  const folder = signedIn(r.root, "k");
+  const key = (await r.config.load()).keys.find((each) => each.name === "k")!;
+  r.store.set(deletionRecord(claudeSignin.id, "k"), JSON.stringify({ id: "uncommitted", at: 1, key: keyDigest(key) }));
+  r.deletions.resume();
+  await r.deletions.settled(Date.now() + 5000);
+  expect([existsSync(folder), record(r)]).toEqual([true, undefined]);
+});
+
+test("a record that can't be read (an older format) is adopted as a removal of unknown key: deleted with no key of its name there, dropped (its sign-in kept) with one; said once each, never refusing the name for good", async () => {
+  const gone = await rig();
+  const folder = signedIn(gone.root, "old");
+  gone.store.set(deletionRecord(claudeSignin.id, "old"), "1700000000000");
+  expect(gone.deletions.refusal("old")).toBeDefined();
+  gone.deletions.resume();
+  await gone.deletions.settled(Date.now() + 5000);
+  expect([existsSync(folder), record(gone, "old"), gone.deletions.refusal("old")]).toEqual([false, undefined, undefined]);
+  expect(gone.lines).toContain("key old: a pending deletion of its sign-in in claude-signin could not be read; it is deleted");
+
+  const there = await rig();
+  const kept = signedIn(there.root, "k");
+  there.store.set(deletionRecord(claudeSignin.id, "k"), "1700000000000");
+  there.deletions.resume();
+  await there.deletions.settled(Date.now() + 5000);
+  expect([existsSync(kept), record(there)]).toEqual([true, undefined]);
+  expect(there.lines).toContain("key k: a pending deletion of its sign-in in claude-signin could not be read; a key of that name is there: its sign-in is kept");
+});
+
+test("a record whose retirement fails after its deletion is tried again on its own (said), the name refused until it is; one that can't be read is never taken for gone", async () => {
+  let failures = 1;
+  const r = await rig({ retryMs: { base: 30, max: 60 }, records: (store) => Object.assign(Object.create(store) as SqliteStore, { delete: (key: string) => { if (failures-- > 0) throw new Error("disk busy"); store.delete(key); } }) });
+  const folder = signedIn(r.root, "k");
+  const { done } = await r.remove();
   await done;
-  expect(Date.now() - started).toBeLessThan(2000);
-  expect(store.infoNow("k")).toBeUndefined();
-  expect(utility.load(claudeSignin.id)).toEqual({ held: 2, waiting: 0 });
-  keeper.stop();
-  for (const vm of held) await vm.close();
+  expect([existsSync(folder), record(r), r.deletions.refusal("k")]).toEqual([false, undefined, undefined]);
+  expect(r.lines).toContain("key k: its pending deletion in claude-signin could not be retired; its name stays refused until it is, tried again");
+
+  let unreadable = true;
+  const blind = await rig({ retryMs: { base: 30, max: 60 }, records: (store) => Object.assign(Object.create(store) as SqliteStore, { get: (key: string) => { if (unreadable && key.includes(".delete.v1.")) throw new Error("locked"); return store.get(key); } }) });
+  unreadable = false;
+  const kept = signedIn(blind.root, "k");
+  const removal = await blind.remove();
+  unreadable = true;
+  expect(blind.deletions.refusal("k")).toBeDefined();
+  await Bun.sleep(150);
+  // Its record unreadable after the deletion: not taken for gone (the record there, the name refused, the work pending).
+  expect([blind.store.get(deletionRecord(claudeSignin.id, "k")) !== undefined, blind.deletions.pending()]).toEqual([true, 1]);
+  unreadable = false;
+  await removal.done;
+  expect([existsSync(kept), record(blind)]).toEqual([false, undefined]);
 });

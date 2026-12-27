@@ -1,7 +1,7 @@
 import { configCheck, knownChannelKinds } from "../../src/app/kinds";
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { configKeys, credentialRoot } from "../../src/app/credential-sources";
 import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
 import { ConfigStore } from "../../src/infra/config-store";
@@ -208,4 +208,21 @@ test("a ChatGPT sign-in whose key's name is removed before it is saved: refused 
   expect(JSON.parse(readFileSync(join(setup.root, "subscription", "auth.json"), "utf8"))).toEqual({ old: true });
   expect((await config.load()).keys.map(({ name }) => name)).toEqual([]);
   await expect(start("subscription")).rejects.toThrow("key 'subscription' is still being removed");
+}, 20_000);
+
+test("a ChatGPT sign-in whose setup fails (its folder can't be made) lets go of its attempt: the next one of that key starts", async () => {
+  const setup = setupLogin();
+  gatedFake(setup);
+  const parent = dirname(setup.root);
+  mkdirSync(parent, { recursive: true });
+  chmodSync(parent, 0o500);
+  const { start } = source(setup);
+  try {
+    await expect(start("subscription")).rejects.toThrow();
+  } finally { chmodSync(parent, 0o700); }
+  const again = await start("subscription");
+  await tagNewest(setup.root, "a");
+  writeFileSync(join(setup.root, "go-a"), "1");
+  await again.done;
+  expect(existsSync(join(setup.root, "subscription", "auth.json"))).toBe(true);
 }, 20_000);

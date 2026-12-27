@@ -562,7 +562,7 @@ test("a managed value is asked again right before the request goes: a source tur
   }
 });
 
-test("a token renewed while the request's body was still coming in: the request goes with its successor, never a 503; an owner's secret renewed meanwhile likewise", async () => {
+test("a value renewed, or a host the secret no longer names, while the request's body was still coming in: 503, nothing sent; tried again, it goes with the rules and value of then", async () => {
   const send = async (pet: string, authorization: string) => {
     seen.length = 0;
     let go!: () => void;
@@ -572,8 +572,14 @@ test("a token renewed while the request's body was still coming in: the request 
     const answer = fetch(`https://localhost:${upstream.port}/v1/messages`, { method: "POST", proxy: proxyUrl, tls: { ca }, headers: { authorization, "content-type": "application/json" }, body, keepalive: false });
     return { answer, go };
   };
+  const once = async (pet: string, authorization: string) => {
+    seen.length = 0;
+    at(pet);
+    return fetch(`https://localhost:${upstream.port}/v1/messages`, { method: "POST", proxy: proxyUrl, tls: { ca }, headers: { authorization, "content-type": "application/json" }, body: "{}", keepalive: false });
+  };
+  const keys = policy.keys;
   try {
-    // A sign-in's key: V1 current at the first check; V2 published while the body comes in.
+    // A sign-in's key: TOKEN-ONE current at the first check, TOKEN-TWO published while the body comes in.
     secrets["key.sub"] = "TOKEN-ONE";
     let current = "TOKEN-ONE";
     coming = (_secret, _signal, _binding, value) => (value === undefined || value === current ? {} : { none: true });
@@ -582,27 +588,31 @@ test("a token renewed while the request's body was still coming in: the request 
     secrets["key.sub"] = "TOKEN-TWO";
     current = "TOKEN-TWO";
     key.go();
-    expect((await key.answer).status).toBe(200);
-    expect(seen.map(({ headers }) => headers.authorization)).toEqual(["Bearer TOKEN-TWO"]);
-    // Withdrawn with no successor meanwhile: 503, nothing sent.
-    current = "TOKEN-TWO";
-    const lost = await send("signed", "Bearer placeholder");
-    await Bun.sleep(200);
-    delete secrets["key.sub"];
-    current = "none";
-    lost.go();
-    expect((await lost.answer).status).toBe(503);
+    expect((await key.answer).status).toBe(503);
     expect(seen).toEqual([]);
-    // An owner's secret a source keeps, renewed meanwhile: its current value goes, never the one read before.
+    // Tried again: the current value.
+    expect((await once("signed", "Bearer placeholder")).status).toBe(200);
+    expect(seen.map(({ headers }) => headers.authorization)).toEqual(["Bearer TOKEN-TWO"]);
+    // An owner's secret a source keeps, renewed meanwhile: 503, then the current value.
     secrets["secret.work.vault"] = "VALUE-ONE";
     coming = () => ({});
     const owned = await send("sourced", SOURCED);
     await Bun.sleep(200);
     secrets["secret.work.vault"] = "VALUE-TWO";
     owned.go();
-    expect((await owned.answer).status).toBe(200);
+    expect((await owned.answer).status).toBe(503);
+    expect(seen).toEqual([]);
+    expect((await once("sourced", SOURCED)).status).toBe(200);
     expect(seen.map(({ headers }) => headers.authorization)).toEqual(["VALUE-TWO"]);
+    // This host taken off the secret while the body comes in (its value unchanged): nothing sent.
+    const narrowed = await send("sourced", SOURCED);
+    await Bun.sleep(200);
+    policy = { ...policy, keys: (keys ?? []).map((entry) => (entry.pet === "sourced" ? { ...entry, credentials: [] } : entry)) };
+    narrowed.go();
+    expect((await narrowed.answer).status).toBe(503);
+    expect(seen).toEqual([]);
   } finally {
+    policy = { ...policy, keys };
     coming = undefined;
     delete secrets["key.sub"];
     delete secrets["secret.work.vault"];

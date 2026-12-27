@@ -8,6 +8,8 @@ import { keySecret } from "../../src/app/gateway";
 import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
 import { codexKeeper, codexSubscription, startCodexSubscriptions } from "../../src/agent-adapters/codex-app-server/credential-source";
 import { CodexRefresher } from "../../src/agent-adapters/codex-app-server/host-auth";
+import { knownChannelKinds } from "../../src/app/kinds";
+import { ConfigStore } from "../../src/infra/config-store";
 import type { AgentAdapter, KeyUse } from "../../src/core/agent";
 import { namesSource, type CredentialSource, type CredentialKeys, type LiveCredentialSource } from "../../src/core/credential-source";
 import type { AgentKey } from "../../src/core/keys";
@@ -236,3 +238,14 @@ test("a ChatGPT store is deleted only once the refresh holding it is over, and a
   expect(refreshed).toHaveLength(1);
 });
 
+
+test("a source's update of its key is asked again under the config's lock: another kind of key there now is never replaced", async () => {
+  const config = new ConfigStore(join(tempDir(), "household.yaml"), knownChannelKinds, []);
+  await config.addKey("k", { provider: "anthropic", value: "sk-ant-api03-pasted-key-of-the-test" });
+  const keys = configKeys(config);
+  await expect(keys.update("k", { provider: "anthropic", value: "claude-signin:org-1", note: "Claude sign-in" }, (current) => namesSource(claudeSignin, current))).rejects.toThrow("became another kind of key");
+  expect((await config.load()).keys[0]!.value).toBe("sk-ant-api03-pasted-key-of-the-test");
+  // Its own kind: replaced.
+  await keys.update("k", { provider: "anthropic", value: "sk-ant-api03-another-pasted-key-test", note: "pasted" }, () => true);
+  expect((await config.load()).keys[0]!.value).toBe("sk-ant-api03-another-pasted-key-test");
+});

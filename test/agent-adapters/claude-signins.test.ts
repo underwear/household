@@ -2,7 +2,10 @@ import { expect, test } from "bun:test";
 import { keyUse } from "../../src/core/agent";
 import { statSync } from "node:fs";
 import { join } from "node:path";
-import { ClaudeSignins, SigninState, SigninStore, startClaudeRefresh } from "../../src/agent-adapters/claude-code-tmux/credential-source";
+import { claudeSignin, ClaudeSignins, SigninState, SigninStore, startClaudeRefresh } from "../../src/agent-adapters/claude-code-tmux/credential-source";
+import { configKeys } from "../../src/app/credential-sources";
+import { knownChannelKinds } from "../../src/app/kinds";
+import { ConfigStore } from "../../src/infra/config-store";
 import type { SigninVm } from "../../src/core/credential-source";
 import { credentialsFile, type ClaudeCredentials } from "../../src/agent-adapters/claude-code-tmux/signin";
 import { petKeys } from "../../src/app/keys";
@@ -493,4 +496,30 @@ test("a key's renewals held by its deletion: a due token boots no VM; `abort` cl
   again.release();
   again.release();
   expect(state.held("claude")).toBe(false);
+});
+
+test("a Claude sign-in waiting for its code while a pasted key is put under its name: its save refuses to replace that key, and leaves nothing of the sign-in", async () => {
+  const dir = tempDir();
+  const config = new ConfigStore(join(dir, "household.yaml"), knownChannelKinds, []);
+  let typed = false;
+  const live = claudeSignin.start({
+    root: join(dir, "claude-auth"), keys: configKeys(config),
+    launch: async () => ({
+      exec: async (command) => {
+        const words = command.join(" ");
+        if (words.startsWith("tmux capture-pane")) return { ok: true, output: "visit: https://claude.com/cai/oauth/authorize?code=true&state=x" };
+        if (words.startsWith("tmux send-keys")) { typed = true; return { ok: true, output: "" }; }
+        if (command[0] === "cat") return typed ? { ok: true, output: credentialsFile(credentials("a", Date.now() + 8 * HOUR)) } : { ok: false, output: "" };
+        if (words.includes("claude auth status")) return { ok: true, output: status };
+        return { ok: false, output: "" };
+      },
+      close: async () => {},
+    }),
+  });
+  if (live.mint?.kind !== "code") throw new Error("not a code sign-in");
+  const started = await live.mint.flow.start("k");
+  await config.addKey("k", { provider: "anthropic", value: "sk-ant-api03-pasted-meanwhile-key-of-the-test" });
+  await expect(live.mint.flow.finish(started.id, "Abcdefgh1234#Ijklmnop5678")).rejects.toThrow("key 'k' became another kind of key while it was being signed in");
+  expect((await config.load()).keys.map(({ name, value }) => [name, value])).toEqual([["k", "sk-ant-api03-pasted-meanwhile-key-of-the-test"]]);
+  expect(live.info("k")).toBeUndefined();
 });

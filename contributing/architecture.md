@@ -133,8 +133,14 @@ web (own package) ──► /api of the daemon; types from src/
   `UtilityAsk.signal`), deletes in each source, and retires its own record once that succeeded (a failure is tried
   again, the waits doubling). The answer waits for none (with no renewal, up to 2 s for the deletion; with one, the
   reload is not waited for either) and says when it waits for one. The stop waits for the deletions after its lease
-  wait (same deadline); a record left is done at the next start (`resume`), or dropped if household.yaml still has the
-  key (its removal was never written).
+  wait (same deadline); a record left is done at the next start (`resume`): it names the key it removed by a digest of
+  its provider and value (`keyDigest`, never the value), so it is dropped only if household.yaml still has that very key
+  (its removal never written); another key under the name (added while Household was stopped) keeps itself and the old
+  sign-in is deleted. With Household stopped, the CLI's changes refuse such a name too (`pendingKeyRemoval`, under the
+  daemon's lock). Records are retired only by their task holding their exact text, a failed retirement tried again; an
+  unreadable record keeps the name refused and is adopted at the next start as a removal of unknown key.
+  The gateway asks every managed value again after a request's body is read: its rule still the bot's for that host and
+  the value in its header still the current one, else 503 (never filled again late).
 - **The stop's bound ladder** (`core/stop-bounds.ts`; every deadline from the signal, which `runDaemon` records and
   passes to `stop`): a renewal's exec (60 s) < the **lease wait** at signal + 100 s (`STOP_LEASE_WAIT_MS`: built-in
   renewals, plugin leases, then the sign-in VMs' drains, one deadline; `closeLeases` shuts the lease gate at its start,

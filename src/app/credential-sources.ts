@@ -1,5 +1,5 @@
 import { dirname, join } from "node:path";
-import type { CredentialKeys, CredentialSource, CredentialSourceDeps, Keeper, LiveCredentialSource, SigninInfo, SigninMint } from "../core/credential-source";
+import { KeyKindChanged, type CredentialKeys, type CredentialSource, type CredentialSourceDeps, type Keeper, type LiveCredentialSource, type SigninInfo, type SigninMint } from "../core/credential-source";
 import type { AgentSubject } from "../core/egress";
 import type { Endpoint } from "../core/network-policy";
 import type { KeyRef } from "../core/plugin";
@@ -34,7 +34,20 @@ export function configKeys(config: Pick<ConfigStore, "load" | "addKey" | "update
   return {
     find: async (name) => (await config.load()).keys.find((key) => key.name === name),
     add: async (name, fields) => { await config.addKey(name, fields); },
-    update: async (name, fields) => { await config.updateKey(name, fields); },
+    // A source's own replacement, asked again under the config's lock: never over another kind of key put there meanwhile.
+    update: async (name, fields, replaces) => {
+      let changed = false;
+      try {
+        await config.updateKey(name, fields, replaces ? { precondition: (household) => {
+          const current = household.keys.find((key) => key.name === name);
+          changed = current !== undefined && !replaces(current);
+          return changed ? "another kind of key" : undefined;
+        } } : {});
+      } catch (error) {
+        if (changed) throw new KeyKindChanged(name);
+        throw error;
+      }
+    },
   };
 }
 

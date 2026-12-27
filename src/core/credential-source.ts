@@ -3,6 +3,7 @@ import type { BackupData } from "./backup-data";
 import type { AgentKey, Provider } from "./keys";
 import type { Endpoint } from "./network-policy";
 import type { SigninSetup } from "./onboarding";
+import { HouseholdError } from "./errors";
 import { absolutePath } from "./harness-contract";
 import { coreVariable, credentialOrEndpointName, HARNESS_ENV_NAME } from "./harness-env";
 
@@ -104,7 +105,16 @@ export interface SavedKey { provider: Provider; value: string; note: string }
 export interface CredentialKeys {
   find(name: string): Promise<AgentKey | undefined>;
   add(name: string, fields: SavedKey): Promise<void>;
-  update(name: string, fields: SavedKey): Promise<void>;
+  /**
+   * Replaces key `name`'s fields. `replaces`, asked under the config's lock with the key as it is then: one it says no
+   * to (another kind of key put there meanwhile, a pasted one) refuses the edit with `KeyKindChanged`.
+   */
+  update(name: string, fields: SavedKey, replaces?: (current: AgentKey) => boolean): Promise<void>;
+}
+
+/** A source's save refused: the key of its name became another kind meanwhile (a pasted key), never replaced by it. */
+export class KeyKindChanged extends HouseholdError {
+  constructor(name: string) { super(`key '${name}' became another kind of key while it was being signed in (a pasted key, say): the sign-in was not saved`); }
 }
 
 /** What a source is started with. */

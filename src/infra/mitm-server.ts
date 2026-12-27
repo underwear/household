@@ -202,10 +202,10 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
           return off ? signinSourceOff("label" in off ? off.label : undefined) : SIGNIN_ENDED;
         };
         /**
-         * The managed values this request is about to carry, with where each goes: asked again right before it goes (a
-         * body read in between), and filled from what is current then.
+         * The managed values this request is about to carry, each the exact value put into its header with the rule it
+         * was put in by: asked again right before it goes (a body read in between), never filled again.
          */
-        const managed: ({ key: true; secret: string; value?: string; header: string; prefix: string } | { key: false; secret: string; binding?: string; header: string; sent: string; match: string })[] = [];
+        const managed: { key: boolean; rule: CredentialRule; value: string }[] = [];
         if (keys.length > 0) {
           const read = () => keys.map((credential) => ({ credential, secret: options.readSecret(credential.secret) }));
           let secrets = read();
@@ -249,7 +249,7 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
           for (const name of strip) headers.delete(name);
           for (const { credential, secret } of secrets) {
             headers.set(credential.header, `${credential.prefix}${secret}`);
-            if (credential.managed) managed.push({ key: true, secret: credential.secret, ...(secret === undefined ? {} : { value: secret }), header: credential.header, prefix: credential.prefix });
+            if (credential.managed && secret !== undefined) managed.push({ key: true, rule: credential, value: secret });
           }
           swapped = true;
           keyed = true;
@@ -281,7 +281,7 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
             }
             hold.abort();
             if (value === undefined) return refuse(SOURCE_VALUE_UNAVAILABLE, 503, { "retry-after": String(TOKEN_RETRY_AFTER_S) });
-            managed.push({ key: false, secret: credential.secret, ...(credential.binding === undefined ? {} : { binding: credential.binding }), header: credential.header, sent, match: credential.match });
+            managed.push({ key: false, rule: credential, value });
           }
           const filled = fillPlaceholder(sent, credential.match, value);
           if (filled === undefined) continue;
@@ -293,35 +293,27 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
           if (held) return refuse(held.reason, 429, { "retry-after": String(Math.max(1, Math.ceil((held.retryAfterMs ?? 60_000) / 1000))) });
         }
         // The body first (it may take a while), then every managed value this request carries asked once more, right
-        // before it goes, and filled from what is current then: a source turned off, failed past its hold, or a value
-        // withdrawn or run out with no successor is never sent; one renewed meanwhile goes with its successor.
+        // before it goes, as it was put in: its rule still the bot's for this host, and the value in its header still
+        // the current one for it. Anything else (a host the secret no longer names, a value renewed, withdrawn or run out
+        // meanwhile) is 503: tried again, the request gets the rules and values as they are then. Never filled again late.
         const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer();
         if (managed.length > 0) {
           const now = new AbortController();
           now.abort();
           const unavailable = (key: boolean) => refuse(key ? TOKEN_UNAVAILABLE : SOURCE_VALUE_UNAVAILABLE, 503, { "retry-after": String(TOKEN_RETRY_AFTER_S) });
+          const rules = options.credentials(session.pet, session.target);
+          const same = (a: CredentialRule, b: CredentialRule) => a.secret === b.secret && a.header === b.header && a.prefix === b.prefix && a.match === b.match && a.binding === b.binding && a.managed === b.managed;
           for (const used of managed) {
+            if ("refused" in rules || !rules.some((rule) => same(rule, used.rule))) return unavailable(used.key);
             if (used.key) {
-              let value = used.value;
-              let said = options.tokenComing?.(used.secret, now.signal, undefined, value) ?? {};
-              // Not current any more: its successor, if the gateway has one that is current.
-              if (!("ended" in said) && said.none) {
-                value = options.readSecret(used.secret);
-                said = value === undefined ? { none: true } : options.tokenComing?.(used.secret, now.signal, undefined, value) ?? {};
-              }
+              const said = options.tokenComing?.(used.rule.secret, now.signal, undefined, used.value) ?? {};
               if ("ended" in said) return refuse(endedWords([said]));
-              if (said.none || value === undefined) return unavailable(true);
-              headers.set(used.header, `${used.prefix}${value}`);
+              if (said.none || options.readSecret(used.rule.secret) !== used.value) return unavailable(true);
               continue;
             }
-            const said = options.tokenComing?.(used.secret, now.signal, used.binding) ?? {};
+            const said = options.tokenComing?.(used.rule.secret, now.signal, used.rule.binding) ?? {};
             if ("ended" in said) return refuse("elsewhere" in said && said.elsewhere ? SOURCE_NOT_FOR_HOST : SOURCE_UNAVAILABLE);
-            if (said.none) return unavailable(false);
-            // The file as it is now (its keeper's value for this binding): never a value read before the body came in.
-            const current = options.readSecret(used.secret);
-            const filled = current === undefined ? undefined : fillPlaceholder(used.sent, used.match, current);
-            if (filled === undefined) return unavailable(false);
-            headers.set(used.header, filled);
+            if (said.none || options.readSecret(used.rule.secret) !== used.value) return unavailable(false);
           }
         }
         const standIn = options.upstreamAt?.(session.target);

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { codexAuthEnvironment, CodexRefresher, readLocalCodexAuth, startCodexRefresh, type LocalCodexAuth, type RefreshFailures, type RefreshReservations } from "./host-auth";
 import { hostCodex } from "./host-codex";
 import { parseSubscriptionMarker, SUBSCRIPTION_MARKER, SUBSCRIPTION_PREFIX } from "./auth";
-import type { CredentialKeys, CredentialSource, CredentialSourceDeps, DeviceLogin, Keeper, LiveCredentialSource, SigninInfo } from "../../core/credential-source";
+import { KeyKindChanged, type CredentialKeys, type CredentialSource, type CredentialSourceDeps, type DeviceLogin, type Keeper, type LiveCredentialSource, type SigninInfo } from "../../core/credential-source";
 import { HouseholdError } from "../../core/errors";
 import { assertName } from "../../core/names";
 
@@ -63,7 +63,8 @@ export interface LoginAttempt { cancelled: boolean; saving: boolean }
 async function saveSubscription(keys: CredentialKeys, name: string, file: string, auth: LocalCodexAuth, note: string, existing?: { note?: string }) {
   chmodSync(file, 0o600);
   const fields = { provider: "openai", value: `${SUBSCRIPTION_PREFIX}${auth.accountId}`, note: existing?.note ?? note };
-  if (existing) await keys.update(name, fields);
+  // Never over another kind of key put under its name meanwhile (asked again under the config's lock).
+  if (existing) await keys.update(name, fields, (current) => current.provider === "openai" && parseSubscriptionMarker(current.value) !== undefined);
   else await keys.add(name, fields);
 }
 
@@ -115,15 +116,24 @@ export async function startDeviceLogin(root: string, keys: CredentialKeys, name:
   if (before && !before.cancelled) throw new HouseholdError(`a ChatGPT sign-in of key '${name}' is already under way: finish or cancel it first`);
   const attempt: LoginAttempt = { cancelled: false, saving: false };
   attempts.set(name, attempt);
-  mkdirSync(root, { recursive: true, mode: 0o700 });
-  chmodSync(root, 0o700);
-  // Its own folder: what Codex writes stays out of the key's store until this attempt is the one saved.
-  const scratch = await mkdtemp(join(root, ATTEMPT_PREFIX));
-  chmodSync(scratch, 0o700);
+  // From here every way out lets go of this attempt (and only it) and of the folder it made.
+  let made: string | undefined;
   const over = async () => {
     if (attempts.get(name) === attempt) attempts.delete(name);
-    await rm(scratch, { recursive: true, force: true }).catch(() => {});
+    if (made !== undefined) await rm(made, { recursive: true, force: true }).catch(() => {});
   };
+  let scratch: string;
+  try {
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    chmodSync(root, 0o700);
+    // Its own folder: what Codex writes stays out of the key's store until this attempt is the one saved.
+    scratch = await mkdtemp(join(root, ATTEMPT_PREFIX));
+    made = scratch;
+    chmodSync(scratch, 0o700);
+  } catch (error) {
+    await over();
+    throw error;
+  }
   let child: ReturnType<typeof Bun.spawn<"ignore", "pipe", "pipe">>;
   try {
     child = Bun.spawn([hostCodex(), "-c", 'forced_login_method="chatgpt"', "-c", 'cli_auth_credentials_store="file"', "login", "--device-auth"], {
@@ -175,7 +185,7 @@ export async function startDeviceLogin(root: string, keys: CredentialKeys, name:
         const { file } = dedicatedHome(root, name);
         await rename(join(scratch, "auth.json"), file);
         try { await saveSubscription(keys, name, file, auth, note ?? "Household ChatGPT subscription", existing); }
-        catch (error) { if (!existing) await rm(file, { force: true }).catch(() => {}); throw error; }
+        catch (error) { if (!existing || error instanceof KeyKindChanged) await rm(file, { force: true }).catch(() => {}); throw error; }
       });
     } finally { await over(); }
   })();
