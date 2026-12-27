@@ -2,12 +2,14 @@ import { expect, test } from "bun:test";
 import { UTILITY_SUBJECT } from "../../src/app/credential-sources";
 import { bundledPlugins, type BundledPlugin } from "../../src/app/plugins";
 import { INSIDE_RELOAD_WORDS } from "../../src/app/utility-vms";
-import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
+import { credentialRoot } from "../../src/app/credential-sources";
+import { readFileSync, writeFileSync } from "node:fs";
+import { claudeSignin, SigninStore } from "../../src/agent-adapters/claude-code-tmux/credential-source";
 import { decide } from "../../src/core/egress";
 import type { ContainerSpec } from "../../src/infra/runtime";
 import type { HouseholdPlugin, PluginContext, PluginUtilityVm, UtilityPhase } from "../../src/plugin-api";
 import { waitFor } from "../helpers";
-import { householdFixture, type HouseholdFixture } from "./household-fixture";
+import { FIXTURE, householdFixture, type HouseholdFixture } from "./household-fixture";
 
 /*
  * Utility VMs through the daemon (p6-design.md §4.4, P6.3a): the built-in Claude sign-in's and a bundled plugin's
@@ -20,7 +22,7 @@ import { householdFixture, type HouseholdFixture } from "./household-fixture";
 const SIGNER_HOSTS = ["login.fixture-provider.com", "api.fixture-provider.com"];
 
 /** What the fixture signer saw: its ctx, and what its activate's try from inside the start's reload got. */
-interface Signer { ctx?: PluginContext; insideReload?: string; activations: number }
+interface Signer { ctx?: PluginContext; insideReload?: string; activations: number; /** Set: from its activation on, it asks every 5 ms until a VM or a refusal other than the reload's, each answer kept. */ during?: string[] }
 
 /** A bundled key source declaring its sign-in VMs: Claude Code's locked image, two hosts, one variable. */
 function signerBundled(signer: Signer, overrides: { utility?: unknown; target?: string; connect?: readonly unknown[] } = {}): BundledPlugin {
@@ -39,6 +41,18 @@ function signerBundled(signer: Signer, overrides: { utility?: unknown; target?: 
       signer.activations++;
       // From inside the start's reload: refused at once, nothing booted.
       await ctx.agents?.utility("fixture-signin", "renew").then(() => { signer.insideReload = "booted"; }, (error: Error) => { signer.insideReload = error.message; });
+      const during = signer.during;
+      if (during) {
+        let asking = false;
+        const stop = ctx.timers.interval(() => {
+          if (asking) return;
+          asking = true;
+          void ctx.agents!.utility("fixture-signin", "renew").then(async (vm) => { during.push("booted"); stop(); await vm.close(); }, (error: Error) => {
+            if (!during.includes(error.message)) during.push(error.message);
+            if (error.message !== INSIDE_RELOAD_WORDS) stop();
+          }).finally(() => { asking = false; });
+        }, 5);
+      }
       return { credentialSources: [{ id: "fixture-signin", flows: {}, accounts: () => [], keep: () => {} }] };
     },
   };
@@ -55,7 +69,8 @@ function expectUtilityRules(f: HouseholdFixture, spec: ContainerSpec, hosts: rea
   // Its own subject, under household-auth, as a utility.
   expect(rule.subject).toEqual({ kind: "agent", house: UTILITY_SUBJECT, pet, role: "utility" });
   // The declared hosts exactly, tunnelled: nothing intercepted, no credential to fill.
-  expect(rule.policy).toEqual({ kind: "allowlist", allow: hosts.map((host) => ({ host, port: 443 })) });
+  // Only where they resolve to public addresses: a declared name is no exact entry the owner wrote.
+  expect(rule.policy).toEqual({ kind: "allowlist", allow: hosts.map((host) => ({ host, port: 443, reach: "public" })) });
   expect(rule.intercept).toEqual([]);
   expect(rule.grants ?? []).toEqual([]);
   expect((f.gateway.policy.keys ?? []).find((each) => each.house === UTILITY_SUBJECT && each.pet === pet)?.credentials ?? []).toEqual([]);
@@ -229,5 +244,71 @@ test("a bundled signer that describes its source as a secret's, or with connect 
     expect(signer.activations).toBe(1);
   } finally {
     await daemon.stop();
+  }
+}, 60_000);
+
+test("refused while Household is still starting (a plugin asking from a timer between the start's jobs) and with a workspace named household-auth (a hand-edited config)", async () => {
+  // Still starting: once its activation's job is over and before the first reload has placed anything.
+  {
+    const f = await householdFixture();
+    f.runtime.output = () => "READY";
+    const signer: Signer = { activations: 0, during: [] };
+    const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), signerBundled(signer)] } });
+    try {
+      await waitFor(() => signer.during!.some((each) => each !== INSIDE_RELOAD_WORDS), 5000);
+      expect(signer.during).toContain("Household is still starting: try again in a moment");
+      expect(signer.during).not.toContain("booted");
+      expect(utilitySpecs(f)).toEqual([]);
+    } finally {
+      await daemon.stop();
+    }
+  }
+  // A workspace named household-auth (Household refuses to make one; a hand edit can): no sign-in VM boots.
+  {
+    const f = await householdFixture();
+    f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?code=true&state=fixture" : "READY");
+    await f.config.createHouse("authx");
+    writeFileSync(f.paths.configFile, readFileSync(f.paths.configFile, "utf8").replaceAll("authx", "household-auth"));
+    const daemon = await f.start();
+    try {
+      const answer = await f.api("POST", "/api/sources/claude-signin/signin", { key: "claude-fixture" });
+      const said = JSON.stringify(answer!.body);
+      await Bun.sleep(300);
+      const progress = JSON.stringify((await f.api("GET", "/api/sources/claude-signin/signin/claude-fixture"))?.body ?? {});
+      expect(said + progress).toContain("a workspace is named 'household-auth', which Household keeps for its own sign-in VMs: rename it to sign in to Claude");
+      expect(utilitySpecs(f)).toEqual([]);
+    } finally {
+      await daemon.stop();
+    }
+  }
+}, 30_000);
+
+test("a stop with two sign-ins waiting for their codes and a renewal queued behind them is prompt: the queued renewal is refused (it handed nothing in), none boots, before or after the queue drains", async () => {
+  const f = await householdFixture();
+  f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?code=true&state=fixture" : "READY");
+  // A sign-in due for renewal on a placed bot: the keeper renews it a second after the start's reload.
+  await new SigninStore(credentialRoot(f.paths.configFile, claudeSignin)).save("sub", { accessToken: "sk-ant-oat01-due", refreshToken: "sk-ant-ort01-due", expiresAt: Date.now() + 30 * 60_000, refreshTokenExpiresAt: Date.now() + 20 * 86_400_000, scopes: ["user:inference"] }, { orgId: "org-1" }, Date.now());
+  await f.config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
+  await f.config.addPet(FIXTURE.house, "chair", { title: "Chair", agent: "claude-code-tmux", key: "sub" });
+  const daemon = await f.start();
+  let stopped = false;
+  try {
+    // Two sign-ins take Claude's two places, and wait for their codes.
+    for (const key of ["one", "two"]) expect((await f.api("POST", "/api/sources/claude-signin/signin", { key }))!.status).toBe(201);
+    await waitFor(() => utilitySpecs(f).length === 2, 5000);
+    // The renewal comes due, and queues behind them.
+    await Bun.sleep(2500);
+    expect(utilitySpecs(f).map((spec) => spec.env!.HOUSEHOLD_UTILITY)).toEqual(["signin", "signin"]);
+    const started = Date.now();
+    await daemon.stop();
+    stopped = true;
+    expect(Date.now() - started).toBeLessThan(20_000);
+    await Bun.sleep(500);
+    expect(utilitySpecs(f).filter((spec) => spec.env!.HOUSEHOLD_UTILITY === "renew")).toEqual([]);
+    expect(utilitySpecs(f).length).toBe(2);
+    // Both sign-in VMs are gone.
+    expect(utilitySpecs(f).some((spec) => f.runtime.containers.has(spec.name))).toBe(false);
+  } finally {
+    if (!stopped) await daemon.stop();
   }
 }, 60_000);

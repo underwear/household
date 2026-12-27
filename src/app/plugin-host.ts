@@ -2684,14 +2684,25 @@ export class PluginHost {
         if (purpose !== "signin" && purpose !== "renew") throw new HouseholdError(`plugin ${entry.label}: a sign-in VM is for a sign-in or a renewal ("signin", "renew")`);
         const label = entry.described?.credentialSources?.find((each) => each.id === source)?.label ?? entry.label;
         const hosts = declared.hosts.flatMap((text) => { const host = secretHost(text); return "problem" in host ? [] : [host]; });
+        let handed: UtilityVm | undefined;
         const vm = await this.deps.utilityVms!.open({
           source, service: label, utility: { image: declared.image.harness, home: declared.home, env: declared.env ?? {} }, hosts, purpose,
           // Its listener is its own code: under its generation, never failing the start.
-          ...(typeof progress === "function" ? { progress: (phase: UtilityPhase) => { if (!gen.alive) return; try { this.call(entry.id, gen, "its sign-in VM's progress", () => progress(phase)); } catch { /* a listener's failure is never the start's */ } } } : {}),
+          ...(typeof progress === "function" ? { progress: (phase: UtilityPhase) => {
+            if (!gen.alive) return;
+            try {
+              const told: unknown = this.call(entry.id, gen, "its sign-in VM's progress", () => progress(phase));
+              // An async listener's rejection is its own, never an error nothing handled.
+              if (told && typeof (told as { then?: unknown }).then === "function") (told as Promise<unknown>).then(undefined, () => {});
+            } catch { /* a listener's failure is never the start's */ }
+          } } : {}),
           alive: () => gen.alive,
           gone: `${label} was turned off; start again once it is on`,
           lasting: purpose === "renew",
+          // However it closes (by the plugin, its lifetime, a stop), it is no longer the generation's to close at its finish.
+          closed: () => { if (handed) held.delete(handed); },
         });
+        handed = vm;
         // Its run may have ended since that last check (a turn of the event loop): closed, never handed over.
         if (!gen.alive) { await vm.close().catch(() => {}); throw new HouseholdError(`${label} was turned off; start again once it is on`); }
         held.add(vm);
@@ -2704,7 +2715,7 @@ export class PluginHost {
             if (gen.finished) throw off();
             return vm.exec([...command], stdin, ms);
           },
-          close: async () => { held.delete(vm); await vm.close(); },
+          close: () => vm.close(),
         });
       },
     });

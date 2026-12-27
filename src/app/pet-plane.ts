@@ -247,7 +247,7 @@ function counted(runtime: ExecutionRuntime, changes: Map<string, VmChanges>, hel
 }
 
 /** An agent's image being prepared or ready, and who waits to hear that it is being downloaded. */
-interface ImageEntry { promise: Promise<{ ref: string; id: string }>; fetching: boolean; listeners: Set<() => void> }
+interface ImageEntry { promise: Promise<{ ref: string; id: string }>; fetching: boolean; /** Still being prepared: only then does it take listeners. */ pending: boolean; listeners: Set<() => void> }
 
 type ExecutionRuntime = PetRuntime & Pick<ContainerRuntime, "prepareImage">;
 
@@ -940,16 +940,17 @@ export class PetPlane {
   private image({ name, context }: { name: string; context?: string | undefined }, fetching?: () => void): Promise<{ ref: string; id: string }> {
     let entry = this.images.get(name);
     if (!entry) {
-      const made: ImageEntry = { fetching: false, listeners: new Set(), promise: undefined! };
+      const made: ImageEntry = { fetching: false, pending: true, listeners: new Set(), promise: undefined! };
       made.promise = this.runtime.prepareImage(harnessImageName(name), context, () => {
         made.fetching = true;
         for (const each of made.listeners) each();
       });
-      made.promise.then(() => made.listeners.clear(), () => { if (this.images.get(name) === made) this.images.delete(name); });
+      // Settled, it takes no more listeners: one that never downloaded would otherwise keep every caller's.
+      made.promise.then(() => { made.pending = false; made.listeners.clear(); }, () => { made.pending = false; made.listeners.clear(); if (this.images.get(name) === made) this.images.delete(name); });
       this.images.set(name, made);
       entry = made;
     }
-    if (fetching) { if (entry.fetching) fetching(); else entry.listeners.add(fetching); }
+    if (fetching) { if (entry.fetching) fetching(); else if (entry.pending) entry.listeners.add(fetching); }
     return entry.promise;
   }
 
@@ -982,19 +983,24 @@ export class PetPlane {
     };
   }
 
-  /** Removes one throwaway VM (`runUtility`'s, by its identity's `pet`), as when it failed to start. */
-  async removeUtility(pet: string): Promise<void> { await this.removeUtilityVm(`household-utility-${pet}`); }
+  /**
+   * Removes one throwaway VM (`runUtility`'s, by its identity's `pet`). Resolves `true` once the runtime confirms no VM
+   * of this instance's is under its name (removed, absent, or another's there); `false` when it can't remove on a
+   * condition (kept); throws when the removal failed.
+   */
+  removeUtility(pet: string): Promise<boolean> { return this.removeUtilityVm(`household-utility-${pet}`); }
   /**
    * A throwaway VM of this instance, removed only while it carries this instance's utility label: never by name alone.
    * A runtime that cannot remove on a condition keeps it, and it is logged.
    */
-  private async removeUtilityVm(name: string): Promise<void> {
+  private async removeUtilityVm(name: string): Promise<boolean> {
     if (!this.runtime.removeContainerIf) {
       this.note("error", `${name}: kept: the runtime cannot remove a VM on a condition, and Household never removes one by name alone`);
-      return;
+      return false;
     }
     const outcome = await this.runtime.removeContainerIf(name, { [UTILITY_LABEL]: this.owner });
     if (outcome === "mismatch" || outcome === "replaced") this.note("error", `${name}: ${outcome === "mismatch" ? "not removed: the VM under its name is not this Household's sign-in VM" : "removed, but another VM has its name now"}`);
+    return true;
   }
 
   /** Removes this instance's throwaway VMs a crash left behind. */

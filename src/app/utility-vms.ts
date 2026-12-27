@@ -16,8 +16,10 @@ import type { QueueJobs } from "./queue-jobs";
  * waits its turn; each lives a bounded time from its boot. None starts from inside a reload (its network needs a reload
  * of its own, which would wait behind the one asking forever). Whoever asked is asked again after each await (the
  * network, the image, the boot): once it is gone (a plugin turned off) the VM it would have got is closed and nobody
- * gets it. Closing one never waits on the reload queue: it removes the VM and only schedules the reload that drops its
- * subject.
+ * gets it. Closing one never waits on the reload queue: it drops its subject (the reload that publishes that is only
+ * scheduled) and removes the VM; its place among the two is let go only once the runtime confirms the VM is gone, a
+ * removal it can't confirm tried again with a backoff, never through the queue. A stop refuses new VMs, cancels those
+ * waiting for a place, and closes every sign-in VM but a renewal's (whose exchange the stop waits for).
  */
 
 /** What a utility VM is booted for: a new sign-in, or a renewal of one. */
@@ -29,8 +31,12 @@ export type UtilityPhase = "queued" | "image" | "booting";
 export const UTILITY_PER_SOURCE = 2;
 /** How long one lives, from its boot (never from its image's download): a device code lives 15 min; a renewal takes seconds. */
 export const UTILITY_LIFETIME_MS: Readonly<Record<UtilityPurpose, number>> = { signin: 20 * 60_000, renew: 5 * 60_000 };
+/** The waits before a removal the runtime could not confirm is tried again: doubling from the first, at most the last (ms). */
+export const UTILITY_REMOVAL_RETRY_MS = { base: 1_000, max: 60_000 } as const;
 /** The refusal of a utility VM asked from inside a reload (the first-look rule, M5). */
 export const INSIDE_RELOAD_WORDS = "a sign-in VM can't start inside a reload; schedule it after";
+/** The refusal of a utility VM asked for, or still waiting for a place, once Household is stopping. */
+export const STOPPING_WORDS = "Household is stopping: no sign-in VM starts now";
 
 /** What a utility VM is asked with. */
 export interface UtilityAsk {
@@ -43,30 +49,32 @@ export interface UtilityAsk {
   /** What it may reach: its source's declared hosts, exactly. */
   hosts: readonly Endpoint[];
   purpose: UtilityPurpose;
+  /** Told each phase; a listener that throws (or whose promise rejects) changes nothing. */
   progress?: (phase: UtilityPhase) => void;
   /**
    * Whether whoever asked may still have it (a plugin's generation not ended), asked at the start and after each await;
-   * once it says no, what it got is closed and the call rejects with `gone`. Absent: always.
+   * once it says no, what it got is closed and the call rejects with `gone`. Absent: always (until a stop).
    */
   alive?: () => boolean;
   /** The words of that refusal ("Claude sign-in was turned off; start again once it is on"). */
   gone?: string;
   /** Its commands outlast a stop's cancel (`ContainerRuntime.exec`'s `lasting`): a renewal's rotated tokens are the only copy until saved. */
   lasting?: boolean;
+  /** Told once when the VM it got closes, whatever closed it (its owner, its lifetime, a stop). */
+  closed?: () => void;
 }
 
 /** A utility VM handed out: commands in it, and its end. */
 export interface UtilityVm {
   /** Runs `command`; once the VM is closed (its lifetime over, say) it resolves `ok: false`, whatever was running. */
   exec(command: string[], stdin?: string, timeoutMs?: number): Promise<{ ok: boolean; output: string }>;
-  /** Removes the VM and lets its place go; its subject goes with a reload it schedules, never waits for. */
+  /** Drops its subject (its reload scheduled, never waited for) and removes the VM; its place goes once it is gone. */
   close(): Promise<void>;
 }
 
-/** A VM as the runtime booted it (`PetPlane.runUtility`). */
+/** A VM as the runtime booted it (`PetPlane.runUtility`): commands in it (its removal is `UtilityVmsDeps.remove`'s). */
 export interface BootedUtility {
   exec(command: string[], stdin?: string, timeoutMs?: number): Promise<{ ok: boolean; output: string }>;
-  close(): Promise<void>;
 }
 
 export interface UtilityVmsDeps {
@@ -85,18 +93,33 @@ export interface UtilityVmsDeps {
    * nothing boots, it throws).
    */
   boot(image: UtilityImage, identity: { house: string; pet: string }, env: Readonly<Record<string, string>>, options: { utility: UtilityPurpose; progress?: (phase: "image" | "booting") => void; lasting?: boolean; still?: () => boolean }): Promise<BootedUtility>;
-  /** Removes VM `pet` (one whose boot failed). */
-  remove(pet: string): Promise<void>;
+  /**
+   * Removes VM `pet` (on this instance's label, never by name alone): resolves `true` once the runtime confirms it is
+   * gone (removed, or no VM of ours under its name); `false` or a throw when it can't tell, and it is tried again.
+   */
+  remove(pet: string): Promise<boolean>;
   /** Fixed words only. */
   log?(text: string): void;
   timers?: { set(fn: () => void, ms: number): unknown; clear(handle: unknown): void };
 }
 
+/** A VM handed out, as the service keeps it until it is gone. */
+interface Running { purpose: UtilityPurpose; lasting: boolean; close(): Promise<void> }
+
 /** Core's utility VMs, for the built-in sources and plugins' alike (`ctx.agents.utility`). */
 export class UtilityVms {
-  /** By source: how many hold a place now, and who waits for one, in order. */
-  private readonly places = new Map<string, { held: number; waiting: (() => void)[] }>();
+  /** By source: how many hold a place now, and who waits for one, in order (each with its cancellation). */
+  private readonly places = new Map<string, { held: number; waiting: { grant(): void; cancel(error: Error): void }[] }>();
+  /** The VMs handed out and not closed. */
+  private readonly running = new Set<Running>();
+  /** Removals the runtime could not confirm, by VM name: tried again on a timer, their places held meanwhile. */
+  private readonly retrying = new Map<string, unknown>();
+  private stopped = false;
   constructor(private readonly deps: UtilityVmsDeps) {}
+
+  private get timers() {
+    return this.deps.timers ?? { set: (fn: () => void, ms: number) => { const timer = setTimeout(fn, ms); timer.unref?.(); return timer; }, clear: (handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>) };
+  }
 
   /** How many of `source`'s VMs hold a place, and how many wait (tests, status). */
   load(source: string): { held: number; waiting: number } {
@@ -104,20 +127,33 @@ export class UtilityVms {
     return { held: places?.held ?? 0, waiting: places?.waiting.length ?? 0 };
   }
 
-  /** A utility VM for `ask`, booted and checked; refused at once from inside a reload. */
+  /** The VMs whose removal waits to be confirmed (tests, status). */
+  unconfirmed(): number { return this.retrying.size; }
+
+  /** A utility VM for `ask`, booted and checked; refused at once from inside a reload, or once Household is stopping. */
   async open(ask: UtilityAsk): Promise<UtilityVm> {
     // Synchronously, before anything is queued: its network's reload would wait behind the one asking.
     if (this.deps.jobs.running()) throw new HouseholdError(INSIDE_RELOAD_WORDS);
-    const alive = ask.alive ?? (() => true);
-    const gone = () => new HouseholdError(ask.gone ?? `${ask.service} sign-ins can't start now`);
+    if (this.stopped) throw new HouseholdError(STOPPING_WORDS);
+    const wanted = ask.alive ?? (() => true);
+    const alive = () => !this.stopped && wanted();
+    const gone = () => new HouseholdError(this.stopped ? STOPPING_WORDS : ask.gone ?? `${ask.service} sign-ins can't start now`);
     if (!alive()) throw gone();
     const refused = this.deps.refused?.(ask.service);
     if (refused) throw new HouseholdError(refused);
     const problem = utilityProblem(ask.utility);
     if (problem) throw new HouseholdError(`${ask.service} sign-ins: ${problem}`);
     const image = this.deps.image(ask.utility, ask.service);
-    const letGo = await this.place(ask.source, () => ask.progress?.("queued"));
+    const tell = (phase: UtilityPhase) => {
+      try {
+        const told: unknown = ask.progress?.(phase);
+        if (told instanceof Promise) told.catch(() => {});
+      } catch { /* a listener's failure is never the start's */ }
+    };
+    const letGo = await this.place(ask.source, () => tell("queued"));
     const pet = `u-${randomBytes(5).toString("hex")}`;
+    // Asked to boot: from here a VM of this name may exist, and its place goes only once its removal is confirmed.
+    let asked = false;
     let booted: BootedUtility | undefined;
     try {
       if (!alive()) throw gone();
@@ -125,34 +161,50 @@ export class UtilityVms {
       await this.deps.network();
       if (!alive()) throw gone();
       try {
+        asked = true;
         booted = await this.deps.boot(image, { house: UTILITY_SUBJECT, pet }, ask.utility.env, {
-          utility: ask.purpose, ...(ask.progress ? { progress: (phase: "image" | "booting") => { try { ask.progress?.(phase); } catch { /* a listener's failure is never the boot's */ } } } : {}), ...(ask.lasting ? { lasting: true } : {}), still: alive,
+          utility: ask.purpose, ...(ask.progress ? { progress: tell } : {}), ...(ask.lasting ? { lasting: true } : {}), still: alive,
         });
       } catch (error) {
-        // Never by name alone (`removeUtility` checks this instance's label), and this one only: another may be mid-renewal.
-        await this.deps.remove(pet).catch(() => {});
         throw alive() ? error : gone();
       }
       if (!alive()) throw gone();
     } catch (error) {
-      if (booted) await booted.close().catch(() => {});
-      this.release(pet, letGo);
+      this.dropSubject(pet);
+      // A failed partial boot, or a caller gone after the boot: its place is held until the VM is confirmed gone.
+      if (asked) void this.retire(pet, letGo); else letGo();
       throw error;
     }
     return this.handOut(ask, pet, booted, letGo);
   }
 
+  /**
+   * Household stops: no VM starts any more, those waiting for a place are refused, and every VM handed out is closed
+   * but a renewal's (`lasting`: its exchange may be under way, and the stop waits for it; its owner closes it). Removals
+   * still unconfirmed stop being tried (the next start's sweep, `removeUtilities`, takes what is left).
+   */
+  async stop(): Promise<void> {
+    this.stopped = true;
+    for (const places of this.places.values()) for (const waiter of places.waiting.splice(0)) waiter.cancel(new HouseholdError(STOPPING_WORDS));
+    await Promise.all([...this.running].filter((vm) => !vm.lasting).map((vm) => vm.close().catch(() => {})));
+    for (const handle of this.retrying.values()) this.timers.clear(handle);
+    this.retrying.clear();
+  }
+
   /** The VM booted for `ask`, its lifetime counted from now. */
   private handOut(ask: UtilityAsk, pet: string, booted: BootedUtility, letGo: () => void): UtilityVm {
-    const timers = this.deps.timers ?? { set: (fn: () => void, ms: number) => { const timer = setTimeout(fn, ms); timer.unref?.(); return timer; }, clear: (handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>) };
+    const timers = this.timers;
     let closing: Promise<void> | undefined;
     const { promise: closed, resolve: markClosed } = Promise.withResolvers<{ ok: false; output: string }>();
+    const own: Running = { purpose: ask.purpose, lasting: ask.lasting === true, close: () => close() };
     const close = (): Promise<void> => {
       closing ??= (async () => {
         timers.clear(lifetime);
+        this.running.delete(own);
         markClosed({ ok: false, output: "" });
-        try { await booted.close(); } catch { /* removed by the next start's sweep (`removeUtilities`) */ }
-        this.release(pet, letGo);
+        try { ask.closed?.(); } catch { /* a listener's failure is never the close's */ }
+        this.dropSubject(pet);
+        await this.retire(pet, letGo);
       })();
       return closing;
     };
@@ -160,6 +212,7 @@ export class UtilityVms {
       try { this.deps.log?.(`${ask.service} sign-in VM: closed after its ${UTILITY_LIFETIME_MS[ask.purpose] / 60_000} minutes`); } catch { /* the log's failure is never the close's */ }
       void close();
     }, UTILITY_LIFETIME_MS[ask.purpose]);
+    this.running.add(own);
     return Object.freeze({
       exec: async (command: string[], stdin?: string, timeoutMs?: number) => {
         if (closing) return { ok: false, output: "" };
@@ -169,30 +222,51 @@ export class UtilityVms {
     });
   }
 
-  /** Lets VM `pet`'s place and subject go: its subject leaves with a reload scheduled now, never waited for (H1b). */
-  private release(pet: string, letGo: () => void): void {
-    letGo();
+  /** VM `pet`'s subject goes: the reload that publishes that is scheduled now, never waited for (H1b). */
+  private dropSubject(pet: string): void {
     if (!this.deps.subjects.delete(pet)) return;
     void this.deps.network().catch(() => {});
   }
 
-  /** A place among `source`'s two, waiting in turn (`queued` told once when it must): resolves to its letting go. */
+  /**
+   * Removes VM `pet`; once the runtime confirms it is gone its place is let go. One it can't confirm (the removal
+   * threw, or said it could not) keeps its place and is tried again, the waits doubling, on a timer of its own: never
+   * through the reload queue. Resolves after the first attempt.
+   */
+  private async retire(pet: string, letGo: () => void, wait: number = UTILITY_REMOVAL_RETRY_MS.base): Promise<void> {
+    let gone = false;
+    try { gone = await this.deps.remove(pet); } catch { gone = false; }
+    if (gone) {
+      this.retrying.delete(pet);
+      letGo();
+      return;
+    }
+    if (this.stopped) { this.retrying.delete(pet); return; }
+    try { this.deps.log?.(`sign-in VM household-utility-${pet}: its removal could not be confirmed; tried again in ${Math.round(wait / 1000)} s, its place held until it is gone`); } catch { /* the log's failure is never the retry's */ }
+    this.retrying.set(pet, this.timers.set(() => { void this.retire(pet, letGo, Math.min(wait * 2, UTILITY_REMOVAL_RETRY_MS.max)); }, wait));
+  }
+
+  /**
+   * A place among `source`'s two, waiting in turn: the waiter is in line before `queued` is told (a listener that asks
+   * for another VM queues behind it). Resolves to its letting go; rejects when a stop cancels the wait.
+   */
   private async place(source: string, queued: () => void): Promise<() => void> {
     let places = this.places.get(source);
     if (!places) { places = { held: 0, waiting: [] }; this.places.set(source, places); }
     const own = places;
     if (own.held < UTILITY_PER_SOURCE) own.held++;
     else {
-      try { queued(); } catch { /* a listener's failure is never the start's */ }
       // Handed over by the one letting go: its place passes on without being freed first.
-      await new Promise<void>((resolve) => { own.waiting.push(resolve); });
+      const granted = new Promise<void>((grant, cancel) => { own.waiting.push({ grant, cancel }); });
+      queued();
+      await granted;
     }
     let held = true;
     return () => {
       if (!held) return;
       held = false;
       const next = own.waiting.shift();
-      if (next) next();
+      if (next) next.grant();
       else if (--own.held === 0) this.places.delete(source);
     };
   }

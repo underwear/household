@@ -674,13 +674,17 @@ Three checks, each in its own place:
   `HOME`, proxy variables and `HOUSEHOLD_UTILITY` come after it (and `utilityProblem` refuses a source env naming
   them). Every sign-in VM, a built-in source's (`launchSigninVm`) or a bundled plugin's (`ctx.agents.utility`), boots
   through `UtilityVms` (`app/utility-vms.ts`): a subject of its own (`utilitySubject`: `household-auth`, `u-<random>`,
-  role `utility`, the declared hosts exactly, `intercept: []`), no home, mount, relay token, MCP tools or guest
-  services; at most two per source, a third queued; a lifetime from its boot (20 min for a sign-in, 5 for a renewal),
+  role `utility`, the declared hosts exactly with `reach: "public"`, so a name resolving to a local address is refused,
+  `intercept: []`), no home, mount, relay token, MCP tools or guest services; at most two per source, a third queued
+  (in line before its `queued` listener is told), a place let go only once the runtime confirms the VM gone (a removal
+  it can't confirm is retried on its own timer, doubling from 1 s to 60 s, never through the queue); a stop
+  (`UtilityVms.stop`, first in the daemon's stop) refuses new VMs, cancels those waiting and closes every VM but a
+  renewal's, whose exchange the stop waits for; a lifetime from its boot (20 min for a sign-in, 5 for a renewal),
   past which its exec resolves `ok: false`; refused at once while the queue job its caller belongs to runs
   (`QueueJobs`, an AsyncLocalStorage record that `enqueue` sets and timers carry: its network would wait behind that
   job); whoever asked is asked again after the network, the image and the boot (`alive`: a plugin's generation), and a
-  VM it no longer wants is closed, never handed out; `close()` removes the VM and only schedules the reload that drops
-  its subject. A plugin's source may declare its sign-in VMs (`provides.credentialSources[].utility`: the harness whose
+  VM it no longer wants is closed, never handed out; `close()` drops its subject (scheduling the reload, never
+  awaiting it), removes the VM, and tells its asker (`UtilityAsk.closed`: the plugin host's generation forgets it). A plugin's source may declare its sign-in VMs (`provides.credentialSources[].utility`: the harness whose
   locked image it boots, home, hosts, env) only in a bundled manifest; that makes it a key source (described `target:
   "key"`, no connect flows), which is no secrets' provider and is told nothing to keep until the sign-ins move (P6.8). A source mints and refreshes its accounts' tokens on the host (or in a throwaway sign-in
   VM that reaches only its sign-in hosts) and declares what of its data a backup carries. App code finds sources in

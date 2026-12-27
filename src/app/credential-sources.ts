@@ -21,10 +21,12 @@ export const UTILITY_SUBJECT = "household-auth";
 
 /**
  * Sign-in VM `pet`'s network subject: its own (`utility`), under the name Household keeps for them, reaching its
- * source's sign-in hosts alone (tunnelled, never intercepted); never a workspace's, nor a scout's.
+ * source's sign-in hosts alone (tunnelled, never intercepted), and only where they resolve to public addresses
+ * (`reach: "public"`): a declared name is no exact entry the owner wrote, so a resolver answering with a local address
+ * never takes a VM holding sign-in tokens onto the local network. Never a workspace's subject, nor a scout's.
  */
 export function utilitySubject(pet: string, hosts: readonly Endpoint[]): SubjectSpec & { subject: AgentSubject } {
-  return { subject: { kind: "agent", house: UTILITY_SUBJECT, pet, role: "utility" }, policy: { kind: "allowlist", allow: [...hosts] }, intercept: [] };
+  return { subject: { kind: "agent", house: UTILITY_SUBJECT, pet, role: "utility" }, policy: { kind: "allowlist", allow: hosts.map(({ host, port }) => ({ host, port, reach: "public" as const })) }, intercept: [] };
 }
 
 /** The config's keys as a source reads and saves its own. */

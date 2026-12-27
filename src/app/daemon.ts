@@ -3590,6 +3590,7 @@ export async function startDaemon(deps: DaemonDeps) {
     await chatWatches.stopAll();
     onboarding.stopAll();
     sourceSignins.stopAll();
+    await utilityVms.stop();
     await plugins.stopAll().catch(() => {});
     await monitoring?.stop();
     await networkRequests.stop();
@@ -3718,6 +3719,9 @@ export async function startDaemon(deps: DaemonDeps) {
       // No sign-in renewal starts from here: the wait below is for those already under way, and nothing would wait for
       // one that started during it.
       sourceValues.closeRenewals();
+      // Nor any sign-in VM: those waiting for a place are refused (a queued renewal has handed nothing in yet), and the
+      // sign-in VMs are closed; a renewal's VM stays for the exchange the wait below is for.
+      await utilityVms.stop();
       harnessWatch?.stop();
       sideworkers.stop();
       await scouts.stop();

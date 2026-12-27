@@ -5,7 +5,7 @@ import type { SubjectSpec } from "../../src/app/gateway";
 import type { UtilityImage } from "../../src/app/harness-images";
 import { PetPlane } from "../../src/app/pet-plane";
 import { QueueJobs } from "../../src/app/queue-jobs";
-import { INSIDE_RELOAD_WORDS, UTILITY_LIFETIME_MS, UTILITY_PER_SOURCE, UtilityVms, type BootedUtility, type UtilityAsk, type UtilityPhase, type UtilityVmsDeps } from "../../src/app/utility-vms";
+import { INSIDE_RELOAD_WORDS, STOPPING_WORDS, UTILITY_LIFETIME_MS, UTILITY_PER_SOURCE, UtilityVms, type BootedUtility, type UtilityAsk, type UtilityPhase, type UtilityVmsDeps } from "../../src/app/utility-vms";
 import { FakeRuntime } from "./fake-runtime";
 import { waitFor } from "../helpers";
 
@@ -46,11 +46,13 @@ interface Rig {
   images: string[];
   /** How many boots were asked for (an image fetched, a VM started). */
   boots: number;
+  /** How many more removals fail (the runtime can't confirm). */
+  failRemoval: number;
 }
 
 function rig(overrides: Partial<UtilityVmsDeps> = {}): Rig {
   const timers = manualTimers();
-  const r: Rig = { vms: undefined!, jobs: new QueueJobs(), subjects: new Map(), booted: [], removed: [], networks: 0, timers, network: async () => {}, images: [], boots: 0 };
+  const r: Rig = { vms: undefined!, jobs: new QueueJobs(), subjects: new Map(), booted: [], removed: [], networks: 0, timers, network: async () => {}, images: [], boots: 0, failRemoval: 0 };
   r.vms = new UtilityVms({
     jobs: r.jobs,
     image: (utility) => { r.images.push(utility.image); return { name: utility.image, home: utility.home }; },
@@ -62,9 +64,15 @@ function rig(overrides: Partial<UtilityVmsDeps> = {}): Rig {
       if (options.still && !options.still()) throw new Error("no longer wanted");
       const entry = { pet: identity.pet, env, options, image, closed: false };
       r.booted.push(entry);
-      return { exec: async () => ({ ok: true, output: "done" }), close: async () => { entry.closed = true; } } satisfies BootedUtility;
+      return { exec: async () => ({ ok: true, output: "done" }) } satisfies BootedUtility;
     },
-    remove: async (pet) => { r.removed.push(pet); },
+    // Confirmed gone unless a test makes it fail (`failRemoval`: how many more attempts throw).
+    remove: async (pet) => {
+      r.removed.push(pet);
+      if (r.failRemoval > 0) { r.failRemoval--; throw new Error("msb rm failed"); }
+      for (const entry of r.booted) if (entry.pet === pet) entry.closed = true;
+      return true;
+    },
     timers: timers.timers,
     ...overrides,
   });
@@ -73,12 +81,12 @@ function rig(overrides: Partial<UtilityVmsDeps> = {}): Rig {
 
 const ask = (extra: Partial<UtilityAsk> = {}): UtilityAsk => ({ source: "fixture-signin", service: "Fixture", utility: UTILITY, hosts: HOSTS, purpose: "renew", ...extra });
 
-test("its subject is its own under household-auth, as a utility, reaching the declared hosts exactly, tunnelled and never intercepted; its image is the one the caller resolves (the lock's)", async () => {
+test("its subject is its own under household-auth, as a utility, reaching the declared hosts exactly and only at public addresses, tunnelled and never intercepted; its image is the one the caller resolves (the lock's)", async () => {
   const r = rig();
   const vm = await r.vms.open(ask());
   const [pet, spec] = [...r.subjects][0]!;
   expect(pet).toMatch(/^u-[0-9a-f]{10}$/);
-  expect(spec).toEqual({ subject: { kind: "agent", house: "household-auth", pet, role: "utility" }, policy: { kind: "allowlist", allow: HOSTS }, intercept: [] });
+  expect(spec).toEqual({ subject: { kind: "agent", house: "household-auth", pet, role: "utility" }, policy: { kind: "allowlist", allow: HOSTS.map((host) => ({ ...host, reach: "public" })) }, intercept: [] });
   expect(r.booted[0]!.pet).toBe(pet);
   expect(r.booted[0]!.image).toEqual({ name: "fixture-harness", home: "/home/agent" });
   expect(r.images).toEqual(["fixture-harness"]);
@@ -142,7 +150,7 @@ test("its lifetime counts from its boot, never from a slow image: past it the VM
   const booted = r.booted[0]!;
   // One whose exec hangs when its time comes.
   const hang = new Promise<{ ok: boolean; output: string }>(() => {});
-  const slowRig = rig({ boot: async (image, identity, env, options) => { r.booted.push({ pet: identity.pet, env, options, image, closed: false }); return { exec: () => hang, close: async () => { r.booted.at(-1)!.closed = true; } }; } });
+  const slowRig = rig({ boot: async (image, identity, env, options) => { r.booted.push({ pet: identity.pet, env, options, image, closed: false }); return { exec: () => hang }; } });
   const slow = await slowRig.vms.open(ask({ purpose: "signin" }));
   expect(slowRig.timers.set.map(({ ms }) => ms)).toEqual([UTILITY_LIFETIME_MS.signin]);
   const running = slow.exec(["sleep", "infinity"]);
@@ -226,7 +234,7 @@ test("whoever asked is asked again after each await: gone during the network, du
   // During the boot itself: booted, then closed, never handed out.
   {
     let alive = true;
-    const r = rig({ boot: async (image, identity, env, options) => { const entry = { pet: identity.pet, env, options, image, closed: false }; r.booted.push(entry); alive = false; return { exec: async () => ({ ok: true, output: "" }), close: async () => { entry.closed = true; } }; } });
+    const r = rig({ boot: async (image, identity, env, options) => { const entry = { pet: identity.pet, env, options, image, closed: false }; r.booted.push(entry); alive = false; return { exec: async () => ({ ok: true, output: "" }) }; } });
     await expect(r.vms.open(ask({ alive: () => alive, gone }))).rejects.toThrow(gone);
     expect(r.booted.map(({ closed }) => closed)).toEqual([true]);
     expect([r.subjects.size, r.vms.load("fixture-signin").held]).toEqual([0, 0]);
@@ -298,4 +306,134 @@ test("the VM PetPlane boots for it: its source's env with core's after it, the p
   // Not wanted once its image is ready: nothing runs.
   await expect(plane.runUtility({ name: "fixture-harness", home: "/home/agent" }, { house: "household-auth", pet: "u-3" }, {}, { utility: "renew", still: () => false })).rejects.toThrow("no longer wanted");
   expect(runtime.specs.some((each) => each.name === "household-utility-u-3")).toBe(false);
+});
+
+/** The VMs of `r` booted and not removed: what really runs. */
+const runningVms = (r: Rig) => r.booted.filter(({ closed }) => !closed).length;
+
+test("a removal the runtime can't confirm keeps its place: never more than two running, the retry on its own timer, and only one waiter advances once it is gone", async () => {
+  const r = rig();
+  const held = [await r.vms.open(ask()), await r.vms.open(ask())];
+  const waiting = [r.vms.open(ask()), r.vms.open(ask())];
+  await waitFor(() => r.vms.load("fixture-signin").waiting === 2);
+  r.failRemoval = 1;
+  await held[0]!.close();
+  // Still running as far as anyone can tell: its place held, nobody advanced.
+  expect(runningVms(r)).toBe(2);
+  expect(r.vms.load("fixture-signin")).toEqual({ held: 2, waiting: 2 });
+  expect(r.vms.unconfirmed()).toBe(1);
+  expect(r.booted.length).toBe(2);
+  // Its retry, on a timer of its own (the first wait), never through the queue.
+  const retry = r.timers.set.find(({ ms }) => ms === 1_000)!;
+  retry.fn();
+  await waitFor(() => r.booted.length === 3, 2000);
+  // Once gone, one waiter (the first) took its place; the other still waits; two run.
+  expect(r.vms.unconfirmed()).toBe(0);
+  expect(r.vms.load("fixture-signin")).toEqual({ held: 2, waiting: 1 });
+  expect(runningVms(r)).toBe(2);
+  await (await waiting[0]!).close();
+  await (await waiting[1]!).close();
+  await held[1]!.close();
+});
+
+test("a failed partial boot, and a caller gone after its boot, keep their place until the runtime confirms the VM gone", async () => {
+  // The boot threw after the VM may have started; its removal fails once.
+  const r = rig({ boot: async () => { throw new Error("msb run failed half way"); } });
+  r.failRemoval = 1;
+  await expect(r.vms.open(ask())).rejects.toThrow("msb run failed half way");
+  expect([r.vms.load("fixture-signin").held, r.vms.unconfirmed()]).toEqual([1, 1]);
+  r.timers.set.find(({ ms }) => ms === 1_000)!.fn();
+  await waitFor(() => r.vms.load("fixture-signin").held === 0);
+  expect(r.vms.unconfirmed()).toBe(0);
+  // Gone after the boot: the same.
+  let alive = true;
+  const s = rig({ boot: async (image, identity, env, options) => { s.booted.push({ pet: identity.pet, env, options, image, closed: false }); alive = false; return { exec: async () => ({ ok: true, output: "" }) }; } });
+  s.failRemoval = 2;
+  await expect(s.vms.open(ask({ alive: () => alive, gone: "gone" }))).rejects.toThrow("gone");
+  expect([s.vms.load("fixture-signin").held, runningVms(s)]).toEqual([1, 1]);
+  // The waits double: 1 s, then 2 s.
+  s.timers.set.find(({ ms }) => ms === 1_000)!.fn();
+  await waitFor(() => s.timers.set.some(({ ms }) => ms === 2_000));
+  expect(s.vms.load("fixture-signin").held).toBe(1);
+  s.timers.set.find(({ ms }) => ms === 2_000)!.fn();
+  await waitFor(() => s.vms.load("fixture-signin").held === 0);
+  expect(runningVms(s)).toBe(0);
+});
+
+test("a queued listener that asks for another VM queues it behind its own: the first waiting takes the first place freed", async () => {
+  const r = rig();
+  const held = [await r.vms.open(ask()), await r.vms.open(ask())];
+  const order: string[] = [];
+  let d: Promise<unknown> | undefined;
+  const c = r.vms.open(ask({ progress: (phase) => { if (phase === "queued" && !d) d = r.vms.open(ask()).then(() => order.push("d")); } })).then(() => order.push("c"));
+  await waitFor(() => r.vms.load("fixture-signin").waiting === 2);
+  await held[0]!.close();
+  await c;
+  expect(order).toEqual(["c"]);
+  await held[1]!.close();
+  await d;
+  expect(order).toEqual(["c", "d"]);
+});
+
+test("refused when Household is still starting or a workspace is named household-auth: no place taken, nothing published or booted", async () => {
+  for (const words of ["Household is still starting: try again in a moment", "a workspace is named 'household-auth', which Household keeps for its own sign-in VMs: rename it to sign in to Fixture"]) {
+    const r = rig({ refused: () => words });
+    await expect(r.vms.open(ask())).rejects.toThrow(words);
+    expect([r.boots, r.subjects.size, r.networks, r.vms.load("fixture-signin").held]).toEqual([0, 0, 0, 0]);
+  }
+});
+
+test("stop: no VM starts after it, those waiting for a place are refused, sign-in VMs closed and a renewal's kept for its exchange; nothing boots once the places free", async () => {
+  const r = rig();
+  const signins = [await r.vms.open(ask({ purpose: "signin" })), await r.vms.open(ask({ purpose: "signin" }))];
+  const renewal = r.vms.open(ask({ purpose: "renew", lasting: true }));
+  await waitFor(() => r.vms.load("fixture-signin").waiting === 1);
+  const other = await r.vms.open(ask({ source: "other-signin", purpose: "renew", lasting: true }));
+  const started = Date.now();
+  await r.vms.stop();
+  expect(Date.now() - started).toBeLessThan(500);
+  // The queued renewal handed nothing in: refused, never booted.
+  await expect(renewal).rejects.toThrow(STOPPING_WORDS);
+  expect(r.booted.filter(({ options }) => options.utility === "renew").length).toBe(1);
+  // The sign-ins closed; the other source's renewal (its exchange may be under way) kept for its owner to close.
+  expect(r.booted.filter(({ options }) => options.utility === "signin").map(({ closed }) => closed)).toEqual([true, true]);
+  expect(r.booted.find(({ options }) => options.utility === "renew")!.closed).toBe(false);
+  expect(await other.exec(["true"])).toEqual({ ok: true, output: "done" });
+  await other.close();
+  // Nothing new.
+  await expect(r.vms.open(ask())).rejects.toThrow(STOPPING_WORDS);
+  await Bun.sleep(20);
+  expect(r.booted.length).toBe(3);
+  void signins;
+});
+
+test("the image cache takes progress listeners only while the image is being prepared: a ready image keeps none", async () => {
+  const runtime = new FakeRuntime();
+  runtime.output = () => "READY";
+  const plane = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, { host: "h", proxyPort: 1, relayPort: 2, tokenFor: () => "t" });
+  for (let i = 0; i < 4; i++) await plane.runUtility({ name: "fixture-harness", home: "/home/agent" }, { house: "household-auth", pet: `u-${i}` }, {}, { utility: "renew", progress: () => {} });
+  const images = (plane as unknown as { images: Map<string, { listeners: Set<unknown> }> }).images;
+  expect(images.get("fixture-harness")!.listeners.size).toBe(0);
+});
+
+test("stop: a VM waiting for a place two renewals hold is refused at once (its wait cancelled, not left until a place frees); one booting when the stop comes is closed, never handed out", async () => {
+  const r = rig();
+  const renewals = [await r.vms.open(ask({ lasting: true })), await r.vms.open(ask({ lasting: true }))];
+  const queued = r.vms.open(ask({ lasting: true }));
+  await waitFor(() => r.vms.load("fixture-signin").waiting === 1);
+  // Booting under another source while the stop comes.
+  let release!: () => void;
+  r.gate = new Promise<void>((resolve) => { release = resolve; });
+  const booting = r.vms.open(ask({ source: "other-signin" }));
+  await waitFor(() => r.boots === 3);
+  await r.vms.stop();
+  // Refused at once: both renewals still hold their places (kept for their exchanges).
+  expect(await Promise.race([queued.then(() => "handed", (error: Error) => error.message), Bun.sleep(100).then(() => "waiting")])).toBe(STOPPING_WORDS);
+  expect(r.vms.load("fixture-signin")).toEqual({ held: 2, waiting: 0 });
+  release();
+  await expect(booting).rejects.toThrow(STOPPING_WORDS);
+  // Its image ready after the stop: nothing booted, the name it would have had cleaned up.
+  expect(r.booted.length).toBe(2);
+  expect(r.removed.length).toBe(1);
+  for (const vm of renewals) await vm.close();
 });

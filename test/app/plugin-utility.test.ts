@@ -2,10 +2,11 @@ import { expect, test } from "bun:test";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
 import { PluginHost, PortBook } from "../../src/app/plugin-host";
 import type { BundledPlugin } from "../../src/app/plugins";
-import type { UtilityAsk, UtilityVm } from "../../src/app/utility-vms";
+import { UtilityVms, type UtilityAsk, type UtilityVm } from "../../src/app/utility-vms";
+import { QueueJobs } from "../../src/app/queue-jobs";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import type { HouseholdPlugin, PluginContext } from "../../src/plugin-api";
-import { tempDir } from "../helpers";
+import { tempDir, waitFor } from "../helpers";
 import { vaultBundled, VaultService } from "../plugins/fixture-source";
 
 /*
@@ -42,22 +43,22 @@ function host(bundled: BundledPlugin[], open: (ask: UtilityAsk) => Promise<Utili
   return { plugins, start };
 }
 
-/** A VM as the fake core hands it out: its closes counted. */
-const fakeVm = () => { const vm = { closed: 0, exec: async () => ({ ok: true, output: "out" }), close: async () => { vm.closed++; } }; return vm; };
+/** A VM as the fake core hands it out: its closes counted, its asker told it closed (as `UtilityVms` tells it). */
+const fakeVm = (ask?: UtilityAsk) => { const vm = { closed: 0, exec: async () => ({ ok: true, output: "out" }), close: async () => { vm.closed++; ask?.closed?.(); } }; return vm; };
 
 test("what core is asked to boot is the manifest's alone, for the plugin's own source; its VMs are closed at its finish; it is no secrets' provider; a plugin declaring none has no ctx.agents", async () => {
   const seen: { ctx?: PluginContext } = {};
   const asks: UtilityAsk[] = [];
   const vms: ReturnType<typeof fakeVm>[] = [];
   const service = new VaultService();
-  const { plugins, start } = host([signer(seen), vaultBundled(service)], async (ask) => { asks.push(ask); const vm = fakeVm(); vms.push(vm); return vm; });
+  const { plugins, start } = host([signer(seen), vaultBundled(service)], async (ask) => { asks.push(ask); const vm = fakeVm(ask); vms.push(vm); return vm; });
   await start();
   expect(plugins.list().find((each) => each.id === "signer")!.state).toBe("active");
   // Its source fills keys: never among the secrets' providers (the vault's is).
   expect(plugins.credentialSources().map((each) => each.id)).toEqual(["vault"]);
   const renew = await seen.ctx!.agents!.utility("fixture-signin", "renew");
   await seen.ctx!.agents!.utility("fixture-signin", "signin");
-  expect(asks.map(({ alive: _alive, progress: _progress, ...rest }) => rest)).toEqual([
+  expect(asks.map(({ alive: _alive, progress: _progress, closed: _closed, ...rest }) => rest)).toEqual([
     { source: "fixture-signin", service: "Fixture sign-in", utility: { image: "claude-code-tmux", home: "/home/agent", env: { FIXTURE_QUIET: "1" } }, hosts: [{ host: "login.fixture-provider.com", port: 443 }, { host: "api.fixture-provider.com", port: 8443 }], purpose: "renew", gone: "Fixture sign-in was turned off; start again once it is on", lasting: true },
     { source: "fixture-signin", service: "Fixture sign-in", utility: { image: "claude-code-tmux", home: "/home/agent", env: { FIXTURE_QUIET: "1" } }, hosts: [{ host: "login.fixture-provider.com", port: 443 }, { host: "api.fixture-provider.com", port: 8443 }], purpose: "signin", gone: "Fixture sign-in was turned off; start again once it is on", lasting: false },
   ]);
@@ -86,4 +87,54 @@ test("a VM is never handed to a generation that ended in the turn between core's
   await plugins.activateAll();
   await expect(seen.ctx!.agents!.utility("fixture-signin", "renew")).rejects.toThrow("Fixture sign-in was turned off; start again once it is on");
   expect(vm.closed).toBe(1);
+});
+
+/** A plugin host over core's real `UtilityVms` (fake boot and removal, a controlled clock), with the signer. */
+function realVms() {
+  const seen: { ctx?: PluginContext } = {};
+  const timers: { fn: () => void; ms: number }[] = [];
+  const removals: string[] = [];
+  const vms = new UtilityVms({
+    jobs: new QueueJobs(), subjects: new Map(), network: async () => {}, image: (utility) => ({ name: utility.image, home: utility.home }),
+    boot: async (_image, _identity, _env, options) => { options.progress?.("booting"); return { exec: async () => ({ ok: true, output: "" }) }; },
+    remove: async (pet) => { removals.push(pet); return true; },
+    timers: { set: (fn, ms) => { timers.push({ fn, ms }); return timers.length - 1; }, clear: () => {} },
+  });
+  // What the host itself closes (the generation's finish, the plugin's own close), apart from a VM's expiry.
+  const hostCloses: number[] = [];
+  const { plugins, start } = host([signer(seen)], async (ask) => {
+    const vm = await vms.open(ask);
+    return { exec: vm.exec, close: () => { hostCloses.push(1); return vm.close(); } };
+  });
+  return { seen, timers, removals, plugins, start, hostCloses };
+}
+
+test("a VM that expires is no longer the generation's: its finish closes nothing again (every close, expiry included, tells the host)", async () => {
+  const { seen, timers, removals, plugins, start, hostCloses } = realVms();
+  await start();
+  // Two at once (its source's places), each expiring, then two more.
+  for (let i = 0; i < 2; i++) await seen.ctx!.agents!.utility("fixture-signin", "renew");
+  expect(removals.length).toBe(0);
+  // Every one's lifetime comes.
+  for (const timer of timers.splice(0)) timer.fn();
+  await waitFor(() => removals.length === 2);
+  for (let i = 0; i < 2; i++) await seen.ctx!.agents!.utility("fixture-signin", "renew");
+  for (const timer of timers.splice(0)) timer.fn();
+  await waitFor(() => removals.length === 4);
+  await plugins.reconcile({ signer: { enabled: false } });
+  await Bun.sleep(20);
+  // Its finish found none of them still held: the host closed none, nothing removed twice.
+  expect(hostCloses).toEqual([]);
+  expect(removals.length).toBe(4);
+  expect(new Set(removals).size).toBe(4);
+});
+
+test("a progress listener that throws, or whose promise rejects, changes nothing: the VM is handed over, and no error goes unhandled", async () => {
+  const { seen, start } = realVms();
+  await start();
+  const sync = await seen.ctx!.agents!.utility("fixture-signin", "renew", () => { throw new Error("listener failed"); });
+  const async = await seen.ctx!.agents!.utility("fixture-signin", "renew", async () => { await Bun.sleep(1); throw new Error("listener failed later"); });
+  await Bun.sleep(20);
+  expect(await sync.exec(["true"])).toEqual({ ok: true, output: "" });
+  expect(await async.exec(["true"])).toEqual({ ok: true, output: "" });
 });
