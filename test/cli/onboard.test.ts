@@ -4,6 +4,9 @@ import { withClaudeCode } from "../plugins/claude-code-kit";
 import { HouseholdError } from "../../src/core/errors";
 import { knownAgents, setupCatalogOf } from "../../src/app/agents";
 import { configCheck } from "../../src/app/kinds";
+import { describedHarnesses, readBundled } from "../../src/app/bundled-kinds";
+import { bundledPlugins } from "../../src/app/plugins";
+import { offHarnessWords } from "../../src/core/onboarding";
 import { withBundledKinds, withBundledPlatforms } from "../plugins/http-channel-kit";
 import { onboard, runnableNow, setupThroughDaemon, type OnboardDeps, type SetupPlan } from "../../src/cli/onboard";
 import type { Terminal } from "../../src/cli/terminal";
@@ -549,6 +552,8 @@ test("written through the running Household: its answer says whether it is still
   } });
   expect(calls).toEqual([]);
   expect(io.said()).toContain("Household is running and is still applying the changes (house status shows when it is done)");
+  // What was added, the bot its setup made too, as a run with Household stopped says it.
+  expect(io.said()).toContain("  Added: key claude, workspace home, @house_bot with owner Igor, bot assistant.");
 });
 
 /** Setup's write as the `house` command makes it with Household stopped: the daemon's lock, then a store made in its scope. */
@@ -592,4 +597,23 @@ test("written here (Household stopped once the bot was watched, before the owner
   });
   expect(seen).toEqual(["scoped", "an edit", "string"]);
   expect(await house()).toMatchObject({ channels: [{ chat: GROUP, token: TOKEN }], pets: [{ name: "assistant" }] });
+});
+
+test("a harness that can't start (an older Household's local copy of its plugin's id installed) is not offered, nor its saved keys; with nothing else, setup says the way out, never \"turn it on\"", async () => {
+  const words = "Household's own Claude Code can't start while a local plugin named claude-code from an older Household is installed: remove it (`house plugin remove claude-code`)";
+  const blocked = new Map([["claude-code", words]]);
+  const codexOnly = describedHarnesses(await readBundled(undefined, bundledPlugins(), blocked));
+  const { config, run } = setup({ setup: setupCatalogOf(codexOnly), agents: codexOnly });
+  await config.addKey("claude", { provider: "anthropic", value: "sk-ant-oat01-saved-0123456789" });
+  await config.addKey("openai", { provider: "openai", value: "sk-proj-saved-0123456789" });
+  const io = await run(["", ...FIRST.slice(3)]);
+  expect(io.said()).toContain("Saved keys\n  1) openai — ChatGPT / OpenAI\nAdd a new key\n  2) ChatGPT / OpenAI");
+  expect(io.said()).not.toContain("claude — ");
+  expect(io.said()).not.toContain("Your bots run Claude Code");
+  expect((await config.load()).houses[0]!.pets).toMatchObject([{ agent: "codex-app-server", key: "openai" }]);
+  // Codex merely off besides: how to turn it on, and the blocked one's way out.
+  const none = describedHarnesses(await readBundled({ codex: { enabled: false } }, bundledPlugins(), blocked));
+  const off = setup({ setup: setupCatalogOf(none), agents: none });
+  await expect(off.run([])).rejects.toThrow(`No harness runs bots now: turn Codex on in Settings → Plugins (\`house plugin enable codex\`) first; or: ${words}.`);
+  expect(offHarnessWords(setupCatalogOf(none).providers.find((each) => each.id === "anthropic")!)).toBe(`Claude Code does not run bots now: ${words}; then set up the bot.`);
 });

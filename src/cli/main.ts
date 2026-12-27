@@ -5,7 +5,7 @@ import { OPTIONS } from "./options";
 import { parseArgs } from "node:util";
 import { runDaemon, type DashboardLink, type ReloadReport, type StatusReport } from "../app/daemon";
 import { formatVersion, householdVersion } from "../app/version";
-import { DEFAULT_AGENT, harnessVariableWords, keyKind, knownCredentialSources, LEGACY_SIGNIN_WORDS, setupCatalogOf, takenProviders, typedKeyProblem, type HarnessMap } from "../app/agents";
+import { DEFAULT_AGENT, harnessVariableWords, keyKind, knownCredentialSources, LEGACY_SIGNIN_WORDS, takenProviders, typedKeyProblem, type HarnessMap } from "../app/agents";
 import { shownName } from "../core/names";
 import { unavailableWords } from "../app/channels";
 import { ChannelRegistry, configCheck, householdConfig, knownChannelKinds } from "../app/kinds";
@@ -37,7 +37,8 @@ import { CHAT_USAGE, runChat } from "./chat";
 import type { WriteView } from "../app/web-views";
 import { approvalLines, pluginLines, channelLines, channelProblemLines, dataLines, degradedLines, keptLines, placementLines, queuedLine, signedOutLines, subjectLine, storageLines } from "./status";
 import { keyRemove, keySignin, signInThroughDaemon, type KeyCommandDeps } from "./signin";
-import { onboard, runnableNow, setupThroughDaemon, type OnboardDeps } from "./onboard";
+import type { SetupCatalog } from "../core/onboarding";
+import { onboard, runnableNow, setupAsDecided, setupThroughDaemon, type OnboardDeps } from "./onboard";
 import { update } from "./update";
 import { consoleTerminal } from "./terminal";
 import { daemonWatch } from "./telegram/setup-watch";
@@ -251,7 +252,9 @@ async function startOnboarding(paths: Paths, display: Facts, factsIn: (store: Co
     watch: async (token, options) => daemonWatch(paths, { path: (kind) => setupPath(kind, "watch") })(token, options),
     checkGroup: async (token, chat, house, kind) => api(paths, "POST", await setupPath(kind, "check-chat"), { house, kind, token, chat }),
     // Every sign-in through the daemon, which onboarding brings up first: nothing of a source runs here.
-    setup: setupCatalogOf(agents),
+    // As Household decides it (the running one's, or read under its lock with the database): never offered, a harness
+    // that can't start.
+    setup: await setupAsDecided(edit, (scope) => factsIn(scope).harnesses.agents, async () => (await api<{ setup: SetupCatalog }>(paths, "GET", "/api/me")).setup),
     agents,
     // Asked afresh right before the workspace and the bot are made: the running daemon's registry, else the config.
     runnable: runnableNow({

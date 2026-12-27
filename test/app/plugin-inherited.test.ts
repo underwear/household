@@ -14,6 +14,13 @@ import { pluginLine, pluginsDir, type PluginView } from "../../src/app/plugin-ho
 import { legacyBlocks } from "../../src/app/plugin-inherited";
 import { bundledManifest, bundledPlugins } from "../../src/app/plugins";
 import { runPlugins } from "../../src/cli/plugins";
+import { setupAsDecided } from "../../src/cli/onboard";
+import { changeStore, pluginFacts } from "../../src/cli/stores";
+import { editOrRoute, type EditPlan } from "../../src/app/config-writes";
+import type { HarnessMap } from "../../src/app/agents";
+import type { MeView } from "../../src/app/web-views";
+import { offHarnessWords, type SetupCatalog } from "../../src/core/onboarding";
+import { holdInstanceLock } from "../../src/infra/instance-lock";
 import { CONFIG_VERSION } from "../../src/infra/config-migrations";
 import { ConfigStore } from "../../src/infra/config-store";
 import { callControl, serveControl } from "../../src/infra/control-socket";
@@ -129,6 +136,30 @@ test("offline, a local copy still installed: the CLI's harnesses, doctor's place
   await expect(runPlugins(f.paths, f.config, "plugin", ["disable", "claude-code"], {}, undefined, undefined, editVia(f.paths, f.config))).rejects.toThrow(WORDS);
   expect(await sectionNow(f)).toEqual({ enabled: true });
 });
+
+test("house onboard offers what Household decides: a local copy still installed, Claude is not offered as runnable, its way out removing the copy; with Household running (its own catalog) and stopped (read under its lock, the database too) alike", async () => {
+  const f = await v0240("installed", { enabled: true });
+  const harnesses = new WeakMap<ConfigStore, HarnessMap>();
+  const edit = <T,>(plan: EditPlan<T>) => editOrRoute({ paths: f.paths, store: async (gate) => {
+    const fresh = await pluginFacts(f.paths.configFile, f.paths.database);
+    const store = changeStore(f.paths.configFile, fresh, gate);
+    harnesses.set(store, fresh.harnesses.agents);
+    return store;
+  } }, plan);
+  const claude = (setup: SetupCatalog) => setup.providers.find((each) => each.id === "anthropic")!;
+  const daemon = await f.start();
+  const lock = await holdInstanceLock(f.paths.stateDir);
+  let running: SetupCatalog;
+  try {
+    running = await setupAsDecided(edit, (scope) => harnesses.get(scope)!, async () => ((await f.api("GET", "/api/me"))!.body as MeView).setup);
+  } finally { lock.release(); await daemon.stop(); }
+  const stopped = await setupAsDecided(edit, (scope) => harnesses.get(scope)!, async () => { throw new Error("asked a Household that is stopped"); });
+  for (const [when, setup] of [["running", running], ["stopped", stopped]] as const) {
+    expect([when, claude(setup)]).toEqual([when, expect.objectContaining({ runnable: false, plugin: "claude-code", problem: WORDS })]);
+    expect([when, offHarnessWords(claude(setup))]).toEqual([when, `Claude Code does not run bots now: ${WORDS}; then set up the bot.`]);
+  }
+  expect(await sectionNow(f)).toEqual({ enabled: true });
+}, 30_000);
 
 test("house doctor with Household stopped says Claude Code can't start, in the daemon's words, and leaves the database as it was", async () => {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
