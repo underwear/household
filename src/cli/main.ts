@@ -46,7 +46,8 @@ import { hostCapacity } from "../infra/host";
 import { MICROSANDBOX_VERSION } from "../infra/microsandbox-runtime";
 import { CAPABILITY_USAGE, FEATURES_USAGE, SCOUT_USAGE, runScouts } from "./scouts";
 import { MIGRATE_USAGE, runMigrate } from "./migrate";
-import { DENY_WRITES, editOrRoute, type EditPlan } from "../app/config-writes";
+import { editOrRoute, type EditPlan } from "../app/config-writes";
+import { readingStore } from "./stores";
 import type { WriteGate } from "../infra/config-store";
 import { restoreMarkerProblem } from "../app/migrate-restore";
 import { holdInstanceLock } from "../infra/instance-lock";
@@ -477,7 +478,7 @@ async function main(argv: string[]): Promise<void> {
   // This process's own reads of household.yaml: a store that writes nothing. Every change goes through `edit` (the
   // daemon's lock first: through the running Household, or here with a store bound to that lock; app/config-writes.ts).
   const checkConfig = configCheck(harnesses.agents, undefined, registry.platforms, registry.kinds);
-  const config = householdConfig(paths.configFile, checkConfig, undefined, registry.kinds, withPlugins, DENY_WRITES);
+  const config = readingStore(paths.configFile, checkConfig, registry.kinds, withPlugins);
   /**
    * The bundled plugins' facts as household.yaml asks for them now (kinds, platforms, harnesses), read afresh: with
    * `withDatabase`, also whether an older Household's local copy of a plugin's id keeps it from starting, read from the

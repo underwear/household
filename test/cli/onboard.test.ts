@@ -492,3 +492,59 @@ test("with Household running, setup's answers go once through its own setup: a n
   const plan: SetupPlan = { provider: "anthropic", revision: { count: 0, digest: "" }, key: { name: "claude", kept: false, saw: { provider: "anthropic", kind: null } }, house: { name: "lab", kept: false, cpus: 1, memoryMiB: 512 }, channel: { how: "bot", label: "Telegram", kind: "telegram-private", chat: "777", bot: "@house_bot", token: TOKEN, platform: "telegram", owner: "777", group: false } };
   expect(setupThroughDaemon(plan)).toContain("was not watching @house_bot for this setup");
 });
+
+test("a group Household watched for (by its wait) is checked again through that wait as it is fixed, and is the one handed over; another group's id is refused at that step", async () => {
+  const rechecked: string[] = [];
+  const sent: unknown[] = [];
+  let fixed = false;
+  const { run } = setup({
+    async watch(_token, { group, onContact, onGroup, onListen }) {
+      onListen?.("listen-1");
+      onContact({ id: "777", name: "Igor" });
+      if (group) onGroup({ id: GROUP, title: "Home", problems: ["make the bot an administrator"] });
+      return "timeout";
+    },
+    // The owner fixes the group meanwhile: the wait's own check says so.
+    recheckWatched: async (listen) => { rechecked.push(listen); fixed = true; return { id: GROUP, title: "Home", problems: [] }; },
+    checkGroup: async () => { throw new Error("checked apart from the wait"); },
+  });
+  const through = async (plan: SetupPlan) => {
+    const routed = setupThroughDaemon(plan);
+    if (typeof routed === "string") throw new HouseholdError(routed);
+    return routed(async (call) => { sent.push(call.body); return { house: { pets: [{ name: "assistant" }] } }; });
+  };
+  await run([...FIRST.slice(0, 8), "", ""], { commit: (plan) => through(plan) }); // that's me; Enter: checked again
+  expect([fixed, rechecked]).toEqual([true, ["listen-1"]]);
+  expect(sent).toMatchObject([{ channel: { telegram: { listen: "listen-1", owner: "777", chat: GROUP } } }]);
+  // Another group's id typed at that step: refused there.
+  const other = setup({
+    async watch(_token, { group, onContact, onGroup, onListen }) {
+      onListen?.("listen-2");
+      onContact({ id: "777", name: "Igor" });
+      if (group) onGroup({ id: GROUP, title: "Home", problems: ["make the bot an administrator"] });
+      return "timeout";
+    },
+  });
+  await expect(other.run([...FIRST.slice(0, 8), "", "-1009999999999"], { commit: (plan) => through(plan) })).rejects.toThrow("Household watched @house_bot in group Home, and its setup takes that group only");
+});
+
+test("written through the running Household: its answer says whether it is still applying; no reload and no status asked after it", async () => {
+  const calls: string[] = [];
+  const { run } = setup({
+    daemonUp: async () => { calls.push("status"); return false; },
+    notifyDaemon: async () => { calls.push("reload"); },
+    async watch(_token, { group, onContact, onGroup, onListen }) {
+      onListen?.("listen-1");
+      onContact({ id: "777", name: "Igor" });
+      if (group) onGroup({ id: GROUP, title: "Home", problems: [] });
+      return "done";
+    },
+  });
+  const io = await run(FIRST.slice(0, -1), { commit: async (plan) => {
+    const routed = setupThroughDaemon(plan);
+    if (typeof routed === "string") throw new HouseholdError(routed);
+    return routed(async () => ({ house: { pets: [{ name: "assistant" }] }, applying: true }));
+  } });
+  expect(calls).toEqual([]);
+  expect(io.said()).toContain("Household is running and is still applying the changes (house status shows when it is done)");
+});

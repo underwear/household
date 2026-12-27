@@ -38,30 +38,43 @@ test("with Household running, each command goes through its route: the daemon's 
   };
   expect(await ok(["create", "lab"])).toBe("workspace 'lab' created\n");
   await ok(["key", "add", "spare", "--provider", "anthropic"], "sk-ant-api03-routed-key-0123456789\n");
-  await ok(["key", "set", "spare", "--allow-overage", "on"]);
-  await ok(["key", "set", "spare", "--workspaces", "lab"]);
-  await ok(["secret", "add", "lab", "token", "--host", "api.example.com", "--env", "EXAMPLE_TOKEN", "--value", "routed-secret-value"]);
+  // Both flags at once: both changed, in one request (never one dropped).
+  expect(await ok(["key", "set", "spare", "--allow-overage", "on", "--workspaces", "lab"])).toBe("key 'spare': its bots go on past its allowance, billed apart\nkey 'spare' is for lab only\n");
+  await ok(["secret", "add", "lab", "token", "--host", "api.example.com,api2.example.com", "--env", "EXAMPLE_TOKEN", "--value", "routed-secret-value"]);
   await ok(["secret", "set", "lab", "token", "--env", "EXAMPLE_KEY"]);
-  await ok(["allow", "lab", "docs.example.com"]);
+  // What became of that one entry, as the daemon normalised it: allowed, then already allowed.
+  expect(await ok(["allow", "lab", "Docs.Example.com"])).toBe("workspace 'lab' allows docs.example.com\n");
+  expect(await ok(["allow", "lab", "docs.example.com"])).toBe("workspace 'lab' already allows docs.example.com\n");
+  await ok(["allow", "lab", "*.example.com"]);
   let read = await config.load();
   const lab = read.houses.find((each) => each.name === "lab")!;
   expect(read.keys.find((each) => each.name === "spare")).toMatchObject({ provider: "anthropic", allowOverage: true, houses: ["lab"] });
-  expect(lab.secrets).toMatchObject([{ name: "token", env: "EXAMPLE_KEY", hosts: [expect.objectContaining({ host: "api.example.com" })] }]);
+  expect(lab.secrets).toMatchObject([{ name: "token", env: "EXAMPLE_KEY" }]);
   expect(lab.network.allow.map((entry) => entry.host)).toContain("docs.example.com");
   // No route takes the owner's word that a saved value goes to another host: refused, nothing sent.
   const before = daemon.calls.length;
   const keep = await house(paths, ["secret", "set", "lab", "token", "--host", "other.example.com", "--keep-value"]);
-  expect([keep.code, keep.err]).toEqual([1, expect.stringContaining("--keep-value with --host is taken only with Household stopped")]);
+  expect([keep.code, keep.err]).toEqual([1, expect.stringContaining("--keep-value for a host the secret did not go to is taken only with Household stopped")]);
   expect(daemon.calls.length).toBe(before);
-  await ok(["disallow", "lab", "docs.example.com"]);
+  // Narrowing its hosts (no new host) is the admin's change too: through.
+  await ok(["secret", "set", "lab", "token", "--host", "api.example.com", "--keep-value"]);
+  expect((await config.load()).houses.find((each) => each.name === "lab")!.secrets).toMatchObject([{ hosts: [expect.objectContaining({ host: "api.example.com" })] }]);
+  expect((await config.load()).houses.find((each) => each.name === "lab")!.secrets![0]!.hosts).toHaveLength(1);
+  // More hosts than a secret takes: refused here, as the route would.
+  const many = await house(paths, ["secret", "set", "lab", "token", "--host", Array.from({ length: 21 }, (_, n) => `h${n}.example.com`).join(",")]);
+  expect([many.code, many.err]).toEqual([1, expect.stringContaining("a secret goes to at most 20 hosts")]);
+  // The exact entry removed: said as that entry, never as the host no longer reachable (a wildcard still lets it through).
+  expect(await ok(["disallow", "lab", "docs.example.com"])).toBe("workspace 'lab' no longer has the allowlist entry docs.example.com\n");
+  expect(await ok(["disallow", "lab", "docs.example.com"])).toBe("workspace 'lab' has no allowlist entry docs.example.com\n");
   await ok(["secret", "rm", "lab", "token"]);
   read = await config.load();
   expect(read.houses.find((each) => each.name === "lab")!.secrets ?? []).toEqual([]);
   expect(read.houses.find((each) => each.name === "lab")!.network.allow.map((entry) => entry.host)).not.toContain("docs.example.com");
   // Each went through the daemon's routes, once.
   expect(daemon.said().filter((line) => !line.startsWith("GET"))).toEqual([
-    "POST /api/houses", "POST /api/keys", "PATCH /api/keys/spare", "PATCH /api/keys/spare", "POST /api/houses/lab/secrets",
-    "PATCH /api/houses/lab/secrets/token", "POST /api/houses/lab/allow", "DELETE /api/houses/lab/allow/docs.example.com", "DELETE /api/houses/lab/secrets/token",
+    "POST /api/houses", "POST /api/keys", "PATCH /api/keys/spare", "POST /api/houses/lab/secrets",
+    "PATCH /api/houses/lab/secrets/token", "POST /api/houses/lab/allow", "POST /api/houses/lab/allow", "POST /api/houses/lab/allow",
+    "PATCH /api/houses/lab/secrets/token", "DELETE /api/houses/lab/allow/docs.example.com", "DELETE /api/houses/lab/allow/docs.example.com", "DELETE /api/houses/lab/secrets/token",
   ]);
   // A refusal of the daemon's is said in its words: nothing done here.
   const taken = await house(paths, ["create", "lab"]);
