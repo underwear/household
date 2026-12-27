@@ -314,6 +314,8 @@ export interface DaemonDeps {
     legacy?: Readonly<Record<string, LegacyGrant>>;
     /** python3 for plugins' programs (`ctx.process`), resolved once where the daemon starts: an absolute path; none: not installed. */
     python?: string;
+    /** Looks python3 up again where the daemon started (none known: at each run until it is found). */
+    findPython?: () => string | undefined;
     /**
      * The daemon's own `SSL_CERT_FILE`/`SSL_CERT_DIR` (`certificatesOf`), read where it starts: given to every plugin
      * program as they are (a Python that finds its trust store only through them verifies servers); never a plugin's.
@@ -325,10 +327,12 @@ export interface DaemonDeps {
 }
 
 /** python3 for plugins' programs as `env`'s `PATH` finds it, resolved once where the daemon starts (doctor shows it). */
-function pythonOf(env: Readonly<Record<string, string | undefined>>): { python?: string; certificates?: RunCertificates } {
-  const found = Bun.which("python3", { PATH: env.PATH ?? "" });
+function pythonOf(env: Readonly<Record<string, string | undefined>>): { python?: string; findPython: () => string | undefined; certificates?: RunCertificates } {
+  const PATH = env.PATH ?? "";
+  const find = () => Bun.which("python3", { PATH }) ?? undefined;
+  const found = find();
   const certificates = certificatesOf(env);
-  return { ...(found ? { python: found } : {}), ...(Object.keys(certificates).length ? { certificates } : {}) };
+  return { ...(found ? { python: found } : {}), findPython: find, ...(Object.keys(certificates).length ? { certificates } : {}) };
 }
 
 /** No local plugin records (a daemon given none: tests): nothing installed, and nothing can be. */
@@ -1472,7 +1476,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       ...(() => { const backup = [...backupFindings(paths.stateDir).map(({ text }) => text), ...(holds?.status() ?? [])]; return backup.length ? { backup } : {}; })(),
       ...(() => { const count = unreadableAgentCount(records); return count ? { unreadableAgents: count } : {}; })(),
       ...(() => { const count = deps.strayErrors?.() ?? 0; return count ? { strayErrors: count } : {}; })(),
-      ...(deps.plugins?.python ? { python: deps.plugins.python } : {}),
+      ...(pluginProcesses.python ? { python: pluginProcesses.python } : {}),
       ...(() => { const lines = connectorRecordLines(connectorBindings, (provider) => allConnectors().find((each) => each.provider === provider)?.label ?? provider); return lines.problem || lines.warnings.length || lines.notes.length ? { connectorRecords: lines } : {}; })(),
       ...(() => { const lines = sourceValues.warnings(); return lines.length ? { sourceSecrets: lines } : {}; })(),
       ...(() => { const lines = inboxDestinations.notes(appliedHousehold?.houses ?? []); return lines.length ? { destinations: lines } : {}; })(),
@@ -1530,6 +1534,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   const pluginProcesses = new PluginProcesses({
     root: runsDir(pluginsDir(paths.stateDir)), python: deps.plugins?.python,
     ...(deps.plugins?.certificates ? { certificates: deps.plugins.certificates } : {}),
+    ...(deps.plugins?.findPython ? { findPython: deps.plugins.findPython } : {}),
     ...(deps.plugins?.processCap ? { hostCap: deps.plugins.processCap } : {}),
     screen: (resource, withinMs) => ownerDestinations.screenResource(resource, withinMs),
   });

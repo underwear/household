@@ -210,11 +210,11 @@ export class OwnerDestinations {
    * as the owner's save (or the adoption) kept it, its host and port, screened as `screen` does; the host to check TLS
    * by, the port, and the one address to connect to. Without a record: waiting for its address, never reached.
    */
-  async screenResource(resource: string, withinMs?: number): Promise<{ host: string; port: number; address: string } | { refused: string }> {
+  async screenResource(resource: string, withinMs?: number): Promise<{ host: string; port: number; address: string; addresses: string[] } | { refused: string }> {
     const record = this.read(resource);
     if (!record) return { refused: `${resourceLabel(resource)}: ${WAITING}` };
     const screened = await this.screen({ resource, host: record.host, port: record.port }, withinMs);
-    return "refused" in screened ? screened : { host: record.host, port: record.port, address: screened.address };
+    return "refused" in screened ? screened : { host: record.host, port: record.port, address: screened.address, addresses: [...screened.addresses] };
   }
 
   /** A destination's user removed it (an inbox or a connection deleted): its record goes. */

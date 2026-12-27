@@ -213,7 +213,7 @@ describe.if(!!PYTHON)("ctx.process (P5.8)", () => {
     expect(await reason(own.process!.run("driver", { stdin: {}, destinations: [{ resource: "connector:ledger/home/books" }] }))).toStartWith("the destination ");
     expect(await reason(own.process!.run("driver", { stdin: {}, destinations: [{ resource: "connector:ledger/work/other" }] }))).toContain("waiting for its address");
     expect(spawned).toHaveLength(0);
-    expect(decoded(await own.process!.run("driver", { stdin: { code: 0 }, destinations: [{ resource: "connector:ledger/work/books" }] })).out).toEqual({ input: { code: 0 }, household: { connect: [{ host: "mail.example.test", port: 993, address: "93.184.216.34" }] } });
+    expect(decoded(await own.process!.run("driver", { stdin: { code: 0 }, destinations: [{ resource: "connector:ledger/work/books" }] })).out).toEqual({ input: { code: 0 }, household: { connect: [{ host: "mail.example.test", port: 993, address: "93.184.216.34", addresses: ["93.184.216.34"] }] } });
     expect(spawned).toHaveLength(1);
     // The name now answers with loopback (onto the relay's port, say): refused with the screen's words, nothing started.
     answer = ["127.0.0.1"];

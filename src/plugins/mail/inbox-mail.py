@@ -64,13 +64,20 @@ def message(raw, identity, truncated=False):
 class MailError(Exception):
     pass
 
-# Where Household lets this run connect: the mail server's address it screened and pinned (set once, in main).
-ADDRESS = None
+# Where Household lets this run connect: the mail server's addresses it screened and approved, in its order (set once,
+# in main).
+ADDRESSES = []
 
 def pinned(port, timeout):
-    """A connection to the pinned address (Household's), on the server's port: never to what its name resolves to now."""
-    if not ADDRESS: raise MailError("mail")
-    return socket.create_connection((ADDRESS, port), timeout)
+    """A connection to the first of Household's approved addresses that answers, on the server's port, tried in its order
+    (an IPv4 address that refuses, then the IPv6 one, as a name's resolution would): never to what the name resolves to
+    now, nor to anything outside them."""
+    if not ADDRESSES: raise MailError("mail")
+    failure = None
+    for address in ADDRESSES:
+        try: return socket.create_connection((address, port), timeout)
+        except OSError as error: failure = error
+    raise failure
 
 def tls_context(source):
     context = ssl.create_default_context()
@@ -210,7 +217,7 @@ def pop_poll(source, cursor, initial):
 HOST = None
 
 def main():
-    global HOST, ADDRESS
+    global HOST, ADDRESSES
     socket.setdefaulttimeout(15)
     envelope = json.load(sys.stdin)
     request = envelope["input"]
@@ -219,7 +226,9 @@ def main():
     # The one destination this run names: the inbox's server, as Household screened and pinned it.
     connect = (envelope.get("household") or {}).get("connect") or []
     if len(connect) != 1 or connect[0].get("host") != source.get("host") or connect[0].get("port") != source.get("port"): raise MailError("mail")
-    ADDRESS = connect[0]["address"]
+    approved = connect[0].get("addresses") or [connect[0]["address"]]
+    if not isinstance(approved, list) or not all(isinstance(each, str) and each for each in approved): raise MailError("mail")
+    ADDRESSES = approved
     cursor = json.loads(request["cursor"]) if request.get("cursor") else None
     result = (imap_poll if source["kind"] == "imap" else pop_poll)(source, cursor, request["initial"])
     print(json.dumps(result))

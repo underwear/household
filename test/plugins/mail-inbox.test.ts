@@ -39,7 +39,7 @@ beforeAll(async () => {
 
 const old = "Subject: Old mail\r\nFrom: before@example.com\r\n\r\nold";
 const fresh = "Subject: =?UTF-8?B?TmV3IG1haWw=?=\r\nFrom: sender@example.com\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hello inbox</p><script>do bad things</script>";
-async function mailbox(kind: "imap" | "pop3", security: "tls" | "starttls", options: { unsupported?: boolean; rejectUpgrade?: boolean; rejectLogin?: boolean; wrongHost?: boolean; named?: boolean; oversized?: boolean } = {}) {
+async function mailbox(kind: "imap" | "pop3", security: "tls" | "starttls", options: { unsupported?: boolean; rejectUpgrade?: boolean; rejectLogin?: boolean; wrongHost?: boolean; named?: boolean; oversized?: boolean; ipv6?: boolean } = {}) {
   const messages = [old], commands: { line: string; encrypted: boolean }[] = [], sockets = new Set<Socket>();
   let validity = 99;
   const tlsOptions = { key: options.wrongHost ? wrongKey : options.named ? namedKey : privateKey, cert: options.wrongHost ? wrongCertificate : options.named ? namedCertificate : certificate };
@@ -89,16 +89,18 @@ async function mailbox(kind: "imap" | "pop3", security: "tls" | "starttls", opti
     socket.on("data", read);
   };
   const server = security === "tls" ? createTLSServer(tlsOptions, connect) : createServer(connect);
-  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  // Only on IPv6's loopback (`ipv6`): as a bridge that listens on ::1 alone, reached by `localhost`.
+  await new Promise<void>(resolve => server.listen(0, options.ipv6 ? "::1" : "127.0.0.1", resolve));
   const port = (server.address() as { port: number }).port;
-  const source = pollSourceSchema.parse({ kind, host: "127.0.0.1", port, username: "test", password: "test-only-password", security, tlsCertificate: tlsOptions.cert, ...(kind === "imap" ? { mailbox: "INBOX" } : {}) });
+  const source = pollSourceSchema.parse({ kind, host: options.ipv6 ? "localhost" : "127.0.0.1", port, username: "test", password: "test-only-password", security, tlsCertificate: tlsOptions.cert, ...(kind === "imap" ? { mailbox: "INBOX" } : {}) });
   return { source, commands, messages, resetValidity: () => { validity++; }, close: async () => { for (const socket of sockets) socket.destroy(); await new Promise<void>(resolve => server.close(() => resolve())); } };
 }
 const runs = runsDir(join(tempDir(), "plugins"));
 /** Its program as `ctx.process` runs it: `stdin` in the envelope, connecting to `address` (Household's pin) for the source's server. */
-async function run(stdin: unknown, address = "127.0.0.1", connect?: unknown[]) {
+async function run(stdin: unknown, address: string | string[] = "127.0.0.1", connect?: unknown[]) {
   const input = stdin as { source: { host: string; port: number } };
-  const envelope = { input: stdin, household: { connect: connect ?? [{ host: input.source.host, port: input.source.port, address }] } };
+  const addresses = Array.isArray(address) ? address : [address];
+  const envelope = { input: stdin, household: { connect: connect ?? [{ host: input.source.host, port: input.source.port, address: addresses[0], addresses }] } };
   const outcome = await runScript({ python: PYTHON, root: runs, plugin: "mail", script: helper, stdin: JSON.stringify(envelope), deadline: Date.now() + 10_000, maxStdout: 16 * 1024 * 1024, signal: new AbortController().signal });
   if (outcome.ended !== "exited") throw new Error(`not exited: ${JSON.stringify(outcome)}`);
   return { code: outcome.code, stdout: outcome.stdout };
@@ -108,8 +110,8 @@ const rawPoll = async (source: PollSource, initial = "new", address?: string) =>
   return { ok: result.code === 0, stdout: new TextDecoder().decode(result.stdout), stderr: "" };
 };
 /** The plugin's `poll` (its words for each failure), over its program run as above. */
-const sources = (address?: string) => mailboxSources((stdin) => run(stdin, address), lib, () => {});
-const poll = (source: PollSource, cursor?: string, address?: string) => sources(address).find((each) => each.kind === source.kind)!.poll(source, cursor, "new", new AbortController().signal, "Mail", "scope");
+const sources = (address?: string | string[]) => mailboxSources((stdin) => run(stdin, address), lib, () => {});
+const poll = (source: PollSource, cursor?: string, address?: string | string[]) => sources(address).find((each) => each.kind === source.kind)!.poll(source, cursor, "new", new AbortController().signal, "Mail", "scope");
 
 for (const kind of ["pop3", "imap"] as const) for (const security of ["tls", "starttls"] as const) {
   test(`${kind} ${security}: verified TLS, baseline, new mail, MIME, dedup and read-only commands`, async () => {
@@ -307,3 +309,27 @@ test("the registry names its program's script as a text import (what the release
   // Its kinds and its programs are the registry's to give: no other id provides imap or pop3, and no local plugin runs programs.
   expect(LEGACY_GRANTS.mail).toEqual({ inboxSources: ["imap", "pop3"], grants: ["process"] });
 });
+
+/** Whether this computer listens on IPv6's loopback (some CI containers have none): the IPv6-only rows skip without it. */
+const IPV6 = await new Promise<boolean>((resolve) => {
+  const probe = createServer();
+  probe.once("error", () => resolve(false));
+  probe.listen(0, "::1", () => probe.close(() => resolve(true)));
+});
+
+for (const kind of ["imap", "pop3"] as const) {
+  test.skipIf(!IPV6)(`${kind}: a bridge listening on IPv6's loopback alone, reached by localhost: tried after 127.0.0.1 refuses, in Household's order, TLS checked by the name; a cursor Household 0.25.1 kept goes on`, async () => {
+    const m = await mailbox(kind, "tls", { ipv6: true });
+    try {
+      // As Household approves localhost: both loopback addresses, IPv4 first.
+      const approved = ["127.0.0.1", "0:0:0:0:0:0:0:1"];
+      const old = async (cursor?: string) => JSON.parse((await runCommand(["python3", "-I", "-X", "utf8", "-c", released], { stdin: JSON.stringify({ source: m.source, cursor, initial: "new" }), timeoutMs: 10_000 })).stdout) as { cursor: string; items: unknown[] };
+      const kept = await old();
+      m.messages.push(fresh);
+      const next = await poll(m.source, kept.cursor, approved);
+      expect(next.items.map((item) => item.title)).toEqual(["New mail"]);
+      // Only the approved addresses: IPv4's alone never reaches it.
+      await expect(poll(m.source, next.cursor, ["127.0.0.1"])).rejects.toThrow("Nothing on this computer answers at that port");
+    } finally { await m.close(); }
+  }, 20000);
+}

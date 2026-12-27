@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, expect, test } from "bun:test";
 import { createServer as createTLSServer, type TLSSocket } from "node:tls";
 import { readFileSync } from "node:fs";
+import { createServer as createTCPServer } from "node:net";
 import { join } from "node:path";
 import type { House } from "../../src/core/household";
 import { houseInboxSchema, type HouseInbox } from "../../src/core/house-inboxes";
@@ -40,7 +41,7 @@ const stops: (() => unknown)[] = [];
 afterEach(async () => { for (const stop of stops.splice(0).reverse()) await stop(); });
 
 /** A fake IMAP server on 127.0.0.1 (TLS from the start), holding `messages`; every command it was sent. */
-async function imapServer(messages: string[]) {
+async function imapServer(messages: string[], listen = "127.0.0.1") {
   const commands: string[] = [];
   const server = createTLSServer({ key, cert: certificate }, (socket: TLSSocket) => {
     socket.on("error", () => {});
@@ -64,7 +65,7 @@ async function imapServer(messages: string[]) {
       }
     });
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  await new Promise<void>((resolve) => server.listen(0, listen, resolve));
   stops.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
   return { port: (server.address() as { port: number }).port, commands };
 }
@@ -96,7 +97,7 @@ test.if(!!PYTHON)("a mailbox inbox is read by plugin Mail's program, connecting 
   expect(kit.host.list().find((each) => each.id === "mail")?.state).toBe("active");
   await kit.inboxes.run("work", "mail");
   expect(kit.posted.map((each) => each.item.title)).toEqual(["Old mail"]);
-  expect(spawned.map(connectOf)).toEqual([[{ host: "localhost", port: server.port, address: "127.0.0.1" }]]);
+  expect(spawned.map(connectOf)).toEqual([[{ host: "localhost", port: server.port, address: "127.0.0.1", addresses: ["127.0.0.1", "0:0:0:0:0:0:0:1"] }]]);
   // Nothing of the connection in what the bots get.
   expect(JSON.stringify(kit.posted)).not.toContain(PASSWORD);
   expect(server.commands.some((line) => line.includes("LOGIN"))).toBe(true);
@@ -161,5 +162,24 @@ test.if(!!PYTHON)("Test connection of an unsaved draft: the program runs against
   await kit.start();
   const tested = await kit.inboxes.test(draft, "work");
   expect(tested.count).toBe(0);
-  expect(spawned.map(connectOf)).toEqual([[{ host: "localhost", port: server.port, address: "127.0.0.1" }]]);
+  expect(spawned.map(connectOf)).toEqual([[{ host: "localhost", port: server.port, address: "127.0.0.1", addresses: ["127.0.0.1", "0:0:0:0:0:0:0:1"] }]]);
+});
+
+/** Whether this computer listens on IPv6's loopback (some CI containers have none). */
+const IPV6 = await new Promise<boolean>((resolve) => {
+  const probe = createTCPServer();
+  probe.once("error", () => resolve(false));
+  probe.listen(0, "::1", () => probe.close(() => resolve(true)));
+});
+
+test.skipIf(!PYTHON || !IPV6)("a bridge on IPv6's loopback alone, saved as localhost: Household hands over both loopback addresses, the program reaches it through a poll and through Test connection", async () => {
+  const server = await imapServer([message("Over IPv6")], "::1");
+  const mail = inbox("localhost", server.port);
+  const { kit, destinations, spawned } = setup([mail]);
+  await destinations.save("work", mail);
+  await kit.start();
+  await kit.inboxes.run("work", "mail");
+  expect(kit.posted.map((each) => each.item.title)).toEqual(["Over IPv6"]);
+  expect((await kit.inboxes.test({ ...mail, name: "draft" }, "work")).count).toBe(0);
+  expect(spawned.map(connectOf)).toEqual([0, 1].map(() => [{ host: "localhost", port: server.port, address: "127.0.0.1", addresses: ["127.0.0.1", "0:0:0:0:0:0:0:1"] }]));
 });
