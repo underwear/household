@@ -144,6 +144,15 @@ export interface ChannelFields {
 const budgetInputs = (house: House) => [house.resources ?? null, house.pets.map(({ name, enabled, cpus, memoryMiB }) => [name, enabled !== false, cpus ?? null, memoryMiB ?? null])];
 
 /**
+ * What admits writes of a config file (a store's `gate`): `admit` is asked right before a write, under the config's lock,
+ * with the file's canonical path; it throws to refuse it, or resolves to what to call once the write landed or failed
+ * (so a scope that ends waits for the writes it admitted).
+ */
+export interface WriteGate {
+  admit(path: string): () => void;
+}
+
+/**
  * household.yaml is the source of truth; the CLI and the daemon's web UI are its editors.
  * Edits go through the yaml Document API so hand-written comments and ordering survive, one at a time
  * (a lock file next to the config), so two editors never lose each other's change. Each edit resolves to the
@@ -155,6 +164,8 @@ const budgetInputs = (house: House) => [house.resources ?? null, house.pets.map(
 export class ConfigStore {
   /** Told every config this store writes, under its lock, before the lock goes (`onWrite`). */
   private readonly written: ((household: Household) => void)[] = [];
+  /** Asked before a workspace is created, under the config's lock, in the edit that creates it (`onCreate`). */
+  private readonly creating: ((name: string) => void)[] = [];
 
   /**
    * `kinds`: the channel kinds whose adapters read their channels' own fields (the registry's, `knownChannelKinds`), asked
@@ -180,6 +191,12 @@ export class ConfigStore {
     private readonly allocations?: (house: string) => ResourceAllocation[],
     /** Awaited before every edit, before `check` runs: what the check reads is ready then (the CLI's one plugin read). */
     private readonly prepare?: () => Promise<unknown>,
+    /**
+     * What admits each write of the file (`WriteGate`): none, every write (the daemon's store, tests'). The CLI's stores
+     * have one: its default store admits none, and the one an offline edit holds admits writes only while it holds the
+     * daemon's lock (app/config-writes.ts).
+     */
+    private readonly gate?: WriteGate,
   ) { this.schemas = configSchemas(reservedEnv); }
 
   /** The schemas it checks a config and a capability with, for its `reservedEnv`. */
@@ -296,6 +313,22 @@ export class ConfigStore {
    */
   onWrite(listener: (household: Household) => void): void {
     this.written.push(listener);
+  }
+
+  /**
+   * `check` asked before every workspace this store creates, under the config's lock, in the very edit that creates it:
+   * one that throws refuses the creation, nothing written (G2's: a name whose deleted workspace kept credential source
+   * accounts). Every creation goes through it, whoever asks (the CLI, setup, the API). Resolves to what takes it back.
+   */
+  onCreate(check: (name: string) => void): () => void {
+    this.creating.push(check);
+    return () => { const at = this.creating.indexOf(check); if (at >= 0) this.creating.splice(at, 1); };
+  }
+
+  /** One write of the file, admitted by the gate (none: always), the gate told once it landed or failed. */
+  private async gated<T>(write: () => Promise<T>): Promise<T> {
+    const done = this.gate?.admit(this.canonicalPath());
+    try { return await write(); } finally { done?.(); }
   }
 
   /** `work` with the config as it is now, under its lock: for what must derive from the current config, never a snapshot. */
@@ -663,6 +696,7 @@ export class ConfigStore {
   async createHouse(name: string, options: EditOptions = {}): Promise<Household> {
     return this.edit((doc, household) => {
       assertCanCreateHouse(household, name);
+      for (const check of this.creating) check(name);
       // Nothing beyond what its pets' agents need (the app adds those hosts); the owner extends `allow`.
       setIn(doc, ["houses", name], doc.createNode({ resources: DEFAULT_WORKSPACE_RESOURCES, network: { allow: [] } }));
     }, false, options);
@@ -1109,8 +1143,7 @@ export class ConfigStore {
       const changed = doc.toString() !== before;
       setConfigVersion(doc, migration.id);
       parseHousehold(doc.toJS(), this.path, this.kinds(), this.schemas);
-      await this.countWrite();
-      await writeWhole(this.path, doc.toString());
+      await this.gated(async () => { await this.countWrite(); await writeWhole(this.path, doc.toString()); });
       return changed ? "changed" : "unchanged";
     });
   }
@@ -1186,8 +1219,7 @@ export class ConfigStore {
       const previousText = existsSync(this.path) ? await Bun.file(this.path).text() : undefined;
       const text = doc.toString();
       options.beforeWrite?.({ before: configDigest(previousText ?? ""), after: configDigest(text) });
-      const count = await this.countWrite();
-      await writeWhole(this.path, text);
+      const count = await this.gated(async () => { const counted = await this.countWrite(); await writeWhole(this.path, text); return counted; });
       this.noted(written, text, count);
       // Written for good (no rollback after this): the caller may record that it was.
       options.afterWrite?.();

@@ -345,7 +345,9 @@ test("Codex turned off in household.yaml while onboarding asks for the workspace
     return terminal.ask(question, signal);
   } });
   await expect(run(["", ...FIRST.slice(3)], { runnable }, later)).rejects.toThrow("Codex does not run bots now");
-  expect((await config.load()).houses.map((house) => [house.name, house.pets.length])).toEqual([["home", 0]]);
+  // Nothing of setup is written before its end: asked afresh as it is written, nothing made at all.
+  expect((await config.load()).houses).toEqual([]);
+  await config.createHouse("home");
   // A disable another editor (a second config store on the file) commits just before the bot is written: refused under
   // the lock, from the config the bot would be written into; the workspace stays, no bot.
   await config.setPlugin("codex", { enabled: true });
@@ -425,7 +427,7 @@ test("run again with a channel whose settings its kind refuses: its token is nev
   expect(asked).not.toContain(unread);
 });
 
-test("another bot in the same chat while a token is saved meanwhile: that one is never written over; asked again, the new one goes in (Sol's case)", async () => {
+test("another bot in the same chat while a token is saved meanwhile: that one is never written over (refused as setup writes); run again, the new one goes in (Sol's case)", async () => {
   let checks = 0;
   const saved: string[] = [];
   const meanwhile = "4545:token-saved-by-the-admin-meanwhile";
@@ -439,15 +441,16 @@ test("another bot in the same chat while a token is saved meanwhile: that one is
     },
   });
   await run(FIRST);
-  // Refused: the channel changed since it was shown; shown again, replaced again.
-  const io = await run(["", "", "2", OTHER, "2", OTHER, "n"]);
-  expect(io.said()).toContain("The channels of 'home' changed meanwhile: choose again.");
-  // The one saved meanwhile was there when it was asked again: never written over by the earlier answer.
+  // Refused as it is written: the channel changed since it was shown (a token saved meanwhile); nothing written over.
+  await expect(run(["", "", "2", OTHER, "n"])).rejects.toThrow("workspace home changed while you were answering: nothing more was written");
+  expect((await house()).channels).toMatchObject([{ chat: GROUP, token: meanwhile }]);
+  // Run again: the one saved meanwhile is what is shown, and replaced.
+  await run(["", "", "2", OTHER, "n"]);
   expect(saved.at(-1)).toBe(meanwhile);
   expect((await house()).channels).toMatchObject([{ chat: GROUP, token: OTHER }]);
 });
 
-test("the channel shown is the one a new token goes to: replaced meanwhile by another kind on its chat, the choice is shown again, nothing written over (Sol's case)", async () => {
+test("the channel shown is the one a new token goes to: replaced meanwhile by another kind on its chat, the choice is shown again, and the write refused: nothing written over (Sol's case)", async () => {
   const { run, house, config } = setup();
   await run(FIRST);
   let replaced = false;
@@ -460,8 +463,9 @@ test("the channel shown is the one a new token goes to: replaced meanwhile by an
     }
     return terminal.secret(question);
   } });
-  const io = await run(["", "", "2", TOKEN, "", "n"], {}, wrap); // replace: a token; then, shown again: keep it
-  expect(io.said()).toContain("The channels of 'home' changed meanwhile: choose again.");
+  // Replace: a token; the channel shown again (it changed), kept; then, as setup writes, the workspace is not the one
+  // chosen any more: refused, nothing written over.
+  await expect(run(["", "", "2", TOKEN, "", "n"], {}, wrap)).rejects.toThrow("workspace home changed while you were answering");
   expect((await house()).channels).toMatchObject([{ kind: "telegram-plain-group", chat: GROUP, token: OTHER }]);
 });
 

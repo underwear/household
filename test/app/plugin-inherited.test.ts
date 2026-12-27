@@ -284,7 +284,8 @@ test("offline, records that can't be told are unknown, never none: a state folde
   chmodSync(f.paths.stateDir, 0o000);
   try {
     expect(blocks()).toBe(UNREADABLE);
-    await expect(runPlugins(f.paths, f.config, "plugin", ["disable", "claude-code"], {})).rejects.toThrow(UNREADABLE);
+    // Its state folder unsearchable: not even the daemon's lock can be taken there, so nothing is written.
+    await expect(runPlugins(f.paths, f.config, "plugin", ["disable", "claude-code"], {})).rejects.toThrow("the daemon's lock can't be taken");
   } finally { chmodSync(f.paths.stateDir, 0o700); }
   expect(await sectionNow(f)).toEqual({ enabled: true });
   const raw = (sql: string) => { const db = new Database(f.paths.database); try { db.run(sql); } finally { db.close(); } };

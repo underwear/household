@@ -280,6 +280,11 @@ export type WatchBot = (token: string, options: {
   group: boolean; signal: AbortSignal; timeoutMs?: number; onContact: (contact: Contact) => void; onGroup: (group: FoundGroup) => void;
   /** The workspace the bot is for and its channel's kind: what a watch the daemon runs for it is asked with. */
   house?: string; kind?: string;
+  /**
+   * Told the id of the wait a running Household keeps for the bot: kept once the watch ends (not interrupted), for setup
+   * to hand the bot over to it by that id (`POST /api/onboarding/setup`); none when the watch runs no such wait.
+   */
+  onListen?: (id: string) => void;
 }) => Promise<"done" | "timeout">;
 
 /** How a Slack member finds their member ID, for the owner's step. */

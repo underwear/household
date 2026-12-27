@@ -906,6 +906,19 @@ export class SourceAccounts {
    * of accounts in that name stands (orphans: pruned first, or the workspace added back by hand to keep them); then its
    * revision replaced (`revision()` says it, once written).
    */
+  /**
+   * Refuses creating workspace `name` while a record of accounts in it stands (an empty one too), or when the records
+   * can't be read: what every creation of a workspace asks under the config's lock (`ConfigStore.onCreate`), whoever
+   * creates it, and `createGuard` again.
+   */
+  refuseCreate(name: string): void {
+    const left = this.records().tracks().filter((row) => row.house === name);
+    if (left.length) {
+      const labels = [...new Set(left.map((row) => this.providers().find((each) => each.id === row.source && each.plugin === row.owner)?.label ?? row.source))];
+      throw new HouseholdError(`a workspace named ${name} was deleted keeping its accounts of ${labels.join(", ")}: prune them first (house secret source prune ${name}, or Plugins → orphaned accounts), or add the workspace back to household.yaml by hand to keep them`);
+    }
+  }
+
   createGuard(name: string): WorkspaceGuard & { revision(): string | undefined } {
     let made: string | undefined;
     let before = INITIAL_REVISION;
@@ -913,11 +926,7 @@ export class SourceAccounts {
       beforeWrite: () => {
         const store = this.records();
         before = store.revision(name);
-        const left = store.tracks().filter((row) => row.house === name);
-        if (left.length) {
-          const labels = [...new Set(left.map((row) => this.providers().find((each) => each.id === row.source && each.plugin === row.owner)?.label ?? row.source))];
-          throw new HouseholdError(`a workspace named ${name} was deleted keeping its accounts of ${labels.join(", ")}: prune them first (house secret source prune ${name}, or Plugins → orphaned accounts), or add the workspace back to household.yaml by hand to keep them`);
-        }
+        this.refuseCreate(name);
         made = store.bump(name);
       },
       notWritten: () => { this.restore(name, made, before); made = undefined; },

@@ -4,6 +4,8 @@ import { HouseholdError } from "../core/errors";
 import { findHouse } from "../core/household";
 import { describeFiles, nestingIn, VOLUME_ACCESS, type VolumeAccess } from "../core/volumes";
 import type { ConfigStore } from "../infra/config-store";
+import type { EditPlan } from "../app/config-writes";
+import type { Household } from "../core/household";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
 import { UsageError } from "./usage";
@@ -58,7 +60,13 @@ async function confirmFolder(folder: FolderInfo, yes: boolean | undefined): Prom
   } finally { prompt.close(); }
 }
 
-export async function runVolumes(paths: Paths, config: ConfigStore, notify: () => Promise<void>, args: string[], values: VolumeValues): Promise<boolean> {
+/** A change of the config by this command: the daemon's lock first, then the running Household or here (app/config-writes.ts). */
+type Edit = <T>(plan: EditPlan<T>) => Promise<{ via: "daemon" | "here"; value: T }>;
+
+/** Volumes as their workspace has them in `household` (none: an unknown workspace). */
+const volumeOf = (household: Household, house: string, name: string) => findHouse(household, house)?.volumes?.find((volume) => volume.name === name);
+
+export async function runVolumes(paths: Paths, config: ConfigStore, edit: Edit, notify: () => Promise<void>, args: string[], values: VolumeValues): Promise<boolean> {
   const [verb, house, name] = args;
   if (verb === "ls" && args.length === 2) {
     const view = await call<VolumesView>(paths, "GET", `/api/houses/${enc(house!)}/volumes`);
@@ -75,16 +83,22 @@ export async function runVolumes(paths: Paths, config: ConfigStore, notify: () =
     const nested = nestingIn((await config.load()).houses, house!, name!, folder.path, fields.access);
     if (nested) throw new HouseholdError(nested);
     await confirmFolder(folder, values.yes);
-    if (await call(paths, "POST", `/api/houses/${enc(house!)}/volumes`, { name, ...fields }) === undefined) {
-      await ensureFolder(folder.path);
-      await config.putVolume(house!, name!, fields, { create: true });
-      await notify();
-    }
+    const { via } = await edit({
+      daemon: async (send) => { await send({ method: "POST", path: `/api/houses/${enc(house!)}/volumes`, body: { name, ...fields } }); },
+      here: async (store) => {
+        // Checked again against the config as it is under the lock: another volume may have come meanwhile.
+        const again = nestingIn((await store.load()).houses, house!, name!, folder.path, fields.access);
+        if (again) throw new HouseholdError(again);
+        await ensureFolder(folder.path);
+        await store.putVolume(house!, name!, fields, { create: true });
+      },
+    });
+    if (via === "here") await notify();
     say(`volume '${name}' shares ${folder.path} at /volumes/${name} (${fields.access === "write" ? "read-write" : "read-only"}) with ${fields.bots.join(", ") || "no bots yet"}`);
     return true;
   }
   if (verb === "set" && args.length === 3) {
-    const current = findHouse(await config.load(), house!)?.volumes?.find((volume) => volume.name === name);
+    const current = volumeOf(await config.load(), house!, name!);
     if (!current) throw new HouseholdError(`unknown volume '${house}/${name}'`);
     let path = current.path;
     const access = accessOf(values.access) ?? current.access;
@@ -96,19 +110,26 @@ export async function runVolumes(paths: Paths, config: ConfigStore, notify: () =
     }
     const note = values.note === undefined ? current.note : values.note || undefined;
     const fields = { path, access, bots: botsOf(values.pets) ?? current.bots, ...(note ? { note } : {}) };
-    if (await call(paths, "PUT", `/api/houses/${enc(house!)}/volumes/${enc(name!)}`, fields) === undefined) {
-      if (path !== current.path) await ensureFolder(path);
-      await config.putVolume(house!, name!, fields);
-      await notify();
-    }
+    const { via } = await edit({
+      daemon: async (send) => { await send({ method: "PUT", path: `/api/houses/${enc(house!)}/volumes/${enc(name!)}`, body: fields }); },
+      here: async (store) => {
+        // The volume as it was shown and asked about, by its name, under the lock: one changed meanwhile is never written
+        // over with what was decided from the old one.
+        if (JSON.stringify(volumeOf(await store.load(), house!, name!) ?? null) !== JSON.stringify(current)) throw new HouseholdError(`volume '${house}/${name}' changed while you were answering: nothing changed; run it again`);
+        if (path !== current.path) await ensureFolder(path);
+        await store.putVolume(house!, name!, fields);
+      },
+    });
+    if (via === "here") await notify();
     say(`volume '${name}' changed`);
     return true;
   }
   if (verb === "rm" && args.length === 3) {
-    if (await call(paths, "DELETE", `/api/houses/${enc(house!)}/volumes/${enc(name!)}`) === undefined) {
-      await config.removeVolume(house!, name!);
-      await notify();
-    }
+    const { via } = await edit({
+      daemon: async (send) => { await send({ method: "DELETE", path: `/api/houses/${enc(house!)}/volumes/${enc(name!)}` }); },
+      here: async (store) => { await store.removeVolume(house!, name!); },
+    });
+    if (via === "here") await notify();
     say(`volume '${name}' removed: unmounted from its bots; the folder and its files stay`);
     return true;
   }

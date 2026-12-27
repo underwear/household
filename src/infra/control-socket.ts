@@ -109,3 +109,42 @@ export async function probeControl(socketPath: string, route: string): Promise<{
   if (!body || !("result" in body)) throw new Error("its answer has no result");
   return { answered: true, result: body.result };
 }
+
+/** A command whose outcome Household did not say clearly: it may or may not be done, and is never sent again. */
+export class UnknownOutcome extends HouseholdError {
+  constructor(why: string) {
+    super(`Household did not answer clearly (${why}): it may or may not have done it. Look (house ls, house status or the admin) before you run it again`);
+  }
+}
+
+/**
+ * Sends a daemon route once (pairs-design-v3 §5), within `timeoutMs` for the whole of it (its answer read too). Resolves
+ * to `absent` only on proof none was there to take it (no socket file, or a connection refused, before anything was
+ * sent); to the route's result when it answered whole. A route's own refusal is its words (`HouseholdError`). Anything
+ * else (a timeout, a connection cut, an answer that is not one) is `UnknownOutcome`: never replayed, never done here.
+ */
+export async function callControlOnce<T>(socketPath: string, route: string, body: unknown, { timeoutMs }: { timeoutMs: number }): Promise<{ absent: true } | { result: T }> {
+  const signal = AbortSignal.timeout(timeoutMs);
+  let response: Response;
+  try {
+    response = await fetch(`http://household${route}`, { unix: socketPath, method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal } as RequestInit);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ECONNREFUSED") return { absent: true };
+    throw new UnknownOutcome(signal.aborted ? `no answer within ${Math.round(timeoutMs / 1000)} s` : `the connection failed: ${code ?? (error as Error).name}`);
+  }
+  let answer: unknown;
+  try {
+    answer = await Promise.race([response.json(), new Promise((_, reject) => signal.addEventListener("abort", () => reject(new Error("timeout")), { once: true }))]);
+  } catch {
+    throw new UnknownOutcome(signal.aborted ? `its answer did not come whole within ${Math.round(timeoutMs / 1000)} s` : "its answer was not whole");
+  }
+  const envelope = typeof answer === "object" && answer !== null && !Array.isArray(answer) ? answer as { result?: unknown; error?: unknown } : undefined;
+  if (!envelope) throw new UnknownOutcome("its answer is not one Household gives");
+  if (!response.ok) {
+    if (typeof envelope.error === "string") throw new HouseholdError(`daemon: ${envelope.error}`);
+    throw new UnknownOutcome(`it answered ${response.status} without saying why`);
+  }
+  if (!("result" in envelope)) throw new UnknownOutcome("its answer has no result");
+  return { result: envelope.result as T };
+}

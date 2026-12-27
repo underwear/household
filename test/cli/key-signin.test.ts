@@ -128,7 +128,7 @@ test("with no daemon, a key's removal starts no source: it holds the daemon's lo
   const run = deps(paths, watched, spies.sources);
   expect(await keyRemove(run.keyDeps, "gone")).toBe("here");
   expect(refused).toBeInstanceOf(InstanceLockHeld);
-  expect((refused as InstanceLockHeld).holder).toBe("signin");
+  expect((refused as InstanceLockHeld).holder).toBe("cli");
   expect((await config.load()).keys.map(({ name }) => name)).toEqual(["kept"]);
   for (const source of spies.sources) expect([source.id, existsSync(folder(source, "gone")), existsSync(folder(source, "kept"))]).toEqual([source.id, false, true]);
   (await holdInstanceLock(paths.stateDir)).release(); // given up once done

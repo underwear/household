@@ -1550,6 +1550,9 @@ export async function startDaemon(deps: DaemonDeps) {
     // A change settled (however it ended): its secrets applied again, so a rule made while it was pending recovers.
     refresh: () => { if (appliedHousehold) void applySecrets().catch(() => undefined); },
   });
+  // Every creation of a workspace, whoever asks (setup, the API, anything else that writes the config here), refused under
+  // the config's lock while a deleted workspace of that name kept credential source accounts (G2).
+  const createChecked = config.onCreate((name) => sourceAccounts.refuseCreate(name));
   sourceBinding = (provider, house, secret, account) => sourceAccounts.binding(provider, house, secret, account);
   sourceIdentity = (provider, house, account) => sourceAccounts.identityOf(provider, house, account);
   /**
@@ -3644,6 +3647,8 @@ export async function startDaemon(deps: DaemonDeps) {
       // No sign-in renewal starts from here: the wait below is for those already under way, and nothing would wait for
       // one that started during it.
       subscriptionKeys.closeRenewals();
+      createChecked(); // this run's records no longer judge a creation through its config
+
       harnessWatch?.stop();
       sideworkers.stop();
       await scouts.stop();
