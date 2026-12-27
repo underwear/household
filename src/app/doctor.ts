@@ -169,10 +169,18 @@ export async function doctor({ paths, config, agents = knownAgents(), run, image
   }
   findings.push(...microsandboxStorage(microsandbox.env, microsandbox));
   const python = await run(["python3", "--version"]);
-  // The one a running Household resolved at its start for plugins' programs (what they run with), else the one here.
-  const where = running?.python ?? which("python3");
-  findings.push({ ok: python.ok, text: python.ok ? `python3: ready${where ? ` (${where})` : ""} (skills, instructions, inbox files and plugins' programs)` : "python3: required for shared skills, bots' instructions, inbox files and plugins' programs (Mail's mailbox checks)" });
-  // One not found where Household runs is said by the plugins it leaves not working fully (Mail: degraded, with why).
+  if (running && running.python !== undefined) {
+    // A running Household says which python3 it runs plugins' programs with (or that it found none): that one, never this
+    // command's, whose PATH may be another.
+    findings.push(running.python
+      ? { ok: true, text: `python3: ready (${running.python}, as the running Household found it) (skills, instructions, inbox files and plugins' programs)` }
+      : { ok: false, text: "python3: not found by the running Household: plugins' programs (Mail's mailbox checks) can't run until it is; it looks again at each run" });
+  } else {
+    // Household stopped, or one too old to say: this command's own probe, said as such.
+    const where = which("python3");
+    const said = where ? ` (this command finds ${where}${running ? "; the running Household doesn't say which one it uses" : ""})` : "";
+    findings.push({ ok: python.ok, text: python.ok ? `python3: ready${said} (skills, instructions, inbox files and plugins' programs)` : "python3: required for shared skills, bots' instructions, inbox files and plugins' programs (Mail's mailbox checks)" });
+  }
   const openssl = await run(["openssl", "version"]);
   findings.push(
     openssl.ok

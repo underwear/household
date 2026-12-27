@@ -487,8 +487,11 @@ export interface StatusReport {
   unreadableAgents?: number;
   /** How many unexpected errors were logged since the start, each under a ref (`house doctor`); none when there were none. */
   strayErrors?: number;
-  /** python3 as this daemon resolved it at its start for plugins' programs (`ctx.process`), an absolute path; none: not installed. */
-  python?: string;
+  /**
+   * python3 as this daemon found it for plugins' programs (`ctx.process`): an absolute path, or null when it found none
+   * (it looks again at each run). Absent from an older daemon's report.
+   */
+  python?: string | null;
   /**
    * The owner destinations to look at (`OwnerDestinations.notes`), one line each: a `local` one classified at the upgrade,
    * an unavailable one, a `local` name that now resolves elsewhere.
@@ -1476,7 +1479,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       ...(() => { const backup = [...backupFindings(paths.stateDir).map(({ text }) => text), ...(holds?.status() ?? [])]; return backup.length ? { backup } : {}; })(),
       ...(() => { const count = unreadableAgentCount(records); return count ? { unreadableAgents: count } : {}; })(),
       ...(() => { const count = deps.strayErrors?.() ?? 0; return count ? { strayErrors: count } : {}; })(),
-      ...(pluginProcesses.python ? { python: pluginProcesses.python } : {}),
+      python: pluginProcesses.python ?? null,
       ...(() => { const lines = connectorRecordLines(connectorBindings, (provider) => allConnectors().find((each) => each.provider === provider)?.label ?? provider); return lines.problem || lines.warnings.length || lines.notes.length ? { connectorRecords: lines } : {}; })(),
       ...(() => { const lines = sourceValues.warnings(); return lines.length ? { sourceSecrets: lines } : {}; })(),
       ...(() => { const lines = inboxDestinations.notes(appliedHousehold?.houses ?? []); return lines.length ? { destinations: lines } : {}; })(),
@@ -1800,6 +1803,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   });
   const pluginRouter = pluginRoutes({
     host: plugins, installs: pluginInstalls, config, apply: () => reload(), log: (line) => events.info(`plugins: ${line}`), records: pluginRecords,
+    python: () => pluginProcesses.python ?? null,
     queued: (job) => enqueue(job),
     connectorPending: (plugin) => plugins.connectorKinds().filter((each) => each.plugin === plugin).flatMap((each) => connectorBindings.pendingForgets(each.kind).map((row) => ({ kind: each.kind, house: row.house, connection: row.connection, since: row.createdAt }))),
   });

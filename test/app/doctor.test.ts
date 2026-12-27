@@ -523,13 +523,21 @@ test("a plugin's doctor check runs only while the plugin is on, whatever it desc
   expect(pluginDoctorFindings(read(true), houses, knownChannelKinds())).toEqual(["channel room-chat of workspace work: say this"]);
 });
 
-test("python3: the path a running Household resolved for plugins' programs, else where this command finds it", async () => {
+test("python3: the running Household's own (its path, or none found by it), never this command's labelled as it; this command's probe only with Household stopped or too old to say, said as such", async () => {
   const { paths, config } = await setup(healthy);
   await house(config);
-  const line = (findings: { text: string }[]) => findings.find((finding) => finding.text.startsWith("python3:"))?.text;
-  expect(line(await doctor({ paths, config, agents: knownAgents(), run: healthy, msb, which: () => "/opt/here/bin/python3" }))).toBe("python3: ready (/opt/here/bin/python3) (skills, instructions, inbox files and plugins' programs)");
-  const daemon = Bun.serve({ unix: paths.socket, fetch: () => Response.json({ result: { state: "running", pets: [], subjects: [], python: "/usr/local/bin/python3" } }) });
-  try {
-    expect(line(await doctor({ paths, config, agents: knownAgents(), run: healthy, msb, which: () => "/opt/here/bin/python3" }))).toBe("python3: ready (/usr/local/bin/python3) (skills, instructions, inbox files and plugins' programs)");
-  } finally { void daemon.stop(true); }
+  const line = (findings: { ok: boolean; text: string }[]) => findings.find((finding) => finding.text.startsWith("python3:"));
+  const check = () => doctor({ paths, config, agents: knownAgents(), run: healthy, msb, which: () => "/opt/here/bin/python3" });
+  // Household stopped: this command's own probe, said as such.
+  expect(line(await check())).toEqual({ ok: true, text: "python3: ready (this command finds /opt/here/bin/python3) (skills, instructions, inbox files and plugins' programs)" });
+  const serve = (python: unknown) => Bun.serve({ unix: paths.socket, fetch: () => Response.json({ result: { state: "running", pets: [], subjects: [], ...(python === undefined ? {} : { python }) } }) });
+  // Running, on another PATH than this command's: its own path, not this command's.
+  let daemon = serve("/usr/local/bin/python3");
+  try { expect(line(await check())).toEqual({ ok: true, text: "python3: ready (/usr/local/bin/python3, as the running Household found it) (skills, instructions, inbox files and plugins' programs)" }); } finally { void daemon.stop(true); }
+  // Running, none found by it though this command finds one: said as missing where it matters.
+  daemon = serve(null);
+  try { expect(line(await check())).toEqual({ ok: false, text: "python3: not found by the running Household: plugins' programs (Mail's mailbox checks) can't run until it is; it looks again at each run" }); } finally { void daemon.stop(true); }
+  // Running but too old to say: this command's probe, said as this command's.
+  daemon = serve(undefined);
+  try { expect(line(await check())).toEqual({ ok: true, text: "python3: ready (this command finds /opt/here/bin/python3; the running Household doesn't say which one it uses) (skills, instructions, inbox files and plugins' programs)" }); } finally { void daemon.stop(true); }
 });

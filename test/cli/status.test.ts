@@ -69,3 +69,10 @@ test("house status says a plugin off whose records an older Household would misr
   const line = "plugin Scheduled tasks is off with 2 unfinished runs in its records: turn Scheduled tasks on before going back to an older release, which would take them as still running (`house plugin enable cron`)";
   expect(dataLines({ downgrade: [line] })).toEqual([line]);
 });
+
+test("`house status` says which python3 the running Household runs plugins' programs with, or that it found none; an older daemon's report says nothing of it", async () => {
+  const { pythonLines } = await import("../../src/cli/status");
+  expect(pythonLines({ python: "/usr/local/bin/python3" })).toEqual(["python3 for plugins' programs: /usr/local/bin/python3"]);
+  expect(pythonLines({ python: null })).toEqual(["python3 for plugins' programs: not found where Household runs; plugins that run programs (Mail's mailbox checks) can't until it is (Household looks again at each run)"]);
+  expect(pythonLines({})).toEqual([]);
+});

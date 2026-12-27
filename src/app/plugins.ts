@@ -98,8 +98,9 @@ export const bundledPlugins = (): readonly BundledPlugin[] => [
   { manifest: memory, load: () => import("../plugins/memory/daemon.ts"), files: () => bundledFiles("memory"), guestRoot: () => bundledGuestRoot("memory") },
   { manifest: cron, load: () => import("../plugins/cron/daemon.ts"), files: () => bundledFiles("cron"), guestRoot: () => bundledGuestRoot("cron") },
   { manifest: inbox, load: () => import("../plugins/inbox/daemon.ts"), files: () => bundledFiles("inbox"), guestRoot: () => bundledGuestRoot("inbox") },
-  // Its program `inbox` (inbox-mail.py) a literal text import: the release's binary carries it, never transpiled.
-  { manifest: mail, load: () => import("../plugins/mail/daemon.ts"), files: () => bundledFiles("mail"), guestRoot: () => bundledGuestRoot("mail"), scripts: { inbox: () => import("../plugins/mail/inbox-mail.py", { with: { type: "text" } }) } },
+  // Its program `inbox` (inbox-mail.py) a literal text import: the release's binary carries it, never transpiled. Plugin
+  // `mail` from the release that ships it: a local plugin of that id from an older Household left its section behind.
+  { manifest: mail, load: () => import("../plugins/mail/daemon.ts"), files: () => bundledFiles("mail"), guestRoot: () => bundledGuestRoot("mail"), since: "0.26.0", scripts: { inbox: () => import("../plugins/mail/inbox-mail.py", { with: { type: "text" } }) } },
   { manifest: slackConnector, load: () => import("../plugins/slack-connector/daemon.ts"), files: () => bundledFiles("slack-connector"), guestRoot: () => bundledGuestRoot("slack-connector") },
   { manifest: preview, load: () => import("../plugins/preview/daemon.ts"), files: () => bundledFiles("preview"), guestRoot: () => bundledGuestRoot("preview") },
   // Off by default (p4-design.md §5.3): its accounts hold GitHub App private keys, so it is the owner's to turn on.

@@ -77,7 +77,9 @@ test("a plugin listens only once the core is bound, never on a core port; turned
     expect(ports.reserved.has(Number(new URL(web).port))).toBe(true);
     expect(status!.plugins).toEqual([{ id: "ears", label: "Ears", state: "active", ports: [port] }]);
     // The python3 Household resolved at its start for plugins' programs (what `house doctor` shows).
-    expect(status!.python).toBe(PYTHON.python);
+    expect(status!.python).toBe(PYTHON.python ?? null);
+    // The admin's and `house plugin ls`'s view of the plugins says the same.
+    expect(((await callControl<{ status: number; body: { python?: string | null } }>(paths.socket, "/api", { method: "GET", path: "/api/plugins" }))!.body).python).toBe(PYTHON.python ?? null);
     // A hand edit moving the web port onto it is said at the reload, the port in use kept.
     writeFileSync(paths.configFile, `daemon:\n  agentPort: 0\n  webPort: ${port}\nkeys: {}\n`);
     await callControl(paths.socket, "/reload");

@@ -85,6 +85,15 @@ export interface ProcessLedger {
 export const processWords = (ledger: ProcessLedger) =>
   `since Household started: ${ledger.runs} ${ledger.runs === 1 ? "run" : "runs"}${ledger.stopped ? ` (${ledger.stopped} stopped)` : ""}, ${ledger.refused} refused; ${ledger.stderrBytes} bytes of error output, never shown${ledger.leftovers ? `; ${ledger.leftovers} ${ledger.leftovers === 1 ? "run's folder" : "runs' folders"} could not be removed` : ""}`;
 
+/**
+ * What `house status`, `house plugin ls` and the admin say of the python3 a running Household runs plugins' programs
+ * with: its path, or that it found none (it looks again at each run); undefined when the daemon did not say (an older one).
+ */
+export const pythonLine = (python: string | null | undefined): string | undefined =>
+  python === undefined ? undefined
+    : python === null ? "python3 for plugins' programs: not found where Household runs; plugins that run programs (Mail's mailbox checks) can't until it is (Household looks again at each run)"
+    : `python3 for plugins' programs: ${python}`;
+
 /** What a manifest names that its grants' words show: its outbound hosts, its connector kinds, its sources' hosts. */
 export interface GrantNames {
   outbound?: readonly string[];
