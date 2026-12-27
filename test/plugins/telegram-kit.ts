@@ -3,6 +3,7 @@ import type { Platforms } from "../../src/app/kinds";
 import type { ConfigStore } from "../../src/infra/config-store";
 import type { Onboarding } from "../../src/app/onboarding";
 import type { WrappedSetup } from "../../src/app/plugin-host";
+import type { OutboundIO } from "../../src/app/plugin-net";
 import { messengerSetupRoutes, onboardingSetups } from "../../src/app/messenger-setup-routes";
 import { telegramSetup } from "../../src/plugins/telegram/setup.ts";
 import { describedKinds, messengerDescription, type MessengerDescription } from "../../src/core/messenger";
@@ -96,10 +97,11 @@ export const telegramOrigins = (api: string) => parseOutboundOrigins(`api.telegr
 /**
  * The Telegram plugin on in a host of its own, as a daemon has it by default: its messenger opening channels over the
  * fake Bot API at `api` (through `ctx.net` and the outbound override), its records in `kv` (Household's key-value
- * records), its bots' lock `reservations`; and a channel registry with it attached (core's kinds and its own), for core's
+ * records), its bots' lock `reservations`, `outbound` in place of its connection's parts (the override to the fake
+ * among them); and a channel registry with it attached (core's kinds and its own), for core's
  * `openChannels` and Chat (`known`). `houses`: the workspaces as the host is told them. `log`: the host's lines.
  */
-export async function telegramHost(api: string, options: { kv?: SqliteStore; reservations?: Pick<BotReservations, "hold" | "take">; houses?: () => readonly House[]; log?: string[]; events?: EventLog; timeouts?: ConstructorParameters<typeof PluginHost>[0]["timeouts"] } = {}) {
+export async function telegramHost(api: string, options: { kv?: SqliteStore; reservations?: Pick<BotReservations, "hold" | "take">; houses?: () => readonly House[]; log?: string[]; events?: EventLog; timeouts?: ConstructorParameters<typeof PluginHost>[0]["timeouts"]; outbound?: Partial<OutboundIO> } = {}) {
   const stateDir = tempDir();
   const lines = options.log ?? [];
   const events = options.events;
@@ -111,7 +113,7 @@ export async function telegramHost(api: string, options: { kv?: SqliteStore; res
     coreNames: () => ({ kinds: knownChannelKinds().keys(), platforms: knownPlatforms().keys() }), houses: options.houses ?? (() => []), ports: new PortBook(new Set()),
     marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
     kv: options.kv ?? new SqliteStore(":memory:"),
-    outbound: { origins: telegramOrigins(api) },
+    outbound: { origins: telegramOrigins(api), ...options.outbound },
     ...(options.reservations ? { reservations: options.reservations } : {}),
     ...(options.timeouts ? { timeouts: options.timeouts } : {}),
   });
