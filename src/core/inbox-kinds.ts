@@ -74,11 +74,12 @@ export const KNOWN_INBOX_KINDS: readonly DescribedInboxSource[] = [
 ];
 
 /**
- * The kinds core still reads itself (provides): mailboxes until the mail plugin does (P5.9). The http family (rss,
- * health, json-watch, http, grafana, datadog) is plugin Inboxes' since P5.6, a Telegram bot's updates (`telegram-bot`) the
- * Telegram plugin's since P5.7, each reserved for its plugin (`LEGACY_GRANTS.<id>.inboxSources`).
+ * The kinds core still reads itself (provides): none since P5.9. The http family (rss, health, json-watch, http, grafana,
+ * datadog) is plugin Inboxes' since P5.6, a Telegram bot's updates plugin Telegram's since P5.7, mailboxes (imap, pop3)
+ * plugin Mail's since P5.9, each reserved for its plugin (`LegacyGrant.inboxSources`). Core keeps describing them all
+ * (`KNOWN_INBOX_KINDS`), whoever reads them.
  */
-export const CORE_INBOX_KINDS: readonly DescribedInboxSource[] = KNOWN_INBOX_KINDS.filter((each) => ["imap", "pop3"].includes(each.kind));
+export const CORE_INBOX_KINDS: readonly DescribedInboxSource[] = [];
 
 /** The kind core reads itself under `kind`, if any (`CORE_INBOX_KINDS`): no plugin may provide it. */
 export const coreInboxKind = (kind: string): DescribedInboxSource | undefined => CORE_INBOX_KINDS.find((each) => each.kind === kind);

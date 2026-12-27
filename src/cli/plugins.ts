@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { HouseholdError } from "../core/errors";
 import type { PendingView, PluginView } from "../app/plugin-host";
-import { outboundWords, processWords } from "../core/plugin";
+import { outboundWords, processWords, pythonLine } from "../core/plugin";
 import type { ConnectorPendingView, PluginAddView, PluginFinishView, PluginPendingView, PluginSettingsView, PluginsView, PluginToggleView } from "../app/plugin-routes";
 import { fieldZod, settingFromText, type SettingField } from "../core/plugin-settings";
 import type { ConfigStore } from "../infra/config-store";
@@ -193,6 +193,8 @@ export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlu
     if (view.plugins.length === 0) say("no plugins: `house plugin add <folder>` adds a local one");
     for (const plugin of view.plugins) for (const line of pluginLines(plugin)) say(line);
     if (view.unknownLocal) say(`local plugins: ${view.unknownLocal}`);
+    const python = pythonLine(view.python);
+    if (python) say(python);
     return true;
   }
   if (verb === "add" && id && rest.length === 0) {

@@ -5,13 +5,13 @@ import { collectCommand } from "./process";
 
 /*
  * Household's own scripts in the host's python3 (the file helpers that open guest-writable folders without following
- * links, the mail driver, the home remover), run the same way everywhere:
+ * links, the Email connections' driver, the home remover), run the same way everywhere:
  * - isolated, `-I`: no `PYTHON*` variable, no user site-packages, and neither the working folder nor the script's on
  *   the import path, so nothing planted where the daemon runs (its working folder is `$HOME` under a systemd user
  *   service) is imported in place of a module of Python's;
  * - `-X utf8`: text is UTF-8 whatever the locale (none is passed);
  * - with a minimal environment of their own, never the daemon's: `PATH` and `HOME`, and OpenSSL's `SSL_CERT_FILE` and
- *   `SSL_CERT_DIR` when the daemon has them (the mail driver verifies servers by the system's trust, which they move).
+ *   `SSL_CERT_DIR` when the daemon has them (the Email connections' driver verifies servers by the system's trust, which they move).
  *   No `HOUSEHOLD_*`, no plugin's, no secret's variable;
  * - in an empty folder made for the run, removed after it.
  */

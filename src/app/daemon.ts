@@ -96,7 +96,7 @@ import { householdPorts, OwnerDestinations } from "./owner-destinations";
 import { InboxDestinations } from "./inbox-destinations";
 import { knownInboxKind } from "../core/inbox-kinds";
 import { PluginProcesses } from "./plugin-processes";
-import { runsDir } from "../infra/plugin-process";
+import { certificatesOf, runsDir, type RunCertificates } from "../infra/plugin-process";
 import type { OutboundDialer } from "../infra/outbound";
 import { outboundOverridesLine, parseOutboundOrigins, type OutboundOrigin } from "../core/outbound";
 import { CredentialTimes, GeneratedTokens, reconcileCredentials } from "./credentials";
@@ -314,15 +314,25 @@ export interface DaemonDeps {
     legacy?: Readonly<Record<string, LegacyGrant>>;
     /** python3 for plugins' programs (`ctx.process`), resolved once where the daemon starts: an absolute path; none: not installed. */
     python?: string;
+    /** Looks python3 up again where the daemon started (none known: at each run until it is found). */
+    findPython?: () => string | undefined;
+    /**
+     * The daemon's own `SSL_CERT_FILE`/`SSL_CERT_DIR` (`certificatesOf`), read where it starts: given to every plugin
+     * program as they are (a Python that finds its trust store only through them verifies servers); never a plugin's.
+     */
+    certificates?: RunCertificates;
     /** The most programs run at once host-wide (`HOST_PROCESS_CAP` unless given: tests). */
     processCap?: number;
   };
 }
 
 /** python3 for plugins' programs as `env`'s `PATH` finds it, resolved once where the daemon starts (doctor shows it). */
-function pythonOf(env: Readonly<Record<string, string | undefined>>): { python?: string } {
-  const found = Bun.which("python3", { PATH: env.PATH ?? "" });
-  return found ? { python: found } : {};
+function pythonOf(env: Readonly<Record<string, string | undefined>>): { python?: string; findPython: () => string | undefined; certificates?: RunCertificates } {
+  const PATH = env.PATH ?? "";
+  const find = () => Bun.which("python3", { PATH }) ?? undefined;
+  const found = find();
+  const certificates = certificatesOf(env);
+  return { ...(found ? { python: found } : {}), findPython: find, ...(Object.keys(certificates).length ? { certificates } : {}) };
 }
 
 /** No local plugin records (a daemon given none: tests): nothing installed, and nothing can be. */
@@ -477,6 +487,11 @@ export interface StatusReport {
   unreadableAgents?: number;
   /** How many unexpected errors were logged since the start, each under a ref (`house doctor`); none when there were none. */
   strayErrors?: number;
+  /**
+   * python3 as this daemon found it for plugins' programs (`ctx.process`): an absolute path, or null when it found none
+   * (it looks again at each run). Absent from an older daemon's report.
+   */
+  python?: string | null;
   /**
    * The owner destinations to look at (`OwnerDestinations.notes`), one line each: a `local` one classified at the upgrade,
    * an unavailable one, a `local` name that now resolves elsewhere.
@@ -1464,6 +1479,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       ...(() => { const backup = [...backupFindings(paths.stateDir).map(({ text }) => text), ...(holds?.status() ?? [])]; return backup.length ? { backup } : {}; })(),
       ...(() => { const count = unreadableAgentCount(records); return count ? { unreadableAgents: count } : {}; })(),
       ...(() => { const count = deps.strayErrors?.() ?? 0; return count ? { strayErrors: count } : {}; })(),
+      python: pluginProcesses.python ?? null,
       ...(() => { const lines = connectorRecordLines(connectorBindings, (provider) => allConnectors().find((each) => each.provider === provider)?.label ?? provider); return lines.problem || lines.warnings.length || lines.notes.length ? { connectorRecords: lines } : {}; })(),
       ...(() => { const lines = sourceValues.warnings(); return lines.length ? { sourceSecrets: lines } : {}; })(),
       ...(() => { const lines = inboxDestinations.notes(appliedHousehold?.houses ?? []); return lines.length ? { destinations: lines } : {}; })(),
@@ -1520,6 +1536,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   // (`ownerDestinations`, above).
   const pluginProcesses = new PluginProcesses({
     root: runsDir(pluginsDir(paths.stateDir)), python: deps.plugins?.python,
+    ...(deps.plugins?.certificates ? { certificates: deps.plugins.certificates } : {}),
+    ...(deps.plugins?.findPython ? { findPython: deps.plugins.findPython } : {}),
     ...(deps.plugins?.processCap ? { hostCap: deps.plugins.processCap } : {}),
     screen: (resource, withinMs) => ownerDestinations.screenResource(resource, withinMs),
   });
@@ -1785,6 +1803,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   });
   const pluginRouter = pluginRoutes({
     host: plugins, installs: pluginInstalls, config, apply: () => reload(), log: (line) => events.info(`plugins: ${line}`), records: pluginRecords,
+    python: () => pluginProcesses.python ?? null,
     queued: (job) => enqueue(job),
     connectorPending: (plugin) => plugins.connectorKinds().filter((each) => each.plugin === plugin).flatMap((each) => connectorBindings.pendingForgets(each.kind).map((row) => ({ kind: each.kind, house: row.house, connection: row.connection, since: row.createdAt }))),
   });

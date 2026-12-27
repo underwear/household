@@ -656,8 +656,8 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
   if (entry) throw new ManifestError(entry);
   const grants = [...new Set(own.grants)];
   // Acting in a bot's or an inbox's name is the registry's to give (D17), never a manifest's alone.
-  // Programs are not open to local plugins until mail opens them (P5.9, n8 c): not even to one added over a built-in one
-  // with --override, whatever Household's registry gives that built-in one.
+  // Programs are not open to local plugins (P5.9 decision: until step 8 at the earliest): not even to one added over a
+  // built-in one with --override, whatever Household's registry gives that built-in one (`mail`).
   if (grants.includes("process") && !context.bundled) throw new ManifestError("it asks for the grant process, which Household doesn't open to other plugins yet");
   const unopened = grants.find((grant) => REGISTRY_GRANTS.includes(grant) && !context.legacyGrants?.includes(grant));
   if (unopened !== undefined) throw new ManifestError(`it asks for the grant ${unopened}, which Household doesn't open to other plugins yet`);

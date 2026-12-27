@@ -56,7 +56,7 @@ Inboxes you had before this version were checked once at the upgrade, as if you 
 
 ## Sources
 
-- **Mail.** **IMAP** watches one folder, **POP3** the mailbox. Mail arrives as plain text, without attachments. Many providers want an app password; for a local bridge such as Proton Mail Bridge, paste its exported certificate under **Trusted certificate**, never the private key.
+- **Mail.** **IMAP** watches one folder, **POP3** the mailbox. Mail arrives as plain text, without attachments. Many providers want an app password; for a local bridge such as Proton Mail Bridge, paste its exported certificate under **Trusted certificate**, never the private key. The [Mail](../plugins/#built-in-plugins) plugin reads it, connecting only to the address Household checked for the server and checking its certificate by the server's name: with that plugin off, such an inbox isn't checked and says so, its settings and events kept, and its password never reaches the Inboxes plugin.
 - **RSS / Atom** delivers new entries.
 - **Health check** sends one "down" event after a few failures in a row, then "recovered".
 - **JSON watcher** sends an event when a JSON answer changes, or only the fields you pick, such as `/price`.

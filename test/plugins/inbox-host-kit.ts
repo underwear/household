@@ -1,4 +1,6 @@
 import { afterEach } from "bun:test";
+import { mailProviders } from "./inbox-kit";
+import type { PluginProcesses } from "../../src/app/plugin-processes";
 import { HouseInboxes, type InboxOptions } from "../../src/app/house-inboxes";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
 import { PluginHost, PortBook, type LegacyGrant } from "../../src/app/plugin-host";
@@ -77,6 +79,12 @@ export interface InboxHostOptions {
   telegram?: { api: string; reservations?: BotReservations; plugin?: BundledPlugin; dialer?: OutboundDialer };
   /** Sees every value core hands the inboxes' plugin through `ctx.inbox` (arguments of its callbacks, answers) and `ctx.kv`. */
   spy?: (value: unknown) => void;
+  /**
+   * The bundled Mail plugin in the same host (P5.9: it provides `imap` and `pop3`), its program run through `processes`
+   * (Household's runs, its destinations screened by the inboxes' own targets). Give `options.destinations` too, so its
+   * runs reach the inbox's server as its record pins it.
+   */
+  mail?: { processes: PluginProcesses };
 }
 
 /** A host running the inboxes plugin over core's `HouseInboxes`, its loop on the test's clock (ticked by `tick`). */
@@ -103,15 +111,17 @@ export function inboxHostKit(options: InboxHostOptions) {
   }, options.poll ?? (async () => ({ items: [] })), new Uint8Array([7]), incarnations ? { of: (house, pet) => incarnations.get(`${house}/${pet}`), live: (id) => [...incarnations.values()].includes(id) } : undefined, undefined, {
     // As the daemon wires it: the kinds the plugins on provide (the inbox plugin's http family), read through the seam.
     plugins: () => {
+      // Mailboxes, plugin Mail's since P5.9: read by the test's `poll`, as core's own kinds were, unless the host runs it.
+      const mail = options.mail ? new Map<string, SourceProvider>() : mailProviders(options.poll ?? (async () => ({ items: [] })));
       const providers = holder.host!.inboxProviders();
       const reads = options.pluginReads;
-      if (!reads) return providers;
+      if (!reads) return new Map([...mail, ...providers]);
       // One stand-in per activation of a provider (its locks are kept by the provider's identity).
-      return new Map([...providers].map(([kind, provider]) => {
+      return new Map([...mail, ...[...providers].map(([kind, provider]) => {
         const known = standIns.get(provider) ?? { ...provider, poll: (source, cursor, initial, signal, name, scope) => reads(source as PollSource, cursor, initial, signal, name, scope) } satisfies SourceProvider;
         standIns.set(provider, known);
-        return [kind, known];
-      }));
+        return [kind, known] as const;
+      })]);
     },
     // An inbox of a kind whose plugin is installed but off says so (as the daemon wires it).
     needs: (kind) => holder.host!.offOwner("inbox", kind),
@@ -138,8 +148,9 @@ export function inboxHostKit(options: InboxHostOptions) {
     },
   };
   const telegram = !options.telegram ? [] : options.telegram.plugin ? [options.telegram.plugin] : bundledPlugins().filter((each) => (each.manifest as { household: { id: string } }).household.id === "telegram");
+  const mail = !options.mail ? [] : bundledPlugins().filter((each) => (each.manifest as { household: { id: string } }).household.id === "mail");
   const host = new PluginHost({
-    stateDir, version: "0.25.0", bundled: [plugin, ...telegram], records: new MemoryRecords(), legacy: options.legacy ?? LEGACY_GRANTS,
+    stateDir, version: "0.25.0", bundled: [plugin, ...telegram, ...mail], records: new MemoryRecords(), legacy: options.legacy ?? LEGACY_GRANTS,
     log: { info: (line) => lines.push(`info ${line}`), warn: (line) => lines.push(`warn ${line}`), error: (line) => lines.push(`error ${line}`) },
     redact: (text) => text, reservedIds: () => [], coreNames: () => ({ kinds: [], platforms: [] }),
     houses: () => houses,
@@ -156,6 +167,7 @@ export function inboxHostKit(options: InboxHostOptions) {
       release: (origin) => { held.delete(origin); if (origin === "inbox") queueMicrotask(() => inboxes.consumerChanged()); },
     },
     timeouts: { refreshWindow: 0, ...options.timeouts },
+    ...(options.mail ? { processes: options.mail.processes } : {}),
     ...(options.telegram ? { outbound: { origins: telegramOrigins(options.telegram.api), ...(options.telegram.dialer ? { dialer: options.telegram.dialer } : {}) }, ...(options.telegram.reservations ? { reservations: options.telegram.reservations } : {}) } : {}),
     // A provider of inbox source kinds on, off or failed: core's inboxes follow with their bots' locks (as the daemon wires it).
     inboxSourcesChanged: () => inboxes.providersChanged(),

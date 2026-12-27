@@ -1,4 +1,5 @@
 import { pluginLine } from "../app/plugin-host";
+import { pythonLine } from "../core/plugin";
 import type { PluginStatus } from "../app/daemon";
 import { keptVmLine, leftoverHomeLine, unresolvedHomeLine, type KeptVm } from "../app/deletions";
 import type { HeldWorkspace, PlacementProblem } from "../app/daemon";
@@ -96,6 +97,9 @@ export function approvalLines(report: { approvals?: { waiting: number; unreadabl
     ...(unreadable ? [`approvals: ${unreadableApprovalsLine(unreadable)} (house doctor)`] : []),
   ];
 }
+
+/** What `house status` says of the python3 plugins' programs run with (`StatusReport.python`, `pythonLine`). */
+export const pythonLines = (report: { python?: string | null }): string[] => { const line = pythonLine(report.python); return line ? [line] : []; };
 
 /** What `house status` says of the plugins not working, or listening on ports (`StatusReport.plugins`). */
 export const pluginLines = (report: { plugins?: PluginStatus[] }): string[] => (report.plugins ?? []).map(pluginLine);

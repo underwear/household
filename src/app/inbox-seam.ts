@@ -332,7 +332,7 @@ export class InboxSeam {
     if ("refused" in targets) throw new InboxDestinationError(targets.refused);
     if (targets.length === 0) return undefined;
     // Not unavailable (a URL's is classified and screened at its request, once); a draft's is checked at its request.
-    // A mailbox's draft (its helper connects by itself, and no request of it is screened): screened now, ports included.
+    // A mailbox's draft (a host and a port, no URL request to screen): screened now, ports included.
     if (draft && !("refused" in targets) && targets.length > 0) {
       const reach = destinations.reach(house, inbox);
       if (reach && "destination" in reach && reach.scheme === undefined) {
@@ -429,6 +429,13 @@ export class InboxSeam {
       // Its preparation (a host and port resolved now) is cut short by the signal; the provider never runs after it.
       const classified = await untilAborted(this.deps.destinations.draft(house, draft), signal, "The test took too long");
       if ("refused" in classified) throw new InboxDestinationError(classified.refused);
+      // A server's draft (a host and a port, not a URL: a mailbox): screened now, ports included, before its provider
+      // runs, as a core kind's was; its program's run screens it again just before it starts.
+      const reach = this.deps.destinations.reach(house, draft);
+      if (classified.length > 0 && reach && "destination" in reach && reach.scheme === undefined) {
+        const screened = await untilAborted(classified[0]!.screen(), signal, "The test took too long");
+        if ("refused" in screened) throw new InboxDestinationError(screened.refused);
+      }
       targets = classified;
     }
     if (signal.aborted) throw new InboxPollError("The test took too long");

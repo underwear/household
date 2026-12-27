@@ -108,6 +108,11 @@ export async function ownedFetch(dialer: OutboundDialer, targets: readonly Owned
     if ("refused" in screened) return refuse(screened.refused.includes(host) ? screened.refused : `${host}: ${screened.refused}`);
     const pinned: PinnedTarget = { address: screened.address, port: destination.port, scheme: url.protocol === "https:" ? "https" : "http", serverName: host, authority };
     const request: DialRequest = { method, path: `${url.pathname}${url.search}`, headers, body, signal: controller.signal };
+    // Stopped while its address was screened (its caller's signal, its deadline): never dispatched, never dialed.
+    if (controller.signal.aborted) {
+      if (init.signal?.aborted) throw init.signal.reason;
+      throw tooLong(authority);
+    }
     ledger?.dispatched();
     let response: Response;
     try {
