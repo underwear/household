@@ -165,8 +165,8 @@ export interface SourceUse {
   source: string;
   /**
    * Its keys' marker: the source's own (`CredentialSource.marker`), the same object. Temporary: named here while the
-   * sources are built in with their harnesses, and a source is told its use by this identity; P6.2/P6.5a resolve a
-   * marker by the source's id instead, and this field goes.
+   * sources are built in with their harnesses, and a source is told its use by this identity; once the sign-ins are
+   * plugins (P6.8, P6.9), a marker is resolved by the source's id instead, and this field goes.
    */
   marker: SubscriptionMarker;
   /** What people call such a key: `sign-in`, `subscription`. */
@@ -225,7 +225,7 @@ export function keyProblemOf(harness: { label: string; keys: readonly Pick<KeyKi
  * sources (`accepts`: the value starts with the source's marker, its account well-formed), else the first of its key
  * kinds for that provider whose shape the value has. Otherwise why not, never repeating the value.
  *
- * Temporary until P6.2/P6.5a: the markers are the ones the harness's uses carry (`SourceUse.marker`), and a source is
+ * Temporary until the sign-ins are plugins (P6.8, P6.9): the markers are the ones the harness's uses carry (`SourceUse.marker`), and a source is
  * matched to its use by object identity (`knownCredentialSources`); then core resolves a marker by its source's id,
  * from the installed sources, on or off.
  */

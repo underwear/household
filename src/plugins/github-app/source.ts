@@ -1,4 +1,4 @@
-import type { Cancel, ConnectionView, CredentialSourceContribution, PluginContext, SourceOut, SourceRef } from "../../plugin-api/index.ts";
+import type { Cancel, ConnectionView, CredentialSourceContribution, PluginContext, SecretRef, SourceOut } from "../../plugin-api/index.ts";
 import { idOf, narrowingFields, narrowingOf, type Narrowing } from "./fields.ts";
 import { appJwt, keyParts, keyText, privateKeyProblem } from "./jwt.ts";
 import { Accounts, type Account } from "./store.ts";
@@ -61,7 +61,7 @@ export function githubAppSource(ctx: PluginContext, clock: Clock = { now: () => 
     return next;
   };
   /** What the latest `keep` handed over, and where to publish for it. */
-  let latest: { refs: readonly SourceRef[]; out: SourceOut } | undefined;
+  let latest: { refs: readonly SecretRef[]; out: SourceOut } | undefined;
 
   /** The key of `account` redacted wherever Household writes: whole, and each part a log could show apart. */
   const markKey = (account: Pick<Account, "house" | "id" | "privateKey">) => {
@@ -247,8 +247,10 @@ export function githubAppSource(ctx: PluginContext, clock: Clock = { now: () => 
       };
     }),
     keep: (_generation, refs, out) => {
-      latest = { refs, out };
-      const wanted = new Set(refs.map((ref) => keyOf(ref.house, ref.account)));
+      // A secret source is handed its secrets' refs only (a key's has no workspace).
+      const secrets = refs.filter((ref): ref is SecretRef => ref.target === "secret");
+      latest = { refs: secrets, out };
+      const wanted = new Set(secrets.map((ref) => keyOf(ref.house, ref.account)));
       // An account no secret names any more keeps no token, and is renewed no more.
       for (const key of [...live.keys()]) if (!wanted.has(key)) { const [house, id] = key.split("\n"); forget(house!, id!); }
       for (const key of wanted) {

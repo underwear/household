@@ -23,9 +23,10 @@ export interface KeeperOptions {
   keys: AgentKey[];
   /**
    * A key's current token for the gateway; undefined when it has none any more. Whoever keeps the keepers says a
-   * withdrawal in the log and sees to the key's bots (`app/subscription-keys.ts`): a keeper only publishes.
+   * withdrawal in the log and sees to the key's bots (`app/source-values.ts`): a keeper only publishes. `expiresAt`
+   * (epoch ms), when it says: once it has passed the token is withdrawn, and never written (one a reload staged too).
    */
-  onToken(name: string, token: string | undefined): void | Promise<void>;
+  onToken(name: string, token: string | undefined, expiresAt?: number): void | Promise<void>;
   /** Fixed text only, never what the provider or the harness said. */
   log?(text: string): void;
   /**
@@ -44,6 +45,14 @@ export interface KeeperOptions {
    * at once, not told to try again. Lifted by the next renewal or token.
    */
   ended?(name: string): void;
+  /**
+   * Whether the reload that started it handed its keys over to it (`SourceOut.committed`): `true` once that reload's
+   * commit made it the keeper in force (the gateway has what it published); `false` when the reload failed or a later
+   * one replaced it first (it is being stopped). The first-look rule (p6-design.md §4.6): no renewal that boots a VM
+   * starts before this resolves `true`, whichever of its timers reaches one (its expiry and withdrawals never wait for
+   * it). Absent: started outside a reload.
+   */
+  committed?: Promise<boolean>;
 }
 /**
  * Keeps a source's tokens fresh, the first ones ready when it resolves, until it is stopped. A token it published that
@@ -163,8 +172,10 @@ export interface CredentialSource {
   /** Its name, and its records' (`<id>.reminded.v1.<key>`): never changes. */
   readonly id: string;
   /**
-   * The harness whose keys it keeps: its keepers are found by it (`keepersOf`), and until P6.2 keeps sign-ins by source,
-   * only that harness may declare a use of it. It chooses no image (`utility` does) and no list (core lists every source).
+   * The harness whose keys it keeps: only that harness may declare a use of it, until a key-target source declares the
+   * hosts its tokens may go to (P6.8), so a token never reaches another harness's wire. Its keepers are found by its id
+   * (`keeperSources`); the harness names it in the log when its keeper fails. It chooses no image (`utility` does) and
+   * no list (core lists every source).
    */
   readonly harness: string;
   /** Its keys' marker: the one its harness's use of it names (`SourceUse.marker`). */
