@@ -12,8 +12,8 @@ import { raceTakers } from "./lock-race";
 const locks = {
   // A holder of the boot before (a power cut), its pid 1 (another user's: no Household).
   daemon: { file: "daemon.lock", stale: { pid: 1, boot: 0, nonce: "0".repeat(32), holder: "daemon", started: "2026-01-01T00:00:00.000Z" }, refused: "refused: a daemon is already running" },
-  // Its holder failed and said so.
-  backup: { file: "backup.lock", stale: { pid: process.pid, nonce: "0".repeat(32), kind: "export", mode: "standalone", started: "2026-11-03T21:15:07.000Z", heartbeat: Date.now(), failed: true }, refused: "refused: a backup is running" },
+  // Its holder (an import: an export whose pid is there is never stale) failed and said so.
+  backup: { file: "backup.lock", stale: { pid: process.pid, nonce: "0".repeat(32), kind: "import", mode: "standalone", started: "2026-11-03T21:15:07.000Z", heartbeat: Date.now(), failed: true }, refused: "refused: a backup is running" },
 };
 
 for (const kind of ["daemon", "backup"] as const) {

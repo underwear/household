@@ -25,6 +25,7 @@ export const OPTIONS = {
   name: { type: "string" },
   force: { type: "boolean" },
   abandon: { type: "boolean" },
+  "database-only": { type: "boolean" },
   local: { type: "boolean" },
   link: { type: "boolean" },
   code: { type: "string" },

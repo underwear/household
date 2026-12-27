@@ -12,15 +12,25 @@ The new release takes over when you restart Household. On its first start it cop
 
 A restart of Household does not restart the bots: a bot's VM runs on through it, and a bot in the middle of an answer usually still finishes it and replies. Household tells you that no reply will come only when it sees the answer was really lost: the bot stopped without replying, or it had to be restarted itself (a changed setting, a new VM). If a bot still hasn't replied 15 minutes after the restart and Household can't tell whether it is still working, it says the reply may not come. Changes waiting for your approval keep waiting through a restart, whatever the connector, with a fresh card (see [Approvals](../approvals/)).
 
-**To go back**, stop Household, then:
+**To go back**, the order matters: restore with the release you have now, then go back to the older one.
 
-```sh
-house update <previous tag>
-house migrate backups               # the copies taken before migrating, newest first
-house migrate restore <backup>
-```
+1. Stop Household, and keep it from being started again meanwhile: if it runs as a login service, stop the service (an automatic restart would start it in the middle).
+2. With the current release, restore the copy:
 
-An older release refuses a config or database a newer one has changed, so restore the copy too.
+   ```sh
+   house migrate backups               # the copies, newest first, each with what it holds
+   house migrate restore <backup>
+   ```
+
+3. Then `house update <previous tag>`, and start Household.
+
+An older release refuses a config or database a newer one has changed, so restore the copy too. An older release also restores without the checks below, so finish the restore (or its abandon) before you go back.
+
+A copy holds your config and your database as they were at one moment, and a restore puts back both, checked against what was recorded when the copy was made: never the database of one moment beside the config of another. Restoring rolls back every change to your settings made since the copy, not only the data, and changes that were waiting for your approval in the restored database are cancelled when Household starts: they belong to another run. One edit is beyond what the check can see: a config you change by hand and then change back to the very same text, while Household writes nothing in between, reads as never changed. Before it replaces anything, Household copies what is there now the same way (`pre-restore-<time>` in the list), so a restore can be undone by restoring that copy. The copies Household takes before a plugin upgrades its data hold your config too, with its keys and tokens, readable by you only, like the copies taken before a release migrates.
+
+If a restore stops midway, Household won't start, export, import or migrate until it is finished: `house migrate restore <backup>` again finishes it, and `house migrate restore --abandon` puts back what was there before it. `house status` and `house doctor` say which. Each can be run again if it stops too. Don't change settings with `house` commands meanwhile: finish or abandon the restore first.
+
+Copies made by earlier releases aren't checked as a pair (`house migrate backups` marks them "older"). One that holds only the database (an older release's copy before a plugin upgrade) is restored only with `house migrate restore <backup> --database-only`, which puts back the database and keeps your config as it is now. Do that only if you know what changed since: a workspace or bot you deleted and made again since the copy would see the old one's data, such as its connected accounts and history. The restore says so again when it is done; check your workspaces before you start Household.
 
 If an update finds records of sideworkers or scout runs it cannot read, it keeps them aside, as they were, and runs without them; `house doctor` says how many. Once you have looked, `house migrate forget-unreadable` drops them.
 
