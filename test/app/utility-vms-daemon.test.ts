@@ -23,7 +23,7 @@ const SIGNER_HOSTS = ["login.fixture-provider.com", "api.fixture-provider.com"];
 interface Signer { ctx?: PluginContext; insideReload?: string; activations: number }
 
 /** A bundled key source declaring its sign-in VMs: Claude Code's locked image, two hosts, one variable. */
-function signerBundled(signer: Signer, overrides: { utility?: unknown; target?: string; connect?: unknown[] } = {}): BundledPlugin {
+function signerBundled(signer: Signer, overrides: { utility?: unknown; target?: string; connect?: readonly unknown[] } = {}): BundledPlugin {
   const manifest = {
     name: "household-plugin-signer", version: "1.0.0", type: "module", private: true,
     household: {
