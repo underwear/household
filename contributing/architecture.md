@@ -642,8 +642,8 @@ Three checks, each in its own place:
   name on the local network, and the owner approves the name before it is resolved. Household resolves it after the
   approval and pins the grant to its public addresses; if it leads anywhere non-public, the grant is refused.
 - **Owner destinations** (an address the owner typed for an inbox or a Mail connection, reached from the host) go
-  through the destination screen (`core/owner-destinations.ts`, `app/owner-destinations.ts`; its users come with the
-  inbox and Mail plugins). Their class is fixed when the owner saves or tests one: an IP literal is `exact`,
+  through the destination screen (`core/owner-destinations.ts`, `app/owner-destinations.ts`; inboxes use it through
+  `app/inbox-destinations.ts`, Mail from P5.9). Their class is fixed when the owner saves or tests one: an IP literal is `exact`,
   `localhost` or a plain literal of this machine is `loopback` (never Household's reserved ports, plugins' held ports
   or the MITM's and previews'), a name that resolved public stays `public`, one that resolved private (RFC 1918,
   unique local, CGNAT) is `local`, pinned to the addresses shown; a mix, this machine by name, or any reserved address
@@ -1347,9 +1347,67 @@ older Household keep a name's accounts; export and a DB-only migration restore a
 
 ## Other subsystems
 
-- **Inboxes** (`app/house-inboxes.ts`): host pollers, one per source, that hand new events to bots. Source kinds are
-  declared in `core/house-inboxes.ts`; `infra/inbox-pollers.ts` has an exhaustive registry, so a new kind without a
-  poller does not compile. Progress is saved before any chat or VM work.
+- **Inboxes** (`app/house-inboxes.ts`): host pollers, one per source, that hand new events to bots. Progress is saved
+  before any chat or VM work. Everything that carries a decision goes through core's **inbox seams**
+  (`app/inbox-seam.ts`, p5-design.md §3.7), whoever the consumer and the provider are (`HouseInboxes` and core's
+  pollers today; the `inbox` plugin through `ctx.inbox` and plugins' `inboxSources` from P5.6):
+  - **Kinds are described** in one closed form (`DescribedInboxSource`, `core/inbox-kinds.ts`): fields (strict),
+    credential paths, the owner destination field, a messenger bot field, and the identity core fingerprints by
+    (`{omit}` or `{botOf}`, byte-equal to the old `sourceIdentity`; `test/app/inbox-fingerprint.test.ts` pins them).
+    Core describes every kind of today (the Telegram one in `core/inbox-kinds/telegram.ts`); household.yaml's source
+    schema is built from the same field schemas. `infra/inbox-pollers.ts` keeps an exhaustive registry of core's pollers.
+  - **Providers** (`SourceProvider`: core's, `coreProviders`, or a plugin's contribution, called as its code by
+    `PluginHost.inboxProviders`) are handed one inbox's source alone and its `alertScope` (never the install key). The
+    seam validates `pollResultSchema` and masks every item (`ingestItem`) before the consumer sees it.
+  - **Masking** (`app/inbox-masking.ts`) is idempotent by construction: at ingestion the raw text is masked as raw (a
+    marker the source wrote is text like any other), then taken to the fixed point of the delivery mask, which splits
+    on markers and masks each piece; so masking again (`remaskItem`, at every post and delivery) is a no-op on a kept
+    item, and a cut to an item's length never halves a marker.
+  - **The consumer side** (`list` of envelopes with core's fingerprint and availability, `audience`, `poll`, `lease`,
+    `postItem`, `deliverItem`) checks the running workspace, core's own reader of the `inboxes` switch, the inbox
+    (configured, enabled), the item's strict shape and, for a delivery, the audience (subscribed, not quiet, at the
+    incarnation the config was taken with, still live); `Chat.deliverInbox` sets the sender (`trust: "guest"`),
+    `relayed` and the frame. `ctx.inbox` exists only with the registry grant `inbox-delivery`, and its acting members
+    refuse from disable step 1.
+  - **Owner destinations** (`app/inbox-destinations.ts`): each inbox's destination (its kind's described field) is
+    classified when the owner saves the inbox (the API answers how it is reached; refused or unresolvable, nothing is
+    saved), adopted at every reload when no record stands (the upgrade, a hand edit), and at a poll attempt while
+    unclassified. Core's pollers fetch through `ownedFetch` (`app/owned-fetch.ts`): only an origin the owner typed, at
+    the address the screen checked (`OwnerDestinations.screen`), no redirect, no proxy; the seam screens before calling
+    a provider, so an unavailable or moved destination stops the poll with the owner's words (bots get no address in a
+    problem notice: `InboxDestinationError.botWords`). A plugin's `ctx.net.fetchOwned` (grant `owner-outbound`) reaches
+    only its own kinds' enabled inboxes' destinations, and a "Test connection" draft's only within that call (carried in
+    `CallRecord.ownedDraft`). Mail's helper is screened before it runs but still connects by name until `ctx.process`
+    (P5.8) pins it.
+  - **Incarnations** (`inbox_incarnations`, optional owner `inbox-host`, `infra/inbox-host-store.ts`; an older Household
+    leaves its tables alone and still opens the database): an inbox's polling state (cursor, failures, backoff, queue)
+    belongs to one generation of its id, handed out once (AUTOINCREMENT) when the owner makes it (`HouseInboxes.created`,
+    inside the locked edit), when the owner saves one that has none (`saved`, before its pin), or when a config read
+    names it with none live. A reload takes a read point just before it reads the config (`readPoint`: the mark and
+    every live generation); each running entry it produces is bound to the generation that read could see
+    (`setHouses`; one the reload gave itself is recorded on its read and holds across its passes), and a check goes by
+    that binding alone and saves only to its own generation (`saveInboxState`, one conditional statement). Inbox
+    events queued for bots record their generation in a side table (`inbox_message_generations`, keyed by message:
+    core's `messages` is not altered); event ids hash the generation too, except a generation the upgrade seeded for an
+    inbox that goes on (`legacy_ids`: the old ids, so nothing is posted again). A removal through Household retires at
+    once (under the config's lock); every completed reload, the first after a restart too, retires the generations its
+    config no longer names, only those at or below its mark, and sweeps destination records no generation stands for,
+    but first reads the config as written now under its lock (`current`). Retiring touches no message: the mailboxes
+    are told (`withdrawn` → `Delivery.withdrawAll`), and Delivery's one check `withdrawnNow` (generation not live,
+    `rejected` in the store, or not for the bot by the config being applied: paused, unsubscribed, off; a reload hands
+    Delivery its eligibility at its early pass, as its inboxes take the config, `Delivery.setEligible`) runs wherever a
+    message (re)enters a queue: at the pick, when a refused send goes back to waiting, as a queue is taken up and after
+    a VM restart. A message handed to the harness finishes and is kept as what happened. Events with no generation
+    (queued before, or by an older Household after a downgrade) are judged by the old rules alone, by id and
+    subscription, as v0.24 judges them; the config withdrawal passes take them out when their inbox goes, and a create
+    through Household withdraws its id's unfinished ones. If the owner's steps fail, inboxes are unavailable with words
+    (`inboxesProblem`, read once as the database opens): nothing is checked, saved or retired, nothing queued is judged
+    (no generation check, no eligibility, no withdrawal pass), and their queued events are held
+    (`Delivery.holdOrigin("inbox")`).
+  - **P5.6 must carry** (the inbox consumer moving out to a plugin): `InboxEnvelope` and `ctx.inbox.deliver` carry the
+    generation (today a plugin's delivery is stamped with the live one); the plugin's `ctx.kv` writes under
+    `house.inboxes.v1.*` are generation-checked as `saveInboxState` is; and inboxes whose plugin is off stay in the parsed
+    config (opaque), or `applied()` retires them and their queued events at the next reload.
 - **Scheduled tasks** are the bundled plugin `src/plugins/cron/` (P5.4, p5-design.md §4.2), on by default: its store
   over `ctx.storage` (`cron_jobs`, `cron_runs`, `cron_events`, adopted in place by its step 1 with the exact DDL of core's
   history, the dropped trigger never made again; step 2 adds `cron_jobs.target`), its scheduler on `ctx.timers` (a tick a
@@ -1563,7 +1621,7 @@ events are masked (`app/scout-redaction.ts`) inside `Delivery`, before it logs t
 | A messenger or channel kind | `Channel`, `ChannelKindSpec` (its `schema` reads its channels' own fields), `PlatformSpec` in `channel-adapters/<name>/` | `KINDS`, `PLATFORM_SPECS` in `app/kinds.ts`; its `MessengerContribution` in `openChannels` (`app/channels.ts`); `app/channel-fields.ts` |
 | A bot tool | `McpTool<PetIdentity>` in an `app/*-tools.ts` module | a `ToolProvider` in `toolProviders` in `app/daemon.ts` (its `feature` if a workspace feature switches it) |
 | A VM runtime | `ContainerRuntime` in `infra/runtime.ts` | `app/runtime-services.ts` |
-| An inbox source | a `Poller` handler | the source kind in `core/house-inboxes.ts`, the registry in `infra/inbox-pollers.ts` |
+| An inbox source | a `DescribedInboxSource` and a `Poller` handler (core's), or a plugin's `inboxSources` (grant `inbox-source`) | core's: the kind in `core/inbox-kinds.ts`, the registry in `infra/inbox-pollers.ts`; a plugin's: `provides.inboxSources` |
 | A connector | client and operations in `infra/<provider>/`, service, tools, routes, web screen | `app/daemon.ts`; writes through `ConnectorWrites` |
 | A config field | zod schema, `ConfigStore` edit, one `/api` route the web form and the CLI both call, docs | a config migration if existing files must change |
 

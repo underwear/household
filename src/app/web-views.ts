@@ -411,6 +411,8 @@ export interface WriteView {
    * why. Its bots wait until that is fixed.
    */
   paused?: string;
+  /** An inbox saved: where its source is reached, as classified by this save (p5-design.md §3.6). */
+  destination?: import("../core/house-inboxes").InboxDestinationView;
   /** A workspace deleted after its credential source accounts were removed: exactly which (`AccountsOutcome`). */
   accounts?: import("../core/secret-sources").AccountsOutcome;
 }

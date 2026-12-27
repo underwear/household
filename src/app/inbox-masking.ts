@@ -1,11 +1,18 @@
 import { tagFreeJson } from "../core/tags";
 import type { InboxSuppression } from "../infra/sqlite-store";
+import { inboxMetadataSchema, inboxUrlUnits, maskCredentialQueries, maskUrlUnits, type InboxItem } from "../core/house-inboxes";
+import { coreInboxKind, credentialEntries, type SourceFields } from "../core/inbox-kinds";
+import type { DescribedInboxSource } from "../core/plugin";
+import { redactValues } from "../core/redact";
 
 /**
  * What an inbox's text becomes as it is kept, by the shape of what is kept. Two operations, never more:
  *
- * - **masking**, exactly once, at ingestion, from the raw text a source sent (`maskItem`): no code path masks text
- *   that is already kept, so there is nothing to re-mask and no marker to tell apart;
+ * - **masking**, exactly once, at ingestion, from the raw text a source sent (`ingestItem`, at the source seam): what
+ *   is kept is masked then. Masking it again (`remaskItem`, at delivery, p5-design.md §3.7 c) is a no-op on it by
+ *   construction (m2): that mask splits its input on the markers, masks each piece, and rejoins them with the markers
+ *   untouched, so no marker, and no credential inside one, is ever masked twice; and ingestion leaves nothing that
+ *   mask would change (it runs to that mask's fixed point);
  * - **suppression**, once, of what inboxes kept before this version (the upgrade's state migration): its titles, links
  *   and errors were made of the inbox's address; its content fields are replaced by `HIDDEN`.
  *
@@ -143,4 +150,129 @@ export function suppressInboxState(json: string, cursor?: (kept: string) => stri
  */
 export function inboxSuppression(title: string, cursor?: (kept: string) => string): InboxSuppression {
   return { event: (row) => suppressEventRow(row, title), record: suppressRecordRow, message: suppressMessageRow, state: (json) => suppressInboxState(json, cursor) };
+}
+
+/** What a masked credential reads as. */
+export const MARK = "[redacted credential]";
+/** Where something was masked within one pass, until the marker goes in (a NUL the source sent comes out a marker too). */
+const CUT = "\u0000";
+/** The most passes masking takes to its fixed point; past it (never seen: each pass that changes anything masks more), all of it is hidden. */
+const MAX_PASSES = 64;
+
+/**
+ * The values a source's credentials may be echoed as, from its kind's described paths (`credentialEntries`): each value,
+ * without a `Bearer `/`Basic ` scheme, and a field's beside the source's `username` as `user:value` (as a URL or a Basic
+ * credential carries a password). For today's kinds: a bot's token; a password and `user:password`; each header's value.
+ */
+function credentialValues(described: Pick<DescribedInboxSource, "credentials" | "messengerBot">, source: SourceFields): string[] {
+  const username = typeof source.username === "string" ? source.username : undefined;
+  return credentialEntries(described, source).flatMap(({ at, value }) => [value, value.replace(/^(Bearer|Basic) /i, ""), ...(username !== undefined && !at.includes(" ") ? [`${username}:${value}`] : [])]);
+}
+
+/** The described kind of a source core describes (today's kinds): what the redactors below default to. */
+const describedOf = (source: SourceFields): DescribedInboxSource => {
+  const described = coreInboxKind(source.kind);
+  if (!described) throw new Error(`no description of inbox source kind ${source.kind}`);
+  return described;
+};
+
+/**
+ * One pass of masking over `text` as given: its URL's units first (a value inside one masked before would break the
+ * unit around it), credential queries, then its credentials' values; each step puts in `CUT` (no unit or value matches
+ * it), the marker only at the end, so no step looks into what another masked.
+ */
+function onePass(source: SourceFields, described: DescribedInboxSource): Mask {
+  const values = credentialValues(described, source);
+  const destination = described.destination;
+  const url = destination && "url" in destination && typeof source[destination.url] === "string" ? source[destination.url] as string : undefined;
+  // A source that requests under its URL (an API base): what it echoes of those requests too.
+  const units = url === undefined ? undefined : inboxUrlUnits(url, destination !== undefined && "url" in destination && destination.base === true);
+  const all = [...values, ...units?.values ?? []];
+  return (text) => {
+    const unitsMasked = maskCredentialQueries(units ? maskUrlUnits(text, units, CUT) : text, CUT);
+    return redactValues(unitsMasked, all, CUT, 1).split(CUT).join(MARK);
+  };
+}
+
+/**
+ * Masking that is idempotent by construction (m2): `text` split on the markers, each piece masked once, rejoined with
+ * the markers untouched, to its fixed point (a piece's ends may now meet a unit's boundary). Never looks into a marker.
+ */
+function piecewise(pass: Mask): Mask {
+  return (text) => {
+    let current = text;
+    for (let n = 0; n < MAX_PASSES; n++) {
+      const next = current.split(MARK).map(pass).join(MARK);
+      if (next === current) return current;
+      current = next;
+    }
+    return MARK;
+  };
+}
+
+/** How an inbox's items are masked: at ingestion, from the raw text a source sent (`ingest`); again, on what is kept (`again`). */
+export interface InboxMasks {
+  ingest: Maskers;
+  again: Maskers;
+}
+
+/** A link masked by `text`: kept whole, or dropped ("") when masking would cut it (it echoes the address, a query secret, a credential). */
+const linkOf = (text: Mask): Mask => (url) => {
+  const masked = text(url);
+  return masked.includes(MARK) ? "" : masked;
+};
+
+/**
+ * What masks what a source of `described` kind sent (its kind's described credentials and URL destination). `ingest`
+ * reads raw text as raw (a marker the source wrote itself is text like any other: a 1-character credential in it is
+ * masked), then takes it to `again`'s fixed point, so what is kept is never changed by `again`.
+ */
+export function inboxMasks(source: SourceFields, described: DescribedInboxSource = describedOf(source)): InboxMasks {
+  const pass = onePass(source, described);
+  const again = piecewise(pass);
+  const ingest: Mask = (text) => again(pass(text));
+  return { ingest: { text: ingest, link: linkOf(ingest) }, again: { text: again, link: linkOf(again) } };
+}
+
+/**
+ * `text` cut to `max` characters, never inside a marker: a marker the cut would halve goes whole (half a marker is no
+ * marker, and masking again would look into it).
+ */
+export function cutMasked(text: string, max: number): string {
+  if (text.length <= max) return text;
+  for (let at = text.indexOf(MARK); at >= 0 && at < max; at = text.indexOf(MARK, at + 1)) if (at + MARK.length > max) return text.slice(0, at);
+  return text.slice(0, max);
+}
+
+/** An item masked by `maskers` and fit to an item's shape: its metadata checked again, a link masked away dropped, its title and text cut. */
+function shaped(item: InboxItem, maskers: Maskers): InboxItem {
+  // Its content fields only (`maskItem`): its id is its identity (dedup, delivered marks, refs) and stays as it is.
+  const masked = maskItem(item, maskers);
+  const metadata = masked.metadata ? inboxMetadataSchema.safeParse(masked.metadata) : undefined;
+  const { url, ...rest } = masked;
+  return { ...rest, ...(url ? { url } : {}), ...(metadata ? { metadata: metadata.success ? metadata.data : { truncated: true } } : {}), title: cutMasked(masked.title, 300), text: cutMasked(masked.text, 16000) };
+}
+
+/** `item` taken to `again`'s fixed point, as a whole (its metadata's keys too): masking it again changes nothing. */
+function settled(item: InboxItem, again: Maskers): InboxItem {
+  let current = item;
+  for (let n = 0; n < MAX_PASSES; n++) {
+    const next = shaped(current, again);
+    if (JSON.stringify(next) === JSON.stringify(current)) return current;
+    current = next;
+  }
+  return { id: item.id, title: MARK, text: MARK };
+}
+
+/**
+ * An item as a source sent it, masked once as it is kept (the source seam): a source that echoes its authentication
+ * material or its own address never forwards it into a chat or a VM, or into what is kept and shown.
+ */
+export function ingestItem(item: InboxItem, masks: InboxMasks): InboxItem {
+  return settled(shaped(item, masks.ingest), masks.again);
+}
+
+/** An item masked again (delivery): a no-op on one `ingestItem` gave; a consumer's own item (a notice) is masked here. */
+export function remaskItem(item: InboxItem, masks: InboxMasks): InboxItem {
+  return settled(shaped(item, masks.again), masks.again);
 }

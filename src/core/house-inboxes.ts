@@ -2,35 +2,24 @@ import { z } from "zod";
 import type { House } from "./household";
 import { inboxesSwitch } from "./house-features";
 import type { CredentialView } from "./credentials";
+import type { DescribedInboxSource } from "./plugin";
 import { HouseholdError } from "./errors";
 import { botReference } from "./names";
+import { BOT_UPDATES_KIND } from "./inbox-kinds/telegram";
+import { blankCredentials, coreInboxKind, credentialEntries, endpoint, INBOX_KIND_FIELDS } from "./inbox-kinds";
 
-/** Poller credentials belong to the host config, never to a pet's environment. */
-const endpoint = z.string().trim().max(2048).refine(value => {
-  try { const u = new URL(value); return ["http:", "https:"].includes(u.protocol) && !u.username && !u.password && !u.hash; } catch { return false; }
-}, "Use an HTTP(S) URL without embedded credentials or fragment");
-const headers = z.record(z.string().regex(/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/), z.string().max(8192).refine(v => !/[\r\n]/.test(v))).refine(h => Object.keys(h).length <= 20 && !Object.keys(h).some(k => /^(host|content-length|connection|transfer-encoding)$/i.test(k)), "Up to 20 request headers; transport headers cannot be overridden");
-const mail = {
-  host: z.string().trim().min(1).max(253).regex(/^[a-zA-Z0-9.:-]+$/),
-  port: z.number().int().min(1).max(65535),
-  username: z.string().min(1).max(320).refine(v => !/[\r\n\0]/.test(v)),
-  password: z.string().min(1).max(8192).refine(v => !/[\r\n\0]/.test(v)),
-  /** Omitted in older configs: implicit TLS. STARTTLS is required, never opportunistic. */
-  security: z.enum(["tls", "starttls"]).optional(),
-  tlsCertificate: z.string().trim().max(32768).regex(/^(?:-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+\s+-----END CERTIFICATE-----\s*)+$/, "Use PEM certificates only, never a private key").optional(),
-};
-/** A source's URL (bots never get it, nor anything made of it) and the headers its requests carry. */
-const url = { url: endpoint, headers: headers.default({}) };
+/** Each kind's source: its `kind` and its own fields, as core describes the kind (`INBOX_KIND_FIELDS`), in that order. */
+const F = INBOX_KIND_FIELDS;
 export const pollSourceSchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("telegram-bot"), token: z.string().trim().max(256).regex(/^[1-9][0-9]*:[A-Za-z0-9_-]{20,}$/) }),
-  z.strictObject({ kind: z.literal("rss"), ...url }),
-  z.strictObject({ kind: z.literal("health"), ...url, timeoutMs: z.number().int().min(100).max(60000).default(10000), failures: z.number().int().min(1).max(10).default(3), expectedStatus: z.number().int().min(200).max(599).default(200) }),
-  z.strictObject({ kind: z.literal("json-watch"), ...url, pointers: z.array(z.string().max(512).regex(/^(?:\/(?:[^~]|~[01])*)*$/)).max(30).refine(v => new Set(v).size === v.length).default([]) }),
-  z.strictObject({ kind: z.literal("http"), ...url }),
-  z.strictObject({ kind: z.literal("grafana"), ...url }),
-  z.strictObject({ kind: z.literal("datadog"), ...url, monitor: z.string().regex(/^[0-9]+$/) }),
-  z.strictObject({ kind: z.literal("imap"), ...mail, mailbox: z.string().min(1).max(200).refine(v => !/[\r\n\0]/.test(v)).default("INBOX") }),
-  z.strictObject({ kind: z.literal("pop3"), ...mail }),
+  z.strictObject({ kind: z.literal(BOT_UPDATES_KIND), ...F[BOT_UPDATES_KIND].shape }),
+  z.strictObject({ kind: z.literal("rss"), ...F.rss.shape }),
+  z.strictObject({ kind: z.literal("health"), ...F.health.shape }),
+  z.strictObject({ kind: z.literal("json-watch"), ...F["json-watch"].shape }),
+  z.strictObject({ kind: z.literal("http"), ...F.http.shape }),
+  z.strictObject({ kind: z.literal("grafana"), ...F.grafana.shape }),
+  z.strictObject({ kind: z.literal("datadog"), ...F.datadog.shape }),
+  z.strictObject({ kind: z.literal("imap"), ...F.imap.shape }),
+  z.strictObject({ kind: z.literal("pop3"), ...F.pop3.shape }),
 ]);
 export const houseInboxSchema = z.strictObject({
   name: z.string().regex(/^[a-z][a-z0-9-]{0,47}$/),
@@ -92,8 +81,28 @@ export interface InboxState {
  * every header's value) and its URL is cut to what is safe to show (`inboxUrlView`); `credentials` describes the ones set, by where they are (`token`, `password`,
  * `header <name>`); and a form that leaves one empty keeps it (`keepInboxCredentials`).
  */
+/**
+ * How an inbox's owner destination stands (p5-design.md §3.6), as its page and `house inbox ls` show it: the class fixed
+ * when it was saved (`adopted`: classified at the upgrade or after a hand edit, without the owner seeing it), unavailable
+ * with the words of a save that would refuse it, or waiting for its address (its name did not resolve yet).
+ */
+export type InboxDestinationView =
+  | { state: "classified"; class: "exact" | "loopback" | "public" | "local"; addresses: string[]; adopted?: true }
+  | { state: "unavailable"; reason: string }
+  | { state: "waiting" };
+
+/** An inbox's destination in a line, in the owner's words. */
+export function destinationWords(view: InboxDestinationView): string {
+  if (view.state === "unavailable") return `unavailable: ${view.reason}`;
+  if (view.state === "waiting") return "waiting for its address";
+  const words = { exact: "that address only", loopback: "this computer only", public: "public addresses only", local: `your network, pinned to ${view.addresses.join(", ")}` }[view.class];
+  return `reached at ${words}${view.adopted && view.class === "local" ? " (pinned at the upgrade: save it again if it moves)" : ""}`;
+}
+
 export interface InboxView {
   inbox: HouseInbox;
+  /** Where its source is reached, as fixed when it was saved; none for a source that reaches no address the owner typed. */
+  destination?: InboxDestinationView;
   /** What it watches, safe to show (`inboxTarget` of the saved source: a Telegram bot by its id too). */
   target: string | null;
   /** Its URL had parts that may be credentials (a token-like path segment, a query), shown as `…` (`inboxUrlView`). */
@@ -110,17 +119,16 @@ export interface InboxView {
  * A source's credentials, each by where it is (`token`, `password`, `header <name>`), and whether it is a bot's token
  * (high-entropy, of a known shape) rather than a password or a header's value, which may be anything (Basic credentials).
  */
-export function sourceCredentials(source: PollSource): { at: string; value: string; token: boolean }[] {
-  if ("token" in source) return [{ at: "token", value: source.token, token: true }];
-  if ("password" in source) return [{ at: "password", value: source.password, token: false }];
-  return Object.entries(source.headers).filter(([, value]) => value !== "").map(([name, value]) => ({ at: `header ${name}`, value, token: false }));
+export function sourceCredentials(source: PollSource, described: DescribedInboxSource | undefined = coreInboxKind(source.kind)): { at: string; value: string; token: boolean }[] {
+  return described ? credentialEntries(described, source) : [];
 }
 
-/** A source with its credentials emptied (the bot token, the password, each header's value; the header names stay). */
-export function withoutCredentials(source: PollSource): PollSource {
-  if ("token" in source) return { ...source, token: "" };
-  if ("password" in source) return { ...source, password: "" };
-  return { ...source, url: inboxUrlView(source.url).url, headers: Object.fromEntries(Object.keys(source.headers).map(name => [name, ""])) };
+/**
+ * A source with its credentials emptied (the bot token, the password, each header's value; the header names stay), its
+ * URL as shown. Of a kind no one describes now (its provider off), nothing but its kind: its fields are opaque.
+ */
+export function withoutCredentials(source: PollSource, described: DescribedInboxSource | undefined = coreInboxKind(source.kind)): PollSource {
+  return described ? blankCredentials(described, source, (url) => inboxUrlView(url).url) : { kind: source.kind } as PollSource;
 }
 
 /** What an inbox edit that points a kept password elsewhere is refused with. */
@@ -208,6 +216,23 @@ export const inboxHistoryQuery = z.strictObject({
   limit: z.number().int().min(1).max(50).default(10),
   query: z.string().trim().min(1).max(200).optional(),
 }).refine(v => !v.since || !v.until || Date.parse(v.since) < Date.parse(v.until), "since must be before until");
+
+/** The inbox a message an inbox queued for a bot came from (its ref `house-inbox:<inbox>:<event>:<pet>`); none for another. */
+export function inboxOfQueued(ref: string | undefined): string | undefined {
+  const parts = ref?.split(":");
+  return parts && parts.length >= 4 && parts[0] === "house-inbox" ? parts[1] : undefined;
+}
+
+/**
+ * Whether an inbox event queued for a bot is of an incarnation of its inbox that is no longer live (`live`: the
+ * inbox's live generation now): never given then. One with no generation (queued before generations were kept, or by
+ * an older Household after a downgrade) is judged by the old rules alone: its inbox's id and subscription
+ * (`inboxStillFor`), as v0.24 judges it.
+ */
+export function queuedInboxGone(message: { origin: string; ref?: string; inboxGeneration?: number }, live: (inbox: string) => number | undefined): boolean {
+  const inbox = message.origin === "inbox" ? inboxOfQueued(message.ref) : undefined;
+  return inbox !== undefined && message.inboxGeneration !== undefined && live(inbox) !== message.inboxGeneration;
+}
 
 /**
  * Whether a message an inbox queued for `pet` (its ref `house-inbox:<inbox>:<event>:<pet>`) is still for it: the

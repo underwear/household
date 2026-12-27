@@ -124,7 +124,13 @@ export interface Message {
   attachments?: Attachment[];
 }
 
-export type MessageDraft = Pick<Message, "text" | "origin" | "ref" | "edits" | "header" | "place" | "facts" | "attachments">;
+export type MessageDraft = Pick<Message, "text" | "origin" | "ref" | "edits" | "header" | "place" | "facts" | "attachments"> & {
+  /**
+   * An inbox event's: the incarnation (generation) of the inbox it came from, kept beside it (owner `inbox-host`). Not
+   * given once that generation is no longer live (the inbox removed or made again).
+   */
+  inboxGeneration?: number;
+};
 
 /** A relayed body is quoted line by line, a second mark that it is content to look at, far from its header too. */
 const quoted = (text: string) => text.split(/\r\n|[\n\v\f\r\u0085\u2028\u2029]/).map((line) => `> ${line}`).join("\n");

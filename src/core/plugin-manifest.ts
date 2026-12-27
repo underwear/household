@@ -8,6 +8,7 @@ import { settingZod } from "./plugin-settings";
 import { GUEST_SKILLS_MAX, pluginSkillNameProblem } from "./skill-rules";
 import { CORE_TAGS } from "./tags";
 import { coreVariable, credentialOrEndpointName, HARNESS_ENV_NAME } from "./harness-env";
+import { coreInboxKind, INBOX_KIND } from "./inbox-kinds";
 
 /*
  * A plugin's manifest (`package.json` with a `household` field, p3-design.md §2), validated as untrusted input: a local
@@ -269,6 +270,8 @@ const providesSchema = z.strictObject({
   connectors: z.array(z.string().regex(CONNECTOR_KIND, "a connector's kind is 2 to 31 lower-case letters and digits, starting with a letter")).max(10).optional(),
   credentialSources: z.array(z.strictObject({ id: z.string().regex(SOURCE_ID, "a credential source's id is 3 to 40 lower-case letters, digits and single dashes"), hosts: z.array(z.string().max(300)).min(1).max(32) })).max(10).optional(),
   harnesses: z.array(harnessSchema).max(HARNESSES_MAX, `at most ${HARNESSES_MAX} harnesses`).optional(),
+  /** The inbox source kinds it provides (grant `inbox-source`, p5-design.md §3.7 b): each described in `describe`. */
+  inboxSources: z.array(z.string().regex(INBOX_KIND, "an inbox source's kind is 3 to 32 lower-case letters, digits and dashes, starting with a letter")).max(10).optional(),
 });
 
 const backupSchema = z.union([
@@ -707,6 +710,13 @@ export function validateManifest(raw: unknown, context: ManifestContext): Plugin
   for (const [grant, other] of [["connector", "bot-tools"], ["credential-source", "bot-tools"]] as const) {
     if (grants.includes(grant) && grants.includes(other)) throw new ManifestError(`it asks for the grants ${grant} and ${other} together: Household makes a connector's tools itself, and a credential source gives bots no tools`);
   }
+  // Inbox sources (p5-design.md §3.0, §3.7): kinds of its own, never one Household describes; owner destinations only
+  // for the kinds it reads. Who else holds a kind (another installed plugin) is the host's to say, at add and load.
+  if (provides.inboxSources?.length) needs("inbox-source", "inbox sources");
+  if (grants.includes("inbox-source") && !provides.inboxSources?.length) throw new ManifestError("it asks for the grant inbox-source without naming its kinds (provides.inboxSources)");
+  if (new Set(provides.inboxSources ?? []).size !== (provides.inboxSources ?? []).length) throw new ManifestError("it names an inbox source kind twice");
+  for (const kind of provides.inboxSources ?? []) if (coreInboxKind(kind)) throw new ManifestError(`the inbox source kind ${kind} is Household's own`);
+  if (grants.includes("owner-outbound") && !provides.inboxSources?.length) throw new ManifestError("it asks for the grant owner-outbound without the inbox sources whose addresses it reaches (provides.inboxSources)");
   // Harnesses (p6-design.md §2.1): bundled ones only (or a local one in place of one), alone with what a harness may be.
   if (provides.harnesses?.length) needs("harness", "harnesses");
   if (grants.includes("harness") && !provides.harnesses?.length) throw new ManifestError("it asks for the grant harness without naming its harnesses (provides.harnesses)");
@@ -834,6 +844,7 @@ export const grantNamesOf = (manifest: Pick<PluginManifest, "outbound" | "provid
   pasteRedirects: manifest.connect?.pasteRedirects ?? [],
   skills: (manifest.guest?.skills ?? []).map((skill) => skill.name),
   ownerRequests: manifest.ownerRequests ?? [],
+  inboxSources: manifest.provides.inboxSources ?? [],
   processes: (manifest.processes ?? []).map(programWords),
 });
 

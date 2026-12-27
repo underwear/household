@@ -56,7 +56,11 @@ import { pluginNet, type OutboundIO, type OutboundLedger } from "./plugin-net";
 import { pinnedDialer } from "../infra/outbound";
 import { layoutOfFiles, type AgentAdapter, type HarnessLayout, type KeyKindSpec, type SubscriptionMarker } from "../core/agent";
 import { declaredKeyEnv, describedHarnessProblem, literalsProblem, type DeclaredKeyEnv, type HarnessLiterals } from "../core/harness-contract";
-import type { DescribedHarness, HarnessDriver } from "../core/plugin";
+import type { DescribedHarness, HarnessDriver, InboxSourceContribution, PluginFetchInit, PluginInboxes } from "../core/plugin";
+import { describedInboxProblem } from "../core/inbox-kinds";
+import type { InboxSecretPaths } from "../core/redact";
+import { InboxDestinationError, type InboxSeam, type SourceProvider as InboxSourceProvider } from "./inbox-seam";
+import { ownedFetch, type OwnedTarget } from "./owned-fetch";
 import type { InstalledHarness } from "./agents";
 import { NO_PYTHON, type PluginProcesses } from "./plugin-processes";
 import { composeHarness, type DriverBounds } from "./plugin-harnesses";
@@ -120,6 +124,11 @@ export interface CallRecord {
   ledger: { dispatched: number };
   /** A claimed change's `execute`: it drains this long after the end (`EXECUTE_DRAIN_MS`), not the usual deadline. */
   drainMs?: number;
+  /**
+   * The owner's "Test connection" of an unsaved inbox draft (p5-design.md §3.6 step 2): its destination, classified for
+   * this call alone, which the provider's `ctx.net.fetchOwned` may reach while the call runs. Nothing else may use it.
+   */
+  ownedDraft?: readonly OwnedTarget[];
 }
 
 /**
@@ -417,6 +426,8 @@ interface Activation {
   finished?: Promise<void>;
   /** Its harnesses as core runs them (`harnessAdapters`): one adapter per harness for the activation. */
   harnesses?: Map<string, AgentAdapter>;
+  /** Its inbox source kinds as core's seam calls them (`inboxProviders`), each a call into its code under this generation. */
+  inboxProviders?: Map<string, InboxSourceProvider>;
   /**
    * Its `turns.afterDrain()` call while it runs (its record, which its continuations carry): the only code `ctx.turns.adopt`
    * lets through, never a timer or anything else of it running meanwhile.
@@ -739,6 +750,12 @@ export interface PluginHostDeps {
    */
   reservations?: Pick<BotReservations, "hold" | "take">;
   /**
+   * Core's inbox seams (app/inbox-seam.ts, p5-design.md §3.7): the consumer's side `ctx.inbox` reads through (registry
+   * grant `inbox-delivery`), and the owner destinations of a provider's kinds its `ctx.net.fetchOwned` may reach (grant
+   * `owner-outbound`). None: no plugin has either.
+   */
+  inboxes?: Pick<InboxSeam, "list" | "audience" | "poll" | "lease" | "postItem" | "deliverItem" | "ownedTargets">;
+  /**
    * Core's frame around plugins' connector kinds (app/plugin-connectors.ts): `register` as a plugin with connectors is
    * turned on, after its contributions are checked and before it counts as on (its removed workspaces' accounts
    * forgotten, its approvals bound, its tools made; a throw fails it), resolving to what undoes that at its end; and what
@@ -982,6 +999,7 @@ function copyContributions(raw: unknown): Contributions {
     else if (key === "connectors") out.connectors = Array.isArray(value) ? [...value].map(copyConnector) : value;
     else if (key === "harnesses") out.harnesses = Array.isArray(value) ? [...value].map(copyDriver) : value;
     else if (key === "credentialSources") out.credentialSources = Array.isArray(value) ? [...value].map(copySource) : value;
+    else if (key === "inboxSources") out.inboxSources = Array.isArray(value) ? [...value].map(copyInboxSource) : value;
     else if (key === "turns") out.turns = value && typeof value === "object" ? Object.freeze({ afterDrain: bound(value, "afterDrain"), ...((value as { adopt?: unknown }).adopt !== undefined ? { adopt: bound(value, "adopt") } : {}), ...((value as { beforeOff?: unknown }).beforeOff !== undefined ? { beforeOff: bound(value, "beforeOff") } : {}) }) : value;
     else out[key] = value;
   }
@@ -1024,6 +1042,14 @@ function copySource(raw: unknown): unknown {
   const own = raw as Record<string, unknown>;
   const disconnect = bound(raw, "disconnect");
   return Object.freeze({ id: own.id, accounts: bound(raw, "accounts"), keep: bound(raw, "keep"), flows: copyFlows(own.flows), ...(disconnect === undefined ? {} : { disconnect }) });
+}
+
+/** An inbox source kind `activate` gave (`InboxSourceContribution`), copied: its kind read once, its functions bound to it. */
+function copyInboxSource(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object") return raw;
+  const own = raw as Record<string, unknown>;
+  const test = bound(raw, "test"), lease = bound(raw, "lease");
+  return Object.freeze({ kind: own.kind, poll: bound(raw, "poll"), ...(test === undefined ? {} : { test }), ...(lease === undefined ? {} : { lease }) });
 }
 
 /** A harness driver's members (`HarnessDriver`): read once each, functions bound to their object. */
@@ -1193,6 +1219,8 @@ export class PluginHost {
    * has to say as it lets go (its abort handlers, `deactivate`). Closed once the protocol is over, and at once on a failure.
    */
   private readonly disabling = new Set<Activation>();
+  /** The last description of each inbox kind a plugin provided since Household started: its secret paths (`inboxSecretPaths`). */
+  private readonly knownInboxKinds = new Map<string, InboxSecretPaths>();
   /** The plugins whose pending rows are being drained now (`drainOnce`). */
   private readonly draining = new Set<string>();
   private readonly lib = pluginLib();
@@ -1350,7 +1378,8 @@ export class PluginHost {
     // Its record goes with everything it starts (§2.6): settled once its answer has come, whatever it left running.
     const record: CallRecord = { plugin: id, generation: gen.id, entered: this.now(), settled: false, drains: options.drains ?? true, ledger: { dispatched: 0 }, ...(options.drainMs !== undefined ? { drainMs: options.drainMs } : {}) };
     options.record?.(record);
-    const settle = () => { record.settled = true; gen.records.delete(record); gen.inFlight--; };
+    // Settled, its draft destination is no one's (a continuation it left running keeps the record, never the draft).
+    const settle = () => { record.settled = true; delete record.ownedDraft; gen.records.delete(record); gen.inFlight--; };
     gen.records.add(record);
     gen.inFlight++;
     let async = false;
@@ -1504,8 +1533,8 @@ export class PluginHost {
   }
 
   /** The names a manifest provides, each reserved for its id while it is installed (H1, D15). */
-  static names(manifest: PluginManifest): { kinds: string[]; platforms: string[]; connectors: string[]; sources: string[]; harnesses: string[]; skills: string[] } {
-    return { kinds: manifest.provides.channelKinds ?? [], platforms: manifest.provides.platforms ?? [], connectors: manifest.provides.connectors ?? [], sources: (manifest.provides.credentialSources ?? []).map((source) => source.id), harnesses: (manifest.provides.harnesses ?? []).map((harness) => harness.name), skills: (manifest.guest?.skills ?? []).map((skill) => skill.name) };
+  static names(manifest: PluginManifest): { kinds: string[]; platforms: string[]; connectors: string[]; sources: string[]; harnesses: string[]; skills: string[]; inboxSources: string[] } {
+    return { kinds: manifest.provides.channelKinds ?? [], platforms: manifest.provides.platforms ?? [], connectors: manifest.provides.connectors ?? [], sources: (manifest.provides.credentialSources ?? []).map((source) => source.id), harnesses: (manifest.provides.harnesses ?? []).map((harness) => harness.name), skills: (manifest.guest?.skills ?? []).map((skill) => skill.name), inboxSources: manifest.provides.inboxSources ?? [] };
   }
 
   /**
@@ -1668,6 +1697,9 @@ export class PluginHost {
       if (named) return `the harness ${named} is plugin ${other.label}'s (installed, on or off)`;
       const skill = own.skills.find((name) => theirs.skills.includes(name));
       if (skill) return `the skill ${skill} is plugin ${other.label}'s (installed, on or off)`;
+      // An inbox source kind is one provider's (p5-design.md §5.4): installed, on or off, it stays its id's.
+      const inboxKind = own.inboxSources.find((name) => theirs.inboxSources.includes(name));
+      if (inboxKind) return `the inbox source kind ${inboxKind} is plugin ${other.label}'s (installed, on or off)`;
       // Tools are named `<id>_…` (dashes as underscores): one id's start may not be another's (`a_` and `a_b_`), or a
       // tool of one could take a name the other's would have.
       if (manifest.grants.includes("bot-tools") && other.grants.includes("bot-tools")) {
@@ -1880,6 +1912,7 @@ export class PluginHost {
       if (typeof plugin.activate !== "function") { this.failRun(entry, "its daemon entry exports neither describe nor activate"); return false; }
       if (manifest.provides.channelKinds?.length || manifest.provides.platforms?.length || manifest.provides.features?.length || manifest.provides.connectors?.length || manifest.provides.harnesses?.length) { this.failRun(entry, "it provides kinds, platforms, features, connectors or harnesses but exports no describe"); return false; }
       if (manifest.provides.credentialSources?.length) { this.failRun(entry, "it provides credential sources but exports no describe"); return false; }
+      if (manifest.provides.inboxSources?.length) { this.failRun(entry, "it provides inbox sources but exports no describe"); return false; }
       return true;
     }
     this.deps.marker.enter(entry.id, "describe");
@@ -1990,6 +2023,18 @@ export class PluginHost {
       const problem = describedSourceProblem(source, hosts);
       if (problem) return problem;
     }
+    // Its inbox source kinds (p5-design.md §3.7 a): exactly the ones its manifest provides, each in the closed forms.
+    const inboxSources: unknown = (described as Described).inboxSources;
+    if (inboxSources !== undefined && !manifest.grants.includes("inbox-source")) return "it describes inbox sources without the grant inbox-source";
+    if (inboxSources !== undefined && !Array.isArray(inboxSources)) return "its inbox sources must be a list";
+    const inboxList = (inboxSources ?? []) as unknown[];
+    if (!sameSet(inboxList.map((kind) => (kind as { kind?: unknown } | null)?.kind as string), manifest.provides.inboxSources ?? [])) return "the inbox source kinds it describes are not the ones its manifest provides";
+    for (const kind of inboxList) {
+      const problem = describedInboxProblem(kind);
+      if (problem) return problem;
+      if (!((kind as { schema?: unknown }).schema instanceof z.ZodType)) return `its inbox source ${(kind as { kind: string }).kind} has no schema (made with lib.z)`;
+    }
+    if (manifest.grants.includes("owner-outbound") && !inboxList.some((kind) => (kind as { destination?: unknown }).destination !== undefined)) return "it asks for the grant owner-outbound, and none of its inbox sources reaches an address the owner enters (destination)";
     const others = [...this.entries.values()].filter((other) => other.id !== entry.id && other.manifest && !other.clashed).map((other) => other.manifest!);
     const clash = this.nameClash(manifest, others);
     if (clash) entry.clashed = true;
@@ -2245,6 +2290,7 @@ export class PluginHost {
       if (entry.described?.connectors?.length) { this.failRun(entry, "it describes connectors but exports no activate"); return; }
       if (entry.described?.harnesses?.length) { this.failRun(entry, "it describes harnesses but exports no activate"); return; }
       if (entry.described?.credentialSources?.length) { this.failRun(entry, "it describes credential sources but exports no activate"); return; }
+      if (entry.described?.inboxSources?.length) { this.failRun(entry, "it describes inbox sources but exports no activate"); return; }
       this.markOrigins(entry, "release");
       this.registered(entry.id);
       return;
@@ -2322,6 +2368,8 @@ export class PluginHost {
       if (!gen.alive) return;
     }
     activation.contributions = copy;
+    // Its inbox source kinds, as core's seam calls them: listed only once it counts as on (`inboxProviders`).
+    if (copy.inboxSources?.length) activation.inboxProviders = this.inboxProvidersOf(entry, activation, copy.inboxSources);
     // Its harnesses, made once now (p6-design.md §2.3): one that can't be made fails it before it counts as on.
     if (entry.described?.harnesses?.length) {
       const harnesses = this.composeHarnesses(entry, activation);
@@ -2415,7 +2463,7 @@ export class PluginHost {
     if (typeof contributions !== "object") return "activate gave something that is not its contributions";
     const manifest = entry.manifest!;
     const given = contributions as Contributions;
-    const needs: [keyof Contributions, PluginGrant][] = [["tools", "bot-tools"], ["context", "bot-context"], ["prompt", "bot-context"], ["botData", "storage"], ["routes", "owner-api"], ["messenger", "messenger"], ["connectors", "connector"], ["harnesses", "harness"], ["credentialSources", "credential-source"], ["turns", "bot-turns"]];
+    const needs: [keyof Contributions, PluginGrant][] = [["tools", "bot-tools"], ["context", "bot-context"], ["prompt", "bot-context"], ["botData", "storage"], ["routes", "owner-api"], ["messenger", "messenger"], ["connectors", "connector"], ["harnesses", "harness"], ["credentialSources", "credential-source"], ["inboxSources", "inbox-source"], ["turns", "bot-turns"]];
     for (const key of Object.keys(given)) if (!needs.some(([known]) => known === key)) return `activate gave ${JSON.stringify(key.slice(0, 40))}, which is no contribution`;
     for (const [key, grant] of needs) if (given[key] !== undefined && !manifest.grants.includes(grant)) return `it contributes ${key} without the grant ${grant}`;
     if (given.context !== undefined && manifest.provides.contextTag === undefined) return "it contributes context without a context tag (provides.contextTag)";
@@ -2441,6 +2489,18 @@ export class PluginHost {
     if (given.credentialSources !== undefined || sources.length) {
       const problem = sourceContributionsProblem(given.credentialSources ?? [], sources);
       if (problem) return problem;
+    }
+    // Its inbox source kinds: one for each kind it described, each with poll() (p5-design.md §3.7 b).
+    const inboxKinds = entry.described?.inboxSources ?? [];
+    if (given.inboxSources !== undefined || inboxKinds.length) {
+      const sources: unknown = given.inboxSources ?? [];
+      if (!Array.isArray(sources)) return "its inbox sources must be a list";
+      const names = sources.map((source) => (source as { kind?: unknown } | null)?.kind);
+      if (names.length !== inboxKinds.length || !inboxKinds.every((kind) => names.filter((name) => name === kind.kind).length === 1)) return "the inbox sources it gives are not one for each kind it describes";
+      for (const source of sources as Record<string, unknown>[]) {
+        if (typeof source.poll !== "function") return `its inbox source ${String(source.kind)} has no poll()`;
+        for (const member of ["test", "lease"] as const) if (source[member] !== undefined && typeof source[member] !== "function") return `its inbox source ${String(source.kind)}'s ${member} is not a function`;
+      }
     }
     // Its harnesses' drivers: one for each harness it described, each with the driver's members (p6-design.md §2.3).
     const harnesses = entry.described?.harnesses ?? [];
@@ -2583,15 +2643,141 @@ export class PluginHost {
       ...(manifest.hostEnv?.length ? { hostEnv: this.hostEnvOf(entry, manifest.hostEnv) } : {}),
       ...(manifest.grants.includes("storage") && this.deps.storage ? { storage: this.storageOf(entry, activation) } : {}),
       ...(manifest.grants.includes("storage") && this.deps.kv ? { kv: this.kvOf(entry, gen) } : {}),
-      ...(manifest.grants.includes("listen") || manifest.grants.includes("outbound") ? { net: this.netOf(entry, activation, strict) } : {}),
+      ...(manifest.grants.includes("listen") || manifest.grants.includes("outbound") || manifest.grants.includes("owner-outbound") ? { net: this.netOf(entry, activation, strict) } : {}),
       ...(manifest.grants.includes("messenger") ? { messenger: this.messengerLocks(entry, gen, strict) } : {}),
       ...(manifest.grants.includes("connector") ? { connectors: this.connectorEvents(entry, live) } : {}),
+      // The inboxes' consumer (p5-design.md §3.7 c, N3): only with the registry grant inbox-delivery, never otherwise.
+      ...(manifest.grants.includes("inbox-delivery") && this.deps.inboxes ? { inbox: this.inboxConsumer(entry, gen, live, strict) } : {}),
       household: this.householdOf(entry, activation, live, strict),
       ...(manifest.grants.includes("bot-turns") && this.deps.turns && this.turnOriginOf(entry) ? { turns: this.turnsOf(entry, activation, live, strict) } : {}),
       ...(manifest.grants.includes("owner-requests") && this.deps.ownerRequests ? { ownerRequests: this.ownerRequestsOf(entry, strict) } : {}),
       ...(manifest.grants.includes("process") && this.deps.processes ? { process: this.processOf(entry, activation) } : {}),
     };
     return ctx;
+  }
+
+  /**
+   * `ctx.inbox` (registry grant `inbox-delivery`, p5-design.md §3.7 c): core's seam, the consumer's side. Envelopes only;
+   * a poll or a lease by an inbox's name (core hands the kind's provider its own source and masks what comes back); a
+   * post or a delivery after core's checks, which set the sender, its trust, the relay and the frame. Every member that
+   * acts (poll, lease, post, deliver) refuses from its end on (disable step 1, M4), drained call or not: an event polled
+   * before the end stays the plugin's, pending, never delivered after it.
+   */
+  private inboxConsumer(entry: Entry, gen: Generation, live: () => void, strict: () => void): PluginInboxes {
+    const seam = this.deps.inboxes!;
+    const off = () => new HouseholdError(offWords(entry.label));
+    const name = (value: unknown, what: string) => {
+      if (typeof value !== "string" || value.length === 0 || value.length > 200) throw new HouseholdError(`plugin ${entry.label}: ${what} is a name`);
+      return value;
+    };
+    // An event's id goes into core's refs (`house-inbox:<inbox>:<id>:<bot>`): one word, no colon, so no id of the
+    // consumer's can stand for another event's ref or another bot's delivery.
+    const refShaped = (item: unknown) => {
+      const id = item && typeof item === "object" ? (item as { id?: unknown }).id : undefined;
+      if (typeof id !== "string" || !/^[A-Za-z0-9._~-]{1,256}$/.test(id)) throw new HouseholdError(`plugin ${entry.label}: an inbox event's id is one word of letters, digits and . _ ~ - (no colon), at most 256 characters`);
+      return item;
+    };
+    // Its own signal and its run's: a poll under way is cut when its run finishes (the drain's end).
+    const signalOf = (signal: unknown) => (signal instanceof AbortSignal ? AbortSignal.any([signal, gen.controller.signal]) : gen.controller.signal);
+    // The leases it took (a messenger bot's lock for an inbox): every one let go at its run's finish (disable, failure),
+    // whether or not it let go itself; one granted after that is let go at once.
+    const held = new Set<() => void>();
+    gen.onFinish(() => { for (const release of [...held]) release(); held.clear(); });
+    const keep = (release: () => void) => {
+      let done = false;
+      const once = () => { if (done) return; done = true; held.delete(once); try { release(); } catch { /* let go */ } };
+      held.add(once);
+      return once;
+    };
+    return Object.freeze({
+      list: (house: string) => { live(); return seam.list(name(house, "a workspace")); },
+      audience: (house: string, inbox: string) => { live(); return seam.audience(name(house, "a workspace"), name(inbox, "an inbox")); },
+      poll: async (house: string, inbox: string, cursor: string | undefined, signal: AbortSignal) => {
+        if (!gen.alive) return this.park(off());
+        if (cursor !== undefined && typeof cursor !== "string") throw new HouseholdError(`plugin ${entry.label}: a cursor is text`);
+        try {
+          return await seam.poll(name(house, "a workspace"), name(inbox, "an inbox"), cursor, signalOf(signal));
+        } catch (error) {
+          // A destination refused: the consumer gets words that name no address (it keeps them for the bots); the owner
+          // reads why on the inbox's page, from core.
+          if (error instanceof InboxDestinationError) throw new HouseholdError(error.botWords);
+          throw error;
+        }
+      },
+      lease: (house: string, inbox: string, signal: AbortSignal, waiting: (holder: string) => void) => {
+        strict();
+        const told = (holder: string) => { if (!gen.alive || typeof waiting !== "function") return; try { this.call(entry.id, gen, "its wait for an inbox's lease", () => waiting(holder)); } catch { /* its own failure: said by the call */ } };
+        const taking = seam.lease(name(house, "a workspace"), name(inbox, "an inbox"), signalOf(signal), told);
+        if (taking === null) return null;
+        return taking.then((release) => {
+          if (!release) return undefined;
+          if (gen.finished) { try { release(); } catch { /* let go */ } return undefined; }
+          return keep(release);
+        });
+      },
+      post: async (house: string, inbox: string, item: unknown) => { strict(); await seam.postItem(name(house, "a workspace"), name(inbox, "an inbox"), refShaped(item)); },
+      deliver: (house: string, inbox: string, bot: string, item: unknown, receivedAt?: string) => { strict(); seam.deliverItem(name(house, "a workspace"), name(inbox, "an inbox"), name(bot, "a bot"), refShaped(item), receivedAt); },
+    }) as PluginInboxes;
+  }
+
+  /**
+   * Its inbox source kinds as core's seam calls them (p5-design.md §3.7 b): each member a call into its code under this
+   * generation (refused once it has ended, its failure its own), its signal cut at the run's finish. The draft a test
+   * classified rides in the call's record, for its `fetchOwned` only.
+   */
+  private inboxProvidersOf(entry: Entry, activation: Activation, sources: readonly InboxSourceContribution[]): Map<string, InboxSourceProvider> {
+    const { gen } = activation;
+    // Where each kind's credentials are, kept past its run: what redaction reads of an inbox of it while it is off.
+    for (const described of entry.described?.inboxSources ?? []) this.knownInboxKinds.set(described.kind, { credentials: [...described.credentials], ...(described.messengerBot ? { messengerBot: described.messengerBot } : {}), ...(described.destination ? { destination: { ...described.destination } } : {}) });
+    const signalOf = (signal: AbortSignal) => AbortSignal.any([signal, gen.controller.signal]);
+    return new Map(sources.flatMap((source): [string, InboxSourceProvider][] => {
+      const described = entry.described?.inboxSources?.find((each) => each.kind === source.kind);
+      if (!described) return [];
+      const { test, lease } = source;
+      return [[source.kind, {
+        owner: entry.id,
+        described,
+        poll: (fields, cursor, initial, signal, title, scope) => this.call(entry.id, gen, `its inbox source ${source.kind}'s poll`, () => source.poll(fields, cursor, initial, signalOf(signal), title, scope)),
+        // The draft rides in the call's record while the call runs, and goes when its signal aborts too: a test that
+        // never settles (its owner's request answered, too long) reaches the draft no more.
+        ...(test ? { test: (fields, signal, _title, _get, draft) => this.call(entry.id, gen, `its inbox source ${source.kind}'s test`, () => test(fields, signalOf(signal)), { record: (record) => {
+          if (!draft) return;
+          record.ownedDraft = draft;
+          const drop = () => { delete record.ownedDraft; };
+          if (signal.aborted) drop(); else signal.addEventListener("abort", drop, { once: true });
+        } }) } : {}),
+        ...(lease ? {
+          lease: (fields, signal, waiting) => {
+            const taking = this.call(entry.id, gen, `its inbox source ${source.kind}'s lease`, () => lease(fields, signalOf(signal), (holder: string) => { try { waiting(String(holder).slice(0, 200)); } catch { /* the consumer's own */ } }));
+            if (taking === null || taking === undefined) return null;
+            // Its letting go, as its code: once its run has ended its locks are let go by the host anyway (P4 §4.9).
+            return Promise.resolve(taking).then((release) => (typeof release === "function" ? () => { try { this.call(entry.id, gen, `its inbox source ${source.kind}'s release`, () => release()); } catch { /* let go at its run's end */ } } : undefined));
+          },
+        } : {}),
+      }]];
+    }));
+  }
+
+  /**
+   * The inbox source kinds of the plugins on now, by kind (core's seam's `plugins`): a plugin's from the moment it counts
+   * as on until its run ends (disable step 1, or its failure): from then on its kinds are unavailable and never called.
+   */
+  /**
+   * Where an inbox kind's credentials are (`InboxSecretPaths`), for redaction: its provider's description while it is
+   * on, the last one known since Household started while it is off; none for a kind never described here.
+   */
+  inboxSecretPaths(kind: string): InboxSecretPaths | undefined {
+    return this.inboxProviders().get(kind)?.described ?? this.knownInboxKinds.get(kind);
+  }
+
+  inboxProviders(): ReadonlyMap<string, InboxSourceProvider> {
+    const out = new Map<string, InboxSourceProvider>();
+    for (const entry of this.sorted()) {
+      const activation = entry.activation;
+      if (!activation?.inboxProviders || !activation.gen.alive || (entry.state !== "active" && entry.state !== "degraded")) continue;
+      for (const [kind, provider] of activation.inboxProviders) if (!out.has(kind)) out.set(kind, provider);
+    }
+    return out;
   }
 
   /**
@@ -2614,8 +2800,9 @@ export class PluginHost {
         plugin: entry.id, id, options,
         program: typeof id === "string" ? programs.find((each) => each.id === id) : undefined,
         script: typeof id === "string" ? activation.scripts.get(id) : undefined,
-        // Its own only (n7, T28): a connection of a connector kind it provides, in a workspace there is. No plugin reads
-        // inboxes' sources yet (P5.5 brings them), so no inbox is any plugin's.
+        // Its own only (n7, T28): a connection of a connector kind it provides, in a workspace there is. An inbox's
+        // destination is reached by its kind's provider through `ctx.net.fetchOwned` (P5.5), never by a program: no inbox
+        // is any program's.
         owns: (resource) => {
           const words = `the destination ${resource.kind === "inbox" ? `inbox ${resource.house}/${resource.name}` : `${resource.connector} connection ${resource.house}/${resource.connection}`} is not one of plugin ${entry.label}'s`;
           if (resource.kind !== "connector" || !connectors.has(resource.connector)) return words;
@@ -2802,6 +2989,33 @@ export class PluginHost {
       }, this.outbound);
       net.fetch = outbound.fetch;
       net.socket = outbound.socket;
+    }
+    if (manifest.grants.includes("owner-outbound") && this.deps.inboxes) {
+      let ledger = this.ledgers.get(entry.id);
+      if (!ledger) this.ledgers.set(entry.id, ledger = { dispatched: 0, refused: 0 });
+      const counts = ledger;
+      const seam = this.deps.inboxes;
+      const kinds = manifest.provides.inboxSources ?? [];
+      // Owner destinations (p5-design.md §3.6): only the addresses the owner typed into enabled inboxes of its own kinds,
+      // in running workspaces, by the class fixed at their save; and, during a test's call, that draft's alone.
+      net.fetchOwned = async (url: string | URL, init?: PluginFetchInit) => {
+        if (!this.admits(entry, gen, "net")) return this.park(new HouseholdError(offWords(entry.label)));
+        const record = this.calls.getStore();
+        // A test's draft only while its call runs: a timer or continuation it started outlives the call, never the draft.
+        const draft = record?.plugin === entry.id && record.generation === gen.id && !record.settled ? record.ownedDraft ?? [] : [];
+        const signal = init?.signal instanceof AbortSignal ? AbortSignal.any([init.signal, gen.controller.signal]) : gen.controller.signal;
+        try {
+          return await ownedFetch(this.outbound.dialer, [...seam.ownedTargets(kinds), ...draft], url, { ...init, signal }, {
+            dispatched: () => { counts.dispatched++; if (record?.plugin === entry.id && record.generation === gen.id) record.ledger.dispatched++; },
+            refused: () => { counts.refused++; },
+          });
+        } catch (error) {
+          if (signal.aborted && !(error instanceof HouseholdError)) throw error;
+          let words: string;
+          try { words = this.redact(`plugin ${entry.label} ${error instanceof Error ? error.message : "could not reach an address"}`); } catch { words = `plugin ${entry.label} could not reach an address`; }
+          throw new HouseholdError(words);
+        }
+      };
     }
     return Object.freeze(net);
   }
@@ -4487,7 +4701,7 @@ export class PluginHost {
         ports: this.deps.ports.heldBy(entry.id), ...(entry.sectionWarning ? { warning: entry.sectionWarning } : {}), ...(entry.record?.override ? { override: true as const } : {}), ...(entry.breaker && entry.blocked === undefined ? { breaker: true as const } : {}), provides,
         ...(Object.keys(manifest?.settings?.properties ?? {}).length ? { hasSettings: true as const } : {}),
         ...(pending.length ? { pending } : {}),
-        ...(manifest?.grants.includes("outbound") ? { outbound: this.outboundLedger(entry.id) } : {}),
+        ...(manifest?.grants.includes("outbound") || manifest?.grants.includes("owner-outbound") ? { outbound: this.outboundLedger(entry.id) } : {}),
         ...(manifest?.grants.includes("process") && this.deps.processes ? { processes: this.deps.processes.ledger(entry.id) } : {}),
         ...(entry.wanted && !entry.describeGen?.alive && (this.windows.get(entry.id) ?? 0) > this.now() ? { startsIn: Math.ceil(((this.windows.get(entry.id) ?? 0) - this.now()) / 1000) } : {}),
         ...(entry.drainFailed || entry.drainFailing ? { pendingFailing: true as const } : {}),

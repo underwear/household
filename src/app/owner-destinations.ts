@@ -95,15 +95,30 @@ export class OwnerDestinations {
    * or not resolving, it throws the words and keeps what was there.
    */
   async save(destination: Destination): Promise<Classified> {
+    const classified = await this.stage(destination);
+    this.commit(destination, classified);
+    return classified;
+  }
+
+  /**
+   * A save's first half: the destination classified as the owner saves it, nothing kept yet; refused (or a name that
+   * does not resolve now) it throws the words. `commit` keeps it once
+   * what holds the destination is written, so a save refused after this (or not written) leaves the record as it was.
+   */
+  async stage(destination: Destination): Promise<Classified> {
     const unkept = unkeepable(destination);
     if (unkept) throw new HouseholdError(unkept);
     const classified = await this.classify(destination.host, destination.port);
     if ("refused" in classified) throw new HouseholdError(`${destination.host}: ${classified.refused}`);
     if ("unresolved" in classified) throw new HouseholdError(classified.unresolved);
+    return classified;
+  }
+
+  /** A save's second half (`stage`): the class kept for the destination as written now. */
+  commit(destination: Destination, classified: Classified): void {
     if (!this.write({ ...destination, class: classified.class, addresses: classified.addresses, savedAt: this.now() })) throw new HouseholdError(`${destination.host}: its class could not be kept`);
     this.bump(destination.resource);
     this.moved.delete(destination.resource);
-    return classified;
   }
 
   /**
@@ -114,28 +129,33 @@ export class OwnerDestinations {
    * - refused by the rule: kept `unavailable`, with the save's words, until the owner saves it again;
    * - a name that does not resolve now: left unclassified, nothing kept; a later call where it resolves classifies it.
    */
-  async adopt(destination: Destination): Promise<DestinationState> {
+  async adopt(destination: Destination, publish: (write: () => void) => void | Promise<void> = (write) => write()): Promise<DestinationState> {
     // Nothing to key a record by (a port or host no record can hold): unavailable, with the same words at every call.
     const unkept = unkeepable(destination);
     if (unkept) return { state: "unavailable", reason: unkept };
     const key = destinationKey(destination.resource);
-    const before = this.deps.kv.get(key);
     const generation = this.generation(destination.resource);
     const standing = this.state(destination);
     if (standing.state !== "unclassified") return standing;
+    const before = this.deps.kv.get(key);
     const classified = await this.classify(destination.host, destination.port);
-    // Compare and set: whatever changed the record while this resolved (a save, for any host; a forget, with or without
-    // a record before) wins, never overwritten by what the owner did not see.
-    if (this.deps.kv.get(key) !== before || this.generation(destination.resource) !== generation) return this.state(destination);
-    if ("unresolved" in classified) return { state: "unclassified" };
-    const base = { ...destination, savedAt: this.now(), adopted: true as const };
-    if ("refused" in classified) {
-      this.write({ ...base, class: "unavailable", reason: classified.refused });
-      return { state: "unavailable", reason: classified.refused };
-    }
-    const record: ClassifiedRecord = { ...base, class: classified.class, addresses: classified.addresses };
-    if (!this.write(record)) return { state: "unavailable", reason: "its class could not be kept" };
-    return { state: "classified", record };
+    if ("unresolved" in classified) return this.state(destination);
+    // Published through `publish` (the caller's check that the config as it is now still holds this destination, under
+    // the config's lock, which saves write under too: a stale snapshot never replaces what a save kept), and only when
+    // nothing changed the record while this resolved (a save, for any host; a forget, with or without a record before).
+    let outcome: DestinationState | undefined;
+    await publish(() => {
+      if (this.deps.kv.get(key) !== before || this.generation(destination.resource) !== generation) return;
+      const base = { ...destination, savedAt: this.now(), adopted: true as const };
+      if ("refused" in classified) {
+        this.write({ ...base, class: "unavailable", reason: classified.refused });
+        outcome = { state: "unavailable", reason: classified.refused };
+        return;
+      }
+      const record: ClassifiedRecord = { ...base, class: classified.class, addresses: classified.addresses };
+      outcome = this.write(record) ? { state: "classified", record } : { state: "unavailable", reason: "its class could not be kept" };
+    });
+    return outcome ?? this.state(destination);
   }
 
   /** Where a destination stands for the config as it is (no resolving): a record that does not match it, or cannot be read, is void. */
@@ -154,17 +174,31 @@ export class OwnerDestinations {
     const standing = this.state(destination);
     if (standing.state === "unclassified") return { refused: `${destination.host}: ${WAITING}` };
     if (standing.state === "unavailable") return { refused: `unavailable: ${standing.reason}` };
-    const { record } = standing;
+    return this.screenRecord(standing.record, true, withinMs);
+  }
+
+  /**
+   * `screen` for a destination classified for one call alone (the owner's "Test connection" of an unsaved draft,
+   * p5-design.md §3.6 step 2): by that class, screened as a saved one is, nothing kept or noted.
+   */
+  async screenDraft(destination: Destination, classified: Classified): Promise<Screen> {
+    const unkept = unkeepable(destination);
+    if (unkept) return { refused: unkept };
+    return this.screenRecord({ ...destination, ...classified, savedAt: this.now() }, false);
+  }
+
+  private async screenRecord(record: ClassifiedRecord, note = true, withinMs?: number): Promise<Screen> {
     let answers: string[] | undefined;
     if (record.class === "public" || record.class === "local") {
       const name = ownerHost(record.host);
-      if (!("name" in name)) return { refused: `${destination.host}: ${WAITING}` };
+      if (!("name" in name)) return { refused: `${record.host}: ${WAITING}` };
       const bound = this.deps.resolveTimeoutMs ?? 10_000;
       const resolved = await resolveWithin(name.name, this.deps.resolve, withinMs === undefined ? bound : Math.max(1, Math.min(bound, Math.floor(withinMs))));
-      if ("failed" in resolved) return { refused: resolved.failed };
+      if ("failed" in resolved) return { refused: resolved.failed, transient: true };
       answers = resolved.addresses;
     }
     const screened = screenClassified(record, answers, this.deps.own(), this.deps.ports());
+    if (!note) return screened;
     if (record.class === "local" && "refused" in screened && answers) this.moved.set(record.resource, screened.refused);
     else if (!("refused" in screened)) this.moved.delete(record.resource);
     return screened;
