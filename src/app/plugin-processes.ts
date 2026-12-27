@@ -243,6 +243,7 @@ export class PluginProcesses {
       const parsed = typeof resource === "string" ? parseResource(resource) : undefined;
       if (!parsed) return refuse(`a destination must name its resource (connector:<kind>/<workspace>/<connection>, or ${BOUND_INBOX}: the inbox its call reads)`);
       // An inbox is reached only as the one its call reads, never named (no program knows another inbox's workspace).
+      // plugin-ids: a destination's resource kind (core's owner destinations), not the plugin `inbox`
       if (parsed.kind === "inbox") return refuse(`a program reaches an inbox only as the one its call reads (${BOUND_INBOX}), never by its name`);
       const refusal = call.owns(parsed);
       if (refusal !== undefined) return refuse(refusal);

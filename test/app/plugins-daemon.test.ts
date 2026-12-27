@@ -17,7 +17,7 @@ import { SqliteStore } from "../../src/infra/sqlite-store";
 import { FakeChannel } from "./fake-channel";
 import { FakeRuntime } from "./fake-runtime";
 import { testServices } from "./test-services";
-import { tempDir, waitFor } from "../helpers";
+import { tempDir, waitFor, PYTHON } from "../helpers";
 import { channelKey } from "../../src/core/channels";
 
 /*
@@ -46,7 +46,7 @@ function setup(bundled: BundledPlugin[]) {
     channelChecks: new Map(), sessions: store,
     webAssets: async () => new Map([["/index.html", { body: new TextEncoder().encode("<!doctype html>"), type: "text/html;charset=utf-8" }]]),
     reservedPorts: ports.reserved,
-    plugins: { bundled, records: store.plugins, ports },
+    plugins: { bundled, records: store.plugins, ports, ...PYTHON },
   };
   return { paths, config, lines, deps, ports };
 }
@@ -76,6 +76,8 @@ test("a plugin listens only once the core is bound, never on a core port; turned
     const web = (status!.web as { url: string }).url;
     expect(ports.reserved.has(Number(new URL(web).port))).toBe(true);
     expect(status!.plugins).toEqual([{ id: "ears", label: "Ears", state: "active", ports: [port] }]);
+    // The python3 Household resolved at its start for plugins' programs (what `house doctor` shows).
+    expect(status!.python).toBe(PYTHON.python);
     // A hand edit moving the web port onto it is said at the reload, the port in use kept.
     writeFileSync(paths.configFile, `daemon:\n  agentPort: 0\n  webPort: ${port}\nkeys: {}\n`);
     await callControl(paths.socket, "/reload");

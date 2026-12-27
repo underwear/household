@@ -429,6 +429,13 @@ export class InboxSeam {
       // Its preparation (a host and port resolved now) is cut short by the signal; the provider never runs after it.
       const classified = await untilAborted(this.deps.destinations.draft(house, draft), signal, "The test took too long");
       if ("refused" in classified) throw new InboxDestinationError(classified.refused);
+      // A server's draft (a host and a port, not a URL: a mailbox): screened now, ports included, before its provider
+      // runs, as a core kind's was; its program's run screens it again just before it starts.
+      const reach = this.deps.destinations.reach(house, draft);
+      if (classified.length > 0 && reach && "destination" in reach && reach.scheme === undefined) {
+        const screened = await untilAborted(classified[0]!.screen(), signal, "The test took too long");
+        if ("refused" in screened) throw new InboxDestinationError(screened.refused);
+      }
       targets = classified;
     }
     if (signal.aborted) throw new InboxPollError("The test took too long");

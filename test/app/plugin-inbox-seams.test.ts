@@ -12,7 +12,7 @@ import { InboxDestinations } from "../../src/app/inbox-destinations";
 import { HouseInboxes } from "../../src/app/house-inboxes";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { coreProviders, InboxSeam, type InboxConsumerSide } from "../../src/app/inbox-seam";
-import { httpProviders, telegramProvider } from "../plugins/inbox-kit";
+import { httpProviders, mailProviders, telegramProvider } from "../plugins/inbox-kit";
 import { householdPorts, OwnerDestinations } from "../../src/app/owner-destinations";
 import type { DialRequest, OutboundDialer, PinnedTarget } from "../../src/infra/outbound";
 import type { PluginRecord, PluginRecords } from "../../src/infra/plugin-store";
@@ -115,7 +115,7 @@ function setup(options: { poll?: InboxSourceContribution["poll"]; table?: Record
   // Telegram's kind is the Telegram plugin's (P5.7): as its host would hand it, its updates echoing the bot's token.
   const telegram = telegramProvider(async (source) => ({ items: [{ id: "u1", title: "update", text: `read with ${(source as { token: string }).token}` }] }));
   const seam = new InboxSeam({
-    core: coreProviders(async () => ({ items: [] })), plugins: () => new Map([...http, ["telegram-bot", telegram] as const, ...late.host!.inboxProviders()]), destinations, key: new Uint8Array([9]),
+    core: coreProviders(async () => ({ items: [] })), plugins: () => new Map([...http, ["telegram-bot", telegram] as const, ...mailProviders(), ...late.host!.inboxProviders()]), destinations, key: new Uint8Array([9]),
     deliver: { post: async (_h, _i, item) => { posted.push(item); }, pet: (_h, _i, pet, item) => { delivered.push({ pet, item }); } },
   });
   holder.seam = seam;
@@ -432,9 +432,9 @@ describe("leases (review M3)", () => {
 
 describe("names and grants (§3.0, §5.4)", () => {
   const context = { version: VERSION, reservedIds: new Set<string>(), bundled: false };
-  test("a plugin claiming a kind core reads is refused, whatever it is (imap, pop3); the http family is plugin Inboxes' (P5.6), telegram-bot Telegram's (P5.7)", () => {
+  test("no kind is core's own since P5.9: imap and pop3 pass a manifest alone (the host refuses them for any id but mail's, below)", () => {
     for (const kind of ["imap", "pop3"]) {
-      expect(() => validateManifest(manifest("grab", { grants: ["inbox-source"], provides: { inboxSources: [kind] } }), context)).toThrow(`the inbox source kind ${kind} is Household's own`);
+      expect(validateManifest(manifest("grab", { grants: ["inbox-source"], provides: { inboxSources: [kind] } }), context).provides.inboxSources).toEqual([kind]);
     }
   });
   test("inbox-source needs its kinds; owner-outbound needs inbox sources; a kind named twice is refused", () => {
@@ -465,6 +465,11 @@ describe("names and grants (§3.0, §5.4)", () => {
     // itself passes (no longer a kind core reads), the host refuses the name.
     const telegram = validateManifest(manifest("grab", { grants: ["inbox-source"], provides: { inboxSources: ["telegram-bot"] } }), context);
     expect(host.nameClash(telegram, [])).toBe("the inbox source kind telegram-bot is reserved for plugin telegram");
+    // Mailboxes, core's until P5.9: plugin Mail's alone, with it installed or not.
+    for (const kind of ["imap", "pop3"]) {
+      const mail = validateManifest(manifest("grab", { grants: ["inbox-source"], provides: { inboxSources: [kind] } }), context);
+      expect(host.nameClash(mail, [])).toBe(`the inbox source kind ${kind} is reserved for plugin mail`);
+    }
     expect(host.nameClash(validateManifest(manifest("grab", { grants: ["inbox-source"], provides: { inboxSources: ["notes"] } }), context), [])).toBeUndefined();
   });
 });
@@ -500,7 +505,7 @@ describe("review minors", () => {
     // imap.example.com does not resolve: waiting for its address, the owner's words name it; the consumer's don't. What
     // `ctx.inbox` stands on is core's owner side (`HouseInboxes`): its poll within a check says it so.
     const store = new SqliteStore(":memory:");
-    const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), new Uint8Array([9]), undefined, undefined, { destinations: s.destinations, consumer: () => ({ state: "on" }) });
+    const service = new HouseInboxes(store, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), new Uint8Array([9]), undefined, undefined, { destinations: s.destinations, consumer: () => ({ state: "on" }), plugins: () => mailProviders() });
     service.setHouses([HOUSE]);
     const error = await service.consumer.check("work", "mail", () => service.consumer.poll("work", "mail", undefined, AbortSignal.timeout(2000))).then(() => undefined, (failure: Error) => failure);
     expect(error?.message).toBe("Its address can't be reached as it was saved; the owner sees why in the workspace's Inboxes.");

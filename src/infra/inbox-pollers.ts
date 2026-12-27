@@ -1,15 +1,13 @@
-import { z } from "zod";
 import { createHmac } from "node:crypto";
 import type { SourceFetch } from "./inbox-pollers/common";
-import { InboxPollError, pollResultSchema, type PollResult, type PollSource } from "../core/house-inboxes";
-import { runPython } from "./host-python";
-import mailHelper from "./inbox-mail.py" with { type: "text" };
+import { InboxPollError, type PollResult, type PollSource } from "../core/house-inboxes";
 
 /*
- * Core's own inbox pollers: mailboxes (until the mail plugin reads them, P5.9). The http family (feeds, health checks,
- * JSON watchers, the HTTP contract, Grafana, Datadog) is plugin Inboxes' (src/plugins/inbox/sources.ts, P5.6), a
- * Telegram bot's updates the Telegram plugin's (src/plugins/telegram/inbox.ts, P5.7). What stays here of the alert cursors is the upgrade's:
- * it rewrites cursors kept by older releases (`upgradeAlertCursor`, app/migrations.ts) as the plugin reads them.
+ * Core's own inbox pollers: none since P5.9. The http family (feeds, health checks, JSON watchers, the HTTP contract,
+ * Grafana, Datadog) is plugin Inboxes' (src/plugins/inbox/sources.ts, P5.6), a Telegram bot's updates the Telegram
+ * plugin's (src/plugins/telegram/inbox.ts, P5.7), mailboxes plugin Mail's (src/plugins/mail/sources.ts, P5.9). What
+ * stays here of the alert cursors is the upgrade's: it rewrites cursors kept by older releases (`upgradeAlertCursor`,
+ * app/migrations.ts) as the plugin reads them.
  */
 
 /**
@@ -18,21 +16,6 @@ import mailHelper from "./inbox-mail.py" with { type: "text" };
  */
 export type Poller = ((source: PollSource, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, name?: string, scope?: string, get?: SourceFetch) => Promise<PollResult>) & { test?: Poller };
 export type { SourceFetch } from "./inbox-pollers/common";
-
-const mailErrors: Record<string, string> = {
-  mail: "Mail polling failed. Check server, port, connection security, credentials and folder; stable UIDs are required.",
-  certificate: "Mail TLS certificate could not be verified. For Proton Bridge, export its TLS certificate and add it under Trusted certificate. Check the server name and certificate expiry too.",
-  "certificate-config": "The trusted mail certificate could not be loaded. Use a PEM certificate exported by your mail server, without its private key.",
-  starttls: "The mail server did not accept STARTTLS. Check its connection mode and port. No credentials were sent.",
-  authentication: "Mail login was rejected. Check the username and app password. For Proton Bridge, use the password shown in Bridge, not your Proton account password.",
-  tls: "Mail TLS negotiation failed. Check that connection security (TLS or STARTTLS) matches the server port.",
-  connection: "The connection to the mail server failed. Check the server address and port.",
-  "host-not-found": "The mail server's name could not be found. Check the server address.",
-  refused: "The mail server refused the connection. Check the port, and that the server takes mail clients on it.",
-  "refused-local": "Nothing on this computer answers at that port. Check the port, and that the mail bridge (Proton Mail Bridge, for example) is running.",
-  unreachable: "The mail server cannot be reached from this computer. Check the network and the server address.",
-  timeout: "The mail server timed out. Check host, port and connection security (TLS or STARTTLS).",
-};
 
 /** An alert's state as a cursor keeps it and an event's facts compare it: one of a fixed set, never a source's own words. */
 export type AlertState = "firing" | "warn" | "ok" | "no-data" | "suppressed" | "unknown";
@@ -83,38 +66,11 @@ function readAlertCursor(cursor: string | undefined, scope: string): AlertCursor
   return { v: 2, entries: Object.fromEntries(Object.entries(parsed.entries ?? {}).map(([key, entry]) => [alertKey(scope, key), { state: alertState(entry?.state) }])), generation };
 }
 
-const pollMail = async (source: Extract<PollSource, { kind: "imap" | "pop3" }>, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal): Promise<PollResult> => {
-  try {
-    const result = await runPython(["-c", mailHelper], { stdin: JSON.stringify({ source, cursor, initial }), timeoutMs: 60_000, signal });
-    if (!result.ok) {
-      let code = "mail";
-      try { code = z.object({ error: z.enum(["mail", "certificate", "certificate-config", "starttls", "authentication", "tls", "connection", "host-not-found", "refused", "refused-local", "unreachable", "timeout"]) }).parse(JSON.parse(result.stdout)).error; } catch { /* the generic words */ }
-      throw new InboxPollError(mailErrors[code]!);
-    }
-    return pollResultSchema.parse(JSON.parse(result.stdout));
-  } catch (error) {
-    if (signal.aborted) throw new InboxPollError("Poll cancelled");
-    if (error instanceof InboxPollError) throw error;
-    throw new InboxPollError("Poll failed. Check connection, credentials and source format.");
-  }
+/**
+ * Core reads no source kind itself since P5.9 (each is a plugin's: Inboxes', Telegram's, Mail's): a source handed here
+ * (no plugin provides its kind) is refused. What stands in for a plugin's code in a test is a `Poller` too.
+ */
+export const pollInbox: Poller = async (source) => {
+  throw new InboxPollError(`Its source kind ${source.kind} is read by a plugin, not here`);
 };
-
-/** The kinds core reads: a handler each (core's `CORE_INBOX_KINDS`). */
-type CoreKind = "imap" | "pop3";
-type Registry = { [K in CoreKind]: (source: Extract<PollSource, { kind: K }>, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, name?: string, scope?: string, get?: SourceFetch) => Promise<PollResult> };
-const registry: Registry = { imap: pollMail, pop3: pollMail };
-const isCoreKind = (kind: string): kind is CoreKind => Object.hasOwn(registry, kind);
-export const pollInbox: Poller = async (source, cursor, initial, signal, name, scope, get) => {
-  try {
-    if (!isCoreKind(source.kind)) throw new InboxPollError(`Its source kind ${source.kind} is read by a plugin, not here`);
-    // The discriminant selects the matching handler; the cast bridges TS's union-of-functions limitation.
-    return pollResultSchema.parse(await (registry[source.kind] as Poller)(source, cursor, initial, signal, name, scope, get));
-  } catch (error) {
-    if (signal.aborted) throw new InboxPollError("Poll cancelled");
-    if (error instanceof InboxPollError) throw error;
-    throw new InboxPollError("Poll failed. Check connection, credentials and source format.");
-  }
-};
-
-// A mailbox's connection test reads it as a poll does (nothing is acknowledged at the server).
-pollInbox.test = async (source, cursor, initial, signal, name, scope, get) => pollInbox(source, cursor, initial, signal, name, scope, get);
+pollInbox.test = pollInbox;

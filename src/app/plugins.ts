@@ -10,6 +10,7 @@ import githubApp from "../plugins/github-app/package.json" with { type: "json" }
 import google from "../plugins/google/package.json" with { type: "json" };
 import httpChannel from "../plugins/http-channel/package.json" with { type: "json" };
 import inbox from "../plugins/inbox/package.json" with { type: "json" };
+import mail from "../plugins/mail/package.json" with { type: "json" };
 import memory from "../plugins/memory/package.json" with { type: "json" };
 import microsoft from "../plugins/microsoft/package.json" with { type: "json" };
 import preview from "../plugins/preview/package.json" with { type: "json" };
@@ -97,6 +98,8 @@ export const bundledPlugins = (): readonly BundledPlugin[] => [
   { manifest: memory, load: () => import("../plugins/memory/daemon.ts"), files: () => bundledFiles("memory"), guestRoot: () => bundledGuestRoot("memory") },
   { manifest: cron, load: () => import("../plugins/cron/daemon.ts"), files: () => bundledFiles("cron"), guestRoot: () => bundledGuestRoot("cron") },
   { manifest: inbox, load: () => import("../plugins/inbox/daemon.ts"), files: () => bundledFiles("inbox"), guestRoot: () => bundledGuestRoot("inbox") },
+  // Its program `inbox` (inbox-mail.py) a literal text import: the release's binary carries it, never transpiled.
+  { manifest: mail, load: () => import("../plugins/mail/daemon.ts"), files: () => bundledFiles("mail"), guestRoot: () => bundledGuestRoot("mail"), scripts: { inbox: () => import("../plugins/mail/inbox-mail.py", { with: { type: "text" } }) } },
   { manifest: slackConnector, load: () => import("../plugins/slack-connector/daemon.ts"), files: () => bundledFiles("slack-connector"), guestRoot: () => bundledGuestRoot("slack-connector") },
   { manifest: preview, load: () => import("../plugins/preview/daemon.ts"), files: () => bundledFiles("preview"), guestRoot: () => bundledGuestRoot("preview") },
   // Off by default (p4-design.md §5.3): its accounts hold GitHub App private keys, so it is the owner's to turn on.
@@ -225,6 +228,14 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
   "slack-connector": {
     kv: { keys: ["house.connectors.slack.v1"] },
     env: ["HOUSEHOLD_SLACK_CLIENT_ID"],
+  },
+  // Mailboxes as inbox sources, as Household read them before they were a plugin (p5-design.md §4.4, P5.9a): the kinds
+  // `imap` and `pop3` household.yaml has always held, reserved for it (core read them until P5.9; no other id provides
+  // one), and its programs (`process`, the registry's alone: no local plugin, one added with --override included, runs
+  // programs). Email connections (the Mail connector) are still Household's own, not this plugin's.
+  mail: {
+    inboxSources: ["imap", "pop3"],
+    grants: ["process"],
   },
   // HTTP previews, as Household had them before they were a plugin (p5-design.md §4.5, D13, m1): the workspace switch
   // household.yaml has always had (`preview`, still read by core's preview kind alone, which admits a request by it, so

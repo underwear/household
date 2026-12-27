@@ -23,7 +23,7 @@ import { EventLog } from "../../src/infra/event-log";
 import { resolvePaths } from "../../src/infra/paths";
 import { digestPluginFolder } from "../../src/infra/plugin-sources";
 import { SqliteStore } from "../../src/infra/sqlite-store";
-import { tempDir, waitFor } from "../helpers";
+import { tempDir, waitFor, PYTHON } from "../helpers";
 import { parse } from "yaml";
 import { FakeRuntime } from "../app/fake-runtime";
 import { testServices } from "../app/test-services";
@@ -304,7 +304,7 @@ async function endpointDaemon() {
     openChannels: openChannels({ events, messengers: registry.messengers, needs: registry.needs, reservedPorts: () => ports.reserved }),
     channels: registry, channelChecks: new Map(),
     webAssets: async () => new Map([["/index.html", { body: new TextEncoder().encode("<!doctype html>"), type: "text/html;charset=utf-8" }]]),
-    reservedPorts: ports.reserved, plugins: { records: store.plugins, storage: store.pluginStorage(() => "aside"), ports },
+    reservedPorts: ports.reserved, plugins: { records: store.plugins, storage: store.pluginStorage(() => "aside"), ports, ...PYTHON },
   });
   let stopped = false;
   const stop = async () => { if (!stopped) { stopped = true; await daemon.stop(); } };
