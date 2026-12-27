@@ -38,6 +38,10 @@ export interface MailboxOptions {
   unsupported?: boolean; rejectUpgrade?: boolean; rejectLogin?: boolean; wrongHost?: boolean; named?: boolean; oversized?: boolean; ipv6?: boolean;
   /** Its greeting held back from every connection until `release()` (a slow server: a reader waits on it meanwhile). */
   stalled?: boolean;
+  /** The port it listens on (a free one unless given: a seed's mailbox keeps the port its identity was made with). */
+  port?: number;
+  /** Told how to close it the moment it exists (before it listens), so a setup that fails later leaks nothing. */
+  dispose?: (close: () => Promise<void>) => void;
 }
 
 /**
@@ -48,7 +52,7 @@ export interface MailboxOptions {
 export async function mailbox(certificates: MailCertificates, kind: "imap" | "pop3", security: "tls" | "starttls", options: MailboxOptions = {}) {
   const messages = ["Subject: Old mail\r\nFrom: before@example.com\r\n\r\nold"], commands: { line: string; encrypted: boolean }[] = [], sockets = new Set<Socket>();
   const servernames: (string | false | null)[] = [];
-  let validity = 99, connected = 0;
+  let validity = 99, accepted = 0;
   let stalled = options.stalled === true;
   const held: (() => void)[] = [];
   const pair = options.wrongHost ? certificates.wrong : options.named ? certificates.named : certificates.localhost;
@@ -56,7 +60,6 @@ export async function mailbox(certificates: MailCertificates, kind: "imap" | "po
   const connect = (socket: Socket) => {
     const track = (socket: Socket) => { sockets.add(socket); socket.on("error", () => {}); socket.on("close", () => sockets.delete(socket)); };
     track(socket);
-    connected++;
     if (socket instanceof TLSSocket) servernames.push(socket.servername);
     const greet = () => { if (!socket.destroyed) socket.write(kind === "pop3" ? "+OK inbox test\r\n" : "* OK IMAP4rev1 ready\r\n"); };
     if (stalled) held.push(greet); else greet();
@@ -102,19 +105,32 @@ export async function mailbox(certificates: MailCertificates, kind: "imap" | "po
     socket.on("data", read);
   };
   const server = security === "tls" ? createTLSServer(tlsOptions, connect) : createServer(connect);
+  // Every connection as it is accepted, a TLS one before (and whether or not) its handshake ends.
+  const raw = new Set<Socket>();
+  server.on("connection", (socket: Socket) => { accepted++; raw.add(socket); socket.on("error", () => {}); socket.on("close", () => raw.delete(socket)); });
+  const close = async () => {
+    for (const socket of [...sockets, ...raw]) socket.destroy();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  };
+  options.dispose?.(close);
   // Only on IPv6's loopback (`ipv6`): as a bridge that listens on ::1 alone, reached by `localhost`.
-  await new Promise<void>(resolve => server.listen(0, options.ipv6 ? "::1" : "127.0.0.1", resolve));
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(options.port ?? 0, options.ipv6 ? "::1" : "127.0.0.1", () => { server.off("error", reject); resolve(); });
+  });
   const port = (server.address() as { port: number }).port;
   const source = pollSourceSchema.parse({ kind, host: options.ipv6 ? "localhost" : "127.0.0.1", port, username: "test", password: "test-only-password", security, tlsCertificate: tlsOptions.cert, ...(kind === "imap" ? { mailbox: "INBOX" } : {}) });
   return {
     source, port, commands, messages, servernames,
-    /** How many connections it has taken (TLS ones once their handshake is done). */
-    connections: () => connected,
+    /** How many connections it has accepted (a TLS one before its handshake ends). */
+    connections: () => accepted,
     /** How many of its connections are open now. */
-    connectedNow: () => sockets.size,
+    connectedNow: () => raw.size,
     resetValidity: () => { validity++; },
+    /** Holds back the greeting of every later connection (until `release`). */
+    stall: () => { stalled = true; },
     /** Greets every connection held back, and every later one at once. */
     release: () => { stalled = false; for (const greet of held.splice(0)) greet(); },
-    close: async () => { for (const socket of sockets) socket.destroy(); await new Promise<void>(resolve => server.close(() => resolve())); },
+    close,
   };
 }

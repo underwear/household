@@ -357,14 +357,22 @@ describe.if(!!PYTHON)("ctx.process (P5.8)", () => {
     }
   });
 
-  test("its standard error, a password in it, never reaches the log", async () => {
+  test("its standard error, a marked password and an unmarked canary in it, never reaches the log, the answer or a refusal", async () => {
     const fixture: Fixture = { contexts: [] };
-    const { host, lines } = setup({ bundled: [runner("runner", { driver: "import sys\nsys.stderr.write('Traceback: password hunter2-very-secret\\n')\nsys.exit(1)\n" }, fixture)], legacy: { runner: { grants: ["process"] } } });
+    const canary = `stderr-canary-${crypto.randomUUID()}`;
+    const failing = `import sys\nsys.stderr.write('Traceback: password hunter2-very-secret; ${canary}\\n')\nprint('{}')\nsys.exit(1)\n`;
+    const stuck = `import sys, time\nsys.stderr.write('${canary}\\n'); sys.stderr.flush()\ntime.sleep(60)\n`;
+    const { host, lines } = setup({ bundled: [runner("runner", { driver: failing, stuck }, fixture)], legacy: { runner: { grants: ["process"] } } });
     await start(host, on("runner"));
     fixture.contexts[0]!.secrets.mark("password", "hunter2-very-secret");
-    expect((await fixture.contexts[0]!.process!.run("driver", { stdin: {} })).code).toBe(1);
-    expect(lines.join("\n")).not.toContain("hunter2");
-    expect(view(host, "runner").processes?.stderrBytes).toBe("Traceback: password hunter2-very-secret\n".length);
+    const result = await fixture.contexts[0]!.process!.run("driver", { stdin: {} });
+    expect([result.code, new TextDecoder().decode(result.stdout)]).toEqual([1, "{}\n"]);
+    // Stopped at its timeout: the refusal's words hold none of it either.
+    const refused = await reason(fixture.contexts[0]!.process!.run("stuck", { stdin: {}, timeoutMs: 3_000 }));
+    expect(refused).toBe("its program stuck did not finish within 3 s, and was stopped");
+    const log = lines.join("\n");
+    expect([log.includes("hunter2"), log.includes(canary), refused.includes(canary)]).toEqual([false, false, false]);
+    expect(view(host, "runner").processes?.stderrBytes).toBe(`Traceback: password hunter2-very-secret; ${canary}\n`.length + `${canary}\n`.length);
   });
 
   test("no python3: the plugin works on, degraded with the words; each run refused", async () => {
