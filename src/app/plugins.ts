@@ -174,6 +174,8 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
     features: ["inboxes"],
     toolSwitch: "inboxes",
     promptSwitch: "inboxes",
+    // Its section where Household's Inbox section stood, before the other plugins': the instructions as they were.
+    promptFirst: true,
     origins: ["inbox"],
     grants: ["inbox-delivery"],
     // The http family of source kinds household.yaml has always held: core read them until P5.6; no other id provides one.

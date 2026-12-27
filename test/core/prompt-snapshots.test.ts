@@ -6,6 +6,7 @@ import { systemPrompt, type PromptContext, type PromptFeatures, type PromptRole 
 import { CRON_PROMPT } from "../../src/plugins/cron/prompt";
 import { MEMORY_PROMPT } from "../../src/plugins/memory/prompt";
 import { PREVIEW_PROMPT } from "../../src/plugins/preview/prompt";
+import { INBOX_PROMPT } from "../../src/plugins/inbox/prompt";
 
 /**
  * Every agent's whole system prompt, per role and per workspace feature switch (and the other things a prompt
@@ -13,7 +14,9 @@ import { PREVIEW_PROMPT } from "../../src/plugins/preview/prompt";
  * the prompt's sections could be contributed (P3.2), and unchanged by it; memory's section is its plugin's since P3.6
  * (on, as by default, in every scenario but those that say it is off); HTTP previews' is its plugin's since P5.10, after
  * memory's (the plugins' sections in id order), wherever the workspace has previews on; scheduled tasks' since P5.4,
- * before memory's, with Household's line on what a firing task means while that plugin runs. `PIN_PROMPTS=1 bun test <this file>` writes
+ * before memory's, with Household's line on what a firing task means while that plugin runs; Inboxes' since P5.6, first
+ * of the plugins' where Household's own Inbox section stood (`promptFirst`), wherever the workspace has inboxes on: the
+ * file is the one pinned before P5.6, so no bot's instructions changed with the move. `PIN_PROMPTS=1 bun test <this file>` writes
  * the file again from what the code says now: only for a change that means to change a prompt.
  */
 const SNAPSHOT = join(import.meta.dir, "fixtures", "prompts.json");
@@ -27,13 +30,14 @@ const roles: Record<string, PromptRole> = {
 };
 
 /**
- * The plugins' sections as the plugin host hands them over (`promptSections`, in id order): scheduled tasks' (its plugin
- * on and running, its switch on), memory's (its plugin on, its switch on), then HTTP previews' where the workspace has
- * previews on (the registry has it follow `preview`).
+ * The plugins' sections as the plugin host hands them over (`promptSections`): Inboxes' first where the workspace has
+ * inboxes on (`promptFirst`, its section following `inboxes`), then in id order: scheduled tasks' (its plugin on and
+ * running, its switch on), memory's (its plugin on, its switch on), then HTTP previews' where the workspace has previews
+ * on (the registry has it follow `preview`). test/app/plugin-prompt-order.test.ts holds the host to this order.
  */
 const memory = [{ ...MEMORY_PROMPT }];
 type On = { memory?: boolean; cronSection?: boolean; cronRunning?: boolean };
-const sections = (features: PromptFeatures, on: On) => [...(on.cronSection !== false ? [{ ...CRON_PROMPT }] : []), ...(on.memory !== false ? memory : []), ...(features.preview ? [{ ...PREVIEW_PROMPT }] : [])];
+const sections = (features: PromptFeatures, on: On) => [...(features.inboxes ? [{ ...INBOX_PROMPT }] : []), ...(on.cronSection !== false ? [{ ...CRON_PROMPT }] : []), ...(on.memory !== false ? memory : []), ...(features.preview ? [{ ...PREVIEW_PROMPT }] : [])];
 const scenarios: Record<string, PromptContext> = {};
 const at = (role: PromptRole, features: PromptFeatures, rest: Partial<PromptContext> = {}, on: On = {}): PromptContext => {
   const contributed = sections(features, on);

@@ -595,6 +595,11 @@ export interface LegacyGrant {
    * stay ungated unless `toolSwitch` says otherwise (p5-design.md m1).
    */
   promptSwitch?: string;
+  /**
+   * Its section comes before every other plugin's, where Household's own section of it stood before it was a plugin
+   * (Inboxes'): the bots' instructions stay byte for byte what they were, so none restarts for the move alone (P5.6).
+   */
+  promptFirst?: true;
 }
 
 /**
@@ -4201,13 +4206,15 @@ export class PluginHost {
   }
 
   /**
-   * The prompt sections of the plugins on (`Contributions.prompt`), in id order, for the agents of `house` (the workspace
+   * The prompt sections of the plugins on (`Contributions.prompt`), in id order (the one whose section stood first among
+   * Household's own, `LegacyGrant.promptFirst`, before them: the instructions as they were), for the agents of `house` (the workspace
    * as it is being placed: its switches as that config has them): each plugin's switch on there. Data its activation gave
    * (copied, checked then): no code of it runs here. Changing them changes the agents' instructions, and so restarts them
    * between turns, as a feature switched does.
    */
   promptSections(house: Pick<House, "features">): ContributedSection[] {
-    return this.sorted().flatMap((entry) => {
+    const first = (entry: Entry) => (this.registryOf(entry)?.promptFirst ? 0 : 1);
+    return [...this.sorted()].sort((a, b) => first(a) - first(b)).flatMap((entry) => {
       const prompt = entry.activation?.gen.alive ? entry.activation.contributions.prompt : undefined;
       return prompt && this.switchOn(entry, house) && this.promptSwitchOn(entry, house) ? [{ title: prompt.title, for: prompt.for, text: prompt.text }] : [];
     });
