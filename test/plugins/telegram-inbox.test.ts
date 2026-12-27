@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { ChannelRegistry, messengerBots } from "../../src/app/kinds";
+import { WrittenBots } from "../../src/app/bot-reservations";
 import { describedMessengers } from "../../src/app/bundled-kinds";
 import { pluginLib } from "../../src/app/plugin-host";
 import { houseInboxSchema } from "../../src/core/house-inboxes";
@@ -191,4 +192,10 @@ test("Telegram bots cannot share queues with another inbox or Household channel:
   expect(on.inboxBot(source)).toBe("telegram:12345");
   expect(new ChannelRegistry().inboxBot(source)).toBe("telegram:12345");
   expect(on.inboxBot({ kind: "rss", url: "https://example.com" })).toBeUndefined();
+  // The config as written gives the bot to the inbox (`WrittenBots`): no reader for a while is granted it, on or off.
+  for (const known of [on, new ChannelRegistry()]) {
+    const written = new WrittenBots(known);
+    written.set([h]);
+    expect(written.usedBy("telegram:12345")).toBe("workspace work's inbox updates");
+  }
 });

@@ -29,7 +29,7 @@ const updates = houseInboxSchema.parse({ name: "updates", title: "Updates", chan
 const mail = houseInboxSchema.parse({ name: "mail", title: "Mail", channel: "1", pets: ["alice"], intervalSeconds: 60, initial: "latest", source: { kind: "imap", host: "imap.example.com", port: 993, username: "me@example.com", password: "imap-password-77" } });
 const work = (inboxes: HouseInbox[]): House => ({ name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "alice" }], channels: [], people: { owners: [] }, features: { inboxes: true }, inboxes });
 
-function setup(options: { inboxes?: HouseInbox[]; reservations?: BotReservations; plugin?: BundledPlugin; spy?: (value: unknown) => void } = {}) {
+function setup(options: { inboxes?: HouseInbox[]; reservations?: BotReservations; plugin?: BundledPlugin; spy?: (value: unknown) => void; inFlight?: number } = {}) {
   const api = fakeTelegram(`1:${"D".repeat(30)}`, TOKEN);
   stops.push(api.stop);
   const reservations = options.reservations ?? new BotReservations(50);
@@ -40,6 +40,7 @@ function setup(options: { inboxes?: HouseInbox[]; reservations?: BotReservations
     poll: async (source) => { mailReads.push(source.kind); return { items: [{ id: `m${mailReads.length}`, title: "Mail", text: "hello" }] }; },
     telegram: { api: api.url, reservations, ...(options.plugin ? { plugin: options.plugin } : {}) },
     ...(options.spy ? { spy: options.spy } : {}),
+    ...(options.inFlight ? { timeouts: { inFlight: options.inFlight } } : {}),
   });
   return { api, kit, reservations, mailReads };
 }
@@ -110,6 +111,22 @@ test("leases per activation: Telegram off lets the inbox's lock go at its drain'
   await kit.setPlugin("telegram", true);
   await waitFor(() => reservations.holderOf(BOT)?.kind === "inbox", 2_000);
   expect(reservations.holderOf(BOT)).not.toBe(first);
+});
+
+test("a lease waiting for its bot holds no disable up: Telegram turned off at once, the wait let go, the channel's lock untouched", async () => {
+  const reservations = new BotReservations(50);
+  const channel = await reservations.hold(BOT, { kind: "channel", words: () => "workspace work's channel DM" }, new AbortController().signal);
+  const { kit } = setup({ reservations, inFlight: 4_000 });
+  await kit.start();
+  await waitFor(() => JSON.stringify(viewOf(kit, "updates").status).includes("waiting for workspace work's channel DM"), 2_000);
+  const started = Date.now();
+  await kit.setPlugin("telegram", false);
+  expect(Date.now() - started).toBeLessThan(2_000);
+  expect(kit.host.list().find((each) => each.id === "telegram")?.state).toBe("disabled");
+  expect(reservations.holderOf(BOT)?.kind).toBe("channel");
+  channel!();
+  await Bun.sleep(50);
+  expect(reservations.holderOf(BOT)).toBeUndefined(); // the wait was let go: nothing takes the bot for the inbox
 });
 
 test("a lease takes its own inbox's bot alone: another bot from it, or its bot once the lease's call settled, is refused; outside a lease no inbox's bot is held for good", async () => {
