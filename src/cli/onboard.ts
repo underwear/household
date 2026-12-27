@@ -1,4 +1,4 @@
-import { keyKind, knownAgents, typedKeyProblem, type HarnessMap } from "../app/agents";
+import { keyKind, knownAgents, setupCatalogOf, typedKeyProblem, type HarnessMap } from "../app/agents";
 import { describedHarnesses, harnessWantedIn, readBundled } from "../app/bundled-kinds";
 import { bundledPlugins, type BundledPlugin } from "../app/plugins";
 import { roleOf } from "../core/agent-profile";
@@ -13,9 +13,10 @@ import { UnknownOutcome } from "../infra/control-socket";
 import { CHANNELS, DEFAULT_BOT, SETUP_FEATURES, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize, guidePieces, noHarnessWords, offHarnessWords, runnableProviders, suggestedBudget, type ChannelOption, type Contact, type FoundGroup, type KeyMethod, type SetupCatalog, type WatchBot } from "../core/onboarding";
 import { gib, petCpuSchema, petMemorySchema, workspaceBudget, type HostCapacity } from "../core/resources";
 import type { AlsoChannel, ConfigStore } from "../infra/config-store";
-import type { Routed } from "../app/config-writes";
+import type { EditPlan, Routed } from "../app/config-writes";
 import { askOr, bold, choose, confirm, dim, green, until, yellow, type Terminal } from "./terminal";
 import { inline } from "./print";
+import type { Facts } from "./stores";
 
 export interface OnboardDeps {
   terminal: Terminal;
@@ -179,6 +180,8 @@ export async function onboard(given: OnboardDeps): Promise<void> {
   const { pet, via, applying } = await commit(plan, (store) => commitHere(deps, store, plan, outcome));
   // Written through the running Household (its setup applies it itself, said as it answered), or here with it stopped.
   const up = via === "daemon";
+  // Its setup makes the workspace's bot (a new workspace has none): said as a run with Household stopped says it.
+  if (up) outcome.added.push(`bot ${pet}`);
   t.say(`${green("✓ Done.")} Workspace ${bold(house.name)}: bot ${bold(pet)}${channel ? ` in ${("bot" in channel ? channel.bot : undefined) ?? channel.label}` : ", no channel yet"}.`);
   if (outcome.added.length) t.say(`  Added: ${outcome.added.join(", ")}.`);
   if (outcome.kept.length) t.say(dim(`  Kept as it was: ${outcome.kept.join(", ")}.`));
@@ -606,6 +609,22 @@ export function setupThroughDaemon(plan: SetupPlan): ((send: (call: Routed) => P
     if (pet === undefined) throw new UnknownOutcome("its answer names no bot");
     return { pet, created: true, via: "daemon", ...(answer.applying === true ? { applying: true } : {}) };
   };
+}
+
+/**
+ * What onboarding starts from, as Household decides it, never from household.yaml read on its own: the way first (the
+ * daemon's lock: a restore not finished refuses before anything is read), then
+ * - with Household running: its own setup catalog (`me`: its `/api/me`), and household.yaml's plugins for what is shown
+ *   (`readDisplay`);
+ * - with it stopped: one read under the lock, of the store made there (`factsIn`: the database read too, so a harness an
+ *   older Household's local copy of its plugin's id keeps from starting is not offered), both the facts onboarding reads
+ *   and checks with and the catalog from them, so what is offered is what the bot is checked against.
+ * Nothing is written; the lock is let go before any question (the commit checks again, under it).
+ */
+export async function onboardingStart(edit: <T>(plan: EditPlan<T>) => Promise<{ via: "daemon" | "here"; value: T }>, factsIn: (scope: ConfigStore) => Facts, readDisplay: () => Promise<Facts>, me: () => Promise<SetupCatalog>): Promise<{ display: Facts; setup: SetupCatalog }> {
+  const { value } = await edit<Facts | undefined>({ daemon: async () => undefined, here: async (scope) => factsIn(scope) });
+  if (value) return { display: value, setup: setupCatalogOf(value.harnesses.agents) };
+  return { display: await readDisplay(), setup: await me() };
 }
 
 /** Refuses, in words, when the harness of `provider`'s keys runs no bots now, as asked afresh (`OnboardDeps.runnable`). */

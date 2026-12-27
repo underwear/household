@@ -149,8 +149,13 @@ export const LEGACY_SIGNIN_WORDS: ReadonlyMap<string, string> = new Map([["claud
  * `agents`, and every source's sign-in whatever harness is on (p6-design.md A.2.5), under its provider; a sign-in whose
  * harness is not among them is offered as its installed harness's (its plugin's label).
  */
-export const setupCatalogOf = (agents: HarnessMap = knownAgents()): SetupCatalog =>
-  setupCatalog(agents.values(), knownCredentialSources(), (harness) => agents.get(harness)?.label ?? agents.installed?.().find((each) => each.name === harness)?.pluginLabel ?? harness, (harness) => agents.installed?.().find((each) => each.name === harness)?.plugin);
+export const setupCatalogOf = (agents: HarnessMap = knownAgents()): SetupCatalog => {
+  const installed = (harness: string) => agents.installed?.().find((each) => each.name === harness);
+  // A harness whose plugin failed (an older Household's local copy of its id installed, say): its plugin's words, which
+  // say the way out; turning it on would not help.
+  return setupCatalog(agents.values(), knownCredentialSources(), (harness) => agents.get(harness)?.label ?? installed(harness)?.pluginLabel ?? harness, (harness) => installed(harness)?.plugin,
+    (harness) => (agents.has(harness) || !installed(harness)?.failed ? undefined : installed(harness)?.problem ?? "its plugin failed (house plugin shows why)"));
+};
 
 /** The environment variable name prefixes the harnesses of `agents` keep for themselves (`AgentAdapter.reservedEnv`), each once. */
 export const reservedEnvOf = (agents: HarnessMap = knownAgents()): string[] => [...new Set([...[...agents.values()].flatMap((agent) => agent.reservedEnv ?? []), ...(agents.installed?.() ?? []).flatMap((each) => each.reservedEnv)])];

@@ -5,7 +5,7 @@ import { OPTIONS } from "./options";
 import { parseArgs } from "node:util";
 import { runDaemon, type DashboardLink, type ReloadReport, type StatusReport } from "../app/daemon";
 import { formatVersion, householdVersion } from "../app/version";
-import { DEFAULT_AGENT, harnessVariableWords, keyKind, knownCredentialSources, LEGACY_SIGNIN_WORDS, setupCatalogOf, takenProviders, typedKeyProblem, type HarnessMap } from "../app/agents";
+import { DEFAULT_AGENT, harnessVariableWords, keyKind, knownCredentialSources, LEGACY_SIGNIN_WORDS, takenProviders, typedKeyProblem, type HarnessMap } from "../app/agents";
 import { shownName } from "../core/names";
 import { unavailableWords } from "../app/channels";
 import { ChannelRegistry, configCheck, householdConfig, knownChannelKinds } from "../app/kinds";
@@ -37,7 +37,8 @@ import { CHAT_USAGE, runChat } from "./chat";
 import type { WriteView } from "../app/web-views";
 import { approvalLines, pluginLines, channelLines, channelProblemLines, dataLines, degradedLines, keptLines, placementLines, queuedLine, signedOutLines, subjectLine, storageLines } from "./status";
 import { keyRemove, keySignin, signInThroughDaemon, type KeyCommandDeps } from "./signin";
-import { onboard, runnableNow, setupThroughDaemon, type OnboardDeps } from "./onboard";
+import type { SetupCatalog } from "../core/onboarding";
+import { onboard, onboardingStart, runnableNow, setupThroughDaemon, type OnboardDeps } from "./onboard";
 import { update } from "./update";
 import { consoleTerminal } from "./terminal";
 import { daemonWatch } from "./telegram/setup-watch";
@@ -197,13 +198,12 @@ function refuseOrphanedName(paths: Paths, name: string): void {
 }
 
 /** The bundled plugins' facts one read of household.yaml (and maybe the database) gave: kinds and platforms, harnesses. */
-async function startOnboarding(paths: Paths, display: Facts, factsIn: (store: ConfigStore) => Facts, edit: <T>(plan: EditPlan<T>) => Promise<{ via: "daemon" | "here"; value: T }>): Promise<void> {
+async function startOnboarding(paths: Paths, { display, setup }: { display: Facts; setup: SetupCatalog }, factsIn: (store: ConfigStore) => Facts, edit: <T>(plan: EditPlan<T>) => Promise<{ via: "daemon" | "here"; value: T }>): Promise<void> {
   const { registry, read } = display;
   const agents = display.harnesses.agents;
   // What onboarding reads and shows, parsed with the kinds it offers (household.yaml's plugins): as the change's own store
   // parses it, so a workspace read here and there is the same one.
   const config = readerWith(paths.configFile, display);
-  if (!process.stdin.isTTY || !process.stdout.isTTY) throw new HouseholdError("house onboard asks questions: run it in a terminal");
   const daemonUp = async () => (await callControl(paths.socket, "/status")) !== undefined;
   // What onboarding asks of a running Household (a plugin's setup, a Claude sign-in's VM): one started in the background
   // when none answers, never in this process, which onboarding still needs.
@@ -251,7 +251,9 @@ async function startOnboarding(paths: Paths, display: Facts, factsIn: (store: Co
     watch: async (token, options) => daemonWatch(paths, { path: (kind) => setupPath(kind, "watch") })(token, options),
     checkGroup: async (token, chat, house, kind) => api(paths, "POST", await setupPath(kind, "check-chat"), { house, kind, token, chat }),
     // Every sign-in through the daemon, which onboarding brings up first: nothing of a source runs here.
-    setup: setupCatalogOf(agents),
+    // As Household decides it (the running one's, or read under its lock with the database): never offered, a harness
+    // that can't start.
+    setup,
     agents,
     // Asked afresh right before the workspace and the bot are made: the running daemon's registry, else the config.
     runnable: runnableNow({
@@ -518,8 +520,10 @@ async function main(argv: string[]): Promise<void> {
 
   if (command === "start" && args.length === 0) return runDaemon(paths);
   if (command === "onboard" && args.length === 0) {
-    const display = await displayFacts();
-    return startOnboarding(paths, display, (store) => factsIn(store), edit);
+    if (!process.stdin.isTTY || !process.stdout.isTTY) throw new HouseholdError("house onboard asks questions: run it in a terminal");
+    // The way decided first, then what is read (Household's own, or one read under its lock): never household.yaml before.
+    const start = await onboardingStart(edit, (store) => factsIn(store), () => displayFacts(), async () => (await api<{ setup: SetupCatalog }>(paths, "GET", "/api/me")).setup);
+    return startOnboarding(paths, start, (store) => factsIn(store), edit);
   }
   if (command === "update" && args.length <= 1) { await update({ tag: args[0] }); return; }
   if (command === "status" && args.length === 0) return status(paths);
