@@ -142,8 +142,9 @@ export interface CallRecord {
    */
   inboxLease?: { bot: string; words: () => string };
   /**
-   * The inbox source's call whose binding (`ownedInbox`) this one carries (a timer that call scheduled through
-   * `ctx.timers`, or one such a timer scheduled): the binding ends once that call settled (P5.6 re-check 2, H2).
+   * The inbox source's call whose binding (`ownedInbox`, `inboxLease`) this one carries (a timer that call scheduled
+   * through `ctx.timers`, or one such a timer scheduled): the binding ends once that call settled (P5.6 re-check 2, H2;
+   * P5.7 review M3).
    */
   boundBy?: CallRecord;
 }
@@ -2659,16 +2660,22 @@ export class PluginHost {
     };
     const timers = new Set<() => void>();
     gen.onEnd(() => { for (const cancel of timers) cancel(); timers.clear(); });
-    // A timer scheduled from within an inbox source's call (its poll, its test, or a timer of theirs) carries that call's
-    // inbox binding and ends with it (P5.6 re-check 2, H2); one scheduled anywhere else stands on its own, as before.
-    const bindingOf = (): Pick<CallRecord, "ownedInbox" | "boundBy"> | undefined => {
+    // A timer scheduled from within an inbox source's call (its poll, its test, its lease, or a timer of theirs) carries
+    // that call's inbox binding (its owner destination, P5.6 re-check 2, H2; its lease's one bot, P5.7 review M3) and ends
+    // with it; one scheduled anywhere else stands on its own, as before.
+    const bindingOf = (): Pick<CallRecord, "ownedInbox" | "inboxLease" | "boundBy"> | undefined => {
       const origin = this.calls.getStore();
-      if (origin?.plugin !== entry.id || origin.generation !== gen.id || !origin.ownedInbox) return undefined;
-      return { ownedInbox: origin.ownedInbox, boundBy: origin.boundBy ?? origin };
+      if (origin?.plugin !== entry.id || origin.generation !== gen.id || (!origin.ownedInbox && !origin.inboxLease)) return undefined;
+      return { ...(origin.ownedInbox ? { ownedInbox: origin.ownedInbox } : {}), ...(origin.inboxLease ? { inboxLease: origin.inboxLease } : {}), boundBy: origin.boundBy ?? origin };
     };
     const timerCallback = (fn: () => void, binding = bindingOf()) => () => {
       if (!gen.alive) return;
-      try { this.call(entry.id, gen, "a timer", fn, binding ? { record: (record) => { record.ownedInbox = binding.ownedInbox; record.boundBy = binding.boundBy; } } : {}); } catch (error) {
+      const bind = (record: CallRecord) => {
+        if (binding?.ownedInbox) record.ownedInbox = binding.ownedInbox;
+        if (binding?.inboxLease) record.inboxLease = binding.inboxLease;
+        if (binding) record.boundBy = binding.boundBy;
+      };
+      try { this.call(entry.id, gen, "a timer", fn, binding ? { record: bind } : {}); } catch (error) {
         const at = this.now();
         entry.timerFailures = [...entry.timerFailures.filter((each) => at - each < TIMER_WINDOW_MS), at];
         if (entry.timerFailures.length >= TIMER_FAILURES) this.degrade(entry, `its timers failed ${TIMER_FAILURES} times in ${TIMER_WINDOW_MS / 60_000} minutes (the last: ${reasonOf(error)})`);
@@ -3007,7 +3014,8 @@ export class PluginHost {
         // From an inbox source's `lease` (its call under way, this generation's): only that inbox's own bot, as core keys
         // it, held as an inbox's reader in core's words; never another bot from there (P5.7).
         const record = this.calls.getStore();
-        const lease = record?.plugin === entry.id && record.generation === gen.id && !record.settled ? record.inboxLease : undefined;
+        // A timer of the lease's (`ctx.timers`, nested too) carries it, for as long as the lease's own call runs (M3).
+        const lease = record?.plugin === entry.id && record.generation === gen.id && !record.settled && record.boundBy?.settled !== true ? record.inboxLease : undefined;
         if (record?.plugin === entry.id && record.inboxLease && !lease) throw new HouseholdError("an inbox's lease takes its bot while its call runs");
         if (lease && lease.bot !== key) throw new HouseholdError("an inbox's lease holds the bot its inbox reads, and no other");
         // Else its bot is one a channel it was asked to open names (its credential's `botOf`): never another bot, a

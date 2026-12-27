@@ -315,3 +315,69 @@ test("Telegram turned off in the middle of a read: an administrative stop, its c
   expect(kit.posted.map((each) => each.item.title)).toEqual(["message · chat 9"]);
   expect(kit.delivered.filter((each) => each.pet === "alice")).toHaveLength(1);
 }, 30_000);
+
+/** Telegram's plugin whose lease does `lease(ctx, real)` instead of taking its bot at once (a misbehaving or deferring one). */
+function leasing(lease: (ctx: PluginContext, real: NonNullable<Contributions["inboxSources"]>[number], source: unknown, signal: AbortSignal, waiting: (holder: string) => void) => ReturnType<NonNullable<NonNullable<Contributions["inboxSources"]>[number]["lease"]>>, captured: { ctx?: PluginContext } = {}): BundledPlugin {
+  return {
+    manifest: telegramManifest,
+    load: async () => {
+      const module = await import("../../src/plugins/telegram/daemon.ts");
+      return {
+        describe: module.describe,
+        activate: (ctx: PluginContext): Contributions => {
+          captured.ctx = ctx;
+          const given = module.activate(ctx);
+          const real = given.inboxSources![0]!;
+          return { ...given, inboxSources: [{ ...real, lease: (source, signal, waiting) => lease(ctx, real, source, signal, waiting) }] };
+        },
+      };
+    },
+  };
+}
+const outcome = (promise: Promise<unknown>) => promise.then((release) => (typeof release === "function" ? "held" : String(release)), (error: Error) => error.message);
+
+test("a lease's timers (ctx.timers, nested too) carry its one bot for as long as its call runs: its own bot held as the inbox's, a channel's bot refused, a timer after it settled refused (review M3)", async () => {
+  // Its own bot, taken from a timer of a timer while the lease waits: held, as the inbox's reader.
+  {
+    const plugin = leasing((ctx, _real, _source, signal) => new Promise((resolve) => {
+      ctx.timers.timeout(() => { ctx.timers.timeout(() => { void ctx.messenger!.holdBot("4242", { words: () => "x" }, signal).then(resolve, () => resolve(undefined)); }, 10); }, 10);
+    }));
+    const { kit, reservations } = setup({ plugin });
+    await kit.start();
+    await waitFor(() => reservations.holderOf(BOT) !== undefined, 2_000);
+    expect(reservations.holderOf(BOT)!.kind).toBe("inbox");
+    expect((reservations.holderOf(BOT) as { words(): string }).words()).toBe("workspace work's inbox updates");
+    await kit.host.stopAll();
+  }
+  // A bot one of its channels runs, from a timer of the lease: refused (no channel's reader is taken from a lease).
+  {
+    const outcomes: string[] = [];
+    const captured: { ctx?: PluginContext } = {};
+    const plugin = leasing((ctx, real, source, signal, waiting) => {
+      ctx.timers.timeout(() => { void outcome(ctx.messenger!.holdBot("1", { words: () => "x" }, AbortSignal.timeout(1_000))).then((each) => outcomes.push(each)); }, 150);
+      return new Promise((resolve) => { setTimeout(() => resolve(real.lease!(source, signal, waiting) as Promise<(() => void) | undefined>), 400); });
+    }, captured);
+    const { kit, reservations } = setup({ plugin });
+    await kit.start();
+    // Its messenger asked to open a channel on bot 1: that bot is one it may hold for good, for that channel.
+    const house = work([updates]);
+    kit.host.messengerMap().get("telegram-dm")!.reconcile([{ id: "work/dm", house, key: "dm", config: { kind: "telegram-dm", token: `1:${"D".repeat(30)}`, chat: "9", pets: [] } }], new Set());
+    await waitFor(() => outcomes.length === 1, 2_000);
+    expect(outcomes).toEqual(["an inbox's lease holds the bot its inbox reads, and no other"]);
+    await waitFor(() => reservations.holderOf(BOT)?.kind === "inbox", 2_000);
+    await kit.host.stopAll();
+  }
+  // Its own bot from a timer that runs after the lease's call settled: refused.
+  {
+    const outcomes: string[] = [];
+    const plugin = leasing((ctx, real, source, signal, waiting) => {
+      ctx.timers.timeout(() => { void outcome(ctx.messenger!.holdBot("4242", { words: () => "x" }, new AbortController().signal)).then((each) => outcomes.push(each)); }, 150);
+      return real.lease!(source, signal, waiting);
+    });
+    const { kit } = setup({ plugin });
+    await kit.start();
+    await waitFor(() => outcomes.length === 1, 2_000);
+    expect(outcomes).toEqual(["an inbox's lease takes its bot while its call runs"]);
+    await kit.host.stopAll();
+  }
+}, 30_000);
