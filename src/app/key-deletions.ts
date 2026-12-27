@@ -143,46 +143,38 @@ export class KeyDeletions {
   resume(): void { this.track(this.resumeAll()); }
 
   /**
-   * Each source's records listed and read (what can't be, tried again, the waits doubling), then each key's deletion
-   * decided from household.yaml as it is (`resumed`). No renewal of a removed key runs at a start.
+   * Each source's records listed and each record read and decided on its own (`resumed`), what can't be read tried
+   * again (the waits doubling): one failing never holds back another's deletion. No renewal of a removed key runs at a
+   * start.
    */
   private async resumeAll(): Promise<void> {
-    const keys = new Map<string, Part[]>();
-    for (const source of this.deps.sources()) {
+    await Promise.all(this.deps.sources().map(async (source) => {
       const prefix = deletionRecord(source.id, "");
       const records = await this.retrying(() => this.deps.records.keysWithPrefix(prefix), `the pending sign-in deletions of ${source.id} could not be read`);
       if (records === undefined) return;
-      for (const record of records) {
+      await Promise.all(records.map(async (record) => {
         const read = await this.retrying(() => {
           const now = this.read(record);
           if (now.state === "unreadable") throw new Error("unreadable");
           return now;
         }, `a pending sign-in deletion of ${source.id} could not be read`);
-        if (read === undefined) return;
-        if (read.state !== "there") continue;
-        const key = record.slice(prefix.length);
-        keys.set(key, [...(keys.get(key) ?? []), { source, raw: read.raw }]);
-      }
-    }
-    await Promise.all([...keys].map(([key, of]) => this.resumed(key, of)));
+        if (read?.state === "there") await this.resumed(record.slice(prefix.length), { source, raw: read.raw });
+      }));
+    }));
   }
 
   /**
-   * A deletion a stop or a crash left: dropped (its sign-in kept) where household.yaml still has the key as a sign-in
-   * of the record's source (its removal never written); else deleted (no key, a pasted one, another source's).
+   * A deletion a stop or a crash left, in one source: dropped (its sign-in kept) where household.yaml still has the key
+   * as a sign-in of that source (its removal never written); else deleted (no key, a pasted one, another source's).
    */
-  private async resumed(key: string, of: readonly Part[]): Promise<void> {
+  private async resumed(key: string, part: Part): Promise<void> {
     const keys = await this.retrying(() => this.deps.keys(), `household.yaml could not be read to finish deleting key ${key}'s sign-in`);
     if (keys === undefined) return;
     const present = keys.find((each) => each.name === key);
-    const deleted: Part[] = [];
-    for (const part of of) {
-      const kept = present !== undefined && part.source.names(present);
-      if (!this.parses(part.raw)) this.say("info", `key ${key}: a pending deletion of its sign-in in ${part.source.id} could not be read; ${kept ? "the key is there as that sign-in: kept" : "it is deleted"}`);
-      if (kept) await this.retire(part.source.id, key, part.raw);
-      else deleted.push(part);
-    }
-    if (deleted.length) await this.run(key, deleted);
+    const kept = present !== undefined && part.source.names(present);
+    if (!this.parses(part.raw)) this.say("info", `key ${key}: a pending deletion of its sign-in in ${part.source.id} could not be read; ${kept ? "the key is there as that sign-in: kept" : "it is deleted"}`);
+    if (kept) await this.retire(part.source.id, key, part.raw);
+    else await this.run(key, [part]);
   }
 
   /** Settles once every deletion under way is over, or at `deadline` (ms since the epoch): the stop's. */

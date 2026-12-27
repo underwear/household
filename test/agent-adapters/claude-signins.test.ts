@@ -545,3 +545,33 @@ test("a keeper whose key is removed during its renewal stays quiet: no line tell
   hold.release();
   keeper.stop();
 }, 20_000);
+
+test("one renewal of a key at a time across keepers: a successor keeper looking while the first's VM boots starts none; removing the key ends that one and frees the key at once", async () => {
+  const store = new SigninStore(join(tempDir(), "claude-auth"));
+  await store.save("claude", credentials("old", Date.now() + 30 * 60_000), account);
+  const state = new SigninState();
+  const signals: AbortSignal[] = [];
+  const launch = (signal?: AbortSignal) => {
+    signals.push(signal!);
+    return new Promise<SigninVm>((_, reject) => signal?.addEventListener("abort", () => reject(new Error("given up")), { once: true }));
+  };
+  const options = { keys: [{ name: "claude", value: "claude-signin:org-1" }], onToken: () => {}, committed: Promise.resolve(true), reloaded: Promise.resolve(true) };
+  const first = await startClaudeRefresh(options, { store, state, launch });
+  await waitFor(() => signals.length === 1, RENEWED_WITHIN_MS);
+  // A reload's successor keeper (the first not stopped yet), past its own first look and renewal timer.
+  const second = await startClaudeRefresh(options, { store, state, launch });
+  await Bun.sleep(RENEWED_WITHIN_MS);
+  expect(signals.length).toBe(1);
+  // The key removed: its renewal ended (the one boot given up), the key's lock free at once.
+  const hold = state.hold("claude");
+  hold.abort();
+  expect(signals[0]!.aborted).toBe(true);
+  const started = Date.now();
+  await state.lock("claude", () => store.remove("claude"));
+  expect(Date.now() - started).toBeLessThan(500);
+  await Bun.sleep(200);
+  expect(signals.length).toBe(1);
+  hold.release();
+  first.stop();
+  second.stop();
+}, 20_000);

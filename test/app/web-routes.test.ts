@@ -2692,3 +2692,21 @@ test("removing a key answers at once: its sign-in's deletion is never waited for
   expect(((await answer.json()) as KeysView).keys.map(({ name }) => name)).not.toContain("gone");
   expect(asked).toEqual(["gone"]);
 });
+
+test("a sign-in key is never changed into a pasted key in place (refused under the config's lock, in plain words); removed first, the pasted key is added", async () => {
+  const env = setup();
+  await env.store.addKey("claude-login", { provider: "anthropic", value: "claude-signin:org-1" });
+  await env.store.addKey("chatgpt-login", { provider: "openai", value: "codex-chatgpt:account-1" });
+  await env.signIn();
+  for (const [name, provider, value] of [["claude-login", "anthropic", "sk-ant-api03-pasted-over-a-sign-in"], ["chatgpt-login", "openai", "sk-proj-pasted-over-a-sign-in-key"]] as const) {
+    const refused = await env.call("PATCH", `/api/keys/${name}`, { value });
+    expect(refused.status).toBe(400);
+    expect(((await refused.json()) as { error: string }).error).toBe(`key '${name}' is a sign-in, so remove it first (house key rm ${name}) and then add the pasted key`);
+    expect((await env.store.load()).keys.find((key) => key.name === name)!.value).not.toBe(value);
+    // Its note may still change (no new value).
+    expect((await env.call("PATCH", `/api/keys/${name}`, { note: "kept" })).status).toBe(200);
+    expect((await env.call("DELETE", `/api/keys/${name}`)).status).toBe(200);
+    expect((await env.call("POST", "/api/keys", { name, provider, value })).status).toBe(201);
+    expect((await env.store.load()).keys.find((key) => key.name === name)!.value).toBe(value);
+  }
+});

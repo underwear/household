@@ -402,3 +402,46 @@ test("a renewal already closing its VM (the exchange over, its removal stalled) 
   await r.removeWithin(1000);
   r.keeper.stop();
 });
+
+test("a start's records decided each on its own: one whose read keeps failing never holds back another name's deletion", async () => {
+  const dir = tempDir();
+  const config = new ConfigStore(join(dir, "household.yaml"), knownChannelKinds, []);
+  const claude = claudeLike(join(dir, "claude-auth"));
+  const codex = claudeLike(join(dir, "codex-auth"), { id: codexSubscription.id });
+  const store = new SqliteStore(":memory:");
+  let blocked = true;
+  const records = Object.assign(Object.create(store) as SqliteStore, { get: (key: string) => { if (blocked && key === deletionRecord(claudeSignin.id, "first")) throw new Error("locked"); return store.get(key); } });
+  store.set(deletionRecord(claudeSignin.id, "first"), JSON.stringify({ id: "a", at: 1 }));
+  store.set(deletionRecord(codexSubscription.id, "second"), JSON.stringify({ id: "b", at: 1 }));
+  const kept = signedIn(join(dir, "claude-auth"), "first");
+  const gone = signedIn(join(dir, "codex-auth"), "second");
+  const deletions = new KeyDeletions({ records, sources: () => [claude.source, codex.source], keys: async () => (await config.load()).keys, log: { info: () => {}, warn: () => {} }, retryMs: { base: 10, max: 20 } });
+  deletions.resume();
+  await waitFor(() => !existsSync(gone) && store.get(deletionRecord(codexSubscription.id, "second")) === undefined, 3000);
+  expect(existsSync(kept)).toBe(true);
+  blocked = false;
+  await deletions.settled(Date.now() + 3000);
+  expect([existsSync(kept), store.get(deletionRecord(claudeSignin.id, "first"))]).toEqual([false, undefined]);
+});
+
+test("a start's kept login whose record can't be retired never holds back another source's deletion of that name", async () => {
+  const dir = tempDir();
+  const config = new ConfigStore(join(dir, "household.yaml"), knownChannelKinds, []);
+  await config.addKey("k", { provider: "anthropic", value: SIGNIN });
+  const claude = claudeLike(join(dir, "claude-auth"));
+  const codex = claudeLike(join(dir, "codex-auth"), { id: codexSubscription.id });
+  const store = new SqliteStore(":memory:");
+  let stuck = true;
+  const records = Object.assign(Object.create(store) as SqliteStore, { delete: (key: string) => { if (stuck && key === deletionRecord(claudeSignin.id, "k")) throw new Error("busy"); store.delete(key); } });
+  for (const source of [claudeSignin.id, codexSubscription.id]) store.set(deletionRecord(source, "k"), JSON.stringify({ id: "left", at: 1 }));
+  const login = signedIn(join(dir, "claude-auth"), "k");
+  const old = signedIn(join(dir, "codex-auth"), "k");
+  const deletions = new KeyDeletions({ records, sources: () => [claude.source, codex.source], keys: async () => (await config.load()).keys, log: { info: () => {}, warn: () => {} }, retryMs: { base: 10, max: 20 } });
+  deletions.resume();
+  await waitFor(() => !existsSync(old) && store.get(deletionRecord(codexSubscription.id, "k")) === undefined, 3000);
+  // The live Claude sign-in kept, its record still being retired.
+  expect([existsSync(login), store.get(deletionRecord(claudeSignin.id, "k")) !== undefined]).toEqual([true, true]);
+  stuck = false;
+  await deletions.settled(Date.now() + 3000);
+  expect([existsSync(login), store.get(deletionRecord(claudeSignin.id, "k"))]).toEqual([true, undefined]);
+});

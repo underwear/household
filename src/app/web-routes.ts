@@ -39,7 +39,8 @@ import type { EventLog } from "../infra/event-log";
 import type { WebHandler } from "../infra/web-server";
 import { PROVIDERS } from "../core/keys";
 import type { AgentModels } from "./agent-models";
-import { agentHosts, agentOf, DEFAULT_AGENT, expectedMissesOf, harnessVariableWords, keyKind, LEGACY_SIGNIN_WORDS, reservedEnvOf, typedKeyProblem, type Agents } from "./agents";
+import { agentHosts, agentOf, DEFAULT_AGENT, expectedMissesOf, harnessVariableWords, keyKind, knownCredentialSources, LEGACY_SIGNIN_WORDS, reservedEnvOf, typedKeyProblem, type Agents } from "./agents";
+import { namesSource } from "../core/credential-source";
 import { builtinRefusal, checkFields, fieldRefusal, fieldsShown, type ChannelChecks } from "./channel-fields";
 import { unavailableWords } from "./channels";
 import { keyViews, secretViews } from "./keys";
@@ -74,6 +75,17 @@ import { join } from "node:path";
 import type { PetAvailability, VolumesView } from "./web-views";
 import { removeBot, removeKeptVm, removeWorkspace, StaleRemovalError, type DeletionOutcome, type FilesChoice, type Removal, type RemovalDeps } from "./deletions";
 import { homeVolume } from "./homes";
+
+/**
+ * Why key `name` can't be given value `value` (p6-design.md §4.11): it is a credential source's sign-in now, and a
+ * sign-in is removed (its data deleted) before a pasted key takes its name, never replaced in place. None: no new value.
+ */
+function signinReplaced(household: Household, name: string, value: string | undefined): string | undefined {
+  if (!value?.trim()) return undefined;
+  const current = household.keys.find((key) => key.name === name);
+  if (!current || !knownCredentialSources().some((source) => namesSource(source, current))) return undefined;
+  return `key '${name}' is a sign-in, so remove it first (house key rm ${name}) and then add the pasted key`;
+}
 
 /** A connector kind's sign-in callback (core's frame for plugins' kinds, p4-design.md §3.3). */
 const CALLBACK_PATH = new RegExp(`^/api/connectors/${CONNECTOR_KIND_SEGMENT}/callback$`);
@@ -1193,7 +1205,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
         const found = agentOf(deps.agents, pet, keys, house.name);
         if ("problem" in found) throw new HouseholdError(`sideworker ${house.name}/${pet.name}: ${found.problem}`);
       }
-      return keysWritten(await config.updateKey(name!, fields), `${name} changed`);
+      // A sign-in never becomes a pasted key in place (its sign-in's data would outlive its removal): asked under the lock.
+      return keysWritten(await config.updateKey(name!, fields, { precondition: (household) => signinReplaced(household, name!, fields.value) }), `${name} changed`);
     }],
     ["DELETE", /^\/api\/keys\/([^/]+)$/, async ({ params: [name] }) => {
       const active = (await loadEffective()).houses.flatMap(house => house.pets.filter(pet => roleOf(pet) === "sideworker" && pet.key === name).map(pet => `${house.name}/${pet.name}`));
