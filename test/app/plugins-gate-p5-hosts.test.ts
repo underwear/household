@@ -260,7 +260,11 @@ test.if(RUNS)("Process (M9, n7), bounds and kills: a program past its output cap
   const daemon = kept(await g.started({ runners: [fixture] }));
   const dir = tempDir();
   // Its output past its cap: refused, and the child itself killed then (it would run on, writing nothing more).
-  const refusedLoud = await g.run("runner", { program: "loud", stdin: { pid: join(dir, "loud") }, maxStdout: 1024, timeoutMs: 30_000 });
+  // Its deadline far off (180 s): only the cap can stop it before the watchdog (45 s, generous for a loaded machine).
+  const refusedLoud = await Promise.race([
+    g.run("runner", { program: "loud", stdin: { pid: join(dir, "loud") }, maxStdout: 1024, timeoutMs: 180_000 }).catch((error: unknown) => ({ error: String(error) })),
+    Bun.sleep(45_000).then(() => ({ error: "the program past its cap was not stopped within 45 s" })),
+  ]);
   expect(errorOf(refusedLoud)).toContain("its program loud wrote more than 1024 bytes of output, and was stopped");
   const loudChild = (await spawnWith(g.spawns, join(dir, "loud")))!;
   expect(await ended(loudChild)).toEqual({ exitCode: null, signal: "SIGKILL" });
