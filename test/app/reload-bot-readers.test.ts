@@ -24,6 +24,11 @@ const KEY = "sk-ant-oat01-reload-readers-test-key";
 const DM = `111:${"D".repeat(35)}`;
 /** Another token of the DM's bot (a rotation). */
 const DM_ROTATED = `111:${"R".repeat(35)}`;
+/**
+ * How long a half-read answer's connection takes to close once told to stop: far longer than a reload takes on a busy
+ * machine, so a reload that waited on it is told apart by order alone.
+ */
+const SLOW_CLOSE_MS = 4_000;
 const X = `222:${"X".repeat(35)}`;
 const Y = `333:${"Y".repeat(35)}`;
 /** Workspace home's DM bot, where its feed inbox posts. */
@@ -409,7 +414,9 @@ test("a list of a bot's groups closed while its poll is on the way to the fake B
   const before = watched();
   await waitFor(() => watched() > before, 5000);
   await call("DELETE", `/api/houses/lab/chat-watches/${(started.body as { id: string }).id}`);
-  expect(reservations.holderOf("telegram:222")).toBeUndefined(); // the list let its bot go
+  // The list lets its bot go once its stopped poll has been let go by its transport (in the background, after the close
+  // returned): waited for, not assumed done by the time the close answers.
+  await waitFor(() => reservations.holderOf("telegram:222") === undefined, 10_000);
   await Bun.sleep(600); // the stopped poll's request is past the fake's wait
   expect(violations).toEqual([]);
   expect(api.conflicts).toEqual([]);
@@ -523,7 +530,7 @@ test("a token rotation stopping the channel while its poll's answer is half read
         const body = new ReadableStream<Uint8Array>({
           start(controller) {
             controller.enqueue(new TextEncoder().encode('{"ok":true,"result":['));
-            request.signal.addEventListener("abort", () => { setTimeout(() => { read.settledAt = Date.now(); controller.error(new Error("connection closed")); }, 900); }, { once: true });
+            request.signal.addEventListener("abort", () => { setTimeout(() => { read.settledAt = Date.now(); controller.error(new Error("connection closed")); }, SLOW_CLOSE_MS); }, { once: true });
           },
         });
         return new Response(body, { status: 200, headers: { "content-type": "application/json" } });
@@ -543,17 +550,17 @@ test("a token rotation stopping the channel while its poll's answer is half read
   // The token rotated: the channel on the old token stops, one on the new token replaces it.
   const started = Date.now();
   expect(await d.reload(yaml({ group: false }).replace(DM, DM_ROTATED))).toBe("applied");
-  const took = Date.now() - started;
-  expect(took).toBeLessThan(500);
   const partial = reads.find((each) => each.partial)!;
-  await waitFor(() => reads.some((each) => !each.partial && each.at > started), 5_000);
+  // Applied before the half-read answer was let go (SLOW_CLOSE_MS after the stop): the reload waited on none of it.
+  expect(partial.settledAt).toBeUndefined();
+  await waitFor(() => reads.some((each) => !each.partial && each.at > started), 30_000);
   const next = reads.find((each) => !each.partial && each.at > started)!;
-  // The replacement read once the half-read answer was let go (900 ms after the stop), promptly after that.
+  // The replacement read once the half-read answer was let go, promptly after that (long before any cap).
   expect(partial.settledAt).toBeDefined();
   expect(next.at).toBeGreaterThanOrEqual(partial.settledAt!);
-  expect(next.at - started).toBeLessThan(2_500);
+  expect(next.at - partial.settledAt!).toBeLessThan(15_000);
   expect(d.violations).toEqual([]);
-});
+}, 60_000);
 
 /**
  * Below ctx.net: the next getUpdates of bot `id` (once `arm` is called) answers its headers and half its body, then
@@ -591,42 +598,44 @@ function halfAnswering(id: string, lagMs: number) {
 }
 
 test("a list of a bot's groups half-read when a reload gives the bot to a channel: the reload is quick, and the channel reads only once the list's answer has been let go (tg-release review, round 3)", async () => {
-  const half = halfAnswering("222", 900);
+  const half = halfAnswering("222", SLOW_CLOSE_MS);
   const d = await daemon(yaml({ group: false }), { dialer: half.dialer });
   half.arm();
   expect(await d.listToken(X)).toBe("listed");
   await waitFor(() => half.reads.some((each) => each.partial), 5_000);
   await Bun.sleep(50);
-  const started = Date.now();
   expect(await d.reload(yaml({ group: true }))).toBe("applied");
-  expect(Date.now() - started).toBeLessThan(500);
-  await waitFor(() => half.reads.some((each) => each.channel), 5_000);
   const partial = half.reads.find((each) => each.partial)!;
+  // Applied before the half-read answer was let go (SLOW_CLOSE_MS after the stop): the reload waited on none of it.
+  expect(partial.settledAt).toBeUndefined();
+  await waitFor(() => half.reads.some((each) => each.channel), 30_000);
   const first = half.reads.find((each) => each.channel)!;
+  // The channel read once that answer was let go, promptly after that (long before any cap).
   expect(partial.settledAt).toBeDefined();
   expect(first.at).toBeGreaterThanOrEqual(partial.settledAt!);
-  expect(first.at - started).toBeLessThan(2_500);
+  expect(first.at - partial.settledAt!).toBeLessThan(15_000);
   expect(d.api.conflicts).toEqual([]);
   expect(d.violations).toEqual([]);
-}, 15_000);
+}, 60_000);
 
 test("the setup's wait half-reading an answer when a reload gives its bot to a channel: the reload is quick, and the channel reads only once the setup's answer has been let go (tg-release review, round 3)", async () => {
-  const half = halfAnswering("222", 900);
+  const half = halfAnswering("222", SLOW_CLOSE_MS);
   const d = await daemon(yaml({ group: false }), { dialer: half.dialer });
   half.arm();
   const started0 = await d.call("POST", "/api/onboarding/telegram", { house: "lab", kind: "telegram-group", token: X });
   expect(started0.status).toBe(201);
   await waitFor(() => half.reads.some((each) => each.partial), 5_000);
   await Bun.sleep(50);
-  const started = Date.now();
   expect(await d.reload(yaml({ group: true }))).toBe("applied");
-  expect(Date.now() - started).toBeLessThan(500);
-  await waitFor(() => half.reads.some((each) => each.channel), 5_000);
   const partial = half.reads.find((each) => each.partial)!;
+  // Applied before the half-read answer was let go (SLOW_CLOSE_MS after the stop): the reload waited on none of it.
+  expect(partial.settledAt).toBeUndefined();
+  await waitFor(() => half.reads.some((each) => each.channel), 30_000);
   const first = half.reads.find((each) => each.channel)!;
+  // The channel read once that answer was let go, promptly after that (long before any cap).
   expect(partial.settledAt).toBeDefined();
   expect(first.at).toBeGreaterThanOrEqual(partial.settledAt!);
-  expect(first.at - started).toBeLessThan(2_500);
+  expect(first.at - partial.settledAt!).toBeLessThan(15_000);
   expect(d.api.conflicts).toEqual([]);
   expect(d.violations).toEqual([]);
-}, 15_000);
+}, 60_000);
