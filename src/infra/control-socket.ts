@@ -109,3 +109,48 @@ export async function probeControl(socketPath: string, route: string): Promise<{
   if (!body || !("result" in body)) throw new Error("its answer has no result");
   return { answered: true, result: body.result };
 }
+
+/** A command whose outcome Household did not say clearly: it may or may not be done, and is never sent again. */
+export class UnknownOutcome extends HouseholdError {
+  constructor(why: string) {
+    super(`Household did not answer clearly (${why}): it may or may not have done it. Look (house ls, house status or the admin) before you run it again`);
+  }
+}
+
+/**
+ * Sends a daemon route once (pairs-design-v3 §5), within `timeoutMs` for the whole of it (its answer read too). Resolves
+ * to `absent` only on proof none was there to take it (no socket file, or a connection refused, before anything was
+ * sent); to the route's result when it answered whole. A route's own refusal is its words (`HouseholdError`). Anything
+ * else (a timeout, a connection cut, an answer that is not one) is `UnknownOutcome`: never replayed, never done here.
+ */
+export async function callControlOnce<T>(socketPath: string, route: string, body: unknown, { timeoutMs }: { timeoutMs: number }): Promise<{ absent: true } | { result: T }> {
+  const signal = AbortSignal.timeout(timeoutMs);
+  let response: Response;
+  try {
+    // Never followed: an answer that points elsewhere is no answer, and following it would send the command again.
+    response = await fetch(`http://household${route}`, { unix: socketPath, method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal, redirect: "manual" } as RequestInit);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ECONNREFUSED") return { absent: true };
+    throw new UnknownOutcome(signal.aborted ? `no answer within ${Math.round(timeoutMs / 1000)} s` : `the connection failed: ${code ?? (error as Error).name}`);
+  }
+  if (response.status >= 300 && response.status < 400) throw new UnknownOutcome(`it answered ${response.status}, pointing elsewhere`);
+  let answer: unknown;
+  try {
+    answer = await Promise.race([response.json(), new Promise((_, reject) => signal.addEventListener("abort", () => reject(new Error("timeout")), { once: true }))]);
+  } catch {
+    throw new UnknownOutcome(signal.aborted ? `its answer did not come whole within ${Math.round(timeoutMs / 1000)} s` : "its answer was not whole");
+  }
+  const envelope = typeof answer === "object" && answer !== null && !Array.isArray(answer) ? answer as { result?: unknown; error?: unknown } : undefined;
+  if (!envelope) throw new UnknownOutcome("its answer is not one Household gives");
+  // Both a result and an error, whatever its status: which one holds can't be told.
+  if ("result" in envelope && "error" in envelope) throw new UnknownOutcome("its answer has both a result and an error");
+  if (!response.ok) {
+    // The control layer's own refusal (a bad request, the route refused before it ran): its words. A failure (5xx) may
+    // have come after the route did something: unknown.
+    if (response.status < 500 && typeof envelope.error === "string" && envelope.error.trim()) throw new HouseholdError(`daemon: ${envelope.error}`);
+    throw new UnknownOutcome(`it answered ${response.status}${typeof envelope.error === "string" ? ` (${envelope.error})` : ""}`);
+  }
+  if (!("result" in envelope)) throw new UnknownOutcome("its answer has no result");
+  return { result: envelope.result as T };
+}

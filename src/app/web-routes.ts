@@ -1,3 +1,4 @@
+import { SECRET_HOSTS_MAX } from "../core/secrets";
 import { randomBytes } from "node:crypto";
 import type { ConnectorSummary } from "../core/connectors";
 import { placementOf, profileOf, roleOf } from "../core/agent-profile";
@@ -38,7 +39,7 @@ import type { EventLog } from "../infra/event-log";
 import type { WebHandler } from "../infra/web-server";
 import { PROVIDERS } from "../core/keys";
 import type { AgentModels } from "./agent-models";
-import { agentHosts, agentOf, DEFAULT_AGENT, expectedMissesOf, harnessVariableWords, LEGACY_SIGNIN_WORDS, reservedEnvOf, typedKeyProblem, type Agents } from "./agents";
+import { agentHosts, agentOf, DEFAULT_AGENT, expectedMissesOf, harnessVariableWords, keyKind, LEGACY_SIGNIN_WORDS, reservedEnvOf, typedKeyProblem, type Agents } from "./agents";
 import { builtinRefusal, checkFields, fieldRefusal, fieldsShown, type ChannelChecks } from "./channel-fields";
 import { unavailableWords } from "./channels";
 import { keyViews, secretViews } from "./keys";
@@ -264,7 +265,9 @@ const memberDmBody = z.strictObject({ house: z.string(), token: z.string(), appT
 // and its channel (a Telegram bot watched, with its owner and, for a group, the group found; or a Slack app and its
 // owner's member ID). The bot is setup's own (DEFAULT_BOT).
 const setupBody = z.strictObject({
-  key: z.union([z.string(), z.strictObject({ name: z.string(), provider: z.string(), value: z.string(), note: z.string().nullish() })]),
+  // A saved key by its name; or by its name and what it was when the owner chose it (`saw`: refused if it changed since);
+  // or a new key.
+  key: z.union([z.string(), z.strictObject({ name: z.string(), saw: z.strictObject({ provider: z.string(), kind: z.string().nullable() }) }), z.strictObject({ name: z.string(), provider: z.string(), value: z.string(), note: z.string().nullish() })]),
   workspace: z.strictObject({ name: z.string(), cpus: petCpuSchema, memoryMiB: petMemorySchema }),
   channel: z.union([
     z.strictObject({ telegram: z.strictObject({ listen: z.string(), owner: z.string(), chat: z.string().nullish() }) }),
@@ -283,7 +286,7 @@ const optional = z.string().nullish();
 const petFields = { cpus: petCpuSchema.nullish(), memoryMiB: petMemorySchema.nullish(), enabled: z.boolean().optional(), title: optional, emoji: optional, aliases: z.array(z.string()).nullish(), agent: optional, model: optional, reasoningEffort: optional, mode: optional, settings: z.record(z.string(), z.string().nullable()).nullish(), key: optional, lifecycle: lifecycleSchema.nullish() };
 const newKeyBody = z.strictObject({ name: z.string(), provider: z.string(), value: z.string(), note: optional, houses: z.array(z.string()).nullish(), allowOverage: z.boolean().nullish() });
 const keyBody = z.strictObject({ provider: z.string().optional(), value: z.string().optional(), note: optional, houses: z.array(z.string()).nullish(), allowOverage: z.boolean().nullish() });
-const secretFields = { onlyForCapabilities: z.array(z.string()).nullish(), value: z.string().optional(), hosts: z.array(z.string()).max(20).optional(), header: optional, env: z.string().optional(), note: optional };
+const secretFields = { onlyForCapabilities: z.array(z.string()).nullish(), value: z.string().optional(), hosts: z.array(z.string()).max(SECRET_HOSTS_MAX).optional(), header: optional, env: z.string().optional(), note: optional };
 // `from`: a secret whose value comes from an account of a plugin's credential source (no value typed, then): one the
 // workspace has (`account`), or a new one by the source's form (`fields`), added only once the secret checks.
 const newSecretBody = z.strictObject({
@@ -617,12 +620,12 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   };
 
   /** After a write: the reload, and the answer with the house as written (none for a delete). */
-  const written = async (household: Household, name: string, what: string, status = 200): Promise<Response> => {
+  const written = async (household: Household, name: string, what: string, status = 200, extra: Record<string, unknown> = {}): Promise<Response> => {
     // Written: its apply asked first, whatever the log does (a full disk refusing a line never leaves it unapplied).
     const applying = applied();
     try { events.info(`web: workspace ${name} ${what}`); } catch { /* the log refused the line: the write and its apply stand */ }
     const state = await applying;
-    return json({ house: await viewOf(household, name), ...state, ...pausedAfter(household, name) } satisfies WriteView, status);
+    return json({ ...({ house: await viewOf(household, name), ...state, ...pausedAfter(household, name) } satisfies WriteView), ...extra }, status);
   };
   /** What a write's answer says of its workspace when the config as written leaves it paused: why (`WriteView.paused`). */
   const pausedAfter = (household: Household, name: string): Pick<WriteView, "paused"> => {
@@ -840,9 +843,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
 
   /**
    * The setup page's choices, made at once: everything is checked first (names, budget, the bot's token and group
-   * or the Slack app, the key), then written one piece after another (the workspace's helpers as they come) and
-   * reloaded once. A write that fails takes back the pieces before it (the workspace, with its channel and bot; a
-   * pasted key), so nothing half made is left.
+   * or the Slack app, the key), then written as one edit of the config (a pasted key, the workspace, its budget,
+   * channel, bot and helpers) and reloaded once. A piece refused leaves nothing written.
    */
   const setUp = async (body: z.infer<typeof setupBody>): Promise<[WriteView, number]> => {
     const household = await config.load();
@@ -853,10 +855,21 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     const beyond = beyondHost(budget, host);
     if (beyond.length) throw new HouseholdError(beyond.join("; "));
     const pet = DEFAULT_BOT.name;
-    const newKey = typeof body.key === "string" ? undefined : body.key;
+    const newKey = typeof body.key === "string" || "saw" in body.key ? undefined : body.key;
     const keyName = typeof body.key === "string" ? body.key : body.key.name.trim();
-    const provider = newKey?.provider ?? household.keys.find((key) => key.name === keyName)?.provider;
+    const saved = household.keys.find((key) => key.name === keyName);
+    const provider = newKey?.provider ?? saved?.provider;
     if (!newKey && !provider) throw new NotFoundError(`no key '${keyName}'`);
+    // The key as the owner chose it: one whose provider or kind changed since (replaced under its name) is refused, here
+    // and again within the edit (as the config is then).
+    const saw = typeof body.key !== "string" && "saw" in body.key ? body.key.saw : undefined;
+    const keyChanged = (keys: Household["keys"]): string | undefined => {
+      const now = keys.find((key) => key.name === keyName);
+      if (!saw || !now || (now.provider === saw.provider && (keyKind(deps.agents, now) ?? null) === saw.kind)) return undefined;
+      return `key '${keyName}' changed since it was chosen (it is ${shownName(now.provider, "provider")}${keyKind(deps.agents, now) ? ` ${keyKind(deps.agents, now)}` : ""} now): choose the key again`;
+    };
+    const changedKey = keyChanged(household.keys);
+    if (changedKey) throw new HouseholdError(changedKey);
     if (newKey && household.keys.some((key) => key.name === keyName)) throw new HouseholdError(`key '${keyName}' exists already`);
     const setup = setupNow();
     const offered = setup.providers.find((each) => each.id === provider);
@@ -878,7 +891,10 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const problem = ownerProblem(deps.platforms, { platform: platform.platform, id: owner.trim() });
       if (problem) throw new HouseholdError(problem);
       const group = spec.audience === "group";
-      // A group's id is the one found for the bot, checked; typed only for a bot Household runs already (not watched).
+      // A group's id is the one found for the bot, checked; typed only for a bot Household runs already (not watched). One
+      // sent that is not the group found (the asker missed what was found, and checked another) is refused: the bot goes
+      // only to the group its owner confirmed.
+      if (group && found && chat?.trim() && chat.trim() !== found.id) throw new HouseholdError(`Household found the bot in the group ${found.title}, not in the one chosen (${chat.trim()}): choose that group, or remove the bot from it and start again`);
       const groupId = found?.id ?? chat?.trim() ?? "";
       if (group && found?.problems.length) throw new HouseholdError(`the group ${found.title} is not ready: ${found.problems.join("; ")}`);
       if (group && !groupId) throw new HouseholdError("the bot's group was not found yet: add the bot to it, or write anything there");
@@ -892,37 +908,30 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       channel = { fields: { kind, ...own, chat: found.chat }, also, owner: { platform, id: found.owner } };
     }
     // Its harness asked again as the bot is written (under the config's lock, `addPet`'s precondition), the messenger's
-    // checks done (a plugin may have gone off meanwhile), inside setup's rollback: what was written of it goes.
+    // checks done (a plugin may have gone off meanwhile).
     const runsNow = () => deps.agents.has(agent) && setupNow().providers.some((each) => each.id === provider && each.harness === agent && each.runnable);
-    let keyAdded = false;
-    let houseMade = false;
-    let after: Household;
-    // The workspace this setup made (its revision as created): what a failure deletes, and only while it still is that
-    // one with no credential source accounts.
-    const made = deps.sources?.createGuard(house);
-    try {
+    // All of it one edit of the config, under its lock taken once (`inOneEdit`): the workspace it makes is the one every
+    // later piece goes into (nothing deletes and makes it again between them), and a piece refused leaves nothing written.
+    // The workspace's records (its revision, G2) are kept only if the edit is written: guarded as a whole, a refusal or a
+    // failure at any piece (or at the write itself) leaves none.
+    const after = await guardedEdit(deps.sources?.createGuard(house), (options) => config.inOneEdit(async (tx) => {
+      const refused = keyChanged((await tx.load()).keys);
+      if (refused) throw new HouseholdError(refused);
       if (newKey) {
         refuseTypedKey(newKey.value);
-        await config.addKey(keyName, { provider: newKey.provider, value: newKey.value.trim(), note: newKey.note ?? null });
-        keyAdded = true;
+        await tx.addKey(keyName, { provider: newKey.provider, value: newKey.value.trim(), note: newKey.note ?? null });
       }
-      await guardedEdit(made, (options) => config.createHouse(house, options));
-      houseMade = true;
-      await config.setWorkspaceResources(house, budget);
-      if (channel) await config.addChannel(house, channel.fields, channel.also, channel.owner);
-      await config.addPet(house, pet, { agent, key: keyName, title: DEFAULT_BOT.title, ...defaultBotSize(budget), lifecycle: DEFAULT_LIFECYCLE }, channel ? [channel.fields.chat] : [], {
+      await tx.createHouse(house, options);
+      await tx.setWorkspaceResources(house, budget);
+      if (channel) await tx.addChannel(house, channel.fields, channel.also, channel.owner);
+      await tx.addPet(house, pet, { agent, key: keyName, title: DEFAULT_BOT.title, ...defaultBotSize(budget), lifecycle: DEFAULT_LIFECYCLE }, channel ? [channel.fields.chat] : [], {
         // Under the config's lock, with the config this edit writes: an off committed first counts before the registry hears of it.
         precondition: (locked) => (runsNow() && harnessWantedIn(locked.plugins, agent) ? undefined : offHarnessWords(offered)),
       });
       // Setup's helpers on (scouts going on seed the workspace's General scout).
-      const written = findHouse(await config.load(), house)!;
-      after = await config.setHouseFeatures(house, { features: { ...houseFeatures(written), ...SETUP_FEATURES }, preview: previewSettings(written) });
-    } catch (error) {
-      const revision = made?.revision();
-      if (houseMade) await guardedEdit(deps.sources && revision !== undefined ? deps.sources.deleteGuard(house, revision) : undefined, (options) => config.deleteHouse(house, options)).catch(() => undefined);
-      if (keyAdded) await config.removeKey(keyName).catch(() => undefined);
-      throw error;
-    }
+      const written = findHouse(await tx.load(), house)!;
+      return tx.setHouseFeatures(house, { features: { ...houseFeatures(written), ...SETUP_FEATURES }, preview: previewSettings(written) });
+    }));
     if (channel?.listen) onboarding().finish(channel.listen);
     events.info(`web: workspace ${house} set up: key ${keyName}, ${channel ? `a ${channel.fields.kind} channel, ` : ""}bot ${pet}`);
     const state = await applied();
@@ -1358,7 +1367,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     ["POST", /^\/api\/houses\/([^/]+)\/allow$/, async ({ request, params: [name] }) => {
       const { host } = await bodyOf(request, hostBody);
       const { household, entry, changed } = await config.allowHost(name!, host);
-      return written(household, name!, changed ? `allows ${entry}` : `already allows ${entry}`);
+      // What became of that entry (`entry`, as the config normalises it): the CLI says it as it is.
+      return written(household, name!, changed ? `allows ${entry}` : `already allows ${entry}`, 200, { entry, changed });
     }],
     ["POST", /^\/api\/houses\/([^/]+)\/allow\/bulk$/, async ({ request, params: [name] }) => {
       const { hosts } = await bodyOf(request, hostsBody);
@@ -1367,7 +1377,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     ["DELETE", /^\/api\/houses\/([^/]+)\/allow\/([^/]+)$/, async ({ params: [name, host] }) => {
       const { household, entry, changed } = await config.disallowHost(name!, host!);
-      return written(household, name!, changed ? `no longer allows ${entry}` : `has no allowlist entry ${entry}`);
+      return written(household, name!, changed ? `no longer has the allowlist entry ${entry}` : `has no allowlist entry ${entry}`, 200, { entry, changed });
     }],
     ["DELETE", /^\/api\/houses\/([^/]+)\/temporary\/([^/]+)$/, async ({ request, params: [name, domain] }) => {
       const household = await config.load();

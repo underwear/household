@@ -5,7 +5,7 @@ import { outboundWords, processWords } from "../core/plugin";
 import type { ConnectorPendingView, PluginAddView, PluginFinishView, PluginPendingView, PluginSettingsView, PluginsView, PluginToggleView } from "../app/plugin-routes";
 import { fieldZod, settingFromText, type SettingField } from "../core/plugin-settings";
 import type { ConfigStore } from "../infra/config-store";
-import { callControl } from "../infra/control-socket";
+import type { EditPlan } from "../app/config-writes";
 import type { Paths } from "../infra/paths";
 import { api } from "./commands";
 import { inline, say, sayJson, write } from "./print";
@@ -181,7 +181,9 @@ export async function addPluginChannel(paths: Paths, house: string, values: Plug
 }
 
 /** Runs one of these commands; false when `command` is none of them. */
-export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlugin">, command: string | undefined, args: string[], values: { json?: boolean; yes?: boolean; override?: boolean; "finish-without-archive"?: boolean; reset?: boolean }, confirm: (question: string) => Promise<boolean> = askYes, request: <T>(method: "GET" | "POST" | "PUT", path: string, body?: unknown) => Promise<T> = (method, path, body) => api(paths, method, path, body)): Promise<boolean> {
+export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlugin">, command: string | undefined, args: string[], values: { json?: boolean; yes?: boolean; override?: boolean; "finish-without-archive"?: boolean; reset?: boolean }, confirm: (question: string) => Promise<boolean> = askYes, request: <T>(method: "GET" | "POST" | "PUT", path: string, body?: unknown) => Promise<T> = (method, path, body) => api(paths, method, path, body),
+  /** How a change of the config goes (the daemon's lock first, then the running Household or here: app/config-writes.ts). */
+  edit?: <T>(plan: EditPlan<T>) => Promise<{ via: "daemon" | "here"; value: T }>): Promise<boolean> {
   if (command !== "plugin") return false;
   const [verb, id, ...rest] = args;
   if (verb !== "set" && values.reset) throw new UsageError("--reset is for house plugin set");
@@ -216,16 +218,29 @@ export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlu
     say(`plugin ${installed.installed.id} ${installed.installed.version} added, off: \`house plugin enable ${installed.installed.id}\` turns it on`);
     return true;
   }
-  if ((verb === "enable" || verb === "disable") && id && rest.length === 0) {
-    if (verb === "disable" && (await callControl(paths.socket, "/status").catch(() => undefined)) === undefined) {
-      // Household is stopped (maybe this plugin keeps it from starting): the config itself, under its lock. Not for a
-      // bundled plugin an older Household's local copy of its id keeps from starting, as the daemon refuses it (read-only).
-      const blocked = legacyBlocks(paths.database, bundledPlugins(), bundledManifest).get(id);
-      if (blocked) throw new HouseholdError(blocked);
-      await config.setPlugin(id, { enabled: false });
+  if (verb === "disable" && id && rest.length === 0) {
+    if (!edit) throw new Error("house plugin disable changes the config: it needs how (edit)");
+    const { via, value } = await edit({
+      // The running Household's own route (it turns the plugin off, or says why not).
+      daemon: async (send) => (await send({ method: "POST", path: `${pluginPath(id)}/disable`, expects: "plugin-off", of: id })) as unknown as PluginToggleView,
+      // Household is stopped (maybe this plugin keeps it from starting): the config itself, under the daemon's lock. Not
+      // for a bundled plugin an older Household's local copy of its id keeps from starting, as the daemon refuses it.
+      here: async (store) => {
+        const blocked = legacyBlocks(paths.database, bundledPlugins(), bundledManifest).get(id);
+        if (blocked) throw new HouseholdError(blocked);
+        await store.setPlugin(id, { enabled: false });
+        return undefined;
+      },
+    });
+    if (via === "here" || !value) {
       say(`Household is not running: household.yaml now says plugins.${id}.enabled: false, so the plugin stays off when Household starts`);
       return true;
     }
+    const now = value.plugin.state === "active" ? "on" : value.plugin.state === "disabled" ? "off" : `${value.plugin.state}: ${value.plugin.reason ?? "see the log"}`;
+    say(`plugin ${inline(value.plugin.label)}: ${value.done}; now ${now}${value.applying ? " (still applying: house status shows when it is done)" : ""}`);
+    return true;
+  }
+  if (verb === "enable" && id && rest.length === 0) {
     const answer = await api<PluginToggleView>(paths, "POST", `${pluginPath(id)}/${verb}`);
     const now = answer.plugin.state === "active" ? "on" : answer.plugin.state === "disabled" ? "off" : `${answer.plugin.state}: ${answer.plugin.reason ?? "see the log"}`;
     say(`plugin ${inline(answer.plugin.label)}: ${answer.done}; now ${now}${answer.applying ? " (still applying: house status shows when it is done)" : ""}`);

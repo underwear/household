@@ -1,3 +1,4 @@
+import { holdInstanceLock } from "../../src/infra/instance-lock";
 import { expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -37,6 +38,8 @@ test("Household stopped: an owner on the HTTP channel's platform is added and re
 test("Household running: the owner commands go through it, with the platforms it knows now", async () => {
   const g = await gateFixture();
   const daemon = await g.start();
+  // The daemon's lock, as a running Household holds it from its first step: commands go through it.
+  const daemonLock = await holdInstanceLock(g.paths.stateDir);
   try {
     const dirs = { HOUSEHOLD_CONFIG_DIR: dirname(g.paths.configFile), HOUSEHOLD_STATE_DIR: g.paths.stateDir };
     expect(await house(dirs, "owner", "add", FIXTURE.house, "http", "kitchen")).toMatchObject({ code: 0, out: `http kitchen is an owner of workspace '${FIXTURE.house}'\n` });
@@ -48,6 +51,7 @@ test("Household running: the owner commands go through it, with the platforms it
     const off = await house(dirs, "owner", "add", FIXTURE.house, "http", "kitchen");
     expect([off.code, off.err]).toEqual([1, expect.stringContaining("platform 'http' is plugin HTTP channel's, which is off: turn it on first (Settings → Plugins, or `house plugin enable http-channel`), then add the owner")]);
   } finally {
+    daemonLock.release();
     await daemon.stop();
   }
 }, 60_000);

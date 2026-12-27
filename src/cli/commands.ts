@@ -16,6 +16,8 @@ import { storageRows, type MetricSample } from "../core/metrics";
 import { petResources, type PetResources, type WorkspaceBudget } from "../core/resources";
 import { pausedWords } from "../core/resource-state";
 import { callControl } from "../infra/control-socket";
+import type { EditPlan } from "../app/config-writes";
+import type { ConfigStore } from "../infra/config-store";
 import type { Paths } from "../infra/paths";
 import { UsageError } from "./usage";
 import { hiddenLine } from "./terminal";
@@ -234,13 +236,19 @@ const housePath = (house: string) => `/api/houses/${enc(house)}`;
 
 /**
  * `house channel rm <workspace> <chat or id>`: through the daemon's own route when it runs (an id `house workspace
- * show` printed is the daemon's, and only it knows it); else on the config offline (`offline`), by the chat of one
- * channel this build reads, or an id that same offline run gave. Resolves to what is said.
+ * show` printed is the daemon's, and only it knows it); else here under the daemon's lock (`offline`, with the store
+ * bound to it), by the chat of one channel this build reads. Resolves to how it went and what is said.
  */
-export async function removeChannelLine(paths: Paths, offline: () => Promise<string>, house: string, address: string): Promise<string> {
-  if ((await callControl(paths.socket, "/status")) === undefined) return offline();
-  await api<WriteView>(paths, "DELETE", `${housePath(house)}/channels/${enc(address.trim())}`);
-  return `workspace '${house}': its channel ${address.trim()} removed`;
+export async function removeChannelLine(edit: <T>(plan: EditPlan<T>) => Promise<{ via: "daemon" | "here"; value: T }>, offline: (config: ConfigStore) => Promise<string>, house: string, address: string): Promise<{ via: "daemon" | "here"; value: string }> {
+  return edit({
+    daemon: async (send) => {
+      const answer = await send({ method: "DELETE", path: `${housePath(house)}/channels/${enc(address.trim())}`, expects: "house", of: house });
+      // Its workspace still paused after it: said on stderr, as every write's answer that says so.
+      for (const line of pausedLines(answer)) warn(line);
+      return `workspace '${house}': its channel ${address.trim()} removed`;
+    },
+    here: offline,
+  });
 }
 const petPath = (house: string, pet: string) => `${housePath(house)}/pets/${enc(pet)}`;
 
@@ -585,7 +593,10 @@ export async function runMore(paths: Paths, command: string | undefined, args: s
     return true;
   }
   if (command === "key" && a === "set" && args.length === 2) {
+    if (values.value !== undefined && !values.value.trim()) throw new UsageError("--value is empty: give the value, or leave --value out to give it on stdin");
     const value = values.value ?? (values.note === undefined ? (await textFrom(undefined)).trim() : undefined);
+    // Nothing piped and no note: nothing to change (the route keeps a blank value, as the admin's form leaves it).
+    if (value === "") throw new HouseholdError(`no value given (--value, or on stdin), nor --note: key '${b}' is as it was`);
     await api(paths, "PATCH", `/api/keys/${enc(b!)}`, { ...(value === undefined ? {} : { value }), ...(values.note === undefined ? {} : { note: values.note }) });
     say(`key '${b}' changed`);
     return true;

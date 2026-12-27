@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { HouseholdError } from "../core/errors";
 import { writeWhole } from "./file-lock";
 
@@ -13,12 +13,20 @@ import { writeWhole } from "./file-lock";
  */
 
 /**
- * The config file itself, a link to it followed (and a link to its folder): what its lock and its write count are named
- * by, so stores given different paths to one file share one count.
+ * The config file itself, absolute, a link to it followed (and links among its folders, the nearest one there when it is
+ * not there yet): what its lock and its write count are named by, so stores given different paths to one file share one
+ * count, and one store's path is the same before and after its folder is made.
  */
 export function canonicalConfigPath(path: string): string {
-  try { return realpathSync(path); } catch { /* not there yet: its folder, followed */ }
-  try { return join(realpathSync(dirname(path)), basename(path)); } catch { return path; }
+  const absolute = resolve(path);
+  try { return realpathSync(absolute); } catch { /* not there yet: its nearest folder that is, followed */ }
+  // The same answer before and after the folders are made: the nearest that exists, links followed, and the rest as named.
+  const missing: string[] = [basename(absolute)];
+  for (let dir = dirname(absolute); ; dir = dirname(dir)) {
+    try { return join(realpathSync(dir), ...missing); } catch { /* not there either */ }
+    if (dirname(dir) === dir) return absolute;
+    missing.unshift(basename(dir));
+  }
 }
 
 /** Where the config at `path` keeps its write count. */

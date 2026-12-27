@@ -16,6 +16,8 @@ import { noSuchForm } from "./usage";
 import { api } from "./commands";
 import { refuseMigrationForBackup } from "../app/backup-guard";
 import { PAIR } from "../infra/pair-snapshot";
+import { LockGate } from "../app/config-writes";
+import { canonicalConfigPath } from "../infra/config-count";
 
 export const MIGRATE_USAGE = `  house migrate                  where the config and the database stand against this Household, and what is to run
                                  (the daemon runs it when it starts, after copying both aside)
@@ -99,7 +101,14 @@ export async function runMigrate(paths: Paths, command: string | undefined, args
       if (!values.json) say(`config and database copied to ${dir}`);
       const store = new SqliteStore(paths.database); // its schema migrates as it opens
       try {
-        const ran = await migrateHousehold({ config: householdConfig(paths.configFile, configCheck(harnesses.agents), undefined, undefined, harnesses.prepare), records: store, key: installKey(installKeyFile(paths.stateDir)), log: values.json ? undefined : say });
+        // Its config migrations written only while this command holds the daemon's lock (as every CLI write is).
+        const gate = new LockGate(lock, canonicalConfigPath(paths.configFile));
+        let ran: Awaited<ReturnType<typeof migrateHousehold>>;
+        try {
+          ran = await migrateHousehold({ config: householdConfig(paths.configFile, configCheck(harnesses.agents), undefined, undefined, harnesses.prepare, gate), records: store, key: installKey(installKeyFile(paths.stateDir)), log: values.json ? undefined : say });
+        } finally {
+          await gate.close();
+        }
         const dataProblems = store.dataProblems.map((problem) => problem.error.message);
         if (values.json) sayJson({ backup: dir, ran: ran.map(({ id, name, store }) => ({ id, name, store })), database: report.database, ...(dataProblems.length ? { dataProblems } : {}) });
         else {

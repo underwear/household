@@ -217,6 +217,14 @@ export function refuseMigrationForBackup(stateDir: string, now = Date.now(), ali
   refuseForBackup(stateDir, { now, alive, next: "migrate", once: "run `house migrate` again once it is done", anyLive: true, restoreMarker });
 }
 
+/**
+ * A `house` command's offline change of the config, under the daemon's lock: refused while a migration restore is not
+ * finished, while any backup or restore runs, or after a restore cut off midway, as a migration is.
+ */
+export function refuseEditForBackup(stateDir: string, now = Date.now(), alive = pidAlive): void {
+  refuseForBackup(stateDir, { now, alive, next: "change the config", once: "run this again once it is done", anyLive: true });
+}
+
 /** The backup lock's refusals of a change Household's data must not see mid-backup or mid-restore (`next`: what to do then). */
 function refuseForBackup(stateDir: string, { now, alive, next, once, anyLive = false, restoreMarker = true }: { now: number; alive: (pid: number) => boolean; next: string; once: string; anyLive?: boolean; restoreMarker?: boolean }): void {
   // A migration restore not finished, first: its own mark (`restoreMarker` off only for that restore, which reads it).

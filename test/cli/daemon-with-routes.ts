@@ -10,6 +10,7 @@ import type { CodeSignin, DeviceSignin, SigninInfo } from "../../src/core/creden
 import { HouseholdError } from "../../src/core/errors";
 import type { ConfigStore } from "../../src/infra/config-store";
 import { serveControl } from "../../src/infra/control-socket";
+import { holdInstanceLock } from "../../src/infra/instance-lock";
 import { EventLog } from "../../src/infra/event-log";
 import type { Paths } from "../../src/infra/paths";
 import { SqliteStore } from "../../src/infra/sqlite-store";
@@ -89,6 +90,9 @@ export async function daemonWithRoutes(paths: Paths, config: ConfigStore, { devi
     state: () => "running", version: "0.1.0", events: new EventLog(join(tempDir(), "events.jsonl"), () => {}),
     sourceSignins, signins: (key) => signedIn.get(key), forgetSignin: async () => {},
   });
+  // The daemon's lock, as a running Household holds it from its first step: a `house` command takes it first and, finding
+  // it the daemon's, goes through `/api`.
+  const lock = await holdInstanceLock(paths.stateDir, { makeDir: true });
   const control = await serveControl(paths.socket, {
     "/status": async () => ({ state: ++statuses > startingFor ? "running" : "starting" }),
     "/reload": async () => ({ warnings: [] }),
@@ -118,6 +122,7 @@ export async function daemonWithRoutes(paths: Paths, config: ConfigStore, { devi
     stopped = true;
     sourceSignins.stopAll();
     await control.stop();
+    lock.release();
   };
   return { calls, started, stop, said: () => calls.map(({ method, path }) => `${method} ${path}`) };
 }

@@ -173,6 +173,10 @@ test("adoption: classified once as if saved; unavailable with words; waiting whi
   const self = rss("http://192.168.1.5:8001/x", "self");
   const homes = [house(graf, tail, bridge, later, self)];
   await s.destinations.adopt(homes);
+  // Each config applied adopts again: a record that stands is not classified again, so the pin is said once, as it is made.
+  await s.destinations.adopt(homes);
+  await s.destinations.adopt(homes);
+  expect(s.lines.filter((line) => line.includes("(classified at the upgrade)")).sort()).toEqual(["inbox home/graf: pinned to 192.168.1.20 (classified at the upgrade)", "inbox home/tail: pinned to 100.101.102.103 (classified at the upgrade)"]);
   expect(s.destinations.view("home", graf)).toEqual({ state: "classified", class: "local", addresses: ["192.168.1.20"], adopted: true });
   expect(s.destinations.view("home", tail)).toEqual({ state: "classified", class: "local", addresses: ["100.101.102.103"], adopted: true });
   expect(s.destinations.view("home", bridge)).toEqual({ state: "unavailable", reason: UNREACHABLE });

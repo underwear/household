@@ -1682,6 +1682,14 @@ in the repository. Calling details of a tool belong in its MCP description.
   last; a rerun installs the same pair, `--abandon` rewrites the marker to name the pre-restore pair and installs that.
   While the marker is there, start, export, import, `migrate apply` and inspection, and `house parked` refuse
   (`refuseOnRestoreMarker`), and status and doctor say so before reading either store.
+- **CLI writes** (pairs-design-v3 §5, `app/config-writes.ts` `editOrRoute`): a `house` command that changes household.yaml
+  takes the daemon's lock first (holder `cli`, another command waited for 5 s). Held by a running Household: the
+  command goes once through its existing `/api` route (`callControlOnce`: bounded, the answer's envelope checked; an
+  unclear outcome is `UnknownOutcome`, never replayed nor done locally); a command with no such route is refused in
+  words. Otherwise it changes the config under the lock (refused while a restore is marked or a backup runs) through a
+  store whose `WriteGate` (`LockGate`) admits writes only while the lock is held, for that config, until the command's
+  scope ends (admitted writes drained first). The CLI's default store is `DENY_WRITES`. `ConfigStore.onCreate` checks
+  every creation of a workspace in its own edit (G2's records: the daemon's and the CLI's stores each register theirs).
 - **Version**: one, `version` in `package.json`. A release is a `vX.Y.Z` tag matching it
   (`.github/workflows/release.yml`).
 - **A release whose images job refuses an existing tag.** Rerunning a release (failed jobs or all of them), or

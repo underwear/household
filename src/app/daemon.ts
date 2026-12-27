@@ -555,6 +555,17 @@ const msbPin = (env: Readonly<Record<string, string>>, identities: FolderIdentit
   (env.MSB_HOME && env.MSB_CONFIG_PATH && identities && executable && reach ? { MSB_HOME: env.MSB_HOME, MSB_CONFIG_PATH: env.MSB_CONFIG_PATH, identities, executable, reach } : undefined);
 
 export async function startDaemon(deps: DaemonDeps) {
+  // What a start registers on what outlives it (its config's creation check): taken back when the start fails.
+  const undo: (() => void)[] = [];
+  try {
+    return await startDaemonWith(deps, undo);
+  } catch (error) {
+    for (const each of undo) { try { each(); } catch { /* best effort: the start's own error is what is said */ } }
+    throw error;
+  }
+}
+
+async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   const { paths, config, network, pets, events, messages, records, history, openChannels } = deps;
   /** The harnesses known now: core's and those of the plugins on (attached to the plugin host below), read live. */
   const harnessRegistry = deps.harnesses ?? new HarnessRegistry(deps.agents, deps.plugins?.bundled ?? bundledPlugins());
@@ -1647,6 +1658,10 @@ export async function startDaemon(deps: DaemonDeps) {
     // A change settled (however it ended): its secrets applied again, so a rule made while it was pending recovers.
     refresh: () => { if (appliedHousehold) void applySecrets().catch(() => undefined); },
   });
+  // Every creation of a workspace, whoever asks (setup, the API, anything else that writes the config here), refused under
+  // the config's lock while a deleted workspace of that name kept credential source accounts (G2).
+  const createChecked = config.onCreate((name) => sourceAccounts.refuseCreate(name));
+  undo.push(createChecked);
   sourceBinding = (provider, house, secret, account) => sourceAccounts.binding(provider, house, secret, account);
   sourceIdentity = (provider, house, account) => sourceAccounts.identityOf(provider, house, account);
   /**
@@ -3758,6 +3773,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // No sign-in renewal starts from here: the wait below is for those already under way, and nothing would wait for
       // one that started during it.
       sourceValues.closeRenewals();
+      createChecked(); // this run's records no longer judge a creation through its config
       harnessWatch?.stop();
       sideworkers.stop();
       await scouts.stop();
