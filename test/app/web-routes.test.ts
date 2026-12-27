@@ -21,6 +21,11 @@ import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } fro
 import { join } from "node:path";
 import { knownAgents, reservedEnvOf, setupCatalogOf, type Agents } from "../../src/app/agents";
 import { SourceSignins, type SourceFlow } from "../../src/app/source-signins";
+import { SourceAccounts } from "../../src/app/source-accounts";
+import type { SourceProvider } from "../../src/app/source-values";
+import { outcomeLines, type AccountsOutcome } from "../../src/core/secret-sources";
+import type { CredentialSourceContribution, DescribedCredentialSource, PluginContext, PluginLib } from "../../src/core/plugin";
+import { VAULT_HOSTS, vaultPlugin, VaultService } from "../plugins/fixture-source";
 import type { CodeSignin, DeviceSignin } from "../../src/core/credential-source";
 import { createPlaceholderJwt } from "../../src/plugins/codex/daemon";
 import { channelChecks, fieldRefusal } from "../../src/app/channel-fields";
@@ -623,6 +628,24 @@ test("removing a bot or a workspace asks for their VMs' deletion; a kept VM is d
   expect(deletions.active()).toHaveLength(4);
   // The owner's choice goes with each bot's deletion; a kept VM's deletion from its own route takes no files.
   expect(deletions.active().map(({ pet, files }) => `${pet}: ${files ?? "VM only"}`)).toEqual(["old: keep", "older: keep", "desk: VM only", "sibling: keep"]);
+});
+
+test("M30: a removal behind a reload shares one wait with its own reload: queued past it (202); in just inside it, its reload gets only what is left", async () => {
+  const { call, signIn, kept, removalQueue, holdApply } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ applyWaitMs: 1000 }));
+  await signIn();
+  kept.push({ house: "work", pet: "old", state: "stopped", vm: "id:o" });
+  let release!: () => void;
+  removalQueue.busy = true;
+  removalQueue.hold = new Promise<void>((resolve) => { release = resolve; });
+  holdApply(new Promise<void>(() => {}));
+  // Out of the queue at 0.8 s of its 1 s, its reload held: answered at about 1 s ("applying"), never 1.8 s.
+  const started = performance.now();
+  setTimeout(release, 800);
+  const answer = await call("DELETE", "/api/houses/work/pets/old?files=keep");
+  const took = performance.now() - started;
+  expect(answer.status).toBe(200);
+  expect(await answer.json()).toMatchObject({ applying: true });
+  expect(took).toBeLessThan(1500);
 });
 
 test("a removal behind a reload under way answers that it waits (202), then runs; one not behind a reload answers what it did", async () => {
@@ -1783,6 +1806,93 @@ test("setup: a pasted key is saved with the rest; a write that fails takes back 
   expect(made.status).toBe(201);
   expect((await made.json() as WriteView).house).toMatchObject({ channels: [], pets: [{ name: "assistant", key: "anthropic", agent: "claude-code-tmux" }] });
   expect((await store.load()).keys.map((key) => key.name)).toEqual(["claude", "anthropic"]);
+});
+
+test("setup (G2 v4.1): refused for a name with orphaned credential source accounts; a failure takes back only the workspace it made, never one made again under its name meanwhile", async () => {
+  const sources = new SourceAccounts({ sources: () => [], mark: () => {}, unmark: () => {}, trouble: () => {}, redact: (text) => text, log: () => {} });
+  const { call, signIn, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf(), undefined, () => ({ sources }));
+  await signIn();
+  const houses = async () => (await store.load()).houses.map((house) => house.name);
+  // A workspace "lab" deleted keeping its accounts: setup can't make it again.
+  const records = (sources as unknown as { store: { track(owner: string, source: string, house: string, at: number): void; untrack(owner: string, source: string, house: string): void } }).store;
+  records.track("github-app", "github-app", "lab", 1);
+  const refused = await call("POST", "/api/onboarding/setup", setupOf(null));
+  expect([refused.status, ((await refused.json()) as { error: string }).error]).toEqual([400, expect.stringContaining("a workspace named lab was deleted keeping its accounts of github-app: prune them first")]);
+  expect(await houses()).toEqual(["work"]);
+  records.untrack("github-app", "github-app", "lab");
+  // A later step fails after someone deleted the workspace setup made and made it again: the new one stays.
+  const addPet = store.addPet.bind(store);
+  store.addPet = async () => {
+    await store.deleteHouse("lab", { beforeWrite: sources.deleteGuard("lab", sources.revision("lab")).beforeWrite });
+    await store.createHouse("lab", { beforeWrite: sources.createGuard("lab").beforeWrite });
+    throw new HouseholdError("the config refused the bot");
+  };
+  const failing = await call("POST", "/api/onboarding/setup", setupOf(null));
+  store.addPet = addPet;
+  expect(failing.status).toBe(400);
+  expect(await houses()).toEqual(["work", "lab"]);
+  // A failure with nothing in between: the workspace it made is taken back.
+  await store.deleteHouse("lab");
+  store.addPet = async () => { throw new HouseholdError("the config refused the bot"); };
+  expect((await call("POST", "/api/onboarding/setup", setupOf(null))).status).toBe(400);
+  store.addPet = addPet;
+  expect(await houses()).toEqual(["work"]);
+});
+
+test("H14: a workspace's view pairs it with its own revision, read with the config before its bots' states: a status that stalls across a deletion and a creation of its name never hands out the successor's revision", async () => {
+  const sources = new SourceAccounts({ sources: () => [], mark: () => {}, unmark: () => {}, trouble: () => {}, redact: (text) => text, log: () => {} });
+  let stall: Promise<void> | undefined;
+  const { call, signIn, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ sources, petStates: async () => { if (stall) await stall; return []; } }));
+  await signIn();
+  const before = sources.revision("work");
+  for (const path of ["/api/houses", "/api/houses/work"]) {
+    let release!: () => void;
+    stall = new Promise<void>((resolve) => { release = resolve; });
+    const reading = call("GET", path);
+    await Bun.sleep(20);
+    // Meanwhile: deleted and made again under its name (both guarded, as the routes do).
+    await store.deleteHouse("work", { beforeWrite: sources.deleteGuard("work", sources.revision("work"), true).beforeWrite });
+    await store.createHouse("work", { beforeWrite: sources.createGuard("work").beforeWrite });
+    release();
+    stall = undefined;
+    const body = await (await reading).json() as { revision?: string } | { name: string; revision?: string }[];
+    const view = Array.isArray(body) ? body.find((each) => each.name === "work")! : body;
+    // The earlier workspace's revision (its deletion refused now), never the successor's.
+    expect(view.revision).not.toBe(sources.revision("work"));
+  }
+  expect(before).not.toBe(sources.revision("work"));
+});
+
+test("M13: a workspace deletion whose first account's removal outlives its deadline answers the whole outcome (uncertain, what is left), never \"none removed\", and deletes nothing", async () => {
+  const service = new VaultService();
+  const plugin = vaultPlugin(service);
+  const described = plugin.describe!({} as PluginLib).credentialSources![0] as DescribedCredentialSource;
+  const contribution = (plugin.activate!({} as PluginContext) as { credentialSources: CredentialSourceContribution[] }).credentialSources[0]!;
+  const provider: SourceProvider = {
+    plugin: "vault", pluginLabel: "Vault plugin", id: "vault", label: "Vault", hosts: VAULT_HOSTS, state: "active", active: true, described, contribution, generation: 1,
+    run: <T,>(_what: string, fn: () => T, ms?: number): T => {
+      const result = fn();
+      if (!ms || !(result instanceof Promise)) return result;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      return Promise.race([result, new Promise((_resolve, reject) => { timer = setTimeout(() => reject(new HouseholdError("did not finish in time")), ms); })]).finally(() => clearTimeout(timer)) as T;
+    },
+  };
+  const sources = new SourceAccounts({ sources: () => [provider], mark: () => {}, unmark: () => {}, trouble: () => {}, redact: (text) => text, log: () => {}, deadlineMs: 20 });
+  const { call, signIn, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ sources }));
+  await signIn();
+  const view = await (await call("GET", "/api/houses/work/source-accounts")).json() as { revision: string; consent: string };
+  let release!: () => void;
+  service.disconnectHold = new Promise<void>((resolve) => { release = resolve; });
+  const answer = await call("DELETE", `/api/houses/work?files=keep&accounts=remove&revision=${encodeURIComponent(view.revision)}&consent=${encodeURIComponent(view.consent)}`);
+  const body = await answer.json() as { error: string; outcome: AccountsOutcome };
+  expect(answer.status).toBe(409);
+  expect(body.outcome).toMatchObject({ removed: [], uncertain: [{ source: "vault", account: "acct-1", why: expect.stringContaining("did not answer in time") }] });
+  expect(body.error).toStartWith("no removal was confirmed; vault acct-1 may or may not have been removed: ");
+  expect(body.error).toEndWith("workspace work was not deleted");
+  expect(body.error.match(/may or may not have been removed/g)).toHaveLength(1);
+  expect(outcomeLines(body.outcome)[0]).toBe("no removal was confirmed");
+  expect((await store.load()).houses.map((house) => house.name)).toContain("work");
+  release();
 });
 
 test("setup: a bot Household runs already is not listened to (its updates are the daemon's)", async () => {

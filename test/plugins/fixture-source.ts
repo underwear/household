@@ -26,6 +26,8 @@ export class VaultService {
   readonly contexts: PluginContext[] = [];
   /** What each form it was handed held, in order (its secret field's value included: a test checks it was given once). */
   readonly submitted: Record<string, unknown>[] = [];
+  /** The signal each form's submit was handed, in order. */
+  readonly signals: AbortSignal[] = [];
   /** By `<workspace>/<account>`, the secret each account's form gave (what removing it must delete). */
   readonly kept = new Map<string, string>();
   /** Extra members of each account's view (a test's misbehaving plugin: a secret field shown back, say). */
@@ -36,9 +38,18 @@ export class VaultService {
   noDisconnect = false;
   /** Its form's submit waits for this while set. */
   hold?: Promise<void>;
+  /** Its form's submit, once it has committed the account, waits for this while set, then fails with `failAfterCommit`. */
+  afterCommit?: Promise<void>;
+  failAfterCommit?: Error;
   /** Its disconnect waits for this while set; each one asked, as `<workspace>/<account>`. */
   disconnectHold?: Promise<void>;
   readonly disconnects: string[] = [];
+  /** Its form replaces an account the workspace has (a plugin breaking the contract) while set. */
+  replaces = false;
+  /** Its disconnect of this account (`<workspace>/<account>`) fails after it deleted it, while set. */
+  failAfterDisconnect?: string;
+  /** Its disconnect of this account (`<workspace>/<account>`) fails while set. */
+  failDisconnect?: string;
 
   /** A new token for `account`: long enough to be redacted, recognisable in a test. */
   token(account: string): string {
@@ -73,21 +84,26 @@ export interface VaultOptions {
 export function vaultPlugin(service: VaultService, options: VaultOptions = {}): HouseholdPlugin {
   return {
     describe(lib: PluginLib) {
-      const right = { id: "vault", label: "Vault", target: "secret", connect: [{ kind: "form", label: "Add a vault account", fields: [{ key: "name", label: "Account", type: "string", maxLength: 40 }, { key: "secret", label: "Its secret", type: "string", secret: true, multiline: true }] }] };
+      const right = { id: "vault", label: "Vault", target: "secret", connect: [{ kind: "form", label: "Add a vault account", fields: [{ key: "name", label: "Account", type: "string", maxLength: 40 }, { key: "secret", label: "Its secret", type: "string", secret: true, multiline: true }, { key: "scope", label: "Scope", type: "string", maxLength: 40 }] }] };
       return { credentialSources: [(options.described?.(lib) ?? right) as never] };
     },
     activate(ctx: PluginContext) {
       service.contexts.push(ctx);
       const right: Record<string, unknown> = {
         id: "vault",
-        flows: { form: { submit: async (a: { house: string; fields: Record<string, unknown> }) => {
+        flows: { form: { submit: async (a: { house: string; fields: Record<string, unknown>; signal?: AbortSignal }) => {
           service.submitted.push({ ...a.fields });
+          if (a.signal) service.signals.push(a.signal);
           if (service.hold) await service.hold;
           if (service.failSubmit) throw service.failSubmit(a.fields);
           const name = String(a.fields.name);
           const list = service.accounts.get(a.house) ?? [];
+          // An add only adds (the contract): one the workspace has is removed first, then added again.
+          if (list.includes(name) && !service.replaces) throw new Error(`${name} is already connected`);
           if (!list.includes(name)) service.accounts.set(a.house, [...list, name]);
           if (typeof a.fields.secret === "string") service.kept.set(`${a.house}/${name}`, a.fields.secret);
+          if (service.afterCommit) await service.afterCommit;
+          if (service.failAfterCommit) throw service.failAfterCommit;
           return { connection: name, account: `Vault ${name}`, accountId: name };
         } } },
         accounts: (house: string) => {
@@ -98,8 +114,10 @@ export function vaultPlugin(service: VaultService, options: VaultOptions = {}): 
           disconnect: async (house: string, account: string) => {
             service.disconnects.push(`${house}/${account}`);
             if (service.disconnectHold) await service.disconnectHold;
+            if (service.failDisconnect === `${house}/${account}`) throw new Error("the vault would not let it go");
             service.accounts.set(house, (service.accounts.get(house) ?? []).filter((id) => id !== account));
             service.kept.delete(`${house}/${account}`);
+            if (service.failAfterDisconnect === `${house}/${account}`) throw new Error("the vault answered badly after letting it go");
           },
         }),
         keep: (generation: number, refs: readonly SourceRef[], out: SourceOut) => {
@@ -119,4 +137,16 @@ export function vaultBundled(service: VaultService, options: VaultOptions = {}, 
     manifest: { name: "household-plugin-vault", version: "1.0.0", type: "module", household: { ...VAULT_MANIFEST, ...household } },
     load: async () => vaultPlugin(service, options),
   };
+}
+
+/**
+ * The fixture's accounts as Household settled them (each added through it, as every real one is): written into the
+ * records of the database at `path` for every account `service` has now (its own accounts are made by hand, not added).
+ */
+export async function settleVault(path: string, service: VaultService): Promise<void> {
+  const { Database } = await import("bun:sqlite");
+  const db = new Database(path);
+  try {
+    for (const [house, ids] of service.accounts) for (const id of ids) db.run("INSERT INTO source_account_revisions (owner, source, house, account, revision) VALUES ('vault', 'vault', ?, ?, ?) ON CONFLICT (owner, source, house, account) DO UPDATE SET revision = excluded.revision", [house, id, `settled-${house}-${id}`]);
+  } finally { db.close(); }
 }

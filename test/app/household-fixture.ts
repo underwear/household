@@ -73,7 +73,7 @@ export const FIXTURE_CONNECTION = "google-fixture";
  * Nothing is started: `start()` starts the daemon, on a connection of its own to the fixture's database that its
  * `stop()` closes (and may be called again after it). `read()` looks into the database on another connection.
  */
-export async function householdFixture(options: { database?: string; blobs?: string; channels?: ChannelRegistry; gatewayPorts?: true; realTelegram?: true; houseSkills?: true } = {}) {
+export async function householdFixture(options: { database?: string; blobs?: string; channels?: ChannelRegistry; gatewayPorts?: true; realTelegram?: true; houseSkills?: true; upstream?: Parameters<typeof testServices>[4] } = {}) {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
   writeFileSync(paths.configFile, "daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\nkeys:\n  fake: {provider: anthropic, value: sk-ant-api03-fixture-key}\n");
   /** The running daemon's database: what the config's checks read of the sideworkers and scout runs (as `runDaemon` gives them). */
@@ -120,7 +120,7 @@ export async function householdFixture(options: { database?: string; blobs?: str
   const lines: string[] = [];
   const channels = new Map<string, FakeChannel>();
   // With `houseSkills`, the workspaces' shared skills as the daemon has them: a VM whose harness has a skills directory mounts them.
-  const services = testServices(paths, runtime, 50, options.houseSkills ? new HouseSkills(houseSkillsRoot(paths.stateDir)) : undefined);
+  const services = testServices(paths, runtime, 50, options.houseSkills ? new HouseSkills(houseSkillsRoot(paths.stateDir)) : undefined, options.upstream);
   /** A fake channel for each of core's messenger kinds but the web chat: nothing reaches Telegram or Slack. */
   const fake = (house: House, channel: House["channels"][number]) => {
     const name = `${house.name}/${channelKey(channel)}`;

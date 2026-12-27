@@ -422,6 +422,8 @@ interface Activation {
   connectorsRegistered?: true;
   /** Its credential sources are registered (`PluginHostDeps.credentialSources.register` called). */
   sourcesRegistered?: true;
+  /** Settles at its generation's finish (its storage closed): what core's frame holds a workspace's turn for at most. */
+  finished?: Promise<void>;
   /** Its harnesses as core runs them (`harnessAdapters`): one adapter per harness for the activation. */
   harnesses?: Map<string, AgentAdapter>;
   /** Its inbox source kinds as core's seam calls them (`inboxProviders`), each a call into its code under this generation. */
@@ -780,6 +782,11 @@ export interface PluginHostDeps {
   credentialSources?: {
     /** May resolve later (a removed workspace's accounts deleted first): its sources count as on once it has. */
     register(plugin: string): void | Promise<void>;
+    /**
+     * Its sources count as on now (`SourceProvider.active`), called synchronously before anything else can run: before
+     * any owner's request or change can reach them, so what core settles here races nothing. Never throws into the protocol.
+     */
+    active?(plugin: string): void;
     ended(plugin: string, how: "off" | "failed" | "stop"): void;
   };
   /**
@@ -2391,6 +2398,8 @@ export class PluginHost {
       try { await timed(Promise.resolve(sources.register(entry.id)), this.timeout("activate"), "its credential sources could not be registered within its time"); } catch (error) { this.failRun(entry, reasonOf(error)); return; }
       if (!gen.alive) return;
       activation.sourcesRegistered = true;
+      // In the same turn of the event loop: no request or change of this activation has reached its sources yet.
+      try { sources.active?.(entry.id); } catch (error) { this.deps.log.error(`plugin ${entry.label}: its credential sources' accounts could not be looked at again (${error instanceof Error ? error.message : "error"})`); }
     }
     entry.state = "active";
     delete entry.reason;
@@ -3394,11 +3403,21 @@ export class PluginHost {
           ...(this.keptWords(entry.id) ? { keeps: this.keptWords(entry.id) } : {}),
           ...(described ? { described } : {}),
           active: on && contribution !== undefined && activation?.sourcesRegistered === true,
-          ...(activation && on ? { generation: activation.gen.id } : {}), ...(contribution ? { contribution } : {}),
+          ...(activation && on ? { generation: activation.gen.id, finished: this.finishedOf(activation) } : {}), ...(contribution ? { contribution } : {}),
           run: <T>(what: string, fn: () => T, ms?: number): T => this.runSource(entry, what, fn, ms),
         };
       });
     });
+  }
+
+  /** When `activation` has finished (its storage closed): one promise per activation. */
+  private finishedOf(activation: Activation): Promise<void> {
+    if (!activation.finished) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      activation.gen.onFinish(() => resolve());
+      activation.finished = promise;
+    }
+    return activation.finished;
   }
 
   /** `SourceProvider.run`: `fn` as the plugin's code under its activation now; a promise within `ms`; its failure degrading it. */

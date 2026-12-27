@@ -58,7 +58,7 @@ export function petKeys(placed: PlacedPet[], keys: AgentKey[], resolved: Readonl
           // A host the secret names that its source gives no values for: a file never written, said ended, so the gateway
           // refuses its placeholder there (never the source's value, never the placeholder sent on).
           const filled = !found || found.hosts.some((each) => sameEndpoint(each, target));
-          credentials.push({ target, header, prefix: "", secret: filled ? ownSecret(house, name) : unfilledSecret(house, name), strip: [], match: placeholder, managed: true });
+          credentials.push({ target, header, prefix: "", secret: filled ? ownSecret(house, name) : unfilledSecret(house, name), strip: [], match: placeholder, managed: true, ...(found?.binding === undefined ? {} : { binding: found.binding }) });
         }
         continue;
       }

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { ArrowRightLeft, ChevronRight, TriangleAlert } from "lucide-react";
-import { api, type AllowView, type SecretSourceView, type SourceSummary } from "../api";
-import { DEFAULT_SECRET_HEADER, envProblem, secretPlaceholder } from "../../src/core/secrets";
+import { api, ApiError, NotApplied, type AllowView, type SecretSourceView, type SourceSummary } from "../api";
+import { DEFAULT_SECRET_HEADER, envProblem, hostsOutside, secretPlaceholder } from "../../src/core/secrets";
 import { Dialog } from "./dialog";
 import { FlowField, initialFields } from "./connect-flow";
 import { ChoiceList, TextField } from "./fields";
@@ -31,6 +31,16 @@ export function SourceLine({ source }: { source: SecretSourceView }) {
 }
 
 const NEW = "";
+
+/**
+ * The account an add-and-secret answer says went in although its secret did not (a 409's `account`), with its version as
+ * the daemon read it right then (the retry is bound to it), if any.
+ */
+export function committedAccount(error: unknown): { account: string; version?: string } | undefined {
+  if (!(error instanceof ApiError) || error.status !== 409) return undefined;
+  const data = error.data && typeof error.data === "object" ? (error.data as { account?: { account?: unknown; version?: unknown } }).account : undefined;
+  return typeof data?.account === "string" ? { account: data.account, ...(typeof data.version === "string" ? { version: data.version } : {}) } : undefined;
+}
 const hostsOf = (text: string) => text.split(/[\s,]+/).map((host) => host.trim()).filter(Boolean);
 
 /**
@@ -38,19 +48,30 @@ const hostsOf = (text: string) => text.split(/[\s,]+/).map((host) => host.trim()
  * secret's name, variable, hosts (the source's unless fewer), note and header. A new account is added first; if the
  * secret then can't be saved, the account stays chosen.
  */
-export function SourceSecretDialog({ house, source, allow, taken = [], noteMax, reservedEnv = [], onClose, saved }: {
+export function SourceSecretDialog({ house, source, opened, allow, taken = [], noteMax, reservedEnv = [], onClose, reloadSources, saved }: {
   house: string;
+  /** The source as its list reads now (read again after an account went in without its secret). */
   source: SourceSummary;
+  /** The workspace's revision as the form was opened (`SourceSummary.revision` then); `source`'s by default. */
+  opened?: string;
   allow?: AllowView[];
   taken?: string[];
   noteMax?: number;
   reservedEnv?: readonly string[];
   onClose: () => void;
+  /** The sources' accounts read again (a new account went in, but its secret did not). */
+  reloadSources?: () => Promise<void>;
   /** After it is saved: the list is read again, and the owner told. */
   saved: (name: string, warning?: string) => Promise<void>;
 }) {
   const form = source.flows[0];
+  // The workspace as the form opened on it: every request carries it, and a list read again for another one (the
+  // workspace deleted and made again under its name) ends this form rather than mix its choices with the new one's.
+  const [pinned] = useState(opened ?? source.revision);
   const [account, setAccount] = useState(source.accounts[0]?.id ?? NEW);
+  // The chosen account's version as it was when chosen (an account changed since is refused): fixed at each choice.
+  const [picked, setPicked] = useState<string | undefined>(source.accounts[0]?.version);
+  const choose = (id: string) => { setAccount(id); setPicked(source.accounts.find((each) => each.id === id)?.version); };
   const [fields, setFields] = useState<Record<string, unknown>>(() => initialFields(form?.fields ?? []));
   const [name, setName] = useState("");
   const [env, setEnv] = useState("");
@@ -60,8 +81,9 @@ export function SourceSecretDialog({ house, source, allow, taken = [], noteMax, 
   const envError = env && envProblem(env.trim(), reservedEnv);
   const nameError = taken.includes(name.trim()) ? `${name.trim()} already exists in ${house}.` : undefined;
   const hostList = hostsOf(hosts);
-  const outside = hostList.filter((host) => !source.hosts.includes(host));
+  const outside = hostsOutside(hostList, source.hosts);
   const blocked = allow ? blockedHosts(hostList, allow) : [];
+  if (source.revision !== pinned) return <Dialog onClose={onClose} spec={{ title: `Add from ${source.label}`, body: `Workspace ${house} was deleted or made again since this form opened: nothing more is sent from it. Close it, and start again.`, confirmLabel: "Close", onConfirm: async () => onClose() }} />;
   if (source.unavailable) return <Dialog onClose={onClose} spec={{ title: `Add from ${source.label}`, body: `${source.label} can't be used now: ${source.unavailable}.`, confirmLabel: "Close", onConfirm: async () => onClose() }} />;
   return (
     <Dialog
@@ -77,18 +99,46 @@ export function SourceSecretDialog({ house, source, allow, taken = [], noteMax, 
           if (nameError) throw new Error(nameError);
           if (!env.trim()) throw new Error("Name its variable.");
           if (envError) throw new Error(`Variable: ${envError}`);
-          let chosen = account;
-          if (chosen === NEW) {
-            if (!form) throw new Error(`${source.label}'s accounts can't be added here.`);
-            const given = Object.fromEntries(Object.entries(fields).filter(([key, value]) => form.fields.some((field) => field.key === key) && value !== ""));
-            const made = await api.addSourceAccount(house, source.id, given);
-            chosen = made.account;
-            setAccount(made.account);
-            // The key is not kept here once it is sent: a retry of the secret alone never sends it again.
-            setFields(initialFields(form.fields));
+          const secret = { hosts: hostList, env: env.trim(), header: header.trim() || null, note: note.trim() || null };
+          let written: { paused?: string; account?: { warning?: string } };
+          try {
+            if (account === NEW) {
+              if (!form) throw new Error(`${source.label}'s accounts can't be added here.`);
+              const given = Object.fromEntries(Object.entries(fields).filter(([key, value]) => form.fields.some((field) => field.key === key) && value !== ""));
+              // One request: Household checks the secret before it adds or changes the account. If the account went in but
+              // the secret did not, its words say so; the list is read again, so the secret alone can be added from it.
+              try {
+                written = await api.addSecret(house, name.trim(), { ...secret, from: { source: source.id, revision: pinned, fields: given } });
+              } catch (error) {
+                // The account went in but the secret did not: it is chosen now and the form (its key) cleared, so the next
+                // try adds only the secret, from it, with no new token minted.
+                const made = committedAccount(error);
+                if (made) {
+                  await reloadSources?.();
+                  // The account this very form just added, pinned at its version as the daemon read it then: a change made
+                  // since refuses the retry, until the owner chooses again.
+                  setAccount(made.account);
+                  setPicked(made.version ?? "");
+                  setFields(initialFields(form.fields));
+                }
+                throw error;
+              }
+              // The key is not kept here once it is sent.
+              setFields(initialFields(form.fields));
+            } else {
+              // The account as the list shows it now (its version): one changed, or removed and added again, since is refused.
+              written = await api.addSecret(house, name.trim(), { ...secret, from: { source: source.id, revision: pinned, account, version: picked ?? source.accounts.find((each) => each.id === account)?.version ?? "" } });
+            }
+          } catch (error) {
+            // Saved, but not applied: a done write, as any other's (the form cleared, the lists read again, the warning said).
+            if (!(error instanceof NotApplied)) throw error;
+            if (form) setFields(initialFields(form.fields));
+            await saved(name.trim(), error.message);
+            onClose();
+            return "stay";
           }
-          const written = await api.addSecret(house, name.trim(), { from: { source: source.id, account: chosen }, hosts: hostList, env: env.trim(), header: header.trim() || null, note: note.trim() || null });
-          await saved(name.trim(), written.paused);
+          // Its workspace paused, and its account committed with its record not written: both said.
+          await saved(name.trim(), [written.paused, written.account?.warning].filter(Boolean).join(". ") || undefined);
           onClose();
           return "stay";
         },
@@ -97,7 +147,7 @@ export function SourceSecretDialog({ house, source, allow, taken = [], noteMax, 
             <ChoiceList
               label="Account"
               value={account}
-              onChange={setAccount}
+              onChange={choose}
               options={[
                 ...source.accounts.map((each) => ({ value: each.id, label: each.account, description: each.trouble ?? (each.secrets.length ? `Used by ${each.secrets.join(", ")}` : undefined) })),
                 ...(form ? [{ value: NEW, label: form.label, description: "Its key stays on this computer and is never shown again." }] : []),

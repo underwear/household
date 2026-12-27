@@ -43,6 +43,12 @@ export interface OnboardDeps {
   /** What this machine still lacks to run pets (said up front, not a stop). */
   missing(): Promise<string[]>;
   daemonUp(): Promise<boolean>;
+  /**
+   * Refuses a new workspace's name, in plain words, while a workspace of that name deleted keeping its credential
+   * source accounts has them (orphans), or when that can't be told (G2): asked as the name is typed, and again under the
+   * config's lock as it is written. None: never (tests of other things).
+   */
+  refuseName?(name: string): void;
   /** A Household that answers: the running one, else one started in the background and waited for (bounded); throws, in plain words, when it does not come. */
   ensureDaemon(): Promise<void>;
   notifyDaemon(): Promise<void>;
@@ -258,6 +264,7 @@ async function houseOf(deps: OnboardDeps, outcome: Outcome, provider: Provider):
   const house = await until(t, () => askOr(t, "Name", freeName(houses.map((each) => each.name), "home")), async (name) => {
     assertName("house", name);
     if (findHouse(await config.load(), name)) throw new Error(`'${name}' is taken: pick it from the list instead, or another name`);
+    deps.refuseName?.(name);
     return name;
   });
   const host = deps.capacity;
@@ -275,7 +282,7 @@ async function houseOf(deps: OnboardDeps, outcome: Outcome, provider: Provider):
     return value;
   });
   await ensureRunnable(deps, provider);
-  await config.createHouse(house);
+  await config.createHouse(house, deps.refuseName ? { beforeWrite: () => deps.refuseName!(house) } : {});
   await config.setWorkspaceResources(house, { cpus, memoryMiB });
   outcome.added.push(`workspace ${house}`);
   return { house, created: true };
