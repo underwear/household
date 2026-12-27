@@ -28,10 +28,11 @@ import { A, B, QUEUED_THROUGH_ENDPOINT, S, bundledBut, configSnapshot, gateFixtu
  *
  * Time: core frames a scheduled turn late by the wall clock (more than two minutes after it was due), so the tasks sit
  * an hour or more in the past (`T0`, an hour's start: the ghost's hourly task falls due an hour after it, never inside a
- * row, whatever the time of day). The plugin's own clock (`clock.now`) starts at T0 + 5 s, and its scheduler ticks only
- * when a row says so (`tick`): Scheduled tasks as Household ships it (its manifest, its module, its skill), activated
- * with a clock and no timer of its own (`activateWith`, src/plugins/cron/daemon.ts), and wrapped so a row can see what
- * Household gave it (`CronHooks`), as the step-3 gate spies on its pilots.
+ * row, whatever the time of day). The plugin's own clock (`clock.now`) starts at T0 + 5 s, and its scheduler runs only
+ * when a row says so (`tick`: the callback its afterDrain registered, run through its own `ctx.timers`): Scheduled tasks
+ * as Household ships it (its manifest, its module, its skill), activated with that clock and that callback kept instead
+ * of a timer of each second (`activateWith`, src/plugins/cron/daemon.ts), and wrapped so a row can see what Household
+ * gave it (`CronHooks`), as the step-3 gate spies on its pilots.
  *
  * The tasks (v0.23.1's), relative to T0:
  * - A's one-off "Pay the rent", due at T0 + 30 s, and A's "Look at the meters", every minute (T0 + 60 s first): bot-made;
