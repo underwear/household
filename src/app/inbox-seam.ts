@@ -251,13 +251,24 @@ export class InboxSeam {
     try { this.sourceFor(provider, inbox); return true; } catch { return false; }
   }
 
+  /**
+   * Whether core's fingerprint of inbox `inbox`'s source counts now (re-check M6): its kind described (core's own for the
+   * kinds household.yaml has always held, whoever reads them), and, while a provider reads it, its settings ones that
+   * provider takes (an upgrade that changed its schema: what is kept is left as it is, never taken for a new source).
+   */
+  fingerprinted(inbox: Pick<HouseInbox, "source">): boolean {
+    if (!this.description(inbox.source.kind)) return false;
+    return !this.provider(inbox.source.kind) || this.available(inbox);
+  }
+
   /** An inbox as its consumer reads it: the envelope, core's fingerprint, and whether it can be read; no field of its source. */
   envelope(inbox: HouseInbox): InboxEnvelope {
     return {
       name: inbox.name, title: inbox.title, enabled: inbox.enabled, intervalSeconds: inbox.intervalSeconds, channel: inbox.channel,
       pets: [...inbox.pets], quiet: [...inbox.quiet], delivery: inbox.delivery, initial: inbox.initial,
-      // A kind no one describes now has no fingerprint (null): what is kept of it is left as it is (P5.6, open item 2).
-      kind: inbox.source.kind, fingerprint: this.description(inbox.source.kind) ? this.fingerprint(inbox.source) : null, available: this.available(inbox),
+      // A kind no one describes now, or settings its provider does not take now, has no fingerprint (null): what is kept
+      // of it is left as it is, and counted as kept (P5.6, open item 2; re-check M6).
+      kind: inbox.source.kind, fingerprint: this.fingerprinted(inbox) ? this.fingerprint(inbox.source) : null, available: this.available(inbox),
     };
   }
 

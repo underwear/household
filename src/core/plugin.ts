@@ -319,7 +319,8 @@ export interface InboxEnvelope {
   kind: string;
   /**
    * Core's fingerprint of its source: what its kept state is keyed by (a change resets it). Null while no one describes
-   * its kind (its provider off and Household keeping no description of it): what is kept of it is then left as it is.
+   * its kind, or while its provider does not take its settings now: what is kept of it is then left as it is, and counted
+   * as kept.
    */
   fingerprint: string | null;
   available: boolean;

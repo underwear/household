@@ -1417,8 +1417,9 @@ older Household keep a name's accounts; export and a DB-only migration restore a
     the address the screen checked (`OwnerDestinations.screen`), no redirect, no proxy; the seam screens before calling
     a provider, so an unavailable or moved destination stops the poll with the owner's words (bots get no address in a
     problem notice: `InboxDestinationError.botWords`). A plugin's `ctx.net.fetchOwned` (grant `owner-outbound`) reaches
-    only its own kinds' enabled inboxes' destinations; within a provider's poll, only that inbox's record (the seam
-    hands the poll its inbox's targets, carried in `CallRecord.ownedInbox`), and a "Test connection" draft's only within
+    only its own kinds' enabled inboxes' destinations; within a provider's poll, only that inbox's record, judged at each
+    request by the inbox as it stands (the seam hands the poll a binding, `CallRecord.ownedInbox`: none once the inbox is
+    paused, removed, its source changed or its workspace stopped, and none once the call settled), and a "Test connection" draft's only within
     that call and by the draft's classification alone (`CallRecord.ownedDraft`). The owner's words of a refusal live in
     memory (the plugin's state keeps the bots'); after a restart the view says what the destination's record says now, or
     that the next check says why. Mail's helper is screened before it runs but still connects by name until `ctx.process`
@@ -1450,7 +1451,8 @@ older Household keep a name's accounts; export and a DB-only migration restore a
     (`Delivery.holdOrigin("inbox")`). A reload that turns the plugin on releases the `inbox` origin only after that same
     reload's early pass has applied the new eligibility and withdrawals (the daemon's `inboxRelease`: a release during
     `plugins.reconcile` is deferred to then; a reload that can't apply keeps holding), so an event the same edit
-    unsubscribed, paused, quieted or removed is rejected, never typed.
+    unsubscribed, paused, quieted or removed is rejected, never typed. Checks wait with it: core admits none (the timer's,
+    Check now) until that early pass (`HouseInboxes.gateChecks`), so nothing is posted or advanced by the config before.
   - **The consumer is the bundled plugin `src/plugins/inbox/`** (P5.6, p5-design.md §4.3): its loop (`scheduler.ts`:
     which inbox is due, each check's poll, the events' ids, the queue to post and deliver, notices, backoff, byte for
     byte what `HouseInboxes` kept), each inbox's state (`state.ts`, read through `ctx.kv`'s legacy prefix
@@ -1474,7 +1476,9 @@ older Household keep a name's accounts; export and a DB-only migration restore a
     or failed: nothing checked (each inbox says so: `status.off`), its locks let go, its origin held, nothing retired;
     from the first step of a disable, a poll that resolves is refused before anything is journaled, and the journal
     rows of a check follow its state's save. An inbox whose source no provider reads now (its plugin off, or settings
-    its provider no longer takes) says so in `status.unavailable`, its kind and counts kept. A messenger bot's lock is
+    its provider no longer takes) says so in `status.unavailable`, its kind and counts kept; with settings its provider
+    does not take, core's fingerprint does not count (`InboxSeam.fingerprinted`; the envelope's is null), so what is
+    kept is read as it is for counts and for the edit guard (`assertChange`: any source change refused while events wait). A messenger bot's lock is
     leased per provider activation: a new activation waits for a fresh grant; an unavailable source takes none.
     A plugin's `fetchOwned` rejects with `OwnedRequestError` (`refused`, and the owner's `words`): core words it for
     bots. A deleted bot's audience rows go at its deletion, core's (`infra/inbox-journal-rows.ts`, the one module

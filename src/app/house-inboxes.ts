@@ -374,9 +374,10 @@ export class HouseInboxes {
   private state(house: string, inbox: HouseInbox): InboxState {
     const raw = this.store.get(stateKey(house, inbox.name));
     const saved = raw ? JSON.parse(raw) as InboxState : undefined;
-    // A kind no provider describes now (its plugin off): its fingerprint can't be computed, so what is kept stays as it
-    // is, never taken for a source change; nothing reads or writes it until its provider is back.
-    if (!this.seam.description(inbox.source.kind)) return saved ?? empty("");
+    // A kind no provider describes now (its plugin off), or settings its provider does not take now (an upgrade that
+    // changed its schema): no fingerprint of it counts, so what is kept stays as it is, never taken for a source change
+    // (its counts shown, its pending events guarded); nothing reads or writes it until its provider takes it again (re-check M6).
+    if (!this.seam.fingerprinted(inbox)) return saved ?? empty("");
     const fingerprint = this.seam.fingerprint(inbox.source);
     return saved?.fingerprint === fingerprint ? saved : empty(fingerprint);
   }
@@ -461,8 +462,9 @@ export class HouseInboxes {
   }
   assertChange(house: string, input: HouseInbox) {
     const old = this.config(house, input.name, true);
-    // A kind no one describes now (its provider off) has no fingerprint to compare: any change of its source counts.
-    const described = this.seam.description(old.source.kind) && this.seam.description(input.source.kind);
+    // A kind no one describes now (its provider off), or settings its provider does not take now, has no fingerprint to
+    // compare: any change of its source counts (re-check M6).
+    const described = this.seam.fingerprinted(old) && this.seam.fingerprinted(input);
     const sourceChanged = described ? this.seam.fingerprint(input.source) !== this.seam.fingerprint(old.source) : JSON.stringify(input.source) !== JSON.stringify(old.source);
     if ((this.state(house, old).pending.length || this.state(house, old).notifications?.length) && (input.channel !== old.channel || sourceChanged))
       throw new HouseholdError("Deliver pending events before changing the source or channel, or remove this inbox to discard its pending events.");

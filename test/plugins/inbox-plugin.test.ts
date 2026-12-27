@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import type { House } from "../../src/core/household";
-import { houseInboxSchema, type InboxItem } from "../../src/core/house-inboxes";
+import { houseInboxSchema, type HouseInbox, type InboxItem } from "../../src/core/house-inboxes";
+import { HouseholdError } from "../../src/core/errors";
+import type { SourceProvider } from "../../src/app/inbox-seam";
 import type { Poller } from "../../src/infra/inbox-pollers";
 import { inboxHostKit } from "./inbox-host-kit";
 
@@ -423,6 +425,44 @@ describe("an unreadable source as the owner sees it (P5.6 review M6)", () => {
     const status = await kit.api("GET", "/api/plugins/inbox/houses/work/status");
     expect((status.body as { inboxes: { name: string; pendingCount: number; available: boolean }[] }).inboxes.find((each) => each.name === "notes")).toMatchObject({ pendingCount: 2, available: false });
     await expect(kit.inboxes.run("work", "notes")).rejects.toThrow("source (notes) is unavailable");
+  });
+
+  test("its provider upgraded to settings the kept source does not fit: its pending event still counted, kept, and a source replaced while it waits is refused (P5.6 re-check M6)", async () => {
+    const { inboxesFor } = await import("./inbox-kit");
+    const { SqliteStore } = await import("../../src/infra/sqlite-store");
+    const { z } = await import("zod");
+    const v1 = { kind: "notes", label: "Notes", schema: z.strictObject({ server: z.string(), format: z.string(), token: z.string() }), credentials: ["token"], identity: { omit: ["token"] } };
+    // The new version wants a number where the kept settings have text, and leaves that field out of the fingerprint.
+    const v2 = { ...v1, schema: z.strictObject({ server: z.string(), format: z.number(), token: z.string() }), identity: { omit: ["token", "format"] } };
+    const providers = new Map<string, SourceProvider>([["notes", { owner: "notesrc", described: v1, poll: async () => ({ items: [{ id: "n1", title: "Waiting news", text: "x" }] }) }]]);
+    const store = new SqliteStore(":memory:");
+    let failing = true;
+    const service = inboxesFor(store, { post: async () => { if (failing) throw new HouseholdError("the channel is down"); }, pet: () => {} }, async () => ({ items: [] }), Date.now, undefined, new Uint8Array(), undefined, undefined, { plugins: () => providers });
+    const notes = { name: "notes", title: "Notes", enabled: true, intervalSeconds: 60, channel: "1", pets: ["alice"], quiet: [], delivery: "announce", initial: "latest", source: { kind: "notes", server: "notes.example.com", format: "atom", token: "t-1" } } as unknown as HouseInbox;
+    service.setHouses([house({ inboxes: [notes] })]);
+    // Its post failed: one event waits.
+    await service.run("work", "notes");
+    const view = () => service.list("work").find((each) => each.inbox.name === "notes")!;
+    expect(view().status.pendingCount).toBe(1);
+    const kept = store.get("house.inboxes.v1.work/notes");
+    // Only the provider changes: the yaml, and what is kept, stay.
+    providers.set("notes", { ...providers.get("notes")!, described: v2 });
+    expect(view().status.unavailable).toContain("not ones Notes takes now");
+    expect(view().status.pendingCount).toBe(1);
+    // The consumer reads it with no fingerprint: what is kept is left as it is, counted as kept.
+    expect(service.consumer.list("work").find((each) => each.name === "notes")!.fingerprint).toBeNull();
+    // Replacing its source while its event waits is refused: another kind's, or its own fixed in the very field the new
+    // version leaves out of the fingerprint (saved, its kept state, of the old fingerprint, would read as a new one).
+    const mail = { ...(notes as object), source: { kind: "imap", host: "imap.example.com", port: 993, username: "me@example.com", password: "p-1", tls: true } } as unknown as HouseInbox;
+    const fixed = { ...(notes as object), source: { kind: "notes", server: "notes.example.com", format: 1, token: "t-1" } } as unknown as HouseInbox;
+    for (const replacement of [mail, fixed]) expect(() => service.assertChange("work", replacement)).toThrow("Deliver pending events");
+    // Its channel kept, its settings as they were: no refusal.
+    expect(() => service.assertChange("work", notes)).not.toThrow();
+    service.tick();
+    await Bun.sleep(10);
+    expect(store.get("house.inboxes.v1.work/notes")).toBe(kept);
+    failing = false;
+    await service.stop();
   });
 });
 
