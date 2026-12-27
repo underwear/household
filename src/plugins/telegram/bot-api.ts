@@ -14,12 +14,80 @@ export interface TelegramError extends Error {
   readonly description: string;
   /** Seconds Telegram asks to wait (429). */
   readonly retryAfter?: number;
+  /**
+   * A call that got no answer (code 0): why, as `ctx.net` said it, rebuilt from known parts (Telegram's host, a fixed
+   * phrase, a transport code or a bounded number); none when it is not `ctx.net`'s or the caller cancelled. `description`
+   * stays the short class ("unreachable", "no answer in time").
+   */
+  readonly reason?: string;
+  /** A call that got no answer (code 0): how long it ran before it failed, in ms. */
+  readonly elapsedMs?: number;
 }
 
-/** A TelegramError: `lib.userError`'s, with what was refused. */
-export function telegramError(lib: PluginLib, method: string, code: number, description: string, retryAfter?: number): TelegramError {
+/** How a call that got no answer failed: `ctx.net`'s words for it, if any, and how long it ran. */
+export interface NoAnswer {
+  reason?: string;
+  elapsedMs: number;
+}
+
+/**
+ * A TelegramError: `lib.userError`'s, with what was refused. One that got no answer says why and after how long:
+ * "Telegram getUpdates failed: unreachable (could not reach api.telegram.org (ECONNRESET), after 3.2 s)".
+ */
+export function telegramError(lib: PluginLib, method: string, code: number, description: string, retryAfter?: number, noAnswer?: NoAnswer): TelegramError {
   const clean = lib.sanitizeDescription(description);
-  return Object.assign(lib.userError(`Telegram ${method} failed${code ? ` (${code})` : ""}: ${clean}`), { telegram: true as const, method, code, description: clean, ...(retryAfter === undefined ? {} : { retryAfter }) });
+  const reason = noAnswer?.reason ? lib.sanitizeDescription(noAnswer.reason, 200) : undefined;
+  const detail = noAnswer ? ` (${[reason, `after ${(Math.max(0, noAnswer.elapsedMs) / 1000).toFixed(1)} s`].filter(Boolean).join(", ")})` : "";
+  return Object.assign(lib.userError(`Telegram ${method} failed${code ? ` (${code})` : ""}: ${clean}${detail}`), {
+    telegram: true as const, method, code, description: clean,
+    ...(retryAfter === undefined ? {} : { retryAfter }),
+    ...(reason === undefined ? {} : { reason }),
+    ...(noAnswer ? { elapsedMs: Math.max(0, noAnswer.elapsedMs) } : {}),
+  });
+}
+
+/** The host every call goes to: the only one a reason ever names, whatever host a failure's words say. */
+const HOST = new URL(BOT_API).host;
+
+/** Error codes of the connection a reason may carry: the transport's and TLS's own, never one an upstream made up. */
+const TRANSPORT_CODES = new Set([
+  "ECONNRESET", "ECONNREFUSED", "ECONNABORTED", "ETIMEDOUT", "EHOSTUNREACH", "EHOSTDOWN", "ENETUNREACH", "ENETDOWN", "ENETRESET", "EPIPE", "EADDRNOTAVAIL",
+  "EAI_AGAIN", "EAI_FAIL", "ENOTFOUND", "EPROTO",
+  "CERT_HAS_EXPIRED", "CERT_NOT_YET_VALID", "CERT_REVOKED", "CERT_UNTRUSTED", "CERT_REJECTED", "CERT_SIGNATURE_FAILURE", "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_GET_ISSUER_CERT", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "HOSTNAME_MISMATCH", "ERR_TLS_CERT_ALTNAME_INVALID", "ERR_TLS_HANDSHAKE_TIMEOUT", "ERR_SSL_WRONG_VERSION_NUMBER",
+]);
+
+/** A number a reason may say: digits alone, within `max`. */
+const bounded = (text: string, max: number): number | undefined => {
+  const value = Number(text);
+  return Number.isFinite(value) && value > 0 && value <= max ? value : undefined;
+};
+
+/**
+ * Why `ctx.net` gave no answer, rebuilt from known parts only: a failure it made (a `lib.userError` in one of its
+ * fixed forms, "plugin <label> could not reach <host>…") is told as that form, naming Telegram's host, with a
+ * transport code from `TRANSPORT_CODES` or a bounded number at most. Nothing of the failure's own text is copied, so no
+ * form of the token can come through it. Anything else says nothing: the class and the time alone.
+ */
+function netReason(lib: PluginLib, error: unknown): string | undefined {
+  if (!(error instanceof Error) || Object.getPrototypeOf(error) !== Object.getPrototypeOf(lib.userError(""))) return undefined;
+  const form = /^plugin .{1,100}? (could not reach|may not reach|could not read) \S{1,300}?( \(([A-Z0-9_]{1,40})\))?(?:: (.{1,200}))?$/.exec(error.message);
+  if (!form) return undefined;
+  const [, verb, withCode, code, tail] = form;
+  if (withCode !== undefined) return verb === "could not reach" && tail === undefined && TRANSPORT_CODES.has(code!) ? `could not reach ${HOST} (${code})` : undefined;
+  if (verb === "could not reach") {
+    if (tail === "its name does not resolve") return `could not reach ${HOST}: its name does not resolve`;
+    const seconds = /^the request took longer than (\d{1,3}(?:\.\d{1,3})?) s$/.exec(tail ?? "")?.[1];
+    const within = seconds === undefined ? undefined : bounded(seconds, 300);
+    return within === undefined ? undefined : `could not reach ${HOST}: the request took longer than ${within} s`;
+  }
+  if (verb === "may not reach" && tail === "it resolves to an address that is not public") return `may not reach ${HOST}: ${tail}`;
+  if (verb === "could not read") {
+    const bytes = /^its answer is larger than (\d{1,10}) bytes$/.exec(tail ?? "")?.[1];
+    const within = bytes === undefined ? undefined : bounded(bytes, 256 * 1024 * 1024);
+    return within === undefined ? undefined : `could not read ${HOST}: its answer is larger than ${within} bytes`;
+  }
+  return undefined;
 }
 
 /** Whether `error` is a TelegramError (by what it carries: errors cross Household's wrapping as they are). */
@@ -61,7 +129,7 @@ export class BotApi {
   }
 
   async call<T>(method: string, params: object, { timeoutMs = 30_000, signal }: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<T> {
-    const { lib } = this.runtime;
+    const started = Date.now();
     let response: Response;
     try {
       response = await untilAborted(this.runtime.fetch(`${BOT_API}/bot${this.token}/${method}`, {
@@ -72,7 +140,8 @@ export class BotApi {
         ...(signal ? { signal } : {}),
       }), signal);
     } catch (error) {
-      throw telegramError(lib, method, 0, signal?.aborted || /longer than|timed? ?out|abort/i.test(String((error as Error)?.message ?? error)) ? "no answer in time" : "unreachable");
+      const aborted = signal?.aborted === true;
+      throw this.noAnswer(method, aborted || /longer than|timed? ?out|abort/i.test(String((error as Error)?.message ?? error)) ? "no answer in time" : "unreachable", error, started, aborted);
     }
     const answer = (await response.json().catch(() => ({ ok: false }))) as Answer<T> | null;
     if (answer?.ok === true) return answer.result as T;
@@ -90,20 +159,35 @@ export class BotApi {
     const code = Number.isSafeInteger(envelope.error_code) ? envelope.error_code as number : status;
     const parameters = envelope.parameters && typeof envelope.parameters === "object" ? envelope.parameters as Record<string, unknown> : {};
     const retryAfter = typeof parameters.retry_after === "number" && Number.isFinite(parameters.retry_after) && parameters.retry_after > 0 ? parameters.retry_after : undefined;
-    const description = typeof envelope.description === "string" ? this.runtime.lib.redact(envelope.description, [this.token, this.token.slice(this.token.indexOf(":") + 1)]) : "unreadable answer";
+    const description = typeof envelope.description === "string" ? this.redacted(envelope.description) : "unreadable answer";
     return telegramError(this.runtime.lib, method, code, description, retryAfter);
+  }
+
+  /**
+   * A call that got no answer, in its class (`words`), with how long it ran since `started` and why (`netReason`, this
+   * bot's token taken out all the same); cancelled by its caller (`aborted`), never why: the caller's reason is its own.
+   */
+  private noAnswer(method: string, words: string, error: unknown, started: number, aborted: boolean): TelegramError {
+    const reason = aborted ? undefined : netReason(this.runtime.lib, error);
+    return telegramError(this.runtime.lib, method, 0, words, undefined, { ...(reason === undefined ? {} : { reason: this.redacted(reason) }), elapsedMs: Date.now() - started });
+  }
+
+  /** `text` without this bot's token, in any form, or its secret part alone. */
+  private redacted(text: string): string {
+    return this.runtime.lib.redact(text, [this.token, this.token.slice(this.token.indexOf(":") + 1)]);
   }
 
   /** A file Telegram keeps for the bot (`getFile`'s `file_path`), read to its end; over `max` bytes, refused (413). */
   async file(path: string, max: number, signal: AbortSignal): Promise<Uint8Array> {
     const { lib } = this.runtime;
-    const failed = () => telegramError(lib, "file", 0, signal.aborted ? "no answer in time" : "unreachable");
+    const started = Date.now();
+    const failed = (error: unknown) => this.noAnswer("file", signal.aborted ? "no answer in time" : "unreachable", error, started, signal.aborted);
     let response: Response;
     try {
       // The host caps the body well above `max`, so a larger file is refused here, by its size, not by the host.
       response = await untilAborted(this.runtime.fetch(`${BOT_API}/file/bot${this.token}/${encodeURI(path)}`, { signal, timeoutMs: 120_000, maxBytes: max + 1024 * 1024 }), signal);
-    } catch {
-      throw failed();
+    } catch (error) {
+      throw failed(error);
     }
     const tooBig = () => telegramError(lib, "file", 413, `over ${max} bytes`);
     if (!response.ok) {
@@ -124,7 +208,7 @@ export class BotApi {
       }
     } catch (error) {
       if (isTelegramError(error)) throw error;
-      throw failed();
+      throw failed(error);
     }
     return Buffer.concat(chunks);
   }
