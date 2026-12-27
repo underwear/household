@@ -217,3 +217,9 @@ export function listenerCount(signal: AbortSignal): () => number {
 export function fakeSourceUse(source: string, marker: SubscriptionMarker, withoutToken: SourceUse["withoutToken"]): SourceUse {
   return { source, marker, kind: "sign-in", env: () => ({}), wire: [], withoutToken };
 }
+
+/**
+ * python3 for plugins' programs, as `runDaemon` resolves it where it starts (`DaemonDeps.plugins.python`), to spread into
+ * a test daemon's `plugins`: plugin Mail (on by default) reads mailboxes with one, and is not working fully without it.
+ */
+export const PYTHON: { python?: string } = (() => { const found = Bun.which("python3"); return found ? { python: found } : {}; })();

@@ -184,17 +184,21 @@ web (own package) ──► /api of the daemon; types from src/
   before the disable returns. The switches core keeps reading though a plugin brings them (`KEPT_SWITCHES`: `preview`)
   have fixed readers (`previewSwitch`), and `FeatureRegistry` lists them while their plugin is off, writable, with
   `off` naming it (`offOwner`).
-  Programs (`ctx.process`, grant `process`, p5-design.md §3.8; in `REGISTRY_GRANTS` until P5.9 opens it, and refused for
-  every local plugin, `--override` included, at the shared manifest check): a manifest's
+  Programs (`ctx.process`, grant `process`, p5-design.md §3.8; in `REGISTRY_GRANTS`, given to `mail` alone, and refused
+  for every local plugin, `--override` included, at the shared manifest check, until step 8 at the earliest): a manifest's
   `household.processes` (at most 4, `python3` and a `.py` script, `concurrency` 1–4); the import scan allows a `.py`
   file only as a declared script (≤ 512 KiB) and refuses importing one. Scripts are read once at activation: a bundled
   plugin's from `BundledPlugin.scripts` (literal text-import thunks, so the binary carries them, never transpiled), a
   local one's from its digest-checked copy. `app/plugin-processes.ts` checks the program, clamps the bounds, checks
-  each destination resource is the caller's (`connector:<kind>/…` of a kind it provides; no inbox is any plugin's
-  yet), waits for a slot (per program, `HOST_PROCESS_CAP` 16 host-wide) within the run's deadline, then screens and
-  pins each destination (`OwnerDestinations.screenResource`) and hands `{host, port, address}` to the script on stdin.
+  each destination resource is the caller's (`connector:<kind>/…` of a kind it provides; or `inbox`, the inbox its call
+  reads: the host's `ProcessCall.inbox` from the call record's `ownedDraft`/`ownedInbox`, over once the call or its
+  `boundBy` settled, as `fetchOwned`'s binding; an `inbox:<h>/<n>` resource is refused for everyone), waits for a slot (per program, `HOST_PROCESS_CAP` 16 host-wide) within the run's deadline, then screens and
+  pins each destination (`OwnerDestinations.screenResource`, or the bound inbox's `OwnedTarget.screen`) and hands
+  `{host, port, address}` to the script on stdin; a screen's refusal is `ProcessDestinationRefused`, which the host turns
+  into an `OwnedRequestError` for a run naming `inbox` (core's consumer words it as it words `fetchOwned`'s).
   `infra/plugin-process.ts` runs `python3 -I -X utf8 <run>/script.py` in `<stateDir>/plugins/.run/<id>/<nonce>/` (0700,
-  links never followed) with `PATH`, `HOME`, `TMPDIR` only, kills with `SIGKILL` at the deadline, the signal, the
+  links never followed) with `PATH`, `HOME`, `TMPDIR` and the daemon's own `SSL_CERT_FILE`/`SSL_CERT_DIR` (`certificatesOf`,
+  read in `main`, absolute plain paths only; no run option sets them) only, kills with `SIGKILL` at the deadline, the signal, the
   output cap and the generation's finish, and always awaits the child; stderr is read to its end and counted, never kept.
   The runs' root is made absolute once (a relative state dir). A run that never spawned (its deadline or signal during
   the slot wait or a destination's lookup, both bounded by them) is a refusal and counts nothing as dispatched: the
@@ -886,6 +890,13 @@ channel over a fake platform; `test/channel-adapters/messenger-contract.test.ts`
 plugin's host), Slack (likewise), the HTTP endpoint and a fixture plugin (`test/plugins/fixture-messenger.ts`), each known gap
 marked with the slice that closes it.
 Today: Telegram (several kinds, a bundled plugin's), Slack (a bundled plugin's), the built-in web chat, and the HTTP endpoint (a bundled plugin's).
+Mailboxes (`imap`, `pop3`) are plugin Mail's since P5.9a (`src/plugins/mail/`, reserved for it by
+`LEGACY_GRANTS.mail.inboxSources`, its `process` grant the registry's): its program `inbox` (`inbox-mail.py`, moved from
+`src/infra/`) reads one batch per poll through `ctx.process`, naming `{ resource: "inbox" }`, and connects only to the
+address in `household.connect` (its `_create_socket` overrides), checking TLS by the server's name; its items, cursors
+and words are byte for byte core's reader's (`test/plugins/mail-inbox.test.ts`). The Mail connector (Email connections)
+stays a core-side kind until the connector contract has an owner-consented settings and destination model and a
+pinned multi-step execute.
 The Telegram inbox source is the Telegram plugin's since P5.7 (`src/plugins/telegram/inbox.ts`, kind `telegram-bot`,
 reserved for it by `LEGACY_GRANTS.telegram.inboxSources`): its reader, moved byte for byte (held to v0.25's by
 `test/plugins/telegram-inbox.test.ts` and `test/fixtures/inbox-pollers-p56/`), reads through `ctx.net.fetch`, and its
@@ -1530,8 +1541,9 @@ older Household keep a name's accounts; export and a DB-only migration restore a
     schedules through `ctx.timers`, nested ones too, carries that binding and ends with it: `CallRecord.boundBy`), and a "Test connection" draft's only within
     that call and by the draft's classification alone (`CallRecord.ownedDraft`). The owner's words of a refusal live in
     memory (the plugin's state keeps the bots'); after a restart the view says what the destination's record says now, or
-    that the next check says why. Mail's helper is screened before it runs but still connects by name until `ctx.process`
-    (P5.8) pins it.
+    that the next check says why. A mailbox's server is screened before its provider runs (a draft's too, whoever provides
+    the kind), and plugin Mail's program connects only to the address its run's screen pinned (`{ resource: "inbox" }`),
+    checking TLS by the server's name.
   - **Incarnations** (`inbox_incarnations`, optional owner `inbox-host`, `infra/inbox-host-store.ts`; an older Household
     leaves its tables alone and still opens the database): an inbox's polling state (cursor, failures, backoff, queue)
     belongs to one generation of its id, handed out once (AUTOINCREMENT) when the owner makes it (`HouseInboxes.created`,
@@ -1581,7 +1593,8 @@ older Household keep a name's accounts; export and a DB-only migration restore a
     and delivers (`{generation, delivery}`: the incarnation, and the mode the event was received under). Envelopes
     carry the bound `generation`, and a fingerprint of `null` for a kind no one describes. Core keeps describing every
     kind household.yaml has held (`KNOWN_INBOX_KINDS`: config, masking, redaction, fingerprint, destination whatever is
-    on), reads only `CORE_INBOX_KINDS` itself (imap and pop3 until P5.9; telegram-bot the Telegram plugin's since P5.7), and keeps any other
+    on), reads no kind itself since P5.9 (`CORE_INBOX_KINDS` is empty: telegram-bot the Telegram plugin's since P5.7, imap
+    and pop3 plugin Mail's since P5.9), and keeps any other
     kind as written (`configInboxSchema`), so an inbox whose plugin is off stays in the parsed config and `applied()`
     never retires it. "Check now" keeps core's path and answer and runs the plugin's `inboxes.checkNow` (409 off). Off
     or failed: nothing checked (each inbox says so: `status.off`), its locks let go, its origin held, nothing retired;

@@ -101,8 +101,8 @@ their settings.
   so a household that had inboxes keeps them with nothing to change: the same inboxes, their histories and the events
   still waiting, checked as before; the first check after the update goes on from where the last one stopped, bringing
   nothing again and skipping nothing. It also reads the feeds, health checks, JSON watchers, HTTP sources, Grafana
-  alerts and Datadog monitors; a Telegram bot's updates are the Telegram plugin's, and mailboxes are still read by
-  Household itself. The workspace
+  alerts and Datadog monitors; a Telegram bot's updates are the Telegram plugin's, and mailboxes the Mail plugin's. The
+  workspace
   switch **Inboxes** is still yours (off until you turn it on). The inboxes' settings and the "Test connection" stay
   Household's, and so do where an inbox may reach, what is masked of what a source says, who gets an event and how a bot
   is told it comes from outside.
@@ -118,6 +118,20 @@ their settings.
   queued for those bots, as before: that is your decision about them, not the plugin's. A bot deleted takes its place in
   each event's history with it at once, whether the plugin is on or off. If you go back to an older release, it reads
   the inboxes again by itself, the plugin's switch unknown to it.
+- **Mail** reads the mailboxes you set up as [inboxes](../inboxes/#sources) (IMAP and POP3). It is on by default, so
+  a household that had mailbox inboxes keeps them with nothing to change: the same inboxes and what they kept, checked
+  as before, nothing brought twice. It reads each mailbox with a small program of its own (see
+  [below](#a-plugin-that-runs-programs-on-this-computer)), which connects only to the addresses Household checked for
+  the inbox's server and checks the server's certificate by its name, trusting the certificates Household trusts. Your
+  [Email connections](../connectors/) are not part of it: they stay Household's own for now.
+  - **The plugin off:** mailbox inboxes are not checked, and each says "not checked: it needs plugin Mail, which is off";
+    their settings and events are kept, and **Test connection** says the same. The other inboxes go on.
+  - **On again:** each mailbox inbox goes on from where its last check stopped.
+  - Without `python3` where Household runs, the plugin works on, marked as not working fully, and says why; once
+    `python3` is installed, the next check finds it, without a restart. `house status`, `house doctor` and the
+    Plugins page say which `python3` Household uses.
+  - **Going back to an older release:** it reads mailboxes itself again, even if you had turned Mail off (it doesn't
+    know the plugin).
 - **HTTP previews** lets bots ask to [show you a web app](../previews/) from their VM by a link. It is on by default,
   and asks nothing new of you: the workspace switch **HTTP previews** is still yours (off until you turn it on), and
   every preview still waits for your press on Household's own card. The plugin holds only what bots see: the
@@ -257,14 +271,14 @@ own homes, or from Household's own folders.
 
 A plugin may bring a kind of [inbox](../inboxes/) source ("reads sources for inboxes (notes)"). The bundled plugin
 Inboxes is one: it reads the feeds, health checks, JSON watchers, HTTP sources, Grafana alerts and Datadog monitors,
-the Telegram plugin a Telegram bot's updates, and Household reads mailboxes itself. A kind another plugin brings is coming: in this
+the Telegram plugin a Telegram bot's updates, and the Mail plugin mailboxes. A kind another plugin brings is coming: in this
 version an inbox of such a kind can't be set up in the admin or with `house` yet. Household keeps the
 inbox itself: its name, its channel, its bots and how they get its events, the source's passwords and tokens (written
 once, never shown back) and who gets each event. The plugin's code reads the source and nothing else: Household hands
 it one inbox's own source settings at a time, never another inbox's, and masks what it returns before anyone reads it,
 so a source that repeats its address or its credentials doesn't pass them on. Its kinds are its own: it can't take a
-kind Household reads itself (mail), one kept for the plugin that read it first (RSS and the others Inboxes reads, a
-Telegram bot's updates for Telegram, even with that plugin off or removed) or one another plugin brings.
+kind kept for the plugin that read it first (RSS and the others Inboxes reads, a Telegram bot's updates for Telegram,
+IMAP and POP3 for Mail, even with that plugin off or removed) or one another plugin brings.
 
 When such a source reaches an address you type into the inbox ("connects from this computer to addresses you enter in
 its settings, as they were when you saved them"), the plugin's requests go only to the addresses of your inboxes of its
@@ -302,12 +316,16 @@ plugin for what its scripts do. What Household guards is around them:
 - Only the scripts the plugin lists, at most four, each at most 512 KiB; a plugin may hold no other Python file and
   import none. They are part of what `house plugin add` checks, so a new version shows them changed.
 - Each run starts in an empty folder of its own, removed afterwards, with none of Household's environment: no secrets,
-  no settings, no proxy or certificate variables.
+  no settings, no proxy variables. The one exception is which certificates to trust: a script trusts what Household
+  itself trusts, and a plugin can't change that.
+- A source of an inbox reaches its server only while it reads that inbox, as the inbox was saved: never another
+  inbox's, never by naming one.
 - Household confines no script's network. What it does: a run names the servers it needs among those you typed into
   that plugin's own settings (a mail server, say), and Household checks each as it checks inboxes (reached as it was
   when you saved it, never Household's own ports, this computer's other addresses or bots' VMs), then hands the script
   the one address to connect to. The plugin is trusted to connect only there and to check the server's certificate by
-  its name. A run naming another plugin's account or an inbox is refused before anything starts.
+  its name. A run naming another plugin's account, or an inbox other than the one it reads, is refused before anything
+  starts.
 - Runs are bounded: a minute unless the plugin says (three at most), a few at once for each program and 16 on this
   computer. A plugin that stops working has its scripts stopped at once. Turning it off, or Household stopping, lets
   what it is doing finish for a short while (up to half a minute for a change you approved), then stops its scripts.
@@ -316,9 +334,9 @@ plugin for what its scripts do. What Household guards is around them:
   plugin's entry in the admin and in `house plugin ls`.
 - Without `python3` on this computer the plugin works on, marked as not working fully, and says why.
 
-For now only Household's built-in plugins may run programs. A local plugin that asks for it is refused, one added with
-`--override` in place of a built-in one too: "Household doesn't open this to other plugins yet". Replacing a built-in
-plugin never grants anything by itself.
+For now only Household's built-in plugins may run programs (Mail does). A local plugin that asks for it is refused,
+one added with `--override` in place of a built-in one too: "Household doesn't open this to other plugins yet".
+Replacing a built-in plugin never grants anything by itself.
 
 ### A plugin that connects accounts
 

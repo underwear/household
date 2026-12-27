@@ -35,7 +35,7 @@ import { resolvePaths, type Paths } from "../infra/paths";
 import { api, credentialDatesFor, filesChoice, MORE_USAGE, pausedLines, removalLines, removeChannelLine, runMore } from "./commands";
 import { CHAT_USAGE, runChat } from "./chat";
 import type { WriteView } from "../app/web-views";
-import { approvalLines, pluginLines, channelLines, channelProblemLines, dataLines, degradedLines, keptLines, placementLines, queuedLine, signedOutLines, subjectLine, storageLines } from "./status";
+import { approvalLines, pluginLines, channelLines, channelProblemLines, dataLines, degradedLines, keptLines, placementLines, pythonLines, queuedLine, signedOutLines, subjectLine, storageLines } from "./status";
 import { keyRemove, keySignin, signInThroughDaemon, type KeyCommandDeps } from "./signin";
 import type { SetupCatalog } from "../core/onboarding";
 import { onboard, onboardingStart, runnableNow, setupThroughDaemon, type OnboardDeps } from "./onboard";
@@ -292,6 +292,7 @@ async function checkUp(paths: Paths, config: ConfigStore): Promise<void> {
   const findings = await doctor({
     paths, config, run: runCommand,
     images: imageSources(), systemTmp: tmpdir(), services: { home: homedir(), platform: process.platform },
+    which: (command) => Bun.which(command) ?? undefined,
   });
   for (const { ok, text, warning } of findings) say(`${warning ? "!" : ok ? "✓" : "✗"} ${text}`);
   process.exitCode = findings.every((finding) => finding.ok) ? 0 : 1;
@@ -431,6 +432,7 @@ async function status(paths: Paths): Promise<void> {
   for (const line of approvalLines(report)) say(line);
   for (const line of degradedLines(report)) say(line);
   for (const line of pluginLines(report)) say(line);
+  for (const line of pythonLines(report)) say(line);
   for (const line of signedOutLines(report)) say(line);
   if (report.petStatusUnavailable) say("bot statuses: unavailable; could not read runtime status");
   if (report.petStatusAgeMs !== undefined) say(`bot statuses: cached (${Math.floor(report.petStatusAgeMs / 1000)}s old); could not refresh runtime status`);

@@ -61,12 +61,13 @@ import { declaredKeyEnv, describedHarnessProblem, literalsProblem, type Declared
 import type { DescribedHarness, DescribedInboxSource, HarnessDriver, InboxCheck, InboxDeliveryOptions, InboxSourceContribution, PluginAgents, PluginFetchInit, PluginInboxes, PluginUtilityVm, SourceOut, SourceRef, UtilityPhase } from "../core/plugin";
 import { secretHost } from "../core/secrets";
 import { UTILITY_LIFETIME_MS, type UtilityVm, type UtilityVms } from "./utility-vms";
-import { describedInboxProblem } from "../core/inbox-kinds";
+import { describedInboxProblem, knownInboxKind } from "../core/inbox-kinds";
+import { pollResultSchema } from "../core/house-inboxes";
 import type { InboxSecretPaths } from "../core/redact";
 import type { InboxConsumerSide, SourceProvider as InboxSourceProvider } from "./inbox-seam";
 import { ownedFetch, OwnedRefused, OwnedRequestError, type OwnedTarget } from "./owned-fetch";
 import type { InstalledHarness } from "./agents";
-import { NO_PYTHON, type PluginProcesses } from "./plugin-processes";
+import { BOUND_INBOX, NO_PYTHON, ProcessDestinationRefused, type BoundInbox, type PluginProcesses } from "./plugin-processes";
 import { composeHarness, type DriverBounds } from "./plugin-harnesses";
 import { harnessImageOf } from "./harness-images";
 import { legacyBlock } from "./plugin-inherited";
@@ -119,6 +120,24 @@ export const stagingDir = (stateDir: string) => join(pluginsDir(stateDir), ".sta
  * dispatched (§2.2 step 8, the outcome rules' ledger). `drains`: it holds the drain open (a request to the plugin's own
  * server does not: the server's close answers it, P3 §3.4).
  */
+/** Aborted once `record`'s call has settled (at once when it has already). */
+function endedSignal(record: CallRecord): AbortSignal {
+  const ended = (record.ended ??= new AbortController());
+  if (record.settled) ended.abort();
+  return ended.signal;
+}
+
+/**
+ * How long what an inbox source's call starts may go on (P5.9a): a `ctx.process` run or a `ctx.net.fetchOwned` request
+ * of its poll or test, or of a timer it scheduled (`boundBy`), until that originating call settles or core gives it up
+ * (its own signal). None outside such a call.
+ */
+function inboxCallLifetime(own: CallRecord | undefined): AbortSignal | undefined {
+  const origin = own ? (own.boundBy ?? own) : undefined;
+  if (!origin?.ownedInbox) return undefined;
+  return AbortSignal.any([endedSignal(origin), ...(origin.callSignal ? [origin.callSignal] : [])]);
+}
+
 export interface CallRecord {
   plugin: string;
   generation: number;
@@ -139,6 +158,10 @@ export interface CallRecord {
    * `fetchOwned` reaches from this call, never another inbox's record of the same origin; nothing once the call settled.
    */
   ownedInbox?: () => readonly OwnedTarget[];
+  /** An inbox source's poll or test: the signal core gave it (its check's, or the test's time), aborted when core gives it up. */
+  callSignal?: AbortSignal;
+  /** Aborted as the call settles (made on demand, `endedSignal`): what a run its call authorized is bound to. */
+  ended?: AbortController;
   /**
    * An inbox source's `lease` (P5.7): the one bot its `ctx.messenger.holdBot` may take from this call (the inbox's own,
    * `<platform>:<bot>` as core keys it), held as an inbox's reader, named in core's words (its workspace and name).
@@ -997,6 +1020,14 @@ export const pluginLib = (): PluginLib => {
   redact: (text: string, values: Iterable<string>) => redactValues(String(text), [...values].filter((value) => typeof value === "string")),
   schedule: Object.freeze({ next: (cron: string, timezone: string, after: number) => scheduleNext(cron, timezone, after), local: (localAt: string, timezone: string) => scheduleLocal(localAt, timezone) }),
   xml: Object.freeze({ parse: (text: string, options: { maxBytes: number }) => parseXml(text, options) }),
+  inboxSources: Object.freeze({
+    // A copy of core's own description (its schema shared, never its lists): no plugin changes what core describes.
+    known: (kind: string) => {
+      const described = knownInboxKind(String(kind));
+      return described && Object.freeze({ ...described, credentials: [...described.credentials], identity: structuredClone(described.identity), ...(described.destination ? { destination: { ...described.destination } } : {}) });
+    },
+    result: (value: unknown) => { const parsed = pollResultSchema.safeParse(value); return parsed.success ? parsed.data : undefined; },
+  }),
   carriesHouseholdTag: (text: string) => carriesAnyHouseholdTag(String(text)),
   tagFreeJson: (value: unknown) => tagFreeJson(value),
   RateLimited, StatusGone, DownloadRefused, NotDone, MayHaveHappened, DoneThen,
@@ -1517,7 +1548,7 @@ export class PluginHost {
     const record: CallRecord = { plugin: id, generation: gen.id, entered: this.now(), settled: false, drains: options.drains ?? true, ledger: { dispatched: 0 }, ...(options.drainMs !== undefined ? { drainMs: options.drainMs } : {}) };
     options.record?.(record);
     // Settled, its draft destination is no one's (a continuation it left running keeps the record, never the draft).
-    const settle = () => { record.settled = true; delete record.ownedDraft; gen.records.delete(record); gen.inFlight--; };
+    const settle = () => { record.settled = true; delete record.ownedDraft; record.ended?.abort(); gen.records.delete(record); gen.inFlight--; };
     gen.records.add(record);
     gen.inFlight++;
     let async = false;
@@ -3226,12 +3257,13 @@ export class PluginHost {
         owner: entry.id,
         described,
         // Its inbox's own destination rides in the call's record: its fetchOwned reaches that record's targets alone.
-        poll: (fields, cursor, initial, signal, title, scope, _get, owned) => this.call(entry.id, gen, `its inbox source ${source.kind}'s poll`, () => source.poll(fields, cursor, initial, signalOf(signal), title, scope), { record: (record) => { record.ownedInbox = owned ?? (() => []); } }),
+        poll: (fields, cursor, initial, signal, title, scope, _get, owned) => this.call(entry.id, gen, `its inbox source ${source.kind}'s poll`, () => source.poll(fields, cursor, initial, signalOf(signal), title, scope), { record: (record) => { record.ownedInbox = owned ?? (() => []); record.callSignal = signal; } }),
         // The draft rides in the call's record while the call runs, and goes when its signal aborts too: a test that
         // never settles (its owner's request answered, too long) reaches the draft no more.
         // A test reaches its draft's classification alone: never a saved inbox's record of the same origin (H2).
         ...(test ? { test: (fields, signal, title, _get, draft) => this.call(entry.id, gen, `its inbox source ${source.kind}'s test`, () => test(fields, signalOf(signal), title), { record: (record) => {
           record.ownedInbox = () => [];
+          record.callSignal = signal;
           if (!draft) return;
           record.ownedDraft = draft;
           const drop = () => { delete record.ownedDraft; };
@@ -3302,34 +3334,85 @@ export class PluginHost {
    * drain's end, a failure, Household's stop) and waited for as it lets go. What it starts counts in the call's ledger.
    */
   private processOf(entry: Entry, activation: Activation): PluginProcess {
+    const NOT_READING = "a program reaches an inbox's address only while it reads that inbox (its kind's poll or test)";
     const { gen } = activation;
     const processes = this.deps.processes!;
     const programs = entry.manifest!.processes ?? [];
     const connectors = new Set(entry.manifest!.provides.connectors ?? []);
     const run: PluginProcess["run"] = (id, options) => {
       if (!this.admits(entry, gen, "net")) return this.park(new HouseholdError(offWords(entry.label)));
+      // python3 installed since Household started: found by this run, and the plugin works fully again, no restart.
+      if (entry.state === "degraded" && entry.reason === NO_PYTHON && processes.resolvePython()) { entry.state = "active"; delete entry.reason; }
       const record = this.calls.getStore();
       if (record && activation.starting.has(record)) return Promise.reject(new HouseholdError("a program runs for a call, a timer or a route, never as the plugin is turned on (activate)"));
-      return processes.run({
+      // The call it runs for, when it is this generation's own: what binds the inbox it may reach (P5.9).
+      const own = record?.plugin === entry.id && record.generation === gen.id ? record : undefined;
+      const given: unknown = options && typeof options === "object" ? (options as { destinations?: unknown }).destinations : undefined;
+      const named: readonly unknown[] = Array.isArray(given) ? given : [];
+      const readsInbox = named.some((each) => each && typeof each === "object" && (each as { resource?: unknown }).resource === BOUND_INBOX);
+      // The call that authorized it: the inbox source's own poll or test, also for a timer it scheduled (`boundBy`).
+      const origin = own ? (own.boundBy ?? own) : undefined;
+      const bindingOf = (asked: boolean): { target: OwnedTarget } | { refused: string } => {
+        if (!own || !origin) return { refused: NOT_READING };
+        const draft = !origin.settled ? origin.ownedDraft : undefined;
+        if (!draft && !own.ownedInbox) return { refused: NOT_READING };
+        // Over once the authorizing call settled or core gave it up; as it is asked, also once its own call settled (a
+        // continuation it left running after its timer's callback returned).
+        if (origin.settled || origin.callSignal?.aborted || (asked && own.settled)) return { refused: "the inbox read this program was for is over" };
+        const targets = draft ?? own.ownedInbox!();
+        if (targets.length !== 1) return { refused: "the inbox it reads is not one to read now (paused, changed or removed)" };
+        return { target: targets[0]! };
+      };
+      // Bound to that call's lifetime: its settling or its own signal stops the run's waits, its screen and its spawn.
+      const lifetime = readsInbox ? inboxCallLifetime(own) : undefined;
+      const running = processes.run({
         plugin: entry.id, id, options,
         program: typeof id === "string" ? programs.find((each) => each.id === id) : undefined,
         script: typeof id === "string" ? activation.scripts.get(id) : undefined,
-        // Its own only (n7, T28): a connection of a connector kind it provides, in a workspace there is. An inbox's
-        // destination is reached by its kind's provider through `ctx.net.fetchOwned` (P5.5), never by a program: no inbox
-        // is any program's.
+        // The inbox its call reads, as `fetchOwned` reaches one (P5.6 review H2, re-check 2): a test's draft while its call
+        // runs; a poll's own inbox as it stands now (none once it is paused, changed or removed), and nothing once that
+        // call settled. A timer the call scheduled counts with it (`boundBy`: the originating call), a test's draft too.
+        // Checked as the run is asked, and again just before it starts (after its waits for a slot): the same call still
+        // live, its inbox still the one to read at the same host and port. Outside an inbox source's call, none.
+        inbox: (): BoundInbox => {
+          const first = bindingOf(true);
+          if ("refused" in first) return first;
+          const { host, port } = first.target;
+          return {
+            host, port,
+            screen: async () => {
+              const again = bindingOf(false);
+              if ("refused" in again) return { refused: again.refused, unbound: true as const };
+              if (again.target.host !== host || again.target.port !== port) return { refused: "the inbox it reads changed meanwhile", unbound: true as const };
+              return again.target.screen();
+            },
+          };
+        },
+        // Its own only (n7, T28): a connection of a connector kind it provides, in a workspace there is. An inbox is
+        // reached only as the one its call reads (`inbox` above), never by a resource.
         owns: (resource) => {
           // plugin-ids: a destination's resource kind (core's owner destinations), not the plugin `inbox`
           const words = `the destination ${resource.kind === "inbox" ? `inbox ${resource.house}/${resource.name}` : `${resource.connector} connection ${resource.house}/${resource.connection}`} is not one of plugin ${entry.label}'s`;
           if (resource.kind !== "connector" || !connectors.has(resource.connector)) return words;
           return this.deps.houses().some((house) => house.name === resource.house) ? undefined : words;
         },
-        signal: gen.controller.signal,
+        signal: lifetime ? AbortSignal.any([gen.controller.signal, lifetime]) : gen.controller.signal,
+        ...(lifetime ? { bound: true } : {}),
         started: (exited) => {
           const child = exited.then(() => undefined, () => undefined);
           activation.children.add(child);
           void child.then(() => activation.children.delete(child));
         },
         dispatched: () => { if (record?.plugin === entry.id && record.generation === gen.id) record.ledger.dispatched++; },
+      });
+      if (!readsInbox) return running;
+      // The inbox's address refused by its screen: in the owner's words, naming its host (its page shows them), as
+      // `fetchOwned` says it, so what a check tells bots of it is core's (`HouseInboxes`), never these words.
+      return running.catch((error: unknown) => {
+        if (!(error instanceof ProcessDestinationRefused)) throw error;
+        let words: string;
+        try { words = this.redact(error.message); } catch { words = "could not reach an address"; }
+        throw new OwnedRequestError(`plugin ${entry.label} ${words}`, !error.transient, words);
       });
     };
     return Object.freeze({ run });
@@ -3561,12 +3644,17 @@ export class PluginHost {
         // A test's draft alone during its call; an inbox's poll its own inbox's targets alone, as that inbox stands at this
         // request, and none once the call settled (P5.6 review H2, re-check); else (no inbox's call) every enabled inbox's
         // of its kinds. A call bound to an inbox never falls back to another's.
-        const draft = own && !own.settled ? own.ownedDraft : undefined;
+        // A test's draft is its call's, a timer that call scheduled reaching it while that call runs (`boundBy`).
+        const origin = own ? (own.boundBy ?? own) : undefined;
+        const draft = own && origin && !own.settled && !origin.settled ? origin.ownedDraft : undefined;
         const bound = own?.ownedInbox;
         // A timer's call carrying a poll's binding: over once that poll settled, as the poll's own continuations.
         const over = own !== undefined && (own.settled || own.boundBy?.settled === true);
         const targets = draft ?? (bound ? (over ? [] : bound()) : seam.ownedTargets(kinds));
-        const signal = init?.signal instanceof AbortSignal ? AbortSignal.any([init.signal, gen.controller.signal]) : gen.controller.signal;
+        // Bound to the inbox source's call it is for (its originating poll or test): once that settles or core gives it up,
+        // a request still screening or waiting is never sent (as a run of its program, `inboxCallLifetime`).
+        const lifetime = inboxCallLifetime(own);
+        const signal = AbortSignal.any([gen.controller.signal, ...(init?.signal instanceof AbortSignal ? [init.signal] : []), ...(lifetime ? [lifetime] : [])]);
         try {
           return await ownedFetch(this.outbound.dialer, targets, url, { ...init, signal }, {
             dispatched: () => { counts.dispatched++; if (record?.plugin === entry.id && record.generation === gen.id) record.ledger.dispatched++; },

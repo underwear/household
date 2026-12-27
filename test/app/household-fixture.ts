@@ -12,7 +12,7 @@ import { EventLog } from "../../src/infra/event-log";
 import { resolvePaths } from "../../src/infra/paths";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { approvalBlobsFile } from "../../src/infra/approval-blob-store";
-import { publicResolve, tempDir } from "../helpers";
+import { publicResolve, tempDir, PYTHON } from "../helpers";
 import { FakeChannel } from "./fake-channel";
 import { FakeRuntime } from "./fake-runtime";
 import { testServices } from "./test-services";
@@ -192,7 +192,8 @@ export async function householdFixture(options: { database?: string; blobs?: str
       // Plugins' data in the database as `runDaemon` gives it (memory's among them), unless the test gives its own.
       // A plugin turned off is turned on again at once here: its previous run's window (p4-design.md §2.6 c) is the
       // drain tests' to keep (they give their own `refreshWindow`).
-      const plugins = { records: store.plugins, storage: store.pluginStorage(() => "aside"), ...extra.plugins, timeouts: { refreshWindow: 0, ...extra.plugins?.timeouts } };
+      // python3 for plugins' programs as `runDaemon` resolves it (plugin Mail reads mailboxes with one).
+      const plugins = { records: store.plugins, storage: store.pluginStorage(() => "aside"), ...PYTHON, ...extra.plugins, timeouts: { refreshWindow: 0, ...extra.plugins?.timeouts } };
       const daemon = await startDaemon({ ...deps(store), network: gateway, ...extra, plugins }).catch((error: unknown) => { live = undefined; store.close(); throw error; });
       return { stop: async (signalledAt?: number) => { try { await daemon.stop(signalledAt); } finally { live = undefined; store.close(); } }, botScopes: () => daemon.botScopes(), context: (house: string, pet: string) => daemon.context(house, pet), redact: (text: string) => daemon.redact(text),
         /** An error nothing handled, attributed to plugin `id`'s code, as the process's guard hands it to the daemon (app/stray-errors.ts). */
