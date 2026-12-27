@@ -984,7 +984,9 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       inboxRelease.kindsGated = true;
       houseInboxes.gateKinds(kinds, "The plugin that reads this inbox's source just came on or went: this inbox is checked once the settings being applied are in force; try again shortly");
     }
-    queueMicrotask(() => houseInboxes.consumerChanged());
+    // At once (the plugin's state is set, nothing awaited since its kinds went): a check reading through a provider that
+    // went stops as an administrative stop, never counted as the source's failure (M2); the locks follow.
+    houseInboxes.providersChanged();
   };
   /** A release a reload deferred: let go now, if the plugin that owns the origin still runs; its checks admitted again. */
   const releaseDeferredInbox = () => {

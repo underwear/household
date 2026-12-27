@@ -52,6 +52,8 @@ interface Check {
   generation: number;
   /** Core's fingerprint of its source as it was admitted (its kind described then): the only one its saves may carry. */
   fingerprint: string;
+  /** Its source kind's provider as it was admitted (one activation of it): another one, or none, stops it (`providersChanged`). */
+  provider: SourceProvider | undefined;
   finish(): void;
 }
 
@@ -538,6 +540,20 @@ export class HouseInboxes {
     this.lease(this.houses);
   }
   /**
+   * A provider of inbox source kinds came or went (the host's word, as the plugin's state is set: disable step 2, or as it
+   * comes on; P5.7 review M2): each check under way whose kind's provider is no longer the one it was admitted with stops
+   * now, an administrative stop (its signal aborted: no failure counted, no backoff, no incident; its cursor and the
+   * events still waiting kept as saved), never a failure the plugin's going takes for the source's. Then the locks follow.
+   */
+  providersChanged(): void {
+    const inboxes = new Map(this.houses.flatMap((house) => (house.inboxes ?? []).map((inbox) => [stateKey(house.name, inbox.name), inbox] as const)));
+    for (const [key, check] of this.checks) {
+      const inbox = inboxes.get(key);
+      if (!inbox || this.seam.provider(inbox.source.kind) !== check.provider) check.controller.abort();
+    }
+    this.lease(this.houses);
+  }
+  /**
    * The consumer's run ended (turned off, failed, Household stopping): its checks are stopped and let go now, whatever its
    * code still does (each `ctx.inbox` member refuses it from its end on), so an owner's edit waiting for one goes on.
    */
@@ -606,7 +622,7 @@ export class HouseInboxes {
     let finish!: () => void;
     const done = new Promise<void>(resolve => { finish = resolve; });
     const fingerprint = this.seam.fingerprint(inbox.source);
-    const check: Check = { controller, generation, fingerprint, finish };
+    const check: Check = { controller, generation, fingerprint, provider: this.seam.provider(inbox.source.kind), finish };
     this.checks.set(key, check);
     this.active.set(key, controller);
     this.reading.set(key, JSON.stringify(inbox.source));

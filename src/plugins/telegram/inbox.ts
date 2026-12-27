@@ -28,16 +28,6 @@ interface Source { kind: string; token: string }
 /** A source's own diagnostic: fixed words, never the token, an address or what Telegram said. */
 class SourceError extends Error {}
 
-/** `promise`, or a rejection once `signal` aborts: a request Household parks once the plugin is off never holds a poll up. */
-function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const stop = () => { promise.catch(() => {}); reject(new SourceError("Poll cancelled")); };
-    if (signal.aborted) return stop();
-    signal.addEventListener("abort", stop, { once: true });
-    promise.then((value) => { signal.removeEventListener("abort", stop); resolve(value); }, (error: unknown) => { signal.removeEventListener("abort", stop); reject(error); });
-  });
-}
-
 /** A response's body as JSON, at most 2 MB (the inbox readers' bound). */
 async function readJson(response: Response): Promise<unknown> {
   const reader = response.body?.getReader();
@@ -71,8 +61,11 @@ export function botUpdatesReader(runtime: Pick<TelegramRuntime, "fetch" | "lib">
       const url = new URL(`${BOT_API}/bot${source.token}/${method}`);
       for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
       const bounded = AbortSignal.any([signal, AbortSignal.timeout(20000)]);
+      // Awaited to its end, a cancelled one too (review M1): a read is over only once its transport has let it go, so the
+      // bot's lock never passes on while a request of this inbox may still reach Telegram (as Household's own reader
+      // awaited it). A request Household parks (one after the plugin's drain: never dispatched) settles within its park.
       // No redirect is followed (Household gives a 3xx back): taken as a request that failed, as it always was.
-      const response = await untilAborted(runtime.fetch(url.href, { method: "GET", signal: bounded, timeoutMs: 20000, maxBytes: 4_000_000 }), bounded);
+      const response = await runtime.fetch(url.href, { method: "GET", signal: bounded, timeoutMs: 20000, maxBytes: 4_000_000 });
       if (response.status >= 300 && response.status < 400) { await response.body?.cancel(); throw new Error("redirected"); }
       if (!response.ok) {
         await response.body?.cancel();

@@ -4,6 +4,7 @@ import type { BundledPlugin } from "../../src/app/plugins";
 import type { House } from "../../src/core/household";
 import { houseInboxSchema, type HouseInbox } from "../../src/core/house-inboxes";
 import type { Contributions, PluginContext } from "../../src/core/plugin";
+import type { OutboundDialer } from "../../src/infra/outbound";
 import telegramManifest from "../../src/plugins/telegram/package.json" with { type: "json" };
 import { fakeTelegram } from "../fake-telegram";
 import { tempDir, waitFor } from "../helpers";
@@ -29,7 +30,7 @@ const updates = houseInboxSchema.parse({ name: "updates", title: "Updates", chan
 const mail = houseInboxSchema.parse({ name: "mail", title: "Mail", channel: "1", pets: ["alice"], intervalSeconds: 60, initial: "latest", source: { kind: "imap", host: "imap.example.com", port: 993, username: "me@example.com", password: "imap-password-77" } });
 const work = (inboxes: HouseInbox[]): House => ({ name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "alice" }], channels: [], people: { owners: [] }, features: { inboxes: true }, inboxes });
 
-function setup(options: { inboxes?: HouseInbox[]; reservations?: BotReservations; plugin?: BundledPlugin; spy?: (value: unknown) => void; inFlight?: number } = {}) {
+function setup(options: { inboxes?: HouseInbox[]; reservations?: BotReservations; plugin?: BundledPlugin; spy?: (value: unknown) => void; inFlight?: number; dialer?: OutboundDialer } = {}) {
   const api = fakeTelegram(`1:${"D".repeat(30)}`, TOKEN);
   stops.push(api.stop);
   const reservations = options.reservations ?? new BotReservations(50);
@@ -38,11 +39,37 @@ function setup(options: { inboxes?: HouseInbox[]; reservations?: BotReservations
     houses: [work(options.inboxes ?? [updates])],
     // Core's own kind (a mailbox): read by a stand-in.
     poll: async (source) => { mailReads.push(source.kind); return { items: [{ id: `m${mailReads.length}`, title: "Mail", text: "hello" }] }; },
-    telegram: { api: api.url, reservations, ...(options.plugin ? { plugin: options.plugin } : {}) },
+    telegram: { api: api.url, reservations, ...(options.plugin ? { plugin: options.plugin } : {}), ...(options.dialer ? { dialer: options.dialer } : {}) },
     ...(options.spy ? { spy: options.spy } : {}),
     ...(options.inFlight ? { timeouts: { inFlight: options.inFlight } } : {}),
   });
   return { api, kit, reservations, mailReads };
+}
+
+/**
+ * A dialer below `ctx.net.fetch` whose cancellation is slow: told to stop, a request goes on `lagMs` more before its
+ * transport lets it go (as a connection slow to close). It counts the `getUpdates` under way for each bot, and the most
+ * at once, and when each one's transport let it go.
+ */
+function slowCancelDialer(lagMs: number) {
+  const active = new Map<string, number>();
+  const peak = new Map<string, number>();
+  const settled: number[] = [];
+  const dialer: OutboundDialer = {
+    fetch: async (target, request) => {
+      const bot = /^\/bot(\d+):[^/]*\/getUpdates/.exec(request.path)?.[1];
+      if (bot) { active.set(bot, (active.get(bot) ?? 0) + 1); peak.set(bot, Math.max(peak.get(bot) ?? 0, active.get(bot)!)); }
+      const own = new AbortController();
+      request.signal.addEventListener("abort", () => { setTimeout(() => own.abort(), lagMs); }, { once: true });
+      try {
+        return await fetch(`${target.scheme}://${target.address}:${target.port}${request.path}`, { method: request.method, headers: request.headers, signal: own.signal });
+      } finally {
+        if (bot) { active.set(bot, active.get(bot)! - 1); settled.push(Date.now()); }
+      }
+    },
+    socket: () => { throw new Error("no sockets here"); },
+  };
+  return { dialer, active: (bot: string) => active.get(bot) ?? 0, peak: (bot: string) => peak.get(bot) ?? 0, settled };
 }
 
 /** The inbox's lock held, its letting go handed back to core through the plugin host (a few turns after it is taken). */
@@ -231,3 +258,60 @@ test("upgrade: an inbox the v0.25.0 reader kept goes on under the Telegram plugi
   expect(api.calls.filter((call) => call.method === "getUpdates").at(-1)!.params.offset).toBe(3);
   expect(new Set(after.delivered.map((each) => each.generation))).toEqual(new Set([generation]));
 });
+
+test("a cancelled read keeps the bot until its transport let it go: another inbox, or a channel, taking the bot over never reads beside it (review M1)", async () => {
+  const news = { ...updates, name: "news", title: "News" };
+  for (const taker of ["inbox", "channel"] as const) {
+    const slow = slowCancelDialer(400);
+    const { kit, reservations, api } = setup({ dialer: slow.dialer });
+    api.slow("getUpdates", 1500, "4242");
+    await kit.start();
+    await leased(reservations);
+    await kit.tick(3600_000);
+    await waitFor(() => slow.active("4242") === 1, 2_000);
+    // The bot moves on (a reload): to another inbox, or to a channel.
+    kit.setHouses([work(taker === "inbox" ? [news] : [])]);
+    const stopped = Date.now();
+    let granted = 0;
+    if (taker === "channel") {
+      const release = await reservations.hold(BOT, { kind: "channel", words: () => "workspace work's channel DM" }, AbortSignal.timeout(5_000));
+      granted = Date.now();
+      release!();
+    } else {
+      await waitFor(() => (reservations.holderOf(BOT) as { words?: () => string } | undefined)?.words?.() === "workspace work's inbox news", 5_000);
+      granted = Date.now();
+      await Bun.sleep(30);
+      await kit.tick(3600_000);
+      await waitFor(() => slow.peak("4242") >= 1 && api.calls.filter((call) => call.method === "getUpdates" && call.bot === "4242").length >= 2, 5_000);
+    }
+    // Granted only once the cancelled read's transport let it go; never two reads of the bot at once.
+    expect([taker, slow.settled.length >= 1, granted >= slow.settled[0]!, granted - stopped >= 300]).toEqual([taker, true, true, true]);
+    expect([taker, slow.peak("4242")]).toEqual([taker, 1]);
+    await kit.host.stopAll();
+  }
+}, 30_000);
+
+test("Telegram turned off in the middle of a read: an administrative stop, its cursor and waiting events kept, no failure counted; on again, the update arrives once (review M2)", async () => {
+  const { kit, reservations, api } = setup();
+  api.slow("getUpdates", 600, "4242");
+  await kit.start();
+  await leased(reservations);
+  api.push({ message: { message_id: 1, chat: { id: 9, type: "private" }, from: { id: 9, is_bot: false, first_name: "A" }, date: 1794225600, text: "once" } } as never, TOKEN);
+  await kit.tick(3600_000);
+  await waitFor(() => api.calls.some((call) => call.method === "getUpdates" && call.bot === "4242"), 2_000);
+  await kit.setPlugin("telegram", false);
+  await Bun.sleep(900);
+  const kept = JSON.parse(kit.store.get("house.inboxes.v1.work/updates")!) as { failures: number; error?: string; incident?: string; cursor?: string; pending: unknown[]; nextCheck: number };
+  expect([kept.failures, kept.error, kept.incident, kept.cursor, kept.pending]).toEqual([0, undefined, undefined, undefined, []]);
+  // No backoff: due again at its interval.
+  expect(kept.nextCheck - kit.clock.now).toBe(60_000);
+  expect(kit.posted).toEqual([]);
+  await kit.setPlugin("telegram", true);
+  await leased(reservations);
+  await kit.tick(3600_000);
+  await waitFor(() => kit.posted.length === 1, 3_000);
+  await kit.tick(3600_000);
+  await Bun.sleep(900);
+  expect(kit.posted.map((each) => each.item.title)).toEqual(["message · chat 9"]);
+  expect(kit.delivered.filter((each) => each.pet === "alice")).toHaveLength(1);
+}, 30_000);

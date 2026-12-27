@@ -5,6 +5,7 @@ import { PluginHost, PortBook, type LegacyGrant } from "../../src/app/plugin-hos
 import { pluginOwnerApi } from "../../src/app/plugin-routes";
 import { bundledPlugins, LEGACY_GRANTS, legacyBotRows, type BundledPlugin } from "../../src/app/plugins";
 import type { BotReservations } from "../../src/app/bot-reservations";
+import type { OutboundDialer } from "../../src/infra/outbound";
 import { telegramOrigins } from "./telegram-kit";
 import type { House } from "../../src/core/household";
 import type { HouseInbox, InboxItem, PollSource } from "../../src/core/house-inboxes";
@@ -72,7 +73,7 @@ export interface InboxHostOptions {
    * The bundled Telegram plugin in the same host (P5.7: it provides `telegram-bot`), its Bot API the fake at `api`
    * (Household's outbound override), its bots' locks `reservations`.
    */
-  telegram?: { api: string; reservations?: BotReservations; plugin?: BundledPlugin };
+  telegram?: { api: string; reservations?: BotReservations; plugin?: BundledPlugin; dialer?: OutboundDialer };
   /** Sees every value core hands the inboxes' plugin through `ctx.inbox` (arguments of its callbacks, answers) and `ctx.kv`. */
   spy?: (value: unknown) => void;
 }
@@ -152,9 +153,9 @@ export function inboxHostKit(options: InboxHostOptions) {
       release: (origin) => { held.delete(origin); if (origin === "inbox") queueMicrotask(() => inboxes.consumerChanged()); },
     },
     timeouts: { refreshWindow: 0, ...options.timeouts },
-    ...(options.telegram ? { outbound: { origins: telegramOrigins(options.telegram.api) }, ...(options.telegram.reservations ? { reservations: options.telegram.reservations } : {}) } : {}),
+    ...(options.telegram ? { outbound: { origins: telegramOrigins(options.telegram.api), ...(options.telegram.dialer ? { dialer: options.telegram.dialer } : {}) }, ...(options.telegram.reservations ? { reservations: options.telegram.reservations } : {}) } : {}),
     // A provider of inbox source kinds on, off or failed: core's inboxes follow with their bots' locks (as the daemon wires it).
-    inboxSourcesChanged: () => queueMicrotask(() => inboxes.consumerChanged()),
+    inboxSourcesChanged: () => inboxes.providersChanged(),
   });
   holder.host = host;
   hosts.push(host);
