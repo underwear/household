@@ -1,4 +1,6 @@
+import { Database } from "bun:sqlite";
 import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
@@ -12,9 +14,10 @@ import type { InboxScheduler } from "../../src/plugins/inbox/scheduler";
 import { fakeTelegram } from "../fake-telegram";
 import { waitFor } from "../helpers";
 import { telegramOrigins } from "../plugins/telegram-kit";
-import { FIXTURE, FIXTURE_CHANNEL } from "./household-fixture";
+import type { AgentEvent } from "../../src/core/agent-events";
+import { FAKE_HARNESS, FIXTURE, FIXTURE_CHANNEL, fakeHarness, fixtureDatabase, householdFixture, type HouseholdFixture } from "./household-fixture";
 import { bundledBut, freePort } from "./plugins-gate-fixture";
-import { A, B, W1, p5Gate, type P5Gate } from "./plugins-gate-p5-fixture";
+import { A, B, C, W1, W2, p5Gate, type P5Gate } from "./plugins-gate-p5-fixture";
 
 /*
  * The step-5 gate's seed (p5-design.md §9), the part P5.12b's rows need (inboxes, the Telegram inbox source, owner
@@ -52,13 +55,17 @@ export const DNS = (): Record<string, string[]> => ({ "nas.lan": [NAS], "feeds.e
 /** An entry of the gate's feed. */
 export interface Entry { id: string; title: string; text: string; at: number }
 
-/** The gate's RSS feed on 127.0.0.1: `entries` as served now, every request kept (`requests`: path and query). */
+/**
+ * The gate's RSS feeds on 127.0.0.1: `entries` the one at `/feed.xml` as served now, `feeds` each path's (another
+ * workspace's feed at `/w2.xml`, say); every request kept (`requests`: path and query).
+ */
 function feedServer() {
-  const entries: Entry[] = [];
+  const feeds = new Map<string, Entry[]>([["/feed.xml", []]]);
+  const entries = feeds.get("/feed.xml")!;
   const requests: string[] = [];
   let status = 200;
   let park: Promise<void> | undefined;
-  const xml = () => `<?xml version="1.0"?><rss version="2.0"><channel><title>Gate feed</title><link>https://feed.example.org/</link>${entries.map((entry) => `<item><guid>${entry.id}</guid><title>${entry.title}</title><description>${entry.text}</description><pubDate>${new Date(entry.at).toUTCString()}</pubDate></item>`).join("")}</channel></rss>`;
+  const xml = (served: Entry[]) => `<?xml version="1.0"?><rss version="2.0"><channel><title>Gate feed</title><link>https://feed.example.org/</link>${served.map((entry) => `<item><guid>${entry.id}</guid><title>${entry.title}</title><description>${entry.text}</description><pubDate>${new Date(entry.at).toUTCString()}</pubDate></item>`).join("")}</channel></rss>`;
   const server: Bun.Server<undefined> = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(request): Promise<Response> {
@@ -66,18 +73,23 @@ function feedServer() {
       requests.push(`${url.pathname}${url.search}`);
       if (park) await park;
       if (url.pathname === "/redirect") return new Response(null, { status: 302, headers: { location: `http://127.0.0.1:${server.port}/feed.xml` } });
-      return new Response(status === 200 ? xml() : "no", { status, headers: { "content-type": "application/rss+xml" } });
+      const served = feeds.get(url.pathname);
+      if (!served) return new Response("no such feed", { status: 404 });
+      return new Response(status === 200 ? xml(served) : "no", { status, headers: { "content-type": "application/rss+xml" } });
     },
   });
   let at = Date.parse("2027-01-01T00:00:00Z");
+  const published = (into: Entry[], made: { id: string; title: string; text?: string; at?: number }[]) => { for (const each of made) into.push({ text: `About ${each.title}.`, ...each, at: each.at ?? (at += 60_000) }); };
   return {
-    port: server.port!, entries, requests,
+    port: server.port!, entries, feeds, requests,
     /** The feed answers `code` from now on. */
     status: (code: number) => { status = code; },
     /** Requests wait until the promise settles (undefined: they answer at once). */
     park: (until: Promise<void> | undefined) => { park = until; },
-    /** Entries published now, in order (each a minute after the last). */
-    add: (...made: { id: string; title: string; text?: string }[]) => { for (const each of made) entries.push({ text: `About ${each.title}.`, ...each, at: (at += 60_000) }); },
+    /** Entries published now at `/feed.xml`, in order (each a minute after the last, unless it says when). */
+    add: (...made: { id: string; title: string; text?: string; at?: number }[]) => published(entries, made),
+    /** Entries published now at `path`. */
+    addTo: (path: string, ...made: { id: string; title: string; text?: string; at?: number }[]) => published(feeds.get(path) ?? feeds.set(path, []).get(path)!, made),
     stop: () => server.stop(true),
   };
 }
@@ -106,19 +118,29 @@ export interface InboxActivation {
 /** What a row sees of Inboxes' activations, kept across them (as module state would be). */
 export interface InboxHooks {
   activations: InboxActivation[];
-  /** Every value Household handed it (its consumer's `ctx.inbox` answers and checks, its kv's reads, each source a provider of its was called with), as JSON. */
+  /** Every value Household handed its consumer side (`ctx.inbox` answers and checks, its kv's reads), as JSON. */
   given: string[];
+  /** Every argument Household called its providers with, and what they answered (their own reads: raw), as JSON. */
+  providerGiven: string[];
   /** Each source a provider of its was called with: its provider's kind, the source's kind. */
   providerCalls: { provider: string; kind: string }[];
-  /** Run after each post through `ctx.inbox.post` has returned, before the check goes on (a check parked before its deliveries). */
-  afterPost?: (ctx: PluginContext) => void | Promise<void>;
+  /** Each check object Household handed it, its keys (sorted, joined): what a check carries. */
+  checkKeys: string[];
+  /** What a call across the consumer's or a provider's boundary failed with (its words), in order. */
+  failures: string[];
+  /** Run after each post through `ctx.inbox.post` has returned, before the check goes on (a check parked before its deliveries), with what was posted. */
+  afterPost?: (ctx: PluginContext, posted: { house: string; name: string; item: Parameters<PluginInboxes["post"]>[2]; options: Parameters<PluginInboxes["post"]>[3] }) => void | Promise<void>;
   /** What each delivery through `ctx.inbox.deliver` gave or threw (in order). */
   delivered: { bot: string; outcome: string }[];
   /** Checks under way (their promises), so a row can wait for them. */
   checks: Set<Promise<unknown>>;
 }
 
-const record = (hooks: InboxHooks, value: unknown) => { try { hooks.given.push(JSON.stringify(value) ?? "undefined"); } catch { hooks.given.push(String(value)); } return value; };
+const record = (hooks: InboxHooks, value: unknown, into: string[] = hooks.given) => { try { into.push(JSON.stringify(value) ?? "undefined"); } catch { into.push(String(value)); } return value; };
+/** `work`'s answer, recorded (into `into`); its failure's words recorded too, then thrown on. */
+async function recorded<T>(hooks: InboxHooks, work: () => Promise<T>, into: string[] = hooks.given): Promise<T> {
+  try { return record(hooks, await work(), into) as T; } catch (error) { hooks.failures.push(error instanceof Error ? error.message : String(error)); throw error; }
+}
 
 /** Household's `ctx.inbox`, every answer recorded (`InboxHooks.given`), its posts and deliveries seen. */
 function spiedInbox(inbox: PluginInboxes, hooks: InboxHooks, ctx: () => PluginContext): PluginInboxes {
@@ -126,10 +148,11 @@ function spiedInbox(inbox: PluginInboxes, hooks: InboxHooks, ctx: () => PluginCo
     houses: () => record(hooks, inbox.houses()) as string[],
     list: (house) => record(hooks, inbox.list(house)) as ReturnType<PluginInboxes["list"]>,
     audience: (house, name) => record(hooks, inbox.audience(house, name)) as string[],
-    poll: async (house, name, cursor, signal) => record(hooks, await inbox.poll(house, name, cursor, signal)) as Awaited<ReturnType<PluginInboxes["poll"]>>,
+    poll: (house, name, cursor, signal) => recorded(hooks, () => inbox.poll(house, name, cursor, signal)),
     lease: (house, name, signal, waiting) => inbox.lease(house, name, signal, waiting),
     check: (house, name, work) => {
-      const running = inbox.check(house, name, (check) => { record(hooks, { generation: check.generation, fingerprint: check.fingerprint, legacyIds: check.legacyIds }); return work(check); });
+      // The check object as Household gave it, whole (every field it carries, whatever it is), and its keys.
+      const running = inbox.check(house, name, (check) => { record(hooks, check); hooks.checkKeys.push(Object.keys(check).sort().join(",")); return work(check); });
       hooks.checks.add(running);
       void running.then(() => hooks.checks.delete(running), () => hooks.checks.delete(running));
       return running;
@@ -137,7 +160,7 @@ function spiedInbox(inbox: PluginInboxes, hooks: InboxHooks, ctx: () => PluginCo
     save: (house, name, generation, state) => inbox.save(house, name, generation, state),
     post: async (house, name, item, options) => {
       await inbox.post(house, name, item, options);
-      await hooks.afterPost?.(ctx());
+      await hooks.afterPost?.(ctx(), { house, name, item, options });
     },
     deliver: (house, name, bot, item, receivedAt, options) => {
       try {
@@ -175,11 +198,19 @@ export function clockedInbox(clock: { skew: number }, hooks: InboxHooks): Bundle
             every: (tick) => { activation.tick = tick; },
             started: (scheduler) => { activation.scheduler = scheduler; },
           });
-          // Each source its providers are called with, recorded as given.
+          // Every argument its providers are called with (the signal apart), recorded as given; what they answer or fail with too.
           const sources = (made.inboxSources ?? []).map((provider): InboxSourceContribution => ({
             ...provider,
-            poll: (source, ...rest) => { record(hooks, source); hooks.providerCalls.push({ provider: provider.kind, kind: String((source as { kind?: unknown }).kind) }); return provider.poll(source, ...rest); },
-            ...(provider.test ? { test: (source: unknown, ...rest: [AbortSignal, string?]) => { record(hooks, source); hooks.providerCalls.push({ provider: provider.kind, kind: String((source as { kind?: unknown }).kind) }); return provider.test!(source, ...rest); } } : {}),
+            poll: (source, cursor, initial, signal, name, scope) => {
+              record(hooks, { source, cursor, initial, name, scope }, hooks.providerGiven);
+              hooks.providerCalls.push({ provider: provider.kind, kind: String((source as { kind?: unknown }).kind) });
+              return recorded(hooks, () => provider.poll(source, cursor, initial, signal, name, scope), hooks.providerGiven);
+            },
+            ...(provider.test ? { test: (source: unknown, signal: AbortSignal, name?: string) => {
+              record(hooks, { source, name }, hooks.providerGiven);
+              hooks.providerCalls.push({ provider: provider.kind, kind: String((source as { kind?: unknown }).kind) });
+              return recorded(hooks, () => provider.test!(source, signal, name), hooks.providerGiven);
+            } } : {}),
           }));
           return { ...made, inboxSources: sources };
         },
@@ -189,7 +220,7 @@ export function clockedInbox(clock: { skew: number }, hooks: InboxHooks): Bundle
 }
 
 /** What a row does inside each call of an HTTP previews tool, before the call goes on (a call parked). */
-export interface PreviewHooks { during?: (name: string) => void | Promise<void> }
+export interface PreviewHooks { during?: (name: string) => void | Promise<void>; /** Each activation's ctx as Household gave it. */ activations?: PluginContext[] }
 
 /** HTTP previews as Household ships it (manifest, module, skill), each tool call going through `hooks.during` first. */
 export function spiedPreview(hooks: PreviewHooks): BundledPlugin {
@@ -201,6 +232,7 @@ export function spiedPreview(hooks: PreviewHooks): BundledPlugin {
       return {
         describe: module.describe,
         activate: (given: PluginContext) => {
+          (hooks.activations ??= []).push(given);
           const made = module.activate(given);
           const tools = made.tools!;
           return { ...made, tools: { tools: () => tools.tools().map((tool) => ({ ...tool, call: async (caller: Parameters<typeof tool.call>[0], args: Record<string, unknown>) => { await hooks.during?.(tool.name); return tool.call(caller, args); } })) } };
@@ -217,7 +249,7 @@ export function spiedPreview(hooks: PreviewHooks): BundledPlugin {
  */
 function spyDialer(routes: Map<string, number>) {
   const dials: { address: string; port: number; host: string; path: string }[] = [];
-  const real = pinnedDialer();
+  let real = pinnedDialer();
   // Never the network: loopback as it is (the fixture servers, the fake Bot API), a routed address on its fixture server,
   // anything else refused here, as an unreachable host would be.
   const routed = (target: PinnedTarget): PinnedTarget => {
@@ -230,7 +262,9 @@ function spyDialer(routes: Map<string, number>) {
     fetch: async (target, request) => { dials.push({ address: target.address, port: target.port, host: target.serverName, path: request.path }); return real.fetch(routed(target), request); },
     socket: (target, path, protocols) => { dials.push({ address: target.address, port: target.port, host: target.serverName, path }); return real.socket(routed(target), path, protocols); },
   };
-  return { dials, dialer };
+  /** Trusts the test CA `ca` from now on (a TLS fixture's), as the production dialer trusts the system's roots. */
+  const trust = (ca: string) => { real = pinnedDialer({ ca }); };
+  return { dials, dialer, trust };
 }
 
 /**
@@ -267,11 +301,21 @@ export function seededInboxes(feedPort: number) {
 
 export interface InboxMessage { id: number; house: string; pet: string; status: string; ref: string; text: string; meta: string | null }
 
-/** P5.12a's seed with P5.12b's (above), its daemon stopped: `start()` starts it with the gate's inboxes, resolver and dialer. */
-export async function p5InboxGate() {
+/** What a row does to A's harness's next look at whether it is idle: parks it until `answer` settles (`parkIdle`). */
+export interface IdleHooks { next?: Promise<boolean>; reached: boolean }
+
+/**
+ * P5.12a's seed with P5.12b's (above), its daemon stopped: `start()` starts it with the gate's inboxes, resolver and
+ * dialer. `dispose` is told how to stop each fixture server the moment it is made (a setup that fails after it leaks none).
+ */
+export async function p5InboxGate(dispose: (stop: () => void) => void) {
   const g = await p5Gate();
-  const feed = feedServer(), health = healthServer();
+  const feed = feedServer();
+  dispose(feed.stop);
+  const health = healthServer();
+  dispose(health.stop);
   const telegram = fakeTelegram(FIXTURE.token, INBOX_TOKEN);
+  dispose(telegram.stop);
   const table = DNS();
   const asked: string[] = [];
   const resolve: Resolve = async (host) => {
@@ -281,13 +325,24 @@ export async function p5InboxGate() {
     return answer;
   };
   const routes = new Map([[NAS, health.port]]);
-  const { dials, dialer } = spyDialer(routes);
+  const { dials, dialer, trust } = spyDialer(routes);
   const own = [...OWN];
   const outbound = { origins: telegramOrigins(telegram.url), resolve, dialer, ownAddresses: () => own };
   const clock = { skew: 0 };
-  const hooks: InboxHooks = { activations: [], given: [], providerCalls: [], delivered: [], checks: new Set() };
+  const hooks: InboxHooks = { activations: [], given: [], providerGiven: [], providerCalls: [], delivered: [], checks: new Set(), checkKeys: [], failures: [] };
   const inbox = () => clockedInbox(clock, hooks);
   const previewHooks: PreviewHooks = {};
+  // The fixture harness's look at whether a bot is idle, parked once when a row says so (`parkIdle`).
+  const idle: IdleHooks = { reached: false };
+  const harness = g.agents.get(FAKE_HARNESS)!;
+  const ownIdle = harness.isIdle!;
+  harness.isIdle = async (exec) => {
+    const parked = idle.next;
+    if (parked === undefined) return ownIdle(exec);
+    idle.next = undefined;
+    idle.reached = true;
+    return parked;
+  };
   // B beside A in the fixture's Telegram chat (a thread each): the chat the inboxes post to.
   const doc = parseDocument(readFileSync(g.paths.configFile, "utf8"));
   const channels = doc.getIn(["houses", W1, "channels"]) as { items: { get(key: string): unknown; set(key: string, value: unknown): void }[] };
@@ -303,7 +358,17 @@ export async function p5InboxGate() {
 
   const startP5 = g.start;
   const ig = Object.assign(g, {
-    feed, health, telegram, dns: table, asked, dials, own, outbound, inboxClock: clock, inboxHooks: hooks, previewHooks, inboxes, previewDials: preview,
+    feed, health, telegram, dns: table, asked, dials, trust, routes, own, outbound, inboxClock: clock, inboxHooks: hooks, previewHooks, inboxes, previewDials: preview, idleLook: idle,
+    /**
+     * Parks the harness's next look at whether a bot is idle (a flush of an inbox event asks it after picking the
+     * event): resolves with the release, which answers `idle`.
+     */
+    parkIdle: () => {
+      const { promise, resolve } = Promise.withResolvers<boolean>();
+      idle.reached = false;
+      idle.next = promise;
+      return resolve;
+    },
     /** Inboxes on its own clock (`clockedInbox`), for a start's bundled list. */
     inbox,
     /** The bundled plugins, Scheduled tasks and Inboxes on the gate's clocks, HTTP previews spied on. */
@@ -333,11 +398,11 @@ export async function p5InboxGate() {
     /** The inboxes as the owner's API lists them (W1's). */
     inboxList: async (house = W1) => (await g.api("GET", `/api/houses/${house}/inboxes`))!.body as { inbox: { name: string; enabled: boolean; pets: string[]; quiet: string[] }; status: Record<string, unknown> & { off?: string; unavailable?: string; error?: string }; destination?: Record<string, unknown> }[],
     /** The inbox events queued for bots (messages of origin `inbox`), oldest first. */
-    inboxMessages: (pet?: string, house = W1) => g.query<InboxMessage>(`SELECT id, house, pet, status, ref, text, meta FROM messages WHERE origin = 'inbox' AND house = ?${pet ? " AND pet = ?" : ""} ORDER BY id`, house, ...(pet ? [pet] : [])),
+    inboxMessages: (pet?: string, house: string = W1) => g.query<InboxMessage>(`SELECT id, house, pet, status, ref, text, meta FROM messages WHERE origin = 'inbox' AND house = ?${pet ? " AND pet = ?" : ""} ORDER BY id`, house, ...(pet ? [pet] : [])),
     /** The inbox's polling state as Household keeps it. */
     inboxState: (name: string, house = W1) => {
       const raw = g.query<{ value: string }>("SELECT value FROM state WHERE key = ?", `house.inboxes.v1.${house}/${name}`)[0]?.value;
-      return raw === undefined ? undefined : JSON.parse(raw) as { fingerprint: string; initialized: boolean; seen: string[]; pending: { item: { id: string; title: string }; pets: string[]; delivered: string[] }[]; cursor?: string; error?: string };
+      return raw === undefined ? undefined : JSON.parse(raw) as { fingerprint: string; initialized: boolean; failures: number; lastSuccess?: string; seen: string[]; pending: { item: { id: string; title: string }; pets: string[]; delivered: string[] }[]; cursor?: string; error?: string };
     },
     /** The journal's rows of W1 (or `house`): each event's inbox, title and text, and its audience. */
     journalRows: (house = W1) => g.query<{ inbox: string; title: string; text: string; pets: string | null }>("SELECT e.inbox AS inbox, e.title AS title, e.text AS text, (SELECT group_concat(pet) FROM inbox_event_pets p WHERE p.event = e.id) AS pets FROM inbox_events e WHERE e.house = ? ORDER BY e.id", house),
@@ -345,12 +410,124 @@ export async function p5InboxGate() {
     posted: (words: string) => (g.channel?.calls ?? []).filter((call) => call.includes(words)),
     /** A free port on loopback. */
     freePort,
-    /** Stops the fixture servers (after the row). */
-    stopServers: () => { feed.stop(); health.stop(); telegram.stop(); },
+    /**
+     * Workspace W2 with inboxes on, a bot of A's name beside C in a Telegram chat of its own (chat `2`), and an inbox
+     * `news` reading the feed's `/w2.xml`, subscribers that A and C: written before a start.
+     */
+    addW2Inbox: async () => {
+      feed.addTo("/w2.xml");
+      await g.config.setHouseFeatures(W2, { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+      await g.config.addPet(W2, A, { title: "Sibling of W2", agent: FAKE_HARNESS, key: "fake" });
+      // Its owner and chat written as YAML (the chat's kind is the Telegram plugin's: known to the config once it runs).
+      const edit = parseDocument(readFileSync(g.paths.configFile, "utf8"));
+      edit.setIn(["houses", W2, "people", "owners", "telegram"], edit.createNode(["2"]));
+      edit.setIn(["houses", W2, "channels"], edit.createNode([{ kind: "telegram-private", chat: "2", token: "888:token-of-the-w2-bot", pets: [A, C], default: A }]));
+      edit.setIn(["houses", W2, "inboxes"], edit.createNode([inboxOf({ name: "news", title: "W2 news", channel: "2", pets: [A, C], intervalSeconds: 60, initial: "new", source: { kind: "rss", url: `http://127.0.0.1:${feed.port}/w2.xml` } })]));
+      writeFileSync(g.paths.configFile, edit.toString());
+    },
   });
   return ig;
 }
 export type P5InboxGate = Awaited<ReturnType<typeof p5InboxGate>>;
+
+/**
+ * The database v0.24.0's own daemon left (its consumer, chat and RSS reader; generated once at the v0.24.0 tag, the
+ * generator in the P5.12b handoff): workspace `work` with bots sibling and other; inbox `feed`, an RSS feed at
+ * `http://feeds.example.com/feed.xml`, subscribers sibling and other, `initial: latest`; its first check brought "Old one"
+ * and "Old two": "Old one" posted into chat `1` (its chat record kept), queued for sibling, not delivered to other (a hand
+ * edit had taken other out of the chat), "Old two" pending; both in v0.24.0's journal, with their audience.
+ */
+export const V024_SEED = join(import.meta.dir, "..", "fixtures", "inbox-upgrade", "v0.24.0-gate.db");
+/** The entries the v0.24.0 feed served, as it served them (their ids and dates make the items' ids and the cursor). */
+export const V024_ENTRIES = [{ id: "old-1", title: "Old one", at: Date.parse("2027-01-01T00:01:00Z") }, { id: "old-2", title: "Old two", at: Date.parse("2027-01-01T00:02:00Z") }];
+/** The inbox as v0.24.0 had it (its fingerprint is of this source). */
+export const V024_FEED = { name: "feed", title: "Gate feed", channel: FIXTURE.chat, pets: [FIXTURE.bot, B], intervalSeconds: 60, initial: "latest", source: { kind: "rss", url: "http://feeds.example.com/feed.xml" } };
+
+/**
+ * A daemon fixture over v0.24.0's database (`V024_SEED`, copied: this version's first open migrates the copy), the feed
+ * as v0.24.0 read it served by a fixture server behind `feeds.example.com` (the gate's resolver and dialer), other placed
+ * in the chat again, Inboxes on its own clock. Nothing started.
+ */
+export async function v024InboxGate(dispose: (stop: () => void) => void) {
+  const f = await householdFixture({ database: V024_SEED });
+  const feed = feedServer();
+  dispose(feed.stop);
+  feed.add(...V024_ENTRIES);
+  const table: Record<string, string[]> = { "feeds.example.com": ["93.184.215.14"] };
+  const resolve: Resolve = async (host) => { const answer = table[host]; if (!answer) throw new Error(`queryA ENOTFOUND ${host}`); return answer; };
+  const { dials, dialer } = spyDialer(new Map([["93.184.215.14", feed.port]]));
+  const outbound = { origins: telegramOrigins("http://127.0.0.1:1"), resolve, dialer, ownAddresses: () => [...OWN] };
+  const clock = { skew: 0 };
+  const hooks: InboxHooks = { activations: [], given: [], providerGiven: [], providerCalls: [], delivered: [], checks: new Set(), checkKeys: [], failures: [] };
+  await f.config.addPet(FIXTURE.house, B, { title: "Other", agent: FAKE_HARNESS, key: "fake" });
+  const doc = parseDocument(readFileSync(f.paths.configFile, "utf8"));
+  const chat = (doc.getIn(["houses", FIXTURE.house, "channels"]) as { items: { get(key: string): unknown; set(key: string, value: unknown): void }[] }).items.find((each) => String(each.get("chat")) === FIXTURE.chat)!;
+  chat.set("pets", doc.createNode([FIXTURE.bot, B]));
+  chat.set("default", FIXTURE.bot);
+  writeFileSync(f.paths.configFile, doc.toString());
+  await f.config.putInbox(FIXTURE.house, inboxOf(V024_FEED), true);
+  f.runtime.output = () => "READY";
+  // Its harness says what its agent does as the row tells it, and that it is idle (an inbox event goes to an idle bot).
+  f.agents.set(FAKE_HARNESS, { ...fakeHarness(), translate: (payload) => (payload as { events?: AgentEvent[] }).events ?? [], isIdle: async () => true });
+  // What reached an agent: a `fake-send` into a VM that was there (the runtime records every attempt, one into a VM not
+  // made yet included, which the mailbox then retries).
+  const sends: { vm: string; text: string }[] = [];
+  const exec = f.runtime.exec.bind(f.runtime);
+  f.runtime.exec = async (container, command, ...rest) => {
+    const result = await exec(container, command, ...rest);
+    if (result.ok && command[0] === "fake-send") sends.push({ vm: container, text: command[1]! });
+    return result;
+  };
+  const typed = (pet: string) => sends.filter((each) => each.vm === `household.${FIXTURE.house}.${pet}`).map((each) => each.text);
+  const finished = new Map<string, number>();
+  const events = async (pet: string, list: unknown[]) => {
+    const secret = readFileSync(`${f.paths.gatewaySecretsDir}/household-agent-api`, "utf8");
+    const token = f.gateway.policy.tokens.find((entry) => entry.house === FIXTURE.house && entry.pet === pet)!;
+    const headers = { "x-household-secret": secret, "x-household-house": FIXTURE.house, "x-household-pet": pet, ...(token.placement === undefined ? {} : { "x-household-placement": token.placement }), "x-household-generation": token.sha256, "content-type": "application/json" };
+    const answer = await fetch(`${f.gateway.policy.agentApi}/events`, { method: "POST", headers, body: JSON.stringify({ events: list }) });
+    if (!answer.ok) throw new Error(`events answered ${answer.status}`);
+  };
+  const startFixture = f.start;
+  const v = Object.assign(f, {
+    feed, dials, outbound, inboxHooks: hooks, inboxClock: clock,
+    start: (extra: Parameters<HouseholdFixture["start"]>[0] = {}) => startFixture({ outbound, plugins: { bundled: [...bundledBut("inbox"), clockedInbox(clock, hooks)] }, ...extra }),
+    inboxTick: async (ms = 0) => {
+      clock.skew += ms;
+      const activation = hooks.activations.at(-1)!;
+      await new Promise<void>((done, fail) => { try { activation.ctx.timers.timeout(() => { try { activation.tick!(); done(); } catch (error) { fail(error); } }, 0); } catch (error) { fail(error); } });
+      while (hooks.checks.size) await Promise.allSettled([...hooks.checks]);
+    },
+    /** What was typed into `pet`'s VM, in order. */
+    typed,
+    /** How many things typed into `pet`'s VM carry `words`. */
+    given: (pet: string, words: string) => typed(pet).filter((text) => text.includes(words)).length,
+    /**
+     * `pet` takes each turn typed to it and ends it, as they come (agent events, as the relay posts them), until every
+     * one of `words` has been typed to it; resolves to how many typed texts carry each.
+     */
+    answerUntil: async (pet: string, words: readonly string[], ms = 20_000) => {
+      for (const deadline = Date.now() + ms; ;) {
+        const all = typed(pet);
+        for (let index = finished.get(pet) ?? 0; index < all.length; index++) {
+          await events(pet, [{ kind: "prompt-accepted", text: all[index]!, turn: `t${index}` }]);
+          await events(pet, [{ kind: "turn-finished", text: "Done.", turn: `t${index}` }]);
+          finished.set(pet, index + 1);
+        }
+        if (words.every((word) => all.some((text) => text.includes(word)))) return Object.fromEntries(words.map((word) => [word, typed(pet).filter((text) => text.includes(word)).length]));
+        if (Date.now() > deadline) throw new Error(`${pet} was never given ${words.filter((word) => !all.some((text) => text.includes(word))).join(", ")}`);
+        await Bun.sleep(25);
+      }
+    },
+    /** A tool call as `pet`: its answer's JSON; an error fails the row. */
+    callOk: async (pet: string, name: string, args: Record<string, unknown> = {}) => {
+      const answer = await f.mcp(pet, { method: "tools/call", params: { name, arguments: args } });
+      if (answer.error || answer.result?.isError) throw new Error(`${name} as ${pet}: ${JSON.stringify(answer.error ?? answer.result)}`);
+      return JSON.parse(answer.result.content[0].text) as Record<string, unknown>;
+    },
+    query: <T>(sql: string, ...params: unknown[]): T[] => { const db = new Database(fixtureDatabase(f.paths.stateDir), { readonly: true }); try { return db.query(sql).all(...(params as never[])) as T[]; } finally { db.close(); } },
+  });
+  return v;
+}
 
 /** Waits for `check` to hold, as the gate's other waits do (`waitFor`), a little longer: a check of an inbox goes through the daemon. */
 export const until = (check: () => boolean, ms = 15_000) => waitFor(check, ms);

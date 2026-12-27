@@ -30,6 +30,8 @@ export function fakeTelegram(token: string, ...others: string[]) {
   const conflicts: string[] = [];
   /** How long a method answers after, by `method` or `method <bot id>`. */
   const slow = new Map<string, number>();
+  /** Calls of a method that wait for a promise before answering, by `method` or `method <bot id>` (`gate`). */
+  const gates = new Map<string, Promise<void>>();
   let nextThread = 100;
   /** Thread names, by chat and thread id (`chat/thread`). */
   const topics = new Map<string, string>();
@@ -60,6 +62,8 @@ export function fakeTelegram(token: string, ...others: string[]) {
       calls.push({ method, params, bot: bot.slice(3).split(":")[0]! });
       const delay = slow.get(`${method} ${bot.slice(3).split(":")[0]}`) ?? slow.get(method);
       if (delay) await Bun.sleep(delay);
+      const gated = gates.get(`${method} ${bot.slice(3).split(":")[0]}`) ?? gates.get(method);
+      if (gated) await gated;
       const failure = failures.get(method)?.shift();
       if (failure) {
         const { code, description, retry_after } = failure;
@@ -145,6 +149,11 @@ export function fakeTelegram(token: string, ...others: string[]) {
     /** Calls of `method` (of bot `bot` only, by its id, when given) answer `ms` later. */
     slow(method: string, ms: number, bot?: string) {
       slow.set(bot === undefined ? method : `${method} ${bot}`, ms);
+    },
+    /** Calls of `method` (of bot `bot` only, by its id, when given) answer only once `until` settles; `undefined`: at once again. */
+    gate(method: string, until: Promise<void> | undefined, bot?: string) {
+      const key = bot === undefined ? method : `${method} ${bot}`;
+      if (until === undefined) gates.delete(key); else gates.set(key, until);
     },
     fail(method: string, code: number, description: string, times = 1, retry_after?: number) {
       const list = failures.get(method) ?? [];
