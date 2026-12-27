@@ -214,7 +214,14 @@ export class InboxScheduler {
   /** How each inbox of `house` stands, from its kept state (the plugin's status route). */
   status(house: string): { name: string; pendingCount: number; initialized: boolean; lastCheck?: string; lastSuccess?: string; nextCheck: number; failures: number; error?: string; running: boolean; available: boolean }[] {
     return this.deps.inbox.list(house).map((envelope) => {
-      const state = envelope.fingerprint === null ? undefined : (() => { try { return readState(this.deps.kv, house, envelope.name, envelope.fingerprint!); } catch { return undefined; } })();
+      // A kind no one describes now: its state as kept (its counts stay what they were, review M6), never started over.
+      const state = (() => {
+        try {
+          if (envelope.fingerprint !== null) return readState(this.deps.kv, house, envelope.name, envelope.fingerprint);
+          const raw = this.deps.kv.get(stateKey(house, envelope.name));
+          return raw ? JSON.parse(raw) as InboxState : undefined;
+        } catch { return undefined; }
+      })();
       return {
         name: envelope.name, pendingCount: state?.pending.length ?? 0, initialized: state?.initialized ?? false,
         ...(state?.lastCheck ? { lastCheck: state.lastCheck } : {}), ...(state?.lastSuccess ? { lastSuccess: state.lastSuccess } : {}),

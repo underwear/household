@@ -93,3 +93,7 @@ test("the form offers every kind of source, and an inbox it names itself is name
   }
   expect(defaultInboxTitle("rss", ["RSS feed 1"])).toBe("RSS feed 2");
 });
+
+test("an inbox whose source can't be read now is not checked, said so (P5.6 review M6)", () => {
+  expect(inboxState(view({ name: "a" }, { unavailable: "not checked: no plugin on now reads notes sources; its settings and events are kept" }))).toEqual({ tone: "off", label: "Not checked" });
+});

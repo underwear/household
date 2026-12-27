@@ -400,6 +400,8 @@ export class HouseInboxes {
       const { cursor, seen, pending, fingerprint, notifications, ...kept } = this.state(house, inbox);
       // An address refused: the owner reads why (its host), where the state keeps the bots' words.
       const refusal = kept.error === InboxDestinationError.BOT_WORDS ? this.refused.get(stateKey(house, inbox.name)) : undefined;
+      // Its source unreadable now (its provider off, or settings it no longer takes): said, its counts kept (review M6).
+      const unavailable = off === undefined ? this.seam.unavailableWords(inbox) : undefined;
       const status = refusal === undefined ? kept : { ...kept, error: refusal };
       const source = inbox.source;
       // Write-only: no credential leaves, only what describes it.
@@ -409,7 +411,7 @@ export class HouseInboxes {
         target: inboxTarget(source) ?? null,
         urlHidden: "url" in source && inboxUrlView(source.url).hidden,
         credentials: Object.fromEntries(sourceCredentials(source, this.seam.description(source.kind)).map(({ at, value, token }) => [at, describeCredential(value, token ? "token" : "opaque")])),
-        status: { ...status, ...(problem === undefined ? {} : { error: problem }), pendingCount: pending.length, running: this.active.has(stateKey(house, inbox.name)), ...this.waiting(stateKey(house, inbox.name)), ...(paused === undefined ? {} : { paused }), ...(off === undefined ? {} : { off }) },
+        status: { ...status, ...(problem === undefined ? {} : { error: problem }), pendingCount: pending.length, running: this.active.has(stateKey(house, inbox.name)), ...this.waiting(stateKey(house, inbox.name)), ...(paused === undefined ? {} : { paused }), ...(off === undefined ? {} : { off }), ...(unavailable === undefined ? {} : { unavailable }) },
       };
     });
   }

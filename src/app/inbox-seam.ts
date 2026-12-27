@@ -222,6 +222,16 @@ export class InboxSeam {
     return { kind: inbox.source.kind, ...parsed.fields };
   }
 
+  /**
+   * Why an inbox can't be read now, in the owner's words (no plugin on reads its kind; its settings not ones its kind
+   * takes), or undefined when it can (`available`).
+   */
+  unavailableWords(inbox: Pick<HouseInbox, "source">): string | undefined {
+    const provider = this.provider(inbox.source.kind);
+    if (!provider) return `not checked: no plugin on now reads ${inbox.source.kind} sources; its settings and events are kept`;
+    try { this.sourceFor(provider, inbox); return undefined; } catch { return `not checked: its source settings are not ones ${provider.described.label} takes now; edit them in this inbox`; }
+  }
+
   /** Whether an inbox can be read now: its kind's provider is active and takes its source's settings. */
   available(inbox: Pick<HouseInbox, "source">): boolean {
     const provider = this.provider(inbox.source.kind);

@@ -138,8 +138,10 @@ export interface InboxView {
    * `waiting`: it waits for its messenger bot, still read by another reader of this Household (said once that has taken
    * a while). `paused`: its workspace is paused, and why: it is not checked until that is fixed. `off`: the Inboxes
    * plugin is off or not working, in the owner's words: nothing is checked; its settings and events are kept.
+   * `unavailable`: its source can't be read now (no plugin on reads its kind, or its settings are not ones its kind
+   * takes), in the owner's words: not checked; its counts, settings, pause and bots stay.
    */
-  status: Omit<InboxState, "cursor" | "seen" | "pending" | "fingerprint" | "notifications"> & { pendingCount: number; running: boolean; waiting?: string; paused?: string; off?: string };
+  status: Omit<InboxState, "cursor" | "seen" | "pending" | "fingerprint" | "notifications"> & { pendingCount: number; running: boolean; waiting?: string; paused?: string; off?: string; unavailable?: string };
 }
 
 /**

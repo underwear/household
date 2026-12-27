@@ -400,3 +400,23 @@ describe("a source provider's locks across its activations (P5.6 review M2, M3)"
     await service.stop();
   });
 });
+
+describe("an unreadable source as the owner sees it (P5.6 review M6)", () => {
+  test("its provider off: not checked, said so, its kind named as it is, its waiting events counted, Check now refused", async () => {
+    const { configInboxSchema } = await import("../../src/core/house-inboxes");
+    const notes = configInboxSchema.parse({ name: "notes", title: "Notes", channel: "1", pets: ["alice"], source: { kind: "notes", server: "notes.example.com", token: "notes-token-55" } });
+    const kit = inboxHostKit({ houses: [house({ inboxes: [feed, notes] })], poll: source(() => []) });
+    await kit.start();
+    // Kept by a run of its provider before: two events waiting.
+    const pending = (id: string) => ({ item: item(id), channel: "1", pets: ["alice"], delivered: [] });
+    kit.store.set("house.inboxes.v1.work/notes", JSON.stringify({ fingerprint: "kept", initialized: true, seen: [], pending: [pending("a"), pending("b")], recent: [], nextCheck: 0, failures: 0 }));
+    const view = kit.inboxes.list("work").find((each) => each.inbox.name === "notes")!;
+    expect(view.status.unavailable).toBe("not checked: no plugin on now reads notes sources; its settings and events are kept");
+    expect(view.status.pendingCount).toBe(2);
+    expect(view.inbox.source.kind as string).toBe("notes");
+    expect(kit.inboxes.list("work").find((each) => each.inbox.name === "feed")!.status.unavailable).toBeUndefined();
+    const status = await kit.api("GET", "/api/plugins/inbox/houses/work/status");
+    expect((status.body as { inboxes: { name: string; pendingCount: number; available: boolean }[] }).inboxes.find((each) => each.name === "notes")).toMatchObject({ pendingCount: 2, available: false });
+    await expect(kit.inboxes.run("work", "notes")).rejects.toThrow("source (notes) is unavailable");
+  });
+});
