@@ -384,7 +384,7 @@ test("settings that refer to themselves: the settings view answers, cut where th
   }
 }, 30_000);
 
-test("turned off while running as the records can't be read: failed with the refusal at that reload, never off with a way to turn it on", async () => {
+test("turned off while running as the records can't be read: failed with the refusal once its turn-off is over (its run untouchable meanwhile), never off with a way to turn it on", async () => {
   const f = await v0240("none", undefined);
   const store = new SqliteStore(fixtureDatabase(f.paths.stateDir));
   let failing = false;
@@ -395,6 +395,8 @@ test("turned off while running as the records can't be read: failed with the ref
     failing = true;
     writeSection(f.paths.configFile, { enabled: false });
     await f.reload();
+    // Its run turning off is untouchable (p6-design.md §4.7): failed with why as its finish ends, never cut.
+    for (const until = Date.now() + 10_000; (await claudeView(f)).state !== "failed" && Date.now() < until;) await Bun.sleep(50);
     expect(await claudeView(f)).toMatchObject({ state: "failed", reason: UNREADABLE });
     expect(botProblem(await status(f))).toContain(UNREADABLE);
   } finally {

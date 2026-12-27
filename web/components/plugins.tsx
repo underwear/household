@@ -168,6 +168,9 @@ function PluginConnectorForgets({ plugin }: { plugin: PluginView }) {
   return <ConnectorForgets rows={rows} on={plugin.state === "active" || plugin.state === "degraded"} />;
 }
 
+/** How often the Plugins page reads its rows again while a plugin is turning off. */
+const TURNING_OFF_REFRESH_MS = 3000;
+
 /** A plugin's state in the owner's words. */
 function stateWords(plugin: PluginView): string {
   if (plugin.state === "active") return "On";
@@ -245,12 +248,20 @@ export function PluginsSection({ notify }: { notify: (text: string, warning?: bo
     }
   }, []);
   useEffect(() => { void load(); }, [load]);
+  // A plugin turning off (its finish outside the reload, a sign-in renewal under a lease for up to 3 minutes) is shown
+  // as it goes: the rows are read again every few seconds until none is turning off.
+  const turningOff = (plugins ?? []).some((plugin) => plugin.state === "disabling");
+  useEffect(() => {
+    if (!turningOff) return undefined;
+    const timer = setInterval(() => { void load(); }, TURNING_OFF_REFRESH_MS);
+    return () => clearInterval(timer);
+  }, [turningOff, load]);
   const toggle = (plugin: PluginView, on: boolean) =>
     dialog.open({
       title: on ? `Turn ${plugin.label} on?` : `Turn ${plugin.label} off?`,
       body: on
         ? plugin.state === "failed" ? "Household tries it again. A plugin runs as Household itself." : "A plugin runs as Household itself: it may do what it lists here."
-        : "Its code stops at once. What it keeps (its data, its settings) stays, for when it is on again.",
+        : "Its code stops at once, but what it had under way finishes first (a sign-in renewal: up to 3 minutes). What it keeps (its data, its settings) stays, for when it is on again.",
       confirmLabel: on ? (plugin.state === "failed" ? "Try again" : "Turn on") : "Turn off",
       danger: !on,
       onConfirm: async () => {

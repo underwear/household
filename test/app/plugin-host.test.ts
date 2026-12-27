@@ -817,6 +817,7 @@ describe("review fixes", () => {
     const v1 = addLocal(stateDir, records, "notes", { "daemon.ts": "export const activate = () => undefined; // v1\n" });
     await start(host, on("notes"));
     await host.reconcile({});
+    await host.finishing("notes"); // removed once its turn-off is over (a finishing id is never removed: p6-design.md §4.7)
     records.markRemoved("notes", 2);
     host.removedLocal("notes");
     rmSync(v1, { recursive: true, force: true });

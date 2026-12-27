@@ -37,7 +37,7 @@ export interface PluginsView {
 /** What turning a plugin on or off came to: it on its own row, and what was done ("tried again": the breaker's mark cleared). */
 export interface PluginToggleView {
   plugin: PluginView;
-  done: "turned on" | "tried again" | "turned off" | "waits for a restart" | "turned on, but it failed" | `turning on in ${number} s: the previous run is still finishing` | `turning off: ${string}`;
+  done: "turned on" | "tried again" | "turned off" | "waits for a restart" | "turned on, but it failed" | `turning on in ${number} s: the previous run is still finishing` | "turns on once its previous run has finished" | `turning off: ${string}`;
   /** The reload goes on past the wait (it starts bots): its result is the log's. */
   applying?: true;
 }
@@ -138,11 +138,13 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
   const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "cache-control": "no-store" } });
   const viewOf = (id: string) => deps.host.list().find((each) => each.id === id);
   /** The reload, waited for a few seconds (a reload that starts bots takes minutes): past that it goes on, "applying". */
-  const applied = async (): Promise<{ applying?: true }> => {
+  const applied = async (by?: number): Promise<{ applying?: true }> => {
     const run = deps.apply().then(() => ({}));
     run.catch(() => undefined);
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const waited = new Promise<{ applying: true }>((resolve) => { timer = setTimeout(() => resolve({ applying: true }), deps.applyWaitMs ?? 5000); });
+    // Within the request's one answer deadline when it has one (`by`): never a fresh wait after a slow step.
+    const wait = Math.min(deps.applyWaitMs ?? 5000, by === undefined ? Number.POSITIVE_INFINITY : Math.max(0, by - Date.now()));
+    const waited = new Promise<{ applying: true }>((resolve) => { timer = setTimeout(() => resolve({ applying: true }), wait); });
     try { return await Promise.race([run, waited]); } finally { clearTimeout(timer); }
   };
   const known = (rawId: string): string => {
@@ -271,29 +273,36 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         const state = await applied();
         deps.log(`plugin ${id}: turned on${failed ? " (tried again)" : ""}`);
         const now = viewOf(id)!;
-        // On in household.yaml, but not running: said so, never as if it were (a restart to load its new code, or its failure).
-        const done: PluginToggleView["done"] = state.applying ? (failed || breaker ? "tried again" : "turned on")
+        // On in household.yaml, but not running: said so, never as if it were (a restart to load its new code, its
+        // failure, or its previous run still turning off: on by the reload that run's finish asks for, p6-design.md §4.7).
+        const done: PluginToggleView["done"] = now.state === "disabling" ? "turns on once its previous run has finished"
+          : state.applying ? (failed || breaker ? "tried again" : "turned on")
           : now.reason === RESTART_WORDS ? "waits for a restart" : now.state === "failed" ? "turned on, but it failed"
           // Its previous run still finishing (p4-design.md §2.6 c): on as soon as it has, by a reload of its own.
           : now.startsIn !== undefined && now.state === "disabled" ? `turning on in ${now.startsIn} s: the previous run is still finishing`
           : failed || breaker ? "tried again" : "turned on";
         return json({ plugin: now, done, ...state } satisfies PluginToggleView);
       }
+      // One answer deadline for the whole request (the reload, then the plugin's finish): never a fresh wait per step.
+      const answerBy = Date.now() + TURN_OFF_ANSWER_WAIT_MS;
       await deps.config.setPlugin(id, { enabled: false });
-      const state = await applied();
+      const state = await applied(answerBy);
       deps.log(`plugin ${id}: turned off`);
-      // Its finish runs outside the reload queue (p6-design.md §4.7): waited for here a while (its calls' drain and its
-      // deactivate), never in the queue; one still finishing then (a sign-in renewal under a lease) is said so.
+      // Its finish runs outside the reload queue (p6-design.md §4.7): waited for here (its calls' drain and its
+      // deactivate) within what is left of the deadline, never in the queue; answered early once it says it waits for a
+      // renewal (that can take minutes).
       const finishing = deps.host.finishing?.(id);
       if (finishing) {
-        let done = false;
-        void finishing.then(() => { done = true; });
-        // Answered once it is off, or once it says it waits for a renewal (that can take minutes), at most the wait.
-        const until = Date.now() + TURN_OFF_ANSWER_WAIT_MS;
-        while (!done && Date.now() < until && !viewOf(id)?.reason?.startsWith("turning off: a sign-in renewal")) await Promise.race([finishing, Bun.sleep(50)]);
+        let over = false;
+        void finishing.then(() => { over = true; });
+        while (!over && Date.now() < answerBy && !viewOf(id)?.reason?.startsWith("turning off: a sign-in renewal")) await Promise.race([finishing, Bun.sleep(50)]);
       }
       const now = viewOf(id)!;
-      return json({ plugin: now, done: now.state === "disabling" ? (now.reason?.startsWith("turning off: ") ? now.reason as `turning off: ${string}` : "turning off: what it had under way is finishing") : "turned off", ...state } satisfies PluginToggleView);
+      // Said as it is: still on (its reload queued behind another), finishing (draining, or a renewal under a lease), off.
+      const done: PluginToggleView["done"] = now.state === "active" || now.state === "degraded" ? "turning off: once the reload under way gets to it"
+        : now.state === "disabling" ? (now.reason?.startsWith("turning off: ") ? now.reason as `turning off: ${string}` : "turning off: what it had under way is finishing")
+        : "turned off";
+      return json({ plugin: now, done, ...state } satisfies PluginToggleView);
     } catch (error) {
       if (error instanceof NotFound) return json({ error: error.message }, 404);
       if (error instanceof HouseholdError) return json({ error: withoutPaths(error.message) }, 400);

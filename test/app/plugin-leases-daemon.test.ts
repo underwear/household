@@ -2,7 +2,11 @@ import { expect, test } from "bun:test";
 import { bundledPlugins, type BundledPlugin } from "../../src/app/plugins";
 import type { HouseholdPlugin, PluginContext } from "../../src/plugin-api";
 import { waitFor } from "../helpers";
-import { householdFixture, type HouseholdFixture } from "./household-fixture";
+import { FIXTURE, householdFixture, type HouseholdFixture } from "./household-fixture";
+import { join } from "node:path";
+import { writeFileSync } from "node:fs";
+import { resolvePaths } from "../../src/infra/paths";
+import { tempDir } from "../helpers";
 
 /*
  * Leases and the stop through the daemon (p6-design.md §4.7, H1c): the stop closes the lease gate at its signal, waits
@@ -129,10 +133,17 @@ test("stopAll after a disable: turned off while a renewal holds a lease (the own
     expect((answer!.body as { done: string }).done).toMatch(/^turning off: a sign-in renewal is finishing \(\d+ s\)$/);
     const listed = ((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string }[] }).plugins.find((each) => each.id === "signer")!;
     expect(listed.state).toBe("disabling");
-    // A config edit applies meanwhile (the disable waits outside the queue).
+    // A bot edit applies meanwhile (the disable waits outside the queue): a new bot is placed within one reload.
+    await f.config.addPet(FIXTURE.house, "helper", { title: "Helper", agent: "fake-harness" as never, key: "fake" });
     const reloading = Date.now();
     await f.reload();
     expect(Date.now() - reloading).toBeLessThan(5000);
+    await waitFor(() => f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "helper"), 5000);
+    // A late error of its run turning off is said and ignored at once, never queued.
+    const strayed = Date.now();
+    await daemon.strayError("signer", "late");
+    expect(Date.now() - strayed).toBeLessThan(500);
+    expect(((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string }[] }).plugins.find((each) => each.id === "signer")!.state).toBe("disabling");
     const started = Date.now();
     await daemon.stop();
     stopped = true;
@@ -155,4 +166,127 @@ test("the rest of the stop after its lease wait is measured, and well within the
   // The measurement the ladder's margin is set from (core/stop-bounds.ts), on the gate fixture.
   console.info(`the rest of the stop took ${ms} ms`);
   expect(ms).toBeLessThan(20_000);
+}, 60_000);
+
+/** A second fixture plugin, counting its activations: what a reload after the stop would start again. */
+function watcherBundled(count: { activations: number; deactivations: number }): BundledPlugin {
+  const plugin: HouseholdPlugin = { activate: () => { count.activations++; return undefined; }, deactivate: () => { count.deactivations++; } };
+  return { manifest: { name: "household-plugin-watcher", version: "1.0.0", type: "module", private: true, household: { id: "watcher", label: "Watcher", description: "A fixture.", entry: { daemon: "./daemon.ts" }, defaultEnabled: true, grants: [] } }, load: async () => plugin };
+}
+
+test("no reload after the stop has begun: a finish's reload waiting for the config lock when SIGTERM comes turns nothing on again once it gets the lock", async () => {
+  const f = await householdFixture();
+  const exchange = holdExchange(f);
+  f.runtime.output = () => "READY";
+  const signer: Signer = { deactivated: 0 };
+  const watcher = { activations: 0, deactivations: 0 };
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), signerBundled(signer), watcherBundled(watcher)], timeouts: { leaseCap: 60_000 } } });
+  let stopped = false;
+  let unlock = () => {};
+  try {
+    const ctx = signer.ctx!;
+    const vm = await ctx.agents!.utility("fixture-signin", "renew");
+    const lease = ctx.drain!.lease("renewal of key k")!;
+    void vm.exec(["sh", "-c", "renew"], "token", 30_000, lease);
+    await waitFor(() => exchange.running() === 1, 5000);
+    await f.api("POST", "/api/plugins/signer/disable", {});
+    // The config lock held: the reload the finish asks for waits for it.
+    const locked = new Promise<void>((resolve) => { unlock = resolve; });
+    void f.config.withCurrent(() => locked);
+    lease.end();
+    await waitFor(() => f.lines.some((line) => line.includes("plugin Signer is off")), 5000);
+    // SIGTERM now: the stop turns the watcher off; then the lock is free and the waiting reload runs.
+    const stopping = daemon.stop().then(() => { stopped = true; });
+    await waitFor(() => watcher.deactivations === 1, 10_000);
+    unlock();
+    await stopping;
+    await Bun.sleep(300);
+    expect(watcher.activations).toBe(1);
+  } finally {
+    unlock();
+    exchange.release();
+    if (!stopped) await daemon.stop().catch(() => {});
+  }
+}, 60_000);
+
+test("the signal alone ends open leases at its deadline, whatever the daemon is doing (no stop called yet), and shuts the lease gate", async () => {
+  const f = await householdFixture();
+  const exchange = holdExchange(f);
+  let signal!: (at: number) => void;
+  const stopSignal = new Promise<number>((resolve) => { signal = resolve; });
+  f.runtime.output = () => "READY";
+  const signer: Signer = { deactivated: 0 };
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), signerBundled(signer)], timeouts: { leaseCap: 60_000 } }, stopLeaseWaitMs: 400, stopSignal });
+  try {
+    const ctx = signer.ctx!;
+    const vm = await ctx.agents!.utility("fixture-signin", "renew");
+    const lease = ctx.drain!.lease("renewal of key k")!;
+    const ran = vm.exec(["sh", "-c", "renew"], "token", 30_000, lease);
+    await waitFor(() => exchange.running() === 1, 5000);
+    signal(Date.now());
+    await Bun.sleep(20);
+    expect(ctx.drain!.lease("after the signal")).toBeUndefined();
+    expect(await ran).toEqual({ ok: false, output: "" });
+    expect(f.lines.filter((line) => line.includes("did not finish before Household stopped"))).toHaveLength(1);
+  } finally {
+    exchange.release();
+    await daemon.stop();
+  }
+}, 60_000);
+
+test("as a process: a stop that ends past its hard bound (held up by work its timer could not interrupt) is no clean stop: exit 1, said", async () => {
+  const dirs = { HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() };
+  const paths = resolvePaths(dirs);
+  writeFileSync(paths.configFile, "daemon:\n  agentPort: 0 # any free port: never the real daemon's\n  webPort: 0\n");
+  const env = { ...process.env, ...dirs, HOUSEHOLD_TELEGRAM_API: undefined, STOP_BOUND_MS: "400", BLOCK_STOP_MS: "800" };
+  const proc = Bun.spawn(["bun", join(import.meta.dir, "run-daemon.ts")], { env, stdout: "pipe", stderr: "pipe" });
+  const output = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]).then((parts) => parts.join(""));
+  try {
+    const deadline = Date.now() + 10_000;
+    const { callControl } = await import("../../src/infra/control-socket");
+    while ((await callControl<{ state: string }>(paths.socket, "/status").catch(() => undefined))?.state !== "running") {
+      if (Date.now() > deadline) throw new Error("not running");
+      await Bun.sleep(20);
+    }
+    proc.kill("SIGTERM");
+    expect(await proc.exited).toBe(1);
+    expect(await output).toContain("stopping: not done 120 s after the signal: exiting now");
+  } finally {
+    if (proc.exitCode === null) proc.kill("SIGKILL");
+  }
+}, 30_000);
+
+/** A plugin with one bot tool whose call never answers: a call in flight when the stop comes (it drains to its bound). */
+function hangingBundled(): BundledPlugin {
+  const plugin: HouseholdPlugin = { activate: () => ({ tools: { tools: () => [{ name: "hanger_wait", description: "Waits.", inputSchema: { type: "object" }, call: () => new Promise<string>(() => {}) }] } }) };
+  return { manifest: { name: "household-plugin-hanger", version: "1.0.0", type: "module", private: true, household: { id: "hanger", label: "Hanger", description: "A fixture.", entry: { daemon: "./daemon.ts" }, defaultEnabled: true, grants: ["bot-tools"] } }, load: async () => plugin };
+}
+
+test("the rest of the stop, busy (a lease open until the deadline, a plugin call in flight draining to its bound), measured: within the ladder's margin", async () => {
+  const f = await householdFixture();
+  const exchange = holdExchange(f);
+  f.runtime.output = () => "READY";
+  const signer: Signer = { deactivated: 0 };
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), signerBundled(signer), hangingBundled()], timeouts: { leaseCap: 60_000 } }, stopLeaseWaitMs: 1000 });
+  let stopped = false;
+  try {
+    const ctx = signer.ctx!;
+    const vm = await ctx.agents!.utility("fixture-signin", "renew");
+    void vm.exec(["sh", "-c", "renew"], "token", 30_000, ctx.drain!.lease("renewal of key k")!);
+    await waitFor(() => exchange.running() === 1, 5000);
+    void f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "hanger_wait", arguments: {} } }).catch(() => undefined);
+    await Bun.sleep(300);
+    const started = Date.now();
+    await daemon.stop();
+    stopped = true;
+    const line = f.lines.find((each) => each.includes("stopping: the rest of the stop took"))!;
+    const ms = Number(/took (\d+) ms/.exec(line)![1]);
+    console.info(`busy: the rest of the stop took ${ms} ms (the whole stop ${Date.now() - started} ms)`);
+    // The call drains to its 5 s bound, then deactivate: inside the 20 s between the lease wait and the hard stop.
+    expect(ms).toBeLessThan(20_000);
+    expect(f.lines.filter((each) => each.includes("did not finish before Household stopped"))).toHaveLength(1);
+  } finally {
+    exchange.release();
+    if (!stopped) await daemon.stop().catch(() => {});
+  }
 }, 60_000);

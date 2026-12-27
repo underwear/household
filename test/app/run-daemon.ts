@@ -35,13 +35,20 @@ if (strays) {
     for (let each = 0; each < exceptions; each++) setTimeout(() => { throw new TypeError(`thrown with ${secret}`); }, 0);
   });
 }
+// BLOCK_STOP_MS: the gateway's stop ends with that long a synchronous pause (work the hard stop's timer can't interrupt).
+const blockStop = Number(process.env.BLOCK_STOP_MS ?? 0);
 const paths = resolvePaths();
 // No top-level await, as `house`'s own entry (cli/main.ts): with one pending, Bun defers its exit on an error nothing handles.
 // QUICK_STOP_MS: the quick-stop window, shorter (a run past it forgets the exits before it).
 runDaemon(paths, () => {
   const services = testServices(paths, runtime);
-  return { ...services, network: services.network() };
-}, process.env.QUICK_STOP_MS ? { quickStopMs: Number(process.env.QUICK_STOP_MS) } : {}).catch((error: unknown) => {
+  const network = services.network();
+  if (blockStop) {
+    const stop = network.stop.bind(network);
+    network.stop = async () => { await stop(); const until = Date.now() + blockStop; while (Date.now() < until) { /* blocked */ } };
+  }
+  return { ...services, network };
+}, { ...(process.env.QUICK_STOP_MS ? { quickStopMs: Number(process.env.QUICK_STOP_MS) } : {}), ...(process.env.STOP_BOUND_MS ? { stopBoundMs: Number(process.env.STOP_BOUND_MS) } : {}) }).catch((error: unknown) => {
   process.stderr.write(`${String((error as Error)?.stack ?? error)}\n`);
   process.exit(1);
 });

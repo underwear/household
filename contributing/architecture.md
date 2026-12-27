@@ -112,10 +112,16 @@ web (own package) ──► /api of the daemon; types from src/
   passes to `stop`): a renewal's exec (60 s) < the **lease wait** at signal + 100 s (`STOP_LEASE_WAIT_MS`: built-in
   renewals, plugin leases, then the sign-in VMs' drains, one deadline; `closeLeases` shuts the lease gate at its start,
   `endOpenLeases` ends what is left at it, with the stop's line) < the **hard stop** at signal + 120 s
-  (`STOP_BOUND_MS`, `armHardStop`: exit 1) < the service manager's kill at 150 s (`SERVICE_STOP_TIMEOUT_S`). The rest
-  of the stop after the lease wait is logged ("the rest of the stop took N ms"): 4 to 5 ms on the gate fixture; its
-  worst case by construction is the plugins' drain and `deactivate`, 5 s each, in parallel, well inside the 20 s margin.
-  A crash stop (5 s) waits for no lease.
+  (`STOP_BOUND_MS`, `armHardStop`: exit 1; a stop that ends past it is no clean stop either, checked before one is
+  recorded) < the service manager's kill at 150 s (`SERVICE_STOP_TIMEOUT_S`). From the signal on (`stopSignal`, even
+  during the start, and on a failed start's path) the plugins' lease gate is shut and their open leases end at the
+  lease deadline whatever the stop is doing. At a stop every plugin's drain, a claimed execute's too, is cut at the
+  lease deadline + 10 s (`STOP_DRAIN_CUT_MS`, +110 s), leaving its programs' exits (2 s), `deactivate` (5 s) and the
+  services the last 10 s. The rest of the stop after the lease wait is logged ("the rest of the stop took N ms"): about
+  5 ms idle and about 5 s busy (a lease open to the deadline and a plugin call draining to its 5 s bound) on the gate
+  fixture. The hard stop's timer runs on the daemon's own event loop: synchronous work that never yields delays it (it
+  is caught by the elapsed-time check after the stop, or by the service manager's kill); a strict wall-clock kill would
+  need a watchdog outside the process, which Household does not have. A crash stop (5 s) waits for no lease.
   `LEGACY_GRANTS` apply only to the bundled plugin of the id, or a local one added over it with `--override`.
   The grants that act in a bot's or an inbox's name (`REGISTRY_GRANTS`: `bot-turns`, `inbox-delivery`,
   `owner-requests`) come only from there (`LegacyGrant.grants`, with the `origins` of messages an id owns and the
