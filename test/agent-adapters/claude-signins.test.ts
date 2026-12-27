@@ -453,7 +453,7 @@ test("a new sign-in's save calls off a pending deletion of its name under the ke
   expect(order).toEqual(["busy", "claimed claude (saved: false)", "key claude"]);
 });
 
-test("a key's renewals held by its deletion: a due token boots no VM; one booting closes unused; `abort` closes the VM of the one under way", async () => {
+test("a key's renewals held by its deletion: a due token boots no VM; `abort` closes the VM of the one under way", async () => {
   const store = new SigninStore(join(tempDir(), "claude-auth"));
   await store.save("claude", credentials("old", Date.now() + 30 * 60_000), account);
   const state = new SigninState();

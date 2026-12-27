@@ -8,6 +8,8 @@ import { keySecret } from "../../src/app/gateway";
 import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
 import { codexKeeper, codexSubscription, startCodexSubscriptions } from "../../src/agent-adapters/codex-app-server/credential-source";
 import { CodexRefresher } from "../../src/agent-adapters/codex-app-server/host-auth";
+import { knownChannelKinds } from "../../src/app/kinds";
+import { ConfigStore } from "../../src/infra/config-store";
 import type { AgentAdapter, KeyUse } from "../../src/core/agent";
 import { namesSource, type CredentialSource, type CredentialKeys, type LiveCredentialSource } from "../../src/core/credential-source";
 import type { AgentKey } from "../../src/core/keys";
@@ -237,4 +239,14 @@ test("a ChatGPT store is deleted only once the refresh holding it is over, and a
   const fresh = new CodexRefresher(async (home) => { refreshed.push(home); });
   (await codexKeeper(root, fresh)({ keys: [{ name: "due", provider: "openai", value: "codex-chatgpt:account-1" }], onToken() {} })).stop();
   expect(refreshed).toHaveLength(1);
+});
+
+test("a sign-in key a source writes to household.yaml calls off a pending deletion of its name, under the config's lock before the file is written", async () => {
+  const file = join(tempDir(), "household.yaml");
+  const config = new ConfigStore(file, knownChannelKinds, []);
+  const seen: { name: string; written: boolean }[] = [];
+  const keys = configKeys(config, (name) => seen.push({ name, written: existsSync(file) && readFileSync(file, "utf8").includes(`${name}:`) }));
+  await keys.add("k", { provider: "anthropic", value: "claude-signin:org-1", note: "Claude sign-in" });
+  await keys.update("k", { provider: "anthropic", value: "claude-signin:org-1", note: "again" });
+  expect(seen).toEqual([{ name: "k", written: false }, { name: "k", written: true }]);
 });
