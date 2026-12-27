@@ -18,7 +18,7 @@ import { connectorListProblem, type FailClosedShape } from "../core/connector-li
 import { connectorContributionsProblem, describedConnectorProblem } from "../core/connector-contract";
 import { describedSourceProblem, sourceContributionsProblem } from "../core/secret-sources";
 import type { KeyListing, KeyValueStore } from "../infra/sqlite-store";
-import type { MessengerContribution, MessengerDescription, Opened, PluginWantedChannel, WantedChannel } from "../core/messenger";
+import { messengerDescription, type MessengerContribution, type MessengerDescription, type Opened, type PluginWantedChannel, type WantedChannel } from "../core/messenger";
 import type { House } from "../core/household";
 import { isHouseFeature, isKeptSwitch, KEPT_SWITCHES, type RegisteredFeature } from "../core/house-features";
 import type { ContextBlock } from "../core/context";
@@ -52,12 +52,12 @@ import { endedWords, type Requester, type RequestsEnd } from "./owner-requests";
 import type { Previews } from "./previews";
 import type { VolumeRequests } from "./volumes";
 import type { BotDataHook } from "./bot-data";
-import type { BotReservations } from "./bot-reservations";
+import type { BotReservations, LongReader } from "./bot-reservations";
 import { pluginNet, type OutboundIO, type OutboundLedger } from "./plugin-net";
 import { pinnedDialer } from "../infra/outbound";
 import { layoutOfFiles, type AgentAdapter, type HarnessLayout, type KeyKindSpec, type SubscriptionMarker } from "../core/agent";
 import { declaredKeyEnv, describedHarnessProblem, literalsProblem, type DeclaredKeyEnv, type HarnessLiterals } from "../core/harness-contract";
-import type { DescribedHarness, HarnessDriver, InboxCheck, InboxDeliveryOptions, InboxSourceContribution, PluginFetchInit, PluginInboxes } from "../core/plugin";
+import type { DescribedHarness, DescribedInboxSource, HarnessDriver, InboxCheck, InboxDeliveryOptions, InboxSourceContribution, PluginFetchInit, PluginInboxes } from "../core/plugin";
 import { describedInboxProblem } from "../core/inbox-kinds";
 import type { InboxSecretPaths } from "../core/redact";
 import type { InboxConsumerSide, SourceProvider as InboxSourceProvider } from "./inbox-seam";
@@ -136,6 +136,11 @@ export interface CallRecord {
    * `fetchOwned` reaches from this call, never another inbox's record of the same origin; nothing once the call settled.
    */
   ownedInbox?: () => readonly OwnedTarget[];
+  /**
+   * An inbox source's `lease` (P5.7): the one bot its `ctx.messenger.holdBot` may take from this call (the inbox's own,
+   * `<platform>:<bot>` as core keys it), held as an inbox's reader, named in core's words (its workspace and name).
+   */
+  inboxLease?: { bot: string; words: () => string };
   /**
    * The inbox source's call whose binding (`ownedInbox`) this one carries (a timer that call scheduled through
    * `ctx.timers`, or one such a timer scheduled): the binding ends once that call settled (P5.6 re-check 2, H2).
@@ -826,6 +831,12 @@ export interface PluginHostDeps {
    * is on (after its drain, before it registers). Idempotent both. None: nothing is held.
    */
   holds?: { hold(origin: string): void; release(origin: string): void };
+  /**
+   * The inbox source kinds on changed (p5-design.md §3.7 b): a plugin that provides some is on now (after its drain,
+   * before it registers), or was turned off or failed (disable step 2). Core's inboxes take or let go of the locks their
+   * sources read under at once (`HouseInboxes`).
+   */
+  inboxSourcesChanged?(): void;
   /**
    * Scheduled turns, core's side (app/turns.ts): what `ctx.turns` asks of core for a plugin with the registry grant
    * `bot-turns` and an origin Household's registry gives it. None: such a plugin fails as it is turned on.
@@ -1566,6 +1577,8 @@ export class PluginHost {
   /** The origins `entry` owns are held (it is turned off or failed) or released (it is on): what is of them waits, or goes. */
   private markOrigins(entry: Entry, how: "hold" | "release"): void {
     for (const origin of this.registryOf(entry)?.origins ?? []) this.deps.holds?.[how](origin);
+    // Its inbox source kinds come and go at the same two points: core's inboxes follow (their bots' locks).
+    if (entry.manifest?.provides.inboxSources?.length) { try { this.deps.inboxSourcesChanged?.(); } catch { /* the next check asks again */ } }
   }
 
   /**
@@ -2227,12 +2240,12 @@ export class PluginHost {
    * its id, or one it keeps from before, `provides.features`), a channel kind or a platform it provides. Its label, and
    * whether it failed. Undefined for any other name, and for a plugin on (its names are the registries' then).
    */
-  offOwner(what: "switch" | "kind" | "platform", name: string): OffPlugin | undefined {
+  offOwner(what: "switch" | "kind" | "platform" | "inbox", name: string): OffPlugin | undefined {
     for (const entry of this.sorted()) {
       const provides = entry.manifest?.provides;
       if (!provides || entry.clashed || entry.describeGen?.alive) continue;
       const has = what === "switch" ? (entry.id === name && provides.switch !== undefined) || (provides.features ?? []).includes(name)
-        : what === "kind" ? (provides.channelKinds ?? []).includes(name) : (provides.platforms ?? []).includes(name);
+        : what === "kind" ? (provides.channelKinds ?? []).includes(name) : what === "inbox" ? (provides.inboxSources ?? []).includes(name) : (provides.platforms ?? []).includes(name);
       if (has) return { id: entry.id, label: entry.label, ...(entry.state === "failed" ? { failed: true as const } : {}) };
     }
     return undefined;
@@ -2841,8 +2854,13 @@ export class PluginHost {
           if (signal.aborted) drop(); else signal.addEventListener("abort", drop, { once: true });
         } }) } : {}),
         ...(lease ? {
-          lease: (fields, signal, waiting) => {
-            const taking = this.call(entry.id, gen, `its inbox source ${source.kind}'s lease`, () => lease(fields, signalOf(signal), (holder: string) => { try { waiting(String(holder).slice(0, 200)); } catch { /* the consumer's own */ } }));
+          lease: (fields, signal, waiting, inbox) => {
+            // The bot this inbox reads, as core tells it (its kind's bot field, by its plugin's platform's `botOf`): the one
+            // bot its `holdBot` may take from this call, as an inbox's reader, named in core's words (P5.7).
+            const bot = this.inboxBotOf(entry, gen, described, fields);
+            const words = inbox ? `workspace ${inbox.house}'s inbox ${inbox.name}` : "an inbox";
+            // A lease waits for its bot as long as it takes: it holds no disable up (its lock goes at the drain's end).
+            const taking = this.call(entry.id, gen, `its inbox source ${source.kind}'s lease`, () => lease(fields, signalOf(signal), (holder: string) => { try { waiting(String(holder).slice(0, 200)); } catch { /* the consumer's own */ } }), { drains: false, ...(bot === undefined ? {} : { record: (record: CallRecord) => { record.inboxLease = { bot, words: () => words }; } }) });
             if (taking === null || taking === undefined) return null;
             // Its letting go, as its code: once its run has ended its locks are let go by the host anyway (P4 §4.9).
             return Promise.resolve(taking).then((release) => (typeof release === "function" ? () => { try { this.call(entry.id, gen, `its inbox source ${source.kind}'s release`, () => release()); } catch { /* let go at its run's end */ } } : undefined));
@@ -2850,6 +2868,22 @@ export class PluginHost {
         } : {}),
       }]];
     }));
+  }
+
+  /**
+   * The bot an inbox of `described`'s kind reads (`<platform>:<bot>`), as core keys its channels': its described bot field
+   * (`messengerBot`) by the plugin's one platform's `botOf` (its code, wrapped). Undefined when its kind names no bot,
+   * the plugin has not one platform, or it can't tell.
+   */
+  private inboxBotOf(entry: Entry, gen: Generation, described: DescribedInboxSource, fields: Record<string, unknown>): string | undefined {
+    const platforms = entry.manifest?.provides.platforms ?? [];
+    const credential = described.messengerBot === undefined ? undefined : fields[described.messengerBot];
+    if (platforms.length !== 1 || typeof credential !== "string") return undefined;
+    const spec = entry.described?.messenger?.platforms.find((each) => each.platform === platforms[0]);
+    if (!spec?.botOf) return undefined;
+    let bot: unknown;
+    try { bot = this.call(entry.id, gen, "its platform's botOf", () => spec.botOf!(credential)); } catch { return undefined; }
+    return typeof bot === "string" && bot !== "" ? `${platforms[0]}:${bot}` : undefined;
   }
 
   /**
@@ -2969,12 +3003,20 @@ export class PluginHost {
         strict();
         const key = keyOf(bot);
         if (typeof reader?.words !== "function") throw new HouseholdError("a bot's reader says who it is (words())");
-        // Its bot is one a channel it was asked to open names (its credential's `botOf`): never another bot, a plugin's or
-        // core's, read for good under its name.
-        if (!entry.toldBots?.has(key)) throw new HouseholdError("a bot is held for good only for a channel the plugin was asked to open: this bot is none of its channels'");
+        // From an inbox source's `lease` (its call under way, this generation's): only that inbox's own bot, as core keys
+        // it, held as an inbox's reader in core's words; never another bot from there (P5.7).
+        const record = this.calls.getStore();
+        const lease = record?.plugin === entry.id && record.generation === gen.id && !record.settled ? record.inboxLease : undefined;
+        if (record?.plugin === entry.id && record.inboxLease && !lease) throw new HouseholdError("an inbox's lease takes its bot while its call runs");
+        if (lease && lease.bot !== key) throw new HouseholdError("an inbox's lease holds the bot its inbox reads, and no other");
+        // Else its bot is one a channel it was asked to open names (its credential's `botOf`): never another bot, a
+        // plugin's or core's, read for good under its name.
+        if (!lease && !entry.toldBots?.has(key)) throw new HouseholdError("a bot is held for good only for a channel the plugin was asked to open: this bot is none of its channels'");
         const stopped = AbortSignal.any([signal, gen.controller.signal]);
         if (!this.deps.reservations) return stopped.aborted ? undefined : keep(() => {});
-        const release = await this.deps.reservations.hold(key, { kind: "channel", words: wordsOf(reader) }, stopped, waiting === undefined ? undefined : told(waiting, "its wait for a bot"));
+        // plugin-ids: a kind of reader of a messenger bot (an inbox's lease), not the plugin `inbox`
+        const as: LongReader = lease ? { kind: "inbox", words: lease.words } : { kind: "channel", words: wordsOf(reader) };
+        const release = await this.deps.reservations.hold(key, as, stopped, waiting === undefined ? undefined : told(waiting, "its wait for a bot"));
         if (!release) return undefined;
         // Granted as it ended: let go at once, nothing of it reads any more.
         if (gen.finished) { release(); return undefined; }
@@ -4078,7 +4120,10 @@ export class PluginHost {
   messengerDescriptions(): MessengerDescription[] {
     const order = new Map(this.deps.bundled.map((each, index) => [PluginHost.idOf(each.manifest), index]));
     const rank = (id: string) => order.get(id) ?? Number.MAX_SAFE_INTEGER;
-    return [...this.described()].sort((a, b) => rank(a.id) - rank(b.id) || a.id.localeCompare(b.id)).flatMap(({ described }) => (described.messenger ? [{ platforms: described.messenger.platforms, kinds: described.messenger.kinds.map((kind) => ({ spec: kind.spec, schema: kind.schema as MessengerDescription["kinds"][number]["schema"], checks: kind.checks ?? {} })) }] : []));
+    return [...this.described()].sort((a, b) => rank(a.id) - rank(b.id) || a.id.localeCompare(b.id)).flatMap(({ described }) => {
+      const description = messengerDescription(described);
+      return description ? [description] : [];
+    });
   }
 
   /** A problem a plugin's messenger states, as core may log and show it: its plugin named, redacted, at most 300 characters. */

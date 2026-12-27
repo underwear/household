@@ -3,7 +3,7 @@ import { channelChecks, checkFields } from "../../src/app/channel-fields";
 import { bundledRegistry, httpDescription, httpRegistry, withBundledKinds, withBundledPlatforms } from "../plugins/http-channel-kit";
 import { describedKinds } from "../../src/core/messenger";
 import { withBuiltinChannels } from "../../src/app/channels";
-import { botKeyProblems, channelBotKey, CORE_KNOWN, configCheck, configWarnings, hostProblems, implicitOwners, inboxBotKey, knownChannelKinds, knownPlatforms, ownerProblem, ownerProblems, workspaceOwnerProblems } from "../../src/app/kinds";
+import { botKeyProblems, channelBotKey, CORE_KNOWN, configCheck, configWarnings, hostProblems, implicitOwners, knownChannelKinds, knownPlatforms, ownerProblem, ownerProblems, workspaceOwnerProblems } from "../../src/app/kinds";
 import { pausedWords } from "../../src/core/resource-state";
 import { isTelegramId } from "../../src/plugins/telegram/kind.ts";
 import { audienceOf, ownerPlatformNames, platformOf, type ChannelConfig } from "../../src/core/channels";
@@ -121,9 +121,10 @@ test("a bot serves one workspace on one token, whatever kind of channel runs it:
   expect(channelBotKey(live, "telegram-group", ` ${A} `)).toBe("telegram:4242");
   expect(channelBotKey(CORE_KNOWN, "telegram-group", A)).toBeUndefined();
   expect(channelBotKey(live, "slack-private", "xoxb-1")).toBeUndefined();
-  // An inbox's bot is keyed as Telegram's channels key theirs, with the plugin on or off: one lock.
-  expect(inboxBotKey({ kind: "telegram-bot", token: B })).toBe("telegram:4242");
-  expect(inboxBotKey({ kind: "rss" })).toBeUndefined();
+  // An inbox's bot is keyed as Telegram's channels key theirs, with the plugin on (its description) or off: one lock.
+  expect(live.inboxBot?.({ kind: "telegram-bot", token: B })).toBe("telegram:4242");
+  expect(CORE_KNOWN.inboxBot?.({ kind: "telegram-bot", token: B })).toBe("telegram:4242");
+  expect(live.inboxBot?.({ kind: "rss" })).toBeUndefined();
   expect(botKeyProblems([workspace("work", [{ kind: "telegram-dm", token: A, chat: "1" }, { kind: "telegram-group", token: A, chat: "-100123456789" }])], live)).toEqual([]);
   // One bot, one workspace, across workspaces, whatever kind each channel is.
   expect(botKeyProblems([workspace("work", [{ kind: "telegram-dm", token: A, chat: "1" }]), workspace("home", [{ kind: "telegram-group", token: B, chat: "-100123456789" }])], live))

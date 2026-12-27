@@ -16,7 +16,7 @@ import { bundledWanted, harnessImages, pluginWantedOn } from "./harness-images";
 import { legacyBlocks } from "./plugin-inherited";
 import type { HarnessFacts } from "../core/agent";
 import { unavailableWords } from "./channels";
-import { ChannelRegistry, configWarnings, workspaceOwnerProblems } from "./kinds";
+import { ChannelRegistry, configWarnings, messengerBots, workspaceOwnerProblems } from "./kinds";
 import { readBundled, describedHarnesses, describedMessengers, offBundled, pluginDoctorFindings, type BundledRead } from "./bundled-kinds";
 import { budgetProblems } from "../core/resources";
 import { workspaceProblems } from "../core/workspace-problems";
@@ -224,7 +224,7 @@ export async function doctor({ paths, config, agents = knownAgents(), run, image
     findings.push({ ok: true, text: `config: valid, workspaces: ${houses}, bots: ${pets.length}${unavailable.length ? ` (and ${unavailable.length} that cannot run)` : ""} (${paths.configFile})` });
     // A workspace whose config cannot apply holds up no other: said on its own (what the daemon did with it, below,
     // replaces this when it runs).
-    const problems = workspaceProblems(household.houses, kinds);
+    const problems = workspaceProblems(household.houses, kinds, messengerBots(registry));
     for (const house of household.houses) {
       const own = [...workspaceOwnerProblems(platforms, house), ...budgetProblems(house)].map((reason) => ({ reason }));
       const found = problems.filter((problem) => problem.house === house.name).map(({ reason, shared }) => ({ reason, ...(shared ? { instead: shared.house } : {}) }));

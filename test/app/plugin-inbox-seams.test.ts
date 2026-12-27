@@ -12,7 +12,7 @@ import { InboxDestinations } from "../../src/app/inbox-destinations";
 import { HouseInboxes } from "../../src/app/house-inboxes";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { coreProviders, InboxSeam, type InboxConsumerSide } from "../../src/app/inbox-seam";
-import { httpProviders } from "../plugins/inbox-kit";
+import { httpProviders, telegramProvider } from "../plugins/inbox-kit";
 import { householdPorts, OwnerDestinations } from "../../src/app/owner-destinations";
 import type { DialRequest, OutboundDialer, PinnedTarget } from "../../src/infra/outbound";
 import type { PluginRecord, PluginRecords } from "../../src/infra/plugin-store";
@@ -112,8 +112,10 @@ function setup(options: { poll?: InboxSourceContribution["poll"]; table?: Record
   // The http family is plugin Inboxes' (P5.6): its kinds as its host would hand them, beside the fixture provider's.
   const holder: { seam?: InboxSeam } = {};
   const http = httpProviders(async () => ({ items: [] }));
+  // Telegram's kind is the Telegram plugin's (P5.7): as its host would hand it, its updates echoing the bot's token.
+  const telegram = telegramProvider(async (source) => ({ items: [{ id: "u1", title: "update", text: `read with ${(source as { token: string }).token}` }] }));
   const seam = new InboxSeam({
-    core: coreProviders(async () => ({ items: [] })), plugins: () => new Map([...http, ...late.host!.inboxProviders()]), destinations, key: new Uint8Array([9]),
+    core: coreProviders(async () => ({ items: [] })), plugins: () => new Map([...http, ["telegram-bot", telegram] as const, ...late.host!.inboxProviders()]), destinations, key: new Uint8Array([9]),
     deliver: { post: async (_h, _i, item) => { posted.push(item); }, pet: (_h, _i, pet, item) => { delivered.push({ pet, item }); } },
   });
   holder.seam = seam;
@@ -430,8 +432,8 @@ describe("leases (review M3)", () => {
 
 describe("names and grants (§3.0, §5.4)", () => {
   const context = { version: VERSION, reservedIds: new Set<string>(), bundled: false };
-  test("a plugin claiming a kind core reads is refused, whatever it is (imap, telegram-bot, pop3); the http family is plugin Inboxes' (P5.6)", () => {
-    for (const kind of ["imap", "telegram-bot", "pop3"]) {
+  test("a plugin claiming a kind core reads is refused, whatever it is (imap, pop3); the http family is plugin Inboxes' (P5.6), telegram-bot Telegram's (P5.7)", () => {
+    for (const kind of ["imap", "pop3"]) {
       expect(() => validateManifest(manifest("grab", { grants: ["inbox-source"], provides: { inboxSources: [kind] } }), context)).toThrow(`the inbox source kind ${kind} is Household's own`);
     }
   });
@@ -459,6 +461,10 @@ describe("names and grants (§3.0, §5.4)", () => {
       const grab = validateManifest(manifest("grab", { grants: ["inbox-source"], provides: { inboxSources: [kind] } }), context);
       expect(host.nameClash(grab, [])).toBe(`the inbox source kind ${kind} is reserved for plugin inbox`);
     }
+    // A Telegram bot's updates, core's until P5.7: the Telegram plugin's alone, with it installed or not; the manifest
+    // itself passes (no longer a kind core reads), the host refuses the name.
+    const telegram = validateManifest(manifest("grab", { grants: ["inbox-source"], provides: { inboxSources: ["telegram-bot"] } }), context);
+    expect(host.nameClash(telegram, [])).toBe("the inbox source kind telegram-bot is reserved for plugin telegram");
     expect(host.nameClash(validateManifest(manifest("grab", { grants: ["inbox-source"], provides: { inboxSources: ["notes"] } }), context), [])).toBeUndefined();
   });
 });

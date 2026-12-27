@@ -33,6 +33,8 @@ export interface InboxRead { readonly mark: number; readonly generations: Map<st
 export interface InboxOptions {
   destinations?: InboxDestinations;
   plugins?: () => ReadonlyMap<string, SourceProvider>;
+  /** The installed plugin, not on now, that provides a source kind (`PluginHost.offOwner`): what an inbox of it says. */
+  needs?: (kind: string) => { id: string; label: string; failed?: boolean } | undefined;
   /** `work` with the workspaces as the config is written now, under its lock (`ConfigStore.withCurrent`). None: the reload's own read. */
   current?<T>(work: (houses: readonly House[]) => T): Promise<T>;
   /** A generation of inbox `name` ended (`ended`; none: only events from before generations were kept): its events queued in bots' mailboxes go. */
@@ -127,7 +129,7 @@ export class HouseInboxes {
     this.seam = new InboxSeam({
       core: coreProviders(poll), deliver, key, generationOf: (house, name) => this.store.inboxGeneration(house, name),
       ...(incarnations ? { incarnations } : {}), ...(hold ? { hold } : {}),
-      ...(options.destinations ? { destinations: options.destinations } : {}), ...(options.plugins ? { plugins: options.plugins } : {}),
+      ...(options.destinations ? { destinations: options.destinations } : {}), ...(options.plugins ? { plugins: options.plugins } : {}), ...(options.needs ? { needs: options.needs } : {}),
     });
   }
   /**

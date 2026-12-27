@@ -49,7 +49,7 @@ import { channelScope, describeCredential, type CredentialTimes, type GeneratedT
 import { failureAnswer } from "../infra/failures";
 import type { RouteEntry } from "./route-table";
 export type { RouteEntry } from "./route-table";
-import { channelBotKey, inboxBotKey, ownerProblem, type ChannelKinds, type Platforms } from "./kinds";
+import { channelBotKey, coreInboxBot, ownerProblem, type ChannelKinds, type KnownBots, type Platforms } from "./kinds";
 import type { PetStatus } from "./pet-plane";
 import { requestDomain, requestPort, type NetworkRequests } from "./network-requests";
 import { clearedCookie, cookieValue, sessionCookie, sessionCookieName, type WebAuth } from "./web-auth";
@@ -165,6 +165,8 @@ export interface WebRoutesDeps {
   resolveChat?: (kind: string, fields: Record<string, string>, member: string) => Promise<{ chat: string; owner: string; url: string }>;
   /** Their platforms (what an owner's id is). */
   platforms: Platforms;
+  /** The bot an inbox source reads itself, as the plugins on tell it (`ChannelRegistry.inboxBot`); none: core's alone. */
+  inboxBot?: (source: { kind: string } & Record<string, unknown>) => string | undefined;
   /** The daemon's reload (the same as `house reload`). */
   apply: () => Promise<unknown>;
   /**
@@ -396,7 +398,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   const featureRegistry = deps.features ?? new FeatureRegistry();
   const host = deps.host ?? hostCapacity();
   /** Bots as the live registry tells them apart (`deps.channelKinds`, `deps.platforms`: a plugin's while it is on). */
-  const liveBots = { kinds: () => deps.channelKinds, platforms: () => deps.platforms };
+  const inboxBot = deps.inboxBot ?? coreInboxBot;
+  const liveBots: KnownBots = { kinds: () => deps.channelKinds, platforms: () => deps.platforms, inboxBot };
   const bootNow = async (house: string, pet: string) => await deps.currentBoot?.(house, pet).catch(() => null) ?? null;
   const loadEffective = async () => {
     const household = await config.load();
@@ -776,7 +779,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     if (refused) throw new HouseholdError(refused);
     const spec = deps.channelKinds.get(kind);
     if (!spec || !deps.resolveChat) throw new HouseholdError(`no messenger finds a member's chat for kind ${shownKind(kind)} now`);
-    const { own, also } = await checkFields(deps.channelKinds, deps.checks, kind, given, { household, house, ref, platforms: deps.platforms });
+    const { own, also } = await checkFields(deps.channelKinds, deps.checks, kind, given, { household, house, ref, platforms: deps.platforms, inboxBot });
     const found = await deps.resolveChat(kind, own, member);
     // Its owner as an id of the kind's platform (its own words for one), never anything else.
     const problem = ownerProblem(deps.platforms, { platform: spec.platform, id: found.owner });
@@ -898,7 +901,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const groupId = found?.id ?? chat?.trim() ?? "";
       if (group && found?.problems.length) throw new HouseholdError(`the group ${found.title} is not ready: ${found.problems.join("; ")}`);
       if (group && !groupId) throw new HouseholdError("the bot's group was not found yet: add the bot to it, or write anything there");
-      const { own, also } = await checkFields(deps.channelKinds, deps.checks, kind, { token }, { household, house, ref, platforms: deps.platforms });
+      const { own, also } = await checkFields(deps.channelKinds, deps.checks, kind, { token }, { household, house, ref, platforms: deps.platforms, inboxBot });
       channel = { fields: { kind, ...own, chat: group ? groupId : owner.trim() }, also, owner: { platform: platform.platform, id: owner.trim() }, listen };
     } else if (body.channel && "slack" in body.channel) {
       const { token, appToken, member } = body.channel.slack;
@@ -1418,11 +1421,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const watcher = lister && deps.chatWatchers?.get(lister.kind);
       if (!deps.chatWatches || !spec || !watcher) throw new HouseholdError(`${spec?.label ?? `'${shownKind(kind)}'`} has no list of the chats its bot sees: type the chat's id`);
       // A typed token is checked as a new channel's: another workspace's bot, of any kind, and an inbox's are refused.
-      const token = known?.token ?? (await checkFields(deps.channelKinds, deps.checks, kind, { token: "token" in body ? body.token : "" }, { household, house: name!, ref, platforms: deps.platforms })).own.token!;
+      const token = known?.token ?? (await checkFields(deps.channelKinds, deps.checks, kind, { token: "token" in body ? body.token : "" }, { household, house: name!, ref, platforms: deps.platforms, inboxBot })).own.token!;
       const check = deps.checks.get(kind)?.get("token");
       const bot = channelBotKey(liveBots, kind, token);
       if (bot === undefined) throw new HouseholdError(`${spec.label} has no list of the chats its bot sees: type the chat's id`);
-      const inbox = household.houses.flatMap((each) => (each.inboxes ?? []).filter((one) => inboxBotKey(one.source) === bot).map((one) => `workspace ${each.name}'s inbox ${one.name}`))[0];
+      const inbox = household.houses.flatMap((each) => (each.inboxes ?? []).filter((one) => inboxBot(one.source as { kind: string } & Record<string, unknown>) === bot).map((one) => `workspace ${each.name}'s inbox ${one.name}`))[0];
       if (inbox) throw new HouseholdError(`${inbox} reads this bot, and a bot has one reader: its groups are not listed here`);
       // The config as written may be ahead of what runs (a reload failed, or is under way): a channel of this workspace
       // on the bot is listed once it runs, never by a watch that would take its messages meanwhile.
@@ -1457,7 +1460,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const endpoint = spec?.callerOwner !== undefined;
       if (endpoint && callerOwns === undefined) throw new HouseholdError("Say whether whoever holds the endpoint's token speaks as an owner (owner: true) or as a guest (owner: false); from the CLI, house endpoint add asks it with --owner or --guest.");
       if (!endpoint && callerOwns !== undefined) throw new HouseholdError("owner is only for an HTTP endpoint: add owners under Owners.");
-      const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, kind, own, { household, house: name!, ref, platforms: deps.platforms });
+      const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, kind, own, { household, house: name!, ref, platforms: deps.platforms, inboxBot });
       // A member's chat with the bot (a Slack DM, found from their member ID), as its kind's plugin finds it again now: the
       // chat the form shows must still be it, and the member becomes an owner on the kind's platform.
       if (slackMember !== undefined && !deps.resolveChat) throw new HouseholdError(`${spec?.label ?? shownKind(kind)} does not find its chat from a member`);
@@ -1490,7 +1493,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       ownFields(known.kind, own);
       generalForwarding(deps.channelKinds, known.kind, forwardGeneral);
       // A new token of its bot goes to the house's other channels on that bot too (`also`): one token per bot.
-      const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, known.kind, own, { household, house: name!, chat: known.unavailable ? undefined : known.chat, ref, platforms: deps.platforms });
+      const { own: kept, also } = await checkFields(deps.channelKinds, deps.checks, known.kind, own, { household, house: name!, chat: known.unavailable ? undefined : known.chat, ref, platforms: deps.platforms, inboxBot });
       const fields = { ...kept, ...(shown === undefined ? {} : { name: shown }), ...(note === undefined ? {} : { note: note?.trim() || null }), ...(pets === undefined ? {} : { pets }), ...(first === undefined ? {} : { default: first }), ...forwarding(forwardGeneral) };
       // What its kind refuses of them is said by the form's labels, never as the schema's own report.
       const after = await config.updateChannel(name!, id, fields, also).catch((error: unknown) => { throw fieldRefusal(deps.channelKinds.get(known.kind), name!, error); });

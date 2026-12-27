@@ -1,9 +1,10 @@
 import { web, webChat } from "../channel-adapters/web";
 import { channelName, type ChannelKinds, type ChannelKindSpec, type FieldCheck, type PlatformSpec } from "../core/channels";
-import { describedKinds, type MessengerContribution, type MessengerDescription } from "../core/messenger";
+import { describedKinds, type MessengerContribution, type MessengerDescription, type MessengerInboxBot } from "../core/messenger";
 import { unknownFeatures } from "../core/house-features";
 import { shownName } from "../core/names";
 import type { House, Household, Owner } from "../core/household";
+import type { MessengerBots } from "../core/workspace-problems";
 import { beyondHost, petResources, type HostCapacity, type ResourceAllocation } from "../core/resources";
 import { ConfigStore, type WriteGate } from "../infra/config-store";
 import { hostCapacity } from "../infra/host";
@@ -42,9 +43,9 @@ export const knownPlatforms = (): Platforms => REGISTRY.platforms;
  * come first, in the order they are given (the bundled messengers' in their registry's order: Telegram's first), so what
  * the admin offers first (a new channel's kind, an owner's platform) stays what it was before they were plugins.
  */
-function merged(extra: readonly MessengerDescription[]): { kinds: ChannelKinds; platforms: Platforms } {
-  if (extra.length === 0) return REGISTRY;
-  const kinds = new Map<string, ChannelKindSpec>(), platforms = new Map<string, PlatformSpec>();
+function merged(extra: readonly MessengerDescription[]): { kinds: ChannelKinds; platforms: Platforms; inboxBots: ReadonlyMap<string, MessengerInboxBot> } {
+  if (extra.length === 0) return { ...REGISTRY, inboxBots: NO_INBOX_BOTS };
+  const kinds = new Map<string, ChannelKindSpec>(), platforms = new Map<string, PlatformSpec>(), inboxBots = new Map<string, MessengerInboxBot>();
   for (const description of extra) {
     for (const platform of description.platforms) if (!REGISTRY.platforms.has(platform.platform) && !platforms.has(platform.platform)) platforms.set(platform.platform, platform);
   }
@@ -53,8 +54,11 @@ function merged(extra: readonly MessengerDescription[]): { kinds: ChannelKinds; 
     for (const spec of describedKinds(description)) if (!REGISTRY.kinds.has(spec.kind) && !kinds.has(spec.kind) && platforms.has(spec.platform)) kinds.set(spec.kind, spec);
   }
   for (const [name, spec] of REGISTRY.kinds) kinds.set(name, spec);
-  return { kinds, platforms };
+  // An inbox kind's bot, on its plugin's platform (the first description of a kind counts, as for channel kinds).
+  for (const description of extra) for (const each of description.inboxBots ?? []) if (!inboxBots.has(each.kind) && platforms.has(each.platform)) inboxBots.set(each.kind, each);
+  return { kinds, platforms, inboxBots };
 }
+const NO_INBOX_BOTS: ReadonlyMap<string, MessengerInboxBot> = new Map();
 
 /** A read-only map whose every read asks `current()`: one object, whatever it holds now. */
 export function liveMap<V>(current: () => ReadonlyMap<string, V>): ReadonlyMap<string, V> {
@@ -124,6 +128,15 @@ export class ChannelRegistry {
   readonly refusal = (kind: string): string | undefined => (this.kinds().has(kind) ? undefined : this.refused(kind));
   readonly kinds = (): ChannelKinds => merged(this.described()).kinds;
   readonly platforms = (): Platforms => merged(this.described()).platforms;
+  /**
+   * The bot an inbox source reads itself (`inboxBotKey`), as the plugins on tell it: a kind of a messenger plugin that
+   * names its bot (`MessengerDescription.inboxBots`), keyed as that plugin's channels are. Undefined for any other source,
+   * and for one of a kind no plugin on provides (it reads nothing now).
+   */
+  readonly inboxBot = (source: { kind: string } & Record<string, unknown>): string | undefined => {
+    const { platforms, inboxBots } = merged(this.described());
+    return inboxBotKey(platforms, inboxBots, source);
+  };
   /** `kinds()` as a map that reads it at every use: for what is handed one map once (the web routes). */
   readonly liveKinds: ChannelKinds = liveMap(() => this.kinds());
   /** `platforms()` likewise. */
@@ -135,9 +148,10 @@ export class ChannelRegistry {
  * household.yaml at `path`, its channels' own fields read by their kinds' adapters (this build's); a channel of a kind
  * it does not know is kept, unavailable. `check`: the app's check beyond the schema (`configCheck`), for what edits it.
  * `allocations`: what runs besides the configured bots (`agentAllocations`), for an edit's budget and name checks.
- * No secret or capability key may take a variable name the harnesses of this build keep (`reservedEnvOf`).
+ * No secret or capability key may take a variable name the harnesses of this build keep (`reservedEnvOf`). `known`: how
+ * bots are told apart, with those kinds (the registry they come from), for an inbox on a bot that already has a reader.
  */
-export const householdConfig = (path: string, check?: (household: Household) => string[], allocations?: (house: string) => ResourceAllocation[], kinds: () => ChannelKinds = knownChannelKinds, prepare?: () => Promise<unknown>, gate?: WriteGate) => new ConfigStore(path, kinds, reservedEnvOf(), check, allocations, prepare, gate);
+export const householdConfig = (path: string, check?: (household: Household) => string[], allocations?: (house: string) => ResourceAllocation[], kinds: () => ChannelKinds = knownChannelKinds, prepare?: () => Promise<unknown>, gate?: WriteGate, known: KnownBots = CORE_KNOWN) => new ConfigStore(path, kinds, reservedEnvOf(), check, allocations, prepare, gate, messengerBots(known));
 
 /**
  * What tells bots apart now: the kinds and platforms known (a running Household's registry, with the plugins' on, whose
@@ -146,9 +160,13 @@ export const householdConfig = (path: string, check?: (household: Household) => 
 export interface KnownBots {
   kinds(): ChannelKinds;
   platforms(): Platforms;
+  /** The bot an inbox source reads itself (`ChannelRegistry.inboxBot`); none: no inbox reads a bot (core's alone). */
+  inboxBot?(source: { kind: string } & Record<string, unknown>): string | undefined;
 }
-/** Core's kinds and platforms alone (no plugin's). */
-export const CORE_KNOWN: KnownBots = { kinds: knownChannelKinds, platforms: knownPlatforms };
+/** The bot an inbox source reads as core alone tells it (no plugin on): only as told while its plugin is off. */
+export const coreInboxBot = (source: { kind: string } & Record<string, unknown>): string | undefined => closedInboxBot(source);
+/** Core's kinds and platforms alone (no plugin's): an inbox's bot only as told while its plugin is off. */
+export const CORE_KNOWN: KnownBots = { kinds: knownChannelKinds, platforms: knownPlatforms, inboxBot: coreInboxBot };
 
 /**
  * A bot as Household tells bots apart, `<platform>:<bot>`, from a credential of `platform` (its `botOf`, a plugin's
@@ -162,45 +180,72 @@ const botKey = (platforms: Platforms, platform: string | undefined, credential: 
 /** The bot a channel of `kind` runs on `token` (`botKey`), by the kinds and platforms `known` has now. */
 export const channelBotKey = (known: KnownBots, kind: string, token: string): string | undefined => botKey(known.platforms(), known.kinds().get(kind)?.platform, token);
 /**
- * The bot an inbox source reads itself (its one reader), as the bot lock keys it, `<platform>:<bot>`: a Telegram bot
- * source's bot by its token's id, as Telegram's channels name it. Core's own until the inboxes become a plugin
- * (p4-design.md, step 5), so the lock it takes is the same whether Telegram's plugin is on or not. Undefined for a
- * source that reads no messenger's bot.
+ * The bot an inbox source reads itself (its one reader), as the bot lock keys it, `<platform>:<bot>`: for a kind whose
+ * plugin names the field holding its bot (`inboxBots`), that field's bot by the platform's `botOf` (wrapped), as the
+ * plugin's channels name theirs. Undefined for a source that reads no messenger's bot, or of a kind no plugin on
+ * provides.
  */
-export const inboxBotKey = (source: { kind: string; token?: unknown }): string | undefined => {
-  if (source.kind !== "telegram-bot" || typeof source.token !== "string") return undefined;
-  const bot = /^([1-9]\d{0,19}):\S+$/.exec(source.token.trim())?.[1];
-  // plugin-ids: the Telegram inbox source stays core's until step 5 (P5.7); its lock is keyed as the plugin's channels key theirs
-  return bot === undefined ? undefined : `telegram:${bot}`;
-};
+function inboxBotKey(platforms: Platforms, inboxBots: ReadonlyMap<string, MessengerInboxBot>, source: { kind: string } & Record<string, unknown>): string | undefined {
+  const reads = inboxBots.get(source.kind);
+  if (!reads) return closedInboxBot(source);
+  const credential = source[reads.field];
+  return typeof credential === "string" ? botKey(platforms, reads.platform, credential) : undefined;
+}
 
-/**
- * The bot of a Telegram channel this build cannot read now (its plugin off or missing), keyed as an inbox of that bot is
- * (`inboxBotKey`): undefined for any other kind.
+/*
+ * A Telegram bot while Telegram's plugin is off or missing (P4.2 review m1, kept by P5.7): a channel closed for it, and
+ * an inbox of its kind, still hold their bot, keyed as the plugin keys it (`telegram:<the token's id>`), so an edit that
+ * would give that bot a second reader is refused as it is with the plugin on, and nothing is granted it meanwhile. What
+ * the plugin tells while it is on (its platform's `botOf`) is the same key. One whose fields its kind refused runs none.
  */
-// plugin-ids: the Telegram inbox source stays core's until step 5 (P5.7): it weighs Telegram's channels' bots with the plugin off
+// plugin-ids: Telegram's channel kinds, weighed while its plugin is off (P4.2 review m1)
 const CLOSED_TELEGRAM_KINDS: ReadonlySet<string> = new Set(["telegram-private", "telegram-dm", "telegram-group", "telegram-plain-group"]);
-const closedTelegramBot = (channel: { kind: string; token: string }) => (CLOSED_TELEGRAM_KINDS.has(channel.kind) ? inboxBotKey({ kind: "telegram-bot", token: channel.token }) : undefined);
+// plugin-ids: Telegram's inbox source kind, weighed while its plugin is off (core keeps its description, P5.6)
+const CLOSED_TELEGRAM_INBOX = "telegram-bot";
+// plugin-ids: keyed as the plugin's platform keys a bot (`telegram:<bot>`)
+const closedTelegramBot = (token: string): string | undefined => { const id = /^([1-9]\d{0,19}):\S+$/.exec(token.trim())?.[1]; return id === undefined ? undefined : `telegram:${id}`; };
+/** The bot of a channel this build cannot read now (its plugin off or missing), when it is a Telegram one (above). */
+const closedChannelBot = (channel: { kind: string; token: string; unavailable?: { cause: string } }): string | undefined =>
+  channel.unavailable && channel.unavailable.cause !== "fields" && CLOSED_TELEGRAM_KINDS.has(channel.kind) ? closedTelegramBot(channel.token) : undefined;
+/** The bot of an inbox of a kind no plugin on provides, when it is Telegram's (above). */
+const closedInboxBot = (source: { kind: string } & Record<string, unknown>): string | undefined =>
+  source.kind === CLOSED_TELEGRAM_INBOX && typeof source.token === "string" ? closedTelegramBot(source.token) : undefined;
+/** The label of the platform of a bot told apart while its plugin is off (above). */
+// plugin-ids: Telegram's platform, by its label
+const closedLabel = (bot: string): string | undefined => (bot.startsWith("telegram:") ? "Telegram" : undefined);
 
-/** What in `houses` uses each bot (`channelBotKey`, `inboxBotKey`), in words: "workspace work's channel DM"; the first, by bot. */
+/** What in `houses` uses each bot (`channelBotKey`, `KnownBots.inboxBot`), in words: "workspace work's channel DM"; the first, by bot. */
 export function botAssignments(houses: readonly House[], known: KnownBots = CORE_KNOWN): Map<string, string> {
   const used = new Map<string, string>();
   const kinds = known.kinds();
   for (const house of houses) {
     for (const channel of house.channels) {
       // One this build cannot read runs no bot now: its token is only what the file holds there. But a Telegram channel
-      // closed while its plugin is off (or missing) holds its bot all the same, keyed as an inbox keys it, so nothing else
-      // takes the bot meanwhile (core's own reader of Telegram's bots, the inbox, until step 5).
-      const closed = channel.unavailable && channel.unavailable.cause !== "fields" ? closedTelegramBot(channel) : undefined;
-      const bot = kinds.get(channel.kind)?.builtin ? undefined : channel.unavailable ? closed : channelBotKey(known, channel.kind, channel.token);
+      // closed while its plugin is off (or missing) holds its bot all the same (`closedChannelBot`).
+      const bot = kinds.get(channel.kind)?.builtin ? undefined : channel.unavailable ? closedChannelBot(channel) : channelBotKey(known, channel.kind, channel.token);
       if (bot !== undefined && !used.has(bot)) used.set(bot, `workspace ${house.name}'s channel ${channelName(kinds, channel)}`);
     }
     for (const inbox of house.inboxes ?? []) {
-      const bot = inboxBotKey(inbox.source);
+      const bot = known.inboxBot?.(inbox.source as { kind: string } & Record<string, unknown>);
       if (bot !== undefined && !used.has(bot)) used.set(bot, `workspace ${house.name}'s inbox ${inbox.name}`);
     }
   }
   return used;
+}
+
+/**
+ * Bots as `known` tells them apart, as core's config check weighs them (`MessengerBots`): a channel's by its kind's
+ * platform, an inbox's by its kind's plugin (with the platform's label, for the words).
+ */
+export function messengerBots(known: KnownBots): MessengerBots {
+  return {
+    channel: (channel) => (known.kinds().get(channel.kind)?.builtin ? undefined : channel.unavailable ? closedChannelBot(channel) : channelBotKey(known, channel.kind, channel.token)),
+    inbox: (source) => {
+      const bot = known.inboxBot?.(source);
+      const label = bot === undefined ? undefined : known.platforms().get(bot.slice(0, bot.indexOf(":")))?.label ?? closedLabel(bot);
+      return bot === undefined || label === undefined ? undefined : { bot, label };
+    },
+  };
 }
 
 /** What in `houses` uses bot `bot`, in words (`botAssignments`); none: nothing. */
@@ -209,7 +254,7 @@ export const botUsedBy = (houses: readonly House[], bot: string, known: KnownBot
 /**
  * A bot serves one workspace, on one token, whatever kind of channel runs it: a channel on a bot another workspace's
  * channel runs, or on another token of a bot its own workspace runs, one line each (the later one). The same token
- * twice across workspaces is `botProblems`'s, a bot an inbox reads `telegramInboxProblems`'s. Bots are told apart by
+ * twice across workspaces is `botProblems`'s, a bot an inbox reads `inboxBotFindings`'s. Bots are told apart by
  * the kinds and platforms `known` has now: a plugin's, while it is on.
  */
 export function botKeyProblems(houses: House[], known: KnownBots = CORE_KNOWN): string[] {

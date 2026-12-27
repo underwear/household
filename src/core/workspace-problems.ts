@@ -1,5 +1,4 @@
-import { botFindings, channelFindings, channelKey, type ChannelKinds } from "./channels";
-import { inboxBotFindings } from "./house-inboxes";
+import { botFindings, channelFindings, channelKey, type ChannelConfig, type ChannelKinds } from "./channels";
 import type { House } from "./household";
 import { blueprintCapabilities, blueprintNetwork, routineBlocker, scoutProblems } from "./scouts";
 import { nestingIn } from "./volumes";
@@ -37,14 +36,49 @@ export interface WorkspaceProblem {
 }
 
 /**
- * What keeps each workspace of `houses` from applying, in the config check's order: its channels' own fields its kind
- * refuses, then its channels, the bots two workspaces' channels share, the inboxes on a bot already read, then by
- * workspace its volumes, capabilities and scout blueprints, then its secrets that share an environment variable. A
- * problem between two workspaces is the later one's (a bot), or each one's (volumes nested across workspaces). Not
- * what the config's shape refuses (the schema's: then it does not read at all), and not a channel of a kind this build
- * does not know (that channel is unavailable, its workspace runs). `kinds`: the channel kinds the config was read with.
+ * How messenger bots are told apart now (a running Household's registry: the plugins' on), for the one rule that a bot
+ * an inbox reads has no other reader. Each answers `<platform>:<bot>`, or undefined when it cannot tell (a kind of no
+ * plugin on: one that reads nothing now is weighed against nothing).
  */
-export function workspaceProblems(houses: House[], kinds: ChannelKinds): WorkspaceProblem[] {
+export interface MessengerBots {
+  /** The bot a channel runs (one this build cannot read: the bot it would hold, if its messenger tells it then). */
+  channel(channel: ChannelConfig): string | undefined;
+  /** The bot an inbox source reads itself, with its platform's label ("Telegram"), when its kind reads one. */
+  inbox(source: { kind: string } & Record<string, unknown>): { bot: string; label: string } | undefined;
+}
+
+/**
+ * Messenger bots have one update queue each, across workspaces and rotated tokens: an inbox on a bot a channel or an
+ * earlier inbox reads, one each (the inbox's house, and the bot): as the owner is told it (`message`) and as it pauses
+ * that house (`reason`: by the inbox's place, no value of the config). Bots told apart by `bots` (the registry's, with
+ * what it keeps telling of a messenger's bots while their plugin is off).
+ */
+export function inboxBotFindings(houses: House[], bots: MessengerBots): { house: string; bot: string; message: string; reason: string }[] {
+  const used = new Set<string>();
+  for (const house of houses) for (const channel of house.channels) {
+    const bot = bots.channel(channel);
+    if (bot !== undefined) used.add(bot);
+  }
+  const found: { house: string; bot: string; message: string; reason: string }[] = [];
+  for (const house of houses) for (const [index, inbox] of (house.inboxes ?? []).entries()) {
+    const read = bots.inbox(inbox.source as { kind: string } & Record<string, unknown>);
+    if (!read) continue;
+    if (used.has(read.bot)) found.push({ house: house.name, bot: read.bot, message: `Inbox '${house.name}/${inbox.name}': ${read.label} bot is already used by a channel or another inbox. Use a dedicated bot.`, reason: `inbox ${index + 1} reads a bot a channel or another inbox already reads` });
+    used.add(read.bot);
+  }
+  return found;
+}
+
+/**
+ * What keeps each workspace of `houses` from applying, in the config check's order: its channels' own fields its kind
+ * refuses, then its channels, the bots two workspaces' channels share, the inboxes on a bot already read (told apart by
+ * `bots`; none: not weighed), then by workspace its volumes, capabilities and scout blueprints, then its secrets that
+ * share an environment variable. A problem between two workspaces is the later one's (a bot), or each one's (volumes
+ * nested across workspaces). Not what the config's shape refuses (the schema's: then it does not read at all), and not
+ * a channel of a kind this build does not know (that channel is unavailable, its workspace runs). `kinds`: the channel
+ * kinds the config was read with.
+ */
+export function workspaceProblems(houses: House[], kinds: ChannelKinds, bots?: MessengerBots): WorkspaceProblem[] {
   const problems: WorkspaceProblem[] = [];
   /** A channel's problem: keyed by the channel's kind and chat, and by what is said of it past its place. */
   const ofChannel = (house: House, index: number, issue: ConfigIssue, reason: string, fields?: true, shared?: WorkspaceProblem["shared"]) => {
@@ -59,7 +93,7 @@ export function workspaceProblems(houses: House[], kinds: ChannelKinds): Workspa
   for (const house of houses) for (const { channel, message, reason } of channelFindings(house, kinds)) ofChannel(house, channel, { path: [], message }, reason);
   for (const { house, channel, message, reason, first } of botFindings(houses)) ofChannel(houses.find((each) => each.name === house)!, channel, { path: [], message }, reason, undefined, { ...first, reason: `channel ${first.channel + 1} runs on a bot another workspace's channel gives too` });
   // An inbox's by its bot, never its name: a rename (migration 12's) adds no problem.
-  for (const { house, bot, message, reason } of inboxBotFindings(houses)) problems.push({ house, issue: { path: [], message }, reason, key: `${house}\0inbox bot\0${bot}` });
+  for (const { house, bot, message, reason } of bots ? inboxBotFindings(houses, bots) : []) problems.push({ house, issue: { path: [], message }, reason, key: `${house}\0inbox bot\0${bot}` });
   for (const house of houses) {
     const at = (path: PropertyKey[], message: string, reason: string) => { problems.push({ house: house.name, issue: { path, message }, reason, key: `${house.name}\0${message}` }); };
     const volumes = house.volumes ?? [];
@@ -123,5 +157,5 @@ export const UNKNOWN_FIELD = "a field its kind doesn't have";
 export const fieldIssueMessage = (issue: ConfigIssue): string => (/^Unrecognized keys?:/.test(issue.message) ? UNKNOWN_FIELD : issue.message);
 
 /** What pauses workspace `house`, by `workspaceProblems` of `houses` (the config it is read with): one line each, none when it applies. */
-export const workspaceProblemReasons = (houses: House[], house: string, kinds: ChannelKinds): string[] =>
-  [...new Set(workspaceProblems(houses, kinds).filter((problem) => problem.house === house).map(({ reason }) => reason))];
+export const workspaceProblemReasons = (houses: House[], house: string, kinds: ChannelKinds, bots?: MessengerBots): string[] =>
+  [...new Set(workspaceProblems(houses, kinds, bots).filter((problem) => problem.house === house).map(({ reason }) => reason))];

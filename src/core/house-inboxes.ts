@@ -211,31 +211,6 @@ export function keepInboxCredentials(raw: unknown, saved: PollSource | undefined
 /** A fixed, credential-free poller diagnostic safe to show in the owner UI. */
 export class InboxPollError extends Error {}
 
-/**
- * Bot API has one update queue per bot, including across houses and rotated tokens: an inbox on a bot a channel or an
- * earlier inbox reads, one each (the inbox's house, and the bot's id): as the owner is told it (`message`) and as it
- * pauses that house (`reason`: by the inbox's place, no value of the config).
- */
-export function inboxBotFindings(houses: House[]): { house: string; bot: string; message: string; reason: string }[] {
-  // Telegram's channels' bots, also those of a channel this build cannot read now because Telegram's plugin is off or
-  // missing (`kind`, `plugin`): its token is then what the file holds there, and its bot that token's id all the same,
-  // as the plugin will read it once on. One whose fields its kind refused runs no bot.
-  // plugin-ids: the Telegram inbox source stays core's until step 5 (P5.7): it weighs Telegram's channels' bots
-  const theirKinds = new Set(["telegram-private", "telegram-dm", "telegram-group", "telegram-plain-group"]);
-  const used = new Set(houses.flatMap(h => h.channels.filter(c => (!c.unavailable || c.unavailable.cause !== "fields") && theirKinds.has(c.kind)).map(c => c.token.split(":")[0])));
-  const found: { house: string; bot: string; message: string; reason: string }[] = [];
-  for (const house of houses) for (const [index, inbox] of (house.inboxes ?? []).entries()) {
-    if (inbox.source.kind !== "telegram-bot") continue;
-    const id = inbox.source.token.split(":")[0]!;
-    if (used.has(id)) found.push({ house: house.name, bot: id, message: `Inbox '${house.name}/${inbox.name}': Telegram bot is already used by a channel or another inbox. Use a dedicated bot.`, reason: `inbox ${index + 1} reads a bot a channel or another inbox already reads` });
-    used.add(id);
-  }
-  return found;
-}
-
-/** `inboxBotFindings`, as the owner is told them. */
-export const telegramInboxProblems = (houses: House[]): string[] => inboxBotFindings(houses).map(({ message }) => message);
-
 export const inboxHistoryQuery = z.strictObject({
   inbox: z.string().min(1).max(48).optional(),
   since: z.string().datetime({ offset: true }).optional(),

@@ -1,15 +1,14 @@
 import { z } from "zod";
 import { createHmac } from "node:crypto";
-import { telegramBotReader } from "./inbox-pollers/telegram";
 import type { SourceFetch } from "./inbox-pollers/common";
 import { InboxPollError, pollResultSchema, type PollResult, type PollSource } from "../core/house-inboxes";
 import { runPython } from "./host-python";
 import mailHelper from "./inbox-mail.py" with { type: "text" };
 
 /*
- * Core's own inbox pollers (P5.6): a Telegram bot's updates (until the Telegram plugin reads them, P5.7) and mailboxes
- * (until the mail plugin does, P5.9). The http family (feeds, health checks, JSON watchers, the HTTP contract, Grafana,
- * Datadog) is plugin Inboxes' (src/plugins/inbox/sources.ts). What stays here of the alert cursors is the upgrade's:
+ * Core's own inbox pollers: mailboxes (until the mail plugin reads them, P5.9). The http family (feeds, health checks,
+ * JSON watchers, the HTTP contract, Grafana, Datadog) is plugin Inboxes' (src/plugins/inbox/sources.ts, P5.6), a
+ * Telegram bot's updates the Telegram plugin's (src/plugins/telegram/inbox.ts, P5.7). What stays here of the alert cursors is the upgrade's:
  * it rewrites cursors kept by older releases (`upgradeAlertCursor`, app/migrations.ts) as the plugin reads them.
  */
 
@@ -101,9 +100,9 @@ const pollMail = async (source: Extract<PollSource, { kind: "imap" | "pop3" }>, 
 };
 
 /** The kinds core reads: a handler each (core's `CORE_INBOX_KINDS`). */
-type CoreKind = "telegram-bot" | "imap" | "pop3";
+type CoreKind = "imap" | "pop3";
 type Registry = { [K in CoreKind]: (source: Extract<PollSource, { kind: K }>, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, name?: string, scope?: string, get?: SourceFetch) => Promise<PollResult> };
-const registry: Registry = { "telegram-bot": telegramBotReader.poll, imap: pollMail, pop3: pollMail };
+const registry: Registry = { imap: pollMail, pop3: pollMail };
 const isCoreKind = (kind: string): kind is CoreKind => Object.hasOwn(registry, kind);
 export const pollInbox: Poller = async (source, cursor, initial, signal, name, scope, get) => {
   try {
@@ -117,7 +116,5 @@ export const pollInbox: Poller = async (source, cursor, initial, signal, name, s
   }
 };
 
-// Connection probes may differ from polling: Telegram must not acknowledge or compete for updates.
-pollInbox.test = async (source, cursor, initial, signal, name, scope, get) => source.kind === "telegram-bot"
-  ? telegramBotReader.test(source, signal)
-  : pollInbox(source, cursor, initial, signal, name, scope, get);
+// A mailbox's connection test reads it as a poll does (nothing is acknowledged at the server).
+pollInbox.test = async (source, cursor, initial, signal, name, scope, get) => pollInbox(source, cursor, initial, signal, name, scope, get);

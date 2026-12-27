@@ -10,6 +10,7 @@ import { HouseholdError } from "../../src/core/errors";
 import type { PollSource } from "../../src/core/house-inboxes";
 import type { OutboundDialer } from "../../src/infra/outbound";
 import { describedSources, inboxSources } from "../../src/plugins/inbox/sources";
+import { BOT_UPDATES_SOURCE } from "../../src/core/inbox-kinds/telegram";
 import type { SqliteStore } from "../../src/infra/sqlite-store";
 import { Journal } from "../../src/plugins/inbox/journal";
 import { InboxScheduler } from "../../src/plugins/inbox/scheduler";
@@ -85,6 +86,21 @@ export function httpProviders(poll?: Poller, dialer?: OutboundDialer): Map<strin
   }));
 }
 
+/**
+ * The Telegram plugin's `telegram-bot` kind as core's seam calls it (P5.7), as the plugin host would make it: `poll` (a
+ * test's fake for every kind, given) reads it, and `hold` (a test's lock: what core's own hold was before P5.7) is its
+ * `lease`, told the inbox core names. One object for the service's life: a lock is kept by the provider's identity.
+ */
+export function telegramProvider(poll?: Poller, hold?: (source: PollSource, inbox: { house: string; name: string }, signal: AbortSignal, waiting: (holder: string) => void) => Promise<(() => void) | undefined> | null): SourceProvider {
+  const read: Poller = poll ?? (async () => ({ items: [] }));
+  return {
+    owner: "telegram", described: BOT_UPDATES_SOURCE,
+    poll: (fields, cursor, initial, signal, name, scope) => read(fields as PollSource, cursor, initial, signal, name, scope),
+    test: (fields, signal, name) => (read.test ?? read)(fields as PollSource, undefined, "new", signal, name),
+    ...(hold ? { lease: (fields, signal, waiting, inbox) => hold(fields as PollSource, inbox ?? { house: "", name: "" }, signal, waiting) } : {}),
+  };
+}
+
 /** An inbox service as core and the plugin make it together: core's `HouseInboxes`, its checks run by the plugin's loop. */
 export type InboxService = HouseInboxes & {
   /** One tick of the plugin's loop (each inbox due checked, at most four at once). */
@@ -118,10 +134,12 @@ export function inboxesFor(
   const dialer = (options.destinations as unknown as { deps?: { dialer?: OutboundDialer } } | undefined)?.deps?.dialer;
   const http = httpProviders(poll, dialer);
   const given = options.plugins;
-  const service = new HouseInboxes(store, deliver, poll, key, incarnations, hold, {
+  // Telegram's kind, the Telegram plugin's since P5.7: read by the test's `poll`, its lock the test's `hold`.
+  const telegram = telegramProvider(poll && poll !== pollInbox && !(poll as { real?: unknown }).real ? poll : undefined, hold);
+  const service = new HouseInboxes(store, deliver, poll, key, incarnations, undefined, {
     consumer: () => ({ state: "on", checkNow: (house, name) => holder.scheduler!.run(house, name) }),
     ...options,
-    plugins: () => new Map([...http, ...(given?.() ?? [])]),
+    plugins: () => new Map([...http, ["telegram-bot", telegram] as const, ...(given?.() ?? [])]),
   });
   holder.service = service;
   const journal = history ? journalOf(store) : undefined;

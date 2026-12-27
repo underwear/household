@@ -38,7 +38,8 @@ export interface SourceProvider {
   poll(source: SourceFields, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, name: string, scope: string, get?: SourceFetch, owned?: () => readonly OwnedTarget[]): Promise<unknown>;
   /** `draft`: a plugin provider's draft destination for this call alone (its `fetchOwned` reaches it while the call runs). */
   test?(source: SourceFields, signal: AbortSignal, name: string, get?: SourceFetch, draft?: readonly OwnedTarget[]): Promise<unknown>;
-  lease?(source: SourceFields, signal: AbortSignal, waiting: (holder: string) => void): Promise<(() => void) | undefined> | null;
+  /** `inbox`: the inbox it is taken for (what whoever waits for its bot is told, in core's words); never given to a plugin. */
+  lease?(source: SourceFields, signal: AbortSignal, waiting: (holder: string) => void, inbox?: { house: string; name: string }): Promise<(() => void) | undefined> | null;
 }
 
 /** An inbox's destination refused (unavailable, moved, waiting for its address): the owner's words, and the bots' (no address in them). */
@@ -123,8 +124,10 @@ export interface InboxSeamDeps {
   key: Uint8Array;
   /** Subscribers by incarnation (D-37): an audience is a subscriber whose incarnation, as the config was taken, is live now. None: every subscriber. */
   incarnations?: { of(house: string, pet: string): string | undefined; live(id: string): boolean };
-  /** Core's lock of a messenger bot, for a core kind that names one (`described.messengerBot`): `BotReservations.hold`. */
+  /** Core's lock of a messenger bot, for a core kind that names one (`described.messengerBot`): none does since P5.7. */
   hold?: (source: PollSource, inbox: { house: string; name: string }, signal: AbortSignal, waiting: (holder: string) => void) => Promise<(() => void) | undefined> | null;
+  /** The installed plugin, not on now (off, or not working), that provides `kind`: what an inbox of it is said with. */
+  needs?: (kind: string) => { id: string; label: string; failed?: boolean } | undefined;
 }
 
 export class InboxSeam {
@@ -240,7 +243,13 @@ export class InboxSeam {
    */
   unavailableWords(inbox: Pick<HouseInbox, "source">): string | undefined {
     const provider = this.provider(inbox.source.kind);
-    if (!provider) return `not checked: no plugin on now reads ${inbox.source.kind} sources; its settings and events are kept`;
+    if (!provider) {
+      // Its kind's plugin installed but not on: said by the plugin, and what brings it back (as a channel of it is).
+      let plugin: { id: string; label: string; failed?: boolean } | undefined;
+      try { plugin = this.deps.needs?.(inbox.source.kind); } catch { plugin = undefined; }
+      if (plugin) return `not checked: it needs plugin ${plugin.label}, which is ${plugin.failed ? "not working" : `off (Settings → Plugins, or \`house plugin enable ${plugin.id}\`)`}; its settings and events are kept`;
+      return `not checked: no plugin on now reads ${inbox.source.kind} sources; its settings and events are kept`;
+    }
     try { this.sourceFor(provider, inbox); return undefined; } catch { return `not checked: its source settings are not ones ${provider.described.label} takes now; edit them in this inbox`; }
   }
 
@@ -417,7 +426,7 @@ export class InboxSeam {
     const provider = this.provider(inbox.source.kind);
     if (!provider) return null;
     if (provider.owner === "core") return this.deps.hold ? this.deps.hold(inbox.source, { house, name: inbox.name }, signal, waiting) : null;
-    return provider.lease ? provider.lease(this.sourceFor(provider, inbox), signal, waiting) : null;
+    return provider.lease ? provider.lease(this.sourceFor(provider, inbox), signal, waiting, { house, name: inbox.name }) : null;
   }
 
   /** The consumer's lease of an inbox by its name (`ctx.inbox.lease`). */

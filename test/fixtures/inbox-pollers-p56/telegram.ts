@@ -1,6 +1,8 @@
+// Household's own reader of a Telegram bot's updates as core had it through P5.6 (v0.25.0), kept as the fixture the
+// Telegram plugin's reader (P5.7) is held to: the same items and cursors, byte for byte.
 import { z } from "zod";
-import { InboxPollError, type PollResult, type PollSource } from "../../core/house-inboxes";
-import { readJson } from "./common";
+import { InboxPollError, type PollResult, type PollSource } from "../../../src/core/house-inboxes";
+import { readJson } from "../inbox-pollers-p55/common";
 
 type Source = Extract<PollSource, { kind: "telegram-bot" }>;
 type Transport = (url: string, init: RequestInit) => Promise<Response>;
