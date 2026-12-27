@@ -44,11 +44,12 @@ const contactOf = (from: NonNullable<NonNullable<Update["message"]>["from"]>): C
  * supergroup is found, a plain group seen later does not take its place. Resolves "done" once it has the owner and, with `group`, a group with no problems; "timeout" at
  * `timeoutMs` or when `signal` aborts. What was read is confirmed to Telegram, so the daemon does not get it later.
  */
-export async function watchSetup(runtime: TelegramRuntime, token: string, { timeoutMs = 180_000, signal, group = false, onContact, onGroup }: {
+export async function watchSetup(runtime: TelegramRuntime, token: string, { timeoutMs = 180_000, signal, group = false, onContact, onGroup, api = new BotApi(runtime, token) }: {
   timeoutMs?: number; signal?: AbortSignal; group?: boolean;
   onContact: (contact: Contact) => void; onGroup?: (found: FoundGroup) => void;
+  /** The client its reads go through (the caller's, which hands the bot on once they settled). */
+  api?: BotApi;
 }): Promise<"done" | "timeout"> {
-  const api = new BotApi(runtime, token);
   const deadline = Date.now() + timeoutMs;
   let contact: Contact | undefined;
   let found: FoundGroup | undefined;

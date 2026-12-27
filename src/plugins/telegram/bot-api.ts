@@ -120,6 +120,25 @@ interface Answer<T> {
  * marked for redaction besides.
  */
 export class BotApi {
+  /**
+   * Its requests whose transport has not let them go yet, a cancelled one too (`untilAborted` gives up on it at once):
+   * what a poller waits for before it lets its bot's lock go (`settled`).
+   */
+  private readonly inFlight = new Set<Promise<unknown>>();
+
+  /** Resolves once every request of this bot under way now has been let go by its transport (answered, failed, cancelled). */
+  settled(): Promise<void> {
+    return Promise.allSettled([...this.inFlight]).then(() => undefined);
+  }
+
+  /** `request`, kept among `inFlight` until it settles. */
+  private tracked<T>(request: Promise<T>): Promise<T> {
+    const settling = request.then(() => undefined, () => undefined);
+    this.inFlight.add(settling);
+    void settling.then(() => this.inFlight.delete(settling));
+    return request;
+  }
+
   constructor(
     private readonly runtime: TelegramRuntime,
     private readonly token: string,
@@ -132,18 +151,22 @@ export class BotApi {
     const started = Date.now();
     let response: Response;
     try {
-      response = await untilAborted(this.runtime.fetch(`${BOT_API}/bot${this.token}/${method}`, {
+      response = await untilAborted(this.tracked(this.runtime.fetch(`${BOT_API}/bot${this.token}/${method}`, {
         method: "POST",
         ...(params instanceof FormData ? {} : { headers: { "content-type": "application/json" } }),
         body: params instanceof FormData ? params : JSON.stringify(params),
         timeoutMs,
         ...(signal ? { signal } : {}),
-      }), signal);
+      })), signal);
     } catch (error) {
       const aborted = signal?.aborted === true;
       throw this.noAnswer(method, aborted || /longer than|timed? ?out|abort/i.test(String((error as Error)?.message ?? error)) ? "no answer in time" : "unreachable", error, started, aborted);
     }
-    const answer = (await response.json().catch(() => ({ ok: false }))) as Answer<T> | null;
+    // Its body read as the request was: an abort ends the wait for it at once (a channel stopped mid-body never holds up
+    // `leave`, nor the reload waiting on it), while the read itself stays tracked until it settles (`settled`).
+    let answer: Answer<T> | null;
+    try { answer = (await untilAborted(this.tracked(response.json().catch(() => ({ ok: false }))), signal)) as Answer<T> | null; }
+    catch (error) { throw this.noAnswer(method, "no answer in time", error, started, true); }
     if (answer?.ok === true) return answer.result as T;
     throw this.failure(method, response.status, answer);
   }
@@ -185,7 +208,7 @@ export class BotApi {
     let response: Response;
     try {
       // The host caps the body well above `max`, so a larger file is refused here, by its size, not by the host.
-      response = await untilAborted(this.runtime.fetch(`${BOT_API}/file/bot${this.token}/${encodeURI(path)}`, { signal, timeoutMs: 120_000, maxBytes: max + 1024 * 1024 }), signal);
+      response = await untilAborted(this.tracked(this.runtime.fetch(`${BOT_API}/file/bot${this.token}/${encodeURI(path)}`, { signal, timeoutMs: 120_000, maxBytes: max + 1024 * 1024 })), signal);
     } catch (error) {
       throw failed(error);
     }

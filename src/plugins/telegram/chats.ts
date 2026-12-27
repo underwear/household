@@ -1,5 +1,6 @@
 import type { SeenChat } from "../../plugin-api/index.ts";
 import { BotApi, isTelegramError, telegramError } from "./bot-api.ts";
+import { settledOrCap } from "./release.ts";
 import type { TelegramRuntime } from "./runtime.ts";
 
 /** How many chats are kept, and how much of a title (it is cut again where it is shown). */
@@ -110,7 +111,12 @@ export class SeenChats {
 }
 
 /** How a list of a bot's chats is asked for (the setup's `watchChats`): Household holds the bot's lock meanwhile. */
-export interface WatchChatsOptions { signal: AbortSignal; timeoutMs: number; maxUpdates: number; seen: (chats: SeenChat[]) => void }
+export interface WatchChatsOptions {
+  signal: AbortSignal; timeoutMs: number; maxUpdates: number; seen: (chats: SeenChat[]) => void;
+  /** Told, as it ends, when its reads have been let go by their transport, or the cap (release.ts): Household hands the bot on then. */
+  settled?: (settling: Promise<unknown>) => void;
+  releaseCapMs?: number;
+}
 
 /**
  * The chats bot `token` sees, read with getUpdates while no channel runs it (the setup's `watchChats`): what Telegram
@@ -120,7 +126,7 @@ export interface WatchChatsOptions { signal: AbortSignal; timeoutMs: number; max
  * this bot) ends it with that error, confirming nothing (that would cut the other's poll short); a network failure is
  * waited out (1 s doubling to 30 s).
  */
-export async function watchChats(runtime: TelegramRuntime, token: string, { signal, timeoutMs, maxUpdates, seen }: WatchChatsOptions): Promise<"timeout" | "full" | "stopped"> {
+export async function watchChats(runtime: TelegramRuntime, token: string, { signal, timeoutMs, maxUpdates, seen, settled, releaseCapMs }: WatchChatsOptions): Promise<"timeout" | "full" | "stopped"> {
   const api = new BotApi(runtime, token);
   const chats = new SeenChats();
   const deadline = Date.now() + timeoutMs;
@@ -160,5 +166,8 @@ export async function watchChats(runtime: TelegramRuntime, token: string, { sign
   } finally {
     // The last read confirmed (the next getUpdates with its offset does that); what it answers is left for later.
     if (offset > 0) await api.call("getUpdates", { offset, timeout: 0, limit: 1 }, { timeoutMs: CONFIRM_MS }).catch(() => undefined);
+    // It ends now (no one waits on a slow cancellation); Household holds the bot until its reads have been let go by
+    // their transport, or the cap (release.ts, as every reader of a bot hands it on).
+    try { settled?.(settledOrCap(api, runtime, releaseCapMs)); } catch { /* Household's own bound then */ }
   }
 }

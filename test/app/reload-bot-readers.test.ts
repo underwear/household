@@ -9,6 +9,7 @@ import { ConfigStore } from "../../src/infra/config-store";
 import { callControl } from "../../src/infra/control-socket";
 import { EventLog } from "../../src/infra/event-log";
 import type { Poller } from "../../src/infra/inbox-pollers";
+import type { OutboundDialer } from "../../src/infra/outbound";
 import { resolvePaths } from "../../src/infra/paths";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { fakeTelegram } from "../fake-telegram";
@@ -21,6 +22,8 @@ import { testServices } from "./test-services";
 const KEY = "sk-ant-oat01-reload-readers-test-key";
 /** The bots: the DM the inboxes post to, the group's bot (X) and another inbox bot (Y). */
 const DM = `111:${"D".repeat(35)}`;
+/** Another token of the DM's bot (a rotation). */
+const DM_ROTATED = `111:${"R".repeat(35)}`;
 const X = `222:${"X".repeat(35)}`;
 const Y = `333:${"Y".repeat(35)}`;
 /** Workspace home's DM bot, where its feed inbox posts. */
@@ -46,10 +49,10 @@ const yaml = ({ group, inbox, inboxName = "updates", home = false }: { group: bo
  * Every read is checked on its reader's side as it begins (any but an inbox's also as it settles there): the lock is its
  * reader's, and no other read of that bot is under way.
  */
-async function daemon(first: string, { slow = () => 0, hang, waitMs = 5_000 }: { slow?: () => number; hang?: () => Promise<void> | undefined; waitMs?: number } = {}) {
+async function daemon(first: string, { slow = () => 0, hang, waitMs = 5_000, dialer }: { slow?: () => number; hang?: () => Promise<void> | undefined; waitMs?: number; dialer?: OutboundDialer } = {}) {
   const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
   writeFileSync(paths.configFile, first);
-  const api = fakeTelegram(DM, X, Y, HOME);
+  const api = fakeTelegram(DM, X, Y, HOME, DM_ROTATED);
   stops.push(api.stop);
   const runtime = new FakeRuntime();
   const services = testServices(paths, runtime);
@@ -133,7 +136,7 @@ async function daemon(first: string, { slow = () => 0, hang, waitMs = 5_000 }: {
     // Inboxes are checked by their plugin (P5.6): it keeps its journal in the database, through the host's storage.
     plugins: { records: store.plugins, storage: store.pluginStorage(() => "aside") },
     // The feed inbox's name, classified as an owner destination (p5-design.md §3.6): never by the network here.
-    outbound: { ...telegram.outbound, resolve: publicResolve },
+    outbound: { ...telegram.outbound, resolve: publicResolve, ...(dialer ? { dialer } : {}) },
     webAssets: async () => new Map([["/index.html", { body: new TextEncoder().encode("<!doctype html>"), type: "text/html;charset=utf-8" }]]),
   });
   stops.push(() => running.stop());
@@ -503,4 +506,127 @@ test("a queued request for a bot a CLI-style write gives away, asked for while a
   hold.open();
   await first;
   await second;
+}, 15_000);
+
+test("a token rotation stopping the channel while its poll's answer is half read: the reload is quick, and the replacement reads once the old answer's read has been let go, never beside it (tg-release review M2)", async () => {
+  // Below ctx.net: the DM's bot's next poll answers its headers and half its body, then stalls; told to stop, its body
+  // read fails only 900 ms later (a connection slow to close).
+  let half = false;
+  const reads: { at: number; settledAt?: number; partial: boolean }[] = [];
+  const dialer: OutboundDialer = {
+    fetch: async (target, request) => {
+      const polls = /^\/bot111:[^/]*\/getUpdates/.test(request.path);
+      if (polls && half) {
+        half = false;
+        const read = { at: Date.now(), partial: true } as (typeof reads)[number];
+        reads.push(read);
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"ok":true,"result":['));
+            request.signal.addEventListener("abort", () => { setTimeout(() => { read.settledAt = Date.now(); controller.error(new Error("connection closed")); }, 900); }, { once: true });
+          },
+        });
+        return new Response(body, { status: 200, headers: { "content-type": "application/json" } });
+      }
+      const read = polls ? { at: Date.now(), partial: false } as (typeof reads)[number] : undefined;
+      if (read) reads.push(read);
+      try { return await fetch(`${target.scheme}://${target.address}:${target.port}${request.path}`, { method: request.method, headers: request.headers, body: request.body, signal: request.signal }); }
+      finally { if (read) read.settledAt = Date.now(); }
+    },
+    socket: () => { throw new Error("no sockets here"); },
+  };
+  const d = await daemon(yaml({ group: false }), { dialer });
+  await waitFor(() => reads.length >= 1, 5_000);
+  half = true;
+  await waitFor(() => reads.some((each) => each.partial), 5_000);
+  await Bun.sleep(50);
+  // The token rotated: the channel on the old token stops, one on the new token replaces it.
+  const started = Date.now();
+  expect(await d.reload(yaml({ group: false }).replace(DM, DM_ROTATED))).toBe("applied");
+  const took = Date.now() - started;
+  expect(took).toBeLessThan(500);
+  const partial = reads.find((each) => each.partial)!;
+  await waitFor(() => reads.some((each) => !each.partial && each.at > started), 5_000);
+  const next = reads.find((each) => !each.partial && each.at > started)!;
+  // The replacement read once the half-read answer was let go (900 ms after the stop), promptly after that.
+  expect(partial.settledAt).toBeDefined();
+  expect(next.at).toBeGreaterThanOrEqual(partial.settledAt!);
+  expect(next.at - started).toBeLessThan(2_500);
+  expect(d.violations).toEqual([]);
+});
+
+/**
+ * Below ctx.net: the next getUpdates of bot `id` (once `arm` is called) answers its headers and half its body, then
+ * stalls; told to stop, its body read fails `lagMs` later. Every getUpdates of the bot is recorded: when it began, when
+ * it was let go, whether it was the half answer, and whether it was a channel's (it asks for presses).
+ */
+function halfAnswering(id: string, lagMs: number) {
+  let armed = false;
+  const reads: { at: number; settledAt?: number; partial: boolean; channel: boolean }[] = [];
+  const dialer: OutboundDialer = {
+    fetch: async (target, request) => {
+      const polls = new RegExp(`^/bot${id}:[^/]*/getUpdates`).test(request.path);
+      const sent = request.body instanceof Uint8Array ? new TextDecoder().decode(request.body) : "";
+      const channel = sent.includes("callback_query");
+      if (polls && armed) {
+        armed = false;
+        const read = { at: Date.now(), partial: true, channel } as (typeof reads)[number];
+        reads.push(read);
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"ok":true,"result":['));
+            request.signal.addEventListener("abort", () => { setTimeout(() => { read.settledAt = Date.now(); controller.error(new Error("connection closed")); }, lagMs); }, { once: true });
+          },
+        });
+        return new Response(body, { status: 200, headers: { "content-type": "application/json" } });
+      }
+      const read = polls ? { at: Date.now(), partial: false, channel } as (typeof reads)[number] : undefined;
+      if (read) reads.push(read);
+      try { return await fetch(`${target.scheme}://${target.address}:${target.port}${request.path}`, { method: request.method, headers: request.headers, body: request.body, signal: request.signal }); }
+      finally { if (read) read.settledAt = Date.now(); }
+    },
+    socket: () => { throw new Error("no sockets here"); },
+  };
+  return { dialer, reads, arm: () => { armed = true; } };
+}
+
+test("a list of a bot's groups half-read when a reload gives the bot to a channel: the reload is quick, and the channel reads only once the list's answer has been let go (tg-release review, round 3)", async () => {
+  const half = halfAnswering("222", 900);
+  const d = await daemon(yaml({ group: false }), { dialer: half.dialer });
+  half.arm();
+  expect(await d.listToken(X)).toBe("listed");
+  await waitFor(() => half.reads.some((each) => each.partial), 5_000);
+  await Bun.sleep(50);
+  const started = Date.now();
+  expect(await d.reload(yaml({ group: true }))).toBe("applied");
+  expect(Date.now() - started).toBeLessThan(500);
+  await waitFor(() => half.reads.some((each) => each.channel), 5_000);
+  const partial = half.reads.find((each) => each.partial)!;
+  const first = half.reads.find((each) => each.channel)!;
+  expect(partial.settledAt).toBeDefined();
+  expect(first.at).toBeGreaterThanOrEqual(partial.settledAt!);
+  expect(first.at - started).toBeLessThan(2_500);
+  expect(d.api.conflicts).toEqual([]);
+  expect(d.violations).toEqual([]);
+}, 15_000);
+
+test("the setup's wait half-reading an answer when a reload gives its bot to a channel: the reload is quick, and the channel reads only once the setup's answer has been let go (tg-release review, round 3)", async () => {
+  const half = halfAnswering("222", 900);
+  const d = await daemon(yaml({ group: false }), { dialer: half.dialer });
+  half.arm();
+  const started0 = await d.call("POST", "/api/onboarding/telegram", { house: "lab", kind: "telegram-group", token: X });
+  expect(started0.status).toBe(201);
+  await waitFor(() => half.reads.some((each) => each.partial), 5_000);
+  await Bun.sleep(50);
+  const started = Date.now();
+  expect(await d.reload(yaml({ group: true }))).toBe("applied");
+  expect(Date.now() - started).toBeLessThan(500);
+  await waitFor(() => half.reads.some((each) => each.channel), 5_000);
+  const partial = half.reads.find((each) => each.partial)!;
+  const first = half.reads.find((each) => each.channel)!;
+  expect(partial.settledAt).toBeDefined();
+  expect(first.at).toBeGreaterThanOrEqual(partial.settledAt!);
+  expect(first.at - started).toBeLessThan(2_500);
+  expect(d.api.conflicts).toEqual([]);
+  expect(d.violations).toEqual([]);
 }, 15_000);

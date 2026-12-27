@@ -41,10 +41,10 @@ function fakeWatcher(chats: SeenChat[] = [], failure?: Error) {
 }
 
 /** Lists over one reservation per bot; `live` says what a channel of the house on the bot sees (none: no channel). */
-function watches(live: (house: string) => { chats: SeenChat[]; running: boolean } | undefined = () => undefined, taken: string[] = []) {
+function watches(live: (house: string) => { chats: SeenChat[]; running: boolean } | undefined = () => undefined, taken: string[] = [], releaseCapMs?: number) {
   let now = 1_000_000;
   const reservations = new BotReservations();
-  const made = new ChatWatches({ reservations, live: (house) => live(house), taken: () => taken, owners: (house, platform) => (house === "work" && platform === "telegram" ? [String(OLEG)] : []), now: () => now, sweepMs: 5 });
+  const made = new ChatWatches({ reservations, live: (house) => live(house), taken: () => taken, owners: (house, platform) => (house === "work" && platform === "telegram" ? [String(OLEG)] : []), now: () => now, sweepMs: 5, ...(releaseCapMs === undefined ? {} : { releaseCapMs }) });
   stops.push(() => made.stopAll());
   return { made, reservations, advance: (ms: number) => (now += ms) };
 }
@@ -299,4 +299,27 @@ test("an inbox saved on a bot stops a list of it at the write, with no reload", 
   await waitFor(() => reservations.holderOf(BOT) === undefined);
   expect(runs[0]!.ended).toBe(true);
   await expect(made.start("work", of(watcher))).rejects.toThrow("workspace work's inbox updates uses this bot now");
+});
+
+test("a list ends at once, but the bot goes only once its reads have been let go by their transport, or at the cap (tg-release review, round 3)", async () => {
+  for (const settles of [true, false]) {
+    const { made, reservations } = watches(undefined, [], 400);
+    let letGo!: () => void;
+    const transport = new Promise<void>((resolve) => { letGo = resolve; });
+    const watcher: WatchChats = async (_token, { signal, settled }) => {
+      await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+      settled?.(transport); // its last read still on the way when it ends
+      return "stopped";
+    };
+    const id = await made.start("work", of(watcher));
+    const started = Date.now();
+    await made.stop("work", id);
+    expect(Date.now() - started).toBeLessThan(100); // the form's close waits on none of it
+    if (settles) setTimeout(() => letGo(), 150);
+    const release = await reservations.hold(BOT, { kind: "channel", words: () => "workspace work's channel DM" }, AbortSignal.timeout(3_000));
+    const granted = Date.now() - started;
+    // Let go: right after its transport; never let go: at the cap, not before.
+    expect([settles, settles ? granted >= 140 && granted < 380 : granted >= 380 && granted < 1_500]).toEqual([settles, true]);
+    release!();
+  }
 });
