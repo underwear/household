@@ -123,16 +123,18 @@ web (own package) ──► /api of the daemon; types from src/
 - **A removed key's sign-in** (`app/key-deletions.ts`, p6-design.md §4.11): `DELETE /api/keys/:name` removes the key
   through `KeyDeletions.remove`, which writes every source's `<source>.delete.v1.<key>` record (`{id, at}`, one id per
   removal) in the edit's `beforeWrite`, under the config's lock before household.yaml is written (a record that can't be
-  written refuses the removal). Then a task holds the key's renewals (`LiveCredentialSource.hold`: none starts; one
-  whose VM boots closes unused), waits for the one under way (`SourceValues.keyQuiet`, at most the lease cap, then
-  `abort` closes its VM), and deletes in each source under the source's own lock (`forget(key, still)`), where `still`
-  re-reads the record (still this removal's?) and household.yaml under its lock (back as a sign-in of that source?). A
-  new sign-in of the name calls it off under the same lock (`CredentialSourceDeps.claimed`, Claude's save, Codex's
-  login start and save) and when its key is written (`configKeys`' `beforeWrite`). A record is retired only while it is
-  still its removal's; one that can't be deleted (no `forget` while on, no folder while off, a failure) is kept. The
-  answer waits for none (with no renewal, up to 2 s for the deletion; with one, the reload is not waited for either)
-  and says when it waits for one. The stop waits for the deletions after its lease wait (same deadline); a record left
-  is done at the next start (`resume`).
+  written refuses the removal). While a record of a name exists, the name is refused (`refusal`, `stillRemovingWords`):
+  to every key added to household.yaml (`ConfigStore.guardKeys`, under its lock) and to a source's sign-in
+  (`CredentialSourceDeps.removing`, at its start and again under the source's own lock right before it saves). A source
+  saves a sign-in's data and its key in one step under that lock (Claude's `state.lock`, Codex's store reservation, a
+  Codex attempt writing into a folder of its own until it is promoted), the lock its `forget` takes, so the deletion
+  always deletes. The task holds the key's renewals (`LiveCredentialSource.hold`), waits for the one under way
+  (`SourceValues.keyQuiet`, at most the lease cap, then `abort` ends it, waiting for a VM's place, booting, or running:
+  `UtilityAsk.signal`), deletes in each source, and retires its own record once that succeeded (a failure is tried
+  again, the waits doubling). The answer waits for none (with no renewal, up to 2 s for the deletion; with one, the
+  reload is not waited for either) and says when it waits for one. The stop waits for the deletions after its lease
+  wait (same deadline); a record left is done at the next start (`resume`), or dropped if household.yaml still has the
+  key (its removal was never written).
 - **The stop's bound ladder** (`core/stop-bounds.ts`; every deadline from the signal, which `runDaemon` records and
   passes to `stop`): a renewal's exec (60 s) < the **lease wait** at signal + 100 s (`STOP_LEASE_WAIT_MS`: built-in
   renewals, plugin leases, then the sign-in VMs' drains, one deadline; `closeLeases` shuts the lease gate at its start,

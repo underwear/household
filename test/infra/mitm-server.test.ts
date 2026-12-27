@@ -31,7 +31,7 @@ let secretError: Error | undefined;
 /** What the meter says of the next request (the gateway's `guard` seam); undefined lets it go. */
 let hold: { reason: string; retryAfterMs?: number } | undefined;
 /** Whether a sign-in's token is coming, by its key's file (the `tokenComing` seam); none: it may. */
-let coming: ((secret: string, signal: AbortSignal) => TokenOutlook) | undefined;
+let coming: ((secret: string, signal: AbortSignal, binding?: string, value?: string) => TokenOutlook) | undefined;
 /** What the meter was told of each answer (the `observe` seam). */
 const observed: { pet: string; target: string; headers: Record<string, string> }[] = [];
 const logs: ProxyLogEntry[] = [];
@@ -95,7 +95,7 @@ beforeAll(async () => {
   interceptor = startInterceptor({
     ...tlsFiles, credentials: (pet, to) => petCredentials(policy, pet, to), readSecret, log: (e) => logs.push(e), upstreamCa: ca,
     guard: () => hold,
-    tokenComing: (secret, signal) => coming?.(secret, signal) ?? {},
+    tokenComing: (secret, signal, binding, value) => coming?.(secret, signal, binding, value) ?? {},
     holdMs: 300,
     observe: (pet, to, headers) => observed.push({ pet: pet.pet, target: `${to.host}:${to.port}`, headers: Object.fromEntries(headers) }),
   });
@@ -558,6 +558,54 @@ test("a managed value is asked again right before the request goes: a source tur
   } finally {
     coming = undefined;
     delete secrets["key.sub"];
+    at("sibling");
+  }
+});
+
+test("a token renewed while the request's body was still coming in: the request goes with its successor, never a 503; an owner's secret renewed meanwhile likewise", async () => {
+  const send = async (pet: string, authorization: string) => {
+    seen.length = 0;
+    let go!: () => void;
+    const ready = new Promise<void>((resolve) => { go = resolve; });
+    const body = new ReadableStream<Uint8Array>({ async start(controller) { controller.enqueue(new TextEncoder().encode("{\"a\":")); await ready; controller.enqueue(new TextEncoder().encode("1}")); controller.close(); } });
+    at(pet);
+    const answer = fetch(`https://localhost:${upstream.port}/v1/messages`, { method: "POST", proxy: proxyUrl, tls: { ca }, headers: { authorization, "content-type": "application/json" }, body, keepalive: false });
+    return { answer, go };
+  };
+  try {
+    // A sign-in's key: V1 current at the first check; V2 published while the body comes in.
+    secrets["key.sub"] = "TOKEN-ONE";
+    let current = "TOKEN-ONE";
+    coming = (_secret, _signal, _binding, value) => (value === undefined || value === current ? {} : { none: true });
+    const key = await send("signed", "Bearer placeholder");
+    await Bun.sleep(200);
+    secrets["key.sub"] = "TOKEN-TWO";
+    current = "TOKEN-TWO";
+    key.go();
+    expect((await key.answer).status).toBe(200);
+    expect(seen.map(({ headers }) => headers.authorization)).toEqual(["Bearer TOKEN-TWO"]);
+    // Withdrawn with no successor meanwhile: 503, nothing sent.
+    current = "TOKEN-TWO";
+    const lost = await send("signed", "Bearer placeholder");
+    await Bun.sleep(200);
+    delete secrets["key.sub"];
+    current = "none";
+    lost.go();
+    expect((await lost.answer).status).toBe(503);
+    expect(seen).toEqual([]);
+    // An owner's secret a source keeps, renewed meanwhile: its current value goes, never the one read before.
+    secrets["secret.work.vault"] = "VALUE-ONE";
+    coming = () => ({});
+    const owned = await send("sourced", SOURCED);
+    await Bun.sleep(200);
+    secrets["secret.work.vault"] = "VALUE-TWO";
+    owned.go();
+    expect((await owned.answer).status).toBe(200);
+    expect(seen.map(({ headers }) => headers.authorization)).toEqual(["VALUE-TWO"]);
+  } finally {
+    coming = undefined;
+    delete secrets["key.sub"];
+    delete secrets["secret.work.vault"];
     at("sibling");
   }
 });

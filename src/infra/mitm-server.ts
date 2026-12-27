@@ -201,8 +201,11 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
           const off = said.find((outlook) => "ended" in outlook && outlook.ended === "source-off");
           return off ? signinSourceOff("label" in off ? off.label : undefined) : SIGNIN_ENDED;
         };
-        /** The managed values this request is about to carry: asked again right before it goes (a body read in between). */
-        const managed: { secret: string; value?: string; binding?: string; key: boolean }[] = [];
+        /**
+         * The managed values this request is about to carry, with where each goes: asked again right before it goes (a
+         * body read in between), and filled from what is current then.
+         */
+        const managed: ({ key: true; secret: string; value?: string; header: string; prefix: string } | { key: false; secret: string; binding?: string; header: string; sent: string; match: string })[] = [];
         if (keys.length > 0) {
           const read = () => keys.map((credential) => ({ credential, secret: options.readSecret(credential.secret) }));
           let secrets = read();
@@ -246,7 +249,7 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
           for (const name of strip) headers.delete(name);
           for (const { credential, secret } of secrets) {
             headers.set(credential.header, `${credential.prefix}${secret}`);
-            if (credential.managed) managed.push({ secret: credential.secret, ...(secret === undefined ? {} : { value: secret }), key: true });
+            if (credential.managed) managed.push({ key: true, secret: credential.secret, ...(secret === undefined ? {} : { value: secret }), header: credential.header, prefix: credential.prefix });
           }
           swapped = true;
           keyed = true;
@@ -278,7 +281,7 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
             }
             hold.abort();
             if (value === undefined) return refuse(SOURCE_VALUE_UNAVAILABLE, 503, { "retry-after": String(TOKEN_RETRY_AFTER_S) });
-            managed.push({ secret: credential.secret, ...(credential.binding === undefined ? {} : { binding: credential.binding }), key: false });
+            managed.push({ key: false, secret: credential.secret, ...(credential.binding === undefined ? {} : { binding: credential.binding }), header: credential.header, sent, match: credential.match });
           }
           const filled = fillPlaceholder(sent, credential.match, value);
           if (filled === undefined) continue;
@@ -290,15 +293,35 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
           if (held) return refuse(held.reason, 429, { "retry-after": String(Math.max(1, Math.ceil((held.retryAfterMs ?? 60_000) / 1000))) });
         }
         // The body first (it may take a while), then every managed value this request carries asked once more, right
-        // before it goes: a source turned off, failed past its hold, or a token run out meanwhile is never sent.
+        // before it goes, and filled from what is current then: a source turned off, failed past its hold, or a value
+        // withdrawn or run out with no successor is never sent; one renewed meanwhile goes with its successor.
         const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer();
         if (managed.length > 0) {
           const now = new AbortController();
           now.abort();
+          const unavailable = (key: boolean) => refuse(key ? TOKEN_UNAVAILABLE : SOURCE_VALUE_UNAVAILABLE, 503, { "retry-after": String(TOKEN_RETRY_AFTER_S) });
           for (const used of managed) {
-            const said = options.tokenComing?.(used.secret, now.signal, used.binding, used.key ? used.value : undefined) ?? {};
-            if ("ended" in said) return refuse(used.key ? endedWords([said]) : "elsewhere" in said && said.elsewhere ? SOURCE_NOT_FOR_HOST : SOURCE_UNAVAILABLE);
-            if (said.none) return refuse(used.key ? TOKEN_UNAVAILABLE : SOURCE_VALUE_UNAVAILABLE, 503, { "retry-after": String(TOKEN_RETRY_AFTER_S) });
+            if (used.key) {
+              let value = used.value;
+              let said = options.tokenComing?.(used.secret, now.signal, undefined, value) ?? {};
+              // Not current any more: its successor, if the gateway has one that is current.
+              if (!("ended" in said) && said.none) {
+                value = options.readSecret(used.secret);
+                said = value === undefined ? { none: true } : options.tokenComing?.(used.secret, now.signal, undefined, value) ?? {};
+              }
+              if ("ended" in said) return refuse(endedWords([said]));
+              if (said.none || value === undefined) return unavailable(true);
+              headers.set(used.header, `${used.prefix}${value}`);
+              continue;
+            }
+            const said = options.tokenComing?.(used.secret, now.signal, used.binding) ?? {};
+            if ("ended" in said) return refuse("elsewhere" in said && said.elsewhere ? SOURCE_NOT_FOR_HOST : SOURCE_UNAVAILABLE);
+            if (said.none) return unavailable(false);
+            // The file as it is now (its keeper's value for this binding): never a value read before the body came in.
+            const current = options.readSecret(used.secret);
+            const filled = current === undefined ? undefined : fillPlaceholder(used.sent, used.match, current);
+            if (filled === undefined) return unavailable(false);
+            headers.set(used.header, filled);
           }
         }
         const standIn = options.upstreamAt?.(session.target);

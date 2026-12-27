@@ -197,6 +197,8 @@ export interface CodexRefreshDependencies {
   failures?: RefreshFailures;
   /** Shared too (`CodexRefresher.reservations`): one renewal of a store at a time, its outcome recorded before another. */
   reservations?: RefreshReservations;
+  /** Whether store `home` is held by a removal's deletion: not looked at (no refresh, no failure, nothing published). */
+  held?: (home: string) => boolean;
 }
 
 const DAY_MS = 24 * 60 * 60_000;
@@ -284,6 +286,7 @@ export async function startCodexRefresh(options: CodexRefreshOptions, deps: Code
     const tokens = new Map<string, LocalCodexAuth | undefined>();
     let wake = now() + intervalMs;
     for (const home of new Set(keys.map((key) => key.home))) {
+      if (deps.held?.(home)) continue;
       const own = keys.filter((key) => key.home === home);
       const readAll = async () => { for (const { name, accountId } of own) tokens.set(name, await current(accountId, home)); };
       const due = () => own.some(({ name }) => { const auth = tokens.get(name); return !auth || now() >= refreshDueAt(auth); });

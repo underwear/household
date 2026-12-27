@@ -4,24 +4,25 @@ import { join } from "node:path";
 import { deletionRecord, KeyDeletions, type DeletionSource } from "../../src/app/key-deletions";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { SourceValues } from "../../src/app/source-values";
-import { configKeys } from "../../src/app/credential-sources";
-import { claudeSignin, SigninState } from "../../src/agent-adapters/claude-code-tmux/credential-source";
+import { claudeSignin, ClaudeSignins, SigninState, SigninStore, startClaudeRefresh } from "../../src/agent-adapters/claude-code-tmux/credential-source";
+import { credentialsFile } from "../../src/agent-adapters/claude-code-tmux/signin";
+import { UtilityVms } from "../../src/app/utility-vms";
+import { QueueJobs } from "../../src/app/queue-jobs";
 import { keyUse } from "../../src/core/agent";
-import { namesSource } from "../../src/core/credential-source";
 import type { SourceOut } from "../../src/core/plugin";
 import { ConfigStore } from "../../src/infra/config-store";
 import { removeKeyFolder } from "../../src/infra/key-folders";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { codexAppServer } from "../plugins/codex-kit";
-import { tempDir } from "../helpers";
+import { tempDir, waitFor } from "../helpers";
 import { stageSignins } from "./signin-values";
 
 /*
  * A removed key's sign-in, deleted after any renewal of it (p6-design.md §4.11, M8), with a real config store: the
  * intent recorded under the config's lock before the file is written (a record that can't be written refuses the
- * removal); each removal its own identity; the renewal held, waited for at most the cap, then ended; the deletion
- * decided under the source's own lock (Claude's `SigninState` here), where a new sign-in calls it off; a key back as a
- * sign-in keeps its data, one back as a pasted key does not.
+ * removal); the name refused while its record exists (a key added, a sign-in's start and save); the renewal held,
+ * waited for at most the cap, then ended (waiting for a VM's place too); the deletion always done under the source's
+ * own lock, its record retired by its own task once it succeeded, a failure tried again.
  */
 
 const SIGNIN = "claude-signin:org-1";
@@ -32,15 +33,12 @@ function claudeLike(root: string, options: { on?: () => boolean; failing?: boole
   const forgotten: string[] = [];
   const source: DeletionSource = {
     id: claudeSignin.id,
-    names: (key) => namesSource(claudeSignin, key),
     on: options.on ?? (() => true),
     hold: (key) => state.hold(key),
-    forget: (key, still) => state.lock(key, async () => {
-      if (!(await still())) return false;
+    forget: (key) => state.lock(key, async () => {
       forgotten.push(key);
       if (options.failing || (options.failOnce && forgotten.length === 1)) throw new Error(`could not remove /secret/store/${key}: token sk-ant-oat01-leak`);
       await removeKeyFolder(root, key);
-      return true;
     }),
     root,
   };
@@ -55,9 +53,8 @@ function signedIn(root: string, key: string, tokens = "old"): string {
   return folder;
 }
 
-const tokensIn = (folder: string) => (existsSync(join(folder, ".credentials.json")) ? (JSON.parse(readFileSync(join(folder, ".credentials.json"), "utf8")) as { tokens: string }).tokens : undefined);
 
-async function rig(options: { on?: () => boolean; capMs?: number; failing?: boolean; failOnce?: boolean; records?: (store: SqliteStore) => SqliteStore; ids?: string[] } = {}) {
+async function rig(options: { on?: () => boolean; capMs?: number; failing?: boolean; failOnce?: boolean; records?: (store: SqliteStore) => SqliteStore; ids?: string[]; retryMs?: { base: number; max: number } } = {}) {
   const dir = tempDir();
   const root = join(dir, "claude-auth");
   const config = new ConfigStore(join(dir, "household.yaml"), knownChannelKinds, []);
@@ -77,7 +74,10 @@ async function rig(options: { on?: () => boolean; capMs?: number; failing?: bool
     log: { info: (text) => lines.push(text), warn: (text) => lines.push(text) },
     ...(options.capMs !== undefined ? { capMs: options.capMs } : {}),
     ...(ids.length ? { newId: () => ids.shift()! } : {}),
+    ...(options.retryMs ? { retryMs: options.retryMs } : {}),
   });
+  // The name refused while its record exists, to every key added (as the daemon guards its config).
+  config.guardKeys((name) => deletions.refusal(name));
   /**
    * A renewal of `key` under its lock, as Claude's: held → nothing; its VM's close (`abort`) ends it unwritten; else
    * once `finish` is called its rotated tokens are written, then it is over.
@@ -92,7 +92,7 @@ async function rig(options: { on?: () => boolean; capMs?: number; failing?: bool
       let closed!: () => void;
       let isClosed = false;
       const vmClosed = new Promise<void>((resolve) => { closed = resolve; });
-      const done = claude.state.running(key, { exec: async () => ({ ok: true, output: "" }), close: async () => { isClosed = true; closed(); } });
+      const done = claude.state.running(key, () => { isClosed = true; closed(); });
       try {
         await Promise.race([finished, vmClosed]);
         if (isClosed) return;
@@ -203,87 +203,9 @@ test("a renewal starting after the removal (while the deletion waits for the one
   expect([first.wrote(), late.wrote(), existsSync(folder)]).toEqual([true, false, false]);
 });
 
-test("each removal has its own identity: removed, added back, removed again while the first still waits; the first neither deletes for the second nor retires its record", async () => {
-  const r = await rig({ ids: ["first", "second"], failing: false });
-  const folder = signedIn(r.root, "k");
-  const renewal = r.renewing("k");
-  await Bun.sleep(10);
-  const first = await r.remove();
-  // Added back (a pasted key keeps the removal pending), then removed again: a second removal, its own record.
-  await r.config.addKey("k", { provider: "anthropic", value: "sk-ant-api03-pasted-key-of-the-test" });
-  const second = await r.remove();
-  expect(JSON.parse(record(r)!)).toMatchObject({ id: "second" });
-  renewal.finish();
-  await first.done;
-  await second.done;
-  // Deleted once (by the removal whose record it was), the record gone with it.
-  expect([existsSync(folder), r.claude.forgotten, record(r)]).toEqual([false, ["k"], undefined]);
-});
 
-test("an older removal never clears a later one's record, nor deletes for it: the later one's deletion failing (once) keeps its record for the next start", async () => {
-  const r = await rig({ ids: ["first", "second"], failOnce: true });
-  const folder = signedIn(r.root, "k");
-  const renewal = r.renewing("k");
-  await Bun.sleep(10);
-  const first = await r.remove();
-  await r.config.addKey("k", { provider: "anthropic", value: "sk-ant-api03-pasted-key-of-the-test" });
-  const second = await r.remove();
-  renewal.finish();
-  await Promise.all([first.done, second.done]);
-  // The first removal's task found the record no longer its own: it did nothing. The second's deletion failed (the
-  // source's first try): its record stays, the folder with it, for the next start.
-  expect(r.claude.forgotten).toEqual(["k"]);
-  expect(JSON.parse(record(r)!)).toMatchObject({ id: "second" });
-  expect(existsSync(folder)).toBe(true);
-  expect(r.lines).toContain("key k: its sign-in in claude-signin could not be deleted (error); tried again at the next start");
-  expect(r.lines.join("\n")).not.toContain("sk-ant");
-  // The next start finishes it.
-  r.deletions.resume();
-  await r.deletions.settled(Date.now() + 5000);
-  expect([existsSync(folder), record(r)]).toEqual([false, undefined]);
-});
 
-test("Claude's ordering: a new sign-in's save under the source's lock, then its key added to household.yaml, racing the deletion: the save calls the deletion off, the new tokens stay", async () => {
-  const r = await rig();
-  const folder = signedIn(r.root, "k");
-  const renewal = r.renewing("k");
-  await Bun.sleep(10);
-  const { done } = await r.remove();
-  // The new sign-in's save queues on the lock behind the renewal; its key is written after the lock, as Claude's finish does.
-  const keys = configKeys(r.config, (name) => r.deletions.cancel(claudeSignin.id, name));
-  const saved = r.claude.state.lock("k", async () => {
-    r.deletions.cancel(claudeSignin.id, "k"); // the source's `claimed`
-    signedIn(r.root, "k", "fresh");
-  }).then(() => keys.add("k", { provider: "anthropic", value: SIGNIN, note: "Claude sign-in" }));
-  renewal.finish();
-  await Promise.all([done, saved]);
-  expect([tokensIn(folder), r.claude.forgotten, record(r)]).toEqual(["fresh", [], undefined]);
-  expect((await r.config.load()).keys.map(({ name }) => name)).toEqual(["k"]);
-});
 
-test("a key back as a sign-in of the source when the deletion runs keeps its data; back as a pasted key, the old sign-in's data still goes", async () => {
-  const asSignin = await rig();
-  const kept = signedIn(asSignin.root, "k");
-  const renewal = asSignin.renewing("k");
-  await Bun.sleep(10);
-  const first = await asSignin.remove();
-  // Written by hand (no source's save): back as a sign-in of this source.
-  await asSignin.config.addKey("k", { provider: "anthropic", value: SIGNIN });
-  renewal.finish();
-  await first.done;
-  expect([existsSync(kept), asSignin.claude.forgotten, record(asSignin)]).toEqual([true, [], undefined]);
-  expect(asSignin.lines).toContain("key k: signed in again before its old sign-in was deleted; the new one is kept");
-
-  const asPasted = await rig();
-  const old = signedIn(asPasted.root, "k");
-  const again = asPasted.renewing("k");
-  await Bun.sleep(10);
-  const second = await asPasted.remove();
-  await asPasted.config.addKey("k", { provider: "anthropic", value: "sk-ant-api03-pasted-key-of-the-test" });
-  again.finish();
-  await second.done;
-  expect([existsSync(old), record(asPasted)]).toEqual([false, undefined]);
-});
 
 test("a source that is off: core deletes the key's folder itself, never asking the source; one that can't delete keeps its record", async () => {
   const r = await rig({ on: () => false });
@@ -293,7 +215,7 @@ test("a source that is off: core deletes the key's folder itself, never asking t
 
   const nothing = await rig();
   const lines: string[] = [];
-  const unable = new KeyDeletions({ records: nothing.store, sources: () => [{ id: claudeSignin.id, names: () => false, on: () => true }], renewing: () => false, quiet: async () => {}, keys: async () => (await nothing.config.load()).keys, log: { info: () => {}, warn: (text) => lines.push(text) } });
+  const unable = new KeyDeletions({ records: nothing.store, sources: () => [{ id: claudeSignin.id, on: () => true }], renewing: () => false, quiet: async () => {}, keys: async () => (await nothing.config.load()).keys, log: { info: () => {}, warn: (text) => lines.push(text) } });
   await (await unable.remove("k", (options) => nothing.config.removeKey("k", options))).done;
   expect(record(nothing)).toBeDefined();
   expect(lines).toEqual(["key k: its sign-in in claude-signin can't be deleted while it is on; tried again at the next start"]);
@@ -343,4 +265,133 @@ test("wired to SourceValues as the daemon does: the deletion waits for the key's
   await done;
   expect(existsSync(folder)).toBe(false);
   values.stop();
+});
+
+test("while a removed key's sign-in is being deleted its name is refused, in plain words: a key added (a paste, a source's save) and the sources' sign-ins; once deleted, it can be used again", async () => {
+  const r = await rig();
+  signedIn(r.root, "k");
+  const renewal = r.renewing("k");
+  await Bun.sleep(10);
+  const { done } = await r.remove();
+  expect(r.deletions.refusal("k")).toBe("key 'k' is still being removed: try again in a moment, or use another name");
+  await expect(r.config.addKey("k", { provider: "anthropic", value: "sk-ant-api03-pasted-key-of-the-test" })).rejects.toThrow("key 'k' is still being removed: try again in a moment, or use another name");
+  await expect(r.config.addKey("k", { provider: "anthropic", value: SIGNIN })).rejects.toThrow("still being removed");
+  expect(r.deletions.refusal("other")).toBeUndefined();
+  renewal.finish();
+  await done;
+  expect(r.deletions.refusal("k")).toBeUndefined();
+  await r.config.addKey("k", { provider: "anthropic", value: "sk-ant-api03-pasted-key-of-the-test" });
+  expect((await r.config.load()).keys.map(({ name }) => name)).toEqual(["k"]);
+});
+
+test("a record is retired only by its own removal's task: one no longer its own (another removal's) stays", async () => {
+  const r = await rig({ ids: ["first"] });
+  const folder = signedIn(r.root, "k");
+  const renewal = r.renewing("k");
+  await Bun.sleep(10);
+  const { done } = await r.remove();
+  // Another removal's record of that name now (a later one, after a start's replay, say).
+  r.store.set(deletionRecord(claudeSignin.id, "k"), JSON.stringify({ id: "later", at: 2 }));
+  renewal.finish();
+  await done;
+  expect(JSON.parse(record(r)!)).toMatchObject({ id: "later" });
+  expect([existsSync(folder), r.claude.forgotten]).toEqual([true, []]);
+});
+
+test("a deletion that fails is tried again in the run, the waits doubling, its record kept until it succeeds; one that keeps failing stops at Household's stop, its record left for the next start", async () => {
+  const once = await rig({ failOnce: true, retryMs: { base: 50, max: 200 } });
+  const folder = signedIn(once.root, "k");
+  await (await once.remove()).done;
+  expect([existsSync(folder), once.claude.forgotten, record(once)]).toEqual([false, ["k", "k"], undefined]);
+  expect(once.lines).toContain("key k: its sign-in in claude-signin could not be deleted (error); tried again");
+  expect(once.lines.join("\n")).not.toContain("sk-ant");
+
+  const always = await rig({ failing: true, retryMs: { base: 30, max: 60 } });
+  signedIn(always.root, "k");
+  const { done } = await always.remove();
+  await Bun.sleep(200);
+  expect(always.claude.forgotten.length).toBeGreaterThan(2);
+  always.deletions.stop();
+  await done;
+  expect(record(always)).toBeDefined();
+  expect(always.deletions.refusal("k")).toBeDefined();
+});
+
+test("removed while its Claude sign-in is being saved: the save's key is refused (the name is being removed), its data never left behind; the key absent, the deletion done", async () => {
+  const r = await rig();
+  // A fresh sign-in of "k" finishing: its key edit (under the key's lock, after its data) waits on the config a moment.
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const store = new SigninStore(r.root);
+  const signins = new ClaudeSignins({
+    store, state: r.claude.state,
+    launch: async () => ({
+      exec: async (command) => {
+        const words = command.join(" ");
+        if (words.startsWith("tmux capture-pane")) return { ok: true, output: "visit: https://claude.com/cai/oauth/authorize?code=true&state=x" };
+        if (words.startsWith("tmux send-keys")) return { ok: true, output: "" };
+        if (command[0] === "cat") return { ok: true, output: credentialsFile({ accessToken: "sk-ant-oat01-fresh", refreshToken: "sk-ant-ort01-fresh", expiresAt: Date.now() + 8 * 3_600_000, refreshTokenExpiresAt: Date.now() + 20 * 24 * 3_600_000, scopes: ["user:inference"] }) };
+        if (words.includes("claude auth status")) return { ok: true, output: JSON.stringify({ loggedIn: true, authMethod: "claude.ai", email: "me@example.com", orgId: "org-1", orgName: "Home", subscriptionType: "max" }) };
+        return { ok: false, output: "" };
+      },
+      close: async () => {},
+    }),
+    removing: (name) => r.deletions.refusal(name),
+    saveKey: async (name, value) => {
+      await gate;
+      if (await r.config.load().then((household) => household.keys.some((key) => key.name === name))) await r.config.updateKey(name, { provider: "anthropic", value });
+      else try { await r.config.addKey(name, { provider: "anthropic", value }); } catch (error) { await store.remove(name); throw error; }
+    },
+  });
+  const started = await signins.start("k");
+  const finishing = signins.finish(started.id, "Abcdefgh1234#Ijklmnop5678");
+  // Its data is saved, its key not yet: the owner removes "k" now.
+  await waitFor(() => store.infoNow("k") !== undefined, 5000);
+  const { done } = await r.remove();
+  // A sign-in of that name started now is refused before anything boots.
+  await expect(signins.start("k")).rejects.toThrow("key 'k' is still being removed");
+  release();
+  await expect(finishing).rejects.toThrow("key 'k' is still being removed");
+  await done;
+  expect((await r.config.load()).keys.map(({ name }) => name)).toEqual([]);
+  expect([store.infoNow("k"), record(r)]).toEqual([undefined, undefined]);
+});
+
+test("a renewal waiting for a sign-in VM's place (both taken) is ended at the cap: the deletion is done within its bound, the places still taken", async () => {
+  const dir = tempDir();
+  const root = join(dir, "claude-auth");
+  const store = new SigninStore(root);
+  await store.save("k", { accessToken: "sk-ant-oat01-old", refreshToken: "sk-ant-ort01-old", expiresAt: Date.now() + 30 * 60_000, refreshTokenExpiresAt: Date.now() + 20 * 24 * 3_600_000, scopes: ["user:inference"] }, { email: "me@example.com", orgId: "org-1", orgName: "Home", subscriptionType: "max" });
+  const utility = new UtilityVms({
+    jobs: new QueueJobs(), subjects: new Map(), network: async () => {}, image: (each) => ({ name: each.image, home: each.home }),
+    boot: async () => ({ exec: async () => ({ ok: true, output: "" }) }),
+    remove: async () => true,
+  });
+  const ask = (purpose: "signin" | "renew", signal?: AbortSignal) => utility.open({ source: claudeSignin.id, service: "Claude", utility: { image: "claude-code-tmux", home: "/home/agent", env: {} }, hosts: [], purpose, ...(signal ? { signal } : {}) });
+  // Two sign-ins hold both places.
+  const held = [await ask("signin"), await ask("signin")];
+  const state = new SigninState();
+  const renewing = new Set<string>();
+  const keeper = await startClaudeRefresh({ keys: [{ name: "k", value: SIGNIN }], onToken: () => {}, committed: Promise.resolve(true), reloaded: Promise.resolve(true), renewing: (name, underway) => { if (underway) renewing.add(name); else renewing.delete(name); } }, { store, state, launch: (signal) => ask("renew", signal) });
+  await waitFor(() => utility.load(claudeSignin.id).waiting === 1, 5000);
+  const config = new ConfigStore(join(dir, "household.yaml"), knownChannelKinds, []);
+  await config.addKey("k", { provider: "anthropic", value: SIGNIN });
+  const deletions = new KeyDeletions({
+    records: new SqliteStore(":memory:"),
+    sources: () => [{ id: claudeSignin.id, on: () => true, hold: (key) => state.hold(key), forget: (key) => state.lock(key, () => store.remove(key)), root }],
+    renewing: (key) => renewing.has(key),
+    quiet: async (key, signal) => { while (renewing.has(key) && !signal.aborted) await Bun.sleep(10); },
+    keys: async () => (await config.load()).keys,
+    log: { info: () => {}, warn: () => {} },
+    capMs: 200,
+  });
+  const started = Date.now();
+  const { renewing: said, done } = await deletions.remove("k", (options) => config.removeKey("k", options));
+  expect(said).toBe(true);
+  await done;
+  expect(Date.now() - started).toBeLessThan(2000);
+  expect(store.infoNow("k")).toBeUndefined();
+  expect(utility.load(claudeSignin.id)).toEqual({ held: 2, waiting: 0 });
+  keeper.stop();
+  for (const vm of held) await vm.close();
 });

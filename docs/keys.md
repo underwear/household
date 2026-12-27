@@ -40,7 +40,9 @@ Two things do hold the values, on purpose:
 
 Removing a key removes everything Household keeps for it: for a sign-in to Claude or ChatGPT, its stored login and tokens go too (copies in backups made earlier stay), also when you remove it with Household stopped. The sign-in may still be listed in that account's own settings, where you can revoke it as well.
 
-If Household is renewing that sign-in at the moment you remove the key, the key is gone at once, but its stored login is deleted only once the renewal has finished, at most 3 minutes later (a renewal still going then is stopped first); the answer says so ("its sign-in is deleted once the renewal under way finishes"). Deleting it in the middle of the renewal could leave the renewal writing new tokens for a key that no longer exists. If Household stops or crashes before then, it finishes the deletion when it starts again. Signing in again under the same name meanwhile keeps the new sign-in; adding a pasted key of that name does not keep the old sign-in's login.
+If Household is renewing that sign-in at the moment you remove the key, the key is gone at once, but its stored login is deleted only once the renewal has finished, at most about 3 minutes later; the answer says so ("its sign-in is deleted once the renewal under way finishes"). Deleting it in the middle of the renewal could leave the renewal writing new tokens for a key that no longer exists. If Household stops or crashes before then, it finishes the deletion when it starts again.
+
+A removed key's name can be used again once its sign-in data is gone: usually within moments, at most about 3 minutes. Until then, adding a key of that name or signing in under it is refused ("key 'claude' is still being removed: try again in a moment, or use another name"), so a new sign-in is never mixed up with the one being deleted.
 
 `house dashboard` doesn't show a key either: it prints a one-time sign-in link for the admin that expires within a minute.
 

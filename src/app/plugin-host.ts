@@ -414,6 +414,15 @@ interface Entry {
   offAfterFinish?: true;
   /** Tried again by its owner during that wait: its failure is cleared once the finish is over, and the reload turns it on. */
   retryAfterFinish?: true;
+  /**
+   * Its credential sources' values are held (its failure, N3) and not yet withdrawn: until the owner's off withdraws
+   * them, or a run of it registers again, whatever it is shown as meanwhile (a retry waiting for its window).
+   */
+  valuesHeld?: true;
+  /** What waits on its connector kinds was left waiting by its failure: the owner's off cancels it, once. */
+  connectorsOwed?: true;
+  /** Turned on again after a fix (its section, its settings) while its window was open: tried once the window closes. */
+  restartPending?: true;
   source: "bundled" | "local";
   manifest?: PluginManifest;
   /** Its label before a manifest could be read: the id. */
@@ -1348,6 +1357,8 @@ export class PluginHost {
    * write the same keys).
    */
   private readonly windows = new Map<string, number>();
+  /** The finishes (of a failure being seen through) its owner asked to try the plugin again after: taken up once. */
+  private readonly retried = new WeakSet<Promise<void>>();
   /** The wait for a window to close, by id, when the plugin was wanted on meanwhile. */
   private readonly windowWaits = new Map<string, ReturnType<typeof setTimeout>>();
   /** What each plugin marked for redaction, by id (`ctx.secrets.mark`). */
@@ -1458,6 +1469,8 @@ export class PluginHost {
     entry.reason = reason;
     entry.described = undefined;
     delete entry.settingsFailed;
+    // What waits on its connector kinds waits (a failure is no decision about it), until the owner's off cancels it.
+    if (entry.manifest?.provides.connectors?.length) entry.connectorsOwed = true;
   }
 
   /** Failed for its settings in household.yaml (`raw`): tried again once they change. */
@@ -1538,10 +1551,11 @@ export class PluginHost {
     // started): never `ctx.net`, on or off, during a stop's lease wait too (no fall-through to a pending call's drain);
     // after step 1 its ctx reads, its kv and storage writes, its sleeps stay (and exec on its VM, `agentsOf`). Any other
     // continuation of the generation gets nothing from the lease.
-    const holder = !!record && !gen.finished && [...gen.leases].some((lease) => lease.record === record);
-    if (holder && what === "net") return false;
+    const leased = !!record && !gen.finished && [...gen.leases].some((lease) => lease.record === record);
+    if (leased && what === "net") return false;
     if (gen.alive) return true;
-    if (holder) return true;
+    // Its lease open and within its absolute deadline (the cap, the stop's), whatever the timers have done yet.
+    if (leased && this.leaseHolder(entry, gen, record)) return true;
     // A failed run (a key source's waits for its leases, N3): every other continuation is refused at once, no drain
     // and no refresh window for its kv writes (p6-design.md §4.7).
     if (gen.endedHow === "failed") return false;
@@ -1556,6 +1570,13 @@ export class PluginHost {
       return sinceEnd < this.timeout("refreshWindow");
     }
     return what === "kv-refresh" && gen.exempt && sinceEnd < this.timeout("refreshWindow");
+  }
+
+  /** Whether `record` is the code of an open lease of `gen`'s, not past its absolute deadline (`leaseLive`). */
+  private leaseHolder(entry: Pick<Entry, "label">, gen: Generation, record: CallRecord | undefined): boolean {
+    if (!record || gen.finished) return false;
+    const lease = [...gen.leases].find((each) => each.record === record);
+    return lease !== undefined && this.leaseLive(entry, gen, lease);
   }
 
   /**
@@ -2547,6 +2568,7 @@ export class PluginHost {
         const undo = await timed(register(entry.id), this.timeout("activate"), "its connectors could not be registered within its time");
         gen.onEnd(() => { try { undo(); } catch { /* what it registered goes with its generation anyway */ } });
         activation.connectorsRegistered = true;
+        delete entry.connectorsOwed;
       } catch (error) {
         this.failRun(entry, error instanceof TimedOut ? `its connectors could not be registered within ${this.timeout("activate") / 1000} s` : reasonOf(error));
         return;
@@ -2560,6 +2582,7 @@ export class PluginHost {
       try { await timed(Promise.resolve(sources.register(entry.id)), this.timeout("activate"), "its credential sources could not be registered within its time"); } catch (error) { this.failRun(entry, reasonOf(error)); return; }
       if (!gen.alive) return;
       activation.sourcesRegistered = true;
+      delete entry.valuesHeld;
       // In the same turn of the event loop: no request or change of this activation has reached its sources yet.
       try { sources.active?.(entry.id); } catch (error) { this.deps.log.error(`plugin ${entry.label}: its credential sources' accounts could not be looked at again (${error instanceof Error ? error.message : "error"})`); }
     }
@@ -2607,6 +2630,7 @@ export class PluginHost {
   /** Tells core's frame its connector kinds' run ends (`connectors.ended`); never throws into the protocol. */
   private connectorsEnded(entry: Entry, how: "off" | "failed" | "stop"): void {
     if (!entry.manifest?.provides.connectors?.length || !entry.activation?.connectorsRegistered) return;
+    if (how === "off") delete entry.connectorsOwed;
     try { this.deps.connectors?.ended?.(entry.id, how); } catch (error) { this.deps.log.error(`plugin ${entry.label}: what waited on its connectors could not be told it ${how === "off" ? "was turned off" : how === "failed" ? "failed" : "stopped"} (${error instanceof Error ? error.message : "error"})`); }
   }
 
@@ -2616,6 +2640,9 @@ export class PluginHost {
    */
   private sourcesEnded(entry: Entry, how: "off" | "failed" | "stop"): void {
     if (!entry.manifest?.provides.credentialSources?.length || !entry.activation?.sourcesRegistered) return;
+    // Failed: held until the owner's off or its next registration; off: withdrawn now.
+    if (how === "failed") entry.valuesHeld = true;
+    if (how === "off") delete entry.valuesHeld;
     try { this.deps.credentialSources?.ended(entry.id, how); } catch (error) { this.deps.log.error(`plugin ${entry.label}: the values of its credential sources could not be withdrawn as it ${how === "off" ? "was turned off" : how === "failed" ? "failed" : "stopped"} (${error instanceof Error ? error.message : "error"})`); }
   }
 
@@ -3966,7 +3993,7 @@ export class PluginHost {
             const given = contribution();
             const activation = entry.activation;
             if (!given || !activation) return;
-            return this.runSource(entry, "keep", () => given.keep(generation, refs, this.boundOut(activation.gen, out)));
+            return this.runSource(entry, "keep", () => given.keep(generation, refs, this.boundOut(entry, activation.gen, out)));
           },
           // Its plugin's run ends with the plugin (its disable, its failure): nothing of core's runs for it besides.
           off: () => {},
@@ -3981,12 +4008,8 @@ export class PluginHost {
    * is on, and once it has ended only from the code of an open lease of it (a renewal finishing after a failure); any
    * other continuation's (a stale timer, a call of an earlier run) goes nowhere.
    */
-  private boundOut(gen: Generation, out: SourceOut): SourceOut {
-    const admitted = () => {
-      if (gen.alive) return true;
-      const record = this.calls.getStore();
-      return !!record && !gen.finished && [...gen.leases].some((lease) => lease.record === record);
-    };
+  private boundOut(entry: Pick<Entry, "label">, gen: Generation, out: SourceOut): SourceOut {
+    const admitted = () => gen.alive || this.leaseHolder(entry, gen, this.calls.getStore());
     return Object.freeze({
       publish: (ref: SourceRef, value: string, expiresAt?: number) => { if (admitted()) out.publish(ref, value, expiresAt); },
       withdraw: (ref: SourceRef) => { if (admitted()) out.withdraw(ref); },
@@ -4969,8 +4992,11 @@ export class PluginHost {
       if (entry.finishing) {
         // A failed key source waiting for its leases, turned off by its owner (N3): its values go now; its run is still
         // untouchable, and it is off once its finish is over (turned on again meanwhile: then tried again, as off then on).
-        // Whatever it was wanted before (a broken section, say): the first valid off drops them.
-        if (!wanted.problem && !wanted.on && entry.failing && entry.state === "failed" && entry.manifest) { this.failedSourcesOff(entry); entry.offAfterFinish = true; }
+        // Whatever it was wanted or shown before (a broken section, a retry): a valid off drops them, once.
+        if (!wanted.problem && !wanted.on) {
+          this.explicitOff(entry);
+          if (entry.failing && entry.state === "failed" && entry.manifest) entry.offAfterFinish = true;
+        }
         if (!wanted.problem) entry.wanted = wanted.on;
         continue;
       }
@@ -4982,7 +5008,13 @@ export class PluginHost {
       // One an older Household's local copy of its id keeps from starting is failed with why, off or not: never shown as
       // off with a way to turn it on that would be refused.
       if (wanted.problem && (running || was || entry.sectionProblem || entry.blocked !== undefined)) {
-        if (running) await this.disable(entry, "failed", { atStepOne: true });
+        if (running) {
+          const ending = this.disable(entry, "failed", { atStepOne: true });
+          const finish = entry.finishing;
+          await ending;
+          // A retry asked while it finished is no retry of a section that is broken: dropped here.
+          if (finish) this.retried.delete(finish);
+        }
         this.fail(entry, wanted.problem);
         entry.sectionProblem = true;
         if (running) done.push(`plugin ${entry.label} failed: ${wanted.problem}`);
@@ -5006,20 +5038,24 @@ export class PluginHost {
         done.push(`plugin ${entry.label} turned off`);
         continue;
       }
+      // Off and not running, whatever it is shown as (tried again and waiting for its window, say): what its failure
+      // left held goes now, once.
+      if (!running && !wanted.on && !wanted.problem) { this.explicitOff(entry); delete entry.restartPending; }
       // One that failed, turned off by its owner: off now, its failure no longer said (turned on again, it is tried
       // again and says its own). Household's own that cannot be read at all stays failed: there is nothing to turn on.
       if (!running && !wanted.on && (was || fixed) && entry.state === "failed" && entry.manifest) {
-        this.failedSourcesOff(entry);
         this.turnedOffFailed(entry);
         done.push(`plugin ${entry.label} turned off`);
         continue;
       }
       // One that failed for its settings is tried again once they changed (the owner fixed them).
       const settingsFixed = entry.state === "failed" && entry.settingsFailed !== undefined && entry.settingsFailed !== settingsKey(wanted.settings);
-      if (!running && wanted.on && (!was || entry.state !== "failed" || settingsFixed || fixed)) {
+      if (!running && wanted.on && (!was || entry.state !== "failed" || settingsFixed || fixed || entry.restartPending)) {
         if (entry.state === "failed" && entry.breaker) continue;
-        // Its previous run's window is still open (§2.6 c): never two generations writing the same token stores.
-        if (this.waitsForWindow(entry.id)) continue;
+        // Its previous run's window is still open (§2.6 c): never two generations writing the same token stores. A fix
+        // made meanwhile is kept for the reload the window's end asks for.
+        if (this.waitsForWindow(entry.id)) { if (fixed || settingsFixed) entry.restartPending = true; continue; }
+        delete entry.restartPending;
         if (settingsFixed) this.deps.log.info(`plugin ${entry.label}: its settings in household.yaml changed: trying it again`);
         const ok = await this.enable(entry, wanted.settings);
         if (ok) done.push(`plugin ${entry.label} turned on`);
@@ -5041,12 +5077,24 @@ export class PluginHost {
    * A failed plugin turned off by its owner: its credential sources' values (a key source's held tokens, N3) and their
    * files go at once (p6-design.md §2.10). Never throws into the reload.
    */
+  /**
+   * The owner's explicit off of a plugin not running (failed, its run finishing or over, or tried again and waiting for
+   * its window), whatever it is shown as: its held values withdrawn (N3), and what waited on its connector kinds
+   * cancelled, each once.
+   */
+  private explicitOff(entry: Entry): void {
+    if (entry.valuesHeld) { delete entry.valuesHeld; this.failedSourcesOff(entry); }
+    if (entry.connectorsOwed) {
+      delete entry.connectorsOwed;
+      try { this.deps.connectors?.ended?.(entry.id, "off"); } catch { /* cancelled at the next start instead (no-provider) */ }
+    }
+  }
+
   private failedSourcesOff(entry: Entry): void {
     if (!entry.manifest?.provides.credentialSources?.length) return;
     try { this.deps.credentialSources?.ended(entry.id, "off"); } catch (error) { this.say("error", `plugin ${entry.label}: the values of its credential sources could not be withdrawn as it was turned off (${error instanceof Error ? error.message : "error"})`); }
   }
 
-  /** A failed plugin turned off by its owner, its run over: off now, its failure no longer said. */
   /** A failure cleared by the owner's trying it again (`retry`): off, to be turned on by the next reconcile; never "off" for its connectors. */
   private clearFailure(entry: Entry): void {
     delete entry.breaker;
@@ -5055,10 +5103,11 @@ export class PluginHost {
     delete entry.reason;
   }
 
+  /** A failed plugin turned off by its owner, its run over: off now, its failure no longer said. */
   private turnedOffFailed(entry: Entry): void {
     delete entry.offAfterFinish;
-    // What waited on its connector kinds, undecidable while it failed, is cancelled now: the owner turned it off.
-    if (entry.manifest?.provides.connectors?.length) { try { this.deps.connectors?.ended?.(entry.id, "off"); } catch { /* cancelled at the next start instead (no-provider) */ } }
+    // What waited on its connector kinds, undecidable while it failed, is cancelled now (once): the owner turned it off.
+    this.explicitOff(entry);
     entry.state = "disabled";
     delete entry.reason;
     delete entry.breaker;
@@ -5208,6 +5257,7 @@ export class PluginHost {
     // source's failure (p6-design.md §2.10, N3) ends it as step 1 does instead: its calls refused at once, its lease gate
     // shut, only what a lease open now keeps alive goes on (no drain), and it finishes once those leases end.
     const waitsForLeases = how === "failed" && this.keySourcePlugin(own);
+    if (how === "failed" && own.manifest?.provides.connectors?.length) own.connectorsOwed = true;
     if (how === "failed" && !waitsForLeases) { own.activation?.gen.end(); own.describeGen?.end(); }
     const activation = own.activation;
     const hadActivation = !!activation && (activation.gen.alive || how === "failed");
@@ -5312,8 +5362,8 @@ export class PluginHost {
         delete own.failing;
         if (own.state === "failed" && own.offAfterFinish) this.turnedOffFailed(own);
         else if (own.state === "failed" && own.retryAfterFinish) this.clearFailure(own);
-        delete own.retryAfterFinish;
-      } else if (how !== "failed") delete own.retryAfterFinish; // any other failure's caller takes it up (`strayError`)
+      }
+      delete own.retryAfterFinish;
       delete own.offAfterFinish;
       // A legacy block found as it was turned off: failed with why now, its run over.
       const blocked = own.blockAfterFinish;
@@ -5357,10 +5407,11 @@ export class PluginHost {
       reason = `${STRAY_FAILURES} errors nothing handled came from its code within ${STRAY_WINDOW_MS / 60_000} minutes${ref ? ` (the last: ref ${ref})` : ""}; turn it on again to try it once more`;
     }
     // A key source's failure returns at its step 1 (its leases waited for outside the queue, N3); any other is seen through.
-    await this.disable(entry, "failed", { atStepOne: true });
-    // Tried again by its owner while it finished (`retry`): off, and the reload turns it on; never failed over that.
-    if (entry.retryAfterFinish && !entry.finishing) {
-      delete entry.retryAfterFinish;
+    const ending = this.disable(entry, "failed", { atStepOne: true });
+    const finish = entry.finishing;
+    await ending;
+    // Tried again by its owner while this very finish ran (`retry`): off, and the reload turns it on; never failed over that.
+    if (finish && this.retried.delete(finish) && !entry.finishing) {
       this.clearFailure(entry);
       try { this.deps.disabled?.(); } catch { /* the next change's reload does */ }
       return "failed";
@@ -5385,7 +5436,8 @@ export class PluginHost {
     // and the reload it asks for then turns it on (said meanwhile as turning on once its previous run has finished).
     // Its run still finishing (a key source's failure waiting for its leases, or any failure being seen through): tried
     // again once that finish is over, never cutting it (said meanwhile as turning on once its previous run has finished).
-    if (entry.finishing && (entry.failing || entry.state === "disabling")) { entry.retryAfterFinish = true; return breaker; }
+    if (entry.finishing && entry.failing) { entry.retryAfterFinish = true; return breaker; }
+    if (entry.finishing && entry.state === "disabling") { this.retried.add(entry.finishing); return breaker; }
     if (entry.state === "failed") {
       delete entry.breaker;
       delete entry.drainFailed;
@@ -5425,7 +5477,7 @@ export class PluginHost {
    */
   private shownState(entry: Entry): { state: PluginState; reason?: string } {
     if (entry.state === "failed" && entry.failing && entry.offAfterFinish) return { state: "disabling", reason: this.turningOffWords(entry) };
-    if ((entry.state === "failed" || entry.state === "disabling") && entry.finishing && entry.retryAfterFinish) return { state: "disabling", reason: `turning on once its previous run has finished${entry.leasesUntil !== undefined ? ` (a sign-in renewal is finishing, ${Math.max(1, Math.ceil((entry.leasesUntil - this.now()) / 1000))} s)` : ""}` };
+    if (entry.finishing && ((entry.failing && entry.retryAfterFinish) || this.retried.has(entry.finishing))) return { state: "disabling", reason: `turning on once its previous run has finished${entry.leasesUntil !== undefined ? ` (a sign-in renewal is finishing, ${Math.max(1, Math.ceil((entry.leasesUntil - this.now()) / 1000))} s)` : ""}` };
     if (entry.reason) return { state: entry.state, reason: entry.state === "failed" && entry.leasesUntil !== undefined ? `${entry.reason}; a sign-in renewal is finishing (${Math.max(1, Math.ceil((entry.leasesUntil - this.now()) / 1000))} s)` : entry.reason };
     return { state: entry.state, ...(entry.state === "disabling" ? { reason: this.turningOffWords(entry) } : {}) };
   }

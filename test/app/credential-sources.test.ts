@@ -8,8 +8,6 @@ import { keySecret } from "../../src/app/gateway";
 import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
 import { codexKeeper, codexSubscription, startCodexSubscriptions } from "../../src/agent-adapters/codex-app-server/credential-source";
 import { CodexRefresher } from "../../src/agent-adapters/codex-app-server/host-auth";
-import { knownChannelKinds } from "../../src/app/kinds";
-import { ConfigStore } from "../../src/infra/config-store";
 import type { AgentAdapter, KeyUse } from "../../src/core/agent";
 import { namesSource, type CredentialSource, type CredentialKeys, type LiveCredentialSource } from "../../src/core/credential-source";
 import type { AgentKey } from "../../src/core/keys";
@@ -190,17 +188,14 @@ test("a sign-in key no registered source keeps fails closed: no token, no creden
   manager.stop();
 });
 
-test("each built-in source deletes a removed key's sign-in under its own lock for the key, only while `still` says so; a renewal holding that lock is waited for", async () => {
+test("each built-in source deletes a removed key's sign-in under its own lock for the key, and holds its renewals while asked", async () => {
   const config = join(tempDir(), "config", "household.yaml");
   const started = startCredentialSources(knownCredentialSources(), config, () => ({ keys: noKeys }));
   const folder = (source: CredentialSource, key: string) => join(credentialRoot(config, source), key);
   for (const { source, live } of started) {
     mkdirSync(folder(source, "k"), { recursive: true, mode: 0o700 });
     writeFileSync(join(folder(source, "k"), "login.json"), "{}", { mode: 0o600 });
-    // `still` says no (added back, called off): kept.
-    expect(await live.forget!("k", async () => false)).toBe(false);
-    expect(existsSync(folder(source, "k"))).toBe(true);
-    expect(await live.forget!("k", async () => true)).toBe(true);
+    await live.forget!("k");
     expect(existsSync(folder(source, "k"))).toBe(false);
     // Each holds its key's renewals while asked to, and lets go.
     const hold = live.hold!("k");
@@ -220,7 +215,7 @@ test("a ChatGPT store is deleted only once the refresh holding it is over, and a
   let release!: () => void;
   refresher.reservations.set(join(root, "k"), new Promise<void>((resolve) => { release = () => { refresher.reservations.delete(join(root, "k")); resolve(); }; }));
   let deleted = false;
-  const forgetting = live.forget!("k", async () => true).then((did) => { deleted = did; });
+  const forgetting = live.forget!("k").then(() => { deleted = true; });
   await Bun.sleep(30);
   expect([deleted, existsSync(join(root, "k"))]).toEqual([false, true]);
   release();
@@ -241,12 +236,3 @@ test("a ChatGPT store is deleted only once the refresh holding it is over, and a
   expect(refreshed).toHaveLength(1);
 });
 
-test("a sign-in key a source writes to household.yaml calls off a pending deletion of its name, under the config's lock before the file is written", async () => {
-  const file = join(tempDir(), "household.yaml");
-  const config = new ConfigStore(file, knownChannelKinds, []);
-  const seen: { name: string; written: boolean }[] = [];
-  const keys = configKeys(config, (name) => seen.push({ name, written: existsSync(file) && readFileSync(file, "utf8").includes(`${name}:`) }));
-  await keys.add("k", { provider: "anthropic", value: "claude-signin:org-1", note: "Claude sign-in" });
-  await keys.update("k", { provider: "anthropic", value: "claude-signin:org-1", note: "again" });
-  expect(seen).toEqual([{ name: "k", written: false }, { name: "k", written: true }]);
-});

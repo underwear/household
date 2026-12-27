@@ -29,17 +29,12 @@ export function utilitySubject(pet: string, hosts: readonly Endpoint[]): Subject
   return { subject: { kind: "agent", house: UTILITY_SUBJECT, pet, role: "utility" }, policy: { kind: "allowlist", allow: hosts.map(({ host, port }) => ({ host, port, reach: "public" as const })) }, intercept: [] };
 }
 
-/**
- * The config's keys as a source reads and saves its own. `claimed`: told, under the config's lock before the file is
- * written, of each key the source saves (one of its sign-ins): a removed key's pending deletion of that name is called
- * off (p6-design.md §4.11).
- */
-export function configKeys(config: Pick<ConfigStore, "load" | "addKey" | "updateKey">, claimed?: (name: string) => void): CredentialKeys {
-  const options = (name: string) => (claimed ? { beforeWrite: () => claimed(name) } : {});
+/** The config's keys as a source reads and saves its own. */
+export function configKeys(config: Pick<ConfigStore, "load" | "addKey" | "updateKey">): CredentialKeys {
   return {
     find: async (name) => (await config.load()).keys.find((key) => key.name === name),
-    add: async (name, fields) => { await config.addKey(name, fields, options(name)); },
-    update: async (name, fields) => { await config.updateKey(name, fields, options(name)); },
+    add: async (name, fields) => { await config.addKey(name, fields); },
+    update: async (name, fields) => { await config.updateKey(name, fields); },
   };
 }
 

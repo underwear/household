@@ -420,11 +420,12 @@ test("finishing closes the VM before the key is saved (saving reloads, which may
   expect(order).toEqual(["close", "save"]);
 });
 
-test("a new sign-in's save calls off a pending deletion of its name under the key's lock, right before it saves (p6-design.md §4.11)", async () => {
+test("a sign-in's data and its key are saved in one step under the key's lock, refused while its name is being removed (asked under that lock); its start is refused likewise (p6-design.md §4.11)", async () => {
   const store = new SigninStore(join(tempDir(), "claude-auth"));
   const state = new SigninState();
   const order: string[] = [];
   let typed = false;
+  let removing: string | undefined;
   const signins = new ClaudeSignins({
     store, state,
     launch: async () => ({
@@ -438,19 +439,34 @@ test("a new sign-in's save calls off a pending deletion of its name under the ke
       },
       close: async () => {},
     }),
-    claimed: (name) => order.push(`claimed ${name} (saved: ${store.infoNow(name) !== undefined})`),
-    saveKey: async (name) => { order.push(`key ${name}`); },
+    removing: () => removing,
+    saveKey: async (name) => {
+      order.push(`key ${name} (data saved: ${store.infoNow(name) !== undefined})`);
+      // A job of the key's (a removal's deletion) asked for now runs only once the save's step is over.
+      void state.lock(name, async () => { order.push("next job of the key"); });
+    },
+    apply: async () => { order.push("applied"); },
   });
   const started = await signins.start("claude");
-  // The key's lock is busy (a renewal, a deletion): the save waits for it, and calls off only once it holds it.
+  await signins.finish(started.id, "Abcdefgh1234#Ijklmnop5678");
+  await state.idle();
+  expect(order.slice(0, 1)).toEqual(["key claude (data saved: true)"]);
+  expect(order).toContain("next job of the key");
+  expect(order).toContain("applied");
+  // The key's name being removed while the save waits for the lock (a renewal holds it): refused there, nothing saved.
+  await store.remove("claude");
+  order.length = 0;
+  typed = false;
+  const again = await signins.start("claude");
   let release!: () => void;
-  void state.lock("claude", () => new Promise<void>((resolve) => { order.push("busy"); release = resolve; }));
-  const finishing = signins.finish(started.id, "Abcdefgh1234#Ijklmnop5678");
+  void state.lock("claude", () => new Promise<void>((resolve) => { release = resolve; }));
+  const finishing = signins.finish(again.id, "Abcdefgh1234#Ijklmnop5678");
   await Bun.sleep(30);
-  expect(order).toEqual(["busy"]);
+  removing = "key 'claude' is still being removed: try again in a moment, or use another name";
   release();
-  await finishing;
-  expect(order).toEqual(["busy", "claimed claude (saved: false)", "key claude"]);
+  await expect(finishing).rejects.toThrow("key 'claude' is still being removed");
+  expect([order, store.infoNow("claude")]).toEqual([[], undefined]);
+  await expect(signins.start("claude")).rejects.toThrow("key 'claude' is still being removed");
 });
 
 test("a key's renewals held by its deletion: a due token boots no VM; `abort` closes the VM of the one under way", async () => {
@@ -470,7 +486,7 @@ test("a key's renewals held by its deletion: a due token boots no VM; `abort` cl
   // Under way: its VM registered while it runs; `abort` closes it.
   const again = state.hold("claude");
   let closed = 0;
-  const done = state.running("claude", { exec: async () => ({ ok: true, output: "" }), close: async () => { closed++; } });
+  const done = state.running("claude", () => { closed++; });
   again.abort();
   expect(closed).toBe(1);
   done();

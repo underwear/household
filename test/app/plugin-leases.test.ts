@@ -983,3 +983,86 @@ test("any other plugin's failure is turning off until its finish is over (never 
   expect(await again).toBe("failed");
   expect(shown().state).toBe("failed");
 });
+
+test("N3: an explicit off after a retry within its window (shown off, not running) still withdraws the held values, once", async () => {
+  const r = rig({ refreshWindow: 400 });
+  await r.start();
+  const { lease } = await heldRenewal(r);
+  await tripBreaker(r);
+  lease().end();
+  await r.host.finishing("signer");
+  expect(r.ended).toEqual(["signer:failed"]);
+  r.host.retry("signer");
+  await r.host.reconcile(ON);
+  expect(r.state().state).toBe("disabled"); // waiting for its window
+  await r.host.reconcile(OFF);
+  expect(r.ended).toEqual(["signer:failed", "signer:off"]);
+  await r.host.reconcile(OFF);
+  expect(r.ended).toEqual(["signer:failed", "signer:off"]);
+});
+
+test("N3: a broken section fixed while the failure's window is open turns it on once the window closes", async () => {
+  const r = rig({ refreshWindow: 300 });
+  await r.start();
+  const { lease } = await heldRenewal(r);
+  await r.host.reconcile({ signer: { enabled: "maybe" } });
+  lease().end();
+  await r.host.finishing("signer");
+  expect(r.state().state).toBe("failed");
+  // Fixed within the window: kept for its end.
+  await r.host.reconcile(ON);
+  expect(r.state().state).not.toBe("active");
+  await Bun.sleep(400);
+  await r.host.reconcile(ON);
+  expect(r.state().state).toBe("active");
+});
+
+test("N3: past its absolute lease deadline, a failed run's renewal can write nothing (kv, its out), whatever the wait's timers have done yet", async () => {
+  let clock = Date.now();
+  const r = rig({ leaseCap: 1000, now: () => clock });
+  await r.start();
+  const ctx = r.seen.ctx!;
+  const [source] = r.host.keySources();
+  const told: string[] = [];
+  await source!.keep(1, [], { publish: (_ref, value) => { told.push(value); }, withdraw: () => {}, renewing: () => {}, ended: () => {}, committed: Promise.resolve(true), reloaded: Promise.resolve(true) }, { keys: [], log: () => {}, mayRenew: () => true });
+  const out = r.seen.out!;
+  let resume!: () => void;
+  const gate = new Promise<void>((resolve) => { resume = resolve; });
+  const wrote: string[] = [];
+  const renewal = r.host.call("signer", genOf(r.host), "a renewal", async () => {
+    ctx.drain!.lease("renewal of key k");
+    await gate;
+    try { ctx.kv!.set("p.signer.late", "x"); wrote.push("kv"); } catch { wrote.push("kv refused"); }
+    out.publish({ target: "key", key: "k", account: "" }, "late");
+  });
+  await Bun.sleep(10);
+  await tripBreaker(r);
+  clock += 2000;
+  resume();
+  await renewal;
+  expect(wrote).toEqual(["kv refused"]);
+  expect(told).toEqual([]);
+  expect(r.store.get("p.signer.late")).toBeUndefined();
+  await r.host.finishing("signer");
+});
+
+test("a retry asked while a broken section's failure was seen through is no retry of a later failure: that one stays failed", async () => {
+  let open!: () => void;
+  const gate = { wait: new Promise<void>((resolve) => { open = resolve; }) };
+  const seen = { deactivated: 0 };
+  const r = rig({ bundled: [plain(gate, seen)] });
+  await r.start();
+  const shown = () => r.host.list().find((each) => each.id === "plain")!;
+  const broken = r.host.reconcile({ ...ON, plain: { enabled: "maybe" } });
+  await waitFor(() => shown().state === "disabling");
+  r.host.retry("plain");
+  open();
+  await broken;
+  expect(shown().state).toBe("failed");
+  await r.host.reconcile({ ...ON, plain: { enabled: true } });
+  expect(shown().state).toBe("active");
+  const reloads = r.reloads();
+  expect(await r.host.strayError("plain", "later", r.host.liveRun("plain"))).toBe("failed");
+  expect(shown().state).toBe("failed");
+  expect(r.reloads()).toBe(reloads);
+});

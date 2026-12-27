@@ -183,6 +183,8 @@ export class ConfigStore {
   private readonly written: ((household: Household) => void)[] = [];
   /** Asked before a workspace is created, under the config's lock, in the edit that creates it (`onCreate`). */
   private readonly creating: ((name: string) => void)[] = [];
+  /** Asked before a key is added, under the config's lock, in the edit that adds it (`guardKeys`): words refuse it. */
+  private readonly keyGuards = new Set<(name: string) => string | undefined>();
   /** Set only on the store an `inOneEdit` hands its work: its edits change that one document. */
   private session?: Session;
 
@@ -335,6 +337,15 @@ export class ConfigStore {
    * from the config (when a credential changed, which token Household generated) follows writes in their order, never
    * an older snapshot. A listener that throws does not undo the write.
    */
+  /**
+   * `guard` is asked, under the config's lock, in every edit that adds a key (its name): words it gives refuse the
+   * edit (a removed key's sign-in still being deleted, p6-design.md §4.11). Returns what lets it go.
+   */
+  guardKeys(guard: (name: string) => string | undefined): () => void {
+    this.keyGuards.add(guard);
+    return () => { this.keyGuards.delete(guard); };
+  }
+
   onWrite(listener: (household: Household) => void): void {
     this.written.push(listener);
   }
@@ -761,6 +772,7 @@ export class ConfigStore {
     return this.edit((doc, household) => {
       assertName("key", name);
       if (household.keys.some((key) => key.name === name)) throw new HouseholdError(`key '${name}' already exists`);
+      for (const guard of this.keyGuards) { const refused = guard(name); if (refused) throw new HouseholdError(refused); }
       if (!provider || !value?.trim()) throw new HouseholdError("a key needs a provider and a value");
       keysFirst(doc);
       setIn(doc, ["keys", name], doc.createNode({ provider: providerOf(provider), value: value.trim() }));

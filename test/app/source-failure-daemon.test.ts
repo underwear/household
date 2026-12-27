@@ -100,7 +100,7 @@ test("N3 through the daemon: the breaker trips mid-renewal; the failure is handl
   }
 }, 60_000);
 
-test("a removed key's deletion a crash left pending: done at the next start (its sign-in folder gone, its record too), also for a key back as a pasted key (never a sign-in of that source)", async () => {
+test("a removed key's deletion a crash left pending: done at the next start (its sign-in folder gone, its record too); a record of a key household.yaml still has (its removal never written) is dropped, its data kept", async () => {
   const f = await householdFixture();
   f.runtime.output = () => "READY";
   const root = credentialRoot(f.paths.configFile, claudeSignin);
@@ -108,13 +108,13 @@ test("a removed key's deletion a crash left pending: done at the next start (its
     mkdirSync(join(root, key), { recursive: true });
     writeFileSync(join(root, key, ".credentials.json"), "{}");
   }
-  // "fake" is a key of the fixture's household.yaml, a pasted one (added back since as another kind); "gone" is not.
+  // "fake" is a key of the fixture's household.yaml (a crash before its removal's file was written); "gone" is not.
   f.read((store) => { store.set(deletionRecord(claudeSignin.id, "gone"), JSON.stringify({ id: "crashed", at: 1 })); store.set(deletionRecord(claudeSignin.id, "fake"), JSON.stringify({ id: "crashed", at: 1 })); });
   const daemon = await f.start();
   try {
     await waitFor(() => f.read((store) => store.get(deletionRecord(claudeSignin.id, "gone")) === undefined && store.get(deletionRecord(claudeSignin.id, "fake")) === undefined), 10_000);
     expect(existsSync(join(root, "gone"))).toBe(false);
-    expect(existsSync(join(root, "fake"))).toBe(false);
+    expect(existsSync(join(root, "fake"))).toBe(true);
   } finally {
     await daemon.stop();
   }

@@ -1149,21 +1149,21 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     remove: (pet) => pets.removeUtility(pet),
     log: (text) => events.info(text),
   });
-  const launchSigninVm = (source: CredentialSource) => async (mode: SigninVmMode, progress?: (phase: SigninPhase) => void): Promise<SigninVm> => {
+  const launchSigninVm = (source: CredentialSource) => async (mode: SigninVmMode, progress?: (phase: SigninPhase) => void, signal?: AbortSignal): Promise<SigninVm> => {
     if (!source.utility) throw new HouseholdError(`this Household boots no VMs for ${source.service} sign-ins`);
     // A renewal's commands outlast a stop's cancel: once it has handed the refresh token in, its new tokens are the only
     // live ones until saved, and the stop waits for it (`stop`, below), whichever harness's source it is. A built-in
     // sign-in hears no `queued` (its phases are the image's and the boot's).
     return utilityVms.open({
-      source: source.id, service: source.service, utility: source.utility, hosts: source.vmHosts ?? [], purpose: mode, lasting: mode === "renew",
+      source: source.id, service: source.service, utility: source.utility, hosts: source.vmHosts ?? [], purpose: mode, lasting: mode === "renew", ...(signal ? { signal } : {}),
       ...(progress ? { progress: (phase: UtilityPhase) => { if (phase !== "queued") progress(phase); } } : {}),
     });
   };
-  // A source's new sign-in of a name (its save under its lock, its key written under the config's) calls off a removed
-  // key's pending deletion of that name there (p6-design.md §4.11; `keyDeletions` is made below, asked only later).
+  // A name whose removed key's sign-in is still being deleted is refused to a source's sign-in (its start, and its save
+  // under its own lock: p6-design.md §4.11; `keyDeletions` is made below, asked only later).
   const sources = startCredentialSources(knownCredentialSources(), paths.configFile, (source) => ({
-    keys: configKeys(config, (name) => keyDeletions.cancel(source.id, name)),
-    claimed: (name: string) => keyDeletions.cancel(source.id, name),
+    keys: configKeys(config),
+    removing: (name: string) => keyDeletions.refusal(name),
     ...(source.vmHosts ? { launch: launchSigninVm(source) } : {}),
     // A key a sign-in saved takes effect.
     apply: async () => { await applyConfig(); },
@@ -1207,15 +1207,17 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   const keyDeletions = new KeyDeletions({
     records,
     sources: () => sources.map(({ source, live }) => ({
-      id: source.id, names: (key) => namesSource(source, key), on: () => true, root: credentialRoot(paths.configFile, source),
+      id: source.id, on: () => true, root: credentialRoot(paths.configFile, source),
       ...(live.hold ? { hold: (key: string) => live.hold!(key) } : {}),
-      ...(live.forget ? { forget: (key: string, still: () => Promise<boolean>) => live.forget!(key, still) } : {}),
+      ...(live.forget ? { forget: (key: string) => live.forget!(key) } : {}),
     })),
     renewing: (key) => sourceValues.renewalUnderway(key),
     quiet: (key, signal) => sourceValues.keyQuiet(key, signal),
     keys: async () => (await config.load()).keys,
     log: { info: (text) => events.info(text), warn: (text) => events.warn(text) },
   });
+  // And to every key added to household.yaml, under its lock (a paste, a source's save, the setup's).
+  const unguardKeys = config.guardKeys((name) => keyDeletions.refusal(name));
   // What each subscription key has left, read off the gateway; a used-up key's requests stop there (keys.<k>.allowOverage lets them go on).
   const allowances = new KeyAllowances(records, (text) => events.info(text));
   // When keys and secrets were added and replaced: the config keeps no times, so each reload notes what changed.
@@ -3929,6 +3931,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       // left over keeps its record, done at the next start (p6-design.md §4.11).
       await keyDeletions.settled(vmDeadline);
       if (keyDeletions.pending()) events.warn("stopping: a removed key's sign-in was still being deleted at the stop's deadline; the next start finishes it");
+      keyDeletions.stop();
+      unguardKeys();
       // The rest of the stop is measured from here (the bound ladder's margin, core/stop-bounds.ts).
       const afterWait = Date.now();
       await queue; // an in-flight reload finishes (and answers) before the gateway goes away
