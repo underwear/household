@@ -31,10 +31,11 @@ export interface SourceProvider {
   owner: string;
   described: DescribedInboxSource;
   /**
-   * `owned`: for a plugin's kind, this inbox's own owner destination (its record's targets) alone: what its
-   * `fetchOwned` reaches while the call runs, never another inbox's record of the same origin (P5.6 review H2).
+   * `owned`: for a plugin's kind, this inbox's own owner destination (its record's targets) alone, as it stands at each
+   * request: what its `fetchOwned` reaches while the call runs, never another inbox's record of the same origin (P5.6
+   * review H2), and nothing once the inbox is paused, removed, its source changed or its workspace no longer running.
    */
-  poll(source: SourceFields, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, name: string, scope: string, get?: SourceFetch, owned?: readonly OwnedTarget[]): Promise<unknown>;
+  poll(source: SourceFields, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, name: string, scope: string, get?: SourceFetch, owned?: () => readonly OwnedTarget[]): Promise<unknown>;
   /** `draft`: a plugin provider's draft destination for this call alone (its `fetchOwned` reaches it while the call runs). */
   test?(source: SourceFields, signal: AbortSignal, name: string, get?: SourceFetch, draft?: readonly OwnedTarget[]): Promise<unknown>;
   lease?(source: SourceFields, signal: AbortSignal, waiting: (holder: string) => void): Promise<(() => void) | undefined> | null;
@@ -321,12 +322,28 @@ export class InboxSeam {
     // screened and pinned the same way, at each request).
     const fetch = await this.fetchOf(house, inbox, false, signal);
     const get = provider.owner === "core" ? fetch : undefined;
-    // A plugin's kind reaches this inbox's own destination alone, screened at each request by its own record.
-    const targets = provider.owner === "core" ? undefined : this.deps.destinations?.targets(house, inbox);
-    const owned = targets === undefined || "refused" in targets ? [] : targets;
+    // A plugin's kind reaches this inbox's own destination alone, screened at each request by its own record, and only
+    // while this very inbox (its workspace, its name, its source) is still one to read (re-check H2).
+    const owned = provider.owner === "core" ? undefined : () => this.boundTargets(house, inbox);
     const raw = await provider.poll(source, cursor, inbox.initial, signal, inbox.title, alertScope(this.deps.key, house, inbox.name), get, owned);
     const result = pollResultSchema.parse(raw);
     return { ...result, items: result.items.map((item) => ingestItem(item, masks)) };
+  }
+
+  /**
+   * The targets of inbox `polled` of workspace `house` as it stands now (p5-design.md §3.6: the config checked at each
+   * request): its destination's, while that inbox is still configured with the very source it was polled with, enabled,
+   * in a running workspace whose inboxes are on; else none (never another inbox's of the same origin).
+   */
+  private boundTargets(house: string, polled: HouseInbox): OwnedTarget[] {
+    const destinations = this.deps.destinations;
+    if (!destinations) return [];
+    const running = this.houses.find((each) => each.name === house);
+    if (!running || !inboxesSwitch(running)) return [];
+    const now = (running.inboxes ?? []).find((each) => each.name === polled.name);
+    if (!now?.enabled || JSON.stringify(now.source) !== JSON.stringify(polled.source)) return [];
+    const targets = destinations.targets(house, now);
+    return "refused" in targets ? [] : targets;
   }
 
   /**

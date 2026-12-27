@@ -64,23 +64,23 @@ export const countedReal = (onPoll: () => void): Poller => Object.assign(async (
 export function httpProviders(poll?: Poller, dialer?: OutboundDialer): Map<string, SourceProvider> {
   const lib = pluginLib();
   const described = describedSources(lib);
-  const fetchVia = (targets: readonly OwnedTarget[]) => async (url: string | URL, init: { headers: Record<string, string>; signal: AbortSignal; timeoutMs: number }) => {
+  const fetchVia = (targets: () => readonly OwnedTarget[]) => async (url: string | URL, init: { headers: Record<string, string>; signal: AbortSignal; timeoutMs: number }) => {
     if (!dialer) return await fetch(url, { headers: init.headers, signal: init.signal, redirect: "manual" });
-    try { return await ownedFetch(dialer, targets, url, init); } catch (error) {
+    try { return await ownedFetch(dialer, targets(), url, init); } catch (error) {
       if (init.signal.aborted && !(error instanceof HouseholdError)) throw error;
       const words = error instanceof Error ? error.message : "could not reach an address";
       throw new OwnedRequestError(`plugin Inboxes ${words}`, error instanceof OwnedRefused, words);
     }
   };
-  const reader = (kind: string, targets: readonly OwnedTarget[]) => inboxSources(fetchVia(targets), lib).find((each) => each.kind === kind)!;
+  const reader = (kind: string, targets: () => readonly OwnedTarget[]) => inboxSources(fetchVia(targets), lib).find((each) => each.kind === kind)!;
   return new Map(described.map((kind) => {
     const counted = (poll as { real?: () => void } | undefined)?.real;
     const provider: SourceProvider = poll && poll !== pollInbox && !counted
       ? { owner: "inbox", described: kind, poll: (fields, cursor, initial, signal, name, scope) => poll(fields as PollSource, cursor, initial, signal, name, scope), test: (fields, signal, name) => (poll.test ?? poll)(fields as PollSource, undefined, "new", signal, name) }
       : {
         owner: "inbox", described: kind,
-        poll: (fields, cursor, initial, signal, name, scope, _get, owned) => { counted?.(); return reader(kind.kind, owned ?? []).poll(fields, cursor, initial, signal, name, scope); },
-        test: (fields, signal, name, _get, draft) => reader(kind.kind, draft ?? []).test!(fields, signal, name),
+        poll: (fields, cursor, initial, signal, name, scope, _get, owned) => { counted?.(); return reader(kind.kind, owned ?? (() => [])).poll(fields, cursor, initial, signal, name, scope); },
+        test: (fields, signal, name, _get, draft) => reader(kind.kind, () => draft ?? []).test!(fields, signal, name),
       };
     return [kind.kind, provider] as const;
   }));

@@ -246,6 +246,46 @@ describe("owner destinations through fetchOwned (§3.6)", () => {
     expect(s.dialed.map(({ target }) => target.address)).toEqual(["192.168.1.6"]);
   });
 
+  test("a poll's requests are judged by its inbox as it stands at each one: paused between pages, refused, never another inbox's of the same origin; nothing after the poll settled (P5.6 re-check H2)", async () => {
+    const { promise: paused, resolve: pauseDone } = Promise.withResolvers<void>();
+    const { promise: firstPage, resolve: pageOne } = Promise.withResolvers<void>();
+    let later: Promise<string> | undefined;
+    const answers: string[] = [];
+    // A provider that reads two pages, the second without passing its signal (the host's own check at each request is
+    // all that stands), and leaves a continuation running past its call.
+    const s = setup({ poll: async (source) => {
+      const url = (source as { url: string }).url;
+      const net = s.seen.provider!.net!;
+      answers.push(`page 1 ${(await net.fetchOwned!(`${url}?page=1`)).status}`);
+      pageOne();
+      await paused;
+      answers.push(await net.fetchOwned!(`${url}?page=2`).then((r) => `page 2 ${r.status}`, (error: Error) => error.message));
+      later = new Promise((resolve) => { setTimeout(() => { net.fetchOwned!(`${url}?page=3`).then((r) => resolve(`page 3 ${r.status}`), (error: Error) => resolve(error.message)); }, 20); });
+      return { items: [] };
+    } });
+    await start(s.host);
+    // Another inbox of the same origin, enabled throughout: never the paused one's way out.
+    const other = { ...notes, name: "other", title: "Other", source: { ...notes.source, token: "other-token-9876" } } as unknown as HouseInbox;
+    await s.destinations.save("work", notes);
+    await s.destinations.save("work", other);
+    s.seam.setHouses([{ ...HOUSE, inboxes: [notes, other] }]);
+    const polling = s.seam.poll("work", "notes", undefined, AbortSignal.timeout(5000));
+    await firstPage;
+    s.seam.setHouses([{ ...HOUSE, inboxes: [{ ...notes, enabled: false }, other] }]);
+    pauseDone();
+    await polling;
+    expect(answers[0]).toBe("page 1 200");
+    expect(answers[1]).toContain("may not reach");
+    expect(s.dialed).toHaveLength(1);
+    // Resumed, polled again: its continuation after the poll settled reaches nothing, the inbox enabled.
+    s.seam.setHouses([{ ...HOUSE, inboxes: [notes, other] }]);
+    s.dialed.length = 0;
+    await s.seam.poll("work", "notes", undefined, AbortSignal.timeout(5000));
+    expect(s.dialed).toHaveLength(2);
+    expect(await later).toContain("may not reach");
+    expect(s.dialed).toHaveLength(2);
+  });
+
   test("Test connection of a draft: its destination classified for that call alone, reachable from the provider's test only", async () => {
     const s = setup();
     await start(s.host);
