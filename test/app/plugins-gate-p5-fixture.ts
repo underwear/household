@@ -1,17 +1,17 @@
 import { Database } from "bun:sqlite";
-import { expect } from "bun:test";
+import { expect, spyOn } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { bundledPlugins, type BundledPlugin } from "../../src/app/plugins";
 import { TIMING } from "../../src/app/mailbox";
 import type { AgentEvent } from "../../src/core/agent-events";
 import type { PluginContext, RouteBot, ToolCaller, TurnEvent } from "../../src/core/plugin";
 import { guestSkillsRoot } from "../../src/infra/house-skills";
-import type { CronScheduler } from "../../src/plugins/cron/scheduler";
+import { ScheduledTurns } from "../../src/infra/scheduled-turns";
 import { waitFor } from "../helpers";
 import { CronStore as V0231CronStore } from "../fixtures/cron-upgrade/v0.23.1/cron-store";
 import { MessageStatusListeners as V0231Listeners } from "../fixtures/cron-upgrade/v0.23.1/message-status";
 import { FAKE_HARNESS, FIXTURE, fakeHarness } from "./household-fixture";
-import { A, B, QUEUED_THROUGH_ENDPOINT, S, bundledBut, configSnapshot, gateFixture, type Gate } from "./plugins-gate-fixture";
+import { A, B, QUEUED_THROUGH_ENDPOINT, S, bundledBut, configSnapshot, gateFixture, stoppedOnFailure, type Gate } from "./plugins-gate-fixture";
 
 /*
  * The step-5 gate's seed (p5-design.md §9), the part P5.12a's rows need, on the step-3 gate's (plugins-gate-fixture.ts:
@@ -49,12 +49,21 @@ export const DELIVERED = TIMING.batchMs + 15_000;
 /** A window longer than a mailbox's first retry: what a retry loop would show within it. */
 export const RETRY_WINDOW = TIMING.retryMs + 1_000;
 
+/** One activation of the scheduled tasks plugin, as a row sees it. */
+export interface CronActivation {
+  /** Its ctx as Household gave it. */
+  ctx: PluginContext;
+  /** What happened in it, in order: `activate`, `afterDrain` (Household's call after its drain), `every` (its scheduler's
+   * callback registered, by the plugin's own afterDrain). */
+  steps: string[];
+  /** The callback its afterDrain registered to run each second (what `ctx.timers.interval` would run). */
+  tick?: () => void;
+}
+
 /** What a row sees of the scheduled tasks plugin's activations. Kept across them (as module state would be). */
 export interface CronHooks {
-  /** Each activation's ctx as Household gave it, in order. */
-  ctxs: PluginContext[];
-  /** The scheduler of the last activation, once its `turns.afterDrain` started it. */
-  scheduler?: CronScheduler;
+  /** Each activation, in order. */
+  activations: CronActivation[];
   /** Every caller handle a `cron_*` tool was given, every route bot handle a route was given, in order. */
   callers: ToolCaller[];
   routeBots: RouteBot[];
@@ -69,6 +78,8 @@ export interface CronHooks {
   afterDrain?: (ctx: PluginContext) => void;
   /** The plugin's turn-event listener throws for the first event this matches (and then no more). */
   throwOn?: (event: TurnEvent) => boolean;
+  /** A statement the plugin runs through `ctx.storage.run` throws when this says so (a write failing, synchronously). */
+  failRun?: (sql: string) => boolean;
 }
 
 /** Scheduled tasks as Household ships it (manifest, module, files, skill), on `clock`, seen through `hooks`. */
@@ -81,21 +92,29 @@ export function clockedCron(clock: { now: number }, hooks: CronHooks): BundledPl
       return {
         migrations: module.migrations,
         activate: (given: PluginContext) => {
-          hooks.ctxs.push(given);
+          const activation: CronActivation = { ctx: given, steps: ["activate"] };
+          hooks.activations.push(activation);
           hooks.activating?.(given);
-          const turns = given.turns!;
+          const turns = given.turns!, storage = given.storage!;
           // Its listener, as Household calls it: throwing once where a row says (a bug of its own, M7).
           const on: typeof turns.on = (listener) => turns.on((event) => {
             if (hooks.throwOn?.(event)) { hooks.throwOn = undefined; throw new Error("the listener's own mistake"); }
             listener(event);
           });
-          const made = module.activateWith({ ...given, turns: { ...turns, on } }, { now: () => clock.now, every: () => {}, started: (scheduler) => { hooks.scheduler = scheduler; } });
+          // Its writes, as Household runs them: one failing where a row says.
+          const run: typeof storage.run = (sql, params) => {
+            if (hooks.failRun?.(sql)) { hooks.failRun = undefined; throw new Error("the disk said no"); }
+            return storage.run(sql, params);
+          };
+          // Its scheduler's callback, kept for the row to run through the plugin's own timers (`P5Gate.tick`).
+          const every = (tick: () => void) => { activation.steps.push("every"); activation.tick = tick; };
+          const made = module.activateWith({ ...given, turns: { ...turns, on }, storage: { ...storage, run } }, { now: () => clock.now, every });
           const tools = made.tools!, routes = made.routes!, after = made.turns!;
           return {
             ...made,
             tools: { tools: () => tools.tools().map((tool) => ({ ...tool, call: async (caller: ToolCaller, args: Record<string, unknown>) => { hooks.callers.push(caller); await hooks.during?.(given, caller); return tool.call(caller, args); } })) },
             routes: routes.map((route) => ({ ...route, handle: async (request: Request, params: Record<string, string>, bot?: RouteBot) => { if (bot) { hooks.routeBots.push(bot); await hooks.during?.(given, bot); } return route.handle(request, params, bot); } })),
-            turns: { ...after, afterDrain: () => { hooks.afterDrain?.(given); return after.afterDrain(); } },
+            turns: { ...after, afterDrain: () => { activation.steps.push("afterDrain"); hooks.afterDrain?.(given); return after.afterDrain(); } },
           };
         },
       };
@@ -141,7 +160,7 @@ export async function p5Gate() {
   // An hour's start, one to two hours ago: late by the wall clock, and no hourly task falls due within a row's minutes.
   const T0 = Math.floor(Date.now() / 3_600_000) * 3_600_000 - 3_600_000;
   const clock = { now: T0 + 5_000 };
-  const hooks: CronHooks = { ctxs: [], callers: [], routeBots: [] };
+  const hooks: CronHooks = { activations: [], callers: [], routeBots: [] };
   const idle = { now: true, looks: 0 };
   g.agents.set(FAKE_HARNESS, {
     ...fakeHarness(), skillsDirectory: ".fake-harness/skills",
@@ -153,12 +172,22 @@ export async function p5Gate() {
   g.runtime.containers.clear();
   // What reached an agent: a `fake-send` into a VM that was there (the runtime records every attempt, one into a VM
   // not made yet included, which the mailbox then retries).
-  const typed: string[] = [];
+  const typed: { vm: string; text: string }[] = [];
   const exec = g.runtime.exec.bind(g.runtime);
   g.runtime.exec = async (container, command, ...rest) => {
     const result = await exec(container, command, ...rest);
-    if (result.ok && command[0] === "fake-send") typed.push(`${container}: ${command[1]}`);
+    if (result.ok && command[0] === "fake-send") typed.push({ vm: container, text: command[1]! });
     return result;
+  };
+  /** The deliveries a turn's end has already taken (`take`): never the one a later wait is satisfied by. */
+  const taken = new Set<number>();
+  /** The first delivery into `vm` with `words`, not taken yet, from `from` on, once it has come: taken now, its text. */
+  const take = async (vm: string, words: string, from = 0) => {
+    const at = () => typed.findIndex((each, index) => index >= from && !taken.has(index) && each.vm === vm && each.text.includes(words));
+    await waitFor(() => at() >= 0, DELIVERED);
+    const index = at();
+    taken.add(index);
+    return typed[index]!.text;
   };
   await g.config.createHouse(W2);
   await g.config.addPet(W2, C, { title: "Keeper", agent: FAKE_HARNESS, key: "fake" });
@@ -180,17 +209,23 @@ export async function p5Gate() {
     /** Starts the daemon (Scheduled tasks on the gate's clock unless `extra` gives the bundled list); waits for C too. */
     start: async (extra: Parameters<Gate["start"]>[0] = {}) => {
       const daemon = await startGate({ ...extra, plugins: { bundled: p5.bundled(), ...extra.plugins } });
-      await waitFor(() => tokenOf(W2, C) !== undefined, 10_000);
-      return daemon;
+      return await stoppedOnFailure(daemon, () => waitFor(() => tokenOf(W2, C) !== undefined, 10_000));
     },
-    /** The scheduler's tick at the gate's clock moved on by `ms` first. */
-    tick: (ms = 0) => {
+    /**
+     * One run of the scheduler's callback, as the plugin's afterDrain registered it (the last activation's), through the
+     * plugin's own timers (`ctx.timers`, as its interval would run it), the gate's clock moved on by `ms` first.
+     */
+    tick: async (ms = 0) => {
       clock.now += ms;
-      if (!hooks.scheduler) throw new Error("the scheduler has not started");
-      hooks.scheduler.tick();
+      const activation = hooks.activations.at(-1);
+      if (!activation?.tick) throw new Error("the scheduler's callback has not been registered");
+      const tick = activation.tick;
+      await new Promise<void>((resolve, reject) => {
+        try { activation.ctx.timers.timeout(() => { try { tick(); resolve(); } catch (error) { reject(error); } }, 0); } catch (error) { reject(error); }
+      });
     },
     /** The last activation's ctx, as Household gave it. */
-    ctx: () => hooks.ctxs.at(-1)!,
+    ctx: () => hooks.activations.at(-1)!.ctx,
     query,
     jobs: () => query<Job>("SELECT id, house, pet, name, at, cron, state, revision, target FROM cron_jobs ORDER BY created, id"),
     job: (id: string) => query<Job>("SELECT id, house, pet, name, at, cron, state, revision, target FROM cron_jobs WHERE id = ?", id)[0],
@@ -219,14 +254,55 @@ export async function p5Gate() {
       if (!answer.ok) throw new Error(`events answered ${answer.status}`);
     },
     /** How many times `vm`'s agent was given something with `words` in it (typed into its VM). */
-    given: (words: string, vm = VM_OF(A)) => typed.filter((each) => each.startsWith(`${vm}: `) && each.includes(words)).length,
-    /** `pet`'s agent takes its turn with `words` and ends it (a scheduled turn: nothing to reply to). */
-    finish: async (pet: string, words: string, house = W1) => {
-      const vm = VM_OF(pet, house);
-      await waitFor(() => g.sentTo(vm).some((exec) => exec.includes(words)), DELIVERED);
-      const typed = g.sentTo(vm).findLast((exec) => exec.includes(words))!.slice(`${vm}: fake-send `.length);
-      await p5.eventsAs(house, pet, [{ kind: "prompt-accepted", text: typed, turn: words }]);
+    given: (words: string, vm = VM_OF(A)) => typed.filter((each) => each.vm === vm && each.text.includes(words)).length,
+    /** How many deliveries there have been, into any VM: a cursor for `deliveredSince`. */
+    deliveries: () => typed.length,
+    /** The deliveries into `vm` from the cursor `from` on, their texts. */
+    deliveredSince: (from: number, vm = VM_OF(A)) => typed.slice(from).filter((each) => each.vm === vm).map((each) => each.text),
+    /**
+     * `pet`'s agent takes its turn with `words` and ends it (a scheduled turn: nothing to reply to): the first delivery
+     * with `words` no earlier turn's end took (from the cursor `from` on), so a previous one never stands for it.
+     */
+    finish: async (pet: string, words: string, house = W1, from = 0) => {
+      const prompt = await take(VM_OF(pet, house), words, from);
+      await p5.eventsAs(house, pet, [{ kind: "prompt-accepted", text: prompt, turn: words }]);
       await p5.eventsAs(house, pet, [{ kind: "turn-finished", text: "Done.", turn: words }]);
+    },
+    /**
+     * `pet`'s agent takes the turns that carry each of `words` (one delivery may carry several: a batch) and ends each,
+     * once all of them have come.
+     */
+    finishAll: async (pet: string, words: readonly string[], house = W1) => {
+      const vm = VM_OF(pet, house);
+      const index = (word: string) => typed.findIndex((each, at) => !taken.has(at) && each.vm === vm && each.text.includes(word));
+      await waitFor(() => words.every((word) => index(word) >= 0), DELIVERED);
+      for (const at of [...new Set(words.map(index))].sort((a, b) => a - b)) {
+        taken.add(at);
+        const turn = `turn-${at}`;
+        await p5.eventsAs(house, pet, [{ kind: "prompt-accepted", text: typed[at]!.text, turn }]);
+        await p5.eventsAs(house, pet, [{ kind: "turn-finished", text: "Done.", turn }]);
+      }
+    },
+    /**
+     * The owner writes `words` to `pet` in the web chat and the bot answers there: exactly one delivery into its VM since
+     * the message was kept carries it; the bot's `reply` is sent (to that chat's place) and shown in that chat.
+     */
+    chat: async (pet: string, words: string, house = W1) => {
+      const vm = VM_OF(pet, house);
+      const from = typed.length;
+      const page = (await g.api("GET", `/api/houses/${house}/pets/${pet}/chat`))!.body as { incarnation: string | null };
+      const sent = (await g.api("POST", `/api/houses/${house}/pets/${pet}/chat/messages`, { text: words, incarnation: page.incarnation }))!;
+      expect([words, sent.status]).toEqual([words, 200]);
+      const prompt = await take(vm, words, from);
+      expect([words, typed.slice(from).filter((each) => each.vm === vm && each.text.includes(words)).length]).toEqual([words, 1]);
+      await p5.eventsAs(house, pet, [{ kind: "prompt-accepted", text: prompt, turn: words }]);
+      const place = /"place":\{"id":"([^"]+)"/.exec(prompt.slice(prompt.lastIndexOf("<household-message")))?.[1];
+      const reply = `answered: ${words}`;
+      const said = await p5.callAs(house, pet, "reply", { text: reply, ...(place ? { place } : {}) });
+      expect([words, said]).toEqual([words, expect.objectContaining({ place: expect.stringMatching(/^pet:/) })]);
+      await p5.eventsAs(house, pet, [{ kind: "turn-finished", text: reply, turn: words }]);
+      const entries = ((await g.api("GET", `/api/houses/${house}/pets/${pet}/chat/messages`))!.body as { entries?: { body?: { text?: string } }[] }).entries ?? [];
+      expect(entries.map((entry) => entry.body?.text)).toContain(reply);
     },
     /** The plugin's state as the API lists it (and why, when not working fully). */
     pluginState: async (id: string) => {
@@ -251,14 +327,27 @@ export async function p5Gate() {
 export type P5Gate = Awaited<ReturnType<typeof p5Gate>>;
 
 /**
- * The gate's daemon started, what the step-3 seed queued for A answered (two chat messages): the daemon. Scheduled
- * tasks is on unless household.yaml says otherwise.
+ * The gate's daemon started, the turn of the message the step-3 seed queued for A through the endpoint ended: the
+ * daemon. Scheduled tasks is on unless household.yaml says otherwise.
  */
 export async function p5Started(g: P5Gate, extra: Parameters<P5Gate["start"]>[0] = {}) {
   const daemon = await g.start(extra);
-  await g.answer(A, "queued before the start", "Done.");
-  await g.answer(A, QUEUED_THROUGH_ENDPOINT, "Done too.");
-  return daemon;
+  // The message the step-3 seed queued through the endpoint reaches A (its caller hung up long ago): its turn ends. (The
+  // other, "queued before the start", was typed in the seed's own run; its VM made afresh here, it is not typed again.)
+  return await stoppedOnFailure(daemon, () => g.finishAll(A, [QUEUED_THROUGH_ENDPOINT]));
+}
+
+/**
+ * Who is admitted when a scheduled turn commits (`Delivery.acceptScheduled`, after the commit): the ids, as core hands
+ * them on, spied on scheduled turns' core side until `restore`.
+ */
+export function spyAdmissions() {
+  const admitted: number[] = [];
+  const original = ScheduledTurns.prototype.schedule;
+  const spy = spyOn(ScheduledTurns.prototype, "schedule").mockImplementation(function (this: ScheduledTurns, origin, house, bot, task, admit) {
+    return original.call(this, origin, house, bot, task, admit && ((message) => { admitted.push(message.id); admit(message); }));
+  });
+  return { admitted, restore: () => spy.mockRestore() };
 }
 
 /**
@@ -283,6 +372,6 @@ export function p5Snapshot(g: P5Gate) {
 }
 
 /** The header of a scheduled turn's text (its frame's one line of JSON): what it says of its task. */
-export const headerOf = (text: string) => (JSON.parse(text.split("\n")[2]!) as { task: { id: string; name: string; late?: true } }).task;
+export const headerOf = (text: string) => (JSON.parse(text.split("\n")[2]!) as { task: { id: string; name: string; scheduled: string; late?: true } }).task;
 
 export { A, B, S };
