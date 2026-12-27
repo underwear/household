@@ -173,6 +173,13 @@ export interface PluginLib {
    */
   schedule: { next(cron: string, timezone: string, after: number): string; local(localAt: string, timezone: string): string };
   /**
+   * Household's one reading of XML (p5-design.md §3.5), as its inbox feeds were read before they were a plugin's: `parse`
+   * gives the document as an `XmlNode` tree under a document node (name ""), or refuses with a `lib.userError` (a DTD or
+   * an entity declaration, malformed XML, more than `maxBytes`, deeper than 64 levels, more than 100 000 elements). Its
+   * behaviour is part of the plugin API (fast-xml-parser, pinned).
+   */
+  xml: { parse(text: string, options: { maxBytes: number }): XmlNode };
+  /**
    * Whether text a bot wrote, kept and given back raw later (a scheduled task's name and body), carries any tag named for
    * Household at all (`<household…>` and its disguises, any plugin's included): Household's one guard against a forged
    * block, which a copy would miss a disguise of.
@@ -187,6 +194,19 @@ export interface PluginLib {
   NotDone: typeof NotDone;
   MayHaveHappened: typeof MayHaveHappened;
   DoneThen: typeof DoneThen;
+}
+
+/**
+ * An XML element as `lib.xml.parse` gives it, Household's own shape (never the parser's object model): its name (its
+ * namespace prefix dropped), its attributes (a null-prototype map, prefixes dropped: `xml:base` is `base`), its child
+ * elements (same-named ones together, at the first one's place, as the parser groups them), and its own text (its pieces
+ * trimmed and joined, entities and CDATA decoded). Frozen.
+ */
+export interface XmlNode {
+  readonly name: string;
+  readonly attrs: Readonly<Record<string, string>>;
+  readonly children: readonly XmlNode[];
+  readonly text: string;
 }
 
 /** A workspace switch a plugin brings through `describe` (legacy-granted names only; the id's own switch is `provides.switch`). */

@@ -43,6 +43,7 @@ import type { StartMarker } from "./plugin-breaker";
 import { pluginSwitch, type ToolProvider } from "./agent-routes";
 import { handleProblem, HandleSet, type Binds, type HandleChecks, type Vouched } from "./plugin-handles";
 import { scheduleLocal, scheduleNext } from "../infra/schedule";
+import { parseXml } from "../infra/xml";
 import type { LegacyBotRows } from "../infra/legacy-bot-rows";
 import type { AdoptFrom } from "../infra/turn-targets";
 import type { Turns } from "./turns";
@@ -886,6 +887,7 @@ export const pluginLib = (): PluginLib => {
   sanitizeDescription,
   redact: (text: string, values: Iterable<string>) => redactValues(String(text), [...values].filter((value) => typeof value === "string")),
   schedule: Object.freeze({ next: (cron: string, timezone: string, after: number) => scheduleNext(cron, timezone, after), local: (localAt: string, timezone: string) => scheduleLocal(localAt, timezone) }),
+  xml: Object.freeze({ parse: (text: string, options: { maxBytes: number }) => parseXml(text, options) }),
   carriesHouseholdTag: (text: string) => carriesAnyHouseholdTag(String(text)),
   tagFreeJson: (value: unknown) => tagFreeJson(value),
   RateLimited, StatusGone, DownloadRefused, NotDone, MayHaveHappened, DoneThen,

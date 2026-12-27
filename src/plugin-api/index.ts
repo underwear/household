@@ -4,7 +4,7 @@
  */
 export type {
   BotRef, Cancel, Contributions, DoctorChannel, MessengerSetup, PluginBot, PluginBotReader, PluginMessenger, PluginShortReader, SetupChat, SetupContact, Described, DescribedKind, FeatureSpec, HouseholdPlugin, HouseRef, ListenOptions, PluginConnection, PluginContext,
-  PluginFetchInit, PluginGrant, PluginKv, PluginLib, PluginLog, PluginMigration, PluginNet, PluginRoute, PluginServer, PluginSocket, PluginSocketOptions, PluginSql, PluginTool, RouteBot, ToolCaller,
+  PluginFetchInit, PluginGrant, PluginKv, PluginLib, XmlNode, PluginLog, PluginMigration, PluginNet, PluginRoute, PluginServer, PluginSocket, PluginSocketOptions, PluginSql, PluginTool, RouteBot, ToolCaller,
   OwnerPreview, PluginOwnerRequests,
   PluginHousehold, PluginProcess, PluginProcessRun, PluginTurns, TurnEvent, TurnStatus, TurnTarget, TurnTask,
   DescribedHarness, HarnessDriver, HarnessKeyKind, HarnessSourceUse, HarnessWire,

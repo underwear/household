@@ -1,0 +1,74 @@
+import { expect, test } from "bun:test";
+import { pluginLib } from "../../src/app/plugin-host";
+import { HouseholdError } from "../../src/core/errors";
+import type { XmlNode } from "../../src/core/plugin";
+import { parseXml, XML_REFUSED } from "../../src/infra/xml";
+
+/* `lib.xml` (p5-design.md §3.5): Household's one reading of XML, in a shape of its own, bounded. */
+
+const parse = (text: string, maxBytes = 2_000_000) => parseXml(text, { maxBytes });
+const child = (node: XmlNode, name: string) => node.children.find((each) => each.name === name);
+/** A node as plain data, to compare whole. */
+const plain = (node: XmlNode): unknown => ({ name: node.name, attrs: { ...node.attrs }, text: node.text, children: node.children.map(plain) });
+
+test("an element's attributes, children (grouped as the parser groups them) and own text", () => {
+  const doc = parse(`<?xml version="1.0"?><rss xmlns:dc="x"><channel><item a="1"><dc:creator>Ann</dc:creator>hello <b>x</b> world<b>y</b></item><empty/><other k="v"/></channel></rss>`);
+  expect(doc.name).toBe("");
+  const channel = child(child(doc, "rss")!, "channel")!;
+  expect(plain(channel)).toEqual({
+    name: "channel", attrs: {}, text: "", children: [
+      { name: "item", attrs: { a: "1" }, text: "helloworld", children: [{ name: "creator", attrs: {}, text: "Ann", children: [] }, { name: "b", attrs: {}, text: "x", children: [] }, { name: "b", attrs: {}, text: "y", children: [] }] },
+      { name: "empty", attrs: {}, text: "", children: [] },
+      { name: "other", attrs: { k: "v" }, text: "", children: [] },
+    ],
+  });
+  // The declaration is the parser's like any other node; values stay text, never numbers.
+  expect(child(doc, "?xml")!.attrs.version).toBe("1.0");
+  expect(child(parse("<a><n>007</n></a>").children[0]!, "n")!.text).toBe("007");
+});
+
+test("entities and CDATA decoded, pieces trimmed; xml:base read as base", () => {
+  const doc = parse(`<feed xml:base="https://example.com/"><t>  <![CDATA[ <p>x</p> ]]> &amp; y</t></feed>`);
+  const feed = child(doc, "feed")!;
+  expect(feed.attrs.base).toBe("https://example.com/");
+  expect(child(feed, "t")!.text).toBe(" <p>x</p> & y");
+});
+
+test("attributes are a null-prototype map; a node is frozen", () => {
+  const node = child(parse(`<a __proto__="x" constructor="y">t</a>`), "a")!;
+  expect(Object.getPrototypeOf(node.attrs)).toBeNull();
+  expect(node.attrs.__proto__).toBe("x");
+  expect(Object.isFrozen(node)).toBe(true);
+  expect(Object.isFrozen(node.children)).toBe(true);
+  expect(Object.isFrozen(node.attrs)).toBe(true);
+});
+
+test("a DTD, an entity declaration or malformed XML is refused before anything is read", () => {
+  for (const text of [`<!DOCTYPE x [<!ENTITY e "boom">]><x>&e;</x>`, `<!doctype html><x/>`, `<x><!ENTITY e "a"></x>`, "<a><b></a>", "not xml at all <", ""]) {
+    expect(() => parse(text)).toThrow(XML_REFUSED);
+  }
+  try { parse("<a><b></a>"); } catch (error) { expect(error).toBeInstanceOf(HouseholdError); }
+});
+
+test("bounded: its size, its depth and its count of elements", () => {
+  expect(() => parse("<a>" + "x".repeat(100) + "</a>", 50)).toThrow("larger than 50 bytes");
+  const deep = (levels: number) => "<a>".repeat(levels) + "</a>".repeat(levels);
+  expect(() => parse(deep(64))).not.toThrow();
+  expect(() => parse(deep(66))).toThrow("deeper than 64 levels");
+  expect(() => parse(`<r>${"<i/>".repeat(100_001)}</r>`)).toThrow("more than 100000 elements");
+});
+
+test("hostile input is refused or read within its time", () => {
+  const started = performance.now();
+  for (const text of ["<a>".repeat(200_000), `<r>${"<i a='1' b='2'/>".repeat(60_000)}</r>`, `<a b="${"&amp;".repeat(100_000)}"/>`]) {
+    try { parse(text, 4_000_000); } catch (error) { expect(error).toBeInstanceOf(HouseholdError); }
+  }
+  expect(performance.now() - started).toBeLessThan(10_000);
+});
+
+test("plugins are handed it as lib.xml, frozen", () => {
+  const lib = pluginLib();
+  expect(Object.isFrozen(lib.xml)).toBe(true);
+  expect(plain(child(lib.xml.parse("<a k='1'>t</a>", { maxBytes: 100 }), "a")!)).toEqual({ name: "a", attrs: { k: "1" }, text: "t", children: [] });
+  expect(() => lib.xml.parse("<!DOCTYPE a><a/>", { maxBytes: 100 })).toThrow(XML_REFUSED);
+});
