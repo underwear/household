@@ -360,25 +360,32 @@ export function parseBackupName(name: string): BackupName | undefined {
 /** Newest first: by time, then by collision number (two in one second), then by name (one order, whatever the labels). */
 const newestFirst = (a: BackupName, b: BackupName) => b.stamp.localeCompare(a.stamp) || b.n - a.n || a.name.localeCompare(b.name);
 
-/** The backup name a crash's leftover in `backups/` wraps (`.<name>.partial`, `.deleting-<name>-<8 hex>`), if it is one. */
+/**
+ * The backup name a crash's leftover in `backups/` wraps, if it is one: `.<name>.partial` around a paired name (only a
+ * paired backup is made under one; an older Household made its folders under their own names), `.deleting-<name>-<8 hex>`
+ * around a backup's name of either family (any is pruned that way).
+ */
 function wrapped(entry: string): BackupName | undefined {
   const partial = /^\.(.+)\.partial$/.exec(entry);
-  if (partial) return parseBackupName(partial[1]!);
+  if (partial) { const inner = parseBackupName(partial[1]!); return inner?.family === "paired" ? inner : undefined; }
   const deleting = /^\.deleting-(.+)-[0-9a-f]{8}$/.exec(entry);
   return deleting ? parseBackupName(deleting[1]!) : undefined;
 }
 
 /**
- * The name of a new backup of `kind` at `now` (`label`: a plugin's): numbered above every one of that time and label,
- * listed or being made or pruned, so a name a prune freed is never taken again by a later copy of the same second.
+ * The name of a new backup of `kind` at `now` (`label`: a plugin's, kept in its name): numbered above every one of that
+ * kind and time, listed or being made or pruned, so a name a prune freed is never taken again by a later copy of the
+ * same second.
  */
 function freeName(root: string, kind: BackupKind, now: Date, label?: string): string {
   const stamp = backupStamp(now);
   const family = kind === "pre-restore" ? "pre-restore" : "paired";
+  // Across the whole pool of that second, whatever their labels: its numbers then follow the order copies were made in,
+  // which is the order its retention keeps (a copy is never older than a lower number of its second).
   let highest = 0;
   for (const entry of readdirSync(root)) {
     const parsed = parseBackupName(entry) ?? wrapped(entry);
-    if (parsed && parsed.family === "paired" && parsed.name.startsWith(`${family}-`) && parsed.stamp === stamp && parsed.label === label) highest = Math.max(highest, parsed.n);
+    if (parsed && parsed.family === "paired" && parsed.kind === kind && parsed.stamp === stamp) highest = Math.max(highest, parsed.n);
   }
   const n = highest + 1;
   return `${family}-${stamp}${n === 1 ? "" : `-${n}`}${label ? `-${label}` : ""}`;

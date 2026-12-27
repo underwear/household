@@ -129,15 +129,18 @@ function notFinished(stateDir: string, marker: RestoreMarker, why: string): Hous
   return new HouseholdError(`${why}: the ${marker.lineage === "restore" ? "abandon" : "restore"} is not finished (${restoreMarkerFile(stateDir)}); ${verbs}`);
 }
 
-/** The plan of `marker`'s backup, checked against what the marker bound when it began; refused (the marker kept) otherwise. */
-function boundPlan(paths: RestorePaths, marker: RestoreMarker): Plan {
+/**
+ * The plan of `marker`'s backup, checked against what the marker bound when it began; refused (the marker kept) otherwise,
+ * said with what can be run as the marker on disk stands (`onDisk`: the one there now, when `marker` is only proposed).
+ */
+function boundPlan(paths: RestorePaths, marker: RestoreMarker, onDisk: RestoreMarker = marker): Plan {
   let plan: Plan;
   try { plan = planOf(paths, marker.backup, marker.mode === "database-only"); } catch (error) {
-    throw notFinished(paths.stateDir, marker, (error as Error).message);
+    throw notFinished(paths.stateDir, onDisk, (error as Error).message);
   }
   const changed = !sameEntry(plan.config, marker.digests.config) || !sameEntry(plan.database, marker.digests.database)
     || (marker.lineage === "restore" && !sameEntry(plan.lineage, marker.preDigests.lineage));
-  if (changed) throw notFinished(paths.stateDir, marker, `migration backup ${marker.backup} (${plan.dir}) is not what it was when the restore began`);
+  if (changed) throw notFinished(paths.stateDir, onDisk, `migration backup ${marker.backup} (${plan.dir}) is not what it was when the restore began`);
   return plan;
 }
 
@@ -260,7 +263,7 @@ export function abandonMigrationRestore(deps: RestoreDeps): { pre: string } {
   let current = marker;
   if (marker.lineage === "reset") {
     current = { ...marker, backup: marker.pre, mode: "pair", lineage: "restore", digests: { config: marker.preDigests.config, database: marker.preDigests.database } };
-    boundPlan(paths, current); // the pre-restore pair as it was bound, or refused with the marker as it is
+    boundPlan(paths, current, marker); // the pre-restore pair as it was bound, or refused, said as the marker on disk stands
   }
   sweepRestoreTemporaries({ configFile: where.config, database: where.database });
   if (current !== marker) {

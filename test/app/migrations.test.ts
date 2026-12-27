@@ -868,14 +868,27 @@ test("many copies in one second: each numbered above every one of that second an
     const copy = new Database(join(paths.stateDir, "backups", name, "household.db"), { readonly: true });
     try { expect(copy.query("SELECT value FROM state WHERE key = 'copy'").get()).toEqual({ value: String(made.indexOf(name)) }); } finally { copy.close(); }
   }
-  // Two plugins' copies in one second: one order, by name, whatever was made first.
-  const two = household();
-  writeFileSync(two.configFile, OLD);
-  new SqliteStore(two.database).close();
-  backUpDatabase(two, "plugin-zeta", at);
-  backUpDatabase(two, "plugin-alpha", at);
-  const names = listBackups(two).map((each) => each.name);
-  expect(names.indexOf("paired-20261224T100000Z-plugin-alpha")).toBeLessThan(names.indexOf("paired-20261224T100000Z-plugin-zeta"));
+});
+
+test("plugin copies of many labels in one second are numbered across the pool, in the order they were made: the five kept are the five newest, no name taken twice (GPT's a, b, c, d, z, e, z)", () => {
+  const paths = household();
+  writeFileSync(paths.configFile, OLD);
+  const at = new Date("2026-12-24T10:00:00Z");
+  const made: string[] = [];
+  ["a", "b", "c", "d", "z", "e", "z"].forEach((label, index) => {
+    const store = new SqliteStore(paths.database);
+    store.set("copy", String(index + 1));
+    store.close();
+    made.push(backUpDatabase(paths, `plugin-${label}`, at).split("/").at(-1)!);
+  });
+  expect(new Set(made).size).toBe(7);
+  expect(made).toEqual(["paired-20261224T100000Z-plugin-a", "paired-20261224T100000Z-2-plugin-b", "paired-20261224T100000Z-3-plugin-c", "paired-20261224T100000Z-4-plugin-d", "paired-20261224T100000Z-5-plugin-z", "paired-20261224T100000Z-6-plugin-e", "paired-20261224T100000Z-7-plugin-z"]);
+  const kept = listBackups(paths).filter((each) => each.kind === "plugin").map((each) => each.name);
+  const contents = kept.map((name) => {
+    const copy = new Database(join(paths.stateDir, "backups", name, "household.db"), { readonly: true });
+    try { return copy.query<{ value: string }, []>("SELECT value FROM state WHERE key = 'copy'").get()!.value; } finally { copy.close(); }
+  });
+  expect(contents).toEqual(["7", "6", "5", "4", "3"]);
 });
 
 test("the sweep removes only what Household made around a backup's name (a copy being made, one being pruned), never another folder of that shape, nor a link", () => {
@@ -884,10 +897,11 @@ test("the sweep removes only what Household made around a backup's name (a copy 
   writeFileSync(paths.configFile, OLD);
   const root = join(paths.stateDir, "backups");
   mkdirSync(root, { recursive: true });
-  for (const name of [".paired-20261201T000000Z.partial", ".deleting-pre-restore-20261130T000000Z-0a0b0c0d", ".manual.partial", ".deleting-notes", ".deleting-paired-20261130T000000Z", ".deleting-paired-20261130T000000Z-zzzzzzzz"]) handMade(paths, name);
+  for (const name of [".paired-20261201T000000Z.partial", ".deleting-pre-restore-20261130T000000Z-0a0b0c0d", ".deleting-pre-migrate-20261129T000000Z-0a0b0c0e", ".manual.partial", ".pre-migrate-20261201T000000Z-manual.partial", ".deleting-notes", ".deleting-paired-20261130T000000Z", ".deleting-paired-20261130T000000Z-zzzzzzzz"]) handMade(paths, name);
   const elsewhere = tempDir();
   symlinkSync(elsewhere, join(root, ".paired-20261202T000000Z.partial"));
   backUpBeforeMigrating(paths, { now: new Date("2026-12-02T00:00:00Z") });
-  expect(readdirSync(root).sort()).toEqual([".deleting-notes", ".deleting-paired-20261130T000000Z", ".deleting-paired-20261130T000000Z-zzzzzzzz", ".manual.partial", ".paired-20261202T000000Z.partial", "paired-20261202T000000Z-2"]); // the link's name taken: numbered above it
+  // An older Household's name in a `.partial`: never one Household made (it made its folders under their own names).
+  expect(readdirSync(root).sort()).toEqual([".deleting-notes", ".deleting-paired-20261130T000000Z", ".deleting-paired-20261130T000000Z-zzzzzzzz", ".manual.partial", ".paired-20261202T000000Z.partial", ".pre-migrate-20261201T000000Z-manual.partial", "paired-20261202T000000Z-2"]); // the link's name taken: numbered above it
   expect(existsSync(elsewhere)).toBe(true);
 });

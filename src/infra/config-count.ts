@@ -42,11 +42,19 @@ export function parseConfigCount(text: string): number | { damaged: string } {
 }
 
 /**
- * A count that is not one: never guessed, never reset (a count back at 0 could give an old revision back). What the owner
- * can do keeps it going up: a whole number larger than any it held.
+ * A count that is not one: never guessed, never reset (a count back at 0, or any lower one, could give an old revision
+ * back), and no number suggested for it (none is known to be above what it held): only the file as it was.
  */
 const damaged = (file: string, why: string) =>
-  new HouseholdError(`${file} (the config's write count) is damaged (${why}): Household does not guess it. Write into it a whole number larger than any it can have held (1000000000000 is), then try again`);
+  new HouseholdError(`${file} (the config's write count) is damaged (${why}): Household does not guess what it held, and changes nothing of the config until it holds its count again. Put that file back as it was (from a backup of this folder)`);
+
+/** A count at the largest Household keeps: no write of the config is made any more, said as it is. */
+const exhausted = (file: string) =>
+  new HouseholdError(`${file} (the config's write count) is at the largest count Household keeps: no more writes of the config can be counted, so none is made`);
+
+/** A count too close to that limit for a restore or an import to begin (each needs COUNT_HEADROOM writes left). */
+const tooFew = (file: string, left: number) =>
+  new HouseholdError(`${file} (the config's write count) has only ${left} writes left before the largest count Household keeps; a restore or an import begins only with at least ${COUNT_HEADROOM} left, so this one does not start`);
 
 /** The count from its file's bytes (or the error reading them): 0 only when there is none. Both readers decode alike. */
 function countOf(file: string, read: () => Uint8Array): number {
@@ -80,7 +88,8 @@ export async function readConfigCountAsync(path: string): Promise<number> {
 
 /** The next count of the config at `path`: one more, refused when there is no room (`headroom` more after it). */
 export function nextConfigCount(path: string, current: number, headroom = 0): number {
-  if (current + 1 + headroom > Number.MAX_SAFE_INTEGER) throw damaged(countFileOf(path), "no room for more writes");
+  if (current + 1 > Number.MAX_SAFE_INTEGER) throw exhausted(countFileOf(path));
+  if (current + 1 + headroom > Number.MAX_SAFE_INTEGER) throw tooFew(countFileOf(path), Number.MAX_SAFE_INTEGER - current);
   return current + 1;
 }
 

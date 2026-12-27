@@ -126,9 +126,10 @@ export function copyChecked(source: string, target: string, sha256: string, chun
   } finally {
     closeSync(from);
   }
-  if (hash.digest("hex") !== sha256) {
+  // What was read, then the copy as it now is on disk, closed: both must be the digest, or nothing is installed from it.
+  if (hash.digest("hex") !== sha256 || sha256File(target) !== sha256) {
     rmSync(target, { force: true });
-    throw new HouseholdError(`${source} does not match its digest: nothing more was installed`);
+    throw new HouseholdError(`${source} does not match its digest (or its copy did not come out whole): nothing more was installed`);
   }
 }
 

@@ -23,6 +23,9 @@ test("only a count file that is not there reads as 0: an empty, damaged or unrea
   for (const text of ["", "\n", "-2", "4.5", "1.0", "1e3", " 3", "03", "12abc", "9007199254740993", bom, new Uint8Array([0xff, 0x0a])]) {
     writeFileSync(countFileOf(path), text);
     expect(() => readConfigCount(path)).toThrow("(the config's write count) is damaged");
+    // Never a number suggested for it: none is known to be above what it held.
+    expect(() => readConfigCount(path)).toThrow("Put that file back as it was (from a backup of this folder)");
+    expect(() => readConfigCount(path)).not.toThrow("Write into it");
     await expect(readConfigCountAsync(path)).rejects.toThrow("(the config's write count) is damaged");
   }
   // One that cannot be read at all (a folder in its place).
@@ -58,15 +61,15 @@ test("a whole replacement counts a write, a removal too; no room left refuses be
   writeFileSync(countFileOf(path), `${Number.MAX_SAFE_INTEGER - COUNT_HEADROOM}\n`);
   preflightConfigCount(path);
   writeFileSync(countFileOf(path), `${Number.MAX_SAFE_INTEGER - COUNT_HEADROOM + 1}\n`);
-  expect(() => preflightConfigCount(path)).toThrow("no room for more writes");
+  expect(() => preflightConfigCount(path)).toThrow(`has only ${COUNT_HEADROOM - 1} writes left before the largest count Household keeps; a restore or an import begins only with at least ${COUNT_HEADROOM} left`);
   preflightRecoveryCount(path);
   writeFileSync(countFileOf(path), `${Number.MAX_SAFE_INTEGER - 1}\n`);
   preflightRecoveryCount(path);
   writeFileSync(countFileOf(path), `${Number.MAX_SAFE_INTEGER}\n`);
-  expect(() => preflightRecoveryCount(path)).toThrow("no room for more writes");
+  expect(() => preflightRecoveryCount(path)).toThrow("is at the largest count Household keeps: no more writes of the config can be counted, so none is made");
   writeFileSync(countFileOf(path), `${Number.MAX_SAFE_INTEGER}\n`);
   writeFileSync(path, "kept\n");
-  expect(() => replaceConfigWhole(path, new TextEncoder().encode("lost\n"))).toThrow("no room for more writes");
+  expect(() => replaceConfigWhole(path, new TextEncoder().encode("lost\n"))).toThrow("is at the largest count Household keeps");
   expect(readFileSync(path, "utf8")).toBe("kept\n");
   writeFileSync(countFileOf(path), "3\n");
   expect(bumpConfigCount(path)).toBe(4);

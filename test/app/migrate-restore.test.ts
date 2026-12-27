@@ -63,7 +63,7 @@ function scene({ configless = false, big = false } = {}) {
 }
 
 /** Runs the restore (or its abandon) in a process of its own, under the daemon's lock, killed right after `killAt`: how it ended. */
-async function killed(paths: Paths, run: { verb?: "restore" | "abandon"; backup?: string; killAt: string; databaseOnly?: boolean; seed?: boolean }): Promise<string> {
+async function killed(paths: Paths, run: { verb?: "restore" | "abandon"; backup?: string; killAt: string; databaseOnly?: boolean; seed?: boolean; record?: string }): Promise<string> {
   const proc = Bun.spawn(["bun", join(import.meta.dir, "restore-killed.ts"), JSON.stringify({ verb: "restore", ...run, configDir: dirname(paths.configFile), stateDir: paths.stateDir })], { stdout: "pipe", stderr: "pipe" });
   const out = await new Response(proc.stdout).text();
   await proc.exited;
@@ -120,12 +120,16 @@ const LEFT: Record<string, { config: "A" | "B"; database: "old" | "P"; sides: bo
 };
 const INSIDE = Object.keys(LEFT) as RestoreStep[];
 
-/** Checks what `step` left (see LEFT), by bytes: the config, the database, its side files, the count, the private copies, the lineage. */
-function leftBy(paths: Paths, P: string, step: string, countBefore: number): void {
+/**
+ * Checks what `step` left (see LEFT), by bytes: the config, the database (the very bytes it had once the pre-restore copy
+ * was taken, `liveAfterQ`, until it is replaced by P's), its side files, the count, the private copies, the lineage's
+ * exact bytes until it goes.
+ */
+function leftBy(paths: Paths, P: string, step: string, countBefore: number, liveAfterQ: string): void {
   const left = LEFT[step]!;
   const proof = proofOf(paths, P);
   expect([step, readFileSync(paths.configFile, "utf8")]).toEqual([step, left.config === "A" ? A : B]);
-  expect([step, sha256File(paths.database) === proof.database.sha256]).toEqual([step, left.database === "P"]);
+  expect([step, sha256File(paths.database)]).toEqual([step, left.database === "P" ? proof.database.sha256! : liveAfterQ]);
   expect([step, sidecars(paths.database).map((suffix) => readFileSync(`${paths.database}${suffix}`, "utf8"))]).toEqual([step, left.sides ? SIDES.map((suffix) => `seeded${suffix}`) : []]);
   expect([step, readConfigCount(paths.configFile)]).toEqual([step, countBefore + (left.counted ? 1 : 0)]);
   const copies = (destination: string, sha: string | undefined, there: boolean) => {
@@ -135,7 +139,7 @@ function leftBy(paths: Paths, P: string, step: string, countBefore: number): voi
   };
   copies(paths.configFile, proof.config.sha256, left.configCopy);
   copies(paths.database, proof.database.sha256, left.databaseCopy);
-  expect([step, existsSync(approvalRunFile(paths.stateDir))]).toEqual([step, left.lineage]);
+  expect([step, existsSync(approvalRunFile(paths.stateDir)) ? readFileSync(approvalRunFile(paths.stateDir), "utf8") : undefined]).toEqual([step, left.lineage ? LINEAGE : undefined]);
   expect(readRestoreMarker(paths.stateDir)).toEqual({ marker: expect.objectContaining({ backup: P, lineage: "reset" }) });
 }
 
@@ -144,8 +148,9 @@ for (const step of INSIDE) {
     for (const recovery of ["rerun", "abandon"] as const) {
       const { paths, P, stateDir } = scene();
       const count = readConfigCount(paths.configFile);
-      expect(await killed(paths, { backup: P, killAt: step, seed: true })).toBe("SIGKILL");
-      leftBy(paths, P, step, count);
+      const record = join(tempDir(), "live.sha");
+      expect(await killed(paths, { backup: P, killAt: step, seed: true, record })).toBe("SIGKILL");
+      leftBy(paths, P, step, count, readFileSync(record, "utf8"));
       const Q = markerOf(stateDir).pre;
       blocked(stateDir, `the restore of migration backup ${P} did not finish`);
       if (recovery === "rerun") {
@@ -528,7 +533,10 @@ test("the marker is read as a whole: a pre-restore name that is not one, an aban
     if (swap === "proof without lineage") { rmSync(join(dir, "approvals.run")); delete proof.lineage; }
     writeFileSync(join(dir, "pair.json"), JSON.stringify(proof)); // a proof that matches its folder: only the marker's binding tells
     const marked = readFileSync(restoreMarkerFile(stateDir), "utf8");
-    expect([swap, fails(() => abandonMigrationRestore({ paths }))]).toEqual([swap, expect.stringContaining(swap === "proof without lineage" ? "does not say what the approval lineage was" : "is not what it was when the restore began")]);
+    const refusal = fails(() => abandonMigrationRestore({ paths }));
+    expect([swap, refusal]).toEqual([swap, expect.stringContaining(swap === "proof without lineage" ? "does not say what the approval lineage was" : "is not what it was when the restore began")]);
+    // Said as the marker on disk stands: the restore of P is what is not finished, and its rerun is offered.
+    expect([swap, refusal]).toEqual([swap, expect.stringContaining(`the restore is not finished (${restoreMarkerFile(stateDir)}); fix that, then run \`house migrate restore ${P}\` again`)]);
     expect(readFileSync(restoreMarkerFile(stateDir), "utf8")).toBe(marked);
     // The restore itself can still be finished.
     restoreMigrationBackup({ paths }, P);
@@ -545,10 +553,10 @@ test("an abandon checks the write count before it changes anything (the marker, 
     const marked = readFileSync(restoreMarkerFile(stateDir), "utf8");
     const real = readFileSync(countFileOf(paths.configFile), "utf8");
     writeFileSync(countFileOf(paths.configFile), count);
-    expect(fails(() => abandonMigrationRestore({ paths }))).toContain(count === "many" ? "is damaged" : "no room for more writes");
+    expect(fails(() => abandonMigrationRestore({ paths }))).toContain(count === "many" ? "is damaged" : "is at the largest count Household keeps");
     expect(readFileSync(restoreMarkerFile(stateDir), "utf8")).toBe(marked);
     expect(existsSync(stray)).toBe(true);
-    expect(fails(() => restoreMigrationBackup({ paths }, P))).toContain(count === "many" ? "is damaged" : "no room for more writes");
+    expect(fails(() => restoreMigrationBackup({ paths }, P))).toContain(count === "many" ? "is damaged" : "is at the largest count Household keeps");
     writeFileSync(countFileOf(paths.configFile), real);
     restoreMigrationBackup({ paths }, P);
     isB(paths, P);
@@ -632,4 +640,16 @@ test("private copies a crash left beside the config and the database go before t
   writeFileSync(join(stateDir, ".household.db.restore-0123456789abcdef"), "left");
   sweepRestoreTemporaries(paths);
   expect(lstatSync(join(stateDir, ".household.db.restore-0123456789abcdef"), { throwIfNoEntry: false })).toBeUndefined();
+});
+
+test("a private copy that does not come out whole (cut short after it was written) is never installed: the restore refuses, the marker kept, the live database as it was; run again it is copied anew", () => {
+  const { paths, P, stateDir } = scene();
+  const live = sha256File(paths.database);
+  const step = (name: RestoreStep) => { if (name === "database-copying") for (const copy of temporaries(paths.database)) writeFileSync(copy, "broken"); };
+  expect(fails(() => restoreMigrationBackup({ paths, step }, P))).toContain("does not match its digest (or its copy did not come out whole)");
+  expect(markerOf(stateDir).backup).toBe(P);
+  expect(sha256File(paths.database)).toBe(live);
+  expect(temporaries(paths.database)).toEqual([]);
+  restoreMigrationBackup({ paths }, P);
+  isB(paths, P);
 });
