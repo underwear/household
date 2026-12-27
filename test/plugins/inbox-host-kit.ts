@@ -159,7 +159,8 @@ export function inboxHostKit(options: InboxHostOptions) {
       await host.activateAll();
     },
     /** The plugin turned on or off (household.yaml's `plugins.inbox.enabled`). */
-    async set(enabled: boolean) { await host.reconcile({ inbox: { enabled } }); await Bun.sleep(0); },
+    // A turn-off is over once its finish is (outside the reload, p6-design.md §4.7): its drain, its deactivate.
+    async set(enabled: boolean) { await host.reconcile({ inbox: { enabled } }); await host.finishing("inbox"); await Bun.sleep(0); },
     /** One tick of its loop, at the clock's time moved on by `ms` first; then what it started settles. */
     async tick(ms = 0) {
       clock.now += ms;
