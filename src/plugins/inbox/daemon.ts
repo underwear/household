@@ -3,6 +3,7 @@ import { Journal } from "./journal.ts";
 import { INBOX_PROMPT } from "./prompt.ts";
 import { inboxRoutes } from "./routes.ts";
 import { InboxScheduler } from "./scheduler.ts";
+import { describedSources, inboxSources } from "./sources.ts";
 import { inboxTools } from "./tools.ts";
 
 /*
@@ -12,7 +13,9 @@ import { inboxTools } from "./tools.ts";
  * instructions, gated by the workspace switch household.yaml has always had (`inboxes`). What carries a decision is
  * Household's: the inboxes' settings and the owner's API to them, each source's read (masked) and address (screened),
  * whether a check may run and for which incarnation of the inbox, the audience, the sender and the frame of what bots
- * get. Its data is what Household kept before this was a plugin, granted by Household's registry (`LEGACY_GRANTS`).
+ * get. It also reads the http family of sources (feeds, health checks, JSON watchers, the HTTP contract, Grafana,
+ * Datadog: sources.ts), each request to the address the owner typed, screened by Household. Its data is what Household
+ * kept before this was a plugin, granted by Household's registry (`LEGACY_GRANTS`).
  */
 
 /**
@@ -49,8 +52,9 @@ export const INBOXES_SWITCH: FeatureSpec = {
   default: false,
 };
 
-export function describe(_lib: PluginLib): Described {
-  return { features: [{ ...INBOXES_SWITCH }] };
+/** Its switch, and the http family of source kinds it reads (their fields, credentials, destination and identity). */
+export function describe(lib: PluginLib): Described {
+  return { features: [{ ...INBOXES_SWITCH }], inboxSources: describedSources(lib) };
 }
 
 /** What the tests give it instead of the wall clock and a timer of each second (none in Household itself). */
@@ -69,8 +73,10 @@ export function activate(ctx: PluginContext): Contributions {
 /** `activate`, its clock and its timer given (a test's), else the wall clock and `ctx.timers`. */
 export function activateWith(ctx: PluginContext, clock: InboxClock = { now: () => Date.now() }): Contributions {
   const { storage, kv, inbox } = ctx;
+  const fetchOwned = ctx.net?.fetchOwned;
   if (!storage || !kv) throw ctx.lib.userError("it has no storage: Household gives it no database");
   if (!inbox) throw ctx.lib.userError("Household gives it no inboxes to check");
+  if (!fetchOwned) throw ctx.lib.userError("Household gives it no requests to the addresses entered for inboxes");
   const journal = new Journal(storage, ctx.lib);
   const scheduler = new InboxScheduler({ inbox, kv, journal, bot: (house, pet) => ctx.houses.bot(house, pet) !== undefined, now: () => clock.now() });
   const tick = () => {
@@ -85,5 +91,7 @@ export function activateWith(ctx: PluginContext, clock: InboxClock = { now: () =
     routes: inboxRoutes(scheduler, inbox, ctx.lib),
     // The owner's "Check now" (Household's path and answer): one check of the inbox now, its refusal in Household's words.
     inboxes: { checkNow: (house, name) => scheduler.run(house, name) },
+    // The http family's reads, each request to the address the owner typed, screened and pinned by Household.
+    inboxSources: inboxSources((url, init) => fetchOwned(url, init), ctx.lib),
   };
 }

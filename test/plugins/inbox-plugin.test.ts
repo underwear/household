@@ -11,7 +11,8 @@ import { inboxHostKit } from "./inbox-host-kit";
  * core, and the owner's edit and removal racing a check of it.
  */
 
-const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], intervalSeconds: 60, initial: "latest", source: { kind: "http", url: "https://example.com/feed" } });
+/** An inbox of a kind core still reads (a mailbox), its reads the test's own (`source`): the plugin's part is the consumer's. */
+const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], intervalSeconds: 60, initial: "latest", source: { kind: "imap", host: "imap.example.com", port: 993, username: "me", password: "mail-password-1" } });
 const house = (more: Partial<House> = {}): House => ({ name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "alice" }, { name: "bob" }], channels: [], people: { owners: [] }, features: { inboxes: true }, inboxes: [feed], ...more });
 const item = (id: string): InboxItem => ({ id, title: `Event ${id}`, text: "External content" });
 
@@ -34,7 +35,7 @@ describe("on", () => {
     expect(provider.feature as string | undefined).toBe("inboxes");
     expect(JSON.parse(await kit.call("inbox_history", "alice")).events.map((event: { title: string }) => event.title)).toEqual(["Event one"]);
     expect(JSON.parse(await kit.call("inbox_history", "bob")).events).toEqual([]);
-    expect(JSON.parse(await kit.call("inbox_list", "alice")).subscriptions).toEqual([{ inbox: "feed", title: "Feed", source: "http", enabled: true, delivery: "announce", quiet: false }]);
+    expect(JSON.parse(await kit.call("inbox_list", "alice")).subscriptions).toEqual([{ inbox: "feed", title: "Feed", source: "imap", enabled: true, delivery: "announce", quiet: false }]);
     const status = await kit.api("GET", "/api/plugins/inbox/houses/work/status");
     expect(status.status).toBe(200);
     expect(status.body).toMatchObject({ inboxes: [{ name: "feed", pendingCount: 0, initialized: true, failures: 0, running: false, available: true }] });
@@ -162,5 +163,84 @@ describe("the owner's edit and removal racing a check (P5.5 races, through the p
     expect(kit.posted).toHaveLength(before);
     expect(kit.store.inboxGeneration("work", "feed")).toBeUndefined();
     expect(kit.store.get("house.inboxes.v1.work/feed")).toBeUndefined();
+  });
+});
+
+describe("kinds whose provider is off (P5.6 open items 2 and 3)", () => {
+  test("household.yaml keeps a plugin's kind as written; neither it nor the http family with Inboxes off is retired, reset or fingerprinted anew", async () => {
+    const { configInboxSchema, houseInboxesSchema } = await import("../../src/core/house-inboxes");
+    // A kind no core description knows (a local plugin's): kept opaque, every field as written; one core knows is read
+    // by core's schema, its defaults filled, even with its plugin off.
+    const notes = configInboxSchema.parse({ name: "notes", title: "Notes", channel: "1", pets: ["alice"], source: { kind: "notes", server: "notes.example.com", token: "notes-token-55", nested: { a: 1 } } });
+    expect(notes.source).toEqual({ kind: "notes", server: "notes.example.com", token: "notes-token-55", nested: { a: 1 } } as never);
+    const rss = configInboxSchema.parse({ name: "rss", title: "RSS", channel: "1", pets: ["alice"], source: { kind: "rss", url: "https://example.com/feed" } });
+    expect(rss.source).toEqual({ kind: "rss", url: "https://example.com/feed", headers: {} });
+    // A known kind's fields still refused as before; a kind's name still a kind's name.
+    expect(configInboxSchema.safeParse({ ...rss, source: { kind: "rss", url: "ftp://example.com/" } }).success).toBe(false);
+    expect(configInboxSchema.safeParse({ ...rss, source: { kind: "Not A Kind" } }).success).toBe(false);
+    expect(houseInboxesSchema.safeParse([notes, rss]).success).toBe(true);
+    const kit = inboxHostKit({ houses: [house({ inboxes: [feed, notes, rss] })], poll: source(() => [item("one")]) });
+    await kit.start();
+    await kit.tick();
+    // The plugin kind: no one provides it: unavailable, no fingerprint, never checked; its source shown by its kind alone.
+    const envelopes = kit.inboxes.consumer.list("work");
+    expect(envelopes.map((each) => [each.name, each.available, each.fingerprint === null])).toEqual([["feed", true, false], ["notes", false, true], ["rss", true, false]]);
+    expect(kit.inboxes.list("work").find((view) => view.inbox.name === "notes")!.inbox.source).toEqual({ kind: "notes" } as never);
+    expect(JSON.stringify(kit.inboxes.list("work"))).not.toContain("notes-token-55");
+    await expect(kit.inboxes.consumer.check("work", "notes", async () => undefined)).rejects.toThrow("source (notes) is unavailable");
+    // Inboxes off: the http family's fingerprint is still core's (its description is core's), the same as on.
+    const before = envelopes.find((each) => each.name === "rss")!.fingerprint;
+    const kept = { feed: kit.store.get("house.inboxes.v1.work/feed"), notes: kit.store.get("house.inboxes.v1.work/notes") };
+    kit.store.set("house.inboxes.v1.work/notes", JSON.stringify({ fingerprint: "kept-by-an-earlier-run", seen: ["x"] }));
+    await kit.set(false);
+    expect(kit.inboxes.consumer.list("work").find((each) => each.name === "rss")!.fingerprint).toBe(before);
+    // A reload with it off: every inbox's incarnation and state as they were.
+    const generations = ["feed", "notes", "rss"].map((name) => kit.store.inboxGeneration("work", name));
+    await kit.inboxes.applied([house({ inboxes: [feed, notes, rss] })], [house({ inboxes: [feed, notes, rss] })], kit.inboxes.readPoint());
+    expect(["feed", "notes", "rss"].map((name) => kit.store.inboxGeneration("work", name))).toEqual(generations);
+    expect(kit.store.get("house.inboxes.v1.work/feed")).toBe(kept.feed);
+    expect(kit.store.get("house.inboxes.v1.work/notes")).toBe(JSON.stringify({ fingerprint: "kept-by-an-earlier-run", seen: ["x"] }));
+  });
+});
+
+describe("notices and locks across the move", () => {
+  test("a notice kept from before under `poller-status:<incident>:<status>` is posted and delivered under the ref-shaped id; the kept state is left as it was until saved", async () => {
+    const kit = inboxHostKit({ houses: [house()], poll: source(() => []) });
+    await kit.start();
+    await kit.tick();
+    const key = "house.inboxes.v1.work/feed";
+    const state = JSON.parse(kit.store.get(key)!) as Record<string, unknown>;
+    const notice = { id: "poller-status:1f2e3d4c-aaaa-bbbb-cccc-000000000001:failed", title: "«Feed» needs attention", text: "3 consecutive checks failed.", metadata: { kind: "poller_status", status: "failed" } };
+    // As an older Household left it: posted under its old id, delivered to no one yet.
+    kit.store.set(key, JSON.stringify({ ...state, notifications: [{ item: notice, channel: "1", pets: ["alice"], delivery: "silent", receivedAt: "2026-12-20T00:00:00.000Z", posted: true, delivered: [] }], nextCheck: 0 }));
+    await kit.tick(1000);
+    const wire = "poller-status.1f2e3d4c-aaaa-bbbb-cccc-000000000001.failed";
+    expect(kit.posted.map((each) => [each.item.id, each.delivery])).toEqual([[wire, "silent"]]);
+    expect(kit.delivered.map((each) => [each.item.id, each.pet])).toEqual([[wire, "alice"]]);
+    expect((JSON.parse(kit.store.get(key)!) as { notifications: unknown[] }).notifications).toEqual([]);
+  });
+
+  test("the lock of a messenger bot an inbox reads is let go while the consumer is off, and taken again once it is on", async () => {
+    const { houseInboxSchema: schema } = await import("../../src/core/house-inboxes");
+    const { inboxesFor } = await import("./inbox-kit");
+    const { SqliteStore } = await import("../../src/infra/sqlite-store");
+    const bot = schema.parse({ name: "updates", title: "Updates", channel: "1", pets: ["alice"], source: { kind: "telegram-bot", token: `12345:${"A".repeat(35)}` } });
+    let on = true;
+    const held: string[] = [];
+    const service = inboxesFor(new SqliteStore(":memory:"), { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), Date.now, undefined, new Uint8Array(), undefined,
+      () => { held.push("taken"); return Promise.resolve(() => { held.push("let go"); }); },
+      { consumer: () => (on ? { state: "on" as const } : { state: "off" as const, words: "not checked: Inboxes is off; settings and events are kept" }) });
+    service.setHouses([house({ inboxes: [bot] })]);
+    await Bun.sleep(5);
+    expect(held).toEqual(["taken"]);
+    on = false;
+    service.consumerChanged();
+    await Bun.sleep(5);
+    expect(held).toEqual(["taken", "let go"]);
+    on = true;
+    service.consumerChanged();
+    await Bun.sleep(5);
+    expect(held).toEqual(["taken", "let go", "taken"]);
+    await service.stop();
   });
 });

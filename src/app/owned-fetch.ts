@@ -30,6 +30,17 @@ export interface OwnedLedger {
 /** A request refused by a rule before anything was dialed (as against a connection that failed): its words name the host. */
 export class OwnedRefused extends HouseholdError {}
 
+/**
+ * How a plugin's `ctx.net.fetchOwned` rejects (P5.6): Household refused the address (`refused: true`, the owner's words,
+ * naming its host: unavailable, moved since its save, not an address of the plugin's inboxes), or the request failed
+ * (the connection, the time). Both name the host, which bots never get: what a source's check tells them of either is
+ * core's (`HouseInboxes`), never these words.
+ */
+export class OwnedRequestError extends HouseholdError {
+  /** `words`: the owner's, without the plugin's name in front (what an inbox's page shows). */
+  constructor(message: string, readonly refused: boolean, readonly words = message) { super(message); }
+}
+
 /** Headers about the connection rather than the request: never the caller's to set. */
 const HOP_HEADERS = ["host", "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te", "trailer"];
 const METHOD = /^[A-Za-z]{1,20}$/;

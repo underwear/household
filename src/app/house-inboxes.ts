@@ -11,9 +11,12 @@ import type { InboxIncarnationStore, KeyValueStore } from "../infra/sqlite-store
 import { pollInbox, type Poller } from "../infra/inbox-pollers";
 import { coreProviders, InboxDestinationError, InboxSeam, type InboxConsumerSide, type SourceProvider } from "./inbox-seam";
 import type { InboxDestinations } from "./inbox-destinations";
+import { OwnedRequestError } from "./owned-fetch";
 export { alertScope, inboxFingerprint } from "./inbox-seam";
 
 const empty = (fingerprint: string): InboxState => ({ fingerprint, initialized: false, seen: [], pending: [], recent: [], nextCheck: 0, failures: 0 });
+/** What a source's failed request says (its connection, its time): as core's pollers always said it, without the address. */
+const POLL_FAILED = "Poll failed. Check connection, credentials and source format.";
 /** What a failed check says when nothing more particular may be said (it names nothing of the source). */
 export const GENERIC_FAILURE = "Check or delivery failed. Verify credentials, source format, channel and bot placement; pending events will retry.";
 const stateKey = (house: string, name: string) => `house.inboxes.v1.${house}/${name}`;
@@ -349,7 +352,7 @@ export class HouseInboxes {
     const saved = raw ? JSON.parse(raw) as InboxState : undefined;
     // A kind no provider describes now (its plugin off): its fingerprint can't be computed, so what is kept stays as it
     // is, never taken for a source change; nothing reads or writes it until its provider is back.
-    if (!this.seam.described(inbox.source.kind)) return saved ?? empty("");
+    if (!this.seam.description(inbox.source.kind)) return saved ?? empty("");
     const fingerprint = this.seam.fingerprint(inbox.source);
     return saved?.fingerprint === fingerprint ? saved : empty(fingerprint);
   }
@@ -379,11 +382,11 @@ export class HouseInboxes {
       const source = inbox.source;
       // Write-only: no credential leaves, only what describes it.
       return {
-        inbox: { ...inbox, source: withoutCredentials(source, this.seam.described(source.kind)) },
+        inbox: { ...inbox, source: withoutCredentials(source, this.seam.description(source.kind)) },
         // What it watches, from the URL as shown (its hidden parts never in it).
         target: inboxTarget(source) ?? null,
         urlHidden: "url" in source && inboxUrlView(source.url).hidden,
-        credentials: Object.fromEntries(sourceCredentials(source, this.seam.described(source.kind)).map(({ at, value, token }) => [at, describeCredential(value, token ? "token" : "opaque")])),
+        credentials: Object.fromEntries(sourceCredentials(source, this.seam.description(source.kind)).map(({ at, value, token }) => [at, describeCredential(value, token ? "token" : "opaque")])),
         status: { ...status, ...(problem === undefined ? {} : { error: problem }), pendingCount: pending.length, running: this.active.has(stateKey(house, inbox.name)), ...this.waiting(stateKey(house, inbox.name)), ...(paused === undefined ? {} : { paused }), ...(off === undefined ? {} : { off }) },
       };
     });
@@ -431,7 +434,7 @@ export class HouseInboxes {
   assertChange(house: string, input: HouseInbox) {
     const old = this.config(house, input.name, true);
     // A kind no one describes now (its provider off) has no fingerprint to compare: any change of its source counts.
-    const described = this.seam.described(old.source.kind) && this.seam.described(input.source.kind);
+    const described = this.seam.description(old.source.kind) && this.seam.description(input.source.kind);
     const sourceChanged = described ? this.seam.fingerprint(input.source) !== this.seam.fingerprint(old.source) : JSON.stringify(input.source) !== JSON.stringify(old.source);
     if ((this.state(house, old).pending.length || this.state(house, old).notifications?.length) && (input.channel !== old.channel || sourceChanged))
       throw new HouseholdError("Deliver pending events before changing the source or channel, or remove this inbox to discard its pending events.");
@@ -583,10 +586,15 @@ export class HouseInboxes {
     try {
       return await reading;
     } catch (error) {
-      if (error instanceof InboxDestinationError) {
-        this.refused.set(key, this.errorWords(inbox, error, GENERIC_FAILURE, masks));
-        throw new HouseholdError(error.botWords);
+      // Its address refused (unavailable, moved, waiting for it), by the seam's check or at a provider's own request:
+      // the owner reads why (its host), bots get words without it.
+      if (error instanceof InboxDestinationError || (error instanceof OwnedRequestError && error.refused)) {
+        const owners = error instanceof OwnedRequestError ? new InboxPollError(error.words) : error;
+        this.refused.set(key, this.errorWords(inbox, owners, GENERIC_FAILURE, masks));
+        throw new HouseholdError(InboxDestinationError.BOT_WORDS);
       }
+      // A provider's request that failed (its connection, its time): said without the address, as checks always said it.
+      if (error instanceof OwnedRequestError) throw new HouseholdError(POLL_FAILED);
       throw new HouseholdError(this.errorWords(inbox, error, GENERIC_FAILURE, masks));
     } finally {
       if (this.reads.get(key) === reading) this.reads.delete(key);

@@ -165,8 +165,8 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
   // inbox events, so it is kept listed and writable while the plugin is off; it gates the plugin's tools, a workspace's
   // bots only, and its section of the instructions), the origin of the messages it queues for bots (`inbox`: held while
   // the plugin is off or failed, released as one catch-up digest per place), and the registry grant to be the inboxes'
-  // one consumer (`inbox-delivery`). A deleted bot's audience rows go at its deletion, core's (`SqliteStore.forgetBot`):
-  // releases through v0.25 read them by name.
+  // one consumer (`inbox-delivery`), and the http family of source kinds, reserved for it. A deleted bot's audience rows
+  // go at its deletion, core's (`SqliteStore.forgetBot`): releases through v0.25 read them by name.
   inbox: {
     tables: ["inbox_events", "inbox_event_pets", "inbox_event_search"],
     objects: ["inbox_events_received", "inbox_events_occurred", "inbox_events_source", "inbox_event_pet", "inbox_event_insert", "inbox_event_delete"],
@@ -176,6 +176,8 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
     promptSwitch: "inboxes",
     origins: ["inbox"],
     grants: ["inbox-delivery"],
+    // The http family of source kinds household.yaml has always held: core read them until P5.6; no other id provides one.
+    inboxSources: ["rss", "health", "json-watch", "http", "grafana", "datadog"],
   },
   // Telegram, as Household kept it before it was a plugin (p4-design.md §4.10, §7.1): its records of each bot's offset
   // and each chat's threads, topics and widgets (`telegram.<bot>.…`), adopted in place.

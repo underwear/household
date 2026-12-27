@@ -4,7 +4,13 @@ import { pluginLib } from "../../src/app/plugin-host";
 import type { House } from "../../src/core/household";
 import type { HouseInbox, InboxItem } from "../../src/core/house-inboxes";
 import type { PluginInboxes, PluginSql } from "../../src/core/plugin";
-import type { Poller } from "../../src/infra/inbox-pollers";
+import { pollInbox, type Poller } from "../../src/infra/inbox-pollers";
+import type { SourceProvider } from "../../src/app/inbox-seam";
+import { ownedFetch, OwnedRefused, OwnedRequestError, type OwnedTarget } from "../../src/app/owned-fetch";
+import { HouseholdError } from "../../src/core/errors";
+import type { PollSource } from "../../src/core/house-inboxes";
+import type { OutboundDialer } from "../../src/infra/outbound";
+import { describedSources, HTTP_KINDS, inboxSources } from "../../src/plugins/inbox/sources";
 import type { SqliteStore } from "../../src/infra/sqlite-store";
 import { Journal } from "../../src/plugins/inbox/journal";
 import { InboxScheduler } from "../../src/plugins/inbox/scheduler";
@@ -45,6 +51,41 @@ export function journalOf(store: SqliteStore) {
   });
 }
 
+/**
+ * The plugin's http family as core's seam calls it (`SourceProvider`s, P5.6), as the plugin host would make them: with
+ * `poll` a test's fake for those kinds, that; else the plugin's own readers, their requests through a stand-in for
+ * `ctx.net.fetchOwned` (the seam's owner destinations of these kinds, screened and pinned by `dialer`; a test's draft
+ * for its call; none known: straight to the test's local servers, a 3xx given back).
+ */
+/** The plugin's own readers of the http family, each poll counted first (`onPoll`): for `inboxesFor`'s `poll`. */
+export const countedReal = (onPoll: () => void): Poller => Object.assign(async (...args: Parameters<Poller>) => pollInbox(...args), { real: onPoll });
+
+export function httpProviders(seam: () => { ownedTargets(kinds: readonly string[]): OwnedTarget[] }, poll?: Poller, dialer?: OutboundDialer): Map<string, SourceProvider> {
+  const lib = pluginLib();
+  const described = describedSources(lib);
+  const fetchVia = (draft: readonly OwnedTarget[]) => async (url: string | URL, init: { headers: Record<string, string>; signal: AbortSignal; timeoutMs: number }) => {
+    if (!dialer) return await fetch(url, { headers: init.headers, signal: init.signal, redirect: "manual" });
+    try { return await ownedFetch(dialer, [...seam().ownedTargets(HTTP_KINDS), ...draft], url, init); } catch (error) {
+      if (init.signal.aborted && !(error instanceof HouseholdError)) throw error;
+      const words = error instanceof Error ? error.message : "could not reach an address";
+      throw new OwnedRequestError(`plugin Inboxes ${words}`, error instanceof OwnedRefused, words);
+    }
+  };
+  const own = inboxSources(fetchVia([]), lib);
+  return new Map(described.map((kind) => {
+    const real = own.find((each) => each.kind === kind.kind)!;
+    const counted = (poll as { real?: () => void } | undefined)?.real;
+    const provider: SourceProvider = poll && poll !== pollInbox && !counted
+      ? { owner: "inbox", described: kind, poll: (fields, cursor, initial, signal, name, scope) => poll(fields as PollSource, cursor, initial, signal, name, scope), test: (fields, signal, name) => (poll.test ?? poll)(fields as PollSource, undefined, "new", signal, name) }
+      : {
+        owner: "inbox", described: kind,
+        poll: (fields, cursor, initial, signal, name, scope) => { counted?.(); return real.poll(fields, cursor, initial, signal, name, scope); },
+        test: (fields, signal, name, _get, draft) => inboxSources(fetchVia(draft ?? []), lib).find((each) => each.kind === kind.kind)!.test!(fields, signal, name),
+      };
+    return [kind.kind, provider] as const;
+  }));
+}
+
 /** An inbox service as core and the plugin make it together: core's `HouseInboxes`, its checks run by the plugin's loop. */
 export type InboxService = HouseInboxes & {
   /** One tick of the plugin's loop (each inbox due checked, at most four at once). */
@@ -73,8 +114,17 @@ export function inboxesFor(
   hold?: ConstructorParameters<typeof HouseInboxes>[5],
   options: InboxOptions = {},
 ): InboxService {
-  const holder: { scheduler?: InboxScheduler } = {};
-  const service = new HouseInboxes(store, deliver, poll, key, incarnations, hold, { consumer: () => ({ state: "on", checkNow: (house, name) => holder.scheduler!.run(house, name) }), ...options });
+  const holder: { scheduler?: InboxScheduler; service?: HouseInboxes } = {};
+  // The plugin's kinds as the host would hand them to core's seam, beside any the test gives itself.
+  const dialer = (options.destinations as unknown as { deps?: { dialer?: OutboundDialer } } | undefined)?.deps?.dialer;
+  const http = httpProviders(() => holder.service!.seam, poll, dialer);
+  const given = options.plugins;
+  const service = new HouseInboxes(store, deliver, poll, key, incarnations, hold, {
+    consumer: () => ({ state: "on", checkNow: (house, name) => holder.scheduler!.run(house, name) }),
+    ...options,
+    plugins: () => new Map([...http, ...(given?.() ?? [])]),
+  });
+  holder.service = service;
   let houses: House[] = [];
   const setHouses = service.setHouses.bind(service);
   service.setHouses = (next, read) => { houses = next; setHouses(next, read); };

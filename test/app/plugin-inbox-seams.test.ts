@@ -1,17 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import type { House } from "../../src/core/household";
 import { houseInboxSchema, type HouseInbox, type InboxItem } from "../../src/core/house-inboxes";
-import { coreInboxKind } from "../../src/core/inbox-kinds";
+import { knownInboxKind } from "../../src/core/inbox-kinds";
 import { validateManifest } from "../../src/core/plugin-manifest";
 import type { InboxSourceContribution, PluginContext, PluginLib } from "../../src/core/plugin";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
 import { PluginHost, PortBook, type LegacyGrant } from "../../src/app/plugin-host";
 import { loadLocalPlugin } from "../../src/app/plugin-loader";
-import type { BundledPlugin } from "../../src/app/plugins";
+import { LEGACY_GRANTS, type BundledPlugin } from "../../src/app/plugins";
 import { InboxDestinations } from "../../src/app/inbox-destinations";
 import { HouseInboxes } from "../../src/app/house-inboxes";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { coreProviders, InboxSeam, type InboxConsumerSide } from "../../src/app/inbox-seam";
+import { httpProviders } from "../plugins/inbox-kit";
 import { householdPorts, OwnerDestinations } from "../../src/app/owner-destinations";
 import type { DialRequest, OutboundDialer, PinnedTarget } from "../../src/infra/outbound";
 import type { PluginRecord, PluginRecords } from "../../src/infra/plugin-store";
@@ -107,11 +108,15 @@ function setup(options: { poll?: InboxSourceContribution["poll"]; table?: Record
   const posted: InboxItem[] = [], delivered: { pet: string; item: InboxItem }[] = [];
   // eslint-free late binding: the seam reads the host's providers, the host reads the seam.
   const late: { host?: PluginHost } = {};
-  const destinations = new InboxDestinations({ owner, kind: (kind) => coreInboxKind(kind) ?? late.host?.inboxProviders().get(kind)?.described, dialer });
+  const destinations = new InboxDestinations({ owner, kind: (kind) => knownInboxKind(kind) ?? late.host?.inboxProviders().get(kind)?.described, dialer });
+  // The http family is plugin Inboxes' (P5.6): its kinds as its host would hand them, beside the fixture provider's.
+  const holder: { seam?: InboxSeam } = {};
+  const http = httpProviders(() => holder.seam!, async () => ({ items: [] }));
   const seam = new InboxSeam({
-    core: coreProviders(async () => ({ items: [] })), plugins: () => late.host!.inboxProviders(), destinations, key: new Uint8Array([9]),
+    core: coreProviders(async () => ({ items: [] })), plugins: () => new Map([...http, ...late.host!.inboxProviders()]), destinations, key: new Uint8Array([9]),
     deliver: { post: async (_h, _i, item) => { posted.push(item); }, pet: (_h, _i, pet, item) => { delivered.push({ pet, item }); } },
   });
+  holder.seam = seam;
   seam.setHouses([HOUSE]);
   const legacy: Record<string, LegacyGrant> = { feeds: { grants: ["inbox-delivery"], origins: ["inbox"] } };
   const host = new PluginHost({
@@ -297,8 +302,8 @@ describe("leases (review M3)", () => {
 
 describe("names and grants (§3.0, §5.4)", () => {
   const context = { version: VERSION, reservedIds: new Set<string>(), bundled: false };
-  test("a plugin claiming a kind core describes is refused, whatever it is (rss, imap, telegram-bot)", () => {
-    for (const kind of ["rss", "imap", "telegram-bot", "http", "pop3"]) {
+  test("a plugin claiming a kind core reads is refused, whatever it is (imap, telegram-bot, pop3); the http family is plugin Inboxes' (P5.6)", () => {
+    for (const kind of ["imap", "telegram-bot", "pop3"]) {
       expect(() => validateManifest(manifest("grab", { grants: ["inbox-source"], provides: { inboxSources: [kind] } }), context)).toThrow(`the inbox source kind ${kind} is Household's own`);
     }
   });
@@ -314,6 +319,19 @@ describe("names and grants (§3.0, §5.4)", () => {
     const mine = validateManifest(manifest("second", { grants: ["inbox-source"], provides: { inboxSources: ["notes"] } }), context);
     const theirs = validateManifest(manifest("notesrc", { grants: ["inbox-source", "owner-outbound"], provides: { inboxSources: ["notes"] } }), { ...context, bundled: true });
     expect(s.host.nameClash(mine, [theirs])).toBe("the inbox source kind notes is plugin Notesrc's (installed, on or off)");
+  });
+  test("the http family, core's until P5.6, is reserved for plugin Inboxes: another id providing one is refused, even with it not installed", () => {
+    const stateDir = tempDir();
+    const host = new PluginHost({
+      stateDir, version: VERSION, bundled: [], records: new MemoryRecords(), legacy: LEGACY_GRANTS,
+      log: { info() {}, warn() {}, error() {} }, redact: (text) => text, reservedIds: () => [], coreNames: () => ({ kinds: [], platforms: [] }),
+      houses: () => [], ports: new PortBook(), marker: new StartMarker(markerPath(stateDir)), loader: loadLocalPlugin,
+    });
+    for (const kind of ["rss", "health", "json-watch", "http", "grafana", "datadog"]) {
+      const grab = validateManifest(manifest("grab", { grants: ["inbox-source"], provides: { inboxSources: [kind] } }), context);
+      expect(host.nameClash(grab, [])).toBe(`the inbox source kind ${kind} is reserved for plugin inbox`);
+    }
+    expect(host.nameClash(validateManifest(manifest("grab", { grants: ["inbox-source"], provides: { inboxSources: ["notes"] } }), context), [])).toBeUndefined();
   });
 });
 

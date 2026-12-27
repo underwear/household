@@ -5,7 +5,8 @@ import { PluginHost, PortBook, type LegacyGrant } from "../../src/app/plugin-hos
 import { pluginOwnerApi } from "../../src/app/plugin-routes";
 import { LEGACY_GRANTS, legacyBotRows, type BundledPlugin } from "../../src/app/plugins";
 import type { House } from "../../src/core/household";
-import type { HouseInbox, InboxItem } from "../../src/core/house-inboxes";
+import type { HouseInbox, InboxItem, PollSource } from "../../src/core/house-inboxes";
+import type { SourceProvider } from "../../src/app/inbox-seam";
 import type { PluginContext } from "../../src/core/plugin";
 import type { Poller } from "../../src/infra/inbox-pollers";
 import type { PluginRecord, PluginRecords } from "../../src/infra/plugin-store";
@@ -51,6 +52,11 @@ export interface InboxHostOptions {
   legacy?: Readonly<Record<string, LegacyGrant>>;
   /** Its activation throws (a broken build): the plugin is failed. */
   failActivate?: boolean;
+  /**
+   * A stand-in for the plugin's own readers of its kinds (the http family), as the daemon's `inboxPoller` stands in:
+   * their seam's checks run as ever, the plugin's reads replaced. None: its own readers (through `fetchOwned`).
+   */
+  pluginReads?: Poller;
 }
 
 /** A host running the inboxes plugin over core's `HouseInboxes`, its loop on the test's clock (ticked by `tick`). */
@@ -71,6 +77,13 @@ export function inboxHostKit(options: InboxHostOptions) {
     post: async (house, inbox: HouseInbox, item) => { posted.push({ house, inbox: inbox.name, item, delivery: inbox.delivery }); },
     pet: (house, inbox, pet, item, _at, generation) => { delivered.push({ house, inbox: inbox.name, pet, item, ...(generation === undefined ? {} : { generation }) }); },
   }, options.poll ?? (async () => ({ items: [] })), new Uint8Array([7]), incarnations ? { of: (house, pet) => incarnations.get(`${house}/${pet}`), live: (id) => [...incarnations.values()].includes(id) } : undefined, undefined, {
+    // As the daemon wires it: the kinds the plugins on provide (the inbox plugin's http family), read through the seam.
+    plugins: () => {
+      const providers = holder.host!.inboxProviders();
+      const reads = options.pluginReads;
+      if (!reads) return providers;
+      return new Map([...providers].map(([kind, provider]) => [kind, { ...provider, poll: (source, cursor, initial, signal, name, scope) => reads(source as PollSource, cursor, initial, signal, name, scope) } satisfies SourceProvider]));
+    },
     ...options.options,
     consumer: () => holder.host!.inboxConsumerNow(),
   });

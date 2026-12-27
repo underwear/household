@@ -293,8 +293,8 @@ export interface DescribedInboxSource {
 export interface InboxSourceContribution {
   kind: string;
   poll(source: unknown, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, name: string, scope: string): Promise<PollResult>;
-  /** The owner's "Test connection": as `poll`, without acknowledging anything at the source. */
-  test?(source: unknown, signal: AbortSignal): Promise<PollResult>;
+  /** The owner's "Test connection": as `poll`, without acknowledging anything at the source. `name`: the draft's title. */
+  test?(source: unknown, signal: AbortSignal, name?: string): Promise<PollResult>;
   /**
    * Takes what its source needs held for the inbox's whole run (a messenger bot's lock), resolving to its letting go;
    * null at once when the source needs nothing held.
@@ -880,7 +880,9 @@ export interface PluginNet {
   /**
    * Grant `owner-outbound` (p5-design.md §3.6): a request to an address the owner typed into an inbox of a kind this
    * plugin provides, under the class fixed when the owner saved it, screened and connected to as screened: no redirect
-   * followed (a 3xx is given back), no proxy. An error names the host, never the path or the query.
+   * followed (a 3xx is given back), no proxy. An error names the host, never the path or the query; it carries
+   * `refused: true` when Household refused the address (unavailable, moved since its save, none of its inboxes'), false
+   * when the request itself failed (P5.6): a source's poll hands either on untouched, and Household words it for bots.
    */
   fetchOwned?(url: string | URL, init?: PluginFetchInit): Promise<Response>;
 }

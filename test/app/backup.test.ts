@@ -863,7 +863,7 @@ test("a skills export that fails resumes the bots and throws its own failure; a 
 test("the install key goes with a backup: imported, an inbox's alerts read as the same ones (nothing new, nothing cleared), a real change still says so; an archive without it re-baselines quietly", async () => {
   const { installKey, installKeyFile } = await import("../../src/infra/secrets");
   const { alertScope } = await import("../../src/app/house-inboxes");
-  const { transitions } = await import("../../src/infra/inbox-pollers");
+  const { transitions } = await import("../../src/plugins/inbox/sources");
   const source = await household();
   const key = installKey(installKeyFile(source.paths.stateDir));
   const firing = { f1: { state: "active", title: "Disk", text: "" }, f2: { state: "active", title: "CPU", text: "" } };

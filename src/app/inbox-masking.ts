@@ -1,7 +1,7 @@
 import { tagFreeJson } from "../core/tags";
 import type { InboxSuppression } from "../infra/sqlite-store";
 import { inboxMetadataSchema, inboxUrlUnits, maskCredentialQueries, maskUrlUnits, type InboxItem } from "../core/house-inboxes";
-import { coreInboxKind, credentialEntries, type SourceFields } from "../core/inbox-kinds";
+import { credentialEntries, knownInboxKind, type SourceFields } from "../core/inbox-kinds";
 import type { DescribedInboxSource } from "../core/plugin";
 import { redactValues } from "../core/redact";
 
@@ -171,7 +171,7 @@ function credentialValues(described: Pick<DescribedInboxSource, "credentials" | 
 
 /** The described kind of a source core describes (today's kinds): what the redactors below default to. */
 const describedOf = (source: SourceFields): DescribedInboxSource => {
-  const described = coreInboxKind(source.kind);
+  const described = knownInboxKind(source.kind);
   if (!described) throw new Error(`no description of inbox source kind ${source.kind}`);
   return described;
 };

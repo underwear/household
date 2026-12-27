@@ -1,5 +1,5 @@
 import { roleOf } from "../core/agent-profile";
-import { houseInboxSchema, type HouseInbox } from "../core/house-inboxes";
+import { configInboxSchema, type HouseInbox } from "../core/house-inboxes";
 import { scoutBase, scoutBaseChanges, staleDraftMessage, type CapabilityDefinition, type ScoutAgent, type ScoutBase, type ScoutDefinition, type ScoutLimits } from "../core/scouts";
 import { CAPABILITY_TEMPLATES, GENERAL_SCOUT } from "../builtin-capabilities";
 import { featureSettingsSchema, houseFeatureSettingsSchema, type FeatureSettings, type HouseFeatures, type KeptSwitch, type PreviewSettings } from "../core/house-features";
@@ -382,7 +382,7 @@ export class ConfigStore {
     return this.edit((doc, household) => {
       const h = knownHouse(household, house);
       const current = h.inboxes ?? [];
-      const inbox = houseInboxSchema.parse("resolve" in input ? input.resolve(current.find(item => item.name === input.name)) : input);
+      const inbox = configInboxSchema.parse("resolve" in input ? input.resolve(current.find(item => item.name === input.name)) : input);
       const exists = current.some(item => item.name === inbox.name);
       if (create && exists) throw new HouseholdError("An inbox with this name already exists");
       if (!create && !exists) throw new NotFoundError("Inbox not found");
@@ -407,7 +407,7 @@ export class ConfigStore {
         const channel = h.channels.find(c => c.chat === inbox.channel);
         if (!h.pets.some(p => p.name === pet && roleOf(p) === "bot") || !channel?.pets.includes(pet)) throw new HouseholdError("Place the bot in the inbox's channel first");
       }
-      const parsed = houseInboxSchema.safeParse(next);
+      const parsed = configInboxSchema.safeParse(next);
       if (!parsed.success) throw new HouseholdError(parsed.error.issues[0]?.message ?? "Invalid inbox");
       setIn(doc, ["houses", house, "inboxes"], doc.createNode(current.map(i => i.name === name ? parsed.data : i)));
     });

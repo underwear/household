@@ -32,7 +32,8 @@ import { scoutRoutes } from "./scout-routes";
 import { agentSubjects } from "./agents";
 import { keptConnectorKinds, legacyConnectorKey } from "../core/connector-lists";
 import { FeatureRegistry } from "../core/house-features";
-import { inboxOfQueued, inboxStillFor, queuedInboxGone } from "../core/house-inboxes";
+import { inboxOfQueued, inboxStillFor, queuedInboxGone, type PollSource } from "../core/house-inboxes";
+import type { SourceProvider as InboxSourceProvider } from "./inbox-seam";
 import type { Message } from "../core/message";
 import { endedWords } from "./owner-requests";
 import type { FolderIdentities } from "../infra/microsandbox-paths";
@@ -93,7 +94,7 @@ import { ownAddresses, systemResolve, type Resolve } from "../infra/public-resol
 import { pinnedDialer } from "../infra/outbound";
 import { householdPorts, OwnerDestinations } from "./owner-destinations";
 import { InboxDestinations } from "./inbox-destinations";
-import { coreInboxKind } from "../core/inbox-kinds";
+import { knownInboxKind } from "../core/inbox-kinds";
 import { PluginProcesses } from "./plugin-processes";
 import { runsDir } from "../infra/plugin-process";
 import type { OutboundDialer } from "../infra/outbound";
@@ -206,7 +207,11 @@ export interface DaemonDeps {
    * None: no plugin starts scheduled turns (one with `bot-turns` fails as it is turned on).
    */
   turns?: { store: ScheduledTurns; targets: TurnTargetStore; commits?: Pick<AfterCommit, "reportFailures"> };
-  /** What checks the inboxes' sources (`pollInbox` unless given). */
+  /**
+   * What checks the inboxes' sources (`pollInbox` unless given). Given (a test's stand-in), it reads every kind, a plugin's
+   * too (plugin Inboxes' http family): the plugin's own reader is not called, its seam's checks (the destination, the
+   * masking) run as ever.
+   */
   inboxPoller?: Poller;
   /**
    * The one lock per messenger bot, shared with `openChannels` (a bot's poller takes it before it reads); a new one
@@ -1253,7 +1258,7 @@ export async function startDaemon(deps: DaemonDeps) {
   });
   // A kind's description: core's, or the plugin's on that provides it (its destination field, for its inboxes).
   const inboxDestinations = new InboxDestinations({
-    owner: ownerDestinations, kind: (kind) => coreInboxKind(kind) ?? plugins.inboxProviders().get(kind)?.described, dialer: deps.outbound?.dialer ?? pinnedDialer(), log: (line) => events.info(line),
+    owner: ownerDestinations, kind: (kind) => knownInboxKind(kind) ?? plugins.inboxProviders().get(kind)?.described, dialer: deps.outbound?.dialer ?? pinnedDialer(), log: (line) => events.info(line),
     // An adoption keeps a class only while the config as it is now holds that destination (under its lock, as saves).
     current: (work) => config.withCurrent((household) => work(household.houses)),
   });
@@ -1269,8 +1274,9 @@ export async function startDaemon(deps: DaemonDeps) {
   }, {
     // Core's own kinds reach their owner destinations screened and pinned (p5-design.md §3.6, PB2).
     destinations: inboxDestinations,
-    // The kinds the plugins on provide (p5-design.md §3.7 b): their sources read through the same seam.
-    plugins: () => plugins.inboxProviders(),
+    // The kinds the plugins on provide (p5-design.md §3.7 b): their sources read through the same seam (a test's
+    // stand-in reading them instead, when it gives one).
+    plugins: () => (deps.inboxPoller ? standInProviders(plugins.inboxProviders(), deps.inboxPoller) : plugins.inboxProviders()),
     // A cleanup re-reads the config as written now, under its lock, before it deletes anything of an inbox.
     current: (work) => config.withCurrent((household) => work(household.houses)),
     // The inboxes' consumer (plugin Inboxes): whether anything is checked, and what the owner's "Check now" runs.
@@ -4011,4 +4017,16 @@ export function launchWords(changed: readonly string[] | undefined): string {
   const named = [...new Set((changed ?? []).map((name) => words[name] ?? "launch settings"))];
   const list = named.length > 1 ? `${named.slice(0, -1).join(", ")} and ${named.at(-1)}` : named[0] ?? "launch settings";
   return `its changed ${list}`;
+}
+
+/**
+ * The plugins' inbox source kinds, each read by a test's stand-in (`DaemonDeps.inboxPoller`) instead of the plugin's code:
+ * their descriptions and their owners kept (so the seam checks their destinations and masks what comes back as ever).
+ */
+function standInProviders(providers: ReadonlyMap<string, InboxSourceProvider>, poll: Poller): ReadonlyMap<string, InboxSourceProvider> {
+  return new Map([...providers].map(([kind, provider]) => [kind, {
+    ...provider,
+    poll: (source, cursor, initial, signal, name, scope) => poll(source as PollSource, cursor, initial, signal, name, scope),
+    test: (source, signal, name) => (poll.test ?? poll)(source as PollSource, undefined, "new", signal, name),
+  } satisfies InboxSourceProvider]));
 }

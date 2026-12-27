@@ -34,6 +34,7 @@ import { EventLog } from "../../src/infra/event-log";
 import { resolvePaths, type Paths } from "../../src/infra/paths";
 import { CRASH_LOOP_LINE } from "../../src/app/stray-errors";
 import { SqliteStore } from "../../src/infra/sqlite-store";
+import type { OutboundDialer } from "../../src/infra/outbound";
 import { MigrationRegistry } from "../../src/infra/migration-registry";
 import { coreMigrations } from "../../src/infra/sqlite-schema";
 import { pluginHostMigrations } from "../../src/infra/plugin-store";
@@ -2283,6 +2284,52 @@ test("an inbox added by hand, its reload failing once to open a channel and retr
     await daemon.stop();
   }
 }, 20_000);
+
+test("a feed is read by plugin Inboxes through Household's owner destinations: its address as classified at its save, pinned, no network; its news reaches the bot, and Check now keeps its path (P5.6)", async () => {
+  const { paths, config, runtime, deps, channels } = setup();
+  runtime.output = () => READY;
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude", cpus: 2 });
+  await connect(config, "work");
+  await config.setHouseFeatures("work", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  // Every request answered here (the plugin's reads, through fetchOwned and the pinned dial; the Telegram plugin's too):
+  // never the network.
+  const dialed: { address: string; serverName: string | undefined; path: string }[] = [];
+  let entries = 1;
+  const dialer: OutboundDialer = {
+    fetch: async (target, request) => {
+      dialed.push({ address: target.address, serverName: target.serverName, path: request.path });
+      const items = Array.from({ length: entries }, (_, n) => `<item><guid>news-${n + 1}</guid><title>News ${n + 1}</title><description>Something happened</description></item>`).join("");
+      return new Response(`<rss version="2.0"><channel><title>Feed</title>${items}</channel></rss>`, { headers: { "content-type": "application/rss+xml" } });
+    },
+    socket: () => { throw new Error("no sockets here"); },
+  };
+  const daemon = await startDaemon({ ...deps, outbound: { ...deps.outbound, dialer } });
+  const typed = (words: string) => runtime.execs.some((exec) => exec.includes("load-buffer") && exec.includes(words));
+  try {
+    const created = (await callControl<ApiAnswer>(paths.socket, "/api", { method: "POST", path: "/api/houses/work/inboxes", body: { name: "feed", title: "Feed", channel: "1", pets: ["sibling"], intervalSeconds: 86400, initial: "latest", source: { kind: "rss", url: "https://feeds.example.com/news.xml" } } }))!;
+    expect(created.status).toBe(201);
+    expect((created.body as { destination?: { class?: string } }).destination?.class).toBe("public");
+    await waitFor(() => typed("News 1"), 10_000);
+    const feed = dialed.filter((each) => each.serverName === "feeds.example.com");
+    expect(feed.length).toBeGreaterThanOrEqual(1);
+    expect(feed[0]).toEqual({ address: "93.184.215.14", serverName: "feeds.example.com", path: "/news.xml" });
+    // Its post in the channel, in core's frame.
+    expect(JSON.stringify(channels.get("work")!.calls)).toContain("News 1");
+    // The owner's Check now: core's path and answer, the plugin's check; the new entry only.
+    entries = 2;
+    const manual = (await callControl<ApiAnswer>(paths.socket, "/api", { method: "POST", path: "/api/houses/work/inboxes/feed/poll" }))!;
+    expect(manual.status).toBe(200);
+    expect((manual.body as { status: { pendingCount: number; error?: string } }).status).toMatchObject({ pendingCount: 0 });
+    await waitFor(() => typed("News 2"), 10_000);
+    // Its status in the plugin's own route.
+    const status = (await callControl<ApiAnswer>(paths.socket, "/api", { method: "GET", path: "/api/plugins/inbox/houses/work/status" }))!;
+    expect(status.status).toBe(200);
+    expect((status.body as { inboxes: { name: string; failures: number }[] }).inboxes).toEqual([expect.objectContaining({ name: "feed", failures: 0, initialized: true })]);
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
 
 test("an inbox resumed, and a bot taken off quiet, in a reload: what their inboxes deliver before that reload places the bots reaches the bot, judged by the config being applied (round 12)", async () => {
   const { paths, config, runtime, deps } = setup();

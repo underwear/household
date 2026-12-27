@@ -3,7 +3,7 @@ import { HouseholdError } from "../core/errors";
 import { inboxesSwitch } from "../core/house-features";
 import { InboxPollError, inboxItemSchema, pollResultSchema, type HouseInbox, type InboxItem, type PollResult, type PollSource } from "../core/house-inboxes";
 import type { House } from "../core/household";
-import { CORE_INBOX_KINDS, fingerprintInput, parseKindFields, type SourceFields } from "../core/inbox-kinds";
+import { CORE_INBOX_KINDS, fingerprintInput, knownInboxKind, parseKindFields, type SourceFields } from "../core/inbox-kinds";
 import type { DescribedInboxSource, InboxCheck, InboxDeliveryOptions, InboxEnvelope } from "../core/plugin";
 import type { Poller, SourceFetch } from "../infra/inbox-pollers";
 import type { InboxDestinations } from "./inbox-destinations";
@@ -158,6 +158,15 @@ export class InboxSeam {
     return this.provider(kind)?.described;
   }
 
+  /**
+   * What core knows of `kind` whoever reads it now (P5.6): its own description of a kind household.yaml has held
+   * (`KNOWN_INBOX_KINDS`: what is masked, shown and fingerprinted of it never depends on a plugin being on), else its
+   * provider's; none for a kind no one describes now (what is kept of it is then left as it is).
+   */
+  description(kind: string): DescribedInboxSource | undefined {
+    return knownInboxKind(kind) ?? this.described(kind);
+  }
+
   /** Whether the seam can lock what a source reads (a messenger bot): core's lock, or a plugin provider's `lease`. */
   get leasing(): boolean {
     return this.deps.hold !== undefined || [...(this.deps.plugins?.().values() ?? [])].some((provider) => provider.lease !== undefined);
@@ -184,14 +193,14 @@ export class InboxSeam {
 
   /** Core's fingerprint of an inbox's source, by its kind's description (core's for today's kinds). */
   fingerprint(source: SourceFields): string {
-    const described = this.described(source.kind);
+    const described = this.description(source.kind);
     // A kind no one describes now has no identity to read: its state is kept as it is until its provider is back.
     return described ? inboxFingerprint(described, source) : hash({ kind: source.kind, unavailable: true });
   }
 
   /** What masks an inbox's items: its kind's described credentials and URL destination, from the owner's config. */
   masks(inbox: Pick<HouseInbox, "source">): InboxMasks {
-    const described = this.described(inbox.source.kind);
+    const described = this.description(inbox.source.kind);
     if (!described) throw new InboxPollError(`Its source kind ${inbox.source.kind} is unavailable now`);
     return inboxMasks(inbox.source, described);
   }
@@ -201,7 +210,9 @@ export class InboxSeam {
    * as the config is read), its `kind` beside them; never another inbox's, never the envelope.
    */
   private sourceFor(provider: SourceProvider, inbox: Pick<HouseInbox, "source">): SourceFields {
-    if (provider.owner === "core") return inbox.source;
+    // Core's kinds, and those household.yaml has always held (the http family, plugin Inboxes' since P5.6): as the config
+    // parsed them, by core's own schema of them; another kind by its provider's.
+    if (provider.owner === "core" || knownInboxKind(inbox.source.kind)) return inbox.source;
     const parsed = parseKindFields(provider.described.schema, inbox.source);
     if (!parsed.ok) throw new InboxPollError("This inbox's source settings are not ones its kind takes now: edit them in the workspace's Inboxes");
     return { kind: inbox.source.kind, ...parsed.fields };
@@ -220,7 +231,7 @@ export class InboxSeam {
       name: inbox.name, title: inbox.title, enabled: inbox.enabled, intervalSeconds: inbox.intervalSeconds, channel: inbox.channel,
       pets: [...inbox.pets], quiet: [...inbox.quiet], delivery: inbox.delivery, initial: inbox.initial,
       // A kind no one describes now has no fingerprint (null): what is kept of it is left as it is (P5.6, open item 2).
-      kind: inbox.source.kind, fingerprint: this.described(inbox.source.kind) ? this.fingerprint(inbox.source) : null, available: this.available(inbox),
+      kind: inbox.source.kind, fingerprint: this.description(inbox.source.kind) ? this.fingerprint(inbox.source) : null, available: this.available(inbox),
     };
   }
 
@@ -280,7 +291,11 @@ export class InboxSeam {
     if (!provider) throw new InboxPollError(`Its source kind ${inbox.source.kind} is unavailable now`);
     const source = this.sourceFor(provider, inbox);
     const masks = this.masks(inbox);
-    const get = provider.owner === "core" ? await this.fetchOf(house, inbox, false, signal) : undefined;
+    // Its destination checked first whoever provides its kind: one unavailable, waiting for its address or moved is
+    // refused with the owner's words before anything runs (a plugin's own requests then go through its fetchOwned,
+    // screened and pinned the same way, at each request).
+    const fetch = await this.fetchOf(house, inbox, false, signal);
+    const get = provider.owner === "core" ? fetch : undefined;
     const raw = await provider.poll(source, cursor, inbox.initial, signal, inbox.title, alertScope(this.deps.key, house, inbox.name), get);
     const result = pollResultSchema.parse(raw);
     return { ...result, items: result.items.map((item) => ingestItem(item, masks)) };

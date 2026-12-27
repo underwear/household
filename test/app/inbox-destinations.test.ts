@@ -5,7 +5,7 @@ import { householdPorts, OwnerDestinations } from "../../src/app/owner-destinati
 import { PortBook } from "../../src/app/plugin-host";
 import { destinationWords, houseInboxSchema, type HouseInbox } from "../../src/core/house-inboxes";
 import type { House } from "../../src/core/household";
-import { coreInboxKind } from "../../src/core/inbox-kinds";
+import { knownInboxKind } from "../../src/core/inbox-kinds";
 import { MIXED, THIS_COMPUTER, UNREACHABLE } from "../../src/core/owner-destinations";
 import type { DialRequest, OutboundDialer, PinnedTarget } from "../../src/infra/outbound";
 import { pinnedDialer } from "../../src/infra/outbound";
@@ -46,7 +46,7 @@ function setup(table: Record<string, string[]>, answer?: (target: PinnedTarget, 
   const owner = new OwnerDestinations({ kv, resolve, own: () => OWN, ports: householdPorts(book, () => inUse), clock: fakeClock() });
   const spy = dialerSpy(answer);
   const lines: string[] = [];
-  const destinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: spy.dialer, log: (line) => lines.push(line) });
+  const destinations = new InboxDestinations({ owner, kind: knownInboxKind, dialer: spy.dialer, log: (line) => lines.push(line) });
   return { table, asked, kv, book, inUse, owner, destinations, ...spy, lines };
 }
 
@@ -235,7 +235,7 @@ test("HTTP(S)_PROXY is never read: a sink proxy gets nothing, the screened addre
     process.env.HTTPS_PROXY = `http://127.0.0.1:${sink.port}`;
     const asked: string[] = [];
     const owner = new OwnerDestinations({ kv: memoryKv(), resolve: async (host) => { asked.push(host); throw new Error("no names here"); }, own: () => OWN, ports: () => new Set(), clock: fakeClock() });
-    const destinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: pinnedDialer() });
+    const destinations = new InboxDestinations({ owner, kind: knownInboxKind, dialer: pinnedDialer() });
     const feed = rss(`http://127.0.0.1:${source.port}/feed`);
     await destinations.save("home", feed);
     const answer = await get(destinations, feed)(`http://127.0.0.1:${source.port}/feed`, request);
@@ -290,7 +290,7 @@ test("the deadline covers the body too: one that ignores the abort is cancelled 
 test("an older snapshot's adoption never replaces what a save kept for the config as it is now (GPT re-check 4)", async () => {
   const s = setup({ "a.example.com": ["93.184.215.10"], "b.example.com": ["93.184.215.30"] });
   let current = [house(rss("https://b.example.com/rss", "feed"))];
-  const destinations = new InboxDestinations({ owner: s.owner, kind: coreInboxKind, dialer: s.dialer, current: async (work) => work(current) });
+  const destinations = new InboxDestinations({ owner: s.owner, kind: knownInboxKind, dialer: s.dialer, current: async (work) => work(current) });
   // A reload's snapshot still holds host A; the owner saves host B meanwhile (classified .30).
   const stale = [house(rss("https://a.example.com/rss", "feed"))];
   await destinations.save("home", rss("https://b.example.com/rss", "feed"));

@@ -72,3 +72,22 @@ test("plugins are handed it as lib.xml, frozen", () => {
   expect(plain(child(lib.xml.parse("<a k='1'>t</a>", { maxBytes: 100 }), "a")!)).toEqual({ name: "a", attrs: { k: "1" }, text: "t", children: [] });
   expect(() => lib.xml.parse("<!DOCTYPE a><a/>", { maxBytes: 100 })).toThrow(XML_REFUSED);
 });
+
+test("fast-xml-parser is imported in one place only (Household's reading), and pinned exactly", async () => {
+  const { readdirSync, readFileSync, statSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const importers: string[] = [];
+  const walk = (dir: string) => {
+    for (const name of readdirSync(dir)) {
+      if (name === "node_modules" || name === "dist") continue;
+      const path = join(dir, name);
+      if (statSync(path).isDirectory()) walk(path);
+      else if (/\.(ts|tsx|mjs|js)$/.test(name) && /from\s+["']fast-xml-parser["']|import\(\s*["']fast-xml-parser["']/.test(readFileSync(path, "utf8"))) importers.push(path);
+    }
+  };
+  walk(join(import.meta.dir, "../../src"));
+  walk(join(import.meta.dir, "../../web"));
+  expect(importers.map((path) => path.slice(path.lastIndexOf("/src/") + 1))).toEqual(["src/infra/xml.ts"]);
+  const manifest = JSON.parse(readFileSync(join(import.meta.dir, "../../package.json"), "utf8")) as { dependencies: Record<string, string> };
+  expect(manifest.dependencies["fast-xml-parser"]).toMatch(/^\d+\.\d+\.\d+$/);
+});

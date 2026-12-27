@@ -61,7 +61,7 @@ import type { DescribedHarness, HarnessDriver, InboxCheck, InboxDeliveryOptions,
 import { describedInboxProblem } from "../core/inbox-kinds";
 import type { InboxSecretPaths } from "../core/redact";
 import type { InboxConsumerSide, SourceProvider as InboxSourceProvider } from "./inbox-seam";
-import { ownedFetch, type OwnedTarget } from "./owned-fetch";
+import { ownedFetch, OwnedRefused, OwnedRequestError, type OwnedTarget } from "./owned-fetch";
 import type { InstalledHarness } from "./agents";
 import { NO_PYTHON, type PluginProcesses } from "./plugin-processes";
 import { composeHarness, type DriverBounds } from "./plugin-harnesses";
@@ -542,6 +542,11 @@ export interface LegacyGrant {
    * id's may (p5-design.md §3.1).
    */
   skills?: readonly string[];
+  /**
+   * The inbox source kinds that were core's before it was a plugin (the http family, P5.6): no other id may provide one
+   * (a local plugin added over it with `--override` may).
+   */
+  inboxSources?: readonly string[];
   /**
    * The registry grants of its id (`REGISTRY_GRANTS`: `bot-turns`, `inbox-delivery`, `owner-requests`, p5-design.md
    * D17): the only way a plugin has one, the bundled plugin of the id or a local one added over it with `--override`.
@@ -1706,6 +1711,11 @@ export class PluginHost {
       const keeper = Object.entries(this.deps.legacy ?? {}).find(([, grant]) => grant.skills?.includes(skill))?.[0];
       if (keeper !== undefined && keeper !== manifest.id) return `the skill ${skill} is reserved for plugin ${keeper}`;
     }
+    // Inbox source kinds that were core's (p5-design.md §5.4): their id's alone.
+    for (const kind of own.inboxSources) {
+      const keeper = Object.entries(this.deps.legacy ?? {}).find(([, grant]) => grant.inboxSources?.includes(kind))?.[0];
+      if (keeper !== undefined && keeper !== manifest.id) return `the inbox source kind ${kind} is reserved for plugin ${keeper}`;
+    }
     const harness = this.harnessClash(manifest);
     if (harness) return harness;
     const layout = this.layoutClash(manifest, others);
@@ -2793,7 +2803,7 @@ export class PluginHost {
         poll: (fields, cursor, initial, signal, title, scope) => this.call(entry.id, gen, `its inbox source ${source.kind}'s poll`, () => source.poll(fields, cursor, initial, signalOf(signal), title, scope)),
         // The draft rides in the call's record while the call runs, and goes when its signal aborts too: a test that
         // never settles (its owner's request answered, too long) reaches the draft no more.
-        ...(test ? { test: (fields, signal, _title, _get, draft) => this.call(entry.id, gen, `its inbox source ${source.kind}'s test`, () => test(fields, signalOf(signal)), { record: (record) => {
+        ...(test ? { test: (fields, signal, title, _get, draft) => this.call(entry.id, gen, `its inbox source ${source.kind}'s test`, () => test(fields, signalOf(signal), title), { record: (record) => {
           if (!draft) return;
           record.ownedDraft = draft;
           const drop = () => { delete record.ownedDraft; };
@@ -3065,9 +3075,11 @@ export class PluginHost {
           });
         } catch (error) {
           if (signal.aborted && !(error instanceof HouseholdError)) throw error;
+          // In the owner's words, naming the host (an inbox's page shows them, without the plugin's name: `words`): refused
+          // by Household (`refused: true`), or failed. What a check tells bots of either is core's (`HouseInboxes`).
           let words: string;
-          try { words = this.redact(`plugin ${entry.label} ${error instanceof Error ? error.message : "could not reach an address"}`); } catch { words = `plugin ${entry.label} could not reach an address`; }
-          throw new HouseholdError(words);
+          try { words = this.redact(error instanceof Error ? error.message : "could not reach an address"); } catch { words = "could not reach an address"; }
+          throw new OwnedRequestError(`plugin ${entry.label} ${words}`, error instanceof OwnedRefused, words);
         }
       };
     }

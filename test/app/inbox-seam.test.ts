@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { inboxesFor } from "../plugins/inbox-kit";
+import { countedReal, httpProviders, inboxesFor } from "../plugins/inbox-kit";
 import { z } from "zod";
 import { HouseInboxes } from "../../src/app/house-inboxes";
 import { InboxDestinations } from "../../src/app/inbox-destinations";
@@ -9,7 +9,7 @@ import { householdPorts, OwnerDestinations } from "../../src/app/owner-destinati
 import { PortBook } from "../../src/app/plugin-host";
 import { houseInboxSchema, InboxPollError, type HouseInbox, type InboxItem } from "../../src/core/house-inboxes";
 import type { House } from "../../src/core/household";
-import { coreInboxKind } from "../../src/core/inbox-kinds";
+import { knownInboxKind } from "../../src/core/inbox-kinds";
 import type { Poller } from "../../src/infra/inbox-pollers";
 import type { OutboundDialer } from "../../src/infra/outbound";
 import { SqliteStore } from "../../src/infra/sqlite-store";
@@ -35,13 +35,17 @@ const other: House = { name: "other", network: { kind: "allowlist", allow: [] },
 function seam(options: { poll?: Poller; plugins?: Map<string, SourceProvider>; live?: (id: string) => boolean } = {}) {
   const posted: { inbox: HouseInbox; item: InboxItem }[] = [];
   const delivered: { inbox: HouseInbox; pet: string; item: InboxItem; at?: string }[] = [];
+  const holder: { seam?: InboxSeam } = {};
+  // The http family is plugin Inboxes' (P5.6): its kinds as the host hands them to the seam, read by the test's poller.
+  const http = httpProviders(() => holder.seam!, options.poll ?? (async () => ({ items: [] })));
   const instance = new InboxSeam({
     core: coreProviders(options.poll ?? (async () => ({ items: [] }))),
-    ...(options.plugins ? { plugins: () => options.plugins! } : {}),
+    plugins: () => new Map([...http, ...(options.plugins ?? [])]),
     deliver: { post: async (_h, inbox, item) => { posted.push({ inbox, item }); }, pet: (_h, inbox, pet, item, at) => { delivered.push({ inbox, pet, item, ...(at ? { at } : {}) }); } },
     key: KEY,
     incarnations: { of: (house, pet) => `${house}/${pet}#1`, live: options.live ?? (() => true) },
   });
+  holder.seam = instance;
   instance.setHouses([work([rss, imap, bot, notes]), other]);
   return { seam: instance, posted, delivered };
 }
@@ -150,12 +154,11 @@ test("HouseInboxes reads through the seam: a destination refused stops the poll 
   const owner = new OwnerDestinations({ kv: store, resolve: async () => ["127.0.0.1"], own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(new Set([7080])), () => []), clock: fakeClock() });
   let dials = 0;
   const dialer: OutboundDialer = { fetch: async () => { dials++; throw new Error("never dialed"); }, socket: () => { throw new Error("no"); } };
-  const destinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer });
-  const { pollInbox } = await import("../../src/infra/inbox-pollers");
+  const destinations = new InboxDestinations({ owner, kind: knownInboxKind, dialer });
   let polled = 0;
   const notices: InboxItem[] = [];
   const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], initial: "latest", source: { kind: "rss", url: "https://rebound.example.com/rss" } });
-  const service = inboxesFor(store, { post: async (_h, _i, item) => { notices.push(item); }, pet: () => {} }, Object.assign(async (...args: Parameters<typeof pollInbox>) => { polled++; return pollInbox(...args); }), () => Date.now(), undefined, KEY, undefined, undefined, { destinations });
+  const service = inboxesFor(store, { post: async (_h, _i, item) => { notices.push(item); }, pet: () => {} }, countedReal(() => { polled++; }), () => Date.now(), undefined, KEY, undefined, undefined, { destinations });
   service.setHouses([work([feed])]);
   for (let n = 0; n < 3; n++) {
     const view = await service.run("work", "feed");
@@ -175,7 +178,7 @@ test("a connection that fails is the source's own failure, said without the addr
   const table: Record<string, string[]> = { "feeds.example.com": ["93.184.215.14"] };
   const owner = new OwnerDestinations({ kv: store, resolve: async (host) => table[host]!, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
   const dialer: OutboundDialer = { fetch: async () => { throw Object.assign(new Error("connect ECONNREFUSED feeds.example.com"), { code: "ECONNREFUSED" }); }, socket: () => { throw new Error("no"); } };
-  const destinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer });
+  const destinations = new InboxDestinations({ owner, kind: knownInboxKind, dialer });
   const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], source: { kind: "rss", url: "https://feeds.example.com/rss" } });
   await destinations.save("work", feed);
   const service = inboxesFor(store, { post: async () => {}, pet: () => {} }, pollInbox, () => Date.now(), undefined, KEY, undefined, undefined, { destinations });
@@ -184,7 +187,7 @@ test("a connection that fails is the source's own failure, said without the addr
   expect(failed.status.error).toBe("Poll failed. Check connection, credentials and source format.");
   // The name, saved public, now answers this computer: refused at its request, with the owner's words.
   const rebound = new OwnerDestinations({ kv: store, resolve: async () => ["127.0.0.1"], own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
-  const again = inboxesFor(store, { post: async () => {}, pet: () => {} }, pollInbox, () => Date.now() + 10 ** 9, undefined, KEY, undefined, undefined, { destinations: new InboxDestinations({ owner: rebound, kind: coreInboxKind, dialer }) });
+  const again = inboxesFor(store, { post: async () => {}, pet: () => {} }, pollInbox, () => Date.now() + 10 ** 9, undefined, KEY, undefined, undefined, { destinations: new InboxDestinations({ owner: rebound, kind: knownInboxKind, dialer }) });
   again.setHouses([work([feed])]);
   const view = await again.run("work", "feed");
   expect(view.status.error).toBe("feeds.example.com now resolves to an address outside the internet: save the inbox again to check it");
@@ -230,7 +233,7 @@ test("a name that fails to resolve for one check of a classified health check is
   const owner = new OwnerDestinations({ kv: store, resolve: async () => { lookups++; if (!resolving) throw new Error("queryA ETIMEOUT"); return ["93.184.215.14"]; }, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
   let dials = 0;
   const dialer: OutboundDialer = { fetch: async () => { dials++; return new Response(null, { status: 200 }); }, socket: () => { throw new Error("no"); } };
-  const destinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer });
+  const destinations = new InboxDestinations({ owner, kind: knownInboxKind, dialer });
   const monitor = houseInboxSchema.parse({ name: "site", title: "Site", channel: "1", pets: ["alice"], intervalSeconds: 60, source: { kind: "health", url: "https://status.example.com/health", failures: 1 } });
   await destinations.save("work", monitor);
   const posted: string[] = [];
@@ -257,7 +260,7 @@ test("a name that fails to resolve for one check of a classified health check is
   expect(dials).toBe(2);
   // Its name moved onto this computer: a refusal, not a site down: the owner's words, no event for the bots.
   const moved = new OwnerDestinations({ kv: store, resolve: async () => ["127.0.0.1"], own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
-  const watching = inboxesFor(store, { post: async (_h, _i, item) => { posted.push(item.title); }, pet: () => {} }, pollInbox, () => now + 60_000, undefined, KEY, undefined, undefined, { destinations: new InboxDestinations({ owner: moved, kind: coreInboxKind, dialer }) });
+  const watching = inboxesFor(store, { post: async (_h, _i, item) => { posted.push(item.title); }, pet: () => {} }, pollInbox, () => now + 60_000, undefined, KEY, undefined, undefined, { destinations: new InboxDestinations({ owner: moved, kind: knownInboxKind, dialer }) });
   watching.setHouses([work([monitor])]);
   expect((await watching.run("work", "site")).status.error).toBe("status.example.com now resolves to an address outside the internet: save the inbox again to check it");
   expect(posted).toHaveLength(2);
@@ -281,7 +284,7 @@ test("a health check's budget covers its first classification; a wait on a mailb
   let dials = 0;
   const owner = new OwnerDestinations({ kv: store, resolve: async () => { await Bun.sleep(270); return ["93.184.215.14"]; }, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
   const dialer: OutboundDialer = { fetch: async () => { dials++; return new Response(null, { status: 200 }); }, socket: () => { throw new Error("no"); } };
-  const destinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer });
+  const destinations = new InboxDestinations({ owner, kind: knownInboxKind, dialer });
   const monitor = houseInboxSchema.parse({ name: "site", title: "Site", channel: "1", pets: ["alice"], source: { kind: "health", url: "https://slow.example.com/health", failures: 1, timeoutMs: 100 } });
   const posted: string[] = [];
   const service = inboxesFor(store, { post: async (_h, _i, item) => { posted.push(item.title); }, pet: () => {} }, pollInbox, () => Date.now(), undefined, KEY, undefined, undefined, { destinations });
@@ -295,7 +298,7 @@ test("a health check's budget covers its first classification; a wait on a mailb
   await service.stop();
   // A mailbox's (screened before its helper runs): the poll's abort cuts the wait.
   const hanging = new OwnerDestinations({ kv: new SqliteStore(":memory:"), resolve: () => new Promise(() => {}), own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
-  const seamed = new InboxSeam({ core: coreProviders(async () => ({ items: [] })), destinations: new InboxDestinations({ owner: hanging, kind: coreInboxKind, dialer }), key: KEY, deliver: { post: async () => {}, pet: () => {} } });
+  const seamed = new InboxSeam({ core: coreProviders(async () => ({ items: [] })), destinations: new InboxDestinations({ owner: hanging, kind: knownInboxKind, dialer }), key: KEY, deliver: { post: async () => {}, pet: () => {} } });
   seamed.setHouses([work([imap])]);
   const abort = new AbortController();
   setTimeout(() => abort.abort(), 50);
@@ -338,7 +341,7 @@ test("a mailbox's server is screened before its helper runs: a rebinding onto th
   const store = new SqliteStore(":memory:");
   let answer: string[] | undefined = ["93.184.215.24"];
   const owner = new OwnerDestinations({ kv: store, resolve: async () => { if (!answer) throw new Error("queryA ETIMEOUT"); return answer; }, own: () => ["127.0.0.1", "192.168.1.5"], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
-  const destinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
+  const destinations = new InboxDestinations({ owner, kind: knownInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
   await destinations.save("work", imap);
   let helper = 0;
   let now = 1_000_000;
@@ -384,7 +387,7 @@ test("with pending events, a source change is refused while its kind's provider 
 test("a draft's test: a mailbox at one of Household's ports refused before its helper runs; a plugin's draft cut at the abort, its hook never run (re-check 2)", async () => {
   let helper = 0;
   const owner = new OwnerDestinations({ kv: new SqliteStore(":memory:"), resolve: async () => { await Bun.sleep(200); return ["93.184.215.24"]; }, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(new Set([7080])), () => []), clock: fakeClock() });
-  const destinations = new InboxDestinations({ owner, kind: (kind) => coreInboxKind(kind) ?? (kind === "notes" ? hosted.described : undefined), dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
+  const destinations = new InboxDestinations({ owner, kind: (kind) => knownInboxKind(kind) ?? (kind === "notes" ? hosted.described : undefined), dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
   let hooks = 0;
   const hosted: SourceProvider = {
     owner: "fixture",
@@ -476,7 +479,7 @@ test("the first reload after a restart retires what the config no longer has, fr
   const failing = async () => { throw new InboxPollError("Source returned HTTP 503"); };
   const first = new SqliteStore(path);
   const owner = new OwnerDestinations({ kv: first, resolve: async () => ["93.184.215.14"], own: () => [], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
-  const destinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: {} as OutboundDialer });
+  const destinations = new InboxDestinations({ owner, kind: knownInboxKind, dialer: {} as OutboundDialer });
   const before = inboxesFor(first, { post: async () => {}, pet: () => {} }, failing, () => 1_000_000, undefined, KEY, undefined, undefined, { destinations });
   reloaded(before, [feed, other]);
   await before.run("work", "feed");
@@ -490,7 +493,7 @@ test("the first reload after a restart retires what the config no longer has, fr
   first.close();
   const second = new SqliteStore(path);
   const ownerAgain = new OwnerDestinations({ kv: second, resolve: async () => ["93.184.215.14"], own: () => [], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
-  const after = inboxesFor(second, { post: async () => {}, pet: () => {} }, failing, () => 1_000_000, undefined, KEY, undefined, undefined, { destinations: new InboxDestinations({ owner: ownerAgain, kind: coreInboxKind, dialer: {} as OutboundDialer }) });
+  const after = inboxesFor(second, { post: async () => {}, pet: () => {} }, failing, () => 1_000_000, undefined, KEY, undefined, undefined, { destinations: new InboxDestinations({ owner: ownerAgain, kind: knownInboxKind, dialer: {} as OutboundDialer }) });
   // Its first reload marks, reads the config without it; "other" is made again through Household before it applies.
   const read = after.readPoint();
   const mark = read.mark;
@@ -569,7 +572,7 @@ test("the old running inbox, bound to the generation its read could see, checks 
 test("a cleanup keeps what the config as written now has, read under its lock: a record with no incarnation for an inbox put back by hand (GPT round 8)", async () => {
   const store = new SqliteStore(":memory:");
   const owner = new OwnerDestinations({ kv: store, resolve: async () => ["93.184.215.14"], own: () => [], ports: householdPorts(new PortBook(), () => []), clock: fakeClock() });
-  const destinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: {} as OutboundDialer });
+  const destinations = new InboxDestinations({ owner, kind: knownInboxKind, dialer: {} as OutboundDialer });
   const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], source: { kind: "rss", url: "https://feeds.example.com/rss" } });
   let written: House[] = [work([feed])];
   const service = inboxesFor(store, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), () => 1_000_000, undefined, KEY, undefined, undefined, { destinations, current: async (work) => work(written) });
@@ -592,7 +595,7 @@ test("an inbox that goes on through the upgrade keeps the event ids it had, so a
   const { coreMigrations } = await import("../../src/infra/sqlite-schema");
   const path = `${tempDir()}/household.sqlite`;
   const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["alice"], initial: "latest", source: { kind: "rss", url: "https://feeds.example.com/rss" } });
-  const fingerprint = inboxFingerprint(coreInboxKind("rss")!, feed.source);
+  const fingerprint = inboxFingerprint(knownInboxKind("rss")!, feed.source);
   const legacy = (id: string) => createHash("sha256").update(JSON.stringify([fingerprint, id])).digest("hex");
   // Its state as an older Household kept it (its ids the fingerprint and the source's id), before the inbox owner's steps.
   const older = new SqliteStore(path, new MigrationRegistry([coreMigrations()]));
