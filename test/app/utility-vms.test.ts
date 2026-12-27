@@ -44,17 +44,20 @@ interface Rig {
   /** The network job, replaceable. */
   network: () => Promise<void>;
   images: string[];
+  /** How many boots were asked for (an image fetched, a VM started). */
+  boots: number;
 }
 
 function rig(overrides: Partial<UtilityVmsDeps> = {}): Rig {
   const timers = manualTimers();
-  const r: Rig = { vms: undefined!, jobs: new QueueJobs(), subjects: new Map(), booted: [], removed: [], networks: 0, timers, network: async () => {}, images: [] };
+  const r: Rig = { vms: undefined!, jobs: new QueueJobs(), subjects: new Map(), booted: [], removed: [], networks: 0, timers, network: async () => {}, images: [], boots: 0 };
   r.vms = new UtilityVms({
     jobs: r.jobs,
     image: (utility) => { r.images.push(utility.image); return { name: utility.image, home: utility.home }; },
     subjects: r.subjects,
     network: () => { r.networks++; return r.network(); },
     boot: async (image, identity, env, options) => {
+      r.boots++;
       if (r.gate) await r.gate;
       if (options.still && !options.still()) throw new Error("no longer wanted");
       const entry = { pet: identity.pet, env, options, image, closed: false };
@@ -200,6 +203,9 @@ test("whoever asked is asked again after each await: gone during the network, du
     r.network = async () => { alive = false; };
     await expect(r.vms.open(ask({ alive: () => alive, gone }))).rejects.toThrow(gone);
     expect(r.booted.length).toBe(0);
+    // Not even its image is fetched: no boot is asked for, so no VM name to clean up.
+    expect(r.boots).toBe(0);
+    expect(r.removed).toEqual([]);
     expect([r.subjects.size, r.vms.load("fixture-signin").held]).toEqual([0, 0]);
   }
   // During the image: nothing boots (runUtility's `still`), the name it would have had is cleaned up.
