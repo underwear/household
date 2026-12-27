@@ -43,7 +43,8 @@ test("the gateway's decisions for a bot, a sideworker, a scout and a sign-in VM,
     "work/sibling": ["allow intercept any", "allow any", "deny: host omega.naturgy.es:443 is not allowed by Household for workspace 'work'", "deny: host deb.debian.org:443 is not allowed by Household for workspace 'work'", "deny: host platform.claude.com:443 is not allowed by Household for workspace 'work'"],
     "work/helper": ["allow intercept any", "allow any", "deny: host omega.naturgy.es:443 is not allowed by Household for workspace 'work'", "deny: host deb.debian.org:443 is not allowed by Household for workspace 'work'", "deny: host platform.claude.com:443 is not allowed by Household for workspace 'work'"],
     "work/sc-1": ["allow intercept any", "deny: host github.com:443 is not allowed by Household for scout 'work'", "allow any", "allow public", "deny: host platform.claude.com:443 is not allowed by Household for scout 'work'"],
-    "household-auth/u-1": ["allow any", "deny: host github.com:443 is not allowed by Household for household 'household-auth'", "deny: host omega.naturgy.es:443 is not allowed by Household for household 'household-auth'", "deny: host deb.debian.org:443 is not allowed by Household for household 'household-auth'", "allow any"],
+    // A sign-in VM's declared hosts reach public addresses only (never the local network, whatever DNS answers).
+    "household-auth/u-1": ["allow public", "deny: host github.com:443 is not allowed by Household for household 'household-auth'", "deny: host omega.naturgy.es:443 is not allowed by Household for household 'household-auth'", "deny: host deb.debian.org:443 is not allowed by Household for household 'household-auth'", "allow public"],
     "household-auth/u-2": targets.map(() => "deny: the caller's workspace has no network policy"),
   });
 });
