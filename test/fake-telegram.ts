@@ -13,6 +13,7 @@ export interface BotCall {
  * under way short with a 409, recorded in `conflicts`), answers createForumTopic with fresh thread ids (editForumTopic renames them, as Telegram does:
  * TOPIC_NOT_MODIFIED for the same name; deleteForumTopic deletes them) and sendMessage with fresh message ids (kept in `messages`). `fail` makes the next calls of a method fail.
  * Files added with `file` are given by getFile and downloaded from `/file/bot<token>/<path>` (method `file` for `fail`).
+ * An inbox's reads (GETs, their parameters in the query) are taken as a channel's are; getWebhookInfo says no webhook.
  */
 export function fakeTelegram(token: string, ...others: string[]) {
   const calls: BotCall[] = [];
@@ -54,6 +55,8 @@ export function fakeTelegram(token: string, ...others: string[]) {
       const params = (request.headers.get("content-type")?.startsWith("multipart/form-data")
         ? Object.fromEntries(await request.formData())
         : await request.json().catch(() => ({}))) as Record<string, any>;
+      // A GET's parameters in its query (an inbox's reads), each as JSON when it is (`allowed_updates=[]`, numbers).
+      for (const [key, value] of url.searchParams) { try { params[key] = JSON.parse(value); } catch { params[key] = value; } }
       calls.push({ method, params, bot: bot.slice(3).split(":")[0]! });
       const delay = slow.get(`${method} ${bot.slice(3).split(":")[0]}`) ?? slow.get(method);
       if (delay) await Bun.sleep(delay);
@@ -89,6 +92,8 @@ export function fakeTelegram(token: string, ...others: string[]) {
         if (!file) return Response.json({ ok: false, error_code: 400, description: "Bad Request: invalid file_id" }, { status: 400 });
         return Response.json({ ok: true, result: { file_id: params.file_id, file_path: file.path, file_size: file.bytes.byteLength } });
       }
+      // No webhook: a bot polled (an inbox's reads look first), with what is waiting for it.
+      if (method === "getWebhookInfo") return Response.json({ ok: true, result: { url: "", pending_update_count: updates.length } });
       if (method === "getMe") return Response.json({ ok: true, result: { id: Number(bot.slice(3).split(":")[0]), is_bot: true, username: "fake_bot", ...botInfo } });
       if (method === "getChat") return Response.json({ ok: true, result: chatInfo });
       if (method === "getChatMember") return Response.json({ ok: true, result: botMember });

@@ -41,15 +41,18 @@ test("the start builds the folder before placing the bot: Household's skills and
     expect(core).not.toContain("household-memory"); // it moved into the memory plugin
     expect(core).not.toContain("household-preview"); // it moved into the HTTP previews plugin (P5.10)
     expect(core).not.toContain("household-schedule"); // and this one into the scheduled tasks plugin (P5.4, its legacy name)
-    expect(readdirSync(root).sort()).toEqual([...core, "household-memory", "household-preview", "household-schedule"].sort());
+    expect(core).not.toContain("household-telegram-widgets"); // and this one into the Telegram plugin (P5.7), with its assets
+    expect(readdirSync(root).sort()).toEqual([...core, "household-memory", "household-preview", "household-schedule", "household-telegram-widgets"].sort());
+    expect(readdirSync(join(root, "household-telegram-widgets", "assets"))).toEqual(["selector.html"]);
+    expect((await listed(f)).find((skill) => skill.name === "household-telegram-widgets")?.plugin).toEqual({ id: "telegram", label: "Telegram" });
     expect((await listed(f)).find((skill) => skill.name === "household-memory")?.plugin).toEqual({ id: "memory", label: "Memory" });
     expect((await listed(f)).find((skill) => skill.name === "household-preview")?.plugin).toEqual({ id: "preview", label: "HTTP previews" });
     expect((await listed(f)).find((skill) => skill.name === "household-schedule")?.plugin).toEqual({ id: "cron", label: "Scheduled tasks" });
-    expect((await listed(f)).filter((skill) => skill.plugin).map((skill) => skill.name).sort()).toEqual(["household-memory", "household-preview", "household-schedule"]);
+    expect((await listed(f)).filter((skill) => skill.plugin).map((skill) => skill.name).sort()).toEqual(["household-memory", "household-preview", "household-schedule", "household-telegram-widgets"]);
     expect((await callControl<StatusReport>(f.paths.socket, "/status"))!.degraded).toBeUndefined();
     // Memory turned off: its skill leaves the folder (a VM sees that at its next start); Household's own stay.
     expect((await f.api("POST", "/api/plugins/memory/disable", {}))!.status).toBe(200);
-    expect(readdirSync(root).filter((name) => !name.startsWith(".")).sort()).toEqual([...core, "household-preview", "household-schedule"].sort()); // its copy aside until the next build
+    expect(readdirSync(root).filter((name) => !name.startsWith(".")).sort()).toEqual([...core, "household-preview", "household-schedule", "household-telegram-widgets"].sort()); // its copy aside until the next build
     expect((await listed(f)).map((skill) => skill.name)).not.toContain("household-memory");
     expect((await f.api("POST", "/api/plugins/memory/enable", {}))!.status).toBe(200);
     await waitFor(() => readdirSync(root).includes("household-memory"), 5000);
@@ -57,6 +60,12 @@ test("the start builds the folder before placing the bot: Household's skills and
     expect((await f.api("POST", "/api/plugins/cron/disable", {}))!.status).toBe(200);
     expect(readdirSync(root).filter((name) => !name.startsWith("."))).not.toContain("household-schedule");
     expect((await listed(f)).map((skill) => skill.name)).not.toContain("household-schedule");
+    // Telegram turned off: its widgets' skill leaves with it (P5.7); turned on, it is back, its assets with it.
+    expect((await f.api("POST", "/api/plugins/telegram/disable", {}))!.status).toBe(200);
+    expect(readdirSync(root).filter((name) => !name.startsWith("."))).not.toContain("household-telegram-widgets");
+    expect((await f.api("POST", "/api/plugins/telegram/enable", {}))!.status).toBe(200);
+    await waitFor(() => readdirSync(root).includes("household-telegram-widgets"), 5000);
+    expect(readdirSync(join(root, "household-telegram-widgets", "assets"))).toEqual(["selector.html"]);
   } finally {
     await daemon.stop();
   }

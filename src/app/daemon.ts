@@ -136,7 +136,7 @@ import { KeyDeletions } from "./key-deletions";
 import { SourceSignins } from "./source-signins";
 import { namesSource, type CredentialSource, type Keeper, type SigninPhase, type SigninVm, type SigninVmMode, type SourceUtility } from "../core/credential-source";
 import { workspaceProblems } from "../core/workspace-problems";
-import { ChannelRegistry, channelBotKey, configCheck, configWarnings, inboxBotKey, knownChannelKinds, knownPlatforms, liveMap, workspaceOwnerProblems } from "./kinds";
+import { ChannelRegistry, channelBotKey, configCheck, configWarnings, knownChannelKinds, knownPlatforms, liveMap, messengerBots, workspaceOwnerProblems } from "./kinds";
 import { Chat, type OpenChannels } from "./chat";
 import { Delivery, PAUSED_FENCE } from "./delivery";
 import { Dialogs } from "./dialogs";
@@ -670,7 +670,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
    * channels give pauses the one that is not running it now (as last applied, not paused), the later one in the file
    * when neither or both are, so a hand edit that gives a running bot to another workspace never stops it.
    */
-  const pausedBy = (household: Pick<Household, "houses">) => workspaceProblems(household.houses, channelRegistry.kinds()).map((problem) => {
+  const pausedBy = (household: Pick<Household, "houses">) => workspaceProblems(household.houses, channelRegistry.kinds(), messengerBots(channelRegistry)).map((problem) => {
     if (!problem.shared || problem.channel === undefined) return problem;
     const token = household.houses.find(({ name }) => name === problem.house)?.channels[problem.channel]?.token;
     const runs = (house: string) => !heldHouses.has(house) && !!appliedHousehold?.houses.find(({ name }) => name === house)?.channels.some((channel) => !channel.unavailable && channel.token === token);
@@ -983,7 +983,23 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
    * (`HouseInboxes.gateChecks`) until that same early pass, so nothing is posted to a channel, delivered or advanced by the
    * config before; a reload that fails before it keeps them refused.
    */
-  const inboxRelease = { inReload: false, deferred: false };
+  const inboxRelease = { inReload: false, deferred: false, kindsGated: false };
+  /**
+   * A provider of inbox source kinds came or went in a reload (P5.7 review H1, the same gate on the provider's side): the
+   * checks of inboxes of its kinds are refused until that reload's early pass has given core the new inboxes (`openKinds`
+   * there), so a provider that came on in the edit that pauses, unsubscribes or quiets one of its inboxes reads nothing by
+   * the settings before; a reload that fails first keeps them refused, until one applies. Outside a reload (the start,
+   * before any inbox is set) nothing waits.
+   */
+  const providersChanged = (kinds: readonly string[]) => {
+    if (inboxRelease.inReload) {
+      inboxRelease.kindsGated = true;
+      houseInboxes.gateKinds(kinds, "The plugin that reads this inbox's source just came on or went: this inbox is checked once the settings being applied are in force; try again shortly");
+    }
+    // At once (the plugin's state is set, nothing awaited since its kinds went): a check reading through a provider that
+    // went stops as an administrative stop, never counted as the source's failure (M2); the locks follow.
+    houseInboxes.providersChanged();
+  };
   /** A release a reload deferred: let go now, if the plugin that owns the origin still runs; its checks admitted again. */
   const releaseDeferredInbox = () => {
     if (!inboxRelease.deferred) return;
@@ -1330,17 +1346,16 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     of: (house, pet) => records.incarnations.current(house, pet)?.id,
     // Live, and no deletion of it in force: a bot being deleted takes nothing more in (its retirement waits for its VM).
     live: active.incarnation,
-  }, (source, inbox, signal, waiting) => {
-    // A source that reads a messenger's bot holds the bot's one lock for the inbox's whole run (`BotReservations`).
-    const bot = inboxBotKey(source);
-    // plugin-ids: a kind of reader of a messenger bot (core's inbox checks), not the plugin `inbox`
-    return bot === undefined ? null : reservations.hold(bot, { kind: "inbox", words: () => `workspace ${inbox.house}'s inbox ${inbox.name}` }, signal, waiting);
-  }, {
+  }, undefined, {
     // Core's own kinds reach their owner destinations screened and pinned (p5-design.md §3.6, PB2).
     destinations: inboxDestinations,
     // The kinds the plugins on provide (p5-design.md §3.7 b): their sources read through the same seam (a test's
     // stand-in reading them instead, when it gives one).
     plugins: () => (deps.inboxPoller ? standInProviders(plugins.inboxProviders(), deps.inboxPoller, standIns) : plugins.inboxProviders()),
+    // A kind whose plugin is installed but not on: its inboxes say so, and what brings it back (Telegram's, off).
+    needs: (kind) => plugins.offOwner("inbox", kind),
+    // An inbox's bot as the registry tells it: one of a kind that names a bot it can't tell is not read (no lock for it).
+    inboxBot: (source) => channelRegistry.inboxBot(source),
     // A cleanup re-reads the config as written now, under its lock, before it deletes anything of an inbox.
     current: (work) => config.withCurrent((household) => work(household.houses)),
     // The inboxes' consumer (plugin Inboxes): whether anything is checked, and what the owner's "Check now" runs.
@@ -1543,6 +1558,9 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     }),
     // A plugin turned off or failed: its skills leave the folder VMs mount (disable step 5).
     skillsGone: (plugin) => guestSkills.removeOf(plugin),
+    // A plugin providing inbox source kinds on, off or failed: the inboxes of those kinds take or let go of their bots'
+    // locks at once (Telegram's inboxes), once its state is set.
+    inboxSourcesChanged: (kinds) => providersChanged(kinds),
     // A plugin that owns a message origin turned off or failed: its messages are held in the mailboxes, kept (p5-design.md §3.4).
     holds: {
       hold: (origin) => {
@@ -3056,9 +3074,11 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
           return { ...house, inboxes: (house.inboxes ?? []).filter((inbox) => before.some((old) => old.name === inbox.name && old.channel === inbox.channel)) };
         }), inboxGenerationsRead);
         withdrawInboxEvents(settled(running(houses)));
-        // Judged by this config now: a release its plugin's coming on deferred goes (H1).
+        // Judged by this config now: a release its plugin's coming on deferred goes (H1), and the inboxes of kinds whose
+        // provider came or went are checked again (P5.7 H1).
         inboxRelease.inReload = false;
         releaseDeferredInbox();
+        if (inboxRelease.kindsGated) { inboxRelease.kindsGated = false; houseInboxes.openKinds(); }
         // A paused workspace's inboxes, as written, for its owner to see and edit: none of them is checked meanwhile.
         houseInboxes.setPaused(pausedInboxes(recovering));
         for (const pet of configuredWanted) if (pet.enabled === false) await delivery.suspend(pet.house, pet.pet);
@@ -3381,6 +3401,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         platformPlugin: (platform) => plugins.offOwner("platform", platform),
         resolveChat: memberChats({ setupFor: (kind) => plugins.setupFor(kind), offOwner: (kind) => plugins.offOwner("kind", kind) }),
         platforms: channelRegistry.livePlatforms,
+        inboxBot: channelRegistry.inboxBot,
         apply: applyReporting,
         removal,
         laterKeepers: () => plugins.laterKeepers(),
@@ -4020,7 +4041,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   const channelRegistry = new ChannelRegistry(checks);
   // The harnesses the config is checked with and bots are placed on: core's and the plugins' on.
   const harnessRegistry = new HarnessRegistry(knownAgents(), bundled);
-  const config = daemonConfig(paths.configFile, () => store.agentRecords, (house) => pets.resourceAllocations(house), (household) => [...configCheck(harnessRegistry.agents, undefined, channelRegistry.platforms, channelRegistry.kinds)(household), ...ports.problems(household.daemon, (id) => id)], channelRegistry.kinds);
+  const config = daemonConfig(paths.configFile, () => store.agentRecords, (house) => pets.resourceAllocations(house), (household) => [...configCheck(harnessRegistry.agents, undefined, channelRegistry.platforms, channelRegistry.kinds)(household), ...ports.problems(household.daemon, (id) => id)], channelRegistry.kinds, channelRegistry);
   const signalled = Promise.withResolvers<void>();
   let stopping = false;
   /** When the stop's signal came: every deadline of the stop counts from it (core/stop-bounds.ts). */

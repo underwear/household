@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { countedReal, httpProviders, inboxesFor } from "../plugins/inbox-kit";
+import { countedReal, httpProviders, inboxesFor, telegramProvider } from "../plugins/inbox-kit";
 import { z } from "zod";
 import { HouseInboxes } from "../../src/app/house-inboxes";
 import { InboxDestinations } from "../../src/app/inbox-destinations";
@@ -32,15 +32,17 @@ const notes = { ...houseInboxSchema.parse({ name: "notes", title: "Notes", chann
 const work = (inboxes: HouseInbox[], features = { inboxes: true }): House => ({ name: "work", network: { kind: "allowlist", allow: [] }, pets: [{ name: "alice" }, { name: "bob" }, { name: "carol" }], channels: [], people: { owners: [] }, features, inboxes });
 const other: House = { name: "other", network: { kind: "allowlist", allow: [] }, pets: [{ name: "cyd" }], channels: [], people: { owners: [] }, features: { inboxes: true }, inboxes: [{ ...rss, pets: ["cyd"], quiet: [] }] };
 
-function seam(options: { poll?: Poller; plugins?: Map<string, SourceProvider>; live?: (id: string) => boolean } = {}) {
+function seam(options: { poll?: Poller; plugins?: Map<string, SourceProvider>; live?: (id: string) => boolean; telegram?: boolean } = {}) {
   const posted: { inbox: HouseInbox; item: InboxItem }[] = [];
   const delivered: { inbox: HouseInbox; pet: string; item: InboxItem; at?: string }[] = [];
   const holder: { seam?: InboxSeam } = {};
   // The http family is plugin Inboxes' (P5.6): its kinds as the host hands them to the seam, read by the test's poller.
   const http = httpProviders(options.poll ?? (async () => ({ items: [] })));
+  // Telegram's kind is the Telegram plugin's (P5.7): on unless the test turns it off.
+  const telegram = options.telegram === false ? [] : [["telegram-bot", telegramProvider(options.poll)] as const];
   const instance = new InboxSeam({
     core: coreProviders(options.poll ?? (async () => ({ items: [] }))),
-    plugins: () => new Map([...http, ...(options.plugins ?? [])]),
+    plugins: () => new Map([...http, ...telegram, ...(options.plugins ?? [])]),
     deliver: { post: async (_h, inbox, item) => { posted.push({ inbox, item }); }, pet: (_h, inbox, pet, item, at) => { delivered.push({ inbox, pet, item, ...(at ? { at } : {}) }); } },
     key: KEY,
     incarnations: { of: (house, pet) => `${house}/${pet}#1`, live: options.live ?? (() => true) },
@@ -63,6 +65,16 @@ test("the consumer's view: envelopes only, no URL, host, user, header, password 
   // Another workspace's inboxes: its own list only.
   expect(s.list("other").map((each) => each.name)).toEqual(["feed"]);
   expect(s.list("nowhere")).toEqual([]);
+  // Telegram's plugin off: its inbox unavailable, its fingerprint core's all the same (what is kept of it never resets).
+  const off = seam({ telegram: false }).seam;
+  expect(off.list("work").map((each) => [each.name, each.available])).toEqual([["feed", true], ["mail", true], ["bot", false], ["notes", false]]);
+  expect(off.list("work")[2]!.fingerprint).toBe(listed[2]!.fingerprint);
+  expect(off.unavailableWords(bot)).toBe("not checked: no plugin on now reads telegram-bot sources; its settings and events are kept");
+  // Its plugin installed, off or not working: named, with what brings it back (Opus m3).
+  for (const [failed, words] of [[false, "off (Settings → Plugins, or `house plugin enable telegram`)"], [true, "not working"]] as const) {
+    const named = new InboxSeam({ core: coreProviders(async () => ({ items: [] })), deliver: { post: async () => {}, pet: () => {} }, key: KEY, needs: (kind) => (kind === "telegram-bot" ? { id: "telegram", label: "Telegram", ...(failed ? { failed: true } : {}) } : undefined) });
+    expect(named.unavailableWords(bot)).toBe(`not checked: it needs plugin Telegram, which is ${words}; its settings and events are kept`);
+  }
 });
 
 test("a provider is called with its own kind's source alone, parsed by its schema, and the inbox's scope, never the install key", async () => {

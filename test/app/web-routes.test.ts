@@ -2099,6 +2099,18 @@ test("a channel the config has but Household does not run yet is listed only onc
   expect(telegram.sent("getUpdates")).toHaveLength(0);
 });
 
+test("a channel's bot an inbox reads too (typed in by hand): its groups are not listed, whatever the inbox's token of it", async () => {
+  // The inbox on another token of the channel's own bot (the config check pauses the workspace; the file still holds it).
+  const inbox = `    inboxes:\n      - {name: updates, title: Updates, enabled: true, intervalSeconds: 60, channel: "100200300", pets: [sibling], source: {kind: telegram-bot, token: "4242:${"Z".repeat(35)}"}}\n`;
+  const { more, applied } = chatWatchesOf("telegram:4242");
+  const { call, signIn, telegram } = setup(CONFIG + inbox, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, more);
+  await signIn();
+  applied.add("telegram:4242");
+  const answer = await call("POST", "/api/houses/work/chat-watches", { channel: "100200300" });
+  expect({ status: answer.status, error: (await answer.json() as { error: string }).error }).toEqual({ status: 400, error: "workspace work's inbox updates reads this bot, and a bot has one reader: its groups are not listed here" });
+  expect(telegram.sent("getUpdates")).toHaveLength(0);
+});
+
 test("one bot, one token: a new channel on another token of a bot the workspace runs, of any kind, gives its other channels that token too", async () => {
   const { call, signIn, store } = setup();
   await signIn();

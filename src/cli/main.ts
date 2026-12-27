@@ -482,7 +482,7 @@ async function main(argv: string[]): Promise<void> {
   // This process's own reads of household.yaml: a store that writes nothing. Every change goes through `edit` (the
   // daemon's lock first: through the running Household, or here with a store bound to that lock; app/config-writes.ts).
   const checkConfig = configCheck(harnesses.agents, undefined, registry.platforms, registry.kinds);
-  const config = readingStore(paths.configFile, checkConfig, registry.kinds, withPlugins);
+  const config = readingStore(paths.configFile, checkConfig, registry.kinds, withPlugins, registry);
   /**
    * The bundled plugins' facts as household.yaml asks for them now (kinds, platforms, harnesses), read afresh: with
    * `withDatabase`, also whether an older Household's local copy of a plugin's id keeps it from starting, read from the

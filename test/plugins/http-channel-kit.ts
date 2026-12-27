@@ -3,7 +3,8 @@ import type { ChannelKinds, ChannelKindSpec, FieldCheck, PlatformSpec } from "..
 import { HouseholdError } from "../../src/core/errors";
 import { describedKinds, type MessengerDescription } from "../../src/core/messenger";
 import { FeatureRegistry } from "../../src/core/house-features";
-import { ChannelRegistry, knownChannelKinds, knownPlatforms } from "../../src/app/kinds";
+import { ChannelRegistry, knownChannelKinds, knownPlatforms, messengerBots } from "../../src/app/kinds";
+import type { MessengerBots } from "../../src/core/workspace-problems";
 import { markerPath, StartMarker } from "../../src/app/plugin-breaker";
 import { pluginLib, PluginHost, PortBook } from "../../src/app/plugin-host";
 import { loadLocalPlugin } from "../../src/app/plugin-loader";
@@ -51,6 +52,8 @@ const REGISTRY = bundledRegistry();
 export const withHttpKinds = (): ChannelKinds => REGISTRY.kinds();
 /** Core's platforms, `telegram` and `http`. */
 export const withHttpPlatforms = () => REGISTRY.platforms();
+/** How those bundled messengers tell bots apart (an inbox's on Telegram's too), as the config check weighs them. */
+export const withBundledBots = (): MessengerBots => messengerBots(REGISTRY);
 /** The same, named for what they hold. */
 export const withBundledKinds = withHttpKinds;
 export const withBundledPlatforms = withHttpPlatforms;

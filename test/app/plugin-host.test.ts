@@ -346,6 +346,33 @@ describe("activate, ctx and generations (M7)", () => {
     expect(ticks).toBe(after);
   });
 
+  test("an async timer's failure counts as a synchronous one's: three in ten minutes make it degraded (P5.7 re-check M3)", async () => {
+    let ctx!: PluginContext;
+    const { host } = setup({ bundled: [bundled("ticker", { activate: (given: PluginContext) => { ctx = given; } })] });
+    await start(host, on("ticker"));
+    for (let i = 0; i < 3; i++) ctx.timers.timeout(async () => { await ctx.timers.sleep(5); throw new Error("tick failed later"); }, 1);
+    await waitFor(() => view(host, "ticker").state === "degraded");
+    expect(view(host, "ticker").reason).toContain("its timers failed 3 times");
+  });
+
+  test("an async timer of a run turned off since fails untouchable: the next run is not degraded by it (p6-design.md §4.7, after P5.7 re-check M3)", async () => {
+    let ctx!: PluginContext;
+    const { host } = setup({ bundled: [bundled("ticker", { activate: (given: PluginContext) => { ctx = given; } })] });
+    await start(host, on("ticker"));
+    const first = ctx;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    for (let i = 0; i < 3; i++) first.timers.timeout(async () => { await gate; throw new Error("tick failed after its run"); }, 1);
+    await Bun.sleep(20);
+    await host.reconcile({});
+    await host.finishing("ticker");
+    await host.reconcile(on("ticker"));
+    expect(view(host, "ticker").state).toBe("active");
+    release();
+    await Bun.sleep(50);
+    expect(view(host, "ticker").state).toBe("active");
+  });
+
   test("a settings listener is told of a change; an old one never is", async () => {
     const heard: unknown[] = [];
     const { host } = setup({ bundled: [bundled("tuned", { activate: (ctx: PluginContext) => { ctx.settings.onChange((settings) => heard.push(settings)); } }, { settings: { type: "object", properties: { level: { type: "integer", default: 1 } } } })] });

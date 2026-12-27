@@ -182,7 +182,8 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
     inboxSources: ["rss", "health", "json-watch", "http", "grafana", "datadog"],
   },
   // Telegram, as Household kept it before it was a plugin (p4-design.md §4.10, §7.1): its records of each bot's offset
-  // and each chat's threads, topics and widgets (`telegram.<bot>.…`), adopted in place.
+  // and each chat's threads, topics and widgets (`telegram.<bot>.…`), adopted in place; and the inbox source kind core
+  // read until P5.7 (a bot's updates, `telegram-bot`), reserved for it (p5-design.md §5.4).
   // TODO(v0.23.0): drop HOUSEHOLD_TELEGRAM_API (a test server for the Bot API) and the old setup paths: the variable stands
   // for its outbound override, and /api/onboarding/telegram… for its setup's wait, for the one release Telegram became a
   // plugin in (v0.22.0, p4-design.md §2.2, §4.1), the web and the CLI using the plugin's paths already.
@@ -190,6 +191,7 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
     kv: { prefixes: ["telegram."] },
     originEnv: [{ name: "HOUSEHOLD_TELEGRAM_API", host: "api.telegram.org" }],
     ownRoutes: [{ from: "onboarding/telegram", to: "plugins/telegram/setup/watch" }],
+    inboxSources: ["telegram-bot"],
   },
   // Slack's messenger, as Household kept it before it was a plugin (p4-design.md §4.11, §7.1): its records of each chat's
   // threads, cards and reactions (`slack.<team>.<chat>.…`) and of each bot's events seen (`slack.<team>.<bot>.seen`),

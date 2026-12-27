@@ -10,8 +10,9 @@
     "description": "Talk to your bots in Telegram: a private chat with a bot of yours (plain, or a thread per bot), or a group (with a topic per bot, or one shared conversation).",
     "defaultEnabled": true,
     "entry": { "daemon": "./daemon.ts" },
-    "grants": ["messenger", "outbound", "storage"],
+    "grants": ["messenger", "outbound", "storage", "inbox-source", "guest-skills"],
     "outbound": { "hosts": ["api.telegram.org"] },
-    "provides": { "platforms": ["telegram"], "channelKinds": ["telegram-dm", "telegram-group", "telegram-plain-group", "telegram-private"] }
+    "provides": { "platforms": ["telegram"], "channelKinds": ["telegram-dm", "telegram-group", "telegram-plain-group", "telegram-private"], "inboxSources": ["telegram-bot"] },
+    "guest": { "skills": ["./skills/household-telegram-widgets"] }
   }
 }
