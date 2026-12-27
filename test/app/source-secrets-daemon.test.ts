@@ -110,7 +110,9 @@ test("the daemon: a source's secret filled from its plugin, withdrawn when it is
     expect(file(GH)).not.toBe(first);
     // Failed (an error nothing handled from its code): withdrawn at once; the literal secret as it was.
     await daemon.strayError("vault", "abcd1234");
-    expect(file(GH)).toBeUndefined();
+    // Its failure is handled on the reload queue, behind a reload a turn-off's finish may have asked for (p6-design.md
+    // §4.7): withdrawn as it is handled.
+    await waitFor(() => file(GH) === undefined, 5000);
     expect(file("secret.work.github")).toBe(LITERAL);
     await f.reload();
     expect(file("secret.work.github")).toBe(LITERAL);
