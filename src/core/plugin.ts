@@ -671,8 +671,12 @@ export interface DescribedCredentialSource {
   id: string;
   /** Its name for the owner ("GitHub App"). */
   label: string;
-  /** What its values fill: a workspace's secrets (step 6 adds agents' keys). */
-  target: "secret";
+  /**
+   * What its values fill: a workspace's secrets (`"secret"`), or the keys bots run on (`"key"`: a sign-in's tokens).
+   * Only Household's own sources fill keys so far (p6-design.md §4.2): a plugin's that says `"key"` is refused until the
+   * sign-ins become plugins.
+   */
+  target: "secret" | "key";
   /** How an account of it is connected in a workspace (§3.3): at most four flows, none if its accounts come otherwise. */
   connect: ConnectFlowSpec[];
 }
@@ -681,7 +685,7 @@ export interface DescribedCredentialSource {
  * One secret a source is asked to keep a value for: a workspace's secret naming one of the source's accounts of that
  * workspace. Core hands these over (`keep`); a publication for any other is ignored.
  */
-export interface SourceRef {
+export interface SecretRef {
   target: "secret";
   house: string;
   secret: string;
@@ -689,8 +693,24 @@ export interface SourceRef {
 }
 
 /**
+ * One key a source is asked to keep a value for (a sign-in's token): a key some bot about to be placed runs on, whose
+ * value names one of the source's accounts. Keys are Household-wide (`keys.<k>.houses` limits which workspaces' bots
+ * run on one, as for any key), so a key's ref names no workspace.
+ */
+export interface KeyRef {
+  target: "key";
+  key: string;
+  account: string;
+}
+
+/** What a source keeps a value for: a workspace's secret, or a key (`DescribedCredentialSource.target`). */
+export type SourceRef = SecretRef | KeyRef;
+
+/**
  * Where a source publishes, for one generation of what it keeps (`keep`): bound to it, so a call on one a later reload
- * replaced, after the plugin's run ended, or for a ref it was not handed is ignored (and logged once).
+ * replaced, after the plugin's run ended, or for a ref it was not handed is ignored (and logged once). A secret's `out`
+ * is replaced from the next reload's `keep` on, committed or not; a key's, once a later reload has committed (until
+ * then the generation in force goes on publishing, and the new one's publications wait for its commit).
  */
 export interface SourceOut {
   /** `ref`'s value now (a token: printable, no spaces, 8 characters to 16 KiB), until `expiresAt` (ms since the epoch) if given. Redacted from then on. */
@@ -699,6 +719,27 @@ export interface SourceOut {
   withdraw(ref: SourceRef): void;
   /** A new value for `ref` is under way until `underway` settles (none: no longer): a request needing it waits a moment for it. */
   renewing(ref: SourceRef, underway: Promise<void> | undefined): void;
+  /**
+   * Key `ref` has no value, and none comes until it is signed in again (its sign-in ended): a request on it is refused
+   * at once (403), not told to try again. Lifted by its next renewal or value. A key's only: ignored for a secret.
+   */
+  ended(ref: SourceRef): void;
+  /**
+   * The handover of the reload that called `keep` with this `out`: `true` once its commit made this generation the one
+   * in force (the gateway's rules and files are this reload's, its publications are written at once from then on, and
+   * the generation before is replaced); `false` when that reload failed or a later `keep` replaced this one before it
+   * committed. It says nothing of the rest of the reload: what follows the commit (placing bots, starting their VMs) may
+   * still be running, or fail, after it resolves `true`. (P6.3's utility VMs, refused while their reload runs, need a
+   * signal of their own for that, not this one.)
+   *
+   * **The first-look rule** (p6-design.md §4.6): `keep` runs inside a reload, so its first look publishes what the
+   * source has and never starts a renewal there (a sign-in VM, a refresh that rotates a token). No renewal of this
+   * generation starts before this resolves `true`, whichever timer reaches one (through `ctx.timers`); `false` starts
+   * nothing: the next `keep` decides again. Never a fixed delay: an apply can take longer than any. A value's expiry
+   * and withdrawal never wait for it: a token that runs out meanwhile is published with its `expiresAt`, so it is never
+   * written once it has passed.
+   */
+  readonly committed: Promise<boolean>;
 }
 
 /**
@@ -721,10 +762,12 @@ export interface CredentialSourceContribution {
   accounts(house: string): ConnectionView[];
   /**
    * What to keep values for from now on (`refs`, every one there is: a ref no longer listed needs none), at each reload,
-   * with a new `generation` and its `out`. Synchronous: it publishes what it has (`out.publish`) and starts what it
-   * needs, never waiting on the network here.
+   * with a new `generation` and its `out`. It publishes what it has (`out.publish`) and starts what it needs, never
+   * waiting on the network here, and never starting a renewal: that waits for `out.committed` (the first-look rule).
+   * A secret source's `keep` is not waited for. A key source's may return a promise that resolves once its first
+   * publications are done: the reload decides which bots can run from them.
    */
-  keep(generation: number, refs: readonly SourceRef[], out: SourceOut): void;
+  keep(generation: number, refs: readonly SourceRef[], out: SourceOut): void | Promise<void>;
   /**
    * Account `account` of workspace `house` removed by the owner (a core-confirmed action on its row): everything it kept
    * for it (a private key, its tokens) deleted at once, before this resolves. Without it, its accounts can't be removed

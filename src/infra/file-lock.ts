@@ -111,8 +111,8 @@ export function createWhole(path: string, text: string): boolean {
 /** How old a temporary file of `path`'s must be to be a crash's leftover: far longer than a write takes. */
 const LEFTOVER_MS = 60_000;
 
-/** Writes `text` to `path` whole (600): a temporary file beside it, then renamed over it; one that fails leaves nothing. */
-export function writeWhole(path: string, text: string): void {
+/** Writes `text` (or bytes, as they are) to `path` whole (600): a temporary file beside it, then renamed over it; one that fails leaves nothing. */
+export function writeWhole(path: string, text: string | Uint8Array): void {
   const temporary = temporaryOf(path, "tmp");
   try {
     writeFileSync(temporary, text, { mode: 0o600, flag: "wx" });

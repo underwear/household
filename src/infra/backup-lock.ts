@@ -93,9 +93,13 @@ export function pidAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
 }
 
-/** Whether the lock's holder is there and going on (`alive`: whether a pid is there). */
+/**
+ * Whether the lock's holder is there and going on (`alive`: whether a pid is there). An export's, while its pid is there,
+ * whatever its heartbeat says (one stopped, a laptop asleep, is never taken over: it would publish an archive after
+ * another took the lock; pairs-design-v3.md §2), said failed or not: a pid reused only refuses, until that process ends.
+ */
 export const lockLive = (state: LockState, now: number, alive: (pid: number) => boolean = pidAlive): boolean =>
-  !state.failed && alive(state.pid) && now - state.heartbeat < STALE_AFTER_MS;
+  alive(state.pid) && (state.kind === "export" || (!state.failed && now - state.heartbeat < STALE_AFTER_MS));
 
 /** What a running backup or restore is, for a refusal: who and since when. */
 export const heldBy = (state: LockState) => `${state.kind === "export" ? "a backup" : state.kind === "import" ? "a restore" : "a change of parked data"} is running (pid ${state.pid}, since ${state.started})`;
@@ -157,7 +161,7 @@ export class BackupLock {
       return { stale: text, still: () => !live(stale) };
     };
     const taking = takeLock(file, JSON.stringify(state), judge, now);
-    if ("held" in taking) throw new HouseholdError(`${heldBy(taking.held)}: wait for it to finish (if none runs, this clears at ${clearsAt(taking.held)})`);
+    if ("held" in taking) throw new HouseholdError(`${heldBy(taking.held)}: wait for it to finish (${taking.held.kind === "export" ? `if none runs, this clears once process ${taking.held.pid} ends` : `if none runs, this clears at ${clearsAt(taking.held)}`})`);
     const replaced = taking.replaced === undefined ? undefined : parseLock(taking.replaced);
     return { lock: new BackupLock(stateDir, state, now), ...(replaced && "state" in replaced ? { previous: replaced.state } : {}) };
   }

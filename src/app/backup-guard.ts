@@ -8,6 +8,7 @@ import type { ContainerInfo, ContainerRuntime } from "../infra/runtime";
 import { homeRestoresLeft, settleHomeRestores } from "./homes";
 import { instanceId, lineageOf, ownerOf } from "./pet-plane";
 import { dirname, join } from "node:path";
+import { refuseOnRestoreMarker, restoreMarkerProblem } from "./migrate-restore";
 
 /*
  * What keeps a backup's pause from sticking, and one backup or restore at a time (infra/backup-lock.ts): the lock as
@@ -155,6 +156,8 @@ export function releaseHeld(held: HeldLock, stateDir: string, options: { committ
  * `previous`: the taker cleans up after it (`cleanUpAfter`) once it has its runtime.
  */
 export function takeBackupLock(stateDir: string, kind: LockState["kind"], { mode = "pending", ...options }: Parameters<typeof BackupLock.acquire>[3] & { mode?: LockState["mode"] } = {}): HeldLock {
+  // A migration restore not finished: nothing reads or replaces either store until it is (pairs-design-v3.md §3).
+  refuseOnRestoreMarker(stateDir);
   // Only an import takes up a restore cut off midway (to finish it, or `--abandon`): anything else waits for that.
   if (kind !== "import") {
     const there = readBackupLock(stateDir);
@@ -210,12 +213,14 @@ export function refuseStartForBackup(stateDir: string, now = Date.now(), alive =
  * `house migrate apply` and `house migrate restore`, under the daemon's lock (the locks' order, above): refused as a
  * start is, with the same ways out, and while any backup or restore runs (one through a daemon too: none runs now).
  */
-export function refuseMigrationForBackup(stateDir: string, now = Date.now(), alive = pidAlive): void {
-  refuseForBackup(stateDir, { now, alive, next: "migrate", once: "run `house migrate` again once it is done", anyLive: true });
+export function refuseMigrationForBackup(stateDir: string, now = Date.now(), alive = pidAlive, { restoreMarker = true }: { restoreMarker?: boolean } = {}): void {
+  refuseForBackup(stateDir, { now, alive, next: "migrate", once: "run `house migrate` again once it is done", anyLive: true, restoreMarker });
 }
 
 /** The backup lock's refusals of a change Household's data must not see mid-backup or mid-restore (`next`: what to do then). */
-function refuseForBackup(stateDir: string, { now, alive, next, once, anyLive = false }: { now: number; alive: (pid: number) => boolean; next: string; once: string; anyLive?: boolean }): void {
+function refuseForBackup(stateDir: string, { now, alive, next, once, anyLive = false, restoreMarker = true }: { now: number; alive: (pid: number) => boolean; next: string; once: string; anyLive?: boolean; restoreMarker?: boolean }): void {
+  // A migration restore not finished, first: its own mark (`restoreMarker` off only for that restore, which reads it).
+  if (restoreMarker) refuseOnRestoreMarker(stateDir);
   const there = readBackupLock(stateDir);
   if (there && "unreadable" in there) throw new HouseholdError(`${join(stateDir, BACKUP_LOCK_FILE)} cannot be read (${there.unreadable}): if no backup or restore runs, run \`house import --abandon --yes\` to clear it, then ${next}`);
   const state = there?.state;
@@ -337,6 +342,9 @@ function legacyFinding(path: string): BackupFinding {
 /** What `house status` and `house doctor` say of backups: one running, a restore cut off, VMs a backup left paused. */
 export function backupFindings(stateDir: string, now = Date.now(), alive = pidAlive, systemTmp?: string): BackupFinding[] {
   const findings: BackupFinding[] = [];
+  // A migration restore not finished comes first: until it is, nothing else runs.
+  const marked = restoreMarkerProblem(stateDir);
+  if (marked) findings.push({ ok: false, text: `restore: ${marked}` });
   const there = readBackupLock(stateDir);
   let live: LockState | undefined;
   if (there && "unreadable" in there) findings.push({ ok: false, text: `backup: ${join(stateDir, BACKUP_LOCK_FILE)} cannot be read (${there.unreadable}): if no backup or restore runs, run \`house import --abandon --yes\` to clear it` });
@@ -410,6 +418,7 @@ export function backupFindings(stateDir: string, now = Date.now(), alive = pidAl
  * be read is cleared only with `yes`, nothing put back.
  */
 export function abandonImport(stateDir: string, log: (line: string) => void, { yes = false, now = Date.now(), alive = pidAlive, settleMs }: { yes?: boolean; now?: number; alive?: (pid: number) => boolean; settleMs?: number } = {}): void {
+  refuseOnRestoreMarker(stateDir);
   const there = readBackupLock(stateDir);
   const file = join(stateDir, BACKUP_LOCK_FILE);
   if (!there) throw new HouseholdError("no restore was cut off: nothing to abandon");

@@ -1,0 +1,2032 @@
+{
+  "first": {
+    "given": {
+      "claude-signin": [
+        "claude"
+      ],
+      "codex-chatgpt": [
+        "chatgpt"
+      ],
+      "waits": [
+        "wait"
+      ],
+      "refuses": [
+        "refuse"
+      ]
+    },
+    "snapshot": {
+      "chatgpt": "codex-token-0123456789",
+      "claude": "claude-token-0123456789",
+      "refuse": "refuse-token-0123456789"
+    },
+    "ready": [
+      "claude-bot",
+      "claude-conn",
+      "codex-bot",
+      "api-bot",
+      "wait-bot",
+      "refuse-bot",
+      "orphan-bot"
+    ],
+    "unready": [
+      {
+        "pet": "orphanr-bot",
+        "needs": "key",
+        "reason": "key 'orphanr': orphanr sign-in is not signed in (no token)"
+      }
+    ],
+    "credentials": {
+      "pets": [
+        {
+          "house": "work",
+          "pet": "claude-bot",
+          "credentials": [
+            {
+              "target": {
+                "host": "api.anthropic.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.claude",
+              "strip": [
+                "authorization",
+                "x-api-key"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        },
+        {
+          "house": "work",
+          "pet": "claude-conn",
+          "credentials": [
+            {
+              "target": {
+                "host": "api.anthropic.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.claude",
+              "strip": [
+                "authorization",
+                "x-api-key"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "mcp-proxy.anthropic.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.claude",
+              "strip": [
+                "authorization",
+                "x-api-key"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        },
+        {
+          "house": "work",
+          "pet": "codex-bot",
+          "credentials": [
+            {
+              "target": {
+                "host": "chatgpt.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.chatgpt",
+              "strip": [
+                "authorization",
+                "x-api-key"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        },
+        {
+          "house": "work",
+          "pet": "api-bot",
+          "credentials": [
+            {
+              "target": {
+                "host": "api.anthropic.com",
+                "port": 443
+              },
+              "header": "x-api-key",
+              "prefix": "",
+              "secret": "key.api",
+              "strip": [
+                "x-api-key",
+                "authorization"
+              ]
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        },
+        {
+          "house": "work",
+          "pet": "wait-bot",
+          "credentials": [
+            {
+              "target": {
+                "host": "api.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.wait",
+              "strip": [
+                "authorization"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        },
+        {
+          "house": "work",
+          "pet": "refuse-bot",
+          "credentials": [
+            {
+              "target": {
+                "host": "api.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.refuse",
+              "strip": [
+                "authorization"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        },
+        {
+          "house": "work",
+          "pet": "orphan-bot",
+          "credentials": [
+            {
+              "target": {
+                "host": "api.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.orphan",
+              "strip": [
+                "authorization"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        }
+      ],
+      "secrets": {
+        "key.claude": "claude-token-0123456789",
+        "secret.work.tool": "a-secret-value-1234",
+        "key.chatgpt": "codex-token-0123456789",
+        "key.api": "sk-ant-api03-fixture-0123456789",
+        "key.wait": "",
+        "key.refuse": "refuse-token-0123456789",
+        "key.orphan": ""
+      }
+    },
+    "before": {},
+    "after": {
+      "files": {
+        "key.chatgpt": "codex-token-0123456789",
+        "key.claude": "claude-token-0123456789",
+        "key.orphan": "",
+        "key.orphanr": "",
+        "key.refuse": "refuse-token-0123456789",
+        "key.wait": ""
+      },
+      "tokens": [
+        "claude-token-0123456789",
+        "codex-token-0123456789",
+        "refuse-token-0123456789"
+      ],
+      "has": [
+        "claude",
+        "chatgpt",
+        "refuse"
+      ],
+      "ended": [],
+      "outlooks": {
+        "claude": "none",
+        "chatgpt": "none",
+        "api": "none",
+        "wait": "none",
+        "refuse": "none",
+        "orphan": "none",
+        "orphanr": "none"
+      },
+      "lines": [],
+      "changes": [
+        [
+          "claude",
+          true
+        ],
+        [
+          "chatgpt",
+          true
+        ],
+        [
+          "refuse",
+          true
+        ]
+      ]
+    }
+  },
+  "vault published": {
+    "files": {
+      "key.chatgpt": "codex-token-0123456789",
+      "key.claude": "claude-token-0123456789",
+      "key.orphan": "",
+      "key.orphanr": "",
+      "key.refuse": "refuse-token-0123456789",
+      "key.wait": "",
+      "secret.work.gh": "vault-token-0123456789"
+    },
+    "tokens": [
+      "claude-token-0123456789",
+      "codex-token-0123456789",
+      "refuse-token-0123456789"
+    ],
+    "has": [
+      "claude",
+      "chatgpt",
+      "refuse"
+    ],
+    "ended": [],
+    "outlooks": {
+      "claude": "none",
+      "chatgpt": "none",
+      "api": "none",
+      "wait": "none",
+      "refuse": "none",
+      "orphan": "none",
+      "orphanr": "none"
+    },
+    "lines": [],
+    "changes": [
+      [
+        "claude",
+        true
+      ],
+      [
+        "chatgpt",
+        true
+      ],
+      [
+        "refuse",
+        true
+      ]
+    ]
+  },
+  "claude refreshed": {
+    "files": {
+      "key.chatgpt": "codex-token-0123456789",
+      "key.claude": "claude-token-refreshed-0123",
+      "key.orphan": "",
+      "key.orphanr": "",
+      "key.refuse": "refuse-token-0123456789",
+      "key.wait": "",
+      "secret.work.gh": "vault-token-0123456789"
+    },
+    "tokens": [
+      "claude-token-refreshed-0123",
+      "codex-token-0123456789",
+      "refuse-token-0123456789"
+    ],
+    "has": [
+      "claude",
+      "chatgpt",
+      "refuse"
+    ],
+    "ended": [],
+    "outlooks": {
+      "claude": "none",
+      "chatgpt": "none",
+      "api": "none",
+      "wait": "none",
+      "refuse": "none",
+      "orphan": "none",
+      "orphanr": "none"
+    },
+    "lines": [],
+    "changes": [
+      [
+        "claude",
+        true
+      ],
+      [
+        "chatgpt",
+        true
+      ],
+      [
+        "refuse",
+        true
+      ]
+    ]
+  },
+  "codex withdrawn": {
+    "files": {
+      "key.chatgpt": "",
+      "key.claude": "claude-token-refreshed-0123",
+      "key.orphan": "",
+      "key.orphanr": "",
+      "key.refuse": "refuse-token-0123456789",
+      "key.wait": "",
+      "secret.work.gh": "vault-token-0123456789"
+    },
+    "tokens": [
+      "claude-token-refreshed-0123",
+      "refuse-token-0123456789"
+    ],
+    "has": [
+      "claude",
+      "refuse"
+    ],
+    "ended": [],
+    "outlooks": {
+      "claude": "none",
+      "chatgpt": "none",
+      "api": "none",
+      "wait": "none",
+      "refuse": "none",
+      "orphan": "none",
+      "orphanr": "none"
+    },
+    "lines": [
+      "key chatgpt: token withdrawn: bots on key chatgpt get no answers until it is renewed or signed in again"
+    ],
+    "changes": [
+      [
+        "claude",
+        true
+      ],
+      [
+        "chatgpt",
+        true
+      ],
+      [
+        "refuse",
+        true
+      ],
+      [
+        "chatgpt",
+        false
+      ]
+    ]
+  },
+  "codex renewing": {
+    "files": {
+      "key.chatgpt": "",
+      "key.claude": "claude-token-refreshed-0123",
+      "key.orphan": "",
+      "key.orphanr": "",
+      "key.refuse": "refuse-token-0123456789",
+      "key.wait": "",
+      "secret.work.gh": "vault-token-0123456789"
+    },
+    "tokens": [
+      "claude-token-refreshed-0123",
+      "refuse-token-0123456789"
+    ],
+    "has": [
+      "claude",
+      "refuse"
+    ],
+    "ended": [],
+    "outlooks": {
+      "claude": "none",
+      "chatgpt": "renewal",
+      "api": "none",
+      "wait": "none",
+      "refuse": "none",
+      "orphan": "none",
+      "orphanr": "none"
+    },
+    "lines": [
+      "key chatgpt: token withdrawn: bots on key chatgpt get no answers until it is renewed or signed in again"
+    ],
+    "changes": [
+      [
+        "claude",
+        true
+      ],
+      [
+        "chatgpt",
+        true
+      ],
+      [
+        "refuse",
+        true
+      ],
+      [
+        "chatgpt",
+        false
+      ]
+    ]
+  },
+  "codex renewed": {
+    "files": {
+      "key.chatgpt": "codex-token-renewed-0123",
+      "key.claude": "claude-token-refreshed-0123",
+      "key.orphan": "",
+      "key.orphanr": "",
+      "key.refuse": "refuse-token-0123456789",
+      "key.wait": "",
+      "secret.work.gh": "vault-token-0123456789"
+    },
+    "tokens": [
+      "claude-token-refreshed-0123",
+      "codex-token-renewed-0123",
+      "refuse-token-0123456789"
+    ],
+    "has": [
+      "claude",
+      "chatgpt",
+      "refuse"
+    ],
+    "ended": [],
+    "outlooks": {
+      "claude": "none",
+      "chatgpt": "none",
+      "api": "none",
+      "wait": "none",
+      "refuse": "none",
+      "orphan": "none",
+      "orphanr": "none"
+    },
+    "lines": [
+      "key chatgpt: token withdrawn: bots on key chatgpt get no answers until it is renewed or signed in again"
+    ],
+    "changes": [
+      [
+        "claude",
+        true
+      ],
+      [
+        "chatgpt",
+        true
+      ],
+      [
+        "refuse",
+        true
+      ],
+      [
+        "chatgpt",
+        false
+      ],
+      [
+        "chatgpt",
+        true
+      ]
+    ]
+  },
+  "cancelled": {
+    "given": {
+      "claude-signin": [
+        "claude"
+      ],
+      "codex-chatgpt": [
+        "chatgpt"
+      ],
+      "waits": [
+        "wait"
+      ],
+      "refuses": [
+        "refuse"
+      ]
+    },
+    "snapshot": {
+      "chatgpt": "codex-token-0123456789"
+    },
+    "ready": [
+      "claude-bot",
+      "claude-conn",
+      "codex-bot",
+      "api-bot",
+      "wait-bot",
+      "orphan-bot"
+    ],
+    "unready": [
+      {
+        "pet": "refuse-bot",
+        "needs": "key",
+        "reason": "key 'refuse': refuses sign-in is not signed in (no token)"
+      },
+      {
+        "pet": "orphanr-bot",
+        "needs": "key",
+        "reason": "key 'orphanr': orphanr sign-in is not signed in (no token)"
+      }
+    ],
+    "credentials": {
+      "pets": [
+        {
+          "house": "work",
+          "pet": "claude-bot",
+          "credentials": [
+            {
+              "target": {
+                "host": "api.anthropic.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.claude",
+              "strip": [
+                "authorization",
+                "x-api-key"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        },
+        {
+          "house": "work",
+          "pet": "claude-conn",
+          "credentials": [
+            {
+              "target": {
+                "host": "api.anthropic.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.claude",
+              "strip": [
+                "authorization",
+                "x-api-key"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "mcp-proxy.anthropic.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.claude",
+              "strip": [
+                "authorization",
+                "x-api-key"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        },
+        {
+          "house": "work",
+          "pet": "codex-bot",
+          "credentials": [
+            {
+              "target": {
+                "host": "chatgpt.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.chatgpt",
+              "strip": [
+                "authorization",
+                "x-api-key"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        },
+        {
+          "house": "work",
+          "pet": "api-bot",
+          "credentials": [
+            {
+              "target": {
+                "host": "api.anthropic.com",
+                "port": 443
+              },
+              "header": "x-api-key",
+              "prefix": "",
+              "secret": "key.api",
+              "strip": [
+                "x-api-key",
+                "authorization"
+              ]
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        },
+        {
+          "house": "work",
+          "pet": "wait-bot",
+          "credentials": [
+            {
+              "target": {
+                "host": "api.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.wait",
+              "strip": [
+                "authorization"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        },
+        {
+          "house": "work",
+          "pet": "orphan-bot",
+          "credentials": [
+            {
+              "target": {
+                "host": "api.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.orphan",
+              "strip": [
+                "authorization"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        }
+      ],
+      "secrets": {
+        "key.claude": "",
+        "secret.work.tool": "a-secret-value-1234",
+        "secret.work.gh": "vault-token-0123456789",
+        "key.chatgpt": "codex-token-0123456789",
+        "key.api": "sk-ant-api03-fixture-0123456789",
+        "key.wait": "",
+        "key.orphan": ""
+      }
+    },
+    "before": {
+      "key.chatgpt": "codex-token-renewed-0123",
+      "key.claude": "claude-token-refreshed-0123",
+      "key.orphan": "",
+      "key.orphanr": "",
+      "key.refuse": "refuse-token-0123456789",
+      "key.wait": "",
+      "secret.work.gh": "vault-token-0123456789"
+    },
+    "after": {
+      "files": {
+        "key.chatgpt": "codex-token-renewed-0123",
+        "key.claude": "claude-token-refreshed-0123",
+        "key.orphan": "",
+        "key.orphanr": "",
+        "key.refuse": "refuse-token-0123456789",
+        "key.wait": "",
+        "secret.work.gh": "vault-token-0123456789"
+      },
+      "tokens": [
+        "claude-token-refreshed-0123",
+        "codex-token-renewed-0123",
+        "refuse-token-0123456789"
+      ],
+      "has": [
+        "claude",
+        "chatgpt",
+        "refuse"
+      ],
+      "ended": [],
+      "outlooks": {
+        "claude": "none",
+        "chatgpt": "none",
+        "api": "none",
+        "wait": "none",
+        "refuse": "none",
+        "orphan": "none",
+        "orphanr": "none"
+      },
+      "lines": [
+        "key chatgpt: token withdrawn: bots on key chatgpt get no answers until it is renewed or signed in again"
+      ],
+      "changes": [
+        [
+          "claude",
+          true
+        ],
+        [
+          "chatgpt",
+          true
+        ],
+        [
+          "refuse",
+          true
+        ],
+        [
+          "chatgpt",
+          false
+        ],
+        [
+          "chatgpt",
+          true
+        ]
+      ]
+    }
+  },
+  "after cancel": {
+    "files": {
+      "key.chatgpt": "codex-token-renewed-0123",
+      "key.claude": "claude-token-after-cancel",
+      "key.orphan": "",
+      "key.orphanr": "",
+      "key.refuse": "refuse-token-0123456789",
+      "key.wait": "",
+      "secret.work.gh": "vault-token-0123456789"
+    },
+    "tokens": [
+      "claude-token-after-cancel",
+      "codex-token-renewed-0123",
+      "refuse-token-0123456789"
+    ],
+    "has": [
+      "claude",
+      "chatgpt",
+      "refuse"
+    ],
+    "ended": [],
+    "outlooks": {
+      "claude": "none",
+      "chatgpt": "none",
+      "api": "none",
+      "wait": "none",
+      "refuse": "none",
+      "orphan": "none",
+      "orphanr": "none"
+    },
+    "lines": [
+      "key chatgpt: token withdrawn: bots on key chatgpt get no answers until it is renewed or signed in again"
+    ],
+    "changes": [
+      [
+        "claude",
+        true
+      ],
+      [
+        "chatgpt",
+        true
+      ],
+      [
+        "refuse",
+        true
+      ],
+      [
+        "chatgpt",
+        false
+      ],
+      [
+        "chatgpt",
+        true
+      ]
+    ]
+  },
+  "gone": {
+    "given": {
+      "claude-signin": [
+        "claude"
+      ],
+      "codex-chatgpt": [
+        "chatgpt"
+      ],
+      "waits": [
+        "wait"
+      ],
+      "refuses": [
+        "refuse"
+      ]
+    },
+    "snapshot": {
+      "chatgpt": "codex-token-0123456789"
+    },
+    "ready": [
+      "claude-bot",
+      "claude-conn",
+      "codex-bot",
+      "api-bot",
+      "wait-bot",
+      "orphan-bot"
+    ],
+    "unready": [
+      {
+        "pet": "refuse-bot",
+        "needs": "key",
+        "reason": "key 'refuse': refuses sign-in is not signed in (no token)"
+      },
+      {
+        "pet": "orphanr-bot",
+        "needs": "key",
+        "reason": "key 'orphanr': orphanr sign-in is not signed in (no token)"
+      }
+    ],
+    "credentials": {
+      "pets": [
+        {
+          "house": "work",
+          "pet": "claude-bot",
+          "credentials": [
+            {
+              "target": {
+                "host": "api.anthropic.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.claude",
+              "strip": [
+                "authorization",
+                "x-api-key"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        },
+        {
+          "house": "work",
+          "pet": "claude-conn",
+          "credentials": [
+            {
+              "target": {
+                "host": "api.anthropic.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.claude",
+              "strip": [
+                "authorization",
+                "x-api-key"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "mcp-proxy.anthropic.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.claude",
+              "strip": [
+                "authorization",
+                "x-api-key"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        },
+        {
+          "house": "work",
+          "pet": "codex-bot",
+          "credentials": [
+            {
+              "target": {
+                "host": "chatgpt.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.chatgpt",
+              "strip": [
+                "authorization",
+                "x-api-key"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        },
+        {
+          "house": "work",
+          "pet": "api-bot",
+          "credentials": [
+            {
+              "target": {
+                "host": "api.anthropic.com",
+                "port": 443
+              },
+              "header": "x-api-key",
+              "prefix": "",
+              "secret": "key.api",
+              "strip": [
+                "x-api-key",
+                "authorization"
+              ]
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        },
+        {
+          "house": "work",
+          "pet": "wait-bot",
+          "credentials": [
+            {
+              "target": {
+                "host": "api.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.wait",
+              "strip": [
+                "authorization"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        },
+        {
+          "house": "work",
+          "pet": "orphan-bot",
+          "credentials": [
+            {
+              "target": {
+                "host": "api.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.orphan",
+              "strip": [
+                "authorization"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        }
+      ],
+      "secrets": {
+        "key.claude": "",
+        "secret.work.tool": "a-secret-value-1234",
+        "secret.work.gh": "vault-token-0123456789",
+        "key.chatgpt": "codex-token-0123456789",
+        "key.api": "sk-ant-api03-fixture-0123456789",
+        "key.wait": "",
+        "key.orphan": ""
+      }
+    },
+    "before": {
+      "key.chatgpt": "codex-token-renewed-0123",
+      "key.claude": "claude-token-after-cancel",
+      "key.orphan": "",
+      "key.orphanr": "",
+      "key.refuse": "refuse-token-0123456789",
+      "key.wait": "",
+      "secret.work.gh": "vault-token-0123456789"
+    },
+    "after": {
+      "files": {
+        "key.chatgpt": "codex-token-0123456789",
+        "key.claude": "",
+        "key.orphan": "",
+        "key.orphanr": "",
+        "key.refuse": "",
+        "key.wait": "wait-token-meanwhile-0123",
+        "secret.work.gh": "vault-token-0123456789"
+      },
+      "tokens": [
+        "codex-token-0123456789",
+        "wait-token-meanwhile-0123"
+      ],
+      "has": [
+        "chatgpt",
+        "wait"
+      ],
+      "ended": [],
+      "outlooks": {
+        "claude": "none",
+        "chatgpt": "none",
+        "api": "none",
+        "wait": "none",
+        "refuse": "none",
+        "orphan": "none",
+        "orphanr": "none"
+      },
+      "lines": [
+        "key chatgpt: token withdrawn: bots on key chatgpt get no answers until it is renewed or signed in again",
+        "key claude: token withdrawn: bots on key claude get no answers until it is renewed or signed in again",
+        "key refuse: token withdrawn: bots on key refuse get no answers until it is renewed or signed in again"
+      ],
+      "changes": [
+        [
+          "claude",
+          true
+        ],
+        [
+          "chatgpt",
+          true
+        ],
+        [
+          "refuse",
+          true
+        ],
+        [
+          "chatgpt",
+          false
+        ],
+        [
+          "chatgpt",
+          true
+        ],
+        [
+          "claude",
+          false
+        ],
+        [
+          "wait",
+          true
+        ],
+        [
+          "refuse",
+          false
+        ]
+      ]
+    }
+  },
+  "claude ended": {
+    "files": {
+      "key.chatgpt": "codex-token-0123456789",
+      "key.claude": "",
+      "key.orphan": "",
+      "key.orphanr": "",
+      "key.refuse": "",
+      "key.wait": "wait-token-meanwhile-0123",
+      "secret.work.gh": "vault-token-0123456789"
+    },
+    "tokens": [
+      "codex-token-0123456789",
+      "wait-token-meanwhile-0123"
+    ],
+    "has": [
+      "chatgpt",
+      "wait"
+    ],
+    "ended": [
+      "claude"
+    ],
+    "outlooks": {
+      "claude": "ended",
+      "chatgpt": "none",
+      "api": "none",
+      "wait": "none",
+      "refuse": "none",
+      "orphan": "none",
+      "orphanr": "none"
+    },
+    "lines": [
+      "key chatgpt: token withdrawn: bots on key chatgpt get no answers until it is renewed or signed in again",
+      "key claude: token withdrawn: bots on key claude get no answers until it is renewed or signed in again",
+      "key refuse: token withdrawn: bots on key refuse get no answers until it is renewed or signed in again"
+    ],
+    "changes": [
+      [
+        "claude",
+        true
+      ],
+      [
+        "chatgpt",
+        true
+      ],
+      [
+        "refuse",
+        true
+      ],
+      [
+        "chatgpt",
+        false
+      ],
+      [
+        "chatgpt",
+        true
+      ],
+      [
+        "claude",
+        false
+      ],
+      [
+        "wait",
+        true
+      ],
+      [
+        "refuse",
+        false
+      ]
+    ]
+  },
+  "back": {
+    "given": {
+      "claude-signin": [
+        "claude"
+      ],
+      "codex-chatgpt": [
+        "chatgpt"
+      ],
+      "waits": [
+        "wait"
+      ],
+      "refuses": [
+        "refuse"
+      ]
+    },
+    "snapshot": {
+      "chatgpt": "codex-token-0123456789",
+      "claude": "claude-token-again-0123",
+      "refuse": "refuse-token-again-0123"
+    },
+    "ready": [
+      "claude-bot",
+      "claude-conn",
+      "codex-bot",
+      "api-bot",
+      "wait-bot",
+      "refuse-bot",
+      "orphan-bot"
+    ],
+    "unready": [
+      {
+        "pet": "orphanr-bot",
+        "needs": "key",
+        "reason": "key 'orphanr': orphanr sign-in is not signed in (no token)"
+      }
+    ],
+    "credentials": {
+      "pets": [
+        {
+          "house": "work",
+          "pet": "claude-bot",
+          "credentials": [
+            {
+              "target": {
+                "host": "api.anthropic.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.claude",
+              "strip": [
+                "authorization",
+                "x-api-key"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        },
+        {
+          "house": "work",
+          "pet": "claude-conn",
+          "credentials": [
+            {
+              "target": {
+                "host": "api.anthropic.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.claude",
+              "strip": [
+                "authorization",
+                "x-api-key"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "mcp-proxy.anthropic.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.claude",
+              "strip": [
+                "authorization",
+                "x-api-key"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        },
+        {
+          "house": "work",
+          "pet": "codex-bot",
+          "credentials": [
+            {
+              "target": {
+                "host": "chatgpt.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.chatgpt",
+              "strip": [
+                "authorization",
+                "x-api-key"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        },
+        {
+          "house": "work",
+          "pet": "api-bot",
+          "credentials": [
+            {
+              "target": {
+                "host": "api.anthropic.com",
+                "port": 443
+              },
+              "header": "x-api-key",
+              "prefix": "",
+              "secret": "key.api",
+              "strip": [
+                "x-api-key",
+                "authorization"
+              ]
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        },
+        {
+          "house": "work",
+          "pet": "wait-bot",
+          "credentials": [
+            {
+              "target": {
+                "host": "api.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.wait",
+              "strip": [
+                "authorization"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        },
+        {
+          "house": "work",
+          "pet": "refuse-bot",
+          "credentials": [
+            {
+              "target": {
+                "host": "api.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.refuse",
+              "strip": [
+                "authorization"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        },
+        {
+          "house": "work",
+          "pet": "orphan-bot",
+          "credentials": [
+            {
+              "target": {
+                "host": "api.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "Bearer ",
+              "secret": "key.orphan",
+              "strip": [
+                "authorization"
+              ],
+              "managed": true
+            },
+            {
+              "target": {
+                "host": "tool.example.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.tool",
+              "strip": [],
+              "match": "household-secret-tool"
+            },
+            {
+              "target": {
+                "host": "api.vault-fixture.com",
+                "port": 443
+              },
+              "header": "authorization",
+              "prefix": "",
+              "secret": "secret.work.gh",
+              "strip": [],
+              "match": "household-secret-gh",
+              "managed": true
+            }
+          ]
+        }
+      ],
+      "secrets": {
+        "key.claude": "claude-token-again-0123",
+        "secret.work.tool": "a-secret-value-1234",
+        "secret.work.gh": "vault-token-0123456789",
+        "key.chatgpt": "codex-token-0123456789",
+        "key.api": "sk-ant-api03-fixture-0123456789",
+        "key.wait": "",
+        "key.refuse": "refuse-token-again-0123",
+        "key.orphan": ""
+      }
+    },
+    "before": {
+      "key.chatgpt": "codex-token-0123456789",
+      "key.claude": "",
+      "key.orphan": "",
+      "key.orphanr": "",
+      "key.refuse": "",
+      "key.wait": "wait-token-meanwhile-0123",
+      "secret.work.gh": "vault-token-0123456789"
+    },
+    "after": {
+      "files": {
+        "key.chatgpt": "codex-token-0123456789",
+        "key.claude": "claude-token-again-0123",
+        "key.orphan": "",
+        "key.orphanr": "",
+        "key.refuse": "refuse-token-again-0123",
+        "key.wait": "",
+        "secret.work.gh": "vault-token-0123456789"
+      },
+      "tokens": [
+        "claude-token-again-0123",
+        "codex-token-0123456789",
+        "refuse-token-again-0123"
+      ],
+      "has": [
+        "claude",
+        "chatgpt",
+        "refuse"
+      ],
+      "ended": [],
+      "outlooks": {
+        "claude": "none",
+        "chatgpt": "none",
+        "api": "none",
+        "wait": "none",
+        "refuse": "none",
+        "orphan": "none",
+        "orphanr": "none"
+      },
+      "lines": [
+        "key chatgpt: token withdrawn: bots on key chatgpt get no answers until it is renewed or signed in again",
+        "key claude: token withdrawn: bots on key claude get no answers until it is renewed or signed in again",
+        "key refuse: token withdrawn: bots on key refuse get no answers until it is renewed or signed in again",
+        "key wait: token withdrawn: bots on key wait get no answers until it is renewed or signed in again"
+      ],
+      "changes": [
+        [
+          "claude",
+          true
+        ],
+        [
+          "chatgpt",
+          true
+        ],
+        [
+          "refuse",
+          true
+        ],
+        [
+          "chatgpt",
+          false
+        ],
+        [
+          "chatgpt",
+          true
+        ],
+        [
+          "claude",
+          false
+        ],
+        [
+          "wait",
+          true
+        ],
+        [
+          "refuse",
+          false
+        ],
+        [
+          "claude",
+          true
+        ],
+        [
+          "wait",
+          false
+        ],
+        [
+          "refuse",
+          true
+        ]
+      ]
+    }
+  },
+  "stopped": {
+    "files": {
+      "key.chatgpt": "codex-token-0123456789",
+      "key.claude": "claude-token-again-0123",
+      "key.orphan": "",
+      "key.orphanr": "",
+      "key.refuse": "refuse-token-again-0123",
+      "key.wait": "",
+      "secret.work.gh": "vault-token-0123456789"
+    }
+  }
+}

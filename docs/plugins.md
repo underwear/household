@@ -460,8 +460,8 @@ A plugin that keeps data keeps it in Household's own database, in tables of its 
 database statements name only its own tables, which catches a plugin's mistakes before they touch anything else; like
 the rest of what a plugin may do, it is no wall against code you added.
 
-When a new version of a plugin changes how its data is laid out, Household first copies its database aside, among the
-backups `house migrate backups` lists, then upgrades the plugin's data. If the upgrade fails, the plugin stays off
+When a new version of a plugin changes how its data is laid out, Household first copies your config and database
+aside, together, among the backups `house migrate backups` lists, then upgrades the plugin's data. If the upgrade fails, the plugin stays off
 with why, and its data stays as it was. A plugin whose data was written by a newer version of it (after restoring a
 backup into an older Household, say) stays off and leaves that data untouched until you update the plugin or
 Household.

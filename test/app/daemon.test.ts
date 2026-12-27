@@ -16,7 +16,7 @@ import { knownAgents } from "../../src/app/agents";
 import { claudeCodeTmux, withClaudeCode } from "../plugins/claude-code-kit";
 import type { AgentAdapter } from "../../src/core/agent";
 import type { Clock } from "../../src/core/clock";
-import type { KeeperOptions } from "../../src/app/subscription-keys";
+import type { KeeperOptions } from "../../src/core/credential-source";
 import { MailConnectors } from "../../src/app/mail-connectors";
 import { WhatsAppConnectors } from "../../src/app/whatsapp-connectors";
 import { Revocations } from "../../src/app/revocations";
@@ -3481,7 +3481,7 @@ test("a grant update that finds a bot's sign-in gone holds it and drops its toke
   runtime.output = () => READY;
   const agents = new Map(knownAgents()).set("tester", tester("refuse"));
   let signedIn = true;
-  const keepers = new Map([["tester", async ({ keys, onToken }: KeeperOptions) => { for (const { name } of keys) await onToken(name, signedIn ? "token-of-the-sign-in" : undefined); return { stop() {} }; }]]);
+  const keepers = new Map([["claude-signin", async ({ keys, onToken }: KeeperOptions) => { for (const { name } of keys) await onToken(name, signedIn ? "token-of-the-sign-in" : undefined); return { stop() {} }; }]]);
   await config.createHouse("work");
   await config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
   await config.addPet("work", "sibling", { title: "Sibling", key: "claude" });
@@ -3542,7 +3542,7 @@ test("a bot found unable to run loses its access before anything waits on what w
   let typing = false;
   const agents = new Map(knownAgents()).set("tester", tester("refuse", { send: async () => { typing = true; await typed; return { status: "sent" }; } }));
   let signedIn = true;
-  const keepers = new Map([["tester", async ({ keys, onToken }: KeeperOptions) => { for (const { name } of keys) await onToken(name, signedIn ? "token-of-the-sign-in" : undefined); return { stop() {} }; }]]);
+  const keepers = new Map([["claude-signin", async ({ keys, onToken }: KeeperOptions) => { for (const { name } of keys) await onToken(name, signedIn ? "token-of-the-sign-in" : undefined); return { stop() {} }; }]]);
   await config.createHouse("work");
   await config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
   await config.addPet("work", "sibling", { title: "Sibling", key: "claude" });
@@ -3609,7 +3609,7 @@ async function signedInBots(withConnectors: ReturnType<typeof connectorServices>
   env.runtime.output = () => READY;
   const agents = new Map(knownAgents()).set("tester", tester("refuse"));
   const sign = { in: true };
-  const keepers = new Map([["tester", async ({ keys, onToken }: KeeperOptions) => { for (const { name } of keys) await onToken(name, sign.in ? "token-of-the-sign-in" : undefined); return { stop() {} }; }]]);
+  const keepers = new Map([["claude-signin", async ({ keys, onToken }: KeeperOptions) => { for (const { name } of keys) await onToken(name, sign.in ? "token-of-the-sign-in" : undefined); return { stop() {} }; }]]);
   await env.config.createHouse("work");
   await env.config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
   await env.config.addPet("work", "sibling", { title: "Sibling", key: "claude" });
@@ -3673,7 +3673,7 @@ test("the owner's log keeps out every secret seen since the start: a sign-in tok
   // None of a credential's shape: only the daemon's values take them out.
   const first = "first-token-of-the-sign-in", second = "second-token-of-the-sign-in", removed = "plain-secret-taken-out-of-the-config";
   let publish: KeeperOptions["onToken"] | undefined;
-  const keepers = new Map([["tester", async ({ keys, onToken }: KeeperOptions) => { publish = onToken; for (const { name } of keys) await onToken(name, first); return { stop() {} }; }]]);
+  const keepers = new Map([["claude-signin", async ({ keys, onToken }: KeeperOptions) => { publish = onToken; for (const { name } of keys) await onToken(name, first); return { stop() {} }; }]]);
   await Bun.write(env.paths.configFile, `version: ${CONFIG_VERSION}\n${await Bun.file(env.paths.configFile).text()}`);
   await env.config.createHouse("work");
   await env.config.addSecret("work", "plain", { value: removed, hosts: ["a.example.com"], env: "PLAIN" });
@@ -3791,7 +3791,7 @@ test("a stop queued for a bot found unable to run never stops it once a reload a
   // The sign-in as the keeper finds it when it starts, published once `gate` (if any) lets it.
   let gate: Promise<void> | undefined;
   let keeping = false;
-  const keepers = new Map([["tester", async ({ keys, onToken }: KeeperOptions) => {
+  const keepers = new Map([["claude-signin", async ({ keys, onToken }: KeeperOptions) => {
     const now = signedIn, waits = gate;
     keeping = true;
     await waits;
@@ -4101,7 +4101,7 @@ test("a scout's setup that finds another bot's sign-in gone mid-reload: that bot
   const agents = new Map(knownAgents()).set("tester", tester("refuse"));
   // The tester's sign-ins, as a keeper sees them each time it starts: signed in until the scout's setup has run.
   let signedIn = true;
-  const keepers = new Map([["tester", async ({ keys, onToken }: KeeperOptions) => { for (const { name } of keys) await onToken(name, signedIn ? "token-of-the-sign-in" : undefined); return { stop() {} }; }]]);
+  const keepers = new Map([["claude-signin", async ({ keys, onToken }: KeeperOptions) => { for (const { name } of keys) await onToken(name, signedIn ? "token-of-the-sign-in" : undefined); return { stop() {} }; }]]);
   await config.createHouse("work");
   await config.addPet("work", "sibling", { key: "claude" });
   await connect(config, "work");
@@ -4299,7 +4299,7 @@ test("a sideworker whose bot is unavailable mid-start waits, and starts from the
   }));
   // Its bot's sign-in is gone as Household starts, with the worker's start (cut off by a restart) still to finish.
   let signedIn = false;
-  const keepers = new Map([["tester", async ({ keys, onToken }: KeeperOptions) => { for (const { name } of keys) await onToken(name, signedIn ? "token-of-the-sign-in" : undefined); return { stop() {} }; }]]);
+  const keepers = new Map([["claude-signin", async ({ keys, onToken }: KeeperOptions) => { for (const { name } of keys) await onToken(name, signedIn ? "token-of-the-sign-in" : undefined); return { stop() {} }; }]]);
   await config.createHouse("work");
   await config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
   await config.addPet("work", "sibling", { key: "sub", agent: "tester" });
@@ -4460,7 +4460,7 @@ test("a sign-in's token withdrawn after its commit: said and listed at once; wit
   let publish: (token: string | undefined) => Promise<void> = async () => {};
   // Its keeper saying the sign-in has ended (`KeeperOptions.ended`).
   let end: () => void = () => {};
-  const keepers = new Map([["tester", async ({ keys, onToken, ended }: KeeperOptions) => {
+  const keepers = new Map([["claude-signin", async ({ keys, onToken, ended }: KeeperOptions) => {
     for (const { name } of keys) await onToken(name, sign.in ? "token-of-the-sign-in" : undefined);
     publish = async (token) => { for (const { name } of keys) await onToken(name, token); };
     end = () => { for (const { name } of keys) ended?.(name); };
@@ -4528,7 +4528,7 @@ test("a sign-in's token back while the reload after its grace period's shrink ru
   const agents = new Map(knownAgents()).set("tester", tester("refuse"));
   const sign = { in: true };
   let publish: (token: string | undefined) => Promise<void> = async () => {};
-  const keepers = new Map([["tester", async ({ keys, onToken }: KeeperOptions) => {
+  const keepers = new Map([["claude-signin", async ({ keys, onToken }: KeeperOptions) => {
     for (const { name } of keys) await onToken(name, sign.in ? "token-of-the-sign-in" : undefined);
     publish = async (token) => { for (const { name } of keys) await onToken(name, token); };
     return { stop() {} };
@@ -4566,7 +4566,7 @@ test("a sign-in its bots run without (Claude's) keeps them placed past the grace
   runtime.output = () => READY;
   const agents = new Map(knownAgents()).set("tester", tester("empty"));
   let publish: (token: string | undefined) => Promise<void> = async () => {};
-  const keepers = new Map([["tester", async ({ keys, onToken }: KeeperOptions) => {
+  const keepers = new Map([["claude-signin", async ({ keys, onToken }: KeeperOptions) => {
     for (const { name } of keys) await onToken(name, "token-of-the-sign-in");
     publish = async (token) => { for (const { name } of keys) await onToken(name, token); };
     return { stop() {} };
@@ -4718,6 +4718,31 @@ test("`/backup/save`: only for the export holding the lock in daemon mode; a hom
   }
 });
 
+
+test("a daemon-mode export whose heartbeat is hours old (its process stopped, then going on): the daemon still copies for it, and no other backup or restore takes its lock meanwhile", async () => {
+  const { paths, config, runtime, deps } = setup();
+  await config.createHouse("work");
+  await config.addPet("work", "sibling", { key: "claude" });
+  const home = join(homesRoot(paths), "household.work.sibling.home");
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, "memory.md"), "Oleg loves elephants");
+  runtime.homesDir = homesRoot(paths);
+  const daemon = await startDaemon({ ...deps, backup: { runtime, mounts: () => runtime.mountedShares() } });
+  try {
+    const { lock } = BackupLock.acquire(paths.stateDir, "export", "daemon");
+    // Its heartbeat as a process stopped for hours left it.
+    const file = join(paths.stateDir, "backup.lock");
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), heartbeat: Date.now() - 10 * 60 * 60_000 }));
+    for (const kind of ["import", "export"] as const) expect(() => BackupLock.acquire(paths.stateDir, kind, "pending", { settleMs: 0 })).toThrow("a backup is running");
+    const into = join(tempDir(), "home.tar");
+    await saveThroughDaemon(paths.socket, { nonce: lock.nonce, target: { kind: "home", house: "work", name: "sibling" } }, into, new AbortController().signal);
+    expect((await runCommand(["tar", "-tf", into])).stdout).toContain("memory.md");
+    expect(() => lock.update({})).not.toThrow(); // still its own at its check before publishing
+    lock.release();
+  } finally {
+    await daemon.stop();
+  }
+});
 
 test("a hold that lands mid-reload (a relaunch of the held bot) lapses that bot alone: the reload completes, the queue goes on, the reload after the hold relaunches it", async () => {
   const helper = "household.work.chair";
@@ -5041,7 +5066,7 @@ test("a stop waits for a sign-in renewal under way, whichever harness's keeper r
   runtime.output = () => READY;
   const agents = new Map(knownAgents()).set("tester", tester("refuse"));
   let keeper: KeeperOptions | undefined;
-  const keepers = new Map([["tester", async (options: KeeperOptions) => { keeper = options; for (const { name } of options.keys) await options.onToken(name, "token-of-the-sign-in"); return { stop() {} }; }]]);
+  const keepers = new Map([["claude-signin", async (options: KeeperOptions) => { keeper = options; for (const { name } of options.keys) await options.onToken(name, "token-of-the-sign-in"); return { stop() {} }; }]]);
   await config.createHouse("work");
   await config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
   await config.addPet("work", "chair", { title: "Chair", key: "sub", agent: "tester" });

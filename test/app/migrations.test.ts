@@ -2,9 +2,10 @@ import { knownChannelKinds } from "../../src/app/kinds";
 import { inboxesFor, journalOf } from "../plugins/inbox-kit";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { chmodSync, existsSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { writeRestoreMarker } from "../../src/infra/restore-marker";
 import { join } from "node:path";
-import { backfillIncarnations, backUpBeforeMigrating, backUpDatabase, inspectMigrations, listBackups, MIGRATIONS, migrateHousehold, restoreBackup, appliedMigrations, renameUrlInboxes, suppressPreUpgradeInboxText, type Migration } from "../../src/app/migrations";
+import { backfillIncarnations, backUpBeforeMigrating, backUpDatabase, inspectMigrations, listBackups, MIGRATIONS, migrateHousehold, appliedMigrations, renameUrlInboxes, suppressPreUpgradeInboxText, type Migration } from "../../src/app/migrations";
 import { INBOX_RENAMES_KEY } from "../../src/app/house-inboxes";
 import { HIDDEN } from "../../src/app/inbox-masking";
 import { inboxSuppression } from "../../src/app/inbox-masking";
@@ -15,6 +16,7 @@ import { ConfigStore } from "../../src/infra/config-store";
 import { SCHEMA_VERSION, SqliteStore } from "../../src/infra/sqlite-store";
 import { tempDir } from "../helpers";
 import { HouseholdError } from "../../src/core/errors";
+import { restoreMigrationBackup } from "../../src/app/migrate-restore";
 import { setWorkers } from "../agent-records-helpers";
 import { CORE_MIGRATIONS } from "../../src/infra/sqlite-schema";
 
@@ -164,7 +166,7 @@ test("a database from a newer Household (its schema, or Household's own data) is
   expect(refusal(() => new SqliteStore(paths.database))).toBeInstanceOf(HouseholdError);
 });
 
-test("before a plugin's data is upgraded, the database is copied aside as a migration backup, the owner's alone, restorable", () => {
+test("before a plugin's data is upgraded, the config and the database are copied aside as a paired migration backup, the owner's alone, restorable", () => {
   const paths = household();
   const store = new SqliteStore(paths.database);
   store.set("before", "the plugin");
@@ -172,9 +174,11 @@ test("before a plugin's data is upgraded, the database is copied aside as a migr
   const dir = backUpDatabase(paths, "plugin-notes", at);
   const again = backUpDatabase(paths, "plugin-notes", at); // the same second: a folder of its own
   store.close();
-  expect(dir).toEndWith("backups/pre-migrate-20261224T100000Z-plugin-notes");
-  expect(again).toEndWith("backups/pre-migrate-20261224T100000Z-plugin-notes-2");
-  expect(listBackups(paths).map((each) => [each.name, each.files])).toEqual([["pre-migrate-20261224T100000Z-plugin-notes-2", ["household.db"]], ["pre-migrate-20261224T100000Z-plugin-notes", ["household.db"]]]);
+  expect(dir).toEndWith("backups/paired-20261224T100000Z-plugin-notes");
+  expect(again).toEndWith("backups/paired-20261224T100000Z-2-plugin-notes");
+  // No config yet: recorded as none in its proof, not left out unsaid.
+  expect(listBackups(paths).map((each) => [each.name, each.files])).toEqual([["paired-20261224T100000Z-2-plugin-notes", ["household.db", "pair.json"]], ["paired-20261224T100000Z-plugin-notes", ["household.db", "pair.json"]]]);
+  expect(JSON.parse(readFileSync(join(dir, "pair.json"), "utf8")).config).toEqual({ absent: true });
   expect(statSync(join(dir, "household.db")).mode & 0o777).toBe(0o600);
   const copy = new Database(join(dir, "household.db"), { readonly: true });
   try { expect(copy.query("SELECT value FROM state WHERE key = 'before'").get()).toEqual({ value: "the plugin" }); } finally { copy.close(); }
@@ -188,8 +192,8 @@ test("two starts within one second that each have something to migrate keep two 
   const now = new Date("2026-12-24T11:57:19Z");
   const first = backUpBeforeMigrating(paths, { now }).dir!;
   const second = backUpBeforeMigrating(paths, { now }).dir!;
-  expect([first, second].map((dir) => dir.split("/").at(-1))).toEqual(["pre-migrate-20261224T115719Z", "pre-migrate-20261224T115719Z-2"]);
-  expect(listBackups(paths).map((each) => [each.name, each.files])).toEqual([["pre-migrate-20261224T115719Z-2", ["household.db", "household.yaml"]], ["pre-migrate-20261224T115719Z", ["household.db", "household.yaml"]]]);
+  expect([first, second].map((dir) => dir.split("/").at(-1))).toEqual(["paired-20261224T115719Z", "paired-20261224T115719Z-2"]);
+  expect(listBackups(paths).map((each) => [each.name, each.files])).toEqual([["paired-20261224T115719Z-2", ["household.db", "household.yaml", "pair.json"]], ["paired-20261224T115719Z", ["household.db", "household.yaml", "pair.json"]]]);
 });
 
 test("plugins' database copies never prune Household's own pre-migrate backups away; each kind keeps its newest five", () => {
@@ -216,10 +220,10 @@ async function backUpAndRestore() {
   expect(report.config).toEqual({ version: 0, latest: CONFIG_VERSION });
   expect(report.database).toEqual({ schema: SCHEMA_VERSION, latest: SCHEMA_VERSION });
   expect(report.pending.map((each) => each.id)).toEqual(MIGRATIONS.map((each) => each.id));
-  expect(dir).toEndWith("backups/pre-migrate-20261108T100000Z");
-  expect(listBackups(paths)[0]!.files).toEqual(["household.db", "household.yaml"]);
+  expect(dir).toEndWith("backups/paired-20261108T100000Z");
+  expect(listBackups(paths)[0]!.files).toEqual(["household.db", "household.yaml", "pair.json"]);
   // Its owner's alone, as the files it copies: whatever the umask (a 0700 folder is not the only guard).
-  for (const file of ["household.db", "household.yaml"]) expect([file, statSync(join(dir!, file)).mode & 0o777]).toEqual([file, 0o600]);
+  for (const file of ["household.db", "household.yaml", "pair.json"]) expect([file, statSync(join(dir!, file)).mode & 0o777]).toEqual([file, 0o600]);
 
   const store = new SqliteStore(paths.database);
   await migrateHousehold({ config: new ConfigStore(paths.configFile, knownChannelKinds, []), records: store, key: KEY });
@@ -241,13 +245,14 @@ async function backUpAndRestore() {
   rmSync(join(dir!, "..", "linked-backup"));
   expect(listBackups(paths)).toHaveLength(1);
 
-  const aside = restoreBackup(paths, "pre-migrate-20261108T100000Z", new Date("2026-11-08T12:00:00Z"));
+  const { pre } = restoreMigrationBackup({ paths, now: () => new Date("2026-11-08T12:00:00Z") }, "paired-20261108T100000Z");
   expect(readFileSync(paths.configFile, "utf8")).toBe(OLD);
   const restored = new SqliteStore(paths.database);
   expect(restored.get("after")).toBeUndefined();
   restored.close();
-  expect(existsSync(join(aside, "household.yaml"))).toBe(true); // what it replaced
-  expect(() => restoreBackup(paths, "../etc")).toThrow("no migration backup");
+  expect(pre).toBe("pre-restore-20261108T120000Z");
+  expect(existsSync(join(dir!, "..", pre, "household.yaml"))).toBe(true); // what it replaced, paired
+  expect(() => restoreMigrationBackup({ paths }, "../etc")).toThrow("no migration backup");
 }
 
 test("only the newest five backups are kept", () => {
@@ -256,7 +261,7 @@ test("only the newest five backups are kept", () => {
     writeFileSync(paths.configFile, OLD);
     backUpBeforeMigrating(paths, { now: new Date(`2026-11-08T${hour}:00:00Z`) });
   }
-  expect(listBackups(paths).map((each) => each.name)).toEqual([16, 15, 14, 13, 12].map((hour) => `pre-migrate-20261108T${hour}0000Z`));
+  expect(listBackups(paths).map((each) => each.name)).toEqual([16, 15, 14, 13, 12].map((hour) => `paired-20261108T${hour}0000Z`));
 });
 
 test("migration 3: browser and dev capabilities left as their templates made them get Node.js 22; edited ones stay", async () => {
@@ -798,4 +803,105 @@ test("incarnations are backfilled once: each bot and running sideworker its own 
     expect([incarnations.current("work", "sibling")!.id, incarnations.current("work", "sw-one")!.id]).toEqual([sibling.id, worker.id]);
     expect(incarnations.children(sibling.id)).toHaveLength(1);
   } finally { store.close(); }
+});
+
+/** A backup folder made by hand under `name` (an older Household's, or one to prune), with a database in it. */
+function handMade(paths: { stateDir: string }, name: string): void {
+  mkdirSync(join(paths.stateDir, "backups", name), { recursive: true });
+  writeFileSync(join(paths.stateDir, "backups", name, "household.db"), "x");
+}
+
+test("retention: both families in one pool per kind, newest first by time then collision number; the copy just made is never pruned, nor one a restore not finished names", () => {
+  const paths = household();
+  new SqliteStore(paths.database).close();
+  writeFileSync(paths.configFile, OLD);
+  // Five older start copies, newer than the clock now says: the new one is the oldest of the pool, and kept.
+  for (let day = 10; day < 15; day++) handMade(paths, `pre-migrate-202612${day}T000000Z`);
+  for (let day = 10; day < 16; day++) handMade(paths, `pre-migrate-202612${day}T000000Z-plugin-notes`);
+  const fresh = backUpBeforeMigrating(paths, { now: new Date("2026-12-01T00:00:00Z") }).dir!.split("/").at(-1)!;
+  // The copy just made counts among the five: it, and the four newest of the rest.
+  const start = listBackups(paths).filter((each) => each.kind === "start").map((each) => each.name);
+  expect(start).toEqual([14, 13, 12, 11].map((day) => `pre-migrate-202612${day}T000000Z`).concat(fresh));
+  // A plugin's copy prunes its own pool only (both families), never the start pool.
+  backUpDatabase(paths, "plugin-notes", new Date("2026-12-20T00:00:00Z"));
+  expect(listBackups(paths).filter((each) => each.kind === "plugin").map((each) => each.name)).toEqual(["paired-20261220T000000Z-plugin-notes", ...[15, 14, 13, 12].map((day) => `pre-migrate-202612${day}T000000Z-plugin-notes`)]);
+  expect(listBackups(paths).filter((each) => each.kind === "start")).toHaveLength(5);
+  // Two in one second: the later one (its collision number) first.
+  const again = household();
+  new SqliteStore(again.database).close();
+  writeFileSync(again.configFile, OLD);
+  for (let n = 0; n < 3; n++) backUpBeforeMigrating(again, { now: new Date("2026-12-24T11:57:19Z") });
+  expect(listBackups(again).map((each) => each.name)).toEqual(["paired-20261224T115719Z-3", "paired-20261224T115719Z-2", "paired-20261224T115719Z"]);
+  // A restore not finished names its backup and its pre-restore pair: neither is pruned while it is marked.
+  const absent = { absent: true as const };
+  writeRestoreMarker(again.stateDir, { format: 1, backup: "paired-20261224T115719Z", mode: "pair", lineage: "reset", pre: "pre-restore-20261224T115719Z", config: "/x/household.yaml", database: "/x/household.db", digests: { config: absent, database: absent }, preDigests: { config: absent, database: absent, lineage: absent }, stamp: "x" });
+  for (let hour = 12; hour < 19; hour++) backUpBeforeMigrating(again, { now: new Date(`2026-12-24T${hour}:00:00Z`) });
+  // The one the marker names counts among the five: it, and the four newest.
+  expect(listBackups(again).map((each) => each.name)).toEqual([18, 17, 16, 15].map((hour) => `paired-20261224T${hour}0000Z`).concat("paired-20261224T115719Z"));
+});
+
+test("what a crash left in the backups' folder (a copy being made, one being pruned) is never listed, and the next start's backup clears it", () => {
+  const paths = household();
+  new SqliteStore(paths.database).close();
+  writeFileSync(paths.configFile, OLD);
+  handMade(paths, ".paired-20261201T000000Z.partial");
+  handMade(paths, ".deleting-paired-20261130T000000Z-0a0b0c0d");
+  expect(listBackups(paths)).toEqual([]);
+  backUpBeforeMigrating(paths, { now: new Date("2026-12-02T00:00:00Z") });
+  expect(readdirSync(join(paths.stateDir, "backups")).sort()).toEqual(["paired-20261202T000000Z"]);
+});
+
+test("many copies in one second: each numbered above every one of that second and label (a pruned name is never taken again), the five newest kept, one order whatever the labels", () => {
+  const paths = household();
+  writeFileSync(paths.configFile, OLD);
+  const at = new Date("2026-12-24T10:00:00Z");
+  const made: string[] = [];
+  for (let n = 0; n < 9; n++) {
+    const store = new SqliteStore(paths.database);
+    store.set("copy", String(n)); // each one's contents its own
+    store.close();
+    made.push(backUpDatabase(paths, "plugin-notes", at).split("/").at(-1)!);
+  }
+  expect(made).toEqual(["paired-20261224T100000Z-plugin-notes", ...[2, 3, 4, 5, 6, 7, 8, 9].map((n) => `paired-20261224T100000Z-${n}-plugin-notes`)]);
+  expect(listBackups(paths).filter((each) => each.kind === "plugin").map((each) => each.name)).toEqual(made.slice(4).reverse());
+  for (const name of made.slice(4)) {
+    const copy = new Database(join(paths.stateDir, "backups", name, "household.db"), { readonly: true });
+    try { expect(copy.query("SELECT value FROM state WHERE key = 'copy'").get()).toEqual({ value: String(made.indexOf(name)) }); } finally { copy.close(); }
+  }
+});
+
+test("plugin copies of many labels in one second are numbered across the pool, in the order they were made: the five kept are the five newest, no name taken twice (GPT's a, b, c, d, z, e, z)", () => {
+  const paths = household();
+  writeFileSync(paths.configFile, OLD);
+  const at = new Date("2026-12-24T10:00:00Z");
+  const made: string[] = [];
+  ["a", "b", "c", "d", "z", "e", "z"].forEach((label, index) => {
+    const store = new SqliteStore(paths.database);
+    store.set("copy", String(index + 1));
+    store.close();
+    made.push(backUpDatabase(paths, `plugin-${label}`, at).split("/").at(-1)!);
+  });
+  expect(new Set(made).size).toBe(7);
+  expect(made).toEqual(["paired-20261224T100000Z-plugin-a", "paired-20261224T100000Z-2-plugin-b", "paired-20261224T100000Z-3-plugin-c", "paired-20261224T100000Z-4-plugin-d", "paired-20261224T100000Z-5-plugin-z", "paired-20261224T100000Z-6-plugin-e", "paired-20261224T100000Z-7-plugin-z"]);
+  const kept = listBackups(paths).filter((each) => each.kind === "plugin").map((each) => each.name);
+  const contents = kept.map((name) => {
+    const copy = new Database(join(paths.stateDir, "backups", name, "household.db"), { readonly: true });
+    try { return copy.query<{ value: string }, []>("SELECT value FROM state WHERE key = 'copy'").get()!.value; } finally { copy.close(); }
+  });
+  expect(contents).toEqual(["7", "6", "5", "4", "3"]);
+});
+
+test("the sweep removes only what Household made around a backup's name (a copy being made, one being pruned), never another folder of that shape, nor a link", () => {
+  const paths = household();
+  new SqliteStore(paths.database).close();
+  writeFileSync(paths.configFile, OLD);
+  const root = join(paths.stateDir, "backups");
+  mkdirSync(root, { recursive: true });
+  for (const name of [".paired-20261201T000000Z.partial", ".deleting-pre-restore-20261130T000000Z-0a0b0c0d", ".deleting-pre-migrate-20261129T000000Z-0a0b0c0e", ".manual.partial", ".pre-migrate-20261201T000000Z-manual.partial", ".deleting-notes", ".deleting-paired-20261130T000000Z", ".deleting-paired-20261130T000000Z-zzzzzzzz"]) handMade(paths, name);
+  const elsewhere = tempDir();
+  symlinkSync(elsewhere, join(root, ".paired-20261202T000000Z.partial"));
+  backUpBeforeMigrating(paths, { now: new Date("2026-12-02T00:00:00Z") });
+  // An older Household's name in a `.partial`: never one Household made (it made its folders under their own names).
+  expect(readdirSync(root).sort()).toEqual([".deleting-notes", ".deleting-paired-20261130T000000Z", ".deleting-paired-20261130T000000Z-zzzzzzzz", ".manual.partial", ".paired-20261202T000000Z.partial", ".pre-migrate-20261201T000000Z-manual.partial", "paired-20261202T000000Z-2"]); // the link's name taken: numbered above it
+  expect(existsSync(elsewhere)).toBe(true);
 });

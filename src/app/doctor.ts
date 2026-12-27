@@ -31,6 +31,7 @@ import { imageStatusLine, imageStatuses } from "./agent-images";
 import type { ImageSource } from "../core/image-lock";
 import { parkedFindings } from "./parked";
 import { backupFindings } from "./backup-guard";
+import { restoreMarkerProblem } from "./migrate-restore";
 import { microvmRuntime, standaloneMsbIsolation } from "./runtime-services";
 import { strayErrorsLine } from "./stray-errors";
 import { overlapOf, protectedFolderList } from "../infra/volume-folders";
@@ -126,6 +127,10 @@ const firstLine = (text: string) => text.split("\n")[0]!.trim();
  */
 export async function doctor({ paths, config, agents = knownAgents(), run, images = async () => ({ kind: "build" }), microsandbox = {}, msb = (args) => microvmRuntime(paths).invoke(args), systemTmp, bundled = bundledPlugins(), services }: DoctorDeps): Promise<Finding[]> {
   const findings: Finding[] = [];
+  // A migration restore not finished, before either store is read: nothing else is checked until it is (the database
+  // and the config may be half one backup's).
+  const marked = restoreMarkerProblem(paths.stateDir);
+  if (marked) return [{ ok: false, text: `restore: ${marked}` }, { ok: true, warning: true, text: "other checks are skipped until the restore is finished or abandoned" }];
   // Each harness's image: pinned (and whether msb holds it, verified), built here, or not obtainable.
   // Every harness's image, a bundled plugin's on or off (one the config has off marked so: a config that can't be read
   // marks none, and says why below).

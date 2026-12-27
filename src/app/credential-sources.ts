@@ -2,9 +2,11 @@ import { dirname, join } from "node:path";
 import type { CredentialKeys, CredentialSource, CredentialSourceDeps, Keeper, LiveCredentialSource, SigninInfo, SigninMint } from "../core/credential-source";
 import type { AgentSubject } from "../core/egress";
 import type { Endpoint } from "../core/network-policy";
+import type { KeyRef } from "../core/plugin";
 import type { ConfigStore } from "../infra/config-store";
 import { removeKeyFolder } from "../infra/key-folders";
 import type { SubjectSpec } from "./gateway";
+import type { KeySource } from "./source-values";
 
 /*
  * The credential sources as the rest of Household uses them: found in the registry (`knownCredentialSources`,
@@ -42,9 +44,88 @@ export function startCredentialSources(sources: Iterable<CredentialSource>, conf
   return [...sources].map((source) => ({ source, live: source.start({ root: credentialRoot(configFile, source), ...deps(source) }) }));
 }
 
-/** By harness, the keeper of its sign-ins' tokens: a harness without one keeps its sign-in keys without a token. */
+/** By source id, the keeper of its sign-ins' tokens: a source without one keeps its sign-in keys without a token. */
 export const keepersOf = (started: readonly StartedSource[]): Map<string, Keeper> =>
-  new Map(started.map(({ source, live }) => [source.harness, live.refresh]));
+  new Map(started.map(({ source, live }) => [source.id, live.refresh]));
+
+/**
+ * Source `id`'s keeper as a key source of `SourceValues`, told what to keep as a plugin's source is (p6-design.md §4.3):
+ * each `keep` starts a keeper for the keys it is handed (none: none), whose tokens, renewals and ends go to that
+ * generation's `out`. Once that reload has committed, it is the keeper in force and the one before is stopped; one whose
+ * reload failed, or was replaced first, is stopped. `whose`: whose sign-ins they are, as the log names them when its
+ * keeper can't start ("harness claude-code-tmux").
+ */
+export function keeperSource(id: string, keeper: Keeper, whose: string): KeySource {
+  let inForce: { stop(): void } | undefined;
+  /** Every keeper started and not stopped yet: Household's stop ends them all. */
+  const running = new Set<{ stop(): void }>();
+  let stopped = false;
+  const end = (session: { stop(): void } | undefined) => {
+    if (!session) return;
+    running.delete(session);
+    session.stop();
+  };
+  return {
+    id,
+    async keep(_generation, refs, out, given) {
+      const refOf = (name: string): KeyRef => refs.find((ref) => ref.key === name) ?? { target: "key", key: name, account: "" };
+      /** By key, the renewals this keeper said started and not yet ended, each settled when it says so. */
+      const underway = new Map<string, (() => void)[]>();
+      let session: { stop(): void } | undefined;
+      if (refs.length && !stopped) {
+        try {
+          session = await keeper({
+            keys: [...given.keys],
+            log: given.log,
+            onToken: (name, token, expiresAt) => { if (token) out.publish(refOf(name), token, expiresAt); else out.withdraw(refOf(name)); },
+            renewing: (name, started) => {
+              const open = underway.get(name) ?? [];
+              underway.set(name, open);
+              if (!started) { open.shift()?.(); return; }
+              let done!: () => void;
+              const over = new Promise<void>((settle) => { done = settle; });
+              open.push(done);
+              out.renewing(refOf(name), over);
+            },
+            ended: (name) => out.ended(refOf(name)),
+            mayRenew: given.mayRenew,
+            committed: out.committed,
+          });
+          running.add(session);
+        } catch {
+          // Fixed words: what a keeper says may quote a store.
+          given.log(`the sign-ins of ${whose} could not be checked; their bots wait for the next reload`);
+          for (const ref of refs) out.withdraw(ref);
+        }
+      }
+      if (stopped) end(session);
+      void out.committed.then((committed) => {
+        if (!committed) { end(session); return; }
+        if (inForce !== session) end(inForce);
+        inForce = session;
+      });
+    },
+    // Found off: its keepers end; a later keep (on again) starts its own.
+    off() {
+      for (const session of [...running]) end(session);
+      inForce = undefined;
+    },
+    stop() {
+      stopped = true;
+      for (const session of [...running]) end(session);
+      inForce = undefined;
+    },
+  };
+}
+
+/** The started sources' keepers as key sources, each by its id; `extra`: more by id, each in place of a started one's. */
+export function keeperSources(started: readonly StartedSource[], extra: ReadonlyMap<string, Keeper> = new Map()): KeySource[] {
+  const keepers = new Map([...keepersOf(started), ...extra]);
+  return [...keepers].map(([id, keeper]) => {
+    const source = started.find((each) => each.source.id === id)?.source;
+    return keeperSource(id, keeper, source ? `harness ${source.harness}` : `credential source ${id}`);
+  });
+}
 
 /** Whose sign-in key `key` is, from the first source holding one of that name. */
 export function signinInfo(started: readonly StartedSource[], key: string): SigninInfo | undefined {

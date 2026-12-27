@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { describedSourceProblem, isSourceManaged, sourceContributionsProblem, sourceHeaderProblem, sourceMarker, sourceMarkerOf, sourceValueProblem, SOURCE_VALUE_MAX } from "../../src/core/secret-sources";
+import { describedSourceProblem, isSourceManaged, refKey, sourceContributionsProblem, sourceHeaderProblem, sourceMarker, sourceMarkerOf, sourceRefOf, sourceValueProblem, SOURCE_VALUE_MAX } from "../../src/core/secret-sources";
 import { hostsOutside, scoutVmSecret, type Secret } from "../../src/core/secrets";
 import { configSchemas } from "../../src/infra/config-schema";
 
@@ -92,3 +92,13 @@ test("the hosts a source gives no values for, compared as endpoints: an explicit
   expect(hostsOutside(["api.github.com:8443", "raw.githubusercontent.com"], declared)).toEqual(["api.github.com:8443", "raw.githubusercontent.com"]);
 });
 
+
+test("a ref is a secret's or a key's (p6-design.md §4.2): each read back in its own shape, each keyed apart, never one for the other", () => {
+  expect(sourceRefOf({ target: "key", key: "claude", account: "org-1" })).toEqual({ target: "key", key: "claude", account: "org-1" });
+  expect(sourceRefOf({ target: "secret", house: "work", secret: "gh", account: "7" })).toEqual({ target: "secret", house: "work", secret: "gh", account: "7" });
+  // Only its own fields: anything else a plugin hands back is dropped.
+  expect(sourceRefOf({ target: "key", key: "claude", account: "org-1", house: "work" })).toEqual({ target: "key", key: "claude", account: "org-1" });
+  for (const raw of [{ target: "key", account: "org-1" }, { target: "key", key: 1, account: "org-1" }, { target: "key", key: "claude" }, { target: "secret", key: "claude", account: "7" }, { target: "other", key: "claude", account: "7" }, null, "key"]) expect(sourceRefOf(raw)).toBeUndefined();
+  // A key named like a workspace's secret is another ref, even of a workspace named "key" (its line is no workspace's name).
+  expect(refKey("s", { target: "key", key: "gh", account: "7" })).not.toBe(refKey("s", { target: "secret", house: "key", secret: "gh", account: "7" }));
+});

@@ -28,13 +28,13 @@ const fails = (work: () => unknown) => { try { work(); } catch (error) { return 
 
 test("one backup or restore at a time: a live lock refuses, saying who; a dead, failed or silent one is taken over, once", () => {
   const stateDir = tempDir();
-  const first = BackupLock.acquire(stateDir, "export", "pending", { now: () => T0, alive });
-  expect(fails(() => BackupLock.acquire(stateDir, "import", "pending", { now: () => T0, alive }))).toBe(`a backup is running (pid ${process.pid}, since 2026-11-03T21:15:07.000Z): wait for it to finish (if none runs, this clears at 2026-11-03T21:30:07.000Z)`);
+  const first = BackupLock.acquire(stateDir, "import", "pending", { now: () => T0, alive });
+  expect(fails(() => BackupLock.acquire(stateDir, "export", "pending", { now: () => T0, alive }))).toBe(`a restore is running (pid ${process.pid}, since 2026-11-03T21:15:07.000Z): wait for it to finish (if none runs, this clears at 2026-11-03T21:30:07.000Z)`);
   // Its pid gone: taken over, the old state given back for its cleanup.
   const second = BackupLock.acquire(stateDir, "import", "pending", { now: () => T0, alive: dead });
   expect(second.previous?.nonce).toBe(first.lock.nonce);
   // A heartbeat older than the longest hold: as gone, its pid alive or not.
-  const third = BackupLock.acquire(stateDir, "export", "pending", { now: () => T0 + STALE_AFTER_MS, alive, settleMs: 0 });
+  const third = BackupLock.acquire(stateDir, "import", "pending", { now: () => T0 + STALE_AFTER_MS, alive, settleMs: 0 });
   expect(third.previous?.nonce).toBe(second.lock.nonce);
   // A holder that failed and said so: stale at once.
   third.lock.fail();
@@ -43,7 +43,7 @@ test("one backup or restore at a time: a live lock refuses, saying who; a dead, 
 
 test("a holder whose lock was taken over (it slept past the limit) stops: it writes nothing, and its release leaves the new holder's lock", () => {
   const stateDir = tempDir();
-  const sleeper = BackupLock.acquire(stateDir, "export", "standalone", { now: () => T0, alive }).lock;
+  const sleeper = BackupLock.acquire(stateDir, "import", "standalone", { now: () => T0, alive }).lock;
   const taker = BackupLock.acquire(stateDir, "export", "pending", { now: () => T0 + STALE_AFTER_MS + 1, alive, settleMs: 0 }).lock;
   expect(fails(() => sleeper.update({ mode: "daemon" }))).toBe("this backup's or restore's lock was taken over (it was stopped too long): it stopped here; run it again");
   sleeper.release();
@@ -52,12 +52,26 @@ test("a holder whose lock was taken over (it slept past the limit) stops: it wri
   expect(there && "state" in there ? there.state.mode : undefined).toBe("pending");
 });
 
+test("an export whose process is there is never taken over, however old its heartbeat (asleep, stopped), said failed or not: its pid gone, it is", () => {
+  const stateDir = tempDir();
+  const exporter = BackupLock.acquire(stateDir, "export", "daemon", { now: () => T0, alive });
+  for (const late of [STALE_AFTER_MS + 1, 10 * STALE_AFTER_MS]) {
+    expect(fails(() => BackupLock.acquire(stateDir, "import", "pending", { now: () => T0 + late, alive, settleMs: 0 }))).toBe(`a backup is running (pid ${process.pid}, since 2026-11-03T21:15:07.000Z): wait for it to finish (if none runs, this clears once process ${process.pid} ends)`);
+  }
+  // It goes on as it was: its own check before publishing finds the lock still its own.
+  expect(() => exporter.lock.update({})).not.toThrow();
+  // One that said it failed, its process still there: held all the same.
+  exporter.lock.fail();
+  expect(fails(() => BackupLock.acquire(stateDir, "import", "pending", { now: () => T0, alive }))).toContain("a backup is running");
+  expect(BackupLock.acquire(stateDir, "import", "pending", { now: () => T0 + STALE_AFTER_MS + 1, alive: dead }).previous?.nonce).toBe(exporter.lock.nonce);
+});
+
 test("a stale lock taken over by many processes at once: exactly one wins, the others are refused by it", async () => {
   // A few rounds: a race between takers shows only now and then.
   for (let round = 0; round < 6; round++) {
     const stateDir = tempDir();
     // Its holder failed and said so: stale for every taker at once.
-    writeFileSync(join(stateDir, "backup.lock"), JSON.stringify({ pid: process.pid, nonce: "0".repeat(32), kind: "export", mode: "standalone", started: "2026-11-03T21:15:07.000Z", heartbeat: Date.now(), failed: true }));
+    writeFileSync(join(stateDir, "backup.lock"), JSON.stringify({ pid: process.pid, nonce: "0".repeat(32), kind: "import", mode: "standalone", started: "2026-11-03T21:15:07.000Z", heartbeat: Date.now(), failed: true }));
     const outputs = await raceTakers("backup", stateDir);
     expect(outputs.filter((output) => output === "won")).toHaveLength(1);
     expect(outputs.filter((output) => output !== "won").every((output) => output.startsWith("refused: a backup is running"))).toBe(true);
