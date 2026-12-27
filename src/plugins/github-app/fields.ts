@@ -7,12 +7,16 @@ import { KEY_MAX_CHARS } from "./jwt.ts";
  * installation's repositories, some of its permissions (none said: all it was granted).
  */
 
+/** The most the narrowing's fields take, as typed. */
+const REPOSITORIES_CHARS = 4000;
+const PERMISSIONS_CHARS = 2000;
+
 export const FIELDS: FormField[] = [
   { key: "appId", label: "App ID", hint: "On the App's settings page (About).", type: "string", maxLength: 20 },
   { key: "installationId", label: "Installation ID", hint: "The number at the end of the installation's settings address.", type: "string", maxLength: 20 },
   { key: "privateKey", label: "Private key", hint: "The .pem file GitHub gave when you generated the key. Household never shows it again: keep your own copy.", type: "string", secret: true, multiline: true, maxLength: KEY_MAX_CHARS },
-  { key: "repositories", label: "Repositories", hint: "Names, comma-separated (owner/ optional): tokens reach only these. Empty: every repository the installation has.", type: "string", maxLength: 4000 },
-  { key: "permissions", label: "Permissions", hint: "name:read or name:write, comma-separated (contents:write, pull_requests:write): tokens get only these. Empty: all the installation was granted.", type: "string", maxLength: 2000 },
+  { key: "repositories", label: "Repositories", hint: "Names, comma-separated (owner/ optional): tokens reach only these. Empty: every repository the installation has.", type: "string", maxLength: REPOSITORIES_CHARS },
+  { key: "permissions", label: "Permissions", hint: "name:read or name:write, comma-separated (contents:write, pull_requests:write): tokens get only these. Empty: all the installation was granted.", type: "string", maxLength: PERMISSIONS_CHARS },
 ];
 
 /** The most repositories one token may name (GitHub's own limit). */
@@ -58,8 +62,14 @@ export function narrowingOf(repositories: unknown, permissions: unknown): (Narro
   return { repositories: repos, permissions: granted, owners };
 }
 
-/** The narrowing as the form shows it again (a reconnect starts from it). */
-export const narrowingFields = (narrowing: Narrowing): { repositories: string; permissions: string } => ({
-  repositories: narrowing.repositories.join(", "),
-  permissions: Object.entries(narrowing.permissions).map(([name, level]) => `${name}:${level}`).join(", "),
-});
+/**
+ * The narrowing as the account's row shows it: within the form's own limits, so what is shown is
+ * always what the form takes back (`, ` between entries, or a bare `,` once that would not fit: no entry is lost).
+ */
+export const narrowingFields = (narrowing: Narrowing): { repositories: string; permissions: string } => {
+  const joined = (entries: string[], max: number) => (entries.join(", ").length <= max ? entries.join(", ") : entries.join(","));
+  return {
+    repositories: joined(narrowing.repositories, REPOSITORIES_CHARS),
+    permissions: joined(Object.entries(narrowing.permissions).map(([name, level]) => `${name}:${level}`), PERMISSIONS_CHARS),
+  };
+};

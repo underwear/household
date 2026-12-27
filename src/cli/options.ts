@@ -75,6 +75,8 @@ export const OPTIONS = {
   yes: { type: "boolean", short: "y" },
   "keep-files": { type: "boolean" },
   "delete-files": { type: "boolean" },
+  "remove-accounts": { type: "boolean" },
+  "keep-accounts": { type: "boolean" },
   port: { type: "string" },
   listen: { type: "string" },
   "wait-seconds": { type: "string" },

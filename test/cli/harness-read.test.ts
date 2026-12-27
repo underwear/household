@@ -47,9 +47,9 @@ test("every edit command with no daemon awaits the one read of the bundled plugi
   const wrong = await house("pet", "set", "work", "fox", "--model", "nope");
   expect(wrong.code).toBe(1);
   expect(wrong.out).toContain("bot work/fox: unknown model 'nope' for harness claude-code-tmux");
-  // A secret on a variable a harness sets is refused at write, naming it.
+  // A secret on a variable a harness sets is refused before the write, naming it (with the harnesses the read made).
   const clash = await house("secret", "add", "work", "timeout", "--host", "tool.example.com", "--env", "MCP_TOOL_TIMEOUT", "--value", "a-secret-value-1234");
   expect(clash.code).toBe(1);
-  expect(clash.out).toContain("its variable MCP_TOOL_TIMEOUT is one harness Claude Code sets itself");
+  expect(clash.out).toContain("MCP_TOOL_TIMEOUT is one harness Claude Code sets itself: choose another variable");
   expect(readFileSync(configFile, "utf8")).toContain("        model: sonnet\n");
 }, 60_000);

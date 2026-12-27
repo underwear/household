@@ -49,10 +49,12 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
   // The plugins' credential sources (a GitHub App): an extra way to add a secret, beside the form for your own tokens.
   const [sources, setSources] = useState<SourceSummary[]>([]);
   const [fromSource, setFromSource] = useState<SourceSummary>();
+  const [sourcesError, setSourcesError] = useState<string>();
   const dialog = useDialog();
   const load = useCallback(() => Promise.all([
     api.secrets(house).then(setSecrets, (e: Error) => setError(e.message)),
-    api.secretSources(house).then(setSources, () => setSources([])),
+    // A list that can't be read now (busy: a change of the accounts under way) keeps the one shown, and says why.
+    api.secretSources(house).then((list) => { setSources(list); setSourcesError(undefined); }, (e: Error) => setSourcesError(e.message)),
   ]), [house]);
   useEffect(() => void load(), [load]);
   const save = async (write: Promise<unknown>, done: string) => {
@@ -63,14 +65,18 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
       await load();
     }
   };
-  const removeAccount = (source: SourceSummary, account: string, label: string) =>
-    dialog.open({
+  // The account as the list showed it when the dialog opened (its workspace's revision, its version): fixed through the
+  // confirmation, so a confirmation left open across a remade workspace or a replaced account removes nothing.
+  const removeAccount = (source: SourceSummary, account: string, label: string) => {
+    const seen = sourceAccountSeen(source, account);
+    return dialog.open({
       title: `Remove ${source.label} account ${label}?`,
       body: `What Household keeps for it, its private key included, is deleted at once. Keep your own copy if you will add it again.`,
       confirmLabel: "Remove",
       danger: true,
-      onConfirm: () => save(api.removeSourceAccount(house, source.id, account), `${source.label} account ${label} removed`),
+      onConfirm: () => save(api.removeSourceAccount(house, source.id, account, seen), `${source.label} account ${label} removed`),
     });
+  };
   const remove = (secret: SecretView) =>
     dialog.open({
       title: `Remove secret ${secret.name}?`,
@@ -162,11 +168,19 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
           })}
         </List>
       </Section>
+      {sourcesError && (
+        <p className="hint danger" role="alert">
+          {sourcesError}{" "}
+          <button type="button" className="text-btn plain text-link" onClick={() => void load()}>Try again</button>
+        </p>
+      )}
       <SourceAccountsSection sources={sources} onRemove={removeAccount} />
       {fromSource && (
         <SourceSecretDialog
           house={house}
-          source={fromSource}
+          source={sources.find((each) => each.id === fromSource.id) ?? fromSource}
+          opened={fromSource.revision}
+          reloadSources={async () => { await api.secretSources(house).then(setSources, () => undefined); }}
           allow={allow}
           taken={(secrets ?? []).map(({ name }) => name)}
           noteMax={noteMax}
@@ -191,6 +205,11 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
       {dialog.element}
     </Page>
   );
+}
+
+/** What removing `account` of `source` carries: the workspace's revision and the account's version, as `source` lists them. */
+export function sourceAccountSeen(source: SourceSummary, account: string): { revision: string; version: string } {
+  return { revision: source.revision, version: source.accounts.find((each) => each.id === account)?.version ?? "" };
 }
 
 /** No preset: the form starts empty. */

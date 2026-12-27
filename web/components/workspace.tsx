@@ -13,13 +13,14 @@ import { WorkspaceSideworkers } from "./bot-sideworkers";
 import { SideworkerProfiles } from "./sideworker-profiles";
 import { SkillsPage } from "./skills";
 import { NETWORK_PRESETS, type NetworkPreset } from "../../src/core/network-presets";
-import { useEffect, useState } from "react";
-import { api, outOfDate, OUT_OF_DATE, type WorkspaceView, type KeyView, type MeView, type WriteView } from "../api";
+import { useEffect, useState, type ReactNode } from "react";
+import { api, ApiError, outOfDate, OUT_OF_DATE, type WorkspaceView, type KeyView, type MeView, type WriteView, type WorkspaceAccountsView } from "../api";
 import { workspacePath, navigate, type WorkspaceTab } from "../router";
 import { ChannelsPage } from "./channels";
 import { ChatPage } from "./chat";
 import { useDialog, type DialogSpec } from "./dialog";
-import { SelectField, TextField } from "./fields";
+import { ChoiceList, SelectField, TextField } from "./fields";
+import { accountsLine, outcomeLines, type AccountsOutcome } from "../../src/core/secret-sources";
 import { Cluster, Page, Panel, Section, Stack } from "./layout";
 import { BotsPage, type Capacity } from "./bots";
 import { WorkspaceOverviewPage } from "./workspace-overview";
@@ -307,15 +308,90 @@ function DeleteSection({ house, refresh, notify }: DeleteProps) {
   );
 }
 
-/** Deleting a workspace: one choice for all its bots' files, keeping them (archived) preselected. */
+/**
+ * A workspace deletion's refusal as the dialog says it: its words already say what was done (once, as the daemon formats
+ * it); only what is left of its accounts is added from the outcome.
+ */
+export function deletionError(error: unknown): unknown {
+  const outcome = refusalOutcome(error);
+  const left = outcome ? outcomeLines(outcome).find((line) => line.startsWith("left: ")) : undefined;
+  // A removal attempted (done, failed or uncertain): the consent it carried is spent, so trying again starts from a
+  // fresh review.
+  const again = spentConsent(outcome) ? " Its accounts are read again: review them before trying again." : "";
+  return left || again ? new Error(`${error instanceof Error ? error.message : ""}.${left ? ` ${left[0]!.toUpperCase()}${left.slice(1)}.` : ""}${again}`) : error;
+}
+
+/** Whether a refusal's outcome shows a removal was attempted (removed, failed or uncertain): its consent is spent then. */
+const spentConsent = (outcome: AccountsOutcome | undefined): boolean => Boolean(outcome && (outcome.removed.length || outcome.failed || outcome.uncertain?.length));
+
+/** What a workspace deletion's refusal did, as its data says (`AccountsOutcome`). */
+const refusalOutcome = (error: unknown): AccountsOutcome | undefined => (error instanceof ApiError ? (error.data as { outcome?: AccountsOutcome } | undefined)?.outcome : undefined);
+
+/**
+ * Deleting a workspace: one choice for all its bots' files, keeping them (archived) preselected; and while a credential
+ * source (a GitHub App) has accounts in it, what becomes of them, chosen deliberately: removed first (exactly those
+ * listed), or kept as orphans (a workspace of its name can't be created until they are pruned). It can be confirmed only
+ * once its accounts were read for the very workspace this page shows (its revision), and the deletion is bound to it.
+ */
 export function DeleteWorkspaceDialog({ house, onClose, onDeleted }: { house: WorkspaceView; onClose: () => void; onDeleted: (warning: string | undefined) => Promise<void> }) {
-  const evicted = house.pets.map((pet) => pet.display);
+  // The workspace as the dialog opened on it (its name, its revision, its bots): fixed; a page refreshed meanwhile for
+  // another workspace of the name ends the dialog rather than move what it deletes.
+  const [pinned] = useState(() => ({ name: house.name, revision: house.revision, pets: house.pets.map((pet) => pet.display) }));
+  const evicted = pinned.pets;
+  const [view, setView] = useState<WorkspaceAccountsView | undefined>();
+  const [failed, setFailed] = useState<string>();
+  const [accounts, setAccounts] = useState<"" | "remove" | "keep">("");
+  // Read when it opens, and again once a refusal spent its consent (accounts removed already): a fresh review.
+  const [reads, setReads] = useState(0);
+  useEffect(() => { void api.workspaceAccounts(pinned.name).then(setView, (error: Error) => setFailed(error.message)); }, [pinned.name, reads]);
+  const { blocked, more, choice } = deleteWorkspaceState(pinned, view, failed, accounts, setAccounts, house);
   return <DeleteWithFilesDialog
     plural
-    title={`Delete workspace ${house.name}?`}
+    title={`Delete workspace ${pinned.name}?`}
     body={`${evicted.length > 0 ? `Deletes ${evicted.join(", ")}: their` : "Its bots'"} VMs and Docker disks, memory, scheduled tasks, queued messages and pending approvals go, so bots added later under their names start empty.`}
     confirmLabel="Delete workspace"
+    more={more}
+    blocked={blocked}
     onClose={onClose}
-    onConfirm={async (files) => onDeleted(await written(api.deleteWorkspace(house.name, files)))}
+    onConfirm={async (files) => {
+      if (blocked || !view) throw new Error("Its credential source accounts are not read yet.");
+      try {
+        return await onDeleted(await written(api.deleteWorkspace(pinned.name, files, view, choice)));
+      } catch (error) {
+        if (spentConsent(refusalOutcome(error))) { setView(undefined); setAccounts(""); setReads((n) => n + 1); }
+        throw deletionError(error);
+      }
+    }}
   />;
+}
+
+/**
+ * What the delete dialog of `house` may do now, given its accounts' view (`view`, or why it could not be read): blocked
+ * while it loads, failed, or was read for another workspace of the name than the page's (another revision); with
+ * accounts, blocked until the owner chose what becomes of them (with sources that can't be listed, only keeping them).
+ */
+export function deleteWorkspaceState(house: Pick<WorkspaceView, "name" | "revision">, view: WorkspaceAccountsView | undefined, failed: string | undefined, accounts: "" | "remove" | "keep", choose: (value: "" | "remove" | "keep") => void, now: Pick<WorkspaceView, "name" | "revision"> = house): { blocked: boolean; more: ReactNode; choice?: "remove" | "keep" } {
+  if (now.name !== house.name || now.revision !== house.revision) return { blocked: true, more: <p className="error" role="alert">Workspace {house.name} changed while this dialog was open (deleted or made again): close it, and look again.</p> };
+  if (failed) return { blocked: true, more: <p className="error" role="alert">Its credential source accounts could not be read: {failed}. Nothing can be deleted until they are.</p> };
+  if (!view) return { blocked: true, more: <p className="hint">Reading its credential source accounts…</p> };
+  if (house.revision === undefined || view.revision !== house.revision) return { blocked: true, more: <p className="error" role="alert">Workspace {house.name} was deleted or made again since this page was loaded: reload the page, and look again.</p> };
+  const held = view.sources.filter((each) => each.accounts.length);
+  const count = held.reduce((sum, each) => sum + each.accounts.length, 0);
+  if (!held.length && !view.unknown.length) return { blocked: false, more: undefined };
+  const options = [
+    ...(view.unknown.length ? [] : [{ value: "remove", label: `Remove its ${count} account${count === 1 ? "" : "s"}, then delete`, description: "What their plugins keep for them (a private key, say) is deleted first; the workspace goes only once none is left." }]),
+    { value: "keep", label: "Delete anyway, keep them as orphans", description: "They stay, listed under Plugins, until you delete them there; a workspace of this name can't be created meanwhile." },
+  ];
+  const choice = accounts === "" || (accounts === "remove" && view.unknown.length) ? undefined : accounts;
+  return {
+    blocked: choice === undefined,
+    choice,
+    more: (
+      <>
+        <p className="hint danger">Credential source accounts of this workspace: {accountsLine({ sources: held, unknown: view.unknown })}.</p>
+        {view.unknown.length > 0 && <p className="hint">{view.unknown.map((each) => `${each.label}'s can't be listed now (${each.why})`).join("; ")}: turn {view.unknown.length === 1 ? "its plugin" : "their plugins"} on to remove them first, or delete the workspace keeping them as orphans.</p>}
+        <ChoiceList label="Its accounts" value={accounts} onChange={(value) => choose(value as "remove" | "keep")} options={options} />
+      </>
+    ),
+  };
 }
