@@ -118,11 +118,11 @@ test("Errors: a Telegram call that fails says so with no path; ctx.net's failure
   const daemon = await g.start({ plugins: { bundled }, outbound: { origins: new Map([...g.origins, ...telegramOrigins(`http://127.0.0.1:${closed}`)]) } });
   try {
     await waitFor(() => g.lines.some((line) => line.includes("plugin telegram") && line.includes("polling failed")), DELIVERED_MS);
-    // What Telegram's code is told by ctx.net of a request that failed (its token in the path): the host, nothing more.
-    // The plugin's own logged words are deliberately stricter ("Telegram getUpdates failed: unreachable"): no path, no
-    // token, and no host either.
+    // What Telegram's code is told by ctx.net of a request that failed (its token in the path): the host and the error's
+    // code, nothing more. The plugin logs those words alone, after its class, with how long the call ran.
     const told = await rejection(spied[0]!.ctx.net!.fetch!(`https://api.telegram.org/bot${TG_TOKEN}/getMe`));
-    expect(told).toContain("api.telegram.org");
+    expect(told).toBe("plugin Telegram could not reach api.telegram.org (ECONNREFUSED)");
+    expect(g.lines.find((line) => line.includes("polling failed"))).toMatch(/polling failed \(Telegram getUpdates failed: unreachable \(could not reach api\.telegram\.org \(ECONNREFUSED\), after \d+\.\d s\)\); retrying$/);
     for (const words of [told, ...g.lines.filter((line) => /telegram/i.test(line))]) {
       expect(words).not.toContain("/bot");
       expect(words).not.toContain("getMe");

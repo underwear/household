@@ -78,7 +78,7 @@ export function telegramBotToken(runtime: TelegramRuntime, now = () => Date.now(
       try {
         me = await getMe(runtime, value);
       } catch (error) {
-        throw lib.userError(isRefusedToken(error) ? "Telegram does not know this bot token (revoked, or mistyped?)" : `Telegram could not be asked about the token (${(error as Error).message}); try again`);
+        throw lib.userError(isRefusedToken(error) ? "Telegram does not know this bot token (revoked, or mistyped?)" : `Telegram could not be asked about the token: ${(error as Error).message}; try again`);
       }
       if (requireTopics && !me.has_topics_enabled) throw lib.userError(`@${me.username} has threads off: turn on Threaded Mode in @BotFather (Bot Settings → Threads Settings), then try again`);
       const shown = `@${me.username}`;
