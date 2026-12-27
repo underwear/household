@@ -419,3 +419,45 @@ test("with Telegram off, Test connection names the plugin it needs, as the inbox
   await kit.setPlugin("telegram", false);
   await expect(kit.inboxes.test(updates, "work")).rejects.toThrow("Not checked: it needs plugin Telegram, which is off (Settings → Plugins, or `house plugin enable telegram`); its settings and events are kept");
 });
+
+test("Telegram failing in the middle of a read, then on again at once with the bot given to another inbox: the bot stays held until the failed read's transport let it go; never two reads at once, no 409 (re-check M1)", async () => {
+  const news = { ...updates, name: "news", title: "News" };
+  const slow = slowCancelDialer(400);
+  const { kit, reservations, api } = setup({ dialer: slow.dialer });
+  api.slow("getUpdates", 1500, "4242");
+  await kit.start();
+  await leased(reservations);
+  await kit.tick(3600_000);
+  await waitFor(() => slow.active("4242") === 1, 2_000);
+  // In one reload: the inbox renamed (its bot another inbox's now) and Telegram's section broken: it fails at once.
+  kit.setHouses([work([news])]);
+  await kit.host.reconcile({ telegram: { enabled: "not a switch" } });
+  expect(kit.host.list().find((each) => each.id === "telegram")?.state).toBe("failed");
+  // Fixed at once: on again, the new inbox asks for its bot and reads.
+  await kit.host.reconcile({ telegram: { enabled: true } });
+  expect(kit.host.list().find((each) => each.id === "telegram")?.state).toBe("active");
+  await waitFor(() => (reservations.holderOf(BOT) as { words?: () => string } | undefined)?.words?.() === "workspace work's inbox news", 5_000);
+  const granted = Date.now();
+  await Bun.sleep(30);
+  await kit.tick(3600_000);
+  await waitFor(() => api.calls.filter((call) => call.method === "getUpdates" && call.bot === "4242").length >= 2, 5_000);
+  await Bun.sleep(300);
+  expect(granted >= slow.settled[0]!).toBe(true);
+  expect(slow.peak("4242")).toBe(1);
+  expect(api.conflicts).toEqual([]);
+}, 30_000);
+
+test("an async one-shot timer of a pending lease takes the inbox's own bot after an await (ctx.timers.sleep): held as the inbox's (re-check M3)", async () => {
+  const plugin = leasing((ctx, _real, _source, signal) => new Promise((resolve) => {
+    ctx.timers.timeout(async () => {
+      await ctx.timers.sleep(10);
+      resolve(await ctx.messenger!.holdBot("4242", { words: () => "x" }, signal));
+    }, 10);
+  }));
+  const { kit, reservations } = setup({ plugin });
+  await kit.start();
+  await waitFor(() => reservations.holderOf(BOT) !== undefined, 2_000);
+  expect(reservations.holderOf(BOT)!.kind).toBe("inbox");
+  expect((reservations.holderOf(BOT) as { words(): string }).words()).toBe("workspace work's inbox updates");
+  expect(kit.host.list().find((each) => each.id === "telegram")?.state).toBe("active");
+});

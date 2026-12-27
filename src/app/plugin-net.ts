@@ -54,6 +54,11 @@ export interface NetScope {
   park(error: Error): Promise<never>;
   /** A request dispatched (the dialer called after every rule passed): counted for the call it runs under too. */
   dispatched?(): void;
+  /**
+   * A dispatched request's exchange with the dialer, settling once its transport has let it go (answered, failed, or its
+   * cancellation done): what the host waits for before a bot's lock goes at a generation's finish (P5.7 re-check M1).
+   */
+  inFlight?(settling: Promise<unknown>): void;
   /** Runs `fn` when everything open must close: the generation's finish (the drain's end). */
   onEnd(fn: () => void): void;
   /** What a call after the end is told. */
@@ -211,7 +216,9 @@ export function pluginNet(scope: NetScope, io: OutboundIO): { fetch(url: string 
         scope.ledger.dispatched++;
         scope.dispatched?.();
         let response: Response;
-        try { response = await io.dialer.fetch(pinned, request); } catch (error) { throw stopped(error); }
+        const dialing = io.dialer.fetch(pinned, request);
+        scope.inFlight?.(dialing.then(() => undefined, () => undefined));
+        try { response = await dialing; } catch (error) { throw stopped(error); }
         const location = response.headers.get("location");
         const next = redirectedMethod(response.status, method);
         // A stream is never sent twice: a redirect that would send it again is given back, as one past `follow` is.

@@ -346,6 +346,15 @@ describe("activate, ctx and generations (M7)", () => {
     expect(ticks).toBe(after);
   });
 
+  test("an async timer's failure counts as a synchronous one's: three in ten minutes make it degraded (P5.7 re-check M3)", async () => {
+    let ctx!: PluginContext;
+    const { host } = setup({ bundled: [bundled("ticker", { activate: (given: PluginContext) => { ctx = given; } })] });
+    await start(host, on("ticker"));
+    for (let i = 0; i < 3; i++) ctx.timers.timeout(async () => { await ctx.timers.sleep(5); throw new Error("tick failed later"); }, 1);
+    await waitFor(() => view(host, "ticker").state === "degraded");
+    expect(view(host, "ticker").reason).toContain("its timers failed 3 times");
+  });
+
   test("a settings listener is told of a change; an old one never is", async () => {
     const heard: unknown[] = [];
     const { host } = setup({ bundled: [bundled("tuned", { activate: (ctx: PluginContext) => { ctx.settings.onChange((settings) => heard.push(settings)); } }, { settings: { type: "object", properties: { level: { type: "integer", default: 1 } } } })] });

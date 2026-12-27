@@ -25,7 +25,7 @@ import type { ContextBlock } from "../core/context";
 import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
-import { grantWords, type OwnerRequestKind, type PluginOwnerRequests, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type PluginTurns, type PluginProcess, type ProcessLedger, type RouteBot, type ToolCaller, type TurnEvent, type TurnTarget, type ConnectorContribution, type DescribedConnector, type PluginConnectors, type CredentialSourceContribution } from "../core/plugin";
+import { grantWords, type OwnerRequestKind, type PluginOwnerRequests, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, NET_TIMEOUT_MAX_MS, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type PluginTurns, type PluginProcess, type ProcessLedger, type RouteBot, type ToolCaller, type TurnEvent, type TurnTarget, type ConnectorContribution, type DescribedConnector, type PluginConnectors, type CredentialSourceContribution } from "../core/plugin";
 import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, SCRIPT_MAX_BYTES, ownTablePrefix, PLUGIN_ID, pluginSection, sectionWarning, validateManifest, type HarnessFiles, type PluginManifest } from "../core/plugin-manifest";
 import { pluginSettings } from "../core/plugin-settings";
 import { errorRef, type McpTool } from "../infra/mcp-server";
@@ -158,6 +158,16 @@ export interface CallRecord {
 export class Generation {
   private live = true;
   private done = false;
+  /**
+   * Its requests dispatched through `ctx.net` whose transport has not let them go yet (P5.7 re-check M1): the bots' locks
+   * it holds are kept, by the host, until these settle, even when it ends at once (a failure).
+   */
+  readonly dispatching = new Set<Promise<unknown>>();
+  /** Keeps `settling` among `dispatching` until it settles. */
+  track(settling: Promise<unknown>): void {
+    this.dispatching.add(settling);
+    void settling.finally(() => this.dispatching.delete(settling));
+  }
   /** Calls into the plugin's code under this generation, still running. */
   inFlight = 0;
   /** Those calls' records, while they run. */
@@ -2668,18 +2678,24 @@ export class PluginHost {
       if (origin?.plugin !== entry.id || origin.generation !== gen.id || (!origin.ownedInbox && !origin.inboxLease)) return undefined;
       return { ...(origin.ownedInbox ? { ownedInbox: origin.ownedInbox } : {}), ...(origin.inboxLease ? { inboxLease: origin.inboxLease } : {}), boundBy: origin.boundBy ?? origin };
     };
-    const timerCallback = (fn: () => void, binding = bindingOf()) => () => {
+    const timerCallback = (fn: () => unknown, binding = bindingOf()) => () => {
       if (!gen.alive) return;
       const bind = (record: CallRecord) => {
         if (binding?.ownedInbox) record.ownedInbox = binding.ownedInbox;
         if (binding?.inboxLease) record.inboxLease = binding.inboxLease;
         if (binding) record.boundBy = binding.boundBy;
       };
-      try { this.call(entry.id, gen, "a timer", fn, binding ? { record: bind } : {}); } catch (error) {
+      const failed = (error: unknown) => {
         const at = this.now();
         entry.timerFailures = [...entry.timerFailures.filter((each) => at - each < TIMER_WINDOW_MS), at];
         if (entry.timerFailures.length >= TIMER_FAILURES) this.degrade(entry, `its timers failed ${TIMER_FAILURES} times in ${TIMER_WINDOW_MS / 60_000} minutes (the last: ${reasonOf(error)})`);
-      }
+      };
+      // An async callback's promise is the call's (its record runs until it settles: a lease's binding lasts as long, M3);
+      // its failure counts as a synchronous one's.
+      try {
+        const result: unknown = this.call(entry.id, gen, "a timer", fn as () => unknown, binding ? { record: bind } : {});
+        if (result && typeof (result as { then?: unknown }).then === "function") (result as Promise<unknown>).then(undefined, failed);
+      } catch (error) { failed(error); }
     };
     const houseOf = (name: string) => this.deps.houses().find((house) => house.name === name);
     const ctx: PluginContext = {
@@ -2703,7 +2719,8 @@ export class PluginHost {
       timers: {
         timeout: (fn, ms) => {
           strict();
-          const timer = setTimeout(timerCallback(() => { timers.delete(cancel); fn(); }), ms);
+          // Its result handed on (an async callback's promise: the host tracks it, M3).
+          const timer = setTimeout(timerCallback(() => { timers.delete(cancel); return (fn as () => unknown)(); }), ms);
           timer.unref?.();
           const cancel = () => { clearTimeout(timer); timers.delete(cancel); };
           timers.add(cancel);
@@ -2972,7 +2989,20 @@ export class PluginHost {
     const held = new Set<() => void>();
     // At the drain's end: every lock it holds let go, and the bots its channels were told of forgotten (a next activation
     // holds only those its own reconcile is told of).
-    gen.onFinish(() => { for (const release of [...held]) release(); held.clear(); entry.toldBots = undefined; });
+    // A lock is let go only once the requests the generation dispatched have settled (their transport let them go): one
+    // that ends at once (a failure) keeps, host-owned, the bots it read until its reads are over, so a quick recovery, or
+    // another reader of the bot, waits for them in the background and never reads beside them (re-check M1). Bounded by
+    // the longest a request may take.
+    gen.onFinish(() => {
+      const releases = [...held];
+      held.clear();
+      entry.toldBots = undefined;
+      const pending = [...gen.dispatching];
+      if (pending.length === 0) { for (const release of releases) release(); return; }
+      let bound: ReturnType<typeof setTimeout> | undefined;
+      const capped = new Promise<void>((resolve) => { bound = setTimeout(resolve, NET_TIMEOUT_MAX_MS); bound.unref?.(); });
+      void Promise.race([Promise.allSettled(pending), capped]).then(() => { clearTimeout(bound); for (const release of releases) release(); });
+    });
     const keyOf = (bot: PluginBot): string => {
       const platforms = entry.manifest?.provides.platforms ?? [];
       const id = typeof bot === "string" ? bot : bot && typeof bot === "object" ? (bot as { id?: unknown }).id : undefined;
@@ -3125,6 +3155,7 @@ export class PluginHost {
         park: (error) => this.park(error),
         // What it dispatched, counted for the call it runs under too (the outcome rules' ledger, §2.2 step 8).
         dispatched: () => { const record = this.calls.getStore(); if (record?.plugin === entry.id && record.generation === gen.id) record.ledger.dispatched++; },
+        inFlight: (settling) => gen.track(settling),
         // Everything still open closes at the drain's end (its finish, step 6), not at its end.
         onEnd: (fn) => gen.onFinish(fn),
         offWords: () => offWords(entry.label),
