@@ -1,6 +1,7 @@
 import type { SeenChat } from "../../plugin-api/index.ts";
 import { BotApi, isTelegramError } from "./bot-api.ts";
 import { SeenChats } from "./chats.ts";
+import { handOff } from "./release.ts";
 import type { TelegramRuntime } from "./runtime.ts";
 import type { Update } from "./updates.ts";
 
@@ -13,6 +14,11 @@ export interface TelegramBotOptions {
   retryMs?: number;
   /** How long one getUpdates waits for updates. */
   pollSeconds?: number;
+  /**
+   * The most a stopped poller keeps its bot for requests its transport has not let go yet (one that ignores the
+   * abort): Household's own bound for a finishing run's locks (`NET_TIMEOUT_MAX_MS`, five minutes) unless given.
+   */
+  releaseCapMs?: number;
   /**
    * Who reads the bot, in the owner's words (read live: the bot kept while its workspace or channel changes), as its lock
    * names its poller (`ctx.messenger.holdBot`).
@@ -152,7 +158,9 @@ export class TelegramBot {
     } catch {
       // Its loop catches everything it can; what is left (the plugin turned off under it) ends the read, quietly.
     } finally {
-      release();
+      // Its poll ends now (no one waits on a slow cancellation: not a reload, not a stop); its bot goes once its
+      // requests have been let go by their transport, or at the cap (release.ts, as every reader of a bot hands it on).
+      handOff(this.api, this.options.runtime, release, this.options.releaseCapMs);
     }
   }
 
