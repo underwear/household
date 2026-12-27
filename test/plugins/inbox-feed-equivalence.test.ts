@@ -91,3 +91,27 @@ test("a source answering with a redirect is judged as any status, as before: nev
   expect(error).toBeInstanceOf(HouseholdError);
   expect((error as Error).message).toBe("Source returned HTTP 301");
 });
+
+test("an empty placeholder answer is no feed, as before; one with its metadata and no entries is an empty feed: two polls read as before (P5.6 review M4)", async () => {
+  const entries = Array.from({ length: 20 }, (_, n) => `<item><title>Old ${n}</title><guid>old-${n}</guid></item>`).join("");
+  const full = `<rss><channel><title>T</title>${entries}</channel></rss>`;
+  const atomFull = `<feed>${Array.from({ length: 20 }, (_, n) => `<entry><id>a-${n}</id><title>Old ${n}</title></entry>`).join("")}</feed>`;
+  const rdfFull = `<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">${Array.from({ length: 20 }, (_, n) => `<item><title>Old ${n}</title><link>https://r.example/${n}</link></item>`).join("")}</rdf:RDF>`;
+  const cases: [string, string][] = [
+    ["<feed/>", atomFull], ["<feed></feed>", atomFull], ["<rss><channel/></rss>", full], ["<rss/>", full], ["<rdf:RDF/>", rdfFull],
+    [`<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/>`, rdfFull],
+    ["<rss><channel><title>Quiet</title><link>https://site.example/</link></channel></rss>", full],
+    [`<feed xmlns="http://www.w3.org/2005/Atom"><title>Quiet</title></feed>`, atomFull],
+  ];
+  const signal = new AbortController().signal;
+  for (const [placeholder, then] of cases) for (const initial of ["new", "latest"] as const) {
+    const oldFirst = await before(source, undefined, initial, signal, undefined, undefined, answer(placeholder)).then((result) => result, (error: Error) => ({ error: error.message }));
+    const nowFirst = await pollFeed(answer(placeholder), lib.xml, source, undefined, initial, signal).then((result) => result, (error: Error) => ({ error: error.message }));
+    expect([placeholder, initial, JSON.stringify(nowFirst)]).toEqual([placeholder, initial, JSON.stringify(oldFirst)]);
+    // The next answer is the whole feed: from the cursor kept (or none, the first refused), as before.
+    const cursorOf = (result: unknown) => (result as { cursor?: string }).cursor;
+    const oldThen = await before(source, cursorOf(oldFirst), initial, signal, undefined, undefined, answer(then));
+    const nowThen = await pollFeed(answer(then), lib.xml, source, cursorOf(nowFirst), initial, signal);
+    expect([placeholder, initial, "then", JSON.stringify(nowThen)]).toEqual([placeholder, initial, "then", JSON.stringify(oldThen)]);
+  }
+});

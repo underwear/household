@@ -212,6 +212,8 @@ const firstOf = (node: XmlNode, ...names: string[]): XmlNode[] => {
   for (const name of names) { const found = all(node, name); if (found.length) return found; }
   return [];
 };
+/** Whether an element is something, as the parser's model read it: one with no attribute, child or text was an empty string. */
+const something = (node: XmlNode | undefined): node is XmlNode => !!node && (node.children.length > 0 || Object.keys(node.attrs).length > 0 || node.text !== "");
 /** An element the parser kept as text alone (no attribute, no child): what a channel's own link was read as. */
 const bare = (node: XmlNode) => Object.keys(node.attrs).length === 0 && node.children.length === 0;
 /** The first link of `links` that is the alternate one (no `rel`, or `alternate`). */
@@ -225,12 +227,15 @@ export async function pollFeed(get: Get, xml: PluginLib["xml"], source: Fields, 
   try { document = xml.parse(text, { maxBytes: 2_000_000 * 4 }); } catch { throw new SourceError("Expected valid RSS or Atom XML without a DTD"); }
   const feedNodes = all(document, "feed"), rss = all(document, "rss")[0], rdf = all(document, "RDF")[0];
   const feed = feedNodes[0];
-  const atom = !!feed;
+  // An empty element (`<feed/>`, `<channel/>`: no attribute, no child, no text) is no feed, as the parser's model read it
+  // (an empty string): a placeholder answer is refused, never taken for an empty feed's baseline (P5.6 review M4).
+  const atom = something(feed);
   // As the parser's model read it: one channel is the channel; several are no one channel (their items not read).
   const channels = all(rss, "channel");
   const channel = channels.length === 1 ? channels[0] : undefined;
-  if (!atom && !channels.length && !rdf) throw new SourceError("Expected an RSS or Atom feed");
-  const entries = atom ? all(feed, "entry") : rss && channels.length ? all(channel, "item") : all(rdf, "item");
+  if (!atom && !(channels.length > 1 || something(channel)) && !something(rdf)) throw new SourceError("Expected an RSS or Atom feed");
+  const channelItems = channel ? all(channel, "item") : [];
+  const entries = atom ? all(feed, "entry") : channelItems.length ? channelItems : all(rdf, "item");
   // Relative links resolve against the site the feed declares (Atom's `xml:base` or alternate link, RSS's channel link),
   // never against the address it was fetched from: that is the inbox's, and bots never get it. None declared: dropped.
   const rdfChannels = all(rdf, "channel");
