@@ -300,3 +300,36 @@ describe("turned off mid-check (P5.6 review H3)", () => {
     expect(journalOf(kit.store).find("work", "alice", {}).events).toHaveLength(1);
   });
 });
+
+describe("the loop's slots (P5.6 review M1, Opus m5)", () => {
+  test("four inboxes waiting for their bots take no slot: a ready fifth is checked; a refused Check now leaves the running check counted", async () => {
+    const { houseInboxSchema: schema } = await import("../../src/core/house-inboxes");
+    const { inboxesFor } = await import("./inbox-kit");
+    const { SqliteStore } = await import("../../src/infra/sqlite-store");
+    const bots = [1, 2, 3, 4].map((n) => schema.parse({ name: `bot${n}`, title: `Bot ${n}`, channel: "1", pets: ["alice"], intervalSeconds: 60, source: { kind: "telegram-bot", token: `${n}2345:${"A".repeat(35)}` } }));
+    const ready = schema.parse({ name: "ready", title: "Ready", channel: "1", pets: ["alice"], intervalSeconds: 60, source: { kind: "http", url: "https://example.com/feed" } });
+    let polls = 0;
+    let release: (() => void) | undefined;
+    let gate: Promise<void> | undefined;
+    const service = inboxesFor(new SqliteStore(":memory:"), { post: async () => {}, pet: () => {} }, async (source) => {
+      if (source.kind === "http") { polls++; await gate; }
+      return { items: [] };
+    }, Date.now, undefined, new Uint8Array(), undefined,
+    // Their bots read by someone else: never granted.
+    () => new Promise(() => {}), { consumer: () => ({ state: "on" as const }) });
+    service.setHouses([house({ inboxes: [...bots, ready] })]);
+    service.tick();
+    await Bun.sleep(10);
+    expect(polls).toBe(1);
+    // A check under way, a Check now of it refused: the running one stays counted.
+    gate = new Promise<void>((resolve) => { release = resolve; });
+    const running = service.scheduler.run("work", "ready").catch(() => {});
+    await Bun.sleep(10);
+    await expect(service.scheduler.run("work", "ready")).rejects.toThrow("already being checked");
+    expect(service.scheduler.status("work").find((each) => each.name === "ready")!.running).toBe(true);
+    release!();
+    await running;
+    expect(service.scheduler.status("work").find((each) => each.name === "ready")!.running).toBe(false);
+    await service.stop();
+  });
+});

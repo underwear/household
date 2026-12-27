@@ -29,7 +29,7 @@ export interface SchedulerDeps {
 }
 
 export class InboxScheduler {
-  /** The checks this loop started and are under way, by inbox: at most four at once, as before. */
+  /** The checks of this loop Household admitted and are under way, by inbox: at most four at once, as before. */
   private readonly running = new Set<string>();
 
   constructor(private readonly deps: SchedulerDeps) {}
@@ -63,12 +63,16 @@ export class InboxScheduler {
   /** One check of inbox `name` now (a tick's, or the owner's "Check now"): refused in Household's words when it may not run. */
   async run(house: string, name: string): Promise<void> {
     const key = stateKey(house, name);
-    this.running.add(key);
-    try {
-      await this.deps.inbox.check(house, name, (check) => this.checkWith(house, name, check));
-    } finally {
-      this.running.delete(key);
-    }
+    // Counted only once Household admitted it (synchronously, as the check starts): one refused (waiting for its bot,
+    // already checked by another run) takes no slot and clears no other run's (P5.6 review M1).
+    await this.deps.inbox.check(house, name, async (check) => {
+      this.running.add(key);
+      try {
+        await this.checkWith(house, name, check);
+      } finally {
+        this.running.delete(key);
+      }
+    });
   }
 
   /** The check itself, within Household's admission: everything it saves, posts and delivers is for `check.generation`. */
