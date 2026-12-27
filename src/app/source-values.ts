@@ -99,6 +99,11 @@ export interface SourceValuesDeps {
    * placement follows.
    */
   changed?(key: string, hasToken: boolean): void;
+  /**
+   * The end of the reload queue's job the calling `prepare` runs in (`QueueJobs`), if it runs in one: its sources' `out`s
+   * are told `reloaded` once it has settled after their commit. None: `reloaded` follows `committed`.
+   */
+  jobEnded?(): Promise<void> | undefined;
 }
 
 /**
@@ -287,6 +292,10 @@ export class SourceValues {
     if (this.keysPending?.state === "pending") this.keysPending.state = "cancelled";
     this.keysPending = undefined;
     const committed = new Promise<boolean>((decide) => { this.outcomes.set(generation, decide); });
+    // Its job over as well (whatever followed the commit in it, placing bots and starting VMs): never before the commit,
+    // false whenever `committed` is. A source's renewal that boots a VM waits for this (p6-design.md §4.4, M5).
+    const ended = this.deps.jobEnded?.();
+    const reloaded = committed.then((handed) => (handed ? (ended ?? Promise.resolve()).then(() => true) : false));
     const providers = this.providers();
     const resolved = new Map<string, Resolved>();
     const problems: string[] = [];
@@ -320,7 +329,7 @@ export class SourceValues {
     for (const provider of providers) {
       if (!this.usable(provider)) continue;
       const handed = refs.get(provider) ?? [];
-      const out = this.outFor(provider, generation, handed, bindings, committed);
+      const out = this.outFor(provider, generation, handed, bindings, committed, reloaded);
       try {
         const result: unknown = provider.run("keep", () => provider.contribution!.keep(generation, Object.freeze(handed.map((ref) => Object.freeze({ ...ref }))), out));
         if (result && typeof (result as { then?: unknown }).then === "function") (result as Promise<unknown>).then(undefined, () => {});
@@ -335,7 +344,7 @@ export class SourceValues {
       const value = entry.key === undefined ? undefined : this.current(entry)?.value;
       return { ...(value === undefined ? {} : { value }), hosts: entry.hosts, ...(entry.binding === undefined ? {} : { binding: entry.binding }) };
     };
-    const keys = signins ? this.prepareKeys(generation, signins.placed, signins.keys, committed) : undefined;
+    const keys = signins ? this.prepareKeys(generation, signins.placed, signins.keys, committed, reloaded) : undefined;
     // A token that ran out by the time the first looks are done is none (never what readiness or the apply takes).
     const tokensOf = async (): Promise<ReadonlyMap<string, string>> => (keys ? keys.first.then(() => { this.dropExpired(keys.stage); return new Map(keys.stage.tokens); }) : new Map());
     return {
@@ -368,7 +377,7 @@ export class SourceValues {
    * first look (`first`). A key whose source Household has none of gets no token: its file is empty, its hosts closed. A
    * source found off is told nothing, and whatever it ran for its keys ends (`KeySource.off`).
    */
-  private prepareKeys(generation: number, placed: readonly PlacedPet[], keys: readonly AgentKey[], committed: Promise<boolean>): { stage: KeyGeneration; first: Promise<void> } {
+  private prepareKeys(generation: number, placed: readonly PlacedPet[], keys: readonly AgentKey[], committed: Promise<boolean>, reloaded: Promise<boolean>): { stage: KeyGeneration; first: Promise<void> } {
     // Each key a bot runs on that names a sign-in, by the source whose marker it is (the bot's own harness's use).
     const bySource = new Map<string, { key: AgentKey; account: string }[]>();
     for (const key of keys) {
@@ -389,7 +398,7 @@ export class SourceValues {
         }
         const own = bySource.get(source.id) ?? [];
         const refs: readonly KeyRef[] = Object.freeze(own.map(({ key, account }) => Object.freeze({ target: "key" as const, key: key.name, account })));
-        const out = this.keyOut(source, stage, new Set(refs.map((ref) => refKey(source.id, ref))), committed);
+        const out = this.keyOut(source, stage, new Set(refs.map((ref) => refKey(source.id, ref))), committed, reloaded);
         try { await source.keep(generation, refs, out, { keys: own.map(({ key }) => key), log: (text) => this.keyLog(text), mayRenew: () => this.renewalsOpen }); }
         catch {
           // Fixed words: what it threw may quote a store. Its keys have no token from this generation (their bots unready).
@@ -421,7 +430,7 @@ export class SourceValues {
    * once), and while its source is on; once a later reload has committed, or its own failed, they go nowhere. A renewal
    * under way counts whichever generation says it for the stop (`settled`); a request waits only for the one in force's.
    */
-  private keyOut(source: KeySource, stage: KeyGeneration, handed: ReadonlySet<string>, committed: Promise<boolean>): SourceOut {
+  private keyOut(source: KeySource, stage: KeyGeneration, handed: ReadonlySet<string>, committed: Promise<boolean>, reloaded: Promise<boolean>): SourceOut {
     const ignored = (why: string) => this.once(`credential source ${source.id}: what it gave was ignored: ${why}`);
     const keyOf = (raw: unknown): string | undefined => {
       if (this.stopped) return undefined;
@@ -453,6 +462,7 @@ export class SourceValues {
         if (key !== undefined && counts() && !stage.tokens.has(key)) stage.ended.add(key);
       },
       committed,
+      reloaded,
     });
   }
 
@@ -722,7 +732,7 @@ export class SourceValues {
   }
 
   /** The `out` of generation `generation` of `provider`, for the refs it was handed. */
-  private outFor(provider: SourceProvider, generation: number, handed: readonly SourceRef[], bindings: ReadonlyMap<string, string>, committed: Promise<boolean>): SourceOut {
+  private outFor(provider: SourceProvider, generation: number, handed: readonly SourceRef[], bindings: ReadonlyMap<string, string>, committed: Promise<boolean>, reloaded: Promise<boolean>): SourceOut {
     const keys = new Set(handed.map((ref) => refKey(provider.id, ref)));
     const born = provider.generation;
     const ignored = (why: string) => this.once(`credential source ${provider.label}: what it gave was ignored: ${why}`);
@@ -770,6 +780,7 @@ export class SourceValues {
         if (check(raw)) ignored("a secret's value is withdrawn (withdraw), never ended");
       },
       committed,
+      reloaded,
     });
   }
 

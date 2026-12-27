@@ -90,6 +90,7 @@ export function keeperSource(id: string, keeper: Keeper, whose: string): KeySour
             ended: (name) => out.ended(refOf(name)),
             mayRenew: given.mayRenew,
             committed: out.committed,
+            reloaded: out.reloaded,
           });
           running.add(session);
         } catch {

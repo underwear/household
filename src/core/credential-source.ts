@@ -48,11 +48,17 @@ export interface KeeperOptions {
   /**
    * Whether the reload that started it handed its keys over to it (`SourceOut.committed`): `true` once that reload's
    * commit made it the keeper in force (the gateway has what it published); `false` when the reload failed or a later
-   * one replaced it first (it is being stopped). The first-look rule (p6-design.md §4.6): no renewal that boots a VM
-   * starts before this resolves `true`, whichever of its timers reaches one (its expiry and withdrawals never wait for
-   * it). Absent: started outside a reload.
+   * one replaced it first (it is being stopped). Handover only: the rest of that reload may still be running.
+   * Absent: started outside a reload.
    */
   committed?: Promise<boolean>;
+  /**
+   * Whether that reload has finished, having committed (`SourceOut.reloaded`): `true` once `committed` is and the reload's
+   * job is over; `false` whenever `committed` is. The first-look rule (p6-design.md §4.4, §4.6): no renewal that boots a
+   * VM starts before this resolves `true`, whichever of its timers reaches one, since a sign-in VM is refused while the
+   * reload it is asked from runs (its expiry and withdrawals never wait for it). Absent: as `committed`.
+   */
+  reloaded?: Promise<boolean>;
 }
 /**
  * Keeps a source's tokens fresh, the first ones ready when it resolves, until it is stopped. A token it published that

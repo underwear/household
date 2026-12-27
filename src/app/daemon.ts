@@ -173,6 +173,7 @@ import { outboundOriginsText, pluginHostEnv, pluginOfFailure, pluginsDir } from 
 import type { PluginRecords } from "../infra/plugin-store";
 import type { PluginStorage } from "../infra/plugin-sql";
 import { savedGatewayPorts } from "../infra/gateway-ports";
+import { QueueJobs } from "./queue-jobs";
 import { HOUSE_FEATURES, KEPT_SWITCHES, type KeptSwitch } from "../core/house-features";
 
 export interface DaemonDeps {
@@ -1050,6 +1051,8 @@ export async function startDaemon(deps: DaemonDeps) {
   // The credential sources (each harness's sign-ins), started once. A source that signs in or renews in a throwaway VM
   // boots one of its harness's image, reaching that source's sign-in hosts alone.
   const utilities = new Map<string, SubjectSpec & { subject: AgentSubject }>();
+  /** The reload queue's jobs (`enqueue`), each under a record its code and what it starts carry. */
+  const queueJobs = new QueueJobs();
   const bundledHere = deps.plugins?.bundled ?? bundledPlugins();
   /**
    * The image a source's sign-in VM boots (its `utility`, checked): the bundled plugin's whose manifest provides its
@@ -1121,6 +1124,8 @@ export async function startDaemon(deps: DaemonDeps) {
     mark: (plugin, slot, value, expiresAt) => plugins.markFor(plugin, slot, value, expiresAt),
     seen: (value) => secretsSeen.remember([value]),
     keySources: keeperSources(sources, deps.keepers),
+    // The queue's job a prepare runs in, if any: its sources are told once it has finished (`SourceOut.reloaded`).
+    jobEnded: () => queueJobs.current()?.ended,
     // A token that goes or comes back after a commit: placement follows (`tokenChanged`, below).
     changed: (key, has) => tokenChanged(key, has),
   });
@@ -1427,7 +1432,8 @@ export async function startDaemon(deps: DaemonDeps) {
   let queued = 0;
   const enqueue = <T>(job: () => Promise<T>): Promise<T> => {
     queued++;
-    const run = queue.then(job).finally(() => { queued--; });
+    // Each under a record of its own (`QueueJobs`): what it starts knows while it runs, and a utility VM is refused then.
+    const run = queue.then(() => queueJobs.run(job)).finally(() => { queued--; });
     queue = run.catch(() => {});
     return run;
   };

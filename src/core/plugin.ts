@@ -664,8 +664,7 @@ export interface SourceOut {
    * in force (the gateway's rules and files are this reload's, its publications are written at once from then on, and
    * the generation before is replaced); `false` when that reload failed or a later `keep` replaced this one before it
    * committed. It says nothing of the rest of the reload: what follows the commit (placing bots, starting their VMs) may
-   * still be running, or fail, after it resolves `true`. (P6.3's utility VMs, refused while their reload runs, need a
-   * signal of their own for that, not this one.)
+   * still be running, or fail, after it resolves `true`: `reloaded` says when that is over.
    *
    * **The first-look rule** (p6-design.md §4.6): `keep` runs inside a reload, so its first look publishes what the
    * source has and never starts a renewal there (a sign-in VM, a refresh that rotates a token). No renewal of this
@@ -675,6 +674,14 @@ export interface SourceOut {
    * written once it has passed.
    */
   readonly committed: Promise<boolean>;
+  /**
+   * The end of the reload that called `keep`: `true` once it committed (`committed` resolved `true`) **and** everything
+   * of it has finished (bots placed, their VMs started, or its failure after the commit); `false` whenever `committed`
+   * is. A sign-in VM (`ctx.agents.utility`) is refused while the reload it is asked from still runs (its network needs
+   * a reload of its own, which would wait behind this one), so a renewal that boots one waits for this, not for
+   * `committed`. It never resolves `true` before `committed` does.
+   */
+  readonly reloaded: Promise<boolean>;
 }
 
 /**
