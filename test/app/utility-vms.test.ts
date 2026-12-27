@@ -488,11 +488,75 @@ test("drain: VMs still handed out are closed, and every first removal under way 
     expect(drained).toBe(true);
     expect(r.booted.map(({ closed }) => closed)).toEqual([true]);
   }
-  // Its bound: a removal that never ends is given up on, said false.
-  const stuck = rig({ remove: () => new Promise<boolean>(() => {}) });
+  // Its bound is the stop's one deadline: a removal that never ends is given up on there, said false, and a drain after
+  // that gets no time of its own (it answers at once, arming nothing).
+  let clock = 1_000_000;
+  const stuck = rig({ remove: () => new Promise<boolean>(() => {}), now: () => clock });
   await stuck.vms.open(ask({ lasting: true }));
-  const bounded = stuck.vms.drain(1000);
-  await waitFor(() => stuck.timers.set.some(({ ms }) => ms === 1000));
-  stuck.timers.set.find(({ ms }) => ms === 1000)!.fn();
+  await stuck.vms.stop(clock + 1000);
+  const deadline = stuck.timers.set.find(({ ms }) => ms === 1000)!;
+  const bounded = stuck.vms.drain();
+  await Bun.sleep(20);
+  clock += 1000;
+  deadline.fn();
   expect(await bounded).toBe(false);
+  const armed = stuck.timers.set.length;
+  expect(await Promise.race([stuck.vms.drain(), Bun.sleep(50).then(() => "waited")])).toBe(false);
+  expect(stuck.timers.set.length).toBe(armed);
+});
+
+test("a stop's one deadline: a slow first removal of a boot cut short is given up on there, its caller refused at once, and no later drain waits again", async () => {
+  let clock = 1_000_000;
+  let alive = true;
+  const fresh = rig({ remove: () => new Promise<boolean>(() => {}), now: () => clock, boot: async (image, identity, env, options) => { options.still?.(); fresh.booted.push({ pet: identity.pet, env, options, image, closed: false }); alive = false; return { exec: async () => ({ ok: true, output: "" }) }; } });
+  let refused: string | undefined;
+  const opening = fresh.vms.open(ask({ alive: () => alive, gone: "gone" })).catch((error: Error) => { refused = error.message; });
+  await waitFor(() => fresh.booted.length === 1);
+  await fresh.vms.stop(clock + 5000);
+  await Bun.sleep(20);
+  // Its removal never ends: the caller waits for it until the deadline only.
+  expect(refused).toBeUndefined();
+  const drained = fresh.vms.drain();
+  clock += 5000;
+  fresh.timers.set.find(({ ms }) => ms === 5000)!.fn();
+  await opening;
+  expect(refused).toBe("gone");
+  expect(await drained).toBe(false);
+  expect(await fresh.vms.drain()).toBe(false);
+});
+
+test("a stop's drain waits for a boot that may have a VM (its image ready, not handed out yet), then for its removal; an image still downloading is not waited for", async () => {
+  // Booting when the stop comes: its VM started, its boot not returned.
+  {
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => { release = resolve; });
+    let boots = 0;
+    const s = rig({ boot: async (image, identity, env, options) => { boots++; if (!options.still?.()) throw new Error("no longer wanted"); s.booted.push({ pet: identity.pet, env, options, image, closed: false }); await started; return { exec: async () => ({ ok: true, output: "" }) }; } });
+    const opening = s.vms.open(ask({ lasting: true })).catch((error: Error) => error);
+    await waitFor(() => s.booted.length === 1);
+    await s.vms.stop();
+    let drained: boolean | undefined;
+    const draining = s.vms.drain().then((done) => { drained = done; });
+    await Bun.sleep(50);
+    expect(drained).toBeUndefined();
+    release();
+    await draining;
+    expect(drained).toBe(true);
+    // Never handed out: refused, its VM removed before the drain said done.
+    expect(((await opening) as Error).message).toBe(STOPPING_WORDS);
+    expect(s.removed).toEqual([s.booted[0]!.pet]);
+    expect(boots).toBe(1);
+  }
+  // Its image still downloading (no `still` asked yet): the drain does not wait for it.
+  {
+    const s = rig();
+    let release!: () => void;
+    s.gate = new Promise<void>((resolve) => { release = resolve; });
+    const opening = s.vms.open(ask()).catch((error: Error) => error);
+    await waitFor(() => s.boots === 1);
+    await s.vms.stop();
+    expect(await Promise.race([s.vms.drain(), Bun.sleep(100).then(() => "waited")])).toBe(true);
+    release();
+    expect(((await opening) as Error).message).toBe(STOPPING_WORDS);
+  }
 });

@@ -35,11 +35,8 @@ export const UTILITY_LIFETIME_MS: Readonly<Record<UtilityPurpose, number>> = { s
 export const UTILITY_REMOVAL_RETRY_MS = { base: 1_000, max: 60_000 } as const;
 /** The refusal of a utility VM asked from inside a reload (the first-look rule, M5). */
 export const INSIDE_RELOAD_WORDS = "a sign-in VM can't start inside a reload; schedule it after";
-/**
- * How long the end of a stop waits for the removals of utility VMs under way (`drain`): within the half minute the stop
- * leaves after its renewal wait (`SERVICE_STOP_TIMEOUT_S`). A removal takes seconds.
- */
-export const STOP_REMOVAL_WAIT_MS = 15_000;
+/** How long a drain waits when no stop gave it a deadline (tests; a stop always gives one: `stop(deadline)`). */
+export const DRAIN_DEFAULT_MS = 15_000;
 /** The refusal of a utility VM asked for, or still waiting for a place, once Household is stopping. */
 export const STOPPING_WORDS = "Household is stopping: no sign-in VM starts now";
 
@@ -106,6 +103,7 @@ export interface UtilityVmsDeps {
   /** Fixed words only. */
   log?(text: string): void;
   timers?: { set(fn: () => void, ms: number): unknown; clear(handle: unknown): void };
+  now?(): number;
 }
 
 /** A VM handed out, as the service keeps it until it is gone. */
@@ -121,8 +119,27 @@ export class UtilityVms {
   private readonly retrying = new Map<string, unknown>();
   /** First removal attempts under way (a close, a boot that failed or was no longer wanted): what a stop drains. */
   private readonly removing = new Set<Promise<void>>();
+  /**
+   * Boots from the moment a VM may exist (its image ready, `still` said yes) until it is handed out or its first removal
+   * has begun: what a stop drains too. An image's download, a retry and a gateway reload are none of them.
+   */
+  private readonly booting = new Set<Promise<void>>();
   private stopped = false;
+  /** The stop's one deadline for everything of the VMs' (`stop(deadline)`), and its passing. */
+  private deadline?: number;
+  private readonly passed = Promise.withResolvers<void>();
   constructor(private readonly deps: UtilityVmsDeps) {}
+
+  private now(): number { return this.deps.now?.() ?? Date.now(); }
+
+  /** Sets the stop's deadline (the first one given stands) and arms its passing. */
+  private arm(deadline: number): void {
+    if (this.deadline !== undefined) return;
+    this.deadline = deadline;
+    const left = deadline - this.now();
+    if (left <= 0) this.passed.resolve();
+    else this.timers.set(() => this.passed.resolve(), left);
+  }
 
   private get timers() {
     return this.deps.timers ?? { set: (fn: () => void, ms: number) => { const timer = setTimeout(fn, ms); timer.unref?.(); return timer; }, clear: (handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>) };
@@ -161,16 +178,28 @@ export class UtilityVms {
     const pet = `u-${randomBytes(5).toString("hex")}`;
     // Asked to boot: from here a VM of this name may exist, and its place goes only once its removal is confirmed.
     let asked = false;
+    let settleBoot: (() => void) | undefined;
     let booted: BootedUtility | undefined;
     try {
       if (!alive()) throw gone();
       this.deps.subjects.set(pet, utilitySubject(pet, ask.hosts));
       await this.deps.network();
       if (!alive()) throw gone();
+      // Asked right before the VM is started, once its image is ready: from a yes on, a VM of this name may exist, and
+      // a stop's drain waits for this boot until it is handed out or its first removal has begun.
+      const mayStart = () => {
+        if (!alive()) return false;
+        if (!settleBoot) {
+          const { promise, resolve } = Promise.withResolvers<void>();
+          this.booting.add(promise);
+          settleBoot = () => { this.booting.delete(promise); resolve(); };
+        }
+        return true;
+      };
       try {
         asked = true;
         booted = await this.deps.boot(image, { house: UTILITY_SUBJECT, pet }, ask.utility.env, {
-          utility: ask.purpose, ...(ask.progress ? { progress: tell } : {}), ...(ask.lasting ? { lasting: true } : {}), still: alive,
+          utility: ask.purpose, ...(ask.progress ? { progress: tell } : {}), ...(ask.lasting ? { lasting: true } : {}), still: mayStart,
         });
       } catch (error) {
         throw alive() ? error : gone();
@@ -179,40 +208,56 @@ export class UtilityVms {
     } catch (error) {
       this.dropSubject(pet);
       // A failed partial boot, or a caller gone after the boot: its place is held until the VM is confirmed gone.
-      // Its first removal awaited before the caller hears: a renewal's keeper holds its key until then, so a stop waiting
-      // for renewals waits for this too (and `drain` for whatever else is left).
-      if (asked) await this.retire(pet, letGo); else letGo();
+      // Its first removal awaited before the caller hears (a renewal's keeper holds its key until then, so a stop's wait
+      // for renewals covers it), but never past the stop's deadline: a sign-in request unwinds then, refused, its
+      // removal still tracked (`drain`) and the rest left to the next start's sweep.
+      if (asked) {
+        const removal = this.retire(pet, letGo);
+        settleBoot?.();
+        await Promise.race([removal, this.passed.promise]);
+      } else letGo();
       throw error;
     }
-    return this.handOut(ask, pet, booted, letGo);
+    const vm = this.handOut(ask, pet, booted, letGo);
+    settleBoot?.();
+    return vm;
   }
 
   /**
-   * Household stops: no VM starts any more, those waiting for a place are refused, and every VM handed out is closed
-   * but a renewal's (`lasting`: its exchange may be under way, and the stop waits for it; its owner closes it). Removals
-   * still unconfirmed stop being tried (the next start's sweep, `removeUtilities`, takes what is left).
+   * Household stops, everything of the VMs' due by `deadline` (one for the whole stop: the first given stands): no VM
+   * starts any more, those waiting for a place are refused, and every VM handed out is closed but a renewal's
+   * (`lasting`: its exchange may be under way, and the stop waits for it; its owner closes it), their removals waited
+   * for until the deadline at most. Removals still unconfirmed stop being tried (the next start's sweep,
+   * `removeUtilities`, takes what is left).
    */
-  async stop(): Promise<void> {
+  async stop(deadline: number = this.now() + DRAIN_DEFAULT_MS): Promise<void> {
     this.stopped = true;
+    this.arm(deadline);
     for (const places of this.places.values()) for (const waiter of places.waiting.splice(0)) waiter.cancel(new HouseholdError(STOPPING_WORDS));
-    await Promise.all([...this.running].filter((vm) => !vm.lasting).map((vm) => vm.close().catch(() => {})));
+    const closing = Promise.all([...this.running].filter((vm) => !vm.lasting).map((vm) => vm.close().catch(() => {})));
+    await Promise.race([closing, this.passed.promise]);
     for (const handle of this.retrying.values()) this.timers.clear(handle);
     this.retrying.clear();
   }
 
   /**
    * The end of a stop, after its wait for renewals (whose VMs `stop` spared): every VM still handed out is closed (a
-   * plugin's renewal VM with no exchange left, say), and the first removal attempts under way are waited for, within
-   * `ms`, so none is cut by the runtime's last cancel. Retries and the reloads that drop subjects are not waited for.
-   * Resolves to whether all of them settled in time.
+   * plugin's renewal VM with no exchange left, say), and the boots that may have a VM and the first removal attempts
+   * under way are waited for, until the stop's deadline and never past it: a drain after one that ran out gets no time
+   * of its own. Retries, image downloads and the reloads that drop subjects are not waited for. Resolves to whether
+   * everything settled in time; what did not is left to the next start's sweep (`removeUtilities`).
    */
-  async drain(ms: number = STOP_REMOVAL_WAIT_MS): Promise<boolean> {
+  async drain(): Promise<boolean> {
     this.stopped = true;
-    const closing = [...this.running].map((vm) => vm.close().catch(() => {}));
-    const all = Promise.all([...closing, ...this.removing]).then(() => true);
-    let timer: unknown;
-    const late = new Promise<boolean>((resolve) => { timer = this.timers.set(() => resolve(false), ms); });
-    try { return await Promise.race([all, late]); } finally { this.timers.clear(timer); }
+    this.arm(this.now() + DRAIN_DEFAULT_MS);
+    for (;;) {
+      // Closed now (what a boot handed out meanwhile too): each close's first removal joins those under way.
+      for (const vm of [...this.running]) void vm.close().catch(() => {});
+      const pending = [...this.booting, ...this.removing];
+      if (!pending.length) return true;
+      if (this.deadline !== undefined && this.deadline <= this.now()) return false;
+      if (!(await Promise.race([Promise.race(pending).then(() => true), this.passed.promise.then(() => false)]))) return false;
+    }
   }
 
   /** The VM booted for `ask`, its lifetime counted from now. */
@@ -228,7 +273,8 @@ export class UtilityVms {
         markClosed({ ok: false, output: "" });
         try { ask.closed?.(); } catch { /* a listener's failure is never the close's */ }
         this.dropSubject(pet);
-        await this.retire(pet, letGo);
+        // Its first removal, waited for by whoever closes it, never past a stop's deadline (still tracked: `drain`).
+        await Promise.race([this.retire(pet, letGo), this.passed.promise]);
       })();
       return closing;
     };

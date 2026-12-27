@@ -287,6 +287,8 @@ export interface DaemonDeps {
   harnesses?: HarnessRegistry;
   /** How long a plugin's purge of a deleted bot's data may keep failing before it is left pending (a day unless given: tests). */
   purgeGiveUpMs?: number;
+  /** The stop's deadline for everything of the sign-in VMs, from the stop's start (`STOP_RENEWAL_WAIT_MS` unless given: tests). */
+  stopVmBudgetMs?: number;
   /**
    * What plugins' `ctx.net` connects with (grant `outbound`, app/plugin-net.ts): the resolver and the dialer (tests
    * replace these only, below every rule), and the local test servers `HOUSEHOLD_OUTBOUND_ORIGINS` sends named hosts
@@ -3590,7 +3592,7 @@ export async function startDaemon(deps: DaemonDeps) {
     await chatWatches.stopAll();
     onboarding.stopAll();
     sourceSignins.stopAll();
-    await utilityVms.stop();
+    await utilityVms.stop(Date.now() + (deps.stopVmBudgetMs ?? STOP_RENEWAL_WAIT_MS));
     await plugins.stopAll().catch(() => {});
     await monitoring?.stop();
     await networkRequests.stop();
@@ -3719,9 +3721,13 @@ export async function startDaemon(deps: DaemonDeps) {
       // No sign-in renewal starts from here: the wait below is for those already under way, and nothing would wait for
       // one that started during it.
       sourceValues.closeRenewals();
-      // Nor any sign-in VM: those waiting for a place are refused (a queued renewal has handed nothing in yet), and the
-      // sign-in VMs are closed; a renewal's VM stays for the exchange the wait below is for.
-      await utilityVms.stop();
+      // One deadline for everything of the sign-in VMs (the renewal wait, closing what is left, the removals under way,
+      // sign-in requests unwinding), from here: each step takes what is left of it; the rest of the stop has its own half
+      // minute within the service manager's timeout (`SERVICE_STOP_TIMEOUT_S`).
+      const vmDeadline = Date.now() + (deps.stopVmBudgetMs ?? STOP_RENEWAL_WAIT_MS);
+      // No sign-in VM starts either: those waiting for a place are refused (a queued renewal has handed nothing in yet),
+      // and the sign-in VMs are closed; a renewal's VM stays for the exchange the wait below is for.
+      await utilityVms.stop(vmDeadline);
       harnessWatch?.stop();
       sideworkers.stop();
       await scouts.stop();
@@ -3743,20 +3749,21 @@ export async function startDaemon(deps: DaemonDeps) {
       sweepStop.abort(); // a removal of a set-aside home under way stops here; the next start resumes it
       const closed = control.stop();
       pets.stopWaiting();
-      // A renewal under way saves the only live tokens: waited for (up to two minutes) before anything stops, any
-      // keeper's (each says when a renewal starts and ends) and any source's own jobs. The two minutes count from here,
-      // not from the signal (what stops before takes a moment): deadlines from the signal are P6.3's (p6-design §4.7).
-      await Promise.race([Promise.all([sourceValues.settled(), ...sources.map(({ live }) => live.idle?.())]), Bun.sleep(STOP_RENEWAL_WAIT_MS)]);
-      // Then every sign-in VM left (a plugin's renewal VM with no exchange under way) is closed, and the removals under
-      // way are waited for (bounded): none is cut by the runtime's cancel as the process exits.
-      if (!(await utilityVms.drain())) events.warn("stopping: a sign-in VM's removal did not finish in time; the next start removes it");
+      // A renewal under way saves the only live tokens: waited for before anything stops, any keeper's (each says when a
+      // renewal starts and ends) and any source's own jobs, until the deadline. (Deadlines from the signal: P6.3b.)
+      await Promise.race([Promise.all([sourceValues.settled(), ...sources.map(({ live }) => live.idle?.())]), Bun.sleep(Math.max(0, vmDeadline - Date.now()))]);
+      // Then every sign-in VM left (a plugin's renewal VM with no exchange under way) is closed, and the boots that may
+      // have a VM and the removals under way are waited for, until the same deadline: none is cut by the runtime's cancel.
+      let vmsDone = await utilityVms.drain();
       await queue; // an in-flight reload finishes (and answers) before the gateway goes away
       // A list of a bot's chats and a setup's wait read through a messenger plugin's code: ended before the plugins are.
       await chatWatches.stopAll();
       onboarding.stopAll();
       sourceSignins.stopAll();
       await plugins.stopAll(); // each plugin's disable protocol: its servers and timers closed
-      await utilityVms.drain(); // whatever a plugin's finish closed (none should be left by now)
+      // Whatever a plugin's finish closed (none should be left by now), within what is left of the deadline: none past it.
+      vmsDone = (await utilityVms.drain()) && vmsDone;
+      if (!vmsDone) events.warn("stopping: a sign-in VM was still starting or being removed at the stop's deadline; the next start removes it");
       sourceValues.stop();
       stopLapses();
       await stopSignins();

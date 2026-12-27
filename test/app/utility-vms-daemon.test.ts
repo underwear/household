@@ -382,3 +382,204 @@ test("a stop closes a plugin's renewal VM that has no exchange under way, and wa
     if (!stopped) await daemon.stop().catch(() => {});
   }
 }, 60_000);
+
+const DEADLINE_WORDS = "stopping: a sign-in VM was still starting or being removed at the stop's deadline; the next start removes it";
+
+/** A Claude sign-in due for renewal on a placed bot: its keeper renews it a second after the start's reload. */
+async function dueRenewal(f: HouseholdFixture) {
+  await new SigninStore(credentialRoot(f.paths.configFile, claudeSignin)).save("sub", { accessToken: "sk-ant-oat01-due", refreshToken: "sk-ant-ort01-due", expiresAt: Date.now() + 30 * 60_000, refreshTokenExpiresAt: Date.now() + 20 * 86_400_000, scopes: ["user:inference"] }, { orgId: "org-1" }, Date.now());
+  await f.config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
+  await f.config.addPet(FIXTURE.house, "chair", { title: "Chair", agent: "claude-code-tmux", key: "sub" });
+}
+
+/** Sign-in VMs' boots wait (after their VM is created) until `boot()`. */
+function holdBoots(f: HouseholdFixture) {
+  let boot!: () => void;
+  const booting = new Promise<void>((resolve) => { boot = resolve; });
+  const run = f.runtime.runContainer.bind(f.runtime);
+  f.runtime.runContainer = async (spec) => { await run(spec); if (spec.name.startsWith("household-utility-")) await booting; };
+  return () => boot();
+}
+
+test("one deadline for the stop's VM work: a renewal VM's first removal that never ends can't push the stop past it; the VM is left to the next start, said once", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  await dueRenewal(f);
+  const boot = holdBoots(f);
+  const daemon = await f.start({ stopVmBudgetMs: 2000 });
+  let stopped = false;
+  try {
+    await waitFor(() => utilitySpecs(f).some((spec) => spec.env!.HOUSEHOLD_UTILITY === "renew"), 10_000);
+    const name = utilitySpecs(f)[0]!.name;
+    let removal!: () => void;
+    const held = new Promise<void>((resolve) => { removal = resolve; });
+    const remove = f.runtime.removeContainerIf!.bind(f.runtime);
+    f.runtime.removeContainerIf = async (each, expected, still) => { if (each.startsWith("household-utility-")) await held; return remove(each, expected, still); };
+    const started = Date.now();
+    const stopping = daemon.stop().then(() => { stopped = true; });
+    await Bun.sleep(100);
+    boot();
+    await stopping;
+    // Within its deadline and the rest of the stop: never a second allowance for the same removal.
+    expect(Date.now() - started).toBeLessThan(2000 + 8000);
+    expect(f.lines.filter((line) => line.includes(DEADLINE_WORDS)).length).toBe(1);
+    expect(f.runtime.containers.has(name)).toBe(true);
+    removal();
+  } finally {
+    boot();
+    if (!stopped) await daemon.stop().catch(() => {});
+  }
+}, 60_000);
+
+test("a sign-in request whose VM's removal is held unwinds at the stop's deadline, refused: the stop no longer waits for it through the control socket", async () => {
+  const f = await householdFixture();
+  f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?code=true&state=fixture" : "READY");
+  const boot = holdBoots(f);
+  const daemon = await f.start({ stopVmBudgetMs: 2000 });
+  let stopped = false;
+  try {
+    const request = f.api("POST", "/api/sources/claude-signin/signin", { key: "claude-fixture" }).then((answer) => answer, (error: Error) => error);
+    await waitFor(() => utilitySpecs(f).length === 1, 5000);
+    const remove = f.runtime.removeContainerIf!.bind(f.runtime);
+    f.runtime.removeContainerIf = async (each, expected, still) => { if (each.startsWith("household-utility-")) await new Promise<void>(() => {}); return remove(each, expected, still); };
+    const started = Date.now();
+    const stopping = daemon.stop().then(() => { stopped = true; });
+    await Bun.sleep(100);
+    boot();
+    await stopping;
+    expect(Date.now() - started).toBeLessThan(2000 + 8000);
+    // Its request was answered with a refusal, not left hanging.
+    const answered = await request;
+    expect(answered instanceof Error || (answered as { status: number }).status >= 400).toBe(true);
+  } finally {
+    boot();
+    if (!stopped) await daemon.stop().catch(() => {});
+  }
+}, 60_000);
+
+test("a plugin's renewal VM still booting when the stop comes is drained: the stop waits for its boot and removal within its deadline; one whose boot never returns is left to the next start by the deadline", async () => {
+  for (const returns of [true, false]) {
+    const f = await householdFixture();
+    f.runtime.output = () => "READY";
+    const signer: Signer = { activations: 0 };
+    const boot = holdBoots(f);
+    const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), signerBundled(signer)] }, stopVmBudgetMs: 3000 });
+    let stopped = false;
+    try {
+      const asked = signer.ctx!.agents!.utility("fixture-signin", "renew").then(() => "handed", (error: Error) => error.message);
+      await waitFor(() => utilitySpecs(f).length === 1, 5000);
+      const name = utilitySpecs(f)[0]!.name;
+      const started = Date.now();
+      const stopping = daemon.stop().then(() => { stopped = true; });
+      await Bun.sleep(600);
+      // Its boot still out: the stop waits for it.
+      expect(stopped).toBe(false);
+      if (returns) {
+        boot();
+        await stopping;
+        expect(f.runtime.containers.has(name)).toBe(false);
+        expect(await asked).not.toBe("handed");
+        expect(f.lines.some((line) => line.includes(DEADLINE_WORDS))).toBe(false);
+      } else {
+        await stopping;
+        expect(Date.now() - started).toBeLessThan(3000 + 8000);
+        expect(f.lines.filter((line) => line.includes(DEADLINE_WORDS)).length).toBe(1);
+      }
+    } finally {
+      boot();
+      if (!stopped) await daemon.stop().catch(() => {});
+    }
+  }
+}, 90_000);
+
+test("an active built-in renewal exchange still saves at a stop: its rotated tokens land before the VM goes", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  await dueRenewal(f);
+  const { credentialsFile } = await import("../../src/agent-adapters/claude-code-tmux/signin");
+  const fresh = { accessToken: "sk-ant-oat01-renewed", refreshToken: "sk-ant-ort01-renewed", expiresAt: Date.now() + 8 * 3_600_000, refreshTokenExpiresAt: Date.now() + 20 * 86_400_000, scopes: ["user:inference"] };
+  // The exchange (`claude auth login` with the refresh token) waits until released; then Claude Code's files are read.
+  let exchange!: () => void;
+  const exchanging = new Promise<void>((resolve) => { exchange = resolve; });
+  let inExchange = false;
+  const exec = f.runtime.exec.bind(f.runtime);
+  f.runtime.exec = async (container, command, stdin, timeoutMs, still, options) => {
+    if (!container.startsWith("household-utility-")) return exec(container, command, stdin, timeoutMs, still, options);
+    await exec(container, command, stdin, timeoutMs, still, options);
+    const words = command.join(" ");
+    if (words.startsWith("sh -c")) { inExchange = true; await exchanging; return { ok: true, output: "" }; }
+    if (command[0] === "cat") return { ok: true, output: credentialsFile(fresh) };
+    if (words.includes("claude auth status")) return { ok: true, output: JSON.stringify({ loggedIn: true, authMethod: "claude.ai", orgId: "org-1" }) };
+    return { ok: true, output: "" };
+  };
+  const daemon = await f.start({ stopVmBudgetMs: 10_000 });
+  let stopped = false;
+  try {
+    await waitFor(() => inExchange, 10_000);
+    const stopping = daemon.stop().then(() => { stopped = true; });
+    await Bun.sleep(300);
+    expect(stopped).toBe(false);
+    exchange();
+    await stopping;
+    expect((await new SigninStore(credentialRoot(f.paths.configFile, claudeSignin)).credentials("sub")).accessToken).toBe("sk-ant-oat01-renewed");
+    expect(utilitySpecs(f).some((spec) => f.runtime.containers.has(spec.name))).toBe(false);
+  } finally {
+    exchange();
+    if (!stopped) await daemon.stop().catch(() => {});
+  }
+}, 60_000);
+
+test("the next start's sweep removes a sign-in VM a stop left behind (this instance's label), and no other's", async () => {
+  const f = await householdFixture();
+  f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?code=true&state=fixture" : "READY");
+  const first = await f.start();
+  let labels: Record<string, string>;
+  try {
+    expect((await f.api("POST", "/api/sources/claude-signin/signin", { key: "claude-fixture" }))!.status).toBe(201);
+    await waitFor(() => utilitySpecs(f).length === 1, 5000);
+    labels = { ...utilitySpecs(f)[0]!.labels! };
+  } finally {
+    await first.stop();
+  }
+  // Left behind (the stop's deadline passed), and another Household's of the same kind.
+  f.runtime.containers.set("household-utility-u-left", { state: "running", labels });
+  f.runtime.containers.set("household-utility-u-other", { state: "running", labels: { "household.utility": "another-household" } });
+  const second = await f.start();
+  try {
+    await waitFor(() => !f.runtime.containers.has("household-utility-u-left"), 5000);
+    expect(f.runtime.containers.has("household-utility-u-other")).toBe(true);
+  } finally {
+    await second.stop();
+  }
+}, 60_000);
+
+test("the renewal wait takes what is left of the one deadline: a slow close before it leaves it no time of its own", async () => {
+  const f = await householdFixture();
+  f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?code=true&state=fixture" : "READY");
+  await dueRenewal(f);
+  // The renewal's exchange never ends; a sign-in VM waits for its code.
+  let inExchange = false;
+  const exec = f.runtime.exec.bind(f.runtime);
+  f.runtime.exec = async (container, command, stdin, timeoutMs, still, options) => {
+    if (container.startsWith("household-utility-") && command.join(" ").startsWith("sh -c")) { inExchange = true; return new Promise(() => {}); }
+    return exec(container, command, stdin, timeoutMs, still, options);
+  };
+  const daemon = await f.start({ stopVmBudgetMs: 4000 });
+  let stopped = false;
+  try {
+    await waitFor(() => inExchange, 10_000);
+    expect((await f.api("POST", "/api/sources/claude-signin/signin", { key: "claude-fixture" }))!.status).toBe(201);
+    await waitFor(() => utilitySpecs(f).some((spec) => spec.env!.HOUSEHOLD_UTILITY === "signin"), 5000);
+    // Every removal from now on never ends: the sign-in VM's close at the stop's start uses up the whole deadline.
+    const remove = f.runtime.removeContainerIf!.bind(f.runtime);
+    f.runtime.removeContainerIf = async (each, expected, still) => { if (each.startsWith("household-utility-")) await new Promise<void>(() => {}); return remove(each, expected, still); };
+    const started = Date.now();
+    await daemon.stop();
+    stopped = true;
+    // About the deadline, never the deadline twice (close, then a fresh renewal wait).
+    expect(Date.now() - started).toBeLessThan(4000 + 2500);
+    expect(f.lines.filter((line) => line.includes(DEADLINE_WORDS)).length).toBe(1);
+  } finally {
+    if (!stopped) await daemon.stop().catch(() => {});
+  }
+}, 60_000);
