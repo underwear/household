@@ -1,6 +1,7 @@
 // Every piece of a bot's state kept by its name is forgotten when the bot is deleted (B6): the schema is scanned for
 // tables that name a bot, and each must be one `forgetBot` clears or one kept on purpose; then each table cleared is
 // filled by its real producer and seen empty of the bot after `forgetBot`.
+import { journalOf } from "../plugins/inbox-kit";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { join } from "node:path";
@@ -66,7 +67,7 @@ test("each table a bot's deletion clears, filled by its own producer, holds noth
     store.turnTargets.issue("tasks", "work", pet, store.incarnations.ensure("work", pet, "bot")!.id);
     store.remember("work", { refs: [`ref-${pet}`], place: `pet:${pet}@telegram-private:1`, pet, journals: [pet], sender: { kind: "person", ref: "telegram.user.1" as SenderRef, name: "Oleg" }, text: "hi", excerpt: "hi" });
   }
-  store.inboxEvents.record("work", inbox, { id: "a", title: "CPU spike", text: "high" });
+  journalOf(store).recordInbox("work", inbox, { id: "a", title: "CPU spike", text: "high" });
   store.close();
   // Its memory, by memory's own tool (the plugin's, on the same database).
   const houses = [{ name: "work", pets: [{ name: "sibling" }, { name: "chair" }], features: {} }] as unknown as House[];

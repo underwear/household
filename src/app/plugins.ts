@@ -9,6 +9,7 @@ import cron from "../plugins/cron/package.json" with { type: "json" };
 import githubApp from "../plugins/github-app/package.json" with { type: "json" };
 import google from "../plugins/google/package.json" with { type: "json" };
 import httpChannel from "../plugins/http-channel/package.json" with { type: "json" };
+import inbox from "../plugins/inbox/package.json" with { type: "json" };
 import memory from "../plugins/memory/package.json" with { type: "json" };
 import microsoft from "../plugins/microsoft/package.json" with { type: "json" };
 import preview from "../plugins/preview/package.json" with { type: "json" };
@@ -95,6 +96,7 @@ export const bundledPlugins = (): readonly BundledPlugin[] => [
   { manifest: microsoft, load: () => import("../plugins/microsoft/daemon.ts"), files: () => bundledFiles("microsoft"), guestRoot: () => bundledGuestRoot("microsoft") },
   { manifest: memory, load: () => import("../plugins/memory/daemon.ts"), files: () => bundledFiles("memory"), guestRoot: () => bundledGuestRoot("memory") },
   { manifest: cron, load: () => import("../plugins/cron/daemon.ts"), files: () => bundledFiles("cron"), guestRoot: () => bundledGuestRoot("cron") },
+  { manifest: inbox, load: () => import("../plugins/inbox/daemon.ts"), files: () => bundledFiles("inbox"), guestRoot: () => bundledGuestRoot("inbox") },
   { manifest: slackConnector, load: () => import("../plugins/slack-connector/daemon.ts"), files: () => bundledFiles("slack-connector"), guestRoot: () => bundledGuestRoot("slack-connector") },
   { manifest: preview, load: () => import("../plugins/preview/daemon.ts"), files: () => bundledFiles("preview"), guestRoot: () => bundledGuestRoot("preview") },
   // Off by default (p4-design.md §5.3): its accounts hold GitHub App private keys, so it is the owner's to turn on.
@@ -155,6 +157,29 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
     // TODO(v0.26.0): drop this alias of the old /crons paths: they answer for the one release scheduled tasks became a
     // plugin in (v0.25.0), the web and the CLI using the plugin's paths already.
     botRoutes: [{ from: "crons", to: "plugins/cron/tasks" }],
+  },
+  // Inboxes, as Household kept them before they were a plugin (p5-design.md §4.3, §5.2): the events' journal (its tables,
+  // their names kept, with their indexes and the triggers that keep its search index), each inbox's polling state (read
+  // and listed, written only through `ctx.inbox.save`, bound to the inbox's incarnation) and the former names bots may
+  // still use (read only: a state migration writes them), the workspace switch household.yaml has always had (`inboxes`: core still reads it for what it decides of
+  // inbox events, so it is kept listed and writable while the plugin is off; it gates the plugin's tools, a workspace's
+  // bots only, and its section of the instructions), the origin of the messages it queues for bots (`inbox`: held while
+  // the plugin is off or failed, released as one catch-up digest per place), and the registry grant to be the inboxes'
+  // one consumer (`inbox-delivery`), and the http family of source kinds, reserved for it. A deleted bot's audience rows
+  // go at its deletion, core's (`SqliteStore.forgetBot`): releases through v0.25 read them by name.
+  inbox: {
+    tables: ["inbox_events", "inbox_event_pets", "inbox_event_search"],
+    objects: ["inbox_events_received", "inbox_events_occurred", "inbox_events_source", "inbox_event_pet", "inbox_event_insert", "inbox_event_delete"],
+    kv: { prefixes: ["house.inboxes.v1."], keys: ["inboxes.renames.v1"], readOnly: ["house.inboxes.v1.", "inboxes.renames.v1"] },
+    features: ["inboxes"],
+    toolSwitch: "inboxes",
+    promptSwitch: "inboxes",
+    // Its section where Household's Inbox section stood, before the other plugins': the instructions as they were.
+    promptFirst: true,
+    origins: ["inbox"],
+    grants: ["inbox-delivery"],
+    // The http family of source kinds household.yaml has always held: core read them until P5.6; no other id provides one.
+    inboxSources: ["rss", "health", "json-watch", "http", "grafana", "datadog"],
   },
   // Telegram, as Household kept it before it was a plugin (p4-design.md §4.10, §7.1): its records of each bot's offset
   // and each chat's threads, topics and widgets (`telegram.<bot>.…`), adopted in place.

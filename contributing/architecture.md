@@ -1388,10 +1388,10 @@ older Household keep a name's accounts; export and a DB-only migration restore a
 
 ## Other subsystems
 
-- **Inboxes** (`app/house-inboxes.ts`): host pollers, one per source, that hand new events to bots. Progress is saved
+- **Inboxes** (`app/house-inboxes.ts`, plugin `src/plugins/inbox/`): host pollers, one per source, that hand new events to bots. Progress is saved
   before any chat or VM work. Everything that carries a decision goes through core's **inbox seams**
-  (`app/inbox-seam.ts`, p5-design.md §3.7), whoever the consumer and the provider are (`HouseInboxes` and core's
-  pollers today; the `inbox` plugin through `ctx.inbox` and plugins' `inboxSources` from P5.6):
+  (`app/inbox-seam.ts`, p5-design.md §3.7), whoever the consumer and the provider are (the `inbox` plugin through
+  `ctx.inbox`, core's pollers and plugins' `inboxSources`):
   - **Kinds are described** in one closed form (`DescribedInboxSource`, `core/inbox-kinds.ts`): fields (strict),
     credential paths, the owner destination field, a messenger bot field, and the identity core fingerprints by
     (`{omit}` or `{botOf}`, byte-equal to the old `sourceIdentity`; `test/app/inbox-fingerprint.test.ts` pins them).
@@ -1417,8 +1417,13 @@ older Household keep a name's accounts; export and a DB-only migration restore a
     the address the screen checked (`OwnerDestinations.screen`), no redirect, no proxy; the seam screens before calling
     a provider, so an unavailable or moved destination stops the poll with the owner's words (bots get no address in a
     problem notice: `InboxDestinationError.botWords`). A plugin's `ctx.net.fetchOwned` (grant `owner-outbound`) reaches
-    only its own kinds' enabled inboxes' destinations, and a "Test connection" draft's only within that call (carried in
-    `CallRecord.ownedDraft`). Mail's helper is screened before it runs but still connects by name until `ctx.process`
+    only its own kinds' enabled inboxes' destinations; within a provider's poll, only that inbox's record, judged at each
+    request by the inbox as it stands (the seam hands the poll a binding, `CallRecord.ownedInbox`: none once the inbox is
+    paused, removed, its source changed or its workspace stopped, and none once the call settled; a timer the call
+    schedules through `ctx.timers`, nested ones too, carries that binding and ends with it: `CallRecord.boundBy`), and a "Test connection" draft's only within
+    that call and by the draft's classification alone (`CallRecord.ownedDraft`). The owner's words of a refusal live in
+    memory (the plugin's state keeps the bots'); after a restart the view says what the destination's record says now, or
+    that the next check says why. Mail's helper is screened before it runs but still connects by name until `ctx.process`
     (P5.8) pins it.
   - **Incarnations** (`inbox_incarnations`, optional owner `inbox-host`, `infra/inbox-host-store.ts`; an older Household
     leaves its tables alone and still opens the database): an inbox's polling state (cursor, failures, backoff, queue)
@@ -1444,11 +1449,46 @@ older Household keep a name's accounts; export and a DB-only migration restore a
     through Household withdraws its id's unfinished ones. If the owner's steps fail, inboxes are unavailable with words
     (`inboxesProblem`, read once as the database opens): nothing is checked, saved or retired, nothing queued is judged
     (no generation check, no eligibility, no withdrawal pass), and their queued events are held
-    (`Delivery.holdOrigin("inbox")`).
-  - **P5.6 must carry** (the inbox consumer moving out to a plugin): `InboxEnvelope` and `ctx.inbox.deliver` carry the
-    generation (today a plugin's delivery is stamped with the live one); the plugin's `ctx.kv` writes under
-    `house.inboxes.v1.*` are generation-checked as `saveInboxState` is; and inboxes whose plugin is off stay in the parsed
-    config (opaque), or `applied()` retires them and their queued events at the next reload.
+    (`Delivery.holdOrigin("inbox")`). A reload that turns the plugin on releases the `inbox` origin only after that same
+    reload's early pass has applied the new eligibility and withdrawals (the daemon's `inboxRelease`: a release during
+    `plugins.reconcile` is deferred to then; a reload that can't apply keeps holding), so an event the same edit
+    unsubscribed, paused, quieted or removed is rejected, never typed. Checks wait with it: core admits none (the timer's,
+    Check now) until that early pass (`HouseInboxes.gateChecks`), so nothing is posted or advanced by the config before.
+    Who gets an event is core's audience, by the inbox's own config snapshot (`ctx.inbox.audience`: subscribed, admitted,
+    a bot of the workspace there), never `ctx.houses` (the workspace as last placed): a subscriber still being placed is
+    in it, its delivery refused by the channel until then and retried, never dropped.
+  - **The consumer is the bundled plugin `src/plugins/inbox/`** (P5.6, p5-design.md §4.3): its loop (`scheduler.ts`:
+    which inbox is due, each check's poll, the events' ids, the queue to post and deliver, notices, backoff, byte for
+    byte what `HouseInboxes` kept), each inbox's state (`state.ts`, read through `ctx.kv`'s legacy prefix
+    `house.inboxes.v1.`, which `ctx.kv` never writes: `LegacyGrant.kv.readOnly`), the journal (`journal.ts`, the tables
+    `inbox_events`, `inbox_event_pets`, `inbox_event_search` adopted in place by its step 1, exact DDL), the bots' tools
+    (`inbox_*`, `for: "bot"`, gated by the kept switch `inboxes`: `toolSwitch`), their section (`promptSwitch`, placed
+    where core's stood, before other plugins' sections: `promptFirst`, so bots' instructions stay byte-identical), its
+    status route (`/api/plugins/inbox/houses/:house/status`), and the http family's readers (`sources.ts`, on
+    `ctx.net.fetchOwned` and `lib.xml`; `test/plugins/inbox-feed-equivalence.test.ts` holds them to P5.5's readers).
+    Core keeps what the P5.5 guarantees hang on: `HouseInboxes` is the owner's side (incarnations, `applied`, the edit
+    lock, `forgetBot`, the view, the test) and **admits each check** (`ctx.inbox.check(house, inbox, work)`: the same
+    refusals and order as before; its records are what an edit stops and waits for, what a source change or removal
+    aborts, what the consumer's end lets go). Within a check, and for its incarnation only, the plugin polls, saves
+    (`ctx.inbox.save`: one conditional statement, only a state of the fingerprint the check was admitted with), posts
+    and delivers (`{generation, delivery}`: the incarnation, and the mode the event was received under). Envelopes
+    carry the bound `generation`, and a fingerprint of `null` for a kind no one describes. Core keeps describing every
+    kind household.yaml has held (`KNOWN_INBOX_KINDS`: config, masking, redaction, fingerprint, destination whatever is
+    on), reads only `CORE_INBOX_KINDS` itself (telegram-bot until P5.7, imap and pop3 until P5.9), and keeps any other
+    kind as written (`configInboxSchema`), so an inbox whose plugin is off stays in the parsed config and `applied()`
+    never retires it. "Check now" keeps core's path and answer and runs the plugin's `inboxes.checkNow` (409 off). Off
+    or failed: nothing checked (each inbox says so: `status.off`), its locks let go, its origin held, nothing retired;
+    from the first step of a disable, a poll that resolves is refused before anything is journaled, and the journal
+    rows of a check follow its state's save. An inbox whose source no provider reads now (its plugin off, or settings
+    its provider no longer takes) says so in `status.unavailable`, its kind and counts kept; with settings its provider
+    does not take, core's fingerprint does not count (`InboxSeam.fingerprinted`; the envelope's is null), so what is
+    kept is read as it is for counts and for the edit guard (`assertChange`: any source change refused while events wait). A messenger bot's lock is
+    leased per provider activation: a new activation waits for a fresh grant; an unavailable source takes none.
+    A plugin's `fetchOwned` rejects with `OwnedRequestError` (`refused`, and the owner's `words`): core words it for
+    bots. A deleted bot's audience rows go at its deletion, core's (`infra/inbox-journal-rows.ts`, the one module
+    exempt from P3.6 for it and the upgrade's one-time migrations): releases through v0.25 read them by name. Deletion
+    discovery (`botsWithRecords`, `hasBotRecords`) finds a bot by its audience rows too, joined to their events'
+    workspace, whatever the plugin is doing.
 - **Scheduled tasks** are the bundled plugin `src/plugins/cron/` (P5.4, p5-design.md §4.2), on by default: its store
   over `ctx.storage` (`cron_jobs`, `cron_runs`, `cron_events`, adopted in place by its step 1 with the exact DDL of core's
   history, the dropped trigger never made again; step 2 adds `cron_jobs.target`), its scheduler on `ctx.timers` (a tick a

@@ -1,15 +1,21 @@
 import { z } from "zod";
 import { createHmac } from "node:crypto";
 import { telegramBotReader } from "./inbox-pollers/telegram";
-import { digest, directFetch, jsonGet, type SourceFetch } from "./inbox-pollers/common";
-import { pollFeed, pollHealth, pollJsonWatch } from "./inbox-pollers/watchers";
-import { InboxPollError, pollResultSchema, type PollResult, type PollSource, type InboxItem } from "../core/house-inboxes";
+import type { SourceFetch } from "./inbox-pollers/common";
+import { InboxPollError, pollResultSchema, type PollResult, type PollSource } from "../core/house-inboxes";
 import { runPython } from "./host-python";
 import mailHelper from "./inbox-mail.py" with { type: "text" };
 
+/*
+ * Core's own inbox pollers (P5.6): a Telegram bot's updates (until the Telegram plugin reads them, P5.7) and mailboxes
+ * (until the mail plugin does, P5.9). The http family (feeds, health checks, JSON watchers, the HTTP contract, Grafana,
+ * Datadog) is plugin Inboxes' (src/plugins/inbox/sources.ts). What stays here of the alert cursors is the upgrade's:
+ * it rewrites cursors kept by older releases (`upgradeAlertCursor`, app/migrations.ts) as the plugin reads them.
+ */
+
 /**
- * `name`: the inbox's name, which an event may say (`Health check «name» is down`); never its address. `scope`: the
- * inbox's own secret (the app's, from its install key: `alertScope`) that keys what a cursor keeps of an alert.
+ * `name`: the inbox's name, which an event may say; never its address. `scope`: the inbox's own secret (the app's, from
+ * its install key: `alertScope`). A source of a kind core does not read is refused.
  */
 export type Poller = ((source: PollSource, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, name?: string, scope?: string, get?: SourceFetch) => Promise<PollResult>) & { test?: Poller };
 export type { SourceFetch } from "./inbox-pollers/common";
@@ -29,15 +35,6 @@ const mailErrors: Record<string, string> = {
   timeout: "The mail server timed out. Check host, port and connection security (TLS or STARTTLS).",
 };
 
-const httpResult = z.strictObject({ version: z.literal(1), items: pollResultSchema.shape.items, nextCursor: z.string().max(4096).optional() });
-
-const alert = z.object({
-  fingerprint: z.string().max(128), startsAt: z.string().max(100), labels: z.record(z.string(), z.string()),
-  annotations: z.record(z.string(), z.string()).default({}),
-  status: z.object({ state: z.string().max(100) }),
-});
-const monitor = z.object({ id: z.number(), name: z.string(), overall_state: z.string(), message: z.string().optional() });
-type Snapshot = Record<string, { state: string; title: string; text: string; metadata?: InboxItem["metadata"] }>;
 /** An alert's state as a cursor keeps it and an event's facts compare it: one of a fixed set, never a source's own words. */
 export type AlertState = "firing" | "warn" | "ok" | "no-data" | "suppressed" | "unknown";
 export function alertState(state: unknown): AlertState {
@@ -87,72 +84,15 @@ function readAlertCursor(cursor: string | undefined, scope: string): AlertCursor
   return { v: 2, entries: Object.fromEntries(Object.entries(parsed.entries ?? {}).map(([key, entry]) => [alertKey(scope, key), { state: alertState(entry?.state) }])), generation };
 }
 
-/**
- * A complete monitor snapshot yields transitions, including disappearance, never a repeated firing every tick. An
- * event says what the source says now (masked as it comes in) and, of before, only the state from the fixed set; an
- * alert gone is named by its opaque key (`alert`, which its earlier events' facts carry too). `scope`: its inbox's secret (`alertKey`).
- */
-export function transitions(current: Snapshot, cursor: string | undefined, scope: string): PollResult {
-  const old = readAlertCursor(cursor, scope);
-  const generation = old.generation + 1;
-  const now = Object.fromEntries(Object.entries(current).map(([key, value]) => [alertKey(scope, key), { value, state: alertState(value.state) }]));
-  // Kept under another scope: the alerts now are the baseline, quietly (no false activations nor clearances).
-  if (old.rebaseline) return { items: [], cursor: snapshotCursor(Object.fromEntries(Object.entries(now).map(([alert, { state }]) => [alert, { state }])), generation, scope) };
-  const items: InboxItem[] = [];
-  for (const [alert, { value, state }] of Object.entries(now)) {
-    if (old.entries[alert]?.state !== state) items.push({ id: digest([alert, state, generation]), title: `${value.state}: ${value.title}`.slice(0, 300), text: value.text.slice(0, 16000), metadata: { ...value.metadata, alert, state: value.state, previousState: old.entries[alert]?.state ?? null } });
-  }
-  for (const [alert, entry] of Object.entries(old.entries)) {
-    if (!now[alert]) items.push({ id: digest([alert, "cleared", generation]), title: "An alert is no longer active", metadata: { alert, state: "absent", previousState: entry.state }, text: "This alert is no longer present in the source's active-alert snapshot (it may be resolved or removed). Its earlier events carry the same alert key." });
-  }
-  const kept = Object.fromEntries(Object.entries(now).map(([alert, { state }]) => [alert, { state }]));
-  // Keep the old entries for changes beyond this batch, so they are emitted on the next poll.
-  if (items.length > 50) {
-    const merged = { ...old.entries };
-    let count = 0;
-    for (const [alert, { state }] of Object.entries(now)) if (old.entries[alert]?.state !== state && count++ < 50) merged[alert] = { state };
-    for (const alert of Object.keys(old.entries)) if (!now[alert] && count++ < 50) delete merged[alert];
-    return { items: items.slice(0, 50), cursor: snapshotCursor(merged, generation, scope) };
-  }
-  return { items, cursor: snapshotCursor(kept, generation, scope) };
-}
-const pollLegacy = async (source: Exclude<PollSource, { kind: "rss" | "health" | "json-watch" | "telegram-bot" }>, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, _name?: string, scope = "", get: SourceFetch = directFetch): Promise<PollResult> => {
+const pollMail = async (source: Extract<PollSource, { kind: "imap" | "pop3" }>, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal): Promise<PollResult> => {
   try {
-    if (source.kind === "imap" || source.kind === "pop3") {
-      const result = await runPython(["-c", mailHelper], { stdin: JSON.stringify({ source, cursor, initial }), timeoutMs: 60_000, signal });
-      if (!result.ok) {
-        let code = "mail";
-        try { code = z.object({ error: z.enum(["mail", "certificate", "certificate-config", "starttls", "authentication", "tls", "connection", "host-not-found", "refused", "refused-local", "unreachable", "timeout"]) }).parse(JSON.parse(result.stdout)).error; } catch {}
-        throw new InboxPollError(mailErrors[code]!);
-      }
-      return pollResultSchema.parse(JSON.parse(result.stdout));
+    const result = await runPython(["-c", mailHelper], { stdin: JSON.stringify({ source, cursor, initial }), timeoutMs: 60_000, signal });
+    if (!result.ok) {
+      let code = "mail";
+      try { code = z.object({ error: z.enum(["mail", "certificate", "certificate-config", "starttls", "authentication", "tls", "connection", "host-not-found", "refused", "refused-local", "unreachable", "timeout"]) }).parse(JSON.parse(result.stdout)).error; } catch { /* the generic words */ }
+      throw new InboxPollError(mailErrors[code]!);
     }
-    const url = new URL(source.url);
-    if (source.kind === "http") {
-      if (cursor !== undefined) url.searchParams.set("cursor", cursor);
-      url.searchParams.set("limit", "50");
-      const parsed = httpResult.safeParse(await jsonGet(url, source.headers, signal, get));
-      if (!parsed.success) throw new InboxPollError("Invalid inbox response: expected version: 1, items (up to 50), and optional nextCursor. See the HTTP poller contract.");
-      return { items: parsed.data.items, cursor: parsed.data.nextCursor ?? cursor };
-    }
-    if (source.kind === "grafana") {
-      url.pathname = url.pathname.replace(/\/$/, "") + "/api/alertmanager/grafana/api/v2/alerts";
-      url.search = "";
-      const parsed = z.array(alert).max(1000).safeParse(await jsonGet(url, source.headers, signal, get));
-      if (!parsed.success) throw new InboxPollError("Invalid Grafana alert snapshot (maximum 1,000 alerts)");
-      const snapshot = Object.fromEntries(parsed.data.map(a => [a.fingerprint + ":" + a.startsAt, { metadata: { fingerprint: a.fingerprint, startsAt: a.startsAt, labels: Object.fromEntries(Object.entries(a.labels).slice(0,30).map(([k,v]) => [k.slice(0,100),v.slice(0,200)])) }, state: a.status.state, title: a.labels.alertname ?? "Grafana alert", text: [a.annotations.summary, a.annotations.description, JSON.stringify(a.labels)].filter(Boolean).join("\n").slice(0, 16000) }]));
-      // A first baseline must consume the whole snapshot, not backfill remaining pages later.
-      if (!cursor && initial === "new") return { items: [], cursor: snapshotCursor(Object.fromEntries(Object.entries(snapshot).map(([key, value]) => [alertKey(scope, key), { state: alertState(value.state) }])), 0, scope) };
-      return pollResultSchema.parse(transitions(snapshot, cursor, scope));
-    }
-    url.pathname = url.pathname.replace(/\/$/, "") + "/api/v1/monitor/" + source.monitor;
-    url.search = "";
-    const parsed = monitor.safeParse(await jsonGet(url, source.headers, signal, get));
-    if (!parsed.success) throw new InboxPollError("Invalid Datadog monitor response");
-    const m = parsed.data;
-    const snapshot = { [String(m.id)]: { metadata: { monitorId: m.id }, state: m.overall_state, title: m.name, text: m.message ?? m.overall_state } };
-    if (!cursor && initial === "new") return { items: [], cursor: snapshotCursor(Object.fromEntries(Object.entries(snapshot).map(([key, value]) => [alertKey(scope, key), { state: alertState(value.state) }])), 0, scope) };
-    return transitions(snapshot, cursor, scope);
+    return pollResultSchema.parse(JSON.parse(result.stdout));
   } catch (error) {
     if (signal.aborted) throw new InboxPollError("Poll cancelled");
     if (error instanceof InboxPollError) throw error;
@@ -160,15 +100,14 @@ const pollLegacy = async (source: Exclude<PollSource, { kind: "rss" | "health" |
   }
 };
 
-/** Exhaustive registry: adding a source kind requires a handler at compile time. */
-type Registry = { [K in PollSource["kind"]]: (source: Extract<PollSource, { kind: K }>, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, name?: string, scope?: string, get?: SourceFetch) => Promise<PollResult> };
-const registry: Registry = {
-  "telegram-bot": telegramBotReader.poll,
-  rss: pollFeed, health: pollHealth, "json-watch": pollJsonWatch,
-  http: pollLegacy, grafana: pollLegacy, datadog: pollLegacy, imap: pollLegacy, pop3: pollLegacy,
-};
+/** The kinds core reads: a handler each (core's `CORE_INBOX_KINDS`). */
+type CoreKind = "telegram-bot" | "imap" | "pop3";
+type Registry = { [K in CoreKind]: (source: Extract<PollSource, { kind: K }>, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, name?: string, scope?: string, get?: SourceFetch) => Promise<PollResult> };
+const registry: Registry = { "telegram-bot": telegramBotReader.poll, imap: pollMail, pop3: pollMail };
+const isCoreKind = (kind: string): kind is CoreKind => Object.hasOwn(registry, kind);
 export const pollInbox: Poller = async (source, cursor, initial, signal, name, scope, get) => {
   try {
+    if (!isCoreKind(source.kind)) throw new InboxPollError(`Its source kind ${source.kind} is read by a plugin, not here`);
     // The discriminant selects the matching handler; the cast bridges TS's union-of-functions limitation.
     return pollResultSchema.parse(await (registry[source.kind] as Poller)(source, cursor, initial, signal, name, scope, get));
   } catch (error) {

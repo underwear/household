@@ -4,13 +4,13 @@
  */
 export type {
   BotRef, Cancel, Contributions, DoctorChannel, MessengerSetup, PluginBot, PluginBotReader, PluginMessenger, PluginShortReader, SetupChat, SetupContact, Described, DescribedKind, FeatureSpec, HouseholdPlugin, HouseRef, ListenOptions, PluginConnection, PluginContext,
-  PluginFetchInit, PluginGrant, PluginKv, PluginLib, PluginLog, PluginMigration, PluginNet, PluginRoute, PluginServer, PluginSocket, PluginSocketOptions, PluginSql, PluginTool, RouteBot, ToolCaller,
+  PluginFetchInit, PluginGrant, PluginKv, PluginLib, XmlNode, PluginLog, PluginMigration, PluginNet, PluginRoute, PluginServer, PluginSocket, PluginSocketOptions, PluginSql, PluginTool, RouteBot, ToolCaller,
   OwnerPreview, PluginOwnerRequests,
   PluginHousehold, PluginProcess, PluginProcessRun, PluginTurns, TurnEvent, TurnStatus, TurnTarget, TurnTask,
   DescribedHarness, HarnessDriver, HarnessKeyKind, HarnessSourceUse, HarnessWire,
   ConnectAccess, ConnectFlowKind, ConnectFlowSpec, ConnectHandlers, ConnectionView, ConnectorContribution, ConnectorOperationSpec, DescribedConnector, FormField, NewConnection, OperationCall, PluginConnectors,
   CredentialSourceContribution, DescribedCredentialSource, KeyRef, SecretRef, SourceOut, SourceRef,
-  DescribedInboxSource, InboxEnvelope, InboxSourceContribution, PluginInboxes,
+  DescribedInboxSource, InboxCheck, InboxDeliveryOptions, InboxEnvelope, InboxSourceContribution, PluginInboxes,
 } from "../core/plugin";
 // An inbox's items as a source gives them and its consumer reads them (p5-design.md §3.7).
 export type { InboxItem, PollResult } from "../core/house-inboxes";

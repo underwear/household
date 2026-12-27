@@ -5,18 +5,19 @@ import { roleOf } from "./agent-profile";
 export const HOUSE_FEATURES = {
   scouts: { label: "Scouts", description: "Bots can call specialists with their own access. You review everything that passes between them.", default: false },
   sideworkers: { label: "Sideworkers", description: "A bot can start sideworkers: harnesses in VMs of their own. Off pauses the running ones.", default: true },
-  inboxes: { label: "Inboxes", description: "Household watches mail, feeds, alerts and other sources, and brings new events to the bots you subscribe. Off stops checking; settings and undelivered events wait.", default: false },
 } as const;
 export type HouseFeature = keyof typeof HOUSE_FEATURES;
 /**
  * The switches a plugin brings that core still reads itself (p5-design.md §3.2, n3, m1), each as household.yaml has
  * always had it, with its words and its legacy default: `preview`, which the plugin `preview` registers (its
- * `describe`) and only core's preview kind reads (`previewSwitch`). While its plugin is off the features registry keeps
+ * `describe`) and only core's preview kind reads (`previewSwitch`); `inboxes`, which the plugin `inbox` registers and
+ * core reads for what it decides of inbox events whether that plugin is on or not (`inboxesSwitch`). While its plugin is off the features registry keeps
  * it listed and writable, said so (`RegisteredFeature.off`), and core goes on reading it: the owner's decision holds
  * whether the plugin is on or not.
  */
 export const KEPT_SWITCHES = {
   preview: { label: "HTTP previews", description: "A bot can show you a web app from its VM by a link, for 15 minutes, once you approve it. Off closes open links.", default: false },
+  inboxes: { label: "Inboxes", description: "Household watches mail, feeds, alerts and other sources, and brings new events to the bots you subscribe. Off stops checking; settings and undelivered events wait.", default: false },
 } as const;
 export type KeptSwitch = keyof typeof KEPT_SWITCHES;
 /** Whether `name` is a switch core keeps reading though a plugin brings it (`KEPT_SWITCHES`). */
@@ -39,7 +40,7 @@ export const isHouseFeature = (name: string): name is HouseFeature => Object.has
  * legacy default (off), never `HOUSE_FEATURES`, which loses the name once Inboxes is a plugin.
  */
 export const inboxesSwitch = (house: { features?: FeatureSwitches }): boolean =>
-  (house.features && Object.hasOwn(house.features, "inboxes") ? house.features.inboxes : undefined) ?? false;
+  (house.features && Object.hasOwn(house.features, "inboxes") ? house.features.inboxes : undefined) ?? KEPT_SWITCHES.inboxes.default;
 /**
  * The workspace's `preview` switch as core reads it itself (p5-design.md §3.2, n3, m1): whether its bots may ask for HTTP
  * previews is the owner's decision core's preview kind admits by (`Previews`), whether the plugin that offers the tools
@@ -48,7 +49,7 @@ export const inboxesSwitch = (house: { features?: FeatureSwitches }): boolean =>
 export const previewSwitch = (house: { features?: FeatureSwitches }): boolean =>
   (house.features && Object.hasOwn(house.features, "preview") ? house.features.preview : undefined) ?? KEPT_SWITCHES.preview.default;
 /** The switches core keeps reading itself (`KEPT_SWITCHES`), as the workspace sets them, else their legacy defaults. */
-export const keptSwitches = (house: { features?: FeatureSwitches }): Record<KeptSwitch, boolean> => ({ preview: previewSwitch(house) });
+export const keptSwitches = (house: { features?: FeatureSwitches }): Record<KeptSwitch, boolean> => ({ preview: previewSwitch(house), inboxes: inboxesSwitch(house) });
 /** The workspace's features this build has: each as its config sets it, else its registered default. */
 export const houseFeatures = (house: { features?: FeatureSwitches }): HouseFeatures =>
   Object.fromEntries(FEATURE_NAMES.map((name) => [name, (house.features && Object.hasOwn(house.features, name) ? house.features[name] : undefined) ?? HOUSE_FEATURES[name].default])) as HouseFeatures;
@@ -112,7 +113,7 @@ export interface RegisteredFeature {
 }
 
 /** Household's own features in the order the owner sees them. */
-const SHOWN_ORDER: readonly HouseFeature[] = ["sideworkers", "scouts", "inboxes"];
+const SHOWN_ORDER: readonly HouseFeature[] = ["sideworkers", "scouts"];
 
 /**
  * The workspace switches there are now (D5): Household's own (`HOUSE_FEATURES`), then those the plugins on contribute,

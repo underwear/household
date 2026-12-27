@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { inboxFingerprint } from "../../src/app/house-inboxes";
 import { houseInboxSchema, pollSourceSchema, sourceCredentials, withoutCredentials, type PollSource } from "../../src/core/house-inboxes";
-import { CORE_INBOX_KINDS, coreInboxKind, credentialEntries, describedInboxProblem, fingerprintInput } from "../../src/core/inbox-kinds";
+import { KNOWN_INBOX_KINDS, knownInboxKind, credentialEntries, describedInboxProblem, fingerprintInput } from "../../src/core/inbox-kinds";
 
 /*
  * Core's fingerprint of an inbox's source (p5-design.md §3.7 a, M8): declared per kind in two closed forms, and byte for
@@ -45,32 +45,32 @@ const PINNED: Record<string, string> = {
 };
 
 test("every kind of today is core-described, once, in household.yaml's order, and each description is well formed", () => {
-  expect(CORE_INBOX_KINDS.map((kind) => kind.kind)).toEqual(pollSourceSchema.options.map((option) => option.shape.kind.value));
-  for (const kind of CORE_INBOX_KINDS) expect([kind.kind, describedInboxProblem(kind)]).toEqual([kind.kind, undefined]);
-  expect(Object.keys(FIXTURES)).toEqual(CORE_INBOX_KINDS.map((kind) => kind.kind));
+  expect(KNOWN_INBOX_KINDS.map((kind) => kind.kind)).toEqual(pollSourceSchema.options.map((option) => option.shape.kind.value));
+  for (const kind of KNOWN_INBOX_KINDS) expect([kind.kind, describedInboxProblem(kind)]).toEqual([kind.kind, undefined]);
+  expect(Object.keys(FIXTURES)).toEqual(KNOWN_INBOX_KINDS.map((kind) => kind.kind));
 });
 
 test("core's fingerprint equals today's for every kind, byte for byte, with defaults filled and without", () => {
   for (const [kind, raw] of Object.entries(FIXTURES)) {
     const source = pollSourceSchema.parse(raw);
-    expect([kind, inboxFingerprint(coreInboxKind(kind)!, source)]).toEqual([kind, before(source)]);
+    expect([kind, inboxFingerprint(knownInboxKind(kind)!, source)]).toEqual([kind, before(source)]);
     // A source given its fields' defaults by the schema (`headers: {}`, `timeoutMs`, `mailbox`): the same as before too.
     const sparse = pollSourceSchema.parse(Object.fromEntries(Object.entries(raw as Record<string, unknown>).filter(([key]) => ["kind", "token", "url", "host", "port", "username", "password", "monitor"].includes(key))));
-    expect([kind, inboxFingerprint(coreInboxKind(kind)!, sparse)]).toEqual([kind, before(sparse)]);
+    expect([kind, inboxFingerprint(knownInboxKind(kind)!, sparse)]).toEqual([kind, before(sparse)]);
     // Through an inbox's envelope, as household.yaml is read.
     const inbox = houseInboxSchema.parse({ name: "x", title: "X", channel: "1", pets: [], source: raw });
-    expect(inboxFingerprint(coreInboxKind(kind)!, inbox.source)).toBe(before(inbox.source));
+    expect(inboxFingerprint(knownInboxKind(kind)!, inbox.source)).toBe(before(inbox.source));
   }
 });
 
 test("fingerprints are pinned: a kind's identity never changes unnoticed", () => {
-  const now = Object.fromEntries(Object.entries(FIXTURES).map(([kind, raw]) => [kind, inboxFingerprint(coreInboxKind(kind)!, pollSourceSchema.parse(raw))]));
+  const now = Object.fromEntries(Object.entries(FIXTURES).map(([kind, raw]) => [kind, inboxFingerprint(knownInboxKind(kind)!, pollSourceSchema.parse(raw))]));
   expect(now).toEqual(PINNED);
 });
 
 test("a credential, a header, the TLS settings never change a fingerprint; the address and the account do", () => {
   const imap = pollSourceSchema.parse(FIXTURES.imap);
-  const fp = (source: unknown) => inboxFingerprint(coreInboxKind((source as PollSource).kind)!, pollSourceSchema.parse(source));
+  const fp = (source: unknown) => inboxFingerprint(knownInboxKind((source as PollSource).kind)!, pollSourceSchema.parse(source));
   expect(fp({ ...imap, password: "rotated", security: "tls", tlsCertificate: undefined })).toBe(fp(imap));
   expect(fp({ ...imap, host: "imap.other.example" })).not.toBe(fp(imap));
   expect(fp({ ...imap, username: "you@example.com" })).not.toBe(fp(imap));
@@ -83,8 +83,8 @@ test("a credential, a header, the TLS settings never change a fingerprint; the a
   // Nothing secret in what is hashed.
   for (const [kind, raw] of Object.entries(FIXTURES)) {
     const source = pollSourceSchema.parse(raw);
-    const input = JSON.stringify(fingerprintInput(coreInboxKind(kind)!, source));
-    for (const { value } of credentialEntries(coreInboxKind(kind)!, source)) expect([kind, input.includes(value) && !value.startsWith("12345")]).toEqual([kind, false]);
+    const input = JSON.stringify(fingerprintInput(knownInboxKind(kind)!, source));
+    for (const { value } of credentialEntries(knownInboxKind(kind)!, source)) expect([kind, input.includes(value) && !value.startsWith("12345")]).toEqual([kind, false]);
   }
 });
 
@@ -129,4 +129,27 @@ test("inbox secrets for redaction come from each kind's described credential pat
   const { chatSecrets } = await import("../../src/core/redact");
   expect(chatSecrets(house([notes]), knownChannelKinds(), [], (kind) => (kind === "notes" ? described : undefined))).toContain("notes-api-key-9876");
   expect(chatSecrets(house([notes]), knownChannelKinds())).not.toContain("notes-api-key-9876");
+});
+
+test("plugin Inboxes describes the http family as core always has: its label, credentials, destination and identity; its schemas read household.yaml's sources to the same fields, so their fingerprints never move (P5.6)", async () => {
+  const { pluginLib } = await import("../../src/app/plugin-host");
+  const { describedSources, HTTP_KINDS } = await import("../../src/plugins/inbox/sources");
+  const described = describedSources(pluginLib());
+  expect(described.map((kind) => kind.kind)).toEqual([...HTTP_KINDS]);
+  for (const kind of described) {
+    const known = knownInboxKind(kind.kind)!;
+    const { schema: _ours, ...ours } = kind;
+    const { schema: _core, ...core } = known;
+    expect(ours).toEqual(core);
+    const { kind: name, ...rest } = FIXTURES[kind.kind] as { kind: string } & Record<string, unknown>;
+    const viaPlugin = { kind: name, ...(kind.schema.parse(rest) as Record<string, unknown>) };
+    expect(JSON.stringify(viaPlugin)).toBe(JSON.stringify(pollSourceSchema.parse(FIXTURES[kind.kind])));
+    expect([kind.kind, inboxFingerprint(kind, viaPlugin as never)] as unknown[]).toEqual([kind.kind, PINNED[kind.kind]]);
+    // What household.yaml refuses of a source, its schema refuses too, and what it takes sparse it fills alike.
+    for (const bad of [{ ...rest, url: "https://u:p@example.com/x" }, { ...rest, url: "ftp://example.com/" }, { ...rest, headers: { Host: "x" } }, { ...rest, extra: 1 }]) {
+      expect([kind.kind, kind.schema.safeParse(bad).success]).toEqual([kind.kind, pollSourceSchema.safeParse({ kind: name, ...bad }).success]);
+    }
+    const sparse = { url: "https://example.com/feed", ...(kind.kind === "datadog" ? { monitor: "1" } : {}) };
+    expect(JSON.stringify({ kind: name, ...(kind.schema.parse(sparse) as Record<string, unknown>) })).toBe(JSON.stringify(pollSourceSchema.parse({ kind: name, ...sparse })));
+  }
 });

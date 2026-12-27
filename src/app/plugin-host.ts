@@ -43,6 +43,7 @@ import type { StartMarker } from "./plugin-breaker";
 import { pluginSwitch, type ToolProvider } from "./agent-routes";
 import { handleProblem, HandleSet, type Binds, type HandleChecks, type Vouched } from "./plugin-handles";
 import { scheduleLocal, scheduleNext } from "../infra/schedule";
+import { parseXml } from "../infra/xml";
 import type { LegacyBotRows } from "../infra/legacy-bot-rows";
 import type { AdoptFrom } from "../infra/turn-targets";
 import type { Turns } from "./turns";
@@ -56,11 +57,11 @@ import { pluginNet, type OutboundIO, type OutboundLedger } from "./plugin-net";
 import { pinnedDialer } from "../infra/outbound";
 import { layoutOfFiles, type AgentAdapter, type HarnessLayout, type KeyKindSpec, type SubscriptionMarker } from "../core/agent";
 import { declaredKeyEnv, describedHarnessProblem, literalsProblem, type DeclaredKeyEnv, type HarnessLiterals } from "../core/harness-contract";
-import type { DescribedHarness, HarnessDriver, InboxSourceContribution, PluginFetchInit, PluginInboxes } from "../core/plugin";
+import type { DescribedHarness, HarnessDriver, InboxCheck, InboxDeliveryOptions, InboxSourceContribution, PluginFetchInit, PluginInboxes } from "../core/plugin";
 import { describedInboxProblem } from "../core/inbox-kinds";
 import type { InboxSecretPaths } from "../core/redact";
-import { InboxDestinationError, type InboxSeam, type SourceProvider as InboxSourceProvider } from "./inbox-seam";
-import { ownedFetch, type OwnedTarget } from "./owned-fetch";
+import type { InboxConsumerSide, SourceProvider as InboxSourceProvider } from "./inbox-seam";
+import { ownedFetch, OwnedRefused, OwnedRequestError, type OwnedTarget } from "./owned-fetch";
 import type { InstalledHarness } from "./agents";
 import { NO_PYTHON, type PluginProcesses } from "./plugin-processes";
 import { composeHarness, type DriverBounds } from "./plugin-harnesses";
@@ -129,6 +130,17 @@ export interface CallRecord {
    * this call alone, which the provider's `ctx.net.fetchOwned` may reach while the call runs. Nothing else may use it.
    */
   ownedDraft?: readonly OwnedTarget[];
+  /**
+   * The inbox an inbox source's poll (or test) is bound to (P5.6 review H2): its own owner destination's targets as they
+   * stand at each request (none once that inbox is paused, removed, changed or its workspace stopped), the only ones its
+   * `fetchOwned` reaches from this call, never another inbox's record of the same origin; nothing once the call settled.
+   */
+  ownedInbox?: () => readonly OwnedTarget[];
+  /**
+   * The inbox source's call whose binding (`ownedInbox`) this one carries (a timer that call scheduled through
+   * `ctx.timers`, or one such a timer scheduled): the binding ends once that call settled (P5.6 re-check 2, H2).
+   */
+  boundBy?: CallRecord;
 }
 
 /**
@@ -505,7 +517,16 @@ export interface LegacyGrant {
    * The keys of Household's key-value records it kept before it was a plugin (`ctx.kv`): exact keys
    * (`house.connectors.google.v1`), reached by `get`, `set` and `delete` alone, and prefixes (`telegram.`), listed too.
    */
-  kv?: { keys?: readonly string[]; prefixes?: readonly string[] };
+  kv?: {
+    keys?: readonly string[];
+    prefixes?: readonly string[];
+    /**
+     * Those it reads and lists but never writes through `ctx.kv`, each a prefix or a whole key (`house.inboxes.v1.`, the
+     * inboxes' states; `inboxes.renames.v1`, inboxes' former names): core writes them, each bound to what owns it (an
+     * inbox's state through `ctx.inbox.save`, for its incarnation; the former names by a state migration).
+     */
+    readOnly?: readonly string[];
+  };
   /**
    * The lock keys of its connectors' waiting changes it kept before it was a plugin (`gmail-draft:`): a key it names
    * starting with one is stored as it is, byte for byte, so it still meets the old records' keys. Any other is prefixed
@@ -533,6 +554,11 @@ export interface LegacyGrant {
    * id's may (p5-design.md §3.1).
    */
   skills?: readonly string[];
+  /**
+   * The inbox source kinds that were core's before it was a plugin (the http family, P5.6): no other id may provide one
+   * (a local plugin added over it with `--override` may).
+   */
+  inboxSources?: readonly string[];
   /**
    * The registry grants of its id (`REGISTRY_GRANTS`: `bot-turns`, `inbox-delivery`, `owner-requests`, p5-design.md
    * D17): the only way a plugin has one, the bundled plugin of the id or a local one added over it with `--override`.
@@ -576,6 +602,11 @@ export interface LegacyGrant {
    * stay ungated unless `toolSwitch` says otherwise (p5-design.md m1).
    */
   promptSwitch?: string;
+  /**
+   * Its section comes before every other plugin's, where Household's own section of it stood before it was a plugin
+   * (Inboxes'): the bots' instructions stay byte for byte what they were, so none restarts for the move alone (P5.6).
+   */
+  promptFirst?: true;
 }
 
 /**
@@ -754,7 +785,7 @@ export interface PluginHostDeps {
    * grant `inbox-delivery`), and the owner destinations of a provider's kinds its `ctx.net.fetchOwned` may reach (grant
    * `owner-outbound`). None: no plugin has either.
    */
-  inboxes?: Pick<InboxSeam, "list" | "audience" | "poll" | "lease" | "postItem" | "deliverItem" | "ownedTargets">;
+  inboxes?: InboxConsumerSide;
   /**
    * Core's frame around plugins' connector kinds (app/plugin-connectors.ts): `register` as a plugin with connectors is
    * turned on, after its contributions are checked and before it counts as on (its removed workspaces' accounts
@@ -886,6 +917,7 @@ export const pluginLib = (): PluginLib => {
   sanitizeDescription,
   redact: (text: string, values: Iterable<string>) => redactValues(String(text), [...values].filter((value) => typeof value === "string")),
   schedule: Object.freeze({ next: (cron: string, timezone: string, after: number) => scheduleNext(cron, timezone, after), local: (localAt: string, timezone: string) => scheduleLocal(localAt, timezone) }),
+  xml: Object.freeze({ parse: (text: string, options: { maxBytes: number }) => parseXml(text, options) }),
   carriesHouseholdTag: (text: string) => carriesAnyHouseholdTag(String(text)),
   tagFreeJson: (value: unknown) => tagFreeJson(value),
   RateLimited, StatusGone, DownloadRefused, NotDone, MayHaveHappened, DoneThen,
@@ -1000,6 +1032,7 @@ function copyContributions(raw: unknown): Contributions {
     else if (key === "harnesses") out.harnesses = Array.isArray(value) ? [...value].map(copyDriver) : value;
     else if (key === "credentialSources") out.credentialSources = Array.isArray(value) ? [...value].map(copySource) : value;
     else if (key === "inboxSources") out.inboxSources = Array.isArray(value) ? [...value].map(copyInboxSource) : value;
+    else if (key === "inboxes") out.inboxes = value && typeof value === "object" ? Object.freeze({ checkNow: bound(value, "checkNow") }) : value;
     else if (key === "turns") out.turns = value && typeof value === "object" ? Object.freeze({ afterDrain: bound(value, "afterDrain"), ...((value as { adopt?: unknown }).adopt !== undefined ? { adopt: bound(value, "adopt") } : {}), ...((value as { beforeOff?: unknown }).beforeOff !== undefined ? { beforeOff: bound(value, "beforeOff") } : {}) }) : value;
     else out[key] = value;
   }
@@ -1495,6 +1528,23 @@ export class PluginHost {
   }
 
   /**
+   * The inboxes' consumer as it is now (the plugin that owns origin `inbox`, the registry grant inbox-delivery): on, with
+   * what checks an inbox now (its `inboxes.checkNow`, run as its code); else off or not working, why in the owner's words
+   * (`HouseInboxes`' list and its "Check now"). No such plugin installed: off, said so.
+   */
+  inboxConsumerNow(): { state: "on"; checkNow?(house: string, name: string): Promise<void> } | { state: "off" | "failed"; words: string } {
+    const entry = this.ownerOf("inbox");
+    if (!entry) return { state: "off", words: "not checked: no plugin checks inboxes here; settings and events are kept" };
+    const activation = entry.activation;
+    if (activation?.gen.alive && (entry.state === "active" || entry.state === "degraded")) {
+      const contributed = activation.contributions.inboxes;
+      return contributed ? { state: "on", checkNow: (house, name) => this.call(entry.id, activation.gen, "its check of an inbox", () => contributed.checkNow(house, name)) } : { state: "on" };
+    }
+    const failed = entry.state === "failed";
+    return { state: failed ? "failed" : "off", words: `not checked: ${entry.label} is ${failed ? "not working (`house plugin ls` says why)" : "off"}; settings and events are kept` };
+  }
+
+  /**
    * Whether the workspace `house` (as last applied) has the switch of the plugin that owns origin `origin` on: its own
    * switch (`provides.switch`) as the config sets it, else its default; on when it has none. The owner's decision whether
    * that workspace's bots get the origin's turns now (Scheduled tasks off in a workspace: its tasks wait).
@@ -1677,6 +1727,11 @@ export class PluginHost {
       if (coreSkills.has(skill)) return `the skill ${skill} is Household's own`;
       const keeper = Object.entries(this.deps.legacy ?? {}).find(([, grant]) => grant.skills?.includes(skill))?.[0];
       if (keeper !== undefined && keeper !== manifest.id) return `the skill ${skill} is reserved for plugin ${keeper}`;
+    }
+    // Inbox source kinds that were core's (p5-design.md §5.4): their id's alone.
+    for (const kind of own.inboxSources) {
+      const keeper = Object.entries(this.deps.legacy ?? {}).find(([, grant]) => grant.inboxSources?.includes(kind))?.[0];
+      if (keeper !== undefined && keeper !== manifest.id) return `the inbox source kind ${kind} is reserved for plugin ${keeper}`;
     }
     const harness = this.harnessClash(manifest);
     if (harness) return harness;
@@ -2463,7 +2518,7 @@ export class PluginHost {
     if (typeof contributions !== "object") return "activate gave something that is not its contributions";
     const manifest = entry.manifest!;
     const given = contributions as Contributions;
-    const needs: [keyof Contributions, PluginGrant][] = [["tools", "bot-tools"], ["context", "bot-context"], ["prompt", "bot-context"], ["botData", "storage"], ["routes", "owner-api"], ["messenger", "messenger"], ["connectors", "connector"], ["harnesses", "harness"], ["credentialSources", "credential-source"], ["inboxSources", "inbox-source"], ["turns", "bot-turns"]];
+    const needs: [keyof Contributions, PluginGrant][] = [["tools", "bot-tools"], ["context", "bot-context"], ["prompt", "bot-context"], ["botData", "storage"], ["routes", "owner-api"], ["messenger", "messenger"], ["connectors", "connector"], ["harnesses", "harness"], ["credentialSources", "credential-source"], ["inboxSources", "inbox-source"], ["inboxes", "inbox-delivery"], ["turns", "bot-turns"]];
     for (const key of Object.keys(given)) if (!needs.some(([known]) => known === key)) return `activate gave ${JSON.stringify(key.slice(0, 40))}, which is no contribution`;
     for (const [key, grant] of needs) if (given[key] !== undefined && !manifest.grants.includes(grant)) return `it contributes ${key} without the grant ${grant}`;
     if (given.context !== undefined && manifest.provides.contextTag === undefined) return "it contributes context without a context tag (provides.contextTag)";
@@ -2473,6 +2528,7 @@ export class PluginHost {
     if (given.botData !== undefined && (typeof given.botData?.purge !== "function" || typeof given.botData?.holds !== "function")) return "its bots' data contribution needs purge() and holds()";
     if (given.messenger !== undefined && typeof given.messenger?.reconcile !== "function") return "its messenger contribution has no reconcile()";
     if (given.turns !== undefined && typeof given.turns?.afterDrain !== "function") return "its turns contribution has no afterDrain()";
+    if (given.inboxes !== undefined && typeof given.inboxes?.checkNow !== "function") return "its inboxes contribution has no checkNow()";
     if (given.turns?.adopt !== undefined && typeof given.turns.adopt !== "function") return "its turns contribution's adopt is not a function";
     if (given.turns?.beforeOff !== undefined && typeof given.turns.beforeOff !== "function") return "its turns contribution's beforeOff is not a function";
     // Its scheduled turns' part needs core's side of them (`ctx.turns`): a Household that runs none, or an origin the
@@ -2589,9 +2645,16 @@ export class PluginHost {
     };
     const timers = new Set<() => void>();
     gen.onEnd(() => { for (const cancel of timers) cancel(); timers.clear(); });
-    const timerCallback = (fn: () => void) => () => {
+    // A timer scheduled from within an inbox source's call (its poll, its test, or a timer of theirs) carries that call's
+    // inbox binding and ends with it (P5.6 re-check 2, H2); one scheduled anywhere else stands on its own, as before.
+    const bindingOf = (): Pick<CallRecord, "ownedInbox" | "boundBy"> | undefined => {
+      const origin = this.calls.getStore();
+      if (origin?.plugin !== entry.id || origin.generation !== gen.id || !origin.ownedInbox) return undefined;
+      return { ownedInbox: origin.ownedInbox, boundBy: origin.boundBy ?? origin };
+    };
+    const timerCallback = (fn: () => void, binding = bindingOf()) => () => {
       if (!gen.alive) return;
-      try { this.call(entry.id, gen, "a timer", fn); } catch (error) {
+      try { this.call(entry.id, gen, "a timer", fn, binding ? { record: (record) => { record.ownedInbox = binding.ownedInbox; record.boundBy = binding.boundBy; } } : {}); } catch (error) {
         const at = this.now();
         entry.timerFailures = [...entry.timerFailures.filter((each) => at - each < TIMER_WINDOW_MS), at];
         if (entry.timerFailures.length >= TIMER_FAILURES) this.degrade(entry, `its timers failed ${TIMER_FAILURES} times in ${TIMER_WINDOW_MS / 60_000} minutes (the last: ${reasonOf(error)})`);
@@ -2657,11 +2720,12 @@ export class PluginHost {
   }
 
   /**
-   * `ctx.inbox` (registry grant `inbox-delivery`, p5-design.md §3.7 c): core's seam, the consumer's side. Envelopes only;
-   * a poll or a lease by an inbox's name (core hands the kind's provider its own source and masks what comes back); a
-   * post or a delivery after core's checks, which set the sender, its trust, the relay and the frame. Every member that
-   * acts (poll, lease, post, deliver) refuses from its end on (disable step 1, M4), drained call or not: an event polled
-   * before the end stays the plugin's, pending, never delivered after it.
+   * `ctx.inbox` (registry grant `inbox-delivery`, p5-design.md §3.7 c): core's seam, the consumer's side (`HouseInboxes`'
+   * consumer). Envelopes only; a check of an inbox admitted by core (its work run as the plugin's code, its signal cut at
+   * the run's finish), and within it a poll, a save of its state for its incarnation, a post or a delivery after core's
+   * checks, which set the sender, its trust, the relay and the frame. Every member that acts (check, poll, save, lease,
+   * post, deliver) refuses from its end on (disable step 1, M4), drained call or not: an event polled before the end
+   * stays the plugin's, pending, never delivered after it; and at its finish core lets its checks go (`ended`).
    */
   private inboxConsumer(entry: Entry, gen: Generation, live: () => void, strict: () => void): PluginInboxes {
     const seam = this.deps.inboxes!;
@@ -2677,12 +2741,25 @@ export class PluginHost {
       if (typeof id !== "string" || !/^[A-Za-z0-9._~-]{1,256}$/.test(id)) throw new HouseholdError(`plugin ${entry.label}: an inbox event's id is one word of letters, digits and . _ ~ - (no colon), at most 256 characters`);
       return item;
     };
+    // What a post or a delivery is of: its incarnation (a whole number), and the mode the event was received under.
+    const optionsOf = (options: unknown): InboxDeliveryOptions => {
+      const generation = options && typeof options === "object" ? (options as { generation?: unknown }).generation : undefined;
+      const delivery = options && typeof options === "object" ? (options as { delivery?: unknown }).delivery : undefined;
+      if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 1) throw new HouseholdError(`plugin ${entry.label}: a post or a delivery names its inbox's incarnation (its check's generation)`);
+      if (delivery !== undefined && delivery !== "announce" && delivery !== "silent") throw new HouseholdError(`plugin ${entry.label}: an inbox event's delivery is announce or silent`);
+      return { generation, ...(delivery === undefined ? {} : { delivery }) };
+    };
     // Its own signal and its run's: a poll under way is cut when its run finishes (the drain's end).
     const signalOf = (signal: unknown) => (signal instanceof AbortSignal ? AbortSignal.any([signal, gen.controller.signal]) : gen.controller.signal);
     // The leases it took (a messenger bot's lock for an inbox): every one let go at its run's finish (disable, failure),
     // whether or not it let go itself; one granted after that is let go at once.
     const held = new Set<() => void>();
-    gen.onFinish(() => { for (const release of [...held]) release(); held.clear(); });
+    gen.onFinish(() => {
+      for (const release of [...held]) release();
+      held.clear();
+      // Its checks are core's to let go now: an owner's edit waiting for one goes on, whatever its code still does.
+      try { seam.ended(); } catch { /* nothing more is admitted of it anyway */ }
+    });
     const keep = (release: () => void) => {
       let done = false;
       const once = () => { if (done) return; done = true; held.delete(once); try { release(); } catch { /* let go */ } };
@@ -2690,19 +2767,33 @@ export class PluginHost {
       return once;
     };
     return Object.freeze({
+      houses: () => { live(); return seam.houses(); },
       list: (house: string) => { live(); return seam.list(name(house, "a workspace")); },
       audience: (house: string, inbox: string) => { live(); return seam.audience(name(house, "a workspace"), name(inbox, "an inbox")); },
+      check: async <T>(house: string, inbox: string, work: (check: InboxCheck) => Promise<T>): Promise<T> => {
+        strict();
+        if (typeof work !== "function") throw new HouseholdError(`plugin ${entry.label}: a check is given its work`);
+        // Its work runs as its code (its failure its own), its signal cut at the run's finish too.
+        return await seam.check(name(house, "a workspace"), name(inbox, "an inbox"), (check) => {
+          const signal = AbortSignal.any([check.signal, gen.controller.signal]);
+          return this.call(entry.id, gen, "its inbox check", () => work(Object.freeze({ ...check, signal })));
+        });
+      },
       poll: async (house: string, inbox: string, cursor: string | undefined, signal: AbortSignal) => {
         if (!gen.alive) return this.park(off());
         if (cursor !== undefined && typeof cursor !== "string") throw new HouseholdError(`plugin ${entry.label}: a cursor is text`);
-        try {
-          return await seam.poll(name(house, "a workspace"), name(inbox, "an inbox"), cursor, signalOf(signal));
-        } catch (error) {
-          // A destination refused: the consumer gets words that name no address (it keeps them for the bots); the owner
-          // reads why on the inbox's page, from core.
-          if (error instanceof InboxDestinationError) throw new HouseholdError(error.botWords);
-          throw error;
-        }
+        // Its failure in words fit for the owner and the bots (masked; an address refused said without it): core's.
+        const result = await seam.poll(name(house, "a workspace"), name(inbox, "an inbox"), cursor, signalOf(signal));
+        // Its run ended while the read was under way (disable step 1): what came back is not handed over, so nothing of it
+        // is recorded that its state can no longer keep; the next check reads it again (P5.6 review H3).
+        if (!gen.alive) throw off();
+        return result;
+      },
+      save: (house: string, inbox: string, generation: number, state: string) => {
+        strict();
+        if (typeof generation !== "number" || !Number.isSafeInteger(generation)) throw new HouseholdError(`plugin ${entry.label}: a state is saved for its inbox's incarnation (its check's generation)`);
+        if (typeof state !== "string") throw new HouseholdError(`plugin ${entry.label}: an inbox's state is text (JSON)`);
+        return seam.save(name(house, "a workspace"), name(inbox, "an inbox"), generation, state);
       },
       lease: (house: string, inbox: string, signal: AbortSignal, waiting: (holder: string) => void) => {
         strict();
@@ -2715,8 +2806,8 @@ export class PluginHost {
           return keep(release);
         });
       },
-      post: async (house: string, inbox: string, item: unknown) => { strict(); await seam.postItem(name(house, "a workspace"), name(inbox, "an inbox"), refShaped(item)); },
-      deliver: (house: string, inbox: string, bot: string, item: unknown, receivedAt?: string) => { strict(); seam.deliverItem(name(house, "a workspace"), name(inbox, "an inbox"), name(bot, "a bot"), refShaped(item), receivedAt); },
+      post: async (house: string, inbox: string, item: unknown, options: unknown) => { strict(); await seam.post(name(house, "a workspace"), name(inbox, "an inbox"), refShaped(item), optionsOf(options)); },
+      deliver: (house: string, inbox: string, bot: string, item: unknown, receivedAt: string | undefined, options: unknown) => { strict(); seam.deliver(name(house, "a workspace"), name(inbox, "an inbox"), name(bot, "a bot"), refShaped(item), receivedAt, optionsOf(options)); },
     }) as PluginInboxes;
   }
 
@@ -2737,10 +2828,13 @@ export class PluginHost {
       return [[source.kind, {
         owner: entry.id,
         described,
-        poll: (fields, cursor, initial, signal, title, scope) => this.call(entry.id, gen, `its inbox source ${source.kind}'s poll`, () => source.poll(fields, cursor, initial, signalOf(signal), title, scope)),
+        // Its inbox's own destination rides in the call's record: its fetchOwned reaches that record's targets alone.
+        poll: (fields, cursor, initial, signal, title, scope, _get, owned) => this.call(entry.id, gen, `its inbox source ${source.kind}'s poll`, () => source.poll(fields, cursor, initial, signalOf(signal), title, scope), { record: (record) => { record.ownedInbox = owned ?? (() => []); } }),
         // The draft rides in the call's record while the call runs, and goes when its signal aborts too: a test that
         // never settles (its owner's request answered, too long) reaches the draft no more.
-        ...(test ? { test: (fields, signal, _title, _get, draft) => this.call(entry.id, gen, `its inbox source ${source.kind}'s test`, () => test(fields, signalOf(signal)), { record: (record) => {
+        // A test reaches its draft's classification alone: never a saved inbox's record of the same origin (H2).
+        ...(test ? { test: (fields, signal, title, _get, draft) => this.call(entry.id, gen, `its inbox source ${source.kind}'s test`, () => test(fields, signalOf(signal), title), { record: (record) => {
+          record.ownedInbox = () => [];
           if (!draft) return;
           record.ownedDraft = draft;
           const drop = () => { delete record.ownedDraft; };
@@ -2804,6 +2898,7 @@ export class PluginHost {
         // destination is reached by its kind's provider through `ctx.net.fetchOwned` (P5.5), never by a program: no inbox
         // is any program's.
         owns: (resource) => {
+          // plugin-ids: a destination's resource kind (core's owner destinations), not the plugin `inbox`
           const words = `the destination ${resource.kind === "inbox" ? `inbox ${resource.house}/${resource.name}` : `${resource.connector} connection ${resource.house}/${resource.connection}`} is not one of plugin ${entry.label}'s`;
           if (resource.kind !== "connector" || !connectors.has(resource.connector)) return words;
           return this.deps.houses().some((house) => house.name === resource.house) ? undefined : words;
@@ -3002,18 +3097,28 @@ export class PluginHost {
         if (!this.admits(entry, gen, "net")) return this.park(new HouseholdError(offWords(entry.label)));
         const record = this.calls.getStore();
         // A test's draft only while its call runs: a timer or continuation it started outlives the call, never the draft.
-        const draft = record?.plugin === entry.id && record.generation === gen.id && !record.settled ? record.ownedDraft ?? [] : [];
+        const own = record?.plugin === entry.id && record.generation === gen.id ? record : undefined;
+        // A test's draft alone during its call; an inbox's poll its own inbox's targets alone, as that inbox stands at this
+        // request, and none once the call settled (P5.6 review H2, re-check); else (no inbox's call) every enabled inbox's
+        // of its kinds. A call bound to an inbox never falls back to another's.
+        const draft = own && !own.settled ? own.ownedDraft : undefined;
+        const bound = own?.ownedInbox;
+        // A timer's call carrying a poll's binding: over once that poll settled, as the poll's own continuations.
+        const over = own !== undefined && (own.settled || own.boundBy?.settled === true);
+        const targets = draft ?? (bound ? (over ? [] : bound()) : seam.ownedTargets(kinds));
         const signal = init?.signal instanceof AbortSignal ? AbortSignal.any([init.signal, gen.controller.signal]) : gen.controller.signal;
         try {
-          return await ownedFetch(this.outbound.dialer, [...seam.ownedTargets(kinds), ...draft], url, { ...init, signal }, {
+          return await ownedFetch(this.outbound.dialer, targets, url, { ...init, signal }, {
             dispatched: () => { counts.dispatched++; if (record?.plugin === entry.id && record.generation === gen.id) record.ledger.dispatched++; },
             refused: () => { counts.refused++; },
           });
         } catch (error) {
           if (signal.aborted && !(error instanceof HouseholdError)) throw error;
+          // In the owner's words, naming the host (an inbox's page shows them, without the plugin's name: `words`): refused
+          // by Household (`refused: true`), or failed. What a check tells bots of either is core's (`HouseInboxes`).
           let words: string;
-          try { words = this.redact(`plugin ${entry.label} ${error instanceof Error ? error.message : "could not reach an address"}`); } catch { words = `plugin ${entry.label} could not reach an address`; }
-          throw new HouseholdError(words);
+          try { words = this.redact(error instanceof Error ? error.message : "could not reach an address"); } catch { words = "could not reach an address"; }
+          throw new OwnedRequestError(`plugin ${entry.label} ${words}`, error instanceof OwnedRefused, words);
         }
       };
     }
@@ -3040,6 +3145,7 @@ export class PluginHost {
     const grant = this.legacyOf(entry)?.kv;
     const keys = new Set(grant?.keys ?? []);
     const prefixes = grant?.prefixes ?? [];
+    const readOnly = grant?.readOnly ?? [];
     const shown = (text: string) => JSON.stringify(this.redact(text.slice(0, 80)));
     const refused = (words: string) => new HouseholdError(`plugin ${entry.label} ${words}`);
     const keyOf = (key: unknown): string => {
@@ -3047,10 +3153,15 @@ export class PluginHost {
       if (!key.startsWith(own) && !keys.has(key) && !prefixes.some((prefix) => key.startsWith(prefix))) throw refused(`may not use the key ${shown(key)}: its keys start with ${own}`);
       return key;
     };
+    // Read and listed, never written here: core writes them, bound to what owns each (an inbox's state to its incarnation).
+    const writable = (name: string) => {
+      if (readOnly.some((prefix) => name.startsWith(prefix))) throw refused(`may not write the key ${shown(name)} through ctx.kv: Household writes it${name.startsWith("house.inboxes.v1.") ? " (an inbox's state is saved through ctx.inbox.save, for its incarnation)" : ""}`);
+      return name;
+    };
     return Object.freeze({
       get: (key: string) => { const name = keyOf(key); gate(name); return kv.get(name); },
       set: (key: string, value: string) => {
-        const name = keyOf(key);
+        const name = writable(keyOf(key));
         gate(name);
         if (typeof value !== "string") throw refused("may store text only");
         if (Buffer.byteLength(value, "utf8") > KV_VALUE_MAX_BYTES) throw refused(`may store at most ${KV_VALUE_MAX_BYTES / 1024 / 1024} MiB under one key`);
@@ -3059,7 +3170,7 @@ export class PluginHost {
         if (shape && connectorListProblem(shape, value) !== undefined) throw refused("tried to store a connection's bots or access; those are Household's");
         kv.set(name, value);
       },
-      delete: (key: string) => { live(); kv.delete(keyOf(key)); },
+      delete: (key: string) => { live(); kv.delete(writable(keyOf(key))); },
       list: (prefix: string) => {
         live();
         if (typeof prefix !== "string" || prefix.length > KV_KEY_MAX || !(prefix.startsWith(own) || prefixes.some((granted) => prefix.startsWith(granted)))) {
@@ -4113,13 +4224,15 @@ export class PluginHost {
   }
 
   /**
-   * The prompt sections of the plugins on (`Contributions.prompt`), in id order, for the agents of `house` (the workspace
+   * The prompt sections of the plugins on (`Contributions.prompt`), in id order (the one whose section stood first among
+   * Household's own, `LegacyGrant.promptFirst`, before them: the instructions as they were), for the agents of `house` (the workspace
    * as it is being placed: its switches as that config has them): each plugin's switch on there. Data its activation gave
    * (copied, checked then): no code of it runs here. Changing them changes the agents' instructions, and so restarts them
    * between turns, as a feature switched does.
    */
   promptSections(house: Pick<House, "features">): ContributedSection[] {
-    return this.sorted().flatMap((entry) => {
+    const first = (entry: Entry) => (this.registryOf(entry)?.promptFirst ? 0 : 1);
+    return [...this.sorted()].sort((a, b) => first(a) - first(b)).flatMap((entry) => {
       const prompt = entry.activation?.gen.alive ? entry.activation.contributions.prompt : undefined;
       return prompt && this.switchOn(entry, house) && this.promptSwitchOn(entry, house) ? [{ title: prompt.title, for: prompt.for, text: prompt.text }] : [];
     });

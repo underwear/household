@@ -178,11 +178,11 @@ test("a provider's workspace feature is asked after the profile and before the t
   const placements: Record<string, string> = { sibling: "bot", picky: "bot", "sw-one": "sideworker/sibling", ghost: "bot" };
   const directory = agentDirectory([{ house: "work", pet: "sibling" }, { house: "work", pet: "picky" }, { house: "work", pet: "sw-one", sideworker: { parent: "sibling" } }], [],
     ["sibling", "picky", "sw-one"].map((pet) => ({ house: "work", pet, placement: placements[pet], sha256: `digest-${pet}` })));
-  const on = new Set(["work/sibling scouts", "work/picky scouts", "work/sw-one inboxes"]);
+  const on = new Set(["work/sibling scouts", "work/picky scouts", "work/sw-one sideworkers"]);
   const providers = [
     { id: "first", tools: () => [tool("memory_get")] },
     { id: "scouts", feature: "scouts" as const, tools: () => [tool("scout_spawn", own("scout_spawn")), tool("scouts")] },
-    { id: "inboxes", feature: "inboxes" as const, tools: () => [tool("inbox_list", own("inbox_list"))] },
+    { id: "sideworkers", feature: "sideworkers" as const, tools: () => [tool("sideworker_spawn", own("sideworker_spawn"))] },
     { id: "last", tools: () => [tool("house_send")] },
   ];
   const routesOf = (featureEnabled?: (caller: PetIdentity, feature: string) => boolean) => agentRoutes({ delivery: { onPayload: async () => ({}) }, profileOfCaller: (caller) => directory.profileOfCaller(caller), providers,
@@ -192,23 +192,23 @@ test("a provider's workspace feature is asked after the profile and before the t
   expect(await listed(routes, "sibling")).toEqual(["memory_get", "scout_spawn", "scouts", "house_send"]);
   // Its own condition narrows what the feature allows.
   expect(await listed(routes, "picky")).toEqual(["memory_get", "scouts", "house_send"]);
-  // A sideworker's profile denies the bot's scout and inbox tools: their feature is never asked for it, whatever it says.
+  // A sideworker's profile denies the bot's scout and sideworker tools: their feature is never asked for it, whatever it says.
   expect(await listed(routes, "sw-one")).toEqual(["memory_get", "house_send"]);
   expect(await listed(routes, "ghost")).toEqual([]);
   expect(asked).toEqual([
-    "sibling feature scouts", "sibling scout_spawn", "sibling feature scouts", "sibling feature inboxes",
-    "picky feature scouts", "picky scout_spawn", "picky feature scouts", "picky feature inboxes",
+    "sibling feature scouts", "sibling scout_spawn", "sibling feature scouts", "sibling feature sideworkers",
+    "picky feature scouts", "picky scout_spawn", "picky feature scouts", "picky feature sideworkers",
   ]);
   // With no way to tell, a feature's tools are offered to no one.
   expect(await listed(routesOf(), "sibling")).toEqual(["memory_get", "house_send"]);
   // Refused when called by name too, not only left out of the list: a caller its profile denies, one the feature is
   // off for, and every caller when there is no way to tell. Allowed ones run.
   const called = async (routes: ReturnType<typeof agentRoutes>, pet: string, name: string) => (await (await routes({ house: "work", pet, placement: placements[pet], generation: `digest-${pet}` } satisfies RelayedPet, new Request("http://house/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: {} } }) }))).json()) as { result?: { content: { text: string }[] }; error?: { code: number } };
-  for (const name of ["scout_spawn", "scouts", "inbox_list"]) {
+  for (const name of ["scout_spawn", "scouts", "sideworker_spawn"]) {
     expect([name, (await called(routes, "sw-one", name)).error?.code]).toEqual([name, unknownTool]);
     expect([name, (await called(routesOf(), "sibling", name)).error?.code]).toEqual([name, unknownTool]);
   }
-  expect((await called(routes, "sibling", "inbox_list")).error?.code).toBe(unknownTool);
+  expect((await called(routes, "sibling", "sideworker_spawn")).error?.code).toBe(unknownTool);
   expect((await called(routes, "sibling", "scouts")).result?.content[0]!.text).toBe("scouts");
 });
 

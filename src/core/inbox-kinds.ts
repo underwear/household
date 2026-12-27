@@ -52,11 +52,14 @@ const mailKind = (kind: CoreInboxKind): DescribedInboxSource => ({
 });
 
 /**
- * Every kind core describes, in the order household.yaml's schema lists them. Their fingerprints are what Household
- * computed before kinds were described (`sourceIdentity`), byte for byte: a source minus its credentials and its TLS
- * settings, a Telegram bot by its id.
+ * Every kind household.yaml has held, in the order its schema lists them, as core has always described them: what core
+ * keeps knowing of each whoever reads it now (P5.6): its fields (the config's strict schema), its credentials (what is
+ * masked and redacted, never shown back), its owner destination (classified at its save) and its identity. Their
+ * fingerprints are what Household computed before kinds were described (`sourceIdentity`), byte for byte: a source minus
+ * its credentials and its TLS settings, a Telegram bot by its id; so a kind whose provider is off keeps its fingerprint,
+ * and what is kept of its inboxes is never reset.
  */
-export const CORE_INBOX_KINDS: readonly DescribedInboxSource[] = [
+export const KNOWN_INBOX_KINDS: readonly DescribedInboxSource[] = [
   // A messenger's API, never an address the owner typed: no destination.
   BOT_UPDATES_SOURCE,
   urlKind("rss", "RSS feed"),
@@ -70,8 +73,18 @@ export const CORE_INBOX_KINDS: readonly DescribedInboxSource[] = [
   mailKind("pop3"),
 ];
 
-/** The kind core describes under `kind`, if any. */
+/**
+ * The kinds core still reads itself (provides): a Telegram bot's updates until the Telegram plugin takes them (P5.7),
+ * mailboxes until the mail plugin does (P5.9). The http family (rss, health, json-watch, http, grafana, datadog) is
+ * plugin Inboxes' since P5.6, reserved for it (`LEGACY_GRANTS.inbox.inboxSources`).
+ */
+export const CORE_INBOX_KINDS: readonly DescribedInboxSource[] = KNOWN_INBOX_KINDS.filter((each) => [BOT_UPDATES_KIND, "imap", "pop3"].includes(each.kind));
+
+/** The kind core reads itself under `kind`, if any (`CORE_INBOX_KINDS`): no plugin may provide it. */
 export const coreInboxKind = (kind: string): DescribedInboxSource | undefined => CORE_INBOX_KINDS.find((each) => each.kind === kind);
+
+/** Core's own description of `kind`, one household.yaml has held (`KNOWN_INBOX_KINDS`), whoever reads it now. */
+export const knownInboxKind = (kind: string): DescribedInboxSource | undefined => KNOWN_INBOX_KINDS.find((each) => each.kind === kind);
 
 /** A source as the seam reads it, whoever describes its kind: its `kind`, and its own fields. */
 export type SourceFields = { kind: string } & Record<string, unknown>;

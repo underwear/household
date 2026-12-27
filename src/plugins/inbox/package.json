@@ -1,0 +1,17 @@
+{
+  "name": "household-plugin-inbox",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "household": {
+    "id": "inbox",
+    "label": "Inboxes",
+    "description": "Household checks feeds, alerts, mailboxes and other sources you set up, and brings each new event to the bots you subscribe; they read their inboxes' history with their tools.",
+    "defaultEnabled": true,
+    "entry": { "daemon": "./daemon.ts" },
+    "grants": ["storage", "bot-tools", "bot-context", "owner-api", "inbox-delivery", "inbox-source", "owner-outbound"],
+    "provides": { "features": ["inboxes"], "inboxSources": ["rss", "health", "json-watch", "http", "grafana", "datadog"] },
+    "data": { "tables": ["inbox_events", "inbox_event_pets", "inbox_event_search"], "backup": { "kind": "database" }, "keeps": "the inboxes' settings, pending events and history" }
+  }
+}

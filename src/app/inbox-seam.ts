@@ -3,8 +3,8 @@ import { HouseholdError } from "../core/errors";
 import { inboxesSwitch } from "../core/house-features";
 import { InboxPollError, inboxItemSchema, pollResultSchema, type HouseInbox, type InboxItem, type PollResult, type PollSource } from "../core/house-inboxes";
 import type { House } from "../core/household";
-import { CORE_INBOX_KINDS, fingerprintInput, parseKindFields, type SourceFields } from "../core/inbox-kinds";
-import type { DescribedInboxSource, InboxEnvelope } from "../core/plugin";
+import { CORE_INBOX_KINDS, fingerprintInput, knownInboxKind, parseKindFields, type SourceFields } from "../core/inbox-kinds";
+import type { DescribedInboxSource, InboxCheck, InboxDeliveryOptions, InboxEnvelope } from "../core/plugin";
 import type { Poller, SourceFetch } from "../infra/inbox-pollers";
 import type { InboxDestinations } from "./inbox-destinations";
 import { OwnedRefused, type OwnedTarget } from "./owned-fetch";
@@ -30,7 +30,12 @@ export interface SourceProvider {
   /** Whose it is: core, or a plugin's id. */
   owner: string;
   described: DescribedInboxSource;
-  poll(source: SourceFields, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, name: string, scope: string, get?: SourceFetch): Promise<unknown>;
+  /**
+   * `owned`: for a plugin's kind, this inbox's own owner destination (its record's targets) alone, as it stands at each
+   * request: what its `fetchOwned` reaches while the call runs, never another inbox's record of the same origin (P5.6
+   * review H2), and nothing once the inbox is paused, removed, its source changed or its workspace no longer running.
+   */
+  poll(source: SourceFields, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, name: string, scope: string, get?: SourceFetch, owned?: () => readonly OwnedTarget[]): Promise<unknown>;
   /** `draft`: a plugin provider's draft destination for this call alone (its `fetchOwned` reaches it while the call runs). */
   test?(source: SourceFields, signal: AbortSignal, name: string, get?: SourceFetch, draft?: readonly OwnedTarget[]): Promise<unknown>;
   lease?(source: SourceFields, signal: AbortSignal, waiting: (holder: string) => void): Promise<(() => void) | undefined> | null;
@@ -38,7 +43,9 @@ export interface SourceProvider {
 
 /** An inbox's destination refused (unavailable, moved, waiting for its address): the owner's words, and the bots' (no address in them). */
 export class InboxDestinationError extends InboxPollError {
-  readonly botWords = "Its address can't be reached as it was saved; the owner sees why in the workspace's Inboxes.";
+  /** What bots are told of it (and what the consumer keeps): no address in it. */
+  static readonly BOT_WORDS = "Its address can't be reached as it was saved; the owner sees why in the workspace's Inboxes.";
+  readonly botWords = InboxDestinationError.BOT_WORDS;
 }
 
 /** `promise`, or a rejection with `words` as soon as `signal` aborts (what it would give is then not waited for). */
@@ -81,6 +88,26 @@ export function coreProviders(poll: Poller): ReadonlyMap<string, SourceProvider>
   } satisfies SourceProvider]));
 }
 
+/**
+ * The consumer's side of the seams as `ctx.inbox` reaches it (app/plugin-host.ts adds the plugin's own checks: its run
+ * alive, names, ref-shaped ids): core's owner side (`HouseInboxes`) over the seam, so every check is admitted by core,
+ * and everything of it (read, save, post, delivery) happens within it, for its incarnation. `ended`: the consumer's run
+ * ended (its checks let go); `ownedTargets`: what a provider's `ctx.net.fetchOwned` may reach.
+ */
+export interface InboxConsumerSide {
+  houses(): string[];
+  list(house: string): InboxEnvelope[];
+  audience(house: string, name: string): string[];
+  poll(house: string, name: string, cursor: string | undefined, signal: AbortSignal): Promise<PollResult>;
+  lease(house: string, name: string, signal: AbortSignal, waiting: (holder: string) => void): Promise<(() => void) | undefined> | null;
+  check<T>(house: string, name: string, work: (check: InboxCheck) => Promise<T>): Promise<T>;
+  save(house: string, name: string, generation: number, state: string): boolean;
+  post(house: string, name: string, item: unknown, options: InboxDeliveryOptions): Promise<void>;
+  deliver(house: string, name: string, pet: string, item: unknown, receivedAt: string | undefined, options: InboxDeliveryOptions): void;
+  ownedTargets(kinds: readonly string[]): OwnedTarget[];
+  ended(): void;
+}
+
 export interface InboxSeamDeps {
   /** Core's own kinds' providers (`coreProviders`). */
   core: ReadonlyMap<string, SourceProvider>;
@@ -121,6 +148,17 @@ export class InboxSeam {
     try { return this.deps.destinations?.recorded() ?? []; } catch { return []; }
   }
 
+  /**
+   * Why inbox `inbox`'s address can't be used now, as its destination's record says (its host in it: the owner's words
+   * alone), or undefined: none refused as recorded (a refusal at a request's own time is known only to the check that met it).
+   */
+  refusal(house: string, inbox: HouseInbox): string | undefined {
+    try {
+      const view = this.deps.destinations?.view(house, inbox);
+      return view?.state === "unavailable" ? view.reason : undefined;
+    } catch { return undefined; }
+  }
+
   /** An inbox retired (its deletion applied): its destination's record goes too. */
   retired(house: string, name: string): void {
     try { this.deps.destinations?.forget(house, name); } catch { /* removed at its next save, or void by the match rule */ }
@@ -134,6 +172,15 @@ export class InboxSeam {
   /** The description of `kind`, by whoever provides it now. */
   described(kind: string): DescribedInboxSource | undefined {
     return this.provider(kind)?.described;
+  }
+
+  /**
+   * What core knows of `kind` whoever reads it now (P5.6): its own description of a kind household.yaml has held
+   * (`KNOWN_INBOX_KINDS`: what is masked, shown and fingerprinted of it never depends on a plugin being on), else its
+   * provider's; none for a kind no one describes now (what is kept of it is then left as it is).
+   */
+  description(kind: string): DescribedInboxSource | undefined {
+    return knownInboxKind(kind) ?? this.described(kind);
   }
 
   /** Whether the seam can lock what a source reads (a messenger bot): core's lock, or a plugin provider's `lease`. */
@@ -162,14 +209,14 @@ export class InboxSeam {
 
   /** Core's fingerprint of an inbox's source, by its kind's description (core's for today's kinds). */
   fingerprint(source: SourceFields): string {
-    const described = this.described(source.kind);
+    const described = this.description(source.kind);
     // A kind no one describes now has no identity to read: its state is kept as it is until its provider is back.
     return described ? inboxFingerprint(described, source) : hash({ kind: source.kind, unavailable: true });
   }
 
   /** What masks an inbox's items: its kind's described credentials and URL destination, from the owner's config. */
   masks(inbox: Pick<HouseInbox, "source">): InboxMasks {
-    const described = this.described(inbox.source.kind);
+    const described = this.description(inbox.source.kind);
     if (!described) throw new InboxPollError(`Its source kind ${inbox.source.kind} is unavailable now`);
     return inboxMasks(inbox.source, described);
   }
@@ -179,10 +226,22 @@ export class InboxSeam {
    * as the config is read), its `kind` beside them; never another inbox's, never the envelope.
    */
   private sourceFor(provider: SourceProvider, inbox: Pick<HouseInbox, "source">): SourceFields {
-    if (provider.owner === "core") return inbox.source;
+    // Core's kinds, and those household.yaml has always held (the http family, plugin Inboxes' since P5.6): as the config
+    // parsed them, by core's own schema of them; another kind by its provider's.
+    if (provider.owner === "core" || knownInboxKind(inbox.source.kind)) return inbox.source;
     const parsed = parseKindFields(provider.described.schema, inbox.source);
     if (!parsed.ok) throw new InboxPollError("This inbox's source settings are not ones its kind takes now: edit them in the workspace's Inboxes");
     return { kind: inbox.source.kind, ...parsed.fields };
+  }
+
+  /**
+   * Why an inbox can't be read now, in the owner's words (no plugin on reads its kind; its settings not ones its kind
+   * takes), or undefined when it can (`available`).
+   */
+  unavailableWords(inbox: Pick<HouseInbox, "source">): string | undefined {
+    const provider = this.provider(inbox.source.kind);
+    if (!provider) return `not checked: no plugin on now reads ${inbox.source.kind} sources; its settings and events are kept`;
+    try { this.sourceFor(provider, inbox); return undefined; } catch { return `not checked: its source settings are not ones ${provider.described.label} takes now; edit them in this inbox`; }
   }
 
   /** Whether an inbox can be read now: its kind's provider is active and takes its source's settings. */
@@ -192,12 +251,24 @@ export class InboxSeam {
     try { this.sourceFor(provider, inbox); return true; } catch { return false; }
   }
 
+  /**
+   * Whether core's fingerprint of inbox `inbox`'s source counts now (re-check M6): its kind described (core's own for the
+   * kinds household.yaml has always held, whoever reads them), and, while a provider reads it, its settings ones that
+   * provider takes (an upgrade that changed its schema: what is kept is left as it is, never taken for a new source).
+   */
+  fingerprinted(inbox: Pick<HouseInbox, "source">): boolean {
+    if (!this.description(inbox.source.kind)) return false;
+    return !this.provider(inbox.source.kind) || this.available(inbox);
+  }
+
   /** An inbox as its consumer reads it: the envelope, core's fingerprint, and whether it can be read; no field of its source. */
   envelope(inbox: HouseInbox): InboxEnvelope {
     return {
       name: inbox.name, title: inbox.title, enabled: inbox.enabled, intervalSeconds: inbox.intervalSeconds, channel: inbox.channel,
       pets: [...inbox.pets], quiet: [...inbox.quiet], delivery: inbox.delivery, initial: inbox.initial,
-      kind: inbox.source.kind, fingerprint: this.fingerprint(inbox.source), available: this.available(inbox),
+      // A kind no one describes now, or settings its provider does not take now, has no fingerprint (null): what is kept
+      // of it is left as it is, and counted as kept (P5.6, open item 2; re-check M6).
+      kind: inbox.source.kind, fingerprint: this.fingerprinted(inbox) ? this.fingerprint(inbox.source) : null, available: this.available(inbox),
     };
   }
 
@@ -206,9 +277,15 @@ export class InboxSeam {
     return (this.houses.find((each) => each.name === house)?.inboxes ?? []).map((inbox) => this.envelope(inbox));
   }
 
-  /** An inbox's audience now (§3.7 c): subscribed in the owner's config, at the incarnation they had when it was taken. */
+  /**
+   * An inbox's audience now (§3.7 c): subscribed in the owner's config, at the incarnation they had when it was taken,
+   * and bots of the workspace in that very config (the inbox's own snapshot, as P5.5 judged them; never the one bots were
+   * placed by before, which a reload passes only once it has placed them: re-check 2, H1). One still being placed is
+   * in it: its delivery waits, refused by the channel, and goes at a retry.
+   */
   audience(house: string, name: string): string[] {
-    return this.audienceOf(house, this.config(house, name).pets);
+    const bots = this.houses.find((each) => each.name === house)?.pets ?? [];
+    return this.audienceOf(house, this.config(house, name).pets).filter((pet) => bots.some((each) => each.name === pet));
   }
 
   /**
@@ -257,10 +334,33 @@ export class InboxSeam {
     if (!provider) throw new InboxPollError(`Its source kind ${inbox.source.kind} is unavailable now`);
     const source = this.sourceFor(provider, inbox);
     const masks = this.masks(inbox);
-    const get = provider.owner === "core" ? await this.fetchOf(house, inbox, false, signal) : undefined;
-    const raw = await provider.poll(source, cursor, inbox.initial, signal, inbox.title, alertScope(this.deps.key, house, inbox.name), get);
+    // Its destination checked first whoever provides its kind: one unavailable, waiting for its address or moved is
+    // refused with the owner's words before anything runs (a plugin's own requests then go through its fetchOwned,
+    // screened and pinned the same way, at each request).
+    const fetch = await this.fetchOf(house, inbox, false, signal);
+    const get = provider.owner === "core" ? fetch : undefined;
+    // A plugin's kind reaches this inbox's own destination alone, screened at each request by its own record, and only
+    // while this very inbox (its workspace, its name, its source) is still one to read (re-check H2).
+    const owned = provider.owner === "core" ? undefined : () => this.boundTargets(house, inbox);
+    const raw = await provider.poll(source, cursor, inbox.initial, signal, inbox.title, alertScope(this.deps.key, house, inbox.name), get, owned);
     const result = pollResultSchema.parse(raw);
     return { ...result, items: result.items.map((item) => ingestItem(item, masks)) };
+  }
+
+  /**
+   * The targets of inbox `polled` of workspace `house` as it stands now (p5-design.md §3.6: the config checked at each
+   * request): its destination's, while that inbox is still configured with the very source it was polled with, enabled,
+   * in a running workspace whose inboxes are on; else none (never another inbox's of the same origin).
+   */
+  private boundTargets(house: string, polled: HouseInbox): OwnedTarget[] {
+    const destinations = this.deps.destinations;
+    if (!destinations) return [];
+    const running = this.houses.find((each) => each.name === house);
+    if (!running || !inboxesSwitch(running)) return [];
+    const now = (running.inboxes ?? []).find((each) => each.name === polled.name);
+    if (!now?.enabled || JSON.stringify(now.source) !== JSON.stringify(polled.source)) return [];
+    const targets = destinations.targets(house, now);
+    return "refused" in targets ? [] : targets;
   }
 
   /**

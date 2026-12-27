@@ -1,21 +1,26 @@
-import type { InboxEventStore } from "../infra/inbox-event-store";
 import { HouseholdError } from "../core/errors";
-import { createHash, randomUUID } from "node:crypto";
-import { InboxPollError, inboxTarget, inboxUrlView, houseInboxSchema, pollResultSchema, sourceCredentials, withoutCredentials, type HouseInbox, type InboxItem, type PollSource, type InboxState, type InboxView } from "../core/house-inboxes";
+import { InboxPollError, inboxTarget, inboxUrlView, houseInboxSchema, sourceCredentials, withoutCredentials, type HouseInbox, type InboxItem, type PollResult, type PollSource, type InboxState, type InboxView } from "../core/house-inboxes";
 import { describeCredential } from "./credentials";
 import { inboxMasks, ingestItem, type InboxMasks, type Maskers } from "./inbox-masking";
 
 import type { House } from "../core/household";
-import { houseFeatures } from "../core/house-features";
+import { inboxesSwitch } from "../core/house-features";
+import type { InboxCheck, InboxDeliveryOptions, InboxEnvelope } from "../core/plugin";
 import { pausedWords } from "../core/resource-state";
 import type { InboxIncarnationStore, KeyValueStore } from "../infra/sqlite-store";
 import { pollInbox, type Poller } from "../infra/inbox-pollers";
-import { coreProviders, InboxDestinationError, InboxSeam, type SourceProvider } from "./inbox-seam";
+import { coreProviders, InboxDestinationError, InboxSeam, type InboxConsumerSide, type SourceProvider } from "./inbox-seam";
 import type { InboxDestinations } from "./inbox-destinations";
+import { OwnedRequestError } from "./owned-fetch";
 export { alertScope, inboxFingerprint } from "./inbox-seam";
 
-const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const empty = (fingerprint: string): InboxState => ({ fingerprint, initialized: false, seen: [], pending: [], recent: [], nextCheck: 0, failures: 0 });
+/** What a source's failed request says (its connection, its time): as core's pollers always said it, without the address. */
+const POLL_FAILED = "Poll failed. Check connection, credentials and source format.";
+/** What a failed check says when nothing more particular may be said (it names nothing of the source). */
+/** An address refused at the last check, its words lost with a restart and its record not saying why now. */
+const REFUSED_UNKNOWN = "Its address could not be reached as it was saved at the last check; the next check says why.";
+export const GENERIC_FAILURE = "Check or delivery failed. Verify credentials, source format, channel and bot placement; pending events will retry.";
 const stateKey = (house: string, name: string) => `house.inboxes.v1.${house}/${name}`;
 
 /**
@@ -32,20 +37,40 @@ export interface InboxOptions {
   current?<T>(work: (houses: readonly House[]) => T): Promise<T>;
   /** A generation of inbox `name` ended (`ended`; none: only events from before generations were kept): its events queued in bots' mailboxes go. */
   withdrawn?(house: string, name: string, ended: number | undefined): void;
+  /**
+   * The inboxes' consumer (the plugin `inbox`, the registry grant inbox-delivery) as it is now: on, with what checks an
+   * inbox now (its `inboxes.checkNow`); or off or not working, with why in the owner's words. None: no consumer known.
+   */
+  consumer?(): { state: "on"; checkNow?(house: string, name: string): Promise<void> } | { state: "off" | "failed"; words: string };
+}
+
+/** A check under way (`HouseInboxes.check`): what stops it, the incarnation it is for, and its end told. */
+interface Check {
+  controller: AbortController;
+  generation: number;
+  /** Core's fingerprint of its source as it was admitted (its kind described then): the only one its saves may carry. */
+  fingerprint: string;
+  finish(): void;
 }
 
 /** An inbox's hold of its bot's lock: the source it holds it for; who it has waited a while for; its letting go once held. */
 interface Lease {
   source: string;
+  /** The provider (one activation of it: its own object) the lock was asked of: another one asks again (review M2). */
+  provider: SourceProvider | undefined;
   abort: AbortController;
   waiting?: string;
   release?: () => void;
 }
 
-/** One host poller per mailbox. Persist source progress and pending delivery before any chat/VM work. */
+/**
+ * The inboxes' owner side and core's part of each check (p5-design.md §3.7, P5.6): their incarnations, what the owner
+ * sees and edits, the locks of the messenger bots their sources read, and the admission of each check the consumer (the
+ * plugin `inbox`, through `ctx.inbox`) runs; every read, save, post and delivery of it within that check, for its
+ * incarnation. The consumer persists source progress and pending delivery before any chat or VM work.
+ */
 export class HouseInboxes {
   private houses: House[] = [];
-  private timer?: ReturnType<typeof setInterval>;
   private blocked = new Set<string>();
   private finished = new Map<string, Promise<void>>();
   private active = new Map<string, AbortController>();
@@ -56,9 +81,13 @@ export class HouseInboxes {
   /** The source read under way, by inbox: what a lease that ends waits for before it lets its bot go. */
   private readonly reads = new Map<string, Promise<unknown>>();
   /** The sources found to read no messenger's bot, by inbox: read with no lock. */
-  private readonly noBot = new Map<string, string>();
+  private readonly noBot = new Map<string, { source: string; provider: SourceProvider | undefined }>();
   /** Set first by `stop`: nothing is checked, admitted or locked any more. */
   private stopped = false;
+  /** The checks under way, by inbox (`check`). */
+  private readonly checks = new Map<string, Check>();
+  /** The owner's words of the last refusal of each inbox's address (`consumerPoll`): what its page says, where bots read less. */
+  private readonly refused = new Map<string, string>();
 
   constructor(
     /** Each inbox's state, written only while the incarnation it was read for is live (`InboxIncarnationStore`). */
@@ -70,8 +99,6 @@ export class HouseInboxes {
     },
     /** Core's own kinds' pollers: the seam's providers of today's kinds (`coreProviders`). */
     poll: Poller = pollInbox,
-    private readonly now: () => number = Date.now,
-    private readonly history?: InboxEventStore,
     /** This install's own key (`infra/secrets.ts` `installKey`): what keys an inbox's alert ids (`alertScope`). */
     key: Uint8Array = new Uint8Array(),
     /**
@@ -96,6 +123,7 @@ export class HouseInboxes {
   ) {
     this.current = options.current;
     this.withdrawn = options.withdrawn;
+    this.consumerState = options.consumer;
     this.seam = new InboxSeam({
       core: coreProviders(poll), deliver, key, generationOf: (house, name) => this.store.inboxGeneration(house, name),
       ...(incarnations ? { incarnations } : {}), ...(hold ? { hold } : {}),
@@ -107,12 +135,22 @@ export class HouseInboxes {
    * them, and so do `ctx.inbox`'s (the consumer plugin's, from P5.6).
    */
   readonly seam: InboxSeam;
+  /** The consumer's side as `ctx.inbox` reaches it (the plugin `inbox`): each member core's, every act within a check. */
+  readonly consumer: InboxConsumerSide = Object.freeze({
+    houses: () => this.consumerHouses(),
+    list: (house: string) => this.consumerList(house),
+    audience: (house: string, name: string) => this.seam.audience(house, name),
+    poll: (house: string, name: string, cursor: string | undefined, signal: AbortSignal) => this.consumerPoll(house, name, cursor, signal),
+    lease: (house: string, name: string, signal: AbortSignal, waiting: (holder: string) => void) => this.seam.lease(house, name, signal, waiting),
+    check: <T>(house: string, name: string, work: (check: InboxCheck) => Promise<T>) => this.check(house, name, work),
+    save: (house: string, name: string, generation: number, state: string) => this.consumerSave(house, name, generation, state),
+    post: (house: string, name: string, item: unknown, options: InboxDeliveryOptions) => this.consumerPost(house, name, item, options),
+    deliver: (house: string, name: string, pet: string, item: unknown, receivedAt: string | undefined, options: InboxDeliveryOptions) => this.consumerDeliver(house, name, pet, item, receivedAt, options),
+    ownedTargets: (kinds: readonly string[]) => this.seam.ownedTargets(kinds),
+    ended: () => this.consumerEnded(),
+  });
   /** Edits under way, by inbox: what `forgetBot` waits for. */
   private readonly editing = new Map<string, Promise<unknown>>();
-  /** Whether the subscriber is an audience now: its incarnation as the config was taken, still live (core's rule, the seam's). */
-  private admits(house: string, pet: string): boolean { return this.seam.admits(house, pet); }
-  /** The inbox's subscribers admitted now (`admits`). */
-  private audience(house: string, pets: readonly string[]): string[] { return this.seam.audienceOf(house, pets); }
   /**
    * The paused workspaces' inboxes as their config is written, each workspace with why it is paused (`setPaused`): for
    * the owner to see and edit only. Never checked, polled, leased or delivered from: no bot of it has access.
@@ -246,7 +284,7 @@ export class HouseInboxes {
     // what is polled meanwhile is not delivered to it (it gets the events that come after it is placed).
     this.seam.setHouses(houses);
     for (const [key, controller] of this.active) {
-      const found = houses.filter(h => houseFeatures(h).inboxes).flatMap(h => (h.inboxes ?? []).map(i => ({ key: stateKey(h.name, i.name), inbox: i }))).find(i => i.key === key);
+      const found = houses.filter(h => inboxesSwitch(h)).flatMap(h => (h.inboxes ?? []).map(i => ({ key: stateKey(h.name, i.name), inbox: i }))).find(i => i.key === key);
       // Gone, paused, or reading another source now (a bot's token changed): its poll under way stops.
       if (!found?.inbox.enabled || JSON.stringify(found.inbox.source) !== this.reading.get(key)) {
         controller.abort();
@@ -262,10 +300,13 @@ export class HouseInboxes {
    */
   private lease(houses: House[]): void {
     if (this.stopped) return; // stopped: no lock is taken again (a reload still under way)
-    const wanted = new Map(houses.filter(h => houseFeatures(h).inboxes).flatMap(h => (h.inboxes ?? []).filter(i => i.enabled).map(i => [stateKey(h.name, i.name), { house: h.name, inbox: i }] as const)));
+    // While the consumer is off or not working nothing is read: every lock held for an inbox is let go (§4.3, Off).
+    // A source its provider can't read now (off, or settings it does not take) holds no lock either (review M3).
+    const wanted = !this.consumerOn() ? new Map<string, { house: string; inbox: HouseInbox }>() : new Map(houses.filter(h => inboxesSwitch(h)).flatMap(h => (h.inboxes ?? []).filter(i => i.enabled && this.seam.available(i)).map(i => [stateKey(h.name, i.name), { house: h.name, inbox: i }] as const)));
     for (const [key, lease] of this.leases) {
       const want = wanted.get(key);
-      if (want && JSON.stringify(want.inbox.source) === lease.source) continue;
+      // The same source, of the same activation of its provider: kept. Another activation asks for its own lock (M2).
+      if (want && JSON.stringify(want.inbox.source) === lease.source && this.seam.provider(want.inbox.source.kind) === lease.provider) continue;
       this.leases.delete(key);
       lease.abort.abort();
       const pending = this.reads.get(key);
@@ -277,11 +318,15 @@ export class HouseInboxes {
     if (!this.seam.leasing) return;
     for (const [key, { house, inbox }] of wanted) {
       if (this.leases.has(key)) continue;
+      const provider = this.seam.provider(inbox.source.kind);
       const abort = new AbortController();
-      const lease: Lease = { source: JSON.stringify(inbox.source), abort };
-      const taking = this.seam.leaseFor(house, inbox, abort.signal, (holder) => { lease.waiting = holder; });
+      const lease: Lease = { source: JSON.stringify(inbox.source), provider, abort };
+      let taking: Promise<(() => void) | undefined> | null;
+      // One inbox's lock that can't be asked for (its provider refusing what it is given) holds up no other inbox and no
+      // reload: it holds no lock, reads nothing, and is asked again at the next pass (review M3).
+      try { taking = this.seam.leaseFor(house, inbox, abort.signal, (holder) => { lease.waiting = holder; }); } catch { continue; }
       if (taking === null) { // it reads no messenger's bot
-        this.noBot.set(key, lease.source);
+        this.noBot.set(key, { source: lease.source, provider });
         continue;
       }
       this.leases.set(key, lease);
@@ -290,6 +335,9 @@ export class HouseInboxes {
         if (abort.signal.aborted) return release();
         lease.release = release;
         lease.waiting = undefined;
+      }, () => {
+        // Refused asynchronously: no lock, nothing read; the next pass asks again.
+        if (this.leases.get(key) === lease) this.leases.delete(key);
       });
     }
   }
@@ -300,9 +348,20 @@ export class HouseInboxes {
    */
   private mayRead(key: string, source: PollSource): boolean {
     if (this.stopped) return false;
+    const provider = this.seam.provider(source.kind);
     const lease = this.leases.get(key);
-    if (lease) return lease.release !== undefined && lease.source === JSON.stringify(source);
-    return !this.seam.leasing || this.noBot.get(key) === JSON.stringify(source);
+    if (lease) {
+      // Asked of another activation of its provider (turned off and on since): it waits for its own lock, asked now (M2).
+      if (lease.provider !== provider) { this.lease(this.houses); return false; }
+      return lease.release !== undefined && lease.source === JSON.stringify(source);
+    }
+    if (!this.seam.leasing) return true;
+    const none = this.noBot.get(key);
+    if (none?.source === JSON.stringify(source) && none.provider === provider) return true;
+    // Not asked yet (its provider came on since the last pass): asked now, read once it is settled.
+    this.lease(this.houses);
+    const settled = this.noBot.get(key);
+    return settled?.source === JSON.stringify(source) && settled.provider === provider;
   }
 
   /** The inbox as set to run; `orPaused`: or as written in a paused workspace (for an owner's edit, never a check). */
@@ -315,9 +374,10 @@ export class HouseInboxes {
   private state(house: string, inbox: HouseInbox): InboxState {
     const raw = this.store.get(stateKey(house, inbox.name));
     const saved = raw ? JSON.parse(raw) as InboxState : undefined;
-    // A kind no provider describes now (its plugin off): its fingerprint can't be computed, so what is kept stays as it
-    // is, never taken for a source change; nothing reads or writes it until its provider is back.
-    if (!this.seam.described(inbox.source.kind)) return saved ?? empty("");
+    // A kind no provider describes now (its plugin off), or settings its provider does not take now (an upgrade that
+    // changed its schema): no fingerprint of it counts, so what is kept stays as it is, never taken for a source change
+    // (its counts shown, its pending events guarded); nothing reads or writes it until its provider takes it again (re-check M6).
+    if (!this.seam.fingerprinted(inbox)) return saved ?? empty("");
     const fingerprint = this.seam.fingerprint(inbox.source);
     return saved?.fingerprint === fingerprint ? saved : empty(fingerprint);
   }
@@ -335,30 +395,30 @@ export class HouseInboxes {
     const inboxes = paused === undefined ? this.houses.find(h => h.name === house)?.inboxes ?? [] : this.pausedHouses.get(house)!.inboxes;
     // Inboxes unavailable (their records not upgraded): each says why, as its error.
     const problem = this.unavailable();
+    // The consumer off or not working: nothing is checked, settings and events are kept (said on each, §6.1).
+    const consumer = this.consumerState?.();
+    const off = consumer && consumer.state !== "on" ? consumer.words : undefined;
     return inboxes.map(inbox => {
       // Served as kept: masked once, as it came in (`redact`).
-      const { cursor, seen, pending, fingerprint, notifications, ...status } = this.state(house, inbox);
+      const { cursor, seen, pending, fingerprint, notifications, ...kept } = this.state(house, inbox);
+      // An address refused: the owner reads why (its host), where the state keeps the bots' words. The check's own words
+      // are in memory only (no host in the plugin's state): after a restart, what the destination's record says now, or
+      // that the next check says why (review m4).
+      const refusal = kept.error === InboxDestinationError.BOT_WORDS ? this.refusalWords(house, inbox) : undefined;
+      // Its source unreadable now (its provider off, or settings it no longer takes): said, its counts kept (review M6).
+      const unavailable = off === undefined ? this.seam.unavailableWords(inbox) : undefined;
+      const status = refusal === undefined ? kept : { ...kept, error: refusal };
       const source = inbox.source;
       // Write-only: no credential leaves, only what describes it.
       return {
-        inbox: { ...inbox, source: withoutCredentials(source, this.seam.described(source.kind)) },
+        inbox: { ...inbox, source: withoutCredentials(source, this.seam.description(source.kind)) },
         // What it watches, from the URL as shown (its hidden parts never in it).
         target: inboxTarget(source) ?? null,
         urlHidden: "url" in source && inboxUrlView(source.url).hidden,
-        credentials: Object.fromEntries(sourceCredentials(source, this.seam.described(source.kind)).map(({ at, value, token }) => [at, describeCredential(value, token ? "token" : "opaque")])),
-        status: { ...status, ...(problem === undefined ? {} : { error: problem }), pendingCount: pending.length, running: this.active.has(stateKey(house, inbox.name)), ...this.waiting(stateKey(house, inbox.name)), ...(paused === undefined ? {} : { paused }) },
+        credentials: Object.fromEntries(sourceCredentials(source, this.seam.description(source.kind)).map(({ at, value, token }) => [at, describeCredential(value, token ? "token" : "opaque")])),
+        status: { ...status, ...(problem === undefined ? {} : { error: problem }), pendingCount: pending.length, running: this.active.has(stateKey(house, inbox.name)), ...this.waiting(stateKey(house, inbox.name)), ...(paused === undefined ? {} : { paused }), ...(off === undefined ? {} : { off }), ...(unavailable === undefined ? {} : { unavailable }) },
       };
     });
-  }
-  /**
-   * The name an inbox has today, for one a bot still knows by the name it had before a rename (`INBOX_RENAMES_KEY`):
-   * only when no inbox of the workspace has that name now (one made since under the old name is itself).
-   */
-  currentName(house: string, name: string): string {
-    if (this.houses.find(h => h.name === house)?.inboxes?.some(inbox => inbox.name === name)) return name;
-    const raw = this.store.get(INBOX_RENAMES_KEY);
-    const renames = raw ? JSON.parse(raw) as { house: string; from: string; to: string }[] : [];
-    return renames.find(each => each.house === house && each.from === name)?.to ?? name;
   }
   async edit<T>(house: string, name: string, action: () => Promise<T>): Promise<T> {
     const problem = this.unavailable();
@@ -402,8 +462,9 @@ export class HouseInboxes {
   }
   assertChange(house: string, input: HouseInbox) {
     const old = this.config(house, input.name, true);
-    // A kind no one describes now (its provider off) has no fingerprint to compare: any change of its source counts.
-    const described = this.seam.described(old.source.kind) && this.seam.described(input.source.kind);
+    // A kind no one describes now (its provider off), or settings its provider does not take now, has no fingerprint to
+    // compare: any change of its source counts (re-check M6).
+    const described = this.seam.fingerprinted(old) && this.seam.fingerprinted(input);
     const sourceChanged = described ? this.seam.fingerprint(input.source) !== this.seam.fingerprint(old.source) : JSON.stringify(input.source) !== JSON.stringify(old.source);
     if ((this.state(house, old).pending.length || this.state(house, old).notifications?.length) && (input.channel !== old.channel || sourceChanged))
       throw new HouseholdError("Deliver pending events before changing the source or channel, or remove this inbox to discard its pending events.");
@@ -418,15 +479,9 @@ export class HouseInboxes {
     const title = result.items[0] ? result.items[0].title : "Endpoint checked";
     return { count: result.items.length, message: inbox.source.kind === "health" ? `${title}. No events delivered; monitoring state unchanged.` : "Connection works. No events posted, no bot notified, and no polling cursor changed." };
   }
-  start() {
-    if (this.timer) return;
-    this.timer = setInterval(() => this.tick(), 1000);
-    this.tick();
-  }
   async stop() {
     // First: no check is started or admitted from now (a manual one, a tick), and no lock taken again.
     this.stopped = true;
-    clearInterval(this.timer); this.timer = undefined;
     for (const controller of this.active.values()) controller.abort();
     await Promise.all(this.finished.values());
     // Each lock let go once its read under way has settled.
@@ -437,25 +492,88 @@ export class HouseInboxes {
     }));
     this.leases.clear();
   }
-  tick() {
-    if (this.stopped || this.unavailable() !== undefined) return;
-    // A workspace with inboxes off keeps their settings and pending events; nothing is checked or delivered.
-    for (const house of this.houses.filter(h => houseFeatures(h).inboxes)) for (const inbox of house.inboxes ?? []) {
-      if (this.active.size >= 4) return;
-      // One waiting for its bot (another reader holds it) is not checked meanwhile: no error, no backoff.
-      // One whose kind's provider is off is not checked meanwhile either: its state and pending events wait for it.
-      // One whose entry is of no live incarnation (removed, or made again since its read) is not checked.
-      if (!this.blocked.has(stateKey(house.name, inbox.name)) && inbox.enabled && this.boundLive(house.name, inbox.name) !== undefined && this.seam.available(inbox) && this.mayRead(stateKey(house.name, inbox.name), inbox.source) && this.state(house.name, inbox).nextCheck <= this.now() && !this.active.has(stateKey(house.name, inbox.name))) void this.run(house.name, inbox.name).catch(() => {});
-    }
+
+  // ---- the consumer's side (p5-design.md §3.7 c; `ctx.inbox` of the plugin with the registry grant inbox-delivery) ----
+
+  /**
+   * Whether the inboxes' consumer (the plugin `inbox`) is on now, and what checks an inbox now through it (`checkNow`).
+   * None: no consumer known (a unit test of the owner's side alone): every inbox counts as one to read.
+   */
+  private readonly consumerState?: InboxOptions["consumer"];
+  /**
+   * Why no check is admitted now though the consumer runs, or undefined (P5.6 re-check H1): it came on in a reload that has
+   * not yet applied its config to inboxes (eligibility, the inboxes, the withdrawals: its early pass), so nothing is
+   * checked, posted or advanced by the config before; a reload that fails before that keeps it closed.
+   */
+  private gated: string | undefined;
+  /** Close (words) or open (undefined) the admission of checks while a reload turning the consumer on applies its config. */
+  gateChecks(words: string | undefined): void {
+    this.gated = words;
   }
-  async run(house: string, name: string) {
+  /** Whether the consumer is on (none known: on). Off or failed, no lock is held for an inbox and nothing is checked. */
+  private consumerOn(): boolean {
+    const consumer = this.consumerState?.();
+    return consumer === undefined || consumer.state === "on";
+  }
+  /**
+   * The consumer was turned on, off, or failed (the host's word): the locks follow (released while it is not on, taken
+   * again once it is). Called after its run ended, so the checks it left are already let go (`consumerEnded`).
+   */
+  consumerChanged(): void {
+    this.lease(this.houses);
+  }
+  /**
+   * The consumer's run ended (turned off, failed, Household stopping): its checks are stopped and let go now, whatever its
+   * code still does (each `ctx.inbox` member refuses it from its end on), so an owner's edit waiting for one goes on.
+   */
+  consumerEnded(): void {
+    for (const [key, check] of [...this.checks]) {
+      check.controller.abort();
+      this.letGo(key, check);
+    }
+    // Its run over: the locks it read bots under go (taken again once it is on).
+    this.lease(this.houses);
+  }
+  /** Check `check` of inbox `key` over: its admission's records gone (only its own), its waiters told. */
+  private letGo(key: string, check: Check): void {
+    if (this.checks.get(key) !== check) return;
+    this.checks.delete(key);
+    this.active.delete(key);
+    this.reading.delete(key);
+    this.finished.delete(key);
+    check.finish();
+  }
+
+  /** The running workspaces whose inboxes are on (core's own reader of the switch), for the consumer. */
+  consumerHouses(): string[] {
+    if (this.stopped || this.unavailable() !== undefined) return [];
+    return this.houses.filter((house) => inboxesSwitch(house)).map((house) => house.name);
+  }
+
+  /** A running workspace's inboxes as the consumer reads them (envelopes, M8), each with the incarnation its entry is bound to while live. */
+  consumerList(house: string): InboxEnvelope[] {
+    return this.seam.list(house).map((envelope) => {
+      const generation = this.boundLive(house, envelope.name);
+      return generation === undefined ? envelope : { ...envelope, generation };
+    });
+  }
+
+  /**
+   * One check of inbox `name`, admitted as the owner's "Check now" and the scheduler's ticks always were (same order, same
+   * words): its records kept for its run (`active`, `reading`, `finished`: what an edit stops and waits for, what a source
+   * change aborts), `work` handed its incarnation, whether that keeps the ids from before incarnations, core's fingerprint
+   * of its source and the signal that stops it.
+   */
+  async check<T>(house: string, name: string, work: (check: InboxCheck) => Promise<T>): Promise<T> {
     if (this.stopped) throw new HouseholdError("Household is stopping"); // nothing is admitted once it is
     const problem = this.unavailable();
     if (problem !== undefined) throw new HouseholdError(problem);
+    // Its consumer just turned on, by a reload not yet applied to inboxes: the settings before it check nothing (H1).
+    if (this.gated !== undefined) throw new HouseholdError(this.gated);
     const paused = this.pausedReason(house);
     if (paused !== undefined) throw new HouseholdError(`This workspace ${pausedWords(paused)}`);
     const inbox = this.config(house, name);
-    if (!houseFeatures(this.houses.find(h => h.name === house)!).inboxes) throw new HouseholdError("Inboxes are off in this workspace. Turn them on in Settings.");
+    if (!inboxesSwitch(this.houses.find(h => h.name === house)!)) throw new HouseholdError("Inboxes are off in this workspace. Turn them on in Settings.");
     if (!inbox.enabled) throw new HouseholdError("Resume this inbox before polling");
     if (!this.seam.available(inbox)) throw new HouseholdError(`This inbox's source (${inbox.source.kind}) is unavailable now: its settings and events are kept`);
     const key = stateKey(house, name);
@@ -466,164 +584,135 @@ export class HouseInboxes {
     // The incarnation this entry is of (its read's): everything it saves goes to that one alone, never to one made after.
     const generation = this.boundLive(house, name);
     if (generation === undefined) throw new HouseholdError("This inbox was just removed or made again: it is checked once that is applied");
-    const state = this.state(house, inbox);
-    // What masks its failure's words, taken while its kind is described (its provider may stop while this runs).
-    const masks = this.masksOf(inbox);
     const controller = new AbortController();
+    let finish!: () => void;
+    const done = new Promise<void>(resolve => { finish = resolve; });
+    const fingerprint = this.seam.fingerprint(inbox.source);
+    const check: Check = { controller, generation, fingerprint, finish };
+    this.checks.set(key, check);
     this.active.set(key, controller);
     this.reading.set(key, JSON.stringify(inbox.source));
-    let finish!: () => void;
-    this.finished.set(key, new Promise<void>(resolve => { finish = resolve; }));
-    // Retired while it runs (removed, or made again): its generation is no longer live, and nothing is written.
-    const save = () => { this.store.saveInboxState(house, name, generation, JSON.stringify(state)); };
-    const current = () => {
-      controller.signal.throwIfAborted();
-      // Its incarnation no longer live (removed, made again): nothing more of it goes out.
-      if (this.boundLive(house, name) !== generation) throw new Error("Inbox removed or made again during poll");
-      const current = this.config(house, name);
-      if (JSON.stringify(current) !== JSON.stringify(inbox)) throw new Error("Inbox changed during poll");
-    };
+    this.finished.set(key, done);
     try {
-      state.lastCheck = new Date(this.now()).toISOString();
-      save();
-      // Drain first: a failed channel cannot consume unbounded source pages.
-      await this.drain(house, inbox, state, save, current, generation);
-      current();
-      // A source that reads a messenger's bot reads it only while the inbox holds the bot's lock (`lease`).
-      // Every read of a bot under its lock, held for this very source: none without it, ever.
-      if (!this.mayRead(key, inbox.source)) throw new HouseholdError("This inbox waits for its bot, which another part of this Household still reads");
-      // Through core's seam: its provider called with its own source alone, every item it gives masked (§3.7 b).
-      const reading = this.seam.pollInbox(house, inbox, state.cursor, controller.signal);
-      this.reads.set(key, reading);
-      let read: unknown;
-      try {
-        read = await reading;
-      } finally {
-        if (this.reads.get(key) === reading) this.reads.delete(key);
-      }
-      const result = pollResultSchema.parse(read);
-      current();
-      const baseline = !state.initialized && inbox.initial === "new" && !result.baselineHandled;
-      const seen = new Set(state.seen);
-      const legacyIds = this.store.inboxLegacyIds(generation);
-      for (const raw of result.items) {
-        // Its id is its incarnation's (the generation, its source's fingerprint, the source's own id): what a removed
-        // inbox of the same id posted, queued or withdrew is never taken for it. A generation the upgrade gave an inbox
-        // that went on keeps the ids it had (the fingerprint and the source's id alone): never one posted again.
-        const id = legacyIds ? hash([state.fingerprint, raw.id]) : hash([generation, state.fingerprint, raw.id]);
-        if (seen.has(id)) continue;
-        seen.add(id);
-        if (baseline) continue;
-        // Masked as the seam took it in: masking it here again would change nothing.
-        const item = { ...raw };
-        // Source IDs are opaque and never need to be shown to a VM.
-        item.id = id;
-        const received = this.now();
-        const pets = this.audience(house, inbox.pets);
-        this.history?.record(house, { ...inbox, pets }, item, received);
-        state.pending.push({ receivedAt: new Date(received).toISOString(), item, channel: inbox.channel, pets, delivery: inbox.delivery, delivered: [] });
-        state.recent.unshift({ id, title: item.title, at: new Date(this.now()).toISOString(), status: "queued" });
-      }
-      state.seen = [...seen].slice(-5000);
-      state.recent = state.recent.slice(0, 50);
-      state.cursor = result.cursor;
-      state.initialized = true;
-      state.lastSuccess = new Date(this.now()).toISOString();
-      save();
-      await this.drain(house, inbox, state, save, current, generation);
-      if (state.incident) this.notifyProblem(house, inbox, state, "recovered");
-      state.error = undefined;
-      state.failures = 0;
-      state.problemSince = undefined;
-      state.incident = undefined;
-    } catch (error) {
-      // Do not persist provider/transport exceptions (they can include credentials).
-      if (!controller.signal.aborted) {
-        state.error = this.errorWords(inbox, error, "Check or delivery failed. Verify credentials, source format, channel and bot placement; pending events will retry.", masks);
-        state.problemSince ??= new Date(this.now()).toISOString();
-        state.failures += 1;
-        if (state.failures >= 3 && !state.incident) {
-          state.incident = randomUUID();
-          // A destination's words name its host, which bots never get: they are told it can't be reached as saved.
-          this.notifyProblem(house, inbox, state, "failed", error instanceof InboxDestinationError ? error.botWords : undefined);
-        }
-      }
+      return await work(Object.freeze({ generation, legacyIds: this.store.inboxLegacyIds(generation), fingerprint, signal: controller.signal }));
     } finally {
-      state.nextCheck = this.now() + Math.max(inbox.intervalSeconds, Math.min(3600, inbox.intervalSeconds * Math.max(1, Math.min(8, 2 ** state.failures)))) * 1000;
-      // Respect intervals longer than the retry cap on successful polls.
-      if (!state.failures) state.nextCheck = this.now() + inbox.intervalSeconds * 1000;
-      try {
-        save();
-        // Operational notices bypass the source-event queue and messenger network delivery.
-        // A broken channel post must not prevent subscribed pets learning about the outage.
-        if (!controller.signal.aborted && state.notifications?.length) {
-          const notices = { ...state, pending: state.notifications, recent: [] };
-          try { await this.drain(house, inbox, notices, save, current, generation); } catch { /* durable retry on next check */ }
-        }
-      } finally {
-        this.active.delete(key);
-        this.reading.delete(key);
-        this.finished.delete(key);
-        finish();
-      }
+      this.letGo(key, check);
     }
+  }
+
+  /** The check of inbox `name` under way for incarnation `generation`, or a refusal in words: what the consumer acts in. */
+  private checkOf(house: string, name: string, generation: unknown): Check {
+    const check = this.checks.get(stateKey(house, name));
+    if (!check || check.generation !== generation) throw new HouseholdError("An inbox is read, saved and delivered from within its check (ctx.inbox.check) and for its incarnation only");
+    return check;
+  }
+
+  /** The owner's words of inbox `inbox`'s refused address: the last check's, else its record's now, else a pointer to the next check. */
+  private refusalWords(house: string, inbox: HouseInbox): string {
+    const known = this.refused.get(stateKey(house, inbox.name));
+    if (known !== undefined) return known;
+    const recorded = this.seam.refusal(house, inbox);
+    if (recorded !== undefined) return this.errorWords(inbox, new InboxPollError(recorded), REFUSED_UNKNOWN);
+    return REFUSED_UNKNOWN;
+  }
+
+  /**
+   * The consumer's poll of inbox `name` within its check: under the lock of the messenger bot its source reads (held for
+   * that very source), cut by the check's signal too; what comes back masked (the seam's). A failure rejects with words
+   * fit for the owner and the bots alike: an inbox source's own masked, an address refused said without the address
+   * (the owner reads why on the inbox's page: `list`), anything else the generic line.
+   */
+  async consumerPoll(house: string, name: string, cursor: string | undefined, signal: AbortSignal): Promise<PollResult> {
+    const key = stateKey(house, name);
+    const check = this.checks.get(key);
+    if (!check) throw new HouseholdError("An inbox is read from within its check (ctx.inbox.check)");
+    const inbox = this.config(house, name);
+    // A source that reads a messenger's bot reads it only while the inbox holds the bot's lock (`lease`).
+    // Every read of a bot under its lock, held for this very source: none without it, ever.
+    if (!this.mayRead(key, inbox.source)) throw new HouseholdError("This inbox waits for its bot, which another part of this Household still reads");
+    // What masks its failure's words, taken while its kind is described (its provider may stop while this runs).
+    const masks = this.masksOf(inbox);
+    const reading = this.seam.pollInbox(house, inbox, cursor, AbortSignal.any([signal, check.controller.signal]));
+    this.reads.set(key, reading);
+    try {
+      return await reading;
+    } catch (error) {
+      // Its address refused (unavailable, moved, waiting for it), by the seam's check or at a provider's own request:
+      // the owner reads why (its host), bots get words without it.
+      if (error instanceof InboxDestinationError || (error instanceof OwnedRequestError && error.refused)) {
+        const owners = error instanceof OwnedRequestError ? new InboxPollError(error.words) : error;
+        this.refused.set(key, this.errorWords(inbox, owners, GENERIC_FAILURE, masks));
+        throw new HouseholdError(InboxDestinationError.BOT_WORDS);
+      }
+      // A provider's request that failed (its connection, its time): said without the address, as checks always said it.
+      if (error instanceof OwnedRequestError) throw new HouseholdError(POLL_FAILED);
+      throw new HouseholdError(this.errorWords(inbox, error, GENERIC_FAILURE, masks));
+    } finally {
+      if (this.reads.get(key) === reading) this.reads.delete(key);
+    }
+  }
+
+  /**
+   * The consumer's save of inbox `name`'s state within its check, for its incarnation: one conditional statement, only
+   * while that incarnation is live; never a state of another fingerprint than core's of its source as the check was
+   * admitted (its kind described then): so nothing resets what is kept of an inbox whose kind no one describes, and a
+   * check whose provider stopped while it ran still saves what it counted, as before (P5.6, open item 2).
+   */
+  consumerSave(house: string, name: string, generation: number, state: string): boolean {
+    const check = this.checkOf(house, name, generation);
+    if (typeof state !== "string" || this.unavailable() !== undefined) return false;
+    let fingerprint: unknown;
+    try { fingerprint = (JSON.parse(state) as { fingerprint?: unknown } | null)?.fingerprint; } catch { return false; }
+    if (fingerprint !== check.fingerprint) return false;
+    return this.store.saveInboxState(house, name, generation, state);
+  }
+
+  /** The consumer's post of an event within its check, for its incarnation (bound and live), through core's seam. */
+  async consumerPost(house: string, name: string, item: unknown, options: InboxDeliveryOptions): Promise<void> {
+    this.checkOf(house, name, options?.generation);
+    if (this.boundLive(house, name) !== options.generation) throw new HouseholdError("Inbox removed or made again during poll");
+    await this.seam.postItem(house, name, item, options.delivery);
+  }
+
+  /** The consumer's delivery of an event to `pet` within its check, for its incarnation (bound and live), through core's seam. */
+  consumerDeliver(house: string, name: string, pet: string, item: unknown, receivedAt: string | undefined, options: InboxDeliveryOptions): void {
+    this.checkOf(house, name, options?.generation);
+    if (this.boundLive(house, name) !== options.generation) throw new HouseholdError("Inbox removed or made again during poll");
+    this.seam.deliverItem(house, name, pet, item, receivedAt, options.delivery, options.generation);
+  }
+
+  /**
+   * The owner's "Check now" (`POST …/inboxes/:name/poll`): one check of the inbox through the consumer, its answer the
+   * inbox as it stands after. Refused in words while Household stops, inboxes are unavailable, its workspace is paused, or
+   * the consumer is off or not working (409).
+   */
+  async run(house: string, name: string): Promise<InboxView> {
+    if (this.stopped) throw new HouseholdError("Household is stopping");
+    const problem = this.unavailable();
+    if (problem !== undefined) throw new HouseholdError(problem);
+    const paused = this.pausedReason(house);
+    if (paused !== undefined) throw new HouseholdError(`This workspace ${pausedWords(paused)}`);
+    this.config(house, name);
+    const consumer = this.consumerState?.();
+    if (consumer && consumer.state !== "on") throw Object.assign(new HouseholdError(consumer.words), { status: 409 });
+    if (!consumer?.checkNow) throw Object.assign(new HouseholdError("Inboxes are not checked here"), { status: 409 });
+    await consumer.checkNow(house, name);
     return this.list(house).find(v => v.inbox.name === name)!;
   }
+
   /** What masks an inbox's texts, by its kind's description now; none when no one describes it (its provider off). */
   private masksOf(inbox: HouseInbox): InboxMasks | undefined {
     try { return this.seam.masks(inbox); } catch { return undefined; }
   }
 
   /**
-   * A failure's words as the owner reads them: an inbox source's own (`InboxPollError`) masked with its kind's masks
-   * (`masks`, those taken for the run), else `generic`; with no masks to be had, `generic` alone (it names nothing).
+   * A failure's words as the owner reads them: an inbox source's own (`InboxPollError`, or a plugin provider's words)
+   * masked with its kind's masks (`masks`, those taken for the check), else `generic`; with no masks to be had, `generic`
+   * alone (it names nothing).
    */
   private errorWords(inbox: HouseInbox, error: unknown, generic: string, masks = this.masksOf(inbox)): string {
-    if (!(error instanceof InboxPollError) || !masks) return generic;
+    if (!(error instanceof InboxPollError || error instanceof HouseholdError) || !masks) return generic;
     return ingestItem({ id: "error", title: "", text: error.message }, masks).text;
-  }
-
-  private notifyProblem(house: string, inbox: HouseInbox, state: InboxState, status: "failed" | "recovered", botError = state.error) {
-    const at = new Date(this.now()).toISOString();
-    const item: InboxItem = {
-      id: `poller-status:${state.incident}:${status}`,
-      // By the inbox's name, never its address.
-      title: status === "failed" ? `«${inbox.title}» needs attention` : `«${inbox.title}» recovered`,
-      text: status === "failed"
-        ? `${state.failures} consecutive checks failed. New data may be delayed. ${botError ? `${botError.replace(/\.?$/, ".")} ` : ""}Automatic retries continue; review this inbox in the workspace's Inboxes.`
-        : "Checks and event delivery are working again. Polling has resumed normally.",
-      occurredAt: at,
-      metadata: { kind: "poller_status", status, consecutiveFailures: state.failures, problemSince: state.problemSince ?? at },
-    };
-    (state.notifications ??= []).push({ item, channel: inbox.channel, pets: this.audience(house, inbox.pets), delivery: "silent", receivedAt: at, delivered: [] });
-  }
-  private async drain(house: string, inbox: HouseInbox, state: InboxState, save: () => void, current: () => void, generation?: number) {
-    while (state.pending.length) {
-      current();
-      const pending = state.pending[0]!;
-      // Explicit destination changes affect future events only. Never silently reroute an old message.
-      if (pending.channel !== inbox.channel) throw new Error("Pending events belong to the previous channel");
-      this.history?.record(house, { ...inbox, pets: this.audience(house, pending.pets), delivery: pending.delivery ?? "announce" }, pending.item, Date.parse(pending.receivedAt ?? state.recent.find(e => e.id === pending.item.id)?.at ?? new Date(this.now()).toISOString()));
-      if (!pending.posted) {
-        // Through core's seam: the inbox, its switch and the item checked, the item masked again (a no-op on it).
-        await this.seam.postItem(house, inbox.name, pending.item, pending.delivery ?? "announce");
-        pending.posted = true; save();
-      }
-      for (const pet of pending.pets) {
-        current();
-        if (pending.delivered.includes(pet) || !inbox.pets.includes(pet) || !this.admits(house, pet)) continue;
-        // A quiet subscriber has the event in its history (recorded above) and is not woken for it.
-        if (inbox.quiet?.includes(pet)) { pending.delivered.push(pet); save(); continue; }
-        const configured = this.houses.find(h => h.name === house)?.pets.find(p => p.name === pet);
-        if (!configured) { pending.delivered.push(pet); save(); continue; }
-        // Through core's seam too: the audience checked again there (subscribed, not quiet, its incarnation live).
-        this.seam.deliverItem(house, inbox.name, pet, pending.item, pending.receivedAt ?? state.recent.find(e => e.id === pending.item.id)?.at, pending.delivery ?? "announce", generation);
-        pending.delivered.push(pet); save();
-      }
-      const recent = state.recent.find(i => i.id === pending.item.id);
-      if (recent) recent.status = "delivered";
-      state.pending.shift(); save();
-    }
   }
 }
 /** What masks an event's own link of `inbox`'s at ingestion: a link that would not be a whole link once masked is dropped (""). */

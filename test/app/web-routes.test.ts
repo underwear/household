@@ -1,4 +1,5 @@
 import { metricGap } from "../../src/core/metrics";
+import { inboxesFor } from "../plugins/inbox-kit";
 import { claudeAgents, withClaudeCode } from "../plugins/claude-code-kit";
 import type { FieldCheck } from "../../src/core/channels";
 import { HomeAccess } from "../../src/app/homes";
@@ -6,7 +7,6 @@ import { guardedHomes, HomeLocks } from "../../src/app/home-locks";
 import { diskStatusTool } from "../../src/app/storage-tools";
 import { Deletions, outcomeOf, type KeptVm } from "../../src/app/deletions";
 import { oauthCookie } from "../../src/core/connect-flows";
-import { HouseInboxes } from "../../src/app/house-inboxes";
 import { Sideworkers } from "../../src/app/sideworkers";
 import { PetInstructions } from "../../src/infra/pet-instructions";
 import { pluginOwnerApi } from "../../src/app/plugin-routes";
@@ -120,7 +120,7 @@ function setup(config = CONFIG, networkRequests?: WebRoutesDeps["networkRequests
   const store = new ConfigStore(configFile, withHttpKinds, reservedEnvOf(claudeAgents()), configCheck(claudeAgents(), HOST, withHttpPlatforms));
   const inboxPosts: string[] = [];
   const inboxPets: string[] = [];
-  const houseInboxes = new HouseInboxes(new SqliteStore(":memory:"), { post: async (_h, _i, event) => { inboxPosts.push(event.title); }, pet: (_h, _i, pet) => { inboxPets.push(pet); } });
+  const houseInboxes = inboxesFor(new SqliteStore(":memory:"), { post: async (_h, _i, event) => { inboxPosts.push(event.title); }, pet: (_h, _i, pet) => { inboxPets.push(pet); } });
   /**
    * A connector kind's routes as core's frame answers them (a plugin's, Google's), reduced to what the web layer decides:
    * which requests reach them. Its sign-in sets the callback's own cookie; its callback refuses a state it never made.
@@ -1367,9 +1367,9 @@ test("the features list comes from the registry: Household's own in the owner's 
   expect((await env.call("GET", "/api/features")).status).toBe(401);
   await env.signIn();
   const listed = await (await env.call("GET", "/api/features")).json() as { name: string; plugin?: string }[];
-  // Then the switch Household keeps reading though a plugin brings it (`preview`), its plugin not on here.
-  expect(listed.map((feature) => feature.name)).toEqual(["sideworkers", "scouts", "inboxes", "notes", "preview"]);
-  expect(listed.at(-2)).toEqual(contributed[0]!);
+  // Then the switches Household keeps reading though a plugin brings each (`preview`, `inboxes`), their plugins not on here.
+  expect(listed.map((feature) => feature.name)).toEqual(["sideworkers", "scouts", "notes", "preview", "inboxes"]);
+  expect(listed.at(-3)).toEqual(contributed[0]!);
   const house = async () => ((await (await env.call("GET", "/api/houses")).json()) as HouseView[]).find((each) => each.name === "work")!;
   expect((await house()).features).toMatchObject({ notes: true, sideworkers: true });
   const preview = { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" };
@@ -2409,11 +2409,11 @@ test("an inbox's destination is kept only with the inbox written: a refused edit
   const { InboxDestinations } = await import("../../src/app/inbox-destinations");
   const { OwnerDestinations, householdPorts } = await import("../../src/app/owner-destinations");
   const { PortBook } = await import("../../src/app/plugin-host");
-  const { coreInboxKind } = await import("../../src/core/inbox-kinds");
+  const { knownInboxKind } = await import("../../src/core/inbox-kinds");
   const kv = new SqliteStore(":memory:");
   const table: Record<string, string[]> = { "feeds.example.com": ["93.184.215.14"], "other.example.com": ["93.184.215.15"] };
   const owner = new OwnerDestinations({ kv, resolve: async (host) => { const found = table[host]; if (!found) throw new Error("ENOTFOUND"); return found; }, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: { now: () => 0, after: () => () => {} } as never });
-  const inboxDestinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
+  const inboxDestinations = new InboxDestinations({ owner, kind: knownInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
   const s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ inboxDestinations }));
   await s.signIn();
   const path = "/api/houses/work/inboxes";
@@ -2440,11 +2440,11 @@ test("pausing an inbox changes only that and asks nothing of its address: it wor
   const { InboxDestinations } = await import("../../src/app/inbox-destinations");
   const { OwnerDestinations, householdPorts } = await import("../../src/app/owner-destinations");
   const { PortBook } = await import("../../src/app/plugin-host");
-  const { coreInboxKind } = await import("../../src/core/inbox-kinds");
+  const { knownInboxKind } = await import("../../src/core/inbox-kinds");
   const kv = new SqliteStore(":memory:");
   const table: Record<string, string[]> = { "feeds.example.com": ["93.184.215.14"] };
   const owner = new OwnerDestinations({ kv, resolve: async (host) => { const found = table[host]; if (!found) throw new Error("ENOTFOUND"); return found; }, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: { now: () => 0, after: () => () => {} } as never });
-  const inboxDestinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
+  const inboxDestinations = new InboxDestinations({ owner, kind: knownInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
   const s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ inboxDestinations }));
   await s.signIn();
   const path = "/api/houses/work/inboxes";
@@ -2487,14 +2487,14 @@ test("an inbox's destination record is written inside the config's locked edit, 
   const { InboxDestinations } = await import("../../src/app/inbox-destinations");
   const { OwnerDestinations, householdPorts } = await import("../../src/app/owner-destinations");
   const { PortBook } = await import("../../src/app/plugin-host");
-  const { coreInboxKind } = await import("../../src/core/inbox-kinds");
+  const { knownInboxKind } = await import("../../src/core/inbox-kinds");
   const store = new SqliteStore(":memory:");
   let failing = false;
   const kv = { get: (key: string) => store.get(key), keysWithPrefix: (prefix: string) => store.keysWithPrefix(prefix), set: (key: string, value: string) => { if (failing) throw new Error("disk full"); store.set(key, value); }, delete: (key: string) => store.delete(key) };
   const table: Record<string, string[]> = { "grafana.lan": ["192.168.1.20"], "grafana2.lan": ["192.168.1.30"] };
   const owned = () => {
     const owner = new OwnerDestinations({ kv, resolve: async (host) => { const found = table[host]; if (!found) throw new Error("ENOTFOUND"); return found; }, own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: { now: () => 0, after: () => () => {} } as never });
-    return new InboxDestinations({ owner, kind: coreInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
+    return new InboxDestinations({ owner, kind: knownInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } } });
   };
   const inboxDestinations = owned();
   const s = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ inboxDestinations }));
@@ -2557,14 +2557,14 @@ async function inboxRig() {
   const { InboxDestinations } = await import("../../src/app/inbox-destinations");
   const { OwnerDestinations, householdPorts } = await import("../../src/app/owner-destinations");
   const { PortBook } = await import("../../src/app/plugin-host");
-  const { coreInboxKind } = await import("../../src/core/inbox-kinds");
+  const { knownInboxKind } = await import("../../src/core/inbox-kinds");
   const kv = new SqliteStore(":memory:");
   const table: Record<string, string[]> = { "grafana.lan": ["192.168.1.30"] };
   const owner = new OwnerDestinations({ kv, resolve: async (host) => table[host] ?? [], own: () => ["127.0.0.1"], ports: householdPorts(new PortBook(), () => []), clock: { now: () => 0, after: () => () => {} } as never });
   let config!: ConfigStore;
   const current = <T,>(work: (houses: readonly House[]) => T) => config.withCurrent((household) => work(household.houses));
-  const inboxDestinations = new InboxDestinations({ owner, kind: coreInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } }, current });
-  const inboxes = new HouseInboxes(kv, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), Date.now, undefined, new Uint8Array(), undefined, undefined, { destinations: inboxDestinations, current });
+  const inboxDestinations = new InboxDestinations({ owner, kind: knownInboxKind, dialer: { fetch: async () => new Response("ok"), socket: () => { throw new Error("no"); } }, current });
+  const inboxes = inboxesFor(kv, { post: async () => {}, pet: () => {} }, async () => ({ items: [] }), Date.now, undefined, new Uint8Array(), undefined, undefined, { destinations: inboxDestinations, current });
   let queue: Promise<void> = Promise.resolve();
   const reload = (gate: Promise<void> = Promise.resolve()) => (queue = queue.then(async () => {
     const read = inboxes.readPoint();

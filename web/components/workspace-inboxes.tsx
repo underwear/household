@@ -26,6 +26,8 @@ export const SOURCES: { value: Kind; label: string; description: string; icon: L
   { value: "http", label: "Custom HTTP", description: "Your endpoint, your headers, a small JSON contract.", icon: Webhook },
 ];
 const sourceOf = (kind: Kind) => SOURCES.find((source) => source.value === kind) ?? SOURCES.at(-1)!;
+/** What a source's kind is called: the form's name for one it offers, else the kind itself (a plugin's own). */
+const kindLabel = (kind: string) => SOURCES.find((source) => source.value === kind)?.label ?? kind;
 const DOCS = "https://agents-household.dev/docs/inboxes/";
 
 /** «every minute», «every 5 min», «every 2 h», «daily». */
@@ -41,6 +43,10 @@ export function everyWords(seconds: number): string {
 export function inboxState({ inbox, status }: InboxView): { tone: string; label: string } {
   // Its workspace is paused (the banner above says why): not checked until that is fixed.
   if (status.paused !== undefined) return { tone: "off", label: "Workspace paused" };
+  // The Inboxes plugin is off or not working: nothing is checked; settings and events are kept.
+  if (status.off !== undefined) return { tone: "off", label: "Not checked" };
+  // Its source can't be read now (its plugin off, settings its kind no longer takes): its counts and controls stay.
+  if (status.unavailable !== undefined) return { tone: "off", label: "Not checked" };
   if (!inbox.enabled) return { tone: "off", label: "Paused" };
   if (status.running) return { tone: "busy", label: "Checking…" };
   // Its messenger bot is still read by another part of Household: it reads the moment that stops.
@@ -161,7 +167,7 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
                 key={inbox.name}
                 actions={
                   <>
-                    {inbox.enabled && status.paused === undefined && <button
+                    {inbox.enabled && status.paused === undefined && status.off === undefined && status.unavailable === undefined && <button
                       className="text-btn plain"
                       disabled={working || status.running}
                       onClick={() =>
@@ -211,7 +217,7 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
                   <span className="cell-lines">
                     <span className="strong ellipsis">{inbox.title}</span>
                     <span className="faint">
-                      {sourceOf(inbox.source.kind).label}{view.target ? <> · <span className="mono">{view.target}</span></> : null} · {everyWords(inbox.intervalSeconds)} · {deliveryWords(inbox, house)}
+                      {kindLabel(inbox.source.kind)}{view.target ? <> · <span className="mono">{view.target}</span></> : null} · {everyWords(inbox.intervalSeconds)} · {deliveryWords(inbox, house)}
                     </span>
                     <span className="channel-company">
                       {inbox.pets.length === 0 ? (
@@ -233,6 +239,16 @@ export function WorkspaceInboxesPage({ house, notify }: { house: WorkspaceView; 
                     {status.paused !== undefined && (
                       <span className="inbox-problem">
                         <span className="faint">Not checked while the workspace is paused: {status.paused}. It goes on once that is fixed.</span>
+                      </span>
+                    )}
+                    {status.unavailable !== undefined && status.off === undefined && (
+                      <span className="inbox-problem">
+                        <span className="faint">{status.unavailable.charAt(0).toUpperCase() + status.unavailable.slice(1)}.</span>
+                      </span>
+                    )}
+                    {status.off !== undefined && (
+                      <span className="inbox-problem">
+                        <span className="faint">{status.off.charAt(0).toUpperCase() + status.off.slice(1)}. Turn it on in Settings → Plugins.</span>
                       </span>
                     )}
                     {status.waiting && inbox.enabled && (
@@ -418,7 +434,7 @@ export function BotInboxes({ house, pet, inboxes: { items, error, refresh }, not
                       <span className={`dot ${state.tone}`} title={state.label} />
                     </span>
                     <span className="faint">
-                      {sourceOf(inbox.source.kind).label}{view.target ? <> · <span className="mono">{view.target}</span></> : null} · {everyWords(inbox.intervalSeconds)} · {deliveryWords(inbox, house)}
+                      {kindLabel(inbox.source.kind)}{view.target ? <> · <span className="mono">{view.target}</span></> : null} · {everyWords(inbox.intervalSeconds)} · {deliveryWords(inbox, house)}
                     </span>
                     {note && <span className="hint">{note}</span>}
                     <Link href={workspacePath(house.name, "inboxes")} className="text-link hint">Edit or remove</Link>
