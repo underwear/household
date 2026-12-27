@@ -950,6 +950,22 @@ export async function startDaemon(deps: DaemonDeps) {
   // Delivery reports to the chat, the chat queues through Delivery; the report only comes once both exist.
   /** Why inboxes are unavailable (their records could not be upgraded), as the database opened; none: usable. */
   const inboxesProblem = records.inboxesProblem();
+  /**
+   * The inboxes' origin as a reload turns their plugin on (P5.6 review H1): its release waits (`deferred`) while that
+   * reload runs (`inReload`, from before the plugins are reconciled) until the reload's early pass has given Delivery the
+   * new config's eligibility and withdrawn what it no longer has for its bots (paused, unsubscribed, quiet, removed, the
+   * switch off): only then is anything held let go, and no event is typed by the config before. A reload that fails
+   * before that keeps it held; the next one's early pass lets it go. At the start (no reload yet, no mailbox) it goes at once.
+   */
+  const inboxRelease = { inReload: false, deferred: false };
+  /** A release a reload deferred: let go now, if the plugin that owns the origin still runs. */
+  const releaseDeferredInbox = () => {
+    if (!inboxRelease.deferred) return;
+    inboxRelease.deferred = false;
+    if (!plugins.originActive("inbox")) return;
+    delivery.releaseOrigin("inbox");
+    queueMicrotask(() => houseInboxes.consumerChanged());
+  };
   const delivery = new Delivery({
     events,
     execIn: (house, pet) => pets.exec(house, pet),
@@ -1481,6 +1497,7 @@ export async function startDaemon(deps: DaemonDeps) {
     // A plugin that owns a message origin turned off or failed: its messages are held in the mailboxes, kept (p5-design.md §3.4).
     holds: {
       hold: (origin) => {
+        if (origin === "inbox") inboxRelease.deferred = false;
         delivery.holdOrigin(origin);
         // The inboxes' consumer off or failed: the locks it read bots under go, once its state is set (P5.6).
         if (origin === "inbox") queueMicrotask(() => houseInboxes.consumerChanged());
@@ -1488,6 +1505,9 @@ export async function startDaemon(deps: DaemonDeps) {
       release: (origin) => {
         // Inboxes unavailable (their records not upgraded): their events stay held whoever is on (P5.5), never guessed at.
         if (origin === "inbox" && inboxesProblem !== undefined) return;
+        // Turned on by a reload: what waited is let go only once that reload's config judges it (its early pass), never
+        // by the config before it (P5.6 review H1).
+        if (origin === "inbox" && inboxRelease.inReload) { inboxRelease.deferred = true; return; }
         delivery.releaseOrigin(origin);
         if (origin === "inbox") queueMicrotask(() => houseInboxes.consumerChanged());
       },
@@ -2685,7 +2705,7 @@ export async function startDaemon(deps: DaemonDeps) {
       const closed = jobPreviewsClosed = new Map<string, number>();
       try {
         if (options.unlessFailed && failedOn !== undefined && failedOn === await config.digest()) return { warnings: [] as string[], previewsClosed: closed };
-        return { warnings: await refreshWritten().then(() => reloadJob()).finally(releaseGateHolds), previewsClosed: closed };
+        return { warnings: await refreshWritten().then(() => reloadJob()).finally(() => { inboxRelease.inReload = false; return releaseGateHolds(); }), previewsClosed: closed };
       } finally { jobPreviewsClosed = undefined; }
     });
     // What is kept of admissions goes for the agents no longer anyone's (a bot deleted, a scout run ended, a sideworker
@@ -2722,6 +2742,7 @@ export async function startDaemon(deps: DaemonDeps) {
       // no harness takes, a feature it does not have): it pauses nothing; said in the log once, and in each reload's warnings.
       // The plugins as the config wants them now: turned off, turned on, their settings (p3-design.md §3.3). When one
       // came or went, the config is read again: its kinds' channels parse by what is described now (P3.1's getter).
+      inboxRelease.inReload = true;
       const pluginChanges = await plugins.reconcile(written.plugins);
       for (const line of pluginChanges) events.info(line);
       if (pluginChanges.length) {
@@ -2941,6 +2962,9 @@ export async function startDaemon(deps: DaemonDeps) {
           return { ...house, inboxes: (house.inboxes ?? []).filter((inbox) => before.some((old) => old.name === inbox.name && old.channel === inbox.channel)) };
         }), inboxGenerationsRead);
         withdrawInboxEvents(settled(running(houses)));
+        // Judged by this config now: a release its plugin's coming on deferred goes (H1).
+        inboxRelease.inReload = false;
+        releaseDeferredInbox();
         // A paused workspace's inboxes, as written, for its owner to see and edit: none of them is checked meanwhile.
         houseInboxes.setPaused(pausedInboxes(recovering));
         for (const pet of configuredWanted) if (pet.enabled === false) await delivery.suspend(pet.house, pet.pet);
