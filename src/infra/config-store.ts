@@ -103,6 +103,9 @@ export interface KeyFields {
 }
 
 /** An owner's secret as a form or the CLI gives it (core/secrets.ts); null removes an optional field. */
+/** Why a secret may not take variable `env` because of a harness, in plain words naming it (`harnessVariableWords`), or undefined. */
+export type VariableProblem = (env: string) => string | undefined;
+
 export interface SecretFields {
   onlyForCapabilities?: string[] | null;
   value?: string;
@@ -296,9 +299,30 @@ export class ConfigStore {
   }
 
   /** `work` with the config as it is now, under its lock: for what must derive from the current config, never a snapshot. */
-  async withCurrent<T>(work: (household: Household) => T): Promise<T> {
+  /**
+   * `conclusive`: the read can tell a workspace is not there: the file is there, with a workspaces section (a missing or
+   * blank file, or a bare `houses:`, parses as none, and is no proof that any is gone).
+   */
+  async withCurrent<T>(work: (household: Household, read: { conclusive: boolean }) => T): Promise<T> {
     await mkdir(dirname(this.path), { recursive: true });
-    return withFileLock(this.canonicalPath(), async () => work((await this.read()).household));
+    return withFileLock(this.canonicalPath(), async () => {
+      const { doc, household, text } = await this.read();
+      const houses = text.trim() ? doc.get("houses", true) : undefined;
+      return work(household, { conclusive: isMap(houses) });
+    });
+  }
+
+  /**
+   * The workspaces' names household.yaml has now, read at once without the lock and without parsing them (no plugin's
+   * code runs): for what only names them (status's orphaned accounts). Undefined when it can't tell (no file, blank,
+   * invalid YAML, no workspaces section).
+   */
+  houseNamesSync(): string[] | undefined {
+    const text = existsSync(this.path) ? readFileSync(this.path, "utf8") : "";
+    if (!text.trim()) return undefined;
+    const doc = parseDocument(text);
+    const houses = doc.errors.length ? undefined : doc.get("houses", true);
+    return isMap(houses) ? houses.items.map((pair) => String(isScalar(pair.key) ? pair.key.value : pair.key)) : undefined;
   }
 
   /**
@@ -635,12 +659,13 @@ export class ConfigStore {
     }, dryRun);
   }
 
-  async createHouse(name: string): Promise<Household> {
+  /** `options.beforeWrite`: run under the lock once the edit holds, before it is written (a refusal there writes nothing). */
+  async createHouse(name: string, options: EditOptions = {}): Promise<Household> {
     return this.edit((doc, household) => {
       assertCanCreateHouse(household, name);
       // Nothing beyond what its pets' agents need (the app adds those hosts); the owner extends `allow`.
       setIn(doc, ["houses", name], doc.createNode({ resources: DEFAULT_WORKSPACE_RESOURCES, network: { allow: [] } }));
-    });
+    }, false, options);
   }
 
   /** Removes the house with its pets from the config. Their VMs are deleted only when Household removes it (app/deletions.ts records that); after an edit alone they are stopped and kept. */
@@ -702,9 +727,12 @@ export class ConfigStore {
    * `TYPED_SOURCE_MARKER`), or comes from a source's account (`from`, checked by the caller against the accounts that
    * source has in this workspace): then the value is that account's marker, and none may be typed.
    */
-  async addSecret(houseName: string, name: string, fields: SecretFields, { from }: { from?: { source: string; account: string } } = {}): Promise<Household> {
+  async addSecret(houseName: string, name: string, fields: SecretFields, { from, dryRun = false, variableProblem, edit }: { from?: { source: string; account: string }; dryRun?: boolean; variableProblem?: VariableProblem; edit?: EditOptions } = {}): Promise<Household> {
     return this.edit((doc, household) => {
       assertName("secret", name);
+      // A variable a harness sets or keeps, said in its own words (naming the harness) before the config's check.
+      const clash = fields.env?.trim() ? variableProblem?.(fields.env.trim()) : undefined;
+      if (clash) throw new HouseholdError(`${clash}: choose another variable`);
       if ((knownHouse(household, houseName).secrets ?? []).some((secret) => secret.name === name)) throw new HouseholdError(`secret '${name}' already exists`);
       if (from && fields.value !== undefined) throw new HouseholdError("a secret from a credential source takes no value: its source gives it");
       const typed = typedSourceProblem(fields.value);
@@ -713,7 +741,7 @@ export class ConfigStore {
       if (!value || !fields.hosts?.length || !fields.env) throw new HouseholdError("a secret needs a value, at least one host and a variable");
       setIn(doc, ["houses", houseName, "secrets", name], doc.createNode({ value, hosts: fields.hosts.map((host) => host.trim()), env: fields.env.trim() }));
       setFields(doc, ["houses", houseName, "secrets", name], { header: fields.header?.trim().toLowerCase() === DEFAULT_SECRET_HEADER ? null : fields.header, note: fields.note, onlyForCapabilities: fields.onlyForCapabilities });
-    });
+    }, dryRun, edit);
   }
 
   /**
@@ -722,11 +750,16 @@ export class ConfigStore {
    * value again, unless the owner saw the new destination and kept the value (`keptFor`: an owner card in chat, or
    * `--keep-value` at the command line). Checked and written under one lock, against the config as it is.
    */
-  async updateSecret(houseName: string, name: string, fields: SecretFields, { expected, keptFor }: { expected?: Secret; keptFor?: "owner card" | "command line" } = {}): Promise<Household> {
+  async updateSecret(houseName: string, name: string, fields: SecretFields, { expected, keptFor, variableProblem }: { expected?: Secret; keptFor?: "owner card" | "command line"; variableProblem?: VariableProblem } = {}): Promise<Household> {
     return this.edit((doc, household) => {
       const current = (knownHouse(household, houseName).secrets ?? []).find((secret) => secret.name === name);
       if (expected && JSON.stringify(current) !== JSON.stringify(expected)) throw new HouseholdError("Secret changed while awaiting approval");
       if (!current) throw new NotFoundError(`unknown secret '${name}'`);
+      // Said in its own words only when this edit brings the clash: the saved variable, as it is under this lock, is
+      // judged as it always was (a secret grandfathered on one can still be edited and rotated).
+      const env = fields.env?.trim();
+      const clash = env && env !== current.env ? variableProblem?.(env) : undefined;
+      if (clash) throw new HouseholdError(`${clash}: choose another variable`);
       const value = fields.value?.trim() || undefined;
       const typed = typedSourceProblem(value);
       if (typed) throw new HouseholdError(typed);

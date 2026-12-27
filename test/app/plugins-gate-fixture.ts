@@ -228,9 +228,11 @@ export type Source = "bundled" | "local";
  * The seeded fixture, its daemon stopped: `start()` starts it (every bot ready); the helpers below reach it as a bot,
  * the owner, the endpoint's caller and the chat's guest would.
  */
-export async function gateFixture(options: { source?: Source } = {}) {
+export async function gateFixture(options: { source?: Source; houseSkills?: true } = {}) {
   const registry = new ChannelRegistry();
-  const f = await householdFixture({ database: FROM_MAIN, channels: registry, gatewayPorts: true });
+  // `houseSkills`: the workspaces' shared skills as the daemon has them, so a VM whose harness has a skills directory
+  // mounts the skills folder (the step-5 gate's guest-skills rows).
+  const f = await householdFixture({ database: FROM_MAIN, channels: registry, gatewayPorts: true, ...(options.houseSkills ? { houseSkills: true as const } : {}) });
   const port = quietPort();
   // Never one a listen(0) of the daemon's could be handed before the endpoint listens (`quietPort`).
   if (port >= 20_000) throw new Error(`the fixture's endpoint port ${port} is one the daemon's own servers could be given`);
@@ -301,12 +303,14 @@ export async function gateFixture(options: { source?: Source } = {}) {
     /** Starts the daemon, every bot ready once its VM is there; waits for A, B and S to have their tokens. */
     start: async (extra: Parameters<HouseholdFixture["start"]>[0] = {}) => {
       daemon = await startFixture(extra);
-      if (options.source === "local" && !extra.plugins?.loader) {
-        const sources = Object.fromEntries((((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; source: string; override?: true }[] }).plugins).map(({ id, source, override }) => [id, `${source}${override ? " (override)" : ""}`]));
-        expect(sources).toMatchObject({ "http-channel": "local (override)", memory: "local (override)" });
-      }
-      await waitFor(() => [A, B, S].every((pet) => f.gateway.policy.tokens.some((entry) => entry.pet === pet)), 10_000);
-      return daemon;
+      // A check after the start that fails stops the daemon it started (its sockets and timers never outlive the row).
+      return await stoppedOnFailure(daemon, async () => {
+        if (options.source === "local" && !extra.plugins?.loader) {
+          const sources = Object.fromEntries((((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; source: string; override?: true }[] }).plugins).map(({ id, source, override }) => [id, `${source}${override ? " (override)" : ""}`]));
+          expect(sources).toMatchObject({ "http-channel": "local (override)", memory: "local (override)" });
+        }
+        await waitFor(() => [A, B, S].every((pet) => f.gateway.policy.tokens.some((entry) => entry.pet === pet)), 10_000);
+      });
     },
     /**
      * The context blocks `pet` would be sent with its next message now, as the running daemon makes them (a block only
@@ -381,6 +385,20 @@ export async function gateFixture(options: { source?: Source } = {}) {
     trustOf: (words: string) => trustOf(f, words),
   });
   return gate;
+}
+
+/**
+ * `daemon`, once `ready` (what a start waits for after the daemon runs) has passed; when it fails, the daemon is stopped
+ * first and the failure thrown, with the stop's own failure beside it should stopping fail too.
+ */
+export async function stoppedOnFailure<T extends { stop(): Promise<void> }>(daemon: T, ready: () => Promise<void>): Promise<T> {
+  try {
+    await ready();
+    return daemon;
+  } catch (error) {
+    try { await daemon.stop(); } catch (stopping) { throw new AggregateError([error, stopping], "the start's checks failed, and stopping the daemon failed too"); }
+    throw error;
+  }
 }
 
 /** `house export` with the daemon stopped, into a new file named `name`: its path. */

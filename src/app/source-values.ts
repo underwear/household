@@ -1,5 +1,6 @@
 import type { House } from "../core/household";
 import { timerMs } from "../core/clock";
+import { HouseholdError } from "../core/errors";
 import { sameEndpoint, type Endpoint } from "../core/network-policy";
 import type { CredentialSourceContribution, DescribedCredentialSource, PluginState, SourceOut, SourceRef } from "../core/plugin";
 import { refKey, sourceMarker, sourceRefOf, sourceValueProblem } from "../core/secret-sources";
@@ -42,6 +43,11 @@ export interface SourceProvider {
   /** Its plugin's activation now, while on. */
   generation?: number;
   contribution?: CredentialSourceContribution;
+  /**
+   * Settles once its plugin's activation now has finished (everything of it closed, its storage among them): a call of
+   * that activation can write nothing after. None: while it is off.
+   */
+  finished?: Promise<void>;
   /** Runs `fn` (a call into its code) as its plugin's code under its activation, refused once that ends. */
   run<T>(what: string, fn: () => T, ms?: number): T;
 }
@@ -55,16 +61,31 @@ export interface SourceValuesDeps {
   log: { info(text: string): void; warn(text: string): void };
   /** A value plugin `plugin`'s source published, redacted from then on (until `expiresAt`, or an hour after it is replaced). */
   mark(plugin: string, slot: string, value: string, expiresAt?: number): void;
-  /** Whether source `source`'s accounts in `house` are an earlier workspace's of that name, still to be deleted: never served (G2). */
-  hidden?(source: string, house: string): boolean;
+  /**
+   * The binding of a rule for secret `secret` of `house` from account `account` of `provider` (G1 v4.1,
+   * `SourceAccounts.binding`): the workspace's revision, the plugin, the account's own revision, the secret. A waiter, a
+   * publication, a staged value or a file of another binding is never served for it. Throws when it can't be told. None:
+   * one binding for all (tests of other things).
+   */
+  binding?(provider: Pick<SourceProvider, "plugin" | "id">, house: string, secret: string, account: string): string;
+  /**
+   * Account `account`'s revision now (`SourceAccounts.identityOf`), compared at `prepare` with the one taken right before
+   * the config it places was read: one that moved since (or had none then) is served nothing from that read.
+   */
+  identity?(provider: Pick<SourceProvider, "plugin" | "id">, house: string, account: string): string | undefined;
   /** Told each value as it comes: the owner's log keeps it out of its lines once it has rotated too. */
   seen?(value: string): void;
   now?(): number;
+  /** Its timers (tests: a controlled clock's). */
+  timers?: { set(fn: () => void, ms: number): unknown; clear(handle: unknown): void };
+  /** The waits before a gateway file that could not be written is tried again: doubling from `base`, at most `max` (ms). */
+  writeRetryMs?: { base: number; max: number };
 }
 
 /** What the apply takes for a source's secret (`petKeys`): its value staged now (none: no file), and the hosts it may go to. */
 export interface SourcedSecrets {
-  of(house: string, name: string): { value?: string; hosts: readonly Endpoint[] } | undefined;
+  /** `binding`: what the secret's gateway rules carry (`CredentialRule.binding`), and its outlook is asked with. */
+  of(house: string, name: string): { value?: string; hosts: readonly Endpoint[]; binding?: string } | undefined;
 }
 
 /** One reload's resolution of the sources' secrets: what its credentials are made with, then committed or dropped. */
@@ -85,12 +106,31 @@ interface Resolved {
   key?: string;
   /** The hosts its value goes to: the secret's that its source names too (on its others, its placeholder is refused). */
   hosts: readonly Endpoint[];
+  /** Its binding (`SourceValuesDeps.binding`), when its source is on and the account is one of the workspace's. */
+  binding?: string;
+  /** Its account's scope (`scopeOf`: plugin, source, workspace, account): its epoch's, likewise. */
+  scope?: string;
+  /** Its source, account, workspace and secret, likewise: its binding as it is now is asked at every request. */
+  source?: string;
+  account?: string;
+  house?: string;
+  secret?: string;
 }
 
-interface Staged { value: string; plugin: string; label: string; at: string; timer?: ReturnType<typeof setTimeout> }
+/** An account's key in a snapshot of every account's revision (`SourceAccounts.identities`). */
+export const accountIdentityKey = (provider: Pick<SourceProvider, "plugin" | "id">, house: string, account: string) => `${provider.plugin}\n${provider.id}\n${house}\n${account}`;
+
+/**
+ * A value as published: for which binding, and in which epoch of its account's workspace and source (one that ended as
+ * an account of it was added or replaced: its earlier values are never served from a file in place of a new one).
+ */
+interface Staged { value: string; plugin: string; label: string; at: string; timer?: unknown; until?: number; binding?: string; epoch: number }
 
 /** What a request on a secret a source keeps is told once that value has gone, fixed (never the value). */
 export const sourceValueWithdrawn = (at: string, label: string) => `secret ${at}: its value from ${label} was withdrawn: requests that carry it are answered without it until a new one comes`;
+
+/** Where an epoch counts: one plugin's source in one workspace. */
+const scopeOf = (provider: Pick<SourceProvider, "plugin" | "id">, house: string, account: string) => `${provider.plugin}\n${provider.id}\n${house}\n${account}`;
 
 export class SourceValues {
   /** The latest reload's generation (its prepare): what an older generation's `out` says is ignored from then on. */
@@ -107,6 +147,8 @@ export class SourceValues {
   private readonly withdrawn = new Set<string>();
   /** What the last commit found wrong with the sources' secrets, one line each (`house doctor`). */
   private problems: string[] = [];
+  /** By `<plugin>\n<source>\n<workspace>`, how many times an account there was being added or replaced (`changing`). */
+  private readonly epochs = new Map<string, number>();
   /** Lines said once (ignored publications, problems): what was said already. */
   private readonly said = new Set<string>();
   private stopped = false;
@@ -133,12 +175,13 @@ export class SourceValues {
    * (`keep`, a new generation): those some agent about to be placed holds (`uses`; none given: every one). What this
    * reload's credentials take (`of`), and its commit.
    */
-  prepare(houses: readonly Pick<House, "name" | "secrets">[], uses: (house: string, secret: string) => boolean = () => true): SourceStage {
+  prepare(houses: readonly Pick<House, "name" | "secrets">[], uses: (house: string, secret: string) => boolean = () => true, identities?: ReadonlyMap<string, string>): SourceStage {
     const generation = ++this.generation;
     const providers = this.providers();
     const resolved = new Map<string, Resolved>();
     const problems: string[] = [];
     const refs = new Map<SourceProvider, SourceRef[]>();
+    const bindings = new Map<string, string>();
     const accounts = new Map<string, readonly string[] | undefined>();
     const accountsOf = (provider: SourceProvider, house: string): readonly string[] | undefined => {
       const at = `${provider.id}\n${house}`;
@@ -155,16 +198,19 @@ export class SourceValues {
     for (const house of houses) {
       for (const secret of house.secrets ?? []) {
         if (!isSourceManaged(secret.value)) continue;
-        const { entry, handed } = this.resolve(house.name, secret, providers, accountsOf, problems);
+        const { entry, handed } = this.resolve(house.name, secret, providers, accountsOf, problems, identities);
         resolved.set(`${house.name}\n${secret.name}`, entry);
-        if (handed && uses(house.name, secret.name)) refs.set(handed.provider, [...(refs.get(handed.provider) ?? []), handed.ref]);
+        if (handed && uses(house.name, secret.name)) {
+          refs.set(handed.provider, [...(refs.get(handed.provider) ?? []), handed.ref]);
+          if (handed.binding !== undefined) bindings.set(refKey(handed.provider.id, handed.ref), handed.binding);
+        }
       }
     }
     // Every source on is told, with what it keeps now: none listed, none needed.
     for (const provider of providers) {
       if (!this.usable(provider)) continue;
       const handed = refs.get(provider) ?? [];
-      const out = this.outFor(provider, generation, handed);
+      const out = this.outFor(provider, generation, handed, bindings);
       try {
         const result: unknown = provider.run("keep", () => provider.contribution!.keep(generation, Object.freeze(handed.map((ref) => Object.freeze({ ...ref }))), out));
         if (result && typeof (result as { then?: unknown }).then === "function") (result as Promise<unknown>).then(undefined, () => {});
@@ -176,8 +222,9 @@ export class SourceValues {
       of: (house, name) => {
         const entry = resolved.get(`${house}\n${name}`);
         if (!entry) return undefined;
-        const value = entry.key === undefined ? undefined : this.staged.get(entry.key)?.value;
-        return { ...(value === undefined ? {} : { value }), hosts: entry.hosts };
+        // Only a value published for this very binding is staged into the apply.
+        const value = entry.key === undefined ? undefined : this.current(entry)?.value;
+        return { ...(value === undefined ? {} : { value }), hosts: entry.hosts, ...(entry.binding === undefined ? {} : { binding: entry.binding }) };
       },
       commit: (published) => this.commit(generation, resolved, problems, published),
     };
@@ -189,7 +236,7 @@ export class SourceValues {
   }
 
   /** One source's secret of workspace `house`, resolved there; what is wrong with it said in `problems`. */
-  private resolve(house: string, secret: Pick<Secret, "name" | "value" | "hosts">, providers: readonly SourceProvider[], accountsOf: (provider: SourceProvider, house: string) => readonly string[] | undefined, problems: string[]): { entry: Resolved; handed?: { provider: SourceProvider; ref: SourceRef } } {
+  private resolve(house: string, secret: Pick<Secret, "name" | "value" | "hosts">, providers: readonly SourceProvider[], accountsOf: (provider: SourceProvider, house: string) => readonly string[] | undefined, problems: string[], identities?: ReadonlyMap<string, string>): { entry: Resolved; handed?: { provider: SourceProvider; ref: SourceRef; binding?: string } } {
     const at = `${house}/${secret.name}`;
     const base = { file: ownSecret(house, secret.name), at, hosts: [] as Endpoint[] };
     // Refused everywhere the secret goes: its placeholder is never sent on unfilled.
@@ -202,10 +249,6 @@ export class SourceValues {
     const provider = providers.find((each) => each.id === marker.source);
     if (!provider) return refused(`it comes from credential source ${marker.source}, which no plugin installed provides`);
     if (!this.usable(provider)) return refused(`it comes from plugin ${provider.pluginLabel}, which is not on`, provider);
-    // An earlier workspace of this name's accounts, still to be deleted: never this one's, whatever the source lists.
-    let hidden = true;
-    try { hidden = this.deps.hidden?.(provider.id, house) ?? false; } catch { hidden = true; }
-    if (hidden) return refused(`${provider.label} still has to delete the accounts of an earlier workspace of this name`, provider);
     const ids = accountsOf(provider, house);
     if (ids === undefined) return refused(`plugin ${provider.pluginLabel} could not list its accounts`, provider);
     // An account of another workspace's (or none): never served here, whatever the source would give.
@@ -214,12 +257,22 @@ export class SourceValues {
     const hosts = secret.hosts.filter((host) => declared.some((each) => sameEndpoint(each, host)));
     const outside = secret.hosts.filter((host) => !hosts.includes(host));
     if (outside.length) problems.push(`secret ${at}: ${provider.label} gives values only for ${formatHosts(declared).join(", ")}: it is not filled in on ${formatHosts(outside).join(", ")}`);
+    let binding: string | undefined;
+    // Its account unsettled, or the records unreadable: refused in those very words.
+    try { binding = this.deps.binding?.(provider, house, secret.name, marker.account); } catch (error) { return refused(error instanceof HouseholdError ? error.message : "Household's records of its source's accounts can't be read now", provider); }
+    // The config placed was read before its account moved (removed and added again, settled since, or none then): its
+    // marker was never confirmed for the account there now. Withheld until a read after that change confirms it (every
+    // settlement asks one).
+    if (identities && this.deps.identity) {
+      const then = identities.get(accountIdentityKey(provider, house, marker.account));
+      if (then === undefined || then !== this.deps.identity(provider, house, marker.account)) return refused(`account ${marker.account} of ${provider.label} changed since household.yaml was read: it gets nothing until Household reads it again`, provider);
+    }
     const ref: SourceRef = { target: "secret", house, secret: secret.name, account: marker.account };
-    return { entry: { ...base, plugin: provider.plugin, label: provider.label, key: refKey(provider.id, ref), hosts }, handed: { provider, ref } };
+    return { entry: { ...base, plugin: provider.plugin, label: provider.label, key: refKey(provider.id, ref), hosts, ...(binding === undefined ? {} : { binding }), scope: scopeOf(provider, house, marker.account), source: provider.id, account: marker.account, house, secret: secret.name }, handed: { provider, ref, ...(binding === undefined ? {} : { binding }) } };
   }
 
   /** The `out` of generation `generation` of `provider`, for the refs it was handed. */
-  private outFor(provider: SourceProvider, generation: number, handed: readonly SourceRef[]): SourceOut {
+  private outFor(provider: SourceProvider, generation: number, handed: readonly SourceRef[], bindings: ReadonlyMap<string, string>): SourceOut {
     const keys = new Set(handed.map((ref) => refKey(provider.id, ref)));
     const born = provider.generation;
     const ignored = (why: string) => this.once(`credential source ${provider.label}: what it gave was ignored: ${why}`);
@@ -244,7 +297,9 @@ export class SourceValues {
         if (until !== undefined && until <= this.now()) { ignored(`a value it gave for secret ${found.at} had expired already`); return; }
         try { this.deps.mark(provider.plugin, `source/${provider.id}/${found.at}`, value, until); } catch { /* a mark never fails */ }
         try { this.deps.seen?.(value); } catch { /* the log's memory: never the publication's failure */ }
-        this.stage(found.key, { value, plugin: provider.plugin, label: provider.label, at: found.at }, until);
+        // For the binding it was handed under, in its account's epoch now.
+        const binding = bindings.get(found.key);
+        this.stage(found.key, { value, plugin: provider.plugin, label: provider.label, at: found.at, ...(binding === undefined ? {} : { binding }), epoch: this.epochs.get(scopeOf(provider, raw.house, raw.account)) ?? 0 }, until);
       },
       withdraw: (raw: SourceRef) => {
         const found = check(raw);
@@ -263,17 +318,38 @@ export class SourceValues {
     });
   }
 
+  private setTimer(fn: () => void, ms: number): unknown {
+    if (this.deps.timers) return this.deps.timers.set(fn, ms);
+    const timer = setTimeout(fn, ms);
+    timer.unref?.();
+    return timer;
+  }
+
+  private clearTimer(handle: unknown): void {
+    if (handle === undefined) return;
+    if (this.deps.timers) this.deps.timers.clear(handle);
+    else clearTimeout(handle as ReturnType<typeof setTimeout>);
+  }
+
+  /**
+   * `entry`'s expiry (`until`, absolute) watched: when its timer fires and it is still `key`'s value, the clock is read
+   * again, and it is dropped only once `until` has passed; else watched again for what is left (a timer waits at most
+   * about 24.8 days: a value published for longer stays in use until its own expiry).
+   */
+  private watchExpiry(key: string, entry: Staged, until: number): void {
+    entry.timer = this.setTimer(() => {
+      if (this.staged.get(key) !== entry || this.stopped) return;
+      if (until > this.now()) { this.watchExpiry(key, entry, until); return; }
+      this.drop(key, (at, label) => `secret ${at}: its value from ${label} expired: requests that carry it are answered without it until a new one comes`);
+    }, timerMs(until - this.now()));
+  }
+
   /** `staged` as ref `key`'s value now, until `until` if given; its file written at once where the rules in force name it. */
   private stage(key: string, staged: Staged, until?: number): void {
     const before = this.staged.get(key);
-    if (before?.timer) clearTimeout(before.timer);
-    const entry: Staged = { ...staged };
-    if (until !== undefined) {
-      entry.timer = setTimeout(() => {
-        if (this.staged.get(key) === entry) this.drop(key, (at, label) => `secret ${at}: its value from ${label} expired: requests that carry it are answered without it until a new one comes`);
-      }, timerMs(until - this.now()));
-      entry.timer.unref?.();
-    }
+    this.clearTimer(before?.timer);
+    const entry: Staged = { ...staged, ...(until === undefined ? {} : { until }) };
+    if (until !== undefined) this.watchExpiry(key, entry, until);
     this.staged.set(key, entry);
     this.settle(key, false);
     this.write(key);
@@ -282,7 +358,7 @@ export class SourceValues {
   /** Ref `key`'s value gone: its file deleted at once, said (`words`) when it had one. */
   private drop(key: string, words?: (at: string, label: string) => string): void {
     const staged = this.staged.get(key);
-    if (staged?.timer) clearTimeout(staged.timer);
+    this.clearTimer(staged?.timer);
     this.staged.delete(key);
     this.write(key);
     if (staged && words) { try { this.deps.log.warn(words(staged.at, staged.label)); } catch { /* never the withdrawal's failure */ } }
@@ -293,15 +369,60 @@ export class SourceValues {
     for (const entry of this.live.values()) if (entry.key === key) this.follow(entry);
   }
 
-  /** One file as what is staged for its secret now (never the marker): written, or deleted. */
+  /**
+   * One file as what is staged for its secret now (never the marker): written, or deleted. What is staged and what is on
+   * disk are apart: a write (or deletion) that fails is tried again on its own, with doubling waits, as what is staged for
+   * the file's live entry then; said (`warnings`) until it succeeds; let go once the file is no longer live.
+   */
   private follow(entry: Resolved): void {
-    const value = entry.key !== undefined && entry.plugin !== undefined && !this.withdrawn.has(entry.plugin) ? this.staged.get(entry.key)?.value : undefined;
+    const staged = entry.key !== undefined && entry.plugin !== undefined && !this.withdrawn.has(entry.plugin) ? this.current(entry) : undefined;
+    const value = staged?.value;
+    const until = staged?.until;
     try {
       if (value === undefined) removeSecret(this.deps.directory, entry.file);
       else writeSecrets(this.deps.directory, { [entry.file]: value });
+      // What reached disk, and until when: the gateway reads the file only while it is the staged value or a value of
+      // its own that has not expired (`outlook`).
+      if (value === undefined) this.onDisk.delete(entry.file);
+      else this.onDisk.set(entry.file, { value, ...(until === undefined ? {} : { until }), ...(staged?.binding === undefined ? {} : { binding: staged.binding }), epoch: staged!.epoch });
+      this.written(entry.file);
     } catch {
-      this.once(`secret ${entry.at}: the gateway's copy of its value could not be ${value === undefined ? "removed" : "written"}`);
+      const line = `secret ${entry.at}: the gateway's copy of its value could not be ${value === undefined ? "removed" : "written"}: tried again until it can`;
+      this.writeProblems.set(entry.file, line);
+      this.once(line);
+      this.retryWrite(entry.file);
     }
+  }
+
+  /** By gateway file, the value its last successful write put there, when that value runs out, and its binding and epoch. */
+  private readonly onDisk = new Map<string, { value: string; until?: number; binding?: string; epoch: number }>();
+  /** By gateway file, its write tried again later (a timer while one waits), and how many times so far. */
+  private readonly writeRetries = new Map<string, { handle?: unknown; attempt: number }>();
+  /** By gateway file, what is wrong with it on disk now (`warnings`). */
+  private readonly writeProblems = new Map<string, string>();
+
+  /** `file` is as it should be on disk: no retry of it waits, nothing is said of it. */
+  private written(file: string): void {
+    const retry = this.writeRetries.get(file);
+    if (retry) this.clearTimer(retry.handle);
+    this.writeRetries.delete(file);
+    this.writeProblems.delete(file);
+  }
+
+  private retryWrite(file: string): void {
+    if (this.stopped) return;
+    const retry = this.writeRetries.get(file) ?? { attempt: 0 };
+    if (retry.handle !== undefined) return;
+    const { base, max } = this.deps.writeRetryMs ?? { base: 1000, max: 60_000 };
+    retry.handle = this.setTimer(() => {
+      retry.handle = undefined;
+      const entry = this.live.get(file);
+      // No longer live (its secret gone, its rule replaced): nothing of it to write.
+      if (!entry || this.stopped) { this.written(file); return; }
+      this.follow(entry);
+    }, Math.min(max, base * 2 ** retry.attempt));
+    retry.attempt += 1;
+    this.writeRetries.set(file, retry);
   }
 
   /** Whoever waits on ref `key`'s renewal hears it is over; `forget`: none is under way any more. */
@@ -318,6 +439,10 @@ export class SourceValues {
     this.committed = generation;
     const named = new Set(published.pets.flatMap((pet) => pet.credentials.filter((rule) => rule.managed && rule.match !== undefined).map((rule) => rule.secret)));
     this.live = new Map([...resolved.values()].filter((entry) => named.has(entry.file)).map((entry) => [entry.file, entry]));
+    // A file no longer live: no record of what it held (m5: no copy of a token kept for a file that is gone), and no retry
+    // of its write waits (the apply's prune has it).
+    for (const file of [...this.onDisk.keys()]) if (!this.live.has(file)) this.onDisk.delete(file);
+    for (const file of [...this.writeRetries.keys(), ...this.writeProblems.keys()]) if (!this.live.has(file)) this.written(file);
     // A ref no secret names now (gone, its account changed) keeps no value.
     const kept = new Set([...resolved.values()].flatMap((entry) => (entry.key === undefined ? [] : [entry.key])));
     for (const key of [...this.staged.keys()]) if (!kept.has(key)) this.drop(key);
@@ -326,6 +451,22 @@ export class SourceValues {
     for (const entry of this.live.values()) this.follow(entry);
     this.problems = [...problems];
     for (const line of problems) this.once(line);
+  }
+
+  /** What is staged for `entry` now, when it is of `entry`'s binding (none: nothing for it yet). */
+  private current(entry: Resolved): Staged | undefined {
+    const staged = entry.key === undefined ? undefined : this.staged.get(entry.key);
+    return staged && staged.binding === entry.binding ? staged : undefined;
+  }
+
+  /**
+   * A change of account `account` of plugin `plugin`'s source `source` in `house` settled (its narrowing, its removal): a
+   * new epoch for it alone, so a file of an earlier value is never served in place of a newer one whose write failed; a
+   * sibling's change never touches it.
+   */
+  changing(plugin: string, source: string, house: string, account: string): void {
+    const scope = scopeOf({ plugin, id: source }, house, account);
+    this.epochs.set(scope, (this.epochs.get(scope) ?? 0) + 1);
   }
 
   /** Plugin `plugin`'s sources are on (registered): what they publish from now on counts again. */
@@ -364,14 +505,30 @@ export class SourceValues {
    * behind, its deletion failed, is not used), and, while a renewal is under way, what settles once it is over, a value
    * comes, or `signal` aborts.
    */
-  outlook(file: string, signal?: AbortSignal): { ended: true; elsewhere?: true } | { renewal?: Promise<void>; none?: true } {
+  outlook(file: string, signal?: AbortSignal, binding?: string): { ended: true; elsewhere?: true } | { renewal?: Promise<void>; none?: true } {
     // A host of the secret's its source gives no values for: refused there, whatever the source has.
     if (isUnfilledSecret(file)) return { ended: true, elsewhere: true };
     const entry = this.live.get(file);
     // A managed file the rules in force don't name as a source's: nothing staged for it, so no file of it is used.
     if (!entry) return { none: true };
     if (entry.key === undefined || entry.plugin === undefined || this.withdrawn.has(entry.plugin)) return { ended: true };
-    if (this.staged.has(entry.key)) return {};
+    // A rule of another binding than the one in force (the secret moved to another account, the account replaced, the
+    // workspace made again under its name; a request held across that): ended, never served what the file holds now.
+    if (binding !== entry.binding) return { ended: true };
+    // The rule in force bound to the account as it is settled now, asked at this very request (never a binding cached at
+    // the last apply; equal file contents never skip it): an account changing, unsettled, removed and added again, or a
+    // rule committed while it was pending gets nothing until a binding for its settled revision is in force.
+    if (this.deps.binding && entry.account !== undefined && entry.source !== undefined && entry.house !== undefined && entry.secret !== undefined) {
+      let now: string | undefined;
+      try { now = this.deps.binding({ plugin: entry.plugin, id: entry.source }, entry.house, entry.secret, entry.account); } catch { now = undefined; }
+      if (now === undefined || now !== entry.binding) return { none: true };
+    }
+    // A value is staged for this binding: the file is used while it holds that value, or an earlier one of this same
+    // binding and epoch not expired yet (a write of the new one failing meanwhile). An expired file, or one from before
+    // its account was replaced (its key, its narrowing), is never read: as if none, while the write is retried.
+    const staged = this.current(entry);
+    const disk = this.onDisk.get(file);
+    if (staged && disk && (disk.value === staged.value || (disk.binding === staged.binding && disk.epoch === (this.epochs.get(entry.scope ?? "") ?? 0) && (disk.until === undefined || disk.until > this.now())))) return {};
     const renewal = this.renewals.get(entry.key);
     if (!renewal || signal?.aborted) return { none: true };
     return {
@@ -391,12 +548,15 @@ export class SourceValues {
   values(): string[] { return [...this.staged.values()].map((each) => each.value); }
 
   /** What the last reload found wrong with the sources' secrets, one line each, for `house doctor`. */
-  warnings(): string[] { return [...this.problems]; }
+  warnings(): string[] { return [...this.problems, ...this.writeProblems.values()]; }
 
   /** Household stops: no publication counts any more, its timers cleared, whoever waits let go. */
   stop(): void {
     this.stopped = true;
-    for (const staged of this.staged.values()) if (staged.timer) clearTimeout(staged.timer);
+    for (const staged of this.staged.values()) this.clearTimer(staged.timer);
+    for (const retry of this.writeRetries.values()) this.clearTimer(retry.handle);
+    this.writeRetries.clear();
+    this.onDisk.clear();
     for (const key of [...this.renewals.keys()]) this.settle(key, true);
   }
 }

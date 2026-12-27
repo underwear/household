@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { createPublicKey, generateKeyPairSync } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { grantNamesOf, validateManifest } from "../../src/core/plugin-manifest";
@@ -10,7 +10,10 @@ import { archivedPlugins, secretHolders } from "../../src/app/export";
 import { bundledPlugins } from "../../src/app/plugins";
 import manifest from "../../src/plugins/github-app/package.json" with { type: "json" };
 import { JWT_BACKDATE_S, JWT_LIFETIME_S, keyParts, privateKeyProblem } from "../../src/plugins/github-app/jwt.ts";
-import { TABLE } from "../../src/plugins/github-app/store.ts";
+import { migrations as accountMigrations, TABLE } from "../../src/plugins/github-app/store.ts";
+import { githubAppSource } from "../../src/plugins/github-app/source.ts";
+import { HouseholdError } from "../../src/core/errors";
+import type { PluginContext } from "../../src/core/plugin";
 import { tempDir } from "../helpers";
 import { APP_ID, appKey, GitHubFake, githubKit, INSTALLATION, settle, type GitHubKit } from "./github-app-kit";
 
@@ -90,8 +93,8 @@ test("an installation added by its form: a token minted as proof with an RS256 J
   // Kept in its own table; listed with its form's non-secret fields only.
   const db = new Database(kit.database, { readonly: true });
   try { expect(db.query<{ n: number }, []>(`SELECT count(*) AS n FROM ${TABLE} WHERE private_key LIKE '-----BEGIN RSA PRIVATE KEY-----%'`).get()!.n).toBe(1); } finally { db.close(); }
-  const [summary] = kit.accounts.summaries("work", []) as SourceSummary[];
-  expect(summary!.accounts).toEqual([{ id: INSTALLATION, account: `acme (installation ${INSTALLATION})`, fields: { appId: APP_ID, installationId: INSTALLATION, repositories: "web, api", permissions: "contents:write, pull_requests:read" }, secrets: [] }]);
+  const [summary] = kit.accounts.summariesNow("work", []) as SourceSummary[];
+  expect(summary!.accounts).toEqual([{ id: INSTALLATION, account: `acme (installation ${INSTALLATION})`, fields: { appId: APP_ID, installationId: INSTALLATION, repositories: "web, api", permissions: "contents:write, pull_requests:read" }, secrets: [], version: expect.any(String) }]);
   expect(summary!.flows[0]!.fields.find((field) => field.key === "privateKey")).toMatchObject({ type: "string", secret: true, multiline: true });
   for (const part of [pem, ...keyParts(pem)]) expect(JSON.stringify(summary)).not.toContain(part);
   // Redacted wherever Household writes: the key whole, each of its lines, its body on one line, the JWT, the token.
@@ -111,7 +114,7 @@ test("a form GitHub refuses keeps nothing, and says why in GitHub's words withou
   const { pem } = kit.installation();
   kit.github.refuse = { status: 422, message: "The permissions requested are not granted to this installation." };
   await expect(kit.add("work", form(pem))).rejects.toThrow(`GitHub refused a token for installation ${INSTALLATION}: HTTP 422 (The permissions requested are not granted to this installation.)`);
-  expect(kit.accounts.summaries("work", [])[0]!.accounts).toEqual([]);
+  expect(kit.accounts.summariesNow("work", [])[0]!.accounts).toEqual([]);
   kit.github.refuse = undefined;
   // Another App's key: GitHub can't verify the JWT.
   await expect(kit.add("work", form(appKey().pem))).rejects.toThrow(`GitHub refused installation ${INSTALLATION}: HTTP 401 (A JSON web token could not be decoded)`);
@@ -121,7 +124,7 @@ test("a form GitHub refuses keeps nothing, and says why in GitHub's words withou
   expect(kit.github.mints().length).toBe(mintsBefore);
   // The installation's own account, in any case: taken.
   expect((await kit.add("work", form(pem, { repositories: "ACME/web" }))).account).toBe(INSTALLATION);
-  await kit.accounts.remove("github-app", "work", INSTALLATION, []);
+  await kit.remove("work", INSTALLATION);
   const sent = kit.github.received.length;
   for (const [fields, words] of [
     [form(pem, { appId: "12a" }), "the App ID is a number GitHub shows (digits only)"],
@@ -135,7 +138,7 @@ test("a form GitHub refuses keeps nothing, and says why in GitHub's words withou
     for (const part of keyParts(pem)) expect(error.message).not.toContain(part);
   }
   expect(kit.github.received.length).toBe(sent);
-  expect(kit.accounts.summaries("work", [])[0]!.accounts).toEqual([]);
+  expect(kit.accounts.summariesNow("work", [])[0]!.accounts).toEqual([]);
 });
 
 test("tokens for the secrets that name an account: published at once, renewed at 50 minutes, the old one in use while the new one is under way, each new one redacted", async () => {
@@ -156,7 +159,7 @@ test("tokens for the secrets that name an account: published at once, renewed at
   kit.github.gate = new Promise<void>((resolve) => { release = resolve; });
   await kit.clock.advance(1000);
   expect(kit.file("secret.work.gh")).toBe(GitHubFake.token(1));
-  expect(kit.values.outlook("secret.work.gh")).toEqual({});
+  expect(kit.outlook("secret.work.gh")).toEqual({});
   release();
   kit.github.gate = undefined;
   await settle();
@@ -181,7 +184,7 @@ test("renewing: with no token yet (Household started again), a request needing t
   kit.github.gate = new Promise<void>((resolve) => { release = resolve; });
   await kit.apply();
   // The first keep mints, and tells the gateway it is renewing: a request is held for it, not refused.
-  const outlook = kit.values.outlook("secret.work.gh", new AbortController().signal) as { none?: true; renewal?: Promise<void> };
+  const outlook = kit.outlook("secret.work.gh", new AbortController().signal) as { none?: true; renewal?: Promise<void> };
   expect(outlook.none).toBe(true);
   expect(outlook.renewal).toBeInstanceOf(Promise);
   let over = false;
@@ -193,7 +196,7 @@ test("renewing: with no token yet (Household started again), a request needing t
   await settle();
   expect(over).toBe(true);
   expect(kit.file("secret.work.gh")).toBe(GitHubFake.token(2));
-  expect(kit.values.outlook("secret.work.gh")).toEqual({});
+  expect(kit.outlook("secret.work.gh")).toEqual({});
 });
 
 test("a failed renewal: said on the account, tried again every 5 minutes, the token it has kept until it expires; then a new one, the trouble gone", async () => {
@@ -208,7 +211,7 @@ test("a failed renewal: said on the account, tried again every 5 minutes, the to
   expect(kit.github.mints()).toHaveLength(2);
   // Said on the account (the list and the secret's view), the old token still the gateway's.
   const trouble = `GitHub refused a token for installation ${INSTALLATION}: HTTP 500 (Server Error); trying again every 5 minutes, using the token it has until it expires`;
-  expect(kit.accounts.summaries("work", [])[0]!.accounts[0]!.trouble).toBe(trouble);
+  expect(kit.accounts.summariesNow("work", [])[0]!.accounts[0]!.trouble).toBe(trouble);
   expect(kit.accounts.secretSource("work", `household-source:github-app:${INSTALLATION}`)).toMatchObject({ trouble });
   expect(kit.file("secret.work.gh")).toBe(GitHubFake.token(1));
   expect(kit.values.values()).toEqual([GitHubFake.token(1)]);
@@ -224,7 +227,7 @@ test("a failed renewal: said on the account, tried again every 5 minutes, the to
   await kit.clock.advance(RETRY_AFTER_MS);
   expect(kit.github.mints()).toHaveLength(4);
   expect(kit.file("secret.work.gh")).toBe(GitHubFake.token(2));
-  expect(kit.accounts.summaries("work", [])[0]!.accounts[0]!.trouble).toBeUndefined();
+  expect(kit.accounts.summariesNow("work", [])[0]!.accounts[0]!.trouble).toBeUndefined();
 });
 
 test("removing an account deletes its key at once: no row, no key in a backup made after, its token withdrawn from the gateway", async () => {
@@ -234,7 +237,7 @@ test("removing an account deletes its key at once: no row, no key in a backup ma
   await secretFrom(kit, "work", "gh");
   await kit.apply();
   expect(kit.file("secret.work.gh")).toBe(GitHubFake.token(1));
-  await kit.accounts.remove("github-app", "work", INSTALLATION, []);
+  await kit.remove("work", INSTALLATION);
   expect(kit.file("secret.work.gh")).toBeUndefined();
   expect(kit.values.values()).toEqual([]);
   const db = new Database(kit.database, { readonly: true });
@@ -248,15 +251,20 @@ test("removing an account deletes its key at once: no row, no key in a backup ma
   expect(kit.clock.pending()).toEqual([]);
 });
 
-test("its accounts are per workspace: one of another workspace is never minted for, and an account replaced takes its new key and narrowing", async () => {
+test("its accounts are per workspace: one of another workspace is never minted for; an installation the workspace has is never replaced by its form: removed first, then added again", async () => {
   kit = await githubKit();
   const first = kit.installation();
   await kit.add("work", form(first.pem));
-  expect(kit.accounts.summaries("play", [])[0]!.accounts).toEqual([]);
-  // Added again in the same workspace (a new key, other repositories): replaced, one account.
+  expect(kit.accounts.summariesNow("play", [])[0]!.accounts).toEqual([]);
+  // Added again in the same workspace (a new key, other repositories): refused, nothing sent to GitHub, nothing changed.
+  const mints = kit.github.mints().length;
+  await expect(kit.add("work", form(appKey().pem, { repositories: "docs", permissions: "" }))).rejects.toThrow(`installation ${INSTALLATION} is already connected in workspace work: to change it (its key, repositories or permissions), remove the secrets that use it and the installation, then add it again`);
+  expect(kit.github.mints().length).toBe(mints);
+  // Another narrowing, or a new key: removed, then added again.
+  await kit.remove("work", INSTALLATION);
   const second = kit.installation();
   await kit.add("work", form(second.pem, { repositories: "docs", permissions: "" }));
-  expect(kit.accounts.summaries("work", [])[0]!.accounts.map((each) => each.fields)).toEqual([{ appId: APP_ID, installationId: INSTALLATION, repositories: "docs", permissions: "" }]);
+  expect(kit.accounts.summariesNow("work", [])[0]!.accounts.map((each) => each.fields)).toEqual([{ appId: APP_ID, installationId: INSTALLATION, repositories: "docs", permissions: "" }]);
   expect(kit.github.mints().at(-1)!.body).toEqual({ repositories: ["docs"] });
   const db = new Database(kit.database, { readonly: true });
   try { expect(db.query<{ key: string }, []>(`SELECT private_key AS key FROM ${TABLE}`).all().map((row) => row.key)).toEqual([second.pem.trim()]); } finally { db.close(); }
@@ -268,7 +276,7 @@ test("a backup of a Household that used it lists it as holding secrets (its data
   await kit.add("work", form(pem));
   const copy = join(tempDir(), "copy.db");
   snapshotDatabase(kit.database, copy);
-  expect(archivedPlugins(copy, bundledPlugins()).find((plugin) => plugin.id === "github-app")).toEqual({ id: "github-app", version: "1.0.0", source: "bundled", dataVersion: 1 });
+  expect(archivedPlugins(copy, bundledPlugins()).find((plugin) => plugin.id === "github-app")).toEqual({ id: "github-app", version: "1.0.0", source: "bundled", dataVersion: 2 });
   expect(secretHolders(archivedPlugins(copy, bundledPlugins()), bundledPlugins())).toEqual(["github-app"]);
   // Its key travels in the copy, as household.yaml's secrets travel in the archive.
   expect(readFileSync(copy).toString("latin1")).toContain(keyParts(pem)[2]!);
@@ -301,50 +309,344 @@ test("a broken account is not minted for at every reload: only its 5-minute retr
 test("a token close to its end is never handed out: a new one is minted first", async () => {
   kit = await githubKit();
   const { pem } = kit.installation();
-  // GitHub gives tokens that run out within the minute.
-  kit.github.lifetime = 30_000;
   await kit.add("work", form(pem));
+  // No secret names it until 30 seconds before its proof token runs out (no timer runs for it meanwhile).
+  await kit.clock.advance(59.5 * 60_000);
   await secretFrom(kit, "work", "gh");
-  kit.github.lifetime = 60 * 60_000;
   await kit.apply();
   expect(kit.github.mints()).toHaveLength(2);
   expect(kit.file("secret.work.gh")).toBe(GitHubFake.token(2));
   expect(kit.marks.some((each) => each.slot.startsWith("source/") && each.value === GitHubFake.token(1))).toBe(false);
 });
 
-test("an account's key replaced, alone or by two forms at once: what is stored stays redacted, the key it replaced lapses an hour later", async () => {
+test("renewal is due 50 minutes after a token is minted, however late its first secret comes: added at minute 0, named at 15, renewed at 50", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  await kit.add("work", form(pem));
+  await kit.clock.advance(15 * 60_000);
+  await secretFrom(kit, "work", "gh");
+  await kit.apply();
+  expect(kit.file("secret.work.gh")).toBe(GitHubFake.token(1));
+  expect(kit.clock.pending()).toEqual([35 * 60_000]);
+  await kit.clock.advance(35 * 60_000);
+  expect(kit.github.mints()).toHaveLength(2);
+  expect(kit.file("secret.work.gh")).toBe(GitHubFake.token(2));
+});
+
+test("a token GitHub gives too short, or expired already, is a failed mint: refused at the form; at renewal said, retried every 5 minutes (never each second), the good token kept while it lasts", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  // At the form: refused, nothing kept.
+  kit.github.lifetime = 30_000;
+  await expect(kit.add("work", form(pem))).rejects.toThrow(`GitHub gave installation ${INSTALLATION} a token that runs out in 30 s`);
+  kit.github.lifetime = -60_000;
+  await expect(kit.add("work", form(pem))).rejects.toThrow(`GitHub gave installation ${INSTALLATION} a token that had expired already`);
+  expect(kit.accounts.summariesNow("work", [])[0]!.accounts).toEqual([]);
+  // A good one, then short ones at renewal while it is live.
+  kit.github.lifetime = 60 * 60_000;
+  await kit.add("work", form(pem));
+  await secretFrom(kit, "work", "gh");
+  await kit.apply();
+  const good = kit.file("secret.work.gh");
+  kit.github.lifetime = 30_000;
+  const before = kit.github.mints().length;
+  await kit.clock.advance(RENEW_AFTER_MS);
+  expect(kit.github.mints().length).toBe(before + 1);
+  expect(kit.file("secret.work.gh")).toBe(good);
+  expect(kit.accounts.summariesNow("work", [])[0]!.accounts[0]!.trouble).toBe(`GitHub gave installation ${INSTALLATION} a token that runs out in 30 s; trying again every 5 minutes, using the token it has until it expires`);
+  // A minute later: no mint (never one a second); then expired ones, at the 5-minute retry only.
+  await kit.clock.advance(60_000);
+  expect(kit.github.mints().length).toBe(before + 1);
+  kit.github.lifetime = -60_000;
+  await kit.clock.advance(4 * 60_000);
+  expect(kit.github.mints().length).toBe(before + 2);
+  expect(kit.file("secret.work.gh")).toBe(good);
+  expect(kit.accounts.summariesNow("work", [])[0]!.accounts[0]!.trouble).toStartWith(`GitHub gave installation ${INSTALLATION} a token that had expired already`);
+});
+
+test("an account's trouble says the token it has is in use only while it has not run out", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  await kit.add("work", form(pem));
+  await secretFrom(kit, "work", "gh");
+  await kit.apply();
+  kit.github.refuse = { status: 500, message: "Server Error" };
+  // Failing at 50 and 55 minutes; just before the token's end (60 minutes), then just after, with no answer from GitHub between.
+  await kit.clock.advance(RENEW_AFTER_MS + RETRY_AFTER_MS + 4 * 60_000);
+  const trouble = () => kit!.accounts.summariesNow("work", [])[0]!.accounts[0]!.trouble;
+  expect(trouble()).toBe(`GitHub refused a token for installation ${INSTALLATION}: HTTP 500 (Server Error); trying again every 5 minutes, using the token it has until it expires`);
+  kit.github.gate = new Promise<void>(() => {});
+  await kit.clock.advance(60_000 + 1);
+  expect(trouble()).toBe(`GitHub refused a token for installation ${INSTALLATION}: HTTP 500 (Server Error); trying again every 5 minutes`);
+});
+
+test("an account's key replaced (removed, added again with another): what is stored stays redacted, the key it replaced lapses an hour later; two forms for the same installation at once add one", async () => {
   kit = await githubKit({ hostClock: true });
   const first = kit.installation();
   await kit.add("work", form(first.pem));
   const second = kit.installation();
+  await kit.remove("work", INSTALLATION);
   await kit.add("work", form(second.pem));
   await kit.clock.advance(2 * 60 * 60_000);
   const part = (pem: string) => keyParts(pem)[4]!;
   expect(kit.host.redactMarked(part(second.pem))).toBe("[redacted]");
   expect(kit.host.redactMarked(part(first.pem))).toBe(part(first.pem));
-  // Two forms for the same installation at once (the App has both keys), GitHub answering both together: the last one
-  // stored is the one marked; the other lapses.
+  // Two forms for the same new installation at once (the App has both keys): one at a time in the plugin; the first adds
+  // it, the second is refused (already connected), its key never stored and let go.
+  await kit.remove("work", INSTALLATION);
   const a = appKey(), b = appKey();
   kit.github.installations.set(INSTALLATION, { appId: APP_ID, publicKey: createPublicKey(a.pem), login: "acme", alsoKeys: [createPublicKey(b.pem)] });
+  const source = kit.host.credentialSources().find((each) => each.id === "github-app")!;
   let release!: () => void;
   kit.github.gate = new Promise<void>((resolve) => { release = resolve; });
   const dialed = kit.github.dialed;
-  const both = [kit.add("work", form(a.pem)).catch((error: Error) => error), kit.add("work", form(b.pem)).catch((error: Error) => error)];
+  const submit = (pem: string) => source.contribution!.flows.form!.submit!({ house: "work", fields: form(pem), signal: new AbortController().signal }).catch((error: Error) => error);
+  const both = [submit(a.pem), submit(b.pem)];
   await settle();
-  // One at a time: the second form asks GitHub nothing until the first is done.
   expect(kit.github.dialed - dialed).toBe(1);
   release();
   kit.github.gate = undefined;
-  await Promise.all(both);
+  const [made, refused] = await Promise.all(both);
+  expect(made).not.toBeInstanceOf(Error);
+  expect((refused as Error).message).toContain("is already connected");
   const db = new Database(kit.database, { readonly: true });
   let stored: string;
   try { stored = db.query<{ key: string }, []>(`SELECT private_key AS key FROM ${TABLE}`).get()!.key; } finally { db.close(); }
-  const other = stored === a.pem.trim() ? b.pem : a.pem;
+  expect(stored).toBe(a.pem.trim());
   await kit.clock.advance(2 * 60 * 60_000);
-  expect(kit.host.redactMarked(part(stored))).toBe("[redacted]");
-  expect(kit.host.redactMarked(part(other))).toBe(part(other));
+  expect(kit.host.redactMarked(part(a.pem))).toBe("[redacted]");
   // A form GitHub refuses while another's key is stored: the stored one stays marked.
-  await expect(kit.add("work", form(appKey().pem))).rejects.toThrow("HTTP 401");
+  await kit.remove("work", INSTALLATION);
+  await kit.add("work", form(a.pem));
+  await expect(kit.add("work", form(appKey().pem))).rejects.toThrow("is already connected");
   await kit.clock.advance(2 * 60 * 60_000);
-  expect(kit.host.redactMarked(part(stored))).toBe("[redacted]");
+  expect(kit.host.redactMarked(part(a.pem))).toBe("[redacted]");
+});
+
+test("v4.1 (3): its data's step 2 deletes the rows of the unreleased builds before Household kept its records: none is ever kept that Household doesn't know of", async () => {
+  kit = await githubKit({ enabled: false });
+  // As such a build left it: its table at step 1, an installation and its key in it.
+  const raw = new Database(kit.database);
+  raw.run("INSERT INTO owner_versions (owner, version) VALUES ('github-app', 1) ON CONFLICT (owner) DO UPDATE SET version = 1");
+  raw.run(`CREATE TABLE ${TABLE} (workspace TEXT NOT NULL, id TEXT NOT NULL, app_id TEXT NOT NULL, installation_id TEXT NOT NULL, private_key TEXT NOT NULL, repositories TEXT NOT NULL, permissions TEXT NOT NULL, label TEXT NOT NULL, added TEXT NOT NULL, PRIMARY KEY (workspace, id))`);
+  raw.run(`INSERT INTO ${TABLE} VALUES ('lab', '7', '1', '7', '-----BEGIN RSA PRIVATE KEY-----QA-ERA', '[]', '{}', 'qa', 'then')`);
+  raw.close();
+  await kit.host.reconcile({ "github-app": { enabled: true } });
+  const db = new Database(kit.database, { readonly: true });
+  try {
+    expect(db.query<{ n: number }, []>(`SELECT count(*) AS n FROM ${TABLE}`).get()!.n).toBe(0);
+    expect(db.query<{ version: number }, []>("SELECT version FROM owner_versions WHERE owner = 'github-app'").get()!.version).toBe(2);
+  } finally { db.close(); }
+  expect(kit.accounts.summariesNow("lab", [])[0]!.accounts).toEqual([]);
+});
+
+test("v4 (5): a form past Household's deadline keeps nothing: its signal is checked right before the installation is kept, so a late one never replaces an installation in use", async () => {
+  // The plugin's own code over a stub `ctx`: its storage an in-memory table, GitHub a fetch that ignores the signal and
+  // answers the mint only once Household's deadline has passed (the signal fired).
+  const db = new Database(":memory:");
+  for (const step of accountMigrations) db.run(step as string);
+  const storage = {
+    run: (sql: string, params: unknown[] = []) => ({ changes: db.run(sql, params as never[]).changes }),
+    query: (sql: string) => { const statement = db.query(sql); return { get: (...params: unknown[]) => statement.get(...(params as never[])) as never, all: (...params: unknown[]) => statement.all(...(params as never[])) as never, run: (...params: unknown[]) => ({ changes: statement.run(...(params as never[])).changes }) }; },
+    transaction: <T>(fn: () => T) => db.transaction(fn)(),
+  };
+  const controller = new AbortController();
+  const ctx = {
+    storage, signal: new AbortController().signal,
+    lib: { userError: (message: string) => new HouseholdError(message) },
+    log: { info: () => {}, warn: () => {}, error: () => {} },
+    secrets: { mark: () => {}, release: () => {} },
+    timers: { timeout: () => () => {} },
+    net: { fetch: async (url: string, init: { method: string }) => {
+      if (init.method === "GET") return new Response(JSON.stringify({ account: { login: "acme" } }), { status: 200 });
+      controller.abort();
+      return new Response(JSON.stringify({ token: "ghs_late-token-0123456789", expires_at: new Date(Date.now() + 3_600_000).toISOString() }), { status: 201 });
+    } },
+  } as unknown as PluginContext;
+  const source = githubAppSource(ctx, { now: () => Date.now(), timeout: () => () => {} });
+  const { pem } = appKey();
+  await expect(source.flows.form!.submit!({ house: "work", fields: form(pem), signal: controller.signal })).rejects.toThrow(`installation ${INSTALLATION} was not added: Household stopped waiting for it`);
+  expect(source.accounts("work")).toEqual([]);
+  // Without the deadline passed: kept.
+  const fresh = new AbortController();
+  const ok = githubAppSource({ ...ctx, net: { fetch: async (url: string, init: { method: string }) => (init.method === "GET" ? new Response(JSON.stringify({ account: { login: "acme" } }), { status: 200 }) : new Response(JSON.stringify({ token: "ghs_token-0123456789", expires_at: new Date(Date.now() + 3_600_000).toISOString() }), { status: 201 })) } } as unknown as PluginContext, { now: () => Date.now(), timeout: () => () => {} });
+  expect((await ok.flows.form!.submit!({ house: "work", fields: form(pem), signal: fresh.signal })).connection).toBe(INSTALLATION);
+  db.close();
+});
+
+test("v4.1 (4), m7: every write of its accounts is made within Household's call, before it resolves: each one recorded as SQLite makes it, none after a call (renewals, reloads, timers), an add and a removal each within its call", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  // Every change of its table, as SQLite makes it: the test's own triggers, into a table named as the plugin's (so its guard lets them run), in order.
+  const raw = new Database(kit.database);
+  raw.run("CREATE TABLE p_github_app__test_mutations (seq INTEGER PRIMARY KEY, what TEXT NOT NULL)");
+  for (const [event, row] of [["INSERT", "NEW"], ["UPDATE", "NEW"], ["DELETE", "OLD"]] as const) raw.run(`CREATE TRIGGER test_${event.toLowerCase()} AFTER ${event} ON ${TABLE} BEGIN INSERT INTO p_github_app__test_mutations (what) VALUES ('${event.toLowerCase()} ' || ${row}.workspace || '/' || ${row}.id); END`);
+  const log = () => raw.query<{ what: string }, []>("SELECT what FROM p_github_app__test_mutations ORDER BY seq").all().map((row) => row.what);
+  /** What `step` wrote, and nothing after it resolved while the clock and the frame went on (a renewal, a reload, timers). */
+  const during = async (step: () => Promise<unknown>) => {
+    const before = log().length;
+    await step();
+    const made = log().slice(before);
+    await kit!.apply();
+    await kit!.clock.advance(RENEW_AFTER_MS + 1000);
+    await settle();
+    await kit!.clock.advance(RETRY_AFTER_MS * 2);
+    await settle();
+    expect(log().slice(before)).toEqual(made);
+    return made;
+  };
+  try {
+    expect(await during(() => kit!.add("work", form(pem)))).toEqual([`insert work/${INSTALLATION}`]);
+    await secretFrom(kit, "work", "gh");
+    // Renewals of its token, its secret applied: no write.
+    expect(await during(async () => undefined)).toEqual([]);
+    await kit.config.removeSecret("work", "gh");
+    expect(await during(() => kit!.remove("work", INSTALLATION, []))).toEqual([`delete work/${INSTALLATION}`]);
+  } finally { raw.close(); }
+});
+
+test("H17: a reload held between prepare and commit around an add, and around a removal and an add again with another narrowing: the earlier token, its file still there, is never served", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  await secretFrom(kit, "work", "gh");
+  // Prepared before the account exists (the secret names none yet), committed after it was added: nothing served from
+  // that rule until a binding for the settled account is in force.
+  const before = await kit.prepare();
+  await kit.add("work", form(pem));
+  await before.commit();
+  expect(kit.outlook("secret.work.gh")).not.toEqual({});
+  await kit.apply();
+  const broad = kit.file("secret.work.gh")!;
+  expect(kit.outlook("secret.work.gh")).toEqual({});
+  // Prepared with the broader account, which is then removed and added again narrower, committed after: its file still
+  // the broader token, never served (the rule's binding is the earlier incarnation's).
+  const held = await kit.prepare();
+  await kit.config.removeSecret("work", "gh");
+  await kit.remove("work", INSTALLATION);
+  await kit.add("work", form(pem, { repositories: "web" }));
+  await secretFrom(kit, "work", "gh");
+  writeFileSync(join(kit.directory, "secret.work.gh"), broad);
+  await held.commit();
+  expect(kit.outlook("secret.work.gh")).not.toEqual({});
+  // Applied again: the narrower token, served.
+  await kit.apply();
+  expect(kit.file("secret.work.gh")).not.toBe(broad);
+  expect(kit.outlook("secret.work.gh")).toEqual({});
+});
+
+test("M18: an account's gateway binding is its own: a sibling added, changed or removed never cuts its secret off, though no new token comes meanwhile", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  await kit.add("work", form(pem));
+  // A second installation of the same App (its key the same).
+  kit.github.installations.set("2000003", { ...kit.github.installations.get(INSTALLATION)! });
+  await kit.add("work", form(pem, { installationId: "2000003" }));
+  await secretFrom(kit, "work", "gh");
+  await kit.apply();
+  const token = kit.file("secret.work.gh")!;
+  // GitHub answers nothing from now on: no token is minted again for the secret.
+  kit.github.gate = new Promise<void>(() => {});
+  await kit.remove("work", "2000003");
+  await kit.apply();
+  expect(kit.file("secret.work.gh")).toBe(token);
+  expect(kit.outlook("secret.work.gh")).toEqual({});
+  kit.github.gate = undefined;
+});
+
+test("H16: an installation's repositories at the form's limit are shown back whole, within it (never dropped from its view)", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  const names = Array.from({ length: 420 }, (_, n) => `repo${String(n).padStart(4, "0")}`);
+  const typed = names.join(",");
+  expect(typed.length).toBeLessThanOrEqual(4000);
+  await kit.add("work", form(pem, { repositories: typed, permissions: "contents:write" }));
+  const [shown] = kit.accounts.summariesNow("work", [])[0]!.accounts;
+  expect((shown!.fields!.repositories as string).split(/[ ,]+/)).toEqual(names);
+  expect((shown!.fields!.repositories as string).length).toBeLessThanOrEqual(4000);
+});
+
+test("M21: an installation added, or added again, whose settlement can't be written: its secret's live rule refuses at once, and stays cut until it is settled", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  const store = kit.store.sourceHouses;
+  const bump = store.bumpAccount.bind(store);
+  let failing: "all" | "settled" | undefined = "all";
+  store.bumpAccount = (owner, source, house, account, pending) => { if (failing === "all" || (failing === "settled" && !pending)) throw new Error("disk full"); return bump(owner, source, house, account, pending); };
+  // A failed first add (no record of it written at all: never the store's first revision taken as settled): the account
+  // kept, the owner told, nothing served.
+  expect((await kit.add("work", form(pem))).warning).toBe(`Household holds no record of account ${INSTALLATION} (how its add ended was never recorded): its secrets get nothing; remove the account (and the secrets that use it) and add it again`);
+  await secretFrom(kit, "work", "gh");
+  await kit.apply();
+  expect(kit.outlook("secret.work.gh")).not.toEqual({});
+  // Settled (removed and added again): served.
+  failing = undefined;
+  await kit.config.removeSecret("work", "gh");
+  await kit.remove("work", INSTALLATION);
+  await kit.add("work", form(pem));
+  await secretFrom(kit, "work", "gh");
+  await kit.apply();
+  expect(kit.outlook("secret.work.gh")).toEqual({});
+  // A failed re-add: never the first incarnation's settled revision; the live rule refuses at once (no reload).
+  failing = "settled";
+  await kit.config.removeSecret("work", "gh");
+  await kit.remove("work", INSTALLATION);
+  await kit.add("work", form(pem));
+  await secretFrom(kit, "work", "gh");
+  await kit.apply();
+  expect(kit.outlook("secret.work.gh")).not.toEqual({});
+  store.bumpAccount = bump;
+});
+
+test("M18: a sibling removed while an account's renewal can't be written: its earlier token, still valid, stays in use (the epoch is the account's own)", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  await kit.add("work", form(pem));
+  kit.github.installations.set("2000003", { ...kit.github.installations.get(INSTALLATION)! });
+  await kit.add("work", form(pem, { installationId: "2000003" }));
+  await secretFrom(kit, "work", "gh");
+  await kit.apply();
+  const first = kit.file("secret.work.gh")!;
+  const blocker = join(kit.directory, ".secret.work.gh.tmp");
+  mkdirSync(blocker, { recursive: true });
+  try {
+    // Its renewal at 50 minutes: minted, but its file can't be written; the earlier one, still valid, is used.
+    await kit.clock.advance(RENEW_AFTER_MS + 1000);
+    await settle();
+    expect(kit.file("secret.work.gh")).toBe(first);
+    expect(kit.outlook("secret.work.gh")).toEqual({});
+    // The sibling removed: still so.
+    await kit.remove("work", "2000003");
+    expect(kit.outlook("secret.work.gh")).toEqual({});
+  } finally { rmSync(blocker, { recursive: true, force: true }); }
+});
+
+test("Mc/M26: marks an ended activation or a crash left are settled as the plugin's whole list says when it comes on again (turned off and on, and after a restart): one installed served again, one gone cleared", async () => {
+  kit = await githubKit();
+  const { pem } = kit.installation();
+  await kit.add("work", form(pem));
+  const provider = { plugin: "github-app", id: "github-app" };
+  const marks = (k: GitHubKit) => {
+    k.store.sourceHouses.bumpAccount("github-app", "github-app", "work", INSTALLATION, true);
+    k.store.sourceHouses.bumpAccount("github-app", "github-app", "work", "2000009", true);
+    expect(k.store.sourceHouses.pendingAccounts()).toHaveLength(2);
+    expect(() => k.accounts.binding(provider, "work", "gh", INSTALLATION)).toThrow();
+  };
+  const settledNow = (k: GitHubKit) => {
+    expect(k.store.sourceHouses.pendingAccounts()).toEqual([]);
+    expect(k.accounts.binding(provider, "work", "gh", INSTALLATION)).toEqual(expect.any(String));
+    expect(k.store.sourceHouses.accountRevision("github-app", "github-app", "work", "2000009")).toBe("0");
+    expect(k.accounts.unsettledLines()).toEqual([]);
+  };
+  // Turned off and on.
+  marks(kit);
+  await kit.host.reconcile({ "github-app": { enabled: false } });
+  expect(kit.store.sourceHouses.pendingAccounts()).toHaveLength(2);
+  await kit.host.reconcile({ "github-app": { enabled: true } });
+  settledNow(kit);
+  // Household stopped with them left, then started again.
+  marks(kit);
+  const database = kit.database;
+  await kit.stop();
+  kit = await githubKit({ database });
+  settledNow(kit);
 });

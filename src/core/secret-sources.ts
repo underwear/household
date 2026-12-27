@@ -124,6 +124,11 @@ export interface SourceAccountView {
   fields?: Record<string, unknown>;
   /** The workspace's secrets whose value comes from it. */
   secrets: string[];
+  /**
+   * It as it is now, opaque: what its removal carries back (with the workspace's revision), refused once it was added
+   * again, replaced or the workspace remade since, or Household restarted.
+   */
+  version: string;
 }
 
 /** A credential source as the admin and the CLI see it in one workspace (`GET /api/houses/<workspace>/sources`). */
@@ -140,6 +145,72 @@ export interface SourceSummary {
   flows: { kind: "form"; label: string; fields: FormField[] }[];
   /** Its accounts in this workspace (none while its plugin is off: they are kept, unread). */
   accounts: SourceAccountView[];
+  /**
+   * The workspace's revision as this list was read (G2 v4.1): a request made from it (an account added, a secret from
+   * one) carries it back, and is refused once the workspace was deleted or made again under its name since.
+   */
+  revision: string;
+}
+
+/** One source's accounts in a workspace as one whole, valid list from its plugin: an empty one is a record still to clear. */
+export interface SourceAccountsListed { source: string; label: string; plugin: string; accounts: { id: string; account: string }[] }
+/** A source whose accounts in a workspace can't be listed now (its plugin off, failed, removed, or another's), and why. */
+export interface SourceAccountsUnknown { source: string; label: string; plugin: string; why: string }
+
+/**
+ * A workspace's accounts across every credential source, as Household read them at once (`GET /api/houses/<workspace>
+ * /source-accounts`, and each orphaned name of `GET /api/sources/orphans`): what deleting it, or pruning them, concerns.
+ */
+export interface WorkspaceAccountsView {
+  house: string;
+  /** The workspace's revision now: a deletion made from this view carries it. */
+  revision: string;
+  /**
+   * These exact accounts, as they are now (each one's own revision, this run of Household): what "remove these accounts"
+   * and prune carry back, refused once any of them was added, replaced or removed since, or Household restarted.
+   */
+  consent: string;
+  /** The sources with accounts there, or a record of having had some (an empty list: cleared by a prune or a deletion). */
+  sources: SourceAccountsListed[];
+  /** The sources Household has a record of there whose accounts can't be listed now. */
+  unknown: SourceAccountsUnknown[];
+}
+
+/** The accounts of a view as one line ("GitHub App: accounts 7, 8; Vault: can't be listed (…)"). */
+export const accountsLine = (view: Pick<WorkspaceAccountsView, "sources" | "unknown">): string => [
+  ...view.sources.map((each) => `${each.label}: ${each.accounts.length ? `account${each.accounts.length === 1 ? "" : "s"} ${each.accounts.map((one) => one.id).join(", ")}` : "a record, no accounts"}`),
+  ...view.unknown.map((each) => `${each.label}: can't be listed (${each.why})`),
+].join("; ");
+
+/** What removing a workspace's accounts did, exactly: each one removed, and where it stopped (what failed, what is left). */
+export interface AccountsOutcome {
+  removed: { source: string; account: string }[];
+  /** The account whose removal failed, and why (in the owner's words): nothing after it was tried. */
+  failed?: { source: string; account: string; why: string };
+  /** The accounts whose removal can't be told (outlived its deadline, or the list can't be read): nothing after was tried. */
+  uncertain?: { source: string; account: string; why: string }[];
+  /** What is still there: listed accounts, and sources that can't be listed. */
+  left?: { sources: SourceAccountsListed[]; unknown: SourceAccountsUnknown[] };
+  /** The workspace's secrets that name an account removed: broken while the workspace stays (its deletion failed). */
+  broken?: string[];
+  /** Which secrets broke can't be told: household.yaml could not be read. */
+  configUnreadable?: true;
+}
+
+/**
+ * What a removal of accounts did, line by line, exactly (both clients say it): what was removed, what failed, what is
+ * left (a record with no accounts too: it still keeps the name from being created), the secrets that broke.
+ */
+export function outcomeLines(outcome: AccountsOutcome): string[] {
+  return [
+    // None confirmed, while one may have been: never said as "none removed".
+    outcome.removed.length ? `removed ${outcome.removed.map((one) => `${one.source} ${one.account}`).join(", ")}` : outcome.uncertain?.length ? "no removal was confirmed" : "no account was removed",
+    ...(outcome.failed ? [`${outcome.failed.source} ${outcome.failed.account} could not be removed: ${outcome.failed.why}`] : []),
+    ...(outcome.uncertain ?? []).map((one) => `${one.source} ${one.account} may or may not have been removed: ${one.why}`),
+    ...(outcome.left && (outcome.left.sources.length || outcome.left.unknown.length) ? [`left: ${accountsLine(outcome.left)}`] : []),
+    ...(outcome.broken?.length ? [`secret${outcome.broken.length === 1 ? "" : "s"} ${outcome.broken.join(", ")} now name${outcome.broken.length === 1 ? "s" : ""} an account that is gone`] : []),
+    ...(outcome.configUnreadable ? ["which secrets name a removed account can't be told now: household.yaml could not be read"] : []),
+  ];
 }
 
 /** Where a secret whose value comes from a credential source gets it, as the Secrets list shows it ("from GitHub App"). */

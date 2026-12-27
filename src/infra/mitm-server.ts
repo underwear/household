@@ -51,6 +51,11 @@ export interface InterceptorOptions {
   /** Extra CA to trust upstream; only tests need it. */
   upstreamCa?: string;
   /**
+   * Tests only, beside `upstreamCa`: where a target's requests go instead (a local upstream standing in for a public
+   * host, still named by the target for TLS and `host`). The host never sets it.
+   */
+  upstreamAt?: (target: Endpoint) => { address: string; port: number } | undefined;
+  /**
    * Asked right before a request with the pet's key goes out: why it must not (the key's allowance is used up, say),
    * or undefined. A refusal answers 429 with when to try again, never reaches the host.
    */
@@ -62,7 +67,7 @@ export interface InterceptorOptions {
    * coming; an owner's secret a credential source keeps, before its file is read at all, whether its keeper has a value
    * for it now (what it holds in memory wins over a file left behind). None given: one may be (503).
    */
-  tokenComing?: (secret: string, signal: AbortSignal) => TokenOutlook;
+  tokenComing?: (secret: string, signal: AbortSignal, binding?: string) => TokenOutlook;
   /** The longest a request is held for a renewal under way (default 5 s). */
   holdMs?: number;
 }
@@ -209,13 +214,13 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
             // one is under way (bounded), then asked and read once more; still none, 503 with when to try again. Never
             // sent with the placeholder, never with anything else in its place.
             const hold = new AbortController();
-            const outlook = options.tokenComing?.(credential.secret, hold.signal) ?? {};
+            const outlook = options.tokenComing?.(credential.secret, hold.signal, credential.binding) ?? {};
             const ended = (said: TokenOutlook) => refuse("elsewhere" in said && said.elsewhere ? SOURCE_NOT_FOR_HOST : SOURCE_UNAVAILABLE);
             if ("ended" in outlook) { hold.abort(); return ended(outlook); }
             value = outlook.none ? undefined : options.readSecret(credential.secret);
             if (value === undefined && outlook.renewal) {
               await held([outlook.renewal], hold);
-              const after = options.tokenComing?.(credential.secret, hold.signal) ?? {};
+              const after = options.tokenComing?.(credential.secret, hold.signal, credential.binding) ?? {};
               if ("ended" in after) return ended(after);
               value = after.none ? undefined : options.readSecret(credential.secret);
             }
@@ -231,15 +236,17 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
           const held = options.guard?.(session.pet, session.target);
           if (held) return refuse(held.reason, 429, { "retry-after": String(Math.max(1, Math.ceil((held.retryAfterMs ?? 60_000) / 1000))) });
         }
-        const upstreamHost = session.address?.includes(":") ? `[${session.address}]` : session.address ?? session.target.host;
-        if (session.address) headers.set("host", formatEndpoint(session.target));
-        upstream = await fetch(`https://${upstreamHost}:${session.target.port}${url.pathname}${url.search}`, {
+        const standIn = options.upstreamAt?.(session.target);
+        const address = standIn?.address ?? session.address;
+        const upstreamHost = address?.includes(":") ? `[${address}]` : address ?? session.target.host;
+        if (address) headers.set("host", formatEndpoint(session.target));
+        upstream = await fetch(`https://${upstreamHost}:${standIn?.port ?? session.target.port}${url.pathname}${url.search}`, {
           method: request.method,
           headers,
           body: request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer(),
           redirect: "manual",
           signal: request.signal, // the pet hung up (Esc mid-stream): stop the upstream request too
-          tls: { ...(options.upstreamCa ? { ca: options.upstreamCa } : {}), ...(session.address ? { serverName: session.target.host } : {}) },
+          tls: { ...(options.upstreamCa ? { ca: options.upstreamCa } : {}), ...(address ? { serverName: session.target.host } : {}) },
         });
       } catch (error) {
         // The message may come from header handling; it goes to our log, never to the pet.

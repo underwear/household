@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { describedSourceProblem, isSourceManaged, sourceContributionsProblem, sourceHeaderProblem, sourceMarker, sourceMarkerOf, sourceValueProblem, SOURCE_VALUE_MAX } from "../../src/core/secret-sources";
-import { scoutVmSecret, type Secret } from "../../src/core/secrets";
+import { hostsOutside, scoutVmSecret, type Secret } from "../../src/core/secrets";
 import { configSchemas } from "../../src/infra/config-schema";
 
 /*
@@ -85,3 +85,10 @@ describe("what a source describes and gives", () => {
     expect(sourceContributionsProblem([{ ...given, flows: {} }], [right as never])).toBe("its credential source vault's form flow needs submit()");
   });
 });
+
+test("the hosts a source gives no values for, compared as endpoints: an explicit default port is the same host, another port is not", () => {
+  const declared = ["api.github.com", "github.com"];
+  expect(hostsOutside(["api.github.com:443", "GitHub.com"], declared)).toEqual([]);
+  expect(hostsOutside(["api.github.com:8443", "raw.githubusercontent.com"], declared)).toEqual(["api.github.com:8443", "raw.githubusercontent.com"]);
+});
+

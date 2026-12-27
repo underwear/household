@@ -320,6 +320,11 @@ export interface ChannelView {
 export type FeatureView = RegisteredFeature;
 
 export interface HouseView {
+  /**
+   * Its revision as this view was read (G2 v4.1): its deletion carries it, refused once the workspace was deleted or made
+   * again under its name since. None while Household's records can't be read.
+   */
+  revision?: string;
   resources?: import("../core/resources").WorkspaceBudget;
   /** Its switches: Household's own features, then those of the plugins on (`FeatureRegistry.switches`). */
   features?: FeatureSwitches;
@@ -406,6 +411,8 @@ export interface WriteView {
    * why. Its bots wait until that is fixed.
    */
   paused?: string;
+  /** A workspace deleted after its credential source accounts were removed: exactly which (`AccountsOutcome`). */
+  accounts?: import("../core/secret-sources").AccountsOutcome;
 }
 
 /** A device sign-in started, as the old routes answer it (TODO(v0.24): goes with them): where to go and the code to enter there. */

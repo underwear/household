@@ -140,10 +140,24 @@ test("pet logs print the text as read, byte for byte; house logs -n 0 prints no 
 });
 
 test("workspace commands use the existing API routes", async () => {
-  const { paths, calls, said } = await daemon();
+  const { paths, calls, said } = await daemon({ "GET /api/houses/work/source-accounts": { body: { house: "work", revision: "r 1", consent: "c1", sources: [], unknown: [] } } });
   expect(await runMore(paths, "workspace", ["delete", "work"], { "delete-files": true })).toBe(true);
-  expect(calls).toEqual([{ method: "DELETE", path: "/api/houses/work?files=delete" }]);
+  // Bound to the workspace as its accounts' list read it (its revision).
+  expect(calls).toEqual([{ method: "GET", path: "/api/houses/work/source-accounts" }, { method: "DELETE", path: "/api/houses/work?files=delete&revision=r%201" }]);
   expect(said).toEqual(["workspace 'work' deleted"]);
+});
+
+test("M13/m10: a workspace deletion that removed some of its accounts and then stopped: its words say what was done (once); only what is left is warned beside them", async () => {
+  const outcome = { removed: [{ source: "github-app", account: "7" }], failed: { source: "github-app", account: "8", why: "GitHub could not be reached" }, broken: ["gh"], left: { sources: [{ source: "github-app", label: "GitHub App", plugin: "github-app", accounts: [{ id: "8", account: "b" }] }], unknown: [] } };
+  const { paths } = await daemon({
+    "GET /api/houses/work/source-accounts": { body: { house: "work", revision: "r1", consent: "c1", sources: [{ source: "github-app", label: "GitHub App", plugin: "github-app", accounts: [{ id: "7", account: "a" }, { id: "8", account: "b" }] }], unknown: [] } },
+    "DELETE /api/houses/work?files=keep&revision=r1&accounts=remove&consent=c1": { status: 409, body: { error: "removed github-app 7; …; workspace work was not deleted", outcome } },
+  });
+  const warned: string[] = [];
+  const spy = spyOn(console, "warn").mockImplementation((text: string) => void warned.push(text));
+  stops.push(async () => spy.mockRestore());
+  await expect(runMore(paths, "workspace", ["delete", "work"], { "keep-files": true, "remove-accounts": true })).rejects.toThrow("workspace work was not deleted");
+  expect(warned).toEqual(["left: GitHub App: account 8"]);
 });
 
 test("house bot show: the home by its host size, age and estimated room, never a total; the disks used of their size", () => {

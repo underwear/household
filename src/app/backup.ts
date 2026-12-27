@@ -195,13 +195,14 @@ export function sizeOf(dir: string): number {
 }
 
 /**
- * What export and import say of the plugins whose data in a backup holds secret material (`Manifest.pluginsHoldingSecrets`),
+ * What export and import say of the plugins whose data in a backup may hold secret material (`Manifest.pluginsHoldingSecrets`:
+ * a plugin that has kept data, whether or not any of it is left: the snapshot is not read for it),
  * by `label` (its name for the owner, else its id): one line, or none.
  */
 export function holdsSecretsNote(ids: readonly string[], label: (id: string) => string | undefined = () => undefined): string | undefined {
   const holding = ids.map((id) => { const name = label(id); return name && name !== id ? `${name} (${id})` : id; });
   if (!holding.length) return undefined;
-  return `this backup holds the secrets of plugin${holding.length === 1 ? "" : "s"} ${holding.join(", ")} (a GitHub App's private key, say): keep it as safely as the secrets it already holds`;
+  return `this backup may hold the secrets of plugin${holding.length === 1 ? "" : "s"} ${holding.join(", ")} (a GitHub App's private key, say): keep it as safely as the secrets it already holds`;
 }
 
 /** The household field of bundled plugin `id`'s manifest, as it ships (unchecked: read for what a backup tells). */

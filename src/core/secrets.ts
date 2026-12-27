@@ -1,5 +1,5 @@
 import type { CapabilityKey } from "./scouts";
-import { formatAllowEntry, isIpLiteral, parseEndpoint, type Endpoint } from "./network-policy";
+import { formatAllowEntry, isIpLiteral, parseEndpoint, sameEndpoint, type Endpoint } from "./network-policy";
 
 /**
  * The owner's own secrets (a GitHub token, an npm token, …): unlike the agents' keys, whose hosts and headers
@@ -91,6 +91,15 @@ export function secretHost(text: string): Endpoint | { problem: string } {
   if (!endpoint) return { problem: `${trimmed}: not a host (example.com or example.com:8443)` };
   if (isIpLiteral(endpoint.host)) return { problem: `${trimmed}: name the host, not an IP address` };
   return endpoint;
+}
+
+/**
+ * Which of `hosts` (as typed: `api.github.com:443` is `api.github.com`) are none of `among` (a source's declared hosts):
+ * compared as endpoints, a host that isn't one left out (its own check says what is wrong with it).
+ */
+export function hostsOutside(hosts: readonly string[], among: readonly string[]): string[] {
+  const declared = among.flatMap((text) => { const host = secretHost(text); return "problem" in host ? [] : [host]; });
+  return hosts.filter((text) => { const host = secretHost(text); return !("problem" in host) && !declared.some((each) => sameEndpoint(each, host)); });
 }
 
 /** A starting point for a common secret: its hosts and variable (the header is `authorization` for all of them). */

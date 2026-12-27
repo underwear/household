@@ -625,3 +625,64 @@ test("a source's secret through the gateway: filled on the hosts its source name
     expect(env.log()).not.toContain("far-token");
   } finally { values?.stop(); await env.stop(); }
 });
+
+test("H18: a source's bound secret through the real interceptor: its rule's binding reaches the keeper (initially and after a renewal); a stale binding is refused, never sent on", async () => {
+  // The meter as the daemon wires it: every argument forwarded, each binding it was asked with recorded.
+  let values: SourceValues | undefined;
+  const asked: (string | undefined)[] = [];
+  const env = await setup(undefined, { tokenComing: (secret, signal, binding) => { asked.push(binding); return values!.outlook(secret, signal, binding); } });
+  try {
+    const here = `localhost:${env.target.port}`;
+    const keeps: SourceOut[] = [];
+    const provider: SourceProvider = {
+      plugin: "vault", pluginLabel: "Vault plugin", id: "near", label: "near", hosts: [here], active: true, generation: 1, run: (_what, fn) => fn(),
+      contribution: { id: "near", flows: {}, accounts: () => [{ id: "acct-1", account: "acct-1", accountId: "acct-1", services: [], writable: [] }], keep: (_generation, _refs, out) => { keeps.push(out); } },
+    };
+    // The account's settled revision, moved when it is removed and added again.
+    let revision = 1;
+    values = new SourceValues({
+      directory: env.options.gatewaySecretsDir, sources: () => [provider], log: { info: () => {}, warn: () => {} }, mark: () => {},
+      binding: (source, house, secret, account) => `${house}/${source.plugin}/${account}#${revision}/${secret}`,
+    });
+    const secrets = [{ name: "gh", value: "household-source:near:acct-1", hosts: [env.target], header: "authorization", env: "GH_TOKEN" }];
+    const houses = [{ name: "work", secrets }] as unknown as House[];
+    const placed = [{ house: "work", pet: "sibling", agent: { credentialHeaders: [] }, key: "none", keyUse: { wire: [] }, secrets: secrets.map(({ name, hosts, header, env: variable }) => ({ name, hosts, header, env: variable, placeholder: `household-secret-${name}` })) }] as unknown as PlacedPet[];
+    const apply = async () => {
+      const stage = values!.prepare(houses);
+      const credentials = petKeys(placed, [], new Map(), houses, stage);
+      await env.reconcile([env.spec], credentials);
+      stage.commit(credentials);
+      return credentials;
+    };
+    const credentials = await apply();
+    const bound = credentials.pets[0]!.credentials.find((rule) => rule.match === "household-secret-gh")!.binding!;
+    expect(bound).toBe("work/vault/acct-1#1/gh");
+    const ref: SourceRef = { target: "secret", house: "work", secret: "gh", account: "acct-1" };
+    const call = () => env.call(env.sibling, "/gh", { authorization: "Bearer household-secret-gh" });
+    // A renewal under way, no value yet: held, then filled; the binding asked with both times.
+    let renewed!: () => void;
+    keeps.at(-1)!.renewing(ref, new Promise<void>((resolve) => { renewed = resolve; }));
+    env.seen.length = 0;
+    const pending = call();
+    await waitFor(() => asked.length >= 1, 5000);
+    keeps.at(-1)!.publish(ref, "bound-token-first-0123456789");
+    renewed();
+    expect((await pending).status).toBe(200);
+    expect(asked).toEqual([bound, bound]);
+    // A bound request: filled, sent on to the upstream.
+    expect((await call()).status).toBe(200);
+    expect(env.seen.map(({ path, headers }) => `${path} ${headers.authorization}`)).toEqual(["/gh Bearer bound-token-first-0123456789", "/gh Bearer bound-token-first-0123456789"]);
+    expect(asked.at(-1)).toBe(bound);
+    // The account removed and added again, not applied yet: its rule's binding is stale; refused, its file never sent.
+    revision = 2;
+    const stale = await call();
+    expect(stale.status).toBe(503);
+    // Its rule made again but the gateway still holding the earlier one: that rule's binding is ended (403).
+    const stage = values.prepare(houses);
+    stage.commit(petKeys(placed, [], new Map(), houses, stage));
+    const ended = await call();
+    expect(ended.status).toBe(403);
+    expect(env.seen).toHaveLength(2);
+    expect(env.log()).not.toContain("bound-token");
+  } finally { values?.stop(); await env.stop(); }
+});
