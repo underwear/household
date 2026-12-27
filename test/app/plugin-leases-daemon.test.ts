@@ -173,9 +173,9 @@ test("the rest of the stop after its lease wait is measured, and well within the
 }, 60_000);
 
 /** A second fixture plugin, counting its activations: what a reload after the stop would start again. */
-function watcherBundled(count: { activations: number; deactivations: number }): BundledPlugin {
-  const plugin: HouseholdPlugin = { activate: () => { count.activations++; return undefined; }, deactivate: () => { count.deactivations++; } };
-  return { manifest: { name: "household-plugin-watcher", version: "1.0.0", type: "module", private: true, household: { id: "watcher", label: "Watcher", description: "A fixture.", entry: { daemon: "./daemon.ts" }, defaultEnabled: true, grants: [] } }, load: async () => plugin };
+function watcherBundled(count: { activations: number; deactivations: number }, id = "watcher", deactivate?: () => Promise<void>): BundledPlugin {
+  const plugin: HouseholdPlugin = { activate: () => { count.activations++; return undefined; }, deactivate: async () => { count.deactivations++; await deactivate?.(); } };
+  return { manifest: { name: `household-plugin-${id}`, version: "1.0.0", type: "module", private: true, household: { id, label: id === "watcher" ? "Watcher" : "Slow", description: "A fixture.", entry: { daemon: "./daemon.ts" }, defaultEnabled: true, grants: [] } }, load: async () => plugin };
 }
 
 test("no reload after the stop has begun: a finish's reload waiting for the config lock when SIGTERM comes turns nothing on again once it gets the lock", async () => {
@@ -184,7 +184,11 @@ test("no reload after the stop has begun: a finish's reload waiting for the conf
   f.runtime.output = () => "READY";
   const signer: Signer = { deactivated: 0 };
   const watcher = { activations: 0, deactivations: 0 };
-  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), signerBundled(signer), watcherBundled(watcher)], timeouts: { leaseCap: 60_000 } } });
+  // A plugin whose deactivate is slow: the stop is still turning plugins off when the waiting reload gets the lock.
+  let letSlowGo = () => {};
+  const slowGate = new Promise<void>((resolve) => { letSlowGo = resolve; });
+  const slow = { activations: 0, deactivations: 0 };
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), signerBundled(signer), watcherBundled(watcher), watcherBundled(slow, "slow", () => slowGate)], timeouts: { leaseCap: 60_000, deactivate: 4000 } } });
   let stopped = false;
   let unlock = () => {};
   try {
@@ -201,13 +205,16 @@ test("no reload after the stop has begun: a finish's reload waiting for the conf
     await waitFor(() => f.lines.some((line) => line.includes("plugin Signer is off")), 5000);
     // SIGTERM now: the stop turns the watcher off; then the lock is free and the waiting reload runs.
     const stopping = daemon.stop().then(() => { stopped = true; });
-    await waitFor(() => watcher.deactivations === 1, 10_000);
+    await waitFor(() => watcher.deactivations === 1 && slow.deactivations === 1, 10_000);
     unlock();
+    await Bun.sleep(500);
+    letSlowGo();
     await stopping;
     await Bun.sleep(300);
     expect(watcher.activations).toBe(1);
   } finally {
     unlock();
+    letSlowGo();
     exchange.release();
     if (!stopped) await daemon.stop().catch(() => {});
   }

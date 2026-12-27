@@ -114,7 +114,8 @@ test("H1a: a renewal polling with sleeps when the plugin is turned off: the relo
     const lease = ctx.drain!.lease("renewal of key k")!;
     expect((await vm.exec(["sh", "-c", "renew"], "token", 30_000, lease)).ok).toBe(true);
     // The provider has rotated: read back with sleeps until the store shows the new tokens.
-    for (; polled < 5; polled++) await ctx.timers.sleep(40);
+    // (Longer than the drain's bound, 200 ms here: only the lease wait keeps it alive past that.)
+    for (; polled < 8; polled++) await ctx.timers.sleep(50);
     // A read-back on its VM (no lease given): its lease's, with its signal.
     expect((await vm.exec(["cat", "store"])).ok).toBe(true);
     ctx.kv!.set("p.signer.tokens.k", "rotated");
@@ -130,7 +131,7 @@ test("H1a: a renewal polling with sleeps when the plugin is turned off: the relo
   expect(r.state().reason).toMatch(/^turning off: /);
   await renewal;
   await r.host.finishing("signer");
-  expect(polled).toBe(5);
+  expect(polled).toBe(8);
   expect(r.vms[0]!.execs.map(({ signal }) => signal !== undefined)).toEqual([true, true]);
   expect(r.store.get("p.signer.tokens.k")).toBe("rotated");
   expect(r.seen.order).toEqual(["stored", "deactivate"]);
