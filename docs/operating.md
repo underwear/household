@@ -28,7 +28,7 @@ An older release refuses a config or database a newer one has changed, so restor
 
 A copy holds your config and your database as they were at one moment, and a restore puts back both, checked against what was recorded when the copy was made: never the database of one moment beside the config of another. Restoring rolls back every change to your settings made since the copy, not only the data, and changes that were waiting for your approval in the restored database are cancelled when Household starts: they belong to another run. One edit is beyond what the check can see: a config you change by hand and then change back to the very same text, while Household writes nothing in between, reads as never changed. Before it replaces anything, Household copies what is there now the same way (`pre-restore-<time>` in the list), so a restore can be undone by restoring that copy. The copies Household takes before a plugin upgrades its data hold your config too, with its keys and tokens, readable by you only, like the copies taken before a release migrates.
 
-If a restore stops midway, Household won't start, export, import or migrate until it is finished: `house migrate restore <backup>` again finishes it, and `house migrate restore --abandon` puts back what was there before it. `house status` and `house doctor` say which. Each can be run again if it stops too. Don't change settings with `house` commands meanwhile: finish or abandon the restore first.
+If a restore stops midway, nothing changes until it is finished: Household won't start, export, import or migrate, and `house` commands won't change settings. `house migrate restore <backup>` again finishes it, and `house migrate restore --abandon` puts back what was there before it. `house status` and `house doctor` say which. Each can be run again if it stops too.
 
 Copies made by earlier releases aren't checked as a pair (`house migrate backups` marks them "older"). One that holds only the database (an older release's copy before a plugin upgrade) is restored only with `house migrate restore <backup> --database-only`, which puts back the database and keeps your config as it is now. Do that only if you know what changed since: a workspace or bot you deleted and made again since the copy would see the old one's data, such as its connected accounts and history. The restore says so again when it is done; check your workspaces before you start Household.
 
@@ -43,6 +43,17 @@ What this protects against: an image replaced in the registry after the release,
 `house update` downloads and checks the new release's images before it switches to it, so the restart doesn't wait for a download. The first update into a release that pins its images comes from an older `house`, which doesn't do this yet: that once, the images download when Household starts. Once an image has been downloaded, Household keeps it and starts bots without the network. If a pinned image isn't there yet and can't be downloaded (you're offline, the registry is down), the bots on that harness don't start, and Household's log and `house doctor` say why. Each restart or `house reload` tries the download again. `house images` shows each harness's image and whether it is downloaded and verified, a harness plugin's too whether it is on or off, and `house images pull` downloads them now.
 
 Running Household from a source checkout is different. A checkout of a release tag, with the images' sources unchanged, pulls them by the digests published with that release, as an installed release does (and builds them from the checkout if it can't). Any other checkout builds them itself, and `house doctor` says so.
+
+## Change settings from the command line
+
+The `house` commands that change settings work whether Household runs or not. While it runs, a command goes through it, as the admin does: the same checks, the same change, applied at once. If Household doesn't answer clearly (it stops, or takes longer than a minute), the command says it may or may not be done and is never repeated by itself: look with `house ls` or the admin before you run it again. While Household is stopped, the command changes household.yaml itself, and Household, a restore, an import or another command waits for it; a second `house` command waits a few seconds for the first, then says which one is running.
+
+A few changes have no counterpart in the admin, so they're refused while Household runs, with what to do instead:
+
+- `house secret set --keep-value` with `--host`: sending a secret's saved value to another host. The admin asks for the value again instead; give it with `--value`, or stop Household first.
+- `house onboard` for a workspace or channel you already have: with Household running, onboarding makes a new workspace through Household's own setup. Finish an existing one in the admin (`house dashboard`).
+
+`house onboard` asks everything first and saves at the end, all at once: a choice that changed while you answered (a workspace deleted and made again, a channel's token changed in the admin) stops it, and nothing is written over.
 
 ## Run it in the background
 

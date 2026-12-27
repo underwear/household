@@ -124,7 +124,7 @@ interface Connected { label: string; kind: string; chat: string; bot?: string }
  * (both draw on core/onboarding.ts): a key (a saved one, or a provider and a way to sign in), a workspace and its
  * budget, a channel and who owns it (and its group, found by itself); then the workspace's bot, setup's own. Run
  * again, it shows what there is, offers it at every step and adds only what is chosen anew; nothing is removed.
- * Every step is saved as it ends; the daemon is told once, at the end.
+ * Nothing is saved while it asks: everything is written at the end, in one go (`OnboardDeps.commit`).
  */
 export async function onboard(given: OnboardDeps): Promise<void> {
   const deps = { ...given, terminal: spaced(given.terminal) };
@@ -137,7 +137,7 @@ export async function onboard(given: OnboardDeps): Promise<void> {
     for (const each of await present(deps, before)) t.say(`  ${each}`);
     t.say(dim("This keeps all of it: every step offers what you have, or adds something new next to it."));
   } else {
-    t.say("A model, a workspace and a messenger to talk in; then your bot. Ctrl-C stops at any point; what is done stays.");
+    t.say("A model, a workspace and a messenger to talk in; then your bot. Ctrl-C stops at any point; nothing is saved until the end.");
   }
   for (const problem of await deps.missing()) t.say(yellow(`  ! ${problem}`));
   t.say();

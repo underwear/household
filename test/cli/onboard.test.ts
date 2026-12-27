@@ -5,7 +5,7 @@ import { HouseholdError } from "../../src/core/errors";
 import { knownAgents, setupCatalogOf } from "../../src/app/agents";
 import { configCheck } from "../../src/app/kinds";
 import { withBundledKinds, withBundledPlatforms } from "../plugins/http-channel-kit";
-import { onboard, runnableNow, type OnboardDeps } from "../../src/cli/onboard";
+import { onboard, runnableNow, setupThroughDaemon, type OnboardDeps, type SetupPlan } from "../../src/cli/onboard";
 import type { Terminal } from "../../src/cli/terminal";
 import { houseFeatures } from "../../src/core/house-features";
 import { ConfigStore } from "../../src/infra/config-store";
@@ -483,4 +483,52 @@ test("whoever writes to the bot first and the group's title, under any name: the
   expect(io.said()).toContain("message from Igor\\x1b[8m\\x0aforged\\x1b]52;c;eA==\\x07 (@igor\\x9b2K)");
   expect(io.said()).toContain("group Home\\x0d\\x1b[2A");
   expect(io.asked.join("\n")).toContain("Is Igor\\x1b[8m\\x0aforged\\x1b]52;c;eA==\\x07 you?");
+});
+
+test("the workspace chosen is deleted and made again under its name between the steps: refused as setup writes, nothing written into the new one", async () => {
+  const { run, house, config } = setup();
+  await run(FIRST);
+  let replaced = false;
+  const wrap = (terminal: Terminal): Terminal => ({ ...terminal, secret: async (question) => {
+    // As the new bot's token is asked for: another editor deletes 'home' and makes another of that name.
+    if (!replaced && question.startsWith("Bot token")) {
+      replaced = true;
+      await config.deleteHouse("home");
+      await config.createHouse("home");
+    }
+    return terminal.secret(question);
+  } });
+  await expect(run(["", "", "3", "", OTHER, "", "n"], {}, wrap)).rejects.toThrow("workspace home changed while you were answering: nothing more was written");
+  expect(replaced).toBe(true);
+  expect(await house()).toMatchObject({ channels: [], pets: [] });
+});
+
+test("with Household running, setup's answers go once through its own setup: a new workspace, a typed key and a watched bot (by the wait it keeps); what it can't take (a workspace kept, a bot it was not watching) refused in words", async () => {
+  const sent: { path: string; body: unknown }[] = [];
+  const through = async (plan: SetupPlan) => {
+    const routed = setupThroughDaemon(plan);
+    if (typeof routed === "string") throw new HouseholdError(routed);
+    return routed(async (call) => { sent.push({ path: call.path, body: call.body }); return { house: { pets: [{ name: "assistant" }] } }; });
+  };
+  const { run, config } = setup({
+    async watch(_token, { group, onContact, onGroup, onListen }) {
+      onListen?.("listen-1");
+      onContact({ id: "777", name: "Igor", username: "igor" });
+      if (group) onGroup({ id: GROUP, title: "Home", problems: [] });
+      return "done";
+    },
+  });
+  await run(FIRST, { commit: (plan) => through(plan) });
+  expect(sent).toEqual([{ path: "/api/onboarding/setup", body: {
+    key: { name: "claude", provider: "anthropic", value: "sk-ant-oat01-onboard-test", note: "Claude subscription token" },
+    workspace: { name: "home", cpus: 4, memoryMiB: 8192 },
+    channel: { telegram: { listen: "listen-1", owner: "777", chat: GROUP } },
+  } }]);
+  expect((await config.load()).houses).toEqual([]); // nothing written here
+  // A workspace there is, kept: its setup there makes a new one, so it is refused, said where to go.
+  await config.createHouse("home");
+  await expect(run(["", "2", "sk-ant-oat01-onboard-test", "", "5"], { commit: (plan) => through(plan) })).rejects.toThrow("Household is running: its setup makes a new workspace, and you chose to keep 'home'");
+  // A bot it was not watching for this setup (no wait to take over): refused.
+  const plan: SetupPlan = { provider: "anthropic", key: { name: "claude", kept: false }, house: { name: "lab", kept: false, cpus: 1, memoryMiB: 512 }, channel: { how: "bot", label: "Telegram", kind: "telegram-private", chat: "777", bot: "@house_bot", token: TOKEN, platform: "telegram", owner: "777", group: false } };
+  expect(setupThroughDaemon(plan)).toContain("was not watching @house_bot for this setup");
 });
