@@ -32,7 +32,8 @@ import { scoutRoutes } from "./scout-routes";
 import { agentSubjects } from "./agents";
 import { keptConnectorKinds, legacyConnectorKey } from "../core/connector-lists";
 import { FeatureRegistry } from "../core/house-features";
-import { inboxStillFor } from "../core/house-inboxes";
+import { inboxOfQueued, inboxStillFor, queuedInboxGone } from "../core/house-inboxes";
+import type { Message } from "../core/message";
 import { endedWords } from "./owner-requests";
 import type { FolderIdentities } from "../infra/microsandbox-paths";
 import type { MsbReach } from "../infra/microsandbox-isolation";
@@ -73,7 +74,7 @@ import { CLOCK, type Clock } from "../core/clock";
 import { harnessMayRecover, HarnessWatch, HARNESS_RECOVERIES, HARNESS_WINDOW_MS, type Recovery } from "./harness-watch";
 import { Lifecycles } from "./lifecycle";
 import { HouseholdError } from "../core/errors";
-import { chatSecrets, householdSecrets, redactSecrets, secretMemory } from "../core/redact";
+import { chatSecrets, householdSecrets, redactSecrets, secretMemory, type InboxSecretPaths } from "../core/redact";
 import { chatRoutes } from "./chat-routes";
 import { botErrors, describeError, failureLog } from "./bot-errors";
 import { withheldDetails } from "../infra/failures";
@@ -91,14 +92,17 @@ import { HistoryRunner } from "../infra/history-runner";
 import type { HistorySearch } from "../infra/history-store";
 import type { Paths } from "../infra/paths";
 import { ownAddresses, systemResolve, type Resolve } from "../infra/public-resolve";
+import { pinnedDialer } from "../infra/outbound";
 import { householdPorts, OwnerDestinations } from "./owner-destinations";
+import { InboxDestinations } from "./inbox-destinations";
+import { coreInboxKind } from "../core/inbox-kinds";
 import { PluginProcesses } from "./plugin-processes";
 import { runsDir } from "../infra/plugin-process";
 import type { OutboundDialer } from "../infra/outbound";
 import { outboundOverridesLine, parseOutboundOrigins, type OutboundOrigin } from "../core/outbound";
 import { CredentialTimes, GeneratedTokens, reconcileCredentials } from "./credentials";
 import { installKey, installKeyFile } from "../infra/secrets";
-import { householdRegistry, SqliteStore, type BotRecords, type ChatIds, type ChatRecords, type InboxRenaming, type KeyListing, type KeyValueStore, type MessageStore, type SessionStore } from "../infra/sqlite-store";
+import { householdRegistry, SqliteStore, type BotRecords, type ChatIds, type ChatRecords, type InboxIncarnationStore, type InboxRenaming, type KeyListing, type KeyValueStore, type MessageStore, type SessionStore } from "../infra/sqlite-store";
 import { HomeArchive } from "../infra/home-archive";
 import type { IncarnationStore } from "../infra/incarnation-store";
 import type { ConnectorBindingStore } from "../infra/connector-binding-store";
@@ -184,7 +188,7 @@ export interface DaemonDeps {
    * to bring one back (`SIGNIN_GRACE_MS` unless given: tests make it short).
    */
   signinGraceMs?: number;
-  network: Pick<HostNetworkPlane, "reconcile" | "reset" | "stop" | "revoke" | "cut" | "gate">;
+  network: Pick<HostNetworkPlane, "reconcile" | "reset" | "stop" | "revoke" | "cut" | "gate" | "interceptorPorts">;
   /**
    * Who has lost access now, the one the gateway checks (`HostNetworkPlaneOptions.gate`): every point that admits an
    * agent's request checks it.
@@ -218,7 +222,7 @@ export interface DaemonDeps {
   /** WhatsApp connections' keys and history; without it, WhatsApp is not offered. */
   whatsapp?: WhatsAppStore;
   /** The houses' chats under Household's message ids, and where each pet was last written to. */
-  records: ChatRecords & ChatIds & KeyValueStore & KeyListing & InboxRenaming & BotRecords & { readonly incarnations: IncarnationStore; readonly agentRecords: AgentRecordStore; readonly approvals: ApprovalStore; readonly connectorBindings: ConnectorBindingStore; readonly sourceHouses?: SourceHouseStore; checkpoint?(): void };
+  records: ChatRecords & ChatIds & KeyValueStore & KeyListing & InboxIncarnationStore & InboxRenaming & BotRecords & { readonly incarnations: IncarnationStore; readonly agentRecords: AgentRecordStore; readonly approvals: ApprovalStore; readonly connectorBindings: ConnectorBindingStore; readonly sourceHouses?: SourceHouseStore; checkpoint?(): void };
   /** Where deleted bots' homes are archived or deleted (the homes' folder's, `HomeArchive`, unless given: tests make it fail). */
   homeArchive?: HomeArchive;
   /** Where the pets' history searches run, off the daemon's connection. */
@@ -700,7 +704,9 @@ export async function startDaemon(deps: DaemonDeps) {
   let monitoring: Monitoring | undefined;
   // What a bot may be told of a failure, and the owner's log of the rest: every secret Household holds or has seen taken out.
   /** Every secret saved in the config, whether published or not: what logs and errors mask. */
-  const savedSecrets = () => [...appliedHousehold ? householdSecrets(appliedHousehold, channelRegistry.kinds()) : [], ...lastRead ? householdSecrets(lastRead, channelRegistry.kinds()) : []];
+  /** The plugins' inbox source kinds' descriptions (their credential paths), once their host exists below. */
+  let describeInboxKind: (kind: string) => InboxSecretPaths | undefined = () => undefined;
+  const savedSecrets = () => [...appliedHousehold ? householdSecrets(appliedHousehold, channelRegistry.kinds(), describeInboxKind) : [], ...lastRead ? householdSecrets(lastRead, channelRegistry.kinds(), describeInboxKind) : []];
   /**
    * Every secret value seen since the start (bounded): the config's as each one is read or applied, the sign-ins' tokens
    * as their keepers publish them, the bots' relay tokens at each publication and before a revocation, scout runs' as
@@ -708,7 +714,7 @@ export async function startDaemon(deps: DaemonDeps) {
    */
   const secretsSeen = secretMemory();
   /** Never the reload's failure: the log's memory of the config's secrets. */
-  const seeConfig = (household: Household) => { try { secretsSeen.remember(householdSecrets(household, channelRegistry.kinds())); } catch { /* read again at each line */ } };
+  const seeConfig = (household: Household) => { try { secretsSeen.remember(householdSecrets(household, channelRegistry.kinds(), describeInboxKind)); } catch { /* read again at each line */ } };
   const seePetTokens = () => { try { secretsSeen.remember(deps.petTokens?.() ?? []); } catch { /* read again at each line */ } };
   /** The connectors' own (`Connector.secretValues`), once they exist below. */
   let connectorSecrets: () => string[] = () => [];
@@ -941,6 +947,8 @@ export async function startDaemon(deps: DaemonDeps) {
   /** Starts a harness that stopped inside its running VM again (`HarnessWatch`); made once the services it asks are. */
   let harnessWatch: HarnessWatch | undefined;
   // Delivery reports to the chat, the chat queues through Delivery; the report only comes once both exist.
+  /** Why inboxes are unavailable (their records could not be upgraded), as the database opened; none: usable. */
+  const inboxesProblem = records.inboxesProblem();
   const delivery = new Delivery({
     events,
     execIn: (house, pet) => pets.exec(house, pet),
@@ -972,7 +980,16 @@ export async function startDaemon(deps: DaemonDeps) {
     incarnationOf: (house, pet) => records.incarnations.current(house, pet)?.id,
     // A refused message may be a harness gone from its VM: looked at now rather than at the next minute's look.
     refused: (house, pet) => harnessWatch?.nudge(house, pet),
+    // An inbox event of an incarnation no longer live (its inbox removed or made again since) is never given again. While
+    // inboxes are unavailable (their records not upgraded) none is judged: their events are held (below), never guessed at.
+    generationGone: (house, message) => inboxesProblem === undefined
+      && queuedInboxGone({ origin: message.origin, ref: message.ref, inboxGeneration: records.messageInboxGeneration(message.id) }, (inbox) => records.inboxGeneration(house, inbox)),
   });
+  // Inboxes unavailable: what they queued for bots waits (held), neither given nor withdrawn, until they are again.
+  if (inboxesProblem !== undefined) {
+    delivery.holdOrigin("inbox");
+    events.error(inboxesProblem);
+  }
   /** Each workspace's shared skills' lock: the admin's writes take it, and so does a backup's copy of them. */
   const skillLocks = new HomeLocks();
   if (deps.backup) {
@@ -1228,7 +1245,23 @@ export async function startDaemon(deps: DaemonDeps) {
     everyConnector(allConnectors(), (connector) => { bound.push(...connector.boundBots(house)); });
     return bound;
   };
-  const houseInboxes = new HouseInboxes(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at) => chat.deliverInbox(h, i, p, e, at) }, deps.inboxPoller, undefined, deps.inboxEvents, credentialKey, {
+  // Owner destinations (p5-design.md §3.6): the class of each address the owner typed for an inbox, fixed as it is saved,
+  // and the screen every request to one goes through. On this computer, never Household's own ports, plugins' held ones,
+  // nor the interceptor's or open previews' (`householdPorts`).
+  const ownerDestinations = new OwnerDestinations({
+    kv: records,
+    resolve: deps.outbound?.resolve ?? systemResolve,
+    own: deps.outbound?.ownAddresses ?? ownAddresses,
+    ports: () => householdPorts(ports, () => [...deps.network.interceptorPorts(), ...previews.openPorts()])(),
+    clock: CLOCK,
+  });
+  // A kind's description: core's, or the plugin's on that provides it (its destination field, for its inboxes).
+  const inboxDestinations = new InboxDestinations({
+    owner: ownerDestinations, kind: (kind) => coreInboxKind(kind) ?? plugins.inboxProviders().get(kind)?.described, dialer: deps.outbound?.dialer ?? pinnedDialer(), log: (line) => events.info(line),
+    // An adoption keeps a class only while the config as it is now holds that destination (under its lock, as saves).
+    current: (work) => config.withCurrent((household) => work(household.houses)),
+  });
+  const houseInboxes = new HouseInboxes(records, { post: (h, i, e) => chat.postInbox(h, i, e), pet: (h, i, p, e, at, generation) => chat.deliverInbox(h, i, p, e, at, generation) }, deps.inboxPoller, undefined, deps.inboxEvents, credentialKey, {
     of: (house, pet) => records.incarnations.current(house, pet)?.id,
     // Live, and no deletion of it in force: a bot being deleted takes nothing more in (its retirement waits for its VM).
     live: active.incarnation,
@@ -1236,6 +1269,22 @@ export async function startDaemon(deps: DaemonDeps) {
     // A source that reads a messenger's bot holds the bot's one lock for the inbox's whole run (`BotReservations`).
     const bot = inboxBotKey(source);
     return bot === undefined ? null : reservations.hold(bot, { kind: "inbox", words: () => `workspace ${inbox.house}'s inbox ${inbox.name}` }, signal, waiting);
+  }, {
+    // Core's own kinds reach their owner destinations screened and pinned (p5-design.md §3.6, PB2).
+    destinations: inboxDestinations,
+    // The kinds the plugins on provide (p5-design.md §3.7 b): their sources read through the same seam.
+    plugins: () => plugins.inboxProviders(),
+    // A cleanup re-reads the config as written now, under its lock, before it deletes anything of an inbox.
+    current: (work) => config.withCurrent((household) => work(household.houses)),
+    // A generation ended: its events (and those queued before generations were kept) leave the bots' mailboxes now.
+    withdrawn: (house, name, ended) => {
+      const count = delivery.withdrawAll(house, (message) => {
+        if (message.origin !== "inbox" || inboxOfQueued(message.ref) !== name) return false;
+        const generation = records.messageInboxGeneration(message.id);
+        return generation === undefined || generation === ended;
+      });
+      if (count) events.info(`workspace ${house}: ${count} queued event(s) of inbox ${name} withdrawn: it was removed or made again`);
+    },
   });
   /**
    * Whether a bot may get a scheduled turn (p5-design.md §3.4 `ready`), one predicate for core's scheduled tasks and
@@ -1346,6 +1395,7 @@ export async function startDaemon(deps: DaemonDeps) {
       ...(() => { const count = deps.strayErrors?.() ?? 0; return count ? { strayErrors: count } : {}; })(),
       ...(() => { const lines = connectorRecordLines(connectorBindings, (provider) => allConnectors().find((each) => each.provider === provider)?.label ?? provider); return lines.problem || lines.warnings.length || lines.notes.length ? { connectorRecords: lines } : {}; })(),
       ...(() => { const lines = sourceValues.warnings(); return lines.length ? { sourceSecrets: lines } : {}; })(),
+      ...(() => { const lines = inboxDestinations.notes(appliedHousehold?.houses ?? []); return lines.length ? { destinations: lines } : {}; })(),
       ...(() => { const lines = sourceAccountLines(); return lines.length ? { orphanedSourceAccounts: lines } : {}; })(),
       ...(() => { const lines = plugins.downgradeWarnings(); return lines.length ? { downgrade: lines } : {}; })(),
       ...(deps.outbound?.origins?.size ? { outboundOverrides: [...deps.outbound.origins.keys()].map((key) => key.replace(/:443$/, "")) } : {}),
@@ -1394,13 +1444,8 @@ export async function startDaemon(deps: DaemonDeps) {
   /** Core's own tools' full names: no plugin tool may have one. */
   let coreToolNames: string[] = [];
   const pluginRecords = deps.plugins?.records ?? NO_PLUGIN_RECORDS;
-  // Owner destinations (p5-design.md §3.6): the class each one's save fixed, and the screen every connection to one goes
-  // through; plugins' programs (§3.8) connect to them screened and pinned. Never Household's ports, plugins' held ones or
-  // previews' listening ones.
-  const ownerDestinations = new OwnerDestinations({
-    kv: records, resolve: deps.outbound?.resolve ?? systemResolve, own: deps.outbound?.ownAddresses ?? ownAddresses,
-    ports: householdPorts(ports, () => previews.openPorts()), clock: CLOCK,
-  });
+  // Plugins' programs (§3.8) connect to owner destinations screened and pinned, through the one screen inboxes use
+  // (`ownerDestinations`, above).
   const pluginProcesses = new PluginProcesses({
     root: runsDir(pluginsDir(paths.stateDir)), python: deps.plugins?.python,
     ...(deps.plugins?.processCap ? { hostCap: deps.plugins.processCap } : {}),
@@ -1447,6 +1492,9 @@ export async function startDaemon(deps: DaemonDeps) {
     ports, marker: pluginMarker, loader: deps.plugins?.loader ?? loadLocalPlugin,
     // The one lock per messenger bot, shared with core's readers (an inbox on the same bot): plugins' `ctx.messenger`.
     reservations,
+    // Core's inbox seams (p5-design.md §3.7): the consumer side for `ctx.inbox` (registry grant inbox-delivery), and the
+    // owner destinations of a provider's kinds for its `ctx.net.fetchOwned` (grant owner-outbound).
+    inboxes: houseInboxes.seam,
     ...(deps.plugins?.storage ? { storage: deps.plugins.storage } : {}),
     // A plugin's deleted bots' data, drained through its hook as it is turned on and at each reload while it is on:
     // into the archive each row names (a new one of the name when that was moved or deleted since its deletion ended).
@@ -1512,6 +1560,8 @@ export async function startDaemon(deps: DaemonDeps) {
       },
     },
   });
+  // Inbox secrets by each kind's described credential paths: a plugin's kinds too, while it is on (p5-design.md §3.7 a).
+  describeInboxKind = (kind) => plugins.inboxSecretPaths(kind);
   pluginConnectors = new PluginConnectors({
     kinds: () => plugins.connectorKinds(), bindings: connectorBindings, writes: connectorWrites, gate: revocations, files: connectorOptions.files, incarnation: incarnationOf,
     webOrigin: () => (web ? `http://127.0.0.1:${web.port}` : undefined),
@@ -2170,6 +2220,8 @@ export async function startDaemon(deps: DaemonDeps) {
   /** `loaded`: the config at the start. Resolves to the channels that could not open, one line each. */
   /** What inboxes queued for a bot that has left them, or that are paused or gone, is not to come any more. */
   const withdrawInboxEvents = (houses: Household["houses"]) => {
+    // Inboxes unavailable (their records not upgraded): nothing is judged, everything stays queued, held.
+    if (inboxesProblem !== undefined) return;
     for (const house of houses) for (const pet of house.pets) {
       const withdrawn = delivery.withdraw(house.name, pet.name, (message) => message.origin === "inbox" && !inboxStillFor(house, pet.name, message.ref));
       if (withdrawn) events.info(`bot ${house.name}/${pet.name}: ${withdrawn} queued inbox event(s) withdrawn: no longer for it`);
@@ -2645,6 +2697,8 @@ export async function startDaemon(deps: DaemonDeps) {
       let revisionsRead = revisionsBefore();
       // Every account's revision likewise, kept with this read through its placement.
       let identitiesRead = sourceAccounts.identities();
+      // The inbox incarnations this read can see: what its entries are bound to, and all its end may retire (`applied`).
+      const inboxGenerationsRead = houseInboxes.readPoint();
       let { household: written, digest } = await config.loadWithDigest();
       lastRead = written;
       seeConfig(written);
@@ -2827,6 +2881,16 @@ export async function startDaemon(deps: DaemonDeps) {
        * completes (`withdrawInboxEvents` at its end, before anything is flushed to them).
        */
       const recovering = new Map([...houseInboxes.pausedReasons(), ...heldHouses, ...holding]);
+      /**
+       * Whether an inbox event queued for a bot is still for it by this reload's config (`Delivery.withdrawnNow`, from its
+       * early pass on). A recovering workspace's bots keep theirs, unchecked, until this reload completes (judged at its
+       * end); while inboxes are unavailable nothing is judged at all: everything stays queued, held.
+       */
+      const eligibleNow = (house: string, pet: string, message: Message) => {
+        if (inboxesProblem !== undefined || recovering.has(house)) return true;
+        const found = houses.find((each) => each.name === house);
+        return !!found && inboxStillFor(found, pet, message.ref);
+      };
       const wasPlaced = new Set(placed.map((pet) => `${pet.house}/${pet.pet}`));
       // Failed before its publication completed: what this paused is let go again (`rollBack`), as there.
       for (const { house, pet, state } of effective.unavailable) notStarted.set(`${house}/${pet}`, `unavailable: needs its ${state.needs}: ${state.reason}`);
@@ -2853,10 +2917,13 @@ export async function startDaemon(deps: DaemonDeps) {
         // completes: one that fails leaves them unread, shown paused, and whatever was queued for its bots is kept,
         // nothing withdrawn by its config, until then.
         const settled = (list: House[]) => list.filter((house) => !recovering.has(house.name));
+        // Delivery judges by the config this reload applies from here on, as its inboxes do (resumed, subscribed, off
+        // quiet: given; left, paused, removed: withdrawn), never by the one its bots were placed by before.
+        delivery.setEligible(eligibleNow);
         houseInboxes.setHouses(settled(running(houses)).map((house) => {
           const before = appliedHousehold?.houses.find(({ name }) => name === house.name)?.inboxes ?? [];
           return { ...house, inboxes: (house.inboxes ?? []).filter((inbox) => before.some((old) => old.name === inbox.name && old.channel === inbox.channel)) };
-        }));
+        }), inboxGenerationsRead);
         withdrawInboxEvents(settled(running(houses)));
         // A paused workspace's inboxes, as written, for its owner to see and edit: none of them is checked meanwhile.
         houseInboxes.setPaused(pausedInboxes(recovering));
@@ -2911,12 +2978,7 @@ export async function startDaemon(deps: DaemonDeps) {
       }), ...stillKept.map((each) => {
         const agent = wanted.find((pet) => same(pet, each))?.agent;
         return { house: each.house, pet: each.pet, ...(agent ? { agent } : {}), fence: fenceOf(each), runsOn: true as const };
-      })], { flush: false, frozen, eligible: (house, pet, message) => {
-        // A recovering workspace's bots keep theirs, unchecked, until this reload completes (judged at its end).
-        if (recovering.has(house)) return true;
-        const found = houses.find((each) => each.name === house);
-        return !!found && inboxStillFor(found, pet, message.ref);
-      } });
+      })], { flush: false, frozen, eligible: eligibleNow });
       // A paused workspace keeps its channels as configured, but only its web chat opens (built in, on this host): its
       // owner reads its history and writes there, what they write kept for its bots, which wait as any that can't run.
       await pets.progress.run("opening chat channels", () => chat.setHouses(houses, frozen));
@@ -2991,9 +3053,13 @@ export async function startDaemon(deps: DaemonDeps) {
       const ready = [...await announceStarted(started.filter(still)), ...await pets.awaitReady(resuming)];
       // Complete: nothing of this reload is awaited from here. Its inboxes run as configured, a recovered workspace's
       // too, and what its config no longer has for a bot is withdrawn, before anything is flushed to them (`resume`).
-      houseInboxes.setHouses(running(houses));
+      // Applied: the inboxes it no longer has retired, with what was kept for them meanwhile (`HouseInboxes.applied`).
+      void houseInboxes.applied(running(houses), written.houses, inboxGenerationsRead).catch((error: unknown) => events.error(`inboxes: what was kept of removed inboxes could not be cleaned up now (${error instanceof Error ? error.message : "error"}); the next reload tries again`));
       houseInboxes.setPaused(pausedInboxes(holding));
       withdrawInboxEvents(running(houses));
+      // Their owner destinations, each one no record stands for classified as if saved now (§3.6: at the upgrade, after a
+      // hand edit): in the background, never in the reload's way; one whose name does not resolve waits.
+      void inboxDestinations.adopt(running(houses));
       for (const pet of wanted) {
         if (pet.enabled === false || !still(pet)) continue;
         if (!delivery.isSuspended(pet.house, pet.pet) || ready.some((start) => start.house === pet.house && start.pet === pet.pet && start.ready)) delivery.resume(pet.house, pet.pet);
@@ -3148,7 +3214,7 @@ export async function startDaemon(deps: DaemonDeps) {
             .map((run) => ({ name: run.id, title: `${run.definition.title ?? run.scout}${run.number ? ` #${run.number}` : ""}`, emoji: run.definition.emoji ?? "🧭", parent: run.parent })),
           // As the logs' redactor has them: the workspace's, its scout runs' (in their VMs), live sign-in tokens, the
           // values credential sources keep now.
-          secrets: (house) => appliedHousehold ? chatSecrets(appliedHousehold, channelRegistry.kinds(), [...lastRead ? chatSecrets(lastRead, channelRegistry.kinds()) : [], ...scouts.list(house).flatMap((run) => scouts.secretValues(house, run.id)), ...liveSubscriptionTokens(), ...liveSourceValues()]) : [],
+          secrets: (house) => appliedHousehold ? chatSecrets(appliedHousehold, channelRegistry.kinds(), [...lastRead ? chatSecrets(lastRead, channelRegistry.kinds(), [], describeInboxKind) : [], ...scouts.list(house).flatMap((run) => scouts.secretValues(house, run.id)), ...liveSubscriptionTokens(), ...liveSourceValues()], describeInboxKind) : [],
         }),
         scoutRoutes: scoutRoutes({config,storage:scoutStorage,scouts,capabilities,drafts:scoutDrafts,tests:capabilityTests,apply:applyConfig,applySecrets,
           vm:{log:async(house,id,source,read)=>placed.some(p=>p.house===house&&p.pet===id)?readPetLog(pets.exec(house,id),source,read):undefined,
@@ -3159,6 +3225,7 @@ export async function startDaemon(deps: DaemonDeps) {
         sideworkers,
         previews,
         houseInboxes,
+        inboxDestinations,
         instructions: adminHomes.instructions,
         // Its writes under each workspace's skills lock, which a backup's copy of them takes.
         skills: new HouseSkills(houseSkillsRoot(paths.stateDir), (house, work) => skillLocks.run(house, SKILLS_LOCK, work)),

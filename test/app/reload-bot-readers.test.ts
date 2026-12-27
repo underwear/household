@@ -14,7 +14,7 @@ import { SqliteStore } from "../../src/infra/sqlite-store";
 import { fakeTelegram } from "../fake-telegram";
 import { telegramDaemonDeps } from "../plugins/telegram-kit";
 import { withBundledKinds } from "../plugins/http-channel-kit";
-import { tempDir, waitFor } from "../helpers";
+import { publicResolve, tempDir, waitFor } from "../helpers";
 import { FakeRuntime } from "./fake-runtime";
 import { testServices } from "./test-services";
 
@@ -130,6 +130,8 @@ async function daemon(first: string, { slow = () => 0, hang, waitMs = 5_000 }: {
     paths, config, agents: knownAgents(), host: { cpus: 8, memoryMiB: 16384 }, network: services.network(), revocations: services.revocations, pets: services.pets, events,
     messages: store, records: store, history: { search: async () => ({ records: [], more: false }) },
     ...telegram, channelChecks: new Map(), sessions: store, inboxPoller, reservations, writtenBots,
+    // The feed inbox's name, classified as an owner destination (p5-design.md §3.6): never by the network here.
+    outbound: { ...telegram.outbound, resolve: publicResolve },
     webAssets: async () => new Map([["/index.html", { body: new TextEncoder().encode("<!doctype html>"), type: "text/html;charset=utf-8" }]]),
   });
   stops.push(() => running.stop());

@@ -4,8 +4,9 @@ import { placementOf, profileOf, roleOf } from "../core/agent-profile";
 import { currentRoom, ownerSamples } from "../core/metrics";
 import { CONNECTOR_KIND_SEGMENT, oauthCookieName, signedInPath } from "../core/connect-flows";
 import type { HouseInboxes } from "./house-inboxes";
+import type { InboxDestinations } from "./inbox-destinations";
 import { pausedWords } from "../core/resource-state";
-import { defaultInboxTitle, houseInboxSchema, inboxSubscriberSchema, keepInboxCredentials, namesAddress, pollSourceSchema, type HouseInbox, type PollSource } from "../core/house-inboxes";
+import { defaultInboxTitle, houseInboxSchema, inboxSubscriberSchema, keepInboxCredentials, namesAddress, pollSourceSchema, type HouseInbox, type InboxDestinationView, type PollSource } from "../core/house-inboxes";
 import type { Previews } from "./previews";
 import { FeatureRegistry, houseFeatures, previewSettings } from "../core/house-features";
 import { sideworkerProfileProblems } from "./agents";
@@ -139,6 +140,8 @@ export interface WebRoutesDeps {
   /** A bot's instructions, in its home (under its home's lock, `guardedHomes`). */
   instructions?: HomeInstructions;
   houseInboxes?: HouseInboxes;
+  /** Inboxes' owner destinations: classified as an inbox is saved, forgotten as it is removed (p5-design.md §3.6). */
+  inboxDestinations?: InboxDestinations;
   monitoring?: Pick<Monitoring, "history"> & Partial<Pick<Monitoring, "latest">>;
   /** Which boot a pet's VM is in now, as the host records it (`PetPlane.bootOf`); null, or none given, when not known. */
   currentBoot?(house: string, pet: string): Promise<string | null>;
@@ -615,8 +618,10 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
 
   /** After a write: the reload, and the answer with the house as written (none for a delete). */
   const written = async (household: Household, name: string, what: string, status = 200): Promise<Response> => {
-    events.info(`web: workspace ${name} ${what}`);
-    const state = await applied();
+    // Written: its apply asked first, whatever the log does (a full disk refusing a line never leaves it unapplied).
+    const applying = applied();
+    try { events.info(`web: workspace ${name} ${what}`); } catch { /* the log refused the line: the write and its apply stand */ }
+    const state = await applying;
     return json({ house: await viewOf(household, name), ...state, ...pausedAfter(household, name) } satisfies WriteView, status);
   };
   /** What a write's answer says of its workspace when the config as written leaves it paused: why (`WriteView.paused`). */
@@ -1591,8 +1596,14 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     }],
     ["GET", at("/inboxes"), async ({ params: [house] }) => {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
-      if (!findHouse(await config.load(), house!)) throw new NotFoundError("Workspace not found");
-      return json(deps.houseInboxes.list(house!));
+      const found = findHouse(await config.load(), house!);
+      if (!found) throw new NotFoundError("Workspace not found");
+      // Each with where its source is reached, from the config as written (the view's source has its URL cut).
+      return json(deps.houseInboxes.list(house!).map((view) => {
+        const written = (found.inboxes ?? []).find((each) => each.name === view.inbox.name);
+        const destination = written && deps.inboxDestinations?.view(house!, written);
+        return destination ? { ...view, destination } : view;
+      }));
     }],
     ["POST", at("/inboxes/test"), async ({ request, params: [house] }) => {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
@@ -1605,7 +1616,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       if (paused !== undefined) throw new HouseholdError(`This workspace ${pausedWords(paused)} Its inboxes are not read meanwhile, a test's either: save it untested, and it is checked once the workspace runs.`);
       // Testing an inbox being edited: what its form left empty is the saved one's (only to where that one went).
       const saved = (raw: unknown) => (found.inboxes ?? []).find(each => each.name === (raw as { name?: unknown } | null)?.name)?.source;
-      return json(await deps.houseInboxes.test(await bodyOf(request, houseInboxSchema, (raw) => keepInboxCredentials(raw, saved(raw)))));
+      return json(await deps.houseInboxes.test(await bodyOf(request, houseInboxSchema, (raw) => keepInboxCredentials(raw, saved(raw))), house!));
     }],
     ["POST", at("/inboxes"), async ({ request, params: [house] }) => {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
@@ -1615,14 +1626,30 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       assertInboxTitle(inbox);
       // Its id too, as it is made (an id is never changed after).
       if (namesAddress(inbox.name, inbox.source)) throw new HouseholdError("An inbox's ID cannot contain its address (bots see it): choose another, or leave it empty for one made from its name");
-      return deps.houseInboxes.edit(house!, inbox.name, async () =>
-        written(await config.putInbox(house!, inbox, true), house!, `added inbox ${inbox.name}`, 201));
+      return deps.houseInboxes.edit(house!, inbox.name, async () => {
+        // Its address classified first (§3.6); its class kept inside the config's locked edit, once every check of it
+        // passed and just before the config is written (`beforeWrite`): a refused write keeps nothing, a record that
+        // can't be kept refuses the save. The answer shows how it is reached. Its new incarnation first: whatever was
+        // kept under its id before (an inbox of that id removed, by hand or not yet applied) is not its.
+        const staged = await deps.inboxDestinations?.stage(house!, inbox);
+        const household = await config.putInbox(house!, inbox, true, { beforeWrite: () => {
+          deps.houseInboxes!.created(house!, inbox.name);
+          staged?.commit();
+        } });
+        return withDestination(await written(household, house!, `added inbox ${inbox.name}`, 201), staged?.view);
+      });
     }],
     ["PUT", at("/inboxes/([^/]+)"), async ({ request, params: [house, name] }) => {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
       const raw = await bodyOf(request, z.unknown());
       if ((raw as { name?: unknown } | null)?.name !== name) throw new HouseholdError("An inbox's ID cannot be changed");
       return deps.houseInboxes.edit(house!, name!, async () => {
+        // Its address classified again first, always (§3.6), as the form makes it of the inbox saved now; the write
+        // below takes it only for that same address (an edit in between is refused, never saved unclassified).
+        const before = (findHouse(await config.load(), house!)?.inboxes ?? []).find((each) => each.name === name);
+        const candidate = houseInboxSchema.safeParse(keepInboxCredentials(raw, before?.source));
+        // Staged only: its class kept inside the locked edit below, after every check of it (`beforeWrite`).
+        const staged = candidate.success ? await deps.inboxDestinations?.stage(house!, candidate.data) : undefined;
         const household = await config.putInbox(house!, { name: name!, resolve: (saved) => {
           // Credentials are write-only: one the form left empty is the saved one, as saved now (under the config's lock).
           const parsed = houseInboxSchema.safeParse(keepInboxCredentials(raw, saved?.source));
@@ -1630,22 +1657,55 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
           assertInboxTitle(parsed.data);
           // Its id stays (the API never renames one): one that names the address it is given now cannot.
           if (namesAddress(parsed.data.name, parsed.data.source)) throw new HouseholdError("This inbox's ID names the address you gave it (bots see IDs, and an ID cannot change): add a new inbox for this address instead");
+          if (deps.inboxDestinations && (!candidate.success || !deps.inboxDestinations.sameReach(house!, candidate.data, parsed.data))) throw new HouseholdError("This inbox changed while it was saved: save it again");
           deps.houseInboxes!.assertChange(house!, parsed.data);
           return parsed.data;
+        } }, false, { beforeWrite: () => {
+          // Its incarnation first (one it has, or a new one for an inbox added by hand no reload gave one yet): a reload
+          // that could not see this save then retires nothing of it, its address's record included.
+          deps.houseInboxes!.saved(house!, name!);
+          staged?.commit();
         } });
-        return written(household, house!, `updated inbox ${name}`);
+        return withDestination(await written(household, house!, `updated inbox ${name}`), staged?.view);
+      });
+    }],
+    ["PUT", at("/inboxes/([^/]+)/enabled"), async ({ request, params: [house, name] }) => {
+      if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
+      const { enabled } = await bodyOf(request, z.strictObject({ enabled: z.boolean() }));
+      return deps.houseInboxes.edit(house!, name!, async () => {
+        // Pausing changes nothing else and asks nothing of its address: an inbox whose source is down or no longer
+        // resolves can always be silenced, its queue and its destination's record kept. Resuming checks its address
+        // again, as a save does (§3.6), and keeps its class once written.
+        const saved = (findHouse(await config.load(), house!)?.inboxes ?? []).find((each) => each.name === name);
+        if (!saved) throw new NotFoundError("Inbox not found");
+        const staged = enabled ? await deps.inboxDestinations?.stage(house!, saved) : undefined;
+        const household = await config.putInbox(house!, { name: name!, resolve: (current) => {
+          if (!current) throw new NotFoundError("Inbox not found");
+          if (enabled && deps.inboxDestinations && !deps.inboxDestinations.sameReach(house!, saved, current)) throw new HouseholdError("This inbox changed while it was saved: save it again");
+          return { ...current, enabled };
+        } }, false, { beforeWrite: () => {
+          // As an edit: its incarnation first, then its address's record.
+          deps.houseInboxes!.saved(house!, name!);
+          staged?.commit();
+        } });
+        return withDestination(await written(household, house!, `${enabled ? "resumed" : "paused"} inbox ${name}`), staged?.view);
       });
     }],
     ["PUT", at("/inboxes/([^/]+)/subscribers/([^/]+)"), async ({ request, params: [house, name, pet] }) => {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
       const subscriber = await bodyOf(request, inboxSubscriberSchema);
-      return deps.houseInboxes.edit(house!, name!, async () =>
-        written(await config.setInboxSubscriber(house!, name!, pet!, subscriber), house!, `${subscriber.subscribed ? "subscribed" : "unsubscribed"} ${pet} ${subscriber.subscribed ? "to" : "from"} inbox ${name}`));
+      return deps.houseInboxes.edit(house!, name!, async () => {
+        const household = await config.setInboxSubscriber(house!, name!, pet!, subscriber);
+        return written(household, house!, `${subscriber.subscribed ? "subscribed" : "unsubscribed"} ${pet} ${subscriber.subscribed ? "to" : "from"} inbox ${name}`);
+      });
     }],
     ["DELETE", at("/inboxes/([^/]+)"), async ({ params: [house, name] }) => {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
-      return deps.houseInboxes.edit(house!, name!, async () =>
-        written(await config.removeInbox(house!, name!), house!, `removed inbox ${name}`), true);
+      return deps.houseInboxes.edit(house!, name!, async () => {
+        // Once written (under the config's lock): its incarnation retired, its state and destination's record with it.
+        const household = await config.removeInbox(house!, name!, { afterWrite: () => deps.houseInboxes!.removed(house!, name!) });
+        return written(household, house!, `removed inbox ${name}`);
+      });
     }],
     ["POST", at("/inboxes/([^/]+)/poll"), async ({ params: [house, name] }) => {
       if (!deps.houseInboxes) return failure(503, "Inbox polling unavailable");
@@ -1788,6 +1848,13 @@ function assertHome(household: Household, kinds: ChannelKinds, house: string, pe
   const twoWay = channels.filter((each) => homeKind(kinds, each.kind));
   if (twoWay.length === 0) throw new HouseholdError(`${channelName(kinds, channels[0]!)} only answers its requests: it cannot be a home`);
   throw new HouseholdError(`${pet} is not in ${channelName(kinds, twoWay[0]!)}: add it there first, or choose another home`);
+}
+
+/** A write's answer with where the inbox it saved is reached (`WriteView.destination`), as this save classified and kept it. */
+async function withDestination(answer: Response, destination: InboxDestinationView | undefined): Promise<Response> {
+  if (!destination) return answer;
+  const body = await answer.json() as WriteView;
+  return json({ ...body, destination } satisfies WriteView, answer.status);
 }
 
 /**

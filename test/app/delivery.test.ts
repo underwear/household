@@ -16,6 +16,7 @@ import type { AttachmentFetcher } from "../../src/app/attachments";
 import type { Attachment, FileRef } from "../../src/core/attachment";
 import { EventLog } from "../../src/infra/event-log";
 import { SqliteStore } from "../../src/infra/sqlite-store";
+import { queuedInboxGone } from "../../src/core/house-inboxes";
 import { fakeClock, tempDir, waitFor } from "../helpers";
 
 const dialog: AgentEvent = { kind: "dialog-opened", dialog: "question", summary: "?" };
@@ -67,6 +68,8 @@ function setup(
     refused?: (house: string, pet: string) => void;
     /** What happens before the pet's mailbox is made (the start's held origins, say). */
     beforePets?: (delivery: Delivery) => void;
+    /** Whether a queued message is no longer to be given at all (the daemon's: an inbox event of a generation no longer live). */
+    generationGone?: (house: string, message: Message) => boolean;
   } = {},
 ) {
   const sends = [...(options.sends ?? [])];
@@ -121,7 +124,7 @@ function setup(
     return options.answer?.(signal);
   };
   const clock = fakeClock();
-  const delivery = new Delivery({ events: log, execIn: () => options.exec ?? (async () => ({ ok: true, output: "" })), store, report: (update) => updates.push(update), askPerson: ask, timing, clock, memoryContext: options.memory, attachments: options.attachments, sanitizeEvent: options.sanitizeEvent, deliveryPolicy: options.deliveryPolicy, incarnationOf: options.incarnation, refused: options.refused });
+  const delivery = new Delivery({ events: log, execIn: () => options.exec ?? (async () => ({ ok: true, output: "" })), store, report: (update) => updates.push(update), askPerson: ask, timing, clock, memoryContext: options.memory, attachments: options.attachments, sanitizeEvent: options.sanitizeEvent, deliveryPolicy: options.deliveryPolicy, incarnationOf: options.incarnation, refused: options.refused, generationGone: options.generationGone });
   const pet = { house: "work", pet: "sibling", agent, model: "m", key: "k", keyUse: { kind: "test", env: {}, wire: [] } };
   options.beforePets?.(delivery);
   delivery.setPets([pet]);
@@ -3488,4 +3491,299 @@ test("a scheduled turn waits until what a bot had been given before a restart is
   } finally {
     delivery.stop();
   }
+});
+
+/** The daemon's: an inbox event of an incarnation of its inbox no longer live is never given. */
+const goneIn = (store: SqliteStore) => (house: string, message: Message) => queuedInboxGone({ origin: message.origin, ref: message.ref, inboxGeneration: store.messageInboxGeneration(message.id) }, (inbox) => store.inboxGeneration(house, inbox));
+/** As the daemon wires it: a generation ended, its events (and those with none) leave the bots' queues. */
+const withdrawnIn = (store: SqliteStore, delivery: Delivery) => (house: string, name: string, ended: number | undefined) => {
+  delivery.withdrawAll(house, (message) => {
+    if (message.origin !== "inbox" || message.ref?.startsWith(`house-inbox:${name}:`) !== true) return false;
+    const generation = store.messageInboxGeneration(message.id);
+    return generation === undefined || generation === ended;
+  });
+};
+
+test("an inbox event whose inbox was made again since it was queued is not given at its turn, and is kept withdrawn (GPT round 8)", async () => {
+  const store = new SqliteStore(":memory:");
+  const { delivery, sent } = setup({ store, generationGone: goneIn(store) });
+  try {
+    const generation = store.ensureInboxGeneration("work", "feed");
+    await delivery.suspend("work", "sibling");
+    delivery.send("work", "sibling", { text: "old feed's", origin: "inbox", ref: "house-inbox:feed:a:sibling" as MessageRef, inboxGeneration: generation });
+    delivery.send("work", "sibling", { text: "owner's", origin: "cli" });
+    // Made again in the store alone (the mailbox not told): its turn finds its generation gone.
+    store.newInboxGeneration("work", "feed");
+    delivery.resume("work", "sibling");
+    await waitFor(() => sent.length === 1);
+    await Bun.sleep(30);
+    expect(sent.map((one) => one.text).join("\n")).not.toContain("old feed's");
+    expect(store.byRef("work", "house-inbox:feed:a:sibling" as MessageRef)?.status).toBe("rejected");
+  } finally { delivery.stop(); }
+});
+
+test("an inbox's retirement leaves its queued events to the mailboxes: none of its generation is given after a restart, kept rejected as it is taken up (GPT round 8, round 10)", async () => {
+  const path = join(tempDir(), "household.db");
+  const store = new SqliteStore(path);
+  const first = setup({ store, generationGone: goneIn(store) });
+  const generation = store.ensureInboxGeneration("work", "feed");
+  await first.delivery.suspend("work", "sibling");
+  first.delivery.send("work", "sibling", { text: "of its generation", origin: "inbox", ref: "house-inbox:feed:b:sibling" as MessageRef, inboxGeneration: generation });
+  first.delivery.send("work", "sibling", { text: "another inbox's", origin: "inbox", ref: "house-inbox:other:c:sibling" as MessageRef });
+  first.delivery.stop();
+  // Retired with no mailbox told (Household stopped): its row as it was, its generation gone for good.
+  expect(store.retireInbox("work", "feed", Number.MAX_SAFE_INTEGER)).toBe(generation);
+  expect(store.byRef("work", "house-inbox:feed:b:sibling" as MessageRef)?.status).toBe("received");
+  const again = setup({ store, generationGone: goneIn(store) });
+  try {
+    await waitFor(() => again.sent.length === 1);
+    await Bun.sleep(30);
+    expect(again.sent.map((one) => one.text).join("\n")).not.toContain("of its generation");
+    expect(again.sent[0]!.text).toContain("another inbox's");
+    expect(store.byRef("work", "house-inbox:feed:b:sibling" as MessageRef)?.status).toBe("rejected");
+  } finally { again.delivery.stop(); store.close(); }
+});
+
+test("a suspended bot's queued event of a removed inbox is not given once the id is made again with another feed and the same subscriber: withdrawn (GPT round 8)", async () => {
+  const { HouseInboxes } = await import("../../src/app/house-inboxes");
+  const { houseInboxSchema } = await import("../../src/core/house-inboxes");
+  const store = new SqliteStore(":memory:");
+  const { delivery, sent } = setup({ store, generationGone: goneIn(store) });
+  const service = new HouseInboxes(store, {
+    post: async () => {},
+    pet: (house, inbox, pet, item, _at, generation) => { delivery.send(house, pet, { text: `${inbox.title}: ${item.title}`, origin: "inbox", ref: `house-inbox:${inbox.name}:${item.id}:${pet}` as MessageRef, ...(generation === undefined ? {} : { inboxGeneration: generation }) }); },
+  }, async () => ({ items: [{ id: "1", title: "old news", text: "x" }], cursor: "1" }), () => 1_000_000, undefined, new Uint8Array(), undefined, undefined, {
+    // As the daemon wires it: a generation ended, its events leave the bots' mailboxes (and those from before generations).
+    withdrawn: withdrawnIn(store, delivery),
+  });
+  const workspace = (inbox: ReturnType<typeof houseInboxSchema.parse>) => [{ name: "work", network: { kind: "allowlist" as const, allow: [] }, pets: [{ name: "sibling" }], channels: [], people: { owners: [] }, features: { inboxes: true }, inboxes: [inbox] }];
+  try {
+    const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["sibling"], initial: "latest", source: { kind: "rss", url: "https://feeds.example.com/rss" } });
+    await delivery.suspend("work", "sibling");
+    void service.applied(workspace(feed), workspace(feed), service.readPoint());
+    await service.run("work", "feed");
+    const queued = store.unfinished("work", "sibling").filter((message) => message.origin === "inbox");
+    expect(queued.map((message) => store.messageInboxGeneration(message.id))).toEqual([store.inboxGeneration("work", "feed")]);
+    // And one queued before generations were kept, of the same id.
+    delivery.send("work", "sibling", { text: "from before", origin: "inbox", ref: "house-inbox:feed:0:sibling" as MessageRef });
+    // Removed, then made again with another feed and the same subscriber; both reloads read the new one.
+    service.removed("work", "feed");
+    service.created("work", "feed");
+    const replacement = houseInboxSchema.parse({ ...feed, source: { kind: "rss", url: "https://other.example.com/rss" } });
+    void service.applied(workspace(replacement), workspace(replacement), service.readPoint());
+    delivery.send("work", "sibling", { text: "owner's", origin: "cli" });
+    delivery.resume("work", "sibling");
+    await waitFor(() => sent.length === 1);
+    await Bun.sleep(30);
+    expect(sent.map((one) => one.text).join("\n")).not.toMatch(/old news|from before/);
+    expect(store.byRef("work", "house-inbox:feed:0:sibling" as MessageRef)?.status).toBe("rejected");
+    expect(store.byRef("work", queued[0]!.ref!)?.status).toBe("rejected");
+  } finally { delivery.stop(); await service.stop(); }
+});
+
+test("Codex: an inbox retired and made again while its event is inside the send finishes that send, before input or after: kept delivered, and later messages flow (GPT round 9, round 10)", async () => {
+  for (const when of ["before input", "after input"] as const) {
+    const store = new SqliteStore(":memory:");
+    const typed: string[] = [];
+    let statuses = 0;
+    let hold!: () => void;
+    const held = new Promise<void>((resolve) => { hold = resolve; });
+    let reached!: () => void;
+    const inside = new Promise<void>((resolve) => { reached = resolve; });
+    const exec: Exec = async (command, stdin) => {
+      const action = command.at(-1);
+      // The status read inside `send` (the first is the idle probe's): held there, or at the input itself.
+      if (action === "status" && ++statuses === 2 && when === "before input") { reached(); await held; }
+      if (action === "status") return { ok: true, output: JSON.stringify({ ready: true, busy: false, dialog: false }) };
+      if (action === "send") {
+        typed.push(JSON.parse(stdin!).text);
+        if (when === "after input" && typed.length === 1) { reached(); await held; }
+        return { ok: true, output: JSON.stringify({ sent: true }) };
+      }
+      return { ok: false, output: "" };
+    };
+    const { delivery, pet, post } = setup({ store, exec, generationGone: goneIn(store) });
+    delivery.setPets([{ ...pet, agent: codexAppServer }]);
+    try {
+      const generation = store.ensureInboxGeneration("work", "feed");
+      delivery.send("work", "sibling", { text: "old feed's", origin: "inbox", ref: "house-inbox:feed:a:sibling" as MessageRef, inboxGeneration: generation });
+      await inside;
+      // Removed and made again (another feed) while it is inside the send: handed to the harness, it finishes.
+      store.retireInbox("work", "feed", Number.MAX_SAFE_INTEGER);
+      store.newInboxGeneration("work", "feed");
+      hold();
+      await waitFor(() => store.byRef("work", "house-inbox:feed:a:sibling" as MessageRef)?.status === "delivered");
+      expect([when, typed.length]).toEqual([when, 1]);
+      // Its turn ends; what comes after goes.
+      await post({ kind: "turn-finished", text: "done" });
+      delivery.send("work", "sibling", { text: "owner's", origin: "cli" });
+      await waitFor(() => typed.some((text) => text.includes("owner's")));
+    } finally { delivery.stop(); }
+  }
+});
+
+test("Claude Code: an inbox retired and made again after its event was pasted finishes that send: Enter pressed, kept delivered, and the mailbox goes on (round 10)", async () => {
+  const store = new SqliteStore(":memory:");
+  const state = { box: "", loaded: "", pastes: 0, enters: 0 };
+  let retire!: () => void;
+  const exec: Exec = async (command, stdin) => {
+    const words = command.join(" ");
+    if (words.includes("display-message")) return { ok: true, output: "0" };
+    if (words.includes("capture-pane")) return { ok: true, output: claudeScreen(state.box) };
+    if (words.includes("load-buffer")) { state.loaded = stdin ?? ""; return { ok: true, output: "" }; }
+    if (words.includes("paste-buffer")) { state.pastes++; state.box = state.loaded.split("\n")[0]!; if (state.pastes === 1) retire(); return { ok: true, output: "" }; }
+    if (words.includes("send-keys") && words.endsWith("Enter")) { state.enters++; state.box = ""; return { ok: true, output: "" }; }
+    return { ok: true, output: "" };
+  };
+  const { delivery, pet, post, statuses } = setup({ store, exec, generationGone: goneIn(store) });
+  delivery.setPets([{ ...pet, agent: claudeCodeTmux }]);
+  try {
+    const generation = store.ensureInboxGeneration("work", "feed");
+    // Removed and made again right after the paste, before Enter.
+    retire = () => { store.retireInbox("work", "feed", Number.MAX_SAFE_INTEGER); store.newInboxGeneration("work", "feed"); };
+    delivery.send("work", "sibling", { text: "old feed's", origin: "inbox", ref: "house-inbox:feed:a:sibling" as MessageRef, inboxGeneration: generation });
+    await waitFor(() => store.byRef("work", "house-inbox:feed:a:sibling" as MessageRef)?.status === "delivered", 5000);
+    expect([state.pastes, state.enters]).toEqual([1, 1]);
+    await post({ kind: "turn-finished", text: "done" });
+    delivery.send("work", "sibling", { text: "owner's", origin: "cli" });
+    await waitFor(() => state.enters === 2, 5000);
+    expect(statuses()).not.toContain("owner's:received");
+  } finally { delivery.stop(); }
+});
+
+test("a refused send of an inbox event withdrawn for good meanwhile is not queued again: the store's word holds for its copy (GPT round 9)", async () => {
+  const store = new SqliteStore(":memory:");
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const { delivery, sent } = setup({ store, generationGone: goneIn(store), sends: [held.then(() => ({ status: "refused", reason: "not ready" }) as SendResult)] });
+  try {
+    const generation = store.ensureInboxGeneration("work", "feed");
+    delivery.send("work", "sibling", { text: "withdrawn meanwhile", origin: "inbox", ref: "house-inbox:feed:a:sibling" as MessageRef, inboxGeneration: generation });
+    await waitFor(() => sent.length === 1);
+    // Withdrawn in the store while the send was out (its mailbox copy not told), then the send is refused.
+    const row = store.byRef("work", "house-inbox:feed:a:sibling" as MessageRef)!;
+    expect(store.setStatus(row.id, "rejected", "received")).toBe(true);
+    release();
+    delivery.send("work", "sibling", { text: "owner's", origin: "cli" });
+    await waitFor(() => sent.length === 2);
+    await Bun.sleep(50);
+    expect(sent.slice(1).map((one) => one.text).join("\n")).not.toContain("withdrawn meanwhile");
+    expect(store.byRef("work", "house-inbox:feed:a:sibling" as MessageRef)?.status).toBe("rejected");
+  } finally { delivery.stop(); }
+});
+
+test("an inbox event given and not answered, of a generation retired since, is not given again after its VM restarts or a fresh start (GPT round 9)", async () => {
+  for (const how of ["VM restart", "fresh start"] as const) {
+    const path = join(tempDir(), "household.db");
+    const store = new SqliteStore(path);
+    const one = setup({ store, generationGone: goneIn(store) });
+    const generation = store.ensureInboxGeneration("work", "feed");
+    one.delivery.send("work", "sibling", { text: "given once", origin: "inbox", ref: "house-inbox:feed:a:sibling" as MessageRef, inboxGeneration: generation });
+    await waitFor(() => one.sent.length === 1);
+    expect(store.byRef("work", "house-inbox:feed:a:sibling" as MessageRef)?.status).toBe("delivered");
+    // Removed and made again while it waits for its answer.
+    store.retireInbox("work", "feed", Number.MAX_SAFE_INTEGER);
+    store.newInboxGeneration("work", "feed");
+    let again = one;
+    if (how === "VM restart") one.delivery.restarted("work", "sibling");
+    else { one.delivery.stop(); again = setup({ store, generationGone: goneIn(store) }); }
+    try {
+      again.delivery.send("work", "sibling", { text: "owner's", origin: "cli" });
+      await waitFor(() => again.sent.some((each) => each.text.includes("owner's")));
+      await Bun.sleep(50);
+      expect([how, again.sent.filter((each) => each.text.includes("given once")).length]).toEqual([how, how === "VM restart" ? 1 : 0]);
+      expect(store.byRef("work", "house-inbox:feed:a:sibling" as MessageRef)?.status).toBe("rejected");
+    } finally { again.delivery.stop(); store.close(); }
+  }
+});
+
+test("the same id, feed, channel and subscriber made again while the bot is stopped: the new generation's item is posted and given, never taken for the removed one's (GPT round 9)", async () => {
+  const { HouseInboxes } = await import("../../src/app/house-inboxes");
+  const { houseInboxSchema } = await import("../../src/core/house-inboxes");
+  const store = new SqliteStore(":memory:");
+  const { delivery, sent } = setup({ store, generationGone: goneIn(store) });
+  const posts = new Set<string>();
+  const service = new HouseInboxes(store, {
+    // As the channel does: a ref already posted is a repeat.
+    post: async (_house, inbox, item) => { posts.add(`house-inbox:${inbox.name}:${item.id}`); },
+    pet: (house, inbox, pet, item, _at, generation) => { delivery.send(house, pet, { text: `${inbox.title}: ${item.title}`, origin: "inbox", ref: `house-inbox:${inbox.name}:${item.id}:${pet}` as MessageRef, ...(generation === undefined ? {} : { inboxGeneration: generation }) }); },
+  }, async () => ({ items: [{ id: "1", title: "the news", text: "x" }], cursor: "1" }), () => 1_000_000, undefined, new Uint8Array(), undefined, undefined, {
+    withdrawn: withdrawnIn(store, delivery),
+  });
+  const feed = houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "1", pets: ["sibling"], initial: "latest", source: { kind: "rss", url: "https://feeds.example.com/rss" } });
+  const workspace = [{ name: "work", network: { kind: "allowlist" as const, allow: [] }, pets: [{ name: "sibling" }], channels: [], people: { owners: [] }, features: { inboxes: true }, inboxes: [feed] }];
+  try {
+    await delivery.suspend("work", "sibling");
+    void service.applied(workspace, workspace, service.readPoint());
+    await service.run("work", "feed");
+    expect(posts.size).toBe(1);
+    service.removed("work", "feed");
+    service.created("work", "feed");
+    void service.applied(workspace, workspace, service.readPoint());
+    await service.run("work", "feed");
+    // Its own post and its own queued event, apart from the removed one's (rejected).
+    expect(posts.size).toBe(2);
+    expect(store.unfinished("work", "sibling").filter((message) => message.status === "received").map((message) => store.messageInboxGeneration(message.id))).toEqual([store.inboxGeneration("work", "feed")]);
+    delivery.resume("work", "sibling");
+    await waitFor(() => sent.length === 1);
+    expect(sent[0]!.text).toContain("the news");
+  } finally { delivery.stop(); await service.stop(); }
+});
+
+test("an inbox event queued before generations were kept is not given once its inbox has one it never took (made again through Household), its mailbox copy untold (GPT round 9)", async () => {
+  const store = new SqliteStore(":memory:");
+  const { delivery, sent } = setup({ store, generationGone: goneIn(store) });
+  try {
+    await delivery.suspend("work", "sibling");
+    delivery.send("work", "sibling", { text: "from before", origin: "inbox", ref: "house-inbox:feed:a:sibling" as MessageRef });
+    delivery.send("work", "sibling", { text: "owner's", origin: "cli" });
+    // Made through Household: a generation it never took (its row withdrawn in the store; the mailbox not told).
+    store.newInboxGeneration("work", "feed");
+    delivery.resume("work", "sibling");
+    await waitFor(() => sent.length === 1);
+    await Bun.sleep(30);
+    expect(sent.map((one) => one.text).join("\n")).not.toContain("from before");
+  } finally { delivery.stop(); }
+});
+
+test("an inbox event in flight when its inbox is paused or its bot unsubscribed: refused, it is not retried; given, it is not given again after its VM restarts (round 10)", async () => {
+  for (const how of ["refused", "VM restart"] as const) {
+    const store = new SqliteStore(":memory:");
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const sends = how === "refused" ? [held.then(() => ({ status: "refused", reason: "not ready" }) as SendResult)] : [held.then(() => ({ status: "sent" }) as SendResult)];
+    // Where it stands the moment it is back (the refusal settled, the VM restarted): withdrawn there and then, not later.
+    let back: string | undefined;
+    const { delivery, pet, sent } = setup({ store, generationGone: goneIn(store), sends, refused: () => { back = store.byRef("work", "house-inbox:feed:a:sibling" as MessageRef)?.status; } });
+    try {
+      const generation = store.ensureInboxGeneration("work", "feed");
+      delivery.send("work", "sibling", { text: "paused meanwhile", origin: "inbox", ref: "house-inbox:feed:a:sibling" as MessageRef, inboxGeneration: generation });
+      await waitFor(() => sent.length === 1);
+      // The reload that pauses it (or takes the bot off it): no longer for the bot, by the config it was placed by.
+      delivery.setPets([pet], [], { eligible: (_house, _pet, message) => !message.ref?.startsWith("house-inbox:feed:") });
+      release();
+      if (how === "VM restart") {
+        await waitFor(() => store.byRef("work", "house-inbox:feed:a:sibling" as MessageRef)?.status === "delivered");
+        delivery.restarted("work", "sibling");
+        back = store.byRef("work", "house-inbox:feed:a:sibling" as MessageRef)?.status;
+      } else await waitFor(() => back !== undefined);
+      expect([how, back]).toEqual([how, "rejected"]);
+      delivery.send("work", "sibling", { text: "owner's", origin: "cli" });
+      await waitFor(() => sent.some((one) => one.text.includes("owner's")));
+      await Bun.sleep(50);
+      expect([how, sent.filter((one) => one.text.includes("paused meanwhile")).length]).toEqual([how, 1]);
+      expect(store.byRef("work", "house-inbox:feed:a:sibling" as MessageRef)?.status).toBe("rejected");
+    } finally { delivery.stop(); }
+  }
+});
+
+test("an inbox event with no generation (queued before generations were kept, or by v0.24 after a downgrade) is judged by the old rules alone: given while its inbox goes on, even with a live generation (round 12)", async () => {
+  const store = new SqliteStore(":memory:");
+  const { delivery, sent } = setup({ store, generationGone: goneIn(store) });
+  try {
+    store.ensureInboxGeneration("work", "feed");
+    delivery.send("work", "sibling", { text: "from before", origin: "inbox", ref: "house-inbox:feed:a:sibling" as MessageRef });
+    await waitFor(() => sent.length === 1);
+    expect(sent[0]!.text).toContain("from before");
+  } finally { delivery.stop(); }
 });

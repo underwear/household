@@ -58,7 +58,7 @@ export class Previews {
   /** The ports of this computer previews listen on now: no owner destination may reach one (p5-design.md §3.6). */
   openPorts(): number[] {
     return [...this.entries.values()].flatMap((e) => {
-      if (!e.listener) return [];
+      if (e.done || !e.listener) return [];
       try { const port = Number(new URL(e.listener.url).port); return port > 0 ? [port] : []; } catch { return []; }
     });
   }
