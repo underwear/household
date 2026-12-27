@@ -111,7 +111,7 @@ function setup(options: { poll?: InboxSourceContribution["poll"]; table?: Record
   const destinations = new InboxDestinations({ owner, kind: (kind) => knownInboxKind(kind) ?? late.host?.inboxProviders().get(kind)?.described, dialer });
   // The http family is plugin Inboxes' (P5.6): its kinds as its host would hand them, beside the fixture provider's.
   const holder: { seam?: InboxSeam } = {};
-  const http = httpProviders(() => holder.seam!, async () => ({ items: [] }));
+  const http = httpProviders(async () => ({ items: [] }));
   const seam = new InboxSeam({
     core: coreProviders(async () => ({ items: [] })), plugins: () => new Map([...http, ...late.host!.inboxProviders()]), destinations, key: new Uint8Array([9]),
     deliver: { post: async (_h, _i, item) => { posted.push(item); }, pet: (_h, _i, pet, item) => { delivered.push({ pet, item }); } },
@@ -207,6 +207,43 @@ describe("owner destinations through fetchOwned (§3.6)", () => {
     }
     expect(s.dialed).toHaveLength(1);
     expect(s.host.list().find((each) => each.id === "notesrc")?.outbound).toEqual({ dispatched: 1, refused: 4 });
+  });
+
+  test("each poll reaches its own inbox's record alone: two inboxes on one origin with differing records, in either order, across workspaces, and a draft's test its own classification (P5.6 review H2)", async () => {
+    // A server on the owner's network: both inboxes saved while it answered at .5; it moved to .6 and only B was saved again.
+    const table: Record<string, string[]> = { "notes.lan": ["192.168.1.5"] };
+    const fetched = async (source: unknown) => {
+      const response = await s.seen.provider!.net!.fetchOwned!((source as { url: string }).url);
+      return { items: [{ id: "n", title: `status ${response.status}`, text: "" }] };
+    };
+    const s = setup({ table, poll: (source) => fetched(source), test: () => (source) => fetched(source) });
+    await start(s.host);
+    const on = (name: string, path: string) => ({ ...notes, name, title: name, source: { kind: "notes", url: `https://notes.lan/${path}`, token: `token-${name}` } }) as unknown as HouseInbox;
+    const a = on("alpha", "a"), b = on("beta", "b");
+    const home: House = { ...HOUSE, name: "home", inboxes: [] };
+    await s.destinations.save("work", a);
+    await s.destinations.save("work", b);
+    await s.destinations.save("home", b);
+    table["notes.lan"] = ["192.168.1.6"];
+    await s.destinations.save("work", b);
+    await s.destinations.save("home", b);
+    const poll = (house: string, name: string) => s.seam.poll(house, name, undefined, AbortSignal.timeout(2000));
+    for (const houses of [[{ ...HOUSE, inboxes: [a, b] }], [{ ...HOUSE, inboxes: [b, a] }], [{ ...HOUSE, inboxes: [a] }, { ...home, inboxes: [b] }], [{ ...home, inboxes: [b] }, { ...HOUSE, inboxes: [a] }]]) {
+      s.seam.setHouses(houses);
+      s.dialed.length = 0;
+      const [first, second] = houses.length === 1 ? ["work", "work"] : houses[0]!.name === "work" ? ["work", "home"] : ["work", "home"];
+      // B, saved again, reaches the server where it is now; A, pinned to where it was, is refused, whichever comes first.
+      expect((await poll(second, "beta")).items[0]!.title).toBe("status 200");
+      expect(s.dialed.map(({ target }) => target.address)).toEqual(["192.168.1.6"]);
+      await expect(poll(first, "alpha")).rejects.toThrow("notes.lan");
+      expect(s.dialed).toHaveLength(1);
+    }
+    // A draft of the same origin is tested by its own classification (where the server is now), never A's stale record.
+    s.seam.setHouses([{ ...HOUSE, inboxes: [a] }]);
+    s.dialed.length = 0;
+    const draft = on("gamma", "c");
+    expect((await s.seam.test("work", draft, AbortSignal.timeout(2000))).items[0]!.title).toBe("status 200");
+    expect(s.dialed.map(({ target }) => target.address)).toEqual(["192.168.1.6"]);
   });
 
   test("Test connection of a draft: its destination classified for that call alone, reachable from the provider's test only", async () => {

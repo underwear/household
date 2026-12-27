@@ -30,7 +30,11 @@ export interface SourceProvider {
   /** Whose it is: core, or a plugin's id. */
   owner: string;
   described: DescribedInboxSource;
-  poll(source: SourceFields, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, name: string, scope: string, get?: SourceFetch): Promise<unknown>;
+  /**
+   * `owned`: for a plugin's kind, this inbox's own owner destination (its record's targets) alone: what its
+   * `fetchOwned` reaches while the call runs, never another inbox's record of the same origin (P5.6 review H2).
+   */
+  poll(source: SourceFields, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, name: string, scope: string, get?: SourceFetch, owned?: readonly OwnedTarget[]): Promise<unknown>;
   /** `draft`: a plugin provider's draft destination for this call alone (its `fetchOwned` reaches it while the call runs). */
   test?(source: SourceFields, signal: AbortSignal, name: string, get?: SourceFetch, draft?: readonly OwnedTarget[]): Promise<unknown>;
   lease?(source: SourceFields, signal: AbortSignal, waiting: (holder: string) => void): Promise<(() => void) | undefined> | null;
@@ -296,7 +300,10 @@ export class InboxSeam {
     // screened and pinned the same way, at each request).
     const fetch = await this.fetchOf(house, inbox, false, signal);
     const get = provider.owner === "core" ? fetch : undefined;
-    const raw = await provider.poll(source, cursor, inbox.initial, signal, inbox.title, alertScope(this.deps.key, house, inbox.name), get);
+    // A plugin's kind reaches this inbox's own destination alone, screened at each request by its own record.
+    const targets = provider.owner === "core" ? undefined : this.deps.destinations?.targets(house, inbox);
+    const owned = targets === undefined || "refused" in targets ? [] : targets;
+    const raw = await provider.poll(source, cursor, inbox.initial, signal, inbox.title, alertScope(this.deps.key, house, inbox.name), get, owned);
     const result = pollResultSchema.parse(raw);
     return { ...result, items: result.items.map((item) => ingestItem(item, masks)) };
   }

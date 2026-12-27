@@ -130,6 +130,11 @@ export interface CallRecord {
    * this call alone, which the provider's `ctx.net.fetchOwned` may reach while the call runs. Nothing else may use it.
    */
   ownedDraft?: readonly OwnedTarget[];
+  /**
+   * The inbox an inbox source's poll is for (P5.6 review H2): its own owner destination's targets, the only ones its
+   * `fetchOwned` reaches from this call and what it starts, never another inbox's record of the same origin.
+   */
+  ownedInbox?: readonly OwnedTarget[];
 }
 
 /**
@@ -2800,10 +2805,13 @@ export class PluginHost {
       return [[source.kind, {
         owner: entry.id,
         described,
-        poll: (fields, cursor, initial, signal, title, scope) => this.call(entry.id, gen, `its inbox source ${source.kind}'s poll`, () => source.poll(fields, cursor, initial, signalOf(signal), title, scope)),
+        // Its inbox's own destination rides in the call's record: its fetchOwned reaches that record's targets alone.
+        poll: (fields, cursor, initial, signal, title, scope, _get, owned) => this.call(entry.id, gen, `its inbox source ${source.kind}'s poll`, () => source.poll(fields, cursor, initial, signalOf(signal), title, scope), { record: (record) => { record.ownedInbox = owned ?? []; } }),
         // The draft rides in the call's record while the call runs, and goes when its signal aborts too: a test that
         // never settles (its owner's request answered, too long) reaches the draft no more.
+        // A test reaches its draft's classification alone: never a saved inbox's record of the same origin (H2).
         ...(test ? { test: (fields, signal, title, _get, draft) => this.call(entry.id, gen, `its inbox source ${source.kind}'s test`, () => test(fields, signalOf(signal), title), { record: (record) => {
+          record.ownedInbox = [];
           if (!draft) return;
           record.ownedDraft = draft;
           const drop = () => { delete record.ownedDraft; };
@@ -3066,10 +3074,14 @@ export class PluginHost {
         if (!this.admits(entry, gen, "net")) return this.park(new HouseholdError(offWords(entry.label)));
         const record = this.calls.getStore();
         // A test's draft only while its call runs: a timer or continuation it started outlives the call, never the draft.
-        const draft = record?.plugin === entry.id && record.generation === gen.id && !record.settled ? record.ownedDraft ?? [] : [];
+        const own = record?.plugin === entry.id && record.generation === gen.id ? record : undefined;
+        // A test's draft alone during its call; an inbox's poll its own record's targets alone (P5.6 review H2); else
+        // (no inbox's call) every enabled inbox's of its kinds.
+        const draft = own && !own.settled ? own.ownedDraft : undefined;
+        const targets = draft ?? own?.ownedInbox ?? seam.ownedTargets(kinds);
         const signal = init?.signal instanceof AbortSignal ? AbortSignal.any([init.signal, gen.controller.signal]) : gen.controller.signal;
         try {
-          return await ownedFetch(this.outbound.dialer, [...seam.ownedTargets(kinds), ...draft], url, { ...init, signal }, {
+          return await ownedFetch(this.outbound.dialer, targets, url, { ...init, signal }, {
             dispatched: () => { counts.dispatched++; if (record?.plugin === entry.id && record.generation === gen.id) record.ledger.dispatched++; },
             refused: () => { counts.refused++; },
           });

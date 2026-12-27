@@ -37,7 +37,7 @@ function seam(options: { poll?: Poller; plugins?: Map<string, SourceProvider>; l
   const delivered: { inbox: HouseInbox; pet: string; item: InboxItem; at?: string }[] = [];
   const holder: { seam?: InboxSeam } = {};
   // The http family is plugin Inboxes' (P5.6): its kinds as the host hands them to the seam, read by the test's poller.
-  const http = httpProviders(() => holder.seam!, options.poll ?? (async () => ({ items: [] })));
+  const http = httpProviders(options.poll ?? (async () => ({ items: [] })));
   const instance = new InboxSeam({
     core: coreProviders(options.poll ?? (async () => ({ items: [] }))),
     plugins: () => new Map([...http, ...(options.plugins ?? [])]),
