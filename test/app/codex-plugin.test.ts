@@ -1,3 +1,4 @@
+import { editVia } from "../edit-via";
 import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -257,7 +258,7 @@ test("upgrade with a real local `codex` copy installed: Codex not started (faile
   }
   // Household stopped: the CLI, doctor and house images decide as the daemon did, the database untouched.
   expect(await codexOffline(f)).toEqual({ blocked: CODEX_BLOCKED, harness: false, bot: daemonBot, image: "codex-app-server (plugin failed)" });
-  await expect(runPlugins(f.paths, f.config, "plugin", ["disable", "codex"], {})).rejects.toThrow(CODEX_BLOCKED);
+  await expect(runPlugins(f.paths, f.config, "plugin", ["disable", "codex"], {}, undefined, undefined, editVia(f.paths, f.config))).rejects.toThrow(CODEX_BLOCKED);
   const healthy = async () => ({ ok: true, stdout: "", stderr: "" });
   expect(await doctor({ paths: f.paths, config: f.config, run: healthy, msb: healthy })).toContainEqual({ ok: false, text: `plugin Codex: failed: ${CODEX_BLOCKED}` });
   // Removing the copy is the way out: Codex is tried at once, its section read as its own.

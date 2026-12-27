@@ -62,6 +62,7 @@ import { HIDDEN } from "../../src/app/inbox-masking";
 import { spyOn } from "bun:test";
 import { createServer } from "node:net";
 import { removeChannelLine, runMore } from "../../src/cli/commands";
+import { editOrRoute } from "../../src/app/config-writes";
 import { doctor, outboundFindings } from "../../src/app/doctor";
 import { runEndpoints } from "../../src/cli/endpoints";
 import { runInboxes } from "../../src/cli/inboxes";
@@ -1070,7 +1071,13 @@ test("a channel of a kind this Household doesn't have: the daemon starts, the re
     // Removed by the id the admin and `house workspace show` print, from the CLI: through the daemon's route (an offline
     // store of the CLI's own has another key, and is not asked), said by its kind and place: the other channel stays.
     const offline = async () => { throw new Error("the CLI's own store was asked"); };
-    expect(await removeChannelLine(paths, offline, "work", view.channels[0]!.id)).toBe(`workspace 'work': its channel ${view.channels[0]!.id} removed`);
+    // The daemon's lock held, as a running Household holds it: the CLI takes it first, finds it the daemon's, and goes to it.
+    const held = await holdInstanceLock(paths.stateDir);
+    try {
+      expect(await removeChannelLine((plan) => editOrRoute({ paths, store: () => deps.config }, plan), offline, "work", view.channels[0]!.id)).toEqual({ via: "daemon", value: `workspace 'work': its channel ${view.channels[0]!.id} removed` });
+    } finally {
+      held.release();
+    }
     expect(await Bun.file(paths.configFile).text()).not.toContain("matrix-room");
     expect(lines.some((line) => line.includes("workspace work no longer has channel 1 (matrix-room)"))).toBe(true);
     expect(((await api("GET", "/api/houses/work"))!.body as HouseView).channels.map(({ kind }) => kind)).toEqual(["telegram-private"]);

@@ -1,3 +1,4 @@
+import { editVia } from "../edit-via";
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -50,7 +51,7 @@ function deps(paths: Paths, config: ConfigStore, sources: CredentialSource[], an
   const said: string[] = [];
   const asked: string[] = [];
   const io = { say: (line = "") => { said.push(line); }, ask: async (question: string) => { asked.push(question); return answers.shift() ?? ""; } };
-  const keyDeps: KeyCommandDeps = { paths, config, sources: () => sources, io, ensureDaemon };
+  const keyDeps: KeyCommandDeps = { paths, config, sources: () => sources, io, ensureDaemon, edit: editVia(paths, config) };
   return { keyDeps, said, asked };
 }
 
@@ -128,7 +129,7 @@ test("with no daemon, a key's removal starts no source: it holds the daemon's lo
   const run = deps(paths, watched, spies.sources);
   expect(await keyRemove(run.keyDeps, "gone")).toBe("here");
   expect(refused).toBeInstanceOf(InstanceLockHeld);
-  expect((refused as InstanceLockHeld).holder).toBe("signin");
+  expect((refused as InstanceLockHeld).holder).toBe("cli");
   expect((await config.load()).keys.map(({ name }) => name)).toEqual(["kept"]);
   for (const source of spies.sources) expect([source.id, existsSync(folder(source, "gone")), existsSync(folder(source, "kept"))]).toEqual([source.id, false, true]);
   (await holdInstanceLock(paths.stateDir)).release(); // given up once done

@@ -144,6 +144,32 @@ export interface ChannelFields {
 const budgetInputs = (house: House) => [house.resources ?? null, house.pets.map(({ name, enabled, cpus, memoryMiB }) => [name, enabled !== false, cpus ?? null, memoryMiB ?? null])];
 
 /**
+ * What admits writes of a config file (a store's `gate`): `admit` is asked right before a write, under the config's lock,
+ * with the file's canonical path; it throws to refuse it, or resolves to what to call once the write landed or failed
+ * (so a scope that ends waits for the writes it admitted).
+ */
+export interface WriteGate {
+  admit(path: string): WriteTicket;
+}
+
+/** A write admitted by a gate: checked again right before it is published, and handed back once it landed or failed. */
+export interface WriteTicket {
+  /** Throws unless the write may still be published (the gate's lock still its holder's). */
+  publish(): void;
+  done(): void;
+}
+
+/** An edit made of several (`ConfigStore.inOneEdit`): one document changed step by step, written once at its end. */
+interface Session {
+  doc: Document;
+  household: Household;
+  /** The config's write count when it began: what each step's household is noted with (its ids good within it). */
+  count: number;
+  before: ((evidence: ConfigEvidence) => void)[];
+  after: (() => void)[];
+}
+
+/**
  * household.yaml is the source of truth; the CLI and the daemon's web UI are its editors.
  * Edits go through the yaml Document API so hand-written comments and ordering survive, one at a time
  * (a lock file next to the config), so two editors never lose each other's change. Each edit resolves to the
@@ -155,6 +181,10 @@ const budgetInputs = (house: House) => [house.resources ?? null, house.pets.map(
 export class ConfigStore {
   /** Told every config this store writes, under its lock, before the lock goes (`onWrite`). */
   private readonly written: ((household: Household) => void)[] = [];
+  /** Asked before a workspace is created, under the config's lock, in the edit that creates it (`onCreate`). */
+  private readonly creating: ((name: string) => void)[] = [];
+  /** Set only on the store an `inOneEdit` hands its work: its edits change that one document. */
+  private session?: Session;
 
   /**
    * `kinds`: the channel kinds whose adapters read their channels' own fields (the registry's, `knownChannelKinds`), asked
@@ -180,6 +210,12 @@ export class ConfigStore {
     private readonly allocations?: (house: string) => ResourceAllocation[],
     /** Awaited before every edit, before `check` runs: what the check reads is ready then (the CLI's one plugin read). */
     private readonly prepare?: () => Promise<unknown>,
+    /**
+     * What admits each write of the file (`WriteGate`): none, every write (the daemon's store, tests'). The CLI's stores
+     * have one: its default store admits none, and the one an offline edit holds admits writes only while it holds the
+     * daemon's lock (app/config-writes.ts).
+     */
+    private readonly gate?: WriteGate,
   ) { this.schemas = configSchemas(reservedEnv); }
 
   /** The schemas it checks a config and a capability with, for its `reservedEnv`. */
@@ -298,12 +334,32 @@ export class ConfigStore {
     this.written.push(listener);
   }
 
+  /**
+   * `check` asked before every workspace this store creates, under the config's lock, in the very edit that creates it:
+   * one that throws refuses the creation, nothing written (G2's: a name whose deleted workspace kept credential source
+   * accounts). Every creation goes through it, whoever asks (the CLI, setup, the API). Resolves to what takes it back.
+   */
+  onCreate(check: (name: string) => void): () => void {
+    this.creating.push(check);
+    return () => { const at = this.creating.indexOf(check); if (at >= 0) this.creating.splice(at, 1); };
+  }
+
+  /**
+   * `work` admitted by the gate (none: always) before anything of it runs (its preparation, a folder made, a check, a
+   * hook): the whole of it, the gate told once it is over however it ended.
+   */
+  private async admitted<T>(work: (ticket?: WriteTicket) => Promise<T>): Promise<T> {
+    const ticket = this.gate?.admit(this.canonicalPath());
+    try { return await work(ticket); } finally { ticket?.done(); }
+  }
+
   /** `work` with the config as it is now, under its lock: for what must derive from the current config, never a snapshot. */
   /**
    * `conclusive`: the read can tell a workspace is not there: the file is there, with a workspaces section (a missing or
    * blank file, or a bare `houses:`, parses as none, and is no proof that any is gone).
    */
   async withCurrent<T>(work: (household: Household, read: { conclusive: boolean }) => T): Promise<T> {
+    if (this.session) return work(this.session.household, { conclusive: true });
     await mkdir(dirname(this.path), { recursive: true });
     return withFileLock(this.canonicalPath(), async () => {
       const { doc, household, text } = await this.read();
@@ -340,6 +396,7 @@ export class ConfigStore {
 
   /** The config, read under the lock: never an edit half done. */
   async load(): Promise<Household> {
+    if (this.session) return this.session.household; // within one edit: the config as its steps so far made it
     if (!existsSync(dirname(this.path))) return (await this.read()).household;
     return withFileLock(this.canonicalPath(), async () => (await this.read()).household);
   }
@@ -663,6 +720,7 @@ export class ConfigStore {
   async createHouse(name: string, options: EditOptions = {}): Promise<Household> {
     return this.edit((doc, household) => {
       assertCanCreateHouse(household, name);
+      for (const check of this.creating) check(name);
       // Nothing beyond what its pets' agents need (the app adds those hosts); the owner extends `allow`.
       setIn(doc, ["houses", name], doc.createNode({ resources: DEFAULT_WORKSPACE_RESOURCES, network: { allow: [] } }));
     }, false, options);
@@ -1101,7 +1159,7 @@ export class ConfigStore {
    */
   async applyMigration(migration: ConfigMigration): Promise<false | "changed" | "unchanged"> {
     if (!existsSync(this.path)) return false;
-    return withFileLock(this.canonicalPath(), async () => {
+    return this.admitted((ticket) => withFileLock(this.canonicalPath(), async () => {
       const { doc } = await this.read();
       if (configVersionOf(doc) >= migration.id) return false;
       const before = doc.toString();
@@ -1109,10 +1167,11 @@ export class ConfigStore {
       const changed = doc.toString() !== before;
       setConfigVersion(doc, migration.id);
       parseHousehold(doc.toJS(), this.path, this.kinds(), this.schemas);
+      ticket?.publish();
       await this.countWrite();
       await writeWhole(this.path, doc.toString());
       return changed ? "changed" : "unchanged";
-    });
+    }));
   }
 
   /** Runs the config migrations it has not had, in order (the daemon runs them with the state's: app/migrations.ts). */
@@ -1148,52 +1207,120 @@ export class ConfigStore {
    * lock) is then the edit's own (`ConfigInvalid` stage "edit"), and names them.
    */
   private async edit(change: (doc: Document, household: Household) => void | PropertyKey[][], dryRun = false, options: EditOptions = {}): Promise<Household> {
-    await this.prepare?.();
-    await mkdir(dirname(this.path), { recursive: true });
-    const fresh = !existsSync(this.path);
-    return withFileLock(this.canonicalPath(), async () => {
-      const { doc, household } = await this.read();
-      if (doc.hasIn(["secrets"])) throw new HouseholdError("Legacy secrets need migration before editing: run house migrate apply, or start Household to migrate with a backup");
-      const refused = await options.precondition?.(household);
-      if (refused) throw new HouseholdError(refused);
-      if (fresh) setConfigVersion(doc, CONFIG_VERSION); // a new config is written at the latest: nothing to migrate
-      const before = new Set(this.check(household));
-      // What already keeps a workspace from applying (typed in by hand: the daemon pauses it) holds up no edit, and can be fixed here.
-      const problemsBefore = workspaceProblems(household.houses, this.kinds());
-      const unknownBefore = unknownKinds(household);
-      // Most edits return nothing of the kind (a one-line arrow may return whatever its call does).
-      const returned: unknown = change(doc, household), touched = Array.isArray(returned) ? returned as PropertyKey[][] : [];
-      let written: Household;
-      try { written = parseHousehold(doc.toJS(), this.path, this.kinds(), this.schemas); } // an edit that breaks the config is not written
-      catch (error) {
-        if (error instanceof ConfigInvalid) throw new ConfigInvalid(error.source, error.issues, error.list, "edit", touched);
-        throw error;
-      }
-      // Nor one that writes a channel of a kind this build does not know, or adds what keeps a workspace from applying.
-      const [unknown] = more(unknownBefore, unknownKinds(written));
-      if (unknown) {
-        const issue = unknownKindIssue(this.kinds(), ["houses", unknown.house, "channels", unknown.index]);
-        throw new ConfigInvalid(this.path, issuesText([issue]), [issue], "edit", touched);
-      }
-      const problems = more(problemsBefore, workspaceProblems(written.houses, this.kinds()));
-      if (problems.length > 0) throw problemsInvalid(this.path, problems, touched);
-      if (configVersionOf(doc) < 4 && written.houses.some(house => house.secrets?.length)) throw new HouseholdError("Workspace secrets need config migration first: run house migrate apply, or start Household to migrate with a backup");
-      const problem = this.overBudget(household, written);
-      if (problem) throw new HouseholdError(problem);
-      const added = this.check(written).filter((problem) => !before.has(problem));
-      if (added.length > 0) throw new HouseholdError(added.join("\n"));
-      if (dryRun) return written;
-      const previousText = existsSync(this.path) ? await Bun.file(this.path).text() : undefined;
-      const text = doc.toString();
-      options.beforeWrite?.({ before: configDigest(previousText ?? ""), after: configDigest(text) });
-      const count = await this.countWrite();
-      await writeWhole(this.path, text);
-      this.noted(written, text, count);
-      // Written for good (no rollback after this): the caller may record that it was.
-      options.afterWrite?.();
-      for (const listener of this.written) { try { listener(written); } catch { /* derived state; the next write or reload redoes it */ } }
-      return written;
+    if (this.session) return this.step(this.session, change, dryRun, options);
+    return this.admitted(async (ticket) => {
+      await this.prepare?.();
+      await mkdir(dirname(this.path), { recursive: true });
+      const fresh = !existsSync(this.path);
+      return withFileLock(this.canonicalPath(), async () => {
+        const { doc, household } = await this.read();
+        if (doc.hasIn(["secrets"])) throw new HouseholdError("Legacy secrets need migration before editing: run house migrate apply, or start Household to migrate with a backup");
+        const refused = await options.precondition?.(household);
+        if (refused) throw new HouseholdError(refused);
+        if (fresh) setConfigVersion(doc, CONFIG_VERSION); // a new config is written at the latest: nothing to migrate
+        const written = this.changed(doc, household, change);
+        if (dryRun) return written;
+        const previousText = existsSync(this.path) ? await Bun.file(this.path).text() : undefined;
+        const text = doc.toString();
+        options.beforeWrite?.({ before: configDigest(previousText ?? ""), after: configDigest(text) });
+        ticket?.publish();
+        const count = await this.countWrite();
+        await writeWhole(this.path, text);
+        this.noted(written, text, count);
+        // Written for good (no rollback after this): the caller may record that it was.
+        options.afterWrite?.();
+        for (const listener of this.written) { try { listener(written); } catch { /* derived state; the next write or reload redoes it */ } }
+        return written;
+      });
     });
+  }
+
+  /**
+   * `change` made to `doc` (the config `household` was read as) and checked as every edit is: the household it makes,
+   * or refused (thrown), `doc` changed either way.
+   */
+  private changed(doc: Document, household: Household, change: (doc: Document, household: Household) => void | PropertyKey[][]): Household {
+    const before = new Set(this.check(household));
+    // What already keeps a workspace from applying (typed in by hand: the daemon pauses it) holds up no edit, and can be fixed here.
+    const problemsBefore = workspaceProblems(household.houses, this.kinds());
+    const unknownBefore = unknownKinds(household);
+    // Most edits return nothing of the kind (a one-line arrow may return whatever its call does).
+    const returned: unknown = change(doc, household), touched = Array.isArray(returned) ? returned as PropertyKey[][] : [];
+    let written: Household;
+    try { written = parseHousehold(doc.toJS(), this.path, this.kinds(), this.schemas); } // an edit that breaks the config is not written
+    catch (error) {
+      if (error instanceof ConfigInvalid) throw new ConfigInvalid(error.source, error.issues, error.list, "edit", touched);
+      throw error;
+    }
+    // Nor one that writes a channel of a kind this build does not know, or adds what keeps a workspace from applying.
+    const [unknown] = more(unknownBefore, unknownKinds(written));
+    if (unknown) {
+      const issue = unknownKindIssue(this.kinds(), ["houses", unknown.house, "channels", unknown.index]);
+      throw new ConfigInvalid(this.path, issuesText([issue]), [issue], "edit", touched);
+    }
+    const problems = more(problemsBefore, workspaceProblems(written.houses, this.kinds()));
+    if (problems.length > 0) throw problemsInvalid(this.path, problems, touched);
+    if (configVersionOf(doc) < 4 && written.houses.some(house => house.secrets?.length)) throw new HouseholdError("Workspace secrets need config migration first: run house migrate apply, or start Household to migrate with a backup");
+    const problem = this.overBudget(household, written);
+    if (problem) throw new HouseholdError(problem);
+    const added = this.check(written).filter((problem) => !before.has(problem));
+    if (added.length > 0) throw new HouseholdError(added.join("\n"));
+    return written;
+  }
+
+  /** One step of an `inOneEdit`: made on a copy of its document, kept only once it passed every check (nothing written yet). */
+  private async step(session: Session, change: (doc: Document, household: Household) => void | PropertyKey[][], dryRun: boolean, options: EditOptions): Promise<Household> {
+    const refused = await options.precondition?.(session.household);
+    if (refused) throw new HouseholdError(refused);
+    const doc = session.doc.clone();
+    const written = this.changed(doc, session.household, change);
+    if (dryRun) return written;
+    session.doc = doc;
+    session.household = this.noted(written, doc.toString(), session.count);
+    if (options.beforeWrite) session.before.push(options.beforeWrite);
+    if (options.afterWrite) session.after.push(options.afterWrite);
+    return written;
+  }
+
+  /**
+   * Several changes as one edit of the file: `work` is handed a store whose edits (and reads: `load`) are of one document,
+   * under the config's lock taken once, each checked as any edit is; written once when `work` resolves (nothing, when it
+   * throws or changed nothing). Admitted by the gate before anything runs, for the whole of it.
+   */
+  async inOneEdit<T>(work: (tx: ConfigStore) => Promise<T>): Promise<T> {
+    if (this.session) return work(this);
+    return this.admitted(async (ticket) => {
+      await this.prepare?.();
+      await mkdir(dirname(this.path), { recursive: true });
+      const fresh = !existsSync(this.path);
+      return withFileLock(this.canonicalPath(), async () => {
+        const { doc, household, text: previousText } = await this.read();
+        if (doc.hasIn(["secrets"])) throw new HouseholdError("Legacy secrets need migration before editing: run house migrate apply, or start Household to migrate with a backup");
+        if (fresh) setConfigVersion(doc, CONFIG_VERSION);
+        const start = doc.toString();
+        const session: Session = { doc, household, count: await this.writeCount(), before: [], after: [] };
+        const tx = Object.create(this) as ConfigStore;
+        tx.session = session;
+        const value = await work(tx);
+        const text = session.doc.toString();
+        if (text === start && !fresh) return value;
+        for (const before of session.before) before({ before: configDigest(previousText), after: configDigest(text) });
+        ticket?.publish();
+        const count = await this.countWrite();
+        await writeWhole(this.path, text);
+        this.noted(session.household, text, count);
+        for (const after of session.after) after();
+        for (const listener of this.written) { try { listener(session.household); } catch { /* derived state */ } }
+        return value;
+      });
+    });
+  }
+
+  /** The config's revision now (its write count, then its text's digest), read without its lock: what a caller compares later. */
+  async revisionNow(): Promise<{ count: number; digest: string }> {
+    const count = await this.writeCount();
+    const text = existsSync(this.path) ? await Bun.file(this.path).text() : "";
+    return { count, digest: configDigest(text) };
   }
 }
 

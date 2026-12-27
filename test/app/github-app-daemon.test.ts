@@ -219,6 +219,8 @@ test("the daemon: a workspace removed from household.yaml by hand keeps its acco
     // Through Household, the name can't be made again meanwhile.
     const refused = (await f.api("POST", "/api/houses", { name: "lab" }))!;
     expect([refused.status, JSON.stringify(refused.body)]).toEqual([400, expect.stringContaining("a workspace named lab was deleted keeping its accounts of GitHub App: prune them first")]);
+    // Whatever creates it through the running Household's store (setup, the API, any other path): the store's own edit asks.
+    await expect(f.config.createHouse("lab")).rejects.toThrow("a workspace named lab was deleted keeping its accounts of GitHub App: prune them first");
     // A prune without its consent, or with another: refused, nothing deleted.
     expect((await f.api("DELETE", "/api/sources/orphans/lab"))!.status).toBe(400);
     expect((await f.api("DELETE", "/api/sources/orphans/lab?consent=another"))!.status).toBe(409);

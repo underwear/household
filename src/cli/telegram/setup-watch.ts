@@ -33,11 +33,13 @@ const processInterrupts: Interrupts = {
  * that left.
  */
 export function daemonWatch(paths: Paths, { path: pathOf, everyMs = 1000, cleanupMs = 2000, interrupts = processInterrupts }: { path: (kind: string) => Promise<string>; everyMs?: number; cleanupMs?: number; interrupts?: Interrupts }): WatchBot {
-  return async (token, { signal: given, onContact, onGroup, house, kind }) => {
+  return async (token, { signal: given, onContact, onGroup, house, kind, onListen }) => {
     if (!house || !kind) throw new HouseholdError("the daemon watches a bot for a workspace's channel: say which");
     const watch = await pathOf(kind);
     const { id } = await api<{ id: string }>(paths, "POST", watch, { house, kind, token });
     const path = `${watch}/${encodeURIComponent(id)}`;
+    // Kept for setup when the watch ends by itself (its id told): the wait is what setup hands the bot over by.
+    onListen?.(id);
     const interrupted = new AbortController();
     const signal = AbortSignal.any([given, interrupted.signal]);
     // The daemon's wait ended once, however the watch ends: within `cleanupMs`, answered or not.
@@ -68,7 +70,8 @@ export function daemonWatch(paths: Paths, { path: pathOf, everyMs = 1000, cleanu
       return "timeout";
     } finally {
       interrupts.off(onInterrupt);
-      await end();
+      // Ended unless setup keeps it (interrupted, or failed: ended either way; the daemon forgets one left, in time).
+      if (!onListen || interrupted.signal.aborted) await end();
     }
   };
 }
