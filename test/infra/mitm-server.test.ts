@@ -593,6 +593,14 @@ test("a value renewed, or a host the secret no longer names, while the request's
     // Tried again: the current value.
     expect((await once("signed", "Bearer placeholder")).status).toBe(200);
     expect(seen.map(({ headers }) => headers.authorization)).toEqual(["Bearer TOKEN-TWO"]);
+    // Whoever keeps it saying nothing of the value it is asked with: the file read again tells it was renewed.
+    coming = () => ({});
+    const blind = await send("signed", "Bearer placeholder");
+    await Bun.sleep(200);
+    secrets["key.sub"] = "TOKEN-THREE";
+    blind.go();
+    expect((await blind.answer).status).toBe(503);
+    expect(seen).toEqual([]);
     // An owner's secret a source keeps, renewed meanwhile: 503, then the current value.
     secrets["secret.work.vault"] = "VALUE-ONE";
     coming = () => ({});

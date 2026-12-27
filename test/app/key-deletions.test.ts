@@ -500,3 +500,22 @@ test("a record whose retirement fails after its deletion is tried again on its o
   await removal.done;
   expect([existsSync(kept), record(blind)]).toEqual([false, undefined]);
 });
+
+test("a removal whose deletion was cut short (a stop), then a pasted key of that name added while Household was not running: the next start deletes the old sign-in (its record names the key it removed) and keeps the pasted key", async () => {
+  const r = await rig({ failing: true, retryMs: { base: 30, max: 60 } });
+  const folder = signedIn(r.root, "k");
+  const { done } = await r.remove();
+  await Bun.sleep(80);
+  r.deletions.stop();
+  await done;
+  expect(record(r)).toBeDefined();
+  const offline = new ConfigStore(join(r.dir, "household.yaml"), knownChannelKinds, []);
+  await offline.addKey("k", { provider: "anthropic", value: "sk-ant-api03-pasted-key-of-the-test" });
+  // The next start, its source working again.
+  const next = claudeLike(r.root);
+  const deletions = new KeyDeletions({ records: r.store, sources: () => [next.source], renewing: () => false, quiet: async () => {}, keys: async () => (await r.config.load()).keys, log: { info: () => {}, warn: () => {} } });
+  deletions.resume();
+  await deletions.settled(Date.now() + 5000);
+  expect([existsSync(folder), record(r)]).toEqual([false, undefined]);
+  expect((await r.config.load()).keys.map(({ name, value }) => [name, value])).toEqual([["k", "sk-ant-api03-pasted-key-of-the-test"]]);
+});

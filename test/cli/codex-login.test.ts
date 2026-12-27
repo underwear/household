@@ -213,16 +213,25 @@ test("a ChatGPT sign-in whose key's name is removed before it is saved: refused 
 test("a ChatGPT sign-in whose setup fails (its folder can't be made) lets go of its attempt: the next one of that key starts", async () => {
   const setup = setupLogin();
   gatedFake(setup);
-  const parent = dirname(setup.root);
-  mkdirSync(parent, { recursive: true });
-  chmodSync(parent, 0o500);
-  const { start } = source(setup);
+  // The stores' folder in a place that can't be written to at first (the config's own stays writable).
+  const locked = tempDir();
+  const root = join(locked, "codex-auth");
+  const config = new ConfigStore(setup.paths.configFile, knownChannelKinds, []);
+  const live = codexSubscription.start({ root, keys: configKeys(config) });
+  if (live.mint?.kind !== "device") throw new Error("not a device sign-in");
+  const flow = live.mint.flow;
+  const start = async (name: string) => {
+    const before = process.env.HOUSEHOLD_CODEX;
+    process.env.HOUSEHOLD_CODEX = join(setup.bin, "codex");
+    try { return await flow.start(name); } finally { if (before === undefined) delete process.env.HOUSEHOLD_CODEX; else process.env.HOUSEHOLD_CODEX = before; }
+  };
+  chmodSync(locked, 0o500);
   try {
     await expect(start("subscription")).rejects.toThrow();
-  } finally { chmodSync(parent, 0o700); }
+  } finally { chmodSync(locked, 0o700); }
   const again = await start("subscription");
-  await tagNewest(setup.root, "a");
-  writeFileSync(join(setup.root, "go-a"), "1");
+  await tagNewest(root, "a");
+  writeFileSync(join(root, "go-a"), "1");
   await again.done;
-  expect(existsSync(join(setup.root, "subscription", "auth.json"))).toBe(true);
+  expect(existsSync(join(root, "subscription", "auth.json"))).toBe(true);
 }, 20_000);
