@@ -4,6 +4,9 @@ import { SeenChats } from "./chats.ts";
 import type { TelegramRuntime } from "./runtime.ts";
 import type { Update } from "./updates.ts";
 
+/** How long a stopped poller keeps its bot at most for requests not let go yet: Household's `NET_TIMEOUT_MAX_MS`. */
+const RELEASE_CAP_MS = 300_000;
+
 export interface TelegramBotOptions {
   /** For log lines, e.g. `house work`. */
   name: string;
@@ -13,6 +16,11 @@ export interface TelegramBotOptions {
   retryMs?: number;
   /** How long one getUpdates waits for updates. */
   pollSeconds?: number;
+  /**
+   * The most a stopped poller keeps its bot for requests its transport has not let go yet (one that ignores the
+   * abort): Household's own bound for a finishing run's locks (`NET_TIMEOUT_MAX_MS`, five minutes) unless given.
+   */
+  releaseCapMs?: number;
   /**
    * Who reads the bot, in the owner's words (read live: the bot kept while its workspace or channel changes), as its lock
    * names its poller (`ctx.messenger.holdBot`).
@@ -153,10 +161,16 @@ export class TelegramBot {
       // Its loop catches everything it can; what is left (the plugin turned off under it) ends the read, quietly.
     } finally {
       // Its poll ends now (no one waits on a slow cancellation: not a reload, not a stop), but the bot's lock goes only
-      // once its requests have been let go by their transport, a cancelled getUpdates too: the bot's next reader (an
-      // inbox, another channel) never reads beside one still on its way to Telegram.
+      // once its requests have been let go by their transport, a cancelled getUpdates too, so the bot's next reader (an
+      // inbox, another channel) never reads beside one still on its way to Telegram; or at the cap, Household's own for
+      // a finishing run, never earlier, so a transport that never lets go strands no bot. Should the plugin's run end
+      // meanwhile, Household's own release at its finish is the one that counts.
       const letGo = release;
-      void this.api.settled().then(letGo, letGo);
+      const over = new AbortController();
+      const settled = this.api.settled();
+      // The cap's wait ends as soon as the requests settled (its timer gone with it); the cap ends the wait for them.
+      void settled.then(() => over.abort());
+      void Promise.race([settled, this.options.runtime.pause(this.options.releaseCapMs ?? RELEASE_CAP_MS, over.signal)]).then(letGo, letGo);
     }
   }
 

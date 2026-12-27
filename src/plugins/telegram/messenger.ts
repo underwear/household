@@ -9,6 +9,7 @@ import { isBotToken } from "./token.ts";
 export interface PollOptions {
   retryMs?: number;
   pollSeconds?: number;
+  releaseCapMs?: number;
 }
 
 /** A channel's mode, by its kind: a group with topics, a plain group, a plain DM, or a threaded private chat. */

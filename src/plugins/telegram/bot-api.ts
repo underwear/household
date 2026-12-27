@@ -162,7 +162,11 @@ export class BotApi {
       const aborted = signal?.aborted === true;
       throw this.noAnswer(method, aborted || /longer than|timed? ?out|abort/i.test(String((error as Error)?.message ?? error)) ? "no answer in time" : "unreachable", error, started, aborted);
     }
-    const answer = (await response.json().catch(() => ({ ok: false }))) as Answer<T> | null;
+    // Its body read as the request was: an abort ends the wait for it at once (a channel stopped mid-body never holds up
+    // `leave`, nor the reload waiting on it), while the read itself stays tracked until it settles (`settled`).
+    let answer: Answer<T> | null;
+    try { answer = (await untilAborted(this.tracked(response.json().catch(() => ({ ok: false }))), signal)) as Answer<T> | null; }
+    catch (error) { throw this.noAnswer(method, "no answer in time", error, started, true); }
     if (answer?.ok === true) return answer.result as T;
     throw this.failure(method, response.status, answer);
   }
