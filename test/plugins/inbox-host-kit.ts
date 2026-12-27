@@ -5,6 +5,7 @@ import { PluginHost, PortBook, type LegacyGrant } from "../../src/app/plugin-hos
 import { pluginOwnerApi } from "../../src/app/plugin-routes";
 import { bundledPlugins, LEGACY_GRANTS, legacyBotRows, type BundledPlugin } from "../../src/app/plugins";
 import type { BotReservations } from "../../src/app/bot-reservations";
+import { coreInboxBot } from "../../src/app/kinds";
 import type { OutboundDialer } from "../../src/infra/outbound";
 import { telegramOrigins } from "./telegram-kit";
 import type { House } from "../../src/core/household";
@@ -114,6 +115,8 @@ export function inboxHostKit(options: InboxHostOptions) {
     },
     // An inbox of a kind whose plugin is installed but off says so (as the daemon wires it).
     needs: (kind) => holder.host!.offOwner("inbox", kind),
+    // An inbox's bot as the registry would tell it (Telegram's rule, on or off): one it can't tell is not read.
+    inboxBot: (source) => coreInboxBot(source),
     ...options.options,
     consumer: () => holder.host!.inboxConsumerNow(),
   });

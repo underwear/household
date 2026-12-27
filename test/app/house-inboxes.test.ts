@@ -161,6 +161,7 @@ test("archive persists redacted content and nested metadata before delivery, sur
   const poll: Poller=async()=>({items:[{id:"one",title:"New",text:secret,metadata:{nested:{auth:secret},list:[secret],event:42},occurredAt:"2026-11-08T12:00:00Z"}]});
   const service=inboxesFor(s.store,{post:async()=>{throw Error('offline');},pet:()=>{}},poll,()=>Date.parse("2026-11-09T12:00:00Z"), true);
   service.setHouses([s.house]);
+  await Bun.sleep(5); // its bot's lock granted (a source naming a bot is read under it, P5.7)
   await service.run('work','mail');
   const archive=journalOf(s.store).find('work','alice',{});
   expect(archive.events).toHaveLength(1);
@@ -179,8 +180,11 @@ test("Telegram token rotation preserves cursor and the probe uses its non-consum
  const s=setup(poll);
  s.source.source={kind:'telegram-bot',token:'12345:ABCDEFGHIJKLMNOPQRSTUVWXYZ_test'};
  await s.service.test(s.source);expect(probes).toBe(1);expect(cursors).toEqual([]);
+ // Its bot's lock, asked for the source as it is now (a source naming a bot is read under it, P5.7).
+ s.service.setHouses([s.house]); await Bun.sleep(5);
  await s.service.run('work','mail');
  s.source.source={kind:'telegram-bot',token:'12345:ABCDEFGHIJKLMNOPQRSTUVWXYZ_rotated'};
+ s.service.setHouses([s.house]); await Bun.sleep(5);
  await s.service.run('work','mail');expect(cursors).toEqual([undefined,'saved']);
 });
 

@@ -51,12 +51,15 @@ async function readJson(response: Response): Promise<unknown> {
 }
 
 /** The reader over `runtime` (its `fetch` is `ctx.net.fetch`): `test` and `poll`, as Household's reader had them. */
-export function botUpdatesReader(runtime: Pick<TelegramRuntime, "fetch" | "lib">) {
+export function botUpdatesReader(runtime: Pick<TelegramRuntime, "fetch" | "lib" | "mark">) {
   const z = runtime.lib.z;
   const updateSchema = z.looseObject({ update_id: z.number().int().nonnegative().safe() });
   const webhookSchema = z.object({ url: z.string(), pending_update_count: z.number().int().nonnegative() });
   const cursorSchema = z.object({ offset: z.number().int().positive().safe().optional(), skip: z.number().int().nonnegative(), lastUpdateAt: z.number().optional() });
   async function call(source: Source, method: "getMe" | "getWebhookInfo" | "getUpdates", signal: AbortSignal, params: Record<string, string> = {}): Promise<unknown> {
+    // Its token kept out of every line Household writes, by its bot (`ctx.secrets.mark`, as its channels' clients do): a
+    // draft's being tested too, before any inbox holds it; a rotated one replaces it, the old one redacted a while more.
+    runtime.mark(source.token.split(":")[0] ?? "", source.token);
     try {
       const url = new URL(`${BOT_API}/bot${source.token}/${method}`);
       for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
@@ -144,7 +147,7 @@ export function botUpdatesReader(runtime: Pick<TelegramRuntime, "fetch" | "lib">
  * `lib.userError`), never the token; `lease`, the bot's one lock for the inbox's whole run (`ctx.messenger.holdBot`:
  * Household names the inbox to whoever waits for it).
  */
-export function botUpdatesSource(runtime: Pick<TelegramRuntime, "fetch" | "lib" | "holdBot">): InboxSourceContribution {
+export function botUpdatesSource(runtime: Pick<TelegramRuntime, "fetch" | "lib" | "holdBot" | "mark">): InboxSourceContribution {
   const reader = botUpdatesReader(runtime);
   const fields = (source: unknown): Source => {
     const token = (source as { token?: unknown } | null)?.token;
@@ -164,7 +167,9 @@ export function botUpdatesSource(runtime: Pick<TelegramRuntime, "fetch" | "lib" 
     test: (source, signal) => worded(() => reader.test(fields(source), signal), signal),
     lease: (source, signal, waiting) => {
       const bot = tokenBot(fields(source).token);
-      if (bot === undefined) return null;
+      // A token whose bot can't be told (Telegram's ids are at most 20 digits, as its channels read them): no lock to
+      // take, and Household reads no source of a bot without one (it refuses this inbox).
+      if (bot === undefined) throw runtime.lib.userError("This inbox's bot can't be told from its token: edit the token");
       // Household says who holds it in its own words (the inbox's workspace and name); these stand in for nothing.
       return runtime.holdBot(bot, { words: () => "an inbox" }, signal, waiting);
     },

@@ -128,7 +128,23 @@ export interface InboxSeamDeps {
   hold?: (source: PollSource, inbox: { house: string; name: string }, signal: AbortSignal, waiting: (holder: string) => void) => Promise<(() => void) | undefined> | null;
   /** The installed plugin, not on now (off, or not working), that provides `kind`: what an inbox of it is said with. */
   needs?: (kind: string) => { id: string; label: string; failed?: boolean } | undefined;
+  /**
+   * The bot a source of a kind that names one reads (`<platform>:<bot>`, the registry's `inboxBot`), or undefined when it
+   * can't be told: such a source is not read (no lock can be taken for it, P5.7 review m2). None: not weighed (a test).
+   */
+  inboxBot?: (source: SourceFields) => string | undefined;
 }
+
+/** Why a source can't be read now, as the owner reads it: its kind's plugin installed but not on, or none reads it. */
+function noProviderWords(kind: string, needs: InboxSeamDeps["needs"]): string {
+  let plugin: { id: string; label: string; failed?: boolean } | undefined;
+  try { plugin = needs?.(kind); } catch { plugin = undefined; }
+  if (plugin) return `not checked: it needs plugin ${plugin.label}, which is ${plugin.failed ? "not working" : `off (Settings → Plugins, or \`house plugin enable ${plugin.id}\`)`}; its settings and events are kept`;
+  return `not checked: no plugin on now reads ${kind} sources; its settings and events are kept`;
+}
+
+/** What is said of a source whose kind names a bot that can't be told from it. */
+const UNKEYED_WORDS = "not checked: its bot can't be told from its token (a bot's id is at most 20 digits); edit its token";
 
 export class InboxSeam {
   /** The running workspaces, as the config was last taken. */
@@ -188,7 +204,8 @@ export class InboxSeam {
 
   /** Whether the seam can lock what a source reads (a messenger bot): core's lock, or a plugin provider's `lease`. */
   get leasing(): boolean {
-    return this.deps.hold !== undefined || [...(this.deps.plugins?.().values() ?? [])].some((provider) => provider.lease !== undefined);
+    // A provider of a kind that names a messenger bot counts, lease or not: its sources are read under a lock or not at all.
+    return this.deps.hold !== undefined || [...(this.deps.plugins?.().values() ?? [])].some((provider) => provider.lease !== undefined || provider.described.messengerBot !== undefined);
   }
 
   /** Whether the subscriber is an audience now: its incarnation as the config was taken, still live. */
@@ -243,21 +260,25 @@ export class InboxSeam {
    */
   unavailableWords(inbox: Pick<HouseInbox, "source">): string | undefined {
     const provider = this.provider(inbox.source.kind);
-    if (!provider) {
-      // Its kind's plugin installed but not on: said by the plugin, and what brings it back (as a channel of it is).
-      let plugin: { id: string; label: string; failed?: boolean } | undefined;
-      try { plugin = this.deps.needs?.(inbox.source.kind); } catch { plugin = undefined; }
-      if (plugin) return `not checked: it needs plugin ${plugin.label}, which is ${plugin.failed ? "not working" : `off (Settings → Plugins, or \`house plugin enable ${plugin.id}\`)`}; its settings and events are kept`;
-      return `not checked: no plugin on now reads ${inbox.source.kind} sources; its settings and events are kept`;
-    }
-    try { this.sourceFor(provider, inbox); return undefined; } catch { return `not checked: its source settings are not ones ${provider.described.label} takes now; edit them in this inbox`; }
+    // Its kind's plugin installed but not on: said by the plugin, and what brings it back (as a channel of it is).
+    if (!provider) return noProviderWords(inbox.source.kind, this.deps.needs);
+    try { this.sourceFor(provider, inbox); } catch { return `not checked: its source settings are not ones ${provider.described.label} takes now; edit them in this inbox`; }
+    if (this.unkeyed(provider, inbox)) return UNKEYED_WORDS;
+    return undefined;
+  }
+
+  /** Whether `inbox`'s source names a messenger bot that can't be told from it (no lock can be taken for it: not read). */
+  private unkeyed(provider: SourceProvider, inbox: Pick<HouseInbox, "source">): boolean {
+    if (!provider.described.messengerBot || !this.deps.inboxBot) return false;
+    try { return this.deps.inboxBot(inbox.source) === undefined; } catch { return true; }
   }
 
   /** Whether an inbox can be read now: its kind's provider is active and takes its source's settings. */
   available(inbox: Pick<HouseInbox, "source">): boolean {
     const provider = this.provider(inbox.source.kind);
     if (!provider) return false;
-    try { this.sourceFor(provider, inbox); return true; } catch { return false; }
+    try { this.sourceFor(provider, inbox); } catch { return false; }
+    return !this.unkeyed(provider, inbox);
   }
 
   /**
@@ -396,7 +417,8 @@ export class InboxSeam {
   /** The owner's "Test connection" of a draft (`house`: its workspace): its destination classified for this call alone; what it says masked. */
   async test(house: string | undefined, draft: HouseInbox, signal: AbortSignal): Promise<PollResult> {
     const provider = this.provider(draft.source.kind);
-    if (!provider) throw new InboxPollError(`Its source kind ${draft.source.kind} is unavailable now`);
+    // Said as the inbox's status says it (its plugin named, and what brings it back): "Not checked: it needs plugin …".
+    if (!provider) { const words = noProviderWords(draft.source.kind, this.deps.needs); throw new InboxPollError(words.charAt(0).toUpperCase() + words.slice(1)); }
     const source = this.sourceFor(provider, draft);
     const masks = this.masks(draft);
     if (this.deps.destinations && house === undefined) throw new HouseholdError("A test names its workspace");
@@ -426,7 +448,11 @@ export class InboxSeam {
     const provider = this.provider(inbox.source.kind);
     if (!provider) return null;
     if (provider.owner === "core") return this.deps.hold ? this.deps.hold(inbox.source, { house, name: inbox.name }, signal, waiting) : null;
-    return provider.lease ? provider.lease(this.sourceFor(provider, inbox), signal, waiting, { house, name: inbox.name }) : null;
+    const taking = provider.lease ? provider.lease(this.sourceFor(provider, inbox), signal, waiting, { house, name: inbox.name }) : null;
+    // A source that names a messenger's bot is read only under that bot's lock: one its provider takes no lock for (no
+    // lease, or none for this source) is refused, never read without (P5.7 review m2; Opus m5).
+    if (taking === null && provider.described.messengerBot) throw new InboxPollError("Its source reads a bot its provider takes no lock of: it is not read");
+    return taking;
   }
 
   /** The consumer's lease of an inbox by its name (`ctx.inbox.lease`). */

@@ -11,6 +11,7 @@ import { tempDir, waitFor } from "../helpers";
 import { join } from "node:path";
 import { BOT_UPDATES_SOURCE } from "../../src/core/inbox-kinds/telegram";
 import { createTelegramBotReader } from "../fixtures/inbox-pollers-p56/telegram";
+import type { SourceProvider } from "../../src/app/inbox-seam";
 import { inboxHostKit } from "./inbox-host-kit";
 
 /*
@@ -233,8 +234,11 @@ test("upgrade: an inbox the v0.25.0 reader kept goes on under the Telegram plugi
   const message = (n: number) => ({ message: { message_id: n, chat: { id: 9, type: "private" }, from: { id: 9, is_bot: false, first_name: "A" }, date: 1794225600 + n, text: `m${n}` } }) as never;
   // Before: the inbox read as Household read it through v0.25.0 (its own reader, core's), its state kept in the database.
   const old = createTelegramBotReader((url, init) => fetch(url.replace("https://api.telegram.org", api.url), init));
-  const before = inboxHostKit({ path, houses: [work([updates])], options: { plugins: () => new Map([["telegram-bot", { owner: "core", described: BOT_UPDATES_SOURCE, poll: (fields, cursor, initial, signal) => old.poll(fields as never, cursor, initial, signal) }]]) } });
+  // One provider object (its lock is kept by its identity), its lock granted at once.
+  const reader: SourceProvider = { owner: "telegram", described: BOT_UPDATES_SOURCE, poll: (fields, cursor, initial, signal) => old.poll(fields as never, cursor, initial, signal), lease: async () => () => {} };
+  const before = inboxHostKit({ path, houses: [work([updates])], options: { plugins: () => new Map([["telegram-bot", reader]]) } });
   await before.start();
+  await Bun.sleep(30);
   api.push(message(1), TOKEN);
   api.push(message(2), TOKEN);
   await before.tick(3600_000);
@@ -381,3 +385,37 @@ test("a lease's timers (ctx.timers, nested too) carry its one bot for as long as
     await kit.host.stopAll();
   }
 }, 30_000);
+
+test("the reader keeps every token it uses out of Household's lines: a draft's being tested, and a rotated one (review m1)", async () => {
+  const { kit, reservations } = setup();
+  await kit.start();
+  await leased(reservations);
+  const provider = kit.host.inboxProviders().get("telegram-bot")!;
+  const draft = `4343:${"F".repeat(30)}`;
+  await provider.test!({ kind: "telegram-bot", token: draft }, AbortSignal.timeout(2_000), "Draft").catch(() => undefined);
+  expect(kit.host.redactMarked(`line with ${draft}`)).not.toContain("F".repeat(30));
+  // A rotation: the new token marked, the old one still redacted a while.
+  const rotated = `4343:${"G".repeat(30)}`;
+  await provider.test!({ kind: "telegram-bot", token: rotated }, AbortSignal.timeout(2_000), "Draft").catch(() => undefined);
+  const line = kit.host.redactMarked(`old ${draft} new ${rotated}`);
+  expect([line.includes("F".repeat(30)), line.includes("G".repeat(30))]).toEqual([false, false]);
+});
+
+test("a bot that can't be told from its token (more than 20 digits) is not read: never a read without its lock, said in words (review m2)", async () => {
+  const wide = houseInboxSchema.parse({ ...updates, name: "wide", source: { kind: "telegram-bot", token: `${"1".repeat(21)}:${"W".repeat(30)}` } });
+  const { kit, api } = setup({ inboxes: [wide] });
+  await kit.start();
+  await Bun.sleep(50);
+  expect(viewOf(kit, "wide").status).toMatchObject({ unavailable: "not checked: its bot can't be told from its token (a bot's id is at most 20 digits); edit its token" });
+  await kit.tick(3600_000);
+  await Bun.sleep(200);
+  await expect(kit.inboxes.run("work", "wide")).rejects.toThrow("unavailable now");
+  expect(api.calls.filter((call) => call.method === "getUpdates")).toEqual([]);
+});
+
+test("with Telegram off, Test connection names the plugin it needs, as the inbox's status does (Opus m1)", async () => {
+  const { kit } = setup();
+  await kit.start();
+  await kit.setPlugin("telegram", false);
+  await expect(kit.inboxes.test(updates, "work")).rejects.toThrow("Not checked: it needs plugin Telegram, which is off (Settings → Plugins, or `house plugin enable telegram`); its settings and events are kept");
+});

@@ -2866,6 +2866,8 @@ export class PluginHost {
             // The bot this inbox reads, as core tells it (its kind's bot field, by its plugin's platform's `botOf`): the one
             // bot its `holdBot` may take from this call, as an inbox's reader, named in core's words (P5.7).
             const bot = this.inboxBotOf(entry, gen, described, fields);
+            // A kind that names a bot it can't tell: no lock can be taken for it, so it is not read (review m2).
+            if (described.messengerBot !== undefined && bot === undefined) throw new HouseholdError("this inbox's bot can't be told from its source: it is not read");
             const words = inbox ? `workspace ${inbox.house}'s inbox ${inbox.name}` : "an inbox";
             // A lease waits for its bot as long as it takes: it holds no disable up (its lock goes at the drain's end).
             const taking = this.call(entry.id, gen, `its inbox source ${source.kind}'s lease`, () => lease(fields, signalOf(signal), (holder: string) => { try { waiting(String(holder).slice(0, 200)); } catch { /* the consumer's own */ } }), { drains: false, ...(bot === undefined ? {} : { record: (record: CallRecord) => { record.inboxLease = { bot, words: () => words }; } }) });

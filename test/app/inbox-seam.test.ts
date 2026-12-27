@@ -70,6 +70,11 @@ test("the consumer's view: envelopes only, no URL, host, user, header, password 
   expect(off.list("work").map((each) => [each.name, each.available])).toEqual([["feed", true], ["mail", true], ["bot", false], ["notes", false]]);
   expect(off.list("work")[2]!.fingerprint).toBe(listed[2]!.fingerprint);
   expect(off.unavailableWords(bot)).toBe("not checked: no plugin on now reads telegram-bot sources; its settings and events are kept");
+  // Its plugin installed, off or not working: named, with what brings it back (Opus m3).
+  for (const [failed, words] of [[false, "off (Settings → Plugins, or `house plugin enable telegram`)"], [true, "not working"]] as const) {
+    const named = new InboxSeam({ core: coreProviders(async () => ({ items: [] })), deliver: { post: async () => {}, pet: () => {} }, key: KEY, needs: (kind) => (kind === "telegram-bot" ? { id: "telegram", label: "Telegram", ...(failed ? { failed: true } : {}) } : undefined) });
+    expect(named.unavailableWords(bot)).toBe(`not checked: it needs plugin Telegram, which is ${words}; its settings and events are kept`);
+  }
 });
 
 test("a provider is called with its own kind's source alone, parsed by its schema, and the inbox's scope, never the install key", async () => {

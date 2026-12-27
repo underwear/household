@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { ChannelRegistry, messengerBots } from "../../src/app/kinds";
 import { WrittenBots } from "../../src/app/bot-reservations";
+import { messengerDescription } from "../../src/core/messenger";
 import { describedMessengers } from "../../src/app/bundled-kinds";
 import { pluginLib } from "../../src/app/plugin-host";
 import { houseInboxSchema } from "../../src/core/house-inboxes";
@@ -28,7 +29,7 @@ afterEach(() => { Date.now = realNow; });
 
 type Transport = (url: string, init: PluginFetchInit) => Promise<Response>;
 /** The plugin's source over `transport` (what `ctx.net.fetch` would answer), its lock never asked for here. */
-const plugin = (transport: Transport) => botUpdatesSource({ lib, fetch: transport, holdBot: async () => undefined });
+const plugin = (transport: Transport) => botUpdatesSource({ lib, fetch: transport, holdBot: async () => undefined, mark: () => {} });
 
 /** A fake Bot API: queued updates, a webhook to set, a status to fail with; every URL it was asked. */
 function fixture() {
@@ -164,7 +165,7 @@ test("feed equivalence: the plugin's items and cursors are byte for byte the v0.
 
 test("its lease takes the inbox's own bot through the messenger's lock, by the bot's id; a cancelled poll says so", async () => {
   const held: string[] = [];
-  const source2 = botUpdatesSource({ lib, fetch: async () => new Response(null, { status: 500 }), holdBot: async (bot) => { held.push(String(bot)); return () => {}; } });
+  const source2 = botUpdatesSource({ lib, fetch: async () => new Response(null, { status: 500 }), holdBot: async (bot) => { held.push(String(bot)); return () => {}; }, mark: () => {} });
   const release = await source2.lease!({ kind: "telegram-bot", token }, signal(), () => {});
   expect(typeof release).toBe("function");
   expect(held).toEqual(["12345"]);
@@ -192,10 +193,36 @@ test("Telegram bots cannot share queues with another inbox or Household channel:
   expect(on.inboxBot(source)).toBe("telegram:12345");
   expect(new ChannelRegistry().inboxBot(source)).toBe("telegram:12345");
   expect(on.inboxBot({ kind: "rss", url: "https://example.com" })).toBeUndefined();
+  // One rule for a bot's id, as the plugin's platform and the registry read it: at most 20 digits, on or off.
+  for (const registry of [on, new ChannelRegistry()]) {
+    expect(registry.inboxBot({ kind: "telegram-bot", token: `${"9".repeat(20)}:${"A".repeat(30)}` })).toBe(`telegram:${"9".repeat(20)}`);
+    expect(registry.inboxBot({ kind: "telegram-bot", token: `${"9".repeat(21)}:${"A".repeat(30)}` })).toBeUndefined();
+  }
   // The config as written gives the bot to the inbox (`WrittenBots`): no reader for a while is granted it, on or off.
   for (const known of [on, new ChannelRegistry()]) {
     const written = new WrittenBots(known);
     written.set([h]);
     expect(written.usedBy("telegram:12345")).toBe("workspace work's inbox updates");
   }
+});
+
+test("a messenger plugin's own inbox kind that names its bot: told apart by that plugin's platform, its finding and its written bot (Opus m2)", () => {
+  // A fixture messenger ("rooms") whose bots are named unlike Telegram's: `key-<bot>` tokens.
+  const rooms = messengerDescription({
+    messenger: { platforms: [{ platform: "rooms", label: "Rooms", icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "Rooms user id" }, valid: () => true, botOf: (token: string) => /^key-(\w+)$/.exec(token)?.[1] }], kinds: [{ spec: { kind: "rooms-room", platform: "rooms", audience: "group", label: "Room", description: "A room.", chat: { key: "chat", label: "Room" }, fields: [{ key: "token", label: "Bot token", secret: true }] }, schema: lib.z.object({}).passthrough() }] },
+    inboxSources: [{ kind: "rooms-feed", messengerBot: "key" }],
+  })!;
+  expect(rooms.inboxBots).toEqual([{ kind: "rooms-feed", field: "key", platform: "rooms" }]);
+  const registry = new ChannelRegistry();
+  registry.attach({ described: () => [rooms], messengers: () => new Map() });
+  expect(registry.inboxBot({ kind: "rooms-feed", key: "key-alpha" })).toBe("rooms:alpha");
+  expect(registry.inboxBot({ kind: "rooms-feed", key: "not-a-key" })).toBeUndefined();
+  // Off (not described): its inboxes read no bot, weighed against nothing.
+  expect(new ChannelRegistry().inboxBot({ kind: "rooms-feed", key: "key-alpha" })).toBeUndefined();
+  const feed = { ...houseInboxSchema.parse({ name: "feed", title: "Feed", channel: "r1", pets: [], source }), source: { kind: "rooms-feed", key: "key-alpha" } } as never;
+  const h: House = { name: "work", pets: [], people: { owners: [] }, network: { kind: "allowlist", allow: [] }, channels: [{ kind: "rooms-room", chat: "r1", token: "key-alpha", pets: [] }], inboxes: [feed] };
+  expect(inboxBotFindings([h], messengerBots(registry)).map(({ message }) => message)).toEqual(["Inbox 'work/feed': Rooms bot is already used by a channel or another inbox. Use a dedicated bot."]);
+  const written = new WrittenBots(registry);
+  written.set([{ ...h, channels: [] }]);
+  expect(written.usedBy("rooms:alpha")).toBe("workspace work's inbox feed");
 });

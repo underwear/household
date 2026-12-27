@@ -1323,6 +1323,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     plugins: () => (deps.inboxPoller ? standInProviders(plugins.inboxProviders(), deps.inboxPoller, standIns) : plugins.inboxProviders()),
     // A kind whose plugin is installed but not on: its inboxes say so, and what brings it back (Telegram's, off).
     needs: (kind) => plugins.offOwner("inbox", kind),
+    // An inbox's bot as the registry tells it: one of a kind that names a bot it can't tell is not read (no lock for it).
+    inboxBot: (source) => channelRegistry.inboxBot(source),
     // A cleanup re-reads the config as written now, under its lock, before it deletes anything of an inbox.
     current: (work) => config.withCurrent((household) => work(household.houses)),
     // The inboxes' consumer (plugin Inboxes): whether anything is checked, and what the owner's "Check now" runs.

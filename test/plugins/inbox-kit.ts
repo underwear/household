@@ -97,7 +97,8 @@ export function telegramProvider(poll?: Poller, hold?: (source: PollSource, inbo
     owner: "telegram", described: BOT_UPDATES_SOURCE,
     poll: (fields, cursor, initial, signal, name, scope) => read(fields as PollSource, cursor, initial, signal, name, scope),
     test: (fields, signal, name) => (read.test ?? read)(fields as PollSource, undefined, "new", signal, name),
-    ...(hold ? { lease: (fields, signal, waiting, inbox) => hold(fields as PollSource, inbox ?? { house: "", name: "" }, signal, waiting) } : {}),
+    // No test's lock: one granted at once (a source naming a bot is read under a lock or not at all).
+    lease: hold ? (fields, signal, waiting, inbox) => hold(fields as PollSource, inbox ?? { house: "", name: "" }, signal, waiting) : async () => () => {},
   };
 }
 
