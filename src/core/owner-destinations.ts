@@ -153,6 +153,20 @@ export function resourceLabel(resource: string): string {
 const saved = (resource: string) => (resource.startsWith("inbox:") ? "inbox" : "connection");
 
 export const inboxResource = (house: string, name: string) => `inbox:${house}/${name}`;
+
+/**
+ * A destination's resource read back (`inbox:<workspace>/<name>`, `connector:<kind>/<workspace>/<connection>`): what a
+ * plugin's run names, so core can tell whose it is (p5-design.md §3.8, n7). Undefined for anything else. A connection's
+ * name is the rest of the resource after its workspace (it may hold `/`); no part is empty.
+ */
+export function parseResource(resource: string): { kind: "inbox"; house: string; name: string } | { kind: "connector"; connector: string; house: string; connection: string } | undefined {
+  if (resource.length > 600 || /[\p{Cc}\p{Cf}]/u.test(resource)) return undefined;
+  const inbox = /^inbox:([^/]+)\/(.+)$/.exec(resource);
+  if (inbox) return { kind: "inbox", house: inbox[1]!, name: inbox[2]! };
+  const connector = /^connector:([^/]+)\/([^/]+)\/(.+)$/.exec(resource);
+  if (connector) return { kind: "connector", connector: connector[1]!, house: connector[2]!, connection: connector[3]! };
+  return undefined;
+}
 export const mailResource = (house: string, connection: string) => `connector:mail/${house}/${connection}`;
 
 /** One address of a screened set to connect to: an IPv4 one when there is one. */

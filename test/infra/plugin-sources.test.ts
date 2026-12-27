@@ -272,3 +272,30 @@ describe("the scan's cost is bounded, whatever a folder holds (it runs before th
     expect(problems({ "daemon.ts": `import x from "./notes.txt" with /*${"c".repeat(5000)}*/\n${"// more\n".repeat(300)} { type: "ts" };\nexport const n = x;\n`, "notes.txt": "hi" }).join("\n")).toContain('daemon.ts:1: an import attribute "type: \\"ts\\"" is not allowed');
   });
 });
+
+describe("scripts: .py files only as declared programs (p5-design.md §3.8)", () => {
+  const declaring = (scripts: string[]) => JSON.stringify({ name: "p", version: "1.0.0", type: "module", household: { processes: scripts.map((script, i) => ({ id: `p${i}`, run: "python3", script })) } });
+
+  test("a declared script passes; one not declared, or anywhere else, is refused at the scan", () => {
+    expect(problems({ "package.json": declaring(["./driver.py", "./lib/inbox.py"]), "driver.py": "print(1)\n", "lib/inbox.py": "print(2)\n" })).toEqual([]);
+    expect(problems({ "package.json": declaring(["./driver.py"]), "driver.py": "print(1)\n", "helper.py": "x = 1\n" })).toEqual(["helper.py: a .py file is in a plugin only as the script of a program its manifest declares (household.processes)"]);
+    expect(problems({ "extra.py": "x = 1\n" })).toEqual(["extra.py: a .py file is in a plugin only as the script of a program its manifest declares (household.processes)"]);
+    // Any case of the extension is a Python file all the same.
+    expect(problems({ "package.json": declaring(["./driver.py"]), "driver.py": "print(1)\n", "Other.PY": "x = 1\n" })).toEqual(["Other.PY: a .py file is in a plugin only as the script of a program its manifest declares (household.processes)"]);
+  });
+
+  test("a declared script that is missing, or larger than 512 KiB, is refused", () => {
+    expect(problems({ "package.json": declaring(["./driver.py"]) })).toEqual(["driver.py: a script its manifest declares (household.processes) is not in the plugin's folder"]);
+    const big = "#".repeat(512 * 1024 + 1);
+    expect(problems({ "package.json": declaring(["./driver.py"]), "driver.py": big })).toEqual([`driver.py: ${big.length} bytes: a script is at most 512 KiB`]);
+    expect(problems({ "package.json": declaring(["./driver.py"]), "driver.py": "#".repeat(512 * 1024) })).toEqual([]);
+  });
+
+  test("a script is never imported: as text, as code or by import()", () => {
+    const files = { "package.json": declaring(["./driver.py"]), "driver.py": "print(1)\n" };
+    const said = '"./driver.py": a script (.py) is run by Household for the plugin (ctx.process), never imported';
+    expect(problems({ ...files, "daemon.ts": 'import text from "./driver.py" with { type: "text" };\nexport const activate = () => text;\n' })).toEqual([`daemon.ts:1: ${said}`]);
+    expect(problems({ ...files, "daemon.ts": 'import "./driver.py";\nexport const activate = () => undefined;\n' })).toEqual([`daemon.ts:1: ${said}`]);
+    expect(problems({ ...files, "daemon.ts": 'export const activate = async () => await import("./driver.py");\n' })).toEqual([`daemon.ts:1: ${said}`]);
+  });
+});
