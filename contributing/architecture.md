@@ -1419,7 +1419,8 @@ older Household keep a name's accounts; export and a DB-only migration restore a
     problem notice: `InboxDestinationError.botWords`). A plugin's `ctx.net.fetchOwned` (grant `owner-outbound`) reaches
     only its own kinds' enabled inboxes' destinations; within a provider's poll, only that inbox's record, judged at each
     request by the inbox as it stands (the seam hands the poll a binding, `CallRecord.ownedInbox`: none once the inbox is
-    paused, removed, its source changed or its workspace stopped, and none once the call settled), and a "Test connection" draft's only within
+    paused, removed, its source changed or its workspace stopped, and none once the call settled; a timer the call
+    schedules through `ctx.timers`, nested ones too, carries that binding and ends with it: `CallRecord.boundBy`), and a "Test connection" draft's only within
     that call and by the draft's classification alone (`CallRecord.ownedDraft`). The owner's words of a refusal live in
     memory (the plugin's state keeps the bots'); after a restart the view says what the destination's record says now, or
     that the next check says why. Mail's helper is screened before it runs but still connects by name until `ctx.process`
@@ -1453,6 +1454,9 @@ older Household keep a name's accounts; export and a DB-only migration restore a
     `plugins.reconcile` is deferred to then; a reload that can't apply keeps holding), so an event the same edit
     unsubscribed, paused, quieted or removed is rejected, never typed. Checks wait with it: core admits none (the timer's,
     Check now) until that early pass (`HouseInboxes.gateChecks`), so nothing is posted or advanced by the config before.
+    Who gets an event is core's audience, by the inbox's own config snapshot (`ctx.inbox.audience`: subscribed, admitted,
+    a bot of the workspace there), never `ctx.houses` (the workspace as last placed): a subscriber still being placed is
+    in it, its delivery refused by the channel until then and retried, never dropped.
   - **The consumer is the bundled plugin `src/plugins/inbox/`** (P5.6, p5-design.md §4.3): its loop (`scheduler.ts`:
     which inbox is due, each check's poll, the events' ids, the queue to post and deliver, notices, backoff, byte for
     byte what `HouseInboxes` kept), each inbox's state (`state.ts`, read through `ctx.kv`'s legacy prefix

@@ -136,6 +136,11 @@ export interface CallRecord {
    * `fetchOwned` reaches from this call, never another inbox's record of the same origin; nothing once the call settled.
    */
   ownedInbox?: () => readonly OwnedTarget[];
+  /**
+   * The inbox source's call whose binding (`ownedInbox`) this one carries (a timer that call scheduled through
+   * `ctx.timers`, or one such a timer scheduled): the binding ends once that call settled (P5.6 re-check 2, H2).
+   */
+  boundBy?: CallRecord;
 }
 
 /**
@@ -2640,9 +2645,16 @@ export class PluginHost {
     };
     const timers = new Set<() => void>();
     gen.onEnd(() => { for (const cancel of timers) cancel(); timers.clear(); });
-    const timerCallback = (fn: () => void) => () => {
+    // A timer scheduled from within an inbox source's call (its poll, its test, or a timer of theirs) carries that call's
+    // inbox binding and ends with it (P5.6 re-check 2, H2); one scheduled anywhere else stands on its own, as before.
+    const bindingOf = (): Pick<CallRecord, "ownedInbox" | "boundBy"> | undefined => {
+      const origin = this.calls.getStore();
+      if (origin?.plugin !== entry.id || origin.generation !== gen.id || !origin.ownedInbox) return undefined;
+      return { ownedInbox: origin.ownedInbox, boundBy: origin.boundBy ?? origin };
+    };
+    const timerCallback = (fn: () => void, binding = bindingOf()) => () => {
       if (!gen.alive) return;
-      try { this.call(entry.id, gen, "a timer", fn); } catch (error) {
+      try { this.call(entry.id, gen, "a timer", fn, binding ? { record: (record) => { record.ownedInbox = binding.ownedInbox; record.boundBy = binding.boundBy; } } : {}); } catch (error) {
         const at = this.now();
         entry.timerFailures = [...entry.timerFailures.filter((each) => at - each < TIMER_WINDOW_MS), at];
         if (entry.timerFailures.length >= TIMER_FAILURES) this.degrade(entry, `its timers failed ${TIMER_FAILURES} times in ${TIMER_WINDOW_MS / 60_000} minutes (the last: ${reasonOf(error)})`);
@@ -3091,7 +3103,9 @@ export class PluginHost {
         // of its kinds. A call bound to an inbox never falls back to another's.
         const draft = own && !own.settled ? own.ownedDraft : undefined;
         const bound = own?.ownedInbox;
-        const targets = draft ?? (bound ? (own!.settled ? [] : bound()) : seam.ownedTargets(kinds));
+        // A timer's call carrying a poll's binding: over once that poll settled, as the poll's own continuations.
+        const over = own !== undefined && (own.settled || own.boundBy?.settled === true);
+        const targets = draft ?? (bound ? (over ? [] : bound()) : seam.ownedTargets(kinds));
         const signal = init?.signal instanceof AbortSignal ? AbortSignal.any([init.signal, gen.controller.signal]) : gen.controller.signal;
         try {
           return await ownedFetch(this.outbound.dialer, targets, url, { ...init, signal }, {

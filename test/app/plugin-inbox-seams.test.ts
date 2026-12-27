@@ -286,6 +286,57 @@ describe("owner destinations through fetchOwned (§3.6)", () => {
     expect(s.dialed).toHaveLength(2);
   });
 
+  test("a poll's timers (ctx.timers) carry its binding: paused before the timer's page, refused, never another inbox's of the same origin; a timer firing after the poll settled, refused; nested too; a timer of its own, the plugin's as before (P5.6 re-check 2, H2)", async () => {
+    const { promise: paused, resolve: pauseDone } = Promise.withResolvers<void>();
+    const { promise: firstPage, resolve: pageOne } = Promise.withResolvers<void>();
+    let pausing = true;
+    const answers: Record<string, Promise<string>> = {};
+    const via = (ctx: PluginContext, url: string) => ctx.net!.fetchOwned!(url).then((r) => `${r.status}`, (error: Error) => error.message);
+    // A provider that reads its second page from a timer it schedules (through the host's timers, a fresh call), and
+    // leaves a timer, and a timer that timer schedules, to fire after the poll settled.
+    const s = setup({ poll: async (source) => {
+      const url = (source as { url: string }).url;
+      const ctx = s.seen.provider!;
+      answers.page1 = via(ctx, `${url}?page=1`);
+      await answers.page1;
+      if (pausing) {
+        pageOne();
+        await paused;
+        answers.page2 = new Promise((resolve) => { ctx.timers.timeout(() => { void via(ctx, `${url}?page=2`).then(resolve); }, 1); });
+        await answers.page2;
+      } else {
+        answers.late = new Promise((resolve) => { ctx.timers.timeout(() => { void via(ctx, `${url}?late`).then(resolve); }, 30); });
+        answers.nested = new Promise((resolve) => { ctx.timers.timeout(() => { ctx.timers.timeout(() => { void via(ctx, `${url}?nested`).then(resolve); }, 30); }, 1); });
+      }
+      return { items: [] };
+    } });
+    await start(s.host);
+    const other = { ...notes, name: "other", title: "Other", source: { ...notes.source, token: "other-token-9876" } } as unknown as HouseInbox;
+    await s.destinations.save("work", notes);
+    await s.destinations.save("work", other);
+    s.seam.setHouses([{ ...HOUSE, inboxes: [notes, other] }]);
+    // Paused between pages, another inbox of the same origin enabled: the timer's page is refused.
+    const polling = s.seam.poll("work", "notes", undefined, AbortSignal.timeout(5000));
+    await firstPage;
+    s.seam.setHouses([{ ...HOUSE, inboxes: [{ ...notes, enabled: false }, other] }]);
+    pauseDone();
+    await polling;
+    expect(await answers.page1).toBe("200");
+    expect(await answers.page2).toContain("may not reach");
+    expect(s.dialed).toHaveLength(1);
+    // Resumed: the poll's timers firing after it settled, the nested one too, reach nothing; the inbox enabled.
+    pausing = false;
+    s.seam.setHouses([{ ...HOUSE, inboxes: [notes, other] }]);
+    s.dialed.length = 0;
+    await s.seam.poll("work", "notes", undefined, AbortSignal.timeout(5000));
+    expect(await answers.late).toContain("may not reach");
+    expect(await answers.nested).toContain("may not reach");
+    expect(s.dialed).toHaveLength(1);
+    // A timer the plugin registers on its own (no inbox's call): every enabled inbox's of its kinds, as before.
+    const own = await new Promise<string>((resolve) => { s.seen.provider!.timers.timeout(() => { void via(s.seen.provider!, "https://notes.example.com/api/list?own").then(resolve); }, 1); });
+    expect(own).toBe("200");
+  });
+
   test("Test connection of a draft: its destination classified for that call alone, reachable from the provider's test only", async () => {
     const s = setup();
     await start(s.host);
