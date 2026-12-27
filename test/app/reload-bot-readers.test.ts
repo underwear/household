@@ -554,3 +554,79 @@ test("a token rotation stopping the channel while its poll's answer is half read
   expect(next.at - started).toBeLessThan(2_500);
   expect(d.violations).toEqual([]);
 });
+
+/**
+ * Below ctx.net: the next getUpdates of bot `id` (once `arm` is called) answers its headers and half its body, then
+ * stalls; told to stop, its body read fails `lagMs` later. Every getUpdates of the bot is recorded: when it began, when
+ * it was let go, whether it was the half answer, and whether it was a channel's (it asks for presses).
+ */
+function halfAnswering(id: string, lagMs: number) {
+  let armed = false;
+  const reads: { at: number; settledAt?: number; partial: boolean; channel: boolean }[] = [];
+  const dialer: OutboundDialer = {
+    fetch: async (target, request) => {
+      const polls = new RegExp(`^/bot${id}:[^/]*/getUpdates`).test(request.path);
+      const sent = request.body instanceof Uint8Array ? new TextDecoder().decode(request.body) : "";
+      const channel = sent.includes("callback_query");
+      if (polls && armed) {
+        armed = false;
+        const read = { at: Date.now(), partial: true, channel } as (typeof reads)[number];
+        reads.push(read);
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"ok":true,"result":['));
+            request.signal.addEventListener("abort", () => { setTimeout(() => { read.settledAt = Date.now(); controller.error(new Error("connection closed")); }, lagMs); }, { once: true });
+          },
+        });
+        return new Response(body, { status: 200, headers: { "content-type": "application/json" } });
+      }
+      const read = polls ? { at: Date.now(), partial: false, channel } as (typeof reads)[number] : undefined;
+      if (read) reads.push(read);
+      try { return await fetch(`${target.scheme}://${target.address}:${target.port}${request.path}`, { method: request.method, headers: request.headers, body: request.body, signal: request.signal }); }
+      finally { if (read) read.settledAt = Date.now(); }
+    },
+    socket: () => { throw new Error("no sockets here"); },
+  };
+  return { dialer, reads, arm: () => { armed = true; } };
+}
+
+test("a list of a bot's groups half-read when a reload gives the bot to a channel: the reload is quick, and the channel reads only once the list's answer has been let go (tg-release review, round 3)", async () => {
+  const half = halfAnswering("222", 900);
+  const d = await daemon(yaml({ group: false }), { dialer: half.dialer });
+  half.arm();
+  expect(await d.listToken(X)).toBe("listed");
+  await waitFor(() => half.reads.some((each) => each.partial), 5_000);
+  await Bun.sleep(50);
+  const started = Date.now();
+  expect(await d.reload(yaml({ group: true }))).toBe("applied");
+  expect(Date.now() - started).toBeLessThan(500);
+  await waitFor(() => half.reads.some((each) => each.channel), 5_000);
+  const partial = half.reads.find((each) => each.partial)!;
+  const first = half.reads.find((each) => each.channel)!;
+  expect(partial.settledAt).toBeDefined();
+  expect(first.at).toBeGreaterThanOrEqual(partial.settledAt!);
+  expect(first.at - started).toBeLessThan(2_500);
+  expect(d.api.conflicts).toEqual([]);
+  expect(d.violations).toEqual([]);
+}, 15_000);
+
+test("the setup's wait half-reading an answer when a reload gives its bot to a channel: the reload is quick, and the channel reads only once the setup's answer has been let go (tg-release review, round 3)", async () => {
+  const half = halfAnswering("222", 900);
+  const d = await daemon(yaml({ group: false }), { dialer: half.dialer });
+  half.arm();
+  const started0 = await d.call("POST", "/api/onboarding/telegram", { house: "lab", kind: "telegram-group", token: X });
+  expect(started0.status).toBe(201);
+  await waitFor(() => half.reads.some((each) => each.partial), 5_000);
+  await Bun.sleep(50);
+  const started = Date.now();
+  expect(await d.reload(yaml({ group: true }))).toBe("applied");
+  expect(Date.now() - started).toBeLessThan(500);
+  await waitFor(() => half.reads.some((each) => each.channel), 5_000);
+  const partial = half.reads.find((each) => each.partial)!;
+  const first = half.reads.find((each) => each.channel)!;
+  expect(partial.settledAt).toBeDefined();
+  expect(first.at).toBeGreaterThanOrEqual(partial.settledAt!);
+  expect(first.at - started).toBeLessThan(2_500);
+  expect(d.api.conflicts).toEqual([]);
+  expect(d.violations).toEqual([]);
+}, 15_000);

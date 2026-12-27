@@ -168,8 +168,10 @@ export interface ChannelKindSpec {
  * connections would take each other's updates): `seen` gets the chats found so far, newest first, after each read.
  * It reads at most `maxUpdates` updates, until `timeoutMs` or `signal`, and what it read is its own (not handed to a
  * channel made later). Resolves how it ended; throws a HouseholdError (never holding the token) when it cannot read.
+ * `settled`: told, as it ends, a promise that settles once its reads have been let go by their transport (a cancelled
+ * one too): the bot's lock is handed on only then, or at the cap.
  */
-export type WatchChats = (token: string, options: { signal: AbortSignal; timeoutMs: number; maxUpdates: number; seen: (chats: SeenChat[]) => void }) => Promise<"timeout" | "full" | "stopped">;
+export type WatchChats = (token: string, options: { signal: AbortSignal; timeoutMs: number; maxUpdates: number; seen: (chats: SeenChat[]) => void; settled?: (settling: Promise<unknown>) => void }) => Promise<"timeout" | "full" | "stopped">;
 
 /** How many characters of a seen chat's title are shown (`shownChatTitle`). */
 export const CHAT_TITLE_CHARS = 80;

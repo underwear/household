@@ -1425,9 +1425,11 @@ export interface MessengerSetup {
    * so far, newest first, after each read; at most `maxUpdates` updates, until `timeoutMs` or `signal`, and what it read
    * is its own (never handed to a channel made later). Core holds the bot's lock for it while it reads (it takes none
    * itself). Resolves how it ended. Added in step 4 (P4.2) under the evolution rules: optional, and a kind without it has
-   * no list of chats (its chat is typed).
+   * no list of chats (its chat is typed). `settled` (optional, as the evolution rules allow): told, as it ends, a promise
+   * that settles once its reads have been let go by their transport (a cancelled one too); Household hands the bot on
+   * only then, or at its cap (`NET_TIMEOUT_MAX_MS`). Not told: on its end.
    */
-  watchChats?(token: string, options: { kind: string; signal: AbortSignal; timeoutMs: number; maxUpdates: number; seen(chats: SeenChat[]): void }): Promise<"timeout" | "full" | "stopped">;
+  watchChats?(token: string, options: { kind: string; signal: AbortSignal; timeoutMs: number; maxUpdates: number; seen(chats: SeenChat[]): void; settled?(settling: Promise<unknown>): void }): Promise<"timeout" | "full" | "stopped">;
 }
 
 /** What `activate` gives back, as data: registered whole or not at all. Each needs its grant. */

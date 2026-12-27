@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { BotReservations } from "../../src/app/bot-reservations";
 import type { TelegramRuntime } from "../../src/plugins/telegram/runtime.ts";
 import { TelegramBot } from "../../src/plugins/telegram/bot.ts";
+import { telegramSetup } from "../../src/plugins/telegram/setup.ts";
 import { fakeTelegram } from "../fake-telegram";
 import { waitFor } from "../helpers";
 import { testRuntime } from "./telegram-kit";
@@ -81,5 +82,28 @@ test("a live poller whose cancelled request is never let go keeps its bot only u
   expect(granted).toBeGreaterThanOrEqual(380);
   expect(granted).toBeLessThan(1_500);
   expect(active.settled).toEqual([]); // still never let go: the cap, not the request, freed the bot
+  release!();
+});
+
+test("the setup's wait stopped while its request is never let go: it ends at once, and its bot goes at the cap, not before (tg-release review, round 3)", async () => {
+  const api = fakeTelegram(TOKEN);
+  stops.push(api.stop);
+  api.slow("getUpdates", 3_000);
+  const reservations = new BotReservations(50);
+  const { runtime, active } = slowFetch(api.url, reservations, Number.POSITIVE_INFINITY);
+  const setup = telegramSetup(runtime, { releaseCapMs: 400 });
+  const stop = new AbortController();
+  const watching = setup.watch!(TOKEN, { kind: "telegram-dm", group: false, signal: stop.signal, timeoutMs: 60_000, onContact: () => {}, onGroup: () => {} });
+  await waitFor(() => reservations.holderOf(KEY)?.kind === "setup" && active.now === 1, 3_000);
+  const started = Date.now();
+  stop.abort();
+  await watching.catch(() => undefined);
+  expect(Date.now() - started).toBeLessThan(100);
+  await Bun.sleep(250);
+  expect(reservations.holderOf(KEY)?.kind).toBe("setup");
+  const release = await reservations.hold(KEY, { kind: "channel", words: () => "workspace work's channel DM" }, AbortSignal.timeout(5_000));
+  const granted = Date.now() - started;
+  expect(granted).toBeGreaterThanOrEqual(380);
+  expect(granted).toBeLessThan(1_500);
   release!();
 });

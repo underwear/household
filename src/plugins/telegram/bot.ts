@@ -1,11 +1,9 @@
 import type { SeenChat } from "../../plugin-api/index.ts";
 import { BotApi, isTelegramError } from "./bot-api.ts";
 import { SeenChats } from "./chats.ts";
+import { handOff } from "./release.ts";
 import type { TelegramRuntime } from "./runtime.ts";
 import type { Update } from "./updates.ts";
-
-/** How long a stopped poller keeps its bot at most for requests not let go yet: Household's `NET_TIMEOUT_MAX_MS`. */
-const RELEASE_CAP_MS = 300_000;
 
 export interface TelegramBotOptions {
   /** For log lines, e.g. `house work`. */
@@ -160,17 +158,9 @@ export class TelegramBot {
     } catch {
       // Its loop catches everything it can; what is left (the plugin turned off under it) ends the read, quietly.
     } finally {
-      // Its poll ends now (no one waits on a slow cancellation: not a reload, not a stop), but the bot's lock goes only
-      // once its requests have been let go by their transport, a cancelled getUpdates too, so the bot's next reader (an
-      // inbox, another channel) never reads beside one still on its way to Telegram; or at the cap, Household's own for
-      // a finishing run, never earlier, so a transport that never lets go strands no bot. Should the plugin's run end
-      // meanwhile, Household's own release at its finish is the one that counts.
-      const letGo = release;
-      const over = new AbortController();
-      const settled = this.api.settled();
-      // The cap's wait ends as soon as the requests settled (its timer gone with it); the cap ends the wait for them.
-      void settled.then(() => over.abort());
-      void Promise.race([settled, this.options.runtime.pause(this.options.releaseCapMs ?? RELEASE_CAP_MS, over.signal)]).then(letGo, letGo);
+      // Its poll ends now (no one waits on a slow cancellation: not a reload, not a stop); its bot goes once its
+      // requests have been let go by their transport, or at the cap (release.ts, as every reader of a bot hands it on).
+      handOff(this.api, this.options.runtime, release, this.options.releaseCapMs);
     }
   }
 

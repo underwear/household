@@ -3301,11 +3301,7 @@ export class PluginHost {
       const releases = [...held];
       held.clear();
       entry.toldBots = undefined;
-      const pending = [...gen.dispatching];
-      if (pending.length === 0) { for (const release of releases) release(); return; }
-      let bound: ReturnType<typeof setTimeout> | undefined;
-      const capped = new Promise<void>((resolve) => { bound = setTimeout(resolve, NET_TIMEOUT_MAX_MS); bound.unref?.(); });
-      void Promise.race([Promise.allSettled(pending), capped]).then(() => { clearTimeout(bound); for (const release of releases) release(); });
+      void this.finishedAndSettled(gen).then(() => { for (const release of releases) release(); });
     });
     const keyOf = (bot: PluginBot): string => {
       const platforms = entry.manifest?.provides.platforms ?? [];
@@ -3381,6 +3377,23 @@ export class PluginHost {
         if (gen.finished) { release(); throw new HouseholdError(offWords(entry.label)); }
         return keep(release);
       },
+    });
+  }
+
+  /**
+   * Resolves once `gen` has finished and the requests it dispatched have settled (their transport let them go), or at
+   * the cap (`NET_TIMEOUT_MAX_MS`) after its finish: when the bots its readers held may go (its own locks, and a list of
+   * chats core holds a bot for while it read).
+   */
+  private finishedAndSettled(gen: Generation): Promise<void> {
+    return new Promise<void>((resolve) => {
+      gen.onFinish(() => {
+        const pending = [...gen.dispatching];
+        if (pending.length === 0) return resolve();
+        let bound: ReturnType<typeof setTimeout> | undefined;
+        const capped = new Promise<void>((done) => { bound = setTimeout(done, NET_TIMEOUT_MAX_MS); bound.unref?.(); });
+        void Promise.race([Promise.allSettled(pending), capped]).then(() => { clearTimeout(bound); resolve(); });
+      });
     });
   }
 
@@ -4378,7 +4391,13 @@ export class PluginHost {
             return [{ id: id as string, title: typeof title === "string" ? title.slice(0, 512) : "", type: setupLine(type, 40) || "chat", at, ...(word(by) ? { by: by as string } : {}) }];
           }));
         };
-        const end: unknown = await run("watchChats", () => watchChats(token, { kind: options.kind, signal: AbortSignal.any([options.signal, gen.controller.signal]), timeoutMs: options.timeoutMs, maxUpdates: options.maxUpdates, seen: said }));
+        // When its reads have been let go by their transport (the plugin's word, as it ends): what core hands the bot on
+        // after. Should its run end first, Household's own word counts: once the run finished and what it dispatched settled.
+        const settled = options.settled === undefined ? undefined : (given: unknown) => {
+          const plugin = given && typeof (given as { then?: unknown }).then === "function" ? Promise.resolve(given as Promise<unknown>).then(() => undefined, () => undefined) : Promise.resolve();
+          try { options.settled?.(plugin.then(() => (gen.alive ? undefined : this.finishedAndSettled(gen)))); } catch { /* core's own bound then */ }
+        };
+        const end: unknown = await run("watchChats", () => watchChats(token, { kind: options.kind, signal: AbortSignal.any([options.signal, gen.controller.signal]), timeoutMs: options.timeoutMs, maxUpdates: options.maxUpdates, seen: said, ...(settled ? { settled } : {}) }));
         if (end !== "timeout" && end !== "full" && end !== "stopped") throw fail("watchChats ended with none of timeout, full and stopped");
         return end;
       };

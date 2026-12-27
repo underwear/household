@@ -1,5 +1,7 @@
 import type { MessengerSetup } from "../../plugin-api/index.ts";
+import { BotApi } from "./bot-api.ts";
 import { watchChats } from "./chats.ts";
+import { handOff } from "./release.ts";
 import { checkGroup, watchSetup } from "./first-contact.ts";
 import type { TelegramRuntime } from "./runtime.ts";
 import { botIdOf, getMe } from "./token.ts";
@@ -14,7 +16,7 @@ const NAME_TIMEOUT_MS = 10_000;
  * lock, as a reader for a while (`takeBot`: refused while a channel or an inbox reads it, or the config gives it one),
  * and gives way when something else is to read it; a list of its groups is read under the lock Household holds for it.
  */
-export function telegramSetup(runtime: TelegramRuntime): MessengerSetup {
+export function telegramSetup(runtime: TelegramRuntime, { releaseCapMs }: { releaseCapMs?: number } = {}): MessengerSetup {
   return {
     async watch(token, { group, signal, timeoutMs, onContact, onGroup }) {
       const bot = botIdOf(token);
@@ -22,13 +24,15 @@ export function telegramSetup(runtime: TelegramRuntime): MessengerSetup {
       const stop = new AbortController();
       let why: string | undefined;
       const release = await runtime.takeBot(bot, { kind: "setup", stop: (said) => { why = said; stop.abort(); } }, signal);
+      const api = new BotApi(runtime, token);
       try {
-        const end = await watchSetup(runtime, token, { timeoutMs, signal: AbortSignal.any([signal, stop.signal]), group, onContact, onGroup });
+        const end = await watchSetup(runtime, token, { timeoutMs, signal: AbortSignal.any([signal, stop.signal]), group, onContact, onGroup, api });
         // Stopped for another reader of the bot: said, so the setup shows why it no longer watches.
         if (why !== undefined && !signal.aborted) throw runtime.lib.userError(`Household stopped watching the bot: ${why}`);
         return end;
       } finally {
-        release();
+        // The bot handed on once its reads have been let go by their transport, or at the cap (release.ts).
+        handOff(api, runtime, release, releaseCapMs);
       }
     },
     checkChat: (token, chat) => checkGroup(runtime, token, chat),
@@ -37,6 +41,6 @@ export function telegramSetup(runtime: TelegramRuntime): MessengerSetup {
       if (!me.username) throw runtime.lib.userError("Telegram did not say the bot's name");
       return `@${me.username}`;
     },
-    watchChats: (token, { signal, timeoutMs, maxUpdates, seen }) => watchChats(runtime, token, { signal, timeoutMs, maxUpdates, seen }),
+    watchChats: (token, { signal, timeoutMs, maxUpdates, seen, settled }) => watchChats(runtime, token, { signal, timeoutMs, maxUpdates, seen, ...(settled ? { settled } : {}), ...(releaseCapMs === undefined ? {} : { releaseCapMs }) }),
   };
 }
