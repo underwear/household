@@ -286,7 +286,8 @@ export async function p5Gate() {
     },
     /**
      * The owner writes `words` to `pet` in the web chat and the bot answers there: exactly one delivery into its VM since
-     * the message was kept carries it; the bot's `reply` is sent (to that chat's place) and shown in that chat.
+     * the message was kept carries it; the bot's `reply` is sent (to that chat's place) and shown in that chat; and by
+     * then nothing else, nor the message again, has been typed into its VM.
      */
     chat: async (pet: string, words: string, house = W1) => {
       const vm = VM_OF(pet, house);
@@ -304,6 +305,8 @@ export async function p5Gate() {
       await p5.eventsAs(house, pet, [{ kind: "turn-finished", text: reply, turn: words }]);
       const entries = ((await g.api("GET", `/api/houses/${house}/pets/${pet}/chat/messages`))!.body as { entries?: { body?: { text?: string } }[] }).entries ?? [];
       expect(entries.map((entry) => entry.body?.text)).toContain(reply);
+      // Its turn over, the reply shown: the bot was given that message once, and nothing else meanwhile.
+      expect([words, typed.slice(from).filter((each) => each.vm === vm).map((each) => each.text)]).toEqual([words, [prompt]]);
     },
     /** The plugin's state as the API lists it (and why, when not working fully). */
     pluginState: async (id: string) => {

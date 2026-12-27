@@ -783,7 +783,7 @@ test("Guest skills (m6): a skill replaced while a reader lists the folder: the r
   assembly.build();
   // The reader, a process of its own: it lists the folder and reads the skill whole, over and over, until a stop file
   // appears; a pass during which the skill's folder stayed the same one (inode and change time) must show one version in
-  // every file, all of them. It says each version it first sees whole (`seen N`, at once), then what it saw.
+  // every file, all of them, and find none missing (a skill gone or replaced whole meanwhile is allowed). It says each version it first sees whole (`seen N`, at once), then what it saw.
   const reader = join(tempDir(), "reader.ts"), stop = join(tempDir(), "stop");
   writeFileSync(reader, `
 import { existsSync, lstatSync, readdirSync, readFileSync, writeSync } from "node:fs";
@@ -792,9 +792,10 @@ const [root, stop] = [process.argv[2], process.argv[3]];
 const seen = { whole: {} as Record<string, number>, nothing: 0, moved: 0, mixed: 0, samples: [] as string[] };
 while (!existsSync(stop)) {
   const dir = join(root, "household-notes");
+  let before: ReturnType<typeof lstatSync> | undefined;
   try {
     if (!readdirSync(root).includes("household-notes")) { seen.nothing++; continue; }
-    const before = lstatSync(dir);
+    before = lstatSync(dir);
     const files = ["SKILL.md", ...readdirSync(join(dir, "assets")).map((name) => join("assets", name))].sort();
     const versions = files.map((file) => /version (\\d+)/.exec(readFileSync(join(dir, file), "utf8"))?.[1] ?? "none");
     const after = lstatSync(dir);
@@ -806,7 +807,16 @@ while (!existsSync(stop)) {
       if (seen.whole[versions[0]] === undefined) writeSync(1, "seen " + versions[0] + "\\n");
       seen.whole[versions[0]] = (seen.whole[versions[0]] ?? 0) + 1;
     }
-  } catch (error) { if (error.code === "ENOENT") seen.nothing++; else throw error; }
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    // Gone, or replaced whole, while it was read: allowed. A file missing from the same folder still there: half of it.
+    let again: ReturnType<typeof lstatSync> | undefined;
+    try { again = lstatSync(dir); } catch { again = undefined; }
+    if (before && again && before.ino === again.ino && before.ctimeMs === again.ctimeMs) {
+      seen.mixed++;
+      if (seen.samples.length < 5) seen.samples.push("a file missing from the folder as it stood: " + error.path);
+    } else seen.nothing++;
+  }
 }
 writeSync(1, "done " + JSON.stringify(seen) + "\\n");
 `);
