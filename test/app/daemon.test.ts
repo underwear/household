@@ -287,7 +287,7 @@ test("house approvals over the control socket: listed with its workspace and bot
     // What steers a terminal (an OSC 52 writing the clipboard, a CSI moving the cursor) reaches it as codes only.
     expect(said).toContain("> ⟨U+001B⟩]52;c;cm0gLXJm⟨U+0007⟩⟨U+009B⟩2A⟨U+001B⟩[2K");
     for (const line of said) expect(line).not.toMatch(/[\x1b\x07\x9b]/);
-    expect(said).toContain("card: Card not delivered: no card for it is up in a chat");
+    expect(said).toContain("card: Card not delivered: no card for it that can be answered is up in a chat; its card can't be resent: decide it in Approvals in the admin, or with house approvals");
     expect(said).toContain(`fingerprint: ${fingerprint.slice(0, 16)}`);
     expect(said).toContain(`Send: house approvals approve a1b2c3d4 --fingerprint ${fingerprint.slice(0, 16)}`);
     await expect(runApprovals(paths, "approvals", ["approve", "a1b2c3d4"], {})).rejects.toThrow("approving takes the fingerprint of what you were shown");

@@ -34,7 +34,7 @@ export const unreadableApprovalsLine = (count: number): string =>
 
 /** What `house status` and `house doctor` say of waiting approvals with no card confirmed up in a chat. */
 export const undeliveredApprovalsLine = (count: number): string =>
-  `${count} waiting with no card delivered in a chat: decide in Approvals in the admin or with house approvals, where its card can be resent`;
+  `${count} waiting with no card delivered in a chat: decide in Approvals in the admin or with house approvals (each says whether its card can be resent)`;
 
 /** How long an ended approval stays among the recent ones. */
 export const RECENT_MS = 7 * 86400_000;

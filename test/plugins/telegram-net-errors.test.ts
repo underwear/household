@@ -12,7 +12,8 @@ import { parseOutboundEntry, parseOutboundOrigins } from "../../src/core/outboun
 import { EventLog } from "../../src/infra/event-log";
 import { pinnedDialer } from "../../src/infra/outbound";
 import { SqliteStore } from "../../src/infra/sqlite-store";
-import { BotApi, type TelegramError } from "../../src/plugins/telegram/bot-api.ts";
+import { BotApi, telegramError, type TelegramError } from "../../src/plugins/telegram/bot-api.ts";
+import { postFailureKind } from "../../src/core/channel";
 import { BOT_API } from "../../src/plugins/telegram/runtime.ts";
 import { telegramBotToken } from "../../src/plugins/telegram/token.ts";
 import { tempDir, waitFor } from "../helpers";
@@ -159,6 +160,14 @@ function netRuntime(api: string) {
 }
 
 const failure = (promise: Promise<unknown>): Promise<TelegramError> => promise.then(() => { throw new Error("it did not fail"); }, (error: unknown) => error as TelegramError);
+
+test("a failed post says its class for Household's card delivery (#165): no answer in time may have posted it, unreachable did not, any code is a refusal", () => {
+  const lib = pluginLib();
+  expect(postFailureKind(telegramError(lib, "sendMessage", 0, "no answer in time", undefined, { elapsedMs: 30_000 }))).toBe("uncertain");
+  expect(postFailureKind(telegramError(lib, "sendMessage", 0, "unreachable", undefined, { elapsedMs: 10 }))).toBe("unreachable");
+  expect(postFailureKind(telegramError(lib, "sendMessage", 400, "Bad Request: chat not found"))).toBe("refused");
+  expect(postFailureKind(new Error("anything else"))).toBeUndefined();
+});
 
 test("a timeout, or the caller's abort, is still no answer in time; with how long it ran", async () => {
   const api = await rawTelegram(() => "hold");

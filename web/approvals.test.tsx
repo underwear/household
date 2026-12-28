@@ -41,12 +41,18 @@ test("a waiting approval shows what its card shows, as text, in full: a bot's ma
 });
 
 test("a waiting approval whose card was not delivered in the chat says so apart from its decision, keeps its two buttons, and offers to resend its card when it can (#165)", () => {
-  const failed = renderToStaticMarkup(<WaitingApproval view={view({ card: { state: "failed", attempts: 2, reason: "sendMessage: unreachable", resendable: true } })} onDecided={noop} notify={noop} />);
-  expect(failed).toContain("Card not delivered: its card could not be posted in the chat (sendMessage: unreachable). You can decide it here.");
+  const failed = renderToStaticMarkup(<WaitingApproval view={view({ card: { state: "failed", problem: "unreachable", detail: "sendMessage: unreachable", attempts: 2, resendable: true } })} onDecided={noop} notify={noop} />);
+  expect(failed).toContain("Card not delivered: the messenger could not be reached. You can decide it here.");
+  expect(failed).toContain("The messenger said: sendMessage: unreachable.");
   expect(failed).toContain(">Resend card</button>");
   expect(failed).toContain(">Send</button>");
+  // In a messenger's wait: when a resend becomes possible, no button yet.
+  const waiting = renderToStaticMarkup(<WaitingApproval view={view({ card: { state: "failed", problem: "rate-limited", attempts: 1, resendable: false, resendAt: new Date(Date.now() + 60_000).toISOString() } })} onDecided={noop} notify={noop} />);
+  expect(waiting).toContain("Its card can be resent from");
+  expect(waiting).not.toContain("Resend card");
   const none = renderToStaticMarkup(<WaitingApproval view={view({ card: { state: "none", attempts: 0, resendable: false } })} onDecided={noop} notify={noop} />);
-  expect(none).toContain("Card not delivered: no card for it is up in a chat. You can decide it here.");
+  expect(none).toContain("Card not delivered: no card for it that can be answered is up in a chat. You can decide it here.");
+  expect(none).toContain("Its card can&#x27;t be resent.");
   expect(none).not.toContain("Resend card");
   expect(renderToStaticMarkup(<WaitingApproval view={view()} onDecided={noop} notify={noop} />)).not.toContain("Card not delivered");
 });

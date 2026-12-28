@@ -5,7 +5,7 @@
 import { expect, test } from "bun:test";
 import { approvalCards } from "../../src/app/approval-cards";
 import { approvalRoutes, type ApprovalsView } from "../../src/app/approval-routes";
-import { ApprovalService, CARD_CONFIRM_MS } from "../../src/app/approvals";
+import { ApprovalService, BOT_RESEND_MS, CARD_CONFIRM_MS, CARD_RESEND_GAP_MS } from "../../src/app/approvals";
 import type { OwnerCard, PostedCard } from "../../src/app/chat";
 import { ConnectorWrites } from "../../src/app/connector-writes";
 import { cardDeliveryWords, type ApprovalView } from "../../src/core/approval-records";
@@ -39,7 +39,7 @@ function setup(steps: Step[], retryMs: readonly number[] = []) {
     ownerCard: (_house: string, _pet: string, card: Card, signal: AbortSignal) => {
       const step = steps[tries.length] ?? "post";
       tries.push({ step, card, signal });
-      if (step === "fail") { card.unposted?.(UNREACHABLE); return Promise.resolve(undefined); }
+      if (step === "fail") { card.unposted?.({ problem: "unreachable", detail: UNREACHABLE }); return Promise.resolve(undefined); }
       const { promise, resolve } = Promise.withResolvers<"approved" | "denied" | undefined>();
       signal.addEventListener("abort", () => resolve(undefined), { once: true });
       if (step === "post") {
@@ -72,7 +72,7 @@ function setup(steps: Step[], retryMs: readonly number[] = []) {
   };
   const record = () => store.approvals.list()[0]!;
   /** The card that is up goes with its channel (a reload): the chat says it is not up, and its press answers nobody. */
-  const channelGone = () => { const was = up!; up = undefined; was.card.unposted?.("its channel closed while the card was up or being posted (a reload)"); was.answer(undefined); return was.card; };
+  const channelGone = () => { const was = up!; up = undefined; was.card.unposted?.({ problem: "channel-closed", detail: "its channel closed while the card was up or being posted (a reload)" }); was.answer(undefined); return was.card; };
   return { store, service, writes, input, call, press, record, tries, logged, channelGone, executed: () => executed, tick: (ms: number) => { now += ms; } };
 }
 
@@ -84,21 +84,31 @@ test("a card whose post fails is said so on its record, the admin's list and the
   expect(s.record()).toMatchObject({ state: "pending", cards: [] });
   expect(s.executed()).toBe(0);
   const delivery = s.service.cardDelivery(s.record())!;
-  expect(delivery).toEqual({ state: "failed", attempts: 1, reason: UNREACHABLE, resendable: true });
-  expect(cardDeliveryWords(delivery)).toBe(`Card not delivered: its card could not be posted in the chat (${UNREACHABLE})`);
-  expect(s.logged.some((line) => line.includes("its card was not posted (try 1, not tried again by itself)"))).toBe(true);
+  // A resend only after a gap (`CARD_RESEND_GAP_MS`): a failing messenger is never hammered.
+  expect(delivery).toEqual({ state: "failed", problem: "unreachable", detail: UNREACHABLE, attempts: 1, resendable: false, resendAt: new Date(NOW + CARD_RESEND_GAP_MS).toISOString() });
+  expect(cardDeliveryWords(delivery)).toBe("Card not delivered: the messenger could not be reached");
+  expect(s.logged.some((line) => line.includes("its card was not posted (try 1, unreachable, not tried again by itself)"))).toBe(true);
   // The admin's Approvals (the web and `house approvals` alike): the same, with a way to resend it.
   const list = (await s.call("GET", "/api/approvals")).body as unknown as ApprovalsView;
-  expect(list.approvals[0]).toMatchObject({ state: "pending", card: { state: "failed", reason: UNREACHABLE, resendable: true } });
+  expect(list.approvals[0]).toMatchObject({ state: "pending", card: { state: "failed", problem: "unreachable", detail: UNREACHABLE, resendable: false } });
   expect(approvalLine(list.approvals[0] as ApprovalView, NOW)).toEndWith("expires in 10 min · card not delivered");
-  expect(approvalText(list.approvals[0] as ApprovalView, NOW)).toContain(`card: Card not delivered: its card could not be posted in the chat (${UNREACHABLE}) (resend it: house approvals resend ${s.record().id.slice(0, 8)})`);
+  expect(approvalText(list.approvals[0] as ApprovalView, NOW)).toContain("card: Card not delivered: the messenger could not be reached; its card can be resent from 10:00:15 UTC");
+  expect(approvalText(list.approvals[0] as ApprovalView, NOW)).toContain(`card detail: ${UNREACHABLE}`);
   // The bot's status: said, with where the owner finds it and how its card is resent; the change itself still pending.
   const [status] = s.writes.status(caller, () => true);
-  expect(status).toMatchObject({ state: "pending", card: { state: "failed", resendable: true } });
+  expect(status).toMatchObject({ state: "pending", card: { state: "failed", problem: "unreachable", resendable: false } });
+  // Never the messenger's own words: its class only.
+  expect(JSON.stringify(status)).not.toContain("ECONNRESET");
   expect(status!.card!.hint).toContain("It still waits for the owner's decision and nothing was done");
   expect(status!.card!.hint).toContain("under Approvals in the web admin (or `house approvals`)");
-  expect(status!.card!.hint).toContain("call the same write again with the same clientRequestId: it is never carried out twice");
-  // The bot asks again with the same clientRequestId: its card is resent (no new change), and both calls wait for it.
+  expect(status!.card!.hint).toContain(`Its card can be resent from ${new Date(NOW + CARD_RESEND_GAP_MS).toISOString()}`);
+  // Asked again before then: nothing posted.
+  const early = s.writes.run(s.input("slack-1"));
+  await Bun.sleep(5);
+  expect(s.tries).toHaveLength(1);
+  s.tick(CARD_RESEND_GAP_MS);
+  expect(s.writes.status(caller, () => true)[0]!.card!.hint).toContain("and so can you: call the same write again with the same clientRequestId (it is never carried out twice)");
+  // The bot asks again with the same clientRequestId: its card is resent (no new change), and the calls wait for it.
   const again = s.writes.run(s.input("slack-1"));
   await waitFor(() => s.tries.length === 2);
   expect(s.store.approvals.list()).toHaveLength(1);
@@ -110,6 +120,7 @@ test("a card whose post fails is said so on its record, the admin's list and the
   expect(await s.press(0)).toBe("approved");
   expect(await asked).toEqual({ ok: true, ts: "1.2" });
   expect(await again).toEqual({ ok: true, ts: "1.2" });
+  expect(await early).toEqual({ ok: true, ts: "1.2" });
   expect(s.executed()).toBe(1);
   // Asked again once done, or decided again anywhere: never carried out again.
   expect(await s.writes.run(s.input("slack-1"))).toEqual({ ok: true, ts: "1.2" });
@@ -127,7 +138,7 @@ test("a card post that never reports a posted reference shows as not delivered o
   expect((await s.call("POST", `/api/approvals/${s.record().id}/card`)).body).toEqual({ error: "Its card is being posted now" });
   s.tick(CARD_CONFIRM_MS);
   expect(s.service.cardDelivery(s.record())).toEqual({ state: "unconfirmed", attempts: 1, resendable: true });
-  expect(s.writes.status(caller, () => true)[0]!.card!.hint).toStartWith("Card not delivered yet: Household could not confirm its card was posted in the chat. It still waits for the owner's decision and nothing was done.");
+  expect(s.writes.status(caller, () => true)[0]!.card!.hint).toStartWith("Card not delivered yet: Household could not confirm its card is up in the chat. It still waits for the owner's decision and nothing was done.");
   expect(s.record()).toMatchObject({ state: "pending", cards: [] });
   // The owner resends it from the admin (`house approvals resend` takes the same route): the hung post is given up.
   expect(await s.call("POST", `/api/approvals/${s.record().id}/card`)).toEqual({ status: 202, body: { resent: true } });
@@ -165,7 +176,7 @@ test("a card that is up is not resent, nor one of a change that no longer waits;
   expect((await s.call("POST", `/api/approvals/${s.record().id}/card`)).status).toBe(409);
   expect(approvalLines({ approvals: { waiting: 2, unreadable: 0, undelivered: 1 } })).toEqual([
     "approvals: 2 waiting for your decision (house approvals, or Approvals in the admin)",
-    "approvals: 1 waiting with no card delivered in a chat: decide in Approvals in the admin or with house approvals, where its card can be resent",
+    "approvals: 1 waiting with no card delivered in a chat: decide in Approvals in the admin or with house approvals (each says whether its card can be resent)",
   ]);
 });
 
@@ -216,4 +227,28 @@ test("a fresh card after a restart that can't go where the first one was is over
   expect(s.service.cardDelivery(s.record())).toBeUndefined();
   expect(await s.press(1)).toBe("denied");
   await expect(asked).rejects.toThrow("denied");
+});
+
+test("its bot asking again resends its card at most once a minute, and never within the gap after a failed post; the owner's resends are not counted", async () => {
+  const s = setup(["fail", "fail", "fail", "post"]);
+  const asked = s.writes.run(s.input("slack-7"));
+  await waitFor(() => s.service.cardDelivery(s.record())?.state === "failed");
+  s.tick(CARD_RESEND_GAP_MS);
+  void s.writes.run(s.input("slack-7"));
+  await waitFor(() => s.tries.length === 2 && s.service.cardDelivery(s.record())?.state === "failed");
+  s.tick(CARD_RESEND_GAP_MS);
+  // Past the gap, but within a minute of its last resend: nothing posted.
+  void s.writes.run(s.input("slack-7"));
+  await Bun.sleep(5);
+  expect(s.tries).toHaveLength(2);
+  expect(s.service.resendCard(s.record().id, "bot")).toEqual({ refused: "Its card was resent a moment ago" });
+  // The owner may resend it.
+  expect(s.service.resendCard(s.record().id)).toEqual({ resent: true });
+  await waitFor(() => s.tries.length === 3 && s.service.cardDelivery(s.record())?.state === "failed");
+  s.tick(BOT_RESEND_MS);
+  void s.writes.run(s.input("slack-7"));
+  await waitFor(() => s.tries.length === 4);
+  expect(await s.press(1)).toBe("denied");
+  await expect(asked).rejects.toThrow("denied");
+  expect(s.executed()).toBe(0);
 });

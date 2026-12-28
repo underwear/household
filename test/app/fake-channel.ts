@@ -42,10 +42,17 @@ export class FakeChannel implements Channel {
   noticeGate?: Promise<void>;
   noticing = false;
 
+  /** When set, notices fail with exactly this (a `RateLimited`, an error carrying a class): each one, until cleared. */
+  noticeError?: unknown;
+  /** How many notices were asked for (failed or not). */
+  noticeCalls = 0;
+
   async notice(place: Place, text: string, choices?: Choices, _format?: "plain" | "html", about?: readonly MessageRef[]): Promise<PostRef[]> {
+    this.noticeCalls++;
     const gate = this.noticeGate;
     this.noticeGate = undefined;
     if (gate) { this.noticing = true; await gate; this.noticing = false; }
+    if (this.noticeError !== undefined) throw this.noticeError;
     this.noticesAbout.push(about);
     // A notice too long for one post (`splitNotices`): its pieces, its choices on the last.
     if (this.splitNotices && text.length > this.splitNotices) return [this.record(`notice ${place.title}: ${text.slice(0, this.splitNotices)}`), this.record(`notice ${place.title}: ${text.slice(this.splitNotices)}${shown(choices)}`)];

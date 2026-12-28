@@ -1,4 +1,4 @@
-import { cardDeliveryWords, type ApprovalView } from "../core/approval-records";
+import { cardDeliveryWords, cardResendWords, type ApprovalView } from "../core/approval-records";
 import { approvalBlocks, approvalCard, oneLine, visible } from "../core/approvals";
 import { HouseholdError } from "../core/errors";
 import type { ApprovalsView, CardResendView, DecisionView } from "../app/approval-routes";
@@ -94,7 +94,10 @@ export function approvalText(view: ApprovalView, now = Date.now()): string[] {
     `state: ${STATE_WORDS[view.state]}${view.state === "pending" ? `, ${expiresIn(view, now)}` : ""}${view.checking ? " (checking after Household restarted: decide in a moment)" : ""}${view.detail ? ` (${oneLine(view.detail)})` : ""}`,
     ...(view.decidedBy ? [`decided: ${view.decidedBy.via === "chat" ? "in the chat" : view.decidedBy.via === "policy" ? "by the connection's access (full access)" : view.decidedBy.via === "cli" ? "from the CLI" : "in the admin"}`] : []),
     // Its card not up in a chat: said apart from its state, which it does not change.
-    ...(view.state === "pending" && view.card ? [`card: ${cardDeliveryWords(view.card)}${view.card.resendable ? ` (resend it: house approvals resend ${shortId(view.id)})` : ""}`] : []),
+    ...(view.state === "pending" && view.card ? [
+      `card: ${cardDeliveryWords(view.card)}; ${cardResendWords(view.card, `house approvals resend ${shortId(view.id)}`)}`,
+      ...(view.card.detail !== undefined ? [`card detail: ${oneLine(view.card.detail)}`] : []),
+    ] : []),
   );
   if (view.state === "pending") {
     const card = approvalCard(view.preview, { account: view.account, expiresAt: view.expiresAt, now });

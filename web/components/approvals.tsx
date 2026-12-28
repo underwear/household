@@ -96,7 +96,10 @@ export function WaitingApproval({ view, onDecided, notify }: { view: ApprovalVie
       {view.state === "pending" && view.card && (
         <p className="hint danger" role="status">
           {asSentence(cardDeliveryWords(view.card))} You can decide it here.{" "}
-          {view.card.resendable && <button type="button" className="btn small" disabled={busy} onClick={() => void resend()}>Resend card</button>}
+          {view.card.detail !== undefined && <>{asSentence(`The messenger said: ${oneLine(view.card.detail)}`)}{" "}</>}
+          {view.card.resendable ? <button type="button" className="btn small" disabled={busy} onClick={() => void resend()}>Resend card</button>
+            : view.card.resendAt !== undefined ? <>Its card can be resent from {new Date(view.card.resendAt).toLocaleTimeString()}.</>
+            : view.card.state === "none" ? <>Its card can't be resent.</> : null}
         </p>
       )}
       {view.state === "pending" && !view.checking && (

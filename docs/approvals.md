@@ -22,13 +22,25 @@ decided (**Changed ✓ 13:48 · decided in the admin**). Pressing its old button
 
 ## When a card doesn't arrive
 
-A card can fail to reach the chat: the messenger may be unreachable, or its channel may restart while the card is on
-its way. Household keeps track of the card apart from the decision. It tries a few more times on its own. Until a
-card arrives, the change shows **Card not delivered** on the Approvals page, in `house approvals` and in
-`house status` (`house doctor` warns about it too), and the bot learns the same when it checks on the request. The
-change keeps waiting and nothing is done. Decide it there, or send its card again: use **Resend card** on the page,
-`house approvals resend <id>`, or have the bot repeat the request with the same request id. However many cards it
-takes, the first decision counts and the change runs at most once.
+A card can fail to reach the chat: the messenger may be unreachable, refuse it or ask Household to wait, or its channel
+may restart while the card is on its way or up. Household keeps track of the card apart from the decision:
+
+- **It tries again on its own** a few times, never sooner than the messenger asked. A post the messenger didn't
+  answer in time may still have arrived, so Household doesn't repeat it by itself.
+- **Until a card you can answer is up,** the change shows **Card not delivered** on the Approvals page, in
+  `house approvals` and in `house status` (`house doctor` warns about it too), with why. The bot learns the same when
+  it checks on the request, but only the kind of failure, never what the messenger said. The change keeps waiting and
+  nothing is done.
+- **Decide it there,** or send its card again: **Resend card** on the page, `house approvals resend <id>`, or the bot
+  repeating the request with the same request id. A resend is possible a short while after a failed post, and only
+  once the messenger's own wait is over; the page and `house approvals show` say from when. A bot can resend a card at
+  most once a minute.
+- **After a restart,** a change whose fresh card couldn't go where its first card was has no card to answer: decide it
+  on the Approvals page or from the terminal. Its card can't be resent then.
+- **A card replaced by a newer one** (its channel restarted while it was up) loses its buttons and says to answer the
+  newer card.
+
+However many cards it takes, the first decision counts and the change runs at most once.
 
 ## What you approve is what is done
 
