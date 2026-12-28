@@ -126,6 +126,8 @@ export interface InboxSeamDeps {
   incarnations?: { of(house: string, pet: string): string | undefined; live(id: string): boolean };
   /** Core's lock of a messenger bot, for a core kind that names one (`described.messengerBot`): none does since P5.7. */
   hold?: (source: PollSource, inbox: { house: string; name: string }, signal: AbortSignal, waiting: (holder: string) => void) => Promise<(() => void) | undefined> | null;
+  /** The plugin on now that reads `kind` but can run none of its programs (python3 missing): its label and why. */
+  stalled?: (kind: string) => { label: string; reason: string } | undefined;
   /** The installed plugin, not on now (off, or not working), that provides `kind`: what an inbox of it is said with. */
   needs?: (kind: string) => { id: string; label: string; failed?: boolean } | undefined;
   /**
@@ -141,6 +143,16 @@ function noProviderWords(kind: string, needs: InboxSeamDeps["needs"]): string {
   try { plugin = needs?.(kind); } catch { plugin = undefined; }
   if (plugin) return `not checked: it needs plugin ${plugin.label}, which is ${plugin.failed ? "not working" : `off (Settings → Plugins, or \`house plugin enable ${plugin.id}\`)`}; its settings and events are kept`;
   return `not checked: no plugin on now reads ${kind} sources; its settings and events are kept`;
+}
+
+/**
+ * What a poll or a test of `kind` says, failed, when its plugin can run none of its programs (python3 missing): that,
+ * with what brings it back, instead of the plugin's words for a failed read (which would send the owner to the server).
+ */
+function stalledWords(kind: string, stalled: InboxSeamDeps["stalled"]): string | undefined {
+  let found: { label: string; reason: string } | undefined;
+  try { found = stalled?.(kind); } catch { found = undefined; }
+  return found && `Not checked: plugin ${found.label} can't read it, because ${found.reason}. Install python3 where Household runs; the next check finds it`;
 }
 
 /** What is said of a source whose kind names a bot that can't be told from it. */
@@ -372,7 +384,11 @@ export class InboxSeam {
     // A plugin's kind reaches this inbox's own destination alone, screened at each request by its own record, and only
     // while this very inbox (its workspace, its name, its source) is still one to read (re-check H2).
     const owned = provider.owner === "core" ? undefined : () => this.boundTargets(house, inbox);
-    const raw = await provider.poll(source, cursor, inbox.initial, signal, inbox.title, alertScope(this.deps.key, house, inbox.name), get, owned);
+    let raw: unknown;
+    try { raw = await provider.poll(source, cursor, inbox.initial, signal, inbox.title, alertScope(this.deps.key, house, inbox.name), get, owned); } catch (error) {
+      const words = signal.aborted ? undefined : stalledWords(inbox.source.kind, this.deps.stalled);
+      throw words ? new InboxPollError(words) : error;
+    }
     const result = pollResultSchema.parse(raw);
     return { ...result, items: result.items.map((item) => ingestItem(item, masks)) };
   }
@@ -442,7 +458,11 @@ export class InboxSeam {
     // No test of its own: unsupported, never a poll in its place (a poll may acknowledge what it reads at the source).
     if (!provider.test) throw new InboxPollError("This kind of source can't be tested before it is saved: save it, and its first check says how it went");
     // Answered within its time whatever the provider does: one that never settles is let go of at the abort.
-    const raw = await untilAborted(provider.test(source, signal, draft.title, get, targets), signal, "The test took too long");
+    let raw: unknown;
+    try { raw = await untilAborted(provider.test(source, signal, draft.title, get, targets), signal, "The test took too long"); } catch (error) {
+      const words = signal.aborted ? undefined : stalledWords(draft.source.kind, this.deps.stalled);
+      throw words ? new InboxPollError(words) : error;
+    }
     const result = pollResultSchema.parse(raw);
     return { ...result, items: result.items.map((item) => ingestItem(item, masks)) };
   }

@@ -2403,6 +2403,19 @@ export class PluginHost {
     return undefined;
   }
 
+  /**
+   * The plugin on now that reads inbox source kind `kind`, when none of its programs can run (python3 missing: degraded,
+   * `NO_PYTHON`): its label and why, so its inboxes say that rather than a failed poll's words.
+   */
+  inboxReaderStalled(kind: string): { label: string; reason: string } | undefined {
+    for (const entry of this.sorted()) {
+      const activation = entry.activation;
+      if (!activation?.inboxProviders?.has(kind) || !activation.gen.alive) continue;
+      return entry.state === "degraded" && entry.reason === NO_PYTHON ? { label: entry.label, reason: NO_PYTHON } : undefined;
+    }
+    return undefined;
+  }
+
   /** The installed plugin whose workspace switch `name` is, when it is not on now (`offOwner`). */
   switchOf(name: string): OffPlugin | undefined {
     return this.offOwner("switch", name);
@@ -3371,7 +3384,7 @@ export class PluginHost {
       };
       // Bound to that call's lifetime: its settling or its own signal stops the run's waits, its screen and its spawn.
       const lifetime = readsInbox ? inboxCallLifetime(own) : undefined;
-      const running = processes.run({
+      const started = processes.run({
         plugin: entry.id, id, options,
         program: typeof id === "string" ? programs.find((each) => each.id === id) : undefined,
         script: typeof id === "string" ? activation.scripts.get(id) : undefined,
@@ -3410,6 +3423,12 @@ export class PluginHost {
           void child.then(() => activation.children.delete(child));
         },
         dispatched: () => { if (record?.plugin === entry.id && record.generation === gen.id) record.ledger.dispatched++; },
+      });
+      // python3 found gone by this run: degraded with why, as at its activation without one (a later run that finds one
+      // makes it work fully again, above).
+      const running = started.catch((error: unknown) => {
+        if (error instanceof HouseholdError && error.message === NO_PYTHON && !processes.python) this.degrade(entry, NO_PYTHON);
+        throw error;
       });
       if (!readsInbox) return running;
       // The inbox's address refused by its screen: in the owner's words, naming its host (its page shows them), as

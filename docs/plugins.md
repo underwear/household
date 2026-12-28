@@ -127,9 +127,11 @@ their settings.
   - **The plugin off:** mailbox inboxes are not checked, and each says "not checked: it needs plugin Mail, which is off";
     their settings and events are kept, and **Test connection** says the same. The other inboxes go on.
   - **On again:** each mailbox inbox goes on from where its last check stopped.
-  - Without `python3` where Household runs, the plugin works on, marked as not working fully, and says why; once
-    `python3` is installed, the next check finds it, without a restart. `house status`, `house doctor` and the
-    Plugins page say which `python3` Household uses.
+  - Without `python3` where Household runs, the plugin works on, marked as not working fully, and says why, and so
+    does each mailbox inbox ("not checked: plugin Mail can't read it, because python3 is not installed"); once
+    `python3` is installed, the next check finds it, without a restart. A `python3` removed while Household runs is
+    noticed at the next check the same way. `house status`, `house doctor` and the Plugins page say which `python3`
+    Household uses.
   - **Going back to an older release:** it reads mailboxes itself again, even if you had turned Mail off (it doesn't
     know the plugin).
 - **HTTP previews** lets bots ask to [show you a web app](../previews/) from their VM by a link. It is on by default,
