@@ -20,7 +20,7 @@ import { HouseholdError } from "../core/errors";
 /** A test's way to act between a check and the use it guards (a swap, a crash): never given in production. */
 export interface PlainFolderSeams {
   /** After `path` was checked and before it is opened or renamed onto. */
-  checked?(path: string, step: "open" | "rename"): void | Promise<void>;
+  checked?(path: string, step: "open" | "read" | "rename"): void | Promise<void>;
 }
 
 /** How long a temporary file of a write may lie before a later write of that name takes it for one a crash left. */
@@ -91,6 +91,7 @@ export async function readPlainFile(root: string, inside: readonly string[], max
     const opened = await handle.stat();
     if (opened.dev !== info.dev || opened.ino !== info.ino || !opened.isFile() || opened.nlink !== 1) throw new HouseholdError(`${shown} changed while it was read: not read`);
     if (opened.size > max) throw new HouseholdError(`${shown} is larger than ${max} bytes: not read`);
+    await seams.checked?.(path, "read");
     const buffer = Buffer.alloc(max + 1);
     let length = 0;
     for (;;) {
@@ -142,7 +143,6 @@ export async function writePlainFile(root: string, inside: readonly string[], te
   const handle = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
   try {
     try {
-      await handle.chmod(0o600);
       await handle.writeFile(text, "utf8");
       await handle.sync();
     } finally {

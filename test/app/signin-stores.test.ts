@@ -6,6 +6,7 @@ import { compileSigninStores, namesStore } from "../../src/app/signin-stores";
 import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
 import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
 import { namesSource, type CredentialSource } from "../../src/core/credential-source";
+import { deletionRecord } from "../../src/app/key-deletions";
 
 /*
  * The sign-ins' stores core owns (p6-design.md §4.5, §4.11): compiled once from Household's registry and the merged
@@ -23,6 +24,8 @@ test("pins: the two stores are the merged declarations' (provider, marker with i
   expect(stores[1]!.marker).toBe(codexSubscription.marker);
   expect(stores[0]!.backup).toBe(claudeSignin.backup);
   expect(stores[1]!.backup).toBe(codexSubscription.backup);
+  // A removed key's records are keyed by the source's id, as this release's built-in sources write them (P6.8, P6.9 read them).
+  expect(stores.map((store) => deletionRecord(store.source, "k"))).toEqual(["claude-signin.delete.v1.k", "codex-chatgpt.delete.v1.k"]);
   // Which keys are a store's: namesSource's rule, by provider and marker.
   for (const value of ["claude-signin:org-1", "claude-signin:", "codex-chatgpt:acct", "sk-ant-api03-x"]) {
     for (const provider of ["anthropic", "openai"]) {

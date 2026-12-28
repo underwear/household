@@ -124,6 +124,13 @@ test("case: an entry named in another case is no match (missing to a read, refus
   expect(readFileSync(join(root, "K", "auth.json"), "utf8")).toBe("upper");
   await removePlainEntry(root, ["k"], "x");
   expect(existsSync(join(root, "K", "auth.json"))).toBe(true);
+  // The folder named right and the file in another case: the same, file by file.
+  mkdirSync(join(root, "j"), { mode: 0o700 });
+  writeFileSync(join(root, "j", "AUTH.json"), "upper");
+  expect(await readPlainFile(root, ["j", "auth.json"], FILE_MAX_BYTES, "x")).toBeUndefined();
+  if (insensitive) await expect(writePlainFile(root, ["j", "auth.json"], "lower", "x")).rejects.toThrow("another case");
+  else await writePlainFile(root, ["j", "auth.json"], "lower", "x");
+  expect(readFileSync(join(root, "j", "AUTH.json"), "utf8")).toBe("upper");
   // And core's deletion of a key folder matches the name exactly too.
   await removeKeyFolder(root, "k");
   expect(existsSync(join(root, "K", "auth.json"))).toBe(true);
@@ -158,6 +165,9 @@ test("size: exactly the bound is read, a byte more is not", async () => {
   // One that grows past the bound after it was checked: the read itself stops at the bound and a byte.
   await writePlainFile(root, ["k", "c"], "x".repeat(10), "x");
   await expect(readPlainFile(root, ["k", "c"], FILE_MAX_BYTES, "x", { checked: (path) => { appendFileSync(path, "y".repeat(FILE_MAX_BYTES)); } })).rejects.toThrow("larger than");
+  // And one that grows after it was opened and checked again: the read stops at the bound and a byte.
+  await writePlainFile(root, ["k", "d"], "x".repeat(10), "x");
+  await expect(readPlainFile(root, ["k", "d"], FILE_MAX_BYTES, "x", { checked: (path, step) => { if (step === "read") appendFileSync(path, "y".repeat(FILE_MAX_BYTES)); } })).rejects.toThrow("larger than");
 });
 
 test("temporary files: made wx (never followed); only a stale one of exactly that name and a whole UUID goes, never a fresh one, another file's or a folder", async () => {

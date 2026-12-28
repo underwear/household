@@ -136,7 +136,37 @@ web (own package) ──► /api of the daemon; types from src/
   wait (same deadline). At the next start (`resume`, its reads tried again while they fail) a record whose name
   household.yaml still has as a sign-in of the same source is dropped (its removal never written); any other is
   deleted (no key, a pasted one, another source's, added while Household was stopped). An unreadable record keeps the
-  name refused with "can't be checked right now".
+  name refused with "can't be checked right now". A removal whose edit threw is decided the same way (`resumed`, by the
+  source's provider and marker prefix), household.yaml read again until it reads: its record is never retired unread, a
+  pasted successor keeps its key while the old sign-in goes, and a sign-in of the same source is left alone. Offline,
+  `house key rm` (`cli/signin.ts`, recordless) tries every source's and store's folder and names each it could not
+  clean; for a name already gone from household.yaml whose folders remain (an offline removal cut off after the write)
+  it cleans them under the instance lock.
+- **The sign-ins' stores** (`app/signin-stores.ts`, p6-design.md §4.5): `claude-auth/<key>/{credentials,account}.json`
+  and `codex-auth/<key>/auth.json`, compiled once (`knownSigninStores`, `app/agents.ts`) from the registry
+  (`LEGACY_GRANTS[<id>].signinStore`: the plugin of the store, its source, its files) and the merged source
+  declarations (provider, marker with its own parser, folder, backup), never from a plugin installed now. One owner per
+  plugin, source, marker prefix and folder (the compile throws otherwise). A removed key's records stay keyed by the
+  source's id (`<source>.delete.v1.<key>`), and the backup's contributors are these stores' (`knownDataContributors`,
+  the same declarations as before). Nothing is handed to a plugin yet: **the per-key store handle, the key's lifetime
+  and the coordinator that orders saves, the guarded YAML save, deletion and restore come with P6.8**, designed against
+  the real sign-in flow as one core-owned commit of an attempt's files and its key. Its design inputs are the P6.3d
+  plan review's (`gpt-rev-p63d-plan2-report.md`): bind work to the key's lifetime at its origin (the keeper at its
+  config snapshot, a sign-in at its attempt) and check it on reads, leases and writes; commit an attempt's files with
+  the guarded config edit under one name reservation, superseding older renewals even for the same account; revoke the
+  old lifetime on an ambiguous edit decided as a removal, leaving a successor alone; wait only for a specific run
+  transition, never a healthy run, and never past the stop; cancel unleased work at a disable's step 1 but let a
+  leased renewal finish its read-back; and move every marker consumer (typed-marker and paste-over refusals, offline
+  facts, reservations) with each source.
+  Their files on disk follow `infra/plain-folder.ts` (removing a key's folder already does, `infra/key-folders.ts`):
+  `lstat` at every step with entries named exactly (APFS ignores case), a file opened `O_NOFOLLOW | O_NONBLOCK` and
+  held to what was checked (device, inode, a plain file with one link), a read bounded to its limit and a byte, a write
+  to a `wx` temporary file (0600) synced and renamed over the name, then the folder synced, folders 0700, only that
+  write's own temporary file cleaned (and a stale one of exactly that name and a whole UUID swept), a link removed as a
+  link. **The trust assumption:** the config's folder and these stores are the host's and private; no bot mounts them
+  (`infra/volume-folders.ts`). The checks keep Household from following or clobbering what is not its own there; they
+  do not contain another process of the same user renaming folders under it (no name check can), and the durability
+  they give is against a process's crash, not a power loss (household.yaml's own rename is not synced).
   The gateway asks every value it filled again after a request's body is read: its rule still the bot's for that host
   and the value in its header still the current one (a managed value's keeper asked too), else 503 (never filled again
   late).
