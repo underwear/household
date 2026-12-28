@@ -133,7 +133,8 @@ web (own package) ──► /api of the daemon; types from src/
   Claude's renewal holds its lock only to look and for the exchange, never across a VM's place, image, boot or
   removal), deletes in each source on its own (tried again while it fails), and retires its own record once that
   succeeded (tried again on its own). The answer never waits for it. The stop waits for the deletions after its lease
-  wait (same deadline). At the next start (`resume`, its reads tried again while they fail) a record whose name
+  wait (same deadline): each finishes the step it is in, none is tried again in that run (one waiting for a retry is
+  left to the next start, never holding the stop to its deadline). At the next start (`resume`, its reads tried again while they fail) a record whose name
   household.yaml still has as a sign-in of the same source is dropped (its removal never written); any other is
   deleted (no key, a pasted one, another source's, added while Household was stopped). An unreadable record keeps the
   name refused with "can't be checked right now". A removal whose edit threw after its record was written is decided the

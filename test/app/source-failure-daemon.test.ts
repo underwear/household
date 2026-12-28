@@ -132,11 +132,17 @@ test("H1 at startup: an offline removal cut off after its record (household.yaml
     f.read((store) => store.set(deletionRecord(claudeSignin.id, "k"), JSON.stringify({ id: "cut-off", at: 1 })));
     const original = readFileSync(f.paths.configFile, "utf8");
     writeFileSync(f.paths.configFile, blank);
+    const undecided = () => f.lines.filter((line) => line.includes("household.yaml could not be read to finish deleting key k's sign-in")).length;
     for (const start of [1, 2]) {
-      const daemon = await f.start().catch((error: Error) => error);
-      if (!(daemon instanceof Error)) {
-        await Bun.sleep(1500);
+      // A real start each time (never one refused for its ports): its migration, then its recovery finding the file can't tell.
+      const daemon = await f.start();
+      try {
+        await waitFor(() => undecided() >= start, 10_000);
+      } finally {
+        // The stop is not held by the recovery waiting to try again (it is left for the next start).
+        const stopping = Date.now();
         await daemon.stop();
+        expect(Date.now() - stopping).toBeLessThan(20_000);
       }
       expect([JSON.stringify(blank), start, readFileSync(f.paths.configFile, "utf8"), existsSync(folder), f.read((store) => store.get(deletionRecord(claudeSignin.id, "k")) !== undefined)]).toEqual([JSON.stringify(blank), start, blank, true, true]);
     }
@@ -149,4 +155,4 @@ test("H1 at startup: an offline removal cut off after its record (household.yaml
       await daemon.stop();
     }
   }
-}, 120_000);
+}, 90_000);
