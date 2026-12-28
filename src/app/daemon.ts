@@ -1278,7 +1278,14 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   /** The live incarnation of an agent: what a connector's sign-in under way binds, and a write is stamped with. */
   const incarnationOf = (caller: { house: string; pet: string }) => records.incarnations.current(caller.house, caller.pet)?.id;
   /** Every approval's state goes through it: a decision, from a chat card or the admin, is taken there only. */
-  const approvalService = new ApprovalService({ store: records.approvals, log: (line) => events.info(line), blobs: () => approvalBlobs, gate: revocations, ...(deps.approvalTimers ? { after: deps.approvalTimers } : {}) });
+  /** Closes the cards an earlier run left open (`closeOldCards`): at each reload, and once a fresh card is up again. */
+  let closeOldCards: () => Promise<unknown> = () => Promise.resolve();
+  const approvalService = new ApprovalService({
+    store: records.approvals, log: (line) => events.info(line), blobs: () => approvalBlobs, gate: revocations, timezone: () => timezone,
+    // A fresh card up again (its channel takes posts now): the old cards left open meanwhile are closed too.
+    cardUp: () => { void closeOldCards(); },
+    ...(deps.approvalTimers ? { after: deps.approvalTimers } : {}),
+  });
   const connectorWrites = new ConnectorWrites(records, approvals.connector, Date.now, undefined, incarnationOf, revocations, approvalService);
   /** The connectors and sources of bots' tools that failed on their own, with why: status, doctor and the admin show them. */
   const providerHealth = new ProviderHealth();
@@ -3200,10 +3207,11 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       }
       // The approvals' cards an earlier run posted are closed now that the chat knows the places, saying how each ended
       // (or where to decide it); again at each reload, for a channel not open yet. Never awaited by the reload.
-      void reposting.then(() => approvalService.closeOldCards((record, card) => {
+      closeOldCards = () => approvalService.closeOldCards((record, card) => {
         const closing = oldCardClosing(record, card, [(each) => connectorWrites.closing(each, timezone), ...connectors.map((connector) => (each: StoredApproval) => connector.closing?.(each, timezone))], approvalService.run, Date.now(), timezone);
         return chat.closeCard(record.house, card, { name: record.agent, ...(record.incarnation !== undefined ? { life: record.incarnation } : {}) }, closing.text, closing.line);
-      }));
+      });
+      void reposting.then(() => closeOldCards());
       for (const pet of wanted) delivery.retry(pet.house, pet.pet);
       // A home that names nothing a bot can be in now (a channel removed, the bot taken out): its default, said here.
       const homes = homeProblems(channelRegistry.kinds(), running(houses));

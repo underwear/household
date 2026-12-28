@@ -27,7 +27,8 @@ may restart while the card is on its way or up. Household keeps track of the car
 
 - **It tries again on its own** a few times, never sooner than the messenger asked. A post that may still have
   arrived (the messenger didn't answer in time, answered with something Household can't read, or had trouble of its
-  own) is never repeated by itself: check the chat, then resend it if it isn't there.
+  own) is never repeated by itself. Household never learned which message it is, so if it did appear its buttons
+  won't work: resend the card, or decide on the Approvals page.
 - **Until a card you can answer is up,** the change shows **Card not delivered** on the Approvals page, in
   `house approvals` and in `house status` (`house doctor` warns about it too), with why. The bot learns the same when
   it checks on the request, but only the kind of failure, never what the messenger said. The change keeps waiting and
@@ -37,7 +38,8 @@ may restart while the card is on its way or up. Household keeps track of the car
   once the messenger's own wait is over; the page and `house approvals show` say from when. A bot can resend a card at
   most once a minute.
 - **After a restart,** a change whose fresh card couldn't go where its first card was has no card to answer: decide it
-  on the Approvals page or from the terminal. Its card can't be resent then.
+  on the Approvals page or from the terminal. Its card can't be resent then. If the messenger was down when Household
+  started, the old card is closed once a fresh card gets through.
 - **A card replaced by a newer one** (its channel restarted while it was up) loses its buttons and says to answer the
   newer card, where the messenger still lets Household edit it. If it doesn't (the channel now uses another bot), the
   old card keeps its buttons, but pressing them does nothing.

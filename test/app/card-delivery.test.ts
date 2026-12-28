@@ -9,6 +9,7 @@ import { ApprovalService, BOT_RESEND_MS, CARD_CONFIRM_MS, CARD_RESEND_GAP_MS } f
 import type { OwnerCard, PostedCard } from "../../src/app/chat";
 import { ConnectorWrites } from "../../src/app/connector-writes";
 import { cardDeliveryWords, type ApprovalView } from "../../src/core/approval-records";
+import { clockSeconds } from "../../src/core/approvals";
 import type { PostRef } from "../../src/core/channel";
 import { slackApprovalPreview } from "../../src/plugins/slack-connector/operations.ts";
 import { SqliteStore } from "../../src/infra/sqlite-store";
@@ -92,7 +93,8 @@ test("a card whose post fails is said so on its record, the admin's list and the
   const list = (await s.call("GET", "/api/approvals")).body as unknown as ApprovalsView;
   expect(list.approvals[0]).toMatchObject({ state: "pending", card: { state: "failed", problem: "unreachable", detail: UNREACHABLE, resendable: false } });
   expect(approvalLine(list.approvals[0] as ApprovalView, NOW)).toEndWith("expires in 10 min · card not delivered");
-  expect(approvalText(list.approvals[0] as ApprovalView, NOW)).toContain("card: Card not delivered: the messenger could not be reached; its card can be resent from 10:00:15 UTC");
+  // In local time, as the cards tell it.
+  expect(approvalText(list.approvals[0] as ApprovalView, NOW)).toContain(`card: Card not delivered: the messenger could not be reached; its card can be resent from ${clockSeconds(new Date(NOW + CARD_RESEND_GAP_MS))}`);
   expect(approvalText(list.approvals[0] as ApprovalView, NOW)).toContain(`card detail: ${UNREACHABLE}`);
   // The bot's status: said, with where the owner finds it and how its card is resent; the change itself still pending.
   const [status] = s.writes.status(caller, () => true);

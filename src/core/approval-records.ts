@@ -1,5 +1,5 @@
 import { z, type ZodType } from "zod";
-import type { ApprovalPreview } from "./approvals";
+import { clockSeconds, type ApprovalPreview } from "./approvals";
 import { parsePlaceKey } from "./channels";
 import { HOUSEHOLD_BRAND, HouseholdError, type Brand } from "./errors";
 
@@ -541,7 +541,7 @@ export type CardProblem = "refused" | "unreachable" | "rate-limited" | "uncertai
 /** Each `CardProblem` in words: the same for the owner and the bot (fixed text, nothing of the messenger's). */
 export const CARD_PROBLEM_WORDS: Record<CardProblem, string> = {
   refused: "the messenger refused the post", unreachable: "the messenger could not be reached", "rate-limited": "the messenger asked Household to wait",
-  uncertain: "the messenger did not answer in time, so the card may or may not be in the chat", "channel-closed": "its chat channel closed (a reload) while the card was on its way or up",
+  uncertain: "the messenger's answer was unclear (none in time, one Household can't read, or its own trouble), so the card may be in the chat, but if it is, its buttons won't work: resend it, or decide in Approvals", "channel-closed": "its chat channel closed (a reload) while the card was on its way or up",
   nowhere: "there was no chat to post it in", failed: "the post failed",
 };
 
@@ -575,9 +575,9 @@ export function cardDeliveryWords(card: Pick<CardDelivery, "state" | "problem" |
 }
 
 /** What the owner can do about a card not delivered, besides deciding: resend it now, from a time, or not at all. */
-export function cardResendWords(card: Pick<CardDelivery, "resendable" | "resendAt">, command: string): string {
+export function cardResendWords(card: Pick<CardDelivery, "resendable" | "resendAt">, command: string, timezone?: string): string {
   if (card.resendable) return `its card can be resent (${command})`;
-  if (card.resendAt !== undefined) return `its card can be resent from ${card.resendAt.slice(11, 19)} UTC`;
+  if (card.resendAt !== undefined) return `its card can be resent from ${clockSeconds(new Date(card.resendAt), timezone)}`;
   return "its card can't be resent: decide it in Approvals in the admin, or with house approvals";
 }
 

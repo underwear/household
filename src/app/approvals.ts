@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { HouseholdError, isBranded, ownValue } from "../core/errors";
 import { NotDone, OPEN_STATES, isCard, pinOf, RESTART_DETAIL, type CardDelivery, type CardProblem, type ApprovalPin, type DoneThen, type RestartReason, type ApprovalBlob, type ApprovalBlobInfo, type ApprovalContext, type ApprovalDecider, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalState, type StoredCard } from "../core/approval-records";
+import { clockSeconds } from "../core/approvals";
 import { basisBlobs, type ApprovalChange, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
 import type { Admission, CallerGate } from "./revocations";
 
@@ -101,6 +102,13 @@ export interface ApprovalServiceOptions {
   log?: (line: string) => void;
   /** The blobs' store (none: it could not be opened; nothing that needs blobs is taken). */
   blobs?: () => ApprovalBlobs | undefined;
+  /** Household's timezone: what times it tells are in (when a card can be resent), as its cards tell them. */
+  timezone?: () => string | undefined;
+  /**
+   * A card of `record` was posted in this run (`cardPosted`): its channel takes posts again, so cards an earlier run left
+   * open there may be closed now (the daemon's `closeOldCards`, tried again).
+   */
+  cardUp?: (record: StoredApproval) => void;
 }
 
 /**
@@ -427,6 +435,11 @@ export class ApprovalService {
     // Up for one that still waits (one landing after its request ended is only kept, to be closed with its end).
     if (this.live.has(id) || this.store.get(id)?.state === "pending") this.upCards.set(id, card.ref);
     this.keepCard(id, { ...card, run: this.run, reposts }, 0);
+    // A card of an earlier run left open (its channel was down then): closed now, its channel taking posts again.
+    try {
+      const record = this.store.get(id);
+      if (record?.cards.some((each) => each.run !== this.run && !each.closed)) this.options.cardUp?.(record);
+    } catch { /* tried again at the next reload */ }
   }
 
   /** `card` kept with its record (once), tried again after a failure at 1 s, 5 s and 30 s; never posted again. */
@@ -504,7 +517,7 @@ export class ApprovalService {
     const delivery = this.cardDelivery(record), last = this.attempts.get(id);
     if (!delivery) return { refused: last ? "Its card is being posted now" : "Its card is up in the chat already" };
     if (!last) return { refused: "No card can be posted for it now: decide it in Approvals (or with house approvals)" };
-    if (!delivery.resendable) return { refused: delivery.resendAt !== undefined ? `Its card can be resent from ${delivery.resendAt.slice(11, 19)} UTC` : "Its card is being posted now" };
+    if (!delivery.resendable) return { refused: delivery.resendAt !== undefined ? `Its card can be resent from ${clockSeconds(new Date(delivery.resendAt), this.options.timezone?.())}` : "Its card is being posted now" };
     if (by === "bot") {
       const lastAsked = this.botResends.get(id);
       if (lastAsked !== undefined && this.now() - lastAsked < BOT_RESEND_MS) return { refused: "Its card was resent a moment ago" };
