@@ -102,9 +102,12 @@ test("M4: a start still coming up (an image's download) is never swept as left b
 test("review H1: a note household.yaml would refuse is refused at the start, before any VM is asked for", async () => {
   const { flow, starts } = manualFlow();
   const s = signins(flow);
-  await expect(s.start("codex-chatgpt", "k", "n".repeat(201), A)).rejects.toThrow("200 characters at most");
-  await expect(s.start("codex-chatgpt", "k", "two\nlines", A)).rejects.toThrow("one line");
+  const long = s.start("codex-chatgpt", "k", "n".repeat(201), A).then(() => "started", (error: Error) => error.message);
+  const twoLines = s.start("codex-chatgpt", "k2", "two\nlines", B).then(() => "started", (error: Error) => error.message);
+  await Bun.sleep(0);
   expect(starts).toHaveLength(0);
+  expect(await long).toContain("200 characters at most");
+  expect(await twoLines).toContain("one line");
   s.stopAll();
 });
 

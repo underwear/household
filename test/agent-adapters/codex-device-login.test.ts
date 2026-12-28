@@ -10,7 +10,7 @@ import { HouseholdError } from "../../src/core/errors";
 import { KeyEditRefused, type CredentialKeys, type SigninPhase, type SigninVm } from "../../src/core/credential-source";
 import { ConfigStore } from "../../src/infra/config-store";
 import { readKeyFile, removeKeyFile, removeKeyFolder, writeKeyFile } from "../../src/infra/key-folders";
-import { tempDir } from "../helpers";
+import { tempDir, waitFor } from "../helpers";
 import { storeText } from "./codex-store-fixture";
 
 /*
@@ -337,10 +337,11 @@ test("M4: the start's phases are told as they come (waiting for a place, the ima
   const starting = slow.flow.start("subscription", undefined, { signal: controller.signal }).then(() => "started", (error: Error) => error.message);
   await Bun.sleep(10);
   controller.abort();
+  // Given up while its VM is still coming: the start ends now, not when the VM comes; the late VM is closed.
+  expect(await starting).toContain("no key was saved");
   const late = loginVm();
   booting.resolve(late);
-  expect(await starting).toContain("no key was saved");
-  expect(late.closed).toBeGreaterThan(0);
+  await waitFor(() => late.closed > 0);
 });
 
 test("H6: the attempt is registered before anything is awaited: a removal confirmed in the same moment the start is asked ends it", async () => {
