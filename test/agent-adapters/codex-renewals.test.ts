@@ -558,3 +558,23 @@ test("round 3 (GPT's delayed-IO repro): no write starts past the save cutoff (95
   expect(writes.every((at) => at < 95_000)).toBe(true);
   expect(logs.some((line) => line.includes("could not be saved") || line.includes("could not be synced"))).toBe(true);
 });
+
+test("round 3: a write under way is told (`writing`), so the stop gives it its few seconds and names it", async () => {
+  const now = Date.now();
+  const stores = new Map([["codex", storeText({ expiresAt: now + HOUR })]]);
+  const rotated = storeText({ expiresAt: now + 10 * DAY, issuedAt: now, refresh: "refresh-rotated" });
+  const writing = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const { renewals } = memoryRenewals(stores, {
+    outcome: () => ({ dispatched: true, readBack: rotated, uncertain: false }),
+    writeStore: async (name, text) => { entered.resolve(); await writing.promise; stores.set(name, text); },
+  });
+  held(renewals);
+  expect(renewals.writing()).toBe(false);
+  renewals.request("codex", "account-1");
+  await entered.promise;
+  expect(renewals.writing()).toBe(true);
+  writing.resolve();
+  await renewals.idle();
+  expect([renewals.writing(), stores.get("codex")]).toEqual([false, rotated]);
+});
