@@ -6,6 +6,7 @@ import { knownAgents, knownCredentialSources, knownSigninStores, reservedEnvOf }
 import { deletionRecord, KeyDeletions } from "../../src/app/key-deletions";
 import { storeDeletionSources } from "../../src/app/signin-stores";
 import { SqliteStore } from "../../src/infra/sqlite-store";
+import { SCHEMA_VERSION } from "../../src/infra/sqlite-schema";
 import { credentialRoot } from "../../src/app/credential-sources";
 import { configCheck, knownChannelKinds } from "../../src/app/kinds";
 import { keyRemove, keySignin, type KeyCommandDeps } from "../../src/cli/signin";
@@ -346,4 +347,44 @@ test("with no daemon, a name no longer in the config is an unknown key, whatever
   const run = deps(paths, config, spies.sources);
   await expect(keyRemove(run.keyDeps, "leftover")).rejects.toThrow("unknown key 'leftover'");
   expect(existsSync(folder)).toBe(true);
+});
+
+test("with no daemon, records this Household would refuse to start on (a newer schema, or its own data newer than it knows) are never written: the removal is refused in the start's words, household.yaml, the folder and the records untouched", async () => {
+  for (const newer of ["schema", "core"] as const) {
+    const { paths, config } = household();
+    const { Database } = await import("bun:sqlite");
+    const db = new Database(paths.database);
+    if (newer === "schema") db.run(`PRAGMA user_version = ${SCHEMA_VERSION + 1}`);
+    else db.run("UPDATE owner_versions SET version = version + 1 WHERE owner = 'core'");
+    db.close();
+    await config.addKey("gone", { provider: "anthropic", value: "claude-signin:org-1" });
+    const folder = join(credentialRoot(paths.configFile, knownCredentialSources()[0]!), "gone");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, "credentials.json"), "{}");
+    const before = readFileSync(paths.configFile, "utf8");
+    const run = deps(paths, config, spySources().sources);
+    await expect(keyRemove(run.keyDeps, "gone")).rejects.toThrow(newer === "schema" ? `is from a newer Household (schema ${SCHEMA_VERSION + 1}); update Household` : "is from a newer Household (Household's own data at version");
+    expect([readFileSync(paths.configFile, "utf8") === before, existsSync(join(folder, "credentials.json"))]).toEqual([true, true]);
+    const check = new Database(paths.database, { readonly: true });
+    expect(check.query("SELECT key FROM state WHERE key LIKE '%.delete.v1.%'").all()).toEqual([]);
+    check.close();
+  }
+});
+
+test("with no daemon, older records (an early schema, no owner versions yet) are used as they are, never migrated here", async () => {
+  const { paths, config } = household({ records: false });
+  const { Database } = await import("bun:sqlite");
+  const db = new Database(paths.database);
+  db.run("CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  db.run("PRAGMA user_version = 1");
+  db.close();
+  await config.addKey("gone", { provider: "anthropic", value: "claude-signin:org-1" });
+  const folder = join(credentialRoot(paths.configFile, knownCredentialSources()[0]!), "gone");
+  mkdirSync(folder, { recursive: true });
+  const run = deps(paths, config, spySources().sources);
+  expect(await keyRemove(run.keyDeps, "gone")).toBe("here");
+  expect(existsSync(folder)).toBe(false);
+  const check = new Database(paths.database, { readonly: true });
+  expect([check.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version, check.query("SELECT name FROM sqlite_master WHERE name = 'owner_versions'").all()]).toEqual([1, []]);
+  check.close();
 });

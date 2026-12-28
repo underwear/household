@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { bundledPlugins, type BundledPlugin } from "../../src/app/plugins";
 import { credentialRoot } from "../../src/app/credential-sources";
@@ -119,3 +119,34 @@ test("a removed key's deletion a crash left pending: done at the next start (its
     await daemon.stop();
   }
 }, 60_000);
+
+test("H1 at startup: an offline removal cut off after its record (household.yaml still naming the key), then household.yaml left blank, comments only or a bare ---: the start's migration leaves it, recovery keeps the login and the record, a second start too; with the file back, the key is kept and the record goes", async () => {
+  for (const blank of ["", "# nothing but a comment\n", "---\n"]) {
+    const f = await householdFixture();
+    f.runtime.output = () => "READY";
+    await f.config.addKey("k", { provider: "anthropic", value: "claude-signin:org-1" });
+    const folder = join(credentialRoot(f.paths.configFile, claudeSignin), "k");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, ".credentials.json"), "{}");
+    // What the offline removal's beforeWrite wrote before it was killed: the record, the file still naming the key.
+    f.read((store) => store.set(deletionRecord(claudeSignin.id, "k"), JSON.stringify({ id: "cut-off", at: 1 })));
+    const original = readFileSync(f.paths.configFile, "utf8");
+    writeFileSync(f.paths.configFile, blank);
+    for (const start of [1, 2]) {
+      const daemon = await f.start().catch((error: Error) => error);
+      if (!(daemon instanceof Error)) {
+        await Bun.sleep(1500);
+        await daemon.stop();
+      }
+      expect([JSON.stringify(blank), start, readFileSync(f.paths.configFile, "utf8"), existsSync(folder), f.read((store) => store.get(deletionRecord(claudeSignin.id, "k")) !== undefined)]).toEqual([JSON.stringify(blank), start, blank, true, true]);
+    }
+    writeFileSync(f.paths.configFile, original);
+    const daemon = await f.start();
+    try {
+      await waitFor(() => f.read((store) => store.get(deletionRecord(claudeSignin.id, "k")) === undefined), 10_000);
+      expect(existsSync(folder)).toBe(true);
+    } finally {
+      await daemon.stop();
+    }
+  }
+}, 120_000);

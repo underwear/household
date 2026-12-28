@@ -1,7 +1,9 @@
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { HouseholdError } from "../core/errors";
-import type { KeyListing, KeyValueStore } from "./sqlite-store";
+import { CORE_OWNER, newerDatabase } from "./migration-registry";
+import { SCHEMA_VERSION } from "./sqlite-schema";
+import { householdRegistry, type KeyListing, type KeyValueStore } from "./sqlite-store";
 
 /*
  * Household's key-value records (the database's `state` table) for a command that runs with Household stopped, holding
@@ -24,6 +26,13 @@ export class StateRecords implements KeyValueStore, Pick<KeyListing, "keysWithPr
     try {
       db.run("PRAGMA busy_timeout = 5000");
       db.run("PRAGMA synchronous = FULL");
+      // One this Household refuses to start on (a newer schema, or Household's own data newer than it knows) is never
+      // written here: its next start could not finish what was recorded. Checked as the daemon's start checks it.
+      const schema = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version;
+      if (schema > SCHEMA_VERSION) throw newerDatabase(this.database, `schema ${schema}`);
+      const registry = householdRegistry();
+      const core = registry.pending(registry.versions(db)).find((owner) => owner.newer && owner.owner === CORE_OWNER);
+      if (core) throw newerDatabase(this.database, `Household's own data at version ${core.version}`);
       const table = db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'state'").get();
       if (!table) throw cant("they hold no records table");
     } catch (error) {

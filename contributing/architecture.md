@@ -140,14 +140,17 @@ web (own package) ──► /api of the daemon; types from src/
   same way (`resumed`, by the source's provider and marker prefix), its key's renewals held meanwhile: never retired
   unread, a pasted successor keeps its key while the old sign-in goes, a sign-in of the same source is left alone; a
   refusal before the write records nothing and waits for nothing. Only a read that can tell a key is gone decides a
-  deletion (`ConfigStore.conclusiveKeys`, under the config's lock): a missing, blank or unreachable household.yaml, or
-  one that is no file, is tried again, never taken for "no keys" (`load`'s empty household is setup's). A stop wakes
+  deletion (`ConfigStore.conclusiveKeys`, under the config's lock): a missing, blank or unreachable household.yaml, one
+  that is no file, or one with no settings mapping (comments only, a bare `---`) is tried again, never taken for "no
+  keys" (`load`'s empty household is setup's). The start's config migrations leave such a document as it is (stamped,
+  it would read as an empty config); its first edit writes it at the latest version. A stop wakes
   every wait and dispatches nothing more: what is left waits for the next start. The built-in sources' `forget` deletes
   through core's checked removal (`CredentialSourceDeps.removeKey`, `infra/key-folders.ts`), under their own locks: a
   source folder that is a link, or a folder named in another case, is refused and the record kept.
   With Household stopped, `house key rm` (`removeKeyStopped`, the CLI only calling it) removes a key as the daemon does:
   its record written in the edit's `beforeWrite` into the database's records (`infra/state-records.ts`: opened as they
-  are, never created or migrated), the key out of household.yaml, its source's folder deleted by core
+  are, never created or migrated; a database this Household refuses to start on, a newer schema or newer core data,
+  refuses the removal in the start's words before anything changes), the key out of household.yaml, its source's folder deleted by core
   (`storeDeletionSources`), the record retired, each tried once; whatever is left keeps its record and the next start's
   `resume` finishes it. Adds of the name are not refused while it is stopped. A name no longer in household.yaml is an
   unknown key, whatever folders of it remain: nothing is deleted outside a recorded removal.

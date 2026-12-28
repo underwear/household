@@ -1175,7 +1175,10 @@ export class ConfigStore {
         throw new Indeterminate(this.path, (error as NodeJS.ErrnoException).code ?? "it can't be read");
       }
       if (!text.trim()) throw new Indeterminate(this.path, "it is blank");
-      return (await this.parsed(text)).household.keys;
+      const { doc, household } = await this.parsed(text);
+      // Comments only, or a bare `---`: no settings at all, as blank is (a mapping with no keys left is a real answer).
+      if (!isMap(doc.contents)) throw new Indeterminate(this.path, "it holds no settings");
+      return household.keys;
     });
   }
 
@@ -1209,6 +1212,10 @@ export class ConfigStore {
     return this.admitted((ticket) => withFileLock(this.canonicalPath(), async () => {
       const { doc } = await this.read();
       if (configVersionOf(doc) >= migration.id) return false;
+      // A document with no settings (blank, comments only, a bare `---`) is left as it is: stamped, it would read as a
+      // config with nothing in it (no keys: a removal's recovery would take a live sign-in for gone). Its first edit
+      // writes it at the latest version, as a new one is.
+      if (!isMap(doc.contents)) return false;
       const before = doc.toString();
       migration.change(doc);
       const changed = doc.toString() !== before;
@@ -1264,7 +1271,8 @@ export class ConfigStore {
         if (doc.hasIn(["secrets"])) throw new HouseholdError("Legacy secrets need migration before editing: run house migrate apply, or start Household to migrate with a backup");
         const refused = await options.precondition?.(household);
         if (refused) throw new HouseholdError(refused);
-        if (fresh) setConfigVersion(doc, CONFIG_VERSION); // a new config is written at the latest: nothing to migrate
+        // A new config (or one with no settings yet) is written at the latest: nothing to migrate.
+        if (fresh || !isMap(doc.contents)) setConfigVersion(doc, CONFIG_VERSION);
         const written = this.changed(doc, household, change);
         if (dryRun) return written;
         const previousText = existsSync(this.path) ? await Bun.file(this.path).text() : undefined;
@@ -1343,7 +1351,7 @@ export class ConfigStore {
       return withFileLock(this.canonicalPath(), async () => {
         const { doc, household, text: previousText } = await this.read();
         if (doc.hasIn(["secrets"])) throw new HouseholdError("Legacy secrets need migration before editing: run house migrate apply, or start Household to migrate with a backup");
-        if (fresh) setConfigVersion(doc, CONFIG_VERSION);
+        if (fresh || !isMap(doc.contents)) setConfigVersion(doc, CONFIG_VERSION);
         const start = doc.toString();
         const session: Session = { doc, household, count: await this.writeCount(), before: [], after: [] };
         const tx = Object.create(this) as ConfigStore;
