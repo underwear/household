@@ -65,8 +65,8 @@ test("a scout's traffic goes to its run alone: the event log hears that it went 
   // A workspace's as it came; a sign-in VM's and an unidentified caller's cut to what may be shown (P6.4a H4).
   expect(folded).toEqual([
     house,
-    { ...utility, target: "[an undeclared host]", reason: "not one of its declared hosts", address: undefined },
-    { ...ghost, target: "[a request from an unidentified caller]", reason: "unidentified caller", address: undefined },
+    { ...utility, target: "[an undeclared host]", reason: "not one of its declared hosts", address: undefined } as ProxyLogEntry,
+    { ...ghost, target: "[a request from an unidentified caller]", reason: "unidentified caller", address: undefined } as ProxyLogEntry,
   ]);
   expect(facts).toHaveLength(1);
   expect(appended).toHaveLength(1);
