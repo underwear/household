@@ -1,0 +1,55 @@
+import { expect, test } from "bun:test";
+import { knownCredentialSources, knownDataContributors, knownSigninStores } from "../../src/app/agents";
+import { backupContributors } from "../../src/app/backup-data";
+import { LEGACY_GRANTS } from "../../src/app/plugins";
+import { compileSigninStores, namesStore } from "../../src/app/signin-stores";
+import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
+import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
+import { namesSource, type CredentialSource } from "../../src/core/credential-source";
+
+/*
+ * The sign-ins' stores core owns (p6-design.md §4.5, §4.11): compiled once from Household's registry and the merged
+ * source declarations, never from a plugin installed now; one owner per plugin, source, marker and folder.
+ */
+
+test("pins: the two stores are the merged declarations' (provider, marker with its colon and its exact parser, folder, backup) and the registry's files", () => {
+  const stores = knownSigninStores();
+  expect(stores.map(({ plugin, source, provider, marker, folder, files }) => ({ plugin, source, provider, prefix: marker.prefix, folder, files }))).toEqual([
+    { plugin: "claude-signin", source: "claude-signin", provider: "anthropic", prefix: "claude-signin:", folder: "claude-auth", files: ["credentials.json", "account.json"] },
+    { plugin: "codex-chatgpt", source: "codex-chatgpt", provider: "openai", prefix: "codex-chatgpt:", folder: "codex-auth", files: ["auth.json"] },
+  ]);
+  // The very objects of the declarations: the parser is theirs, not a copy.
+  expect(stores[0]!.marker).toBe(claudeSignin.marker);
+  expect(stores[1]!.marker).toBe(codexSubscription.marker);
+  expect(stores[0]!.backup).toBe(claudeSignin.backup);
+  expect(stores[1]!.backup).toBe(codexSubscription.backup);
+  // Which keys are a store's: namesSource's rule, by provider and marker.
+  for (const value of ["claude-signin:org-1", "claude-signin:", "codex-chatgpt:acct", "sk-ant-api03-x"]) {
+    for (const provider of ["anthropic", "openai"]) {
+      expect(stores.map((store) => namesStore(store, { provider, value }))).toEqual([namesSource(claudeSignin, { provider, value }), namesSource(codexSubscription, { provider, value })]);
+    }
+  }
+});
+
+test("backups: the contributors from the stores are today's from the sources (Codex's account check included)", () => {
+  const fromStores = knownDataContributors();
+  const fromSources = backupContributors(knownCredentialSources());
+  expect(fromStores.map(({ id, folder, data }) => ({ id, folder, data }))).toEqual(fromSources.map(({ id, folder, data }) => ({ id, folder, data })));
+  const keys = [{ name: "c", provider: "anthropic", value: "claude-signin:org-1" }, { name: "g", provider: "openai", value: "codex-chatgpt:acct-1" }, { name: "p", provider: "openai", value: "sk-pasted" }] as never;
+  expect(fromStores.map((each) => each.keys(keys))).toEqual(fromSources.map((each) => each.keys(keys)));
+});
+
+test("the compile refuses two owners of a plugin, a source, a marker or a folder, a missing source, and names that are not plain", () => {
+  const sources = knownCredentialSources();
+  const other: CredentialSource = { ...claudeSignin, id: "other-signin", marker: { ...claudeSignin.marker, prefix: "other-signin:" }, folder: "other-auth" };
+  expect(compileSigninStores([...sources, other], { ...LEGACY_GRANTS, more: { signinStore: { source: "other-signin", files: ["a.json"] } } }).length).toBe(3);
+  expect(() => compileSigninStores(sources, { ...LEGACY_GRANTS, more: { signinStore: { source: "claude-signin", files: ["a.json"] } } })).toThrow("share a source");
+  expect(() => compileSigninStores([...sources, { ...other, folder: "claude-auth" }], { ...LEGACY_GRANTS, more: { signinStore: { source: "other-signin", files: ["a.json"] } } })).toThrow("share a folder");
+  expect(() => compileSigninStores([...sources, { ...other, marker: claudeSignin.marker }], { ...LEGACY_GRANTS, more: { signinStore: { source: "other-signin", files: ["a.json"] } } })).toThrow("share a marker");
+  expect(() => compileSigninStores([...sources, { ...other, marker: { ...claudeSignin.marker, prefix: "claude-signin:x" } }], { ...LEGACY_GRANTS, more: { signinStore: { source: "other-signin", files: ["a.json"] } } })).toThrow("overlap");
+  expect(() => compileSigninStores(sources, { ...LEGACY_GRANTS, more: { signinStore: { source: "none", files: ["a.json"] } } })).toThrow("no credential source none");
+  for (const files of [[], ["a.json", "a.json"], [".hidden"], ["../x"], ["a/b"], ["A.json"], ["a..json"]]) {
+    expect(() => compileSigninStores([...sources, other], { ...LEGACY_GRANTS, more: { signinStore: { source: "other-signin", files } } })).toThrow("plain names");
+  }
+  expect(() => compileSigninStores([...sources, { ...other, folder: "../other" }], { ...LEGACY_GRANTS, more: { signinStore: { source: "other-signin", files: ["a.json"] } } })).toThrow("folder is not a plain name");
+});

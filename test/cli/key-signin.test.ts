@@ -277,3 +277,36 @@ test("house key rm with no daemon deletes that key's sign-in folder, and only it
   expect([existsSync(folder("gone")), existsSync(folder("kept"))]).toEqual([false, true]);
   expect(readFileSync(paths.configFile, "utf8")).not.toContain("org-1");
 }, 30_000);
+
+test("with no daemon, a name already gone from the config whose sign-in folders remain (an offline removal cut off after the config's write): house key rm cleans them under the lock; with none left, it is an unknown key as before", async () => {
+  const { paths, config } = household();
+  const spies = spySources();
+  await config.addKey("kept", { provider: "openai", value: "codex-chatgpt:account-1" });
+  const folder = (source: CredentialSource, key: string) => join(credentialRoot(paths.configFile, source), key);
+  for (const source of spies.sources) for (const key of ["leftover", "kept"]) {
+    mkdirSync(folder(source, key), { recursive: true });
+    writeFileSync(join(folder(source, key), "tokens.json"), "{}");
+  }
+  let held: unknown;
+  const watched = new Proxy(config, {
+    get(target, property) {
+      if (property === "removeKey") {
+        return async (name: string) => {
+          held = await holdInstanceLock(paths.stateDir).then((lock) => { lock.release(); return undefined; }, (error: Error) => error);
+          return target.removeKey(name);
+        };
+      }
+      const value: unknown = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const run = deps(paths, watched, spies.sources);
+  expect(await keyRemove(run.keyDeps, "leftover")).toBe("cleaned");
+  expect(held).toBeInstanceOf(InstanceLockHeld);
+  for (const source of spies.sources) expect([source.id, existsSync(folder(source, "leftover")), existsSync(folder(source, "kept"))]).toEqual([source.id, false, true]);
+  expect((await config.load()).keys.map(({ name }) => name)).toEqual(["kept"]);
+  (await holdInstanceLock(paths.stateDir)).release();
+  // Nothing left of it: the unknown key, as before.
+  await expect(keyRemove(run.keyDeps, "leftover")).rejects.toThrow("unknown key 'leftover'");
+  expect(spies.started).toEqual([]);
+});

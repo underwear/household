@@ -103,14 +103,11 @@ export class KeyDeletions {
         beforeWrite: () => { if (owner) this.deps.records.set(deletionRecord(owner.id, key), raw); },
       });
     } catch (error) {
-      // Refused, or not written: the key is still there with its sign-in, so nothing is pending (its record goes, tried
-      // again if it must be). Should it be gone after all (a failure after the file's write), its deletion goes on.
+      // Refused, or not written: the key is still there with its sign-in, so nothing is pending (its record goes). Should
+      // it be gone after all (a failure after the file's write), its deletion goes on. Decided as a start decides it
+      // (`resumed`), from household.yaml read again, that read tried again while it fails: never retired unread.
       const source = owner;
-      if (source) {
-        let gone = false;
-        try { gone = !(await this.deps.keys()).some((each) => each.name === key); } catch { gone = false; }
-        this.track(gone ? this.run(key, [{ source, raw }]) : this.retire(source.id, key, raw));
-      }
+      if (source) this.track(this.resumed(key, { source, raw }));
       throw error;
     }
     if (!owner) return { value, done: Promise.resolve() };

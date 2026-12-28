@@ -1,8 +1,7 @@
 import { HouseholdError } from "../core/errors";
 import { callControl } from "../infra/control-socket";
 import type { Paths } from "../infra/paths";
-import { knownCredentialSources } from "../app/agents";
-import { backupContributors } from "../app/backup-data";
+import { knownDataContributors } from "../app/agents";
 import { householdConfig } from "../app/kinds";
 import { listParked, removeParked, restoreParked, type ParkedView } from "../app/parked";
 import { api } from "./commands";
@@ -61,7 +60,7 @@ export async function runParked(paths: Paths, command: string | undefined, args:
   if (command !== "parked") return false;
   const [verb, id, ...rest] = args;
   if (rest.length || (verb !== undefined && verb !== "restore" && verb !== "remove") || (verb && !id)) throw new HouseholdError("usage: house parked [restore <entry> [--force] | remove <entry> [--yes]]");
-  const contributors = () => backupContributors(knownCredentialSources());
+  const contributors = () => knownDataContributors();
   const path = (entry: string) => `/api/parked/${entry.split("/").map(encodeURIComponent).join("/")}`;
   if (!verb) {
     const running = (await callControl(paths.socket, "/status")) !== undefined;

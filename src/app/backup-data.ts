@@ -26,7 +26,7 @@ export interface DataContributor {
 export type FilesContributor = DataContributor & { readonly data: BackupFiles };
 
 /** The contributors of `sources`, in their order. */
-export const backupContributors = (sources: Iterable<CredentialSource>): DataContributor[] =>
+export const backupContributors = (sources: Iterable<Pick<CredentialSource, "id" | "folder" | "backup" | "provider" | "marker">>): DataContributor[] =>
   [...sources].map((source) => ({ id: source.id, folder: source.folder, data: source.backup, keys: (keys) => sourceKeys(source, keys) }));
 
 /** The contributors among `contributors` whose files a backup carries. */

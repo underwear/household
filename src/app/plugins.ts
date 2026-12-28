@@ -205,6 +205,11 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
   // provide one. Claude Code's plugin provides its own (P6.6), Codex's its own (P6.7).
   "claude-code": { harnesses: ["claude-code-tmux"] },
   codex: { harnesses: ["codex-app-server"] },
+  // The sign-ins' stores (p6-design.md §4.5, §4.11): the plugins they become in P6.8 and P6.9, each the one of its source
+  // (its folder, provider and marker are the source's declaration's), with the files one key's folder holds. No bundled
+  // plugin has these ids yet: core owns the stores (app/signin-stores.ts), and nothing hands one out until one does.
+  "claude-signin": { signinStore: { source: "claude-signin", files: ["credentials.json", "account.json"] } },
+  "codex-chatgpt": { signinStore: { source: "codex-chatgpt", files: ["auth.json"] } },
   // Microsoft To Do, as Household kept it before it was a plugin (p4-design.md §3.4, §7.1): its connections' list (its
   // tokens, adopted in place; their bots and access are Household's records'), and the variable that names another OAuth
   // client (a source build's). No lock keys: none of its changes holds one. Its bots' tools keep their names: they are

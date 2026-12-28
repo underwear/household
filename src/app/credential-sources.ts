@@ -1,3 +1,4 @@
+import { lstat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { KeyKindChanged, type CredentialKeys, type CredentialSource, type CredentialSourceDeps, type Keeper, type LiveCredentialSource, type SigninInfo, type SigninMint } from "../core/credential-source";
 import type { AgentSubject } from "../core/egress";
@@ -5,6 +6,8 @@ import type { Endpoint } from "../core/network-policy";
 import type { KeyRef } from "../core/plugin";
 import type { ConfigStore } from "../infra/config-store";
 import { removeKeyFolder } from "../infra/key-folders";
+import { HouseholdError } from "../core/errors";
+import { assertName } from "../core/names";
 import type { SubjectSpec } from "./gateway";
 import type { KeySource } from "./source-values";
 
@@ -170,8 +173,25 @@ export const signinFlows = (started: readonly StartedSource[]): SigninFlow[] =>
 /**
  * Key `key`'s folder deleted in every source's folder beside `configFile` (`<folder>/<key>/`), without starting any
  * source: a key removed while no daemon runs, so no renewal of it can be under way (whoever calls holds the instance
- * lock). Read from the sources' declared folders; the name checked before it becomes a path, no link followed.
+ * lock). Read from the sources' and the sign-in stores' declared folders (each once); the name checked before it becomes
+ * a path, no link followed. Every folder is tried, whatever one of them refuses; then what was left is said, folder by
+ * folder (removed by hand, or by `house key rm` again once fixed): no record keeps it (offline removal is recordless).
  */
+/** Whether key `key` has a folder in any of `sources`' folders beside `configFile` (a link or anything else counts: there is something to clean). */
+export async function signinFoldersPresent(sources: Iterable<Pick<CredentialSource, "folder">>, configFile: string, key: string): Promise<boolean> {
+  assertName("key", key);
+  for (const source of sources) if (await lstat(join(credentialRoot(configFile, source), key)).then(() => true, () => false)) return true;
+  return false;
+}
+
 export async function removeSigninFolders(sources: Iterable<Pick<CredentialSource, "folder">>, configFile: string, key: string): Promise<void> {
-  for (const source of sources) await removeKeyFolder(credentialRoot(configFile, source), key);
+  assertName("key", key); // before a name can become a path: no `..`, no `/`
+  const roots = [...new Set([...sources].map((source) => credentialRoot(configFile, source)))];
+  const left: string[] = [];
+  for (const root of roots) {
+    try { await removeKeyFolder(root, key); } catch (error) {
+      left.push(error instanceof HouseholdError ? error.message : `${join(root, key)} could not be removed (${(error as NodeJS.ErrnoException).code ?? "error"}): remove it by hand`);
+    }
+  }
+  if (left.length) throw new HouseholdError(`key '${key}' was removed, but not all of its sign-in: ${left.join("; ")}`);
 }

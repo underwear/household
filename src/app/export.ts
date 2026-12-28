@@ -20,13 +20,13 @@ import { instanceId, ownerOf } from "./pet-plane";
 import { petContainer } from "../core/names";
 import { householdVersion } from "./version";
 import { askDaemonMicrosandbox } from "./runtime-services";
-import { backupContributors, contributorFiles, readDataFile, writeDataFile, type FilesContributor } from "./backup-data";
+import { contributorFiles, readDataFile, writeDataFile, type FilesContributor } from "./backup-data";
 import { carryParked, parkedLock } from "./parked";
 import { withFileLock } from "../infra/file-lock";
 import { shownName } from "../core/backup-data";
 import { cleanUpAfter, Freezer, releaseHeld, takeBackupLock } from "./backup-guard";
 import { credentialRoot } from "./credential-sources";
-import { knownCredentialSources } from "./agents";
+import { knownDataContributors } from "./agents";
 import { homeFolderToRead, homeVolume } from "./homes"; // home-paths: a backup reads homes whole, held
 
 /**
@@ -111,7 +111,7 @@ export async function saveThroughDaemon(socket: string, request: { nonce: string
 
 /** The export itself, its lock held: each target copied by `copier`, held. */
 async function exportHeld(
-  { paths, runtime, log, now = () => new Date(), contributors = backupContributors(knownCredentialSources()), bundled = bundledPlugins(), step }: BackupDeps,
+  { paths, runtime, log, now = () => new Date(), contributors = knownDataContributors(), bundled = bundledPlugins(), step }: BackupDeps,
   copier: Copier,
   file: string | undefined,
   signal: AbortSignal,

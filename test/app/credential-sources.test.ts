@@ -249,3 +249,18 @@ test("a source's update of its key is asked again under the config's lock: anoth
   await keys.update("k", { provider: "anthropic", value: "sk-ant-api03-another-pasted-key-test", note: "pasted" }, () => true);
   expect((await config.load()).keys[0]!.value).toBe("sk-ant-api03-another-pasted-key-test");
 });
+
+test("offline removal tries every folder: one that refuses (a link at its root) leaves the others' cleaned, and the refusal names what was left", async () => {
+  const dir = tempDir();
+  const config = join(dir, "household.yaml");
+  const outside = join(dir, "outside");
+  mkdirSync(join(outside, "gone"), { recursive: true });
+  // Claude's folder first in the list, and a link: refused; Codex's after it, plain: cleaned all the same.
+  symlinkSync(outside, join(dir, claudeSignin.folder));
+  mkdirSync(join(dir, codexSubscription.folder, "gone"), { recursive: true });
+  writeFileSync(join(dir, codexSubscription.folder, "gone", "auth.json"), "{}");
+  const error = await removeSigninFolders([claudeSignin, codexSubscription, claudeSignin], config, "gone").then(() => undefined, (caught: Error) => caught);
+  expect(error?.message).toBe(`key 'gone' was removed, but not all of its sign-in: ${join(dir, claudeSignin.folder)} is not a plain folder: key 'gone's sign-in was left there; remove it by hand`);
+  expect(existsSync(join(dir, codexSubscription.folder, "gone"))).toBe(false);
+  expect(existsSync(join(outside, "gone"))).toBe(true);
+});

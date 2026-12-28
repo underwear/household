@@ -51,7 +51,7 @@ function signedIn(root: string, key: string, tokens = "old"): string {
   return folder;
 }
 
-async function rig(options: { on?: () => boolean; failing?: boolean; failOnce?: boolean; records?: (store: SqliteStore) => SqliteStore; ids?: string[]; retryMs?: { base: number; max: number }; gate?: Promise<void> } = {}) {
+async function rig(options: { on?: () => boolean; failing?: boolean; failOnce?: boolean; records?: (store: SqliteStore) => SqliteStore; ids?: string[]; retryMs?: { base: number; max: number }; gate?: Promise<void>; unreadableKeys?: () => boolean } = {}) {
   const dir = tempDir();
   const root = join(dir, "claude-auth");
   const config = new ConfigStore(join(dir, "household.yaml"), knownChannelKinds, []);
@@ -63,7 +63,7 @@ async function rig(options: { on?: () => boolean; failing?: boolean; failOnce?: 
   const ids = [...(options.ids ?? [])];
   const deletions = new KeyDeletions({
     records, sources: () => [claude.source],
-    keys: async () => (await config.load()).keys,
+    keys: async () => { if (options.unreadableKeys?.()) throw new Error("household.yaml can't be read"); return (await config.load()).keys; },
     log: { info: (text) => lines.push(text), warn: (text) => lines.push(text) },
     ...(ids.length ? { newId: () => ids.shift()! } : {}),
     retryMs: options.retryMs ?? { base: 20, max: 80 },
@@ -446,4 +446,42 @@ test("a start's kept login whose record can't be retired never holds back anothe
   stuck = false;
   await deletions.settled(Date.now() + 3000);
   expect([existsSync(login), store.get(deletionRecord(claudeSignin.id, "k"))]).toEqual([true, undefined]);
+});
+
+test("H11 row 3: an edit that threw, then household.yaml unreadable: the removal's record is kept (never retired unread) and decided once it reads: deleted when the key is gone, kept when it is there", async () => {
+  for (const written of [true, false]) {
+    let unreadable = false;
+    const r = await rig({ unreadableKeys: () => unreadable, retryMs: { base: 10, max: 20 } });
+    const folder = signedIn(r.root, "k");
+    const removal = r.deletions.remove("k", (options) => r.config.removeKey("k", {
+      ...options,
+      // The file written (or not), then the edit fails, and the config can't be read back for a while.
+      afterWrite: written ? () => { unreadable = true; throw new Error("failed after the write"); } : undefined,
+      beforeWrite: (evidence) => { options.beforeWrite?.(evidence); if (!written) { unreadable = true; throw new Error("failed before the write"); } },
+    }));
+    await expect(removal).rejects.toThrow(written ? "failed after the write" : "failed before the write");
+    await Bun.sleep(80);
+    // Not decided while unreadable: the record stays, the sign-in too.
+    expect([record(r) !== undefined, existsSync(folder)]).toEqual([true, true]);
+    unreadable = false;
+    await r.deletions.settled(Date.now() + 5000);
+    expect([record(r), existsSync(folder)]).toEqual([undefined, !written]);
+  }
+});
+
+test("H11 row 3 with a successor added meanwhile: decided by the same provider-plus-prefix test as a start's (a pasted successor keeps its key and the old sign-in goes; a sign-in of the same source is left alone)", async () => {
+  for (const successor of [{ provider: "anthropic", value: "sk-ant-api03-pasted-key-of-the-test", folderKept: false }, { provider: "anthropic", value: "claude-signin:org-2", folderKept: true }] as const) {
+    let unreadable = false;
+    const r = await rig({ unreadableKeys: () => unreadable, retryMs: { base: 10, max: 20 } });
+    const folder = signedIn(r.root, "k");
+    await expect(r.deletions.remove("k", (options) => r.config.removeKey("k", { ...options, afterWrite: () => { unreadable = true; throw new Error("failed after the write"); } }))).rejects.toThrow("failed after the write");
+    // Added while the decision waits (as an offline edit would: no guard).
+    const offline = new ConfigStore(join(r.dir, "household.yaml"), knownChannelKinds, []);
+    await offline.addKey("k", { provider: successor.provider, value: successor.value });
+    await Bun.sleep(40);
+    unreadable = false;
+    await r.deletions.settled(Date.now() + 5000);
+    expect([record(r), existsSync(folder)]).toEqual([undefined, successor.folderKept]);
+    expect((await r.config.load()).keys.map((each) => each.value)).toEqual([successor.value]);
+  }
 });

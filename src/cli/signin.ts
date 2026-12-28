@@ -1,10 +1,10 @@
 import { z } from "zod";
 import type { KeyView, KeysView, SigninSourceView, SourceSigninStateView, SourceSigninView } from "../app/web-views";
-import { removeSigninFolders } from "../app/credential-sources";
+import { removeSigninFolders, signinFoldersPresent } from "../app/credential-sources";
 import type { CredentialSource } from "../core/credential-source";
 import { HouseholdError } from "../core/errors";
 import { assertName } from "../core/names";
-import type { ConfigStore } from "../infra/config-store";
+import { NotFoundError, type ConfigStore } from "../infra/config-store";
 import type { EditPlan } from "../app/config-writes";
 import type { Paths } from "../infra/paths";
 import { daemonState } from "./background-daemon";
@@ -217,6 +217,8 @@ export interface KeyCommandDeps {
   config: ConfigStore;
   /** The credential sources this build declares: read only, never started in this process. */
   sources: () => readonly CredentialSource[];
+  /** The sign-in stores core owns (app/signin-stores.ts): their folders too, whichever plugin is installed. */
+  stores?: () => readonly Pick<CredentialSource, "folder">[];
   io: SigninIo;
   /** A Household that answers: the running one, else one started in the background and waited for (`ensureDaemon`). */
   ensureDaemon: () => Promise<void>;
@@ -246,16 +248,23 @@ export async function keySignin(deps: KeyCommandDeps, source: string, key: strin
 /**
  * `house key rm <key>`: the daemon's lock first. A running daemon removes it (it also knows which sideworkers still use
  * it, and waits for a renewal of it under way); with none, here, holding the lock: the key leaves the config, then its
- * folder in each source's folder goes (`removeSigninFolders`), no source started. Resolves to where it ran.
+ * folder in each source's folder goes (`removeSigninFolders`, every folder tried), no source started. A name already gone
+ * from the config whose sign-in folders are still there (a removal here cut off after the config was written: no record
+ * keeps it) has them deleted here, under that lock (`cleaned`). Resolves to where it ran.
  */
-export async function keyRemove(deps: KeyCommandDeps, key: string): Promise<"daemon" | "here"> {
+export async function keyRemove(deps: KeyCommandDeps, key: string): Promise<"daemon" | "here" | "cleaned"> {
   assertName("key", key); // before it can become a path
+  const sources = () => [...deps.sources(), ...(deps.stores?.() ?? [])];
+  let cleaned = false;
   const { via } = await deps.edit({
     daemon: async (send) => { await send({ method: "DELETE", path: `/api/keys/${enc(key)}`, expects: "keys" }); },
     here: async (config) => {
-      await config.removeKey(key);
-      await removeSigninFolders(deps.sources(), deps.paths.configFile, key); // a sign-in's tokens go with its key
+      try { await config.removeKey(key); } catch (error) {
+        if (!(error instanceof NotFoundError) || !(await signinFoldersPresent(sources(), deps.paths.configFile, key))) throw error;
+        cleaned = true;
+      }
+      await removeSigninFolders(sources(), deps.paths.configFile, key); // a sign-in's tokens go with its key
     },
   });
-  return via;
+  return cleaned ? "cleaned" : via;
 }
