@@ -223,8 +223,8 @@ test("a fresh card after a restart that can't go where the first one was is over
   expect(await cards.connector.askAgain!(caller, write, { place: "gone" }, new AbortController().signal, hooks)).toBeUndefined();
   expect(reports).toEqual(["posting", "over"]);
   s.tick(CARD_CONFIRM_MS);
-  // Its card from before is still kept with it: nothing to say, nothing to resend.
-  expect(s.service.cardDelivery(s.record())).toBeUndefined();
+  // A card kept with its record is no proof it can be answered: only one confirmed up is. None now, and no resend.
+  expect(s.service.cardDelivery(s.record())).toEqual({ state: "none", attempts: 0, resendable: false });
   expect(await s.press(1)).toBe("denied");
   await expect(asked).rejects.toThrow("denied");
 });

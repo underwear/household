@@ -1,8 +1,13 @@
+import { TOO_LONG_TO_REVIEW } from "../core/card";
 import type { PostedNotice } from "../core/channel";
+import { HouseholdError } from "../core/errors";
 import type { Admission, Chat, PostedCard, UnpostedCard } from "./chat";
-import { connectorWriteCard, connectorWriteReplaced, connectorWriteResult, type ApprovalCardHooks, type ConnectorWriteApproval } from "./connector-writes";
+import { connectorWriteCard, connectorWriteReplaced, connectorWriteResult, OUTCOME_FOLLOWS_LINE, REPLACED_LINE, type ApprovalCardHooks, type ConnectorWriteApproval } from "./connector-writes";
 import { mailApprovalCard, mailApprovalReplaced, mailApprovalResult } from "./mail-approval";
 import type { MailApproval } from "./mail-connectors";
+
+/** What a request ends with when its card could not be asked for a cause of its own (never its words: they may hold a secret). */
+export const CARD_NOT_ASKED = "Its approval card could not be put to the owner. Nothing was done.";
 
 /** Ends kept for cards not up yet, at most. */
 const MAX_EARLY = 100;
@@ -31,13 +36,20 @@ export function approvalCards(chat: Pick<Chat, "ownerCard" | "endCard"> & Partia
    */
   const early = new Map<string, { house: string; result: () => { text: string; line: string }; written?: (ref: string) => void }>();
   /**
+   * The post of each request's card still on its way (not landed, not given up, not failed), by its attempt's
+   * `superseded` signal: its request's end is kept for it (`early`) even when an older card has a handle, so a post that
+   * lands after the end gets the real one.
+   */
+  const outstanding = new Map<string, AbortSignal>();
+  /**
    * What a post of the request's card does once it is up. `superseded`: aborted once that post was given up for a fresh
    * one (it hung, it failed, its channel closed): landing after that, it is not its card (the chat closes it with the
    * words `replacedWords` gives). A post that lands after its request ended (decided elsewhere meanwhile) is its card:
    * its real end is written on it (`early`).
    */
-  const posted = (house: string, id: string, hooks: Pick<ApprovalCardHooks, "posted" | "closed"> | undefined, superseded: AbortSignal, replacedWords: () => { text: string; line: string }) => (notice: PostedCard) => {
+  const posted = (house: string, id: string, hooks: Pick<ApprovalCardHooks, "posted" | "closed"> | undefined, superseded: AbortSignal, replacedWords: (line?: string) => { text: string; line: string }) => (notice: PostedCard) => {
     if (superseded.aborted) return;
+    if (outstanding.get(id) === superseded) outstanding.delete(id);
     // Kept with its record: what ends it later needs nothing kept here (a restart in between).
     try { hooks?.posted({ channel: notice.channel ?? "", place: notice.place, ref: notice.ref, ...(notice.start !== undefined ? { start: notice.start } : {}), split: notice.split ?? false, format: notice.format ?? "html", headline: notice.headline ?? "" }); }
     catch { /* the card goes on without its record knowing it */ }
@@ -65,7 +77,7 @@ export function approvalCards(chat: Pick<Chat, "ownerCard" | "endCard"> & Partia
    * longer waits (`hooks.askable`). Each post is reported (`hooks.delivery`). A card only asks: a press decides through
    * the approvals' service, so however many cards it took, it runs once.
    */
-  const ask = async (house: string, pet: string, id: string, card: (posted: (notice: PostedCard) => void) => Parameters<Chat["ownerCard"]>[2], replacedWords: () => { text: string; line: string }, signal: AbortSignal, at?: Admission, hooks?: Pick<ApprovalCardHooks, "posted" | "delivery" | "closed" | "askable">, fresh?: { place: string; life?: string; channel?: string }) => {
+  const ask = async (house: string, pet: string, id: string, card: (posted: (notice: PostedCard) => void) => Parameters<Chat["ownerCard"]>[2], replacedWords: (line?: string) => { text: string; line: string }, signal: AbortSignal, at?: Admission, hooks?: Pick<ApprovalCardHooks, "posted" | "delivery" | "closed" | "askable">, fresh?: { place: string; life?: string; channel?: string }) => {
     for (let attempt = 1; !signal.aborted; attempt++) {
       // Not while it is being decided (a press under way: its outcome decides whether a card is still wanted), nor once
       // it no longer waits (claimed, ended).
@@ -85,19 +97,24 @@ export function approvalCards(chat: Pick<Chat, "ownerCard" | "endCard"> & Partia
         // Its end is written once, by `end`, whichever way it ends: never «the request closed» before «Expired». Where it
         // goes was taken as the bot asked (`at`): never the conversation of a turn that started while it was prepared. A
         // fresh one after a restart goes exactly where the first one was, or nowhere (`fresh`).
+        outstanding.set(id, superseded.signal);
         const own = card(posted(house, id, hooks, superseded.signal, replacedWords));
         const shown = {
           ...own, endedElsewhere: true,
           // A copy given up for a fresh one, closed by the chat (landing late, or its channel gone): it points to the newer card.
-          cancelledText: () => (superseded.signal.aborted ? replacedWords().text : own.cancelledText?.() ?? replacedWords().text),
-          cancelledLine: () => (superseded.signal.aborted ? replacedWords().line : own.cancelledLine?.()),
+          // One that lands after its request stopped waiting (decided elsewhere, maybe still being carried out): its
+          // buttons go, and it says its outcome follows, never that nothing was done (its end is written on it then).
+          cancelledText: () => replacedWords(superseded.signal.aborted ? REPLACED_LINE : OUTCOME_FOLLOWS_LINE).text,
+          cancelledLine: () => replacedWords(superseded.signal.aborted ? REPLACED_LINE : OUTCOME_FOLLOWS_LINE).line,
           unposted: (why: UnpostedCard) => { failed = why; },
         };
         const asking = AbortSignal.any([signal, superseded.signal]);
         answer = fresh ? await (chat.freshCard?.(house, pet, fresh.life, fresh.place, shown, asking, fresh.channel) ?? undefined) : await chat.ownerCard(house, pet, shown, asking, undefined, undefined, at);
       } catch (error) {
         cards.delete(id);
-        throw error;
+        // Household's own refusal (too long to review in a chat) says why; anything else thrown on the way is never
+        // passed on as it is (a channel's words may hold a secret): its request ends saying only that.
+        throw error instanceof HouseholdError && error.message === TOO_LONG_TO_REVIEW ? error : new HouseholdError(CARD_NOT_ASKED);
       }
       if (answer === "approved" || answer === "denied") return answer;
       // Closed by its signal (decided elsewhere, ended), or for good (a fresh card that can't go where the first one
@@ -108,6 +125,7 @@ export function approvalCards(chat: Pick<Chat, "ownerCard" | "endCard"> & Partia
       }
       // This post is given up: should it land after all, it is not its card.
       superseded.abort();
+      if (outstanding.get(id) === superseded.signal) outstanding.delete(id);
       // Given up while it hung, for a fresh one asked for: posted now.
       if (failed === undefined) continue;
       // Tried again by itself after its turn's wait, never sooner than its messenger asked; not at all once the waits are
@@ -134,6 +152,8 @@ export function approvalCards(chat: Pick<Chat, "ownerCard" | "endCard"> & Partia
   const end = (house: string, id: string, result: () => { text: string; line: string }, written?: (ref: string) => void) => {
     const card = cards.get(id);
     cards.delete(id);
+    // A post still on its way: its end kept for it, whether or not an older card had a handle.
+    const onItsWay = outstanding.delete(id);
     const older = replaced.get(id) ?? [];
     replaced.delete(id);
     for (const each of older) {
@@ -141,10 +161,10 @@ export function approvalCards(chat: Pick<Chat, "ownerCard" | "endCard"> & Partia
       const { text, line } = result();
       void chat.endCard(house, each.notice, text, line).then((done) => { if (done) written?.(each.notice.ref); }, () => undefined);
     }
-    if (!card) {
+    if (!card || onItsWay) {
       early.set(id, { house, result, ...(written ? { written } : {}) });
       for (const key of early.keys()) { if (early.size <= MAX_EARLY) break; early.delete(key); }
-      return;
+      if (!card) return;
     }
     if (card.house === house) {
       const { text, line } = result();
@@ -157,15 +177,15 @@ export function approvalCards(chat: Pick<Chat, "ownerCard" | "endCard"> & Partia
     connector: {
       admit: (caller) => chat.admission?.(caller.house, caller.pet) ?? {},
       // Its presses go through the approvals' service (`hooks.decide`): what is claimed, denied or refused, and why.
-      ask: (caller, write, signal, at, hooks) => ask(caller.house, caller.pet, write.id, (posted) => connectorWriteCard(write, now(), posted, hooks?.decide), () => connectorWriteReplaced(write, now()), signal, at, hooks),
-      askAgain: (caller, write, place, signal, hooks) => ask(caller.house, caller.pet, write.id, (posted) => connectorWriteCard(write, now(), posted, hooks.decide), () => connectorWriteReplaced(write, now()), signal, undefined, hooks, place),
+      ask: (caller, write, signal, at, hooks) => ask(caller.house, caller.pet, write.id, (posted) => connectorWriteCard(write, now(), posted, hooks?.decide), (line) => connectorWriteReplaced(write, now(), line), signal, at, hooks),
+      askAgain: (caller, write, place, signal, hooks) => ask(caller.house, caller.pet, write.id, (posted) => connectorWriteCard(write, now(), posted, hooks.decide), (line) => connectorWriteReplaced(write, now(), line), signal, undefined, hooks, place),
       settled: (caller, write, written) => end(caller.house, write.id, () => connectorWriteResult(write, new Date(now()), timezone()), written),
     },
     mail: {
       admit: (caller) => chat.admission?.(caller.house, caller.pet) ?? {},
       // Its presses go through the approvals' service too (`hooks.decide`), on the fingerprint its card shows.
-      ask: (caller, send, signal, at, hooks) => ask(caller.house, caller.pet, send.id, (posted) => mailApprovalCard(send, now(), posted, hooks?.decide), () => mailApprovalReplaced(send, now()), signal, at, hooks),
-      askAgain: (caller, send, place, signal, hooks) => ask(caller.house, caller.pet, send.id, (posted) => mailApprovalCard(send, now(), posted, hooks.decide), () => mailApprovalReplaced(send, now()), signal, undefined, hooks, place),
+      ask: (caller, send, signal, at, hooks) => ask(caller.house, caller.pet, send.id, (posted) => mailApprovalCard(send, now(), posted, hooks?.decide), (line) => mailApprovalReplaced(send, now(), line), signal, at, hooks),
+      askAgain: (caller, send, place, signal, hooks) => ask(caller.house, caller.pet, send.id, (posted) => mailApprovalCard(send, now(), posted, hooks.decide), (line) => mailApprovalReplaced(send, now(), line), signal, undefined, hooks, place),
       settled: (caller, send, written) => end(caller.house, send.id, () => mailApprovalResult(send, new Date(now()), timezone()), written),
     },
   };

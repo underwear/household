@@ -415,6 +415,18 @@ test("a notice is bold where a pet's reply cannot be; a reply posing as a notice
   ]);
 });
 
+test("a message another bot (or chat) posted is never edited, and saying so is a failure, not a quiet success (#165: a channel whose token changed)", async () => {
+  const { api, open } = setup();
+  const channel = open();
+  const edits = () => api.sent("editMessageText").length + api.sent("editMessageReplyMarkup").length;
+  const before = edits();
+  const foreign = "telegram.999.1.42" as PostRef;
+  await expect(channel.setChoices(foreign, [], undefined, { text: "Replaced", format: "html" })).rejects.toThrow("posted by another bot or in another chat");
+  await expect(channel.setChoices(foreign, [["Run"]])).rejects.toThrow("posted by another bot or in another chat");
+  await expect(channel.resolve(foreign, "Approved")).rejects.toThrow("posted by another bot or in another chat");
+  expect(edits()).toBe(before);
+});
+
 test("Household's notices never unfold a link into a preview, nor when edited; a pet's own posts keep Telegram's default", async () => {
   const { api, open } = setup();
   const channel = open();

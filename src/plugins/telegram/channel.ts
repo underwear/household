@@ -656,7 +656,8 @@ export class TelegramChannel implements Channel, BotChat {
   /** Edits a message of this chat. Already like that is fine: a press may be taken twice (a replay). */
   private async edit(ref: PostRef, method: string, params: object): Promise<void> {
     const messageId = messageIdOf(this.prefix, ref);
-    if (messageId === undefined) return;
+    // Another bot's or chat's message (a channel whose token changed): this bot can't edit it, and says so.
+    if (messageId === undefined) throw this.lib.userError("Telegram: this message was posted by another bot or in another chat, so this bot can't edit it");
     try {
       await this.bot.api.call(method, { chat_id: this.chat, message_id: messageId, ...params });
     } catch (error) {

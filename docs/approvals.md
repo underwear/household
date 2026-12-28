@@ -25,8 +25,9 @@ decided (**Changed ✓ 13:48 · decided in the admin**). Pressing its old button
 A card can fail to reach the chat: the messenger may be unreachable, refuse it or ask Household to wait, or its channel
 may restart while the card is on its way or up. Household keeps track of the card apart from the decision:
 
-- **It tries again on its own** a few times, never sooner than the messenger asked. A post the messenger didn't
-  answer in time may still have arrived, so Household doesn't repeat it by itself.
+- **It tries again on its own** a few times, never sooner than the messenger asked. A post that may still have
+  arrived (the messenger didn't answer in time, answered with something Household can't read, or had trouble of its
+  own) is never repeated by itself: check the chat, then resend it if it isn't there.
 - **Until a card you can answer is up,** the change shows **Card not delivered** on the Approvals page, in
   `house approvals` and in `house status` (`house doctor` warns about it too), with why. The bot learns the same when
   it checks on the request, but only the kind of failure, never what the messenger said. The change keeps waiting and
@@ -38,7 +39,8 @@ may restart while the card is on its way or up. Household keeps track of the car
 - **After a restart,** a change whose fresh card couldn't go where its first card was has no card to answer: decide it
   on the Approvals page or from the terminal. Its card can't be resent then.
 - **A card replaced by a newer one** (its channel restarted while it was up) loses its buttons and says to answer the
-  newer card.
+  newer card, where the messenger still lets Household edit it. If it doesn't (the channel now uses another bot), the
+  old card keeps its buttons, but pressing them does nothing.
 
 However many cards it takes, the first decision counts and the change runs at most once.
 

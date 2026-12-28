@@ -468,8 +468,8 @@ export class ApprovalService {
 
   /**
    * Where a waiting record's card stands when no card that can be answered is up (`CardDelivery`); undefined once one
-   * is (or while its first post is within `CARD_CONFIRM_MS`), and for a record that no longer waits. Only a card up in
-   * this run counts: one from before a restart only points to the admin. With none up and none being posted, it is
+   * is (or while its first post is within `CARD_CONFIRM_MS`), and for a record that no longer waits. Only a card this
+   * run confirmed up, and still answerable, counts (`upCards`): a ref its record keeps never does. With none up and none being posted, it is
    * `none`, and can't be resent (nothing in this run knows where a card for it may go).
    */
   cardDelivery(record: StoredApproval): CardDelivery | undefined {
@@ -477,7 +477,8 @@ export class ApprovalService {
     const now = this.now();
     const last = this.attempts.get(record.id);
     const at = (ms: number) => new Date(ms).toISOString();
-    if (!last) return this.upCards.has(record.id) || record.cards.some((card) => card.run === this.run && !card.closed) ? undefined : { state: "none", attempts: 0, resendable: false };
+    // Only a card confirmed up and answerable now: the refs its record keeps are for closing them later, never proof.
+    if (!last) return this.upCards.has(record.id) ? undefined : { state: "none", attempts: 0, resendable: false };
     const hung = now - last.at >= CARD_CONFIRM_MS;
     if (last.posting) {
       if (last.failed !== undefined) return { state: "failed", ...last.failed, attempts: last.attempt - 1, retrying: true, resendable: hung, ...(hung ? {} : { resendAt: at(last.at + CARD_CONFIRM_MS) }) };

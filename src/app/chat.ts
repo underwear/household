@@ -901,7 +901,11 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     // A card its channel splits over posts gets a short reference of its own (`Card 3`), shown on it and repeated by
     // its answer and result: two long cards to one person are told apart. The channel says how it splits it.
     const referenced = (reference: string) => `${card.text}\n\n${card.format === "html" ? `<i>${reference}</i>` : reference}`;
-    const reference = (channel.noticePosts?.(referenced(`Card ${this.cardNumber + 1}`), card.format) ?? 1) > 1 ? `Card ${++this.cardNumber}` : undefined;
+    // A channel's synchronous throw is its failure like a rejected post: classed and redacted, never thrown on as it is.
+    let pieces: number;
+    try { pieces = channel.noticePosts?.(referenced(`Card ${this.cardNumber + 1}`), card.format) ?? 1; }
+    catch (error) { this.unposted(house, pet, card, this.unpostedOf(error), true); return Promise.resolve(undefined); }
+    const reference = pieces > 1 ? `Card ${++this.cardNumber}` : undefined;
     const posting = reference ? referenced(reference) : card.text;
     // An approval is granted only for what the owner sees in full (D-50): one too long to show everywhere is never
     // posted, and the request it is for is refused (its own failure path tells the bot).
@@ -948,7 +952,9 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     this.ownerChoices.set(channel, waiting);
     signal.addEventListener("abort", abort, { once: true });
     const live = this.live.turnOf(house, pet);
-    void channel.notice(spot.place, posting, first.choices, card.format).then((refs) => {
+    let noticed: Promise<PostRef[]>;
+    try { noticed = channel.notice(spot.place, posting, first.choices, card.format); } catch (error) { noticed = Promise.reject(error); }
+    void noticed.then((refs) => {
       this.live.replied(live, { channel, place: spot.place });
       this.posted(house, who, spot.place, refs, { kind: "household" }, posting, "card");
       const posted = refs.at(-1)!;
@@ -1403,22 +1409,29 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const key = notice.channel || (parsePlaceKey(notice.place)?.channel ?? "");
     const at = postKey(house, key, notice.ref);
     const card = this.ownerCards.get(at);
-    // Its channel as it posted it, unless a reload replaced it under the same key (the same chat): then the open one.
+    // The channel that posted it first (who posted a message is who can edit it); then, when a reload replaced that one
+    // under the same key, the open one (the same chat: it edits only what its own bot posted, and says when it can't).
     const open = this.channels.spotAt(house, notice.place)?.channel;
-    const channel = card && (!open || this.channels.accepts(house, key, card.channel)) ? card.channel : open ?? card?.channel;
-    if (!channel) return false;
+    const editors = [...new Set([card?.channel ?? open, open].filter((each): each is Channel => each !== undefined))];
+    if (editors.length === 0) return false;
     keep(this.endedCards, at, () => this.endedCards.add(at));
-    /** Whether its end was written: on it, or in a line beside it. */
+    /** Whether its end was written: on it, or (by the channel that posted it, open now) in a line beside it. */
     let written = false;
     await this.editCard(at, async () => {
+      const own = editors[0]!;
+      const current = !card || this.channels.accepts(house, key, card.channel);
       // A card posted in pieces: its result in a notice of its own, never its whole text in its last piece.
-      if (card?.split) { written = await this.cardLine(house, card.pet, channel, card.place, notice.ref, line, card.headline, card.start); return; }
-      try {
-        await channel.setChoices(notice.ref, [], undefined, { text, format: card?.format ?? "html" });
-        written = true;
-      } catch {
-        if (card) written = await this.cardLine(house, card.pet, channel, card.place, notice.ref, line, card.headline, card.start);
+      // Only by its own channel, open now; else it stays as it is, for a later close.
+      if (card?.split) { if (current) written = await this.cardLine(house, card.pet, own, card.place, notice.ref, line, card.headline, card.start); return; }
+      for (const channel of editors) {
+        try {
+          await channel.setChoices(notice.ref, [], undefined, { text, format: card?.format ?? "html" });
+          written = true;
+          return;
+        } catch { /* the next one, if any */ }
       }
+      // Its own channel, open now, that could not edit it: its end in a line beside it. Never by another one.
+      if (card && current) written = await this.cardLine(house, card.pet, own, card.place, notice.ref, line, card.headline, card.start);
     });
     return written;
   }

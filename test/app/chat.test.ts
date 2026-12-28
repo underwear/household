@@ -4699,7 +4699,7 @@ async function mailRun(dir: string, lineage: RunLineage, options: { channels?: C
  * A real chat, its approval cards (`retryMs`) and a connector's changes on one approvals' service, its log kept: what
  * #165's fixes are tested through, end to end. `recheck`: what the change waits on once approved, before its claim.
  */
-async function cardRun({ retryMs = [] as number[], redact = undefined as ((text: string) => string) | undefined, recheck = undefined as (() => Promise<void>) | undefined } = {}) {
+async function cardRun({ retryMs = [] as number[], redact = undefined as ((text: string) => string) | undefined, recheck = undefined as (() => Promise<void>) | undefined, held = undefined as Promise<void> | undefined } = {}) {
   let service: ApprovalService | undefined;
   const t = setup({ endedCard: (house, channel, post) => service?.endedCard(house, channel, post), ...(redact ? { redact } : {}) });
   await t.chat.setHouses([work()]);
@@ -4712,7 +4712,7 @@ async function cardRun({ retryMs = [] as number[], redact = undefined as ((text:
   const input = (clientRequestId: string) => ({
     caller: { house: "work", pet: "sibling" }, provider: "whatsapp", connection: "c1", account: "Igor", operation: "messages.send", params,
     preview: (reviewed: unknown) => whatsappApprovalPreview("messages.send", reviewed), clientRequestId, signal: new AbortController().signal, validate: () => {},
-    ...(recheck ? { recheck } : {}), execute: async () => { executed++; return { sent: true }; },
+    ...(recheck ? { recheck } : {}), execute: async () => { executed++; await held; return { sent: true }; },
   });
   const record = () => t.records.approvals.list()[0]!;
   const admin = (decision: "approve" | "deny") => service!.decide(record().id, decision, { via: "admin", fingerprint: record().fingerprint });
@@ -4740,6 +4740,97 @@ test("#165 delayed success: a card that lands after the change was approved in t
   await r.chat.stop();
 });
 
+test("#165 a replacement card held on its way after a reload, landing once the change was approved in the admin and sent, says how it ended; so does the old card; never «not sent» (a change and an email)", async () => {
+  const r = await cardRun({ retryMs: [50] });
+  const run = r.writes.run(r.input("held-replacement"));
+  await waitFor(() => r.record().cards.length === 1);
+  await r.chat.setHouses([work([{ ...DM, token: "telegram-work-2" }])]);
+  const second = r.opened.at(-1)!;
+  second.calls.push("(earlier traffic)", "(earlier traffic)");
+  let land!: () => void;
+  second.noticeGate = new Promise<void>((resolve) => { land = resolve; });
+  await waitFor(() => second.noticing);
+  expect(await r.admin("approve")).toEqual({ taken: "approved" });
+  expect(await run).toEqual({ sent: true });
+  land();
+  await waitFor(() => r.record().cards.length === 2 && r.record().cards.every((card) => card.closed));
+  const [old, fresh] = r.record().cards.map((card) => card.ref as PostRef);
+  const last = (channel: FakeChannel, ref: PostRef) => channel.replaced.filter((edit) => edit.ref === ref).at(-1)?.text.split("\n").at(-1);
+  expect(last(second, fresh!)).toMatch(/^Sent ✓ \d\d:\d\d · decided in the admin$/);
+  expect(last(r.opened[0]!, old!)).toMatch(/^Sent ✓ \d\d:\d\d · decided in the admin$/);
+  expect([...r.opened[0]!.replaced, ...second.replaced].some((edit) => edit.text.includes("Not sent"))).toBe(false);
+  expect(r.cards.open()).toBe(0);
+  expect(r.executed()).toBe(1);
+  await r.chat.stop();
+  // An email, the same.
+  let lineage: string | undefined;
+  const mail = await mailRun(tempDir(), { read: () => lineage, write: (next) => { lineage = next; } }, { retryMs: [50] });
+  void mail.ask().catch(() => {});
+  await waitFor(() => mail.records.approvals.list()[0]?.cards.length === 1);
+  await mail.run.chat.setHouses([work([{ ...DM, token: "telegram-work-2" }])]);
+  const dm = mail.run.opened.at(-1)!;
+  dm.calls.push("(earlier traffic)", "(earlier traffic)");
+  let release!: () => void;
+  dm.noticeGate = new Promise<void>((resolve) => { release = resolve; });
+  await waitFor(() => dm.noticing);
+  const record = mail.records.approvals.list()[0]!;
+  expect(await mail.service.decide(record.id, "approve", { via: "admin", fingerprint: record.fingerprint })).toEqual({ taken: "approved" });
+  await waitFor(() => mail.records.approvals.get(record.id)!.state === "done");
+  release();
+  await waitFor(() => mail.records.approvals.get(record.id)!.cards.length === 2 && mail.records.approvals.get(record.id)!.cards.every((card) => card.closed));
+  const freshMail = mail.records.approvals.get(record.id)!.cards[1]!.ref as PostRef;
+  expect(last(dm, freshMail)).toMatch(/^Sent ✓ \d\d:\d\d · decided in the admin$/);
+  expect(dm.replaced.some((edit) => edit.text.includes("Not sent"))).toBe(false);
+  expect(mail.calls.filter((call) => call.op === "send")).toHaveLength(1);
+  await mail.run.chat.stop();
+}, 15_000);
+
+test("#165 a card landing while its change, approved in the admin, is still being carried out loses its buttons and says its outcome follows, never «not sent»; then how it ended", async () => {
+  let finish!: () => void;
+  const r = await cardRun({ held: new Promise<void>((resolve) => { finish = resolve; }) });
+  const channel = r.opened[0]!;
+  let land!: () => void;
+  channel.noticeGate = new Promise<void>((resolve) => { land = resolve; });
+  const run = r.writes.run(r.input("held-execution"));
+  await waitFor(() => channel.noticing);
+  expect(await r.admin("approve")).toEqual({ taken: "approved" });
+  land();
+  await waitFor(() => channel.replaced.length > 0);
+  expect(channel.replaced.at(-1)!.text.split("\n").at(-1)).toBe("No longer waiting for an answer here: its outcome is written here once it is known");
+  finish();
+  expect(await run).toEqual({ sent: true });
+  await waitFor(() => /Sent ✓/.test(channel.replaced.at(-1)!.text));
+  expect(channel.replaced.some((edit) => edit.text.includes("Not sent"))).toBe(false);
+  await r.chat.stop();
+});
+
+test("#165 a card no channel can edit any more (its bot changed in a reload) is never marked closed: no edit, no line by another channel; it stays for a later close", async () => {
+  const r = await cardRun({ retryMs: [50] });
+  const first = r.opened[0]!;
+  const run = r.writes.run(r.input("bot-switch"));
+  await waitFor(() => r.record().cards.length === 1);
+  const old = r.record().cards[0]!.ref as PostRef;
+  await r.chat.setHouses([work([{ ...DM, token: "telegram-work-other-bot" }])]);
+  const second = r.opened.at(-1)!;
+  second.calls.push("(earlier traffic)", "(earlier traffic)");
+  // The old bot can't edit any more (its token gone); the new bot can't edit what the old one posted.
+  first.editFailure = "this bot's token is no longer valid";
+  const setChoices = second.setChoices.bind(second);
+  Object.assign(second, { setChoices: (ref: PostRef, ...rest: Parameters<FakeChannel["setChoices"]> extends [unknown, ...infer R] ? R : never) => (ref === old ? Promise.reject(new Error("posted by another bot")) : setChoices(ref, ...rest)) });
+  await waitFor(() => r.record().cards.length === 2);
+  const fresh = r.record().cards[1]!.ref as PostRef;
+  await Bun.sleep(20);
+  expect(r.record().cards[0]!.closed).toBeUndefined();
+  await second.press(fresh, 0, "Send", { place: SIBLING });
+  expect(await run).toEqual({ sent: true });
+  await waitFor(() => r.record().cards[1]!.closed === true);
+  await Bun.sleep(20);
+  expect(r.record().cards[0]!.closed).toBeUndefined();
+  expect(second.calls.some((call) => call.startsWith(`reply ${old}`))).toBe(false);
+  expect([...first.replaced, ...second.replaced].some((edit) => edit.ref === old)).toBe(false);
+  await r.chat.stop();
+});
+
 test("#165 reload with a superseded card: the card that was up is replaced by a fresh one in the new channel and says so, its buttons gone; a press on it while it waits does nothing; the fresh card decides it once, and its end is written on both", async () => {
   const r = await cardRun({ retryMs: [50] });
   const first = r.opened[0]!;
@@ -4754,9 +4845,10 @@ test("#165 reload with a superseded card: the card that was up is replaced by a 
   await waitFor(() => r.record().cards.length === 2);
   const fresh = r.record().cards[1]!.ref as PostRef;
   expect(fresh).not.toBe(old);
-  // The old card says to answer the newer one, its buttons gone (edited through the open channel of the same chat).
-  await waitFor(() => second.replaced.some((edit) => edit.ref === old));
-  expect(second.replaced.find((edit) => edit.ref === old)!.text.split("\n").at(-1)).toBe("Replaced by a newer card: answer that one, or decide in Approvals");
+  // The old card says to answer the newer one, its buttons gone (edited by the channel that posted it, first).
+  await waitFor(() => first.replaced.some((edit) => edit.ref === old));
+  expect(first.replaced.find((edit) => edit.ref === old)!.text.split("\n").at(-1)).toBe("Replaced by a newer card: answer that one, or decide in Approvals");
+  expect(second.replaced.some((edit) => edit.ref === old)).toBe(false);
   expect(r.record().cards[0]!.closed).toBe(true);
   expect(r.service.cardDelivery(r.record())).toBeUndefined();
   // A press on the old card while the change waits moves nothing.
@@ -4801,6 +4893,32 @@ test("#165 guarded error text: a messenger's refusal quoting a marked secret and
   expect(sends).toContain('"problem":"refused"');
   for (const secret of [MARK, "abcdefghijklmnopqrstuvwxyz0123", "sendMessage"]) expect(sends).not.toContain(secret);
   await mail.run.chat.stop();
+}, 15_000);
+
+test("#165 a channel that throws synchronously (its notice, or its piece count) is a failed post like a rejected one: classed, redacted; an email's result, its stored record and its status never carry its words", async () => {
+  const MARK = "plugin-marked-SECRET-9191";
+  const thrown = () => Object.assign(new HouseholdError(`refused now: ${MARK} (Bearer abcdefghijklmnopqrstuvwxyz0123)`), { postFailure: "refused" });
+  const redact = (text: string) => text.replaceAll(MARK, "[redacted]");
+  const leaks = (text: string) => [MARK, "abcdefghijklmnopqrstuvwxyz0123"].filter((secret) => text.includes(secret));
+  for (const method of ["notice", "noticePosts"] as const) {
+    let last: string | undefined;
+    const mail = await mailRun(tempDir(), { read: () => last, write: (next) => { last = next; } }, { redact, retryMs: [] });
+    Object.assign(mail.run.opened[0]!, { [method]: () => { throw thrown(); } });
+    const sent = mail.ask();
+    await waitFor(() => { const record = mail.records.approvals.list()[0]; return record !== undefined && mail.service.cardDelivery(record)?.state === "failed"; });
+    const record = mail.records.approvals.list()[0]!;
+    expect(record.state).toBe("pending");
+    expect(mail.service.cardDelivery(record)).toMatchObject({ problem: "refused", detail: expect.stringContaining("[redacted]") });
+    expect(leaks(JSON.stringify(mail.mail.sendStatus({ house: "work", pet: "sibling" })))).toEqual([]);
+    for (const line of mail.run.lines) expect(leaks(line)).toEqual([]);
+    // Ended (denied in the admin): its result, its record and its status say nothing of the channel.
+    await mail.service.decide(record.id, "deny", { via: "admin", fingerprint: record.fingerprint });
+    expect(leaks(JSON.stringify(await sent))).toEqual([]);
+    expect(leaks(JSON.stringify(mail.records.approvals.get(record.id)))).toEqual([]);
+    expect(leaks(JSON.stringify(mail.mail.sendStatus({ house: "work", pet: "sibling" })))).toEqual([]);
+    expect(mail.calls.filter((call) => call.op === "send")).toEqual([]);
+    await mail.run.chat.stop();
+  }
 }, 15_000);
 
 test("#165 rate limits: a messenger asking to wait two minutes is waited out by the next try and by any resend; a bot asking again and again posts nothing more, for a change and an email alike", async () => {
@@ -4919,6 +5037,33 @@ test("#165 a reload while a press is being decided posts no fresh card for a cha
   expect(r.executed()).toBe(1);
   await r.chat.stop();
 });
+
+test("#165 after a real restart, a waiting email whose fresh card was up and then went with its channel, and can't be posted again where its first one was, is not delivered: none, not resendable, counted", async () => {
+  const dir = tempDir();
+  let last: string | undefined;
+  const lineage: RunLineage = { read: () => last, write: (next) => { last = next; } };
+  const before = await mailRun(dir, lineage);
+  void before.ask().catch(() => {});
+  await waitFor(() => before.records.approvals.list()[0]?.cards.length === 1);
+  const [record] = before.records.approvals.list();
+  before.records.close(); before.blobs.close();
+  const after = await mailRun(dir, lineage, { retryMs: [50] });
+  await after.mail.repost(after.service.adopt(() => undefined));
+  expect(await after.close()).toBe(1);
+  expect(after.service.cardDelivery(after.records.approvals.get(record!.id)!)).toBeUndefined();
+  // Its channel goes in a reload: the fresh card answers nobody, and none can go where the first one was.
+  await after.run.chat.setHouses([work([])]);
+  await waitFor(() => after.service.cardDelivery(after.records.approvals.get(record!.id)!)?.state === "none", 3_000);
+  const now = after.records.approvals.get(record!.id)!;
+  expect(now.state).toBe("pending");
+  expect(now.cards.some((card) => card.run === after.records.approvals.run && !card.closed)).toBe(true); // kept for a later close, no proof
+  expect(after.service.cardDelivery(now)).toEqual({ state: "none", attempts: 0, resendable: false });
+  expect(after.service.resendCard(record!.id)).toEqual({ refused: "No card can be posted for it now: decide it in Approvals (or with house approvals)" });
+  expect(after.mail.sendStatus({ house: "work", pet: "sibling" })[0]!.card).toMatchObject({ state: "none", resendable: false });
+  // What `house status` counts (the daemon's own count, by the same reading).
+  expect(after.records.approvals.list().filter((each) => each.state === "pending" && after.service.cardDelivery(each) !== undefined)).toHaveLength(1);
+  await after.run.chat.stop();
+}, 15_000);
 
 test("#165 after a real restart, a waiting email whose fresh card can't go where its first one was has no card that can be answered: none, and it can't be resent; its old card points to the admin", async () => {
   const dir = tempDir();

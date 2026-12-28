@@ -253,9 +253,12 @@ export function writeResult(write: Pick<ConnectorWriteView, "state" | "approved"
 /** What a card says once a newer one replaced it (its channel closed while it was up or on its way): answer that one. */
 export const REPLACED_LINE = "Replaced by a newer card: answer that one, or decide in Approvals";
 
-/** A change's card once a newer one replaced it: what it asked, and that line (its buttons go). */
-export function connectorWriteReplaced(write: ConnectorWriteView, now: number): { text: string; line: string } {
-  return { text: `${cardOf(write, now).body}\n\n${html(REPLACED_LINE)}`, line: REPLACED_LINE };
+/** What a card says that landed after its request stopped waiting here (decided elsewhere): its end follows on it. */
+export const OUTCOME_FOLLOWS_LINE = "No longer waiting for an answer here: its outcome is written here once it is known";
+
+/** A change's card with its buttons gone and `line` under what it asked (a newer card replaced it, by default). */
+export function connectorWriteReplaced(write: ConnectorWriteView, now: number, line: string = REPLACED_LINE): { text: string; line: string } {
+  return { text: `${cardOf(write, now).body}\n\n${html(line)}`, line };
 }
 
 export function connectorWriteResult(write: ConnectorWriteView, at: Date, timezone?: string): { text: string; line: string } {

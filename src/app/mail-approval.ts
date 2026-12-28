@@ -58,8 +58,8 @@ export function mailApprovalCard(send: MailCardView, now = Date.now(), posted?: 
 }
 
 /** An email's card once a newer one replaced it (its channel closed while it was up or on its way): answer that one. */
-export function mailApprovalReplaced(send: MailCardView, now: number): { text: string; line: string } {
-  return connectorWriteReplaced(asCard(send), now);
+export function mailApprovalReplaced(send: MailCardView, now: number, line?: string): { text: string; line: string } {
+  return connectorWriteReplaced(asCard(send), now, line);
 }
 
 /** An email's card once it is over: what it asked, and the line saying how it ended («Sent ✓ 09:41», «Failed: …»). */

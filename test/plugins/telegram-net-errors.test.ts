@@ -167,6 +167,15 @@ test("a failed post says its class for Household's card delivery (#165): no answ
   expect(postFailureKind(telegramError(lib, "sendMessage", 0, "unreachable", undefined, { elapsedMs: 10 }))).toBe("unreachable");
   expect(postFailureKind(telegramError(lib, "sendMessage", 400, "Bad Request: chat not found"))).toBe("refused");
   expect(postFailureKind(new Error("anything else"))).toBeUndefined();
+  // Telegram's own trouble (5xx) may have posted it too.
+  expect(postFailureKind(telegramError(lib, "sendMessage", 502, "Bad Gateway"))).toBe("uncertain");
+});
+
+test("a sendMessage answered 200 with an answer that can't be read may have posted the card: uncertain, so it is never repeated by itself (#165)", async () => {
+  const bot = new BotApi(testRuntime(BOT_API, { fetch: async () => new Response('{"ok":true,"result":{"message_id":4', { status: 200 }) }), TOKEN);
+  const failed = await failure(bot.call("sendMessage", { chat_id: 1, text: "card" }));
+  expect(failed.message).toContain("unreadable answer");
+  expect(postFailureKind(failed)).toBe("uncertain");
 });
 
 test("a timeout, or the caller's abort, is still no answer in time; with how long it ran", async () => {

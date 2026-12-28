@@ -25,6 +25,12 @@ export class RoomsPlatform {
   readonly listeners = new Map<string, (update: RoomUpdate) => void>();
   /** How long a poll takes to notice it was told to stop (a long poll under way), ms. */
   pollEndMs = 50;
+  /** Values the plugin marks as secrets as it activates (`ctx.secrets.mark`). */
+  readonly marked: string[] = [];
+  /** When set, `notice` throws `lib.userError` with these words before it returns a promise (synchronously). */
+  noticeThrows?: string;
+  /** When set, `noticePosts` (synchronous) throws `lib.userError` with these words. */
+  noticePostsThrows?: string;
   private nextId = 100;
 
   send(room: string, text: string, buttons?: Choices, html?: boolean): number {
@@ -88,6 +94,7 @@ export function roomsPlugin(platform: RoomsPlatform, options: { group?: true } =
     },
     activate(ctx: PluginContext): Contributions {
       const lib = ctx.lib;
+      platform.marked.forEach((value, at) => ctx.secrets.mark(`rooms/marked/${at}`, value));
       const channels = new Map<string, { token: string; channel: RoomsChannel }>();
       const ctxNet = ctx; // its own ctx: timers, messenger locks
       class RoomsChannel implements Channel {
@@ -156,7 +163,14 @@ export function roomsPlugin(platform: RoomsPlatform, options: { group?: true } =
         /** A bot's text never opens as Household's voice (O3). */
         private own(text: string) { return text.startsWith(ROOMS_NOTICE) ? `​${text}` : text; }
         async post(place: Place, text: string, choices?: Choices): Promise<PostRef[]> { return [await this.send(place, this.own(text), choices)]; }
-        async notice(place: Place, text: string, choices?: Choices): Promise<PostRef[]> { return [await this.send(place, `${ROOMS_NOTICE} ${text}`, choices, true)]; }
+        notice(place: Place, text: string, choices?: Choices): Promise<PostRef[]> {
+          if (platform.noticeThrows !== undefined) throw lib.userError(platform.noticeThrows);
+          return this.send(place, `${ROOMS_NOTICE} ${text}`, choices, true).then((ref) => [ref]);
+        }
+        noticePosts(): number {
+          if (platform.noticePostsThrows !== undefined) throw lib.userError(platform.noticePostsThrows);
+          return 1;
+        }
         async setChoices(ref: PostRef, choices: Choices): Promise<void> { platform.calls.push({ method: "buttons", data: ref, buttons: choices }); const post = platform.posted.get(Number(ref.slice(2))); if (post) post.buttons = choices; }
         async resolve(ref: PostRef, outcome: string): Promise<void> { platform.calls.push({ method: "resolve", data: ref, text: outcome }); const post = platform.posted.get(Number(ref.slice(2))); if (post) delete post.buttons; }
         async postStatus(place: Place, view: StatusView): Promise<PostRef> { return this.send(place, view.state === "working" ? view.line : view.title); }
