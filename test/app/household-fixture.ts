@@ -186,17 +186,33 @@ export async function householdFixture(options: { database?: string; blobs?: str
       // Telegram through its plugin talks to whatever `outbound` says: never left to the fixture's default or the system's.
       if (options.realTelegram && !extra.outbound) throw new Error("realTelegram needs an outbound (its Bot API a fake's)");
       // The gateway on free ports, or on the instance's own, kept in its state (as `runtimeServices` starts it): then the
-      // daemon reserves them before any plugin runs, as it does in production.
-      gateway = services.network(options.gatewayPorts ? keptGatewayPorts(paths.stateDir) : undefined);
-      // As `runDaemon` opens it: the records count and delete plugins' legacy bot rows (scheduled tasks').
-      const store = new SqliteStore(database, undefined, legacyBotRows());
-      live = store;
-      // Plugins' data in the database as `runDaemon` gives it (memory's among them), unless the test gives its own.
-      // A plugin turned off is turned on again at once here: its previous run's window (p4-design.md §2.6 c) is the
-      // drain tests' to keep (they give their own `refreshWindow`).
-      // python3 for plugins' programs as `runDaemon` resolves it (plugin Mail reads mailboxes with one).
-      const plugins = { records: store.plugins, storage: store.pluginStorage(() => "aside"), ...PYTHON, ...extra.plugins, timeouts: { refreshWindow: 0, ...extra.plugins?.timeouts } };
-      const daemon = await startDaemon({ ...deps(store), network: gateway, ...extra, plugins }).catch((error: unknown) => { live = undefined; store.close(); throw error; });
+      // daemon reserves them before any plugin runs, as it does in production. The saved pair is checked again before
+      // each start (`keptGatewayPorts`); another process can still take one of them after that check, before the daemon's
+      // gateway listens on it (two test runs on one machine): then the start is made again on a fresh pair, as a lost file
+      // makes it in production, at most twice.
+      let store: SqliteStore;
+      let daemon: Awaited<ReturnType<typeof startDaemon>>;
+      for (let attempt = 1; ; attempt++) {
+        const ports = options.gatewayPorts ? keptGatewayPorts(paths.stateDir) : undefined;
+        gateway = services.network(ports);
+        // As `runDaemon` opens it: the records count and delete plugins' legacy bot rows (scheduled tasks').
+        store = new SqliteStore(database, undefined, legacyBotRows());
+        live = store;
+        // Plugins' data in the database as `runDaemon` gives it (memory's among them), unless the test gives its own.
+        // A plugin turned off is turned on again at once here: its previous run's window (p4-design.md §2.6 c) is the
+        // drain tests' to keep (they give their own `refreshWindow`).
+        // python3 for plugins' programs as `runDaemon` resolves it (plugin Mail reads mailboxes with one).
+        const plugins = { records: store.plugins, storage: store.pluginStorage(() => "aside"), ...PYTHON, ...extra.plugins, timeouts: { refreshWindow: 0, ...extra.plugins?.timeouts } };
+        try {
+          daemon = await startDaemon({ ...deps(store), network: gateway, ...extra, plugins });
+          break;
+        } catch (error) {
+          live = undefined;
+          store.close();
+          if (!ports || attempt >= 3 || !takenGatewayPort(error, ports)) throw error;
+          rmSync(gatewayPortsFile(paths.stateDir), { force: true });
+        }
+      }
       return { stop: async (signalledAt?: number) => { try { await daemon.stop(signalledAt); } finally { live = undefined; store.close(); } }, botScopes: () => daemon.botScopes(), context: (house: string, pet: string) => daemon.context(house, pet), redact: (text: string) => daemon.redact(text),
         /** An error nothing handled, attributed to plugin `id`'s code, as the process's guard hands it to the daemon (app/stray-errors.ts). */
         strayError: (id: string, ref?: string) => daemon.plugins.strayError(id, ref) };
@@ -239,6 +255,13 @@ export type HouseholdFixture = Awaited<ReturnType<typeof householdFixture>>;
  * start, which nothing reserves between them. A port taken meanwhile: the pair is chosen afresh (what a lost file does in
  * production: the bots' VMs are made again on the new ones).
  */
+/** Whether `error` is a listen refused because another process holds one of `ports` (the gateway's proxy or relay). */
+function takenGatewayPort(error: unknown, ports: GatewayPorts): boolean {
+  if ((error as { code?: unknown } | null)?.code !== "EADDRINUSE") return false;
+  const message = error instanceof Error ? error.message : String(error);
+  return [ports.proxy, ports.relay].some((port) => new RegExp(`(?:[:\\s])${port}\\b`).test(message));
+}
+
 export function keptGatewayPorts(stateDir: string): GatewayPorts {
   const saved = savedGatewayPorts(stateDir);
   if (saved && (!freeOnLoopback(saved.proxy) || !freeOnLoopback(saved.relay))) rmSync(gatewayPortsFile(stateDir), { force: true });
