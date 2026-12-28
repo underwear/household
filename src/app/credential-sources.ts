@@ -1,4 +1,3 @@
-import { lstat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { KeyKindChanged, type CredentialKeys, type CredentialSource, type CredentialSourceDeps, type Keeper, type LiveCredentialSource, type SigninInfo, type SigninMint } from "../core/credential-source";
 import type { AgentSubject } from "../core/egress";
@@ -6,8 +5,6 @@ import type { Endpoint } from "../core/network-policy";
 import type { KeyRef } from "../core/plugin";
 import type { ConfigStore } from "../infra/config-store";
 import { removeKeyFolder } from "../infra/key-folders";
-import { HouseholdError } from "../core/errors";
-import { assertName } from "../core/names";
 import type { SubjectSpec } from "./gateway";
 import type { KeySource } from "./source-values";
 
@@ -59,7 +56,11 @@ export interface StartedSource { source: CredentialSource; live: LiveCredentialS
 
 /** The sources started, in the registry's order, each in its own folder beside `configFile`. */
 export function startCredentialSources(sources: Iterable<CredentialSource>, configFile: string, deps: (source: CredentialSource) => Omit<CredentialSourceDeps, "root">): StartedSource[] {
-  return [...sources].map((source) => ({ source, live: source.start({ root: credentialRoot(configFile, source), ...deps(source) }) }));
+  return [...sources].map((source) => {
+    const root = credentialRoot(configFile, source);
+    // Its forget deletes through core's checked removal (infra/key-folders.ts), under its own lock.
+    return { source, live: source.start({ root, removeKey: async (key) => { await removeKeyFolder(root, key); }, ...deps(source) }) };
+  });
 }
 
 /** By source id, the keeper of its sign-ins' tokens: a source without one keeps its sign-in keys without a token. */
@@ -169,29 +170,3 @@ export interface SigninFlow { source: CredentialSource; mint: SigninMint }
 /** The started sources that make new sign-ins, each with its flow, in the registry's order: looked up by source id. */
 export const signinFlows = (started: readonly StartedSource[]): SigninFlow[] =>
   started.flatMap(({ source, live }) => (live.mint ? [{ source, mint: live.mint }] : []));
-
-/**
- * Key `key`'s folder deleted in every source's folder beside `configFile` (`<folder>/<key>/`), without starting any
- * source: a key removed while no daemon runs, so no renewal of it can be under way (whoever calls holds the instance
- * lock). Read from the sources' and the sign-in stores' declared folders (each once); the name checked before it becomes
- * a path, no link followed. Every folder is tried, whatever one of them refuses; then what was left is said, folder by
- * folder (removed by hand, or by `house key rm` again once fixed): no record keeps it (offline removal is recordless).
- */
-/** Whether key `key` has a folder in any of `sources`' folders beside `configFile` (a link or anything else counts: there is something to clean). */
-export async function signinFoldersPresent(sources: Iterable<Pick<CredentialSource, "folder">>, configFile: string, key: string): Promise<boolean> {
-  assertName("key", key);
-  for (const source of sources) if (await lstat(join(credentialRoot(configFile, source), key)).then(() => true, () => false)) return true;
-  return false;
-}
-
-export async function removeSigninFolders(sources: Iterable<Pick<CredentialSource, "folder">>, configFile: string, key: string): Promise<void> {
-  assertName("key", key); // before a name can become a path: no `..`, no `/`
-  const roots = [...new Set([...sources].map((source) => credentialRoot(configFile, source)))];
-  const left: string[] = [];
-  for (const root of roots) {
-    try { await removeKeyFolder(root, key); } catch (error) {
-      left.push(error instanceof HouseholdError ? error.message : `${join(root, key)} could not be removed (${(error as NodeJS.ErrnoException).code ?? "error"}): remove it by hand`);
-    }
-  }
-  if (left.length) throw new HouseholdError(`key '${key}' was removed, but not all of its sign-in: ${left.join("; ")}`);
-}

@@ -3,7 +3,8 @@ import { withClaudeCode } from "../plugins/claude-code-kit";
 import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownCredentialSources, readiness, type PlacedPet } from "../../src/app/agents";
-import { configKeys, credentialRoot, forgetSignin, keepersOf, removeSigninFolders, signinFlows, signinInfo, startCredentialSources } from "../../src/app/credential-sources";
+import { configKeys, credentialRoot, forgetSignin, keepersOf, signinFlows, signinInfo, startCredentialSources } from "../../src/app/credential-sources";
+import { removeKeyFolder } from "../../src/infra/key-folders";
 import { keySecret } from "../../src/app/gateway";
 import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
 import { codexKeeper, codexSubscription, startCodexSubscriptions } from "../../src/agent-adapters/codex-app-server/credential-source";
@@ -79,7 +80,7 @@ test("a removed key's sign-in is forgotten by every source: its folder goes with
   }
 });
 
-test("with no source started, a removed key's folder goes from every source's declared folder: only that key's, and a name is never a path", async () => {
+test("core's checked removal of a key's folder in each source's declared folder, no source started: only that key's, a link goes as a link, a name is never a path", async () => {
   const dir = tempDir();
   const config = join(dir, "config", "household.yaml");
   const sources = knownCredentialSources();
@@ -96,25 +97,25 @@ test("with no source started, a removed key's folder goes from every source's de
   }
   // A link inside the key's folder goes as a link: what it points to stays.
   symlinkSync(outside, join(folder(claudeSignin, "gone"), "elsewhere"));
-  await removeSigninFolders(spies, config, "gone");
+  for (const source of spies) await removeKeyFolder(credentialRoot(config, source), "gone");
   for (const source of sources) expect([source.id, existsSync(folder(source, "gone")), existsSync(folder(source, "kept")), existsSync(folder(source, "gone-too"))]).toEqual([source.id, false, true, true]);
   expect(existsSync(join(outside, "keep.json"))).toBe(true);
   // A link in the key's place goes, never what it points to.
   symlinkSync(outside, folder(codexSubscription, "linked"));
-  await removeSigninFolders(spies, config, "linked");
+  for (const source of spies) await removeKeyFolder(credentialRoot(config, source), "linked");
   expect([lstatSync(folder(codexSubscription, "linked"), { throwIfNoEntry: false }), existsSync(join(outside, "keep.json"))]).toEqual([undefined, true]);
   // Names that would leave the key's folder are refused before anything is deleted.
   for (const name of ["..", "../codex-auth", "kept/../..", "/etc", "", "Kept", "a".repeat(40)]) {
-    await expect(removeSigninFolders(spies, config, name)).rejects.toThrow("invalid key name");
+    for (const source of spies) await expect(removeKeyFolder(credentialRoot(config, source), name)).rejects.toThrow("invalid key name");
   }
   for (const source of sources) expect(existsSync(folder(source, "kept"))).toBe(true);
   // Nothing there: nothing to do (a pasted key's removal); a source folder that is a link is refused, not followed.
-  await removeSigninFolders(spies, join(dir, "fresh", "household.yaml"), "gone");
+  for (const source of spies) expect(await removeKeyFolder(credentialRoot(join(dir, "fresh", "household.yaml"), source), "gone")).toBe("absent");
   const linkedRoot = join(dir, "linked-root", "household.yaml");
   mkdirSync(join(dir, "linked-root"));
   symlinkSync(outside, join(dir, "linked-root", claudeSignin.folder));
   mkdirSync(join(outside, "gone"));
-  await expect(removeSigninFolders([claudeSignin], linkedRoot, "gone")).rejects.toThrow("is not a plain folder");
+  await expect(removeKeyFolder(credentialRoot(linkedRoot, claudeSignin), "gone")).rejects.toThrow("not a plain folder");
   expect(existsSync(join(outside, "gone"))).toBe(true);
   expect(started).toEqual([]);
 });
@@ -250,17 +251,35 @@ test("a source's update of its key is asked again under the config's lock: anoth
   expect((await config.load()).keys[0]!.value).toBe("sk-ant-api03-another-pasted-key-test");
 });
 
-test("offline removal tries every folder: one that refuses (a link at its root) leaves the others' cleaned, and the refusal names what was left", async () => {
+test("H2: a built-in source's forget deletes through core's checked removal, under its own lock: a source folder that is a link to the other's is refused, and the other source's sign-in of that name survives; both directions", async () => {
+  for (const [linked, other] of [[claudeSignin, codexSubscription], [codexSubscription, claudeSignin]] as const) {
+    const dir = tempDir();
+    const config = join(dir, "household.yaml");
+    const otherRoot = join(dir, other.folder);
+    mkdirSync(join(otherRoot, "k"), { recursive: true });
+    writeFileSync(join(otherRoot, "k", "successor.json"), "the other source's sign-in");
+    symlinkSync(otherRoot, join(dir, linked.folder));
+    const started = startCredentialSources(knownCredentialSources(), config, () => ({ keys: noKeys }));
+    const live = started.find(({ source }) => source.id === linked.id)!.live;
+    await expect(live.forget!("k")).rejects.toThrow("not a plain folder");
+    expect(readFileSync(join(otherRoot, "k", "successor.json"), "utf8")).toBe("the other source's sign-in");
+    for (const each of started) await each.live.stop?.();
+  }
+});
+
+test("a built-in source's forget refuses a key folder named in another case (never taken as gone), and says removed or absent otherwise", async () => {
   const dir = tempDir();
   const config = join(dir, "household.yaml");
-  const outside = join(dir, "outside");
-  mkdirSync(join(outside, "gone"), { recursive: true });
-  // Claude's folder first in the list, and a link: refused; Codex's after it, plain: cleaned all the same.
-  symlinkSync(outside, join(dir, claudeSignin.folder));
-  mkdirSync(join(dir, codexSubscription.folder, "gone"), { recursive: true });
-  writeFileSync(join(dir, codexSubscription.folder, "gone", "auth.json"), "{}");
-  const error = await removeSigninFolders([claudeSignin, codexSubscription, claudeSignin], config, "gone").then(() => undefined, (caught: Error) => caught);
-  expect(error?.message).toBe(`key 'gone' was removed, but not all of its sign-in: ${join(dir, claudeSignin.folder)} is not a plain folder: key 'gone's sign-in was left there; remove it by hand`);
-  expect(existsSync(join(dir, codexSubscription.folder, "gone"))).toBe(false);
-  expect(existsSync(join(outside, "gone"))).toBe(true);
+  const root = join(dir, claudeSignin.folder);
+  mkdirSync(join(root, "K"), { recursive: true });
+  writeFileSync(join(root, "K", "credentials.json"), "{}");
+  const insensitive = existsSync(join(root, "k"));
+  const started = startCredentialSources([claudeSignin], config, () => ({ keys: noKeys }));
+  if (insensitive) await expect(started[0]!.live.forget!("k")).rejects.toThrow("named in another case");
+  else await started[0]!.live.forget!("k");
+  expect(existsSync(join(root, "K", "credentials.json"))).toBe(true);
+  expect(await removeKeyFolder(root, "absent")).toBe("absent");
+  mkdirSync(join(root, "here"));
+  expect(await removeKeyFolder(root, "here")).toBe("removed");
+  for (const each of started) await each.live.stop?.();
 });

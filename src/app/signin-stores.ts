@@ -2,11 +2,13 @@ import type { SubscriptionMarker } from "../core/agent";
 import type { BackupData } from "../core/backup-data";
 import type { CredentialSource } from "../core/credential-source";
 import type { Provider } from "../core/keys";
+import { dirname, join } from "node:path";
 import type { LegacyGrant } from "./plugin-host";
+import type { DeletionSource } from "./key-deletions";
 
 /*
  * The sign-ins' stores as core owns them (p6-design.md §4.5, §4.11): one folder beside household.yaml per source, one
- * folder per key in it, the files each key's folder holds. Described once, statically, from Household's registry
+ * folder per key in it, the files each key's folder holds. Described statically (each call compiles the same, from data alone), from Household's registry
  * (`LegacyGrant.signinStore`: the plugin of the store and its files) and the source's own declaration (its provider,
  * its marker with its exact parser, its folder, its data in backups), never from a plugin installed now: an override, a
  * failed manifest or a plugin turned off changes nothing of what core deletes, backs up or hands out.
@@ -59,3 +61,10 @@ export function compileSigninStores(sources: readonly CredentialSource[], grants
 /** Whether `key` is a sign-in of `store`: a key of its provider whose value starts with its marker (`namesSource`'s rule). */
 export const namesStore = (store: Pick<SigninStoreSpec, "provider" | "marker">, key: { provider: string; value: string }): boolean =>
   key.provider === store.provider && key.value.startsWith(store.marker.prefix);
+
+/**
+ * The stores as a removal with Household stopped deletes from them (`removeKeyStopped`): none of their sources runs, so
+ * core deletes `<folder>/<key>/` itself (infra/key-folders.ts), keyed by each source's id as the daemon's are.
+ */
+export const storeDeletionSources = (stores: readonly SigninStoreSpec[], configFile: string): DeletionSource[] =>
+  stores.map((store) => ({ id: store.source, names: (key) => namesStore(store, key), on: () => false, root: join(dirname(configFile), store.folder) }));

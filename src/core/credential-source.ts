@@ -135,6 +135,12 @@ export interface CredentialSourceDeps {
    * key are saved: words refuse it (a `HouseholdError` with them). Absent: never.
    */
   removing?(key: string): string | undefined;
+  /**
+   * Deletes key `key`'s folder in its own folder by core's checked rules (app: infra/plain-folder.ts): nothing followed
+   * through a link, names matched exactly, a folder that is not a plain one (or one named in another case) refused with
+   * words, never deleted through. Called by its `forget`, under its own lock for the key. Absent: its own removal.
+   */
+  removeKey?(key: string): Promise<void>;
   now?: () => number;
 }
 

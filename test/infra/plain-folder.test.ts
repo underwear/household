@@ -122,7 +122,9 @@ test("case: an entry named in another case is no match (missing to a read, refus
   if (insensitive) await expect(writePlainFile(root, ["k", "auth.json"], "lower", "x")).rejects.toThrow("another case");
   else await writePlainFile(root, ["k", "auth.json"], "lower", "x");
   expect(readFileSync(join(root, "K", "auth.json"), "utf8")).toBe("upper");
-  await removePlainEntry(root, ["k"], "x");
+  // A removal takes it for a conflict, never for gone: refused where the disk matches it, absent where it can't.
+  if (insensitive) await expect(removePlainEntry(root, ["k"], "x")).rejects.toThrow("another case");
+  else expect(await removePlainEntry(root, ["k"], "x")).toBe("absent");
   expect(existsSync(join(root, "K", "auth.json"))).toBe(true);
   // The folder named right and the file in another case: the same, file by file.
   mkdirSync(join(root, "j"), { mode: 0o700 });
@@ -132,7 +134,14 @@ test("case: an entry named in another case is no match (missing to a read, refus
   else await writePlainFile(root, ["j", "auth.json"], "lower", "x");
   expect(readFileSync(join(root, "j", "AUTH.json"), "utf8")).toBe("upper");
   // And core's deletion of a key folder matches the name exactly too.
-  await removeKeyFolder(root, "k");
+  if (insensitive) await expect(removeKeyFolder(root, "k")).rejects.toThrow("named in another case");
+  else expect(await removeKeyFolder(root, "k")).toBe("absent");
+  // The source's folder itself named in another case: a conflict too, never "nothing there".
+  const config = join(root, "..");
+  mkdirSync(join(config, "Other-Auth", "k"), { recursive: true });
+  if (caseInsensitive(config)) await expect(removeKeyFolder(join(config, "other-auth"), "k")).rejects.toThrow("named in another case");
+  else expect(await removeKeyFolder(join(config, "other-auth"), "k")).toBe("absent");
+  expect(existsSync(join(config, "Other-Auth", "k"))).toBe(true);
   expect(existsSync(join(root, "K", "auth.json"))).toBe(true);
 });
 
@@ -197,6 +206,27 @@ test("two writes of one file at once: each its own temporary file, the file whol
   await Promise.all([writePlainFile(root, ["k", "auth.json"], a, "x"), writePlainFile(root, ["k", "auth.json"], b, "x")]);
   expect([a, b]).toContain(readFileSync(join(root, "k", "auth.json"), "utf8"));
   expect(readdirSync(join(root, "k"))).toEqual(["auth.json"]);
+});
+
+test("staggered first writes of one file in fresh folders: none taken for a name in another case (what is there is looked at before its name is read)", async () => {
+  const { root } = rig();
+  const outcomes = await Promise.all(Array.from({ length: 30 }, (_, folder) => Promise.all(Array.from({ length: 10 }, async (_, writer) => {
+    await Bun.sleep(writer % 3);
+    return writePlainFile(root, [`k${folder}`, "auth.json"], `w${writer}`, "x").then(() => "ok", (error: Error) => error.message);
+  }))));
+  expect(outcomes.flat().filter((outcome) => outcome !== "ok")).toEqual([]);
+});
+
+test("a folder's sync that fails is surfaced (the change not taken as done), unless the file system can't sync folders at all", async () => {
+  const { root } = rig();
+  const failing = (code: string) => ({ sync: () => { throw Object.assign(new Error(code), { code }); } });
+  await expect(writePlainFile(root, ["k", "auth.json"], "x", "x", failing("EIO"))).rejects.toThrow("could not be synced to disk (EIO)");
+  await writePlainFile(root, ["k", "auth.json"], "x", "x", failing("EINVAL"));
+  await expect(removePlainEntry(root, ["k"], "x", failing("EIO"))).rejects.toThrow("could not be synced to disk (EIO)");
+  // Its entry already gone, the next removal syncs the folder again before saying so.
+  expect(existsSync(join(root, "k"))).toBe(false);
+  await expect(removePlainEntry(root, ["k"], "x", failing("EIO"))).rejects.toThrow("could not be synced to disk (EIO)");
+  expect(await removePlainEntry(root, ["k"], "x", failing("ENOTSUP"))).toBe("absent");
 });
 
 test("remove: a folder with everything in it, a file, nothing there; never the granted folder itself", async () => {

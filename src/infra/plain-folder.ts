@@ -21,6 +21,8 @@ import { HouseholdError } from "../core/errors";
 export interface PlainFolderSeams {
   /** After `path` was checked and before it is opened or renamed onto. */
   checked?(path: string, step: "open" | "read" | "rename"): void | Promise<void>;
+  /** In place of the folder's sync: what the file system answered (a throw is its error). */
+  sync?(folder: string): void | Promise<void>;
 }
 
 /** How long a temporary file of a write may lie before a later write of that name takes it for one a crash left. */
@@ -40,18 +42,24 @@ async function namedExactly(parent: string, name: string): Promise<boolean> {
   return (await readdir(parent)).includes(name);
 }
 
+/** What a folder or file named in another case than asked is to a caller: not there (a read), or a conflict (a change). */
+type Alias = "absent" | "conflict";
+
+const otherCase = (shown: string) => new HouseholdError(`${shown}: what is there is named in another case; nothing was changed there`);
+
 /**
  * The folder `root` with `inside` folders under it, each a plain folder named exactly so: its path, or undefined when
- * one is not there. With `make`, the missing ones are made (0700) and every one on the way is made private (0700).
+ * one is not there (or, with `alias` "absent", only there in another case). With `make`, the missing ones are made
+ * (0700) and every one on the way is made private (0700); one in another case is always a conflict then.
  */
-async function folderAt(root: string, inside: readonly string[], make: boolean, shown: string): Promise<string | undefined> {
+async function folderAt(root: string, inside: readonly string[], make: boolean, shown: string, alias: Alias = "absent"): Promise<string | undefined> {
   let at = root;
   for (const [index, name] of [basename(root), ...inside].entries()) {
     if (index > 0) at = join(at, name);
     let info = await present(at);
     if (info && !(await namedExactly(dirname(at), name))) {
-      if (!make) return undefined;
-      throw new HouseholdError(`${shown}: what is there is named in another case; nothing was written`);
+      if (!make && alias === "absent") return undefined;
+      throw otherCase(shown);
     }
     if (!info) {
       if (!make) return undefined;
@@ -112,11 +120,22 @@ const temporaryOf = (name: string) => `.${name}.${randomUUID()}.tmp`;
 const isTemporaryOf = (name: string, entry: string) =>
   new RegExp(`^\\.${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.tmp$`).test(entry);
 
-/** Syncs folder `folder` (the rename in it on disk); a file system that can't is left as it is. */
-async function syncFolder(folder: string): Promise<void> {
+/** The answers of a file system that can't sync a folder at all: only these are taken as nothing to do. */
+const SYNC_UNSUPPORTED = new Set(["EINVAL", "ENOTSUP", "EOPNOTSUPP"]);
+
+/**
+ * Syncs folder `folder` (a rename or a removal in it on disk). A file system that can't sync a folder is left as it is;
+ * any other failure throws words (what asked must not take the change as done).
+ */
+async function syncFolder(folder: string, shown: string, seams: PlainFolderSeams): Promise<void> {
+  const failed = (error: unknown) => new HouseholdError(`${shown}: its folder could not be synced to disk (${(error as NodeJS.ErrnoException).code ?? "error"})`);
   let handle;
-  try { handle = await open(folder, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_DIRECTORY ?? 0)); } catch { return; }
-  try { await handle.sync(); } catch { /* not every file system syncs a folder */ } finally { await handle.close(); }
+  try { handle = await open(folder, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_DIRECTORY ?? 0)); } catch (error) { throw failed(error); }
+  try {
+    try { await (seams.sync ? seams.sync(folder) : handle.sync()); } catch (error) { if (!SYNC_UNSUPPORTED.has((error as NodeJS.ErrnoException).code ?? "")) throw failed(error); }
+  } finally {
+    await handle.close();
+  }
 }
 
 /**
@@ -130,9 +149,10 @@ export async function writePlainFile(root: string, inside: readonly string[], te
   const folder = (await folderAt(root, inside.slice(0, -1), true, shown))!;
   const name = inside.at(-1)!;
   const target = join(folder, name);
-  const entries = await readdir(folder);
+  // What is there first, then its name read afresh: a write of the same name that publishes meanwhile is no case conflict.
   const there = await present(target);
-  if (there && !entries.includes(name)) throw new HouseholdError(`${shown}: what is there is named in another case; nothing was written`);
+  const entries = await readdir(folder);
+  if (there && !entries.includes(name)) throw otherCase(shown);
   if (there && !there.isFile()) throw notPlain(shown);
   for (const entry of entries) {
     if (!isTemporaryOf(name, entry)) continue;
@@ -156,23 +176,26 @@ export async function writePlainFile(root: string, inside: readonly string[], te
     await rm(temporary, { force: true }).catch(() => {});
     throw error;
   }
-  await syncFolder(folder);
+  await syncFolder(folder, shown, seams);
 }
 
 /**
  * Removes `inside` of `root` (a file or a folder with everything in it; a link goes as a link, never what it points
- * to). Nothing there by that exact name: nothing to do. A folder on the way that is not a plain one is refused.
+ * to): `removed`, or `absent` when nothing is there by any name. Refused (words): a folder on the way that is not a plain
+ * one, and anything on the way or at the end named in another case (a conflict to resolve by hand, never taken as
+ * gone). The folder it was in is synced, also when nothing was there (an earlier removal's may not have been).
  */
-export async function removePlainEntry(root: string, inside: readonly string[], shown: string): Promise<void> {
+export async function removePlainEntry(root: string, inside: readonly string[], shown: string, seams: PlainFolderSeams = {}): Promise<"removed" | "absent"> {
   if (inside.length === 0) throw new HouseholdError(`${shown} is one of its folders: remove what is in it`);
-  const folder = await folderAt(root, inside.slice(0, -1), false, shown);
-  if (folder === undefined) return;
+  const folder = await folderAt(root, inside.slice(0, -1), false, shown, "conflict");
+  if (folder === undefined) return "absent";
   const name = inside.at(-1)!;
   const path = join(folder, name);
   const info = await present(path);
-  if (!info || !(await namedExactly(folder, name))) return;
-  if (info.isDirectory()) await rm(path, { recursive: true, force: true }); // links inside go as links
-  else await unlink(path);
+  if (info && !(await namedExactly(folder, name))) throw otherCase(shown);
+  if (info?.isDirectory()) await rm(path, { recursive: true, force: true }); // links inside go as links
+  else if (info) await unlink(path);
   // Its removal on disk before anyone takes it as done (a deletion's record is retired after this).
-  await syncFolder(folder);
+  await syncFolder(folder, shown, seams);
+  return info ? "removed" : "absent";
 }

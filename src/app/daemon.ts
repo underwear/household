@@ -1225,7 +1225,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       ...(live.hold ? { hold: (key: string) => live.hold!(key) } : {}),
       ...(live.forget ? { forget: (key: string) => live.forget!(key) } : {}),
     })),
-    keys: async () => (await config.load()).keys,
+    // Only a read that can tell a key is gone decides a deletion (a missing, blank or unreachable file is tried again).
+    keys: () => config.conclusiveKeys(),
     log: { info: (text) => events.info(text), warn: (text) => events.warn(text) },
   });
   // And to every key added to household.yaml, under its lock (a paste, a source's save, the setup's).

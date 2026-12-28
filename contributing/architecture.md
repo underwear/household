@@ -136,34 +136,45 @@ web (own package) ──► /api of the daemon; types from src/
   wait (same deadline). At the next start (`resume`, its reads tried again while they fail) a record whose name
   household.yaml still has as a sign-in of the same source is dropped (its removal never written); any other is
   deleted (no key, a pasted one, another source's, added while Household was stopped). An unreadable record keeps the
-  name refused with "can't be checked right now". A removal whose edit threw is decided the same way (`resumed`, by the
-  source's provider and marker prefix), household.yaml read again until it reads: its record is never retired unread, a
-  pasted successor keeps its key while the old sign-in goes, and a sign-in of the same source is left alone. Offline,
-  `house key rm` (`cli/signin.ts`, recordless) tries every source's and store's folder and names each it could not
-  clean; for a name already gone from household.yaml whose folders remain (an offline removal cut off after the write)
-  it cleans them under the instance lock.
+  name refused with "can't be checked right now". A removal whose edit threw after its record was written is decided the
+  same way (`resumed`, by the source's provider and marker prefix), its key's renewals held meanwhile: never retired
+  unread, a pasted successor keeps its key while the old sign-in goes, a sign-in of the same source is left alone; a
+  refusal before the write records nothing and waits for nothing. Only a read that can tell a key is gone decides a
+  deletion (`ConfigStore.conclusiveKeys`, under the config's lock): a missing, blank or unreachable household.yaml, or
+  one that is no file, is tried again, never taken for "no keys" (`load`'s empty household is setup's). A stop wakes
+  every wait and dispatches nothing more: what is left waits for the next start. The built-in sources' `forget` deletes
+  through core's checked removal (`CredentialSourceDeps.removeKey`, `infra/key-folders.ts`), under their own locks: a
+  source folder that is a link, or a folder named in another case, is refused and the record kept.
+  With Household stopped, `house key rm` (`removeKeyStopped`, the CLI only calling it) removes a key as the daemon does:
+  its record written in the edit's `beforeWrite` into the database's records (`infra/state-records.ts`: opened as they
+  are, never created or migrated), the key out of household.yaml, its source's folder deleted by core
+  (`storeDeletionSources`), the record retired, each tried once; whatever is left keeps its record and the next start's
+  `resume` finishes it. Adds of the name are not refused while it is stopped. A name no longer in household.yaml is an
+  unknown key, whatever folders of it remain: nothing is deleted outside a recorded removal.
 - **The sign-ins' stores** (`app/signin-stores.ts`, p6-design.md §4.5): `claude-auth/<key>/{credentials,account}.json`
-  and `codex-auth/<key>/auth.json`, compiled once (`knownSigninStores`, `app/agents.ts`) from the registry
+  and `codex-auth/<key>/auth.json`, compiled (`knownSigninStores`, `app/agents.ts`, the same on every call: data alone) from the registry
   (`LEGACY_GRANTS[<id>].signinStore`: the plugin of the store, its source, its files) and the merged source
   declarations (provider, marker with its own parser, folder, backup), never from a plugin installed now. One owner per
   plugin, source, marker prefix and folder (the compile throws otherwise). A removed key's records stay keyed by the
   source's id (`<source>.delete.v1.<key>`), and the backup's contributors are these stores' (`knownDataContributors`,
   the same declarations as before). Nothing is handed to a plugin yet: **the per-key store handle, the key's lifetime
   and the coordinator that orders saves, the guarded YAML save, deletion and restore come with P6.8**, designed against
-  the real sign-in flow as one core-owned commit of an attempt's files and its key. Its design inputs are the P6.3d
-  plan review's (`gpt-rev-p63d-plan2-report.md`): bind work to the key's lifetime at its origin (the keeper at its
+  the real sign-in flow as one core-owned commit of an attempt's files and its key. Its design inputs, from the P6.3d
+  plan reviews: bind work to the key's lifetime at its origin (the keeper at its
   config snapshot, a sign-in at its attempt) and check it on reads, leases and writes; commit an attempt's files with
   the guarded config edit under one name reservation, superseding older renewals even for the same account; revoke the
   old lifetime on an ambiguous edit decided as a removal, leaving a successor alone; wait only for a specific run
   transition, never a healthy run, and never past the stop; cancel unleased work at a disable's step 1 but let a
   leased renewal finish its read-back; and move every marker consumer (typed-marker and paste-over refusals, offline
   facts, reservations) with each source.
-  Their files on disk follow `infra/plain-folder.ts` (removing a key's folder already does, `infra/key-folders.ts`):
+  `infra/plain-folder.ts` holds the file rules; today only deletion uses them (`infra/key-folders.ts`: a removal says
+  `removed` or `absent`, and refuses what it can't tell), its reads and writes waiting for P6.8's store handle:
   `lstat` at every step with entries named exactly (APFS ignores case), a file opened `O_NOFOLLOW | O_NONBLOCK` and
   held to what was checked (device, inode, a plain file with one link), a read bounded to its limit and a byte, a write
   to a `wx` temporary file (0600) synced and renamed over the name, then the folder synced, folders 0700, only that
   write's own temporary file cleaned (and a stale one of exactly that name and a whole UUID swept), a link removed as a
-  link. **The trust assumption:** the config's folder and these stores are the host's and private; no bot mounts them
+  link, an entry in another case a conflict (never taken as gone), a folder's sync failure surfaced unless the file
+  system can't sync folders at all. **The trust assumption:** the config's folder and these stores are the host's and private; no bot mounts them
   (`infra/volume-folders.ts`). The checks keep Household from following or clobbering what is not its own there; they
   do not contain another process of the same user renaming folders under it (no name check can), and the durability
   they give is against a process's crash, not a power loss (household.yaml's own rename is not synced).

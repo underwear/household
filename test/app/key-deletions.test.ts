@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { deletionRecord, KeyDeletions, type DeletionSource } from "../../src/app/key-deletions";
 import { knownChannelKinds } from "../../src/app/kinds";
@@ -63,7 +63,7 @@ async function rig(options: { on?: () => boolean; failing?: boolean; failOnce?: 
   const ids = [...(options.ids ?? [])];
   const deletions = new KeyDeletions({
     records, sources: () => [claude.source],
-    keys: async () => { if (options.unreadableKeys?.()) throw new Error("household.yaml can't be read"); return (await config.load()).keys; },
+    keys: async () => { if (options.unreadableKeys?.()) throw new Error("household.yaml can't be read"); return config.conclusiveKeys(); },
     log: { info: (text) => lines.push(text), warn: (text) => lines.push(text) },
     ...(ids.length ? { newId: () => ids.shift()! } : {}),
     retryMs: options.retryMs ?? { base: 20, max: 80 },
@@ -484,4 +484,82 @@ test("H11 row 3 with a successor added meanwhile: decided by the same provider-p
     expect([record(r), existsSync(folder)]).toEqual([undefined, successor.folderKept]);
     expect((await r.config.load()).keys.map((each) => each.value)).toEqual([successor.value]);
   }
+});
+
+test("H1: a read of household.yaml that can't tell (its link's target unreachable, missing, blank, a folder) is never taken for 'no keys': the failed removal's record and sign-in are kept until it reads, then decided", async () => {
+  const cases: [string, (yaml: string, dir: string) => () => void][] = [
+    ["unreachable link target", (yaml, dir) => {
+      // household.yaml a link into a folder that, for a while, can't be searched (GPT's repro).
+      const real = join(dir, "real");
+      mkdirSync(real);
+      renameSync(yaml, join(real, "household.yaml"));
+      symlinkSync(join(real, "household.yaml"), yaml);
+      chmodSync(real, 0o000);
+      return () => chmodSync(real, 0o700);
+    }],
+    ["missing", (yaml) => { renameSync(yaml, `${yaml}.away`); return () => renameSync(`${yaml}.away`, yaml); }],
+    ["blank", (yaml) => { const text = readFileSync(yaml, "utf8"); writeFileSync(yaml, "  \n"); return () => writeFileSync(yaml, text); }],
+    ["a folder", (yaml) => { renameSync(yaml, `${yaml}.away`); mkdirSync(yaml); return () => { rmSync(yaml, { recursive: true }); renameSync(`${yaml}.away`, yaml); }; }],
+  ];
+  for (const [what, break_] of cases) {
+    const r = await rig({ retryMs: { base: 10, max: 20 } });
+    const folder = signedIn(r.root, "k");
+    const yaml = join(r.dir, "household.yaml");
+    let fix = () => {};
+    await expect(r.deletions.remove("k", (options) => r.config.removeKey("k", { ...options, beforeWrite: (evidence) => {
+      options.beforeWrite?.(evidence);
+      fix = break_(yaml, r.dir);
+      throw new Error("failed before the write");
+    } }))).rejects.toThrow("failed before the write");
+    await Bun.sleep(80);
+    expect([what, record(r) !== undefined, existsSync(folder)]).toEqual([what, true, true]);
+    fix();
+    await r.deletions.settled(Date.now() + 5000);
+    // The key was never removed: kept, its record retired.
+    expect([what, record(r), existsSync(folder), (await r.config.load()).keys.map((key) => key.name)]).toEqual([what, undefined, true, ["k"]]);
+  }
+});
+
+test("H1: a genuine removal of the last key reads as conclusive (a file with no keys left): its sign-in is deleted", async () => {
+  const r = await rig();
+  const folder = signedIn(r.root, "k");
+  const { done } = await r.remove();
+  await done;
+  expect((await r.config.conclusiveKeys()).length).toBe(0);
+  expect([record(r), existsSync(folder)]).toEqual([undefined, false]);
+  // And a start with the record left (as a crash would) decides the same from that file.
+  signedIn(r.root, "k");
+  r.store.set(deletionRecord(claudeSignin.id, "k"), JSON.stringify({ id: "crashed", at: 1 }));
+  r.deletions.resume();
+  await r.deletions.settled(Date.now() + 5000);
+  expect([record(r), existsSync(folder)]).toEqual([undefined, false]);
+});
+
+test("m2: a refusal before the write (the key in use by a bot) writes no record and starts no wait; a failed edit after its record holds the key's renewals until it is decided", async () => {
+  const refused = await rig();
+  const folder = signedIn(refused.root, "k");
+  await expect(refused.deletions.remove("k", (options) => refused.config.removeKey("k", { ...options, precondition: (household) => { options.precondition?.(household); return "in use by work/bot"; } }))).rejects.toThrow("in use by work/bot");
+  expect([record(refused), refused.deletions.pending(), refused.lines, existsSync(folder)]).toEqual([undefined, 0, [], true]);
+
+  let unreadable = false;
+  const held = await rig({ unreadableKeys: () => unreadable, retryMs: { base: 10, max: 20 } });
+  signedIn(held.root, "k");
+  await expect(held.deletions.remove("k", (options) => held.config.removeKey("k", { ...options, afterWrite: () => { unreadable = true; throw new Error("failed after the write"); } }))).rejects.toThrow("failed after the write");
+  await Bun.sleep(40);
+  expect(held.claude.state.held("k")).toBe(true);
+  unreadable = false;
+  await held.deletions.settled(Date.now() + 5000);
+  expect(held.claude.state.held("k")).toBe(false);
+});
+
+test("m1: a stop while a decision waits to be tried again dispatches nothing more: the record stays for the next start", async () => {
+  let unreadable = false;
+  const r = await rig({ unreadableKeys: () => unreadable, retryMs: { base: 60_000, max: 60_000 } });
+  const folder = signedIn(r.root, "k");
+  await expect(r.deletions.remove("k", (options) => r.config.removeKey("k", { ...options, afterWrite: () => { unreadable = true; throw new Error("failed after the write"); } }))).rejects.toThrow("failed after the write");
+  await waitFor(() => r.lines.some((line) => line.includes("tried again")));
+  unreadable = false;
+  r.deletions.stop();
+  await r.deletions.settled(Date.now() + 2000);
+  expect([record(r) !== undefined, existsSync(folder)]).toEqual([true, true]);
 });

@@ -231,11 +231,12 @@ export function codexKeeper(root: string, refresher: LoginRefresher, held: { has
  * Subscription `name`'s store goes with its key (its refresh token too), once any renewal of it has its outcome: a
  * link in its place goes, never what it points to.
  */
-async function forgetSubscription(root: string, name: string, refresher: LoginRefresher): Promise<void> {
+async function forgetSubscription(root: string, name: string, refresher: LoginRefresher, remove?: (key: string) => Promise<void>): Promise<void> {
   assertName("key", name); // before a name can become a path
   const home = join(root, name);
-  // Holding the store: after any renewal of it, never between a sign-in's promotion of its file and its key.
-  await withStore(refresher.reservations, home, () => rm(home, { recursive: true, force: true }));
+  // Holding the store: after any renewal of it, never between a sign-in's promotion of its file and its key. Core's
+  // checked removal when it gives one (no link followed, not even at the root).
+  await withStore(refresher.reservations, home, () => (remove ? remove(name) : rm(home, { recursive: true, force: true })));
 }
 
 /** The attempts' folders left in `root` (`ATTEMPT_PREFIX`) removed. */
@@ -281,7 +282,7 @@ export function startCodexSubscriptions(deps: CredentialSourceDeps, refresher: L
   return {
     refresh: codexKeeper(deps.root, refresher, held),
     info: (key) => codexSigninInfo(deps.root, key),
-    forget: (key) => forgetSubscription(deps.root, key, refresher),
+    forget: (key) => forgetSubscription(deps.root, key, refresher, deps.removeKey),
     // A refresh is a host process bounded by its own timeout: held, none starts; the one under way is waited for.
     hold: (key) => {
       assertName("key", key);
