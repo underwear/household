@@ -278,7 +278,8 @@ test("house approvals over the control socket: listed with its workspace and bot
       basis, fingerprint, state: "pending", cards: [], run: deps.records.approvals.run, createdAt: at, updatedAt: at, expiresAt: at + 600_000, data: {},
     });
     await runApprovals(paths, "approvals", [], {});
-    expect(said.at(-1)).toMatch(/^a1b2c3d4  work\/sibling  Email  Send an email to Ann <ann@example.org>\?  expires in 10 min$/);
+    // No card was ever put to the owner for it (none is kept with it, none being posted): said apart from its decision.
+    expect(said.at(-1)).toMatch(/^a1b2c3d4  work\/sibling  Email  Send an email to Ann <ann@example.org>\?  expires in 10 min · card not delivered$/);
     said.length = 0;
     await runApprovals(paths, "approvals", ["show", "a1b2c3d4"], {});
     expect(said).toContain("> Hello");
@@ -286,6 +287,7 @@ test("house approvals over the control socket: listed with its workspace and bot
     // What steers a terminal (an OSC 52 writing the clipboard, a CSI moving the cursor) reaches it as codes only.
     expect(said).toContain("> ⟨U+001B⟩]52;c;cm0gLXJm⟨U+0007⟩⟨U+009B⟩2A⟨U+001B⟩[2K");
     for (const line of said) expect(line).not.toMatch(/[\x1b\x07\x9b]/);
+    expect(said).toContain("card: Card not delivered: no card for it is up in a chat");
     expect(said).toContain(`fingerprint: ${fingerprint.slice(0, 16)}`);
     expect(said).toContain(`Send: house approvals approve a1b2c3d4 --fingerprint ${fingerprint.slice(0, 16)}`);
     await expect(runApprovals(paths, "approvals", ["approve", "a1b2c3d4"], {})).rejects.toThrow("approving takes the fingerprint of what you were shown");
@@ -299,7 +301,9 @@ test("house approvals over the control socket: listed with its workspace and bot
     // Nothing of this run carries it out (it was not asked for through a connector here): refused, saying so; the short and the whole one alike.
     for (const given of [fingerprint.slice(0, 16), fingerprint, fingerprint.toUpperCase()]) await expect(runApprovals(paths, "approvals", ["approve", "a1b2c3d4"], { fingerprint: given })).rejects.toThrow("Nothing here can carry it out now");
     expect(deps.records.approvals.get("a1b2c3d4-0000-4000-8000-000000000001")!.state).toBe("pending");
-    expect((await status(paths.socket))!.approvals).toEqual({ waiting: 1, unreadable: 0 });
+    expect((await status(paths.socket))!.approvals).toEqual({ waiting: 1, unreadable: 0, undelivered: 1 });
+    // Nothing in this run could post its card: a resend is refused, saying where it is decided.
+    await expect(runApprovals(paths, "approvals", ["resend", "a1b2c3d4"], {})).rejects.toThrow("No card can be posted for it now: decide it in Approvals (or with house approvals)");
   } finally {
     log.mockRestore();
     await daemon.stop();
