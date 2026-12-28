@@ -1206,11 +1206,11 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   const launchSigninVm = (source: CredentialSource) => async (mode: SigninVmMode, progress?: (phase: SigninPhase) => void, signal?: AbortSignal): Promise<SigninVm> => {
     if (!source.utility) throw new HouseholdError(`this Household boots no VMs for ${source.service} sign-ins`);
     // A renewal's commands outlast a stop's cancel: once it has handed the refresh token in, its new tokens are the only
-    // live ones until saved, and the stop waits for it (`stop`, below), whichever harness's source it is. A built-in
-    // sign-in hears no `queued` (its phases are the image's and the boot's).
+    // live ones until saved, and the stop waits for it (`stop`, below), whichever harness's source it is. Its phases go
+    // to the sign-in's progress as they come, waiting for a place (`queued`) included.
     return utilityVms.open({
       source: source.id, service: source.service, utility: source.utility, hosts: source.vmHosts ?? [], purpose: mode, lasting: mode === "renew", ...(signal ? { signal } : {}),
-      ...(progress ? { progress: (phase: UtilityPhase) => { if (phase !== "queued") progress(phase); } } : {}),
+      ...(progress ? { progress: (phase: UtilityPhase) => progress(phase) } : {}),
     });
   };
   // A name whose removed key's sign-in is still being deleted is refused to a source's sign-in (its start, and its save
@@ -1781,8 +1781,10 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   stopControl.onBegin((at) => {
     // No plugin's reload turns a plugin on from here (a finish's, a window's, a harness's retry), in the job too.
     stoppingNow = true;
-    // No built-in renewal starts (P-5), and no plugin takes a lease; open leases end at the lease deadline.
+    // No built-in renewal starts (P-5), and no plugin takes a lease; open leases end at the lease deadline. No built-in
+    // sign-in starts either, and each not saving yet ends now (P6.4b H6), before any VM is closed.
     sourceValues.closeRenewals();
+    for (const { live } of sources) { try { live.closeSignins?.(); } catch { /* the rest of the stop goes on */ } }
     const bounds = stopBounds(at);
     plugins.closeLeases(bounds.leases, bounds.drainCut);
   });

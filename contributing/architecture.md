@@ -603,7 +603,15 @@ and checks every candidate it reads back, all within the stop's lease wait (85 s
 write, from the dispatch). A sign-in VM's known, harmless refusal (`vmExpectedMisses`: chatgpt.com's lookup) is an
 informational audit line; any other is a warning. The sweep of older builds' leftovers is core's
 (`infra/legacy-sweep.ts`, from the source's `LegacySweepSpec`). Its device sign-in
-still runs on the host's Codex until P6.4b. Known residual risk until P6.8's `commit()`: a sign-in's file is written
+runs in a sign-in VM of the same image too (P6.4b, `vm-login.ts`): Codex's own `login --device-auth` in one long
+exec, its log read back bounded until it shows the pinned device page and a code of the measured shape (anything else is
+refused in fixed words), its saved store read back once it exits 0. Each attempt is registered before anything is
+awaited (`DeviceAttempts`): a replacement, a cancel, a confirmed removal of its key (`hold().abort()`) or the stop's
+signal (`LiveCredentialSource.closeSignins`) ends it unless it has started saving, and it is checked again under the
+store's lock at promotion. Clients give each device sign-in its id before they ask (`attempt` in the POST), so a start
+still coming up can be followed (`starting`, with its phases) and cancelled; a late answer never stands for the next
+attempt. A definite refusal of an account switch puts the previous store back. The release archive carries no Codex.
+Known residual risk until P6.8's `commit()`: a sign-in's file is written
 before its key in household.yaml (one lock orders them, nothing rolls both back). Tests use the plugin
 through `test/plugins/codex-kit.ts` (`codexAppServer`, `withCodex()`; `withClaudeCode()` has both).
 

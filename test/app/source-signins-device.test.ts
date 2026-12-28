@@ -1,0 +1,96 @@
+import { expect, test } from "bun:test";
+import type { DeviceLogin, DeviceSignin, SigninPhase } from "../../src/core/credential-source";
+import { SourceSignins } from "../../src/app/source-signins";
+
+/*
+ * Device sign-ins as every client asks for them (P6.4b M4): an id chosen before the start is awaited, the start's
+ * phases while its VM comes up, a cancel by that id before the code is shown, a late result never standing for the next.
+ */
+
+const A = "11111111-1111-4111-8111-111111111111";
+const B = "22222222-2222-4222-8222-222222222222";
+
+/** A device flow whose starts the test settles by hand, each told its phases and signal. */
+function manualFlow() {
+  const starts: { name: string; progress?: (phase: SigninPhase) => void; signal?: AbortSignal; resolve: (login: DeviceLogin) => void; reject: (error: Error) => void; cancelled: number }[] = [];
+  const flow: DeviceSignin = {
+    start: (name, _note, options) => new Promise<DeviceLogin>((resolve, reject) => {
+      const entry = { name, ...(options?.progress ? { progress: options.progress } : {}), ...(options?.signal ? { signal: options.signal } : {}), resolve, reject, cancelled: 0 };
+      starts.push(entry);
+      options?.signal?.addEventListener("abort", () => reject(new Error("this ChatGPT sign-in was replaced or cancelled; no key was saved")), { once: true });
+    }),
+  };
+  const login = (entry: (typeof starts)[number]): DeviceLogin => ({ url: "https://auth.openai.com/codex/device", code: "FRZT-9KQ2M", done: new Promise(() => {}), cancel: () => { entry.cancelled++; } });
+  return { flow, starts, login };
+}
+const signins = (flow: DeviceSignin, now = () => Date.now()) => new SourceSignins({ apply: async () => {}, flows: [{ source: { id: "codex-chatgpt", service: "ChatGPT", about: [] }, mint: { kind: "device", flow } }], now });
+
+test("M4: a device start has its id (the caller's) before it answers: followed with its phases, then waiting", async () => {
+  const { flow, starts, login } = manualFlow();
+  const s = signins(flow);
+  const starting = s.start("codex-chatgpt", "k", undefined, A);
+  await Bun.sleep(0);
+  expect(s.state("codex-chatgpt", "k")).toMatchObject({ flow: "device", id: A, status: "starting", progress: { phase: "queued" } });
+  starts[0]!.progress?.("image");
+  expect(s.state("codex-chatgpt", "k").progress?.phase).toBe("image");
+  starts[0]!.progress?.("booting");
+  starts[0]!.progress?.("login");
+  expect(s.state("codex-chatgpt", "k").progress?.phase).toBe("login");
+  starts[0]!.resolve(login(starts[0]!));
+  expect(await starting).toMatchObject({ id: A, flow: "device", url: "https://auth.openai.com/codex/device", code: "FRZT-9KQ2M" });
+  expect(s.state("codex-chatgpt", "k")).toMatchObject({ id: A, status: "waiting", progress: null });
+  s.stopAll();
+});
+
+test("M4: a cancel by its id before it answers gives the start up (its VM's start aborted); the POST says so", async () => {
+  const { flow, starts } = manualFlow();
+  const s = signins(flow);
+  const starting = s.start("codex-chatgpt", "k", undefined, A).then(() => "started", (error: Error) => error.message);
+  await Bun.sleep(0);
+  await s.cancelKey("codex-chatgpt", "k", A);
+  expect(starts[0]!.signal?.aborted).toBe(true);
+  expect(await starting).toContain("replaced or cancelled");
+  expect(s.state("codex-chatgpt", "k")).toMatchObject({ id: null, status: "none" });
+  // Another id of that key does not cancel it.
+  const other = s.start("codex-chatgpt", "k", undefined, B);
+  await Bun.sleep(0);
+  await s.cancelKey("codex-chatgpt", "k", A);
+  expect(starts[1]!.signal?.aborted).toBe(false);
+  s.stopAll();
+  await other.catch(() => {});
+});
+
+test("M4: a late result never stands for the next attempt: a replaced start that answers after is cancelled at once", async () => {
+  const { flow, starts, login } = manualFlow();
+  const s = signins(flow);
+  // A start whose flow ignores its signal and answers late anyway.
+  const first = s.start("codex-chatgpt", "k", undefined, A).then(() => "started", (error: Error) => error.message);
+  await Bun.sleep(0);
+  const second = s.start("codex-chatgpt", "k", undefined, B);
+  await Bun.sleep(0);
+  const late = { ...login(starts[0]!) };
+  starts[0]!.resolve(late);
+  expect(await first).not.toBe("started");
+  starts[1]!.resolve(login(starts[1]!));
+  expect(await second).toMatchObject({ id: B });
+  expect(s.state("codex-chatgpt", "k")).toMatchObject({ id: B, status: "waiting" });
+  // The same id is no new sign-in.
+  await expect(s.start("codex-chatgpt", "k", undefined, B)).rejects.toThrow("started already");
+  s.stopAll();
+});
+
+test("M4: a start still coming up (an image's download) is never swept as left behind", async () => {
+  let clock = 1_000_000;
+  const { flow, starts, login } = manualFlow();
+  const s = signins(flow, () => clock);
+  const starting = s.start("codex-chatgpt", "k", undefined, A);
+  await Bun.sleep(0);
+  clock += 30 * 60_000;
+  // Another start of another key sweeps the old entries.
+  void s.start("codex-chatgpt", "other", undefined, B).catch(() => {});
+  await Bun.sleep(0);
+  expect(starts[0]!.signal?.aborted).toBe(false);
+  starts[0]!.resolve(login(starts[0]!));
+  expect(await starting).toMatchObject({ id: A });
+  s.stopAll();
+});

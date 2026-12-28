@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { CodeSignin, CredentialSource, DeviceSignin, SigninAccount, SigninMint } from "../core/credential-source";
+import type { CodeSignin, CredentialSource, DeviceSignin, SigninAccount, SigninMint, SigninPhase, SigninProgress } from "../core/credential-source";
 import { HouseholdError } from "../core/errors";
 import { assertName, shownName } from "../core/names";
 import { NotFoundError } from "../infra/config-store";
@@ -16,8 +16,8 @@ import type { SigninSourceView, SourceSigninStateView, SourceSigninView } from "
 /** How long a device sign-in nobody asks about any more is kept before it is cancelled. */
 const KEPT_MS = 20 * 60_000;
 
-/** A device sign-in's outcome, as its waiting page (or terminal) asks for it. */
-export type LoginStatus = { status: "waiting" } | { status: "done"; key: string } | { status: "failed"; error: string };
+/** A device sign-in's outcome, as its waiting page (or terminal) asks for it; `starting` while its VM comes up. */
+export type LoginStatus = { status: "starting" } | { status: "waiting" } | { status: "done"; key: string } | { status: "failed"; error: string };
 
 /** A source and how it makes a new sign-in (`signinFlows`, app/credential-sources.ts). */
 export interface SourceFlow {
@@ -25,7 +25,11 @@ export interface SourceFlow {
   mint: SigninMint;
 }
 
-interface DeviceEntry { source: string; key: string; state: LoginStatus; cancel: () => void; startedAt: number; at: number }
+/**
+ * A device sign-in, from the moment it is asked for (`starting`, its id the caller's own request id when it gave one, so
+ * it can be cancelled before its start answers) to its outcome.
+ */
+interface DeviceEntry { source: string; key: string; state: LoginStatus; cancel: () => void; startedAt: number; at: number; progress?: SigninProgress }
 
 export interface SourceSigninsDeps {
   flows: readonly SourceFlow[];
@@ -62,7 +66,7 @@ export class SourceSignins {
    * Starts key `key`'s sign-in through source `id`: its link (and a device sign-in's code). One per key at a time: a
    * code sign-in started again joins the start under way; a device sign-in started again replaces the one waiting.
    */
-  async start(id: string, key: string, note?: string): Promise<SourceSigninView> {
+  async start(id: string, key: string, note?: string, attempt?: string): Promise<SourceSigninView> {
     const flow = this.flow(id);
     assertName("key", key); // before anything is started for it
     if (flow.mint.kind === "code") {
@@ -70,17 +74,36 @@ export class SourceSignins {
       const { id: signin, url } = await flow.mint.flow.start(key);
       return { id: signin, key, flow: "code", url };
     }
-    return this.startDevice(id, flow.mint.flow, key, note);
+    return this.startDevice(id, flow.mint.flow, key, note, attempt);
   }
 
-  private async startDevice(source: string, flow: DeviceSignin, key: string, note: string | undefined): Promise<SourceSigninView> {
+  private async startDevice(source: string, flow: DeviceSignin, key: string, note: string | undefined, attempt?: string): Promise<SourceSigninView> {
     this.sweep();
-    // One sign-in per key: a new one replaces one still waiting (two would write the same store).
-    for (const [id, other] of this.devices) if (other.source === source && other.key === key && other.state.status === "waiting") this.cancelDevice(id);
-    const login = await flow.start(key, note);
-    const id = randomUUID();
-    const entry: DeviceEntry = { source, key, state: { status: "waiting" }, cancel: login.cancel, startedAt: this.now(), at: this.now() };
+    if (attempt !== undefined && this.devices.has(attempt)) throw new HouseholdError("that sign-in was started already: start a new one");
+    // One sign-in per key: a new one replaces one starting or waiting (two would write the same store).
+    for (const [id, other] of this.devices) if (other.source === source && other.key === key && (other.state.status === "waiting" || other.state.status === "starting")) this.cancelDevice(id);
+    // Its id first, before anything is awaited: it can be cancelled (and followed) while its VM comes up (M4).
+    const id = attempt ?? randomUUID();
+    const controller = new AbortController();
+    const at = this.now();
+    const entry: DeviceEntry = { source, key, state: { status: "starting" }, cancel: () => controller.abort(), startedAt: at, at, progress: { phase: "queued", since: at, startedAt: at } };
     this.devices.set(id, entry);
+    const phase = (next: SigninPhase) => { if (entry.progress && entry.progress.phase !== next) entry.progress = { ...entry.progress, phase: next, since: this.now() }; };
+    let login: Awaited<ReturnType<DeviceSignin["start"]>>;
+    try {
+      login = await flow.start(key, note, { progress: phase, signal: controller.signal });
+    } catch (error) {
+      if (this.devices.get(id) === entry) this.devices.delete(id);
+      throw error;
+    }
+    // Cancelled or replaced while it started: a late result never stands for the next attempt.
+    if (this.devices.get(id) !== entry || controller.signal.aborted) {
+      login.cancel();
+      throw new HouseholdError("this sign-in was cancelled or replaced before it started; start again if you still want it");
+    }
+    entry.state = { status: "waiting" };
+    delete entry.progress;
+    entry.cancel = login.cancel;
     login.done.then(
       async () => {
         await this.deps.apply().catch(() => undefined);
@@ -104,7 +127,7 @@ export class SourceSignins {
     if (!found) return { flow: "device", id: null, status: "none", progress: null };
     const [signin, entry] = found;
     entry.at = this.now();
-    return { flow: "device", id: signin, status: entry.state.status, progress: null, ...(entry.state.status === "failed" ? { error: entry.state.error } : {}) };
+    return { flow: "device", id: signin, status: entry.state.status, progress: entry.state.status === "starting" && entry.progress ? entry.progress : null, ...(entry.state.status === "failed" ? { error: entry.state.error } : {}) };
   }
 
   /** A code sign-in's start, as far as it has got (the alias `GET /api/keys/:key/<word>-signin`). */
@@ -193,6 +216,7 @@ export class SourceSignins {
 
   private sweep(): void {
     const old = this.now() - KEPT_MS;
-    for (const [id, entry] of this.devices) if (entry.at < old) this.cancelDevice(id);
+    // A start still coming up (an image's download) is bounded by its VM, never swept as left behind.
+    for (const [id, entry] of this.devices) if (entry.at < old && entry.state.status !== "starting") this.cancelDevice(id);
   }
 }

@@ -91,8 +91,11 @@ export interface SigninAccount {
 
 /** Throwaway sign-in VMs: one boots for a sign-in, or for a renewal, and goes after. */
 export type SigninVmMode = "signin" | "renew";
-/** How far a sign-in VM's boot has got: getting its image (the first one downloads it), booting, its harness's login. */
-export type SigninPhase = "image" | "booting" | "login";
+/**
+ * How far a sign-in VM's boot has got: waiting for one of its source's two places, getting its image (the first one
+ * downloads it), booting, its harness's login.
+ */
+export type SigninPhase = "queued" | "image" | "booting" | "login";
 /**
  * What a command in a sign-in VM runs under: `still`, asked synchronously right before it is spawned (false: nothing
  * runs, `unrun`); `signal`, its own abort (a removed key's renewal ended); `maxOutput`, the most bytes of each stream it
@@ -227,8 +230,11 @@ export interface DeviceLogin {
 
 /** A sign-in by a device code, entered in any browser. */
 export interface DeviceSignin {
-  /** Key `name`'s sign-in for a browser: resolves once its link and code are known. */
-  start(name: string, note?: string): Promise<DeviceLogin>;
+  /**
+   * Key `name`'s sign-in for a browser: resolves once its link and code are known. `progress` hears each phase of its
+   * start; `signal` aborted: the start is given up (its VM, still coming, closed when it does).
+   */
+  start(name: string, note?: string, options?: { progress?(phase: SigninPhase): void; signal?: AbortSignal }): Promise<DeviceLogin>;
 }
 
 /** How a source mints a new sign-in. */
@@ -258,6 +264,8 @@ export interface LiveCredentialSource {
   exchanging?(): boolean;
   /** Whether a rotated store is being written right now (a stop lets that write finish, a few seconds at most). */
   writing?(): boolean;
+  /** Household is stopping: no new sign-in starts, and every one not saving yet is ended (at the stop's signal). */
+  closeSignins?(): void;
   stop?(): Promise<void>;
 }
 

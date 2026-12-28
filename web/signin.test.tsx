@@ -104,7 +104,10 @@ test("a device sign-in's state, for the one this page started: waits, is done, f
 
 test("leaving half-way cancels only this page's sign-in by its id; a code start without one, whatever is under way", () => {
   expect(cancelOnLeave("device", { device: "d1", pending: false })).toEqual({ signin: "d1" });
+  // A device start under way has its id already (the page's own, chosen before it asked): it is cancelled by it (M4).
+  expect(cancelOnLeave("device", { attempt: "a1", pending: true })).toEqual({ signin: "a1" });
   expect(cancelOnLeave("device", { pending: true })).toBeUndefined();
+  expect(cancelOnLeave("device", { attempt: "a1", pending: false })).toBeUndefined();
   expect(cancelOnLeave("code", { link: "l1", pending: false })).toEqual({ signin: "l1" });
   expect(cancelOnLeave("code", { pending: true })).toEqual({ signin: undefined });
   expect(cancelOnLeave("code", { pending: false })).toBeUndefined();
@@ -148,6 +151,7 @@ test("a code sign-in's start in words, the same for every source; whose a sign-i
   const now = 100_000;
   expect(signinPhaseText({ phase: "image", since: now - 90_000, startedAt: 0 }, now)).toBe("Downloading the sign-in VM's image: only the first time, it can take several minutes (1 min 30 s).");
   expect(signinPhaseText({ phase: "booting", since: now - 2_000, startedAt: 0 }, now)).toBe("Booting the sign-in VM…");
+  expect(signinPhaseText({ phase: "queued", since: now - 1_000, startedAt: 0 }, now)).toBe("Waiting for a sign-in VM: two at most run at once…");
   expect(signinPhaseText({ phase: "login", since: now - 7_000, startedAt: 0 }, now)).toBe("Starting the sign-in in the VM (7 s)…");
   expect(signinAccount({ email: "me@example.com", orgName: "Home", subscriptionType: "max", expiresAt: 0, endsAt: null, renewedAt: null }, "S")).toBe("me@example.com · Home · max");
 });

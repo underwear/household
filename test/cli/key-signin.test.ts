@@ -269,7 +269,7 @@ function house(dirs: Record<string, string>, ...args: string[]) {
   // Any harness binary the CLI would run notes it: nothing may.
   writeFileSync(join(bin, "codex"), `#!${process.execPath}\nimport { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(ran)}, 'ran');`, { mode: 0o700 });
   const child = Bun.spawn([process.execPath, cli, ...args], {
-    env: { ...process.env, ...dirs, PATH: `${bin}:${process.env.PATH}`, HOUSEHOLD_CODEX: join(bin, "codex") },
+    env: { ...process.env, ...dirs, PATH: `${bin}:${process.env.PATH}` },
     stdin: "pipe", stdout: "pipe", stderr: "pipe",
   });
   stops.push(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });

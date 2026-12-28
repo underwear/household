@@ -9,9 +9,9 @@ import { dirname, join } from "node:path";
 export const COMPILED = import.meta.url.startsWith("file:///$bunfs/");
 
 /**
- * A release archive, unpacked: `bin/house` (this binary; process.execPath is its real path, links resolved),
- * `bin/codex`, `msb/` (microsandbox as its release ships it), `share/builtin-skills`, `share/web`. Only for a
- * compiled house.
+ * A release archive, unpacked: `bin/house` (this binary; process.execPath is its real path, links resolved), `msb/`
+ * (microsandbox as its release ships it), `share/builtin-skills`, `share/web`. Only for a compiled house. It carries no
+ * Codex since P6.4: ChatGPT sign-ins and their renewals run Codex in throwaway VMs of the Codex image.
  */
 export const releaseBin = () => dirname(process.execPath);
 export const releaseShare = () => join(releaseBin(), "..", "share");

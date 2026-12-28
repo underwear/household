@@ -14,11 +14,12 @@ import { TextField } from "./fields";
 /** A sign-in's source, as the setup catalog names it. */
 export type SigninInput = Extract<KeyInput, { kind: "signin" }>;
 
-/** What a code sign-in's start is doing, in words: the first one downloads the VM's image, which takes minutes. */
+/** What a sign-in's start is doing, in words: the first one downloads the VM's image, which takes minutes. */
 export function signinPhaseText(progress: NonNullable<SourceSigninStateView["progress"]>, now = Date.now()): string {
   const elapsed = Math.max(0, Math.round((now - progress.since) / 1000));
   const took = elapsed >= 5 ? ` (${elapsed >= 60 ? `${Math.floor(elapsed / 60)} min ${elapsed % 60} s` : `${elapsed} s`})` : "";
   switch (progress.phase) {
+    case "queued": return `Waiting for a sign-in VM: two at most run at once${took}…`;
     case "image": return `Downloading the sign-in VM's image: only the first time, it can take several minutes${took}.`;
     case "booting": return `Booting the sign-in VM${took}…`;
     case "login": return `Starting the sign-in in the VM${took}…`;
@@ -43,10 +44,10 @@ export function deviceProgress(state: SourceSigninStateView, started: string, ke
  * What a page leaving a sign-in half-way cancels: `signin`, sent as `?id=`, so only that sign-in goes if it is still
  * the key's (a sign-in started elsewhere since is left alone); `signin` undefined, whatever is under way for the key
  * (a code sign-in's start still coming up, which has no id yet); undefined, nothing (none under way here). A device
- * sign-in's start has nothing to cancel before it answers.
+ * sign-in has its id before its start is asked for (`attempt`, the page's own): its start under way is cancelled by it.
  */
-export function cancelOnLeave(flow: "code" | "device", under: { link?: string; device?: string; pending: boolean }): { signin: string | undefined } | undefined {
-  if (flow === "device") return under.device === undefined ? undefined : { signin: under.device };
+export function cancelOnLeave(flow: "code" | "device", under: { link?: string; device?: string; attempt?: string; pending: boolean }): { signin: string | undefined } | undefined {
+  if (flow === "device") return under.device !== undefined ? { signin: under.device } : under.pending && under.attempt !== undefined ? { signin: under.attempt } : undefined;
   if (under.link !== undefined) return { signin: under.link };
   return under.pending ? { signin: undefined } : undefined;
 }
@@ -74,6 +75,8 @@ export function useSignin(input: SigninInput | undefined, name: string, onSigned
   const service = input?.service ?? "";
   const open = useRef<string | undefined>(undefined);
   const pending = useRef(false);
+  /** A device sign-in's own id, chosen here before its start is asked for (M4). */
+  const attempt = useRef<string | undefined>(undefined);
   const signedIn = useRef(onSignedIn);
   signedIn.current = onSignedIn;
 
@@ -90,17 +93,19 @@ export function useSignin(input: SigninInput | undefined, name: string, onSigned
     return () => { stopped = true; };
   }, [source, service]);
 
-  // A code sign-in left half-way goes with the screen: the one waiting for its code, or the start still under way.
+  // A sign-in left half-way goes with the screen: a code sign-in waiting for its code, or any start still under way.
   const current = useRef({ source, name, flow: input?.flow });
   current.current = { source, name, flow: input?.flow };
   useEffect(() => () => {
     const { source: from, name: key, flow } = current.current;
-    if (from === undefined || flow !== "code") return;
-    const cancel = cancelOnLeave("code", { ...(open.current ? { link: open.current } : {}), pending: pending.current });
+    if (from === undefined || flow === undefined) return;
+    const cancel = flow === "code"
+      ? cancelOnLeave("code", { ...(open.current ? { link: open.current } : {}), pending: pending.current })
+      : cancelOnLeave("device", { ...(attempt.current ? { attempt: attempt.current } : {}), pending: pending.current });
     if (cancel) void api.cancelSignin(from, key, cancel.signin).catch(() => undefined);
   }, []);
 
-  // While a code sign-in's start is under way: how far it has got (each answer is new: the elapsed time moves with it).
+  // While a sign-in's start is under way: how far it has got (each answer is new: the elapsed time moves with it).
   useEffect(() => {
     if (!starting || source === undefined) return;
     let stopped = false;
@@ -136,10 +141,12 @@ export function useSignin(input: SigninInput | undefined, name: string, onSigned
   const start = async () => {
     if (source === undefined) return;
     setError(undefined);
-    setStarting(input?.flow === "code");
+    setStarting(true);
     pending.current = true;
+    const id = input?.flow === "device" ? crypto.randomUUID() : undefined;
+    attempt.current = id;
     try {
-      const started = await api.startSignin(source, name);
+      const started = await api.startSignin(source, name, id);
       if (started.flow === "device") setDevice({ id: started.id, url: started.url, code: started.code });
       else {
         open.current = started.id;
@@ -148,8 +155,14 @@ export function useSignin(input: SigninInput | undefined, name: string, onSigned
       }
     } finally {
       pending.current = false;
+      attempt.current = undefined;
       setStarting(false);
     }
+  };
+  /** Cancels what is under way: a device sign-in's start coming up (by its own id), or one waiting for the person. */
+  const cancel = () => {
+    if (source !== undefined && pending.current && attempt.current !== undefined) void api.cancelSignin(source, name, attempt.current).catch(() => undefined);
+    setDevice(undefined);
   };
   const finish = async () => {
     if (source === undefined || !link) throw new Error("Get the sign-in link first.");
@@ -190,7 +203,9 @@ export function useSignin(input: SigninInput | undefined, name: string, onSigned
     linked: !!link,
     /** A device sign-in waits for the provider's page, which the primary button cannot finish: offer Cancel instead. */
     waiting: !!device,
-    cancel: () => setDevice(undefined),
+    /** A device sign-in's start is coming up (its VM's image, its boot): it can be cancelled already. */
+    startingDevice: starting && input?.flow === "device",
+    cancel,
     started: !!link || !!device,
   };
 }

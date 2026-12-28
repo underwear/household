@@ -394,7 +394,7 @@ export const api = {
   // Sign-ins, by their credential source's id (the Keys page and the guided setup): the sources that make them, then one
   // key's sign-in started, followed, finished with the code its page shows (a code sign-in) and cancelled.
   sources: () => call<SigninSourceView[]>("GET", "/api/sources"),
-  startSignin: (source: string, key: string) => call<SourceSigninView>("POST", `/api/sources/${encodeURIComponent(source)}/signin`, { key }),
+  startSignin: (source: string, key: string, attempt?: string) => call<SourceSigninView>("POST", `/api/sources/${encodeURIComponent(source)}/signin`, { key, ...(attempt === undefined ? {} : { attempt }) }),
   signinState: (source: string, key: string) => call<SourceSigninStateView>("GET", `/api/sources/${encodeURIComponent(source)}/signin/${encodeURIComponent(key)}`),
   finishSignin: (source: string, signin: string, code: string) => call<KeysView>("POST", `/api/sources/${encodeURIComponent(source)}/signin/${encodeURIComponent(signin)}/code`, { code }),
   /** Key `key`'s sign-in left half-way: only sign-in `signin` when given (if it still is the key's), else whatever is under way. */

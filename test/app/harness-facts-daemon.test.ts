@@ -13,7 +13,6 @@ import { echoBundled } from "../plugins/fixture-harness";
 import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { tempDir } from "../helpers";
 import { FIXTURE, householdFixture } from "./household-fixture";
 import { fakeCodexUtility } from "./codex-utility-fake";
 import { storeText } from "../agent-adapters/codex-store-fixture";
@@ -162,45 +161,6 @@ const codexFailing = (): BundledPlugin[] => bundledPlugins().map((plugin) => (bu
 }));
 
 
-/**
- * Household's Codex on the host, faked (`HOUSEHOLD_CODEX`, read when it runs): a device sign-in writes a store; its app
- * server renews one (`account/read {refreshToken: true}`), counted. Nothing reaches OpenAI.
- */
-function fakeHostCodex(): { path: string; refreshes: () => number } {
-  const dir = tempDir();
-  const counter = join(dir, "refreshes");
-  const path = join(dir, "codex");
-  writeFileSync(path, `#!${process.execPath}
-import {createInterface} from 'node:readline';
-import {appendFileSync, readFileSync, writeFileSync} from 'node:fs';
-import {join} from 'node:path';
-const store = join(process.env.CODEX_HOME, 'auth.json');
-const token = (exp) => 'e30.' + Buffer.from(JSON.stringify({exp, 'https://api.openai.com/auth': {chatgpt_account_id: 'own-account'}})).toString('base64url') + '.private-signature';
-if (process.argv.includes('--device-auth')) {
-  console.log('Open https://auth.openai.com/codex/device and enter ABCD-EFGHI');
-  writeFileSync(store, JSON.stringify({auth_mode: 'chatgpt', tokens: {account_id: 'own-account', access_token: token(Math.floor(Date.now() / 1000) + 10 * 86400), refresh_token: 'refresh-signed-in', id_token: 'e30.e30.sig'}, last_refresh: new Date().toISOString()}), {mode: 0o600});
-} else {
-  createInterface({input: process.stdin}).on('line', (line) => {
-    const packet = JSON.parse(line);
-    if (packet.id === 1) console.log(JSON.stringify({id: 1, result: {}}));
-    if (packet.id === 2) {
-      if (packet.params?.refreshToken) {
-        const auth = JSON.parse(readFileSync(store, 'utf8'));
-        auth.tokens.access_token = token(Math.floor(Date.now() / 1000) + 10 * 86400);
-        auth.tokens.refresh_token = 'refresh-rotated-' + Date.now();
-        auth.last_refresh = new Date().toISOString();
-        writeFileSync(store, JSON.stringify(auth));
-        // Counted once the store is written (a reader that waits on the count finds it whole).
-        appendFileSync(${JSON.stringify(counter)}, 'x');
-      }
-      console.log(JSON.stringify({id: 2, result: {account: {type: 'chatgpt'}}}));
-    }
-  });
-}
-`, { mode: 0o700 });
-  return { path, refreshes: () => { try { return readFileSync(counter, "utf8").length; } catch { return 0; } } };
-}
-
 /** Waits until `ready` says so (at most 10 s). */
 async function until(ready: () => Promise<boolean>): Promise<void> {
   const deadline = Date.now() + 10_000;
@@ -210,21 +170,15 @@ async function until(ready: () => Promise<boolean>): Promise<void> {
   }
 }
 
-/** `HOUSEHOLD_CODEX` named for `run`, put back after (Household reads it when it runs Codex). */
-async function withHostCodex<T>(path: string, run: () => Promise<T>): Promise<T> {
-  const before = process.env.HOUSEHOLD_CODEX;
-  process.env.HOUSEHOLD_CODEX = path;
-  try { return await run(); } finally { if (before === undefined) delete process.env.HOUSEHOLD_CODEX; else process.env.HOUSEHOLD_CODEX = before; }
-}
-
 for (const variant of ["off", "failed"] as const) {
   test(`a ChatGPT sign-in with Codex ${variant}: the source is started, a device sign-in saves its key, and signing in again over it renews it; no harness asked`, async () => {
-    const codex = fakeHostCodex();
     const f = await householdFixture();
+    // Codex's device sign-in, in a sign-in VM of the Codex image (the fake image's Codex).
+    const codex = fakeCodexUtility(f.runtime, { login: { store: () => storeText({ expiresAt: Date.now() + 10 * 86_400_000, issuedAt: Date.now(), account: "own-account", refresh: "refresh-signed-in" }) } });
     const asked: string[] = [];
     const get = f.agents.get.bind(f.agents);
     f.agents.get = (name: string) => { asked.push(name); return get(name); };
-    await withHostCodex(codex.path, async () => {
+    await (async () => {
       const daemon = await f.start({ plugins: { bundled: variant === "off" ? bundledPlugins() : codexFailing() } });
       try {
         // Off by the owner (a section from before this release would not apply to it: test/app/plugin-inherited.test.ts).
@@ -233,16 +187,18 @@ for (const variant of ["off", "failed"] as const) {
         asked.length = 0;
         for (const round of ["first", "again"]) {
           const started = await f.api("POST", "/api/sources/codex-chatgpt/signin", { key: "chatgpt" });
-          expect({ round, status: started!.status, body: started!.body }).toMatchObject({ round, status: 201, body: { url: "https://auth.openai.com/codex/device", code: "ABCD-EFGHI" } });
+          expect({ round, status: started!.status, body: started!.body }).toMatchObject({ round, status: 201, body: { url: "https://auth.openai.com/codex/device", code: "FRZT-9KQ2M" } });
           await until(async () => ((await f.api("GET", "/api/sources/codex-chatgpt/signin/chatgpt"))!.body as { status: string }).status === "done");
           expect((await f.config.load()).keys).toMatchObject([{ name: "fake" }, { name: "chatgpt", provider: "openai", value: "codex-chatgpt:own-account" }]);
         }
         expect(JSON.parse(readFileSync(join(credentialRoot(f.paths.configFile, codexSubscription), "chatgpt", "auth.json"), "utf8")).tokens.refresh_token).toBe("refresh-signed-in");
         expect(asked).not.toContain("codex-app-server");
+        expect(codex.logins).toBe(2);
+        expect(f.runtime.specs.filter((spec) => spec.env?.HOUSEHOLD_UTILITY === "signin").every((spec) => spec.image.includes("codex-app-server"))).toBe(true);
       } finally {
         await daemon.stop();
       }
-    });
+    })();
   }, 30_000);
 }
 

@@ -268,7 +268,11 @@ type Route = [method: string, pattern: RegExp, handle: (call: Call) => Promise<R
 
 const nameBody = z.strictObject({ name: z.string() });
 /** A sign-in started: its key, and the note of a new one where its source takes one (`house key signin … --note`). */
-const signinBody = z.strictObject({ key: z.string(), note: z.string().max(500).optional() });
+const signinBody = z.strictObject({
+  key: z.string(), note: z.string().max(500).optional(),
+  /** The caller's own id for a device sign-in, chosen before it asks: it can cancel that one while its VM comes up. */
+  attempt: z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/).optional(),
+});
 /** A ChatGPT sign-in: its key, and the note of a new one (`house key signin codex-chatgpt <name> --note`). */
 const deviceLoginBody = z.strictObject({ name: z.string(), note: z.string().max(500).optional() });
 const codeBody = z.strictObject({ code: z.string().min(1).max(1100) });
@@ -960,8 +964,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     // come here, so the daemon is the one process that touches a source's stores (a refresh rotates the refresh token).
     ["GET", /^\/api\/sources$/, async () => json(sourceSignins().list() satisfies SigninSourceView[])],
     ["POST", /^\/api\/sources\/([^/]+)\/signin$/, async ({ params: [source], request }) => {
-      const { key, note } = await bodyOf(request, signinBody);
-      return json(await sourceSignins().start(source!, key, note) satisfies SourceSigninView, 201);
+      const { key, note, attempt } = await bodyOf(request, signinBody);
+      return json(await sourceSignins().start(source!, key, note, attempt) satisfies SourceSigninView, 201);
     }],
     ["GET", /^\/api\/sources\/([^/]+)\/signin\/([^/]+)$/, async ({ params: [source, key] }) => json(sourceSignins().state(source!, key!) satisfies SourceSigninStateView)],
     // The code a code sign-in's page showed, for sign-in `signin`: typed into the waiting login; the key is saved once it takes it.

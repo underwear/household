@@ -59,6 +59,8 @@ export function useKeyConnect(method: KeyMethod, name: string, onSignedIn: () =>
     body, label, busyLabel, submit,
     /** A step under way that the primary button cannot finish (the provider's page does): offer Cancel instead. */
     waiting: signin.waiting,
+    /** A device sign-in's start is coming up (its VM): it can be cancelled before its code is shown. */
+    startingDevice: signin.startingDevice,
     /** What the button says while it waits. */
     waitingLabel: input.kind === "signin" ? `Waiting for ${input.service}…` : "Waiting…",
     cancel: signin.cancel,
