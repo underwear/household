@@ -511,3 +511,50 @@ test("review M7 (GPT's measure): a due key whose renewal is queued or booting is
   k.stop();
   expect(reads).toBeLessThanOrEqual(2);
 });
+
+test("round 3 (GPT's two-generation repro): a successor's first look that read the expired store while the renewal landed reads again: it never withdraws the fresh token", async () => {
+  const clock = fakeClock(Date.now());
+  const stores = new Map([["codex", storeText({ expiresAt: clock.now() - HOUR })]]);
+  const booted = Promise.withResolvers<SigninVm>();
+  const { renewals } = memoryRenewals(stores, { now: clock.now, rotate: rotateAt(clock.now), launch: () => booted.promise });
+  const first = await startCodexRefresh({ keys: [key], onToken() {} }, { read: async (name) => stores.get(name), renewals, now: clock.now, after: clock.after });
+  await Bun.sleep(10);
+  // The successor's first look takes its snapshot (expired) and stalls before publishing.
+  const stall = Promise.withResolvers<void>();
+  let stalled = false;
+  const published: (string | undefined)[] = [];
+  const successor = startCodexRefresh({ keys: [key], onToken(_name, token) { published.push(token); } }, {
+    read: async (name) => { const seen = stores.get(name); if (!stalled) { stalled = true; await stall.promise; } return seen; },
+    renewals, now: clock.now, after: clock.after,
+  });
+  await Bun.sleep(10);
+  // The predecessor's renewal lands meanwhile.
+  booted.resolve(fakeVm());
+  await renewals.idle();
+  await Bun.sleep(10);
+  stall.resolve();
+  const keeper = await successor;
+  first.stop();
+  keeper.stop();
+  expect(published.at(-1)).toBe(JSON.parse(stores.get("codex")!).tokens.access_token);
+});
+
+test("round 3 (GPT's delayed-IO repro): no write starts past the save cutoff (95 s from the dispatch), whatever the host's IO takes", async () => {
+  const clock = fakeClock(Date.now());
+  const stores = new Map([["codex", storeText({ expiresAt: clock.now() + HOUR })]]);
+  const rotated = storeText({ expiresAt: clock.now() + 10 * DAY, issuedAt: clock.now(), refresh: "refresh-rotated" });
+  let dispatchedAt = 0, reads = 0;
+  const writes: number[] = [];
+  const { renewals, logs } = memoryRenewals(stores, {
+    now: clock.now,
+    outcome: () => { dispatchedAt = clock.now(); clock.set(dispatchedAt + 83_500); return { dispatched: true, readBack: rotated, uncertain: false }; },
+    // The save's reread is slow, and fails; the next would come at 100 s.
+    readStore: async (name) => { reads++; if (reads === 3) { clock.set(clock.now() + 11_400); throw new Error("slow EIO"); } if (reads === 4) clock.set(clock.now() + 5_100); return stores.get(name); },
+    writeStore: async (name, text) => { writes.push(clock.now() - dispatchedAt); stores.set(name, text); },
+  });
+  held(renewals);
+  renewals.request("codex", "account-1");
+  await renewals.idle();
+  expect(writes.every((at) => at < 95_000)).toBe(true);
+  expect(logs.some((line) => line.includes("could not be saved") || line.includes("could not be synced"))).toBe(true);
+});

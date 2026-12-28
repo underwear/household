@@ -314,6 +314,7 @@ export function startCodexSubscriptions(deps: CredentialSourceDeps, renewals: Co
     hold: (key) => { assertName("key", key); return renewals.hold(key); },
     idle: () => renewals.idle(),
     exchanging: () => renewals.exchanging(),
+    writing: () => renewals.writing(),
     mint: { kind: "device", flow: {
       start: (name, note) => startDeviceLogin(deps.root, deps.keys, name, note, { attempts, lock, saved: (key) => renewals.clearFailure(key), ...(deps.removing ? { removing: deps.removing } : {}) }),
     } },

@@ -36,8 +36,8 @@ export const RENEW_CODEX_ARGS = [
 export const GUEST_DEADLINE_MS = 30_000;
 /** The driver's exec: the guest's deadline, its reaping and Bun's start, with room to spare. */
 export const DRIVER_EXEC_MS = 45_000;
-/** From the dispatch, how long the marker and the read-backs may take in all. */
-export const RECOVERY_MS = 85_000;
+/** From the dispatch, how long the marker and the read-backs may take in all: 20 s are kept for the write after. */
+export const RECOVERY_MS = 75_000;
 /** msb's own margin on every exec (`MicrosandboxRuntime.exec`: its timeout + 5 s), and a second more. */
 const EXEC_MARGIN_MS = 6_000;
 /** Kept for the read-backs while the marker is waited for. */
@@ -79,7 +79,9 @@ try {
 } catch { say("undispatched"); }
 const env = { CODEX_HOME: folder };
 for (const name of ["PATH", "HOME", "LANG", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"]) if (process.env[name]) env[name] = process.env[name];
-let child, started = false, status;
+// The RPC's phase, advanced before each send: one initialize, one forced account read, then nothing (a repeated or late
+// reply, or one after the shutdown began, is ignored: the refresh token is exchanged once).
+let child, started = false, status, rpc = "init";
 const group = (signal) => { try { process.kill(-child.pid, signal); } catch {} };
 const alive = () => { try { process.kill(-child.pid, 0); return true; } catch { return false; } };
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -110,6 +112,7 @@ child.stdin.on("error", () => {});
 const timer = setTimeout(() => { void finish("uncertain"); }, deadline);
 const send = (packet) => { try { child.stdin.write(JSON.stringify(packet) + "\\n"); } catch {} };
 readline.createInterface({ input: child.stdout }).on("line", (line) => {
+  if (status) return;
   if (line.length > 1024 * 1024) return void finish("failed");
   let packet;
   try { packet = JSON.parse(line); } catch { return void finish("failed"); }
@@ -117,11 +120,13 @@ readline.createInterface({ input: child.stdout }).on("line", (line) => {
     send({ id: packet.id, error: { code: -32601, message: "Auth-only client" } });
     return void finish("failed");
   }
-  if (packet.id === 1) {
+  if (packet.id === 1 && rpc === "init") {
+    rpc = "read";
     if (packet.error) return void finish("failed");
     send({ method: "initialized", params: {} });
     send({ id: 2, method: "account/read", params: { refreshToken: true } });
-  } else if (packet.id === 2) {
+  } else if (packet.id === 2 && rpc === "read") {
+    rpc = "done";
     void finish(!packet.error && packet.result && packet.result.account && packet.result.account.type === "chatgpt" ? "done" : "failed");
   }
 });
@@ -198,9 +203,19 @@ export async function vmExchange(vm: SigninVm, input: string, guard: { still(): 
     const text = await read(`${folder}/${DONE_MARKER}`, 5000, WORD_MAX, READS_RESERVE_MS);
     marker = text === undefined ? undefined : parseMarker(text);
   }
-  if (marker?.word === "undispatched") return { dispatched: false, refused: false, ran: true };
-  // Codex finished and left the store as it was: nothing rotated, nothing to save.
-  if (marker && !marker.changed) return { dispatched: true, uncertain: false };
+  if (marker && !marker.changed) {
+    // The driver's own word against its marker's: when they disagree (or its exec failed), when Codex said a forced
+    // refresh succeeded yet the file is unchanged, or the exchange timed out (a reaped writer stops the file changing,
+    // but the provider may have rotated already): one bounded, checked read looks for a rotated store before cleanup.
+    const said = ran?.ok ? driverStatus(ran.output) : undefined;
+    if (said !== marker.word || marker.word === "uncertain" || marker.word === "done") {
+      const candidate = await read(`${folder}/auth.json`, 10_000, STORE_MAX_BYTES);
+      if (candidate !== undefined && options.accept(candidate)) return { dispatched: true, readBack: candidate, uncertain: false };
+    }
+    if (marker.word === "undispatched") return { dispatched: false, refused: false, ran: true };
+    // Timed out with nothing recovered: a rotation may have happened that no file shows (said in fixed words).
+    return { dispatched: true, uncertain: marker.word === "uncertain" };
+  }
   for (let first = true; !guard.signal.aborted && timeout(10_000) >= 1000; first = false) {
     if (!first) await pause(options.pollMs ?? POLL_MS, guard.signal);
     const candidate = await read(`${folder}/auth.json`, 10_000, STORE_MAX_BYTES);

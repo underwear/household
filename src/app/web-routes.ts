@@ -37,7 +37,7 @@ import { NOTE_MAX } from "../infra/config-schema";
 import { NotFoundError, type ConfigStore, type EditOptions } from "../infra/config-store";
 import type { EventLog } from "../infra/event-log";
 import type { WebHandler } from "../infra/web-server";
-import { PROVIDERS } from "../core/keys";
+import { PROVIDERS, type AgentKey } from "../core/keys";
 import type { AgentModels } from "./agent-models";
 import { agentHosts, agentOf, DEFAULT_AGENT, expectedMissesOf, harnessVariableWords, keyKind, knownCredentialSources, LEGACY_SIGNIN_WORDS, reservedEnvOf, typedKeyProblem, type Agents } from "./agents";
 import { namesSource } from "../core/credential-source";
@@ -224,7 +224,7 @@ export interface WebRoutesDeps {
    */
   setup?: SetupCatalog | (() => SetupCatalog);
   /** A key's sign-in as its source last saved it (whose, until when); undefined for a pasted key. */
-  signins?: (key: string, value?: string) => KeySignin | undefined;
+  signins?: (key: Pick<AgentKey, "name" | "provider" | "value">) => KeySignin | undefined;
   /**
    * Removes a key through `edit` (given the options to pass on), its sign-in's data deleted in a task of its own, any
    * renewal of it ended first (p6-design.md §4.11): `done` once that deletion is over.

@@ -256,6 +256,8 @@ export interface LiveCredentialSource {
   idle?(): Promise<void>;
   /** Whether a renewal it dispatched (its tokens possibly rotated) has no outcome yet; absent: any job under way may have. */
   exchanging?(): boolean;
+  /** Whether a rotated store is being written right now (a stop lets that write finish, a few seconds at most). */
+  writing?(): boolean;
   stop?(): Promise<void>;
 }
 

@@ -59,7 +59,7 @@ test("started sources are found by what they declare: their keepers and sign-ins
   for (const { source, mint } of signinFlows(started)) expect(mint.kind).toBe(source.connect!);
   expect(roots).toEqual(["claude-auth", "codex-auth"]);
   // Neither holds a sign-in it was never given.
-  expect(signinInfo(started, "nobody")).toBeUndefined();
+  expect(signinInfo(started, { name: "nobody", provider: "anthropic", value: "claude-signin:org-1" })).toBeUndefined();
   expect(signinFlows([])).toEqual([]);
 });
 
@@ -301,4 +301,19 @@ test("review M5: a ChatGPT sign-in's details are read by core's checked rules an
   // Too large, or not a plain file: nothing, and no throw.
   writeFileSync(join(root, "k", "auth.json"), "x".repeat(70_000));
   expect(live.info("k", "codex-chatgpt:account-1")).toBeUndefined();
+});
+
+test("round 3 (GPT's repro): the key list asks the source the key's marker names, for that account only: a Claude store under a ChatGPT key's name is not shown", async () => {
+  const { claudeSignin: claude, SigninStore } = await import("../../src/agent-adapters/claude-code-tmux/credential-source");
+  const configFile = join(tempDir(), "household.yaml");
+  const started = startCredentialSources(knownCredentialSources(), configFile, () => ({ keys: noKeys }));
+  const now = Date.now();
+  await new SigninStore(credentialRoot(configFile, claude)).save("k", { accessToken: "sk-ant-oat01-x", refreshToken: "sk-ant-ort01-x", expiresAt: now + 3_600_000, scopes: ["user:inference"] }, { orgId: "org-1", email: "claude@example.invalid" });
+  const codexRoot = credentialRoot(configFile, codexSubscription);
+  mkdirSync(join(codexRoot, "k"), { recursive: true });
+  writeFileSync(join(codexRoot, "k", "auth.json"), storeText({ expiresAt: now + 3_600_000 }));
+  expect(signinInfo(started, { name: "k", provider: "openai", value: "codex-chatgpt:account-1" })).toMatchObject({ email: "owner@example.invalid" });
+  // A Claude key of that name: Claude's own store, for its organization only.
+  expect(signinInfo(started, { name: "k", provider: "anthropic", value: "claude-signin:org-1" })).toMatchObject({ email: "claude@example.invalid" });
+  expect(signinInfo(started, { name: "k", provider: "anthropic", value: "claude-signin:org-2" })).toBeUndefined();
 });

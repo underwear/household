@@ -112,3 +112,20 @@ test("H8: each key's sweep holds its store's lock", async () => {
   await sweepLegacy(root, SPEC, { lock: async (key, job) => { locked.push(key); return job(); } });
   expect(locked).toEqual(["k"]);
 });
+
+test("round 3 high (GPT's repros): a copy that can't be read (mode 000) or is past the bound is never taken for an empty store's copy: kept", async () => {
+  const { chmodSync } = await import("node:fs");
+  for (const variant of ["unreadable", "oversized"] as const) {
+    const { root, key, scratch } = rig();
+    writeFileSync(join(key, "auth.json"), "");
+    const left = scratch(variant === "unreadable" ? "Unr000" : "Big999");
+    const copy = join(left, "home", "auth.json");
+    writeFileSync(copy, variant === "unreadable" ? '{"rotated":"only copy"}\n' : `{"pad":"${"x".repeat(65_540)}"}\n`);
+    if (variant === "unreadable") chmodSync(copy, 0o000);
+    expect([variant, await sweep(root)]).toEqual([variant, ["k"]]);
+    const kept = readdirSync(key).filter((name) => name.startsWith(".household-auth-kept-"));
+    expect([variant, kept.length]).toEqual([variant, 1]);
+    if (variant === "unreadable") chmodSync(join(key, kept[0]!, "home", "auth.json"), 0o600);
+    expect(readFileSync(join(key, kept[0]!, "home", "auth.json"), "utf8").length > 10).toBe(true);
+  }
+});

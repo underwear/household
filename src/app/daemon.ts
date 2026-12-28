@@ -5,7 +5,7 @@ import { approvalRoutes, unreadableApprovalCount } from "./approval-routes";
 import { approvalRunFile, basisBlobs, basisPreview, runLineageFile, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
 import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-store";
 import { holdInstanceLock } from "../infra/instance-lock";
-import { STOP_BOUND_MS, STOP_DRAIN_CUT_MS, STOP_LEASE_WAIT_MS } from "../core/stop-bounds";
+import { STOP_BOUND_MS, STOP_DRAIN_CUT_MS, STOP_LEASE_WAIT_MS, STOP_WRITE_GRACE_MS } from "../core/stop-bounds";
 import { approvalCards } from "./approval-cards";
 import { connectorWriteTools } from "./connector-write-tools";
 import { buildConnectors, ConnectorNotWorking, connectionGone, connectorAccessRoutes, connectorKinds, LEGACY_CONNECTOR_ADOPTION, LEGACY_CONNECTOR_LISTS, LEGACY_CONNECTOR_REVISIONS, connectorToolProviders, declaredApprovals, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
@@ -582,17 +582,29 @@ export function withheldProxyEntry(entry: ProxyLogEntry, known: (pet: string | u
 }
 
 /**
+ * Whether sign-in VM `pet`'s refusal of `target` is one its own source declared harmless (`vmExpectedMisses`): by the
+ * VM's identity (`sourceOf`, the source that opened it), never any source's list; a VM with no source known has none.
+ */
+export function expectedMissOf(sourceOf: (pet: string) => string | undefined, sources: readonly Pick<CredentialSource, "id" | "vmExpectedMisses">[]) {
+  return (pet: string | undefined, target: Endpoint): boolean => {
+    const id = pet === undefined ? undefined : sourceOf(pet);
+    const source = id === undefined ? undefined : sources.find((each) => each.id === id);
+    return (source?.vmExpectedMisses ?? []).some((each) => sameEndpoint(each, target));
+  };
+}
+
+/**
  * Where an entry of the gateway's log goes. A sign-in VM's and an unidentified caller's are first cut to what may be
  * shown (`withheldProxyEntry`). A scout's traffic is told to its run (`fact`) alone: the event log gets only that it went
  * out, never where (its host, the address it went to) or why. Anyone else's goes to the log through the folding of
  * repeated denies (`fold`).
  */
-export function routeProxyLog(raw: ProxyLogEntry, to: { fact: (house: string, pet: string, target: string, outcome: string) => void; append: (event: HouseholdEvent) => void; fold: (entry: ProxyLogEntry) => void; known?: (pet: string | undefined, target: Endpoint) => boolean; expected?: (target: Endpoint) => boolean; audit?: (target: string) => void }): void {
+export function routeProxyLog(raw: ProxyLogEntry, to: { fact: (house: string, pet: string, target: string, outcome: string) => void; append: (event: HouseholdEvent) => void; fold: (entry: ProxyLogEntry) => void; known?: (pet: string | undefined, target: Endpoint) => boolean; expected?: (pet: string | undefined, target: Endpoint) => boolean; audit?: (target: string) => void }): void {
   const untrusted = !raw.subject || (raw.subject.kind === "agent" && raw.subject.house === UTILITY_SUBJECT);
   // A sign-in VM's refusal of a lookup it is known to try and not need (`vmExpectedMisses`): an audit line, no warning.
   if (untrusted && raw.subject && raw.kind === "connect" && raw.verdict === "DENY" && raw.policy) {
     const target = parseTarget(raw.target);
-    if (target && to.expected?.(target) && to.audit) return to.audit(formatEndpoint(target));
+    if (target && to.expected?.(raw.pet, target) && to.audit) return to.audit(formatEndpoint(target));
   }
   const entry = untrusted ? withheldProxyEntry(raw, to.known ?? (() => false)) : raw;
   if (entry.subject?.kind !== "agent" || entry.subject.role !== "scout") return to.fold(entry);
@@ -1738,13 +1750,21 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     // plugin lease line covers plugins only).
     const own = sources.flatMap(({ source, live }) => {
       if (!live.idle) return [];
-      const each = { service: source.service, done: false, over: Promise.resolve(), exchanging: () => (live.exchanging ? live.exchanging() : true) };
+      const each = { service: source.service, done: false, over: Promise.resolve(), exchanging: () => (live.exchanging ? live.exchanging() : true), writing: () => live.writing?.() === true };
       each.over = live.idle().then(() => { each.done = true; }, () => { each.done = true; });
       return [each];
     });
     await Promise.race([Promise.all([sourceValues.settled(), plugins.leasesSettled(), ...own.map(({ over }) => over)]), Bun.sleep(Math.max(0, deadline - Date.now()))]);
-    // Only a renewal that may have rotated its tokens: one still booting at the deadline sent nothing.
-    for (const each of own) if (!each.done && each.exchanging()) events.warn(`stopping: a ${each.service} sign-in's renewal did not finish before Household stopped; if its bots get no answers, sign in again`);
+    // A rotated store being written at the deadline is not cut: it gets a few seconds more (bounded, inside the stop's
+    // own bound), and is said in its own words if it still goes on.
+    const writing = own.filter((each) => !each.done && each.writing());
+    if (writing.length) await Promise.race([Promise.all(writing.map(({ over }) => over)), Bun.sleep(STOP_WRITE_GRACE_MS)]);
+    for (const each of own) {
+      if (each.done) continue;
+      if (each.writing()) events.warn(`stopping: a ${each.service} sign-in's renewed token was still being written when Household stopped; if its bots get no answers, sign in again`);
+      // Only a renewal that may have rotated its tokens: one still booting at the deadline sent nothing.
+      else if (each.exchanging()) events.warn(`stopping: a ${each.service} sign-in's renewal did not finish before Household stopped; if its bots get no answers, sign in again`);
+    }
     plugins.endOpenLeases();
     return utilityVms.drain();
   };
@@ -3476,7 +3496,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         sourceSignins,
         setup: () => setupCatalogOf(agents),
         // Whose each sign-in is, from the first source that holds one of that name.
-        signins: (key, value) => signinInfo(sources, key, value),
+        signins: (key) => signinInfo(sources, key),
         // Its sign-in's data deleted in a task of its own, its renewal cut first (the answer never waits for it).
         removeSignin: (key, edit) => keyDeletions.remove(key, edit),
         credentialTimes,
@@ -3789,7 +3809,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
           // A sign-in VM's endpoint, shown only when its VM (or, once it is gone, a built-in source) was declared to reach it.
           known: (pet, target) => (pet !== undefined && (utilities.get(pet)?.policy.allow ?? []).some((each) => sameEndpoint(each, target)))
             || knownCredentialSources().some((source) => (source.vmHosts ?? []).some((each) => sameEndpoint(each, target))),
-          expected: (target) => knownCredentialSources().some((source) => (source.vmExpectedMisses ?? []).some((each) => sameEndpoint(each, target))),
+          // Only the launching source's own known misses, by the VM's identity: one with no source known keeps its warning.
+          expected: expectedMissOf((pet) => utilityVms.sourceOf(pet), knownCredentialSources()),
           audit: (target) => events.info(`a sign-in VM was refused ${target}, as expected: its work needs only its declared hosts`),
         });
       }, {

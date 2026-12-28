@@ -18,14 +18,22 @@ import { listPlainFolder, plainEntryKind, readPlainBytes, removePlainEntry, rena
 
 export type { LegacySweepDeps, LegacySweepSpec };
 
-/** One scratch folder of key `key`: removed, or kept (renamed) when it holds a regular copy of the store that differs. */
-async function sweepScratch(root: string, key: string, scratch: string, canonical: Buffer | undefined, spec: LegacySweepSpec): Promise<"removed" | "kept"> {
+/** What a store's bytes are, as read: the bytes, nothing there, or not readable (no proof of anything). */
+type Read = Buffer | "absent" | "unreadable";
+const readOf = (bytes: Promise<Buffer | undefined>): Promise<Read> => bytes.then((got) => got ?? "absent", () => "unreadable" as const);
+
+/**
+ * One scratch folder of key `key`: removed when it holds no regular copy of the store, or one proven redundant (two
+ * successful reads, byte for byte equal to the key's store); kept (renamed) otherwise, an unreadable or oversized copy
+ * included: what could not be compared is never taken for a copy.
+ */
+async function sweepScratch(root: string, key: string, scratch: string, canonical: Read, spec: LegacySweepSpec): Promise<"removed" | "kept"> {
   const shown = `key '${key}'s old renewal folder`;
   const kind = await plainEntryKind(root, [key, scratch], shown);
   if (kind === "absent") return "removed";
   if (kind !== "folder") { await removePlainEntry(root, [key, scratch], shown); return "removed"; }
   // Down to the copy one folder at a time: a link on the way is removed as a link (with nothing compared through it).
-  let copy: Buffer | undefined;
+  let copy: Read = "absent";
   const path = [key, scratch];
   for (const [index, step] of spec.scratchStore.entries()) {
     path.push(step);
@@ -34,9 +42,10 @@ async function sweepScratch(root: string, key: string, scratch: string, canonica
     if (at === "absent") break;
     if (at === "link" || at === "other") { await removePlainEntry(root, path, shown); break; }
     if (!last && at !== "folder") break;
-    if (last && at === "file") copy = await readPlainBytes(root, path, spec.max, shown).catch(() => Buffer.alloc(0));
+    if (last && at === "file") copy = await readOf(readPlainBytes(root, path, spec.max, shown));
   }
-  if (copy !== undefined && !(canonical !== undefined && copy.equals(canonical))) {
+  const redundant = copy === "absent" || (copy instanceof Buffer && canonical instanceof Buffer && copy.equals(canonical));
+  if (!redundant) {
     await renamePlainEntry(root, [key, scratch], `${spec.keptPrefix}${scratch.slice(scratch.lastIndexOf("-") + 1)}`, shown);
     return "kept";
   }
@@ -58,8 +67,8 @@ export async function sweepLegacy(root: string, spec: LegacySweepSpec, deps: Leg
         const inside = await listPlainFolder(root, [entry], `key '${entry}'s folder`);
         const scratches = (inside ?? []).filter((name) => spec.scratch.test(name));
         if (!scratches.length) return;
-        const canonical = (await plainEntryKind(root, [entry, spec.store], "a store")) === "file"
-          ? await readPlainBytes(root, [entry, spec.store], spec.max, "a store").catch(() => undefined) : undefined;
+        const canonical: Read = (await plainEntryKind(root, [entry, spec.store], "a store")) === "file"
+          ? await readOf(readPlainBytes(root, [entry, spec.store], spec.max, "a store")) : "absent";
         let kept = false;
         for (const scratch of scratches) if ((await sweepScratch(root, entry, scratch, canonical, spec)) === "kept") kept = true;
         if (kept) deps.kept?.(entry);

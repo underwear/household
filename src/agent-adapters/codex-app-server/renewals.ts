@@ -67,8 +67,9 @@ const DAY_MS = 24 * 60 * 60_000;
  */
 const CODEX_REFRESH_AGE_MS = 8 * DAY_MS;
 /**
- * From the dispatch, the end of a renewal's write and sync (its recovery ends at 85 s, vm-renew.ts `RECOVERY_MS`): under
- * the stop's lease wait of 100 s from its signal, which no dispatch follows.
+ * From the dispatch, the last moment a write (or a reread before it) may start (its recovery ends at 75 s, vm-renew.ts
+ * `RECOVERY_MS`): under the stop's lease wait of 100 s from its signal, which no dispatch follows. One under way then is
+ * not cut: the stop gives it a few seconds more and says so if it is still going (`writing`).
  */
 const SAVE_MS = 95_000;
 
@@ -100,7 +101,7 @@ const waitWords = (ms: number) => (ms < 60_000 ? `${Math.ceil(ms / 1000)} s` : `
  * A renewal under way: `cancel` gives up what comes before its dispatch (a hold, a removal, its key no longer wanted);
  * `removal` (a confirmed removal alone) ends the exchange and its recovery too, and `aborted` says nothing is written.
  */
-interface InFlight { accountId: string; cancel: AbortController; removal: AbortController; aborted: boolean; dispatched: boolean; over: Promise<void> }
+interface InFlight { accountId: string; cancel: AbortController; removal: AbortController; aborted: boolean; dispatched: boolean; writing?: boolean; over: Promise<void> }
 
 /** The renewals of one live source's ChatGPT sign-ins: one at a time, their outcomes and backoffs kept here. */
 export class CodexRenewals {
@@ -135,6 +136,9 @@ export class CodexRenewals {
 
   /** Whether an exchange has been dispatched and its outcome is not in yet (a stop's words are for these alone). */
   exchanging(): boolean { return [...this.inFlight.values()].some((entry) => entry.dispatched); }
+
+  /** Whether a rotated store is being written now (a stop lets that finish, a few seconds at most). */
+  writing(): boolean { return [...this.inFlight.values()].some((entry) => entry.writing === true); }
 
   /** Whether a live keeper holds key `name` for account `accountId` (work for no keeper is dropped). */
   private wanted(name: string, accountId: string): boolean {
@@ -343,26 +347,34 @@ export class CodexRenewals {
   private async save(name: string, input: string, candidate: string, entry: InFlight, until: number): Promise<void> {
     const tries = this.deps.writeTries ?? 3;
     let visible = false;
+    const giveUp = () => {
+      this.deps.log?.(visible
+        ? `ChatGPT sign-in '${name}': its renewed sign-in is on disk but could not be synced; if the computer stops before it is, sign in again`
+        : `ChatGPT sign-in '${name}': a renewal rotated its token and it could not be saved; if its bots get no answers, sign in again`);
+    };
     for (let attempt = 1; ; attempt++) {
       if (entry.aborted) return;
+      // No step starts past the cutoff (each try, and after each wait).
+      if (this.now() >= until) return giveUp();
       try {
+        entry.writing = true;
         const now = await this.deps.readStore(name);
         if (entry.aborted) return;
         if (now !== input && now !== candidate) { this.deps.log?.(`ChatGPT sign-in '${name}': its store changed while it was renewed; the change was kept`); return; }
         visible = now === candidate;
+        if (this.now() >= until) return giveUp();
         await this.deps.writeStore(name, candidate);
         return;
       } catch {
-        if (attempt >= tries || this.now() >= until || entry.aborted) {
-          if (entry.aborted) return;
-          const there = visible || (await this.deps.readStore(name).catch(() => undefined)) === candidate;
-          this.deps.log?.(there
-            ? `ChatGPT sign-in '${name}': its renewed sign-in is on disk but could not be synced; if the computer stops before it is, sign in again`
-            : `ChatGPT sign-in '${name}': a renewal rotated its token and it could not be saved; if its bots get no answers, sign in again`);
-          return;
+        if (entry.aborted) return;
+        const delay = 200 * attempt;
+        // Not scheduled at all when it would start past the cutoff.
+        if (attempt >= tries || this.now() + delay >= until) {
+          if (this.now() < until) visible ||= (await this.deps.readStore(name).catch(() => undefined)) === candidate;
+          return giveUp();
         }
-        await new Promise((resolve) => setTimeout(resolve, 200 * attempt));
-      }
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      } finally { entry.writing = false; }
     }
   }
 }
@@ -509,7 +521,19 @@ export async function startCodexRefresh(options: CodexRefreshOptions, deps: Code
   };
   for (const { name } of unusable) await publish(name, undefined);
   if (keys.length === 0) return { stop() { stopped = true; } };
-  running = update().finally(() => { running = undefined; });
+  // The first look, with the same trailing look as any other (an outcome that lands while it reads is read again before
+  // it ends); its own failure is the keeper's start's (thrown), a trailing one's is retried as any look's.
+  running = (async () => {
+    again = false;
+    await update();
+    while (again && !stopped) {
+      again = false;
+      try { await update(); } catch {
+        options.log?.("Codex credential publication failed");
+        schedule(30_000);
+      }
+    }
+  })().finally(() => { running = undefined; });
   await running;
   return {
     stop() {

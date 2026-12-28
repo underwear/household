@@ -122,7 +122,7 @@ test("review M8 (both repros): a sign-in VM's known, harmless refusal (chatgpt.c
   const to = {
     fact: () => {}, append: () => {}, fold: (each: ProxyLogEntry) => void folded.push(each), audit: (target: string) => void audits.push(target),
     known: (_pet: string | undefined, target: { host: string; port: number }) => target.host === "auth.openai.com",
-    expected: (target: { host: string; port: number }) => target.host === "chatgpt.com" && target.port === 443,
+    expected: (_pet: string | undefined, target: { host: string; port: number }) => target.host === "chatgpt.com" && target.port === 443,
   };
   const subject = { kind: "agent", house: "household-auth", pet: "u-1", role: "utility" } as const;
   const deny = (target: string, pet = "u-1"): ProxyLogEntry => ({ kind: "connect", ts: "2026-12-28T10:00:00.000Z", verdict: "DENY", subject: { ...subject, pet }, pet, source: "s", method: "CONNECT", target, reason: "not allowed", policy: true });
@@ -140,4 +140,20 @@ test("review M8 (both repros): a sign-in VM's known, harmless refusal (chatgpt.c
   // An unidentified caller's denial is never taken for an expected one.
   routeProxyLog({ kind: "connect", ts: "t", verdict: "DENY", source: "s", method: "CONNECT", target: "chatgpt.com:443", policy: true }, to);
   expect(folded).toHaveLength(2);
+});
+
+test("round 3 (GPT's repro): a known miss is the launching source's own: a Claude sign-in VM refused chatgpt.com still warns; a VM with no source known too", async () => {
+  const { expectedMissOf } = await import("../../src/app/daemon");
+  const { claudeSignin } = await import("../../src/agent-adapters/claude-code-tmux/credential-source");
+  const { codexSubscription } = await import("../../src/agent-adapters/codex-app-server/credential-source");
+  const owners = new Map([["u-codex", codexSubscription.id], ["u-claude", claudeSignin.id]]);
+  const expected = expectedMissOf((pet) => owners.get(pet), [claudeSignin, codexSubscription]);
+  const chatgpt = { host: "chatgpt.com", port: 443 };
+  expect([expected("u-codex", chatgpt), expected("u-claude", chatgpt), expected("u-gone", chatgpt), expected(undefined, chatgpt)]).toEqual([true, false, false, false]);
+  const folded: ProxyLogEntry[] = [], audits: string[] = [];
+  const to = { fact: () => {}, append: () => {}, fold: (each: ProxyLogEntry) => void folded.push(each), audit: (target: string) => void audits.push(target), expected };
+  for (const pet of ["u-codex", "u-claude", "u-gone"]) {
+    routeProxyLog({ kind: "connect", ts: "t", verdict: "DENY", subject: { kind: "agent", house: "household-auth", pet, role: "utility" }, pet, source: "s", method: "CONNECT", target: "chatgpt.com:443", reason: "x", policy: true }, to);
+  }
+  expect([audits, folded.map((each) => each.pet)]).toEqual([["chatgpt.com:443"], ["u-claude", "u-gone"]]);
 });

@@ -577,7 +577,11 @@ function startClaudeSignins(deps: CredentialSourceDeps): LiveCredentialSource {
   });
   return {
     refresh: (options) => startClaudeRefresh(options, { store, state, launch: (signal) => launch("renew", undefined, signal), ...(deps.now ? { now: deps.now } : {}) }),
-    info: (key) => store.infoNow(key),
+    // Only for the organization the key's marker names (a stale folder of that name is no one's to show).
+    info: (key, value) => {
+      const info = store.infoNow(key);
+      return info && value !== undefined && info.orgId !== parseSigninMarker(value) ? undefined : info;
+    },
     mint: { kind: "code", flow: signins },
     // Under its lock: after any renewal of it, never between a sign-in's save of its data and of its key.
     forget: (key) => state.lock(key, () => (deps.removeKey ? deps.removeKey(key) : store.remove(key))),

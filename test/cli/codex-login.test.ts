@@ -240,3 +240,25 @@ test("a ChatGPT sign-in whose setup fails (its folder can't be made) lets go of 
   await again.done;
   expect(existsSync(join(root, "subscription", "auth.json"))).toBe(true);
 }, 20_000);
+
+test("round 3 (GPT's repro): a sign-in whose store has a byte that isn't UTF-8 is refused before promotion: the key's working store stays as it was", async () => {
+  const setup = setupLogin();
+  const good = JSON.stringify(credential());
+  setup.fake(`import {writeFileSync} from 'node:fs';
+console.log('Open https://auth.openai.com/codex/device and enter ABCD-EFGHI');
+writeFileSync(process.env.CODEX_HOME+'/auth.json', ${JSON.stringify(good)}, {mode: 0o600});`);
+  const first = await deviceFlow(setup, "subscription");
+  await first.done;
+  const store = join(setup.root, "subscription", "auth.json");
+  expect(readFileSync(store, "utf8")).toBe(good);
+  // The same sign-in again, its refresh field holding one byte that isn't UTF-8.
+  const bad = good.replace("portable-refresh-secret", "portable-refresh-\u0001");
+  setup.fake(`import {writeFileSync} from 'node:fs';
+console.log('Open https://auth.openai.com/codex/device and enter ABCD-EFGHI');
+const text = ${JSON.stringify(bad)};
+const at = text.indexOf('\\u0001');
+writeFileSync(process.env.CODEX_HOME+'/auth.json', Buffer.concat([Buffer.from(text.slice(0, at)), Buffer.from([0xff]), Buffer.from(text.slice(at + 1))]), {mode: 0o600});`);
+  const second = await deviceFlow(setup, "subscription");
+  await expect(second.done).rejects.toThrow();
+  expect(readFileSync(store, "utf8")).toBe(good);
+}, 20_000);

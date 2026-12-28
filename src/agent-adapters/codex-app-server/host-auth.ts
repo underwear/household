@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { parseChatgptStore, publishable } from "./auth";
+import { parseChatgptStore, publishable, STORE_MAX_BYTES } from "./auth";
 
 export interface LocalCodexAuth {
   accountId: string;
@@ -22,7 +22,10 @@ const invalid = () => new Error("Codex ChatGPT authentication is unavailable or 
 export async function readLocalCodexAuth(accountId?: string, options: { home?: string; now?: number } = {}): Promise<LocalCodexAuth> {
   try {
     if (!options.home) throw invalid();
-    const store = parseChatgptStore(await readFile(join(options.home, "auth.json"), "utf8"));
+    // Bounded and strictly decoded: a byte that isn't UTF-8 is refused, never repaired into what gets promoted.
+    const bytes = await readFile(join(options.home, "auth.json"));
+    if (bytes.length > STORE_MAX_BYTES) throw invalid();
+    const store = parseChatgptStore(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
     if (accountId !== undefined && store.accountId !== accountId) throw invalid();
     if (!publishable(store, options.now ?? Date.now())) throw invalid();
     return {

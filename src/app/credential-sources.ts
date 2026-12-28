@@ -1,5 +1,6 @@
 import { dirname, join } from "node:path";
-import { KeyKindChanged, type CredentialKeys, type CredentialSource, type CredentialSourceDeps, type Keeper, type LiveCredentialSource, type SigninInfo, type SigninMint } from "../core/credential-source";
+import { KeyKindChanged, namesSource, type CredentialKeys, type CredentialSource, type CredentialSourceDeps, type Keeper, type LiveCredentialSource, type SigninInfo, type SigninMint } from "../core/credential-source";
+import type { AgentKey } from "../core/keys";
 import type { AgentSubject } from "../core/egress";
 import type { Endpoint } from "../core/network-policy";
 import type { KeyRef } from "../core/plugin";
@@ -155,13 +156,13 @@ export function keeperSources(started: readonly StartedSource[], extra: Readonly
   });
 }
 
-/** Whose sign-in key `key` is, from the first source holding one of that name. */
-export function signinInfo(started: readonly StartedSource[], key: string, value?: string): SigninInfo | undefined {
-  for (const { live } of started) {
-    const info = live.info(key, value);
-    if (info) return info;
-  }
-  return undefined;
+/**
+ * Whose sign-in key `key` is: asked of the one source its provider and value (its marker) name, never of another that
+ * happens to hold a folder of that name; that source shows it only for the account the marker names.
+ */
+export function signinInfo(started: readonly StartedSource[], key: Pick<AgentKey, "name" | "provider" | "value">): SigninInfo | undefined {
+  const owner = started.find(({ source }) => namesSource(source, key));
+  return owner?.live.info(key.name, key.value);
 }
 
 /**

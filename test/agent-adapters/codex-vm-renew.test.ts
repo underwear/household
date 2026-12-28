@@ -7,7 +7,7 @@ import { tempDir } from "../helpers";
 import { storeText } from "./codex-store-fixture";
 
 /** A fake `codex app-server`: records what it got, answers as `mode` says, and rotates the store on a forced refresh. */
-function fakeCodex(dir: string, mode: "chatgpt" | "apiKey" | "request" | "stall" | "exit") {
+function fakeCodex(dir: string, mode: "chatgpt" | "apiKey" | "request" | "stall" | "exit" | "duplicate" | "stallAfterRead") {
   const script = join(dir, "fake-codex.ts");
   writeFileSync(script, `
 import { createInterface } from "node:readline";
@@ -22,6 +22,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   appendFileSync(${JSON.stringify(join(dir, "packets"))}, line + "\\n");
   if (mode === "stall") return;
   if (mode === "request" && packet.id === 1) { console.log(JSON.stringify({ id: 99, method: "item/tool/requestUserInput", params: {} })); return; }
+  if (mode === "duplicate" && packet.id === 1) { console.log(JSON.stringify({ id: 1, result: {} })); console.log(JSON.stringify({ id: 1, result: {} })); return; }
+  if (mode === "stallAfterRead" && packet.id === 2) { process.on("SIGTERM", () => {}); return; }
   if (packet.id === 1) console.log(JSON.stringify({ id: 1, result: {} }));
   if (packet.id === 2) {
     const store = process.env.CODEX_HOME + "/auth.json";
@@ -189,4 +191,35 @@ test("M5: a removal's signal ends the recovery too", async () => {
   expect(await vmExchange(vm, input, guard(controller.signal), opts)).toEqual({ dispatched: true, uncertain: true });
   expect(calls.map(({ command }) => command[0])).toEqual(["bun"]);
   expect(calls[0]!.guard!.signal).toBe(controller.signal);
+});
+
+test("round 3 (GPT's repro): two answers to initialize send the forced refresh once; packets after the shutdown are ignored", async () => {
+  const dir = tempDir();
+  expect(await drive(join(dir, "renew"), fakeCodex(dir, "duplicate"), storeText({ expiresAt: Date.now() + 3_600_000 }))).toBe("done\n");
+  const sent = readFileSync(join(dir, "packets"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  expect(sent.filter((packet) => packet.method === "account/read")).toHaveLength(1);
+});
+
+test("round 3 (GPT's repro): a writer reaped after a timed-out forced read leaves an unchanged marker, and that stays uncertain unless a rotation is read back", async () => {
+  const dir = tempDir();
+  expect(await drive(join(dir, "renew"), fakeCodex(dir, "stallAfterRead"), storeText({ expiresAt: Date.now() + 3_600_000 }), 500)).toBe("uncertain\n");
+  expect(parseMarker(readFileSync(join(dir, "renew", DONE_MARKER), "utf8"))).toEqual({ word: "uncertain", changed: false });
+  // As the host sees it: the unchanged store read once more, then the warning.
+  const none = scriptedVm((command) => (isMarker(command) ? marker("uncertain", false) : isStore(command) ? { ok: true, output: input } : { ok: true, output: "uncertain\n" }));
+  expect(await vmExchange(none.vm, input, guard(), opts)).toEqual({ dispatched: true, uncertain: true });
+  expect(none.calls.filter(({ command }) => isStore(command))).toHaveLength(1);
+  const found = scriptedVm((command) => (isMarker(command) ? marker("uncertain", false) : isStore(command) ? { ok: true, output: rotated } : { ok: true, output: "uncertain\n" }));
+  expect(await vmExchange(found.vm, input, guard(), opts)).toEqual({ dispatched: true, readBack: rotated, uncertain: false });
+});
+
+test("round 3 (GPT's false-marker check): a marker that contradicts the driver (unchanged after a done, undispatched after a done) gets one checked read; still one exchange", async () => {
+  for (const word of ["done", "undispatched"] as const) {
+    const { vm, calls } = scriptedVm((command) => (isMarker(command) ? marker(word, false) : isStore(command) ? { ok: true, output: rotated } : { ok: true, output: "done\n" }));
+    expect([word, await vmExchange(vm, input, guard(), opts)]).toEqual([word, { dispatched: true, readBack: rotated, uncertain: false }]);
+    expect(calls.filter(({ command }) => command[0] === "bun")).toHaveLength(1);
+  }
+  // A failed exchange whose marker agrees and says unchanged: certain, nothing read.
+  const agreed = scriptedVm((command) => (isMarker(command) ? marker("failed", false) : { ok: true, output: "failed\n" }));
+  expect(await vmExchange(agreed.vm, input, guard(), opts)).toEqual({ dispatched: true, uncertain: false });
+  expect(agreed.calls.filter(({ command }) => isStore(command))).toHaveLength(0);
 });

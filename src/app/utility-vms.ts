@@ -138,6 +138,8 @@ export class UtilityVms {
    */
   private readonly booting = new Set<Promise<void>>();
   private stopped = false;
+  /** By VM name, the source that asked for it, until its removal is confirmed: what its traffic is attributed to. */
+  private readonly sources = new Map<string, string>();
   /** The stop's one deadline for everything of the VMs' (`stop(deadline)`), and its passing. */
   private deadline?: number;
   private readonly passed = Promise.withResolvers<void>();
@@ -164,6 +166,9 @@ export class UtilityVms {
     return { held: places?.held ?? 0, waiting: places?.waiting.length ?? 0 };
   }
 
+  /** The source sign-in VM `pet` was opened for, until its removal is confirmed; undefined when unknown. */
+  sourceOf(pet: string): string | undefined { return this.sources.get(pet); }
+
   /** The VMs whose removal waits to be confirmed (tests, status). */
   unconfirmed(): number { return this.retrying.size; }
 
@@ -189,6 +194,7 @@ export class UtilityVms {
     };
     const letGo = await this.place(ask.source, () => tell("queued"), ask.signal, gone);
     const pet = `u-${randomBytes(5).toString("hex")}`;
+    this.sources.set(pet, ask.source);
     // Asked to boot: from here a VM of this name may exist, and its place goes only once its removal is confirmed.
     let asked = false;
     let settleBoot: (() => void) | undefined;
@@ -228,7 +234,7 @@ export class UtilityVms {
         const removal = this.retire(pet, letGo);
         settleBoot?.();
         await Promise.race([removal, this.passed.promise]);
-      } else letGo();
+      } else { this.sources.delete(pet); letGo(); }
       throw error;
     }
     const vm = this.handOut(ask, pet, booted, letGo);
@@ -334,6 +340,7 @@ export class UtilityVms {
     try { gone = await this.deps.remove(pet); } catch { gone = false; }
     if (gone) {
       this.retrying.delete(pet);
+      this.sources.delete(pet);
       letGo();
       return;
     }
