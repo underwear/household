@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import * as childProcess from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
@@ -39,6 +40,9 @@ test("M1: a due key renews through the real placement: the VM's open and close r
   const held = new Promise<void>((resolve) => { release = resolve; });
   const codex = fakeCodexUtility(f.runtime, { gate: () => held });
   const home = await codexKey(f, storeText({ expiresAt: Date.now() + HOUR, account: "own-account", refresh: "refresh-first" }));
+  // No Codex runs on the host for a renewal any more (spies on both ways a process starts).
+  const bunSpawn = spyOn(Bun, "spawn");
+  const nodeSpawn = spyOn(childProcess, "spawn");
   const daemon = await f.start();
   try {
     // The first look published the store's token, inside the start's reload; the renewal came after it.
@@ -61,7 +65,11 @@ test("M1: a due key renews through the real placement: the VM's open and close r
     // The store went in by stdin alone: never on a command line.
     expect(codex.argv.flat().join(" ")).not.toContain("refresh-first");
     expect(codex.inputs[0]).toContain("refresh-first");
+    const argvs = [...bunSpawn.mock.calls.map((call) => JSON.stringify(call[0])), ...nodeSpawn.mock.calls.map((call) => JSON.stringify([call[0], call[1]]))];
+    expect(argvs.filter((argv) => argv.includes("app-server") || /codex/.test(argv))).toEqual([]);
   } finally {
+    bunSpawn.mockRestore();
+    nodeSpawn.mockRestore();
     release();
     await daemon.stop();
   }

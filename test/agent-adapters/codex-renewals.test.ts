@@ -278,3 +278,49 @@ test("a removal while the VM boots gives the renewal up at once; the VM that com
   hold.release();
   expect([counts.exchanges, late.closed]).toEqual([0, 1]);
 });
+
+test("a stop that comes while the store is being looked at: no VM boots for it (asked again right before the launch)", async () => {
+  const stores = new Map([["codex", storeText({ expiresAt: Date.now() + HOUR })]]);
+  const reading = Promise.withResolvers<void>();
+  let open = true;
+  const { renewals, counts } = memoryRenewals(stores, { readStore: async (name) => { await reading.promise; return stores.get(name); } });
+  renewals.request("codex", "account-1", { mayRenew: () => open });
+  await Bun.sleep(10);
+  open = false;
+  reading.resolve();
+  await renewals.idle();
+  expect(counts.launches).toBe(0);
+});
+
+test("a publication that fails as an outcome lands is tried again; the outcome itself is kept for whoever reads next", async () => {
+  const clock = fakeClock(Date.now());
+  const stores = new Map([["codex", storeText({ expiresAt: clock.now() + HOUR })]]);
+  const { renewals } = memoryRenewals(stores, { now: clock.now, rotate: rotateAt(clock.now) });
+  let failing = false;
+  const published: (string | undefined)[] = [];
+  const logs: string[] = [];
+  const k = await startCodexRefresh({ keys: [key], onToken(_name, token) { if (failing) throw new Error("gateway file"); published.push(token); }, log: (text) => logs.push(text) },
+    { read: async (name) => stores.get(name), renewals, now: clock.now, after: clock.after });
+  failing = true;
+  await clock.advance(1000, settle(renewals));
+  expect(logs).toContain("Codex credential publication failed");
+  expect(renewals.failure("codex")).toBeUndefined();
+  failing = false;
+  await clock.advance(30_000, settle(renewals));
+  k.stop();
+  expect(published.at(-1)).toBe(JSON.parse(stores.get("codex")!).tokens.access_token);
+});
+
+test("a store with no usable token that is repaired from outside is published at the next look, nothing sent for it", async () => {
+  const clock = fakeClock(Date.now());
+  const stores = new Map<string, string>();
+  const { renewals, counts } = memoryRenewals(stores, { now: clock.now });
+  const k = await keeper(renewals, stores, clock);
+  expect(k.published.map(([, token]) => token)).toEqual([undefined]);
+  const fixed = storeText({ expiresAt: clock.now() + 10 * DAY, issuedAt: clock.now(), lastRefreshAt: clock.now() });
+  stores.set("codex", fixed);
+  await clock.advance(60_000, settle(renewals));
+  k.stop();
+  expect(k.published.at(-1)![1]).toBe(JSON.parse(fixed).tokens.access_token);
+  expect(counts.launches).toBe(0);
+});

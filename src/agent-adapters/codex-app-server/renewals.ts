@@ -376,7 +376,10 @@ export async function startCodexRefresh(options: CodexRefreshOptions, deps: Code
       if (underway) { open.set(name, count + 1); options.renewing?.(name, true); }
       else if (count > 0) { open.set(name, count - 1); options.renewing?.(name, false); }
     },
-    landed: () => { if (!stopped && !first) void update().catch(() => {}); },
+    landed: () => {
+      if (stopped || first) return;
+      void update().catch(() => { options.log?.("Codex credential publication failed"); schedule(30_000); });
+    },
   }));
   let first = true;
   const schedule = (ms: number) => {
