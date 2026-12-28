@@ -794,9 +794,10 @@ test("the gateway's connections land in the event log as they happen", async () 
     socket.write(`CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic ${btoa("household:made-up")}\r\n\r\n`);
     await waitFor(() => lines.some((line) => line.includes("DENY")));
     socket.end();
-    expect(lines.find((line) => line.includes("DENY"))).toMatch(/^\d\d:\d\d:\d\d DENY  unknown 127\.0\.0\.1(:\d+)? CONNECT example\.com:443 \(.* is not a known bot\)$/);
+    // An unidentified caller's request shows no text of its own (P6.4a H4/AQ2): who it came from, the verdict, a fixed reason.
+    expect(lines.find((line) => line.includes("DENY"))).toMatch(/^\d\d:\d\d:\d\d DENY  unknown 127\.0\.0\.1(:\d+)? CONNECT \[a request from an unidentified caller\] \(unidentified caller\)$/);
     const events = (await Bun.file(paths.eventLog).text()).trim().split("\n").map((line) => JSON.parse(line));
-    expect(events.find((event) => event.type === "proxy")).toMatchObject({ type: "proxy", kind: "connect", verdict: "DENY", target: "example.com:443" });
+    expect(events.find((event) => event.type === "proxy")).toMatchObject({ type: "proxy", kind: "connect", verdict: "DENY", target: "[a request from an unidentified caller]" });
     expect(existsSync(join(paths.stateDir, "gateway"))).toBe(false); // no gateway log file of its own
   } finally {
     await daemon.stop();

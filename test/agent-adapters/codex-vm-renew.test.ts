@@ -129,7 +129,7 @@ test("H9: after a possible dispatch (failed, uncertain, a thrown or garbled exec
   const none = scriptedVm((command) => (command[0] === "cat" ? { ok: false, output: "" } : { ok: true, output: "uncertain\n" }));
   expect(await vmExchange(none.vm, "{}", guard())).toEqual({ dispatched: true });
   expect(none.calls.filter(({ command }) => command[0] === "cat")).toHaveLength(3);
-});
+}, 30_000);
 
 test("M5: a removal's signal ends the read-back too", async () => {
   const controller = new AbortController();

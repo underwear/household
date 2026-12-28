@@ -60,7 +60,7 @@ import { layoutOfFiles, type AgentAdapter, type HarnessLayout, type KeyKindSpec,
 import { declaredKeyEnv, describedHarnessProblem, literalsProblem, type DeclaredKeyEnv, type HarnessLiterals } from "../core/harness-contract";
 import type { DescribedHarness, DescribedInboxSource, HarnessDriver, InboxCheck, InboxDeliveryOptions, InboxSourceContribution, PluginAgents, PluginFetchInit, PluginInboxes, PluginUtilityVm, SourceOut, SourceRef, UtilityPhase } from "../core/plugin";
 import { secretHost } from "../core/secrets";
-import { UTILITY_LIFETIME_MS, type UtilityVm, type UtilityVms } from "./utility-vms";
+import { UTILITY_LIFETIME_MS, UTILITY_OUTPUT_MAX, type UtilityVm, type UtilityVms } from "./utility-vms";
 import { describedInboxProblem, knownInboxKind } from "../core/inbox-kinds";
 import { pollResultSchema } from "../core/house-inboxes";
 import type { InboxSecretPaths } from "../core/redact";
@@ -3137,15 +3137,17 @@ export class PluginHost {
             else if (gen.finished || !open) throw off();
             if (open && !this.leaseLive(entry, gen, open)) throw new HouseholdError(`plugin ${entry.label}: that renewal's lease has ended`);
             if (!Array.isArray(command) || !command.length || command.length > 64 || !command.every((part) => typeof part === "string" && part.length <= 4096)) throw new HouseholdError(`plugin ${entry.label}: a sign-in VM's command is a list of at most 64 parts of text`);
-            if (stdin !== undefined && (typeof stdin !== "string" || stdin.length > 1024 * 1024)) throw new HouseholdError(`plugin ${entry.label}: a sign-in VM's stdin is text of at most 1 MiB`);
+            if (stdin !== undefined && (typeof stdin !== "string" || Buffer.byteLength(stdin, "utf8") > UTILITY_OUTPUT_MAX)) throw new HouseholdError(`plugin ${entry.label}: a sign-in VM's stdin is text of at most 64 KiB`);
             const ms = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) ? Math.min(Math.max(timeoutMs, 1000), UTILITY_LIFETIME_MS.renew) : undefined;
             if (gen.finished) throw off();
-            if (!open) return vm.exec([...command], stdin, ms);
+            // What a plugin is told of a command: whether it went well and what it printed (bounded), nothing else.
+            const told = (ran: Promise<{ ok: boolean; output: string }>) => ran.then(({ ok, output }) => ({ ok, output }));
+            if (!open) return told(vm.exec([...command], stdin, ms));
             const binding = !open.vms.size;
             open.vms.add(vm);
             // The last unbound lease bound after step 1: step 4 again (what it no longer keeps closes).
             if (binding && !gen.alive && ![...gen.leases].some((each) => each.vms.size === 0)) { try { activation.stepFour?.(); } catch { /* closed at its finish */ } }
-            return vm.exec([...command], stdin, ms, { still: () => !gen.finished && this.leaseLive(entry, gen, open), signal: open.signal });
+            return told(vm.exec([...command], stdin, ms, { still: () => !gen.finished && this.leaseLive(entry, gen, open), signal: open.signal }));
           },
           close: () => vm.close(),
         });
