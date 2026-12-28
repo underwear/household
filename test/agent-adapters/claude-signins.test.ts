@@ -2,7 +2,10 @@ import { expect, test } from "bun:test";
 import { keyUse } from "../../src/core/agent";
 import { statSync } from "node:fs";
 import { join } from "node:path";
-import { ClaudeSignins, SigninState, SigninStore, startClaudeRefresh } from "../../src/agent-adapters/claude-code-tmux/credential-source";
+import { claudeSignin, ClaudeSignins, SigninState, SigninStore, startClaudeRefresh } from "../../src/agent-adapters/claude-code-tmux/credential-source";
+import { configKeys } from "../../src/app/credential-sources";
+import { knownChannelKinds } from "../../src/app/kinds";
+import { ConfigStore } from "../../src/infra/config-store";
 import type { SigninVm } from "../../src/core/credential-source";
 import { credentialsFile, type ClaudeCredentials } from "../../src/agent-adapters/claude-code-tmux/signin";
 import { petKeys } from "../../src/app/keys";
@@ -112,7 +115,8 @@ test("the first-look rule: a token due at the first look is renewed once the rel
   let commit!: (committed: boolean) => void;
   const keeper = await startClaudeRefresh({ keys, onToken: (_, token) => void published.push(token), committed: new Promise<boolean>((done) => { commit = done; }) }, { store, state: new SigninState(), launch: vm.launch });
   expect(published).toEqual(["sk-ant-oat01-old"]);
-  await Bun.sleep(1500);
+  // Past when its timer renews (a second at the soonest; RENEWED_WITHIN_MS on a busy machine).
+  await Bun.sleep(RENEWED_WITHIN_MS);
   expect(vm.used.launched).toBe(0);
   commit(true);
   await waitFor(() => published.length === 2, RENEWED_WITHIN_MS);
@@ -418,3 +422,224 @@ test("finishing closes the VM before the key is saved (saving reloads, which may
   await signins.finish(started.id, "Abcdefgh1234#Ijklmnop5678");
   expect(order).toEqual(["close", "save"]);
 });
+
+test("a sign-in's data and its key are saved in one step under the key's lock, refused while its name is being removed (asked under that lock); its start is refused likewise (p6-design.md §4.11)", async () => {
+  const store = new SigninStore(join(tempDir(), "claude-auth"));
+  const state = new SigninState();
+  const order: string[] = [];
+  let typed = false;
+  let removing: string | undefined;
+  const signins = new ClaudeSignins({
+    store, state,
+    launch: async () => ({
+      exec: async (command) => {
+        const words = command.join(" ");
+        if (words.startsWith("tmux capture-pane")) return { ok: true, output: "visit: https://claude.com/cai/oauth/authorize?code=true&state=x" };
+        if (words.startsWith("tmux send-keys")) { typed = true; return { ok: true, output: "" }; }
+        if (command[0] === "cat") return typed ? { ok: true, output: credentialsFile(credentials("a", Date.now() + 8 * HOUR)) } : { ok: false, output: "" };
+        if (words.includes("claude auth status")) return { ok: true, output: status };
+        return { ok: false, output: "" };
+      },
+      close: async () => {},
+    }),
+    removing: () => removing,
+    saveKey: async (name) => {
+      order.push(`key ${name} (data saved: ${store.infoNow(name) !== undefined})`);
+      // A job of the key's (a removal's deletion) asked for now runs only once the save's step is over.
+      void state.lock(name, async () => { order.push("next job of the key"); });
+    },
+    apply: async () => { order.push("applied"); },
+  });
+  const started = await signins.start("claude");
+  await signins.finish(started.id, "Abcdefgh1234#Ijklmnop5678");
+  await state.idle();
+  expect(order.slice(0, 1)).toEqual(["key claude (data saved: true)"]);
+  expect(order).toContain("next job of the key");
+  expect(order).toContain("applied");
+  // The key's name being removed while the save waits for the lock (a renewal holds it): refused there, nothing saved.
+  await store.remove("claude");
+  order.length = 0;
+  typed = false;
+  const again = await signins.start("claude");
+  let release!: () => void;
+  void state.lock("claude", () => new Promise<void>((resolve) => { release = resolve; }));
+  const finishing = signins.finish(again.id, "Abcdefgh1234#Ijklmnop5678");
+  await Bun.sleep(30);
+  removing = "key 'claude' is still being removed: try again in a moment, or use another name";
+  release();
+  await expect(finishing).rejects.toThrow("key 'claude' is still being removed");
+  expect([order, store.infoNow("claude")]).toEqual([[], undefined]);
+  await expect(signins.start("claude")).rejects.toThrow("key 'claude' is still being removed");
+});
+
+test("a key's renewals held by its deletion: a due token boots no VM; `abort` closes the VM of the one under way", async () => {
+  const store = new SigninStore(join(tempDir(), "claude-auth"));
+  await store.save("claude", credentials("old", Date.now() + 30 * 60_000), account);
+  const state = new SigninState();
+  const hold = state.hold("claude");
+  const vm = renewingVm(credentials("new", Date.now() + 8 * HOUR));
+  const keeper = await startClaudeRefresh({ keys: [{ name: "claude", value: "claude-signin:org-1" }], onToken: () => {}, committed: Promise.resolve(true), reloaded: Promise.resolve(true) }, { store, state, launch: vm.launch });
+  // Past when its timer renews (a second at the soonest; RENEWED_WITHIN_MS on a busy machine).
+  await Bun.sleep(RENEWED_WITHIN_MS);
+  expect(vm.used.launched).toBe(0);
+  expect((await store.credentials("claude")).refreshToken).toBe("sk-ant-ort01-old");
+  keeper.stop();
+  hold.release();
+  expect(state.held("claude")).toBe(false);
+  // Under way: its VM registered while it runs; `abort` closes it.
+  const again = state.hold("claude");
+  let closed = 0;
+  const done = state.running("claude", () => { closed++; });
+  again.abort();
+  expect(closed).toBe(1);
+  done();
+  again.release();
+  again.release();
+  expect(state.held("claude")).toBe(false);
+}, 20_000);
+
+test("a Claude sign-in waiting for its code while a pasted key is put under its name: its save refuses to replace that key, and leaves nothing of the sign-in", async () => {
+  const dir = tempDir();
+  const config = new ConfigStore(join(dir, "household.yaml"), knownChannelKinds, []);
+  let typed = false;
+  const live = claudeSignin.start({
+    root: join(dir, "claude-auth"), keys: configKeys(config),
+    launch: async () => ({
+      exec: async (command) => {
+        const words = command.join(" ");
+        if (words.startsWith("tmux capture-pane")) return { ok: true, output: "visit: https://claude.com/cai/oauth/authorize?code=true&state=x" };
+        if (words.startsWith("tmux send-keys")) { typed = true; return { ok: true, output: "" }; }
+        if (command[0] === "cat") return typed ? { ok: true, output: credentialsFile(credentials("a", Date.now() + 8 * HOUR)) } : { ok: false, output: "" };
+        if (words.includes("claude auth status")) return { ok: true, output: status };
+        return { ok: false, output: "" };
+      },
+      close: async () => {},
+    }),
+  });
+  if (live.mint?.kind !== "code") throw new Error("not a code sign-in");
+  const started = await live.mint.flow.start("k");
+  await config.addKey("k", { provider: "anthropic", value: "sk-ant-api03-pasted-meanwhile-key-of-the-test" });
+  await expect(live.mint.flow.finish(started.id, "Abcdefgh1234#Ijklmnop5678")).rejects.toThrow("key 'k' became another kind of key while it was being signed in");
+  expect((await config.load()).keys.map(({ name, value }) => [name, value])).toEqual([["k", "sk-ant-api03-pasted-meanwhile-key-of-the-test"]]);
+  expect(live.info("k")).toBeUndefined();
+});
+
+test("a keeper whose key is removed during its renewal stays quiet: no line telling the owner to sign in again, nothing scheduled", async () => {
+  const store = new SigninStore(join(tempDir(), "claude-auth"));
+  await store.save("claude", credentials("old", Date.now() + 30 * 60_000), account);
+  const state = new SigninState();
+  const said: string[] = [];
+  let booting!: () => void;
+  const booted = new Promise<void>((resolve) => { booting = resolve; });
+  const keeper = await startClaudeRefresh({ keys: [{ name: "claude", value: "claude-signin:org-1" }], onToken: () => {}, log: (text) => said.push(text), committed: Promise.resolve(true), reloaded: Promise.resolve(true) }, {
+    store, state, launch: (signal) => { booting(); return new Promise((_, reject) => signal?.addEventListener("abort", () => reject(new Error("given up")), { once: true })); },
+  });
+  await booted;
+  // Removed now: its renewal cut, its store deleted under the key's lock.
+  const hold = state.hold("claude");
+  hold.abort();
+  await state.lock("claude", () => store.remove("claude"));
+  // Past when a keeper looks again (a second at the soonest; longer on a busy machine).
+  await Bun.sleep(RENEWED_WITHIN_MS);
+  expect(said).toEqual([]);
+  hold.release();
+  keeper.stop();
+}, 20_000);
+
+test("one renewal of a key at a time across keepers: a successor keeper looking while the first's VM boots starts none; removing the key ends that one and frees the key at once", async () => {
+  const store = new SigninStore(join(tempDir(), "claude-auth"));
+  await store.save("claude", credentials("old", Date.now() + 30 * 60_000), account);
+  const state = new SigninState();
+  const signals: AbortSignal[] = [];
+  const launch = (signal?: AbortSignal) => {
+    signals.push(signal!);
+    return new Promise<SigninVm>((_, reject) => signal?.addEventListener("abort", () => reject(new Error("given up")), { once: true }));
+  };
+  const options = { keys: [{ name: "claude", value: "claude-signin:org-1" }], onToken: () => {}, committed: Promise.resolve(true), reloaded: Promise.resolve(true) };
+  const first = await startClaudeRefresh(options, { store, state, launch });
+  await waitFor(() => signals.length === 1, RENEWED_WITHIN_MS);
+  // A reload's successor keeper (the first not stopped yet), past its own first look and renewal timer.
+  const second = await startClaudeRefresh(options, { store, state, launch });
+  await Bun.sleep(RENEWED_WITHIN_MS);
+  expect(signals.length).toBe(1);
+  // The key removed: its renewal ended (the one boot given up), the key's lock free at once.
+  const hold = state.hold("claude");
+  hold.abort();
+  expect(signals[0]!.aborted).toBe(true);
+  const started = Date.now();
+  await state.lock("claude", () => store.remove("claude"));
+  expect(Date.now() - started).toBeLessThan(500);
+  await Bun.sleep(200);
+  expect(signals.length).toBe(1);
+  hold.release();
+  first.stop();
+  second.stop();
+}, 20_000);
+
+/** `SigninState` that says whether a job of a key's lock is running now (`inside`). */
+class ProbedState extends SigninState {
+  inside = false;
+  override lock<T>(key: string, job: () => Promise<T>): Promise<T> {
+    return super.lock(key, async () => { this.inside = true; try { return await job(); } finally { this.inside = false; } });
+  }
+}
+
+test("a removal that begins while a keeper reads the store under the key's lock: that keeper starts no renewal; the name signed in again for another organization renews, and a reload publishes its new token", async () => {
+  const root = join(tempDir(), "claude-auth");
+  const state = new ProbedState();
+  let pause: Promise<void> | undefined;
+  let paused = false;
+  class PausedStore extends SigninStore {
+    override async credentials(name: string): Promise<ClaudeCredentials> {
+      if (pause && state.inside) { paused = true; await pause; }
+      return super.credentials(name);
+    }
+  }
+  const store = new PausedStore(root);
+  await store.save("claude", credentials("a", Date.now() + 30 * 60_000), account);
+  let release!: () => void;
+  pause = new Promise<void>((resolve) => { release = resolve; });
+  const vm = renewingVm(credentials("fresh", Date.now() + 8 * HOUR), "org-2");
+  const old = await startClaudeRefresh({ keys: [{ name: "claude", value: "claude-signin:org-1" }], onToken: () => {}, committed: Promise.resolve(true), reloaded: Promise.resolve(true) }, { store, state, launch: vm.launch });
+  await waitFor(() => paused, RENEWED_WITHIN_MS);
+  // Removed now: its renewals held (nothing registered to end yet), its store deleted under the lock once it is free.
+  const hold = state.hold("claude");
+  hold.abort();
+  const removed = state.lock("claude", () => store.remove("claude"));
+  pause = undefined;
+  release();
+  await removed;
+  hold.release();
+  // Signed in again under that name, for another organization, its token already due.
+  const other = { ...account, orgId: "org-2" };
+  await store.save("claude", credentials("b", Date.now() + 30 * 60_000), other);
+  state.reset("claude");
+  const published: (string | undefined)[] = [];
+  const keeper = await startClaudeRefresh({ keys: [{ name: "claude", value: "claude-signin:org-2" }], onToken: (_, token) => void published.push(token), committed: Promise.resolve(true), reloaded: Promise.resolve(true) }, { store, state, launch: vm.launch });
+  await waitFor(() => published.includes("sk-ant-oat01-fresh"), RENEWED_WITHIN_MS * 2);
+  // One boot: the new sign-in's; none of the removed key's keeper.
+  expect(vm.used.launched).toBe(1);
+  expect(state.foreign.has("claude")).toBe(false);
+  // A reload's keeper publishes the new token.
+  const again: (string | undefined)[] = [];
+  const reloaded = await startClaudeRefresh({ keys: [{ name: "claude", value: "claude-signin:org-2" }], onToken: (_, token) => void again.push(token), committed: Promise.resolve(true), reloaded: Promise.resolve(true) }, { store, state, launch: vm.launch });
+  expect(again).toEqual(["sk-ant-oat01-fresh"]);
+  old.stop();
+  keeper.stop();
+  reloaded.stop();
+}, 30_000);
+
+test("a renewal of another sign-in under the same name (a removed key's, still unwinding) is never waited for: the new sign-in renews", async () => {
+  const store = new SigninStore(join(tempDir(), "claude-auth"));
+  await store.save("claude", credentials("b", Date.now() + 30 * 60_000), { ...account, orgId: "org-2" });
+  const state = new SigninState();
+  // The removed key's renewal, for organization org-1, not over yet.
+  const obsolete = state.running("claude", () => {}, "org-1");
+  const vm = renewingVm(credentials("fresh", Date.now() + 8 * HOUR), "org-2");
+  const published: (string | undefined)[] = [];
+  const keeper = await startClaudeRefresh({ keys: [{ name: "claude", value: "claude-signin:org-2" }], onToken: (_, token) => void published.push(token), committed: Promise.resolve(true), reloaded: Promise.resolve(true) }, { store, state, launch: vm.launch });
+  await waitFor(() => published.includes("sk-ant-oat01-fresh"), RENEWED_WITHIN_MS * 2);
+  expect(vm.used.launched).toBe(1);
+  obsolete();
+  keeper.stop();
+}, 30_000);

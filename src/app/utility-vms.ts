@@ -60,6 +60,11 @@ export interface UtilityAsk {
   alive?: () => boolean;
   /** The words of that refusal ("Claude sign-in was turned off; start again once it is on"). */
   gone?: string;
+  /**
+   * Aborted: given up as `alive` saying no is, and at once while it waits for a place (a removed key's deletion ending
+   * its renewal, p6-design.md §4.11). A VM handed out already is its owner's to close.
+   */
+  signal?: AbortSignal;
   /** Its commands outlast a stop's cancel (`ContainerRuntime.exec`'s `lasting`): a renewal's rotated tokens are the only copy until saved. */
   lasting?: boolean;
   /** Told once when the VM it got closes, whatever closed it (its owner, its lifetime, a stop). */
@@ -163,7 +168,7 @@ export class UtilityVms {
     if (this.deps.jobs.running()) throw new HouseholdError(INSIDE_RELOAD_WORDS);
     if (this.stopped) throw new HouseholdError(STOPPING_WORDS);
     const wanted = ask.alive ?? (() => true);
-    const alive = () => !this.stopped && wanted();
+    const alive = () => !this.stopped && !ask.signal?.aborted && wanted();
     const gone = () => new HouseholdError(this.stopped ? STOPPING_WORDS : ask.gone ?? `${ask.service} sign-ins can't start now`);
     if (!alive()) throw gone();
     const refused = this.deps.refused?.(ask.service);
@@ -177,7 +182,7 @@ export class UtilityVms {
         if (told instanceof Promise) told.catch(() => {});
       } catch { /* a listener's failure is never the start's */ }
     };
-    const letGo = await this.place(ask.source, () => tell("queued"));
+    const letGo = await this.place(ask.source, () => tell("queued"), ask.signal, gone);
     const pet = `u-${randomBytes(5).toString("hex")}`;
     // Asked to boot: from here a VM of this name may exist, and its place goes only once its removal is confirmed.
     let asked = false;
@@ -333,16 +338,23 @@ export class UtilityVms {
    * A place among `source`'s two, waiting in turn: the waiter is in line before `queued` is told (a listener that asks
    * for another VM queues behind it). Resolves to its letting go; rejects when a stop cancels the wait.
    */
-  private async place(source: string, queued: () => void): Promise<() => void> {
+  private async place(source: string, queued: () => void, signal?: AbortSignal, gone?: () => Error): Promise<() => void> {
     let places = this.places.get(source);
     if (!places) { places = { held: 0, waiting: [] }; this.places.set(source, places); }
     const own = places;
     if (own.held < UTILITY_PER_SOURCE) own.held++;
     else {
-      // Handed over by the one letting go: its place passes on without being freed first.
-      const granted = new Promise<void>((grant, cancel) => { own.waiting.push({ grant, cancel }); });
+      // Handed over by the one letting go: its place passes on without being freed first. Its asker giving up (`signal`)
+      // leaves the line at once, holding nothing.
+      let waiter!: { grant(): void; cancel(error: Error): void };
+      const granted = new Promise<void>((grant, cancel) => { waiter = { grant, cancel }; own.waiting.push(waiter); });
+      const leave = () => {
+        const at = own.waiting.indexOf(waiter);
+        if (at >= 0) { own.waiting.splice(at, 1); waiter.cancel(gone?.() ?? new HouseholdError(STOPPING_WORDS)); }
+      };
+      signal?.addEventListener("abort", leave, { once: true });
       queued();
-      await granted;
+      try { await granted; } finally { signal?.removeEventListener("abort", leave); }
     }
     let held = true;
     return () => {
