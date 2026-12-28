@@ -119,7 +119,9 @@ export interface CredentialKeys {
   add(name: string, fields: SavedKey): Promise<void>;
   /**
    * Replaces key `name`'s fields. `replaces`, asked under the config's lock with the key as it is then: one it says no
-   * to (another kind of key put there meanwhile, a pasted one) refuses the edit with `KeyKindChanged`.
+   * to (another kind of key put there meanwhile, a pasted one) refuses the edit with `KeyKindChanged`. Both edits tell
+   * their outcome by what they throw: `KeyKindChanged` or `KeyEditRefused` (definitely refused, nothing published),
+   * `KeyEditUncertain` (its write began and did not finish); resolving means committed.
    */
   update(name: string, fields: SavedKey, replaces?: (current: AgentKey) => boolean): Promise<void>;
 }
@@ -127,6 +129,19 @@ export interface CredentialKeys {
 /** A source's save refused: the key of its name became another kind meanwhile (a pasted key), never replaced by it. */
 export class KeyKindChanged extends HouseholdError {
   constructor(name: string) { super(`key '${name}' became another kind of key while it was being signed in (a pasted key, say): the sign-in was not saved`); }
+}
+
+/**
+ * A source's key edit (`CredentialKeys.add`/`update`) definitely refused before anything was published: household.yaml
+ * is as it was (its rule refused the change, its lock was not had). Said in fixed words; the cause is the owner's log's.
+ */
+export class KeyEditRefused extends HouseholdError {
+  constructor(name: string, readonly reason?: unknown) { super(`Household's config refused key '${name}' as it was (its note, say): it was not saved`); }
+}
+
+/** A source's key edit whose outcome can't be told (its write began and did not finish): it may be saved or not. */
+export class KeyEditUncertain extends HouseholdError {
+  constructor(name: string) { super(`key '${name}' may or may not have been saved: look at your keys before signing in again`); }
 }
 
 /** What a source is started with. */
@@ -160,6 +175,8 @@ export interface CredentialSourceDeps {
   readKeyFile?(key: string, file: string, max: number): Promise<string | undefined>;
   /** File `file` of key `key`'s folder written whole or not at all, synced to disk, by the same rules. */
   writeKeyFile?(key: string, file: string, text: string): Promise<void>;
+  /** File `file` of key `key`'s folder removed alone (a link as a link), by the same rules; its folder and siblings stay. */
+  removeKeyFile?(key: string, file: string): Promise<void>;
   /** `readKeyFile`, at once (the key list is built in one go): the same rules; undefined when nothing usable is there. */
   readKeyFileSync?(key: string, file: string, max: number): string | undefined;
   /** Fixed words only (never what a provider, a harness or a VM said): Household's log, as a warning. */
@@ -225,7 +242,8 @@ export interface DeviceLogin {
   code: string;
   /** Resolves once the key is saved; rejects when the sign-in did not finish. */
   done: Promise<void>;
-  cancel(): void;
+  /** Ends it, unless it has started saving: false then (too late: its outcome still comes). */
+  cancel(): boolean;
 }
 
 /** A sign-in by a device code, entered in any browser. */
@@ -262,10 +280,12 @@ export interface LiveCredentialSource {
   idle?(): Promise<void>;
   /** Whether a renewal it dispatched (its tokens possibly rotated) has no outcome yet; absent: any job under way may have. */
   exchanging?(): boolean;
-  /** Whether a rotated store is being written right now (a stop lets that write finish, a few seconds at most). */
+  /** Whether a store is being written right now (a renewal's rotated one, or a sign-in being saved): a stop lets it finish, bounded. */
   writing?(): boolean;
   /** Household is stopping: no new sign-in starts, and every one not saving yet is ended (at the stop's signal). */
   closeSignins?(): void;
+  /** Key `key` was removed (whichever source's it was): its sign-ins under way not saving yet end. */
+  endSignins?(key: string): void;
   stop?(): Promise<void>;
 }
 

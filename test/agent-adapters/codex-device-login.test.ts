@@ -7,9 +7,9 @@ import { DEVICE_PAGE, LOGIN_ARGS, LOGIN_FOLDER, LOGIN_LOG } from "../../src/agen
 import { configKeys, credentialRoot } from "../../src/app/credential-sources";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { HouseholdError } from "../../src/core/errors";
-import type { CredentialKeys, SigninPhase, SigninVm } from "../../src/core/credential-source";
+import { KeyEditRefused, type CredentialKeys, type SigninPhase, type SigninVm } from "../../src/core/credential-source";
 import { ConfigStore } from "../../src/infra/config-store";
-import { readKeyFile, removeKeyFolder, writeKeyFile } from "../../src/infra/key-folders";
+import { readKeyFile, removeKeyFile, removeKeyFolder, writeKeyFile } from "../../src/infra/key-folders";
 import { tempDir } from "../helpers";
 import { storeText } from "./codex-store-fixture";
 
@@ -40,7 +40,7 @@ function loginVm(options: { prompt?: string; store?: string } = {}) {
 }
 
 /** The source as the daemon starts it, its sign-in VMs `vms` in order; `keys` may stand in for the config's. */
-function rig(options: { removing?: (name: string) => string | undefined; keys?: (config: ConfigStore) => CredentialKeys; launch?: (signal: AbortSignal, progress?: (phase: SigninPhase) => void) => Promise<SigninVm> } = {}) {
+function rig(options: { removing?: (name: string) => string | undefined; keys?: (config: ConfigStore) => CredentialKeys; launch?: (signal: AbortSignal, progress?: (phase: SigninPhase) => void) => Promise<SigninVm>; write?: (real: () => Promise<void>) => Promise<void> } = {}) {
   const configFile = join(tempDir(), "household.yaml");
   const config = new ConfigStore(configFile, knownChannelKinds, []);
   const root = credentialRoot(configFile, codexSubscription);
@@ -57,8 +57,9 @@ function rig(options: { removing?: (name: string) => string | undefined; keys?: 
       return vm;
     },
     readKeyFile: (key, file, max) => readKeyFile(root, key, file, max),
-    writeKeyFile: (key, file, text) => writeKeyFile(root, key, file, text),
+    writeKeyFile: (key, file, text) => (options.write ? options.write(() => writeKeyFile(root, key, file, text)) : writeKeyFile(root, key, file, text)),
     removeKey: async (key) => { await removeKeyFolder(root, key); },
+    removeKeyFile: async (key, file) => { await removeKeyFile(root, key, file); },
     ...(options.removing ? { removing: options.removing } : {}),
   });
   if (live.mint?.kind !== "device") throw new Error("not a device sign-in");
@@ -128,7 +129,7 @@ test("H6 and M4: one attempt per key; a replaced one's late result never stands;
   const b = await r.flow.start("subscription");
   // The first's Codex finishes after all (its VM was closed, but say it saved): never promoted over the next.
   first.finish(true);
-  await expect(a.done).rejects.toThrow("replaced or cancelled");
+  await expect(a.done).rejects.toThrow("no key was saved");
   second.finish();
   await b.done;
   expect(JSON.parse(readFileSync(r.store("subscription"), "utf8")).tokens.refresh_token).toBe("refresh-b");
@@ -145,7 +146,7 @@ test("H6 (GPT's scenario): a confirmed removal ends a sign-in under way, a start
   await r.live.forget!("subscription");
   hold.release();
   vm.finish();
-  await expect(login.done).rejects.toThrow("replaced or cancelled");
+  await expect(login.done).rejects.toThrow("no key was saved");
   expect(existsSync(r.store("subscription"))).toBe(false);
   expect((await r.config.load()).keys).toEqual([]);
   // A start whose VM is still coming when the removal is confirmed: given up, its late VM closed.
@@ -156,7 +157,7 @@ test("H6 (GPT's scenario): a confirmed removal ends a sign-in under way, a start
   slow.live.hold!("subscription").abort();
   const late = loginVm({ store: fresh("refresh-x") });
   booting.resolve(late);
-  expect(await starting).toContain("replaced or cancelled");
+  expect(await starting).toContain("no key was saved");
   expect(late.closed).toBeGreaterThan(0);
 });
 
@@ -167,7 +168,7 @@ test("H6: the stop's signal ends every sign-in not saving yet and refuses new on
   const login = await r.flow.start("subscription");
   r.live.closeSignins!();
   vm.finish();
-  await expect(login.done).rejects.toThrow("replaced or cancelled");
+  await expect(login.done).rejects.toThrow("no key was saved");
   await expect(r.flow.start("other")).rejects.toThrow("Household is stopping");
   expect(existsSync(r.store("subscription"))).toBe(false);
   // Saving already: the removal that comes then waits for the store's lock, and deletes what was saved.
@@ -207,9 +208,9 @@ test("a sign-in whose saved store is no usable ChatGPT store is refused before p
   }
 });
 
-test("H7: an account switch the config definitely refuses puts the previous store back (never a transactional promise)", async () => {
+test("H7: an account switch the config definitely refuses (KeyEditRefused) puts the previous store back (never a transactional promise)", async () => {
   let refuse = false;
-  const r = rig({ keys: (config) => { const keys = configKeys(config); return { ...keys, update: async (name, fields, replaces) => { if (refuse) throw new HouseholdError("the config refused the change"); await keys.update(name, fields, replaces); } }; } });
+  const r = rig({ keys: (config) => { const keys = configKeys(config); return { ...keys, update: async (name, fields, replaces) => { if (refuse) throw new KeyEditRefused(name); await keys.update(name, fields, replaces); } }; } });
   const before = fresh("refresh-a", "own-account");
   const first = loginVm({ store: before });
   r.vms.push(first);
@@ -221,8 +222,107 @@ test("H7: an account switch the config definitely refuses puts the previous stor
   r.vms.push(switched);
   const b = await r.flow.start("subscription");
   switched.finish();
-  await expect(b.done).rejects.toThrow("the config refused the change");
+  await expect(b.done).rejects.toThrow("was not saved");
   expect(readFileSync(r.store("subscription"), "utf8")).toBe(before);
+});
+
+/** A sign-in of key `name` saved through `r` (its store `text`). */
+async function signedIn(r: ReturnType<typeof rig>, name: string, text: string, note?: string) {
+  const vm = loginVm({ store: text });
+  r.vms.push(vm);
+  const login = await r.flow.start(name, note);
+  vm.finish();
+  return login.done;
+}
+
+test("review H1 (GPT's repro, the real config): an account switch whose note the config refuses keeps the previous account's store", async () => {
+  const r = rig();
+  const before = fresh("refresh-a", "own-account");
+  // A working key for account A with no note of its own (so the new note is the one written).
+  await r.config.addKey("subscription", { provider: "openai", value: "codex-chatgpt:own-account" });
+  await writeKeyFile(r.root, "subscription", "auth.json", before);
+  // A 201-character note: household.yaml's rule refuses the update before anything is written (ConfigInvalid, an OwnerError).
+  await expect(signedIn(r, "subscription", fresh("refresh-b", "other-account"), "n".repeat(201))).rejects.toThrow("was not saved");
+  expect(readFileSync(r.store("subscription"), "utf8")).toBe(before);
+  expect((await r.config.load()).keys[0]!.value).toBe("codex-chatgpt:own-account");
+});
+
+test("review H1 (GPT's repro): a config lock held past its wait refuses the switch before any write: the previous store is put back", async () => {
+  const { withFileLock } = await import("../../src/infra/file-lock");
+  const { canonicalConfigPath } = await import("../../src/infra/config-count");
+  const released = Promise.withResolvers<void>();
+  let holding: Promise<unknown> | undefined;
+  let lockIt = false;
+  // Another process takes the config's lock right as the switch's update asks for it (after its file was written).
+  const r = rig({ keys: (config) => { const keys = configKeys(config); return { ...keys, update: async (name, fields, replaces) => {
+    if (lockIt) {
+      let held!: () => void;
+      const taken = new Promise<void>((resolve) => { held = resolve; });
+      holding = withFileLock(canonicalConfigPath(join(r.root, "..", "household.yaml")), () => { held(); return released.promise; }, 10_000);
+      await taken;
+    }
+    await keys.update(name, fields, replaces);
+  } }; } });
+  const before = fresh("refresh-a", "own-account");
+  await signedIn(r, "subscription", before);
+  lockIt = true;
+  expect(await signedIn(r, "subscription", fresh("refresh-b", "other-account")).then(() => "saved", (error: Error) => error.message)).toContain("was not saved");
+  released.resolve();
+  await holding;
+  expect(readFileSync(r.store("subscription"), "utf8")).toBe(before);
+}, 20_000);
+
+test("review H1: a previous store that can't be read is never overwritten; a restore that fails is said", async () => {
+  const { chmodSync } = await import("node:fs");
+  const r = rig();
+  const before = fresh("refresh-a", "own-account");
+  await signedIn(r, "subscription", before);
+  chmodSync(r.store("subscription"), 0o000);
+  await expect(signedIn(r, "subscription", fresh("refresh-b", "other-account"))).rejects.toThrow("could not be read, so it was left as it is");
+  chmodSync(r.store("subscription"), 0o600);
+  expect(readFileSync(r.store("subscription"), "utf8")).toBe(before);
+  // The restore itself fails: said, in fixed words.
+  let refuse = false, writes = 0;
+  const failing = rig({
+    keys: (config) => { const keys = configKeys(config); return { ...keys, update: async (name, fields, replaces) => { if (refuse) throw new KeyEditRefused(name); await keys.update(name, fields, replaces); } }; },
+    write: async (real) => { writes++; if (refuse && writes > 1) throw new Error("disk full"); await real(); },
+  });
+  await signedIn(failing, "subscription", before);
+  refuse = true;
+  writes = 0;
+  await expect(signedIn(failing, "subscription", fresh("refresh-b", "other-account"))).rejects.toThrow("could not be put back: sign in again");
+});
+
+test("review H2 (GPT's repros): a refused add removes only the file it wrote (an older kept copy stays); a committed add whose edit then throws keeps it", async () => {
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const r = rig();
+  const kept = join(r.root, "k", ".household-auth-kept-ABC123", "home");
+  mkdirSync(kept, { recursive: true });
+  writeFileSync(join(kept, "auth.json"), "{\"older\":\"copy\"}\n");
+  // A two-line note: refused by the config before anything is written.
+  await expect(signedIn(r, "k", fresh("refresh-k"), "line one\nline two")).rejects.toThrow("was not saved");
+  expect(existsSync(r.store("k"))).toBe(false);
+  expect(readFileSync(join(kept, "auth.json"), "utf8")).toBe("{\"older\":\"copy\"}\n");
+  // The add is written, then something after it throws (a lock's release, say): the store stays with its key.
+  const late = rig({ keys: (config) => { const keys = configKeys(config); return { ...keys, add: async (name, fields) => { await keys.add(name, fields); throw new Error("lock release failed"); } }; } });
+  await expect(signedIn(late, "k", fresh("refresh-late"))).rejects.toThrow();
+  expect(existsSync(late.store("k"))).toBe(true);
+  expect((await late.config.load()).keys.map((key) => key.name)).toEqual(["k"]);
+});
+
+test("review M3: a sign-in being saved can't be cancelled (too late is said), and its outcome still lands", async () => {
+  const gate = Promise.withResolvers<void>();
+  const r = rig({ keys: (config) => { const keys = configKeys(config); return { ...keys, add: async (name, fields) => { await gate.promise; await keys.add(name, fields); } }; } });
+  const vm = loginVm({ store: fresh("refresh-saving") });
+  r.vms.push(vm);
+  const login = await r.flow.start("subscription");
+  vm.finish();
+  await Bun.sleep(30);
+  expect(login.cancel()).toBe(false);
+  await expect(r.flow.start("subscription")).rejects.toThrow("is being saved right now");
+  gate.resolve();
+  await login.done;
+  expect(existsSync(r.store("subscription"))).toBe(true);
 });
 
 test("M4: the start's phases are told as they come (waiting for a place, the image, the boot, the login); its signal gives it up and closes a late VM", async () => {
@@ -239,7 +339,7 @@ test("M4: the start's phases are told as they come (waiting for a place, the ima
   controller.abort();
   const late = loginVm();
   booting.resolve(late);
-  expect(await starting).toContain("replaced or cancelled");
+  expect(await starting).toContain("no key was saved");
   expect(late.closed).toBeGreaterThan(0);
 });
 
@@ -249,7 +349,7 @@ test("H6: the attempt is registered before anything is awaited: a removal confir
   r.vms.push(vm);
   const starting = r.flow.start("subscription").then(() => "started", (error: Error) => error.message);
   r.live.hold!("subscription").abort();
-  expect(await starting).toContain("replaced or cancelled");
+  expect(await starting).toContain("no key was saved");
   expect(existsSync(r.store("subscription"))).toBe(false);
 });
 
@@ -275,6 +375,6 @@ test("H6: identity is checked again under the store's lock: a removal confirmed 
   live.hold!("subscription").abort();
   locked.resolve();
   await holding;
-  await expect(login.done).rejects.toThrow("replaced or cancelled");
+  await expect(login.done).rejects.toThrow("no key was saved");
   expect(existsSync(join(root, "subscription", "auth.json"))).toBe(false);
 });

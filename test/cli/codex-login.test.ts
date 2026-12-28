@@ -72,3 +72,13 @@ test("with a daemon running, a sign-in that fails there fails the command with i
     expect(result.out).toContain("the ChatGPT sign-in did not finish; no key was saved");
   } finally { await daemon.stop(); }
 }, 20_000);
+
+test("review M7 (GPT's repro): the CLI says a device start's first phase, whatever it is (a cached image goes straight to the boot)", async () => {
+  const setup = setupLogin();
+  const daemon = await daemonAnswering(setup, { deviceStart: { phase: "booting", ms: 2_600 } });
+  try {
+    const result = await setup.run("subscription");
+    expect(result.code).toBe(0);
+    expect(result.out).toContain("Booting the sign-in VM…");
+  } finally { await daemon.stop(); }
+}, 20_000);

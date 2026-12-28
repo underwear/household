@@ -5,7 +5,7 @@ import { parseChatgptStore, parseSubscriptionMarker, publishable, STORE_MAX_BYTE
 import { vmDeviceLogin } from "./vm-login";
 import { CodexRenewals, startCodexRefresh } from "./renewals";
 import { vmCleanup, vmExchange } from "./vm-renew";
-import { KeyKindChanged, type CredentialKeys, type CredentialSource, type CredentialSourceDeps, type DeviceLogin, type Keeper, type LiveCredentialSource, type SigninInfo, type SigninPhase, type SigninVm } from "../../core/credential-source";
+import { KeyEditRefused, KeyEditUncertain, KeyKindChanged, type CredentialKeys, type CredentialSource, type CredentialSourceDeps, type DeviceLogin, type Keeper, type LiveCredentialSource, type SigninInfo, type SigninPhase, type SigninVm } from "../../core/credential-source";
 import { HouseholdError } from "../../core/errors";
 import { assertName } from "../../core/names";
 
@@ -57,11 +57,23 @@ async function saveSubscription(keys: CredentialKeys, name: string, accountId: s
   else await keys.add(name, fields);
 }
 
-const replaced = () => new HouseholdError("this ChatGPT sign-in was replaced or cancelled; no key was saved");
+/**
+ * What a device sign-in's owner is told when it fails: its own fixed words only (`SigninFailed`), never an error's
+ * message from elsewhere (a config path, say: the owner's log has the cause).
+ */
+export class SigninFailed extends HouseholdError {}
+const replaced = () => new SigninFailed("this ChatGPT sign-in ended (replaced, cancelled, its key removed, or Household stopping); no key was saved");
+const NOT_FINISHED = "the ChatGPT sign-in did not finish; no key was saved";
+/** Any failure as the owner may read it: a sign-in's own words, the key edits' fixed ones, else the fixed fallback. */
+const safely = (error: unknown, fallback: string): SigninFailed =>
+  error instanceof SigninFailed ? error
+    : error instanceof KeyKindChanged || error instanceof KeyEditRefused || error instanceof KeyEditUncertain ? new SigninFailed(error.message)
+      : new SigninFailed(fallback);
 
 /**
  * A device sign-in attempt of a key (P6.4b H6), registered before anything of it is awaited: ended (`cancel`) by a newer
- * attempt's replacement, a cancel, a confirmed removal of its key or Household's stop, unless it has started saving.
+ * attempt's replacement, a cancel, a confirmed removal of its key or Household's stop, unless it has started saving
+ * (`cancel` says false then: too late, its outcome still comes).
  */
 export interface LoginAttempt {
   readonly id: string;
@@ -69,26 +81,31 @@ export interface LoginAttempt {
   saving: boolean;
   readonly controller: AbortController;
   vm?: SigninVm;
-  cancel(): void;
+  cancel(): boolean;
 }
 
 /** The device sign-in attempts of one live source: one per key at a time, all ended at the stop's signal. */
 export class DeviceAttempts {
   private readonly byKey = new Map<string, LoginAttempt>();
+  /** The saves under way (from the store's lock to the key written): a stop waits for them, bounded (H3). */
+  private readonly saves = new Set<Promise<void>>();
   private closed = false;
 
   /** Key `name`'s attempt, registered at once (synchronously); refused while another not cancelled is under way, or once stopping. */
   begin(name: string): LoginAttempt {
-    if (this.closed) throw new HouseholdError("Household is stopping: no ChatGPT sign-in starts now");
+    if (this.closed) throw new SigninFailed("Household is stopping: no ChatGPT sign-in starts now");
     const before = this.byKey.get(name);
-    if (before && !before.cancelled) throw new HouseholdError(`a ChatGPT sign-in of key '${name}' is already under way: finish or cancel it first`);
+    if (before?.saving) throw new SigninFailed(`a ChatGPT sign-in of key '${name}' is being saved right now: wait a moment`);
+    if (before && !before.cancelled) throw new SigninFailed(`a ChatGPT sign-in of key '${name}' is already under way: finish or cancel it first`);
     const attempt: LoginAttempt = {
       id: randomUUID(), cancelled: false, saving: false, controller: new AbortController(),
       cancel: () => {
-        if (attempt.saving || attempt.cancelled) return;
+        if (attempt.saving) return false;
+        if (attempt.cancelled) return true;
         attempt.cancelled = true;
         attempt.controller.abort();
         if (attempt.vm) void attempt.vm.close().catch(() => {});
+        return true;
       },
     };
     this.byKey.set(name, attempt);
@@ -108,6 +125,21 @@ export class DeviceAttempts {
     this.closed = true;
     for (const attempt of this.byKey.values()) attempt.cancel();
   }
+
+  /** Runs save `job`, counted until it settles. */
+  async saving<T>(job: () => Promise<T>): Promise<T> {
+    const run = job();
+    const settled = run.then(() => {}, () => {});
+    this.saves.add(settled);
+    void settled.then(() => this.saves.delete(settled));
+    return run;
+  }
+
+  /** Whether a save is under way. */
+  busy(): boolean { return this.saves.size > 0; }
+
+  /** Every save under way has settled. */
+  async idle(): Promise<void> { while (this.saves.size) await Promise.all([...this.saves]); }
 }
 
 /** What a device sign-in is made with (`startDeviceLogin`). */
@@ -116,7 +148,7 @@ export interface DeviceLoginContext {
   attempts: DeviceAttempts;
   /** Boots a sign-in VM; `signal` gives up one still waiting or booting; `progress` hears its phases. */
   launch(signal: AbortSignal, progress?: (phase: SigninPhase) => void): Promise<SigninVm>;
-  /** Key `name`'s store, read, written and removed by core's checked rules. */
+  /** Key `name`'s store, read, written by core's checked rules; `removeStore` removes that file alone (siblings stay). */
   readStore(name: string): Promise<string | undefined>;
   writeStore(name: string, text: string): Promise<void>;
   removeStore(name: string): Promise<void>;
@@ -124,6 +156,8 @@ export interface DeviceLoginContext {
   removing?(name: string): string | undefined;
   /** A sign-in was saved under key `name` (its renewals start afresh). */
   saved?(name: string): void;
+  /** Fixed words for the owner's log (a store that could not be put back). */
+  log?(text: string): void;
   /** How the VM's login is waited for (tests). */
   login?: Parameters<typeof vmDeviceLogin>[2];
 }
@@ -134,32 +168,39 @@ export interface DeviceLoginContext {
  * show. Resolves once both are known; `done` says how the sign-in ended (after 15 minutes Codex gives up by itself).
  * The attempt is registered before anything is awaited (H6), and promoted into the key's store, holding the store's
  * lock, only while it is still the key's: a replacement, a cancel, a confirmed removal of the key or the stop ends it
- * first, and a deletion that comes once saving has begun is ordered after the save by that same lock.
+ * first, and a deletion that comes once saving has begun is ordered after the save by that same lock. What the owner
+ * reads of a failure is fixed words only (`SigninFailed`).
  */
 export async function startDeviceLogin(name: string, note: string | undefined, context: DeviceLoginContext, options: { progress?(phase: SigninPhase): void; signal?: AbortSignal } = {}): Promise<DeviceLogin> {
   assertName("key", name); // before a name can become a directory
   const { attempts, keys } = context;
   const attempt = attempts.begin(name);
   // A removed key of that name still being deleted: refused now, and again as it is saved (p6-design.md §4.11).
-  const refuse = () => { const words = context.removing?.(name); if (words) throw new HouseholdError(words); };
+  const refuse = () => { const words = context.removing?.(name); if (words) throw new SigninFailed(words); };
   const check = () => { if (!attempts.current(name, attempt)) throw replaced(); };
   options.signal?.addEventListener("abort", () => attempt.cancel(), { once: true });
   if (options.signal?.aborted) attempt.cancel();
+  const signal = attempt.controller.signal;
   let started: Awaited<ReturnType<typeof vmDeviceLogin>>;
   try {
     refuse();
     await subscriptionKey(keys, name);
     check();
-    const vm = await context.launch(attempt.controller.signal, options.progress);
+    // Its VM, raced against the attempt's end (a cancel during the image or the boot ends the start at once): one that
+    // comes after is closed when it does.
+    const launched = context.launch(signal, options.progress);
+    const ended = new Promise<undefined>((resolve) => { if (signal.aborted) resolve(undefined); else signal.addEventListener("abort", () => resolve(undefined), { once: true }); });
+    const vm = await Promise.race([launched, ended]);
+    if (!vm) { void launched.then((late) => late.close()).catch(() => {}); throw replaced(); }
     attempt.vm = vm;
     if (!attempts.current(name, attempt)) { void vm.close().catch(() => {}); throw replaced(); }
     options.progress?.("login");
-    started = await vmDeviceLogin(vm, attempt.controller.signal, context.login);
+    started = await vmDeviceLogin(vm, signal, context.login);
     check();
   } catch (error) {
     attempts.end(name, attempt);
     if (attempt.vm) void attempt.vm.close().catch(() => {});
-    throw error instanceof HouseholdError ? error : new HouseholdError("the ChatGPT sign-in could not start; no key was saved. Start again.");
+    throw attempt.cancelled ? replaced() : error instanceof HouseholdError ? error : new SigninFailed("the ChatGPT sign-in could not start; no key was saved. Start again.");
   }
   const vm = attempt.vm!;
   const done = (async () => {
@@ -168,30 +209,44 @@ export async function startDeviceLogin(name: string, note: string | undefined, c
       // Its VM is done once Codex has saved: it goes now, not after the save.
       void vm.close().catch(() => {});
       check();
-      if (text === undefined) throw new HouseholdError("the ChatGPT sign-in did not finish; no key was saved");
+      if (text === undefined) throw new SigninFailed(NOT_FINISHED);
       let store: ReturnType<typeof parseChatgptStore>;
       try {
         store = parseChatgptStore(text);
         if (!publishable(store, Date.now())) throw new Error("not usable");
-      } catch { throw new HouseholdError("Codex signed in, but what it saved is no ChatGPT sign-in Household can use; no key was saved. Start again."); }
+      } catch { throw new SigninFailed("Codex signed in, but what it saved is no ChatGPT sign-in Household can use; no key was saved. Start again."); }
       // Promoted holding the store, as one step: still the attempt of the key (checked again under the lock), the key's
       // name not being removed, add or update decided from household.yaml as it is now, the file written, then the key.
-      await context.lock(name, async () => {
+      // Counted as a save under way from there (the stop waits for it, H3).
+      await context.lock(name, () => attempts.saving(async () => {
         check();
         attempt.saving = true;
         refuse();
         const existing = await subscriptionKey(keys, name);
-        // What a sign-in replaces, kept until its key is saved: a refusal puts it back (H7: never transactional, P6.8).
-        const previous = existing ? await context.readStore(name).catch(() => undefined) : undefined;
+        // What a sign-in replaces, kept until its key is saved: a definite refusal puts it back (H7: P6.8). One that can't
+        // be read is never overwritten.
+        let previous: string | undefined;
+        try { previous = await context.readStore(name); } catch { throw new SigninFailed(`key '${name}'s current ChatGPT sign-in could not be read, so it was left as it is; no key was saved`); }
         await context.writeStore(name, text);
         try { await saveSubscription(keys, name, store.accountId, note ?? "Household ChatGPT subscription", existing); }
         catch (error) {
-          if (!existing || error instanceof KeyKindChanged) await context.removeStore(name).catch(() => {});
-          else if (error instanceof HouseholdError && previous !== undefined) await context.writeStore(name, previous).catch(() => {});
+          // Definitely refused, nothing published: this attempt's file goes back to what was there (or goes, alone).
+          // Uncertain or committed: the new file stays (it may be the key's now).
+          if (error instanceof KeyEditRefused || error instanceof KeyKindChanged) {
+            try {
+              if (previous !== undefined) await context.writeStore(name, previous);
+              else await context.removeStore(name);
+            } catch {
+              context.log?.(`ChatGPT sign-in '${name}': the sign-in it replaced could not be put back after the config refused the new one`);
+              throw new SigninFailed(`the config refused key '${name}' as it was, and the sign-in it replaced could not be put back: sign in again`);
+            }
+          }
           throw error;
         }
         context.saved?.(name);
-      });
+      }));
+    } catch (error) {
+      throw safely(error, NOT_FINISHED);
     } finally {
       attempts.end(name, attempt);
       void vm.close().catch(() => {});
@@ -253,9 +308,8 @@ async function forgetSubscription(root: string, name: string, renewals: CodexRen
 /** Household's ChatGPT subscriptions, as their harness declares them. */
 export const codexSubscription: CredentialSource = {
   id: "codex-chatgpt",
-  // Its harness, as a literal: its keepers are found by it, and only it may use this source until P6.2. Its renewals
-  // boot that harness's locked image (`utility`), whatever the Codex plugin's state; its device sign-ins still run on
-  // the host's Codex until P6.4b.
+  // Its harness, as a literal: its keepers are found by it, and only it may use this source until P6.2. Its renewals and
+  // device sign-ins boot that harness's locked image (`utility`), whatever the Codex plugin's state.
   harness: "codex-app-server",
   marker: SUBSCRIPTION_MARKER,
   provider: "openai",
@@ -293,7 +347,7 @@ export function codexRenewals(deps: CredentialSourceDeps, log?: (text: string) =
 
 /**
  * The subscriptions started: one renewal worker of their stores (one renewal at a time, its outcomes and backoffs
- * outliving every keeper), each reload's keeper reading and publishing, the device sign-ins on the host.
+ * outliving every keeper), each reload's keeper reading and publishing, the device sign-ins in VMs of their own.
  */
 export function startCodexSubscriptions(deps: CredentialSourceDeps, renewals: CodexRenewals = codexRenewals(deps, deps.log)): LiveCredentialSource {
   /** Each key's device sign-in attempt under way (one at a time), all ended at the stop's signal. */
@@ -313,9 +367,11 @@ export function startCodexSubscriptions(deps: CredentialSourceDeps, renewals: Co
     launch: (signal, progress) => (deps.launch ? deps.launch("signin", progress, signal) : Promise.reject(new HouseholdError("this Household boots no sign-in VMs here"))),
     readStore: read,
     writeStore: (name, text) => (deps.writeKeyFile ? deps.writeKeyFile(name, "auth.json", text) : none()),
-    removeStore: (name) => (deps.removeKey ? deps.removeKey(name) : none()),
+    // This attempt's file alone: its key folder and whatever else is in it (an older copy kept by the sweep) stay.
+    removeStore: (name) => (deps.removeKeyFile ? deps.removeKeyFile(name, "auth.json") : none()),
     saved: (key) => renewals.clearFailure(key),
     ...(deps.removing ? { removing: deps.removing } : {}),
+    ...(deps.log ? { log: deps.log } : {}),
   };
   return {
     refresh: codexKeeper(read, renewals),
@@ -327,10 +383,12 @@ export function startCodexSubscriptions(deps: CredentialSourceDeps, renewals: Co
       // A confirmed removal ends the key's sign-in under way too (one already saving finishes; the deletion comes after).
       return { abort: () => { held.abort(); attempts.invalidate(key); }, release: () => held.release() };
     },
-    idle: () => renewals.idle(),
-    exchanging: () => renewals.exchanging(),
-    writing: () => renewals.writing(),
+    // A stop waits for renewals and for sign-ins being saved alike (bounded by its deadline).
+    idle: async () => { await Promise.all([renewals.idle(), attempts.idle()]); },
+    exchanging: () => renewals.exchanging() || attempts.busy(),
+    writing: () => renewals.writing() || attempts.busy(),
     closeSignins: () => attempts.close(),
+    endSignins: (key) => attempts.invalidate(key),
     mint: { kind: "device", flow: { start: (name, note, options) => startDeviceLogin(name, note, context, options) } },
   };
 }

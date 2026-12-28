@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { KeyInput } from "../../src/core/onboarding";
-import { api, type SigninView, type SourceSigninStateView } from "../api";
+import { api, type SigninView, type SourceSigninStateView, type SourceSigninView } from "../api";
 import { TextField } from "./fields";
 
 /*
@@ -52,8 +52,45 @@ export function cancelOnLeave(flow: "code" | "device", under: { link?: string; d
   return under.pending ? { signin: undefined } : undefined;
 }
 
-/** A device sign-in under way, as the page shows it. */
-interface DeviceLogin { id: string; url: string; code: string }
+/** A device sign-in under way, as the page shows it: bound to the key it was started for. */
+interface DeviceLogin { id: string; key: string; url: string; code: string }
+
+/**
+ * A device sign-in's start, bound at submit to its source, key and id (M4): its id chosen before it asks, a cancel by
+ * that id at any time (a start still coming up too), and an answer that comes after a cancel ignored.
+ */
+export class DeviceStart {
+  readonly id: string;
+  private cancelled = false;
+  private readonly ended = Promise.withResolvers<undefined>();
+  constructor(readonly source: string, readonly key: string, private readonly calls: {
+    start(source: string, key: string, attempt: string): Promise<SourceSigninView>;
+    cancel(source: string, key: string, attempt: string): Promise<{ tooLate?: boolean } | void>;
+  }, id: string = crypto.randomUUID()) { this.id = id; }
+
+  /** Whether it was not cancelled. */
+  get live(): boolean { return !this.cancelled; }
+
+  /** Its start: its answer, or undefined once cancelled (at once, whatever the request is still doing). */
+  async start(): Promise<SourceSigninView | undefined> {
+    const asked = this.calls.start(this.source, this.key, this.id);
+    try {
+      const answer = await Promise.race([asked, this.ended.promise]);
+      return this.cancelled ? undefined : answer;
+    } catch (error) {
+      if (this.cancelled) return undefined;
+      throw error;
+    } finally { asked.catch(() => {}); }
+  }
+
+  /** Cancels it by its id; `tooLate`: it was being saved already (its outcome still comes). */
+  async cancel(): Promise<{ tooLate: boolean }> {
+    this.cancelled = true;
+    this.ended.resolve(undefined);
+    const answer = await this.calls.cancel(this.source, this.key, this.id).catch(() => undefined);
+    return { tooLate: (answer as { tooLate?: boolean } | undefined)?.tooLate === true };
+  }
+}
 /** A code sign-in waiting for its code. */
 interface CodeLogin { id: string; url: string }
 
@@ -75,8 +112,8 @@ export function useSignin(input: SigninInput | undefined, name: string, onSigned
   const service = input?.service ?? "";
   const open = useRef<string | undefined>(undefined);
   const pending = useRef(false);
-  /** A device sign-in's own id, chosen here before its start is asked for (M4). */
-  const attempt = useRef<string | undefined>(undefined);
+  /** A device sign-in's start under way, bound to its source, key and own id (M4). */
+  const pendingStart = useRef<DeviceStart | undefined>(undefined);
   const signedIn = useRef(onSignedIn);
   signedIn.current = onSignedIn;
 
@@ -101,7 +138,10 @@ export function useSignin(input: SigninInput | undefined, name: string, onSigned
     if (from === undefined || flow === undefined) return;
     const cancel = flow === "code"
       ? cancelOnLeave("code", { ...(open.current ? { link: open.current } : {}), pending: pending.current })
-      : cancelOnLeave("device", { ...(attempt.current ? { attempt: attempt.current } : {}), pending: pending.current });
+      : cancelOnLeave("device", { ...(pendingStart.current ? { attempt: pendingStart.current.id } : {}), pending: pending.current });
+    // A device start is cancelled for the key it was started for, whatever the name field says now.
+    const bound = flow === "device" ? pendingStart.current : undefined;
+    if (bound && cancel) { void bound.cancel(); return; }
     if (cancel) void api.cancelSignin(from, key, cancel.signin).catch(() => undefined);
   }, []);
 
@@ -109,7 +149,12 @@ export function useSignin(input: SigninInput | undefined, name: string, onSigned
   useEffect(() => {
     if (!starting || source === undefined) return;
     let stopped = false;
-    const poll = () => void api.signinState(source, name).then((state) => { if (!stopped) setProgress(state.progress); }, () => undefined);
+    // A device start's progress is its own (by its id and key), never a successor's while it unwinds.
+    const bound = pendingStart.current;
+    const poll = () => void api.signinState(source, bound?.key ?? name).then((state) => {
+      if (stopped) return;
+      setProgress(bound && state.id !== bound.id ? null : state.progress);
+    }, () => undefined);
     poll();
     const timer = setInterval(poll, 1500);
     return () => { stopped = true; clearInterval(timer); setProgress(null); };
@@ -123,9 +168,9 @@ export function useSignin(input: SigninInput | undefined, name: string, onSigned
     let over = false;
     const end = (why?: string) => { over = true; clearInterval(timer); setDevice(undefined); if (why) setError(why); };
     const timer = setInterval(() => {
-      void api.signinState(source, name).then((state) => {
+      void api.signinState(source, device.key).then((state) => {
         if (stopped) return;
-        const now = deviceProgress(state, device.id, name, service);
+        const now = deviceProgress(state, device.id, device.key, service);
         if (now.kind === "ended") end(now.why);
         else if (now.kind === "done") { end(); done(); }
       }, () => undefined);
@@ -134,34 +179,49 @@ export function useSignin(input: SigninInput | undefined, name: string, onSigned
       stopped = true;
       clearInterval(timer);
       const cancel = over ? undefined : cancelOnLeave("device", { device: device.id, pending: false });
-      if (cancel) void api.cancelSignin(source, name, cancel.signin).catch(() => undefined);
+      if (cancel) void api.cancelSignin(source, device.key, cancel.signin).catch(() => undefined);
     };
-  }, [device, source, name, service]);
+  }, [device, source, service]);
 
   const start = async () => {
     if (source === undefined) return;
     setError(undefined);
     setStarting(true);
     pending.current = true;
-    const id = input?.flow === "device" ? crypto.randomUUID() : undefined;
-    attempt.current = id;
+    // A device sign-in is bound here, at submit, to its source, key and own id: whatever the page does meanwhile.
+    const run = input?.flow === "device" ? new DeviceStart(source, name, { start: api.startSignin, cancel: api.cancelSignin }) : undefined;
+    pendingStart.current = run;
     try {
-      const started = await api.startSignin(source, name, id);
-      if (started.flow === "device") setDevice({ id: started.id, url: started.url, code: started.code });
+      const started = run ? await run.start() : await api.startSignin(source, name);
+      // Cancelled meanwhile (or replaced by another start of this page's): its late answer is not this page's any more.
+      if (!started || (run && pendingStart.current !== run)) return;
+      if (started.flow === "device") setDevice({ id: started.id, key: run?.key ?? name, url: started.url, code: started.code });
       else {
         open.current = started.id;
         setLink({ id: started.id, url: started.url });
         setCode("");
       }
     } finally {
-      pending.current = false;
-      attempt.current = undefined;
-      setStarting(false);
+      if (!run || pendingStart.current === run) {
+        pending.current = false;
+        pendingStart.current = undefined;
+        setStarting(false);
+      }
     }
   };
-  /** Cancels what is under way: a device sign-in's start coming up (by its own id), or one waiting for the person. */
+  /**
+   * Cancels what is under way: a device sign-in's start coming up (by its own id, for its own key; its late answer
+   * ignored), or one waiting for the person. Too late (being saved already) is said.
+   */
   const cancel = () => {
-    if (source !== undefined && pending.current && attempt.current !== undefined) void api.cancelSignin(source, name, attempt.current).catch(() => undefined);
+    const run = pendingStart.current;
+    pendingStart.current = undefined;
+    pending.current = false;
+    setStarting(false);
+    if (run) void run.cancel().then(({ tooLate }) => { if (tooLate) setError("Too late to cancel: the sign-in was already being saved."); });
+    else if (device && source !== undefined) {
+      void api.cancelSignin(source, device.key, device.id).then((answer) => { if (answer?.tooLate) setError("Too late to cancel: the sign-in was already being saved."); }, () => undefined);
+    }
     setDevice(undefined);
   };
   const finish = async () => {

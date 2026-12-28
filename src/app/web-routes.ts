@@ -979,10 +979,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       return signedIn(source!, await sourceSignins().finishKey(source!, key!, code));
     }],
     // Key `key`'s sign-in left half-way (`?id=`: only that one, if it still is the key's): nothing stays behind.
+    // `tooLate`: it was being saved already, so it could not be cancelled (its outcome still comes).
     ["DELETE", /^\/api\/sources\/([^/]+)\/signin\/([^/]+)$/, async ({ params: [source, key], request }) => {
       const signin = new URL(request.url).searchParams.get("id");
-      await sourceSignins().cancelKey(source!, key!, signin ?? undefined);
-      return json({});
+      const { tooLate } = await sourceSignins().cancelKey(source!, key!, signin ?? undefined);
+      return json(tooLate ? { tooLate } : {});
     }],
     // TODO(v0.24): remove these aliases; `house key signin` and `house onboard` use `/api/sources/…` since v0.22, the web since v0.23.
     // The routes before sign-ins were found by source id, for one release (`LEGACY_SIGNIN_WORDS`): a device sign-in's

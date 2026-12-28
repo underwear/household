@@ -216,3 +216,53 @@ test("review M6 (GPT's repro): a queued renewal of a key whose last bot moved to
     await daemon.stop();
   }
 }, 40_000);
+
+const signinStore = () => storeText({ expiresAt: Date.now() + 10 * 86_400_000, issuedAt: Date.now(), account: "own-account", refresh: "refresh-signed-in" });
+
+test("review H3 (GPT's repro): a stop that comes while a sign-in is being saved waits for it (bounded): the key and its store land together", async () => {
+  const f = await householdFixture();
+  fakeCodexUtility(f.runtime, { login: { store: signinStore } });
+  f.runtime.output = () => JSON.stringify({ ready: true, busy: false, dialog: false });
+  // The config's add of the new key is held as the save reaches it.
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const addKey = f.config.addKey.bind(f.config);
+  f.config.addKey = async (...args: Parameters<typeof addKey>) => { if (args[0] === "chatgpt") { reached.resolve(); await release.promise; } return addKey(...args); };
+  const daemon = await f.start({ stopLeaseWaitMs: 10_000 });
+  let stopped = false;
+  try {
+    const started = await f.api("POST", "/api/sources/codex-chatgpt/signin", { key: "chatgpt" });
+    expect(started!.status).toBe(201);
+    await reached.promise;
+    const stopping = daemon.stop().then(() => { stopped = true; });
+    await Bun.sleep(300);
+    expect(stopped).toBe(false);
+    release.resolve();
+    await stopping;
+    expect((await f.config.load()).keys.some((key) => key.name === "chatgpt")).toBe(true);
+    expect(existsSync(join(credentialRoot(f.paths.configFile, codexSubscription), "chatgpt", "auth.json"))).toBe(true);
+  } finally {
+    release.resolve();
+    if (!stopped) await daemon.stop().catch(() => {});
+  }
+}, 40_000);
+
+test("review M4 (GPT's repro): a sign-in under way never reclaims a name after a pasted key of that name was removed", async () => {
+  const f = await householdFixture();
+  const finish = Promise.withResolvers<void>();
+  fakeCodexUtility(f.runtime, { login: { store: signinStore, finish: () => finish.promise } });
+  const daemon = await f.start();
+  try {
+    const started = await f.api("POST", "/api/sources/codex-chatgpt/signin", { key: "reused" });
+    expect(started!.status).toBe(201);
+    // Meanwhile a pasted key takes the name, and is removed.
+    expect((await f.api("POST", "/api/keys", { name: "reused", provider: "openai", value: "sk-proj-pasted-key-of-the-test-0123456789" }))!.status).toBeLessThan(300);
+    expect((await f.api("DELETE", "/api/keys/reused"))!.status).toBeLessThan(300);
+    finish.resolve();
+    await Bun.sleep(1000);
+    expect((await f.config.load()).keys.some((key) => key.name === "reused")).toBe(false);
+  } finally {
+    finish.resolve();
+    await daemon.stop();
+  }
+}, 40_000);

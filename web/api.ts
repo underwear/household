@@ -398,7 +398,7 @@ export const api = {
   signinState: (source: string, key: string) => call<SourceSigninStateView>("GET", `/api/sources/${encodeURIComponent(source)}/signin/${encodeURIComponent(key)}`),
   finishSignin: (source: string, signin: string, code: string) => call<KeysView>("POST", `/api/sources/${encodeURIComponent(source)}/signin/${encodeURIComponent(signin)}/code`, { code }),
   /** Key `key`'s sign-in left half-way: only sign-in `signin` when given (if it still is the key's), else whatever is under way. */
-  cancelSignin: (source: string, key: string, signin?: string) => call<void>("DELETE", `/api/sources/${encodeURIComponent(source)}/signin/${encodeURIComponent(key)}${signin === undefined ? "" : `?id=${encodeURIComponent(signin)}`}`),
+  cancelSignin: (source: string, key: string, signin?: string) => call<{ tooLate?: boolean }>("DELETE", `/api/sources/${encodeURIComponent(source)}/signin/${encodeURIComponent(key)}${signin === undefined ? "" : `?id=${encodeURIComponent(signin)}`}`),
   // The guided setup (/setup): a Telegram bot and the wait for its first message.
   listenBot: (house: string, kind: string, token: string) => call<BotListenView>("POST", "/api/plugins/telegram/setup/watch", { house, kind, token }),
   botListen: (id: string) => call<BotListenStatus & { bot: string }>("GET", `/api/plugins/telegram/setup/watch/${encodeURIComponent(id)}`),

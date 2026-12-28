@@ -18,7 +18,7 @@ import { buildWebBundle, writeWebBundle } from "../src/infra/web-bundle";
 import pkg from "../package.json" with { type: "json" };
 import { MICROSANDBOX_VERSION } from "../src/infra/microsandbox-runtime";
 import { digestPluginFolder } from "../src/infra/plugin-sources";
-import { copyPluginSkills, packRelease, RELEASE_BUILD_ENV, releaseBuildArgv, releaseImageNames } from "./release-build-flags";
+import { checkReleaseArchive, copyPluginSkills, packRelease, RELEASE_BUILD_ENV, releaseBuildArgv, releaseImageNames } from "./release-build-flags";
 import { compileWithLock, releaseLock } from "./image-lock";
 import { IMAGE_REGISTRY } from "../src/app/agent-images";
 
@@ -79,4 +79,6 @@ await writeWebBundle(await buildWebBundle(join(root, "web", "index.html")), join
 
 run(["chmod", "755", join(out, "bin", "house")]);
 packRelease(dist, name);
+// The archive as actually packed, before anything uploads it: exactly bin/house under bin/, nothing of Codex.
+checkReleaseArchive(dist, name);
 console.log(`dist/${name}.tar.gz`);

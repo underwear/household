@@ -17,8 +17,8 @@ export const LOGIN_FOLDER = "/home/agent/.household-signin";
 export const LOGIN_LOG = "/home/agent/.household-signin.log";
 /** Codex's own device sign-in, as Household always ran it: the arguments exactly, TOML quotes included. */
 export const LOGIN_ARGS = ["-c", 'forced_login_method="chatgpt"', "-c", 'cli_auth_credentials_store="file"', "login", "--device-auth"] as const;
-/** A device code as Codex prints it: two groups of capitals and digits. */
-export const DEVICE_CODE = /^[A-Z0-9]{4,5}-[A-Z0-9]{4,5}$/;
+/** A device code as Codex prints it (measured, `FRZT-9KQ2M`): four capitals or digits, a hyphen, four or five more. */
+export const DEVICE_CODE = /^[A-Z0-9]{4}-[A-Z0-9]{4,5}$/;
 /** How long the login's exec may run: past the device code's 15 minutes, inside the VM's 20. */
 export const LOGIN_EXEC_MS = 16 * 60_000;
 /** How long Codex has to show its prompt, and how often its log is read meanwhile. */
@@ -66,6 +66,9 @@ export function devicePrompt(output: string): { url: string; code: string } | "r
   const text = output.replace(ANSI, "");
   // What is still being written (no line break after it yet) is judged once its line is whole.
   const whole = text.slice(0, text.lastIndexOf("\n") + 1);
+  // Anything after the last line break is a line still being written: nothing is accepted until it is whole (it may be
+  // a second link or code that would refuse the prompt).
+  if (text.slice(whole.length).trim()) return undefined;
   const links = whole.match(/\b[a-z][a-z0-9+.-]*:\/\/\S*/gi) ?? [];
   if (links.some((link) => link !== DEVICE_PAGE)) return "refused";
   const lines = whole.split(/\r?\n/).map((line) => line.trim());

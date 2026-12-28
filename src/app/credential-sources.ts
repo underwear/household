@@ -1,11 +1,12 @@
 import { dirname, join } from "node:path";
-import { KeyKindChanged, namesSource, type CredentialKeys, type CredentialSource, type CredentialSourceDeps, type Keeper, type LiveCredentialSource, type SigninInfo, type SigninMint } from "../core/credential-source";
+import { KeyEditRefused, KeyEditUncertain, KeyKindChanged, namesSource, type CredentialKeys, type CredentialSource, type CredentialSourceDeps, type Keeper, type LiveCredentialSource, type SigninInfo, type SigninMint } from "../core/credential-source";
 import type { AgentKey } from "../core/keys";
 import type { AgentSubject } from "../core/egress";
 import type { Endpoint } from "../core/network-policy";
 import type { KeyRef } from "../core/plugin";
-import type { ConfigStore } from "../infra/config-store";
-import { readKeyFile, readKeyFileSync, removeKeyFolder, writeKeyFile } from "../infra/key-folders";
+import type { ConfigStore, EditOptions } from "../infra/config-store";
+import type { Household } from "../core/household";
+import { readKeyFile, readKeyFileSync, removeKeyFile, removeKeyFolder, writeKeyFile } from "../infra/key-folders";
 import { sweepLegacy } from "../infra/legacy-sweep";
 import type { SubjectSpec } from "./gateway";
 import type { KeySource } from "./source-values";
@@ -31,24 +32,38 @@ export function utilitySubject(pet: string, hosts: readonly Endpoint[]): Subject
   return { subject: { kind: "agent", house: UTILITY_SUBJECT, pet, role: "utility" }, policy: { kind: "allowlist", allow: hosts.map(({ host, port }) => ({ host, port, reach: "public" as const })) }, intercept: [] };
 }
 
-/** The config's keys as a source reads and saves its own. */
+/**
+ * A config edit's outcome as the store saw it (`beforeWrite`, `afterWrite`), never inferred from an error's class:
+ * thrown before its write began, definitely refused (`KeyEditRefused`, household.yaml as it was); its write begun and
+ * not finished, `KeyEditUncertain`; once written, committed (a failure after it changes nothing).
+ */
+async function keyEdit(name: string, run: (options: EditOptions) => Promise<unknown>, refusal?: () => Error | undefined): Promise<void> {
+  let began = false, committed = false;
+  try {
+    await run({ beforeWrite: () => { began = true; }, afterWrite: () => { committed = true; } });
+  } catch (error) {
+    if (committed) return;
+    if (began) throw new KeyEditUncertain(name);
+    throw refusal?.() ?? new KeyEditRefused(name, error);
+  }
+}
+
+/** The config's keys as a source reads and saves its own, each edit telling its outcome (`keyEdit`). */
 export function configKeys(config: Pick<ConfigStore, "load" | "addKey" | "updateKey">): CredentialKeys {
   return {
     find: async (name) => (await config.load()).keys.find((key) => key.name === name),
-    add: async (name, fields) => { await config.addKey(name, fields); },
+    add: (name, fields) => keyEdit(name, (options) => config.addKey(name, fields, options)),
     // A source's own replacement, asked again under the config's lock: never over another kind of key put there meanwhile.
-    update: async (name, fields, replaces) => {
+    update: (name, fields, replaces) => {
       let changed = false;
-      try {
-        await config.updateKey(name, fields, replaces ? { precondition: (household) => {
+      return keyEdit(name, (options) => config.updateKey(name, fields, {
+        ...options,
+        ...(replaces ? { precondition: (household: Household) => {
           const current = household.keys.find((key) => key.name === name);
           changed = current !== undefined && !replaces(current);
           return changed ? "another kind of key" : undefined;
-        } } : {});
-      } catch (error) {
-        if (changed) throw new KeyKindChanged(name);
-        throw error;
-      }
+        } } : {}),
+      }), () => (changed ? new KeyKindChanged(name) : undefined));
     },
   };
 }
@@ -65,6 +80,7 @@ export function startCredentialSources(sources: Iterable<CredentialSource>, conf
       root, removeKey: async (key) => { await removeKeyFolder(root, key); },
       readKeyFile: (key, file, max) => readKeyFile(root, key, file, max),
       writeKeyFile: (key, file, text) => writeKeyFile(root, key, file, text),
+      removeKeyFile: async (key, file) => { await removeKeyFile(root, key, file); },
       readKeyFileSync: (key, file, max) => readKeyFileSync(root, key, file, max),
       sweepLegacy: (spec, sweep) => sweepLegacy(root, spec, sweep),
       ...deps(source),

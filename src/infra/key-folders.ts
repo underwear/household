@@ -84,3 +84,8 @@ export function readKeyFileSync(root: string, key: string, file: string, max: nu
     } finally { closeSync(handle); }
   } catch { return undefined; }
 }
+
+/** File `file` of key `key`'s folder removed alone (a link as a link), the folder synced; its siblings and folder stay. */
+export async function removeKeyFile(root: string, key: string, file: string): Promise<"removed" | "absent"> {
+  return removePlainEntry(root, keyInside(root, key, file), `key '${key}'s ${file}`);
+}

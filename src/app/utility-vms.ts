@@ -199,10 +199,18 @@ export class UtilityVms {
     let asked = false;
     let settleBoot: (() => void) | undefined;
     let booted: BootedUtility | undefined;
+    /** Given up during the boot, its place and possible VM already seen to (`gaveUp` below). */
+    let released = false;
+    // The caller giving up (`signal`) ends its wait at once, through the network's reload, the image and the boot alike.
+    const gaveUp = new Promise<"gave-up">((resolve) => {
+      if (!ask.signal) return;
+      if (ask.signal.aborted) resolve("gave-up");
+      else ask.signal.addEventListener("abort", () => resolve("gave-up"), { once: true });
+    });
     try {
       if (!alive()) throw gone();
       this.deps.subjects.set(pet, utilitySubject(pet, ask.hosts));
-      await this.deps.network();
+      await Promise.race([this.deps.network(), gaveUp]);
       if (!alive()) throw gone();
       // Asked right before the VM is started, once its image is ready: from a yes on, a VM of this name may exist, and
       // a stop's drain waits for this boot until it is handed out or its first removal has begun.
@@ -215,16 +223,32 @@ export class UtilityVms {
         }
         return true;
       };
-      try {
-        asked = true;
-        booted = await this.deps.boot(image, { house: UTILITY_SUBJECT, pet }, ask.utility.env, {
-          utility: ask.purpose, ...(ask.progress ? { progress: tell } : {}), ...(ask.lasting ? { lasting: true } : {}), still: mayStart,
-        });
-      } catch (error) {
-        throw alive() ? error : gone();
+      asked = true;
+      const boot = this.deps.boot(image, { house: UTILITY_SUBJECT, pet }, ask.utility.env, {
+        utility: ask.purpose, ...(ask.progress ? { progress: tell } : {}), ...(ask.lasting ? { lasting: true } : {}), still: mayStart,
+      });
+      const outcome = await Promise.race([boot.then((vm) => ({ vm }), (error: unknown) => ({ error })), gaveUp.then(() => ({ gaveUp: true as const }))]);
+      if ("gaveUp" in outcome) {
+        released = true;
+        this.dropSubject(pet);
+        if (!settleBoot) {
+          // No VM can start any more (its start is asked of `still`, which now says no): its place goes at once.
+          this.sources.delete(pet);
+          letGo();
+          void boot.catch(() => {});
+        } else {
+          // A VM may exist: its place is held until its removal is confirmed, once the boot has returned.
+          const started = settleBoot;
+          void boot.catch(() => {}).finally(() => { void this.retire(pet, letGo).finally(started); });
+        }
+        throw gone();
       }
+      if ("error" in outcome) throw alive() ? outcome.error : gone();
+      booted = outcome.vm;
       if (!alive()) throw gone();
     } catch (error) {
+      // Given up during the boot: what it holds is let go above (at once, or once the VM is confirmed gone).
+      if (released) throw error;
       this.dropSubject(pet);
       // A failed partial boot, or a caller gone after the boot: its place is held until the VM is confirmed gone.
       // Its first removal awaited before the caller hears (a renewal's keeper holds its key until then, so a stop's wait

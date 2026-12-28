@@ -3500,7 +3500,13 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         // Whose each sign-in is, from the first source that holds one of that name.
         signins: (key) => signinInfo(sources, key),
         // Its sign-in's data deleted in a task of its own, its renewal cut first (the answer never waits for it).
-        removeSignin: (key, edit) => keyDeletions.remove(key, edit),
+        // A confirmed removal of a name ends every sign-in of that name under way, whichever source's the key was (a
+        // pasted key's removal too): none reclaims the name later (P6.4b M4). Its deletion stays its owner's.
+        removeSignin: async (key, edit) => {
+          const removed = await keyDeletions.remove(key, edit);
+          for (const { live } of sources) { try { live.endSignins?.(key); } catch { /* the removal stands */ } }
+          return removed;
+        },
         credentialTimes,
         generatedTokens,
         secretValues: () => savedSecrets(),

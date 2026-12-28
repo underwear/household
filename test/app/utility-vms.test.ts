@@ -588,3 +588,45 @@ test("M7: every utility exec is bounded: its output capped (64 KiB unless its gu
   expect(guards).toHaveLength(3);
   await vm.close();
 });
+
+test("review M2 (GPT's repro): two sign-ins hold the places, a renewal waits; one cancelled while its image comes ends at once and lets its place go", async () => {
+  const image = Promise.withResolvers<void>();
+  const r = rig({ boot: async (_image, identity, _env, options) => {
+    await image.promise; // the image's download
+    if (options.still && !options.still()) throw new Error("no longer wanted");
+    return { exec: async () => ({ ok: true, output: identity.pet }) };
+  } });
+  const signins = [new AbortController(), new AbortController()];
+  const opening = signins.map((controller) => r.vms.open(ask({ source: "codex-chatgpt", purpose: "signin", signal: controller.signal })).then(() => "open", (error: Error) => error.message));
+  await waitFor(() => r.vms.load("codex-chatgpt").held === 2);
+  const renewal = r.vms.open(ask({ source: "codex-chatgpt", purpose: "renew" }));
+  await waitFor(() => r.vms.load("codex-chatgpt").waiting === 1);
+  signins[0]!.abort();
+  // Ended at once (no VM could start: its `still` would now say no), its place passed on to the renewal.
+  expect(await Promise.race([opening[0], Bun.sleep(500).then(() => "still pending")])).not.toBe("still pending");
+  await waitFor(() => r.vms.load("codex-chatgpt").waiting === 0);
+  image.resolve();
+  const vm = await renewal;
+  expect(await opening[1]).toBe("open");
+  await vm.close();
+});
+
+test("review M2: a sign-in cancelled after its VM may have started ends at once, but its place is held until that VM's removal is confirmed", async () => {
+  const booting = Promise.withResolvers<void>();
+  const r = rig({ boot: async (_image, identity, _env, options) => {
+    if (options.still && !options.still()) throw new Error("no longer wanted");
+    await booting.promise; // runContainer under way: a VM of this name may exist
+    return { exec: async () => ({ ok: true, output: identity.pet }) };
+  } });
+  const controller = new AbortController();
+  const opening = r.vms.open(ask({ source: "codex-chatgpt", purpose: "signin", signal: controller.signal })).then(() => "open", (error: Error) => error.message);
+  await waitFor(() => r.vms.load("codex-chatgpt").held === 1);
+  await Bun.sleep(10);
+  controller.abort();
+  expect(await Promise.race([opening, Bun.sleep(500).then(() => "still pending")])).not.toBe("still pending");
+  // Its place stays until the boot has returned and the VM's removal is confirmed.
+  expect(r.vms.load("codex-chatgpt").held).toBe(1);
+  booting.resolve();
+  await waitFor(() => r.vms.load("codex-chatgpt").held === 0);
+  expect(r.removed).toHaveLength(1);
+});

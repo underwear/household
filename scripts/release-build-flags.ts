@@ -91,3 +91,25 @@ export function copyPluginSkills(plugins: string, share: string): string[] {
  * `images.yml` builds and locks exactly these (`IMAGES`; test/scripts/workflows.test.ts).
  */
 export const releaseImageNames = (): string[] => harnessImages(knownAgents().values(), bundledPlugins(), bundledManifest).map((each) => each.image);
+
+/**
+ * What is wrong with a release archive's member list (`tar tzf`), or nothing: everything under one `<name>/` folder,
+ * and its `bin/` holding exactly `house` (P6.4b: Household ships no Codex, nor any other program beside it).
+ */
+export function archiveProblems(members: readonly string[], name: string): string[] {
+  const problems: string[] = [];
+  const inside = members.map((member) => member.replace(/^\.\//, "")).filter((member) => member !== "");
+  for (const member of inside) if (member !== `${name}/` && !member.startsWith(`${name}/`)) problems.push(`${member} is outside ${name}/`);
+  const bin = inside.filter((member) => member.startsWith(`${name}/bin/`) && member !== `${name}/bin/`).map((member) => member.slice(`${name}/bin/`.length));
+  if (bin.length !== 1 || bin[0] !== "house") problems.push(`bin/ holds ${bin.length ? bin.join(", ") : "nothing"}, not exactly house`);
+  for (const member of inside) if (/codex/i.test(member.slice(name.length)) && !member.includes("/share/")) problems.push(`${member} names Codex`);
+  return problems;
+}
+
+/** The packed archive `dist/<name>.tar.gz`, its members listed as tar sees them and checked (`archiveProblems`). */
+export function checkReleaseArchive(dist: string, name: string): void {
+  const listed = Bun.spawnSync(["tar", "-tzf", `${name}.tar.gz`], { cwd: dist, stdout: "pipe", stderr: "inherit" });
+  if (listed.exitCode !== 0) throw new Error(`tar -t failed (${listed.exitCode})`);
+  const problems = archiveProblems(listed.stdout.toString().split("\n"), name);
+  if (problems.length) throw new Error(`the release archive is not what it should be: ${problems.join("; ")}`);
+}

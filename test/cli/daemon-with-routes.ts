@@ -35,9 +35,11 @@ export interface RoutesDaemonOptions {
   /** …or fails then, with these words. */
   deviceFails?: string;
   startingFor?: number;
+  /** A device start's first phase, told at once, and how long the start then takes (ms) before its code. */
+  deviceStart?: { phase: "queued" | "image" | "booting"; ms: number };
 }
 
-export async function daemonWithRoutes(paths: Paths, config: ConfigStore, { deviceDoneAt = Infinity, deviceFails, startingFor = 0 }: RoutesDaemonOptions = {}) {
+export async function daemonWithRoutes(paths: Paths, config: ConfigStore, { deviceDoneAt = Infinity, deviceFails, startingFor = 0, deviceStart }: RoutesDaemonOptions = {}) {
   const calls: ApiCall[] = [];
   /** The ids of the sign-ins the routes started, in order. */
   const started: string[] = [];
@@ -65,7 +67,8 @@ export async function daemonWithRoutes(paths: Paths, config: ConfigStore, { devi
   };
   let settle: (() => Promise<void>) | undefined;
   const device: DeviceSignin = {
-    start: async (name, note) => {
+    start: async (name, note, options) => {
+      if (deviceStart) { options?.progress?.(deviceStart.phase); await Bun.sleep(deviceStart.ms); }
       let end!: (error?: Error) => void;
       const done = new Promise<void>((resolve, reject) => { end = (error) => (error ? reject(error) : resolve()); });
       settle = async () => {
@@ -73,7 +76,7 @@ export async function daemonWithRoutes(paths: Paths, config: ConfigStore, { devi
         await save(name, { provider: "openai", value: "codex-chatgpt:own-account", note: note ?? "Household ChatGPT subscription" });
         end();
       };
-      return { url: DEVICE_URL, code: DEVICE_CODE, done, cancel: () => { settle = undefined; } };
+      return { url: DEVICE_URL, code: DEVICE_CODE, done, cancel: () => { settle = undefined; return true; } };
     },
   };
   const sourceSignins = new SourceSignins({

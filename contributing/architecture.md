@@ -585,7 +585,7 @@ dot-separated parts they have (Codex's 3, its old predicate exactly). Core refus
 that rule (`placeholderMatches`, the one matcher), wherever a typed key comes in (`typedKeyProblem`, from every installed
 harness's manifest: its plugin on, off or failed), and an override keeps the bundled one's. The ChatGPT sign-in
 source stays core's, in `src/agent-adapters/codex-app-server/` (`credential-source.ts`, `renewals.ts`, `vm-renew.ts`,
-`sweep.ts`, `host-auth.ts`, `host-codex.ts`, `auth.ts`), until P6.9. Its renewals run in utility VMs of the Codex
+`vm-login.ts`, `auth.ts`; its legacy sweep is core's `src/infra/legacy-sweep.ts`), until P6.9. Its renewals run in utility VMs of the Codex
 harness's locked image (P6.4a, whatever the Codex plugin's state): a keeper per reload generation only reads each store
 (`CredentialSourceDeps.readKeyFile`, core's plain-folder rules, 64 KiB) and publishes its token with its usable cutoff;
 one `CodexRenewals` worker per live source renews one key at a time, its backoff outliving keepers, booting the VM with no
@@ -610,7 +610,15 @@ awaited (`DeviceAttempts`): a replacement, a cancel, a confirmed removal of its 
 signal (`LiveCredentialSource.closeSignins`) ends it unless it has started saving, and it is checked again under the
 store's lock at promotion. Clients give each device sign-in its id before they ask (`attempt` in the POST), so a start
 still coming up can be followed (`starting`, with its phases) and cancelled; a late answer never stands for the next
-attempt. A definite refusal of an account switch puts the previous store back. The release archive carries no Codex.
+attempt; an id once used or cancelled (even before its POST came) is never started, and a sign-in already saving can't be
+cancelled or replaced (`tooLate`) and stays to tell its outcome. A cancel ends a start at once through the queue, the
+network's reload, the image and the boot (`UtilityVms.open` races its signal): a place is let go at once when no VM can
+start, held until removal is confirmed when one may have. A key edit's outcome is the config store's to tell
+(`configKeys`, from `beforeWrite` and `afterWrite`): definitely refused (`KeyEditRefused`: this attempt's file goes back to
+what was there, or goes alone, its folder and siblings kept), uncertain (`KeyEditUncertain`) or committed (the new file
+stays); a previous store that can't be read is never overwritten. A save under way is joined by the stop (bounded), and
+any confirmed removal of a name ends that name's sign-ins under way (`endSignins`). The owner reads only fixed words of a
+failure. The release build checks the packed archive's members before upload (exactly `bin/house` under `bin/`).
 Known residual risk until P6.8's `commit()`: a sign-in's file is written
 before its key in household.yaml (one lock orders them, nothing rolls both back). Tests use the plugin
 through `test/plugins/codex-kit.ts` (`codexAppServer`, `withCodex()`; `withClaudeCode()` has both).

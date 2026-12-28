@@ -7,7 +7,7 @@ import { missingFromBinary } from "../../scripts/image-lock";
 import { formatImageLock, parseImageLock } from "../../src/core/image-lock";
 import { tempDir } from "../helpers";
 import { statSync, symlinkSync } from "node:fs";
-import { packRelease } from "../../scripts/release-build-flags";
+import { archiveProblems, checkReleaseArchive, packRelease } from "../../scripts/release-build-flags";
 
 const REPO = join(import.meta.dir, "../..");
 const inputs = (metafile: string) => Object.keys(JSON.parse(readFileSync(metafile, "utf8")).inputs as Record<string, unknown>);
@@ -184,9 +184,27 @@ test("P6.4b: no Codex on the host: the release build packs none, package.json pi
   const { readFileSync: read } = await import("node:fs");
   const { join: at } = await import("node:path");
   const build = read(at(REPO, "scripts", "build-release.ts"), "utf8");
-  expect(build).not.toMatch(/codex/i);
+  expect(build).not.toContain("@openai/codex");
+  expect(build).not.toMatch(/"codex"|bin\/codex/);
   const pkg = JSON.parse(read(at(REPO, "package.json"), "utf8"));
   expect(Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }).filter((name) => name.includes("codex"))).toEqual([]);
   expect(read(at(REPO, "bun.lock"), "utf8")).not.toContain("@openai/codex");
   expect(JSON.parse(read(at(REPO, "src", "plugins", "codex", "image", "codex", "package.json"), "utf8")).dependencies["@openai/codex"]).toBeDefined();
+});
+
+test("review N2: the release build checks the archive as packed, before upload: exactly bin/house under bin/, nothing of Codex", () => {
+  const dist = tempDir(), name = "household-v0.0.0-test";
+  mkdirSync(join(dist, name, "bin"), { recursive: true });
+  mkdirSync(join(dist, name, "share", "plugins", "codex"), { recursive: true });
+  writeFileSync(join(dist, name, "bin", "house"), "#!/bin/sh\n", { mode: 0o755 });
+  writeFileSync(join(dist, name, "share", "plugins", "codex", "SKILL.md"), "a bundled plugin's skill\n");
+  packRelease(dist, name);
+  expect(() => checkReleaseArchive(dist, name)).not.toThrow();
+  // A program packed beside house (Codex, say): refused, the archive as tar lists it.
+  writeFileSync(join(dist, name, "bin", "codex"), "#!/bin/sh\n", { mode: 0o755 });
+  packRelease(dist, name);
+  expect(() => checkReleaseArchive(dist, name)).toThrow("bin/ holds");
+  expect(archiveProblems([`${name}/`, `${name}/bin/`, `${name}/bin/house`, `${name}/vendor/codex`], name)).toEqual([`${name}/vendor/codex names Codex`]);
+  expect(archiveProblems([`${name}/bin/house`, "elsewhere/x"], name)).toEqual(["elsewhere/x is outside household-v0.0.0-test/"]);
+  expect(archiveProblems([`${name}/`], name)).toEqual(["bin/ holds nothing, not exactly house"]);
 });

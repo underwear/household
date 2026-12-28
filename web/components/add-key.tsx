@@ -93,9 +93,11 @@ export function AddKeyDialog({ keys, setup, again, onClose, onDone }: {
       children: (
         <>
           {!again && !connect.started && (
-            <TextField label="Key name" mono value={name} onChange={setName} placeholder={method.name}
+            <TextField label="Key name" mono value={name} onChange={setName} placeholder={method.name} readOnly={connect.startingDevice}
               error={taken ? `${name.trim()} exists already.` : undefined} hint="Workspaces and overage: Edit, once it's added." />
           )}
+          {/* A device sign-in's start coming up (an image, a boot): cancellable already, while the dialog is busy. */}
+          {connect.startingDevice && <button type="button" className="btn" onClick={connect.cancel}>Cancel sign-in</button>}
           {again?.signin && <p className="hint">Now: {signinAccount(again.signin, method.input.kind === "signin" ? method.input.service : "its")}. Another account moves its bots there.</p>}
           {connect.body}
         </>

@@ -36,3 +36,12 @@ test("H3: the link handed back is always the pinned constant, whatever spacing C
   expect(prompt).toEqual({ url: DEVICE_PAGE, code: "FRZT-9KQ2M" });
   expect(DEVICE_PAGE).toBe("https://auth.openai.com/codex/device");
 });
+
+test("review N1: the code is four, a hyphen, four or five; a prompt followed by a line still being written waits for it", () => {
+  expect(devicePrompt(PRINTED.replace("FRZT-9KQ2M", "FRZTX-9KQ2"))).toBe("refused");
+  expect(devicePrompt(PRINTED.replace("FRZT-9KQ2M", "FRZTX-9KQ2M"))).toBe("refused");
+  expect(devicePrompt(PRINTED.replace("FRZT-9KQ2M", "FRZT-9KQ2"))).toEqual({ url: DEVICE_PAGE, code: "FRZT-9KQ2" });
+  // A second link already visible without its final line break: not accepted yet, and refused once whole.
+  expect(devicePrompt(`${PRINTED}Or https://evil.example/device`)).toBeUndefined();
+  expect(devicePrompt(`${PRINTED}Or https://evil.example/device\n`)).toBe("refused");
+});
