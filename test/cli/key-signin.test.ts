@@ -85,7 +85,7 @@ test("with a daemon running, no credential source runs in the CLI: sign-ins of e
   await keySignin(device.keyDeps, "codex-chatgpt", "fresh", { note: "family", pollMs: 10 });
   expect(device.said).toContain("Open https://auth.example/device on any device, sign in, and enter the code WXYZ-12345.");
   expect(device.said).toContain("key 'fresh' signed in; its sign-in stays with Household");
-  expect(daemon.calls.find(({ method, path }) => method === "POST" && path === "/api/sources/codex-chatgpt/signin")?.body).toEqual({ key: "fresh", note: "family" });
+  expect(daemon.calls.find(({ method, path }) => method === "POST" && path === "/api/sources/codex-chatgpt/signin")?.body).toEqual({ key: "fresh", attempt: expect.stringMatching(/^[0-9a-f-]{36}$/), note: "family" });
   // A removal: the daemon's route.
   expect(await keyRemove(device.keyDeps, "fresh")).toBe("daemon");
   expect(daemon.said()).toContain("DELETE /api/keys/fresh");
