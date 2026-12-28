@@ -146,7 +146,7 @@ test("once Household is stopping (mayRenew false) a due token boots no renewal V
   keeper.stop();
 });
 
-test("a stop that begins while the renewal VM boots: the VM closes before the refresh token goes in; a renewal failing during a stop logs nothing", async () => {
+test("a stop that begins while the renewal VM boots: the VM closes before the refresh token goes in, logging nothing; one failing after its refresh token went in is said", async () => {
   const store = new SigninStore(join(tempDir(), "claude-auth"));
   await store.save("claude", credentials("old", Date.now() + 30 * 60_000), account);
   let open = true;
@@ -161,15 +161,54 @@ test("a stop that begins while the renewal VM boots: the VM closes before the re
   await waitFor(() => closed === 1, RENEWED_WITHIN_MS);
   expect([commands, closed, logs]).toEqual([[], 1, []]);
   keeper.stop();
-  // Closed after the refresh token went in, the renewal failing (its VM removed by the stop): no "renewal failed" line.
+  // Failing after the refresh token went in, Household stopping meanwhile: the old tokens may be dead, so it is said
+  // (nothing is scheduled: the next start looks again).
   const failing = new SigninStore(join(tempDir(), "claude-auth"));
   await failing.save("claude", credentials("old", Date.now() + 30 * 60_000), account);
   let stopping = false;
   const quiet: string[] = [];
   const second = await startClaudeRefresh({ keys: [{ name: "claude", value: "claude-signin:org-1" }], onToken: () => {}, log: (text) => quiet.push(text), mayRenew: () => !stopping }, { store: failing, state: new SigninState(), launch: async () => ({ exec: async () => { stopping = true; return { ok: false, output: "" }; }, close: async () => {} }) });
-  await Bun.sleep(1300);
-  expect(quiet).toEqual([]);
+  await waitFor(() => quiet.length > 0, RENEWED_WITHIN_MS);
+  await Bun.sleep(100);
+  expect(quiet).toEqual(["Claude sign-in 'claude': renewal failed; its token holds for now"]);
   second.stop();
+});
+
+test("a keeper ended while its renewal's exchange is under way (its harness turned off, a reload): the exchange goes on; failing, it is said", async () => {
+  const store = new SigninStore(join(tempDir(), "claude-auth"));
+  await store.save("claude", credentials("old", Date.now() + 30 * 60_000), account);
+  let fail!: () => void;
+  const failing = new Promise<void>((resolve) => { fail = resolve; });
+  let exchanging = false;
+  let closed = 0;
+  const logs: string[] = [];
+  const keeper = await startClaudeRefresh({ keys: [{ name: "claude", value: "claude-signin:org-1" }], onToken: () => {}, log: (text) => logs.push(text) }, {
+    store, state: new SigninState(),
+    launch: async () => ({ exec: async () => { exchanging = true; await failing; return { ok: false, output: "" }; }, close: async () => { closed++; } }),
+  });
+  await waitFor(() => exchanging, RENEWED_WITHIN_MS);
+  keeper.stop();
+  await Bun.sleep(100);
+  expect([closed, logs]).toEqual([0, []]); // not cut by its keeper's end
+  fail();
+  await waitFor(() => logs.length > 0 && closed === 1, 5_000);
+  expect(logs).toEqual(["Claude sign-in 'claude': renewal failed; its token holds for now"]);
+});
+
+test("a renewal failing as Household stops is said over only after its failure's line, however slow the read that picks its words", async () => {
+  const store = new SigninStore(join(tempDir(), "claude-auth"));
+  await store.save("claude", credentials("old", Date.now() + 30 * 60_000), account);
+  let stopping = false;
+  const events: string[] = [];
+  const read = store.credentials.bind(store);
+  store.credentials = async (name: string) => { if (stopping) await Bun.sleep(300); return read(name); };
+  const keeper = await startClaudeRefresh({
+    keys: [{ name: "claude", value: "claude-signin:org-1" }], onToken: () => {}, mayRenew: () => !stopping,
+    log: (text) => events.push(`log ${text}`), renewing: (name, underway) => events.push(`${name} ${underway}`),
+  }, { store, state: new SigninState(), launch: async () => ({ exec: async () => { stopping = true; return { ok: false, output: "" }; }, close: async () => {} }) });
+  await waitFor(() => events.includes("claude false"), RENEWED_WITHIN_MS + 2_000);
+  expect(events).toEqual(["claude true", "log Claude sign-in 'claude': renewal failed; its token holds for now", "claude false"]);
+  keeper.stop();
 });
 
 test("a token that runs out while a failed renewal backs off is withdrawn as it does and renewed at once, not when the backoff ends (once its reload has handed it over)", async () => {

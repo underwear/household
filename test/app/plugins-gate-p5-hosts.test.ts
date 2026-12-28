@@ -1,15 +1,17 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseDocument } from "yaml";
 import { RELEASE_BUILD_ENV, releaseBuildArgv } from "../../scripts/release-build-flags";
+import type { StatusReport } from "../../src/app/daemon";
 import { importHousehold } from "../../src/app/import";
 import { pluginsDir } from "../../src/app/plugin-host";
 import { bundledFiles } from "../../src/app/plugins";
 import { RUN_PATH } from "../../src/infra/plugin-process";
 import { digestPluginFolder } from "../../src/infra/plugin-sources";
+import { callControl } from "../../src/infra/control-socket";
 import { runCommand } from "../../src/infra/process";
 import { tempDir, waitFor } from "../helpers";
 import { mailbox } from "../plugins/mail-servers";
@@ -90,7 +92,8 @@ const gate = async () => { const g = await hostsGate(); closers.push(() => g.clo
 
 const REFUSED = "it asks for the grant process, which Household doesn't open to other plugins yet";
 const NOT_READING = "a program reaches an inbox's address only while it reads that inbox (its kind's poll or test)";
-const MAIL_FAILED = "Mail polling failed. Check server, port, connection security, credentials and folder; stable UIDs are required.";
+/** What a mailbox inbox says while Mail can run no program (python3 missing). */
+const NO_PYTHON_WORDS = "Not checked: plugin Mail can't read it, because python3 is not installed on this computer. Install python3 where Household runs; the next check finds it";
 const UNAVAILABLE = "This inbox's source (imap) is unavailable now: its settings and events are kept";
 const OFF_WORDS = "not checked: it needs plugin Mail, which is off (Settings → Plugins, or `house plugin enable mail`); its settings and events are kept";
 const INHERITED = "Household's own Mail can't start while a local plugin named mail from an older Household is installed: remove it (`house plugin remove mail`)";
@@ -406,7 +409,9 @@ test.if(!!OPENSSL)("Process (M9, n7), no python3: Mail is degraded with the word
   kept(await g.started({ plugins: { python: undefined, findPython: () => found } }));
   expect(await g.stateOf("mail")).toBe("degraded: python3 is not installed on this computer");
   expect((await g.addMailbox("mailbox", server)).status).toBe(201);
-  expect(checkError(await g.check("mailbox"))).toBe(MAIL_FAILED);
+  // The inbox says why (Mail's own reason), never the failed read's words that send the owner to the server (QA m1).
+  expect(checkError(await g.check("mailbox"))).toBe(NO_PYTHON_WORDS);
+  expect((await g.inbox("mailbox"))?.status.error).toBe(NO_PYTHON_WORDS);
   expect([server.connections(), await g.ledger(), g.spawns.length, g.given("Old mail")]).toEqual([0, { runs: 0, stopped: 0, refused: 1, stderrBytes: 0, leftovers: 0 }, 0, 0]);
   if (!PYTHON) return;
   // Installed since: the next check finds it.
@@ -415,6 +420,28 @@ test.if(!!OPENSSL)("Process (M9, n7), no python3: Mail is degraded with the word
   expect(await g.stateOf("mail")).toBe("active");
   await g.delivered("Old mail");
   expect([server.connections(), g.spawns.length]).toEqual([1, 1]);
+}, 60_000);
+
+test.if(!!OPENSSL && !!PYTHON)("Process (M9, n7), python3 gone while Household runs: the run that finds it gone makes it not ready (status, Mail degraded), the inbox says why; back, the next check finds it", async () => {
+  const g = await gate();
+  const server = await g.mailServer();
+  // python3 as found at the start: a link that goes away while Household runs.
+  const link = join(tempDir(), "python3");
+  symlinkSync(PYTHON!, link);
+  let found: string | undefined = link;
+  kept(await g.started({ plugins: { python: link, findPython: () => (existsSync(link) ? found : undefined) } }));
+  expect(await g.stateOf("mail")).toBe("active");
+  expect((await g.addMailbox("mailbox", server)).status).toBe(201);
+  rmSync(link);
+  found = undefined;
+  expect(checkError(await g.check("mailbox"))).toBe(NO_PYTHON_WORDS);
+  expect(await g.stateOf("mail")).toBe("degraded: python3 is not installed on this computer");
+  expect((await callControl<StatusReport>(g.paths.socket, "/status"))!.python).toBeNull();
+  // Back: the next check finds it, and Mail works fully again.
+  symlinkSync(PYTHON!, link);
+  found = link;
+  expect(fine(await g.check("mailbox"))).toEqual([200, undefined]);
+  expect([await g.stateOf("mail"), (await callControl<StatusReport>(g.paths.socket, "/status"))!.python]).toEqual(["active", link]);
 }, 60_000);
 
 test.if(RUNS)("Process (M9, n7), a mail server's name rebinding: public when saved and at Household's check, 127.0.0.1's relay port at the run's own screen: refused, the program never started; the owner reads why, the bots get nothing", async () => {

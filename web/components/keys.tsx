@@ -60,7 +60,22 @@ export function KeysSection({ keys, houses, providers, setup, noteMax, refresh, 
       body: key.pets.length > 0 ? `${key.pets.join(", ")} run${key.pets.length > 1 ? "" : "s"} on it: give ${key.pets.length > 1 ? "them" : "it"} another key first.` : "No bot runs on it.",
       confirmLabel: "Remove",
       danger: true,
-      onConfirm: () => save(api.removeKey(key.name), `Key ${key.name} removed`),
+      onConfirm: async () => {
+        let deleting: string | undefined;
+        const removal = api.removeKey(key.name).then((answer) => {
+          deleting = answer.signinDeletions?.find((each) => each.key === key.name)?.why;
+          return answer;
+        });
+        try {
+          const warning = await written(removal);
+          // Its sign-in's deletion not over when the answer came: said, with why (as `house status` says it).
+          if (warning !== undefined) notify(warning, true);
+          else if (deleting !== undefined) notify(`Key ${key.name} removed; its sign-in is still being deleted: ${deleting}`, true);
+          else notify(`Key ${key.name} removed`);
+        } finally {
+          await refresh();
+        }
+      },
     });
   return (
     <Section

@@ -302,14 +302,15 @@ describe.if(!!PYTHON)("ctx.process (P5.8)", () => {
     expect((await ran.promise).code).toBe(0);
     expect(ran.dispatched()).toBe(1);
     expect(view(echoing.host, "ledger").processes).toMatchObject({ runs: 1, refused: 0 });
-    // No interpreter at the spawn: refused, no run, nothing dispatched.
+    // No interpreter at the spawn (gone since it was found): refused, no run, nothing dispatched; python3 is not ready
+    // any more, and the plugin says why.
     const missing = ledgerWith(ECHO, { python: "/nonexistent/python3" });
     await start(missing.host, on("ledger"));
     const failed = missing.kind().execute(() => missing.contexts[0]!.process!.run("driver", { stdin: {} }), 10_000);
     if ("off" in failed) throw new Error("off");
-    expect(await reason(failed.promise)).toBe("python3 could not be started");
+    expect(await reason(failed.promise)).toBe("python3 is not installed on this computer");
     expect(failed.dispatched()).toBe(0);
-    expect(view(missing.host, "ledger").processes).toMatchObject({ runs: 0, refused: 1 });
+    expect(view(missing.host, "ledger")).toMatchObject({ state: "degraded", reason: "python3 is not installed on this computer", processes: { runs: 0, refused: 1 } });
   });
 
   test("a destination's lookup honours the run's deadline and signal: a queued successor starts promptly after a cancelled or expired caller, which never started", async () => {

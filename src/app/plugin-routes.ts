@@ -39,7 +39,7 @@ export interface PluginsView {
 /** What turning a plugin on or off came to: it on its own row, and what was done ("tried again": the breaker's mark cleared). */
 export interface PluginToggleView {
   plugin: PluginView;
-  done: "turned on" | "tried again" | "turned off" | "waits for a restart" | "turned on, but it failed" | `turning on in ${number} s: the previous run is still finishing` | "turns on once its previous run has finished" | `turning off: ${string}`;
+  done: "turned on" | "tried again" | "turned off" | "waits for a restart" | "turned on, but it failed" | `turning on in ${number} s: its previous run may still save data for a minute after it ended` | "turns on once its previous run has finished" | `turning off: ${string}`;
   /** The reload goes on past the wait (it starts bots): its result is the log's. */
   applying?: true;
 }
@@ -282,8 +282,9 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
         const done: PluginToggleView["done"] = now.state === "disabling" ? "turns on once its previous run has finished"
           : state.applying ? (failed || breaker ? "tried again" : "turned on")
           : now.reason === RESTART_WORDS ? "waits for a restart" : now.state === "failed" ? "turned on, but it failed"
-          // Its previous run still finishing (p4-design.md §2.6 c): on as soon as it has, by a reload of its own.
-          : now.startsIn !== undefined && now.state === "disabled" ? `turning on in ${now.startsIn} s: the previous run is still finishing`
+          // Its previous run's window still open (p4-design.md §2.6 c: its continuations may still write its records): on once it
+          // closes, by a reload of its own.
+          : now.startsIn !== undefined && now.state === "disabled" ? `turning on in ${now.startsIn} s: its previous run may still save data for a minute after it ended`
           : failed || breaker ? "tried again" : "turned on";
         return json({ plugin: now, done, ...state } satisfies PluginToggleView);
       }

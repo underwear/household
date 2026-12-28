@@ -34,6 +34,7 @@ import { backupFindings } from "./backup-guard";
 import { restoreMarkerProblem } from "./migrate-restore";
 import { microvmRuntime, standaloneMsbIsolation } from "./runtime-services";
 import { strayErrorsLine } from "./stray-errors";
+import { signinDeletionLine } from "./key-deletions";
 import { overlapOf, protectedFolderList } from "../infra/volume-folders";
 import { defaultMicrosandboxPaths, microsandboxPaths, relocatedMicrosandboxPaths, type MicrosandboxPathOptions } from "../infra/microsandbox-paths";
 import { installedServices, type ServiceStop } from "../infra/service-units";
@@ -332,7 +333,7 @@ export async function doctor({ paths, config, agents = knownAgents(), run, image
       }
       findings.push(...vmFindings(status), ...placementFindings(status, findings), ...degradedFindings(status), ...channelProblemFindings(status), ...signedOutFindings(status), ...pluginFindings(status), ...paused);
       if (status.strayErrors) findings.push({ ok: true, warning: true, text: strayErrorsLine(status.strayErrors) });
-      findings.push(...outboundFindings(status), ...connectorRecordFindings(status), ...destinationFindings(status), ...sourceSecretFindings(status), ...orphanedSourceFindings(status), ...downgradeFindings(status));
+      findings.push(...outboundFindings(status), ...connectorRecordFindings(status), ...destinationFindings(status), ...sourceSecretFindings(status), ...signinDeletionFindings(status), ...orphanedSourceFindings(status), ...downgradeFindings(status));
     }
   } catch (error) {
     findings.push({ ok: false, text: `daemon: does not answer properly (${(error as Error).message})` });
@@ -405,6 +406,10 @@ export const connectorRecordFindings = (status: Pick<StatusReport, "connectorRec
  */
 export const sourceSecretFindings = (status: Pick<StatusReport, "sourceSecrets">): Finding[] =>
   (status.sourceSecrets ?? []).map((text): Finding => ({ ok: true, warning: true, text }));
+
+/** Removed keys' sign-ins still being deleted (`StatusReport.signinDeletions`): a warning each, with why. */
+export const signinDeletionFindings = (status: Pick<StatusReport, "signinDeletions">): Finding[] =>
+  (status.signinDeletions ?? []).map((each): Finding => ({ ok: true, warning: true, text: signinDeletionLine(each) }));
 
 /** Accounts of credential sources in workspaces that left household.yaml by hand (`StatusReport.orphanedSourceAccounts`): a warning each. */
 export const orphanedSourceFindings = (status: Pick<StatusReport, "orphanedSourceAccounts">): Finding[] =>

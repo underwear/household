@@ -91,6 +91,8 @@ function signinReplaced(household: Household, name: string, value: string | unde
 const CALLBACK_PATH = new RegExp(`^/api/connectors/${CONNECTOR_KIND_SEGMENT}/callback$`);
 
 const RESERVED_SKILL = "Names starting with household- are Household's own skills";
+/** How long a key's removal waits for its sign-in's deletion before it answers (one still going on is said with it). */
+const SIGNIN_DELETION_WAIT_MS = 1_000;
 /** The skill a newly written file starts, when it is a skill's SKILL.md. */
 const newSkill = (path: string) => /^([^/]+)\/SKILL\.md$/.exec(path)?.[1];
 
@@ -230,6 +232,8 @@ export interface WebRoutesDeps {
    * renewal of it ended first (p6-design.md §4.11): `done` once that deletion is over.
    */
   removeSignin?: <T>(key: string, edit: (options: EditOptions) => Promise<T>) => Promise<{ value: T; done: Promise<void> }>;
+  /** Removed keys' sign-ins still being deleted (key, source, why): said beside the keys a write answers with. */
+  signinDeletions?: () => { key: string; source: string; why: string }[];
   /** Every stored credential's value (keys, secrets, tokens, passwords): masked in what an unexpected error logs. */
   secretValues?: () => readonly string[];
   /** When each key and secret was added and last replaced (noted at each look); none: no times shown. */
@@ -620,7 +624,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   const keysWritten = async (household: Household, what: string, status = 200): Promise<Response> => {
     events.info(`web: key ${what}`);
     const state = await applied();
-    return json({ keys: keysOf(household), ...state } satisfies KeysView, status);
+    const deleting = deps.signinDeletions?.() ?? [];
+    return json({ keys: keysOf(household), ...state, ...(deleting.length ? { signinDeletions: deleting } : {}) } satisfies KeysView, status);
   };
 
   /**
@@ -1214,8 +1219,12 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       // A sign-in's tokens go with its key: its pending deletion recorded with the removal (under the config's lock), then
       // deleted in a task of its own (any renewal of it ended first). The answer never waits for it.
       const edit = (options: EditOptions) => config.removeKey(name!, options);
-      const removed = deps.removeSignin ? (await deps.removeSignin(name!, edit)).value : await edit({});
-      return keysWritten(removed, `${name} removed`);
+      if (!deps.removeSignin) return keysWritten(await edit({}), `${name} removed`);
+      const { value, done } = await deps.removeSignin(name!, edit);
+      // Normally over within moments: given that long, so the answer says a deletion still going on (`signinDeletions`).
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([done, new Promise<void>((resolve) => { timer = setTimeout(resolve, SIGNIN_DELETION_WAIT_MS); })]).finally(() => clearTimeout(timer));
+      return keysWritten(value, `${name} removed`);
     }],
     ["GET", /^\/api\/houses\/([^/]+)\/secrets$/, async ({ params: [houseName] }) => {
       const household = await config.load();
