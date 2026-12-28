@@ -388,9 +388,12 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
    * Key `name`'s renewal. Its lock is held only to look at the store and for the exchange and its write, never while a
    * VM waits for a place, an image, a boot or its removal: a removed key's deletion (which takes that lock, and ends the
    * renewal through its hold) never waits for those. A VM that comes after the renewal was ended is closed when it does
-   * (its place and removal are core's utility VMs' to track).
+   * (its place and removal are core's utility VMs' to track). Before a VM boots, under the lock: none once this keeper
+   * has ended (its harness turned off, a reload's successor in force), and none during a failed renewal's backoff
+   * (`backoff`: unless its token ran out, which is renewed at once); `stopped` or `backoff` then. A failure is recorded
+   * (the shared backoff) before whoever waits on it is let go. An exchange already under way is never cut by these.
    */
-  const renewKey = async (name: string, org: string, progress: { handedIn: boolean }): Promise<void> => {
+  const renewKey = async (name: string, org: string, progress: { handedIn: boolean }, backoff: boolean): Promise<"done" | "stopped" | "backoff"> => {
     const cancel = new AbortController();
     let vm: SigninVm | undefined;
     let done: (() => void) | undefined;
@@ -403,6 +406,10 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
         if (state.renewal(name, org)) return "again" as const;
         // Its deletion holds it (the key was removed): nothing is renewed, nothing written.
         if (state.held(name)) return undefined;
+        // This keeper ended while it waited for the renewal before (turned off, replaced): it boots nothing.
+        if (stopped) return "stopped" as const;
+        // That renewal failed (its backoff recorded before it let this one go): none until the backoff ends.
+        if (backoff && (state.retryAt.get(name) ?? 0) > now()) return "backoff" as const;
         const current = await store.credentials(name); // gone (the key was removed): nothing to renew
         if (current.expiresAt - now() >= RENEW_BEFORE_MS) return undefined; // renewed meanwhile
         // Asked right before the VM that will rotate the tokens boots: none once Household is stopping.
@@ -413,7 +420,8 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
         return current;
       });
       if (looked === "again") continue;
-      if (!looked) return;
+      if (looked === "stopped" || looked === "backoff") return looked;
+      if (!looked) return "done";
       break;
     }
     const launched = deps.launch(cancel.signal);
@@ -423,13 +431,14 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
       else cancel.signal.addEventListener("abort", quit, { once: true });
     });
     ended.catch(() => {});
+    let failed = false;
     try {
       try { vm = await Promise.race([launched, ended]); } catch (error) {
         void launched.then((late) => late.close()).catch(() => {});
-        if (cancel.signal.aborted) return;
+        if (cancel.signal.aborted) return "done";
         throw error;
       }
-      if (cancel.signal.aborted) return;
+      if (cancel.signal.aborted) return "done";
       const booted = vm;
       // The exchange and its write, under the key's lock: a removal's deletion waits for these alone.
       await state.lock(name, async () => {
@@ -443,7 +452,13 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
         // Tokens for another account would hand the bots someone else's connectors: kept, never published.
         if (account && account.orgId !== org) { state.foreign.add(name); throw new Error("another account"); }
       });
+      return "done";
+    } catch (error) {
+      failed = !(error instanceof RenewalsClosed) && !cancel.signal.aborted;
+      throw error;
     } finally {
+      // A failure's backoff, shared by every keeper of the key, recorded before a renewal waiting on this one is let go.
+      if (failed) state.retryAt.set(name, now() + RETRY_MS);
       done?.();
       // Its VM's removal outside the lock: waited for by this renewal alone, never when it was ended.
       if (vm && cancel.signal.aborted) void vm.close().catch(() => {});
@@ -454,6 +469,8 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
   const keep = async (name: string, org: string, first: boolean): Promise<void> => {
     if (stopped) return;
     const progress = { handedIn: false };
+    // Its renewal said under way until all of it is over, its failure's line too: a stop waits for that (`renewing`).
+    let renewing = false;
     try {
       let credentials = await store.credentials(name);
       const ended = credentials.refreshTokenExpiresAt !== undefined && credentials.refreshTokenExpiresAt <= now();
@@ -473,20 +490,24 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
       // on its own.
       if (due && !(await handedOver)) return;
       if (stopped) return;
-      if (due) options.renewing?.(name, true);
-      try {
-        // A token that ran out goes once its renewal is under way: meanwhile requests wait for the new one (held, not
-        // refused at once), never take the dead one.
-        if (due && held.get(name) !== undefined && !usable(name, credentials)) await publish(name, undefined);
-        if (due) {
-          await renewKey(name, org, progress);
-          // Its key removed meanwhile (its deletion holds it): nothing more of this keeper's for it, nothing said.
-          if (state.held(name)) return;
-          state.retryAt.delete(name);
-          credentials = await store.credentials(name);
+      if (due) { options.renewing?.(name, true); renewing = true; }
+      // A token that ran out goes once its renewal is under way: meanwhile requests wait for the new one (held, not
+      // refused at once), never take the dead one.
+      if (due && held.get(name) !== undefined && !usable(name, credentials)) await publish(name, undefined);
+      if (due) {
+        const outcome = await renewKey(name, org, progress, !lapsed);
+        // Its key removed meanwhile (its deletion holds it), or this keeper ended: nothing more of this keeper's for it.
+        if (state.held(name) || outcome === "stopped") return;
+        if (outcome === "backoff") {
+          // Another keeper's renewal of it failed meanwhile: looked at again when its backoff ends (or the token runs out).
+          await publish(name, usable(name, credentials), credentials.expiresAt);
+          later(Math.max(0, within((state.retryAt.get(name) ?? 0) - now(), credentials)), () => keep(name, org, false));
+          return;
         }
-        await publish(name, usable(name, credentials), credentials.expiresAt);
-      } finally { if (due) options.renewing?.(name, false); }
+        state.retryAt.delete(name);
+        credentials = await store.credentials(name);
+      }
+      await publish(name, usable(name, credentials), credentials.expiresAt);
       if (ended || state.foreign.has(name)) {
         if (!usable(name, credentials)) {
           options.ended?.(name);
@@ -521,6 +542,8 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
         ? `Claude sign-in '${name}': renewal failed; its token holds for now, retrying in 5 minutes`
         : `Claude sign-in '${name}' has no live token: its bots get no answers from Claude; retrying in 5 minutes (or sign in again: house key signin claude-signin ${name})`);
       later(within(RETRY_MS, alive ? stored : undefined), () => keep(name, org, false));
+    } finally {
+      if (renewing) options.renewing?.(name, false);
     }
   };
 

@@ -238,6 +238,44 @@ test("a deletion not over is listed with why (house status, house doctor, the Ke
   expect(leaky.deletions.deleting()).toEqual([{ key: "k", source: claudeSignin.id, why: "could not be deleted: tried again" }]);
 });
 
+/** `store`, whose read of record `key` throws at the reads `failing` names (1: its first), each once. */
+const flakyReads = (failing: (read: number, value: string | undefined) => boolean, key = deletionRecord(claudeSignin.id, "k")) => (store: SqliteStore) => {
+  let reads = 0;
+  return Object.assign(Object.create(store) as SqliteStore, {
+    get: (name: string) => {
+      if (name !== key) return store.get(name);
+      const value = store.get(name);
+      if (failing(++reads, value)) throw new Error("busy");
+      return value;
+    },
+  });
+};
+
+test("a record retired with its sign-in kept (a start's decision) is never listed as being deleted, a read of it failing on the way or not", async () => {
+  // The record's second read (the retirement's) fails once: retried, retired; the sign-in kept, nothing listed.
+  const r = await rig({ records: flakyReads((read) => read === 2), retryMs: { base: 20, max: 20 } });
+  const folder = signedIn(r.root, "k");
+  r.store.set(deletionRecord(claudeSignin.id, "k"), JSON.stringify({ id: "uncommitted", at: 1 }));
+  r.deletions.resume();
+  const seen: unknown[] = [];
+  for (const until = Date.now() + 1_000; record(r) !== undefined && Date.now() < until; await Bun.sleep(5)) seen.push(...r.deletions.deleting());
+  await r.deletions.settled(Date.now() + 2_000);
+  expect([record(r), existsSync(folder), r.claude.forgotten, seen, r.deletions.deleting()]).toEqual([undefined, true, [], [], []]);
+});
+
+test("a deletion is over once its steps confirmed it: a read failing during its retirement, or after it, never leaves it listed", async () => {
+  // Its retirement's first read fails (once its folder is gone): retried, then confirmed; listed meanwhile with why.
+  const during = await rig({ records: flakyReads((read) => read === 2), retryMs: { base: 50, max: 50 } });
+  signedIn(during.root, "k");
+  await (await during.remove()).done;
+  expect([record(during), during.deletions.deleting()]).toEqual([undefined, []]);
+  // Any read of the record once it is gone fails: nothing more is read to decide it, so it is not left "not deleted yet".
+  const after = await rig({ records: flakyReads((read, value) => read > 2 && value === undefined), retryMs: { base: 20, max: 20 } });
+  const folder = signedIn(after.root, "k");
+  await (await after.remove()).done;
+  expect([record(after), existsSync(folder), after.deletions.deleting()]).toEqual([undefined, false, []]);
+});
+
 test("each source's deletion goes on its own: one's retirement failing never holds back the other's folder, nor repeats its own deletion", async () => {
   const dir = tempDir();
   const config = new ConfigStore(join(dir, "household.yaml"), knownChannelKinds, []);

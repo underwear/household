@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { connect } from "node:net";
 import { credentialRoot } from "../../src/app/credential-sources";
 import { claudeSignin, SigninStore } from "../../src/agent-adapters/claude-code-tmux/credential-source";
@@ -93,3 +93,85 @@ for (const how of ["its harness's plugin turned off", "a reload that replaces it
     }
   }, 60_000);
 }
+
+/** Every exchange fails (Claude refusing, unreachable); the first one waits for `first` before it does. Counted. */
+function failingExchanges(f: HouseholdFixture, first: Promise<void> = Promise.resolve()) {
+  const seen = { exchanges: 0 };
+  const exec = f.runtime.exec.bind(f.runtime);
+  f.runtime.exec = async (container, command, stdin, timeoutMs, still, options) => {
+    if (!container.startsWith("household-utility-")) return exec(container, command, stdin, timeoutMs, still, options);
+    await exec(container, command, stdin, timeoutMs, still, options);
+    if (!command.join(" ").startsWith("sh -c")) return { ok: true, output: "" };
+    if (++seen.exchanges === 1) await first;
+    return { ok: false, output: "" };
+  };
+  return seen;
+}
+
+const failureLines = (f: HouseholdFixture) => f.lines.filter((line) => line.includes("Claude sign-in 'sub': renewal failed"));
+
+test("a renewal that fails at once is not tried again before its backoff ends, whichever keeper is in force (one login, one line)", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  await dueRenewal(f);
+  const seen = failingExchanges(f);
+  const daemon = await f.start({ stopLeaseWaitMs: 10_000 });
+  try {
+    await waitFor(() => failureLines(f).length > 0, 10_000);
+    // Its own VM's network reload replaced its keeper meanwhile: the successor waited for it, then honours its backoff.
+    await Bun.sleep(3_000);
+    expect([seen.exchanges, failureLines(f).length, utilityRunning(f)]).toEqual([1, 1, false]);
+  } finally {
+    await daemon.stop().catch(() => {});
+  }
+}, 60_000);
+
+test("a renewal that fails after its harness's plugin was turned off starts no other login", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  await dueRenewal(f);
+  let fail!: () => void;
+  const seen = failingExchanges(f, new Promise<void>((resolve) => { fail = resolve; }));
+  const daemon = await f.start({ stopLeaseWaitMs: 10_000 });
+  try {
+    await waitFor(() => seen.exchanges === 1, 10_000);
+    // Long enough for the keeper its own VM's reload started to be waiting on it.
+    await Bun.sleep(2_000);
+    await f.api("POST", "/api/plugins/claude-code/disable");
+    await waitFor(() => f.lines.some((line) => line.includes("plugin Claude Code turned off")), 10_000);
+    fail();
+    await waitFor(() => failureLines(f).length > 0 && !utilityRunning(f), 10_000);
+    await Bun.sleep(1_500);
+    expect([seen.exchanges, utilityRunning(f)]).toEqual([1, false]);
+  } finally {
+    fail();
+    await daemon.stop().catch(() => {});
+  }
+}, 60_000);
+
+test("a renewal failing during the stop has its line logged before the stop returns, its diagnostic read slow or not", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  await dueRenewal(f);
+  let fail!: () => void;
+  const seen = failingExchanges(f, new Promise<void>((resolve) => { fail = resolve; }));
+  const daemon = await f.start({ stopLeaseWaitMs: 10_000 });
+  const read = SigninStore.prototype.credentials;
+  const reads = spyOn(SigninStore.prototype, "credentials");
+  try {
+    await waitFor(() => seen.exchanges === 1, 10_000);
+    // Once the exchange has failed, every read of the store (the failure line's own) takes 2 s. (Its renewal said over only
+    // after its line is the unit tests' to show: here the reload its VM's close queues reads the store too.)
+    let failed = false;
+    reads.mockImplementation(async function (this: SigninStore, name: string) { if (failed) await Bun.sleep(2_000); return read.call(this, name); });
+    const stopping = daemon.stop();
+    failed = true;
+    fail();
+    await stopping;
+    expect(failureLines(f)).toHaveLength(1);
+  } finally {
+    reads.mockRestore();
+    fail();
+    await daemon.stop().catch(() => {});
+  }
+}, 60_000);

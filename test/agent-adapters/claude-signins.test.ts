@@ -195,6 +195,22 @@ test("a keeper ended while its renewal's exchange is under way (its harness turn
   expect(logs).toEqual(["Claude sign-in 'claude': renewal failed; its token holds for now"]);
 });
 
+test("a renewal failing as Household stops is said over only after its failure's line, however slow the read that picks its words", async () => {
+  const store = new SigninStore(join(tempDir(), "claude-auth"));
+  await store.save("claude", credentials("old", Date.now() + 30 * 60_000), account);
+  let stopping = false;
+  const events: string[] = [];
+  const read = store.credentials.bind(store);
+  store.credentials = async (name: string) => { if (stopping) await Bun.sleep(300); return read(name); };
+  const keeper = await startClaudeRefresh({
+    keys: [{ name: "claude", value: "claude-signin:org-1" }], onToken: () => {}, mayRenew: () => !stopping,
+    log: (text) => events.push(`log ${text}`), renewing: (name, underway) => events.push(`${name} ${underway}`),
+  }, { store, state: new SigninState(), launch: async () => ({ exec: async () => { stopping = true; return { ok: false, output: "" }; }, close: async () => {} }) });
+  await waitFor(() => events.includes("claude false"), RENEWED_WITHIN_MS + 2_000);
+  expect(events).toEqual(["claude true", "log Claude sign-in 'claude': renewal failed; its token holds for now", "claude false"]);
+  keeper.stop();
+});
+
 test("a token that runs out while a failed renewal backs off is withdrawn as it does and renewed at once, not when the backoff ends (once its reload has handed it over)", async () => {
   const store = new SigninStore(join(tempDir(), "claude-auth"));
   const old = credentials("old", Date.now() + 1500);
