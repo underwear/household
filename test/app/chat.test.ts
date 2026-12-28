@@ -1739,6 +1739,55 @@ const oneStep = (text: string, choices: string[][]): OwnerCard<number> => ({
   text, start: -1, view: (state) => (state < 0 ? { choices } : { outcome: choices.flat()[state]! }), press: (_, index) => index,
 });
 
+test("a card that is not up says so, to its asker and in the log: its post refused or unreachable, its channel reloaded while it was posted, nowhere to post it; never one closed by its signal (#165)", async () => {
+  const { chat, opened, lines } = setup();
+  await chat.setHouses([work()]);
+  const channel = opened[0]!;
+  const reasons: string[] = [];
+  const card = (): OwnerCard<number> => ({ ...oneStep("<b>Send it?</b>", [["Send"], ["Don't send"]]), unposted: (reason) => { reasons.push(reason); } });
+  // Its post fails (Telegram unreachable): resolved with no answer, said why, never silently.
+  channel.failure = "sendMessage: unreachable (ECONNRESET)";
+  expect(await chat.ownerCard("work", "sibling", card(), new AbortController().signal)).toBeUndefined();
+  expect(reasons).toEqual(["sendMessage: unreachable (ECONNRESET)"]);
+  expect(lines.some((line) => line.includes("bot work/sibling: a card for its owner is not up in the chat (sendMessage: unreachable (ECONNRESET))"))).toBe(true);
+  // Closed by its signal while its post fails: nothing said (it was decided elsewhere, or expired).
+  const closed = new AbortController();
+  let fail!: () => void;
+  channel.failure = undefined;
+  channel.noticeGate = new Promise<void>((resolve) => { fail = resolve; });
+  const cancelled = chat.ownerCard("work", "sibling", card(), closed.signal);
+  await waitFor(() => channel.noticing);
+  closed.abort();
+  channel.failure = "sendMessage: no answer in time";
+  fail();
+  expect(await cancelled).toBeUndefined();
+  expect(reasons).toHaveLength(1);
+  // A reload takes its channel while it is posted: the post is closed, so it is not up either.
+  channel.failure = undefined;
+  let land!: () => void;
+  channel.noticeGate = new Promise<void>((resolve) => { land = resolve; });
+  const reloaded = chat.ownerCard("work", "sibling", card(), new AbortController().signal);
+  await waitFor(() => channel.noticing);
+  await chat.setHouses([work([])]);
+  land();
+  expect(await reloaded).toBeUndefined();
+  expect(reasons.at(-1)).toBe("its channel closed while the card was up or being posted (a reload)");
+  // Up, then its channel goes in a reload: not up for its owner any more either (its buttons answer nobody).
+  await chat.setHouses([work()]);
+  const again = opened.at(-1)!;
+  const up = chat.ownerCard("work", "sibling", card(), new AbortController().signal);
+  await waitFor(() => again.calls.some((line) => line.startsWith("notice ")));
+  await Bun.sleep(0);
+  const said = reasons.length;
+  await chat.setHouses([work([])]);
+  expect(await up).toBeUndefined();
+  expect(reasons.slice(said)).toEqual(["its channel closed while the card was up or being posted (a reload)"]);
+  // Nowhere to post it (its bot gone from the workspace): said at once.
+  expect(await chat.ownerCard("work", "nobody", card(), new AbortController().signal)).toBeUndefined();
+  expect(reasons.at(-1)).toBe("the bot is not in its workspace now");
+  await chat.stop();
+});
+
 test("a scout's decided cards end with one result line: done, launch, file and text", async () => {
   const { chat, opened } = setup();
   await chat.setHouses([work()]);

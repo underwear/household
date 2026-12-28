@@ -6,7 +6,7 @@ import type { HeldWorkspace, PlacementProblem } from "../app/daemon";
 import { pausedWords } from "../core/resource-state";
 import { troubleLine, type ProviderTrouble } from "../app/provider-health";
 import { signedOutLine, type SignedOutKey } from "../app/agents";
-import { unreadableApprovalsLine } from "../app/approval-routes";
+import { undeliveredApprovalsLine, unreadableApprovalsLine } from "../app/approval-routes";
 import { strayErrorsLine } from "../app/stray-errors";
 import { channelProblemLine, type ChannelProblem } from "../core/channels";
 import { outboundOverridesLine } from "../core/outbound";
@@ -90,10 +90,11 @@ export function signedOutLines(report: { signedOut?: SignedOutKey[] }): string[]
 }
 
 /** What `house status` says of approvals: how many wait for the owner, and records that cannot be read. */
-export function approvalLines(report: { approvals?: { waiting: number; unreadable: number } }): string[] {
-  const { waiting = 0, unreadable = 0 } = report.approvals ?? {};
+export function approvalLines(report: { approvals?: { waiting: number; unreadable: number; undelivered?: number } }): string[] {
+  const { waiting = 0, unreadable = 0, undelivered = 0 } = report.approvals ?? {};
   return [
     ...(waiting ? [`approvals: ${waiting} waiting for your decision (house approvals, or Approvals in the admin)`] : []),
+    ...(undelivered ? [`approvals: ${undeliveredApprovalsLine(undelivered)}`] : []),
     ...(unreadable ? [`approvals: ${unreadableApprovalsLine(unreadable)} (house doctor)`] : []),
   ];
 }

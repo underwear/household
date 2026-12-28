@@ -1,6 +1,6 @@
 import type { Admission } from "./chat";
 import { callersLost, chosenIncarnations, mayUse, mayUseConnectors, ownerBindings, stillChosen, workspacePets } from "../core/connector-bindings";
-import { repostCards, type ApprovalCardHooks, type ConnectorWrites, type DurableWrite } from "./connector-writes";
+import { botCardHint, repostCards, type ApprovalCardHooks, type ConnectorWrites, type DurableWrite } from "./connector-writes";
 import { APPROVAL_STATES, basisOf, DoneThen, MayHaveHappened, NotDone, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
 import { createHash, randomUUID } from "node:crypto";
 import { MAIL_FAIL_CLOSED, mailBindingFields, mailWritePolicy, mailConnectionSchema, mailSendSchema, type MailConnectionInput, type MailConnectionView, type MailConnectorsView, type MailSendInput, type MailSendView } from "../core/mail-connectors";
@@ -432,7 +432,14 @@ export class MailConnectors {
   }
   sendStatus(caller: PetIdentity, id?: string) {
     const accounts = this.accounts(caller);
-    return this.records({ house: caller.house, agent: caller.pet }).filter(r => this.mine(r, caller) && (!id || r.id === id) && accounts.some(c => c.id === r.connection)).flatMap(r => mailSendOf(r) ?? []);
+    const service = this.writes?.service;
+    return this.records({ house: caller.house, agent: caller.pet }).filter(r => this.mine(r, caller) && (!id || r.id === id) && accounts.some(c => c.id === r.connection)).flatMap((r) => {
+      const view = mailSendOf(r);
+      if (!view) return [];
+      // Waiting with no card up in the owner's chat: said, with where the owner finds it and how its card is resent.
+      const card = service?.cardDelivery(r);
+      return [card ? { ...view, card: botCardHint(card, "send it again with the same clientRequestId") } : view];
+    });
   }
   /** Whether the connection sends nothing now. */
   private sendingOff(c: Connection) { const grant = this.grantOf(c); return grant.sendPolicy === "disabled" || grant.writePolicy === "disabled" || !c.smtp; }
@@ -462,6 +469,8 @@ export class MailConnectors {
       // Under way in this run: the replay waits for it; else it is answered as its record says (waiting, or how it ended).
       const view = mailSendOf(prior);
       if (!view) throw new HouseholdError("clientRequestId was already used; choose a new ID");
+      // Asked again while it waits with no card up: its card is resent, never the email (it is sent once, on a decision).
+      if (prior.state === "pending") service.resendCard(prior.id);
       return this.sending.get(prior.id) ?? view;
     }
     if (store.used("smtp", key)) throw new HouseholdError("clientRequestId was already used; its message history has expired. No message was resent. Inspect Sent before considering a new send.");
@@ -568,6 +577,7 @@ export class MailConnectors {
     const hooks: ApprovalCardHooks = {
       decide: (answer, by) => { pressed = true; return service.decide(id, answer === "approved" ? "approve" : "deny", { via: "chat", ...by, fingerprint }); },
       posted: (posted) => service.cardPosted(id, posted),
+      delivery: (attempt) => service.cardAttempt(id, attempt),
     };
     let answer: "approved" | "denied" | undefined, failure: unknown;
     try { answer = await this.approval?.ask(caller, card, AbortSignal.any([signal, service.askingSignal(id)]), at, hooks); }

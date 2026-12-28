@@ -2,8 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { HouseholdError } from "../core/errors";
 import { approvalCard, asSentence, clockTime, oneLine, type ApprovalFact, type ApprovalPreview, type ApprovalResult } from "../core/approvals";
 import { html } from "../core/card";
-import type { ApprovalBlob, ApprovalExecutor, ApprovalOperationDescriptor, ApprovalPin, StoredCard } from "../core/approval-records";
-import { ApprovalService, decidedWhere, NOT_WORKING, waitingLine, type ApprovalEnd, type DecisionBy, type DecisionResult, type InRunExecutor } from "./approvals";
+import { cardDeliveryWords, type ApprovalBlob, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalPin, type CardDelivery, type StoredCard } from "../core/approval-records";
+import { ApprovalService, decidedWhere, NOT_WORKING, waitingLine, type ApprovalEnd, type CardAttempt, type DecisionBy, type DecisionResult, type InRunExecutor } from "./approvals";
 import type { PetIdentity } from "../infra/agent-api";
 import { APPROVAL_STATES, ASKED_CHANGE, ASKED_EMAIL, askedFor, basisOf, connectionRemovedDetail, type ApprovalState } from "../core/approval-records";
 import { ApprovalLocked, basisPreview, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
@@ -35,6 +35,22 @@ export interface ConnectorWriteView {
   note?: string;
   /** Cancelled for a cause of its own (its connection disconnected: `ApprovalService.cancelFor`): what its card says. */
   cause?: string;
+  /**
+   * Waiting with no card confirmed up in the owner's chat (`CardDelivery`), the bot's status only: and `hint`, what the
+   * bot should tell the owner, and how its card is resent. Its decision is apart from it: it still waits.
+   */
+  card?: BotCardDelivery;
+}
+/** A card not delivered as a bot's status says it: where it stands, and what to do about it (`botCardHint`). */
+export type BotCardDelivery = CardDelivery & { hint: string };
+
+/**
+ * What a bot is told of a card not delivered: that, why, and where the owner finds the request (Approvals in the web
+ * admin, `house approvals`), there to decide it or resend its card; asking again with the same clientRequestId resends
+ * it too. Neither runs it, nor runs it twice.
+ */
+export function botCardHint(card: CardDelivery, again = "call the same write again with the same clientRequestId"): BotCardDelivery {
+  return { ...card, hint: `${cardDeliveryWords(card)}. It still waits for the owner's decision and nothing was done. Tell the owner it is under Approvals in the web admin (or \`house approvals\`), where they can decide it or resend its card${card.resendable ? `; to resend the card yourself, ${again}: it is never carried out twice` : ""}.` };
 }
 /**
  * A change as this service works on it: its view, and what is kept with it. `incarnation`: the asking bot's
@@ -53,6 +69,8 @@ const RETIRED = "retired";
 export interface ApprovalCardHooks {
   decide(answer: "approved" | "denied", by?: Pick<DecisionBy, "channel" | "person">): Promise<DecisionResult>;
   posted(card: Omit<StoredCard, "run" | "reposts">): void;
+  /** Each post of its card, being made or failed (`ApprovalService.cardAttempt`): what its record shows until one is up. */
+  delivery?(attempt: CardAttempt): void;
 }
 export interface ConnectorWriteApproval {
   /**
@@ -342,6 +360,8 @@ export function repostCards<V extends { id: string }>(options: {
     const hooks: ApprovalCardHooks = {
       decide: (answer, by) => { pressed = true; return service.decide(id, answer === "approved" ? "approve" : "deny", { via: "chat", ...by, fingerprint: record.fingerprint }); },
       posted: (card) => { service.cardPosted(id, card, last.reposts + 1); resolve(); },
+      // One not posted is tried again (`approvalCards`): what the old cards say waits for none of that.
+      delivery: (attempt) => { service.cardAttempt(id, attempt); if ("reason" in attempt) resolve(); },
     };
     const signal = AbortSignal.any([service.signal(id), service.askingSignal(id)]);
     void options.askAgain(caller, shown, { place: last.place, channel: last.channel, ...(record.incarnation !== undefined ? { life: record.incarnation } : {}) }, signal, hooks)
@@ -419,8 +439,14 @@ export class ConnectorWrites {
   private mine(w: Write, caller: PetIdentity): boolean {
     return w.house === caller.house && w.pet === caller.pet && (w.incarnation === undefined || w.incarnation === this.incarnation(caller));
   }
-  status(caller: PetIdentity, accessible: (provider: ConnectorProvider, connection: string) => boolean, id?: string) {
-    return this.writes({ house: caller.house, agent: caller.pet }).filter(w => this.mine(w, caller) && (!id || w.id === id) && accessible(w.provider, w.connection)).map(view);
+  /** The caller's changes as its status shows them: each with where its card stands while none is up (`botCardHint`). */
+  status(caller: PetIdentity, accessible: (provider: ConnectorProvider, connection: string) => boolean, id?: string): ConnectorWriteView[] {
+    return this.store.list({ house: caller.house, agent: caller.pet }).flatMap((record) => {
+      const w = writeOf(record);
+      if (!w || !this.mine(w, caller) || (id && w.id !== id) || !accessible(w.provider, w.connection)) return [];
+      const card = this.service.cardDelivery(record);
+      return [{ ...view(w), ...(card ? { card: botCardHint(card) } : {}) }];
+    });
   }
   cancel(caller: PetIdentity, id: string, accessible: (provider: ConnectorProvider, connection: string) => boolean) {
     const w = this.find(id);
@@ -453,6 +479,9 @@ export class ConnectorWrites {
     if (prior && !this.mine(prior, input.caller)) throw new HouseholdError("clientRequestId was already used; choose another for this change");
     if (prior) {
       if (prior.fingerprint !== fingerprint) throw new HouseholdError("clientRequestId was already used for different parameters");
+      // Asked again while it waits with no card up: its card is resent (`resendCard`). Never the change itself: that
+      // runs once, on a decision, whichever card or page it comes from.
+      if (stored!.state === "pending") this.service.resendCard(prior.id);
       // Under way in this run: the replay waits for it (its job); else it is answered as it ended.
       return (this.jobs.get(prior.id) ?? Promise.resolve().then(() => this.prior(prior))) as Promise<T>;
     }
@@ -598,6 +627,7 @@ export class ConnectorWrites {
     const hooks: ApprovalCardHooks = {
       decide: (answer, by) => { pressed = true; return this.service.decide(w.id, answer === "approved" ? "approve" : "deny", { via: "chat", ...by, ...(fingerprint !== undefined ? { fingerprint } : {}) }); },
       posted: (card) => this.service.cardPosted(w.id, card),
+      delivery: (attempt) => this.service.cardAttempt(w.id, attempt),
     };
     let answer: "approved" | "denied" | undefined, failure: unknown;
     try { answer = await this.approval?.ask(caller, view(w), AbortSignal.any([signal, this.service.askingSignal(w.id)]), at, hooks); }

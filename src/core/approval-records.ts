@@ -1,5 +1,5 @@
 import { z, type ZodType } from "zod";
-import type { ApprovalPreview } from "./approvals";
+import { oneLine, type ApprovalPreview } from "./approvals";
 import { parsePlaceKey } from "./channels";
 import { HOUSEHOLD_BRAND, HouseholdError, type Brand } from "./errors";
 
@@ -529,6 +529,31 @@ export interface ApprovalExecutor<P = unknown, C = unknown> {
   execute(context: ApprovalContext, content: C, blobs: readonly ApprovalBlob[], signal: AbortSignal, built?: unknown): Promise<unknown>;
 }
 
+/**
+ * Where the card asking the owner for a waiting record stands when none is confirmed up in a chat (`ApprovalView.card`),
+ * apart from the decision, which this never touches: `unconfirmed`, its post has taken longer than a post takes;
+ * `failed`, its post failed (`reason`), tried again at `retryAt` or when asked; `none`, no card for it is being posted
+ * (none could be put anywhere, or Household restarted before one was up). `attempts`: posts tried this run.
+ * `resendable`: a fresh card can be asked for now (the admin, `house approvals resend`, its bot asking again).
+ */
+export interface CardDelivery {
+  state: "unconfirmed" | "failed" | "none";
+  attempts: number;
+  reason?: string;
+  retryAt?: string;
+  /** A post of it is under way again, or scheduled (`retryAt`). */
+  retrying?: true;
+  resendable: boolean;
+}
+
+/** A card not delivered, in the owner's words: what the admin, `house approvals` and the bot's status say first. */
+export function cardDeliveryWords(card: Pick<CardDelivery, "state" | "reason" | "retrying">): string {
+  if (card.state === "unconfirmed") return "Card not delivered yet: Household could not confirm its card was posted in the chat";
+  if (card.state === "none") return "Card not delivered: no card for it is up in a chat";
+  const why = card.reason !== undefined ? ` (${oneLine(card.reason).slice(0, 200)})` : "";
+  return `Card not delivered: its card could not be posted in the chat${why}${card.retrying ? "; Household is trying again" : ""}`;
+}
+
 /** An approval as the admin and `house approvals` show it (`/api/approvals`): no bytes, no keys. */
 export interface ApprovalView {
   id: string;
@@ -549,6 +574,8 @@ export interface ApprovalView {
   state: ApprovalState;
   /** Kept at a start and not yet checked against who runs now: no decision until it is. */
   checking?: true;
+  /** Waiting, with no card confirmed up in a chat: where its card stands (`CardDelivery`); none once one is up. */
+  card?: CardDelivery;
   detail?: string;
   decidedBy?: ApprovalDecider;
   createdAt: string;

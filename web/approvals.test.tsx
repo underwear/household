@@ -40,6 +40,17 @@ test("a waiting approval shows what its card shows, as text, in full: a bot's ma
   expect(change).toContain(">Approve change</button>");
 });
 
+test("a waiting approval whose card was not delivered in the chat says so apart from its decision, keeps its two buttons, and offers to resend its card when it can (#165)", () => {
+  const failed = renderToStaticMarkup(<WaitingApproval view={view({ card: { state: "failed", attempts: 2, reason: "sendMessage: unreachable", resendable: true } })} onDecided={noop} notify={noop} />);
+  expect(failed).toContain("Card not delivered: its card could not be posted in the chat (sendMessage: unreachable). You can decide it here.");
+  expect(failed).toContain(">Resend card</button>");
+  expect(failed).toContain(">Send</button>");
+  const none = renderToStaticMarkup(<WaitingApproval view={view({ card: { state: "none", attempts: 0, resendable: false } })} onDecided={noop} notify={noop} />);
+  expect(none).toContain("Card not delivered: no card for it is up in a chat. You can decide it here.");
+  expect(none).not.toContain("Resend card");
+  expect(renderToStaticMarkup(<WaitingApproval view={view()} onDecided={noop} notify={noop} />)).not.toContain("Card not delivered");
+});
+
 test("what steers a terminal shows as its code, in a quote and on one line alike: a message's text, a quoted fact, a file's name and type, a draft's subject", () => {
   const steering = "\x1b[2A\x1b]52;c;cm0gLXJm\x07\x9b31m";
   const html = renderToStaticMarkup(<WaitingApproval view={view({

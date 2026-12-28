@@ -522,8 +522,11 @@ export interface StatusReport {
    * this start took in from an older Household (`notes`).
    */
   connectorRecords?: { problem?: string; warnings: string[]; notes: string[] };
-  /** Approvals waiting for the owner's decision, and approval records that cannot be read (never carried out). */
-  approvals?: { waiting: number; unreadable: number };
+  /**
+   * Approvals waiting for the owner's decision, and approval records that cannot be read (never carried out);
+   * `undelivered`: of those waiting, how many have no card confirmed up in a chat (`ApprovalService.cardDelivery`).
+   */
+  approvals?: { waiting: number; unreadable: number; undelivered?: number };
   /** The plugins that are not working (failed, degraded, kept off by the breaker), each with why, those listening on ports, and those whose section holds words Household does not read. */
   plugins?: PluginStatus[];
   /**
@@ -1514,9 +1517,11 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       // Secrets' and keys' variables a harness sets itself: launched as ever (the harness's value wins), said here.
       ...(() => { const lines = [...harnessVariableClashes(agents, appliedHousehold?.houses ?? []).map(variableClashWarning), ...reservedVariableClashes(agents, appliedHousehold?.houses ?? []).map(reservedVariableWarning)]; return lines.length ? { variableClashes: lines } : {}; })(),
       ...(() => {
-        const waiting = records.approvals.list().filter((record) => record.state === "pending").length;
+        const pending = records.approvals.list().filter((record) => record.state === "pending");
+        const waiting = pending.length;
+        const undelivered = pending.filter((record) => approvalService.cardDelivery(record) !== undefined).length;
         const unreadable = records.approvals.unreadable().length + unreadableApprovalCount(records);
-        return waiting || unreadable ? { approvals: { waiting, unreadable } } : {};
+        return waiting || unreadable ? { approvals: { waiting, unreadable, ...(undelivered ? { undelivered } : {}) } } : {};
       })(),
       ...(() => { const degraded = providerHealth.list(); return degraded.length ? { degraded } : {}; })(),
       ...(() => {

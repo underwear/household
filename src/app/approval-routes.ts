@@ -18,6 +18,7 @@ export const APPROVAL_ROUTES: readonly RouteEntry[] = [
   { method: "GET", pattern: /^\/api\/approvals$/ },
   { method: "GET", pattern: /^\/api\/approvals\/[^/]+$/ },
   { method: "POST", pattern: /^\/api\/approvals\/[^/]+\/decision$/ },
+  { method: "POST", pattern: /^\/api\/approvals\/[^/]+\/card$/ },
 ];
 
 /** How many connector writes from before the approvals' table could not become a record (core's third step set them aside). */
@@ -30,6 +31,10 @@ export function unreadableApprovalCount(store: Pick<KeyValueStore, "get">): numb
 /** What `house status` and `house doctor` say of approval records that cannot be read. */
 export const unreadableApprovalsLine = (count: number): string =>
   `${count} approval record(s) could not be read: they are never carried out, and Household runs without them`;
+
+/** What `house status` and `house doctor` say of waiting approvals with no card confirmed up in a chat. */
+export const undeliveredApprovalsLine = (count: number): string =>
+  `${count} waiting with no card delivered in a chat: decide in Approvals in the admin or with house approvals, where its card can be resent`;
 
 /** How long an ended approval stays among the recent ones. */
 export const RECENT_MS = 7 * 86400_000;
@@ -46,9 +51,12 @@ export interface ApprovalsView {
 /** What a decision came to: the record's state now (and why it ended, when a check after the decision ended it). */
 export interface DecisionView { state: ApprovalState; detail?: string }
 
+/** A resend of a waiting change's card (`POST /api/approvals/:id/card`): a fresh card is being posted. */
+export interface CardResendView { resent: true }
+
 export interface ApprovalRoutesDeps {
   store: Pick<ApprovalStore, "list" | "get" | "unreadable">;
-  service: Pick<ApprovalService, "decide"> & Partial<Pick<ApprovalService, "isChecking">>;
+  service: Pick<ApprovalService, "decide"> & Partial<Pick<ApprovalService, "isChecking" | "cardDelivery" | "resendCard">>;
   /** What the owner is shown of a record: its provider's words (undefined: a provider that does not say). */
   preview(record: StoredApproval): ApprovalPreview | undefined;
   /** A provider's name for the owner ("Email"). */
@@ -81,6 +89,8 @@ export function approvalRoutes(deps: ApprovalRoutesDeps) {
       blobs: basisBlobs(record), fingerprint: record.fingerprint, state: record.state, ...(detail !== undefined ? { detail } : {}),
       // Kept by the start and not yet checked against who runs now: shown, not decidable yet.
       ...(deps.service.isChecking?.(record.id) ? { checking: true as const } : {}),
+      // Waiting with no card up in a chat: where its card stands, apart from its decision.
+      ...(() => { const card = deps.service.cardDelivery?.(record); return card ? { card } : {}; })(),
       ...(record.decidedBy !== undefined ? { decidedBy: record.decidedBy } : {}),
       createdAt: iso(record.createdAt), expiresAt: iso(record.expiresAt),
       ...(record.decidedAt !== undefined ? { decidedAt: iso(record.decidedAt) } : {}), ...(record.endedAt !== undefined ? { endedAt: iso(record.endedAt) } : {}),
@@ -107,6 +117,11 @@ export function approvalRoutes(deps: ApprovalRoutesDeps) {
     const record = deps.store.get(id);
     if (!record) return json({ error: "no such approval" }, 404);
     if (action === undefined) return json(viewOf(record));
+    // A fresh card for one whose card is not up: posted again, never decided by it (it runs once, whatever decides it).
+    if (action === "card") {
+      const resent = deps.service.resendCard?.(id) ?? { refused: "Cards can't be resent in this Household" };
+      return "refused" in resent ? json({ error: resent.refused }, 409) : json({ resent: true } satisfies CardResendView, 202);
+    }
     let body: unknown;
     try { body = await request.json(); } catch { return json({ error: "Invalid JSON body" }, 400); }
     const parsed = decisionBody.safeParse(body);
