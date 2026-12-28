@@ -32,8 +32,17 @@ export interface SourceFlow {
  */
 interface DeviceEntry { source: string; key: string; state: LoginStatus; cancel: () => boolean; startedAt: number; at: number; progress?: SigninProgress }
 
-/** How many retired device sign-in ids are remembered (cancelled, replaced, finished, or cancelled before they came). */
-const RETIRED_MAX = 256;
+/**
+ * How long a retired device sign-in id (cancelled, replaced, finished, or cancelled before its POST came) is kept: past
+ * the life of any request still on its way with it (a delayed POST), so it is never started (again) meanwhile.
+ */
+const RETIRED_KEEP_MS = KEPT_MS;
+/**
+ * How many retired ids are kept per source and key, and in all. None is forgotten before its time: past either bound a
+ * cancel by an id not seen yet is refused (try again), and the ids of sign-ins that really ran are kept regardless.
+ */
+const RETIRED_PER_KEY = 256;
+const RETIRED_MAX = 4096;
 /** What a failed device sign-in says when its error is none of Household's own words. */
 const NOT_FINISHED = "the sign-in did not finish; no key was saved";
 
@@ -48,10 +57,11 @@ export class SourceSignins {
   private readonly flows: ReadonlyMap<string, SourceFlow>;
   private readonly devices = new Map<string, DeviceEntry>();
   /**
-   * Device sign-in ids no longer usable, by `source/key/id` (M5): a request id once retired, cancelled, or cancelled
-   * before its POST came is never started (again). Bounded, oldest first out.
+   * Device sign-in ids no longer usable (M5), by `source/key`, each with when it was retired: a request id once retired,
+   * cancelled, or cancelled before its POST came is never started (again) for RETIRED_KEEP_MS (`remember`).
    */
-  private readonly retired = new Set<string>();
+  private readonly retired = new Map<string, Map<string, number>>();
+  private retiredCount = 0;
   private readonly now: () => number;
   /** Forgets, now and then, the device sign-ins nobody asks about: one left behind is cancelled. */
   private readonly sweeper: ReturnType<typeof setInterval>;
@@ -93,7 +103,7 @@ export class SourceSignins {
 
   private async startDevice(source: string, flow: DeviceSignin, key: string, note: string | undefined, attempt?: string): Promise<SourceSigninView> {
     this.sweep();
-    if (attempt !== undefined && (this.devices.has(attempt) || this.retired.has(`${source}/${key}/${attempt}`))) {
+    if (attempt !== undefined && (this.devices.has(attempt) || this.isRetired(source, key, attempt))) {
       throw new HouseholdError("that sign-in was started or cancelled already: start a new one");
     }
     // One sign-in per key: a new one replaces one starting or waiting (two would write the same store); one being saved
@@ -196,7 +206,7 @@ export class SourceSignins {
       else if (flow.mint.flow.waitingFor(key)?.id === signin) await flow.mint.flow.cancel(signin);
       return { tooLate: false };
     }
-    if (signin !== undefined && !this.devices.has(signin)) this.remember(`${id}/${key}/${signin}`);
+    if (signin !== undefined && !this.devices.has(signin)) this.remember(id, key, signin, true);
     let tooLate = false;
     for (const [each, entry] of [...this.devices]) {
       if (entry.source !== id || entry.key !== key || (signin !== undefined && each !== signin)) continue;
@@ -259,18 +269,51 @@ export class SourceSignins {
     return true;
   }
 
-  /** Sign-in `id` gone from the list, its id never usable again. */
+  /** Sign-in `id` gone from the list, its id never usable again (kept whatever the bounds: it really ran). */
   private retire(id: string, entry: DeviceEntry): void {
     this.devices.delete(id);
-    this.remember(`${entry.source}/${entry.key}/${id}`);
+    this.remember(entry.source, entry.key, id, false);
   }
 
-  private remember(scoped: string): void {
-    this.retired.add(scoped);
-    while (this.retired.size > RETIRED_MAX) this.retired.delete(this.retired.values().next().value!);
+  /** Whether id `id` of key `key` through source `source` was retired, within RETIRED_KEEP_MS. */
+  private isRetired(source: string, key: string, id: string): boolean {
+    this.prune();
+    return this.retired.get(`${source}/${key}`)?.has(id) ?? false;
+  }
+
+  /**
+   * Id `id` of key `key` through source `source` retired now. `bounded` (a cancel by an id not seen yet: anyone may send
+   * many): refused, nothing forgotten, past RETIRED_PER_KEY of that key or RETIRED_MAX in all; try again once older
+   * ones are past their time.
+   */
+  private remember(source: string, key: string, id: string, bounded: boolean): void {
+    this.prune();
+    const scope = `${source}/${key}`;
+    let ids = this.retired.get(scope);
+    if (ids?.has(id)) return;
+    if (bounded && ((ids?.size ?? 0) >= RETIRED_PER_KEY || this.retiredCount >= RETIRED_MAX)) {
+      throw new HouseholdError(`too many sign-ins of key '${key}' were cancelled just now: try again in a few minutes`);
+    }
+    if (!ids) this.retired.set(scope, (ids = new Map()));
+    ids.set(id, this.now());
+    this.retiredCount++;
+  }
+
+  /** Forgets the retired ids past RETIRED_KEEP_MS. */
+  private prune(): void {
+    const old = this.now() - RETIRED_KEEP_MS;
+    for (const [scope, ids] of this.retired) {
+      for (const [id, at] of ids) {
+        if (at >= old) break; // in the order they were retired
+        ids.delete(id);
+        this.retiredCount--;
+      }
+      if (!ids.size) this.retired.delete(scope);
+    }
   }
 
   private sweep(): void {
+    this.prune();
     const old = this.now() - KEPT_MS;
     // A start still coming up (an image's download) is bounded by its VM, never swept as left behind; one being saved
     // (its cancel refused) stays for its outcome.

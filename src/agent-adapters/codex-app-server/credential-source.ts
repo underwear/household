@@ -50,11 +50,12 @@ async function subscriptionKey(keys: CredentialKeys, name: string) {
   return existing;
 }
 
-async function saveSubscription(keys: CredentialKeys, name: string, accountId: string, note: string, existing?: { note?: string }) {
+async function saveSubscription(keys: CredentialKeys, name: string, accountId: string, note: string, existing: { note?: string } | undefined, still: () => boolean) {
   const fields = { provider: "openai", value: `${SUBSCRIPTION_PREFIX}${accountId}`, note: existing?.note ?? note };
-  // Never over another kind of key put under its name meanwhile (asked again under the config's lock).
-  if (existing) await keys.update(name, fields, (current) => current.provider === "openai" && parseSubscriptionMarker(current.value) !== undefined);
-  else await keys.add(name, fields);
+  // Never over another kind of key put under its name meanwhile, nor once its name was removed (both asked again under
+  // the config's lock).
+  if (existing) await keys.update(name, fields, (current) => current.provider === "openai" && parseSubscriptionMarker(current.value) !== undefined, still);
+  else await keys.add(name, fields, still);
 }
 
 /**
@@ -73,12 +74,14 @@ const safely = (error: unknown, fallback: string): SigninFailed =>
 /**
  * A device sign-in attempt of a key (P6.4b H6), registered before anything of it is awaited: ended (`cancel`) by a newer
  * attempt's replacement, a cancel, a confirmed removal of its key or Household's stop, unless it has started saving
- * (`cancel` says false then: too late, its outcome still comes).
+ * (`cancel` says false then: too late, its outcome still comes). A removal of its key's name marks it `removed`
+ * whatever it is doing, saving included: its save's config edit, under the config's lock, then publishes nothing.
  */
 export interface LoginAttempt {
   readonly id: string;
   cancelled: boolean;
   saving: boolean;
+  removed: boolean;
   readonly controller: AbortController;
   vm?: SigninVm;
   cancel(): boolean;
@@ -98,7 +101,7 @@ export class DeviceAttempts {
     if (before?.saving) throw new SigninFailed(`a ChatGPT sign-in of key '${name}' is being saved right now: wait a moment`);
     if (before && !before.cancelled) throw new SigninFailed(`a ChatGPT sign-in of key '${name}' is already under way: finish or cancel it first`);
     const attempt: LoginAttempt = {
-      id: randomUUID(), cancelled: false, saving: false, controller: new AbortController(),
+      id: randomUUID(), cancelled: false, saving: false, removed: false, controller: new AbortController(),
       cancel: () => {
         if (attempt.saving) return false;
         if (attempt.cancelled) return true;
@@ -112,13 +115,21 @@ export class DeviceAttempts {
     return attempt;
   }
 
-  /** Whether `attempt` is still key `name`'s, not ended, and Household is not stopping. */
-  current(name: string, attempt: LoginAttempt): boolean { return !this.closed && !attempt.cancelled && this.byKey.get(name) === attempt; }
+  /** Whether `attempt` is still key `name`'s, not ended, its name not removed, and Household is not stopping. */
+  current(name: string, attempt: LoginAttempt): boolean { return !this.closed && !attempt.cancelled && !attempt.removed && this.byKey.get(name) === attempt; }
 
   end(name: string, attempt: LoginAttempt): void { if (this.byKey.get(name) === attempt) this.byKey.delete(name); }
 
-  /** Key `name` was removed (confirmed): its attempt ends, starts in progress included, unless it is saving. */
-  invalidate(name: string): void { this.byKey.get(name)?.cancel(); }
+  /**
+   * Key `name` is removed: its attempt is marked so (never to publish its key: its save's edit asks under the config's
+   * lock), and ends unless it is saving. Apart from a cancel, which a save in progress refuses.
+   */
+  invalidate(name: string): void {
+    const attempt = this.byKey.get(name);
+    if (!attempt) return;
+    attempt.removed = true;
+    attempt.cancel();
+  }
 
   /** Household is stopping: no attempt starts any more, and each not saving ends. */
   close(): void {
@@ -228,7 +239,7 @@ export async function startDeviceLogin(name: string, note: string | undefined, c
         let previous: string | undefined;
         try { previous = await context.readStore(name); } catch { throw new SigninFailed(`key '${name}'s current ChatGPT sign-in could not be read, so it was left as it is; no key was saved`); }
         await context.writeStore(name, text);
-        try { await saveSubscription(keys, name, store.accountId, note ?? "Household ChatGPT subscription", existing); }
+        try { await saveSubscription(keys, name, store.accountId, note ?? "Household ChatGPT subscription", existing, () => !attempt.removed); }
         catch (error) {
           // Definitely refused, nothing published: this attempt's file goes back to what was there (or goes, alone).
           // Uncertain or committed: the new file stays (it may be the key's now).
@@ -240,6 +251,8 @@ export async function startDeviceLogin(name: string, note: string | undefined, c
               context.log?.(`ChatGPT sign-in '${name}': the sign-in it replaced could not be put back after the config refused the new one`);
               throw new SigninFailed(`the config refused key '${name}' as it was, and the sign-in it replaced could not be put back: sign in again`);
             }
+            // Refused because its name was removed meanwhile: said as an ended sign-in.
+            if (attempt.removed) throw replaced();
           }
           throw error;
         }

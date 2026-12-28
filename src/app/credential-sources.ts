@@ -33,14 +33,15 @@ export function utilitySubject(pet: string, hosts: readonly Endpoint[]): Subject
 }
 
 /**
- * A config edit's outcome as the store saw it (`beforeWrite`, `afterWrite`), never inferred from an error's class:
- * thrown before its write began, definitely refused (`KeyEditRefused`, household.yaml as it was); its write begun and
- * not finished, `KeyEditUncertain`; once written, committed (a failure after it changes nothing).
+ * A config edit's outcome as the store saw it (`publishing`, `afterWrite`), never inferred from an error's class:
+ * thrown before its text could be published (a check, the lock, the write count, the temporary file), definitely
+ * refused (`KeyEditRefused`, household.yaml as it was); thrown once its rename was asked for and before it was told
+ * written, `KeyEditUncertain`; once written, committed (a failure after it changes nothing).
  */
 async function keyEdit(name: string, run: (options: EditOptions) => Promise<unknown>, refusal?: () => Error | undefined): Promise<void> {
   let began = false, committed = false;
   try {
-    await run({ beforeWrite: () => { began = true; }, afterWrite: () => { committed = true; } });
+    await run({ publishing: () => { began = true; }, afterWrite: () => { committed = true; } });
   } catch (error) {
     if (committed) return;
     if (began) throw new KeyEditUncertain(name);
@@ -52,15 +53,20 @@ async function keyEdit(name: string, run: (options: EditOptions) => Promise<unkn
 export function configKeys(config: Pick<ConfigStore, "load" | "addKey" | "updateKey">): CredentialKeys {
   return {
     find: async (name) => (await config.load()).keys.find((key) => key.name === name),
-    add: (name, fields) => keyEdit(name, (options) => config.addKey(name, fields, options)),
-    // A source's own replacement, asked again under the config's lock: never over another kind of key put there meanwhile.
-    update: (name, fields, replaces) => {
+    add: (name, fields, still) => keyEdit(name, (options) => config.addKey(name, fields, {
+      ...options,
+      ...(still ? { precondition: () => (still() ? undefined : "no longer wanted") } : {}),
+    })),
+    // A source's own replacement, asked again under the config's lock: never over another kind of key put there
+    // meanwhile, and only while its caller still wants it (`still`).
+    update: (name, fields, replaces, still) => {
       let changed = false;
       return keyEdit(name, (options) => config.updateKey(name, fields, {
         ...options,
-        ...(replaces ? { precondition: (household: Household) => {
+        ...(replaces || still ? { precondition: (household: Household) => {
+          if (still && !still()) return "no longer wanted";
           const current = household.keys.find((key) => key.name === name);
-          changed = current !== undefined && !replaces(current);
+          changed = replaces !== undefined && current !== undefined && !replaces(current);
           return changed ? "another kind of key" : undefined;
         } } : {}),
       }), () => (changed ? new KeyKindChanged(name) : undefined));

@@ -3502,9 +3502,12 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         // Its sign-in's data deleted in a task of its own, its renewal cut first (the answer never waits for it).
         // A confirmed removal of a name ends every sign-in of that name under way, whichever source's the key was (a
         // pasted key's removal too): none reclaims the name later (P6.4b M4). Its deletion stays its owner's.
+        // Ended under the config's lock as the removal is written (`publishing`), so a sign-in saving now, whose edit
+        // waits for that lock, publishes nothing; and again once confirmed.
         removeSignin: async (key, edit) => {
-          const removed = await keyDeletions.remove(key, edit);
-          for (const { live } of sources) { try { live.endSignins?.(key); } catch { /* the removal stands */ } }
+          const end = () => { for (const { live } of sources) { try { live.endSignins?.(key); } catch { /* the removal stands */ } } };
+          const removed = await keyDeletions.remove(key, (options) => edit({ ...options, publishing: () => { end(); options.publishing?.(); } }));
+          end();
           return removed;
         },
         credentialTimes,

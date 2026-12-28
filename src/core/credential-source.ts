@@ -116,14 +116,16 @@ export interface SavedKey { provider: Provider; value: string; note: string }
 /** The config's keys, as a source reads and saves its own. */
 export interface CredentialKeys {
   find(name: string): Promise<AgentKey | undefined>;
-  add(name: string, fields: SavedKey): Promise<void>;
+  /** Adds key `name`. `still`, asked under the config's lock before anything is written: false refuses (`KeyEditRefused`). */
+  add(name: string, fields: SavedKey, still?: () => boolean): Promise<void>;
   /**
    * Replaces key `name`'s fields. `replaces`, asked under the config's lock with the key as it is then: one it says no
-   * to (another kind of key put there meanwhile, a pasted one) refuses the edit with `KeyKindChanged`. Both edits tell
-   * their outcome by what they throw: `KeyKindChanged` or `KeyEditRefused` (definitely refused, nothing published),
-   * `KeyEditUncertain` (its write began and did not finish); resolving means committed.
+   * to (another kind of key put there meanwhile, a pasted one) refuses the edit with `KeyKindChanged`; `still`, asked
+   * there too: false refuses it (`KeyEditRefused`). Both edits tell their outcome by what they throw: `KeyKindChanged`
+   * or `KeyEditRefused` (definitely refused, nothing published), `KeyEditUncertain` (its rename was asked for and not
+   * told done); resolving means committed.
    */
-  update(name: string, fields: SavedKey, replaces?: (current: AgentKey) => boolean): Promise<void>;
+  update(name: string, fields: SavedKey, replaces?: (current: AgentKey) => boolean, still?: () => boolean): Promise<void>;
 }
 
 /** A source's save refused: the key of its name became another kind meanwhile (a pasted key), never replaced by it. */
@@ -284,7 +286,11 @@ export interface LiveCredentialSource {
   writing?(): boolean;
   /** Household is stopping: no new sign-in starts, and every one not saving yet is ended (at the stop's signal). */
   closeSignins?(): void;
-  /** Key `key` was removed (whichever source's it was): its sign-ins under way not saving yet end. */
+  /**
+   * Key `key` is being removed (whichever source's it was; called under the config's lock as the removal is written,
+   * and again once it is confirmed): its sign-ins under way not saving yet end, and one saving publishes nothing (its
+   * edit, later under that lock, is refused).
+   */
   endSignins?(key: string): void;
   stop?(): Promise<void>;
 }

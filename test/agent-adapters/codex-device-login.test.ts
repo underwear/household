@@ -272,6 +272,36 @@ test("review H1 (GPT's repro): a config lock held past its wait refuses the swit
   expect(readFileSync(r.store("subscription"), "utf8")).toBe(before);
 }, 20_000);
 
+test("review H1 round 2 (GPT's repros): a write count that refuses the switch (at its largest; in a folder it can't be written in) is a refusal: the previous account's store is put back", async () => {
+  const { chmodSync, mkdirSync, renameSync, symlinkSync, writeFileSync } = await import("node:fs");
+  const { countFileOf } = await import("../../src/infra/config-count");
+  const before = fresh("refresh-a", "own-account");
+  // At the largest count Household keeps: the count refuses the write, household.yaml as it was.
+  const full = rig();
+  await signedIn(full, "subscription", before);
+  const fullConfig = join(full.root, "..", "household.yaml");
+  writeFileSync(countFileOf(fullConfig), `${Number.MAX_SAFE_INTEGER}\n`);
+  const yaml = readFileSync(fullConfig, "utf8");
+  expect(await signedIn(full, "subscription", fresh("refresh-b", "other-account")).then(() => "saved", (error: Error) => error.message)).toContain("was not saved");
+  expect(readFileSync(full.store("subscription"), "utf8")).toBe(before);
+  expect(readFileSync(fullConfig, "utf8")).toBe(yaml);
+  // The count's file moved into a folder it can't be written in (0500) and linked back.
+  const locked = rig();
+  await signedIn(locked, "subscription", before);
+  const lockedConfig = join(locked.root, "..", "household.yaml");
+  const folder = join(tempDir(), "counts");
+  mkdirSync(folder);
+  renameSync(countFileOf(lockedConfig), join(folder, "writes"));
+  symlinkSync(join(folder, "writes"), countFileOf(lockedConfig));
+  chmodSync(folder, 0o500);
+  try {
+    // The count's new text can't be written beside it (EACCES): refused before household.yaml could change.
+    expect(await signedIn(locked, "subscription", fresh("refresh-c", "other-account")).then(() => "saved", (error: Error) => error.message)).toContain("was not saved");
+    expect(readFileSync(locked.store("subscription"), "utf8")).toBe(before);
+    expect((await locked.config.load()).keys[0]!.value).toBe("codex-chatgpt:own-account");
+  } finally { chmodSync(folder, 0o700); }
+});
+
 test("review H1: a previous store that can't be read is never overwritten; a restore that fails is said", async () => {
   const { chmodSync } = await import("node:fs");
   const r = rig();

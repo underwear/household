@@ -149,6 +149,33 @@ test("review M5 (GPT's repros): an id once used or cancelled is never started ag
   s.stopAll();
 });
 
+test("review M5 round 2 (GPT's repro): 256 cancels for another key never evict an earlier cancel; past a key's bound a cancel is refused (try again), never one forgotten", async () => {
+  let clock = 1_000_000;
+  const { flow, starts, login } = manualFlow();
+  const s = signins(flow, () => clock);
+  // A's DELETE before its POST; then B starts for the same key and waits.
+  await s.cancelKey("codex-chatgpt", "k", A);
+  const second = s.start("codex-chatgpt", "k", undefined, B);
+  await Bun.sleep(0);
+  starts[0]!.resolve(login(starts[0]!));
+  await second;
+  // A burst of 256 DELETEs with distinct ids, for another key.
+  const id = (n: number) => `00000000-0000-4000-8000-${n.toString(16).padStart(12, "0")}`;
+  for (let n = 0; n < 256; n++) await s.cancelKey("codex-chatgpt", "other", id(n));
+  // A's delayed POST: still refused; B untouched, no second login.
+  await expect(s.start("codex-chatgpt", "k", undefined, A)).rejects.toThrow("started or cancelled already");
+  expect(s.state("codex-chatgpt", "k")).toMatchObject({ id: B, status: "waiting" });
+  expect(starts).toHaveLength(1);
+  expect(starts[0]!.cancelled).toBe(0);
+  // One more for that key is refused, said as worth trying again; every earlier one still stands.
+  await expect(s.cancelKey("codex-chatgpt", "other", id(256))).rejects.toThrow("try again in a few minutes");
+  await expect(s.start("codex-chatgpt", "other", undefined, id(0))).rejects.toThrow("started or cancelled already");
+  // Past their time (any request with them long gone), they make room again.
+  clock += 21 * 60_000;
+  expect(await s.cancelKey("codex-chatgpt", "other", id(256))).toEqual({ tooLate: false });
+  s.stopAll();
+});
+
 test("review M6 (GPT's repro): a code issued after a long start is not swept before anyone could ask about it", async () => {
   let clock = 1_000_000;
   const { flow, starts, login } = manualFlow();

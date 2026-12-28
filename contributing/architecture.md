@@ -610,14 +610,18 @@ awaited (`DeviceAttempts`): a replacement, a cancel, a confirmed removal of its 
 signal (`LiveCredentialSource.closeSignins`) ends it unless it has started saving, and it is checked again under the
 store's lock at promotion. Clients give each device sign-in its id before they ask (`attempt` in the POST), so a start
 still coming up can be followed (`starting`, with its phases) and cancelled; a late answer never stands for the next
-attempt; an id once used or cancelled (even before its POST came) is never started, and a sign-in already saving can't be
+attempt; an id once used or cancelled (even before its POST came) is never started for twenty minutes, kept per source and
+key (past 256 of a key, or 4096 in all, a cancel by an id not seen yet is refused, try again, never one forgotten early), and a sign-in already saving can't be
 cancelled or replaced (`tooLate`) and stays to tell its outcome. A cancel ends a start at once through the queue, the
 network's reload, the image and the boot (`UtilityVms.open` races its signal): a place is let go at once when no VM can
 start, held until removal is confirmed when one may have. A key edit's outcome is the config store's to tell
-(`configKeys`, from `beforeWrite` and `afterWrite`): definitely refused (`KeyEditRefused`: this attempt's file goes back to
+(`configKeys`, from `publishing`, called right before household.yaml's rename, and `afterWrite`): definitely refused
+before that (`KeyEditRefused`: a check, the lock, the write count, the temporary file; this attempt's file goes back to
 what was there, or goes alone, its folder and siblings kept), uncertain (`KeyEditUncertain`) or committed (the new file
-stays); a previous store that can't be read is never overwritten. A save under way is joined by the stop (bounded), and
-any confirmed removal of a name ends that name's sign-ins under way (`endSignins`). The owner reads only fixed words of a
+stays), for every source alike (a Claude sign-in's add removes its data only when refused); a previous store that can't
+be read is never overwritten. A save under way is joined by the stop (bounded), and any removal of a name ends that
+name's sign-ins under way (`endSignins`, called under the config's lock as the removal is written, and once confirmed):
+one already saving is marked, and its config edit, asked under that lock, publishes nothing. The owner reads only fixed words of a
 failure. The release build checks the packed archive's members before upload (exactly `bin/house` under `bin/`).
 Known residual risk until P6.8's `commit()`: a sign-in's file is written
 before its key in household.yaml (one lock orders them, nothing rolls both back). Tests use the plugin

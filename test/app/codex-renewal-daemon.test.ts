@@ -266,3 +266,35 @@ test("review M4 (GPT's repro): a sign-in under way never reclaims a name after a
     await daemon.stop();
   }
 }, 40_000);
+
+test("review M4 round 2 (GPT's repro): a removal holding the config's lock while the sign-in saves: the save waits for that lock and publishes nothing", async () => {
+  const { ConfigStore } = await import("../../src/infra/config-store");
+  const f = await householdFixture();
+  const finish = Promise.withResolvers<void>();
+  fakeCodexUtility(f.runtime, { login: { store: signinStore, finish: () => finish.promise } });
+  // The real DELETE's edit: in its precondition, under the config's lock, the login is let go and the removal waits 125 ms
+  // (the sign-in reaches its save meanwhile and waits for that lock).
+  const realRemove = ConfigStore.prototype.removeKey;
+  const remove = spyOn(ConfigStore.prototype, "removeKey").mockImplementation(function (this: InstanceType<typeof ConfigStore>, name, options = {}) {
+    return realRemove.call(this, name, { ...options, precondition: async (household) => {
+      const answer = await options.precondition?.(household);
+      if (name === "reused") { finish.resolve(); await Bun.sleep(125); }
+      return answer;
+    } });
+  });
+  const daemon = await f.start();
+  try {
+    const started = await f.api("POST", "/api/sources/codex-chatgpt/signin", { key: "reused" });
+    expect(started!.status).toBe(201);
+    expect((await f.api("POST", "/api/keys", { name: "reused", provider: "openai", value: "sk-proj-pasted-key-of-the-test-0123456789" }))!.status).toBeLessThan(300);
+    const removed = await f.api("DELETE", "/api/keys/reused");
+    expect(removed!.status).toBe(200);
+    await Bun.sleep(1500);
+    expect((await f.config.load()).keys.some((key) => key.name === "reused")).toBe(false);
+    expect(existsSync(join(credentialRoot(f.paths.configFile, codexSubscription), "reused", "auth.json"))).toBe(false);
+  } finally {
+    remove.mockRestore();
+    finish.resolve();
+    await daemon.stop();
+  }
+}, 40_000);

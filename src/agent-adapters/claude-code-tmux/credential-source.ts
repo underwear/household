@@ -7,7 +7,7 @@ import {
   type ClaudeAccount, type ClaudeCredentials,
 } from "./signin";
 import type { CodeSignin, CredentialSource, CredentialSourceDeps, LiveCredentialSource, PendingSignin, RenewalHold, SigninPhase, SigninProgress, SigninVm } from "../../core/credential-source";
-import { KeyKindChanged, namesSource } from "../../core/credential-source";
+import { KeyEditRefused, KeyKindChanged, namesSource } from "../../core/credential-source";
 import { MAX_TIMER_MS } from "../../core/clock";
 import { HouseholdError } from "../../core/errors";
 
@@ -558,8 +558,9 @@ function startClaudeSignins(deps: CredentialSourceDeps): LiveCredentialSource {
       return existing && !namesSource(claudeSignin, existing) ? `key '${name}' exists and is not a Claude sign-in: choose another name` : undefined;
     },
     ...(deps.removing ? { removing: (name: string) => deps.removing!(name) } : {}),
-    // Under the key's lock (`finish`): decided add or update there, from household.yaml as it is then. A new key that
-    // can't be added leaves none of its data behind.
+    // Under the key's lock (`finish`): decided add or update there, from household.yaml as it is then. A new key the
+    // config definitely refused (`KeyEditRefused`) leaves none of its data behind; one that may have been added
+    // (`KeyEditUncertain`) or was (a failure after its write) keeps its data: never a key in household.yaml without it.
     saveKey: async (name, value, account) => {
       const fields = { provider: claudeSignin.provider, value, note: `Claude sign-in: ${[account.email, account.orgName].filter(Boolean).join(" · ")}` };
       const existing = await deps.keys.find(name);
@@ -570,7 +571,10 @@ function startClaudeSignins(deps: CredentialSourceDeps): LiveCredentialSource {
         catch (error) { if (error instanceof KeyKindChanged) await store.remove(name).catch(() => {}); throw error; }
         return;
       }
-      try { await deps.keys.add(name, fields); } catch (error) { await store.remove(name).catch(() => {}); throw error; }
+      try { await deps.keys.add(name, fields); } catch (error) {
+        if (error instanceof KeyEditRefused) await store.remove(name).catch(() => {});
+        throw error;
+      }
     },
     ...(deps.apply ? { apply: () => deps.apply!() } : {}),
     ...(deps.now ? { now: deps.now } : {}),
