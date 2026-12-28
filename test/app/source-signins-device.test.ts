@@ -11,13 +11,13 @@ const A = "11111111-1111-4111-8111-111111111111";
 const B = "22222222-2222-4222-8222-222222222222";
 
 /** A device flow whose starts the test settles by hand, each told its phases and signal. */
-function manualFlow() {
+function manualFlow(opts: { ignoreSignal?: boolean } = {}) {
   const starts: { name: string; progress?: (phase: SigninPhase) => void; signal?: AbortSignal; resolve: (login: DeviceLogin) => void; reject: (error: Error) => void; cancelled: number }[] = [];
   const flow: DeviceSignin = {
     start: (name, _note, options) => new Promise<DeviceLogin>((resolve, reject) => {
       const entry = { name, ...(options?.progress ? { progress: options.progress } : {}), ...(options?.signal ? { signal: options.signal } : {}), resolve, reject, cancelled: 0 };
       starts.push(entry);
-      options?.signal?.addEventListener("abort", () => reject(new Error("this ChatGPT sign-in was replaced or cancelled; no key was saved")), { once: true });
+      if (!opts.ignoreSignal) options?.signal?.addEventListener("abort", () => reject(new Error("this ChatGPT sign-in was replaced or cancelled; no key was saved")), { once: true });
     }),
   };
   const login = (entry: (typeof starts)[number]): DeviceLogin => ({ url: "https://auth.openai.com/codex/device", code: "FRZT-9KQ2M", done: new Promise(() => {}), cancel: () => { entry.cancelled++; } });
@@ -61,16 +61,17 @@ test("M4: a cancel by its id before it answers gives the start up (its VM's star
 });
 
 test("M4: a late result never stands for the next attempt: a replaced start that answers after is cancelled at once", async () => {
-  const { flow, starts, login } = manualFlow();
+  // A flow that answers late whatever its signal said.
+  const { flow, starts, login } = manualFlow({ ignoreSignal: true });
   const s = signins(flow);
   // A start whose flow ignores its signal and answers late anyway.
   const first = s.start("codex-chatgpt", "k", undefined, A).then(() => "started", (error: Error) => error.message);
   await Bun.sleep(0);
   const second = s.start("codex-chatgpt", "k", undefined, B);
   await Bun.sleep(0);
-  const late = { ...login(starts[0]!) };
-  starts[0]!.resolve(late);
+  starts[0]!.resolve(login(starts[0]!));
   expect(await first).not.toBe("started");
+  expect(starts[0]!.cancelled).toBe(1);
   starts[1]!.resolve(login(starts[1]!));
   expect(await second).toMatchObject({ id: B });
   expect(s.state("codex-chatgpt", "k")).toMatchObject({ id: B, status: "waiting" });

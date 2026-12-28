@@ -242,3 +242,39 @@ test("M4: the start's phases are told as they come (waiting for a place, the ima
   expect(await starting).toContain("replaced or cancelled");
   expect(late.closed).toBeGreaterThan(0);
 });
+
+test("H6: the attempt is registered before anything is awaited: a removal confirmed in the same moment the start is asked ends it", async () => {
+  const r = rig();
+  const vm = loginVm({ store: fresh("refresh-a") });
+  r.vms.push(vm);
+  const starting = r.flow.start("subscription").then(() => "started", (error: Error) => error.message);
+  r.live.hold!("subscription").abort();
+  expect(await starting).toContain("replaced or cancelled");
+  expect(existsSync(r.store("subscription"))).toBe(false);
+});
+
+test("H6: identity is checked again under the store's lock: a removal confirmed while the save waits for the lock saves nothing", async () => {
+  const configFile = join(tempDir(), "household.yaml");
+  const config = new ConfigStore(configFile, knownChannelKinds, []);
+  const root = credentialRoot(configFile, codexSubscription);
+  const { CodexRenewals } = await import("../../src/agent-adapters/codex-app-server/renewals");
+  const renewals = new CodexRenewals({ readStore: async () => undefined, writeStore: async () => {}, launch: () => Promise.reject(new Error("no")), exchange: async () => ({ dispatched: false, refused: true, ran: false }) });
+  const { startCodexSubscriptions } = await import("../../src/agent-adapters/codex-app-server/credential-source");
+  const vm = loginVm({ store: fresh("refresh-locked") });
+  const live = startCodexSubscriptions({
+    root, keys: configKeys(config), launch: async () => vm,
+    readKeyFile: (key, file, max) => readKeyFile(root, key, file, max), writeKeyFile: (key, file, text) => writeKeyFile(root, key, file, text), removeKey: async (key) => { await removeKeyFolder(root, key); },
+  }, renewals);
+  if (live.mint?.kind !== "device") throw new Error("not a device sign-in");
+  const login = await live.mint.flow.start("subscription");
+  // The store's lock is held (a renewal's write, say) as the login finishes.
+  const locked = Promise.withResolvers<void>();
+  const holding = renewals.lock("subscription", () => locked.promise);
+  vm.finish();
+  await Bun.sleep(30);
+  live.hold!("subscription").abort();
+  locked.resolve();
+  await holding;
+  await expect(login.done).rejects.toThrow("replaced or cancelled");
+  expect(existsSync(join(root, "subscription", "auth.json"))).toBe(false);
+});

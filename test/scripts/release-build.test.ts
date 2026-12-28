@@ -179,3 +179,14 @@ test("a bundled plugin's script, named by a text import thunk as the registry na
   const run = Bun.spawnSync([binary], { cwd: out, stdout: "pipe", stderr: "pipe", timeout: 30_000 });
   expect({ code: run.exitCode, stdout: run.stdout.toString() }).toEqual({ code: 0, stdout: script });
 }, 60_000);
+
+test("P6.4b: no Codex on the host: the release build packs none, package.json pins none (only the Codex image does), nothing names one", async () => {
+  const { readFileSync: read } = await import("node:fs");
+  const { join: at } = await import("node:path");
+  const build = read(at(REPO, "scripts", "build-release.ts"), "utf8");
+  expect(build).not.toMatch(/codex/i);
+  const pkg = JSON.parse(read(at(REPO, "package.json"), "utf8"));
+  expect(Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }).filter((name) => name.includes("codex"))).toEqual([]);
+  expect(read(at(REPO, "bun.lock"), "utf8")).not.toContain("@openai/codex");
+  expect(JSON.parse(read(at(REPO, "src", "plugins", "codex", "image", "codex", "package.json"), "utf8")).dependencies["@openai/codex"]).toBeDefined();
+});
