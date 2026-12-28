@@ -4781,7 +4781,10 @@ test("a sign-in's token withdrawn after its commit: said and listed at once; wit
   await config.addPet("work", "sibling", { title: "Sibling", key: "claude" });
   await config.addPet("work", "chair", { title: "Chair", key: "sub", agent: "tester" });
   await connect(config, "work");
-  const daemon = await startDaemon({ ...deps, agents, keepers, signinGraceMs: 300 });
+  // A grace period far longer than any step the test awaits inside it (a control-socket call on a loaded runner): the
+  // "back within it" half never depends on how fast those steps run; the waits past it are longer still.
+  const GRACE_MS = 3000;
+  const daemon = await startDaemon({ ...deps, agents, keepers, signinGraceMs: GRACE_MS });
   const tokens = () => policyOf(paths).tokens.map(({ pet }) => pet);
   const withdrawn = () => lines.filter((line) => line.includes("key sub: token withdrawn: bots on key sub get no answers until it is renewed or signed in again"));
   const told = () => channels.get("work")!.calls.filter((line) => line.includes("Chair is unavailable: key <b>sub</b> (Claude sign-in) is not signed in"));
@@ -4796,7 +4799,8 @@ test("a sign-in's token withdrawn after its commit: said and listed at once; wit
     sign.in = true;
     await publish("token-renewed");
     runtime.calls = [];
-    await Bun.sleep(700);
+    // Past the grace period it would have run out at: no flap, no notice.
+    await Bun.sleep(GRACE_MS + 500);
     expect(tokens()).toEqual(["sibling", "chair"]);
     expect([runtime.calls.filter((call) => call.includes("chair")), told()]).toEqual([[], []]);
     expect((await status(paths.socket))!.signedOut).toBeUndefined();
@@ -4804,8 +4808,8 @@ test("a sign-in's token withdrawn after its commit: said and listed at once; wit
     sign.in = false;
     await publish(undefined);
     expect(withdrawn()).toHaveLength(2);
-    await waitFor(() => !tokens().includes("chair"));
-    await waitFor(() => runtime.calls.includes("stop household.work.chair"));
+    await waitFor(() => !tokens().includes("chair"), GRACE_MS + 5000);
+    await waitFor(() => runtime.calls.includes("stop household.work.chair"), 5000);
     await callControl(paths.socket, "/reload"); // after the reload its stop queued: the keeper it started is the one in force
     await publish(undefined);
     await Bun.sleep(700);
@@ -4830,7 +4834,7 @@ test("a sign-in's token withdrawn after its commit: said and listed at once; wit
     expect(told()).toHaveLength(1);
     expect(lines.join("\n")).not.toContain("token-signed-in-again");
   } finally { await daemon.stop(); }
-}, 20_000);
+}, 30_000);
 
 test("a sign-in's token back while the reload after its grace period's shrink runs is never lost: that reload's end places its bot again", async () => {
   const { paths, config, runtime, deps } = setup();
