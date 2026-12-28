@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { petCredentials } from "../../src/app/gateway";
 import type { SubjectRule } from "../../src/core/egress";
 import { ensureCertificates } from "../../src/infra/certificates";
-import { SIGNIN_ENDED, SOURCE_NOT_FOR_HOST, SOURCE_UNAVAILABLE, SOURCE_VALUE_UNAVAILABLE, startInterceptor, TOKEN_UNAVAILABLE, WEBSOCKET_REFUSED, type Interceptor, type TokenOutlook } from "../../src/infra/mitm-server";
+import { CREDENTIAL_NO_LONGER_ALLOWED, CREDENTIAL_REPLACED, SIGNIN_ENDED, SIGNIN_SOURCE_OFF, signinSourceFailed, SOURCE_NOT_FOR_HOST, SOURCE_UNAVAILABLE, SOURCE_VALUE_UNAVAILABLE, startInterceptor, TOKEN_UNAVAILABLE, WEBSOCKET_REFUSED, type Interceptor, type TokenOutlook } from "../../src/infra/mitm-server";
 import type { GatewayPolicy } from "../../src/infra/gateway-policy";
 import { startProxy, type ProxyLogEntry } from "../../src/infra/proxy-server";
 import { tempDir } from "../helpers";
@@ -31,7 +31,7 @@ let secretError: Error | undefined;
 /** What the meter says of the next request (the gateway's `guard` seam); undefined lets it go. */
 let hold: { reason: string; retryAfterMs?: number } | undefined;
 /** Whether a sign-in's token is coming, by its key's file (the `tokenComing` seam); none: it may. */
-let coming: ((secret: string, signal: AbortSignal) => TokenOutlook) | undefined;
+let coming: ((secret: string, signal: AbortSignal, binding?: string, value?: string) => TokenOutlook) | undefined;
 /** What the meter was told of each answer (the `observe` seam). */
 const observed: { pet: string; target: string; headers: Record<string, string> }[] = [];
 const logs: ProxyLogEntry[] = [];
@@ -95,7 +95,7 @@ beforeAll(async () => {
   interceptor = startInterceptor({
     ...tlsFiles, credentials: (pet, to) => petCredentials(policy, pet, to), readSecret, log: (e) => logs.push(e), upstreamCa: ca,
     guard: () => hold,
-    tokenComing: (secret, signal) => coming?.(secret, signal) ?? {},
+    tokenComing: (secret, signal, binding, value) => coming?.(secret, signal, binding, value) ?? {},
     holdMs: 300,
     observe: (pet, to, headers) => observed.push({ pet: pet.pet, target: `${to.host}:${to.port}`, headers: Object.fromEntries(headers) }),
   });
@@ -234,6 +234,30 @@ test("a sign-in's key between tokens: 503 with when to try again, never sent; he
   expect(requests[0]).toMatchObject({ pet: "signed", swapped: false });
   // The log never names the token.
   expect(JSON.stringify(logs)).not.toContain("RENEWED-TOKEN");
+});
+
+test("a sign-in's key whose source's plugin is not working, past its hold: 403 naming the plugin (p6-design.md §4.8), never sent; a label that is no plain words is not quoted", async () => {
+  seen.length = 0;
+  const answer = async () => {
+    const response = await call("/v1/messages", { authorization: "Bearer placeholder" });
+    return { status: response.status, retryAfter: response.headers.get("retry-after"), body: await response.text() };
+  };
+  try {
+    at("signed");
+    coming = () => ({ ended: "source-failed", label: "Fixture sign-in" });
+    expect(await answer()).toEqual({ status: 403, retryAfter: null, body: "Household gateway: the key's sign-in comes from plugin Fixture sign-in, which is not working: it gets no token until that plugin works again\n" });
+    // Words a label could smuggle (a line break, markup) are never quoted.
+    coming = () => ({ ended: "source-failed", label: "x\nGET / HTTP/1.1" });
+    expect((await answer()).body).toBe(`Household gateway: ${signinSourceFailed(undefined)}\n`);
+    expect(signinSourceFailed("<b>Signer</b>")).toBe("the key's sign-in comes from a credential source that is not working: it gets no token until that source works again");
+    // Off names its plugin the same way.
+    coming = () => ({ ended: "source-off", label: "Fixture sign-in" });
+    expect((await answer()).body).toBe("Household gateway: the key's sign-in comes from plugin Fixture sign-in, which is off: it gets no token until that plugin is on again\n");
+    expect(seen).toEqual([]);
+  } finally {
+    coming = undefined;
+    at("sibling");
+  }
 });
 
 test("streamed responses arrive chunk by chunk", async () => {
@@ -504,4 +528,124 @@ test("an owner's secret a credential source keeps: held while a value is under w
   // The log never names the value, the secret's file or its source.
   expect(JSON.stringify(logs)).not.toContain("MINTED");
   expect(JSON.stringify(logs)).not.toContain("secret.work.vault");
+});
+
+test("a managed value is asked again right before the request goes: a source turned off while its body was still coming in is refused, never sent", async () => {
+  seen.length = 0;
+  secrets["key.sub"] = "HELD-TOKEN";
+  let send!: () => void;
+  const ready = new Promise<void>((resolve) => { send = resolve; });
+  const body = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      controller.enqueue(new TextEncoder().encode("{\"part\":"));
+      await ready;
+      controller.enqueue(new TextEncoder().encode("1}"));
+      controller.close();
+    },
+  });
+  try {
+    at("signed");
+    coming = () => ({});
+    const answer = fetch(`https://localhost:${upstream.port}/v1/messages`, { method: "POST", proxy: proxyUrl, tls: { ca }, headers: { authorization: "Bearer placeholder", "content-type": "application/json" }, body, keepalive: false });
+    await Bun.sleep(200);
+    // Turned off meanwhile.
+    coming = () => ({ ended: "source-off" });
+    send();
+    const response = await answer;
+    expect(response.status).toBe(403);
+    expect(await response.text()).toBe(`Household gateway: ${SIGNIN_SOURCE_OFF}\n`);
+    expect(seen).toEqual([]);
+  } finally {
+    coming = undefined;
+    delete secrets["key.sub"];
+    at("sibling");
+  }
+});
+
+test("a value renewed, or a host the secret no longer names, while the request's body was still coming in: 503, nothing sent; tried again, it goes with the rules and value of then", async () => {
+  const send = async (pet: string, authorization: string) => {
+    seen.length = 0;
+    let go!: () => void;
+    const ready = new Promise<void>((resolve) => { go = resolve; });
+    const body = new ReadableStream<Uint8Array>({ async start(controller) { controller.enqueue(new TextEncoder().encode("{\"a\":")); await ready; controller.enqueue(new TextEncoder().encode("1}")); controller.close(); } });
+    at(pet);
+    const answer = fetch(`https://localhost:${upstream.port}/v1/messages`, { method: "POST", proxy: proxyUrl, tls: { ca }, headers: { authorization, "content-type": "application/json" }, body, keepalive: false });
+    return { answer, go };
+  };
+  const once = async (pet: string, authorization: string) => {
+    seen.length = 0;
+    at(pet);
+    return fetch(`https://localhost:${upstream.port}/v1/messages`, { method: "POST", proxy: proxyUrl, tls: { ca }, headers: { authorization, "content-type": "application/json" }, body: "{}", keepalive: false });
+  };
+  const keys = policy.keys;
+  try {
+    // A sign-in's key: TOKEN-ONE current at the first check, TOKEN-TWO published while the body comes in.
+    secrets["key.sub"] = "TOKEN-ONE";
+    let current = "TOKEN-ONE";
+    coming = (_secret, _signal, _binding, value) => (value === undefined || value === current ? {} : { none: true });
+    const key = await send("signed", "Bearer placeholder");
+    await Bun.sleep(200);
+    secrets["key.sub"] = "TOKEN-TWO";
+    current = "TOKEN-TWO";
+    key.go();
+    expect((await key.answer).status).toBe(503);
+    expect(seen).toEqual([]);
+    // Tried again: the current value.
+    expect((await once("signed", "Bearer placeholder")).status).toBe(200);
+    expect(seen.map(({ headers }) => headers.authorization)).toEqual(["Bearer TOKEN-TWO"]);
+    // Whoever keeps it saying nothing of the value it is asked with: the file read again tells it was renewed.
+    coming = () => ({});
+    const blind = await send("signed", "Bearer placeholder");
+    await Bun.sleep(200);
+    secrets["key.sub"] = "TOKEN-THREE";
+    blind.go();
+    expect((await blind.answer).status).toBe(503);
+    expect(seen).toEqual([]);
+    // An owner's secret a source keeps, renewed meanwhile: 503, then the current value.
+    secrets["secret.work.vault"] = "VALUE-ONE";
+    coming = () => ({});
+    const owned = await send("sourced", SOURCED);
+    await Bun.sleep(200);
+    secrets["secret.work.vault"] = "VALUE-TWO";
+    owned.go();
+    expect((await owned.answer).status).toBe(503);
+    expect(seen).toEqual([]);
+    expect((await once("sourced", SOURCED)).status).toBe(200);
+    expect(seen.map(({ headers }) => headers.authorization)).toEqual(["VALUE-TWO"]);
+    // This host taken off the secret while the body comes in (its value unchanged): nothing sent, said so.
+    const narrowed = await send("sourced", SOURCED);
+    await Bun.sleep(200);
+    policy = { ...policy, keys: (keys ?? []).map((entry) => (entry.pet === "sourced" ? { ...entry, credentials: [] } : entry)) };
+    narrowed.go();
+    const refusedThere = await narrowed.answer;
+    expect([refusedThere.status, await refusedThere.text()]).toEqual([503, `Household gateway: ${CREDENTIAL_NO_LONGER_ALLOWED}\n`]);
+    expect(seen).toEqual([]);
+    policy = { ...policy, keys };
+    // A pasted owner's secret likewise: its host taken off it while the body comes in, nothing sent; its value replaced
+    // meanwhile, nothing sent; tried again, the value of then.
+    const pasted = await send("coder", PLACEHOLDER);
+    await Bun.sleep(200);
+    policy = { ...policy, keys: (keys ?? []).map((entry) => (entry.pet === "coder" ? { ...entry, credentials: [] } : entry)) };
+    pasted.go();
+    expect((await pasted.answer).status).toBe(503);
+    expect(seen).toEqual([]);
+    policy = { ...policy, keys };
+    const before = secrets["secret.github"];
+    const replaced = await send("coder", PLACEHOLDER);
+    await Bun.sleep(200);
+    secrets["secret.github"] = "ghp_replaced-meanwhile-value";
+    replaced.go();
+    const answered = await replaced.answer;
+    expect([answered.status, await answered.text()]).toEqual([503, `Household gateway: ${CREDENTIAL_REPLACED}\n`]);
+    expect(seen).toEqual([]);
+    expect((await once("coder", PLACEHOLDER)).status).toBe(200);
+    expect(seen.map(({ headers }) => headers.authorization)).toEqual(["ghp_replaced-meanwhile-value"]);
+    if (before === undefined) delete secrets["secret.github"]; else secrets["secret.github"] = before;
+  } finally {
+    policy = { ...policy, keys };
+    coming = undefined;
+    delete secrets["key.sub"];
+    delete secrets["secret.work.vault"];
+    at("sibling");
+  }
 });

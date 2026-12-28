@@ -88,7 +88,7 @@ export async function daemonWithRoutes(paths: Paths, config: ConfigStore, { devi
     checks: withHttpChecks(channelChecks()), features: httpFeatures(), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
     removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
     state: () => "running", version: "0.1.0", events: new EventLog(join(tempDir(), "events.jsonl"), () => {}),
-    sourceSignins, signins: (key) => signedIn.get(key), forgetSignin: async () => {},
+    sourceSignins, signins: (key) => signedIn.get(key), removeSignin: async (_key, edit) => ({ value: await edit({}), done: Promise.resolve() }),
   });
   // The daemon's lock, as a running Household holds it from its first step: a `house` command takes it first and, finding
   // it the daemon's, goes through `/api`.

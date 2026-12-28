@@ -42,7 +42,7 @@ import { fieldErrors, webRoutes, withoutPaths, type WebRoutesDeps } from "../../
 import { houseInboxSchema } from "../../src/core/house-inboxes";
 import { FeatureRegistry } from "../../src/core/house-features";
 import type { HouseView, KeysView, KeyView, MeView, WriteView } from "../../src/app/web-views";
-import { ConfigStore } from "../../src/infra/config-store";
+import { ConfigStore, type EditOptions } from "../../src/infra/config-store";
 import { HouseholdError } from "../../src/core/errors";
 import { EventLog } from "../../src/infra/event-log";
 import { SqliteStore } from "../../src/infra/sqlite-store";
@@ -2674,4 +2674,39 @@ test("an inbox edited through Household with no live generation (one a cleanup j
   expect(kv.inboxGeneration("work", "graf")).toBeDefined();
   await holding.release();
   await inboxes.stop();
+});
+
+test("removing a key answers at once: its sign-in's deletion is never waited for (p6-design.md §4.11)", async () => {
+  const asked: string[] = [];
+  const removeSignin = async <T,>(key: string, edit: (options: EditOptions) => Promise<T>) => {
+    asked.push(key);
+    return { value: await edit({}), done: new Promise<void>(() => {}) };
+  };
+  const env = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, () => ({ removeSignin }));
+  await env.store.addKey("gone", { provider: "anthropic", value: "sk-ant-api03-removed-key-of-the-test" });
+  await env.signIn();
+  const started = Date.now();
+  const answer = await env.call("DELETE", "/api/keys/gone");
+  expect(answer.status).toBe(200);
+  expect(Date.now() - started).toBeLessThan(1500);
+  expect(((await answer.json()) as KeysView).keys.map(({ name }) => name)).not.toContain("gone");
+  expect(asked).toEqual(["gone"]);
+});
+
+test("a sign-in key is never changed into a pasted key in place (refused under the config's lock, in plain words); removed first, the pasted key is added", async () => {
+  const env = setup();
+  await env.store.addKey("claude-login", { provider: "anthropic", value: "claude-signin:org-1" });
+  await env.store.addKey("chatgpt-login", { provider: "openai", value: "codex-chatgpt:account-1" });
+  await env.signIn();
+  for (const [name, provider, value] of [["claude-login", "anthropic", "sk-ant-api03-pasted-over-a-sign-in"], ["chatgpt-login", "openai", "sk-proj-pasted-over-a-sign-in-key"]] as const) {
+    const refused = await env.call("PATCH", `/api/keys/${name}`, { value });
+    expect(refused.status).toBe(400);
+    expect(((await refused.json()) as { error: string }).error).toBe(`key '${name}' is a sign-in, so remove it first (house key rm ${name}) and then add the pasted key`);
+    expect((await env.store.load()).keys.find((key) => key.name === name)!.value).not.toBe(value);
+    // Its note may still change (no new value).
+    expect((await env.call("PATCH", `/api/keys/${name}`, { note: "kept" })).status).toBe(200);
+    expect((await env.call("DELETE", `/api/keys/${name}`)).status).toBe(200);
+    expect((await env.call("POST", "/api/keys", { name, provider, value })).status).toBe(201);
+    expect((await env.store.load()).keys.find((key) => key.name === name)!.value).toBe(value);
+  }
 });

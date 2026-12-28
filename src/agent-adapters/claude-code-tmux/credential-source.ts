@@ -6,8 +6,8 @@ import {
   checkCode, credentialsFile, finishLogin, parseCredentials, parseSigninMarker, renew, SIGNIN_MARKER, SIGNIN_PREFIX, startLogin,
   type ClaudeAccount, type ClaudeCredentials,
 } from "./signin";
-import type { CodeSignin, CredentialSource, CredentialSourceDeps, LiveCredentialSource, PendingSignin, SigninPhase, SigninProgress, SigninVm } from "../../core/credential-source";
-import { namesSource } from "../../core/credential-source";
+import type { CodeSignin, CredentialSource, CredentialSourceDeps, LiveCredentialSource, PendingSignin, RenewalHold, SigninPhase, SigninProgress, SigninVm } from "../../core/credential-source";
+import { KeyKindChanged, namesSource } from "../../core/credential-source";
 import { MAX_TIMER_MS } from "../../core/clock";
 import { HouseholdError } from "../../core/errors";
 
@@ -113,6 +113,58 @@ export class SigninState {
   private readonly locks = new Map<string, Promise<unknown>>();
   readonly retryAt = new Map<string, number>();
   readonly foreign = new Set<string>();
+  /** Keys whose renewals a removal's deletion holds (`hold`), each with how many holds; none starts while held. */
+  private readonly holds = new Map<string, number>();
+  /**
+   * Each key's renewals under way, whichever keeper started them (one at a time per sign-in: its organization): how to
+   * end each (its VM waited for, booting, or running: a hold's `abort` ends them all), and when it is over.
+   */
+  private readonly renewing = new Map<string, Set<{ org: string; stop: () => void; over: Promise<void> }>>();
+
+  /** Whether key `key`'s renewals are held (a removal is deleting its sign-in). */
+  held(key: string): boolean { return (this.holds.get(key) ?? 0) > 0; }
+
+  /**
+   * When key `key`'s renewal of the sign-in of organization `org` under way is over, if one is (a later keeper waits for
+   * it, then looks again). One of another sign-in under that name (a removed key's) is never waited for.
+   */
+  renewal(key: string, org: string): Promise<void> | undefined {
+    for (const entry of this.renewing.get(key) ?? []) if (entry.org === org) return entry.over;
+    return undefined;
+  }
+
+  /** Key `key`'s renewal of organization `org`'s sign-in runs, ended by `stop`, until the returned function is called. */
+  running(key: string, stop: () => void, org = ""): () => void {
+    const { promise: over, resolve } = Promise.withResolvers<void>();
+    const entry = { org, stop, over };
+    const all = this.renewing.get(key) ?? new Set();
+    all.add(entry);
+    this.renewing.set(key, all);
+    return () => {
+      all.delete(entry);
+      if (!all.size && this.renewing.get(key) === all) this.renewing.delete(key);
+      resolve();
+    };
+  }
+
+  /**
+   * Holds key `key`'s renewals for its deletion: `abort` ends the one under way (waiting for a VM's place, booting, or
+   * running: its VM closed); `release` lets them start again.
+   */
+  hold(key: string): RenewalHold {
+    this.holds.set(key, (this.holds.get(key) ?? 0) + 1);
+    let released = false;
+    return {
+      abort: () => { for (const entry of [...this.renewing.get(key) ?? []]) entry.stop(); },
+      release: () => {
+        if (released) return;
+        released = true;
+        const left = (this.holds.get(key) ?? 1) - 1;
+        if (left > 0) this.holds.set(key, left);
+        else this.holds.delete(key);
+      },
+    };
+  }
 
   /** Runs `job` for `key` once the one before it ended. */
   lock<T>(key: string, job: () => Promise<T>): Promise<T> {
@@ -150,8 +202,15 @@ export class ClaudeSignins implements CodeSignin {
     launch(progress?: (phase: SigninPhase) => void): Promise<SigninVm>;
     /** Why key `name` cannot become a sign-in (it is another kind of key), before a VM boots; undefined: it can. */
     refuse?(name: string): Promise<string | undefined>;
-    /** Saves key `name` as this sign-in (`claude-signin:<org>`), replacing one of that name. */
+    /**
+     * Saves key `name` as this sign-in (`claude-signin:<org>`) in household.yaml, replacing one of that name: under the
+     * key's lock, in one step with its data (a removal's deletion never runs between the two).
+     */
     saveKey(name: string, value: string, account: ClaudeAccount): Promise<void>;
+    /** The key just saved takes effect (a reload), after the lock; absent: the caller sees to it. */
+    apply?(): Promise<void>;
+    /** Why nothing of key `name` may be written now (a removed key of that name still being deleted): its words. */
+    removing?(name: string): string | undefined;
     now?: () => number;
   }) {}
 
@@ -163,6 +222,9 @@ export class ClaudeSignins implements CodeSignin {
    */
   async start(key: string): Promise<PendingSignin> {
     this.deps.store.folder(key); // the name, checked before a VM boots
+    // A removed key of that name still being deleted: refused before anything boots (and again as it saves).
+    const removing = this.deps.removing?.(key);
+    if (removing) throw new HouseholdError(removing);
     const under = this.starting.get(key);
     if (under) { under.cancelled = false; return under.promise; }
     const at = this.now();
@@ -211,12 +273,18 @@ export class ClaudeSignins implements CodeSignin {
       await signin.vm.close().catch(() => {});
     }
     const { credentials, account } = login;
-    // After any renewal of the sign-in it replaces: that one would rotate these tokens away.
+    // After any renewal of the sign-in it replaces (that one would rotate these tokens away), and as one step under the
+    // key's lock: its data and its key saved together, refused while a removed key of that name is still being deleted
+    // (that deletion runs under the same lock: never between the two, p6-design.md §4.11).
     await this.deps.state.lock(signin.key, async () => {
+      const removing = this.deps.removing?.(signin.key);
+      if (removing) throw new HouseholdError(removing);
       await this.deps.store.save(signin.key, credentials, account, this.now());
       this.deps.state.reset(signin.key);
+      await this.deps.saveKey(signin.key, `${SIGNIN_PREFIX}${account.orgId}`, account);
     });
-    await this.deps.saveKey(signin.key, `${SIGNIN_PREFIX}${account.orgId}`, account);
+    // Saved either way: a reload that fails says so in the log, not as a failed sign-in.
+    await this.deps.apply?.().catch(() => {});
     return account;
   }
 
@@ -285,7 +353,7 @@ class RenewalsClosed extends Error {}
  * one of its own, refused while that reload runs. A token's expiry and withdrawal never wait for that. Resolves once
  * every key's token is published (or said to be none).
  */
-export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { store: SigninStore; state: SigninState; launch(): Promise<SigninVm>; now?: () => number }): Promise<{ stop(): void }> {
+export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { store: SigninStore; state: SigninState; launch(signal?: AbortSignal): Promise<SigninVm>; now?: () => number }): Promise<{ stop(): void }> {
   const { store, state } = deps;
   const now = deps.now ?? Date.now;
   const keys = options.keys.filter(({ value }) => parseSigninMarker(value));
@@ -316,22 +384,71 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
   const within = (ms: number, credentials: ClaudeCredentials | undefined) =>
     credentials && credentials.expiresAt > now() ? Math.min(ms, credentials.expiresAt - now()) : ms;
 
-  const renewKey = (name: string, org: string) => state.lock(name, async () => {
-    const current = await store.credentials(name); // gone (the key was removed): nothing to renew
-    if (current.expiresAt - now() >= RENEW_BEFORE_MS) return; // renewed meanwhile
-    // Asked right before the VM that will rotate the tokens boots: none once Household is stopping.
-    if (options.mayRenew?.() === false) throw new RenewalsClosed();
-    const vm = await deps.launch();
-    try {
-      // A stop that began while the VM booted: it closes unused, before the refresh token goes in.
-      if (options.mayRenew?.() === false) throw new RenewalsClosed();
-      const account = await renew(vm.exec, current, (fresh) => store.saveCredentials(name, fresh, now()));
-      // Tokens for another account would hand the bots someone else's connectors: kept, never published.
-      if (account && account.orgId !== org) { state.foreign.add(name); throw new Error("another account"); }
-    } finally {
-      await vm.close().catch(() => {});
+  /**
+   * Key `name`'s renewal. Its lock is held only to look at the store and for the exchange and its write, never while a
+   * VM waits for a place, an image, a boot or its removal: a removed key's deletion (which takes that lock, and ends the
+   * renewal through its hold) never waits for those. A VM that comes after the renewal was ended is closed when it does
+   * (its place and removal are core's utility VMs' to track).
+   */
+  const renewKey = async (name: string, org: string): Promise<void> => {
+    const cancel = new AbortController();
+    let vm: SigninVm | undefined;
+    let done: (() => void) | undefined;
+    // One renewal of a key at a time, whichever keeper (a later one, after a reload) asks: one under way is waited for,
+    // then the store looked at again. This one is registered before the lock goes, so none starts beside it.
+    for (;;) {
+      const before = state.renewal(name, org);
+      if (before) await before;
+      const looked = await state.lock(name, async () => {
+        if (state.renewal(name, org)) return "again" as const;
+        // Its deletion holds it (the key was removed): nothing is renewed, nothing written.
+        if (state.held(name)) return undefined;
+        const current = await store.credentials(name); // gone (the key was removed): nothing to renew
+        if (current.expiresAt - now() >= RENEW_BEFORE_MS) return undefined; // renewed meanwhile
+        // Asked right before the VM that will rotate the tokens boots: none once Household is stopping.
+        if (options.mayRenew?.() === false) throw new RenewalsClosed();
+        // Held while the store was read (a removal began then, its abort finding nothing yet to end): nothing starts.
+        if (state.held(name)) return undefined;
+        done = state.running(name, () => { cancel.abort(); if (vm) void vm.close().catch(() => {}); }, org);
+        return current;
+      });
+      if (looked === "again") continue;
+      if (!looked) return;
+      break;
     }
-  });
+    const launched = deps.launch(cancel.signal);
+    const ended = new Promise<never>((_, reject) => {
+      const quit = () => reject(new RenewalsClosed());
+      if (cancel.signal.aborted) quit();
+      else cancel.signal.addEventListener("abort", quit, { once: true });
+    });
+    ended.catch(() => {});
+    try {
+      try { vm = await Promise.race([launched, ended]); } catch (error) {
+        void launched.then((late) => late.close()).catch(() => {});
+        if (cancel.signal.aborted) return;
+        throw error;
+      }
+      if (cancel.signal.aborted) return;
+      const booted = vm;
+      // The exchange and its write, under the key's lock: a removal's deletion waits for these alone.
+      await state.lock(name, async () => {
+        // A stop or a removal that began while the VM booted: it closes unused, the refresh token never handed in.
+        if (options.mayRenew?.() === false) throw new RenewalsClosed();
+        if (state.held(name) || cancel.signal.aborted) return;
+        const current = await store.credentials(name);
+        if (current.expiresAt - now() >= RENEW_BEFORE_MS) return; // renewed meanwhile (another keeper's)
+        const account = await renew(booted.exec, current, (fresh) => store.saveCredentials(name, fresh, now()));
+        // Tokens for another account would hand the bots someone else's connectors: kept, never published.
+        if (account && account.orgId !== org) { state.foreign.add(name); throw new Error("another account"); }
+      });
+    } finally {
+      done?.();
+      // Its VM's removal outside the lock: waited for by this renewal alone, never when it was ended.
+      if (vm && cancel.signal.aborted) void vm.close().catch(() => {});
+      else if (vm) await vm.close().catch(() => {});
+    }
+  };
 
   const keep = async (name: string, org: string, first: boolean): Promise<void> => {
     if (stopped) return;
@@ -361,6 +478,8 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
         if (due && held.get(name) !== undefined && !usable(name, credentials)) await publish(name, undefined);
         if (due) {
           await renewKey(name, org);
+          // Its key removed meanwhile (its deletion holds it): nothing more of this keeper's for it, nothing said.
+          if (state.held(name)) return;
           state.retryAt.delete(name);
           credentials = await store.credentials(name);
         }
@@ -376,8 +495,9 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
         later(credentials.expiresAt - RENEW_BEFORE_MS - now(), () => keep(name, org, false));
       }
     } catch (error) {
-      // Household is stopping: nothing to schedule, and no failure to say (a renewal cut by the stop is the stop's).
-      if (stopped || error instanceof RenewalsClosed || options.mayRenew?.() === false) return;
+      // Household is stopping, or the key is being removed (its deletion holds it): nothing to schedule, and no failure to
+      // say (a renewal cut by the stop or the removal is theirs).
+      if (stopped || error instanceof RenewalsClosed || options.mayRenew?.() === false || state.held(name)) return;
       state.retryAt.set(name, now() + RETRY_MS);
       // A token still alive goes on being used until it runs out; renewal is tried again meanwhile.
       const stored = await store.credentials(name).catch(() => undefined);
@@ -426,8 +546,8 @@ export const claudeSignin: CredentialSource = {
 function startClaudeSignins(deps: CredentialSourceDeps): LiveCredentialSource {
   const store = new SigninStore(deps.root);
   const state = new SigninState();
-  const launch = (mode: "signin" | "renew", progress?: (phase: SigninPhase) => void): Promise<SigninVm> =>
-    deps.launch ? deps.launch(mode, progress) : Promise.reject(new HouseholdError("this Household boots no sign-in VMs here"));
+  const launch = (mode: "signin" | "renew", progress?: (phase: SigninPhase) => void, signal?: AbortSignal): Promise<SigninVm> =>
+    deps.launch ? deps.launch(mode, progress, signal) : Promise.reject(new HouseholdError("this Household boots no sign-in VMs here"));
   const signins = new ClaudeSignins({
     store,
     state,
@@ -437,20 +557,31 @@ function startClaudeSignins(deps: CredentialSourceDeps): LiveCredentialSource {
       const existing = await deps.keys.find(name);
       return existing && !namesSource(claudeSignin, existing) ? `key '${name}' exists and is not a Claude sign-in: choose another name` : undefined;
     },
+    ...(deps.removing ? { removing: (name: string) => deps.removing!(name) } : {}),
+    // Under the key's lock (`finish`): decided add or update there, from household.yaml as it is then. A new key that
+    // can't be added leaves none of its data behind.
     saveKey: async (name, value, account) => {
       const fields = { provider: claudeSignin.provider, value, note: `Claude sign-in: ${[account.email, account.orgName].filter(Boolean).join(" · ")}` };
-      if (await deps.keys.find(name)) await deps.keys.update(name, fields);
-      else await deps.keys.add(name, fields);
-      // Saved either way: a reload that fails says so in the log, not as a failed sign-in.
-      await deps.apply?.().catch(() => {});
+      const existing = await deps.keys.find(name);
+      // A key put under its name while it waited (a pasted one): never replaced; nothing of the sign-in is left.
+      if (existing && !namesSource(claudeSignin, existing)) { await store.remove(name).catch(() => {}); throw new KeyKindChanged(name); }
+      if (existing) {
+        try { await deps.keys.update(name, fields, (current) => namesSource(claudeSignin, current)); }
+        catch (error) { if (error instanceof KeyKindChanged) await store.remove(name).catch(() => {}); throw error; }
+        return;
+      }
+      try { await deps.keys.add(name, fields); } catch (error) { await store.remove(name).catch(() => {}); throw error; }
     },
+    ...(deps.apply ? { apply: () => deps.apply!() } : {}),
     ...(deps.now ? { now: deps.now } : {}),
   });
   return {
-    refresh: (options) => startClaudeRefresh(options, { store, state, launch: () => launch("renew"), ...(deps.now ? { now: deps.now } : {}) }),
+    refresh: (options) => startClaudeRefresh(options, { store, state, launch: (signal) => launch("renew", undefined, signal), ...(deps.now ? { now: deps.now } : {}) }),
     info: (key) => store.infoNow(key),
     mint: { kind: "code", flow: signins },
-    forget: (key) => state.lock(key, () => store.remove(key)), // after any renewal of it
+    // Under its lock: after any renewal of it, never between a sign-in's save of its data and of its key.
+    forget: (key) => state.lock(key, () => store.remove(key)),
+    hold: (key) => state.hold(key),
     idle: () => state.idle(),
     stop: () => signins.stop(),
   };

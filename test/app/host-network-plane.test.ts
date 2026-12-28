@@ -665,7 +665,8 @@ test("H18: a source's bound secret through the real interceptor: its rule's bind
     expect(bound).toBe("work/vault/acct-1#1/gh");
     const ref: SourceRef = { target: "secret", house: "work", secret: "gh", account: "acct-1" };
     const call = () => env.call(env.sibling, "/gh", { authorization: "Bearer household-secret-gh" });
-    // A renewal under way, no value yet: held, then filled; the binding asked with both times.
+    // A renewal under way, no value yet: held, then filled; the binding asked with each time (before the hold, after
+    // it, and once more right before the request goes).
     let renewed!: () => void;
     keeps.at(-1)!.renewing(ref, new Promise<void>((resolve) => { renewed = resolve; }));
     env.seen.length = 0;
@@ -674,7 +675,7 @@ test("H18: a source's bound secret through the real interceptor: its rule's bind
     keeps.at(-1)!.publish(ref, "bound-token-first-0123456789");
     renewed();
     expect((await pending).status).toBe(200);
-    expect(asked).toEqual([bound, bound]);
+    expect(asked).toEqual([bound, bound, bound]);
     // A bound request: filled, sent on to the upstream.
     expect((await call()).status).toBe(200);
     expect(env.seen.map(({ path, headers }) => `${path} ${headers.authorization}`)).toEqual(["/gh Bearer bound-token-first-0123456789", "/gh Bearer bound-token-first-0123456789"]);

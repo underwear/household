@@ -80,16 +80,40 @@ export interface InterceptorOptions {
  * again; still none, 503 with when to try again. `none`: whoever keeps it has no value for it now, so a file of it the
  * gateway still finds (one whose deletion failed) is not used. `elsewhere` (with `ended`): an owner's secret whose source
  * gives no value for this host at all, refused with its own words. `ended: "source-off"`: a key whose source is off,
- * refused at once (403) with its own words.
+ * refused at once (403) with its own words; `"source-failed"`: one whose source's plugin (`label`) is not working and
+ * holds no token for it any more (p6-design.md §4.8), likewise.
  */
-export type TokenOutlook = { ended: true | "source-off"; elsewhere?: true } | { renewal?: Promise<void>; none?: true };
+export type TokenOutlook = { ended: true | "source-off" | "source-failed"; label?: string; elsewhere?: true } | { renewal?: Promise<void>; none?: true };
 
 /** What a request on a managed key without a token now is told (503), fixed: it names no key, file or secret. */
 export const TOKEN_UNAVAILABLE = "the key's sign-in has no token right now (it is being renewed); try again shortly";
+/** What a request is told when the rule that filled its credential no longer allows it for this host (503: try again). */
+export const CREDENTIAL_NO_LONGER_ALLOWED = "the request's credential is no longer allowed for this host: try again";
+/** What one is told when the value it carried was replaced while it came in (503: try again with the new one). */
+export const CREDENTIAL_REPLACED = "the request's credential was replaced while it came in: try again";
 /** What one on a sign-in that ended is told (403), fixed. */
 export const SIGNIN_ENDED = "the key's sign-in has ended: it gets no token until it is signed in again";
 /** What one on a key whose credential source is off is told (403), fixed: it names no key, source or file. */
 export const SIGNIN_SOURCE_OFF = "the key's sign-in comes from a credential source that is off: it gets no token until that source is on again";
+/**
+ * Where a key's sign-in comes from, as a 403 names it (p6-design.md §4.8): its plugin by the label the owner sees (a
+ * bundled manifest's display name; plain words only), else "a credential source". Never a key, a source id or a file.
+ */
+const signinFrom = (label: string | undefined) =>
+  label !== undefined && /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,63}$/u.test(label) ? { noun: `plugin ${label}`, it: "that plugin" } : undefined;
+
+/** What one on a key whose source is off is told (403): its plugin named when it is one (`SIGNIN_SOURCE_OFF` else). */
+export const signinSourceOff = (label: string | undefined) => {
+  const from = signinFrom(label);
+  return from ? `the key's sign-in comes from ${from.noun}, which is off: it gets no token until ${from.it} is on again` : SIGNIN_SOURCE_OFF;
+};
+
+/** What one on a key whose source is not working is told (403), once what it held is gone (p6-design.md §4.8). */
+export const signinSourceFailed = (label: string | undefined) => {
+  const from = signinFrom(label);
+  return from ? `the key's sign-in comes from ${from.noun}, which is not working: it gets no token until ${from.it} works again`
+    : "the key's sign-in comes from a credential source that is not working: it gets no token until that source works again";
+};
 /**
  * What a request carrying the placeholder of an owner's secret a credential source keeps is told while the source has
  * no value for it (503), fixed: it names no secret, source or file.
@@ -175,12 +199,22 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
         const owned = found.filter((credential) => credential.match !== undefined);
         const headers = new Headers(request.headers);
         for (const name of DROPPED_REQUEST_HEADERS) headers.delete(name);
+        const endedWords = (said: readonly TokenOutlook[]) => {
+          const failed = said.find((outlook) => "ended" in outlook && outlook.ended === "source-failed");
+          if (failed) return signinSourceFailed("label" in failed ? failed.label : undefined);
+          const off = said.find((outlook) => "ended" in outlook && outlook.ended === "source-off");
+          return off ? signinSourceOff("label" in off ? off.label : undefined) : SIGNIN_ENDED;
+        };
+        /**
+         * Every value this request is about to carry, each the exact value put into its header with the rule it was put
+         * in by: asked again right before it goes (a body read in between), never filled again.
+         */
+        const filledIn: { key: boolean; rule: CredentialRule; value: string }[] = [];
         if (keys.length > 0) {
           const read = () => keys.map((credential) => ({ credential, secret: options.readSecret(credential.secret) }));
           let secrets = read();
           const missing = () => secrets.filter(({ secret }) => secret === undefined).map(({ credential }) => credential);
           if (missing().some((credential) => !credential.managed)) return refuse("the caller's key is not available on the gateway");
-          const endedWords = (said: readonly TokenOutlook[]) => (said.some((outlook) => "ended" in outlook && outlook.ended === "source-off") ? SIGNIN_SOURCE_OFF : SIGNIN_ENDED);
           /**
            * Whoever keeps each managed key is asked before its file is used, with what the file holds: a copy that is not
            * its current token (one run out or withdrawn that a write could not correct) is as none (`none`); its source
@@ -217,7 +251,10 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
           const strip = [...new Set(keys.flatMap((credential) => [credential.header, ...credential.strip]))];
           if (!strip.some((name) => request.headers.has(name))) return refuse("the request carries no credential to replace");
           for (const name of strip) headers.delete(name);
-          for (const { credential, secret } of secrets) headers.set(credential.header, `${credential.prefix}${secret}`);
+          for (const { credential, secret } of secrets) {
+            headers.set(credential.header, `${credential.prefix}${secret}`);
+            if (secret !== undefined) filledIn.push({ key: true, rule: credential, value: secret });
+          }
           swapped = true;
           keyed = true;
         }
@@ -251,12 +288,43 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
           }
           const filled = fillPlaceholder(sent, credential.match, value);
           if (filled === undefined) continue;
+          filledIn.push({ key: false, rule: credential, value });
           headers.set(credential.header, filled);
           swapped = true;
         }
         if (keyed) {
           const held = options.guard?.(session.pet, session.target);
           if (held) return refuse(held.reason, 429, { "retry-after": String(Math.max(1, Math.ceil((held.retryAfterMs ?? 60_000) / 1000))) });
+        }
+        // The body first (it may take a while), then every value this request carries asked once more, right before it
+        // goes, as it was put in: its rule still the bot's for this host, and the value in its header still the current
+        // one (a managed one's keeper asked too). Anything else (a host the secret no longer names, a value renewed,
+        // replaced, withdrawn or run out meanwhile) is 503: tried again, the request gets the rules and values as they are
+        // then. Never filled again late.
+        const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer();
+        if (filledIn.length > 0) {
+          const now = new AbortController();
+          now.abort();
+          const later = (reason: string) => refuse(reason, 503, { "retry-after": String(TOKEN_RETRY_AFTER_S) });
+          const unavailable = (key: boolean) => later(key ? TOKEN_UNAVAILABLE : SOURCE_VALUE_UNAVAILABLE);
+          const rules = options.credentials(session.pet, session.target);
+          const same = (a: CredentialRule, b: CredentialRule) => a.secret === b.secret && a.header === b.header && a.prefix === b.prefix && a.match === b.match && a.binding === b.binding && a.managed === b.managed;
+          for (const used of filledIn) {
+            if ("refused" in rules || !rules.some((rule) => same(rule, used.rule))) return later(CREDENTIAL_NO_LONGER_ALLOWED);
+            if (!used.rule.managed) {
+              if (options.readSecret(used.rule.secret) !== used.value) return later(CREDENTIAL_REPLACED);
+              continue;
+            }
+            if (used.key) {
+              const said = options.tokenComing?.(used.rule.secret, now.signal, undefined, used.value) ?? {};
+              if ("ended" in said) return refuse(endedWords([said]));
+              if (said.none || options.readSecret(used.rule.secret) !== used.value) return unavailable(true);
+              continue;
+            }
+            const said = options.tokenComing?.(used.rule.secret, now.signal, used.rule.binding) ?? {};
+            if ("ended" in said) return refuse("elsewhere" in said && said.elsewhere ? SOURCE_NOT_FOR_HOST : SOURCE_UNAVAILABLE);
+            if (said.none || options.readSecret(used.rule.secret) !== used.value) return unavailable(false);
+          }
         }
         const standIn = options.upstreamAt?.(session.target);
         const address = standIn?.address ?? session.address;
@@ -265,7 +333,7 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
         upstream = await fetch(`https://${upstreamHost}:${standIn?.port ?? session.target.port}${url.pathname}${url.search}`, {
           method: request.method,
           headers,
-          body: request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer(),
+          body,
           redirect: "manual",
           signal: request.signal, // the pet hung up (Esc mid-stream): stop the upstream request too
           tls: { ...(options.upstreamCa ? { ca: options.upstreamCa } : {}), ...(address ? { serverName: session.target.host } : {}) },

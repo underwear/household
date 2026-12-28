@@ -6,7 +6,10 @@ import { knownCredentialSources, readiness, type PlacedPet } from "../../src/app
 import { configKeys, credentialRoot, forgetSignin, keepersOf, removeSigninFolders, signinFlows, signinInfo, startCredentialSources } from "../../src/app/credential-sources";
 import { keySecret } from "../../src/app/gateway";
 import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
-import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
+import { codexKeeper, codexSubscription, startCodexSubscriptions } from "../../src/agent-adapters/codex-app-server/credential-source";
+import { CodexRefresher } from "../../src/agent-adapters/codex-app-server/host-auth";
+import { knownChannelKinds } from "../../src/app/kinds";
+import { ConfigStore } from "../../src/infra/config-store";
 import type { AgentAdapter, KeyUse } from "../../src/core/agent";
 import { namesSource, type CredentialSource, type CredentialKeys, type LiveCredentialSource } from "../../src/core/credential-source";
 import type { AgentKey } from "../../src/core/keys";
@@ -185,4 +188,64 @@ test("a sign-in key no registered source keeps fails closed: no token, no creden
   expect(secret("orphan-e")).toBe("");
   expect(manager.tokens()).toEqual(["kept-token"]);
   manager.stop();
+});
+
+test("each built-in source deletes a removed key's sign-in under its own lock for the key, and holds its renewals while asked", async () => {
+  const config = join(tempDir(), "config", "household.yaml");
+  const started = startCredentialSources(knownCredentialSources(), config, () => ({ keys: noKeys }));
+  const folder = (source: CredentialSource, key: string) => join(credentialRoot(config, source), key);
+  for (const { source, live } of started) {
+    mkdirSync(folder(source, "k"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(folder(source, "k"), "login.json"), "{}", { mode: 0o600 });
+    await live.forget!("k");
+    expect(existsSync(folder(source, "k"))).toBe(false);
+    // Each holds its key's renewals while asked to, and lets go.
+    const hold = live.hold!("k");
+    hold.abort();
+    hold.release();
+  }
+});
+
+test("a ChatGPT store is deleted only once the refresh holding it is over, and a held store is never refreshed", async () => {
+  const root = join(tempDir(), "codex-auth");
+  const refreshed: string[] = [];
+  const refresher = new CodexRefresher(async (home) => { refreshed.push(home); });
+  const live = startCodexSubscriptions({ root, keys: noKeys }, refresher);
+  mkdirSync(join(root, "k"), { recursive: true });
+  writeFileSync(join(root, "k", "auth.json"), "{}");
+  // A refresh holds the store: the deletion waits for it.
+  let release!: () => void;
+  refresher.reservations.set(join(root, "k"), new Promise<void>((resolve) => { release = () => { refresher.reservations.delete(join(root, "k")); resolve(); }; }));
+  let deleted = false;
+  const forgetting = live.forget!("k").then(() => { deleted = true; });
+  await Bun.sleep(30);
+  expect([deleted, existsSync(join(root, "k"))]).toEqual([false, true]);
+  release();
+  await forgetting;
+  expect([deleted, existsSync(join(root, "k"))]).toEqual([true, false]);
+  // A due store a removal holds: its keeper exchanges nothing.
+  const store = join(root, "due");
+  mkdirSync(store, { recursive: true });
+  const now = Date.now();
+  const claims = { iat: Math.floor((now - 8 * 3_600_000) / 1000), exp: Math.floor((now + 2 * 3_600_000) / 1000), "https://api.openai.com/auth": { chatgpt_account_id: "account-1" } };
+  writeFileSync(join(store, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "account-1", access_token: `e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.sig`, refresh_token: "refresh-test" } }));
+  const keeper = codexKeeper(root, refresher, { has: (home) => home === store });
+  (await keeper({ keys: [{ name: "due", provider: "openai", value: "codex-chatgpt:account-1" }], onToken() {} })).stop();
+  expect(refreshed).toEqual([]);
+  // Not held (a refresher of its own: the held look counted as a try), it is refreshed.
+  const fresh = new CodexRefresher(async (home) => { refreshed.push(home); });
+  (await codexKeeper(root, fresh)({ keys: [{ name: "due", provider: "openai", value: "codex-chatgpt:account-1" }], onToken() {} })).stop();
+  expect(refreshed).toHaveLength(1);
+});
+
+
+test("a source's update of its key is asked again under the config's lock: another kind of key there now is never replaced", async () => {
+  const config = new ConfigStore(join(tempDir(), "household.yaml"), knownChannelKinds, []);
+  await config.addKey("k", { provider: "anthropic", value: "sk-ant-api03-pasted-key-of-the-test" });
+  const keys = configKeys(config);
+  await expect(keys.update("k", { provider: "anthropic", value: "claude-signin:org-1", note: "Claude sign-in" }, (current) => namesSource(claudeSignin, current))).rejects.toThrow("became another kind of key");
+  expect((await config.load()).keys[0]!.value).toBe("sk-ant-api03-pasted-key-of-the-test");
+  // Its own kind: replaced.
+  await keys.update("k", { provider: "anthropic", value: "sk-ant-api03-another-pasted-key-test", note: "pasted" }, () => true);
+  expect((await config.load()).keys[0]!.value).toBe("sk-ant-api03-another-pasted-key-test");
 });

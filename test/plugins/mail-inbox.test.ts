@@ -1,8 +1,7 @@
 import { beforeAll, expect, test } from "bun:test";
-import { createServer as createTLSServer, createSecureContext, TLSSocket } from "node:tls";
-import { createServer, type Socket } from "node:net";
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { readFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { runCommand } from "../../src/infra/process";
 import { runScript, runsDir } from "../../src/infra/plugin-process";
 import { pluginLib } from "../../src/app/plugin-host";
@@ -14,6 +13,7 @@ import helper from "../../src/plugins/mail/inbox-mail.py" with { type: "text" };
 // Household 0.25.1's own reader (src/infra/inbox-mail.py then, run by core): what an upgraded inbox's state was kept by.
 import released from "../fixtures/inbox-mail-v0.25.1/inbox-mail.py" with { type: "text" };
 import { tempDir } from "../helpers";
+import { mailbox as fakeMailbox, mailCertificates, type MailboxOptions, type MailCertificates } from "./mail-servers";
 
 /*
  * Plugin Mail's mailbox reader (P5.9a; Household's own before, test/infra/inbox-mail.test.ts): its program
@@ -24,77 +24,15 @@ import { tempDir } from "../helpers";
 
 const PYTHON = Bun.which("python3")!;
 const lib = pluginLib();
-let certificate: string, privateKey: string, wrongCertificate: string, wrongKey: string, namedCertificate: string, namedKey: string;
+let certificate: string, privateKey: string, namedCertificate: string, certificates: MailCertificates;
 beforeAll(async () => {
-  const dir = tempDir();
-  for (const name of ["localhost", "wrong.example", "mail.household-test.invalid"]) {
-    const key = join(dir, name + ".key"), cert = join(dir, name + ".pem");
-    const generated = await runCommand(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "1", "-subj", `/CN=${name}`, "-addext", `subjectAltName=DNS:${name}${name === "localhost" ? ",IP:127.0.0.1" : ""}`]);
-    expect(generated.ok).toBe(true);
-    if (name === "localhost") { certificate = readFileSync(cert, "utf8"); privateKey = readFileSync(key, "utf8"); }
-    else if (name === "wrong.example") { wrongCertificate = readFileSync(cert, "utf8"); wrongKey = readFileSync(key, "utf8"); }
-    else { namedCertificate = readFileSync(cert, "utf8"); namedKey = readFileSync(key, "utf8"); }
-  }
+  certificates = await mailCertificates();
+  ({ cert: certificate, key: privateKey } = certificates.localhost);
+  namedCertificate = certificates.named.cert;
 });
 
-const old = "Subject: Old mail\r\nFrom: before@example.com\r\n\r\nold";
 const fresh = "Subject: =?UTF-8?B?TmV3IG1haWw=?=\r\nFrom: sender@example.com\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hello inbox</p><script>do bad things</script>";
-async function mailbox(kind: "imap" | "pop3", security: "tls" | "starttls", options: { unsupported?: boolean; rejectUpgrade?: boolean; rejectLogin?: boolean; wrongHost?: boolean; named?: boolean; oversized?: boolean; ipv6?: boolean } = {}) {
-  const messages = [old], commands: { line: string; encrypted: boolean }[] = [], sockets = new Set<Socket>();
-  let validity = 99;
-  const tlsOptions = { key: options.wrongHost ? wrongKey : options.named ? namedKey : privateKey, cert: options.wrongHost ? wrongCertificate : options.named ? namedCertificate : certificate };
-  const connect = (socket: Socket) => {
-    const track = (socket: Socket) => { sockets.add(socket); socket.on("error", () => {}); socket.on("close", () => sockets.delete(socket)); };
-    track(socket);
-    socket.write(kind === "pop3" ? "+OK inbox test\r\n" : "* OK IMAP4rev1 ready\r\n");
-    let buffered = "", encrypted = security === "tls";
-    const read = (data: Buffer) => {
-      buffered += data.toString();
-      for (;;) {
-        const end = buffered.indexOf("\r\n"); if (end < 0) break;
-        const line = buffered.slice(0, end); buffered = buffered.slice(end + 2);
-        commands.push({ line, encrypted });
-        const [tag, command, ...args] = line.split(" ");
-        const upgrade = () => {
-          if (options.rejectUpgrade) { socket.write(kind === "imap" ? `${tag} NO upgrade refused\r\n` : "-ERR upgrade refused\r\n"); return; }
-          socket.write(kind === "imap" ? `${tag} OK begin TLS\r\n` : "+OK begin TLS\r\n");
-          socket.removeListener("data", read);
-          socket = new TLSSocket(socket, { isServer: true, secureContext: createSecureContext(tlsOptions) });
-          encrypted = true; track(socket); socket.on("data", read);
-        };
-        if (kind === "pop3") {
-          if (tag === "CAPA") socket.write("+OK\r\nUIDL\r\n" + (!encrypted && !options.unsupported ? "STLS\r\n" : "") + ".\r\n");
-          else if (tag === "STLS") upgrade();
-          else if (tag === "UIDL") socket.write("+OK\r\n" + messages.map((_, i) => `${i + 1} stable-${i + 1}\r\n`).join("") + ".\r\n");
-          else if (tag === "LIST") socket.write(`+OK ${command} ${Buffer.byteLength(messages[Number(command) - 1]!)}\r\n`);
-          else if (tag === "RETR" || tag === "TOP") socket.write("+OK\r\n" + messages[Number(command) - 1] + "\r\n.\r\n");
-          else if (tag === "QUIT") socket.end("+OK bye\r\n");
-          else if (options.rejectLogin && tag === "PASS") socket.write("-ERR test-only-password rejected\r\n");
-          else socket.write("+OK\r\n");
-        } else {
-          const ok = () => socket.write(`${tag} OK completed\r\n`);
-          if (command === "CAPABILITY") { socket.write("* CAPABILITY IMAP4rev1" + (!encrypted && !options.unsupported ? " STARTTLS" : "") + "\r\n"); ok(); }
-          else if (command === "STARTTLS") upgrade();
-          else if (command === "LOGIN") { if (options.rejectLogin) socket.write(`${tag} NO test-only-password rejected\r\n`); else ok(); }
-          else if (command === "EXAMINE") { socket.write(`* ${messages.length} EXISTS\r\n* OK [UIDVALIDITY ${validity}] stable\r\n* OK [UIDNEXT ${messages.length + 1}] next\r\n`); ok(); }
-          else if (command === "UID" && args[0] === "SEARCH") { socket.write("* SEARCH " + messages.map((_, i) => i + 1).join(" ") + "\r\n"); ok(); }
-          else if (command === "UID" && args[0] === "FETCH") {
-            const n = Number(args[1]), raw = messages[n - 1]!;
-            socket.write(`* ${n} FETCH (UID ${n} BODY[]<0> {${options.oversized ? 65537 : Buffer.byteLength(raw)}}\r\n${raw})\r\n`); ok();
-          } else if (command === "LOGOUT") socket.end(`* BYE\r\n${tag} OK logout\r\n`);
-          else socket.write(`${tag} BAD unsupported\r\n`);
-        }
-      }
-    };
-    socket.on("data", read);
-  };
-  const server = security === "tls" ? createTLSServer(tlsOptions, connect) : createServer(connect);
-  // Only on IPv6's loopback (`ipv6`): as a bridge that listens on ::1 alone, reached by `localhost`.
-  await new Promise<void>(resolve => server.listen(0, options.ipv6 ? "::1" : "127.0.0.1", resolve));
-  const port = (server.address() as { port: number }).port;
-  const source = pollSourceSchema.parse({ kind, host: options.ipv6 ? "localhost" : "127.0.0.1", port, username: "test", password: "test-only-password", security, tlsCertificate: tlsOptions.cert, ...(kind === "imap" ? { mailbox: "INBOX" } : {}) });
-  return { source, commands, messages, resetValidity: () => { validity++; }, close: async () => { for (const socket of sockets) socket.destroy(); await new Promise<void>(resolve => server.close(() => resolve())); } };
-}
+const mailbox = (kind: "imap" | "pop3", security: "tls" | "starttls", options: MailboxOptions = {}) => fakeMailbox(certificates, kind, security, options);
 const runs = runsDir(join(tempDir(), "plugins"));
 /** Its program as `ctx.process` runs it: `stdin` in the envelope, connecting to `address` (Household's pin) for the source's server. */
 async function run(stdin: unknown, address: string | string[] = "127.0.0.1", connect?: unknown[]) {
