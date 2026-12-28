@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { copyFileSync, cpSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { join } from "node:path";
 import { parseDocument } from "yaml";
 import { copyPluginSkills, RELEASE_BUILD_ENV, releaseBuildArgv } from "../../scripts/release-build-flags";
@@ -12,18 +12,23 @@ import { importHousehold } from "../../src/app/import";
 import { pluginOfStack } from "../../src/app/plugin-breaker";
 import { pluginLib, pluginsDir } from "../../src/app/plugin-host";
 import { bundledFiles, bundledPlugins } from "../../src/app/plugins";
+import { TIMING } from "../../src/app/mailbox";
 import { guardStrayErrors } from "../../src/app/stray-errors";
 import { houseInboxSchema } from "../../src/core/house-inboxes";
 import type { PluginContext, PluginLib } from "../../src/core/plugin";
 import { ensureCertificates } from "../../src/infra/certificates";
+import { callControl } from "../../src/infra/control-socket";
 import { BUILTIN_SKILLS } from "../../src/infra/house-skills";
 import { digestPluginFolder } from "../../src/infra/plugin-sources";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { pollSource } from "../../src/plugins/inbox/sources";
+import { PetInbox as V0231Inbox } from "../fixtures/cron-upgrade/v0.23.1/inbox";
+import { MessageQueue as V0231Queue } from "../fixtures/cron-upgrade/v0.23.1/message-queue";
+import { MessageStatusListeners as V0231Listeners } from "../fixtures/cron-upgrade/v0.23.1/message-status";
 import { HouseInboxes as V0240HouseInboxes } from "../fixtures/inbox-upgrade/v0.24.0/house-inboxes";
 import { InboxEventStore as V0240InboxEventStore } from "../fixtures/inbox-upgrade/v0.24.0/inbox-event-store";
 import { tempDir } from "../helpers";
-import { FIXTURE } from "./household-fixture";
+import { FIXTURE, FIXTURE_CHANNEL } from "./household-fixture";
 import { configSnapshot, exported, localPlugin, thisMinor } from "./plugins-gate-fixture";
 import { A, B, C, S, VM_OF, W1, W2, headerOf, p5Started } from "./plugins-gate-p5-fixture";
 import { HEALTH_SECRET, IMAP_PASSWORD, INBOX_TOKEN, RSS_TOKEN, V024_FEED, V024_SEED, p5InboxGate, until, v024InboxGate, type P5InboxGate } from "./plugins-gate-p5-inbox-fixture";
@@ -40,16 +45,17 @@ import { HEALTH_SECRET, IMAP_PASSWORD, INBOX_TOKEN, RSS_TOKEN, V024_FEED, V024_S
  *   Adoption (inboxes)                       "Adoption (inboxes): …" (two: v0.24.0's own database, made by v0.24.0's
  *                                            daemon, opened by this version: legacy tables, a half-delivered item, old and
  *                                            new items on the first poll; and core's fingerprint of every kind against
- *                                            v0.24.0's sourceIdentity, destinations classified at the start)
+ *                                            v0.24.0's sourceIdentity, destinations classified at the start). The database:
+ *                                            test/fixtures/inbox-upgrade/generate-v0.24.0-gate.sh; the rows move their
+ *                                            clock to its saved due time, so a regenerated one passes as well
  *   Zero plugins (inboxes, previews)         "Zero plugins (inboxes, previews): …" (with a cron turn held beside the inbox
  *                                            event; doctor, export, house_send and shared folders: P5.12a's zero row)
  *   Holds as a mask (P5.12b)                 "Holds as a mask: …" (four: failed through the stray-error boundary, with a
  *                                            handled tick failure and a VM restart while held; 50 as one digest, its first
  *                                            flush parked on the idle look across the off: the event it picked is not handed
- *                                            out; an unsubscribe while held; the switch off through YAML and features, n3).
- *                                            The flush's own re-check of the mask after its await is not the only guard on
- *                                            that daemon path (reverted, the row still holds): delivery.test.ts "an inbox
- *                                            event masked while its flush waits on the idle probe …" pins that re-check
+ *                                            out (the flush resumes past the batch's quiet window: only its re-check of the
+ *                                            mask stops it); an unsubscribe while held; the switch off through YAML and
+ *                                            features, n3)
  *   Each off under load (inbox, preview)     "Each off under load: …" (two: a poll parked at the source; the Telegram bot's
  *                                            lock, Household's own reservations); preview off: "Owner requests (D13): …"
  *   Draining (M4)                            "Draining (M4), previews: …", "Draining (M4), inboxes: …"
@@ -71,7 +77,10 @@ import { HEALTH_SECRET, IMAP_PASSWORD, INBOX_TOKEN, RSS_TOKEN, V024_FEED, V024_S
  *   Restart, then re-enable                  "Restart, then re-enable: …"
  *   Restore with no plugins                  "Restore with no plugins (inboxes): …"
  *   Downgrade (§5.8, inbox)                  "Downgrade (§5.8): …" (v0.24.0's own consumer and journal over the data this
- *                                            version kept, on v0.24.0's database: test/fixtures/inbox-upgrade/v0.24.0)
+ *                                            version kept, on v0.24.0's database: test/fixtures/inbox-upgrade/v0.24.0; its
+ *                                            queue and mailbox, v0.23.1's as v0.24.0 kept them: test/fixtures/cron-upgrade/
+ *                                            v0.23.1; a v0.24.0 Chat is not in the repository, so the rows' callbacks write
+ *                                            its chat record and each bot's header as it did)
  *   Release build (inbox, preview)           "Release build: …" (Telegram's: the step-4 gate's)
  *   Linux container                          this file runs in CI's ubuntu job too (bun test, every row)
  *
@@ -236,6 +245,9 @@ test("Holds as a mask: 50 events picked while A was idle, the flush of the first
   expect((await g.api("POST", "/api/plugins/inbox/disable", {}))!.status).toBe(200);
   // The off's reload over (the bots placed again: nothing paused), the flush still waiting on its look.
   await until(() => { const since = g.linesSince(mark); const off = since.findIndex((line) => line.includes("plugins: plugin inbox: turned off")); return off >= 0 && since.slice(off).some((line) => line.includes("reconciled:")); });
+  // Past the batch's quiet window (nothing queued meanwhile): the flush, resuming, goes straight on to hand out what it
+  // picked, unless it checks the mask again (a wait for a window to close, not for an order of events).
+  await Bun.sleep(TIMING.batchMs + 1);
   const cursor = g.deliveries();
   // A says it is idle now: the flush checks the mask again and hands out nothing.
   look(true);
@@ -450,7 +462,25 @@ const webEntry = async (g: P5InboxGate, pet: string, id: string) => wordsOf(((((
 /** Whether something takes connections on `url`'s port now. */
 async function listening(url: string): Promise<boolean> {
   const { hostname, port } = new URL(url);
-  try { const socket = await Bun.connect({ hostname, port: Number(port), socket: { data() {} } }); socket.end(); return true; } catch { return false; }
+  // One connection, bounded: connected (listening), refused (closed), or another error. Only a refusal counts as closed;
+  // a reset is tried again (paced); anything else (a local resource error such as EADDRNOTAVAIL) fails the row.
+  const once = () => new Promise<"connected" | "refused" | "reset">((resolve, reject) => {
+    const socket = createConnection({ host: hostname, port: Number(port) });
+    socket.setTimeout(1_000, () => { socket.destroy(); reject(new Error(`connecting to ${url} took over a second`)); });
+    socket.once("connect", () => { socket.destroy(); resolve("connected"); });
+    socket.once("error", (error: NodeJS.ErrnoException) => {
+      socket.destroy();
+      if (error.code === "ECONNREFUSED") resolve("refused");
+      else if (error.code === "ECONNRESET" || error.code === "EPIPE") resolve("reset");
+      else reject(error);
+    });
+  });
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const outcome = await once();
+    if (outcome !== "reset") return outcome === "connected";
+    await Bun.sleep(20);
+  }
+  throw new Error(`connections to ${url} kept being reset`);
 }
 /** The link of `pet`'s preview of `port`, once it is active. */
 async function activeLink(g: P5InboxGate, port: number, pet: string = A): Promise<string> {
@@ -495,7 +525,7 @@ test("Owner requests (D13): preview_open from A raises core's card, naming A, wi
   const began = Date.now();
   const off = g.api("POST", "/api/plugins/preview/disable", {});
   let closedAt: number | undefined;
-  for (const deadline = began + 10_000; closedAt === undefined;) {
+  for (const deadline = began + 10_000; closedAt === undefined; await Bun.sleep(20)) {
     if (!(await listening(url)) && !(await listening(sUrl))) closedAt = Date.now();
     else if (Date.now() > deadline) throw new Error("the links still listen 10 s after the off");
   }
@@ -886,7 +916,7 @@ test("Owner destinations (M5, n2): mapped, compatible, NAT64 and 6to4 forms of a
   const owned = (url: string) => attempt(async () => (await fetchOwned(url, { headers: {}, signal: AbortSignal.timeout(10_000), timeoutMs: 10_000 })).status);
   const ledger = async () => (await pluginsNow(g)).inbox!.outbound!;
   const ledger0 = await ledger(), dials0 = g.dials.length;
-  expect(await owned(`http://127.0.0.1:${g.feed.port + 1}/feed.xml`)).toBe(`plugin Inboxes may not reach 127.0.0.1:${g.feed.port + 1}: it is not an address entered for an inbox it reads`);
+  expect(await owned(`http://127.0.0.1:${g.health.port}/feed.xml`)).toBe(`plugin Inboxes may not reach 127.0.0.1:${g.health.port}: it is not an address entered for an inbox it reads`);
   expect(await owned(`https://127.0.0.1:${g.feed.port}/feed.xml?token=${RSS_TOKEN}`)).toBe(`plugin Inboxes may not reach 127.0.0.1:${g.feed.port}: it is not an address entered for an inbox it reads`);
   expect(g.dials.length).toBe(dials0);
   expect(await ledger()).toEqual({ dispatched: ledger0.dispatched, refused: ledger0.refused + 2 });
@@ -1139,7 +1169,7 @@ test("Adoption (inboxes): v0.24.0's own database (made by v0.24.0's daemon: its 
   expect(before.generations).toBeUndefined();
   expect(before.owners.map((row) => row.owner)).not.toContain("inbox");
   expect((before.events as { title: string }[]).map((row) => row.title)).toEqual(["Old one", "Old two"]);
-  const old = JSON.parse(before.states[0]!.value) as { fingerprint: string; pending: { item: { title: string }; delivered: string[]; posted?: boolean }[] };
+  const old = JSON.parse(before.states[0]!.value) as { fingerprint: string; cursor: string; pending: { item: { title: string }; delivered: string[]; posted?: boolean }[] };
   expect(old.pending.map((each) => [each.item.title, each.delivered, each.posted ?? false])).toEqual([["Old one", [A], true], ["Old two", [], false]]);
   const v = await v024InboxGate((stop) => disposers.push(stop));
   kept(await v.start());
@@ -1153,8 +1183,20 @@ test("Adoption (inboxes): v0.24.0's own database (made by v0.24.0's daemon: its 
   // The first check: the old entries and a new one served; one request, through the gate's dialer to the feed.
   v.feed.add({ id: "new-3", title: "New three", at: Date.parse("2027-01-01T00:03:00Z") });
   const requests = v.feed.requests.length, posts = v.channel!.calls.length;
+  // At the seed's own due time (a regenerated seed's too).
+  v.dueNow();
   await v.inboxTick();
   expect(v.feed.requests.slice(requests)).toEqual(["/feed.xml"]);
+  // Its provider handed v0.24.0's own cursor; the saved cursor goes on from it, past the new entry.
+  expect(v.providerCalls().map((call) => call.cursor)).toEqual([old.cursor]);
+  const raw = v.providerAnswers()[0]!.items!.find((item) => item.title === "New three")!.id;
+  const saved = v.feedState()!.cursor!;
+  expect(saved).not.toBe(old.cursor);
+  expect((JSON.parse(saved) as { seen: string[]; newest: number })).toMatchObject({ seen: expect.arrayContaining([raw]), newest: Date.parse("2027-01-01T00:03:00Z") });
+  // The new item's ids are the legacy ones (the fingerprint and the source's own id, no generation), as v0.24.0 makes them.
+  const legacyId = createHash("sha256").update(JSON.stringify([old.fingerprint, raw])).digest("hex");
+  expect(v.query<{ event_id: string }>("SELECT event_id FROM inbox_events WHERE title = 'New three'")).toEqual([{ event_id: legacyId }]);
+  expect(v.query<{ ref: string }>("SELECT ref FROM messages WHERE origin = 'inbox' AND text LIKE '%New three%' ORDER BY pet").map((row) => row.ref).sort()).toEqual([`house-inbox:feed:${legacyId}:${B}`, `house-inbox:feed:${legacyId}:${A}`].sort());
   expect(v.dials.map((dial) => [dial.host, dial.address])).toEqual([["feeds.example.com", "93.184.215.14"]]);
   // Posted only what v0.24.0 had not: the pending item and the new one ("Old one" was posted by v0.24.0, its record kept).
   expect(postTitles(v.channel!.calls.slice(posts))).toEqual(["Old two", "New three"]);
@@ -1170,9 +1212,10 @@ test("Adoption (inboxes): v0.24.0's own database (made by v0.24.0's daemon: its 
   expect([state.fingerprint, state.pending, state.seen.length]).toEqual([old.fingerprint, [], 3]);
   expect(v.query<{ title: string }>("SELECT title FROM inbox_events ORDER BY id").map((row) => row.title)).toEqual(["Old one", "Old two", "New three"]);
   expect(v.query<{ title: string }>("SELECT e.title FROM inbox_events e WHERE e.id IN (SELECT rowid FROM inbox_event_search WHERE inbox_event_search MATCH 'three')")).toEqual([{ title: "New three" }]);
-  // A second check: nothing again.
+  // A second check: nothing again; its provider handed exactly the cursor the first one saved.
   const again = v.channel!.calls.length;
   await v.inboxTick(61_000);
+  expect(v.providerCalls().map((call) => call.cursor)).toEqual([old.cursor, saved]);
   expect(postTitles(v.channel!.calls.slice(again))).toEqual([]);
   expect(v.query("SELECT id FROM messages WHERE origin = 'inbox'")).toHaveLength(6);
 }, 120_000);
@@ -1286,56 +1329,137 @@ test("Restore with no plugins (inboxes): an archive restored where no plugin run
   expect([g.given("Entry before export"), g.given("Entry queued at export")]).toEqual([1, 1]);
 }, 180_000);
 
-test("Downgrade (§5.8): on v0.24.0's database after this version took it over, v0.24.0's own consumer and journal: its check of the feed with one new entry posts and queues only that one (refs and journal as v0.24.0 writes them), its state going on from this version's; upgraded again, the plugin's steps unchanged, its history, cursor and deliveries kept: nothing posted again, the queued event delivered once", async () => {
+test("Downgrade (§5.8): on v0.24.0's database after this version took it over: an event this version took in, held for both bots as Inboxes went off, waits received; v0.24.0's own consumer reads on from this version's cursor and brings one new entry (its post a chat record, each bot's delivery a header of its own), with the legacy ids; v0.24.0's queue and mailbox deliver each held and new event once; upgraded again, the plugin's steps unchanged, its reader handed v0.24.0's cursor, the history kept, nothing posted or delivered again", async () => {
   const v = await v024InboxGate((stop) => disposers.push(stop));
   let daemon = kept(await v.start());
   await until(() => [A, B].every((pet) => v.gateway.policy.tokens.some((entry) => entry.pet === pet)), 15_000);
+  v.dueNow();
   await v.inboxTick();
   await v.answerUntil(A, ["Old one", "Old two"]);
   await v.answerUntil(B, ["Old one", "Old two"]);
+  // An entry this version takes in while each bot has a dialog open: queued, then held as Inboxes goes off; Household stops.
+  for (const pet of [A, B]) await v.eventsAs(pet, [{ kind: "dialog-opened", dialog: "unknown", summary: "a dialog of the gate's" }]);
+  v.feed.add({ id: "held-5", title: "Held five", at: Date.parse("2027-01-01T00:05:00Z") });
+  await v.inboxTick(61_000);
+  await until(() => v.query("SELECT id FROM messages WHERE origin = 'inbox' AND text LIKE '%Held five%'").length === 2);
+  expect((await v.api("POST", "/api/plugins/inbox/disable", {}))!.status).toBe(200);
+  // The dialogs closed: only the hold keeps the event back now; a message after it reaches each bot, the event does not.
+  for (const pet of [A, B]) {
+    await v.eventsAs(pet, [{ kind: "dialog-closed" }]);
+    await callControl(v.paths.socket, "/send", { house: FIXTURE.house, pet, text: `while held (${pet})` });
+    await v.answerUntil(pet, [`while held (${pet})`]);
+    expect([pet, v.given(pet, "Held five")]).toEqual([pet, 0]);
+  }
   await stopped(daemon);
+  const handoff = v.query<{ id: number; pet: string; status: string; ref: string }>("SELECT id, pet, status, ref FROM messages WHERE origin = 'inbox' AND text LIKE '%Held five%' ORDER BY pet");
+  expect(handoff.map((row) => [row.pet, row.status])).toEqual([[B, "received"], [A, "received"]]);
+  const fingerprint = v.feedState()!.fingerprint;
+  const legacy = (raw: string) => createHash("sha256").update(JSON.stringify([fingerprint, raw])).digest("hex");
+  const heldRaw = v.providerAnswers().flatMap((answer) => answer.items ?? []).find((item) => item.title === "Held five")!.id;
+  expect(handoff.map((row) => row.ref).sort()).toEqual([`house-inbox:feed:${legacy(heldRaw)}:${B}`, `house-inbox:feed:${legacy(heldRaw)}:${A}`].sort());
+  // The cursor this version saved, past the held entry: what v0.24.0's reader must be handed.
+  const handedCursor = v.feedState()!.cursor!;
+  expect((JSON.parse(handedCursor) as { seen: string[] }).seen).toEqual(expect.arrayContaining([heldRaw]));
   const owners = inboxRows(join(v.paths.stateDir, "household.db")).owners;
-  // v0.24.0 on the same database: its own consumer, its journal; its deliveries queued as its chat queued them.
+  // v0.24.0 on the same database: its own consumer and journal, its RSS reader (byte for byte the plugin's, p5-design.md
+  // §4.3); its post a chat record of the inbox's chat, as its chat made one; each bot's delivery queued with a header of
+  // its own (that post's event, the bot's place), as its chat queued them.
   v.feed.add({ id: "new-4", title: "New four", at: Date.parse("2027-01-01T00:04:00Z") });
   const store = new SqliteStore(join(v.paths.stateDir, "household.db"));
   const posted: string[] = [];
+  const cursors: (string | undefined)[] = [];
+  let fourRaw: string | undefined;
   try {
     const db = (store as unknown as { db: Database }).db;
-    const template = db.query<{ meta: string }, []>("SELECT meta FROM messages WHERE origin = 'inbox' ORDER BY id LIMIT 1").get()!;
+    const channel = store.channelId(FIXTURE.house, FIXTURE_CHANNEL);
+    const template = JSON.parse(db.query<{ meta: string }, []>("SELECT meta FROM messages WHERE origin = 'inbox' ORDER BY id LIMIT 1").get()!.meta) as { channel: Record<string, unknown> & { meta: Record<string, unknown> } };
     const journal = new V0240InboxEventStore(db);
     const lib = pluginLib();
-    // Its RSS reader is byte for byte the one this version's plugin has (p5-design.md §4.3): the feed read as v0.24.0 read it.
-    const read = (source: { kind: string }, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, name?: string, scope?: string) =>
-      pollSource((_url, init) => fetch(`http://127.0.0.1:${v.feed.port}/feed.xml`, { headers: init.headers, signal: init.signal }), lib, source as never, cursor, initial, signal, name, scope ?? "");
+    const read = async (source: { kind: string }, cursor: string | undefined, initial: "new" | "latest", signal: AbortSignal, name?: string, scope?: string) => {
+      cursors.push(cursor);
+      const result = await pollSource((_url, init) => fetch(`http://127.0.0.1:${v.feed.port}/feed.xml`, { headers: init.headers, signal: init.signal }), lib, source as never, cursor, initial, signal, name, scope ?? "");
+      fourRaw ??= result.items.find((item) => item.title === "New four")?.id;
+      return result;
+    };
+    const titles: Record<string, string> = { [A]: "🤖 Sibling", [B]: "🤖 Other" };
     const older = new V0240HouseInboxes(store, {
-      post: async (_house, _inbox, item) => { posted.push(item.title); },
+      post: async (house, inbox, item) => {
+        const ref = `house-inbox:${inbox.name}:${item.id}`;
+        const like = store.recordByRef(house, (handoff[0]!.ref).replace(/:[^:]+$/, ""), channel)!;
+        const { id: _id, ref: _ref, text: _text, resolved: _resolved, at: _at, ...rest } = like as unknown as Record<string, unknown>;
+        const text = `${inbox.title} · ${item.title}\n\n${item.text}`;
+        store.remember(house, { ...(rest as object), refs: [ref], text, excerpt: text, journals: [...inbox.pets], facts: { shown: { inbox: inbox.name, source: inbox.source.kind, inboxTitle: inbox.title, eventTitle: item.title } } } as never);
+        posted.push(item.title);
+      },
       pet: (house, inbox, pet, item, receivedAt) => {
-        const header = JSON.parse(template.meta) as { channel: { meta: Record<string, unknown> } };
-        header.channel.meta = { ...header.channel.meta, eventTitle: item.title, ...(receivedAt ? { receivedAt } : {}), ...(item.occurredAt ? { occurredAt: item.occurredAt } : {}) };
-        store.add(house, pet, { origin: "inbox", ref: `house-inbox:${inbox.name}:${item.id}:${pet}` as never, place: `pet:${pet}@telegram-private:${FIXTURE.chat}`, text: `${SENTENCE}\n${JSON.stringify({ inbox: inbox.title, ...item }).replace(/</g, "\\u003c").replace(/>/g, "\\u003e")}`, header: header as never });
+        const record = store.recordByRef(house, `house-inbox:${inbox.name}:${item.id}`, channel);
+        if (!record) throw new Error("Inbox event was not posted");
+        const header = {
+          event: { kind: "message", id: record.id, relayed: true },
+          from: { id: store.personId(house, `inbox:${inbox.name}` as never), name: inbox.title, trust: "guest" },
+          channel: { ...template.channel, meta: { inbox: inbox.name, source: inbox.source.kind, inboxTitle: inbox.title, eventTitle: item.title, ...(receivedAt ? { receivedAt } : {}), ...(item.occurredAt ? { occurredAt: item.occurredAt } : {}) } },
+          place: { id: `pet:${pet}@${template.channel.id}`, kind: "pet-thread", title: titles[pet] },
+        };
+        store.add(house, pet, { origin: "inbox", ref: `house-inbox:${inbox.name}:${item.id}:${pet}` as never, place: `pet:${pet}@${FIXTURE_CHANNEL}`, text: `${SENTENCE}\n${JSON.stringify({ inbox: inbox.title, ...item }).replace(/</g, "\\u003c").replace(/>/g, "\\u003e")}`, header: header as never });
       },
     }, read as never, () => Date.now() + 3_600_000, journal, new Uint8Array([7]));
     older.setHouses([(await v.config.load()).houses.find((house) => house.name === FIXTURE.house)!] as never);
     await older.run(FIXTURE.house, "feed");
+    // Read on from this version's cursor; one new entry, under the legacy ids; its cursor past it.
+    expect(cursors).toEqual([handedCursor]);
     expect(posted).toEqual(["New four"]);
-    expect(journal.find(FIXTURE.house, A, {}).events.map((event: { title: string }) => event.title)).toEqual(["New four", "Old two", "Old one"]);
-    const queued = db.query<{ pet: string; ref: string }, []>("SELECT pet, ref FROM messages WHERE origin = 'inbox' AND text LIKE '%New four%' ORDER BY id").all();
-    expect(queued.map((row) => [row.pet, /^house-inbox:feed:[0-9a-f]{64}:(sibling|other)$/.test(row.ref)])).toEqual([[A, true], [B, true]]);
+    const fourId = legacy(fourRaw!);
+    const olderCursor = (JSON.parse(db.query<{ value: string }, []>("SELECT value FROM state WHERE key = 'house.inboxes.v1.work/feed'").get()!.value) as { cursor: string }).cursor;
+    expect(olderCursor).not.toBe(handedCursor);
+    expect((JSON.parse(olderCursor) as { seen: string[] }).seen).toEqual(expect.arrayContaining([fourRaw!]));
+    expect(journal.find(FIXTURE.house, A, {}).events.map((event: { title: string }) => event.title)).toEqual(["New four", "Held five", "Old two", "Old one"]);
+    expect(db.query<{ event_id: string }, []>("SELECT event_id FROM inbox_events WHERE title = 'New four'").all()).toEqual([{ event_id: fourId }]);
+    const four = store.recordByRef(FIXTURE.house, `house-inbox:feed:${fourId}`, channel)!;
+    const queuedFour = db.query<{ pet: string; ref: string; meta: string }, []>("SELECT pet, ref, meta FROM messages WHERE origin = 'inbox' AND text LIKE '%New four%' ORDER BY pet").all();
+    expect(queuedFour.map((row) => { const header = JSON.parse(row.meta) as { event: { id: string }; place: { id: string } }; return [row.pet, row.ref, header.event.id, header.place.id]; })).toEqual([
+      [B, `house-inbox:feed:${fourId}:${B}`, four.id, `pet:${B}@${template.channel.id}`],
+      [A, `house-inbox:feed:${fourId}:${A}`, four.id, `pet:${A}@${template.channel.id}`],
+    ]);
+    // Its queue and mailbox (v0.24.0 kept v0.23.1's: test/fixtures/cron-upgrade/v0.23.1) deliver each bot's held event
+    // and the new one, each once: dispatching, delivered, the turn taken and ended, answered.
+    const queue = new V0231Queue(db, new V0231Listeners());
+    for (const pet of [A, B]) {
+      const mailbox = new V0231Inbox();
+      const waiting = queue.unfinished(FIXTURE.house, pet).filter((message: { origin: string; status: string }) => message.origin === "inbox" && message.status === "received");
+      expect([pet, waiting.map((message: { text: string }) => /"title":"([^"]*)"/.exec(message.text)?.[1]).sort()]).toEqual([pet, ["Held five", "New four"]]);
+      for (const message of waiting) mailbox.push(message);
+      const sent: number[] = [];
+      for (let next = mailbox.next(25); next.messages.length > 0; next = mailbox.next(25)) {
+        for (const message of next.messages) { queue.setStatus(message.id, "dispatching"); sent.push(message.id); }
+        mailbox.delivered(next.messages);
+        for (const message of next.messages) queue.setStatus(message.id, "delivered");
+        for (const event of [{ kind: "prompt-accepted" as const, text: "", turn: `old-${pet}-${sent.length}` }, { kind: "turn-finished" as const, text: "Done.", turn: `old-${pet}-${sent.length}` }]) mailbox.observe(event);
+        for (const message of next.messages) queue.setStatus(message.id, "answered");
+      }
+      expect([pet, sent.sort()]).toEqual([pet, waiting.map((message: { id: number }) => message.id).sort()]);
+    }
   } finally { store.close(); }
-  // Upgraded again: nothing to migrate; v0.24.0's journal entry is the bots' history; nothing posted again; its queued
-  // event delivered once to each bot.
+  // Upgraded again: nothing to migrate; its reader handed v0.24.0's cursor; v0.24.0's entries are the bots' history; nothing
+  // posted again, nothing delivered again (an owner's chat message the last thing A is given).
   const posts = v.channel?.calls.length ?? 0;
+  const calls = v.providerCalls().length;
+  await v.config.setPlugin("inbox", { enabled: true });
   daemon = kept(await v.start());
   await until(() => [A, B].every((pet) => v.gateway.policy.tokens.some((entry) => entry.pet === pet)), 15_000);
   expect(inboxRows(join(v.paths.stateDir, "household.db")).owners).toEqual(owners);
-  expect(((await v.callOk(A, "inbox_history")).events as { title: string }[]).map((event) => event.title)).toEqual(["New four", "Old two", "Old one"]);
+  expect(((await v.callOk(A, "inbox_history")).events as { title: string }[]).map((event) => event.title)).toEqual(["New four", "Held five", "Old two", "Old one"]);
+  const olderCursor = v.feedState()!.cursor;
   const requests = v.feed.requests.length;
-  await v.inboxTick(3_700_000);
+  v.dueNow();
+  await v.inboxTick();
   expect(v.feed.requests.slice(requests)).toEqual(["/feed.xml"]);
+  expect(v.providerCalls().slice(calls).map((call) => call.cursor)).toEqual([olderCursor]);
   expect(postTitles(v.channel!.calls.slice(posts))).toEqual([]);
-  expect(await v.answerUntil(A, ["New four"])).toEqual({ "New four": 1 });
-  expect(await v.answerUntil(B, ["New four"])).toEqual({ "New four": 1 });
-  expect(v.query("SELECT id FROM messages WHERE origin = 'inbox' AND text LIKE '%New four%'")).toHaveLength(2);
+  // A message queued through the control socket (`house send`): the last thing A is given.
+  await callControl(v.paths.socket, "/send", { house: FIXTURE.house, pet: A, text: "after the downgrade" });
+  await v.answerUntil(A, ["after the downgrade"]);
+  expect([v.given(A, "Held five"), v.given(A, "New four"), v.given(B, "Held five"), v.given(B, "New four")]).toEqual([0, 0, 0, 0]);
+  expect(v.query("SELECT id FROM messages WHERE origin = 'inbox' AND (text LIKE '%New four%' OR text LIKE '%Held five%')")).toHaveLength(4);
 }, 120_000);
 
 // ---- Release build ---------------------------------------------------------------------------------------------------

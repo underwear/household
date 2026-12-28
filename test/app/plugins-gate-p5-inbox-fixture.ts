@@ -488,6 +488,8 @@ export async function v024InboxGate(dispose: (stop: () => void) => void) {
     if (!answer.ok) throw new Error(`events answered ${answer.status}`);
   };
   const startFixture = f.start;
+  const query = <T>(sql: string, ...params: unknown[]): T[] => { const db = new Database(fixtureDatabase(f.paths.stateDir), { readonly: true }); try { return db.query(sql).all(...(params as never[])) as T[]; } finally { db.close(); } };
+  const feedState = () => { const raw = query<{ value: string }>("SELECT value FROM state WHERE key = 'house.inboxes.v1.work/feed'")[0]?.value; return raw === undefined ? undefined : JSON.parse(raw) as { fingerprint: string; cursor?: string; seen: string[]; pending: unknown[]; nextCheck: number }; };
   const v = Object.assign(f, {
     feed, dials, outbound, inboxHooks: hooks, inboxClock: clock,
     start: (extra: Parameters<HouseholdFixture["start"]>[0] = {}) => startFixture({ outbound, plugins: { bundled: [...bundledBut("inbox"), clockedInbox(clock, hooks)] }, ...extra }),
@@ -499,6 +501,15 @@ export async function v024InboxGate(dispose: (stop: () => void) => void) {
     },
     /** What was typed into `pet`'s VM, in order. */
     typed,
+    /** `pet`'s agent says what it does (agent events, as the relay posts them). */
+    eventsAs: (pet: string, list: AgentEvent[]) => events(pet, list),
+    /** The feed inbox's state as kept (none: not kept). */
+    feedState,
+    /** Moves Inboxes' clock to the feed's saved due time (a seed made at another time is due at once all the same). */
+    dueNow: () => { const due = feedState()?.nextCheck ?? 0; clock.skew = Math.max(clock.skew, due - Date.now() + 1_000); },
+    /** Each call of its RSS provider (its arguments) and each answer, in order, as recorded. */
+    providerCalls: () => hooks.providerGiven.map((each) => JSON.parse(each) as { source?: { kind: string }; cursor?: string; items?: { id: string; title: string }[] }).filter((each) => each.source?.kind === "rss"),
+    providerAnswers: () => hooks.providerGiven.map((each) => JSON.parse(each) as { source?: unknown; items?: { id: string; title: string }[]; cursor?: string }).filter((each) => each.source === undefined && Array.isArray(each.items)),
     /** How many things typed into `pet`'s VM carry `words`. */
     given: (pet: string, words: string) => typed(pet).filter((text) => text.includes(words)).length,
     /**
@@ -524,7 +535,7 @@ export async function v024InboxGate(dispose: (stop: () => void) => void) {
       if (answer.error || answer.result?.isError) throw new Error(`${name} as ${pet}: ${JSON.stringify(answer.error ?? answer.result)}`);
       return JSON.parse(answer.result.content[0].text) as Record<string, unknown>;
     },
-    query: <T>(sql: string, ...params: unknown[]): T[] => { const db = new Database(fixtureDatabase(f.paths.stateDir), { readonly: true }); try { return db.query(sql).all(...(params as never[])) as T[]; } finally { db.close(); } },
+    query,
   });
   return v;
 }

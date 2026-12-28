@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { knownAgents } from "../../src/app/agents";
 import { startDaemon, type ApiAnswer, type DaemonDeps } from "../../src/app/daemon";
@@ -20,7 +20,7 @@ import { HouseSkills, houseSkillsRoot } from "../../src/infra/house-skills";
 import { daemonConfig } from "../../src/app/agent-records";
 import { setWorkers } from "../agent-records-helpers";
 import { openChannels } from "../../src/app/channels";
-import { gatewayPorts } from "../../src/infra/gateway-ports";
+import { freeOnLoopback, gatewayPorts, gatewayPortsFile, savedGatewayPorts, type GatewayPorts } from "../../src/infra/gateway-ports";
 import { knownChannelKinds, type ChannelRegistry } from "../../src/app/kinds";
 import { withBundledKinds } from "../plugins/http-channel-kit";
 import { telegramDescription, telegramOrigins } from "../plugins/telegram-kit";
@@ -185,7 +185,7 @@ export async function householdFixture(options: { database?: string; blobs?: str
       if (options.realTelegram && !extra.outbound) throw new Error("realTelegram needs an outbound (its Bot API a fake's)");
       // The gateway on free ports, or on the instance's own, kept in its state (as `runtimeServices` starts it): then the
       // daemon reserves them before any plugin runs, as it does in production.
-      gateway = services.network(options.gatewayPorts ? gatewayPorts(paths.stateDir) : undefined);
+      gateway = services.network(options.gatewayPorts ? keptGatewayPorts(paths.stateDir) : undefined);
       // As `runDaemon` opens it: the records count and delete plugins' legacy bot rows (scheduled tasks').
       const store = new SqliteStore(database, undefined, legacyBotRows());
       live = store;
@@ -230,3 +230,15 @@ export async function householdFixture(options: { database?: string; blobs?: str
   return fixture;
 }
 export type HouseholdFixture = Awaited<ReturnType<typeof householdFixture>>;
+
+/**
+ * The instance's gateway ports as `gatewayPorts` keeps them, checked again before each start: on a machine that runs
+ * several test processes at once (CI runners sharing one Mac) another process may have taken a saved port since the last
+ * start, which nothing reserves between them. A port taken meanwhile: the pair is chosen afresh (what a lost file does in
+ * production: the bots' VMs are made again on the new ones).
+ */
+export function keptGatewayPorts(stateDir: string): GatewayPorts {
+  const saved = savedGatewayPorts(stateDir);
+  if (saved && (!freeOnLoopback(saved.proxy) || !freeOnLoopback(saved.relay))) rmSync(gatewayPortsFile(stateDir), { force: true });
+  return gatewayPorts(stateDir);
+}
