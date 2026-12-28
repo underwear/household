@@ -35,6 +35,8 @@ export interface InboxOptions {
   plugins?: () => ReadonlyMap<string, SourceProvider>;
   /** The installed plugin, not on now, that provides a source kind (`PluginHost.offOwner`): what an inbox of it says. */
   needs?: (kind: string) => { id: string; label: string; failed?: boolean } | undefined;
+  /** The plugin on now that reads `kind` but can run none of its programs (python3 missing): its label and why. */
+  stalled?: (kind: string) => { label: string; reason: string } | undefined;
   /** The bot a source of a kind that names one reads, by the registry (`ChannelRegistry.inboxBot`): one it can't tell is not read. */
   inboxBot?: (source: { kind: string } & Record<string, unknown>) => string | undefined;
   /** `work` with the workspaces as the config is written now, under its lock (`ConfigStore.withCurrent`). None: the reload's own read. */
@@ -133,7 +135,7 @@ export class HouseInboxes {
     this.seam = new InboxSeam({
       core: coreProviders(poll), deliver, key, generationOf: (house, name) => this.store.inboxGeneration(house, name),
       ...(incarnations ? { incarnations } : {}), ...(hold ? { hold } : {}),
-      ...(options.destinations ? { destinations: options.destinations } : {}), ...(options.plugins ? { plugins: options.plugins } : {}), ...(options.needs ? { needs: options.needs } : {}), ...(options.inboxBot ? { inboxBot: options.inboxBot } : {}),
+      ...(options.destinations ? { destinations: options.destinations } : {}), ...(options.plugins ? { plugins: options.plugins } : {}), ...(options.needs ? { needs: options.needs } : {}), ...(options.stalled ? { stalled: options.stalled } : {}), ...(options.inboxBot ? { inboxBot: options.inboxBot } : {}),
     });
   }
   /**

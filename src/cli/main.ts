@@ -638,7 +638,9 @@ async function main(argv: string[]): Promise<void> {
   }
   if (command === "key" && args[0] === "rm" && args.length === 2) {
     const where = await keyRemove(keys, args[1]!);
-    say(where === "pending" ? `key '${args[1]}' removed; its sign-in could not all be deleted now (said above): the next start of Household finishes it` : `key '${args[1]}' removed`);
+    say(where === "pending" ? `key '${args[1]}' removed; its sign-in could not all be deleted now (said above): the next start of Household finishes it`
+      : typeof where === "object" ? `key '${args[1]}' removed; its sign-in is still being deleted: ${where.deleting} (house status shows it until it is done)`
+      : `key '${args[1]}' removed`);
     return where === "here" ? notifyDaemon(paths) : undefined;
   }
   if (command === "ls" && args.length === 0) return list(paths, registry, await facts());

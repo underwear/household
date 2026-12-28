@@ -33,7 +33,7 @@ test("the daemon: ctx.kv in its records, marks and host environment values redac
     // Off, then on again at once: it waits for its previous run's window, said so; then a reload of its own turns it on.
     expect((await f.api("POST", "/api/plugins/cal/disable", {}))!.body).toMatchObject({ done: "turned off" });
     const answer = await f.api("POST", "/api/plugins/cal/enable", {});
-    expect(answer!.body).toMatchObject({ done: "turning on in 2 s: the previous run is still finishing", plugin: { state: "disabled", enabled: true, startsIn: 2 } });
+    expect(answer!.body).toMatchObject({ done: "turning on in 2 s: its previous run may still save data for a minute after it ended", plugin: { state: "disabled", enabled: true, startsIn: 2 } });
     const state = async () => (((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string }[] }).plugins.find((plugin) => plugin.id === "cal")!.state);
     const started = Date.now();
     let now = await state();

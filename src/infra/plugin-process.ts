@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { lstatSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, rmSync } from "node:fs";
 import { rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 
@@ -51,7 +51,7 @@ export type RunOutcome = (
    * Never started: its deadline passed or its signal aborted first, or it could not be (its folder, its file, the
    * interpreter: `reason`, which holds no path of the run).
    */
-  | { ended: "unstarted"; why: "timeout" | "signal" | "failed"; reason: string }
+  | { ended: "unstarted"; why: "timeout" | "signal" | "failed"; reason: string; /** The interpreter is not there any more (ENOENT). */ missing?: true }
 ) & { leftover?: true };
 
 /**
@@ -151,8 +151,10 @@ async function runIn(folder: string, spec: RunSpec): Promise<RunOutcome> {
   try {
     // Its input as one blob Bun feeds it: a script that exits without reading it is no failure.
     child = Bun.spawn(runArgv(spec.python, folder), { cwd: folder, env: runEnvironment(spec.python, folder, spec.certificates), stdin: new Blob([spec.stdin]), stdout: "pipe", stderr: "pipe" });
-  } catch {
-    return { ended: "unstarted", why: "failed", reason: "python3 could not be started" };
+  } catch (error) {
+    // Gone since it was found (removed, its link broken): said, so the interpreter is looked for again.
+    const missing = (error as { code?: unknown } | undefined)?.code === "ENOENT" || !existsSync(spec.python);
+    return { ended: "unstarted", why: "failed", reason: "python3 could not be started", ...(missing ? { missing: true as const } : {}) };
   }
   spec.started?.(child.exited);
   let why: "timeout" | "signal" | "output" | undefined;
