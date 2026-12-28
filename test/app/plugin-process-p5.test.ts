@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -357,14 +357,22 @@ describe.if(!!PYTHON)("ctx.process (P5.8)", () => {
     }
   });
 
-  test("its standard error, a password in it, never reaches the log", async () => {
+  test("its standard error, a marked password and an unmarked canary in it, never reaches the log, the answer or a refusal", async () => {
     const fixture: Fixture = { contexts: [] };
-    const { host, lines } = setup({ bundled: [runner("runner", { driver: "import sys\nsys.stderr.write('Traceback: password hunter2-very-secret\\n')\nsys.exit(1)\n" }, fixture)], legacy: { runner: { grants: ["process"] } } });
+    const canary = `stderr-canary-${crypto.randomUUID()}`;
+    const failing = `import sys\nsys.stderr.write('Traceback: password hunter2-very-secret; ${canary}\\n')\nprint('{}')\nsys.exit(1)\n`;
+    const stuck = `import sys, time\nsys.stderr.write('${canary}\\n'); sys.stderr.flush()\ntime.sleep(60)\n`;
+    const { host, lines } = setup({ bundled: [runner("runner", { driver: failing, stuck }, fixture)], legacy: { runner: { grants: ["process"] } } });
     await start(host, on("runner"));
     fixture.contexts[0]!.secrets.mark("password", "hunter2-very-secret");
-    expect((await fixture.contexts[0]!.process!.run("driver", { stdin: {} })).code).toBe(1);
-    expect(lines.join("\n")).not.toContain("hunter2");
-    expect(view(host, "runner").processes?.stderrBytes).toBe("Traceback: password hunter2-very-secret\n".length);
+    const result = await fixture.contexts[0]!.process!.run("driver", { stdin: {} });
+    expect([result.code, new TextDecoder().decode(result.stdout)]).toEqual([1, "{}\n"]);
+    // Stopped at its timeout: the refusal's words hold none of it either.
+    const refused = await reason(fixture.contexts[0]!.process!.run("stuck", { stdin: {}, timeoutMs: 3_000 }));
+    expect(refused).toBe("its program stuck did not finish within 3 s, and was stopped");
+    const log = lines.join("\n");
+    expect([log.includes("hunter2"), log.includes(canary), refused.includes(canary)]).toEqual([false, false, false]);
+    expect(view(host, "runner").processes?.stderrBytes).toBe(`Traceback: password hunter2-very-secret; ${canary}\n`.length + `${canary}\n`.length);
   });
 
   test("no python3: the plugin works on, degraded with the words; each run refused", async () => {
@@ -412,9 +420,20 @@ describe("budgets: per program and 16 host-wide, waited for within the deadline"
     await start(host, on("alpha", "beta"));
     const runs = Object.keys(four).flatMap((id) => Array.from({ length: 4 }, () => a.contexts[0]!.process!.run(id, { stdin: {} })));
     await waitFor(() => io.running() === HOST_PROCESS_CAP);
+    // The delay its wait asks for its give-up (a timer observer), and how long it waited: all of its 2 s, never less
+    // (the clock's resolution apart); a generous watchdog for the other side.
+    const delays: number[] = [];
+    const timeout = globalThis.setTimeout;
+    const observer = spyOn(globalThis, "setTimeout").mockImplementation(((callback: unknown, ms?: number, ...rest: unknown[]) => {
+      if (typeof callback === "function" && callback.name === "giveUp") delays.push(ms ?? 0);
+      return (timeout as unknown as (...args: unknown[]) => ReturnType<typeof setTimeout>)(callback, ms, ...rest);
+    }) as unknown as typeof setTimeout);
     const started = Date.now();
-    expect(await reason(b.contexts[0]!.process!.run("p1", { stdin: {}, timeoutMs: 400 }))).toBe(`its program p1 didn't start within 0.4 s (no free slot: at most ${HOST_PROCESS_CAP} programs run at once on this computer)`);
-    expect(Date.now() - started).toBeGreaterThanOrEqual(350);
+    let refused: string;
+    try { refused = await reason(b.contexts[0]!.process!.run("p1", { stdin: {}, timeoutMs: 2_000 })); } finally { observer.mockRestore(); }
+    const waited = Date.now() - started;
+    expect(refused).toBe(`its program p1 didn't start within 2 s (no free slot: at most ${HOST_PROCESS_CAP} programs run at once on this computer)`);
+    expect([delays.length, delays[0]! >= 1_950 && delays[0]! <= 2_000, waited >= 1_985, waited < 10_000]).toEqual([1, true, true, true]);
     const waiting = b.contexts[0]!.process!.run("p1", { stdin: {}, timeoutMs: 5000 });
     await Bun.sleep(100);
     expect(io.running()).toBe(HOST_PROCESS_CAP);
