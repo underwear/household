@@ -390,7 +390,7 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
    * renewal through its hold) never waits for those. A VM that comes after the renewal was ended is closed when it does
    * (its place and removal are core's utility VMs' to track).
    */
-  const renewKey = async (name: string, org: string): Promise<void> => {
+  const renewKey = async (name: string, org: string, progress: { handedIn: boolean }): Promise<void> => {
     const cancel = new AbortController();
     let vm: SigninVm | undefined;
     let done: (() => void) | undefined;
@@ -438,6 +438,7 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
         if (state.held(name) || cancel.signal.aborted) return;
         const current = await store.credentials(name);
         if (current.expiresAt - now() >= RENEW_BEFORE_MS) return; // renewed meanwhile (another keeper's)
+        progress.handedIn = true;
         const account = await renew(booted.exec, current, (fresh) => store.saveCredentials(name, fresh, now()));
         // Tokens for another account would hand the bots someone else's connectors: kept, never published.
         if (account && account.orgId !== org) { state.foreign.add(name); throw new Error("another account"); }
@@ -452,6 +453,7 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
 
   const keep = async (name: string, org: string, first: boolean): Promise<void> => {
     if (stopped) return;
+    const progress = { handedIn: false };
     try {
       let credentials = await store.credentials(name);
       const ended = credentials.refreshTokenExpiresAt !== undefined && credentials.refreshTokenExpiresAt <= now();
@@ -477,7 +479,7 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
         // refused at once), never take the dead one.
         if (due && held.get(name) !== undefined && !usable(name, credentials)) await publish(name, undefined);
         if (due) {
-          await renewKey(name, org);
+          await renewKey(name, org, progress);
           // Its key removed meanwhile (its deletion holds it): nothing more of this keeper's for it, nothing said.
           if (state.held(name)) return;
           state.retryAt.delete(name);
@@ -495,9 +497,21 @@ export async function startClaudeRefresh(options: ClaudeRefreshOptions, deps: { 
         later(credentials.expiresAt - RENEW_BEFORE_MS - now(), () => keep(name, org, false));
       }
     } catch (error) {
-      // Household is stopping, or the key is being removed (its deletion holds it): nothing to schedule, and no failure to
-      // say (a renewal cut by the stop or the removal is theirs).
-      if (stopped || error instanceof RenewalsClosed || options.mayRenew?.() === false || state.held(name)) return;
+      // The key is being removed (its deletion holds it): its renewal was the removal's to end, nothing to say.
+      if (state.held(name)) return;
+      const ending = stopped || options.mayRenew?.() === false;
+      // Household is stopping, or this keeper ended (its harness turned off, a reload's successor in force) before the
+      // refresh token went in: nothing was handed in, nothing to schedule, no failure to say.
+      if (error instanceof RenewalsClosed || (ending && !progress.handedIn)) return;
+      if (ending) {
+        // One that had handed its refresh token in and failed all the same is said, whatever ended its keeper meanwhile:
+        // the old tokens may be dead. Nothing is scheduled here (a successor, or the next start, looks again).
+        const stored = await store.credentials(name).catch(() => undefined);
+        options.log?.(usable(name, stored)
+          ? `Claude sign-in '${name}': renewal failed; its token holds for now`
+          : `Claude sign-in '${name}' has no live token: its bots get no answers from Claude until it is renewed (or sign in again: house key signin claude-signin ${name})`);
+        return;
+      }
       state.retryAt.set(name, now() + RETRY_MS);
       // A token still alive goes on being used until it runs out; renewal is tried again meanwhile.
       const stored = await store.credentials(name).catch(() => undefined);

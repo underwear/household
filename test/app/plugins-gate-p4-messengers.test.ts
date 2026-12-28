@@ -507,7 +507,7 @@ test("Draining: on again within the window it waits and says so, nothing written
     const records = messengerSnapshot(g).kv;
     const polls = tgSent(g, "getUpdates").length;
     const on = (await g.api("POST", "/api/plugins/telegram/enable", {}))!.body as { done: string; plugin: { state: string } };
-    expect(on.done).toMatch(/^turning on in [12] s: the previous run is still finishing$/);
+    expect(on.done).toMatch(/^turning on in [12] s: its previous run may still save data for a minute after it ended$/);
     expect(on.plugin.state).toBe("disabled");
     // Watched until its new activation: while it waits, Telegram is never asked, and its records never change.
     const meanwhile = new Set<string>();
