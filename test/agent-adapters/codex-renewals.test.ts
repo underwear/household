@@ -324,3 +324,19 @@ test("a store with no usable token that is repaired from outside is published at
   expect(k.published.at(-1)![1]).toBe(JSON.parse(fixed).tokens.access_token);
   expect(counts.launches).toBe(0);
 });
+
+test("a real VM's renewal: the driver says failed (chatgpt.com refused) but the store rotated: a success, no failure counted, nothing said, the next not before it is due", async () => {
+  const clock = fakeClock(Date.now());
+  const stores = new Map([["codex", storeText({ expiresAt: clock.now() + HOUR })]]);
+  let exchanges = 0;
+  // What vmExchange gives for a driver that printed `failed` after Codex wrote the rotated store: dispatched, read back.
+  const { renewals, logs } = memoryRenewals(stores, { now: clock.now, outcome: (input) => { exchanges++; return { dispatched: true, readBack: rotateAt(clock.now)(input) }; } });
+  const k = await keeper(renewals, stores, clock);
+  await clock.advance(1000, settle(renewals));
+  expect([exchanges, renewals.failure("codex"), logs, k.logs]).toEqual([1, undefined, [], []]);
+  expect(k.published.at(-1)![1]).toBe(JSON.parse(stores.get("codex")!).tokens.access_token);
+  // Ten days of token: nothing more for the next hours.
+  await clock.advance(6 * HOUR, settle(renewals));
+  k.stop();
+  expect(exchanges).toBe(1);
+});

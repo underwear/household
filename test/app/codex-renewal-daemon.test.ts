@@ -171,3 +171,19 @@ test("a key removed mid-exchange: its renewal is cut (the exec's own signal abor
     await daemon.stop();
   }
 }, 40_000);
+
+test("through the daemon: a driver that says failed while the store rotated (a real VM, chatgpt.com refused) is a success: no failure said, no retry", async () => {
+  const f = await householdFixture();
+  const codex = fakeCodexUtility(f.runtime, { status: "failed" });
+  const home = await codexKey(f, storeText({ expiresAt: Date.now() + HOUR, account: "own-account", refresh: "refresh-first" }));
+  const daemon = await f.start();
+  try {
+    await waitFor(() => refreshOf(home).startsWith("refresh-rotated-"), 10_000);
+    await waitFor(() => gatewayToken(f) === JSON.parse(storeOf(home)).tokens.access_token, 10_000);
+    await Bun.sleep(3000);
+    expect(codex.exchanges).toBe(1);
+    expect(f.lines.filter((line) => line.includes("refresh failed") || line.includes("could not be"))).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+}, 40_000);
