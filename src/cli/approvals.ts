@@ -1,7 +1,7 @@
-import type { ApprovalView } from "../core/approval-records";
+import { cardDeliveryWords, cardResendWords, type ApprovalView } from "../core/approval-records";
 import { approvalBlocks, approvalCard, oneLine, visible } from "../core/approvals";
 import { HouseholdError } from "../core/errors";
-import type { ApprovalsView, DecisionView } from "../app/approval-routes";
+import type { ApprovalsView, CardResendView, DecisionView } from "../app/approval-routes";
 import type { Paths } from "../infra/paths";
 import { api } from "./commands";
 import { noSuchForm, UsageError } from "./usage";
@@ -22,7 +22,8 @@ export const APPROVALS_USAGE = `  house approvals [--workspace <workspace>] [--a
                                  approve it: the fingerprint \`show\` printed, or the full one the API returns (it is
                                  refused if what it would do changed)
   house approvals deny <id> [--fingerprint <fingerprint>]
-                                 deny it: nothing is done`;
+                                 deny it: nothing is done
+  house approvals resend <id>    post its card in the chat again, when it was not delivered (it still runs at most once)`;
 
 export interface ApprovalValues {
   house?: string;
@@ -64,7 +65,7 @@ const STATE_WORD: Record<ApprovalView["state"], string> = {
 
 /** One line of `house approvals`: one that is not waiting says why it ended when its record does (its connection disconnected). */
 export function approvalLine(view: ApprovalView, now = Date.now()): string {
-  const when = view.state === "pending" ? expiresIn(view, now) : view.detail ? `${STATE_WORD[view.state]}: ${oneLine(view.detail)}` : STATE_WORDS[view.state];
+  const when = view.state === "pending" ? `${expiresIn(view, now)}${view.card ? " · card not delivered" : ""}` : view.detail ? `${STATE_WORD[view.state]}: ${oneLine(view.detail)}` : STATE_WORDS[view.state];
   return `${shortId(view.id)}  ${who(view)}  ${view.providerLabel}  ${oneLine(headline(view))}  ${when}`;
 }
 
@@ -92,6 +93,11 @@ export function approvalText(view: ApprovalView, now = Date.now()): string[] {
     `asked by: ${who(view)}  through ${view.providerLabel}  (${view.policy === "auto" ? "made without asking" : "ask me first"})`,
     `state: ${STATE_WORDS[view.state]}${view.state === "pending" ? `, ${expiresIn(view, now)}` : ""}${view.checking ? " (checking after Household restarted: decide in a moment)" : ""}${view.detail ? ` (${oneLine(view.detail)})` : ""}`,
     ...(view.decidedBy ? [`decided: ${view.decidedBy.via === "chat" ? "in the chat" : view.decidedBy.via === "policy" ? "by the connection's access (full access)" : view.decidedBy.via === "cli" ? "from the CLI" : "in the admin"}`] : []),
+    // Its card not up in a chat: said apart from its state, which it does not change.
+    ...(view.state === "pending" && view.card ? [
+      `card: ${cardDeliveryWords(view.card)}; ${cardResendWords(view.card, `house approvals resend ${shortId(view.id)}`)}`,
+      ...(view.card.detail !== undefined ? [`card detail: ${oneLine(view.card.detail)}`] : []),
+    ] : []),
   );
   if (view.state === "pending") {
     const card = approvalCard(view.preview, { account: view.account, expiresAt: view.expiresAt, now });
@@ -148,6 +154,12 @@ export async function runApprovals(paths: Paths, command: string | undefined, ar
     }
     const answer = await api<DecisionView>(paths, "POST", `/api/approvals/${enc(view.id)}/decision`, { decision: verb, fingerprint: view.fingerprint });
     say(`${shortId(view.id)}: ${STATE_WORDS[answer.state]}${answer.detail ? ` (${oneLine(answer.detail)})` : ""}`);
+    return true;
+  }
+  if (verb === "resend" && id && rest.length === 0) {
+    const view = await find(paths, id);
+    await api<CardResendView>(paths, "POST", `/api/approvals/${enc(view.id)}/card`, {});
+    say(`${shortId(view.id)}: its card is being posted again in the chat; it is still decided once, here or there`);
     return true;
   }
   // One line naming the command (and its verb), as every usage error: never the usage itself, escaped onto one line.

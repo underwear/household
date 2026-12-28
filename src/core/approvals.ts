@@ -61,6 +61,10 @@ export type ApprovalResult = "done" | "denied" | "expired" | "failed" | "unknown
 export const clockTime = (at: Date, timezone?: string): string =>
   new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", ...(timezone ? { timeZone: timezone } : {}) }).format(at);
 
+/** `clockTime` with its seconds («09:41:07»): when something becomes possible (a card's resend), as the cards tell time. */
+export const clockSeconds = (at: Date, timezone?: string): string =>
+  new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23", ...(timezone ? { timeZone: timezone } : {}) }).format(at);
+
 /**
  * Every code point that shows nothing or reorders text: all default-ignorable ones (zero-width characters, joiners,
  * variation selectors, tag characters a text could smuggle data in, the BOM, …), every format character (interlinear

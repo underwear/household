@@ -4,7 +4,9 @@ import type { HouseInbox, InboxItem } from "../core/house-inboxes";
 import { tagFreeJson } from "../core/tags";
 import type { SecretRequests } from "./secret-requests";
 import { withFiles, type OutgoingAttachment, type Attachment } from "../core/attachment";
-import { DownloadRefused, QUEUED_UNAVAILABLE, RateLimited, rateLimitedMs, refShaped, type Channel, type Choices, type ReplyMode, type InboundMessage, type Place, type MessageRef, type SenderRef, type PostRef, type PostedNotice, type SeenChat, type StatusView } from "../core/channel";
+import { DownloadRefused, QUEUED_UNAVAILABLE, RateLimited, postFailureKind, rateLimitedMs, refShaped, type Channel, type Choices, type ReplyMode, type InboundMessage, type Place, type MessageRef, type SenderRef, type PostRef, type PostedNotice, type SeenChat, type StatusView } from "../core/channel";
+import type { CardProblem } from "../core/approval-records";
+import { sanitizeDescription } from "../core/redact";
 import { audienceOf, defaultPet, homeChannel, inboxKey, channelKey, channelName, channelsOf, parsePlaceKey, petPlaceKey, type ChannelConfig } from "../core/channels";
 import type { DialogAnswer, DialogQuestion } from "../core/dialog";
 import { HouseholdError } from "../core/errors";
@@ -184,7 +186,20 @@ export interface OwnerCard<S> {
   endedElsewhere?: boolean;
   /** The card is up: its handle, to rewrite it later (`rewrite`), after it is answered, and how to end it with no state kept. */
   posted?(notice: PostedCard): void;
+  /**
+   * The card is not up, and nothing of it waits any more (the promise resolves undefined): there was nowhere to post it,
+   * its channel refused it or could not be reached, or a reload took its channel while it was posted or up (that card
+   * answers nobody now). Never called for a card closed by its signal.
+   */
+  unposted?(why: UnpostedCard): void;
 }
+
+/**
+ * Why an owner card is not up (`OwnerCard.unposted`): its class (`CardProblem`: all a bot may be told), the messenger's
+ * own words for the owner and the log with secrets and credential shapes taken out (`detail`), and how long the
+ * messenger asked to wait before the next post (`waitMs`, a `RateLimited`'s).
+ */
+export interface UnpostedCard { problem: CardProblem; detail: string; waitMs?: number }
 
 /**
  * An owner card as posted: its handle (`PostedNotice`), and what ending it later needs with nothing kept in memory
@@ -335,8 +350,11 @@ export class Chat {
    * stale: what waited for it is gone. A pet's replies need no following: their record says whose they are.
    */
   private readonly cards = new Map<string, Card>();
-  /** House-owned approvals, including cards whose post is still in flight. */
-  private readonly ownerChoices = new Map<Channel, Set<() => void>>();
+  /**
+   * House-owned approvals, including cards whose post is still in flight: each closed when its channel goes (`gone`: by
+   * a reload, so it is not up for its owner any more: `OwnerCard.unposted`), or when Household stops.
+   */
+  private readonly ownerChoices = new Map<Channel, Set<(gone?: boolean) => void>>();
   /** The boards (one per dialog) whose cards each channel shows: a channel that goes ends their dialogs. */
   private readonly asking = new Map<Channel, Set<Board>>();
   /** Posts whose choice is made or given up on (`postKey`): a later press (one more before the buttons went) is ignored. */
@@ -391,8 +409,9 @@ export class Chat {
      */
     private readonly records: ChannelRecords & ChatIds & KeyValueStore & { readonly incarnations: Pick<IncarnationStore, "current" | "historyFloor"> },
     private readonly limits = LIMITS,
-    options: { timing?: LiveTiming; clock?: Clock; commands?: ChatCommands; endedCard?: (house: string, channel: string, post: PostRef) => string | undefined; known?: { kinds(): ChannelKinds; platforms(): Platforms }; tags?: () => readonly string[] } = {},
+    options: { timing?: LiveTiming; clock?: Clock; commands?: ChatCommands; endedCard?: (house: string, channel: string, post: PostRef) => string | undefined; known?: { kinds(): ChannelKinds; platforms(): Platforms }; tags?: () => readonly string[]; redact?: (text: string) => string } = {},
   ) {
+    this.redact = options.redact ?? ((text) => text);
     this.tags = options.tags ?? (() => CORE_TAGS);
     this.known = options.known ?? { kinds: knownChannelKinds, platforms: knownPlatforms };
     this.channels = new ChatChannels(open, events, records, limits.stopWaitMs, this.known);
@@ -409,6 +428,9 @@ export class Chat {
    */
   private readonly endedCard?: (house: string, channel: string, post: PostRef) => string | undefined;
 
+  /** What a channel's own words are taken through before they are logged or kept (Household's secrets, plugins' marks). */
+  private readonly redact: (text: string) => string;
+
   /**
    * Reconcile connections before moving live status to the current channel placements. `held`: the workspaces whose
    * channels are held back (paused): configured as ever, only the web chat open (`ChatChannels.setHouses`).
@@ -418,7 +440,7 @@ export class Chat {
       houses,
       (house, key, channel, message) => this.receive(house, key, channel, message),
       async (stopping) => {
-        for (const channel of stopping) for (const cancel of this.ownerChoices.get(channel) ?? []) cancel();
+        for (const channel of stopping) for (const cancel of this.ownerChoices.get(channel) ?? []) cancel(true);
         await Promise.all(stopping.flatMap((channel) => [...(this.asking.get(channel) ?? [])].map((board) => this.dialogs.refuse(board, CHANNEL_GONE, "Channel disconnected"))));
         for (const channel of stopping) this.asking.delete(channel);
       },
@@ -803,16 +825,45 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     // Where it was asked to go (a run's origin, a channel), when that still works; else where it was admitted (`at`:
     // the conversation it was asked in, or none), never a turn that started since; else the conversation or the home.
     if (at && origin === undefined && channelKey === undefined) {
-      const { spot } = this.admittedTarget(house, pet, at);
-      if (signal.aborted || !this.channels.spotsOf(house, pet).found || !spot?.channel) return Promise.resolve(undefined);
+      const { spot, problem } = this.admittedTarget(house, pet, at);
+      if (signal.aborted) return Promise.resolve(undefined);
+      if (!this.channels.spotsOf(house, pet).found || !spot?.channel) return this.nowhere(house, pet, card, problem);
       return this.ownerCardAt(house, pet, spot, card, signal);
     }
     const asked = origin !== undefined ? () => ({ spot: this.channels.chosenPlace(house, pet, this.channels.publicPlace(house, { id: origin, kind: "pet-thread", title: pet }).id) })
       : channelKey !== undefined ? () => { const spot = this.channels.spotsOf(house, pet).spots.find(spot => spot.key === channelKey); return spot ? { spot } : {}; }
       : undefined;
-    const { spot } = this.household(house, pet, asked);
-    if (signal.aborted || !this.channels.spotsOf(house, pet).found || !spot?.channel) return Promise.resolve(undefined);
+    const { spot, problem } = this.household(house, pet, asked);
+    if (signal.aborted) return Promise.resolve(undefined);
+    if (!this.channels.spotsOf(house, pet).found || !spot?.channel) return this.nowhere(house, pet, card, problem);
     return this.ownerCardAt(house, pet, spot, card, signal);
+  }
+
+  /** A card with nowhere to go (its bot gone from the workspace, no chat open for it): said in the log and to the card. */
+  private nowhere<S>(house: string, pet: string, card: OwnerCard<S>, problem?: string): Promise<undefined> {
+    this.unposted(house, pet, card, { problem: "nowhere", detail: problem ?? (this.channels.spotsOf(house, pet).found ? "no chat is open for this bot" : "the bot is not in its workspace now") });
+    return Promise.resolve(undefined);
+  }
+
+  /**
+   * Why a post failed (`UnpostedCard`): a `RateLimited` and its wait, else the class its messenger gave it
+   * (`postFailureKind`), else `failed`; its words redacted (`redact`), on one line and cut short, never as thrown.
+   */
+  private unpostedOf(error: unknown): UnpostedCard {
+    const waitMs = rateLimitedMs(error);
+    const words = error instanceof Error ? error.message : "its channel did not post it";
+    let detail: string;
+    try { detail = sanitizeDescription(this.redact(words), 300); } catch { detail = "(its words could not be redacted)"; }
+    return { problem: waitMs !== undefined ? "rate-limited" : postFailureKind(error) ?? "failed", detail, ...(waitMs !== undefined ? { waitMs } : {}) };
+  }
+
+  /**
+   * A card that is not up (`OwnerCard.unposted`): one line in the log saying why, for a card that wants to know (an
+   * approval's) or a post that failed (`failed`: any card's), then the card told.
+   */
+  private unposted<S>(house: string, pet: string, card: OwnerCard<S>, why: UnpostedCard, failed = false): void {
+    if (failed || card.unposted) this.events.error(`bot ${house}/${pet}: a card for its owner is not up in the chat (${why.detail})`);
+    try { card.unposted?.(why); } catch { /* the card's own business */ }
   }
 
   /**
@@ -834,7 +885,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   private ownerCardAt<S>(house: string, pet: string, at: Spot, card: OwnerCard<S>, signal: AbortSignal, bound?: Bound): Promise<S | undefined> {
     // Nothing is pressed in a one-way channel: the card goes where the pet's owner can answer it (its home, else the web chat).
     const spot = at.channel?.oneWay ? this.household(house, pet, undefined, false).spot ?? at : at;
-    if (signal.aborted || !spot.channel) return Promise.resolve(undefined);
+    if (signal.aborted) return Promise.resolve(undefined);
+    if (!spot.channel) return this.nowhere(house, pet, card);
     const channel = spot.channel;
     /** The pet the card is for, in this life of its name: its records are bound to it, its result line too. */
     const who = bound ?? this.bind(house, pet);
@@ -849,7 +901,11 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     // A card its channel splits over posts gets a short reference of its own (`Card 3`), shown on it and repeated by
     // its answer and result: two long cards to one person are told apart. The channel says how it splits it.
     const referenced = (reference: string) => `${card.text}\n\n${card.format === "html" ? `<i>${reference}</i>` : reference}`;
-    const reference = (channel.noticePosts?.(referenced(`Card ${this.cardNumber + 1}`), card.format) ?? 1) > 1 ? `Card ${++this.cardNumber}` : undefined;
+    // A channel's synchronous throw is its failure like a rejected post: classed and redacted, never thrown on as it is.
+    let pieces: number;
+    try { pieces = channel.noticePosts?.(referenced(`Card ${this.cardNumber + 1}`), card.format) ?? 1; }
+    catch (error) { this.unposted(house, pet, card, this.unpostedOf(error), true); return Promise.resolve(undefined); }
+    const reference = pieces > 1 ? `Card ${++this.cardNumber}` : undefined;
     const posting = reference ? referenced(reference) : card.text;
     // An approval is granted only for what the owner sees in full (D-50): one too long to show everywhere is never
     // posted, and the request it is for is refused (its own failure path tells the bot).
@@ -864,7 +920,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     const finish = (outcome?: string, replacement?: string, interim = false, said = false) => {
       if (settled) return;
       settled = true;
-      this.ownerChoices.get(channel)?.delete(abort);
+      this.ownerChoices.get(channel)?.delete(closed);
       if (this.ownerChoices.get(channel)?.size === 0) this.ownerChoices.delete(channel);
       signal.removeEventListener("abort", abort);
       resolve(outcome === undefined ? undefined : state);
@@ -885,12 +941,20 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       }
     };
     const abort = () => { if (!settled) cancelled = true; finish(undefined, card.cancelledText?.()); };
-    const waiting = this.ownerChoices.get(channel) ?? new Set<() => void>();
-    waiting.add(abort);
+    /** Its channel gone (`gone`: a reload stopped it) or Household stopping: closed, and only the first is said to it. */
+    const closed = (gone = false) => {
+      const open = !settled;
+      abort();
+      if (gone && open && !signal.aborted) this.unposted(house, pet, card, { problem: "channel-closed", detail: "its channel closed while the card was up or being posted (a reload)" });
+    };
+    const waiting = this.ownerChoices.get(channel) ?? new Set<(gone?: boolean) => void>();
+    waiting.add(closed);
     this.ownerChoices.set(channel, waiting);
     signal.addEventListener("abort", abort, { once: true });
     const live = this.live.turnOf(house, pet);
-    void channel.notice(spot.place, posting, first.choices, card.format).then((refs) => {
+    let noticed: Promise<PostRef[]>;
+    try { noticed = channel.notice(spot.place, posting, first.choices, card.format); } catch (error) { noticed = Promise.reject(error); }
+    void noticed.then((refs) => {
       this.live.replied(live, { channel, place: spot.place });
       this.posted(house, who, spot.place, refs, { kind: "household" }, posting, "card");
       const posted = refs.at(-1)!;
@@ -903,7 +967,10 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       try { card.posted?.({ place: spot.place.id, ref: posted, channel: spot.key, start: refs[0]!, split, headline, format: card.format ?? "plain" }); } catch { /* the card goes on without it */ }
       // Cancellation or a reload may win while Telegram is posting the card.
       if (settled || !this.channels.accepts(house, spot.key, channel)) {
+        // A reload took its channel while it was posted: closed below, so it is not up for its owner either.
+        const reloaded = !settled;
         finish();
+        if (reloaded) this.unposted(house, pet, card, { problem: "channel-closed", detail: "its channel was reloaded while the card was posted" });
         // Cancelled while it was being posted: it ends as a cancel does, its own words (in one line on a split card),
         // never a bare "Request closed" that drops why. A reload that took the channel away ends it plainly.
         // A reason in one line goes in a short notice of its own where the card can't take it (split: its last piece may
@@ -944,7 +1011,13 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
           });
         },
       });
-    }).catch(() => finish());
+    }).catch((error: unknown) => {
+      // Not posted (refused, unreachable, no answer in time), or not kept once posted: nothing of it can be answered.
+      // Said in the log and to the card, unless it was closed meanwhile (its signal: decided elsewhere, expired).
+      const open = !settled;
+      finish();
+      if (open && !signal.aborted) this.unposted(house, pet, card, this.unpostedOf(error), true);
+    });
     return promise;
   }
 
@@ -1333,22 +1406,32 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    */
   async endCard(house: string, notice: PostedNotice & Pick<PostedCard, "channel">, text: string, line: string): Promise<boolean> {
     // The card of the channel that posted it (its key as given, else as its place names it), never another's under its ref.
-    const at = postKey(house, notice.channel || (parsePlaceKey(notice.place)?.channel ?? ""), notice.ref);
+    const key = notice.channel || (parsePlaceKey(notice.place)?.channel ?? "");
+    const at = postKey(house, key, notice.ref);
     const card = this.ownerCards.get(at);
-    const channel = card?.channel ?? this.channels.spotAt(house, notice.place)?.channel;
-    if (!channel) return false;
+    // The channel that posted it first (who posted a message is who can edit it); then, when a reload replaced that one
+    // under the same key, the open one (the same chat: it edits only what its own bot posted, and says when it can't).
+    const open = this.channels.spotAt(house, notice.place)?.channel;
+    const editors = [...new Set([card?.channel ?? open, open].filter((each): each is Channel => each !== undefined))];
+    if (editors.length === 0) return false;
     keep(this.endedCards, at, () => this.endedCards.add(at));
-    /** Whether its end was written: on it, or in a line beside it. */
+    /** Whether its end was written: on it, or (by the channel that posted it, open now) in a line beside it. */
     let written = false;
     await this.editCard(at, async () => {
+      const own = editors[0]!;
+      const current = !card || this.channels.accepts(house, key, card.channel);
       // A card posted in pieces: its result in a notice of its own, never its whole text in its last piece.
-      if (card?.split) { written = await this.cardLine(house, card.pet, channel, card.place, notice.ref, line, card.headline, card.start); return; }
-      try {
-        await channel.setChoices(notice.ref, [], undefined, { text, format: card?.format ?? "html" });
-        written = true;
-      } catch {
-        if (card) written = await this.cardLine(house, card.pet, channel, card.place, notice.ref, line, card.headline, card.start);
+      // Only by its own channel, open now; else it stays as it is, for a later close.
+      if (card?.split) { if (current) written = await this.cardLine(house, card.pet, own, card.place, notice.ref, line, card.headline, card.start); return; }
+      for (const channel of editors) {
+        try {
+          await channel.setChoices(notice.ref, [], undefined, { text, format: card?.format ?? "html" });
+          written = true;
+          return;
+        } catch { /* the next one, if any */ }
       }
+      // Its own channel, open now, that could not edit it: its end in a line beside it. Never by another one.
+      if (card && current) written = await this.cardLine(house, card.pet, own, card.place, notice.ref, line, card.headline, card.start);
     });
     return written;
   }

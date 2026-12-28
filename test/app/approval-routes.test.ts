@@ -44,6 +44,7 @@ function setup(executor: Partial<InRunExecutor> = {}) {
 test("the routes, all of them: a list, one in full, a decision", () => {
   expect(APPROVAL_ROUTES.map(({ method, pattern }) => `${method} ${pattern.source}`)).toEqual([
     "GET ^\\/api\\/approvals$", "GET ^\\/api\\/approvals\\/[^/]+$", "POST ^\\/api\\/approvals\\/[^/]+\\/decision$",
+    "POST ^\\/api\\/approvals\\/[^/]+\\/card$",
   ]);
 });
 

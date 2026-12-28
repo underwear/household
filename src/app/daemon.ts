@@ -524,8 +524,11 @@ export interface StatusReport {
    * this start took in from an older Household (`notes`).
    */
   connectorRecords?: { problem?: string; warnings: string[]; notes: string[] };
-  /** Approvals waiting for the owner's decision, and approval records that cannot be read (never carried out). */
-  approvals?: { waiting: number; unreadable: number };
+  /**
+   * Approvals waiting for the owner's decision, and approval records that cannot be read (never carried out);
+   * `undelivered`: of those waiting, how many have no card confirmed up in a chat (`ApprovalService.cardDelivery`).
+   */
+  approvals?: { waiting: number; unreadable: number; undelivered?: number };
   /** The plugins that are not working (failed, degraded, kept off by the breaker), each with why, those listening on ports, and those whose section holds words Household does not read. */
   plugins?: PluginStatus[];
   /**
@@ -1099,7 +1102,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     });
   }
   // A press on an approval's card that ended (decided in the admin…) is told so, whatever the messenger.
-  const chat = new Chat(delivery, openChannels, events, new Dialogs(events), records, undefined, { commands: coreChatCommands(), endedCard: (house, channel, post) => approvalService.endedCard(house, channel, post), known: channelRegistry, tags: () => [...CORE_TAGS, ...plugins.contextTags()] });
+  const chat = new Chat(delivery, openChannels, events, new Dialogs(events), records, undefined, { commands: coreChatCommands(), endedCard: (house, channel, post) => approvalService.endedCard(house, channel, post), known: channelRegistry, tags: () => [...CORE_TAGS, ...plugins.contextTags()], redact: (text) => pluginRedact(redactSecrets(text, loggedSecrets())) });
   const houseMessages = new HouseMessages(house => {
     const configured = appliedHousehold?.houses.find(item => item.name === house);
     return configured?.pets.filter(pet=>roleOf(pet)!=="scout").map(pet => ({ name: pet.name, title: petDisplay(pet), parent: pet.sideworker?.parent, enabled: pet.enabled })) ?? [];
@@ -1275,7 +1278,14 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   /** The live incarnation of an agent: what a connector's sign-in under way binds, and a write is stamped with. */
   const incarnationOf = (caller: { house: string; pet: string }) => records.incarnations.current(caller.house, caller.pet)?.id;
   /** Every approval's state goes through it: a decision, from a chat card or the admin, is taken there only. */
-  const approvalService = new ApprovalService({ store: records.approvals, log: (line) => events.info(line), blobs: () => approvalBlobs, gate: revocations, ...(deps.approvalTimers ? { after: deps.approvalTimers } : {}) });
+  /** Closes the cards an earlier run left open (`closeOldCards`): at each reload, and once a fresh card is up again. */
+  let closeOldCards: () => Promise<unknown> = () => Promise.resolve();
+  const approvalService = new ApprovalService({
+    store: records.approvals, log: (line) => events.info(line), blobs: () => approvalBlobs, gate: revocations, timezone: () => timezone,
+    // A fresh card up again (its channel takes posts now): the old cards left open meanwhile are closed too.
+    cardUp: () => { void closeOldCards(); },
+    ...(deps.approvalTimers ? { after: deps.approvalTimers } : {}),
+  });
   const connectorWrites = new ConnectorWrites(records, approvals.connector, Date.now, undefined, incarnationOf, revocations, approvalService);
   /** The connectors and sources of bots' tools that failed on their own, with why: status, doctor and the admin show them. */
   const providerHealth = new ProviderHealth();
@@ -1519,9 +1529,11 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       // Secrets' and keys' variables a harness sets itself: launched as ever (the harness's value wins), said here.
       ...(() => { const lines = [...harnessVariableClashes(agents, appliedHousehold?.houses ?? []).map(variableClashWarning), ...reservedVariableClashes(agents, appliedHousehold?.houses ?? []).map(reservedVariableWarning)]; return lines.length ? { variableClashes: lines } : {}; })(),
       ...(() => {
-        const waiting = records.approvals.list().filter((record) => record.state === "pending").length;
+        const pending = records.approvals.list().filter((record) => record.state === "pending");
+        const waiting = pending.length;
+        const undelivered = pending.filter((record) => approvalService.cardDelivery(record) !== undefined).length;
         const unreadable = records.approvals.unreadable().length + unreadableApprovalCount(records);
-        return waiting || unreadable ? { approvals: { waiting, unreadable } } : {};
+        return waiting || unreadable ? { approvals: { waiting, unreadable, ...(undelivered ? { undelivered } : {}) } } : {};
       })(),
       ...(() => { const degraded = providerHealth.list(); return degraded.length ? { degraded } : {}; })(),
       ...(() => {
@@ -3195,10 +3207,11 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       }
       // The approvals' cards an earlier run posted are closed now that the chat knows the places, saying how each ended
       // (or where to decide it); again at each reload, for a channel not open yet. Never awaited by the reload.
-      void reposting.then(() => approvalService.closeOldCards((record, card) => {
+      closeOldCards = () => approvalService.closeOldCards((record, card) => {
         const closing = oldCardClosing(record, card, [(each) => connectorWrites.closing(each, timezone), ...connectors.map((connector) => (each: StoredApproval) => connector.closing?.(each, timezone))], approvalService.run, Date.now(), timezone);
         return chat.closeCard(record.house, card, { name: record.agent, ...(record.incarnation !== undefined ? { life: record.incarnation } : {}) }, closing.text, closing.line);
-      }));
+      });
+      void reposting.then(() => closeOldCards());
       for (const pet of wanted) delivery.retry(pet.house, pet.pet);
       // A home that names nothing a bot can be in now (a channel removed, the bot taken out): its default, said here.
       const homes = homeProblems(channelRegistry.kinds(), running(houses));

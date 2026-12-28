@@ -25,7 +25,7 @@ import type { StatusReport } from "./daemon";
 import { pluginLine, pluginsDir } from "./plugin-host";
 import { keptVmLine, leftoverHomeLine, unresolvedHomeLine } from "./deletions";
 import { unreadableAgentsLine } from "./agent-records";
-import { unreadableApprovalsLine } from "./approval-routes";
+import { undeliveredApprovalsLine, unreadableApprovalsLine } from "./approval-routes";
 import { troubleLine } from "./provider-health";
 import { imageStatusLine, imageStatuses } from "./agent-images";
 import type { ImageSource } from "../core/image-lock";
@@ -376,6 +376,8 @@ export function vmFindings(status: Pick<StatusReport, "kept" | "deletionRecords"
     ...(status.unreadableAgents ? [{ ok: true, warning: true as const, text: unreadableAgentsLine(status.unreadableAgents) }] : []),
     // Approval records that cannot be read: never carried out.
     ...(status.approvals?.unreadable ? [{ ok: true, warning: true as const, text: unreadableApprovalsLine(status.approvals.unreadable) }] : []),
+    // Approvals waiting with no card up in a chat (its post failed, or hangs): decided in the admin, or its card resent.
+    ...(status.approvals?.undelivered ? [{ ok: true, warning: true as const, text: `approvals: ${undeliveredApprovalsLine(status.approvals.undelivered)}` }] : []),
   ];
 }
 

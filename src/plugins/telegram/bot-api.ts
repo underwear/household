@@ -38,8 +38,12 @@ export function telegramError(lib: PluginLib, method: string, code: number, desc
   const clean = lib.sanitizeDescription(description);
   const reason = noAnswer?.reason ? lib.sanitizeDescription(noAnswer.reason, 200) : undefined;
   const detail = noAnswer ? ` (${[reason, `after ${(Math.max(0, noAnswer.elapsedMs) / 1000).toFixed(1)} s`].filter(Boolean).join(", ")})` : "";
+  // How Household reads a failed post (`postFailure`, core/channel.ts). It may still have gone when no answer came in
+  // time, when Telegram answered 200 with an answer that can't be read, or with its own trouble (5xx); else nothing
+  // reached it (unreachable), or it refused.
+  const postFailure = code === 0 ? (description === "no answer in time" ? "uncertain" : "unreachable") : code === 200 || code >= 500 ? "uncertain" : "refused";
   return Object.assign(lib.userError(`Telegram ${method} failed${code ? ` (${code})` : ""}: ${clean}${detail}`), {
-    telegram: true as const, method, code, description: clean,
+    telegram: true as const, method, code, description: clean, postFailure,
     ...(retryAfter === undefined ? {} : { retryAfter }),
     ...(reason === undefined ? {} : { reason }),
     ...(noAnswer ? { elapsedMs: Math.max(0, noAnswer.elapsedMs) } : {}),

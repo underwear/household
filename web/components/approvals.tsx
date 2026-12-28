@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { approvalBlocks, approvalCard, asSentence, oneLine, visible, type ApprovalBlock } from "../../src/core/approvals";
+import { cardDeliveryWords } from "../../src/core/approval-records";
 import { api, ApiError, SignedOut, type ApprovalView, type WorkspaceView } from "../api";
 import { approvalsPath } from "../router";
 import { Cluster, Page, Section, Stack } from "./layout";
@@ -70,6 +71,21 @@ export function WaitingApproval({ view, onDecided, notify }: { view: ApprovalVie
       setBusy(false);
     }
   };
+  // Its card not delivered in the chat: posted again on request; the decision stays here or on that card, taken once.
+  const resend = async () => {
+    setBusy(true);
+    try {
+      await api.resendApprovalCard(view.id);
+      notify("Its card is being posted again in the chat");
+      setRefusal(undefined);
+      onDecided();
+    } catch (error) {
+      if (error instanceof SignedOut) return;
+      setRefusal((error as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <article className="approval" aria-label={`Approval asked by ${view.agentTitle}`}>
       <p className="hint">{view.house} · {view.agentTitle} · {view.providerLabel} · {view.state === "pending" ? expiresIn(view.expiresAt) : STATE_WORDS[view.state]}</p>
@@ -77,6 +93,15 @@ export function WaitingApproval({ view, onDecided, notify }: { view: ApprovalVie
       <p className="hint">Fingerprint {view.fingerprint.slice(0, 16)}</p>
       {refusal && <p className="error" role="alert">{refusal}</p>}
       {view.checking && <p className="hint">Checking after Household restarted: you can decide in a moment.</p>}
+      {view.state === "pending" && view.card && (
+        <p className="hint danger" role="status">
+          {asSentence(cardDeliveryWords(view.card))} You can decide it here.{" "}
+          {view.card.detail !== undefined && <>{asSentence(`The messenger said: ${oneLine(view.card.detail)}`)}{" "}</>}
+          {view.card.resendable ? <button type="button" className="btn small" disabled={busy} onClick={() => void resend()}>Resend card</button>
+            : view.card.resendAt !== undefined ? <>Its card can be resent from {new Date(view.card.resendAt).toLocaleTimeString()}.</>
+            : view.card.state === "none" ? <>Its card can't be resent.</> : null}
+        </p>
+      )}
       {view.state === "pending" && !view.checking && (
         <Cluster>
           <button type="button" className="btn primary" disabled={busy} onClick={() => void decide("approve")}>{card.approve}</button>

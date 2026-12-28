@@ -126,6 +126,19 @@ export function rateLimitedMs(error: unknown): number | undefined {
 }
 
 /**
+ * How a post failed, as its messenger may say it on the error it throws (an own data property `postFailure`, read as
+ * data: errors cross Household's wrapping as they are): `unreachable`, nothing reached the service; `uncertain`, no
+ * answer in time, so the post may still have gone; `refused`, the service answered no. A `RateLimited` says itself.
+ */
+export type PostFailureKind = "unreachable" | "uncertain" | "refused";
+
+/** The class a messenger gave a failed post (`PostFailureKind`); undefined when it gave none. */
+export function postFailureKind(error: unknown): PostFailureKind | undefined {
+  const kind = ownValue(error, "postFailure");
+  return kind === "unreachable" || kind === "uncertain" || kind === "refused" ? kind : undefined;
+}
+
+/**
  * A file cannot be downloaded, whatever is tried (too big for the channel to give, gone): the message says why,
  * to the pet. Any other failure of a download is passing: try again.
  */

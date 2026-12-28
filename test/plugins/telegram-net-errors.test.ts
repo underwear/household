@@ -12,7 +12,8 @@ import { parseOutboundEntry, parseOutboundOrigins } from "../../src/core/outboun
 import { EventLog } from "../../src/infra/event-log";
 import { pinnedDialer } from "../../src/infra/outbound";
 import { SqliteStore } from "../../src/infra/sqlite-store";
-import { BotApi, type TelegramError } from "../../src/plugins/telegram/bot-api.ts";
+import { BotApi, telegramError, type TelegramError } from "../../src/plugins/telegram/bot-api.ts";
+import { postFailureKind } from "../../src/core/channel";
 import { BOT_API } from "../../src/plugins/telegram/runtime.ts";
 import { telegramBotToken } from "../../src/plugins/telegram/token.ts";
 import { tempDir, waitFor } from "../helpers";
@@ -159,6 +160,23 @@ function netRuntime(api: string) {
 }
 
 const failure = (promise: Promise<unknown>): Promise<TelegramError> => promise.then(() => { throw new Error("it did not fail"); }, (error: unknown) => error as TelegramError);
+
+test("a failed post says its class for Household's card delivery (#165): no answer in time may have posted it, unreachable did not, any code is a refusal", () => {
+  const lib = pluginLib();
+  expect(postFailureKind(telegramError(lib, "sendMessage", 0, "no answer in time", undefined, { elapsedMs: 30_000 }))).toBe("uncertain");
+  expect(postFailureKind(telegramError(lib, "sendMessage", 0, "unreachable", undefined, { elapsedMs: 10 }))).toBe("unreachable");
+  expect(postFailureKind(telegramError(lib, "sendMessage", 400, "Bad Request: chat not found"))).toBe("refused");
+  expect(postFailureKind(new Error("anything else"))).toBeUndefined();
+  // Telegram's own trouble (5xx) may have posted it too.
+  expect(postFailureKind(telegramError(lib, "sendMessage", 502, "Bad Gateway"))).toBe("uncertain");
+});
+
+test("a sendMessage answered 200 with an answer that can't be read may have posted the card: uncertain, so it is never repeated by itself (#165)", async () => {
+  const bot = new BotApi(testRuntime(BOT_API, { fetch: async () => new Response('{"ok":true,"result":{"message_id":4', { status: 200 }) }), TOKEN);
+  const failed = await failure(bot.call("sendMessage", { chat_id: 1, text: "card" }));
+  expect(failed.message).toContain("unreadable answer");
+  expect(postFailureKind(failed)).toBe("uncertain");
+});
 
 test("a timeout, or the caller's abort, is still no answer in time; with how long it ran", async () => {
   const api = await rawTelegram(() => "hold");

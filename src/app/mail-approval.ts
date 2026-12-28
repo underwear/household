@@ -5,7 +5,7 @@ import type { MailSendState, MailSendView } from "../core/mail-connectors";
 import { basisBlobs, basisPreview, type StoredApproval } from "../infra/approval-store";
 import { MAIL_APPROVAL_OPERATIONS, MAIL_PROVIDER, mailSendFields, type MailSendContent } from "../infra/mail/operations";
 import type { OwnerCard, PostedCard } from "./chat";
-import { causeOf, closingCard, connectorWriteCard, connectorWriteResult, type ApprovalCardHooks, type ConnectorWriteView } from "./connector-writes";
+import { causeOf, closingCard, connectorWriteCard, connectorWriteReplaced, connectorWriteResult, type ApprovalCardHooks, type ConnectorWriteView } from "./connector-writes";
 
 /*
  * An email sent through an Email connection is a stored approval (`approvals`, key space `smtp`). What anyone is shown
@@ -55,6 +55,11 @@ const asCard = (send: MailCardView): ConnectorWriteView => ({
  */
 export function mailApprovalCard(send: MailCardView, now = Date.now(), posted?: (notice: PostedCard) => void, decide?: ApprovalCardHooks["decide"]): OwnerCard<"pending" | "approved" | "denied" | "closed"> {
   return connectorWriteCard(asCard(send), now, posted, decide);
+}
+
+/** An email's card once a newer one replaced it (its channel closed while it was up or on its way): answer that one. */
+export function mailApprovalReplaced(send: MailCardView, now: number, line?: string): { text: string; line: string } {
+  return connectorWriteReplaced(asCard(send), now, line);
 }
 
 /** An email's card once it is over: what it asked, and the line saying how it ended («Sent ✓ 09:41», «Failed: …»). */

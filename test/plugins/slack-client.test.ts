@@ -201,7 +201,17 @@ test("Web API: a call that takes too long is request_failed; file redirects fail
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch() { await Bun.sleep(500); return Response.json({ ok: true }); } });
   stops.push(() => server.stop(true));
   const slow = new SlackWebApi(BOT, testRuntime(), `http://127.0.0.1:${server.port}/api/`, 100);
-  await expect(slow.call("auth.test")).rejects.toEqual(slackError(lib, "request_failed"));
+  // A time-out may have reached Slack: a post that timed out is one Household never repeats by itself (#165).
+  await expect(slow.call("auth.test")).rejects.toEqual(slackError(lib, "request_failed", "uncertain"));
+  await expect(slow.call("auth.test")).rejects.toMatchObject({ postFailure: "uncertain" });
+  // How else a failed post reads for an approval card: an answer that can't be read, a 5xx, may have posted it; a refused
+  // connection did not; Slack's own code is a refusal.
+  const answering = (response: () => Response | Promise<Response>): SlackTransport => ({ fetch: async () => response(), socket: (url) => bunTransport().socket(url) });
+  const classOf = (transport: SlackTransport) => new SlackWebApi(BOT, testRuntime({ transport }), "https://slack.com/api/", 100).call("chat.postMessage").then(() => "posted", (error: { postFailure?: string }) => error.postFailure);
+  expect(await classOf(answering(() => new Response('{"ok":tr', { status: 200 })))).toBe("uncertain");
+  expect(await classOf(answering(() => new Response("bad gateway", { status: 502 })))).toBe("uncertain");
+  expect(await classOf(answering(() => Response.json({ ok: false, error: "channel_not_found" })))).toBe("refused");
+  expect(await classOf({ fetch: () => Promise.reject(new Error("plugin Slack could not reach slack.com (ECONNREFUSED)")), socket: (url) => bunTransport().socket(url) })).toBe("unreachable");
 
   const fake = fakeSlack();
   stops.push(() => fake.stop());

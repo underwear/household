@@ -23,8 +23,8 @@ export interface SlackError extends Error {
 }
 
 /** A SlackError of `code`: `lib.userError`'s, with the code it carries. */
-export const slackError = (lib: Pick<PluginLib, "userError">, code: string): SlackError =>
-  Object.assign(lib.userError(`Slack refused the call: ${code}${SLACK_HINTS[code] ? ` (${SLACK_HINTS[code]})` : ""}`), { slack: true as const, code });
+export const slackError = (lib: Pick<PluginLib, "userError">, code: string, postFailure?: "unreachable" | "uncertain" | "refused"): SlackError =>
+  Object.assign(lib.userError(`Slack refused the call: ${code}${SLACK_HINTS[code] ? ` (${SLACK_HINTS[code]})` : ""}`), { slack: true as const, code, ...(postFailure ? { postFailure } : {}) });
 
 /** Whether `error` is a SlackError (by what it carries: errors cross Household's wrapping as they are). */
 export const isSlackError = (error: unknown): error is SlackError =>
@@ -43,7 +43,8 @@ export type SlackOutcome =
   | { kind: "refused"; error: unknown }
   | { kind: "rate-limited"; retryAfter?: number }
   | { kind: "http" }
-  | { kind: "request" }
+  /** The request failed with no answer: `unsent` when it never reached Slack (its name, a refused connection). */
+  | { kind: "request"; unsent?: true }
   | { kind: "broken" };
 
 /** Retry-After in whole seconds, as the SDK read it (`parseInt`): undefined when it is not a number. */
@@ -74,7 +75,12 @@ export async function slackCall(transport: SlackTransport, base: string, token: 
       method: "POST", timeoutMs, body: slackForm(params),
       headers: { Accept: "application/json", Authorization: `Bearer ${token}`, "Content-Type": "application/x-www-form-urlencoded" },
     });
-  } catch { return { kind: "request" }; }
+  } catch (error) {
+    // Never reached Slack (no address, the connection refused): it was not sent. Anything else (a time-out, a cut
+    // connection) may have reached it.
+    const unsent = /does not resolve|may not reach|\((ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EAI_FAIL|EHOSTUNREACH|ENETUNREACH|ENETDOWN|EHOSTDOWN|EADDRNOTAVAIL)\)/.test(error instanceof Error ? error.message : "");
+    return unsent ? { kind: "request", unsent: true } : { kind: "request" };
+  }
   try {
     if (response.status === 429) {
       await response.body?.cancel().catch(() => {});
@@ -117,7 +123,12 @@ export class SlackWebApi implements SlackApi {
     if (outcome.kind === "ok") return outcome.data as T;
     if (outcome.kind === "rate-limited" && outcome.retryAfter !== undefined) throw new this.runtime.lib.RateLimited(outcome.retryAfter * 1000);
     const code = outcome.kind === "refused" ? outcome.error : undefined;
-    throw slackError(this.runtime.lib, typeof code === "string" && /^[a-z_]{1,80}$/.test(code) ? code : "request_failed");
+    // How a failed post reads (`postFailure`, core/channel.ts): one with no answer, or an answer that can't be read or
+    // isn't 200, may still have been posted; one that never reached Slack was not; else Slack refused it.
+    // A refusal is Slack's own code; one with none (an answer that could not be read as JSON) may still have posted it.
+    const coded = typeof code === "string" && /^[a-z_]{1,80}$/.test(code);
+    const postFailure = outcome.kind === "request" ? (outcome.unsent ? "unreachable" : "uncertain") : outcome.kind === "refused" && coded ? "refused" : outcome.kind === "rate-limited" ? "refused" : "uncertain";
+    throw slackError(this.runtime.lib, coded ? code : "request_failed", postFailure);
   }
 }
 
