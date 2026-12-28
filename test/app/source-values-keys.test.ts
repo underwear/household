@@ -99,14 +99,17 @@ test("keepers built through codexKeeper share one renewal worker: one renewal of
   // The store stays as it was: the renewal fails, a backoff is recorded.
   const { renewals, counts } = memoryRenewals(stores);
   const keeper = codexKeeper(async (name) => stores.get(name), renewals);
-  (await keeper({ keys: [key], onToken() {} })).stop();
+  // Each keeper runs until the renewal it asked for has its outcome (work no keeper holds any more is dropped).
+  const first = await keeper({ keys: [key], onToken() {} });
   await Bun.sleep(10);
   await renewals.idle();
+  first.stop();
   expect([counts.exchanges, renewals.failure("codex")?.count]).toEqual([1, 1]);
   // A second keeper for the store sees that backoff: no exchange of its own.
-  (await keeper({ keys: [key], onToken() {} })).stop();
+  const second = await keeper({ keys: [key], onToken() {} });
   await Bun.sleep(10);
   await renewals.idle();
+  second.stop();
   expect(counts.exchanges).toBe(1);
 });
 

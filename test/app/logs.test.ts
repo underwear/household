@@ -41,10 +41,12 @@ test("a network line of an agent with a rule of its own is its house's, and so i
   const scout = { ...deny, subject: { kind: "agent", house: "work", pet: "sc-1", role: "scout" }, pet: "sc-1", target: "[scout network activity]", reason: undefined };
   const utility = { ...deny, subject: { kind: "agent", house: "household-auth", pet: "u-1", role: "utility" }, pet: "u-1" };
   expect(logLine(scout as never)).toMatchObject({ kind: "network", house: "work", pet: "sc-1", text: "deny [scout network activity]" });
-  expect(logLine(utility as never)).toMatchObject({ house: "household-auth", pet: "u-1" });
+  // Household's own sign-in VMs are no workspace's: named as what they are (P6.4a review M8), old lines too.
+  expect(logLine(utility as never)).toMatchObject({ pet: "sign-in VM" });
+  expect(logLine(utility as never)!.house).toBeUndefined();
   // events.jsonl keeps lines of the kinds before: `scout` and `household`, their house as `name`.
   expect(logLine({ ...scout, subject: { kind: "scout", name: "work", pet: "sc-1" } } as never)).toMatchObject({ house: "work", pet: "sc-1" });
-  expect(logLine({ ...utility, subject: { kind: "household", name: "household-auth", pet: "u-1" } } as never)).toMatchObject({ house: "household-auth", pet: "u-1" });
+  expect(logLine({ ...utility, subject: { kind: "household", name: "household-auth", pet: "u-1" } } as never)).toMatchObject({ pet: "sign-in VM" });
   expect(readLog(logFile(scout, { ...scout, subject: { kind: "scout", name: "work", pet: "sc-1" } }), { limit: 10, filter: { house: "work" } }).lines).toHaveLength(2);
 });
 

@@ -129,7 +129,8 @@ test("vmExchange: refused before it ran, or a driver that completed saying Codex
   expect([refused.calls.length, undispatched.calls.length]).toEqual([1, 1]);
   // GPT H1: a failed exec whose partial output reads "undispatched": recovery, which finds the rotation.
   const partial = scriptedVm((command) => (isMarker(command) ? { ok: false, output: "" } : isStore(command) ? { ok: true, output: rotated } : { ok: false, output: "undispatched" }));
-  expect(await vmExchange(partial.vm, input, guard(), { ...opts, deadline: Date.now() + 30_000 })).toEqual({ dispatched: true, readBack: rotated, uncertain: false });
+  let partialClock = 0;
+  expect(await vmExchange(partial.vm, input, guard(), { ...opts, now: () => (partialClock += 1000), deadline: 85_000 })).toEqual({ dispatched: true, readBack: rotated, uncertain: false });
   // Its marker, when it is there, may say so too: nothing was sent.
   const marked = scriptedVm((command) => (isMarker(command) ? marker("undispatched", false) : { ok: false, output: "" }));
   expect(await vmExchange(marked.vm, input, guard(), opts)).toEqual({ dispatched: false, refused: false, ran: true });
@@ -145,12 +146,15 @@ test("review H1 (GPT's repros): with completion uncertain, the old file, a trunc
   const wrongAccount = storeText({ expiresAt: Date.now() + 9e8, account: "account-2" });
   for (const first of [input, rotated.slice(0, 40), wrongAccount]) {
     // The exec ends early (msb lost), no marker yet: the writer may still be at work.
+    // A clock of the test's own: each exec takes a second (no real time spent waiting for the marker).
+    let clock = 0;
     const { vm, calls } = scriptedVm((command, call) => {
+      clock += 1000;
       if (isMarker(command)) return { ok: false, output: "" };
       if (isStore(command)) return calls.filter((each) => isStore(each.command)).length <= 1 ? { ok: true, output: first } : { ok: true, output: rotated };
       return call === 1 ? { ok: false, output: "" } : { ok: false, output: "" };
     });
-    expect(await vmExchange(vm, input, guard(), { ...opts, deadline: Date.now() + 30_000 })).toEqual({ dispatched: true, readBack: rotated, uncertain: false });
+    expect(await vmExchange(vm, input, guard(), { ...opts, now: () => clock, deadline: 85_000 })).toEqual({ dispatched: true, readBack: rotated, uncertain: false });
     expect(calls.filter(({ command }) => command[0] === "bun")).toHaveLength(1);
   }
 });

@@ -86,7 +86,8 @@ export function logLine(event: HouseholdEvent, expected: readonly ExpectedMiss[]
   }
   if (event.type === "proxy") {
     // Household's own sign-in VMs are no workspace's: named as what they are, under no workspace.
-    const utility = event.subject?.kind === "agent" && event.subject.role === "utility";
+    // Lines written before agent subjects called them `household` subjects.
+    const utility = (event.subject?.kind === "agent" && event.subject.role === "utility") || (event.subject as { kind?: string } | undefined)?.kind === "household";
     const whose = utility ? { pet: "sign-in VM" } : { ...(event.subject ? { house: houseOf(event.subject) } : {}), ...(event.pet ? { pet: event.pet } : {}) };
     const why = event.reason ? ` — ${event.reason}` : "";
     if (event.kind === "request") {
