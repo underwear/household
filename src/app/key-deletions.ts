@@ -82,14 +82,35 @@ type RecordRead = { state: "missing" } | { state: "there"; raw: string } | { sta
 /** A removal's part in one source: the source, and its record's exact text (what makes it this removal's). */
 interface Part { source: DeletionSource; raw: string }
 
+/** A removed key's sign-in still being deleted in this run, as `house status`, `house doctor` and the Keys page say it. */
+export interface SigninDeletion { key: string; source: string; why: string }
+
+/** How `house status`, `house doctor` and `house key rm` say a removed key's sign-in still being deleted. */
+export const signinDeletionLine = ({ key, source, why }: SigninDeletion): string => `key ${key}: its sign-in (${source}) is still being deleted: ${why}`;
+
+/** Why a deletion under way is not done yet before anything failed. */
+const UNDER_WAY_WORDS = "being deleted now";
+
 export class KeyDeletions {
   /** The deletions under way (deleting, or waiting to try again): the stop waits for them. */
   private readonly running = new Set<Promise<void>>();
   /** Household stopping: nothing is tried again in this run (the next start does). */
   private stopped = false;
   private readonly stopping = new AbortController();
+  /** By source and key: the deletions of this run not done yet, and why (core's own words: never a source's). */
+  private readonly unfinished = new Map<string, SigninDeletion>();
 
   constructor(private readonly deps: KeyDeletionsDeps) {}
+
+  /** The removed keys' sign-ins still being deleted in this run, one each (key, source, why), by key. */
+  deleting(): SigninDeletion[] {
+    return [...this.unfinished.values()].map((each) => ({ ...each })).sort((a, b) => a.key.localeCompare(b.key) || a.source.localeCompare(b.source));
+  }
+
+  /** Part `source`/`key`'s deletion is not done, for `why` (none: under way). */
+  private note(source: string, key: string, why: string = UNDER_WAY_WORDS): void {
+    this.unfinished.set(`${source}\u0000${key}`, { key, source, why });
+  }
 
   /**
    * Removes key `key` through `edit` (the config store's removal, given `options` to pass on). A source's sign-in gets
@@ -265,7 +286,7 @@ export class KeyDeletions {
   private async retire(source: string, key: string, raw: string): Promise<void> {
     await this.retrying(() => {
       const now = this.read(deletionRecord(source, key));
-      if (now.state === "unreadable") throw new Error("unreadable");
+      if (now.state === "unreadable") { this.note(source, key, "deleted, but its record of the deletion can't be read or cleared now: tried again"); throw new Error("unreadable"); }
       if (now.state === "there" && now.raw === raw) this.deps.records.delete(deletionRecord(source, key));
     }, `key ${key}: its pending deletion in ${source} could not be retired; its name stays refused until it is`);
   }
@@ -276,6 +297,8 @@ export class KeyDeletions {
    */
   private async run(key: string, of: readonly Part[]): Promise<void> {
     await Promise.all(of.map(async (part) => {
+      const id = `${part.source.id}\u0000${key}`;
+      this.note(part.source.id, key);
       let hold: RenewalHold | undefined;
       try { if (part.source.on()) hold = part.source.hold?.(key); } catch { hold = undefined; }
       try {
@@ -288,6 +311,10 @@ export class KeyDeletions {
         if (done === "deleted") await this.retire(part.source.id, key, part.raw);
       } finally {
         try { hold?.release(); } catch { /* released as far as it can be */ }
+        // Done once its record is no longer this removal's (retired, another's, or gone); else it stays said, with why.
+        const left = this.read(deletionRecord(part.source.id, key));
+        if (left.state === "missing" || (left.state === "there" && left.raw !== part.raw)) this.unfinished.delete(id);
+        else if (this.unfinished.get(id)?.why === UNDER_WAY_WORDS) this.note(part.source.id, key, "not deleted yet: the next start of Household finishes it");
       }
     }));
   }
@@ -311,21 +338,23 @@ export class KeyDeletions {
    */
   private async deleteIn(key: string, { source, raw }: Part): Promise<"deleted" | "again" | "left"> {
     const now = this.read(deletionRecord(source.id, key));
-    if (now.state === "unreadable") return "again";
+    if (now.state === "unreadable") { this.note(source.id, key, "its record of the deletion can't be read now: tried again"); return "again"; }
     if (now.state === "missing" || now.raw !== raw) return "left";
     try {
       if (source.on()) {
-        if (!source.forget) { this.say("warn", `key ${key}: its sign-in in ${source.id} can't be deleted while it is on; tried again at the next start`); return "left"; }
+        if (!source.forget) { this.say("warn", `key ${key}: its sign-in in ${source.id} can't be deleted while it is on; tried again at the next start`); this.note(source.id, key, "can't be deleted while its source is on: the next start of Household tries again"); return "left"; }
         await source.forget(key);
       } else if (source.root !== undefined) {
         await removeKeyFolder(source.root, key);
       } else {
         this.say("warn", `key ${key}: its sign-in in ${source.id} can't be deleted while it is off; tried again at the next start`);
+        this.note(source.id, key, "can't be deleted while its source is off: the next start of Household tries again");
         return "left";
       }
     } catch (error) {
       // Core's own words only (a source's may quote its store).
       if (error instanceof HouseholdError) this.say("warn", `key ${key}: its sign-in in ${source.id} could not be deleted (${error.message})`);
+      this.note(source.id, key, error instanceof HouseholdError ? `could not be deleted (${error.message}): tried again` : "could not be deleted: tried again");
       return "again";
     }
     return "deleted";

@@ -131,7 +131,7 @@ import { orphanLines, SourceAccounts } from "./source-accounts";
 import { INITIAL_REVISION, type SourceHouseStore } from "../infra/source-house-store";
 import { coalesced } from "./coalesced";
 import { configKeys, credentialRoot, keeperSources, signinFlows, signinInfo, startCredentialSources, UTILITY_SUBJECT } from "./credential-sources";
-import { KeyDeletions } from "./key-deletions";
+import { KeyDeletions, type SigninDeletion } from "./key-deletions";
 import { SourceSignins } from "./source-signins";
 import { namesSource, type CredentialSource, type Keeper, type SigninPhase, type SigninVm, type SigninVmMode, type SourceUtility } from "../core/credential-source";
 import { workspaceProblems } from "../core/workspace-problems";
@@ -504,6 +504,8 @@ export interface StatusReport {
   destinations?: string[];
   /** What the last reload found wrong with the workspace secrets plugins' credential sources keep, one line each (`house doctor`). */
   sourceSecrets?: string[];
+  /** Removed keys' sign-ins still being deleted (`KeyDeletions.deleting`), one each: as the Keys page has them (`KeysView`). */
+  signinDeletions?: SigninDeletion[];
   /**
    * What the owner should know of plugins' credential source accounts, one line each: orphans (accounts, or records with
    * none, of names not in household.yaml: kept, pruned on the owner's word), records that can't be read (so orphans can't
@@ -1507,6 +1509,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       python: pluginProcesses.python ?? null,
       ...(() => { const lines = connectorRecordLines(connectorBindings, (provider) => allConnectors().find((each) => each.provider === provider)?.label ?? provider); return lines.problem || lines.warnings.length || lines.notes.length ? { connectorRecords: lines } : {}; })(),
       ...(() => { const lines = sourceValues.warnings(); return lines.length ? { sourceSecrets: lines } : {}; })(),
+      ...((): Pick<StatusReport, "signinDeletions"> => { const deleting = keyDeletions.deleting(); return deleting.length ? { signinDeletions: deleting } : {}; })(),
       ...(() => { const lines = inboxDestinations.notes(appliedHousehold?.houses ?? []); return lines.length ? { destinations: lines } : {}; })(),
       ...(() => { const lines = sourceAccountLines(); return lines.length ? { orphanedSourceAccounts: lines } : {}; })(),
       ...(() => { const lines = plugins.downgradeWarnings(); return lines.length ? { downgrade: lines } : {}; })(),
@@ -3445,6 +3448,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         signins: (key) => signinInfo(sources, key),
         // Its sign-in's data deleted in a task of its own, its renewal cut first (the answer never waits for it).
         removeSignin: (key, edit) => keyDeletions.remove(key, edit),
+        signinDeletions: () => keyDeletions.deleting(),
         credentialTimes,
         generatedTokens,
         secretValues: () => savedSecrets(),

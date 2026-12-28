@@ -213,6 +213,31 @@ test("a deletion that fails is tried again; one that keeps failing stops at Hous
   expect(record(always)).toBeDefined();
 });
 
+test("a deletion not over is listed with why (house status, house doctor, the Keys page) until it is; a source's own words never", async () => {
+  const r = await rig({ retryMs: { base: 50, max: 50 } });
+  // Its store a link (not Household's to delete through): refused in core's words, tried again.
+  const real = join(r.dir, "elsewhere");
+  mkdirSync(real);
+  symlinkSync(real, r.root);
+  signedIn(r.root, "k");
+  const { done } = await r.remove();
+  await waitFor(() => r.deletions.deleting()[0]?.why.startsWith("could not be deleted (") === true, 2_000);
+  const [stuck] = r.deletions.deleting();
+  expect([r.deletions.deleting().length, stuck!.key, stuck!.source, stuck!.why.endsWith("): tried again")]).toEqual([1, "k", claudeSignin.id, true]);
+  // The link gone: deleted at the next try, and no longer listed.
+  rmSync(r.root);
+  await done;
+  expect([r.deletions.deleting(), record(r)]).toEqual([[], undefined]);
+  // A source's own failure (its words may quote its store): listed in core's words only.
+  const leaky = await rig({ failing: true, retryMs: { base: 50, max: 50 } });
+  signedIn(leaky.root, "k");
+  const removal = await leaky.remove();
+  await waitFor(() => leaky.deletions.deleting()[0]?.why === "could not be deleted: tried again", 2_000);
+  leaky.deletions.stop();
+  await removal.done;
+  expect(leaky.deletions.deleting()).toEqual([{ key: "k", source: claudeSignin.id, why: "could not be deleted: tried again" }]);
+});
+
 test("each source's deletion goes on its own: one's retirement failing never holds back the other's folder, nor repeats its own deletion", async () => {
   const dir = tempDir();
   const config = new ConfigStore(join(dir, "household.yaml"), knownChannelKinds, []);
