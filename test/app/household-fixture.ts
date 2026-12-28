@@ -144,6 +144,8 @@ export async function householdFixture(options: { database?: string; blobs?: str
     const faked = (kind: string) => kind !== "web" && (knownChannelKinds().has(kind) || (!options.realTelegram && telegramDescription.kinds.some((each) => each.spec.kind === kind)));
     return {
       paths, config, agents, pets: services.pets, revocations: services.revocations, events,
+      // A config with no `daemon` section (a test's blank household.yaml) never takes a real Household's ports.
+      defaultPorts: { agent: 0, web: 0 },
       messages: store, records: store, sessions: store,
       householdClock: true, turns: { store: store.turns, targets: store.turnTargets, commits: store.commits }, whatsapp: store.whatsapp,
       history: { search: async () => ({ records: [], more: false }) },

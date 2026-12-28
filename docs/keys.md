@@ -38,7 +38,7 @@ Two things do hold the values, on purpose:
 - **Backups.** [`house export`](../backup/) writes your keys, secrets and tokens in plain form, so a restore works. Keep the file private: it is written readable by you only, so store it where you keep passwords, or encrypt it.
 - **The config file** on this computer, readable only by your user.
 
-Removing a key removes everything Household keeps for it: for a sign-in to Claude or ChatGPT, its stored login and tokens go too (copies in backups made earlier stay), also when you remove it with Household stopped. The sign-in may still be listed in that account's own settings, where you can revoke it as well.
+Removing a key removes everything Household keeps for it: for a sign-in to Claude or ChatGPT, its stored login and tokens go too (copies in backups made earlier stay), also when you remove it with Household stopped. A removal that is interrupted, or whose stored login can't be deleted at that moment, is finished the next time Household starts. The sign-in may still be listed in that account's own settings, where you can revoke it as well.
 
 Removing a key stops any renewal of its sign-in at once, and its stored login is deleted within moments; if Household stops or crashes before then, it finishes the deletion when it starts again. The name can be used again once the sign-in data is gone, normally within moments. Until then, adding a key of that name or signing in under it is refused ("key 'claude' is still being removed: try again in a moment, or use another name"), so a new sign-in is never mixed up with the one being deleted. A sign-in key can't be changed into a pasted key in place: remove it first, then add the pasted key.
 

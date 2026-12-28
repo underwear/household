@@ -696,6 +696,13 @@ export interface LegacyGrant {
    * (Inboxes'): the bots' instructions stay byte for byte what they were, so none restarts for the move alone (P5.6).
    */
   promptFirst?: true;
+  /**
+   * The sign-in store it is the plugin of (p6-design.md §4.5, P6.8, P6.9): the source whose keys' folders it reads and
+   * writes through `ctx.signins`, and the files each key's folder holds. Compiled once with that source's declaration
+   * into a store core owns (app/signin-stores.ts), whichever plugin is installed; a store handle goes only to the bundled
+   * plugin of this id, never to a local one (one added with `--override` included).
+   */
+  signinStore?: { source: string; files: readonly string[] };
 }
 
 /**

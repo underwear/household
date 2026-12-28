@@ -1,8 +1,12 @@
 import { editVia } from "../edit-via";
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { knownAgents, knownCredentialSources, reservedEnvOf } from "../../src/app/agents";
+import { knownAgents, knownCredentialSources, knownSigninStores, reservedEnvOf } from "../../src/app/agents";
+import { deletionRecord, KeyDeletions } from "../../src/app/key-deletions";
+import { storeDeletionSources } from "../../src/app/signin-stores";
+import { SqliteStore } from "../../src/infra/sqlite-store";
+import { SCHEMA_VERSION } from "../../src/infra/sqlite-schema";
 import { credentialRoot } from "../../src/app/credential-sources";
 import { configCheck, knownChannelKinds } from "../../src/app/kinds";
 import { keyRemove, keySignin, type KeyCommandDeps } from "../../src/cli/signin";
@@ -20,9 +24,11 @@ afterEach(async () => {
   for (const stop of stops.splice(0).reverse()) await stop();
 });
 
-function household() {
+function household(options: { records?: boolean } = {}) {
   const dirs = { HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() };
   const paths = resolvePaths(dirs);
+  // Household's records as a Household that has run keeps them (a removal with it stopped records its intent there).
+  if (options.records !== false) new SqliteStore(paths.database).close();
   const config = new ConfigStore(paths.configFile, knownChannelKinds, reservedEnvOf(), configCheck(knownAgents()));
   return { dirs, paths, config };
 }
@@ -51,7 +57,7 @@ function deps(paths: Paths, config: ConfigStore, sources: CredentialSource[], an
   const said: string[] = [];
   const asked: string[] = [];
   const io = { say: (line = "") => { said.push(line); }, ask: async (question: string) => { asked.push(question); return answers.shift() ?? ""; } };
-  const keyDeps: KeyCommandDeps = { paths, config, sources: () => sources, io, ensureDaemon, edit: editVia(paths, config) };
+  const keyDeps: KeyCommandDeps = { paths, config, sources: () => sources, stores: () => knownSigninStores(), io, ensureDaemon, edit: editVia(paths, config) };
   return { keyDeps, said, asked };
 }
 
@@ -102,7 +108,7 @@ test("what a sign-in's kind takes no part of, a source none declares, and a name
   expect(spies.started).toEqual([]);
 });
 
-test("with no daemon, a key's removal starts no source: it holds the daemon's lock, the key leaves the config, and only that key's folders go", async () => {
+test("with no daemon, a key's removal starts no source: it holds the daemon's lock, records its intent as the daemon does, the key leaves the config, and only its own source's folder goes", async () => {
   const { paths, config } = household();
   const spies = spySources();
   await config.addKey("gone", { provider: "anthropic", value: "claude-signin:org-1" });
@@ -112,14 +118,20 @@ test("with no daemon, a key's removal starts no source: it holds the daemon's lo
     mkdirSync(folder(source, key), { recursive: true });
     writeFileSync(join(folder(source, key), "tokens.json"), "{}");
   }
-  // While it removes, a daemon's start is refused: the lock is the removal's.
+  // While it removes, a daemon's start is refused: the lock is the removal's; and its intent is recorded before the write.
   let refused: unknown;
+  let recordAtWrite: string | undefined;
   const watched = new Proxy(config, {
     get(target, property) {
       if (property === "removeKey") {
-        return async (name: string) => {
+        return async (name: string, options: Parameters<ConfigStore["removeKey"]>[1] = {}) => {
           refused = await holdInstanceLock(paths.stateDir).then((lock) => { lock.release(); return undefined; }, (error: Error) => error);
-          return target.removeKey(name);
+          return target.removeKey(name, { ...options, beforeWrite: (evidence) => {
+            options.beforeWrite?.(evidence);
+            const records = new SqliteStore(paths.database);
+            recordAtWrite = records.get(deletionRecord("claude-signin", name));
+            records.close();
+          } });
         };
       }
       const value: unknown = Reflect.get(target, property, target);
@@ -130,13 +142,60 @@ test("with no daemon, a key's removal starts no source: it holds the daemon's lo
   expect(await keyRemove(run.keyDeps, "gone")).toBe("here");
   expect(refused).toBeInstanceOf(InstanceLockHeld);
   expect((refused as InstanceLockHeld).holder).toBe("cli");
+  expect(Object.keys(JSON.parse(recordAtWrite!)).sort()).toEqual(["at", "id"]);
   expect((await config.load()).keys.map(({ name }) => name)).toEqual(["kept"]);
-  for (const source of spies.sources) expect([source.id, existsSync(folder(source, "gone")), existsSync(folder(source, "kept"))]).toEqual([source.id, false, true]);
+  // Its own source's folder (as the daemon deletes it), never another source's folder of that name.
+  expect([existsSync(folder(spies.sources[0]!, "gone")), existsSync(folder(spies.sources[1]!, "gone"))]).toEqual([false, true]);
+  for (const source of spies.sources) expect(existsSync(folder(source, "kept"))).toBe(true);
+  const records = new SqliteStore(paths.database);
+  expect(records.keysWithPrefix("claude-signin.delete.v1.")).toEqual([]); // retired once done
+  records.close();
   (await holdInstanceLock(paths.stateDir)).release(); // given up once done
   // A name that would leave a source's folder is refused before the config is touched.
   await expect(keyRemove(run.keyDeps, "../codex-auth")).rejects.toThrow("invalid key name");
   for (const source of spies.sources) expect(existsSync(folder(source, "kept"))).toBe(true);
   expect(spies.started).toEqual([]);
+});
+
+test("with no daemon, a sign-in folder that can't be deleted now (its source's folder a link): the key is removed, the intent kept, said; the next start finishes it through resume", async () => {
+  const { paths, config } = household();
+  const spies = spySources();
+  await config.addKey("gone", { provider: "anthropic", value: "claude-signin:org-1" });
+  await config.addKey("other", { provider: "openai", value: "codex-chatgpt:account-1" });
+  const claudeRoot = credentialRoot(paths.configFile, spies.sources[0]!);
+  const codexRoot = credentialRoot(paths.configFile, spies.sources[1]!);
+  // Claude's folder a link to Codex's: Codex's folder of that name (a successor's, say) must never go through it.
+  mkdirSync(join(codexRoot, "gone"), { recursive: true });
+  writeFileSync(join(codexRoot, "gone", "auth.json"), "codex");
+  symlinkSync(codexRoot, claudeRoot);
+  const run = deps(paths, config, spies.sources);
+  expect(await keyRemove(run.keyDeps, "gone")).toBe("pending");
+  expect(run.said.join("\n")).toContain("the next start of Household tries it again");
+  expect((await config.load()).keys.map(({ name }) => name)).toEqual(["other"]);
+  expect(readFileSync(join(codexRoot, "gone", "auth.json"), "utf8")).toBe("codex");
+  const records = new SqliteStore(paths.database);
+  expect(records.keysWithPrefix("claude-signin.delete.v1.")).toEqual(["claude-signin.delete.v1.gone"]);
+  // Fixed by hand (a plain folder again, with the left sign-in in it), the next start's resume finishes it.
+  renameSync(claudeRoot, `${claudeRoot}.link`);
+  mkdirSync(join(claudeRoot, "gone"), { recursive: true });
+  writeFileSync(join(claudeRoot, "gone", "credentials.json"), "{}");
+  const deletions = new KeyDeletions({ records, sources: () => storeDeletionSources(knownSigninStores(), paths.configFile), keys: () => config.conclusiveKeys(), log: { info: () => {}, warn: () => {} }, retryMs: { base: 10, max: 20 } });
+  deletions.resume();
+  await deletions.settled(Date.now() + 5000);
+  expect([existsSync(join(claudeRoot, "gone")), records.keysWithPrefix("claude-signin.delete.v1.")]).toEqual([false, []]);
+  expect(readFileSync(join(codexRoot, "gone", "auth.json"), "utf8")).toBe("codex");
+  records.close();
+});
+
+test("with no daemon and no records yet, a sign-in key's removal is refused (its intent can't be recorded), nothing changed; a pasted key goes as before", async () => {
+  const { paths, config } = household({ records: false });
+  await config.addKey("signed", { provider: "anthropic", value: "claude-signin:org-1" });
+  await config.addKey("pasted", { provider: "anthropic", value: "sk-ant-api03-pasted-key-of-the-test" });
+  const run = deps(paths, config, spySources().sources);
+  await expect(keyRemove(run.keyDeps, "signed")).rejects.toThrow("can't be used here (there are none yet)");
+  expect(await keyRemove(run.keyDeps, "pasted")).toBe("here");
+  expect((await config.load()).keys.map(({ name }) => name)).toEqual(["signed"]);
+  expect(existsSync(paths.database)).toBe(false); // never made here
 });
 
 test("with no daemon, a sign-in of either kind starts Household in the background first and goes through it: no source starts in the CLI", async () => {
@@ -277,3 +336,55 @@ test("house key rm with no daemon deletes that key's sign-in folder, and only it
   expect([existsSync(folder("gone")), existsSync(folder("kept"))]).toEqual([false, true]);
   expect(readFileSync(paths.configFile, "utf8")).not.toContain("org-1");
 }, 30_000);
+
+test("with no daemon, a name no longer in the config is an unknown key, whatever folders of that name remain (nothing deletes outside a recorded removal)", async () => {
+  const { paths } = household();
+  const config = new ConfigStore(paths.configFile, knownChannelKinds, reservedEnvOf(), configCheck(knownAgents()));
+  await config.addKey("kept", { provider: "openai", value: "codex-chatgpt:account-1" });
+  const spies = spySources();
+  const folder = join(credentialRoot(paths.configFile, spies.sources[0]!), "leftover");
+  mkdirSync(folder, { recursive: true });
+  const run = deps(paths, config, spies.sources);
+  await expect(keyRemove(run.keyDeps, "leftover")).rejects.toThrow("unknown key 'leftover'");
+  expect(existsSync(folder)).toBe(true);
+});
+
+test("with no daemon, records this Household would refuse to start on (a newer schema, or its own data newer than it knows) are never written: the removal is refused in the start's words, household.yaml, the folder and the records untouched", async () => {
+  for (const newer of ["schema", "core"] as const) {
+    const { paths, config } = household();
+    const { Database } = await import("bun:sqlite");
+    const db = new Database(paths.database);
+    if (newer === "schema") db.run(`PRAGMA user_version = ${SCHEMA_VERSION + 1}`);
+    else db.run("UPDATE owner_versions SET version = version + 1 WHERE owner = 'core'");
+    db.close();
+    await config.addKey("gone", { provider: "anthropic", value: "claude-signin:org-1" });
+    const folder = join(credentialRoot(paths.configFile, knownCredentialSources()[0]!), "gone");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, "credentials.json"), "{}");
+    const before = readFileSync(paths.configFile, "utf8");
+    const run = deps(paths, config, spySources().sources);
+    await expect(keyRemove(run.keyDeps, "gone")).rejects.toThrow(newer === "schema" ? `is from a newer Household (schema ${SCHEMA_VERSION + 1}); update Household` : "is from a newer Household (Household's own data at version");
+    expect([readFileSync(paths.configFile, "utf8") === before, existsSync(join(folder, "credentials.json"))]).toEqual([true, true]);
+    const check = new Database(paths.database, { readonly: true });
+    expect(check.query("SELECT key FROM state WHERE key LIKE '%.delete.v1.%'").all()).toEqual([]);
+    check.close();
+  }
+});
+
+test("with no daemon, older records (an early schema, no owner versions yet) are used as they are, never migrated here", async () => {
+  const { paths, config } = household({ records: false });
+  const { Database } = await import("bun:sqlite");
+  const db = new Database(paths.database);
+  db.run("CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  db.run("PRAGMA user_version = 1");
+  db.close();
+  await config.addKey("gone", { provider: "anthropic", value: "claude-signin:org-1" });
+  const folder = join(credentialRoot(paths.configFile, knownCredentialSources()[0]!), "gone");
+  mkdirSync(folder, { recursive: true });
+  const run = deps(paths, config, spySources().sources);
+  expect(await keyRemove(run.keyDeps, "gone")).toBe("here");
+  expect(existsSync(folder)).toBe(false);
+  const check = new Database(paths.database, { readonly: true });
+  expect([check.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version, check.query("SELECT name FROM sqlite_master WHERE name = 'owner_versions'").all()]).toEqual([1, []]);
+  check.close();
+});

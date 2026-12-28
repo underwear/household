@@ -8,7 +8,7 @@ import type { SideworkerProfile } from "../core/household";
 import { nestingIn, volumeFieldsSchema, volumeNameSchema, volumePathProblem, type Volume, type VolumeFields } from "../core/volumes";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { chmod, mkdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { isMap, isNode, isScalar, isSeq, Pair, parseDocument, Scalar, type Document } from "yaml";
 import { normalLifecycle, type PetLifecycle } from "../core/lifecycle";
@@ -31,6 +31,10 @@ import { configVersionOf, setConfigVersion, setIn, unshared } from "./yaml-doc";
 
 /** An edit named something the config does not have: a house, a pet, a channel. */
 export class NotFoundError extends HouseholdError {}
+/** A read of household.yaml that can't tell what it holds (`ConfigStore.conclusiveKeys`): missing, blank, not a file, unreadable. */
+export class Indeterminate extends HouseholdError {
+  constructor(path: string, why: string) { super(`${path} can't be read to tell which keys it has (${why})`); }
+}
 /**
  * A channel an edit named by its id is of a config written since (`ConfigStore.revisionOf`): what the caller showed is
  * out of date, and it shows it again (the admin's page, onboarding's choice of channel), never another channel taken.
@@ -1152,9 +1156,38 @@ export class ConfigStore {
     return { household, entry: text, changed };
   }
 
+  /**
+   * The keys household.yaml has now, read under its lock from a read that can tell a key is gone (p6-design.md §4.11):
+   * the file there, a file (a link to one is followed, as for every read), read whole and not blank. Throws
+   * `Indeterminate` otherwise (missing, blank, a folder, unreadable, a link whose target can't be reached): what decides
+   * that a removed key's sign-in may be deleted must never take such a read for "no keys". A setup's empty household is
+   * `load`'s, never this.
+   */
+  async conclusiveKeys(): Promise<AgentKey[]> {
+    if (this.session) return this.session.household.keys;
+    return withFileLock(this.canonicalPath(), async () => {
+      let text: string;
+      try {
+        if (!(await stat(this.path)).isFile()) throw new Indeterminate(this.path, "it is not a file");
+        text = await readFile(this.path, "utf8");
+      } catch (error) {
+        if (error instanceof Indeterminate) throw error;
+        throw new Indeterminate(this.path, (error as NodeJS.ErrnoException).code ?? "it can't be read");
+      }
+      if (!text.trim()) throw new Indeterminate(this.path, "it is blank");
+      const { doc, household } = await this.parsed(text);
+      // Comments only, or a bare `---`: no settings at all, as blank is (a mapping with no keys left is a real answer).
+      if (!isMap(doc.contents)) throw new Indeterminate(this.path, "it holds no settings");
+      return household.keys;
+    });
+  }
+
   private async read(): Promise<{ doc: Document; household: Household; text: string }> {
     const file = Bun.file(this.path);
-    const text = (await file.exists()) ? await file.text() : "";
+    return this.parsed((await file.exists()) ? await file.text() : "");
+  }
+
+  private async parsed(text: string): Promise<{ doc: Document; household: Household; text: string }> {
     const doc = parseDocument(text);
     // Its first line only: the rest quotes the file, and the file holds tokens and keys.
     if (doc.errors.length > 0) throw new OwnerError(`invalid YAML in ${this.path}: ${doc.errors[0]!.message.split("\n")[0]}${wildcardHint(doc.errors[0]!.message)}`);
@@ -1179,6 +1212,10 @@ export class ConfigStore {
     return this.admitted((ticket) => withFileLock(this.canonicalPath(), async () => {
       const { doc } = await this.read();
       if (configVersionOf(doc) >= migration.id) return false;
+      // A document with no settings (blank, comments only, a bare `---`) is left as it is: stamped, it would read as a
+      // config with nothing in it (no keys: a removal's recovery would take a live sign-in for gone). Its first edit
+      // writes it at the latest version, as a new one is.
+      if (!isMap(doc.contents)) return false;
       const before = doc.toString();
       migration.change(doc);
       const changed = doc.toString() !== before;
@@ -1234,7 +1271,8 @@ export class ConfigStore {
         if (doc.hasIn(["secrets"])) throw new HouseholdError("Legacy secrets need migration before editing: run house migrate apply, or start Household to migrate with a backup");
         const refused = await options.precondition?.(household);
         if (refused) throw new HouseholdError(refused);
-        if (fresh) setConfigVersion(doc, CONFIG_VERSION); // a new config is written at the latest: nothing to migrate
+        // A new config (or one with no settings yet) is written at the latest: nothing to migrate.
+        if (fresh || !isMap(doc.contents)) setConfigVersion(doc, CONFIG_VERSION);
         const written = this.changed(doc, household, change);
         if (dryRun) return written;
         const previousText = existsSync(this.path) ? await Bun.file(this.path).text() : undefined;
@@ -1313,7 +1351,7 @@ export class ConfigStore {
       return withFileLock(this.canonicalPath(), async () => {
         const { doc, household, text: previousText } = await this.read();
         if (doc.hasIn(["secrets"])) throw new HouseholdError("Legacy secrets need migration before editing: run house migrate apply, or start Household to migrate with a backup");
-        if (fresh) setConfigVersion(doc, CONFIG_VERSION);
+        if (fresh || !isMap(doc.contents)) setConfigVersion(doc, CONFIG_VERSION);
         const start = doc.toString();
         const session: Session = { doc, household, count: await this.writeCount(), before: [], after: [] };
         const tx = Object.create(this) as ConfigStore;

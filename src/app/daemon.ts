@@ -113,7 +113,6 @@ import { drainPending, purgeBotData, SupersededError, type BotDataDeps, type Bot
 import { BotScopes } from "./bot-scoped";
 import { guardedHomes, HomeLocks } from "./home-locks";
 import { listParked, parkedLines, removeParked, restoreParked } from "./parked";
-import { backupContributors } from "./backup-data";
 import { backupAtDaemonStart, backupFindings, Freezer, refuseStartForBackup } from "./backup-guard";
 import type { ContainerRuntime } from "../infra/runtime";
 import { buildWebBundle, readWebBundle } from "../infra/web-bundle";
@@ -122,7 +121,7 @@ import { AgentModels } from "./agent-models";
 import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, toolFailureLog, type AgentRoutes, type ToolProvider } from "./agent-routes";
 import { sourceUseOf, withdrawnKeyUse, type AgentAdapter } from "../core/agent";
 import { HarnessRegistry } from "./harness-registry";
-import { DEFAULT_AGENT, harnessLayouts, harnessVariableClashes, reservedVariableClashes, reservedVariableWarning, keptFence, keptSecrets, keptHarnessNames, keptNotice, knownAgents, variableClashWarning, knownCredentialSources, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type KeptPet, type LastGood, type PlacedPet, type PromptSections, type SignedOutKey, type UnplacedPet } from "./agents";
+import { DEFAULT_AGENT, harnessLayouts, harnessVariableClashes, reservedVariableClashes, reservedVariableWarning, keptFence, keptSecrets, keptHarnessNames, keptNotice, knownAgents, variableClashWarning, knownCredentialSources, knownDataContributors, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type KeptPet, type LastGood, type PlacedPet, type PromptSections, type SignedOutKey, type UnplacedPet } from "./agents";
 import { openChannels, unavailableWords } from "./channels";
 import { channelChecks, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
@@ -293,6 +292,11 @@ export interface DaemonDeps {
   purgeGiveUpMs?: number;
   /** The stop's deadline for the sign-ins' renewals, leases and VMs, after its signal (`STOP_LEASE_WAIT_MS` unless given: tests). */
   stopLeaseWaitMs?: number;
+  /**
+   * The ports used where household.yaml names none (`DEFAULT_AGENT_PORT`, `DEFAULT_WEB_PORT` unless given: tests give 0,
+   * so a test's config with no `daemon` section never takes a real Household's ports).
+   */
+  defaultPorts?: { agent: number; web: number };
   /**
    * The stop's one controller (`runDaemon`'s, app/stop-ladder.ts): begun synchronously at the signal, even during the
    * start; this daemon's gates (plugins' reloads fenced, built-in renewals and plugin leases closed, the lease deadline's
@@ -1226,7 +1230,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       ...(live.hold ? { hold: (key: string) => live.hold!(key) } : {}),
       ...(live.forget ? { forget: (key: string) => live.forget!(key) } : {}),
     })),
-    keys: async () => (await config.load()).keys,
+    // Only a read that can tell a key is gone decides a deletion (a missing, blank or unreachable file is tried again).
+    keys: () => config.conclusiveKeys(),
     log: { info: (text) => events.info(text), warn: (text) => events.warn(text) },
   });
   // And to every key added to household.yaml, under its lock (a paste, a source's save, the setup's).
@@ -3337,9 +3342,9 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       const handle = webRoutes({
         ...(deps.host ? { host: deps.host } : {}),
         parked: {
-          list: () => listParked(paths.stateDir, backupContributors(knownCredentialSources())),
+          list: () => listParked(paths.stateDir, knownDataContributors()),
           restore: async (id) => {
-            const written = await restoreParked(paths.stateDir, paths.configFile, id, (await config.load()).keys, backupContributors(knownCredentialSources()));
+            const written = await restoreParked(paths.stateDir, paths.configFile, id, (await config.load()).keys, knownDataContributors());
             askReload(); // the source takes up what it keeps again
             return written;
           },
@@ -3648,10 +3653,10 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       const loaded = await config.load();
       startRead = loaded;
       seeConfig(loaded); // its secrets redacted from what plugins log, from their start on
-      const port = loaded.daemon.agentPort ?? DEFAULT_AGENT_PORT;
+      const port = loaded.daemon.agentPort ?? deps.defaultPorts?.agent ?? DEFAULT_AGENT_PORT;
       // Every core port before any plugin runs: the web UI's and the agent API's, the gateway's proxy and relay.
       const gateway = savedGatewayPorts(paths.stateDir);
-      ports.reserve(port, loaded.daemon.webPort ?? DEFAULT_WEB_PORT, gateway?.proxy, gateway?.relay);
+      ports.reserve(port, loaded.daemon.webPort ?? deps.defaultPorts?.web ?? DEFAULT_WEB_PORT, gateway?.proxy, gateway?.relay);
       // Every tool bots are served, provider by provider, in the order they are listed.
       const toolProviders: ToolProvider[] = [
         { id: "chat", tools: () => chatTools(chat, histories) },
@@ -3743,7 +3748,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
           (house, pet, command) => pets.exec(house, pet)(command), Date.now,
           { vm: (pet) => pets.vmStorage(pet), homeFree: (volume) => pets.homeFree(volume), home: (volume, signal) => pets.homeUse(volume, signal), free: () => pets.hostFree(), fenced: () => pets.storageMoved(), identity: (pet) => pets.vmNow(pet) });
       } catch { events.error("Monitoring unavailable: could not open metrics database"); }
-      await startWeb(loaded.daemon.webPort ?? DEFAULT_WEB_PORT);
+      await startWeb(loaded.daemon.webPort ?? deps.defaultPorts?.web ?? DEFAULT_WEB_PORT);
       await network.reset((entry) => {
         routeProxyLog(entry, { fact: (house, pet, target, outcome) => scouts.networkFact(house, pet, target, outcome), append: (event) => events.append(event), fold: (each) => denies.log(each) });
       }, {
@@ -3944,11 +3949,13 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       // A renewal under way saves the only live tokens: waited for before anything stops, then the VMs drained, until the
       // deadline (`renewalsThenDrain`, shared with a failed start).
       let vmsDone = await renewalsThenDrain(vmDeadline);
-      // Then the removed keys' deletions under way (each after its key's renewal, now over), until the same deadline: one
-      // left over keeps its record, done at the next start (p6-design.md §4.11).
+      // Then the removed keys' deletions under way (each after its key's renewal, now over), until the same deadline: each
+      // finishes the step it is in, none is tried again in this run (one waiting to be, for a household.yaml that can't
+      // be read, say, would otherwise hold the stop to the deadline); one left over keeps its record, done at the next
+      // start (p6-design.md §4.11).
+      keyDeletions.stop();
       await keyDeletions.settled(vmDeadline);
       if (keyDeletions.pending()) events.warn("stopping: a removed key's sign-in was still being deleted at the stop's deadline; the next start finishes it");
-      keyDeletions.stop();
       unguardKeys();
       // The rest of the stop is measured from here (the bound ladder's margin, core/stop-bounds.ts).
       const afterWait = Date.now();

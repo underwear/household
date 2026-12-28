@@ -580,7 +580,7 @@ function startClaudeSignins(deps: CredentialSourceDeps): LiveCredentialSource {
     info: (key) => store.infoNow(key),
     mint: { kind: "code", flow: signins },
     // Under its lock: after any renewal of it, never between a sign-in's save of its data and of its key.
-    forget: (key) => state.lock(key, () => store.remove(key)),
+    forget: (key) => state.lock(key, () => (deps.removeKey ? deps.removeKey(key) : store.remove(key))),
     hold: (key) => state.hold(key),
     idle: () => state.idle(),
     stop: () => signins.stop(),

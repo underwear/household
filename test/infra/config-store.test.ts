@@ -1427,3 +1427,26 @@ test("a credential source's marker is never a typed value: refused on add and ch
   await config.updateSecret("work", "gh", { value: "ghp_now-a-literal-0123" });
   expect((await config.load()).houses[0]!.secrets!.find((each) => each.name === "gh")!.value).toBe("ghp_now-a-literal-0123");
 });
+
+test("a document with no settings (blank, whitespace, comments only, a bare ---) can't tell which keys it has, and the start's migration leaves it as it is; a mapping with no keys left is a real answer; its first edit writes it at the latest version", async () => {
+  for (const text of ["", "   \n", "# only a comment\n", "---\n", "--- # a comment\n"]) {
+    const path = join(tempDir(), "household.yaml");
+    writeFileSync(path, text);
+    const config = new ConfigStore(path, knownChannelKinds, []);
+    await expect(config.conclusiveKeys()).rejects.toThrow("can't be read to tell which keys it has");
+    expect((await config.migrate()).length).toBe(0);
+    expect(readFileSync(path, "utf8")).toBe(text);
+    await expect(config.conclusiveKeys()).rejects.toThrow("can't be read to tell which keys it has");
+    // The setup's first edit: written at the latest version, so nothing is migrated on it later.
+    await config.addKey("first", { provider: "anthropic", value: "sk-ant-api03-first-key-of-the-test" });
+    expect(readFileSync(path, "utf8")).toContain(`version: ${CONFIG_VERSION}`);
+    expect((await config.conclusiveKeys()).map((key) => key.name)).toEqual(["first"]);
+    await config.removeKey("first");
+    expect(await config.conclusiveKeys()).toEqual([]);
+  }
+  // A fresh install (no file at all): the first edit writes one at the latest version, as before.
+  const fresh = join(tempDir(), "household.yaml");
+  const config = new ConfigStore(fresh, knownChannelKinds, []);
+  await config.addKey("first", { provider: "anthropic", value: "sk-ant-api03-first-key-of-the-test" });
+  expect(readFileSync(fresh, "utf8")).toContain(`version: ${CONFIG_VERSION}`);
+});

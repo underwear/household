@@ -24,7 +24,7 @@ import { NAME_PATTERN, PET_NAME_PATTERN, petContainer } from "../core/names";
 import { LEGACY_AGENT_KEYS } from "../infra/sqlite-schema";
 import { VERSION } from "./version";
 import { backupStamp } from "./migrations";
-import { assertDataDestination, backupContributors, contributorFiles, dataTarget, filesContributors, readDataFile, writeDataFile, type FilesContributor } from "./backup-data";
+import { assertDataDestination, contributorFiles, dataTarget, filesContributors, readDataFile, writeDataFile, type FilesContributor } from "./backup-data";
 import { declaredFile, shownName, validRelative } from "../core/backup-data";
 import { cleanUpAfter, releaseHeld, takeBackupLock } from "./backup-guard";
 import { dropStaging, newStaging, type BackupLock, type ImportPhase } from "../infra/backup-lock";
@@ -33,7 +33,7 @@ import { approvalRunFile } from "../infra/approval-store";
 import { parkedLock, carryIn, parkedAlready, copyParked, parkedLine, planParked, writeParked, type Parking } from "./parked";
 import { randomBytes } from "node:crypto";
 import { credentialRoot } from "./credential-sources";
-import { knownCredentialSources } from "./agents";
+import { knownDataContributors } from "./agents";
 import { homeVolume } from "./homes";
 import { withBuiltinChannels } from "./channels";
 import { parseId } from "../core/ids";
@@ -295,7 +295,7 @@ function mergeCutOff(prior: Committing, planned: Committing): Committing {
 
 /** The import itself, its lock held: `lock` records its phase (what it moves aside, writes and replaces) before it commits. */
 async function importHeld(
-  { paths, runtime, log, now = () => new Date(), contributors = backupContributors(knownCredentialSources()), freeBytes = freeOn, bundled = bundledPlugins() }: BackupDeps,
+  { paths, runtime, log, now = () => new Date(), contributors = knownDataContributors(), freeBytes = freeOn, bundled = bundledPlugins() }: BackupDeps,
   lock: BackupLock,
   file: string,
   { force = false, signal }: { force?: boolean; signal?: AbortSignal } = {},

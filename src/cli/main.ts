@@ -5,7 +5,7 @@ import { OPTIONS } from "./options";
 import { parseArgs } from "node:util";
 import { runDaemon, type DashboardLink, type ReloadReport, type StatusReport } from "../app/daemon";
 import { formatVersion, householdVersion } from "../app/version";
-import { DEFAULT_AGENT, harnessVariableWords, keyKind, knownCredentialSources, LEGACY_SIGNIN_WORDS, takenProviders, typedKeyProblem, type HarnessMap } from "../app/agents";
+import { DEFAULT_AGENT, harnessVariableWords, keyKind, knownCredentialSources, knownSigninStores, LEGACY_SIGNIN_WORDS, takenProviders, typedKeyProblem, type HarnessMap } from "../app/agents";
 import { shownName } from "../core/names";
 import { unavailableWords } from "../app/channels";
 import { ChannelRegistry, configCheck, householdConfig, knownChannelKinds } from "../app/kinds";
@@ -511,7 +511,7 @@ async function main(argv: string[]): Promise<void> {
   // The key commands: no credential source is ever started here. The daemon makes every sign-in (`signin.ts`): one not
   // running is started in the background first, as `house onboard` starts it.
   const keys: KeyCommandDeps = {
-    paths, config, edit, sources: () => knownCredentialSources(), io: { say, ask: (question) => consoleTerminal().ask(question) },
+    paths, config, edit, sources: () => knownCredentialSources(), stores: () => knownSigninStores(), io: { say, ask: (question) => consoleTerminal().ask(question) },
     ensureDaemon: () => ensureDaemon({
       up: () => daemonState(paths.socket), log: daemonLog(paths.stateDir), say, again: "run this again",
       start: () => startDetached({ execPath: process.execPath, argv: process.argv, env: process.env, stateDir: paths.stateDir }),
@@ -638,7 +638,7 @@ async function main(argv: string[]): Promise<void> {
   }
   if (command === "key" && args[0] === "rm" && args.length === 2) {
     const where = await keyRemove(keys, args[1]!);
-    say(`key '${args[1]}' removed`);
+    say(where === "pending" ? `key '${args[1]}' removed; its sign-in could not all be deleted now (said above): the next start of Household finishes it` : `key '${args[1]}' removed`);
     return where === "here" ? notifyDaemon(paths) : undefined;
   }
   if (command === "ls" && args.length === 0) return list(paths, registry, await facts());

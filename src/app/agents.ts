@@ -18,7 +18,9 @@ import { houseSecrets, type PlacedSecret } from "../core/secrets";
 import { volumesOf, type Volume } from "../core/volumes";
 import { kept as keptState, unavailable as unavailableState, type Kept, type ResourceNeed, type Unavailable } from "../core/resource-state";
 import { notWorking, type HarnessFiles } from "../core/plugin-manifest";
-import { bundledHarnesses } from "./plugins";
+import { bundledHarnesses, LEGACY_GRANTS } from "./plugins";
+import { compileSigninStores, type SigninStoreSpec } from "./signin-stores";
+import { backupContributors, type DataContributor } from "./backup-data";
 
 /**
  * A harness an installed plugin provides (p6-design.md §2.7), on or off: its name stays that plugin's while it is
@@ -132,6 +134,18 @@ export function byHarnessName<A>(harnesses: Iterable<readonly [string, A]>): Map
 export function knownCredentialSources(): CredentialSource[] {
   return [claudeSignin, codexSubscription];
 }
+
+/**
+ * The sign-ins' stores core owns (app/signin-stores.ts), compiled from Household's registry and this build's source
+ * declarations: what core deletes of a removed key, backs up, and hands a store of to the plugin of each (P6.8, P6.9).
+ */
+export function knownSigninStores(): SigninStoreSpec[] {
+  return compileSigninStores(knownCredentialSources(), LEGACY_GRANTS);
+}
+
+/** The data contributors of a backup (app/backup-data.ts): the sign-ins' stores, each by its source's declaration. */
+export const knownDataContributors = (): DataContributor[] =>
+  backupContributors(knownSigninStores().map((store) => ({ id: store.source, folder: store.folder, backup: store.backup, provider: store.provider, marker: store.marker })));
 
 /** The credential source whose sign-in `value` is (it starts with the source's marker), from the sources' table alone. */
 export const markerSource = (value: string, sources: readonly CredentialSource[] = knownCredentialSources()): CredentialSource | undefined =>

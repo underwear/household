@@ -56,7 +56,11 @@ export interface StartedSource { source: CredentialSource; live: LiveCredentialS
 
 /** The sources started, in the registry's order, each in its own folder beside `configFile`. */
 export function startCredentialSources(sources: Iterable<CredentialSource>, configFile: string, deps: (source: CredentialSource) => Omit<CredentialSourceDeps, "root">): StartedSource[] {
-  return [...sources].map((source) => ({ source, live: source.start({ root: credentialRoot(configFile, source), ...deps(source) }) }));
+  return [...sources].map((source) => {
+    const root = credentialRoot(configFile, source);
+    // Its forget deletes through core's checked removal (infra/key-folders.ts), under its own lock.
+    return { source, live: source.start({ root, removeKey: async (key) => { await removeKeyFolder(root, key); }, ...deps(source) }) };
+  });
 }
 
 /** By source id, the keeper of its sign-ins' tokens: a source without one keeps its sign-in keys without a token. */
@@ -166,12 +170,3 @@ export interface SigninFlow { source: CredentialSource; mint: SigninMint }
 /** The started sources that make new sign-ins, each with its flow, in the registry's order: looked up by source id. */
 export const signinFlows = (started: readonly StartedSource[]): SigninFlow[] =>
   started.flatMap(({ source, live }) => (live.mint ? [{ source, mint: live.mint }] : []));
-
-/**
- * Key `key`'s folder deleted in every source's folder beside `configFile` (`<folder>/<key>/`), without starting any
- * source: a key removed while no daemon runs, so no renewal of it can be under way (whoever calls holds the instance
- * lock). Read from the sources' declared folders; the name checked before it becomes a path, no link followed.
- */
-export async function removeSigninFolders(sources: Iterable<Pick<CredentialSource, "folder">>, configFile: string, key: string): Promise<void> {
-  for (const source of sources) await removeKeyFolder(credentialRoot(configFile, source), key);
-}

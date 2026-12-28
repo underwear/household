@@ -51,7 +51,11 @@ export interface KeyDeletionsDeps {
   records: KeyValueStore & Pick<KeyListing, "keysWithPrefix">;
   /** The sources now, in the registry's order. */
   sources(): readonly DeletionSource[];
-  /** The keys of household.yaml, read under its lock (never a read half way through an edit). */
+  /**
+   * The keys of household.yaml, read under its lock (never a read half way through an edit), from a read that can tell
+   * a key is gone (`ConfigStore.conclusiveKeys`): one that can't (a missing, blank or unreachable file) throws, and is
+   * tried again, never taken for "no keys".
+   */
   keys(): Promise<readonly Pick<AgentKey, "name" | "provider" | "value">[]>;
   /** Fixed words: never a token. */
   log: { info(text: string): void; warn(text: string): void };
@@ -59,6 +63,11 @@ export interface KeyDeletionsDeps {
   newId?(): string;
   /** The waits before what failed is tried again in this run: doubling from `base`, at most `max` (ms). */
   retryMs?: { base: number; max: number };
+  /**
+   * Nothing is tried again in this run (a removal with Household stopped, `removeKeyStopped`): what fails is left, its
+   * record kept for the next start's `resume`.
+   */
+  once?: boolean;
 }
 
 /** What a sign-in or a key of a name whose removed key's sign-in is still being deleted is told (p6-design.md §4.11). */
@@ -87,10 +96,12 @@ export class KeyDeletions {
    * its record written under the config's lock before the file is (one that can't be written refuses the removal); then
    * its renewal is cut and its data deleted in a task of its own (never awaited here: `done`).
    */
-  async remove<T>(key: string, edit: (options: EditOptions) => Promise<T>): Promise<{ value: T; done: Promise<void> }> {
+  async remove<T>(key: string, edit: (options: EditOptions) => Promise<T>): Promise<{ value: T; done: Promise<void>; signin: boolean }> {
     const sources = this.deps.sources();
     const raw = JSON.stringify({ id: this.deps.newId?.() ?? randomUUID(), at: Date.now() });
     let owner: DeletionSource | undefined;
+    /** Its record written (`beforeWrite` ran and the record is there): only then is anything pending. */
+    let recorded = false;
     let value: T;
     try {
       value = await edit({
@@ -100,22 +111,20 @@ export class KeyDeletions {
           owner = found ? sources.find((source) => source.names(found)) : undefined;
           return undefined;
         },
-        beforeWrite: () => { if (owner) this.deps.records.set(deletionRecord(owner.id, key), raw); },
+        beforeWrite: () => { if (owner) { this.deps.records.set(deletionRecord(owner.id, key), raw); recorded = true; } },
       });
     } catch (error) {
-      // Refused, or not written: the key is still there with its sign-in, so nothing is pending (its record goes, tried
-      // again if it must be). Should it be gone after all (a failure after the file's write), its deletion goes on.
+      // Refused, or not written: the key is still there with its sign-in, so nothing is pending (its record goes). Should
+      // it be gone after all (a failure after the file's write), its deletion goes on. Decided as a start decides it
+      // (`resumed`), from household.yaml read again, that read tried again while it fails: never retired unread.
+      // A refusal before the write (in use by bots, say) wrote no record: nothing is pending, nothing waits.
       const source = owner;
-      if (source) {
-        let gone = false;
-        try { gone = !(await this.deps.keys()).some((each) => each.name === key); } catch { gone = false; }
-        this.track(gone ? this.run(key, [{ source, raw }]) : this.retire(source.id, key, raw));
-      }
+      if (source && recorded) this.track(this.afterFailedEdit(key, { source, raw }));
       throw error;
     }
-    if (!owner) return { value, done: Promise.resolve() };
+    if (!owner) return { value, done: Promise.resolve(), signin: false };
     const done = this.track(this.run(key, [{ source: owner, raw }]));
-    return { value, done };
+    return { value, done, signin: true };
   }
 
   /**
@@ -177,6 +186,26 @@ export class KeyDeletions {
     else await this.run(key, [part]);
   }
 
+  /**
+   * A removal whose edit failed once its record was written: the key's renewals held while it waits (it may be gone, its
+   * tokens a removed key's), then decided as a start decides it (`resumed`), the hold let go after.
+   */
+  private async afterFailedEdit(key: string, part: Part): Promise<void> {
+    let hold: RenewalHold | undefined;
+    try { if (part.source.on()) hold = part.source.hold?.(key); } catch { hold = undefined; }
+    try { await this.resumed(key, part); } finally {
+      try { hold?.release(); } catch { /* released as far as it can be */ }
+    }
+  }
+
+  /**
+   * Whether key `key`'s removal is still pending in some source: its record there, or unreadable (a removal with
+   * Household stopped says the next start finishes it).
+   */
+  stillPending(key: string): boolean {
+    return this.deps.sources().some((source) => this.read(deletionRecord(source.id, key)).state !== "missing");
+  }
+
   /** Settles once every deletion under way is over, or at `deadline` (ms since the epoch): the stop's. */
   async settled(deadline: number): Promise<void> {
     if (!this.running.size) return;
@@ -218,9 +247,12 @@ export class KeyDeletions {
     let said = false;
     for (;;) {
       try { return await fn(); } catch {
+        if (this.deps.once) { this.say("warn", `${what}; the next start of Household tries it again`); return undefined; }
         if (!said) { this.say("warn", `${what}; tried again`); said = true; }
         if (this.stopped) return undefined;
         await this.pause(wait);
+        // Woken by the stop: nothing more is dispatched in this run (the next start takes it up).
+        if (this.stopped) return undefined;
         wait = Math.min(wait * 2, this.deps.retryMs?.max ?? 60_000);
       }
     }
@@ -303,4 +335,36 @@ export class KeyDeletions {
   private say(level: "info" | "warn", text: string): void {
     try { this.deps.log[level](text); } catch { /* the log's failure is never the deletion's */ }
   }
+}
+
+/**
+ * `house key rm <key>` with Household stopped (its instance lock held by the caller), as the daemon removes one: the
+ * key's record written under the config's lock before household.yaml is (`KeyDeletions.remove`), then its sign-in's
+ * folder deleted here by core's checked rules, then the record retired, each tried once. Whatever is left (a folder that
+ * can't be deleted now, a record that can't be retired) keeps its record: the next start of Household finishes it
+ * (`resume`). Adds of the name are not refused meanwhile (nothing runs to refuse them; the start's decision covers it).
+ * Resolves to whether its sign-in's deletion is still pending.
+ */
+export async function removeKeyStopped(deps: {
+  config: { removeKey(name: string, options: EditOptions): Promise<unknown>; conclusiveKeys(): Promise<readonly Pick<AgentKey, "name" | "provider" | "value">[]> };
+  records: KeyValueStore & Pick<KeyListing, "keysWithPrefix">;
+  sources: readonly DeletionSource[];
+  log: { info(text: string): void; warn(text: string): void };
+}, key: string): Promise<{ pending: boolean }> {
+  const deletions = new KeyDeletions({ records: deps.records, sources: () => deps.sources, keys: () => deps.config.conclusiveKeys(), log: deps.log, once: true });
+  let signin = false;
+  try {
+    const removal = await deletions.remove(key, (options) => deps.config.removeKey(key, options));
+    signin = removal.signin;
+    await removal.done;
+  } finally {
+    // A failed edit's decision too (each step tried once): over before this returns or throws.
+    await deletions.settled(Date.now() + 30_000);
+    deletions.stop();
+  }
+  // A pasted key has no sign-in: nothing pending, whatever the records say.
+  if (!signin) return { pending: false };
+  let pending: boolean;
+  try { pending = deletions.stillPending(key); } catch { pending = true; }
+  return { pending };
 }
