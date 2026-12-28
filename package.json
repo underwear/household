@@ -15,7 +15,6 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@openai/codex": "0.178.0",
     "baileys": "7.0.0-rc14",
     "cron-parser": "5.10.3",
     "fast-xml-parser": "5.12.0",

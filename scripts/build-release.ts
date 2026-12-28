@@ -1,7 +1,6 @@
 #!/usr/bin/env bun
 // Builds a release archive of Household for one platform: dist/household-v<version>-<platform>.tar.gz, holding
 //   bin/house                the compiled CLI and daemon (bun build --compile)
-//   bin/codex                Household's own Codex, the version pinned in package.json (checked against bun.lock)
 //   msb/                     microsandbox, the pinned version, as its release ships it (msb is signed: untouched)
 //   share/builtin-skills     mounted into bots' VMs, so a real directory
 //   share/plugins/<id>/…     each bundled plugin's skills, copied into that folder for bots' VMs
@@ -19,14 +18,14 @@ import { buildWebBundle, writeWebBundle } from "../src/infra/web-bundle";
 import pkg from "../package.json" with { type: "json" };
 import { MICROSANDBOX_VERSION } from "../src/infra/microsandbox-runtime";
 import { digestPluginFolder } from "../src/infra/plugin-sources";
-import { copyPluginSkills, packRelease, RELEASE_BUILD_ENV, releaseBuildArgv, releaseImageNames } from "./release-build-flags";
+import { checkReleaseArchive, copyPluginSkills, packRelease, RELEASE_BUILD_ENV, releaseBuildArgv, releaseImageNames } from "./release-build-flags";
 import { compileWithLock, releaseLock } from "./image-lock";
 import { IMAGE_REGISTRY } from "../src/app/agent-images";
 
-const TARGETS: Record<string, { bun: string; codex: string; msb: string; msbSha256: string }> = {
-  "darwin-arm64": { bun: "bun-darwin-arm64", codex: "aarch64-apple-darwin", msb: "darwin-aarch64", msbSha256: "5eb53ca1d6beb36caa64d19602284b9ce37872eff340a8db0542ab91b5808c96" },
-  "linux-x64": { bun: "bun-linux-x64", codex: "x86_64-unknown-linux-musl", msb: "linux-x86_64", msbSha256: "c41aeefc050e97f42cd55ce55cc139efc13c6ee2dc371e8d30c325a305a5c3b1" },
-  "linux-arm64": { bun: "bun-linux-arm64", codex: "aarch64-unknown-linux-musl", msb: "linux-aarch64", msbSha256: "bd95fbc51954c2c20077c782262157bf5aed17b3717c5d4494d9d34035f3432c" },
+const TARGETS: Record<string, { bun: string; msb: string; msbSha256: string }> = {
+  "darwin-arm64": { bun: "bun-darwin-arm64", msb: "darwin-aarch64", msbSha256: "5eb53ca1d6beb36caa64d19602284b9ce37872eff340a8db0542ab91b5808c96" },
+  "linux-x64": { bun: "bun-linux-x64", msb: "linux-x86_64", msbSha256: "c41aeefc050e97f42cd55ce55cc139efc13c6ee2dc371e8d30c325a305a5c3b1" },
+  "linux-arm64": { bun: "bun-linux-arm64", msb: "linux-aarch64", msbSha256: "bd95fbc51954c2c20077c782262157bf5aed17b3717c5d4494d9d34035f3432c" },
 };
 
 const platform = process.argv[2] ?? "";
@@ -58,22 +57,6 @@ await compileWithLock({
 });
 rmSync(join(out, "bin", "house.map"), { force: true }); // embedded in the binary already (--sourcemap)
 
-console.log("codex");
-const codexVersion = pkg.dependencies["@openai/codex"];
-const lock = await Bun.file(join(root, "bun.lock")).text();
-const integrity = new RegExp(`"@openai/codex-${platform}": \\["@openai/codex@${codexVersion.replace(/\./g, "\\.")}-${platform}", "", \\{[^}]*\\}, "(sha512-[^"]+)"\\]`).exec(lock)?.[1];
-if (!integrity) throw new Error(`bun.lock has no @openai/codex ${codexVersion} for ${platform}`);
-const tarball = new Uint8Array(await (await fetch(`https://registry.npmjs.org/@openai/codex/-/codex-${codexVersion}-${platform}.tgz`)).arrayBuffer());
-const digest = `sha512-${new Bun.CryptoHasher("sha512").update(tarball).digest("base64")}`;
-if (digest !== integrity) throw new Error(`codex ${codexVersion} for ${platform}: the download does not match bun.lock`);
-const unpacked = join(dist, `codex-${platform}`);
-rmSync(unpacked, { recursive: true, force: true });
-mkdirSync(unpacked, { recursive: true });
-await Bun.write(join(unpacked, "codex.tgz"), tarball);
-run(["tar", "-xzf", "codex.tgz"], unpacked);
-cpSync(join(unpacked, "package", "vendor", target.codex, "bin", "codex"), join(out, "bin", "codex"));
-rmSync(unpacked, { recursive: true, force: true });
-
 console.log(`msb ${MICROSANDBOX_VERSION}`);
 const msbTarball = new Uint8Array(await (await fetch(`https://github.com/superradcompany/microsandbox/releases/download/v${MICROSANDBOX_VERSION}/microsandbox-${target.msb}.tar.gz`)).arrayBuffer());
 if (new Bun.CryptoHasher("sha256").update(msbTarball).digest("hex") !== target.msbSha256) throw new Error(`microsandbox ${MICROSANDBOX_VERSION} for ${platform}: the download does not match its pinned sha256`);
@@ -94,6 +77,8 @@ cpSync(join(root, "src", "builtin-skills"), join(out, "share", "builtin-skills")
 for (const skill of copyPluginSkills(join(root, "src", "plugins"), join(out, "share"))) console.log(`  plugin skill ${skill}`);
 await writeWebBundle(await buildWebBundle(join(root, "web", "index.html")), join(out, "share", "web"));
 
-run(["chmod", "755", join(out, "bin", "house"), join(out, "bin", "codex")]);
+run(["chmod", "755", join(out, "bin", "house")]);
 packRelease(dist, name);
+// The archive as actually packed, before anything uploads it: exactly bin/house under bin/, nothing of Codex.
+checkReleaseArchive(dist, name);
 console.log(`dist/${name}.tar.gz`);

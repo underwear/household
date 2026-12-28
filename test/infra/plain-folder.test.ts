@@ -249,3 +249,52 @@ test("remove: a folder with everything in it, a file, nothing there; never the g
   await expect(removePlainEntry(root, [], "x")).rejects.toThrow("one of its folders");
   expect(existsSync(root)).toBe(true);
 });
+
+test("H1: a key's store is read and written only by the plain-folder rules: linked source or key folder, hard link, oversize, a bad name refused", async () => {
+  const { readKeyFile, writeKeyFile } = await import("../../src/infra/key-folders");
+  const { linkSync, mkdirSync: mkdir, statSync: stat, symlinkSync: link, writeFileSync: write } = await import("node:fs");
+  const { join: at } = await import("node:path");
+  const root = at(tempDir(), "codex-auth");
+  await writeKeyFile(root, "k", "auth.json", "{\"a\":1}");
+  expect(await readKeyFile(root, "k", "auth.json", 1024)).toBe("{\"a\":1}");
+  expect([stat(at(root, "k")).mode & 0o777, stat(at(root, "k", "auth.json")).mode & 0o777]).toEqual([0o700, 0o600]);
+  expect(await readKeyFile(root, "none", "auth.json", 1024)).toBeUndefined();
+  await expect(readKeyFile(root, "k", "auth.json", 3)).rejects.toThrow("larger than 3 bytes");
+  // A second name for the file (a hard link): refused.
+  linkSync(at(root, "k", "auth.json"), at(root, "k", "other"));
+  await expect(readKeyFile(root, "k", "auth.json", 1024)).rejects.toThrow("more than one name");
+  // A key folder that is a link, a source folder that is a link: never read through.
+  const elsewhere = tempDir();
+  mkdir(at(elsewhere, "j"));
+  write(at(elsewhere, "j", "auth.json"), "{}");
+  link(at(elsewhere, "j"), at(root, "j"));
+  await expect(readKeyFile(root, "j", "auth.json", 1024)).rejects.toThrow();
+  const linkedRoot = at(tempDir(), "linked-root");
+  link(elsewhere, linkedRoot);
+  await expect(readKeyFile(linkedRoot, "j", "auth.json", 1024)).rejects.toThrow();
+  await expect(writeKeyFile(linkedRoot, "j", "auth.json", "{}")).rejects.toThrow();
+  await expect(readKeyFile(root, "../x", "auth.json", 1024)).rejects.toThrow();
+  await expect(readKeyFile(root, "k", "../auth.json", 1024)).rejects.toThrow();
+});
+
+test("review M5 (GPT's repro): a key's store with a byte that isn't UTF-8 is refused, never repaired into U+FFFD; a BOM is kept for the caller to refuse; the sync read follows the same rules", async () => {
+  const { readKeyFile, readKeyFileSync, writeKeyFile } = await import("../../src/infra/key-folders");
+  const { writeFileSync: write, symlinkSync: link, mkdirSync: mkdir } = await import("node:fs");
+  const { join: at } = await import("node:path");
+  const root = at(tempDir(), "codex-auth");
+  await writeKeyFile(root, "k", "auth.json", "{}");
+  write(at(root, "k", "auth.json"), Buffer.concat([Buffer.from('{"tokens":{"refresh_token":"r'), Buffer.from([0xff]), Buffer.from('"}}')]));
+  await expect(readKeyFile(root, "k", "auth.json", 1024)).rejects.toThrow("is not UTF-8 text");
+  expect(readKeyFileSync(root, "k", "auth.json", 1024)).toBeUndefined();
+  write(at(root, "k", "auth.json"), "\uFEFF{}");
+  expect(await readKeyFile(root, "k", "auth.json", 1024)).toBe("\uFEFF{}");
+  write(at(root, "k", "auth.json"), "{\"a\":1}");
+  expect(readKeyFileSync(root, "k", "auth.json", 1024)).toBe("{\"a\":1}");
+  expect(readKeyFileSync(root, "k", "auth.json", 3)).toBeUndefined();
+  const elsewhere = tempDir();
+  mkdir(at(elsewhere, "j"));
+  write(at(elsewhere, "j", "auth.json"), "{}");
+  link(at(elsewhere, "j"), at(root, "j"));
+  expect(readKeyFileSync(root, "j", "auth.json", 1024)).toBeUndefined();
+  expect(readKeyFileSync(root, "none", "auth.json", 1024)).toBeUndefined();
+});

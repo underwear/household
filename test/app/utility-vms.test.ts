@@ -5,7 +5,7 @@ import type { SubjectSpec } from "../../src/app/gateway";
 import type { UtilityImage } from "../../src/app/harness-images";
 import { PetPlane } from "../../src/app/pet-plane";
 import { QueueJobs } from "../../src/app/queue-jobs";
-import { INSIDE_RELOAD_WORDS, STOPPING_WORDS, UTILITY_LIFETIME_MS, UTILITY_PER_SOURCE, UtilityVms, type BootedUtility, type UtilityAsk, type UtilityPhase, type UtilityVmsDeps } from "../../src/app/utility-vms";
+import { INSIDE_RELOAD_WORDS, STOPPING_WORDS, UTILITY_LIFETIME_MS, UTILITY_OUTPUT_MAX, UTILITY_PER_SOURCE, UtilityVms, type BootedUtility, type UtilityAsk, type UtilityPhase, type UtilityVmsDeps } from "../../src/app/utility-vms";
 import { FakeRuntime } from "./fake-runtime";
 import { waitFor } from "../helpers";
 
@@ -156,12 +156,13 @@ test("its lifetime counts from its boot, never from a slow image: past it the VM
   const running = slow.exec(["sleep", "infinity"]);
   slowRig.timers.set[0]!.fn();
   expect(await running).toEqual({ ok: false, output: "" });
-  expect(await slow.exec(["true"])).toEqual({ ok: false, output: "" });
+  // Closed: nothing is spawned any more (`unrun`).
+  expect(await slow.exec(["true"])).toEqual({ ok: false, output: "", unrun: true });
   expect([slowRig.subjects.size, slowRig.vms.load("fixture-signin").held]).toEqual([0, 0]);
   // The first one's time comes too: closed, its place free.
   r.timers.set[0]!.fn();
   await waitFor(() => booted.closed);
-  expect(await vm.exec(["true"])).toEqual({ ok: false, output: "" });
+  expect(await vm.exec(["true"])).toEqual({ ok: false, output: "", unrun: true });
   expect(r.vms.load("fixture-signin").held).toBe(0);
   // Closing it again, or closing one whose time came, changes nothing and clears its timer.
   await vm.close();
@@ -572,4 +573,60 @@ test("a leased command (p6-design.md §4.7): PetPlane asks its lease again right
   const before = runtime.execs.length;
   expect(await vm.exec(["sh", "-c", "renew"], "token", 60_000, { still: () => false, signal: lease.signal })).toMatchObject({ ok: false });
   expect(runtime.execs.length).toBe(before);
+});
+
+test("M7: every utility exec is bounded: its output capped (64 KiB unless its guard asks less, never more), its stdin refused past the cap; a refused or closed exec says unrun", async () => {
+  const guards: ({ maxOutput?: number } | undefined)[] = [];
+  const r = rig({ boot: async () => ({ exec: async (_command, _stdin, _timeout, guard) => { guards.push(guard); return { ok: true, output: "x" }; } }) });
+  const vm = await r.vms.open(ask());
+  await vm.exec(["true"]);
+  await vm.exec(["cat", "x"], undefined, 1000, { maxOutput: 256 });
+  await vm.exec(["cat", "x"], undefined, 1000, { maxOutput: 10_000_000 });
+  expect(guards.map((guard) => guard?.maxOutput)).toEqual([UTILITY_OUTPUT_MAX, 256, UTILITY_OUTPUT_MAX]);
+  expect(await vm.exec(["sh"], "x".repeat(UTILITY_OUTPUT_MAX + 1))).toEqual({ ok: false, output: "", unrun: true });
+  expect(await vm.exec(["true"], undefined, 1000, { still: () => false })).toEqual({ ok: false, output: "", unrun: true });
+  expect(guards).toHaveLength(3);
+  await vm.close();
+});
+
+test("review M2 (GPT's repro): two sign-ins hold the places, a renewal waits; one cancelled while its image comes ends at once and lets its place go", async () => {
+  const image = Promise.withResolvers<void>();
+  const r = rig({ boot: async (_image, identity, _env, options) => {
+    await image.promise; // the image's download
+    if (options.still && !options.still()) throw new Error("no longer wanted");
+    return { exec: async () => ({ ok: true, output: identity.pet }) };
+  } });
+  const signins = [new AbortController(), new AbortController()];
+  const opening = signins.map((controller) => r.vms.open(ask({ source: "codex-chatgpt", purpose: "signin", signal: controller.signal })).then(() => "open", (error: Error) => error.message));
+  await waitFor(() => r.vms.load("codex-chatgpt").held === 2);
+  const renewal = r.vms.open(ask({ source: "codex-chatgpt", purpose: "renew" }));
+  await waitFor(() => r.vms.load("codex-chatgpt").waiting === 1);
+  signins[0]!.abort();
+  // Ended at once (no VM could start: its `still` would now say no), its place passed on to the renewal.
+  expect(await Promise.race([opening[0], Bun.sleep(500).then(() => "still pending")])).not.toBe("still pending");
+  await waitFor(() => r.vms.load("codex-chatgpt").waiting === 0);
+  image.resolve();
+  const vm = await renewal;
+  expect(await opening[1]).toBe("open");
+  await vm.close();
+});
+
+test("review M2: a sign-in cancelled after its VM may have started ends at once, but its place is held until that VM's removal is confirmed", async () => {
+  const booting = Promise.withResolvers<void>();
+  const r = rig({ boot: async (_image, identity, _env, options) => {
+    if (options.still && !options.still()) throw new Error("no longer wanted");
+    await booting.promise; // runContainer under way: a VM of this name may exist
+    return { exec: async () => ({ ok: true, output: identity.pet }) };
+  } });
+  const controller = new AbortController();
+  const opening = r.vms.open(ask({ source: "codex-chatgpt", purpose: "signin", signal: controller.signal })).then(() => "open", (error: Error) => error.message);
+  await waitFor(() => r.vms.load("codex-chatgpt").held === 1);
+  await Bun.sleep(10);
+  controller.abort();
+  expect(await Promise.race([opening, Bun.sleep(500).then(() => "still pending")])).not.toBe("still pending");
+  // Its place stays until the boot has returned and the VM's removal is confirmed.
+  expect(r.vms.load("codex-chatgpt").held).toBe(1);
+  booting.resolve();
+  await waitFor(() => r.vms.load("codex-chatgpt").held === 0);
+  expect(r.removed).toHaveLength(1);
 });

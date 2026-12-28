@@ -1541,7 +1541,7 @@ function fakeSignins() {
     progress: () => undefined,
   };
   const device: DeviceSignin = {
-    start: async (name, note) => { asked.push(`device start ${name} ${note ?? "-"}`); return { url: "https://auth.example/device", code: "ABCD-12345", done: new Promise<void>((resolve) => { finishDevice = resolve; }), cancel: () => asked.push(`device cancel ${name}`) }; },
+    start: async (name, note) => { asked.push(`device start ${name} ${note ?? "-"}`); return { url: "https://auth.example/device", code: "ABCD-12345", done: new Promise<void>((resolve) => { finishDevice = resolve; }), cancel: () => { asked.push(`device cancel ${name}`); return true; } }; },
   };
   const flows: SourceFlow[] = [
     { source: { id: "claude-signin", service: "Fake", about: ["what it means"] }, mint: { kind: "code", flow: code } },

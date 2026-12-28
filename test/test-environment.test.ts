@@ -30,11 +30,9 @@ test("the preload gives the tests a home of their own: HOME, os.homedir() and a 
   const fixture = join(tempDir(), "home.test.ts");
   writeFileSync(fixture, `import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import os, { homedir as plainHomedir } from "os";
 import { join } from "node:path";
-import { hostCodex } from ${JSON.stringify(join(import.meta.dir, "../src/agent-adapters/codex-app-server/host-codex"))};
 import { resolvePaths } from ${JSON.stringify(join(import.meta.dir, "../src/infra/paths"))};
 test("own home", async () => {
   const own = process.env.HOME!;
@@ -46,11 +44,6 @@ test("own home", async () => {
   expect(Bun.spawnSync({ cmd: ["sh", "-c", 'printf %s "$HOME"'] }).stdout.toString()).toBe(own);
   expect(await new Response(Bun.spawn(["sh", "-c", 'printf %s "$HOME"']).stdout).text()).toBe(own);
   for (const key of ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME"]) expect(process.env[key]).toBeUndefined();
-  // Codex writes into its home on every start: with nothing said, the run's (which, being under the temp folder, it
-  // may refuse for its helpers: it says so, naming it).
-  const codex = Bun.spawnSync([hostCodex(), "--version"], { stdout: "pipe", stderr: "pipe" });
-  expect(codex.exitCode).toBe(0);
-  expect(existsSync(join(own, ".codex", "tmp")) || codex.stderr.toString().includes(join(own, ".codex"))).toBe(true);
 });`);
   const result = await runCommand([process.execPath, "test", "--preload", join(import.meta.dir, "helpers.ts"), fixture], {
     timeoutMs: 30_000,

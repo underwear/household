@@ -18,6 +18,8 @@
  * sweep (a VM).
  */
 export const STOP_LEASE_WAIT_MS = 100_000;
+/** What a built-in renewal's write still under way at the lease deadline gets more (bounded, inside the stop's bound). */
+export const STOP_WRITE_GRACE_MS = 5_000;
 
 /**
  * The stop's hard bound after its signal: past it the daemon exits non-zero, whatever it was doing (a stop that ends

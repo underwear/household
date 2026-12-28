@@ -3,7 +3,7 @@ import { withClaudeCode } from "../test/plugins/claude-code-kit";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
-import { api, type KeyView, type SourceSigninStateView } from "./api";
+import { api, type KeyView, type SourceSigninStateView, type SourceSigninView } from "./api";
 import { AddKeyDialog } from "./components/add-key";
 import { SigninAbout, cancelOnLeave, deviceProgress, signinAccount, signinPhaseText } from "./components/signin";
 import { setupCatalogOf } from "../src/app/agents";
@@ -104,7 +104,10 @@ test("a device sign-in's state, for the one this page started: waits, is done, f
 
 test("leaving half-way cancels only this page's sign-in by its id; a code start without one, whatever is under way", () => {
   expect(cancelOnLeave("device", { device: "d1", pending: false })).toEqual({ signin: "d1" });
+  // A device start under way has its id already (the page's own, chosen before it asked): it is cancelled by it (M4).
+  expect(cancelOnLeave("device", { attempt: "a1", pending: true })).toEqual({ signin: "a1" });
   expect(cancelOnLeave("device", { pending: true })).toBeUndefined();
+  expect(cancelOnLeave("device", { attempt: "a1", pending: false })).toBeUndefined();
   expect(cancelOnLeave("code", { link: "l1", pending: false })).toEqual({ signin: "l1" });
   expect(cancelOnLeave("code", { pending: true })).toEqual({ signin: undefined });
   expect(cancelOnLeave("code", { pending: false })).toBeUndefined();
@@ -148,6 +151,29 @@ test("a code sign-in's start in words, the same for every source; whose a sign-i
   const now = 100_000;
   expect(signinPhaseText({ phase: "image", since: now - 90_000, startedAt: 0 }, now)).toBe("Downloading the sign-in VM's image: only the first time, it can take several minutes (1 min 30 s).");
   expect(signinPhaseText({ phase: "booting", since: now - 2_000, startedAt: 0 }, now)).toBe("Booting the sign-in VM…");
+  expect(signinPhaseText({ phase: "queued", since: now - 1_000, startedAt: 0 }, now)).toBe("Waiting for a sign-in VM: two at most run at once…");
   expect(signinPhaseText({ phase: "login", since: now - 7_000, startedAt: 0 }, now)).toBe("Starting the sign-in in the VM (7 s)…");
   expect(signinAccount({ email: "me@example.com", orgName: "Home", subscriptionType: "max", expiresAt: 0, endsAt: null, renewedAt: null }, "S")).toBe("me@example.com · Home · max");
+});
+
+test("review M1/M2: a device start is bound at submit to its source, key and id; a cancel ends the wait at once, by that id; a late answer is ignored; too late is told", async () => {
+  const { DeviceStart } = await import("./components/signin");
+  const posted = Promise.withResolvers<SourceSigninView>();
+  const calls: string[] = [];
+  let tooLate = false;
+  const run = new DeviceStart("codex-chatgpt", "first-name", {
+    start: (source, key, attempt) => { calls.push(`POST ${source} ${key} ${attempt}`); return posted.promise; },
+    cancel: async (source, key, attempt) => { calls.push(`DELETE ${source} ${key} ${attempt}`); return tooLate ? { tooLate } : {}; },
+  }, "a1");
+  const starting = run.start();
+  // The POST is slow (an image downloading); the person cancels.
+  expect(await run.cancel()).toEqual({ tooLate: false });
+  expect(await Promise.race([starting, Bun.sleep(200).then(() => "still waiting")])).toBeUndefined();
+  // Its answer, coming late, is not taken.
+  posted.resolve({ id: "a1", key: "first-name", flow: "device", url: "https://auth.openai.com/codex/device", code: "FRZT-9KQ2M" });
+  expect(calls).toEqual(["POST codex-chatgpt first-name a1", "DELETE codex-chatgpt first-name a1"]);
+  tooLate = true;
+  const saving = new DeviceStart("codex-chatgpt", "k", { start: () => new Promise(() => {}), cancel: async () => ({ tooLate: true }) }, "a2");
+  void saving.start();
+  expect(await saving.cancel()).toEqual({ tooLate: true });
 });

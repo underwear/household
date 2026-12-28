@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import type { CodeSignin, CredentialSource, DeviceSignin, SigninAccount, SigninMint } from "../core/credential-source";
+import type { CodeSignin, CredentialSource, DeviceSignin, SigninAccount, SigninMint, SigninPhase, SigninProgress } from "../core/credential-source";
 import { HouseholdError } from "../core/errors";
 import { assertName, shownName } from "../core/names";
 import { NotFoundError } from "../infra/config-store";
+import { noteProblem } from "../infra/config-schema";
 import type { SigninSourceView, SourceSigninStateView, SourceSigninView } from "./web-views";
 
 /*
@@ -16,8 +17,8 @@ import type { SigninSourceView, SourceSigninStateView, SourceSigninView } from "
 /** How long a device sign-in nobody asks about any more is kept before it is cancelled. */
 const KEPT_MS = 20 * 60_000;
 
-/** A device sign-in's outcome, as its waiting page (or terminal) asks for it. */
-export type LoginStatus = { status: "waiting" } | { status: "done"; key: string } | { status: "failed"; error: string };
+/** A device sign-in's outcome, as its waiting page (or terminal) asks for it; `starting` while its VM comes up. */
+export type LoginStatus = { status: "starting" } | { status: "waiting" } | { status: "done"; key: string } | { status: "failed"; error: string };
 
 /** A source and how it makes a new sign-in (`signinFlows`, app/credential-sources.ts). */
 export interface SourceFlow {
@@ -25,7 +26,25 @@ export interface SourceFlow {
   mint: SigninMint;
 }
 
-interface DeviceEntry { source: string; key: string; state: LoginStatus; cancel: () => void; startedAt: number; at: number }
+/**
+ * A device sign-in, from the moment it is asked for (`starting`, its id the caller's own request id when it gave one, so
+ * it can be cancelled before its start answers) to its outcome.
+ */
+interface DeviceEntry { source: string; key: string; state: LoginStatus; cancel: () => boolean; startedAt: number; at: number; progress?: SigninProgress }
+
+/**
+ * How long a retired device sign-in id (cancelled, replaced, finished, or cancelled before its POST came) is kept: past
+ * the life of any request still on its way with it (a delayed POST), so it is never started (again) meanwhile.
+ */
+const RETIRED_KEEP_MS = KEPT_MS;
+/**
+ * How many retired ids are kept per source and key, and in all. None is forgotten before its time: past either bound a
+ * cancel by an id not seen yet is refused (try again), and the ids of sign-ins that really ran are kept regardless.
+ */
+const RETIRED_PER_KEY = 256;
+const RETIRED_MAX = 4096;
+/** What a failed device sign-in says when its error is none of Household's own words. */
+const NOT_FINISHED = "the sign-in did not finish; no key was saved";
 
 export interface SourceSigninsDeps {
   flows: readonly SourceFlow[];
@@ -37,6 +56,12 @@ export interface SourceSigninsDeps {
 export class SourceSignins {
   private readonly flows: ReadonlyMap<string, SourceFlow>;
   private readonly devices = new Map<string, DeviceEntry>();
+  /**
+   * Device sign-in ids no longer usable (M5), by `source/key`, each with when it was retired: a request id once retired,
+   * cancelled, or cancelled before its POST came is never started (again) for RETIRED_KEEP_MS (`remember`).
+   */
+  private readonly retired = new Map<string, Map<string, number>>();
+  private retiredCount = 0;
   private readonly now: () => number;
   /** Forgets, now and then, the device sign-ins nobody asks about: one left behind is cancelled. */
   private readonly sweeper: ReturnType<typeof setInterval>;
@@ -62,31 +87,70 @@ export class SourceSignins {
    * Starts key `key`'s sign-in through source `id`: its link (and a device sign-in's code). One per key at a time: a
    * code sign-in started again joins the start under way; a device sign-in started again replaces the one waiting.
    */
-  async start(id: string, key: string, note?: string): Promise<SourceSigninView> {
+  async start(id: string, key: string, note?: string, attempt?: string): Promise<SourceSigninView> {
     const flow = this.flow(id);
     assertName("key", key); // before anything is started for it
+    // The note by household.yaml's own rule, before any VM boots: one the config would refuse never gets that far (H1).
+    const problem = note?.trim() ? noteProblem(note.trim()) : undefined;
+    if (problem) throw new HouseholdError(problem);
     if (flow.mint.kind === "code") {
       if (note !== undefined) throw new HouseholdError(`a ${flow.source.service} sign-in notes its account itself: leave out the note`);
       const { id: signin, url } = await flow.mint.flow.start(key);
       return { id: signin, key, flow: "code", url };
     }
-    return this.startDevice(id, flow.mint.flow, key, note);
+    return this.startDevice(id, flow.mint.flow, key, note, attempt);
   }
 
-  private async startDevice(source: string, flow: DeviceSignin, key: string, note: string | undefined): Promise<SourceSigninView> {
+  private async startDevice(source: string, flow: DeviceSignin, key: string, note: string | undefined, attempt?: string): Promise<SourceSigninView> {
     this.sweep();
-    // One sign-in per key: a new one replaces one still waiting (two would write the same store).
-    for (const [id, other] of this.devices) if (other.source === source && other.key === key && other.state.status === "waiting") this.cancelDevice(id);
-    const login = await flow.start(key, note);
-    const id = randomUUID();
-    const entry: DeviceEntry = { source, key, state: { status: "waiting" }, cancel: login.cancel, startedAt: this.now(), at: this.now() };
+    if (attempt !== undefined && (this.devices.has(attempt) || this.isRetired(source, key, attempt))) {
+      throw new HouseholdError("that sign-in was started or cancelled already: start a new one");
+    }
+    // One sign-in per key: a new one replaces one starting or waiting (two would write the same store); one being saved
+    // can't be replaced, and stays to tell its outcome.
+    for (const [id, other] of this.devices) {
+      if (other.source !== source || other.key !== key || (other.state.status !== "waiting" && other.state.status !== "starting")) continue;
+      if (!this.cancelDevice(id)) throw new HouseholdError(`a sign-in of key '${key}' is being saved right now: wait a moment, then sign in again if you still want to`);
+    }
+    // Its id first, before anything is awaited: it can be cancelled (and followed) while its VM comes up (M4).
+    const id = attempt ?? randomUUID();
+    const controller = new AbortController();
+    const at = this.now();
+    // No phase until one comes (waiting for a place is said only when the start really waits).
+    const entry: DeviceEntry = { source, key, state: { status: "starting" }, cancel: () => { controller.abort(); return true; }, startedAt: at, at };
     this.devices.set(id, entry);
+    const phase = (next: SigninPhase) => {
+      if (entry.progress?.phase === next) return;
+      entry.progress = { phase: next, since: this.now(), startedAt: entry.progress?.startedAt ?? at };
+    };
+    let login: Awaited<ReturnType<DeviceSignin["start"]>>;
+    try {
+      login = await flow.start(key, note, { progress: phase, signal: controller.signal });
+    } catch (error) {
+      if (this.devices.get(id) === entry) this.retire(id, entry);
+      throw error instanceof HouseholdError ? error : new HouseholdError(NOT_FINISHED);
+    }
+    // Cancelled or replaced while it started: a late result never stands for the next attempt.
+    if (this.devices.get(id) !== entry || controller.signal.aborted) {
+      login.cancel();
+      throw new HouseholdError("this sign-in was cancelled or replaced before it started; start again if you still want it");
+    }
+    entry.state = { status: "waiting" };
+    // Its code is out now: never swept as left behind before anyone has had a chance to ask about it (M6).
+    entry.at = this.now();
+    delete entry.progress;
+    entry.cancel = login.cancel;
     login.done.then(
       async () => {
         await this.deps.apply().catch(() => undefined);
         entry.state = { status: "done", key };
+        entry.at = this.now();
       },
-      (error) => { entry.state = { status: "failed", error: (error as Error).message }; },
+      (error) => {
+        // Only Household's own words (a source's fixed ones), never another error's text (a config path, say).
+        entry.state = { status: "failed", error: error instanceof HouseholdError ? error.message : NOT_FINISHED };
+        entry.at = this.now();
+      },
     );
     return { id, key, flow: "device", url: login.url, code: login.code };
   }
@@ -104,7 +168,7 @@ export class SourceSignins {
     if (!found) return { flow: "device", id: null, status: "none", progress: null };
     const [signin, entry] = found;
     entry.at = this.now();
-    return { flow: "device", id: signin, status: entry.state.status, progress: null, ...(entry.state.status === "failed" ? { error: entry.state.error } : {}) };
+    return { flow: "device", id: signin, status: entry.state.status, progress: entry.state.status === "starting" && entry.progress ? entry.progress : null, ...(entry.state.status === "failed" ? { error: entry.state.error } : {}) };
   }
 
   /** A code sign-in's start, as far as it has got (the alias `GET /api/keys/:key/<word>-signin`). */
@@ -131,23 +195,33 @@ export class SourceSignins {
   /**
    * Ends key `key`'s sign-in through source `id`: with `signin`, only that one, if it is still the key's (a terminal's
    * Ctrl-C leaves alone a sign-in started elsewhere since); without, whatever is under way, a start still coming up too.
+   * `tooLate`: a device sign-in already being saved, which can't be cancelled any more (its outcome still comes). A cancel
+   * by an id not seen yet (its POST still on its way) is remembered, so that POST never starts (M5).
    */
-  async cancelKey(id: string, key: string, signin?: string): Promise<void> {
+  async cancelKey(id: string, key: string, signin?: string): Promise<{ tooLate: boolean }> {
     const flow = this.flow(id);
     assertName("key", key);
     if (flow.mint.kind === "code") {
-      if (signin === undefined) return flow.mint.flow.cancelKey(key);
-      if (flow.mint.flow.waitingFor(key)?.id === signin) await flow.mint.flow.cancel(signin);
-      return;
+      if (signin === undefined) await flow.mint.flow.cancelKey(key);
+      else if (flow.mint.flow.waitingFor(key)?.id === signin) await flow.mint.flow.cancel(signin);
+      return { tooLate: false };
     }
-    for (const [each, entry] of [...this.devices]) if (entry.source === id && entry.key === key && (signin === undefined || each === signin)) this.cancelDevice(each);
+    if (signin !== undefined && !this.devices.has(signin)) this.remember(id, key, signin, true);
+    let tooLate = false;
+    for (const [each, entry] of [...this.devices]) {
+      if (entry.source !== id || entry.key !== key || (signin !== undefined && each !== signin)) continue;
+      if (entry.state.status !== "starting" && entry.state.status !== "waiting") continue;
+      if (!this.cancelDevice(each)) tooLate = true;
+    }
+    return { tooLate };
   }
 
   /** Ends sign-in `signin` of source `id`, whatever key it is for (the old routes, which know the sign-in only). */
   async cancel(id: string, signin: string): Promise<void> {
     const flow = this.flow(id);
     if (flow.mint.kind === "code") return flow.mint.flow.cancel(signin);
-    if (this.devices.get(signin)?.source === id) this.cancelDevice(signin);
+    const entry = this.devices.get(signin);
+    if (entry?.source === id && (entry.state.status === "starting" || entry.state.status === "waiting")) this.cancelDevice(signin);
   }
 
   /** Device sign-in `signin`'s outcome (the old `GET /api/onboarding/<word>/login/:id`). */
@@ -186,13 +260,63 @@ export class SourceSignins {
     return newest;
   }
 
-  private cancelDevice(id: string): void {
-    this.devices.get(id)?.cancel();
+  /** Ends device sign-in `id` and retires its id; false when it is being saved (too late: it stays, to tell its outcome). */
+  private cancelDevice(id: string): boolean {
+    const entry = this.devices.get(id);
+    if (!entry) return true;
+    if ((entry.state.status === "starting" || entry.state.status === "waiting") && !entry.cancel()) return false;
+    this.retire(id, entry);
+    return true;
+  }
+
+  /** Sign-in `id` gone from the list, its id never usable again (kept whatever the bounds: it really ran). */
+  private retire(id: string, entry: DeviceEntry): void {
     this.devices.delete(id);
+    this.remember(entry.source, entry.key, id, false);
+  }
+
+  /** Whether id `id` of key `key` through source `source` was retired, within RETIRED_KEEP_MS. */
+  private isRetired(source: string, key: string, id: string): boolean {
+    this.prune();
+    return this.retired.get(`${source}/${key}`)?.has(id) ?? false;
+  }
+
+  /**
+   * Id `id` of key `key` through source `source` retired now. `bounded` (a cancel by an id not seen yet: anyone may send
+   * many): refused, nothing forgotten, past RETIRED_PER_KEY of that key or RETIRED_MAX in all; try again once older
+   * ones are past their time.
+   */
+  private remember(source: string, key: string, id: string, bounded: boolean): void {
+    this.prune();
+    const scope = `${source}/${key}`;
+    let ids = this.retired.get(scope);
+    if (ids?.has(id)) return;
+    if (bounded && ((ids?.size ?? 0) >= RETIRED_PER_KEY || this.retiredCount >= RETIRED_MAX)) {
+      throw new HouseholdError(`too many sign-ins of key '${key}' were cancelled just now: try again in a few minutes`);
+    }
+    if (!ids) this.retired.set(scope, (ids = new Map()));
+    ids.set(id, this.now());
+    this.retiredCount++;
+  }
+
+  /** Forgets the retired ids past RETIRED_KEEP_MS. */
+  private prune(): void {
+    const old = this.now() - RETIRED_KEEP_MS;
+    for (const [scope, ids] of this.retired) {
+      for (const [id, at] of ids) {
+        if (at >= old) break; // in the order they were retired
+        ids.delete(id);
+        this.retiredCount--;
+      }
+      if (!ids.size) this.retired.delete(scope);
+    }
   }
 
   private sweep(): void {
+    this.prune();
     const old = this.now() - KEPT_MS;
-    for (const [id, entry] of this.devices) if (entry.at < old) this.cancelDevice(id);
+    // A start still coming up (an image's download) is bounded by its VM, never swept as left behind; one being saved
+    // (its cancel refused) stays for its outcome.
+    for (const [id, entry] of this.devices) if (entry.at < old && entry.state.status !== "starting") this.cancelDevice(id);
   }
 }

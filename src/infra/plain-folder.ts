@@ -73,10 +73,19 @@ async function folderAt(root: string, inside: readonly string[], make: boolean, 
 }
 
 /**
- * File `name` in folder `folder`, read: its text, or undefined when nothing is there. Refused when it is not a plain
- * file with one name, larger than `max`, or no longer the one checked when it is opened.
+ * File `inside` of `root`, read: its text, or undefined when nothing is there. Refused when it is not a plain file with
+ * one name, larger than `max`, or no longer the one checked when it is opened. `strict`: it must be valid UTF-8 (refused
+ * otherwise, never repaired), a byte order mark kept as it is for the caller to refuse.
  */
-export async function readPlainFile(root: string, inside: readonly string[], max: number, shown: string, seams: PlainFolderSeams = {}): Promise<string | undefined> {
+export async function readPlainFile(root: string, inside: readonly string[], max: number, shown: string, seams: PlainFolderSeams = {}, { strict = false }: { strict?: boolean } = {}): Promise<string | undefined> {
+  const bytes = await readPlainBytes(root, inside, max, shown, seams);
+  if (bytes === undefined) return undefined;
+  if (!strict) return bytes.toString("utf8");
+  try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); } catch { throw new HouseholdError(`${shown} is not UTF-8 text: not read`); }
+}
+
+/** File `inside` of `root`, read as its bytes, by `readPlainFile`'s rules; undefined when nothing is there. */
+export async function readPlainBytes(root: string, inside: readonly string[], max: number, shown: string, seams: PlainFolderSeams = {}): Promise<Buffer | undefined> {
   if (inside.length === 0) throw new HouseholdError(`${shown} is a folder: read a file in it`);
   const folder = await folderAt(root, inside.slice(0, -1), false, shown);
   if (folder === undefined) return undefined;
@@ -108,10 +117,42 @@ export async function readPlainFile(root: string, inside: readonly string[], max
       length += bytesRead;
       if (length > max) throw new HouseholdError(`${shown} is larger than ${max} bytes: not read`);
     }
-    return buffer.subarray(0, length).toString("utf8");
+    return Buffer.from(buffer.subarray(0, length));
   } finally {
     await handle.close();
   }
+}
+
+/**
+ * The entries of folder `inside` of `root`, every folder on the way and it a plain one named exactly (never through a
+ * link): undefined when it is not there. Refused (words) when one is not a plain folder.
+ */
+export async function listPlainFolder(root: string, inside: readonly string[], shown: string): Promise<string[] | undefined> {
+  const folder = await folderAt(root, inside, false, shown);
+  return folder === undefined ? undefined : readdir(folder);
+}
+
+/** What `inside` of `root` is, looked at without following it (every folder on the way plain, named exactly). */
+export async function plainEntryKind(root: string, inside: readonly string[], shown: string): Promise<"absent" | "link" | "folder" | "file" | "other"> {
+  if (inside.length === 0) return "folder";
+  const folder = await folderAt(root, inside.slice(0, -1), false, shown);
+  if (folder === undefined) return "absent";
+  const name = inside.at(-1)!;
+  const info = await present(join(folder, name));
+  if (!info || !(await namedExactly(folder, name))) return "absent";
+  return info.isSymbolicLink() ? "link" : info.isDirectory() ? "folder" : info.isFile() ? "file" : "other";
+}
+
+/** Renames entry `inside` of `root` to `to` in the same folder (never through a link; `to` must be free), the folder synced. */
+export async function renamePlainEntry(root: string, inside: readonly string[], to: string, shown: string, seams: PlainFolderSeams = {}): Promise<void> {
+  if (inside.length === 0 || !/^[A-Za-z0-9._-]{1,128}$/.test(to) || to === "." || to === "..") throw new HouseholdError(`${shown}: not renamed`);
+  const folder = await folderAt(root, inside.slice(0, -1), false, shown, "conflict");
+  if (folder === undefined) throw new HouseholdError(`${shown} is not there`);
+  const name = inside.at(-1)!;
+  if (!(await present(join(folder, name))) || !(await namedExactly(folder, name))) throw new HouseholdError(`${shown} is not there`);
+  if (await present(join(folder, to))) throw new HouseholdError(`${shown}: ${to} is taken`);
+  await rename(join(folder, name), join(folder, to));
+  await syncFolder(folder, shown, seams);
 }
 
 /** The temporary files a write of `name` makes beside it: dotfiles, never a name a path may have. */

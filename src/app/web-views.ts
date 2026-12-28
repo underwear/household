@@ -138,7 +138,7 @@ export interface CodeSigninView {
 
 /** A code sign-in's start while its VM comes up, as the old routes answer it (TODO(v0.24): goes with them). */
 export interface CodeSigninProgressView {
-  progress: { phase: "image" | "booting" | "login"; since: number; startedAt: number } | null;
+  progress: { phase: "queued" | "image" | "booting" | "login"; since: number; startedAt: number } | null;
   /** Its link is out, waiting for the code. */
   waiting: boolean;
 }
@@ -167,7 +167,7 @@ export interface SourceSigninStateView {
   flow: "code" | "device";
   id: string | null;
   status: "none" | "starting" | "waiting" | "done" | "failed";
-  progress: { phase: "image" | "booting" | "login"; since: number; startedAt: number } | null;
+  progress: { phase: "queued" | "image" | "booting" | "login"; since: number; startedAt: number } | null;
   error?: string;
 }
 

@@ -1208,6 +1208,9 @@ export interface PluginUtilityVm {
    * Runs `command` (each part text), `stdin` given to it; one past `timeoutMs` (at most 5 minutes) or once the VM is
    * closed resolves `ok: false`. `lease`: a renewal's (`ctx.drain.lease`), refused once ended and asked again right
    * before the command starts; the command then runs on the lease's own signal (only its end or its cap stops it).
+   * Bounds (a throwaway VM's answers are untrusted): `stdin` at most 64 KiB of UTF-8 (more is refused with words);
+   * `output` (its stdout) at most 64 KiB, counted before decoding, and valid UTF-8: past either, the command is killed
+   * and resolves `ok: false` with no output at all.
    */
   exec(command: string[], stdin?: string, timeoutMs?: number, lease?: Lease): Promise<{ ok: boolean; output: string }>;
   /** Removes it; never waits for anything else of Household's. */

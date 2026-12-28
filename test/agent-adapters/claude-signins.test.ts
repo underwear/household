@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { keyUse } from "../../src/core/agent";
-import { statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { claudeSignin, ClaudeSignins, SigninState, SigninStore, startClaudeRefresh } from "../../src/agent-adapters/claude-code-tmux/credential-source";
 import { configKeys } from "../../src/app/credential-sources";
@@ -561,6 +561,56 @@ test("a Claude sign-in waiting for its code while a pasted key is put under its 
   await expect(live.mint.flow.finish(started.id, "Abcdefgh1234#Ijklmnop5678")).rejects.toThrow("key 'k' became another kind of key while it was being signed in");
   expect((await config.load()).keys.map(({ name, value }) => [name, value])).toEqual([["k", "sk-ant-api03-pasted-meanwhile-key-of-the-test"]]);
   expect(live.info("k")).toBeUndefined();
+});
+
+/** A Claude sign-in in a scripted VM, its key added through `config` (the real source, the real stores). */
+function claudeLive(dir: string, config: ConfigStore) {
+  let typed = false;
+  const live = claudeSignin.start({
+    root: join(dir, "claude-auth"), keys: configKeys(config),
+    launch: async () => ({
+      exec: async (command) => {
+        const words = command.join(" ");
+        if (words.startsWith("tmux capture-pane")) return { ok: true, output: "visit: https://claude.com/cai/oauth/authorize?code=true&state=x" };
+        if (words.startsWith("tmux send-keys")) { typed = true; return { ok: true, output: "" }; }
+        if (command[0] === "cat") return typed ? { ok: true, output: credentialsFile(credentials("a", Date.now() + 8 * HOUR)) } : { ok: false, output: "" };
+        if (words.includes("claude auth status")) return { ok: true, output: status };
+        return { ok: false, output: "" };
+      },
+      close: async () => {},
+    }),
+  });
+  if (live.mint?.kind !== "code") throw new Error("not a code sign-in");
+  return { live, flow: live.mint.flow };
+}
+
+test("review round 2 (GPT's fault injection): a new Claude key whose edit fails after household.yaml was written keeps its sign-in's files; one the config refuses leaves none", async () => {
+  const dir = tempDir();
+  const config = new ConfigStore(join(dir, "household.yaml"), knownChannelKinds, []);
+  // The store's bookkeeping throws once, on the household it just wrote (after the rename, before it says written).
+  let armed = false;
+  const store = config as unknown as { noted: (household: { keys: { name: string }[] }, ...rest: unknown[]) => unknown };
+  const noted = store.noted.bind(config);
+  store.noted = (household, ...rest) => {
+    if (armed && household.keys.some((key) => key.name === "k") && readFileSync(join(dir, "household.yaml"), "utf8").includes("claude-signin:org-1")) { armed = false; throw new Error("bookkeeping failed"); }
+    return noted(household, ...rest);
+  };
+  const { live, flow } = claudeLive(dir, config);
+  const started = await flow.start("k");
+  armed = true;
+  await expect(flow.finish(started.id, "Abcdefgh1234#Ijklmnop5678")).rejects.toThrow("may or may not have been saved");
+  expect((await config.load()).keys.map(({ name, value }) => [name, value])).toEqual([["k", "claude-signin:org-1"]]);
+  expect(live.info("k")).toMatchObject({ orgId: "org-1" });
+  // Definitely refused (the write count at its largest: household.yaml as it was): nothing of that sign-in is left.
+  const { writeFileSync } = await import("node:fs");
+  const { countFileOf } = await import("../../src/infra/config-count");
+  const otherDir = tempDir();
+  const refused = new ConfigStore(join(otherDir, "household.yaml"), knownChannelKinds, []);
+  writeFileSync(countFileOf(join(otherDir, "household.yaml")), `${Number.MAX_SAFE_INTEGER}\n`);
+  const other = claudeLive(otherDir, refused);
+  const again = await other.flow.start("k2");
+  await expect(other.flow.finish(again.id, "Abcdefgh1234#Ijklmnop5678")).rejects.toThrow("was not saved");
+  expect(other.live.info("k2")).toBeUndefined();
 });
 
 test("a keeper whose key is removed during its renewal stays quiet: no line telling the owner to sign in again, nothing scheduled", async () => {

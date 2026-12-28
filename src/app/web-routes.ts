@@ -37,7 +37,7 @@ import { NOTE_MAX } from "../infra/config-schema";
 import { NotFoundError, type ConfigStore, type EditOptions } from "../infra/config-store";
 import type { EventLog } from "../infra/event-log";
 import type { WebHandler } from "../infra/web-server";
-import { PROVIDERS } from "../core/keys";
+import { PROVIDERS, type AgentKey } from "../core/keys";
 import type { AgentModels } from "./agent-models";
 import { agentHosts, agentOf, DEFAULT_AGENT, expectedMissesOf, harnessVariableWords, keyKind, knownCredentialSources, LEGACY_SIGNIN_WORDS, reservedEnvOf, typedKeyProblem, type Agents } from "./agents";
 import { namesSource } from "../core/credential-source";
@@ -226,7 +226,7 @@ export interface WebRoutesDeps {
    */
   setup?: SetupCatalog | (() => SetupCatalog);
   /** A key's sign-in as its source last saved it (whose, until when); undefined for a pasted key. */
-  signins?: (key: string) => KeySignin | undefined;
+  signins?: (key: Pick<AgentKey, "name" | "provider" | "value">) => KeySignin | undefined;
   /**
    * Removes a key through `edit` (given the options to pass on), its sign-in's data deleted in a task of its own, any
    * renewal of it ended first (p6-design.md §4.11): `done` once that deletion is over.
@@ -272,7 +272,11 @@ type Route = [method: string, pattern: RegExp, handle: (call: Call) => Promise<R
 
 const nameBody = z.strictObject({ name: z.string() });
 /** A sign-in started: its key, and the note of a new one where its source takes one (`house key signin … --note`). */
-const signinBody = z.strictObject({ key: z.string(), note: z.string().max(500).optional() });
+const signinBody = z.strictObject({
+  key: z.string(), note: z.string().max(500).optional(),
+  /** The caller's own id for a device sign-in, chosen before it asks: it can cancel that one while its VM comes up. */
+  attempt: z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/).optional(),
+});
 /** A ChatGPT sign-in: its key, and the note of a new one (`house key signin codex-chatgpt <name> --note`). */
 const deviceLoginBody = z.strictObject({ name: z.string(), note: z.string().max(500).optional() });
 const codeBody = z.strictObject({ code: z.string().min(1).max(1100) });
@@ -965,8 +969,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     // come here, so the daemon is the one process that touches a source's stores (a refresh rotates the refresh token).
     ["GET", /^\/api\/sources$/, async () => json(sourceSignins().list() satisfies SigninSourceView[])],
     ["POST", /^\/api\/sources\/([^/]+)\/signin$/, async ({ params: [source], request }) => {
-      const { key, note } = await bodyOf(request, signinBody);
-      return json(await sourceSignins().start(source!, key, note) satisfies SourceSigninView, 201);
+      const { key, note, attempt } = await bodyOf(request, signinBody);
+      return json(await sourceSignins().start(source!, key, note, attempt) satisfies SourceSigninView, 201);
     }],
     ["GET", /^\/api\/sources\/([^/]+)\/signin\/([^/]+)$/, async ({ params: [source, key] }) => json(sourceSignins().state(source!, key!) satisfies SourceSigninStateView)],
     // The code a code sign-in's page showed, for sign-in `signin`: typed into the waiting login; the key is saved once it takes it.
@@ -980,10 +984,11 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       return signedIn(source!, await sourceSignins().finishKey(source!, key!, code));
     }],
     // Key `key`'s sign-in left half-way (`?id=`: only that one, if it still is the key's): nothing stays behind.
+    // `tooLate`: it was being saved already, so it could not be cancelled (its outcome still comes).
     ["DELETE", /^\/api\/sources\/([^/]+)\/signin\/([^/]+)$/, async ({ params: [source, key], request }) => {
       const signin = new URL(request.url).searchParams.get("id");
-      await sourceSignins().cancelKey(source!, key!, signin ?? undefined);
-      return json({});
+      const { tooLate } = await sourceSignins().cancelKey(source!, key!, signin ?? undefined);
+      return json(tooLate ? { tooLate } : {});
     }],
     // TODO(v0.24): remove these aliases; `house key signin` and `house onboard` use `/api/sources/…` since v0.22, the web since v0.23.
     // The routes before sign-ins were found by source id, for one release (`LEGACY_SIGNIN_WORDS`): a device sign-in's

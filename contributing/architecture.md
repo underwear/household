@@ -127,11 +127,13 @@ web (own package) ──► /api of the daemon; types from src/
   written (a record that can't be written refuses the removal); a pasted key gets none. While a record of a name exists
   the name is refused (`refusal`): to every key added (`ConfigStore.guardKeys`, under its lock) and to a source's
   sign-in (`CredentialSourceDeps.removing`, at its start and again under its own lock right before it saves). A source
-  saves a sign-in's data and its key in one step under that lock (Claude's `state.lock`, Codex's store reservation, a
-  Codex attempt writing into a folder of its own until it is promoted), the lock its `forget` takes, so the deletion
+  saves a sign-in's data and its key in one step under that lock (Claude's `state.lock`, Codex's store lock
+  `CodexRenewals.lock`, a Codex attempt writing into a folder of its own until it is promoted), the lock its `forget`
+  takes, so the deletion
   always deletes. The task holds the key's renewals and ends the one under way at once (`LiveCredentialSource.hold`;
-  Claude's renewal holds its lock only to look and for the exchange, never across a VM's place, image, boot or
-  removal), deletes in each source on its own (tried again while it fails), and retires its own record once that
+  Claude's and ChatGPT's renewals hold their lock only to look and for the exchange and its write, never across a VM's
+  place, image, boot or removal; a ChatGPT hold prevents a dispatch, and only the deletion's `abort` discards a rotation
+  already dispatched, so a failed edit's provisional hold never loses a surviving key's token), deletes in each source on its own (tried again while it fails), and retires its own record once that
   succeeded (tried again on its own). The answer never waits for it. The stop waits for the deletions after its lease
   wait (same deadline): each finishes the step it is in, none is tried again in that run (one waiting for a retry is
   left to the next start, never holding the stop to its deadline). At the next start (`resume`, its reads tried again while they fail) a record whose name
@@ -582,8 +584,47 @@ printable characters, no space, shaped like no installed key kind and starting w
 dot-separated parts they have (Codex's 3, its old predicate exactly). Core refuses a typed key that is one, or matches
 that rule (`placeholderMatches`, the one matcher), wherever a typed key comes in (`typedKeyProblem`, from every installed
 harness's manifest: its plugin on, off or failed), and an override keeps the bundled one's. The ChatGPT sign-in
-source stays core's, in `src/agent-adapters/codex-app-server/` (`credential-source.ts`, `host-auth.ts`, `host-codex.ts`,
-`auth.ts`), until P6.9; it runs on the host's Codex, so no harness plugin's state matters to it. Tests use the plugin
+source stays core's, in `src/agent-adapters/codex-app-server/` (`credential-source.ts`, `renewals.ts`, `vm-renew.ts`,
+`vm-login.ts`, `auth.ts`; its legacy sweep is core's `src/infra/legacy-sweep.ts`), until P6.9. Its renewals run in utility VMs of the Codex
+harness's locked image (P6.4a, whatever the Codex plugin's state): a keeper per reload generation only reads each store
+(`CredentialSourceDeps.readKeyFile`, core's plain-folder rules, 64 KiB) and publishes its token with its usable cutoff;
+one `CodexRenewals` worker per live source renews one key at a time, its backoff outliving keepers, booting the VM with no
+lock held and taking the store's lock only for the final reread, the exchange (`vm-renew.ts`: the store by stdin, a guest
+driver with an inner deadline that reaps Codex's process group, up to three bounded read-backs, never a second exchange),
+the synced write and the outcome. `parseChatgptStore` is the one strict parse of a store (no duplicate keys, no BOM,
+consistent account claims, a marker-safe account id); what isn't the key's account's store is never sent. A first look
+may publish the access token from before a rotation under way for a moment (the outcome wakes the keepers at once),
+assuming a ChatGPT access token stays valid until its own expiry after a refresh (to confirm in P6.4's live check). Today
+nothing holds requests while a token is published: if the old one stops answering, its requests get the provider's
+refusal until the wake-up publishes the new one. Were that seen live, the fix is to withdraw the key's token while its
+exchange runs, so `SourceValues` holds its requests (up to 5 s, as for any key with a renewal under way and no token).
+The guest driver writes a completion marker only once Codex's process group is gone; recovery waits for it (bounded)
+and checks every candidate it reads back, all within the stop's lease wait (85 s for recovery, 95 s for the synced
+write, from the dispatch). A sign-in VM's known, harmless refusal (`vmExpectedMisses`: chatgpt.com's lookup) is an
+informational audit line; any other is a warning. The sweep of older builds' leftovers is core's
+(`infra/legacy-sweep.ts`, from the source's `LegacySweepSpec`). Its device sign-in
+runs in a sign-in VM of the same image too (P6.4b, `vm-login.ts`): Codex's own `login --device-auth` in one long
+exec, its log read back bounded until it shows the pinned device page and a code of the measured shape (anything else is
+refused in fixed words), its saved store read back once it exits 0. Each attempt is registered before anything is
+awaited (`DeviceAttempts`): a replacement, a cancel, a confirmed removal of its key (`hold().abort()`) or the stop's
+signal (`LiveCredentialSource.closeSignins`) ends it unless it has started saving, and it is checked again under the
+store's lock at promotion. Clients give each device sign-in its id before they ask (`attempt` in the POST), so a start
+still coming up can be followed (`starting`, with its phases) and cancelled; a late answer never stands for the next
+attempt; an id once used or cancelled (even before its POST came) is never started for twenty minutes, kept per source and
+key (past 256 of a key, or 4096 in all, a cancel by an id not seen yet is refused, try again, never one forgotten early), and a sign-in already saving can't be
+cancelled or replaced (`tooLate`) and stays to tell its outcome. A cancel ends a start at once through the queue, the
+network's reload, the image and the boot (`UtilityVms.open` races its signal): a place is let go at once when no VM can
+start, held until removal is confirmed when one may have. A key edit's outcome is the config store's to tell
+(`configKeys`, from `publishing`, called right before household.yaml's rename, and `afterWrite`): definitely refused
+before that (`KeyEditRefused`: a check, the lock, the write count, the temporary file; this attempt's file goes back to
+what was there, or goes alone, its folder and siblings kept), uncertain (`KeyEditUncertain`) or committed (the new file
+stays), for every source alike (a Claude sign-in's add removes its data only when refused); a previous store that can't
+be read is never overwritten. A save under way is joined by the stop (bounded), and any removal of a name ends that
+name's sign-ins under way (`endSignins`, called under the config's lock as the removal is written, and once confirmed):
+one already saving is marked, and its config edit, asked under that lock, publishes nothing. The owner reads only fixed words of a
+failure. The release build checks the packed archive's members before upload (exactly `bin/house` under `bin/`).
+Known residual risk until P6.8's `commit()`: a sign-in's file is written
+before its key in household.yaml (one lock orders them, nothing rolls both back). Tests use the plugin
 through `test/plugins/codex-kit.ts` (`codexAppServer`, `withCodex()`; `withClaudeCode()` has both).
 
 Harnesses are listed by name wherever they are offered (`byHarnessName`: the live registry, `describedHarnesses`,
@@ -1410,7 +1451,7 @@ built-in keepers (`Keeper`) run as key sources through `keeperSource` (`app/cred
   generation that boots a VM starts before `reloaded` resolves `true` (the reload committed **and** its queue job
   ended: `SourceValuesDeps.jobEnded`, from `QueueJobs`), whichever timer reaches it, and `false` starts nothing (the
   next `keep` decides again), never a fixed delay. Expiry and withdrawal never wait for it. Claude's keeper follows it
-  (`KeeperOptions.reloaded`); ChatGPT's first look may still refresh on the host, which boots no VM, until P6.4.
+  (`KeeperOptions.reloaded`), and so does ChatGPT's (P6.4a: its first look only reads and publishes).
 - **The gateway**: `outlook` answers key files too (the daemon sends every managed file there): a token's renewal under
   way (the generation in force's: a pending or cancelled one's never holds a request, nor lifts an end) holds the
   request (`HOLD_MS`, 5 s), then 503 `TOKEN_UNAVAILABLE` with `retry-after: 10`; an ended sign-in, 403 `SIGNIN_ENDED`;

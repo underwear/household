@@ -85,7 +85,7 @@ test("with a daemon running, no credential source runs in the CLI: sign-ins of e
   await keySignin(device.keyDeps, "codex-chatgpt", "fresh", { note: "family", pollMs: 10 });
   expect(device.said).toContain("Open https://auth.example/device on any device, sign in, and enter the code WXYZ-12345.");
   expect(device.said).toContain("key 'fresh' signed in; its sign-in stays with Household");
-  expect(daemon.calls.find(({ method, path }) => method === "POST" && path === "/api/sources/codex-chatgpt/signin")?.body).toEqual({ key: "fresh", note: "family" });
+  expect(daemon.calls.find(({ method, path }) => method === "POST" && path === "/api/sources/codex-chatgpt/signin")?.body).toEqual({ key: "fresh", attempt: expect.stringMatching(/^[0-9a-f-]{36}$/), note: "family" });
   // A removal: the daemon's route.
   expect(await keyRemove(device.keyDeps, "fresh")).toBe("daemon");
   expect(daemon.said()).toContain("DELETE /api/keys/fresh");
@@ -278,7 +278,7 @@ function house(dirs: Record<string, string>, ...args: string[]) {
   // Any harness binary the CLI would run notes it: nothing may.
   writeFileSync(join(bin, "codex"), `#!${process.execPath}\nimport { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(ran)}, 'ran');`, { mode: 0o700 });
   const child = Bun.spawn([process.execPath, cli, ...args], {
-    env: { ...process.env, ...dirs, PATH: `${bin}:${process.env.PATH}`, HOUSEHOLD_CODEX: join(bin, "codex") },
+    env: { ...process.env, ...dirs, PATH: `${bin}:${process.env.PATH}` },
     stdin: "pipe", stdout: "pipe", stderr: "pipe",
   });
   stops.push(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });

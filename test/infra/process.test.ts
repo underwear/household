@@ -34,3 +34,35 @@ test("raw command capture preserves whitespace and UTF-8 while runCommand trims 
   expect(await runCommand(command)).toEqual({ ok: true, stdout: "привет", stderr: "error" });
   expect(await runCommand(["sh", "-c", "printf failed >&2; exit 7"])).toEqual({ ok: false, stdout: "", stderr: "failed" });
 });
+
+/** A fake child whose streams give `chunks` (bytes), exiting 0. */
+function child(stdout: Uint8Array[], stderr: Uint8Array[] = []) {
+  const stream = (chunks: Uint8Array[]) => new ReadableStream<Uint8Array>({ start(controller) { for (const chunk of chunks) controller.enqueue(chunk); controller.close(); } });
+  let killed = false;
+  return { proc: { stdout: stream(stdout), stderr: stream(stderr), exited: Promise.resolve(0), kill: () => { killed = true; } }, killed: () => killed };
+}
+const bytes = (text: string) => new TextEncoder().encode(text);
+
+test("M7: with a byte limit, output past it fails with nothing kept, counted before decoding, on either stream", async () => {
+  expect(await collectCommand(child([bytes("abcd"), bytes("efgh")]).proc, { maxBytes: 8 })).toEqual({ ok: true, stdout: "abcdefgh", stderr: "", code: 0 });
+  const over = child([bytes("abcd"), bytes("efghi")]);
+  expect(await collectCommand(over.proc, { maxBytes: 8 })).toMatchObject({ ok: false, stdout: "", refused: "size" });
+  expect(over.killed()).toBe(true);
+  expect(await collectCommand(child([bytes("ok")], [bytes("x".repeat(9))]).proc, { maxBytes: 8 })).toMatchObject({ ok: false, stdout: "", refused: "size" });
+});
+
+test("M7: strict output must be UTF-8 (a character split across chunks is fine); a BOM is kept, never stripped", async () => {
+  const euro = bytes("€");
+  expect(await collectCommand(child([euro.slice(0, 1), euro.slice(1)]).proc, { strict: true })).toMatchObject({ ok: true, stdout: "€" });
+  expect(await collectCommand(child([new Uint8Array([0x7b, 0xff, 0x7d])]).proc, { strict: true })).toMatchObject({ ok: false, stdout: "", refused: "encoding" });
+  expect(await collectCommand(child([euro.slice(0, 2)]).proc, { strict: true })).toMatchObject({ ok: false, refused: "encoding" });
+  expect((await collectCommand(child([new Uint8Array([0xef, 0xbb, 0xbf, 0x7b, 0x7d])]).proc, { strict: true })).stdout).toBe("\uFEFF{}");
+  // Without strict, as before: lossy.
+  expect((await collectCommand(child([new Uint8Array([0x7b, 0xff, 0x7d])]).proc, {})).ok).toBe(true);
+});
+
+test("review H1: msb's own stderr has its own, larger bound: it never kills a command whose stdout is capped small", async () => {
+  const noisy = child([bytes("done\n")], [bytes("w".repeat(4096))]);
+  expect(await collectCommand(noisy.proc, { maxBytes: 256, maxStderrBytes: 65_536, strict: true })).toMatchObject({ ok: true, stdout: "done\n" });
+  expect(await collectCommand(child([bytes("x".repeat(300))]).proc, { maxBytes: 256, maxStderrBytes: 65_536 })).toMatchObject({ ok: false, refused: "size" });
+});

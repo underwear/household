@@ -110,7 +110,9 @@ async function ownFolder(root: string, name: string): Promise<string | undefined
 const msbJob = z.object({ id: z.unknown().optional(), state: z.unknown().optional() });
 const msbInventory = z.array(z.object({ name: z.string() }));
 /** `env`: added to the daemon's own environment for that process (`MicrosandboxStorageWatch.msbEnv`). */
-type RunOptions = { stdin?: string; timeoutMs?: number; signal?: AbortSignal; inherit?: boolean; env?: Readonly<Record<string, string>> };
+type RunOptions = { stdin?: string; timeoutMs?: number; signal?: AbortSignal; inherit?: boolean; env?: Readonly<Record<string, string>>; maxBytes?: number; maxStderrBytes?: number; strict?: boolean };
+/** What msb itself may print on stderr beside a bounded command (its own diagnostics: never the command's output). */
+const MSB_STDERR_MAX = 64 * 1024;
 type RunResult = { ok: boolean; stdout: string; stderr: string; code?: number };
 export type MicrosandboxRun = (command: string[], options: RunOptions) => Promise<RunResult>;
 
@@ -900,7 +902,7 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     return PASSING_STATUS[status] ?? status.toLowerCase();
   }
 
-  async exec(name: string, command: string[], stdin?: string, timeoutMs = 5_000, still?: CommitGuard, { lasting = false, signal }: { lasting?: boolean; signal?: AbortSignal } = {}): Promise<{ ok: boolean; output: string; fenced?: true; frozen?: true; unrun?: true }> {
+  async exec(name: string, command: string[], stdin?: string, timeoutMs = 5_000, still?: CommitGuard, { lasting = false, signal, maxOutput }: { lasting?: boolean; signal?: AbortSignal; maxOutput?: number } = {}): Promise<{ ok: boolean; output: string; fenced?: true; frozen?: true; unrun?: true }> {
     const freezes = this.options.freezes;
     // Frozen for a backup: nothing runs in it now (`unrun`), and that is no failure of the VM's (`frozen`).
     if (freezes?.frozen(name)) return { ok: false, output: "", frozen: true, unrun: true };
@@ -912,7 +914,7 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
       // A lasting one is bounded by its own timeout, never killed by a stop's cancel (`cancel`); a leased one runs on its
       // lease's signal besides (its end or cap stops it), and the process's last `cancel(true)` ends either.
       const own = signal ? AbortSignal.any([signal, this.lasting.signal]) : lasting ? this.lasting.signal : undefined;
-      try { result = await this.msb(["exec", "--stream", "--no-tty", "--timeout", `${Math.ceil(timeoutMs / 1000)}s`, name, "--", ...command], { stdin, timeoutMs: timeoutMs + 5_000, ...(own ? { signal: own } : {}) }, still); }
+      try { result = await this.msb(["exec", "--stream", "--no-tty", "--timeout", `${Math.ceil(timeoutMs / 1000)}s`, name, "--", ...command], { stdin, timeoutMs: timeoutMs + 5_000, ...(own ? { signal: own } : {}), ...(maxOutput === undefined ? {} : { maxBytes: maxOutput, maxStderrBytes: Math.max(maxOutput, MSB_STDERR_MAX), strict: true }) }, still); }
       catch (error) {
         if (error instanceof Lapsed) return { ok: false, output: "", fenced: true };
         throw error;

@@ -74,7 +74,7 @@ export function petKeys(placed: PlacedPet[], keys: AgentKey[], resolved: Readonl
 export type KeySignin = SigninInfo;
 
 /** The keys as the web UI and the API show them, with the pets that name each: never a value, only its description. */
-export function keyViews(agents: HarnessMap, household: Household, allowances?: (key: string) => Allowance | undefined, signins?: (key: string) => KeySignin | undefined, times: CredentialTimesOf = noTimes, sources: readonly CredentialSource[] = knownCredentialSources()): KeyView[] {
+export function keyViews(agents: HarnessMap, household: Household, allowances?: (key: string) => Allowance | undefined, signins?: (key: Pick<AgentKey, "name" | "provider" | "value">) => KeySignin | undefined, times: CredentialTimesOf = noTimes, sources: readonly CredentialSource[] = knownCredentialSources()): KeyView[] {
   const users = new Map<string, string[]>();
   for (const house of household.houses) {
     for (const pet of house.pets) if (pet.key !== undefined) users.set(pet.key, [...(users.get(pet.key) ?? []), `${house.name}/${pet.name}`]);
@@ -96,7 +96,7 @@ export function keyViews(agents: HarnessMap, household: Household, allowances?: 
     allowOverage: key.allowOverage === true,
     allowance: allowances?.(key.name) ?? null,
     accountConnectors: keyUseOf(agents, key)?.accountConnectors === true,
-    signin: signinView(sourceOf(key) ? signins?.(key.name) : undefined),
+    signin: signinView(sourceOf(key) ? signins?.(key) : undefined),
     source: sourceOf(key)?.id ?? null,
     ...(taken.has(key.provider) ? {} : { problem: UNKNOWN_PROVIDER_KEY }),
   }));

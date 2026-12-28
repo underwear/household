@@ -71,20 +71,25 @@ export interface UtilityAsk {
   closed?: () => void;
 }
 
-/** What a leased command runs under (p6-design.md §4.7): refused unless `still` right before it starts; run on `signal`. */
-export interface ExecGuard { still?: () => boolean; signal?: AbortSignal }
+/**
+ * What a leased command runs under (p6-design.md §4.7): refused unless `still` right before it starts; run on `signal`;
+ * at most `maxOutput` bytes of each stream (`UTILITY_OUTPUT_MAX` unless given), valid UTF-8.
+ */
+export interface ExecGuard { still?: () => boolean; signal?: AbortSignal; maxOutput?: number }
+/** The most bytes a utility VM's command may print on each stream, and take in, unless its guard says less (M7). */
+export const UTILITY_OUTPUT_MAX = 64 * 1024;
 
 /** A utility VM handed out: commands in it, and its end. */
 export interface UtilityVm {
   /** Runs `command`; once the VM is closed (its lifetime over, say) it resolves `ok: false`, whatever was running. */
-  exec(command: string[], stdin?: string, timeoutMs?: number, guard?: ExecGuard): Promise<{ ok: boolean; output: string }>;
+  exec(command: string[], stdin?: string, timeoutMs?: number, guard?: ExecGuard): Promise<{ ok: boolean; output: string; unrun?: true }>;
   /** Drops its subject (its reload scheduled, never waited for) and removes the VM; its place goes once it is gone. */
   close(): Promise<void>;
 }
 
 /** A VM as the runtime booted it (`PetPlane.runUtility`): commands in it (its removal is `UtilityVmsDeps.remove`'s). */
 export interface BootedUtility {
-  exec(command: string[], stdin?: string, timeoutMs?: number, guard?: ExecGuard): Promise<{ ok: boolean; output: string }>;
+  exec(command: string[], stdin?: string, timeoutMs?: number, guard?: ExecGuard): Promise<{ ok: boolean; output: string; unrun?: true }>;
 }
 
 export interface UtilityVmsDeps {
@@ -133,6 +138,8 @@ export class UtilityVms {
    */
   private readonly booting = new Set<Promise<void>>();
   private stopped = false;
+  /** By VM name, the source that asked for it, until its removal is confirmed: what its traffic is attributed to. */
+  private readonly sources = new Map<string, string>();
   /** The stop's one deadline for everything of the VMs' (`stop(deadline)`), and its passing. */
   private deadline?: number;
   private readonly passed = Promise.withResolvers<void>();
@@ -159,6 +166,9 @@ export class UtilityVms {
     return { held: places?.held ?? 0, waiting: places?.waiting.length ?? 0 };
   }
 
+  /** The source sign-in VM `pet` was opened for, until its removal is confirmed; undefined when unknown. */
+  sourceOf(pet: string): string | undefined { return this.sources.get(pet); }
+
   /** The VMs whose removal waits to be confirmed (tests, status). */
   unconfirmed(): number { return this.retrying.size; }
 
@@ -184,14 +194,23 @@ export class UtilityVms {
     };
     const letGo = await this.place(ask.source, () => tell("queued"), ask.signal, gone);
     const pet = `u-${randomBytes(5).toString("hex")}`;
+    this.sources.set(pet, ask.source);
     // Asked to boot: from here a VM of this name may exist, and its place goes only once its removal is confirmed.
     let asked = false;
     let settleBoot: (() => void) | undefined;
     let booted: BootedUtility | undefined;
+    /** Given up during the boot, its place and possible VM already seen to (`gaveUp` below). */
+    let released = false;
+    // The caller giving up (`signal`) ends its wait at once, through the network's reload, the image and the boot alike.
+    const gaveUp = new Promise<"gave-up">((resolve) => {
+      if (!ask.signal) return;
+      if (ask.signal.aborted) resolve("gave-up");
+      else ask.signal.addEventListener("abort", () => resolve("gave-up"), { once: true });
+    });
     try {
       if (!alive()) throw gone();
       this.deps.subjects.set(pet, utilitySubject(pet, ask.hosts));
-      await this.deps.network();
+      await Promise.race([this.deps.network(), gaveUp]);
       if (!alive()) throw gone();
       // Asked right before the VM is started, once its image is ready: from a yes on, a VM of this name may exist, and
       // a stop's drain waits for this boot until it is handed out or its first removal has begun.
@@ -204,16 +223,32 @@ export class UtilityVms {
         }
         return true;
       };
-      try {
-        asked = true;
-        booted = await this.deps.boot(image, { house: UTILITY_SUBJECT, pet }, ask.utility.env, {
-          utility: ask.purpose, ...(ask.progress ? { progress: tell } : {}), ...(ask.lasting ? { lasting: true } : {}), still: mayStart,
-        });
-      } catch (error) {
-        throw alive() ? error : gone();
+      asked = true;
+      const boot = this.deps.boot(image, { house: UTILITY_SUBJECT, pet }, ask.utility.env, {
+        utility: ask.purpose, ...(ask.progress ? { progress: tell } : {}), ...(ask.lasting ? { lasting: true } : {}), still: mayStart,
+      });
+      const outcome = await Promise.race([boot.then((vm) => ({ vm }), (error: unknown) => ({ error })), gaveUp.then(() => ({ gaveUp: true as const }))]);
+      if ("gaveUp" in outcome) {
+        released = true;
+        this.dropSubject(pet);
+        if (!settleBoot) {
+          // No VM can start any more (its start is asked of `still`, which now says no): its place goes at once.
+          this.sources.delete(pet);
+          letGo();
+          void boot.catch(() => {});
+        } else {
+          // A VM may exist: its place is held until its removal is confirmed, once the boot has returned.
+          const started = settleBoot;
+          void boot.catch(() => {}).finally(() => { void this.retire(pet, letGo).finally(started); });
+        }
+        throw gone();
       }
+      if ("error" in outcome) throw alive() ? outcome.error : gone();
+      booted = outcome.vm;
       if (!alive()) throw gone();
     } catch (error) {
+      // Given up during the boot: what it holds is let go above (at once, or once the VM is confirmed gone).
+      if (released) throw error;
       this.dropSubject(pet);
       // A failed partial boot, or a caller gone after the boot: its place is held until the VM is confirmed gone.
       // Its first removal awaited before the caller hears (a renewal's keeper holds its key until then, so a stop's wait
@@ -223,7 +258,7 @@ export class UtilityVms {
         const removal = this.retire(pet, letGo);
         settleBoot?.();
         await Promise.race([removal, this.passed.promise]);
-      } else letGo();
+      } else { this.sources.delete(pet); letGo(); }
       throw error;
     }
     const vm = this.handOut(ask, pet, booted, letGo);
@@ -292,10 +327,13 @@ export class UtilityVms {
     }, UTILITY_LIFETIME_MS[ask.purpose]);
     this.running.add(own);
     return Object.freeze({
-      exec: async (command: string[], stdin?: string, timeoutMs?: number, guard?: ExecGuard) => {
-        if (closing) return { ok: false, output: "" };
-        if (guard?.still && !guard.still()) return { ok: false, output: "" };
-        return Promise.race([booted.exec(command, stdin, timeoutMs, guard), closed]);
+      exec: async (command: string[], stdin?: string, timeoutMs?: number, guard?: ExecGuard): Promise<{ ok: boolean; output: string; unrun?: true }> => {
+        if (closing) return { ok: false, output: "", unrun: true };
+        if (guard?.still && !guard.still()) return { ok: false, output: "", unrun: true };
+        // What goes in and comes out is bounded before anything reads it (M7): a throwaway VM's answers are untrusted.
+        if (stdin !== undefined && Buffer.byteLength(stdin, "utf8") > UTILITY_OUTPUT_MAX) return { ok: false, output: "", unrun: true };
+        const bounded = { ...guard, maxOutput: Math.min(guard?.maxOutput ?? UTILITY_OUTPUT_MAX, UTILITY_OUTPUT_MAX) };
+        return Promise.race([booted.exec(command, stdin, timeoutMs, bounded), closed]);
       },
       close,
     });
@@ -326,6 +364,7 @@ export class UtilityVms {
     try { gone = await this.deps.remove(pet); } catch { gone = false; }
     if (gone) {
       this.retrying.delete(pet);
+      this.sources.delete(pet);
       letGo();
       return;
     }

@@ -236,7 +236,7 @@ test("the Keys page with a sign-in's harness off: its provider taken, its source
   expect(registry.agents.has("claude-code-tmux")).toBe(false);
   expect(registry.agents.installed!()).toMatchObject([{ name: "claude-code-tmux", on: false, providers: ["anthropic"] }]);
   const signin = { email: "owner@example.com", orgName: "Org", expiresAt: 1 };
-  const views = keyViews(registry.agents, { daemon: {}, keys: KEYS.filter((key) => key.name === "signin"), houses: [] } as unknown as Household, undefined, (key) => (key === "signin" ? signin : undefined));
+  const views = keyViews(registry.agents, { daemon: {}, keys: KEYS.filter((key) => key.name === "signin"), houses: [] } as unknown as Household, undefined, (key) => (key.name === "signin" ? signin : undefined));
   expect(views).toEqual([expect.objectContaining({ name: "signin", provider: "anthropic", kind: "Claude sign-in", source: "claude-signin", signin: expect.objectContaining({ email: "owner@example.com", orgName: "Org" }) })]);
   expect(views[0]!.problem).toBeUndefined();
   const catalog = setupCatalogOf(registry.agents);

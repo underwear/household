@@ -11,25 +11,36 @@ type CommandProcess = {
 };
 
 /** A command's deadline includes draining its pipes: a detached descendant can keep them open after it exits. */
+/**
+ * `maxBytes`: at most that many bytes of stdout (and of stderr, unless `maxStderrBytes` says otherwise), counted before
+ * decoding; past it the command is killed and fails (`refused: "size"`) with nothing of its output kept. `strict`: output
+ * must be valid UTF-8 (`refused: "encoding"` otherwise, nothing kept), a byte order mark kept as it came.
+ */
 export async function collectCommand(
   child: CommandProcess,
-  { timeoutMs, signal }: { timeoutMs?: number; signal?: AbortSignal },
-): Promise<{ ok: boolean; stdout: string; stderr: string; code?: number }> {
+  { timeoutMs, signal, maxBytes, maxStderrBytes, strict }: { timeoutMs?: number; signal?: AbortSignal; maxBytes?: number; maxStderrBytes?: number; strict?: boolean },
+): Promise<{ ok: boolean; stdout: string; stderr: string; code?: number; refused?: "size" | "encoding" }> {
   const output = { stdout: "", stderr: "" };
+  let refusal: "size" | "encoding" | undefined;
   const readers: ReadableStreamDefaultReader<Uint8Array>[] = [];
   const read = async (key: keyof typeof output) => {
     const stream = child[key];
     if (!stream || typeof stream === "number") return;
     const reader = stream.getReader();
     readers.push(reader);
-    const decoder = new TextDecoder();
+    const decoder = strict ? new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }) : new TextDecoder();
+    let bytes = 0;
+    const refuse = (why: "size" | "encoding") => { refusal ??= why; interrupt(why === "size" ? "output over its limit" : "output is not UTF-8"); };
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        output[key] += decoder.decode(value, { stream: true });
+        bytes += value.byteLength;
+        const limit = key === "stderr" ? maxStderrBytes ?? maxBytes : maxBytes;
+        if (limit !== undefined && bytes > limit) { refuse("size"); return; }
+        try { output[key] += decoder.decode(value, { stream: true }); } catch { refuse("encoding"); return; }
       }
-      output[key] += decoder.decode();
+      try { output[key] += decoder.decode(); } catch { refuse("encoding"); }
     } finally { reader.releaseLock(); }
   };
   let interrupted = false;
@@ -38,7 +49,7 @@ export async function collectCommand(
     interrupt = (reason) => {
       if (interrupted) return;
       interrupted = true;
-      resolve({ ok: false, ...output, stderr: output.stderr || reason });
+      resolve(refusal ? { ok: false, stdout: "", stderr: reason, refused: refusal } : { ok: false, ...output, stderr: output.stderr || reason });
       // Kill only the CLI, not its detached VM processes. Closing our readers does not wait for their EOF.
       try { child.kill("SIGKILL"); } catch { /* The CLI may already have exited. */ }
       for (const reader of readers) void reader.cancel().catch(() => {});

@@ -91,10 +91,22 @@ export interface SigninAccount {
 
 /** Throwaway sign-in VMs: one boots for a sign-in, or for a renewal, and goes after. */
 export type SigninVmMode = "signin" | "renew";
-/** How far a sign-in VM's boot has got: getting its image (the first one downloads it), booting, its harness's login. */
-export type SigninPhase = "image" | "booting" | "login";
-/** Runs a command in a sign-in VM; one that hangs past `timeoutMs` counts as failed. */
-export type SigninVmExec = (command: string[], stdin?: string, timeoutMs?: number) => Promise<{ ok: boolean; output: string }>;
+/**
+ * How far a sign-in VM's boot has got: waiting for one of its source's two places, getting its image (the first one
+ * downloads it), booting, its harness's login.
+ */
+export type SigninPhase = "queued" | "image" | "booting" | "login";
+/**
+ * What a command in a sign-in VM runs under: `still`, asked synchronously right before it is spawned (false: nothing
+ * runs, `unrun`); `signal`, its own abort (a removed key's renewal ended); `maxOutput`, the most bytes of each stream it
+ * may print, counted before decoding (past it, or not UTF-8: it fails with nothing of its output).
+ */
+export interface SigninExecGuard { still?(): boolean; signal?: AbortSignal; maxOutput?: number }
+/**
+ * Runs a command in a sign-in VM; one that hangs past `timeoutMs` counts as failed. `unrun`: nothing was spawned (its
+ * guard said no, or the VM was closed before it).
+ */
+export type SigninVmExec = (command: string[], stdin?: string, timeoutMs?: number, guard?: SigninExecGuard) => Promise<{ ok: boolean; output: string; unrun?: true }>;
 /** A VM of a source's harness, booted for one sign-in or renewal and removed after. */
 export interface SigninVm { exec: SigninVmExec; close(): Promise<void> }
 
@@ -104,17 +116,34 @@ export interface SavedKey { provider: Provider; value: string; note: string }
 /** The config's keys, as a source reads and saves its own. */
 export interface CredentialKeys {
   find(name: string): Promise<AgentKey | undefined>;
-  add(name: string, fields: SavedKey): Promise<void>;
+  /** Adds key `name`. `still`, asked under the config's lock before anything is written: false refuses (`KeyEditRefused`). */
+  add(name: string, fields: SavedKey, still?: () => boolean): Promise<void>;
   /**
    * Replaces key `name`'s fields. `replaces`, asked under the config's lock with the key as it is then: one it says no
-   * to (another kind of key put there meanwhile, a pasted one) refuses the edit with `KeyKindChanged`.
+   * to (another kind of key put there meanwhile, a pasted one) refuses the edit with `KeyKindChanged`; `still`, asked
+   * there too: false refuses it (`KeyEditRefused`). Both edits tell their outcome by what they throw: `KeyKindChanged`
+   * or `KeyEditRefused` (definitely refused, nothing published), `KeyEditUncertain` (its rename was asked for and not
+   * told done); resolving means committed.
    */
-  update(name: string, fields: SavedKey, replaces?: (current: AgentKey) => boolean): Promise<void>;
+  update(name: string, fields: SavedKey, replaces?: (current: AgentKey) => boolean, still?: () => boolean): Promise<void>;
 }
 
 /** A source's save refused: the key of its name became another kind meanwhile (a pasted key), never replaced by it. */
 export class KeyKindChanged extends HouseholdError {
   constructor(name: string) { super(`key '${name}' became another kind of key while it was being signed in (a pasted key, say): the sign-in was not saved`); }
+}
+
+/**
+ * A source's key edit (`CredentialKeys.add`/`update`) definitely refused before anything was published: household.yaml
+ * is as it was (its rule refused the change, its lock was not had). Said in fixed words; the cause is the owner's log's.
+ */
+export class KeyEditRefused extends HouseholdError {
+  constructor(name: string, readonly reason?: unknown) { super(`Household's config refused key '${name}' as it was (its note, say): it was not saved`); }
+}
+
+/** A source's key edit whose outcome can't be told (its write began and did not finish): it may be saved or not. */
+export class KeyEditUncertain extends HouseholdError {
+  constructor(name: string) { super(`key '${name}' may or may not have been saved: look at your keys before signing in again`); }
 }
 
 /** What a source is started with. */
@@ -141,7 +170,45 @@ export interface CredentialSourceDeps {
    * words, never deleted through. Called by its `forget`, under its own lock for the key. Absent: its own removal.
    */
   removeKey?(key: string): Promise<void>;
+  /**
+   * File `file` (`auth.json`) of key `key`'s folder, read by core's checked rules (app: infra/key-folders.ts): plain
+   * folders named exactly, a plain file with one name, no link followed, at most `max` bytes. Undefined: nothing there.
+   */
+  readKeyFile?(key: string, file: string, max: number): Promise<string | undefined>;
+  /** File `file` of key `key`'s folder written whole or not at all, synced to disk, by the same rules. */
+  writeKeyFile?(key: string, file: string, text: string): Promise<void>;
+  /** File `file` of key `key`'s folder removed alone (a link as a link), by the same rules; its folder and siblings stay. */
+  removeKeyFile?(key: string, file: string): Promise<void>;
+  /** `readKeyFile`, at once (the key list is built in one go): the same rules; undefined when nothing usable is there. */
+  readKeyFileSync?(key: string, file: string, max: number): string | undefined;
+  /** Fixed words only (never what a provider, a harness or a VM said): Household's log, as a warning. */
+  log?(text: string): void;
+  /** What older builds left in its folder swept by core's checked rules (app: infra/legacy-sweep.ts); see `LegacySweepSpec`. */
+  sweepLegacy?(spec: LegacySweepSpec, deps: LegacySweepDeps): Promise<void>;
   now?: () => number;
+}
+
+/**
+ * What a source's older builds left in its folder, by verified name (infra/legacy-sweep.ts): `attempts`, entries of its
+ * folder removed whole (never promoted); `scratch`, entries of a key's folder whose copy of the store (`scratchStore`, a
+ * path inside) is removed when byte-identical to the key's `store` (or absent), else kept, renamed once to `keptPrefix…`.
+ */
+export interface LegacySweepSpec {
+  attempts: RegExp;
+  scratch: RegExp;
+  store: string;
+  scratchStore: readonly string[];
+  keptPrefix: string;
+  /** The most bytes of a store compared. */
+  max: number;
+}
+export interface LegacySweepDeps {
+  /** Holding key `key`'s store (the source's own lock for it). */
+  lock<T>(key: string, job: () => Promise<T>): Promise<T>;
+  /** Why key `key` is being removed: its folder is core's deletion's, left alone. */
+  removing?(key: string): string | undefined;
+  /** A distinct copy of key `key`'s store was kept: said once, in the source's fixed words. */
+  kept?(key: string): void;
 }
 
 /** A removed key's renewals held by its deletion (`LiveCredentialSource.hold`). */
@@ -177,13 +244,17 @@ export interface DeviceLogin {
   code: string;
   /** Resolves once the key is saved; rejects when the sign-in did not finish. */
   done: Promise<void>;
-  cancel(): void;
+  /** Ends it, unless it has started saving: false then (too late: its outcome still comes). */
+  cancel(): boolean;
 }
 
 /** A sign-in by a device code, entered in any browser. */
 export interface DeviceSignin {
-  /** Key `name`'s sign-in for a browser: resolves once its link and code are known. */
-  start(name: string, note?: string): Promise<DeviceLogin>;
+  /**
+   * Key `name`'s sign-in for a browser: resolves once its link and code are known. `progress` hears each phase of its
+   * start; `signal` aborted: the start is given up (its VM, still coming, closed when it does).
+   */
+  start(name: string, note?: string, options?: { progress?(phase: SigninPhase): void; signal?: AbortSignal }): Promise<DeviceLogin>;
 }
 
 /** How a source mints a new sign-in. */
@@ -194,7 +265,7 @@ export interface LiveCredentialSource {
   /** Keeps its keys' tokens fresh (refresh, renewal), publishing each as it is. */
   refresh: Keeper;
   /** Whose key `key`'s sign-in is; undefined when it holds none for it. */
-  info(key: string): SigninInfo | undefined;
+  info(key: string, value?: string): SigninInfo | undefined;
   mint?: SigninMint;
   /**
    * Forgets what it holds for a key that was removed: its folder in the source's, tokens and all, under its own lock
@@ -209,6 +280,18 @@ export interface LiveCredentialSource {
   hold?(key: string): RenewalHold;
   /** Every job of it under way has ended (a shutdown waits: a renewal's tokens may be the only live ones until saved). */
   idle?(): Promise<void>;
+  /** Whether a renewal it dispatched (its tokens possibly rotated) has no outcome yet; absent: any job under way may have. */
+  exchanging?(): boolean;
+  /** Whether a store is being written right now (a renewal's rotated one, or a sign-in being saved): a stop lets it finish, bounded. */
+  writing?(): boolean;
+  /** Household is stopping: no new sign-in starts, and every one not saving yet is ended (at the stop's signal). */
+  closeSignins?(): void;
+  /**
+   * Key `key` is being removed (whichever source's it was; called under the config's lock as the removal is written,
+   * and again once it is confirmed): its sign-ins under way not saving yet end, and one saving publishes nothing (its
+   * edit, later under that lock, is refused).
+   */
+  endSignins?(key: string): void;
   stop?(): Promise<void>;
 }
 
@@ -233,6 +316,11 @@ export interface CredentialSource {
   readonly folder: string;
   /** What a sign-in VM of its harness may reach (tunnelled, never intercepted); absent: it boots none. */
   readonly vmHosts?: readonly Endpoint[];
+  /**
+   * What its sign-in VMs are known to try and be refused, harmlessly (measured: a lookup the work does not need): such a
+   * refusal is logged as an informational audit line, never a warning. Every other refusal stays one.
+   */
+  readonly vmExpectedMisses?: readonly Endpoint[];
   /**
    * The VM a sign-in or renewal boots (p6-design.md A.3, D21): the bundled, locked image of harness `image`, whatever
    * that harness's plugin's state; its user's `home`; `env` beside core's (core's `HOME`, proxy variables and

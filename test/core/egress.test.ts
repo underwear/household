@@ -180,7 +180,7 @@ describe("agent subjects", () => {
     expect(at("work", "sc-1", "omega.example.com:443")).toEqual({ verdict: "allow", subject: scout, intercept: false, reach: "any" });
     expect(at("work", "sibling", "github.com:443")).toMatchObject({ verdict: "allow", subject: work });
     expect(at("work", "sibling", "omega.example.com:443").verdict).toBe("deny");
-    expect(at("household-auth", "u-1", "api.anthropic.com:443")).toEqual({ verdict: "deny", subject: utility, reason: "host api.anthropic.com:443 is not allowed by Household for household 'household-auth'" });
+    expect(at("household-auth", "u-1", "api.anthropic.com:443")).toEqual({ verdict: "deny", subject: utility, reason: "host api.anthropic.com:443 is not allowed by Household for a sign-in VM" });
     expect(at("household-auth", "u-2", "platform.claude.com:443")).toEqual({ verdict: "deny", reason: "the caller's workspace has no network policy" });
   });
 
@@ -189,7 +189,7 @@ describe("agent subjects", () => {
   });
 
   test("the log names subjects as it always has: a scout and a utility by their house", () => {
-    expect([work, scout, utility].map(describeSubject)).toEqual(["workspace 'work'", "scout 'work'", "household 'household-auth'"]);
+    expect([work, scout, utility].map(describeSubject)).toEqual(["workspace 'work'", "scout 'work'", "a sign-in VM"]);
     expect([work, scout, utility].map(subjectHouse)).toEqual(["work", "work", "household-auth"]);
   });
 });

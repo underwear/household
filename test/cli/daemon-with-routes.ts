@@ -35,11 +35,13 @@ export interface RoutesDaemonOptions {
   /** …or fails then, with these words. */
   deviceFails?: string;
   startingFor?: number;
+  /** A device start's first phase, told at once, and how long the start then takes (ms) before its code. */
+  deviceStart?: { phase: "queued" | "image" | "booting"; ms: number };
   /** Removed keys' sign-ins still being deleted, as the daemon lists them (`KeyDeletions.deleting`). */
   signinDeletions?: { key: string; source: string; why: string }[];
 }
 
-export async function daemonWithRoutes(paths: Paths, config: ConfigStore, { deviceDoneAt = Infinity, deviceFails, startingFor = 0, signinDeletions = [] }: RoutesDaemonOptions = {}) {
+export async function daemonWithRoutes(paths: Paths, config: ConfigStore, { deviceDoneAt = Infinity, deviceFails, startingFor = 0, deviceStart, signinDeletions = [] }: RoutesDaemonOptions = {}) {
   const calls: ApiCall[] = [];
   /** The ids of the sign-ins the routes started, in order. */
   const started: string[] = [];
@@ -67,7 +69,8 @@ export async function daemonWithRoutes(paths: Paths, config: ConfigStore, { devi
   };
   let settle: (() => Promise<void>) | undefined;
   const device: DeviceSignin = {
-    start: async (name, note) => {
+    start: async (name, note, options) => {
+      if (deviceStart) { options?.progress?.(deviceStart.phase); await Bun.sleep(deviceStart.ms); }
       let end!: (error?: Error) => void;
       const done = new Promise<void>((resolve, reject) => { end = (error) => (error ? reject(error) : resolve()); });
       settle = async () => {
@@ -75,7 +78,7 @@ export async function daemonWithRoutes(paths: Paths, config: ConfigStore, { devi
         await save(name, { provider: "openai", value: "codex-chatgpt:own-account", note: note ?? "Household ChatGPT subscription" });
         end();
       };
-      return { url: DEVICE_URL, code: DEVICE_CODE, done, cancel: () => { settle = undefined; } };
+      return { url: DEVICE_URL, code: DEVICE_CODE, done, cancel: () => { settle = undefined; return true; } };
     },
   };
   const sourceSignins = new SourceSignins({
@@ -90,7 +93,7 @@ export async function daemonWithRoutes(paths: Paths, config: ConfigStore, { devi
     checks: withHttpChecks(channelChecks()), features: httpFeatures(), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
     removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
     state: () => "running", version: "0.1.0", events: new EventLog(join(tempDir(), "events.jsonl"), () => {}),
-    sourceSignins, signins: (key) => signedIn.get(key), removeSignin: async (_key, edit) => ({ value: await edit({}), done: Promise.resolve() }), signinDeletions: () => signinDeletions,
+    sourceSignins, signins: (key) => signedIn.get(key.name), removeSignin: async (_key, edit) => ({ value: await edit({}), done: Promise.resolve() }), signinDeletions: () => signinDeletions,
   });
   // The daemon's lock, as a running Household holds it from its first step: a `house` command takes it first and, finding
   // it the daemon's, goes through `/api`.

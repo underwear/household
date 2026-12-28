@@ -5,7 +5,7 @@ import { approvalRoutes, unreadableApprovalCount } from "./approval-routes";
 import { approvalRunFile, basisBlobs, basisPreview, runLineageFile, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
 import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-store";
 import { holdInstanceLock } from "../infra/instance-lock";
-import { STOP_BOUND_MS, STOP_DRAIN_CUT_MS, STOP_LEASE_WAIT_MS } from "../core/stop-bounds";
+import { STOP_BOUND_MS, STOP_DRAIN_CUT_MS, STOP_LEASE_WAIT_MS, STOP_WRITE_GRACE_MS } from "../core/stop-bounds";
 import { approvalCards } from "./approval-cards";
 import { connectorWriteTools } from "./connector-write-tools";
 import { buildConnectors, ConnectorNotWorking, connectionGone, connectorAccessRoutes, connectorKinds, LEGACY_CONNECTOR_ADOPTION, LEGACY_CONNECTOR_LISTS, LEGACY_CONNECTOR_REVISIONS, connectorToolProviders, declaredApprovals, everyConnector, listed, type ConnectorKind, type ConnectorOptions } from "./connectors";
@@ -81,7 +81,7 @@ import { guardStrayErrors, type StrayErrors } from "./stray-errors";
 import { petDisplay, petTitle, withoutPets, type House, type Household } from "../core/household";
 import { instructionsMovedNotice } from "../core/prompts";
 import { ENVIRONMENT_SETUP_RECOVERY_PROMPT } from "../core/instructions";
-import { sameEndpoint, type Endpoint } from "../core/network-policy";
+import { formatEndpoint, parseTarget, sameEndpoint, type Endpoint } from "../core/network-policy";
 import { ConfigStore, NotFoundError } from "../infra/config-store";
 import { serveAgentApi } from "../infra/agent-api";
 import { serveControl } from "../infra/control-socket";
@@ -572,11 +572,46 @@ export function houseSubject(house: House, pets: PlacedPet[]): SubjectSpec {
 }
 
 /**
- * Where an entry of the gateway's log goes. A scout's traffic is told to its run (`fact`) alone: the event log gets only
- * that it went out, never where (its host, the address it went to) or why. Anyone else's goes to the log through the
- * folding of repeated denies (`fold`).
+ * What a gateway entry may show of traffic whose text no one vouches for (p6-design.md P6.4a H4): a sign-in VM's (it
+ * holds a refresh token, and anything it sends may be made to carry it) and one whose caller is not identified yet. Kept:
+ * who (the subject), the verdict and a fixed reason; the endpoint only as a label known independently of the traffic
+ * (`known`: one its VM was declared to reach). Never the method, the target as sent, the address or a diagnostic.
  */
-export function routeProxyLog(entry: ProxyLogEntry, to: { fact: (house: string, pet: string, target: string, outcome: string) => void; append: (event: HouseholdEvent) => void; fold: (entry: ProxyLogEntry) => void }): void {
+export function withheldProxyEntry(entry: ProxyLogEntry, known: (pet: string | undefined, target: Endpoint) => boolean): ProxyLogEntry {
+  const utility = entry.subject?.kind === "agent" && entry.subject.house === UTILITY_SUBJECT;
+  const parsed = utility ? parseTarget(entry.target) : undefined;
+  const target = parsed && known(entry.pet, parsed) ? formatEndpoint(parsed) : utility ? "[an undeclared host]" : "[a request from an unidentified caller]";
+  if (entry.kind === "request") return { ...entry, method: "REQUEST", target, reason: undefined };
+  const reason = entry.verdict === "ALLOW" ? undefined : utility ? (entry.policy ? "not one of its declared hosts" : "refused") : "unidentified caller";
+  return { ...entry, method: "CONNECT", target, address: undefined, reason };
+}
+
+/**
+ * Whether sign-in VM `pet`'s refusal of `target` is one its own source declared harmless (`vmExpectedMisses`): by the
+ * VM's identity (`sourceOf`, the source that opened it), never any source's list; a VM with no source known has none.
+ */
+export function expectedMissOf(sourceOf: (pet: string) => string | undefined, sources: readonly Pick<CredentialSource, "id" | "vmExpectedMisses">[]) {
+  return (pet: string | undefined, target: Endpoint): boolean => {
+    const id = pet === undefined ? undefined : sourceOf(pet);
+    const source = id === undefined ? undefined : sources.find((each) => each.id === id);
+    return (source?.vmExpectedMisses ?? []).some((each) => sameEndpoint(each, target));
+  };
+}
+
+/**
+ * Where an entry of the gateway's log goes. A sign-in VM's and an unidentified caller's are first cut to what may be
+ * shown (`withheldProxyEntry`). A scout's traffic is told to its run (`fact`) alone: the event log gets only that it went
+ * out, never where (its host, the address it went to) or why. Anyone else's goes to the log through the folding of
+ * repeated denies (`fold`).
+ */
+export function routeProxyLog(raw: ProxyLogEntry, to: { fact: (house: string, pet: string, target: string, outcome: string) => void; append: (event: HouseholdEvent) => void; fold: (entry: ProxyLogEntry) => void; known?: (pet: string | undefined, target: Endpoint) => boolean; expected?: (pet: string | undefined, target: Endpoint) => boolean; audit?: (target: string) => void }): void {
+  const untrusted = !raw.subject || (raw.subject.kind === "agent" && raw.subject.house === UTILITY_SUBJECT);
+  // A sign-in VM's refusal of a lookup it is known to try and not need (`vmExpectedMisses`): an audit line, no warning.
+  if (untrusted && raw.subject && raw.kind === "connect" && raw.verdict === "DENY" && raw.policy) {
+    const target = parseTarget(raw.target);
+    if (target && to.expected?.(raw.pet, target) && to.audit) return to.audit(formatEndpoint(target));
+  }
+  const entry = untrusted ? withheldProxyEntry(raw, to.known ?? (() => false)) : raw;
   if (entry.subject?.kind !== "agent" || entry.subject.role !== "scout") return to.fold(entry);
   to.fact(entry.subject.house, entry.pet!, entry.target, entry.kind === "connect" ? entry.verdict : String(entry.status));
   const where = { target: "[scout network activity]", reason: undefined };
@@ -1176,11 +1211,11 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   const launchSigninVm = (source: CredentialSource) => async (mode: SigninVmMode, progress?: (phase: SigninPhase) => void, signal?: AbortSignal): Promise<SigninVm> => {
     if (!source.utility) throw new HouseholdError(`this Household boots no VMs for ${source.service} sign-ins`);
     // A renewal's commands outlast a stop's cancel: once it has handed the refresh token in, its new tokens are the only
-    // live ones until saved, and the stop waits for it (`stop`, below), whichever harness's source it is. A built-in
-    // sign-in hears no `queued` (its phases are the image's and the boot's).
+    // live ones until saved, and the stop waits for it (`stop`, below), whichever harness's source it is. Its phases go
+    // to the sign-in's progress as they come, waiting for a place (`queued`) included.
     return utilityVms.open({
       source: source.id, service: source.service, utility: source.utility, hosts: source.vmHosts ?? [], purpose: mode, lasting: mode === "renew", ...(signal ? { signal } : {}),
-      ...(progress ? { progress: (phase: UtilityPhase) => { if (phase !== "queued") progress(phase); } } : {}),
+      ...(progress ? { progress: (phase: UtilityPhase) => progress(phase) } : {}),
     });
   };
   // A name whose removed key's sign-in is still being deleted is refused to a source's sign-in (its start, and its save
@@ -1188,6 +1223,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   const sources = startCredentialSources(knownCredentialSources(), paths.configFile, (source) => ({
     keys: configKeys(config),
     removing: (name: string) => keyDeletions.refusal(name),
+    log: (text: string) => events.warn(text),
     ...(source.vmHosts ? { launch: launchSigninVm(source) } : {}),
     // A key a sign-in saved takes effect.
     apply: async () => { await applyConfig(); },
@@ -1727,7 +1763,25 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
    * for, so none is cut by the runtime's last cancel. Resolves to whether the VMs were all done in time.
    */
   const renewalsThenDrain = async (deadline: number): Promise<boolean> => {
-    await Promise.race([Promise.all([sourceValues.settled(), plugins.leasesSettled(), ...sources.map(({ live }) => live.idle?.())]), Bun.sleep(Math.max(0, deadline - Date.now()))]);
+    // Each built-in source's own renewals, told apart: one still under way at the deadline is said in fixed words (the
+    // plugin lease line covers plugins only).
+    const own = sources.flatMap(({ source, live }) => {
+      if (!live.idle) return [];
+      const each = { service: source.service, done: false, over: Promise.resolve(), exchanging: () => (live.exchanging ? live.exchanging() : true), writing: () => live.writing?.() === true };
+      each.over = live.idle().then(() => { each.done = true; }, () => { each.done = true; });
+      return [each];
+    });
+    await Promise.race([Promise.all([sourceValues.settled(), plugins.leasesSettled(), ...own.map(({ over }) => over)]), Bun.sleep(Math.max(0, deadline - Date.now()))]);
+    // A rotated store being written at the deadline is not cut: it gets a few seconds more (bounded, inside the stop's
+    // own bound), and is said in its own words if it still goes on.
+    const writing = own.filter((each) => !each.done && each.writing());
+    if (writing.length) await Promise.race([Promise.all(writing.map(({ over }) => over)), Bun.sleep(STOP_WRITE_GRACE_MS)]);
+    for (const each of own) {
+      if (each.done) continue;
+      if (each.writing()) events.warn(`stopping: a ${each.service} sign-in's renewed token was still being written when Household stopped; if its bots get no answers, sign in again`);
+      // Only a renewal that may have rotated its tokens: one still booting at the deadline sent nothing.
+      else if (each.exchanging()) events.warn(`stopping: a ${each.service} sign-in's renewal did not finish before Household stopped; if its bots get no answers, sign in again`);
+    }
     plugins.endOpenLeases();
     return utilityVms.drain();
   };
@@ -1744,8 +1798,10 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   stopControl.onBegin((at) => {
     // No plugin's reload turns a plugin on from here (a finish's, a window's, a harness's retry), in the job too.
     stoppingNow = true;
-    // No built-in renewal starts (P-5), and no plugin takes a lease; open leases end at the lease deadline.
+    // No built-in renewal starts (P-5), and no plugin takes a lease; open leases end at the lease deadline. No built-in
+    // sign-in starts either, and each not saving yet ends now (P6.4b H6), before any VM is closed.
     sourceValues.closeRenewals();
+    for (const { live } of sources) { try { live.closeSignins?.(); } catch { /* the rest of the stop goes on */ } }
     const bounds = stopBounds(at);
     plugins.closeLeases(bounds.leases, bounds.drainCut);
   });
@@ -3462,7 +3518,16 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         // Whose each sign-in is, from the first source that holds one of that name.
         signins: (key) => signinInfo(sources, key),
         // Its sign-in's data deleted in a task of its own, its renewal cut first (the answer never waits for it).
-        removeSignin: (key, edit) => keyDeletions.remove(key, edit),
+        // A confirmed removal of a name ends every sign-in of that name under way, whichever source's the key was (a
+        // pasted key's removal too): none reclaims the name later (P6.4b M4). Its deletion stays its owner's.
+        // Ended under the config's lock as the removal is written (`publishing`), so a sign-in saving now, whose edit
+        // waits for that lock, publishes nothing; and again once confirmed.
+        removeSignin: async (key, edit) => {
+          const end = () => { for (const { live } of sources) { try { live.endSignins?.(key); } catch { /* the removal stands */ } } };
+          const removed = await keyDeletions.remove(key, (options) => edit({ ...options, publishing: () => { end(); options.publishing?.(); } }));
+          end();
+          return removed;
+        },
         signinDeletions: () => keyDeletions.deleting(),
         credentialTimes,
         generatedTokens,
@@ -3769,7 +3834,15 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       } catch { events.error("Monitoring unavailable: could not open metrics database"); }
       await startWeb(loaded.daemon.webPort ?? deps.defaultPorts?.web ?? DEFAULT_WEB_PORT);
       await network.reset((entry) => {
-        routeProxyLog(entry, { fact: (house, pet, target, outcome) => scouts.networkFact(house, pet, target, outcome), append: (event) => events.append(event), fold: (each) => denies.log(each) });
+        routeProxyLog(entry, {
+          fact: (house, pet, target, outcome) => scouts.networkFact(house, pet, target, outcome), append: (event) => events.append(event), fold: (each) => denies.log(each),
+          // A sign-in VM's endpoint, shown only when its VM (or, once it is gone, a built-in source) was declared to reach it.
+          known: (pet, target) => (pet !== undefined && (utilities.get(pet)?.policy.allow ?? []).some((each) => sameEndpoint(each, target)))
+            || knownCredentialSources().some((source) => (source.vmHosts ?? []).some((each) => sameEndpoint(each, target))),
+          // Only the launching source's own known misses, by the VM's identity: one with no source known keeps its warning.
+          expected: expectedMissOf((pet) => utilityVms.sourceOf(pet), knownCredentialSources()),
+          audit: (target) => events.info(`a sign-in VM was refused ${target}, as expected: its work needs only its declared hosts`),
+        });
       }, {
         guard: (pet, target) => allowances.guard(pet, target), observe: (pet, target, headers) => allowances.observe(pet, target, headers),
         // A sign-in's key, or an owner's secret a plugin's credential source keeps: whether a value is coming.
@@ -3877,7 +3950,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     for (const { source, live } of sources) {
       if (source.remindDays === undefined) continue;
       for (const key of household.keys.filter((key) => namesSource(source, key))) {
-        const info = live.info(key.name);
+        const info = live.info(key.name, key.value);
         const said = `${source.id}.reminded.v1.${key.name}`;
         const reminder = info && signinReminder(source, key.name, info, Date.now(), records.get(said));
         if (!reminder) continue;

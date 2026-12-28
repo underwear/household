@@ -270,7 +270,7 @@ function KeyConnect({ method, keys, back, refresh, onDone }: { method: KeyMethod
       title={method.label}
       hint={method.input.kind === "paste" ? <>Saved as key <span className="id">{name}</span> when you set it all up. Manage keys later in Settings.</> : <>Saved as key <span className="id">{name}</span> as soon as you are signed in.</>}
       back={connect.waiting ? undefined : back}
-      primary={connect.waiting
+      primary={connect.waiting || connect.startingDevice
         ? <button className="btn" onClick={connect.cancel}>Cancel sign-in</button>
         : <button className="btn primary" disabled={action.busy || connect.empty} onClick={go}>{action.busy ? connect.busyLabel : method.input.kind === "paste" ? "Next" : connect.label}</button>}
     >

@@ -339,7 +339,18 @@ export async function runBridge(options: BridgeOptions = {}) {
   return { stop, socket, closed, get ready() { return ready; }, get failure() { return failure; } };
 }
 
-if (import.meta.main) {
+/**
+ * Whether this VM is one of Household's throwaway ones (`HOUSEHOLD_UTILITY`: a ChatGPT sign-in or a renewal of one):
+ * never a bot. It only stays up while Household runs its commands in it; no bridge, no workspace, no socket.
+ */
+export const isUtilityVm = (env: Record<string, string | undefined>): boolean => env.HOUSEHOLD_UTILITY === "signin" || env.HOUSEHOLD_UTILITY === "renew";
+
+if (import.meta.main && isUtilityVm(process.env)) {
+  // Kept up until Household removes the VM: its sign-in or renewal runs as Household's own commands.
+  setInterval(() => {}, 1 << 30);
+  process.on("SIGTERM", () => process.exit(0));
+  process.on("SIGINT", () => process.exit(0));
+} else if (import.meta.main) {
   const bridge = await runBridge();
   if (!bridge.ready) { console.error(`${bridge.failure ?? "Codex startup failed"}; the bot stopped`); process.exit(1); }
   let shuttingDown = false;

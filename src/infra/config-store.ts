@@ -51,11 +51,13 @@ export interface ConfigEvidence { before: string; after: string }
 export const configDigest = (text: string) => createHash("sha256").update(text).digest("hex");
 /**
  * An edit's hooks: `beforeWrite` with its evidence once it is checked, just before its text is written (throwing stops
- * it); `afterWrite` once that text is written for good, still under the config's lock (throwing fails the call, though
- * the edit is written: the caller tells the two apart).
+ * it; its write count and the file may still refuse it after); `publishing` once nothing can refuse it any more, right
+ * before the rename that can publish its text (a failure before it left household.yaml as it was: the count refused, the
+ * lock, a check, the temporary file); `afterWrite` once that text is written for good, still under the config's lock
+ * (throwing fails the call, though the edit is written: the caller tells the two apart).
  */
 export interface EditOptions {
-  beforeWrite?(evidence: ConfigEvidence): void; afterWrite?(): void;
+  beforeWrite?(evidence: ConfigEvidence): void; publishing?(): void; afterWrite?(): void;
   /**
    * Asked under the file's lock with the config as it is now (after any edit that committed first), before the change:
    * a problem refuses the edit, nothing written. What a caller's stronger rule needs of the very config it edits.
@@ -170,6 +172,7 @@ interface Session {
   /** The config's write count when it began: what each step's household is noted with (its ids good within it). */
   count: number;
   before: ((evidence: ConfigEvidence) => void)[];
+  publishing: (() => void)[];
   after: (() => void)[];
 }
 
@@ -1280,7 +1283,7 @@ export class ConfigStore {
         options.beforeWrite?.({ before: configDigest(previousText ?? ""), after: configDigest(text) });
         ticket?.publish();
         const count = await this.countWrite();
-        await writeWhole(this.path, text);
+        await writeWhole(this.path, text, options.publishing);
         this.noted(written, text, count);
         // Written for good (no rollback after this): the caller may record that it was.
         options.afterWrite?.();
@@ -1333,6 +1336,7 @@ export class ConfigStore {
     session.doc = doc;
     session.household = this.noted(written, doc.toString(), session.count);
     if (options.beforeWrite) session.before.push(options.beforeWrite);
+    if (options.publishing) session.publishing.push(options.publishing);
     if (options.afterWrite) session.after.push(options.afterWrite);
     return written;
   }
@@ -1353,7 +1357,7 @@ export class ConfigStore {
         if (doc.hasIn(["secrets"])) throw new HouseholdError("Legacy secrets need migration before editing: run house migrate apply, or start Household to migrate with a backup");
         if (fresh || !isMap(doc.contents)) setConfigVersion(doc, CONFIG_VERSION);
         const start = doc.toString();
-        const session: Session = { doc, household, count: await this.writeCount(), before: [], after: [] };
+        const session: Session = { doc, household, count: await this.writeCount(), before: [], publishing: [], after: [] };
         const tx = Object.create(this) as ConfigStore;
         tx.session = session;
         const value = await work(tx);
@@ -1362,7 +1366,7 @@ export class ConfigStore {
         for (const before of session.before) before({ before: configDigest(previousText), after: configDigest(text) });
         ticket?.publish();
         const count = await this.countWrite();
-        await writeWhole(this.path, text);
+        await writeWhole(this.path, text, () => { for (const publishing of session.publishing) publishing(); });
         this.noted(session.household, text, count);
         for (const after of session.after) after();
         for (const listener of this.written) { try { listener(session.household); } catch { /* derived state */ } }
@@ -1410,13 +1414,16 @@ function knownHouse(household: Household, name: string): House {
 /**
  * Writes the file whole: a temp file next to the real one (a symlinked config stays a symlink), mode 600 always
  * (it holds the keys and bot tokens), renamed over it, so a reader sees the old file or the new one, never half of it.
+ * `beforeRename`: called once the temp file is written, right before the rename that can publish it (a failure before
+ * it left the file as it was).
  */
-async function writeWhole(path: string, text: string): Promise<void> {
+async function writeWhole(path: string, text: string, beforeRename?: () => void): Promise<void> {
   const real = await realpath(path).catch(() => path);
   const temp = join(dirname(real), `.${basename(real)}.${randomBytes(6).toString("hex")}.tmp`);
   try {
     await writeFile(temp, text, { mode: 0o600 });
     await chmod(temp, 0o600); // past the umask
+    beforeRename?.();
     await rename(temp, real);
   } catch (error) {
     await rm(temp, { force: true });

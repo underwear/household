@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { KeyView, KeysView, SigninSourceView, SourceSigninStateView, SourceSigninView } from "../app/web-views";
 import { removeKeyStopped } from "../app/key-deletions";
@@ -68,7 +69,7 @@ const signinState = z.object({
   flow: z.enum(["code", "device"]),
   id: z.string().nullable(),
   status: z.enum(["none", "starting", "waiting", "done", "failed"]),
-  progress: z.object({ phase: z.enum(["image", "booting", "login"]), since: z.number(), startedAt: z.number() }).nullable(),
+  progress: z.object({ phase: z.enum(["queued", "image", "booting", "login"]), since: z.number(), startedAt: z.number() }).nullable(),
   error: z.string().optional(),
 });
 /** Each route's view (what the route answers, `satisfies` there) gives at least what its schema reads. */
@@ -117,14 +118,20 @@ export async function signInThroughDaemon(paths: Paths, io: SigninIo, source: st
 
 async function deviceAtTerminal(paths: Paths, io: SigninIo, view: SigninSourceView, key: string, options: SigninOptions): Promise<void> {
   const replaces = (await answer(keyList, paths, "GET", "/api/keys")).some((each) => each.name === key);
-  const started = await answer(startedSignin, paths, "POST", signinPath(view.id), { key, ...(options.note === undefined ? {} : { note: options.note }) });
-  if (started.flow !== "device") throw new HouseholdError(`the ${view.service} sign-in did not give a code to enter`);
-  const cancel = () => api(paths, "DELETE", keyPath(view.id, key, started.id));
+  // Its id is this command's own, chosen before the start is asked for: a Ctrl-C while the VM comes up cancels exactly
+  // this sign-in (never one started elsewhere since), and the handler is there before the request goes.
+  const attempt = randomUUID();
+  const cancel = async () => {
+    const answered = await api<{ tooLate?: boolean }>(paths, "DELETE", keyPath(view.id, key, attempt));
+    if (answered?.tooLate) io.say(`Too late to cancel: the ${view.service} sign-in was already being saved.`);
+  };
   const undo = onInterrupt(cancel);
   try {
     io.say(`Starting a new ${view.service} sign-in for key '${key}'.`);
     if (replaces) io.say(`A new sign-in replaces the one key '${key}' has.`);
     for (const line of view.about) io.say(line);
+    const started = await withProgress(io, paths, view.id, key, options.pollMs ?? 2000, answer(startedSignin, paths, "POST", signinPath(view.id), { key, attempt, ...(options.note === undefined ? {} : { note: options.note }) }), attempt);
+    if (started.flow !== "device") throw new HouseholdError(`the ${view.service} sign-in did not give a code to enter`);
     io.say(`Open ${inline(started.url)} on any device, sign in, and enter the code ${inline(started.code)}.`);
     for (const deadline = Date.now() + (options.waitMs ?? DEVICE_WAIT_MS); ;) {
       const state = await answer(signinState, paths, "GET", keyPath(view.id, key));
@@ -193,19 +200,23 @@ function said(io: SigninIo, view: SigninSourceView, key: string, { keys }: z.inf
 }
 
 const PHASES: Record<NonNullable<SourceSigninStateView["progress"]>["phase"], string> = {
+  queued: "Waiting for a sign-in VM (two at most run at once)…",
   image: "Downloading the sign-in VM's image (only the first time: it can take several minutes)…",
   booting: "Booting the sign-in VM…",
   login: "Starting the sign-in in the VM…",
 };
 
 /** `starting`, saying each phase of the sign-in's start as it begins (the first one downloads an image: minutes). */
-async function withProgress<T>(io: SigninIo, paths: Paths, source: string, key: string, pollMs: number, starting: Promise<T>): Promise<T> {
+async function withProgress<T>(io: SigninIo, paths: Paths, source: string, key: string, pollMs: number, starting: Promise<T>, attempt?: string): Promise<T> {
   let said: string | undefined;
   let done = false;
   const look = async () => {
     const state = await answer(signinState, paths, "GET", keyPath(source, key)).catch(() => undefined);
+    // A device start's progress is its own (by its id), never another's of the key; its first phase is said whatever it
+    // is (a cached image goes straight to the boot). A code sign-in's start says its first boot itself.
+    if (attempt !== undefined && state?.id !== attempt) return;
     const phase = state?.progress?.phase;
-    if (done || !phase || phase === said || (phase === "booting" && !said)) return;
+    if (done || !phase || phase === said || (attempt === undefined && phase === "booting" && !said)) return;
     said = phase;
     io.say(`  ${PHASES[phase]}`);
   };
