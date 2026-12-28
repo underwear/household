@@ -27,8 +27,10 @@ export interface ContainerRuntime {
    * `lasting`: its outcome is the only copy of something (a sign-in renewal's new tokens): a `cancel()` spares it, its
    * own timeout bounds it. `signal`: it runs on this signal (a renewal's lease, p6-design.md §4.7): a `cancel()` spares
    * it too, its abort (or its own timeout) stops it; `cancel(true)` still ends it as the process exits.
+   * `maxOutput`: at most that many bytes of each of its streams, counted before decoding, which must be valid UTF-8:
+   * past it, or not UTF-8, it is killed and fails with nothing of its output (a throwaway VM's answers are untrusted).
    */
-  exec(container: string, command: string[], stdin?: string, timeoutMs?: number, still?: CommitGuard, options?: { lasting?: boolean; signal?: AbortSignal }): Promise<{ ok: boolean; output: string; fenced?: true; frozen?: true; unrun?: true }>;
+  exec(container: string, command: string[], stdin?: string, timeoutMs?: number, still?: CommitGuard, options?: { lasting?: boolean; signal?: AbortSignal; maxOutput?: number }): Promise<{ ok: boolean; output: string; fenced?: true; frozen?: true; unrun?: true }>;
   /** Runs an interactive command in a container on the caller's terminal; resolves to its exit code. */
   attach(container: string, command: string[]): Promise<number>;
   /** A container by name (running or not, Household's or not), or undefined when there is none. */

@@ -13,6 +13,7 @@ import { daemonWithRoutes, DEVICE_CODE, DEVICE_URL, type RoutesDaemonOptions } f
 const cli = join(import.meta.dir, "..", "..", "src", "cli", "main.ts");
 const credential = (exp = Math.floor(Date.now() / 1000) + 3600) => ({ auth_mode: "chatgpt", tokens: {
   account_id: "own-account", access_token: `e30.${Buffer.from(JSON.stringify({ exp })).toString("base64url")}.private-signature`, refresh_token: "portable-refresh-secret",
+  id_token: `e30.${Buffer.from(JSON.stringify({ email: "owner@example.invalid" })).toString("base64url")}.private-signature`,
 } });
 
 function setupLogin() {
@@ -139,7 +140,7 @@ console.log('Open https://auth.openai.com/codex/device and enter ABCD-EFGHI');
 writeFileSync(join(home, 'started'), '1');
 const go = () => { const tags = ['a', 'b']; for (const tag of tags) if (existsSync(join(dirname(home), 'go-' + tag)) && existsSync(join(home, 'tag-' + tag))) return tag; return undefined; };
 const until = Date.now() + 20000;
-const wait = async () => { for (;;) { if (Date.now() > until) process.exit(1); const tag = go(); if (tag) { writeFileSync(join(home, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', tokens: { account_id: 'own-account', access_token: 'e30.' + Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url') + '.sig-' + tag, refresh_token: 'refresh-' + tag } })); return; } await new Promise((r) => setTimeout(r, 20)); } };
+const wait = async () => { for (;;) { if (Date.now() > until) process.exit(1); const tag = go(); if (tag) { writeFileSync(join(home, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', tokens: { account_id: 'own-account', access_token: 'e30.' + Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url') + '.sig-' + tag, refresh_token: 'refresh-' + tag, id_token: 'e30.e30.sig' } })); return; } await new Promise((r) => setTimeout(r, 20)); } };
 await wait();`);
 }
 

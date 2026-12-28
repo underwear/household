@@ -71,20 +71,25 @@ export interface UtilityAsk {
   closed?: () => void;
 }
 
-/** What a leased command runs under (p6-design.md §4.7): refused unless `still` right before it starts; run on `signal`. */
-export interface ExecGuard { still?: () => boolean; signal?: AbortSignal }
+/**
+ * What a leased command runs under (p6-design.md §4.7): refused unless `still` right before it starts; run on `signal`;
+ * at most `maxOutput` bytes of each stream (`UTILITY_OUTPUT_MAX` unless given), valid UTF-8.
+ */
+export interface ExecGuard { still?: () => boolean; signal?: AbortSignal; maxOutput?: number }
+/** The most bytes a utility VM's command may print on each stream, and take in, unless its guard says less (M7). */
+export const UTILITY_OUTPUT_MAX = 64 * 1024;
 
 /** A utility VM handed out: commands in it, and its end. */
 export interface UtilityVm {
   /** Runs `command`; once the VM is closed (its lifetime over, say) it resolves `ok: false`, whatever was running. */
-  exec(command: string[], stdin?: string, timeoutMs?: number, guard?: ExecGuard): Promise<{ ok: boolean; output: string }>;
+  exec(command: string[], stdin?: string, timeoutMs?: number, guard?: ExecGuard): Promise<{ ok: boolean; output: string; unrun?: true }>;
   /** Drops its subject (its reload scheduled, never waited for) and removes the VM; its place goes once it is gone. */
   close(): Promise<void>;
 }
 
 /** A VM as the runtime booted it (`PetPlane.runUtility`): commands in it (its removal is `UtilityVmsDeps.remove`'s). */
 export interface BootedUtility {
-  exec(command: string[], stdin?: string, timeoutMs?: number, guard?: ExecGuard): Promise<{ ok: boolean; output: string }>;
+  exec(command: string[], stdin?: string, timeoutMs?: number, guard?: ExecGuard): Promise<{ ok: boolean; output: string; unrun?: true }>;
 }
 
 export interface UtilityVmsDeps {
@@ -292,10 +297,13 @@ export class UtilityVms {
     }, UTILITY_LIFETIME_MS[ask.purpose]);
     this.running.add(own);
     return Object.freeze({
-      exec: async (command: string[], stdin?: string, timeoutMs?: number, guard?: ExecGuard) => {
-        if (closing) return { ok: false, output: "" };
-        if (guard?.still && !guard.still()) return { ok: false, output: "" };
-        return Promise.race([booted.exec(command, stdin, timeoutMs, guard), closed]);
+      exec: async (command: string[], stdin?: string, timeoutMs?: number, guard?: ExecGuard): Promise<{ ok: boolean; output: string; unrun?: true }> => {
+        if (closing) return { ok: false, output: "", unrun: true };
+        if (guard?.still && !guard.still()) return { ok: false, output: "", unrun: true };
+        // What goes in and comes out is bounded before anything reads it (M7): a throwaway VM's answers are untrusted.
+        if (stdin !== undefined && Buffer.byteLength(stdin, "utf8") > UTILITY_OUTPUT_MAX) return { ok: false, output: "", unrun: true };
+        const bounded = { ...guard, maxOutput: Math.min(guard?.maxOutput ?? UTILITY_OUTPUT_MAX, UTILITY_OUTPUT_MAX) };
+        return Promise.race([booted.exec(command, stdin, timeoutMs, bounded), closed]);
       },
       close,
     });

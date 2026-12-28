@@ -93,8 +93,17 @@ export interface SigninAccount {
 export type SigninVmMode = "signin" | "renew";
 /** How far a sign-in VM's boot has got: getting its image (the first one downloads it), booting, its harness's login. */
 export type SigninPhase = "image" | "booting" | "login";
-/** Runs a command in a sign-in VM; one that hangs past `timeoutMs` counts as failed. */
-export type SigninVmExec = (command: string[], stdin?: string, timeoutMs?: number) => Promise<{ ok: boolean; output: string }>;
+/**
+ * What a command in a sign-in VM runs under: `still`, asked synchronously right before it is spawned (false: nothing
+ * runs, `unrun`); `signal`, its own abort (a removed key's renewal ended); `maxOutput`, the most bytes of each stream it
+ * may print, counted before decoding (past it, or not UTF-8: it fails with nothing of its output).
+ */
+export interface SigninExecGuard { still?(): boolean; signal?: AbortSignal; maxOutput?: number }
+/**
+ * Runs a command in a sign-in VM; one that hangs past `timeoutMs` counts as failed. `unrun`: nothing was spawned (its
+ * guard said no, or the VM was closed before it).
+ */
+export type SigninVmExec = (command: string[], stdin?: string, timeoutMs?: number, guard?: SigninExecGuard) => Promise<{ ok: boolean; output: string; unrun?: true }>;
 /** A VM of a source's harness, booted for one sign-in or renewal and removed after. */
 export interface SigninVm { exec: SigninVmExec; close(): Promise<void> }
 
@@ -141,6 +150,13 @@ export interface CredentialSourceDeps {
    * words, never deleted through. Called by its `forget`, under its own lock for the key. Absent: its own removal.
    */
   removeKey?(key: string): Promise<void>;
+  /**
+   * File `file` (`auth.json`) of key `key`'s folder, read by core's checked rules (app: infra/key-folders.ts): plain
+   * folders named exactly, a plain file with one name, no link followed, at most `max` bytes. Undefined: nothing there.
+   */
+  readKeyFile?(key: string, file: string, max: number): Promise<string | undefined>;
+  /** File `file` of key `key`'s folder written whole or not at all, synced to disk, by the same rules. */
+  writeKeyFile?(key: string, file: string, text: string): Promise<void>;
   now?: () => number;
 }
 

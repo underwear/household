@@ -15,6 +15,8 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tempDir } from "../helpers";
 import { FIXTURE, householdFixture } from "./household-fixture";
+import { fakeCodexUtility } from "./codex-utility-fake";
+import { storeText } from "../agent-adapters/codex-store-fixture";
 
 /*
  * Credential sources and their sign-in VMs without their harness (p6-design.md A.2.5, A.3, P6.5c2's gate rows, rerun on
@@ -176,7 +178,7 @@ const store = join(process.env.CODEX_HOME, 'auth.json');
 const token = (exp) => 'e30.' + Buffer.from(JSON.stringify({exp, 'https://api.openai.com/auth': {chatgpt_account_id: 'own-account'}})).toString('base64url') + '.private-signature';
 if (process.argv.includes('--device-auth')) {
   console.log('Open https://auth.openai.com/codex/device and enter ABCD-EFGHI');
-  writeFileSync(store, JSON.stringify({auth_mode: 'chatgpt', tokens: {account_id: 'own-account', access_token: token(Math.floor(Date.now() / 1000) + 10 * 86400), refresh_token: 'refresh-signed-in'}, last_refresh: new Date().toISOString()}), {mode: 0o600});
+  writeFileSync(store, JSON.stringify({auth_mode: 'chatgpt', tokens: {account_id: 'own-account', access_token: token(Math.floor(Date.now() / 1000) + 10 * 86400), refresh_token: 'refresh-signed-in', id_token: 'e30.e30.sig'}, last_refresh: new Date().toISOString()}), {mode: 0o600});
 } else {
   createInterface({input: process.stdin}).on('line', (line) => {
     const packet = JSON.parse(line);
@@ -244,37 +246,32 @@ for (const variant of ["off", "failed"] as const) {
   }, 30_000);
 }
 
-test("a renewal armed while Codex ran still renews once it has failed (its bot kept): Household's host Codex, with no harness of that name running", async () => {
-  const codex = fakeHostCodex();
+test("a renewal armed while Codex ran still renews once it has failed (its bot kept): in a VM of the Codex image, with no harness of that name running", async () => {
   const f = await householdFixture();
+  const codex = fakeCodexUtility(f.runtime);
   // A ChatGPT store usable now (40 s left) and due for renewal in 8 s (half its 64 s lifetime before its end).
-  const now = Math.floor(Date.now() / 1000);
+  const now = Date.now();
   const home = join(credentialRoot(f.paths.configFile, codexSubscription), "chatgpt");
   mkdirSync(home, { recursive: true, mode: 0o700 });
-  const claims = { iat: now - 24, exp: now + 40, "https://api.openai.com/auth": { chatgpt_account_id: "own-account" } };
-  writeFileSync(join(home, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "own-account", access_token: `e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.private-signature`, refresh_token: "refresh-first" } }), { mode: 0o600 });
+  writeFileSync(join(home, "auth.json"), storeText({ expiresAt: now + 40_000, issuedAt: now - 24_000, account: "own-account", refresh: "refresh-first" }), { mode: 0o600 });
   await f.config.addKey("chatgpt", { provider: "openai", value: "codex-chatgpt:own-account" });
   await f.config.addPet(FIXTURE.house, "coder", { title: "Coder", agent: "codex-app-server", key: "chatgpt" });
   f.runtime.output = () => JSON.stringify({ ready: true, busy: false, dialog: false });
-  await withHostCodex(codex.path, async () => {
-    const daemon = await f.start();
-    try {
-      await waitFor(() => f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "coder"), 10_000);
-      // Codex fails (its breaker: five errors nothing handled): the bot is kept as it is, the key with it.
-      for (let at = 0; at < 5; at++) await daemon.strayError("codex", `r${at}`);
-      expect(((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string }[] }).plugins.find((each) => each.id === "codex")!.state).toBe("failed");
-      expect((await f.api("GET", "/api/me"))!.body).toMatchObject({ agents: expect.not.arrayContaining([expect.objectContaining({ name: "codex-app-server" })]) });
-      expect(codex.refreshes()).toBe(0);
-      // Renewed when due, with Codex failed, by the host's Codex alone.
-      // The outcome itself: the store, whole, holding the rotated token (its refresh is counted as it is written, and
-      // Household moves the store back after Codex answers).
-      const rotated = async () => { try { return String(JSON.parse(readFileSync(join(home, "auth.json"), "utf8")).tokens.refresh_token); } catch { return ""; } };
-      await until(async () => (await rotated()).startsWith("refresh-rotated-"));
-      expect(codex.refreshes()).toBeGreaterThanOrEqual(1);
-      expect(await rotated()).toStartWith("refresh-rotated-");
-      expect(f.runtime.specs.filter((spec) => spec.labels?.["household.pet"] === "coder")).toHaveLength(1);
-    } finally {
-      await daemon.stop();
-    }
-  });
+  const daemon = await f.start();
+  try {
+    await waitFor(() => f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "coder"), 10_000);
+    // Codex fails (its breaker: five errors nothing handled): the bot is kept as it is, the key with it.
+    for (let at = 0; at < 5; at++) await daemon.strayError("codex", `r${at}`);
+    expect(((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string }[] }).plugins.find((each) => each.id === "codex")!.state).toBe("failed");
+    expect((await f.api("GET", "/api/me"))!.body).toMatchObject({ agents: expect.not.arrayContaining([expect.objectContaining({ name: "codex-app-server" })]) });
+    // Renewed when due, with Codex failed, in a renewal VM of the Codex image: the store whole, its token rotated.
+    const rotated = async () => { try { return String(JSON.parse(readFileSync(join(home, "auth.json"), "utf8")).tokens.refresh_token); } catch { return ""; } };
+    await until(async () => (await rotated()).startsWith("refresh-rotated-"));
+    expect(codex.exchanges).toBeGreaterThanOrEqual(1);
+    const renewal = f.runtime.specs.find((spec) => spec.env?.HOUSEHOLD_UTILITY === "renew")!;
+    expect(renewal.image).toContain("codex-app-server");
+    expect(f.runtime.specs.filter((spec) => spec.labels?.["household.pet"] === "coder")).toHaveLength(1);
+  } finally {
+    await daemon.stop();
+  }
 }, 30_000);

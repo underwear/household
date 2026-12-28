@@ -4,11 +4,12 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileS
 import { join } from "node:path";
 import { knownCredentialSources, readiness, type PlacedPet } from "../../src/app/agents";
 import { configKeys, credentialRoot, forgetSignin, keepersOf, signinFlows, signinInfo, startCredentialSources } from "../../src/app/credential-sources";
-import { removeKeyFolder } from "../../src/infra/key-folders";
+import { readKeyFile, removeKeyFolder, writeKeyFile } from "../../src/infra/key-folders";
 import { keySecret } from "../../src/app/gateway";
 import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
-import { codexKeeper, codexSubscription, startCodexSubscriptions } from "../../src/agent-adapters/codex-app-server/credential-source";
-import { CodexRefresher } from "../../src/agent-adapters/codex-app-server/host-auth";
+import { codexSubscription, startCodexSubscriptions } from "../../src/agent-adapters/codex-app-server/credential-source";
+import { CodexRenewals } from "../../src/agent-adapters/codex-app-server/renewals";
+import { storeText } from "../agent-adapters/codex-store-fixture";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { ConfigStore } from "../../src/infra/config-store";
 import type { AgentAdapter, KeyUse } from "../../src/core/agent";
@@ -207,38 +208,43 @@ test("each built-in source deletes a removed key's sign-in under its own lock fo
   }
 });
 
-test("a ChatGPT store is deleted only once the refresh holding it is over, and a held store is never refreshed", async () => {
+test("a ChatGPT store is deleted only once a renewal's locked step is over, and a held store is never renewed", async () => {
   const root = join(tempDir(), "codex-auth");
-  const refreshed: string[] = [];
-  const refresher = new CodexRefresher(async (home) => { refreshed.push(home); });
-  const live = startCodexSubscriptions({ root, keys: noKeys }, refresher);
+  const now = Date.now();
   mkdirSync(join(root, "k"), { recursive: true });
-  writeFileSync(join(root, "k", "auth.json"), "{}");
-  // A refresh holds the store: the deletion waits for it.
-  let release!: () => void;
-  refresher.reservations.set(join(root, "k"), new Promise<void>((resolve) => { release = () => { refresher.reservations.delete(join(root, "k")); resolve(); }; }));
+  writeFileSync(join(root, "k", "auth.json"), storeText({ expiresAt: now + 3_600_000 }));
+  const answer = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  let exchanges = 0;
+  const deps = { root, keys: noKeys, readKeyFile: (key: string, file: string, max: number) => readKeyFile(root, key, file, max), writeKeyFile: (key: string, file: string, text: string) => writeKeyFile(root, key, file, text), removeKey: async (key: string) => { await removeKeyFolder(root, key); } };
+  const renewals = new CodexRenewals({
+    readStore: (name) => readKeyFile(root, name, "auth.json", 65_536), writeStore: (name, text) => writeKeyFile(root, name, "auth.json", text),
+    launch: async () => ({ exec: async () => ({ ok: true, output: "" }), close: async () => {} }),
+    exchange: async (_vm, input) => { exchanges++; entered.resolve(); await answer.promise; return { dispatched: true, readBack: input }; },
+  });
+  const live = startCodexSubscriptions(deps, renewals);
+  renewals.request("k", "account-1");
+  await entered.promise;
+  // The exchange holds the store: the deletion waits for it.
   let deleted = false;
   const forgetting = live.forget!("k").then(() => { deleted = true; });
   await Bun.sleep(30);
   expect([deleted, existsSync(join(root, "k"))]).toEqual([false, true]);
-  release();
+  answer.resolve();
   await forgetting;
   expect([deleted, existsSync(join(root, "k"))]).toEqual([true, false]);
-  // A due store a removal holds: its keeper exchanges nothing.
-  const store = join(root, "due");
-  mkdirSync(store, { recursive: true });
-  const now = Date.now();
-  const claims = { iat: Math.floor((now - 8 * 3_600_000) / 1000), exp: Math.floor((now + 2 * 3_600_000) / 1000), "https://api.openai.com/auth": { chatgpt_account_id: "account-1" } };
-  writeFileSync(join(store, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { account_id: "account-1", access_token: `e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.sig`, refresh_token: "refresh-test" } }));
-  const keeper = codexKeeper(root, refresher, { has: (home) => home === store });
-  (await keeper({ keys: [{ name: "due", provider: "openai", value: "codex-chatgpt:account-1" }], onToken() {} })).stop();
-  expect(refreshed).toEqual([]);
-  // Not held (a refresher of its own: the held look counted as a try), it is refreshed.
-  const fresh = new CodexRefresher(async (home) => { refreshed.push(home); });
-  (await codexKeeper(root, fresh)({ keys: [{ name: "due", provider: "openai", value: "codex-chatgpt:account-1" }], onToken() {} })).stop();
-  expect(refreshed).toHaveLength(1);
+  // A due store a removal holds: nothing of it is looked at or renewed.
+  mkdirSync(join(root, "due"), { recursive: true });
+  writeFileSync(join(root, "due", "auth.json"), storeText({ expiresAt: now + 3_600_000 }));
+  const hold = live.hold!("due");
+  const published: (string | undefined)[] = [];
+  const keeper = await live.refresh({ keys: [{ name: "due", provider: "openai", value: "codex-chatgpt:account-1" }], onToken(_name, token) { published.push(token); } });
+  await Bun.sleep(30);
+  await renewals.idle();
+  keeper.stop();
+  hold.release();
+  expect([exchanges, published]).toEqual([1, []]);
 });
-
 
 test("a source's update of its key is asked again under the config's lock: another kind of key there now is never replaced", async () => {
   const config = new ConfigStore(join(tempDir(), "household.yaml"), knownChannelKinds, []);

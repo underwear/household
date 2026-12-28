@@ -156,12 +156,13 @@ test("its lifetime counts from its boot, never from a slow image: past it the VM
   const running = slow.exec(["sleep", "infinity"]);
   slowRig.timers.set[0]!.fn();
   expect(await running).toEqual({ ok: false, output: "" });
-  expect(await slow.exec(["true"])).toEqual({ ok: false, output: "" });
+  // Closed: nothing is spawned any more (`unrun`).
+  expect(await slow.exec(["true"])).toEqual({ ok: false, output: "", unrun: true });
   expect([slowRig.subjects.size, slowRig.vms.load("fixture-signin").held]).toEqual([0, 0]);
   // The first one's time comes too: closed, its place free.
   r.timers.set[0]!.fn();
   await waitFor(() => booted.closed);
-  expect(await vm.exec(["true"])).toEqual({ ok: false, output: "" });
+  expect(await vm.exec(["true"])).toEqual({ ok: false, output: "", unrun: true });
   expect(r.vms.load("fixture-signin").held).toBe(0);
   // Closing it again, or closing one whose time came, changes nothing and clears its timer.
   await vm.close();

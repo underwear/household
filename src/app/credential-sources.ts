@@ -4,7 +4,7 @@ import type { AgentSubject } from "../core/egress";
 import type { Endpoint } from "../core/network-policy";
 import type { KeyRef } from "../core/plugin";
 import type { ConfigStore } from "../infra/config-store";
-import { removeKeyFolder } from "../infra/key-folders";
+import { readKeyFile, removeKeyFolder, writeKeyFile } from "../infra/key-folders";
 import type { SubjectSpec } from "./gateway";
 import type { KeySource } from "./source-values";
 
@@ -59,7 +59,12 @@ export function startCredentialSources(sources: Iterable<CredentialSource>, conf
   return [...sources].map((source) => {
     const root = credentialRoot(configFile, source);
     // Its forget deletes through core's checked removal (infra/key-folders.ts), under its own lock.
-    return { source, live: source.start({ root, removeKey: async (key) => { await removeKeyFolder(root, key); }, ...deps(source) }) };
+    return { source, live: source.start({
+      root, removeKey: async (key) => { await removeKeyFolder(root, key); },
+      readKeyFile: (key, file, max) => readKeyFile(root, key, file, max),
+      writeKeyFile: (key, file, text) => writeKeyFile(root, key, file, text),
+      ...deps(source),
+    }) };
   });
 }
 

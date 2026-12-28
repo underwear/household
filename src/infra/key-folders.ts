@@ -1,7 +1,7 @@
 import { basename, dirname, join } from "node:path";
 import { HouseholdError } from "../core/errors";
 import { assertName } from "../core/names";
-import { removePlainEntry } from "./plain-folder";
+import { readPlainFile, removePlainEntry, writePlainFile } from "./plain-folder";
 
 /*
  * A credential source keeps one folder per key in its own folder beside the config (`CredentialSource.folder`). Every
@@ -26,4 +26,27 @@ export async function removeKeyFolder(root: string, key: string): Promise<"remov
     if (error instanceof HouseholdError) throw new HouseholdError(`key '${key}'s sign-in in ${root} was left there: ${error.message}`);
     throw error;
   }
+}
+
+/** Key `key`'s folder in `root`, as a path inside it: the name checked before it becomes one. */
+function keyInside(root: string, key: string, file: string): string[] {
+  assertName("key", key);
+  if (!/^[a-z][a-z0-9.-]{0,62}$/.test(file)) throw new HouseholdError(`invalid file name '${file}'`);
+  const folder = join(root, key);
+  if (dirname(folder) !== root || basename(folder) !== key) throw new HouseholdError(`invalid key name '${key}'`);
+  return [key, file];
+}
+
+/**
+ * File `file` of key `key`'s folder in source folder `root`, read by the rules of infra/plain-folder.ts: the source's
+ * folder and the key's plain folders named exactly, the file a plain one with a single name, at most `max` bytes, opened
+ * without following a link. Undefined when nothing is there; refused (words naming no content) otherwise.
+ */
+export async function readKeyFile(root: string, key: string, file: string, max: number): Promise<string | undefined> {
+  return readPlainFile(root, keyInside(root, key, file), max, `key '${key}'s ${file}`);
+}
+
+/** File `file` of key `key`'s folder written whole or not at all (temp, 0600, synced, renamed, the folder synced). */
+export async function writeKeyFile(root: string, key: string, file: string, text: string): Promise<void> {
+  await writePlainFile(root, keyInside(root, key, file), text, `key '${key}'s ${file}`);
 }
