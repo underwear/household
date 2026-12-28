@@ -93,8 +93,14 @@ test("review H4: token claims decoded strictly: two account claims (the marker's
     expect(() => parseChatgptStore(changed((store) => { store.tokens.access_token = access; }))).toThrow(REFUSED);
   }
   // Non-canonical base64url (trailing bits a lenient decoder drops).
-  const canonical = Buffer.from(`{"exp":${exp}}`).toString("base64url");
-  const sloppy = `${canonical.slice(0, -1)}${canonical.endsWith("Q") ? "R" : "Q"}`;
+  // Claims whose length leaves unused low bits in the last character: setting one decodes to the same bytes.
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  const canonical = Buffer.from(`{"exp":${exp},"ab":0}`).toString("base64url");
+  expect(Buffer.from(`{"exp":${exp},"ab":0}`).length % 3).not.toBe(0);
+  const sloppy = `${canonical.slice(0, -1)}${alphabet[alphabet.indexOf(canonical.at(-1)!) | 1]}`;
+  expect(sloppy).not.toBe(canonical);
+  expect(Buffer.from(sloppy, "base64url").equals(Buffer.from(canonical, "base64url"))).toBe(true);
+  expect(parseChatgptStore(changed((store) => { store.tokens.access_token = `e30.${canonical}.c2ln`; })).expiresAt).toBe(exp * 1000);
   expect(() => parseChatgptStore(changed((store) => { store.tokens.access_token = `e30.${sloppy}.c2ln`; }))).toThrow(REFUSED);
   // The same duplicate in the id token.
   expect(() => parseChatgptStore(changed((store) => { store.tokens.id_token = rawJwt('{"https://api.openai.com/auth":{"chatgpt_account_id":"account-2","chatgpt_account_id":"account-1"}}'); }))).toThrow(REFUSED);
