@@ -157,9 +157,36 @@ export interface CredentialSourceDeps {
   readKeyFile?(key: string, file: string, max: number): Promise<string | undefined>;
   /** File `file` of key `key`'s folder written whole or not at all, synced to disk, by the same rules. */
   writeKeyFile?(key: string, file: string, text: string): Promise<void>;
+  /** `readKeyFile`, at once (the key list is built in one go): the same rules; undefined when nothing usable is there. */
+  readKeyFileSync?(key: string, file: string, max: number): string | undefined;
   /** Fixed words only (never what a provider, a harness or a VM said): Household's log, as a warning. */
   log?(text: string): void;
+  /** What older builds left in its folder swept by core's checked rules (app: infra/legacy-sweep.ts); see `LegacySweepSpec`. */
+  sweepLegacy?(spec: LegacySweepSpec, deps: LegacySweepDeps): Promise<void>;
   now?: () => number;
+}
+
+/**
+ * What a source's older builds left in its folder, by verified name (infra/legacy-sweep.ts): `attempts`, entries of its
+ * folder removed whole (never promoted); `scratch`, entries of a key's folder whose copy of the store (`scratchStore`, a
+ * path inside) is removed when byte-identical to the key's `store` (or absent), else kept, renamed once to `keptPrefix…`.
+ */
+export interface LegacySweepSpec {
+  attempts: RegExp;
+  scratch: RegExp;
+  store: string;
+  scratchStore: readonly string[];
+  keptPrefix: string;
+  /** The most bytes of a store compared. */
+  max: number;
+}
+export interface LegacySweepDeps {
+  /** Holding key `key`'s store (the source's own lock for it). */
+  lock<T>(key: string, job: () => Promise<T>): Promise<T>;
+  /** Why key `key` is being removed: its folder is core's deletion's, left alone. */
+  removing?(key: string): string | undefined;
+  /** A distinct copy of key `key`'s store was kept: said once, in the source's fixed words. */
+  kept?(key: string): void;
 }
 
 /** A removed key's renewals held by its deletion (`LiveCredentialSource.hold`). */
@@ -212,7 +239,7 @@ export interface LiveCredentialSource {
   /** Keeps its keys' tokens fresh (refresh, renewal), publishing each as it is. */
   refresh: Keeper;
   /** Whose key `key`'s sign-in is; undefined when it holds none for it. */
-  info(key: string): SigninInfo | undefined;
+  info(key: string, value?: string): SigninInfo | undefined;
   mint?: SigninMint;
   /**
    * Forgets what it holds for a key that was removed: its folder in the source's, tokens and all, under its own lock
@@ -227,6 +254,8 @@ export interface LiveCredentialSource {
   hold?(key: string): RenewalHold;
   /** Every job of it under way has ended (a shutdown waits: a renewal's tokens may be the only live ones until saved). */
   idle?(): Promise<void>;
+  /** Whether a renewal it dispatched (its tokens possibly rotated) has no outcome yet; absent: any job under way may have. */
+  exchanging?(): boolean;
   stop?(): Promise<void>;
 }
 
@@ -251,6 +280,11 @@ export interface CredentialSource {
   readonly folder: string;
   /** What a sign-in VM of its harness may reach (tunnelled, never intercepted); absent: it boots none. */
   readonly vmHosts?: readonly Endpoint[];
+  /**
+   * What its sign-in VMs are known to try and be refused, harmlessly (measured: a lookup the work does not need): such a
+   * refusal is logged as an informational audit line, never a warning. Every other refusal stays one.
+   */
+  readonly vmExpectedMisses?: readonly Endpoint[];
   /**
    * The VM a sign-in or renewal boots (p6-design.md A.3, D21): the bundled, locked image of harness `image`, whatever
    * that harness's plugin's state; its user's `home`; `env` beside core's (core's `HOME`, proxy variables and

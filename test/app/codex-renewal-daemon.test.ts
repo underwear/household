@@ -187,3 +187,32 @@ test("through the daemon: a driver that says failed while the store rotated (a r
     await daemon.stop();
   }
 }, 40_000);
+
+test("review M6 (GPT's repro): a queued renewal of a key whose last bot moved to another key is dropped: one account exchanged, not two", async () => {
+  const f = await householdFixture();
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let first = true;
+  const codex = fakeCodexUtility(f.runtime, { gate: () => { if (first) { first = false; return held; } return Promise.resolve(); } });
+  await codexKey(f, storeText({ expiresAt: Date.now() + HOUR, account: "own-account" }));
+  const second = join(credentialRoot(f.paths.configFile, codexSubscription), "second");
+  mkdirSync(second, { recursive: true, mode: 0o700 });
+  writeFileSync(join(second, "auth.json"), storeText({ expiresAt: Date.now() + HOUR, account: "other-account" }), { mode: 0o600 });
+  await f.config.addKey("second", { provider: "openai", value: "codex-chatgpt:other-account" });
+  await f.config.addKey("pasted", { provider: "openai", value: "sk-proj-pasted-key-of-the-test-0123456789" });
+  await f.config.addPet(FIXTURE.house, "coder2", { title: "Coder two", agent: "codex-app-server", key: "second" });
+  const daemon = await f.start();
+  try {
+    await waitFor(() => codex.inExchange, 10_000);
+    // The second key's only bot moves to a pasted key while its renewal waits behind the first.
+    await f.config.updatePet(FIXTURE.house, "coder2", { key: "pasted" });
+    await f.reload();
+    release();
+    await Bun.sleep(3000);
+    const accounts = codex.inputs.map((input) => JSON.parse(input).tokens.account_id);
+    expect(accounts).toEqual(["own-account"]);
+  } finally {
+    release();
+    await daemon.stop();
+  }
+}, 40_000);

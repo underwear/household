@@ -1,4 +1,4 @@
-import { chmodSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync } from "node:fs";
 import { mkdtemp, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { codexAuthEnvironment, readLocalCodexAuth, type LocalCodexAuth } from "./host-auth";
@@ -6,10 +6,27 @@ import { hostCodex } from "./host-codex";
 import { parseChatgptStore, parseSubscriptionMarker, STORE_MAX_BYTES, SUBSCRIPTION_MARKER, SUBSCRIPTION_PREFIX } from "./auth";
 import { CodexRenewals, startCodexRefresh } from "./renewals";
 import { vmCleanup, vmExchange } from "./vm-renew";
-import { ATTEMPT_PREFIX, sweepLegacy } from "./sweep";
 import { KeyKindChanged, type CredentialKeys, type CredentialSource, type CredentialSourceDeps, type DeviceLogin, type Keeper, type LiveCredentialSource, type SigninInfo } from "../../core/credential-source";
 import { HouseholdError } from "../../core/errors";
 import { assertName } from "../../core/names";
+
+/** Where each sign-in attempt writes, beside the stores: nothing of it is a key's until it is promoted. */
+const ATTEMPT_PREFIX = ".signin-";
+
+/**
+ * What older builds left beside the stores (P6.4a H8): sign-in attempts never promoted (`.signin-XXXXXX`, removed whole,
+ * whatever is in them), and the host refresher's scratch in a key's folder (`.household-auth-refresh-XXXXXX`, its store
+ * copy at `home/auth.json`). Codex could replace the scratch's link with the newly rotated store before the host moved it
+ * back, so a crash there could leave the only live refresh token: a distinct copy is kept, renamed once.
+ */
+const LEGACY = {
+  attempts: /^\.signin-[A-Za-z0-9]{6}$/,
+  scratch: /^\.household-auth-refresh-[A-Za-z0-9]{6}$/,
+  store: "auth.json",
+  scratchStore: ["home", "auth.json"],
+  keptPrefix: ".household-auth-kept-",
+  max: STORE_MAX_BYTES,
+};
 
 /*
  * Household's ChatGPT subscriptions (`codex-chatgpt:` keys): Household's own Codex signs in (a device code) into an
@@ -195,11 +212,19 @@ export function storeOfAccount(content: string, accountId: string): boolean {
   }
 }
 
-/** Whose a ChatGPT sign-in is (its id token's email and plan) and when its token runs out, for the key list; undefined when unreadable. */
-export function codexSigninInfo(root: string, name: string): SigninInfo | undefined {
+/**
+ * Whose a ChatGPT sign-in is (its id token's email and plan) and when its token runs out, for the key list: read by
+ * core's checked rules (`read`, bounded, strict), and only when it is the account the key's marker names (`value`; a
+ * stale marker never shows another account's details). Undefined when unreadable or not that account's.
+ */
+export function codexSigninInfo(read: ((name: string) => string | undefined) | undefined, name: string, value?: string): SigninInfo | undefined {
   try {
     assertName("key", name);
-    const store = parseChatgptStore(readFileSync(join(root, name, "auth.json"), "utf8"));
+    const text = read?.(name);
+    if (text === undefined) return undefined;
+    const store = parseChatgptStore(text);
+    const account = value === undefined ? undefined : parseSubscriptionMarker(value);
+    if (value !== undefined && store.accountId !== account) return undefined;
     return { ...(store.email ? { email: store.email } : {}), ...(store.plan ? { subscriptionType: store.plan } : {}), expiresAt: store.expiresAt };
   } catch {
     return undefined;
@@ -215,23 +240,30 @@ export function codexKeeper(read: (name: string) => Promise<string | undefined>,
  * Subscription `name`'s store goes with its key (its refresh token too), holding its store: after any renewal's write,
  * never between a sign-in's promotion of its file and its key. Core's checked removal (no link followed).
  */
-async function forgetSubscription(root: string, name: string, lock: StoreLock, remove?: (key: string) => Promise<void>): Promise<void> {
+async function forgetSubscription(root: string, name: string, renewals: CodexRenewals, remove?: (key: string) => Promise<void>): Promise<void> {
   assertName("key", name); // before a name can become a path
-  await lock(name, () => (remove ? remove(name) : rm(join(root, name), { recursive: true, force: true })));
+  await renewals.lock(name, async () => {
+    await (remove ? remove(name) : rm(join(root, name), { recursive: true, force: true }));
+    // Its queued work and backoff go with it (a new sign-in of that name starts afresh).
+    renewals.forget(name);
+  });
 }
 
 
 /** Household's ChatGPT subscriptions, as their harness declares them. */
 export const codexSubscription: CredentialSource = {
   id: "codex-chatgpt",
-  // Its harness, as a literal: its keepers are found by it, and only it may use this source until P6.2 (its sign-ins
-  // and renewals run on the host's Codex, so no harness image: none of the Codex plugin's state matters to them).
+  // Its harness, as a literal: its keepers are found by it, and only it may use this source until P6.2. Its renewals
+  // boot that harness's locked image (`utility`), whatever the Codex plugin's state; its device sign-ins still run on
+  // the host's Codex until P6.4b.
   harness: "codex-app-server",
   marker: SUBSCRIPTION_MARKER,
   provider: "openai",
   service: "ChatGPT",
   folder: "codex-auth",
   vmHosts: CODEX_SIGNIN_HOSTS,
+  // Codex's account/read looks its workspace up on chatgpt.com after the exchange; refused, it only says it failed.
+  vmExpectedMisses: [{ host: "chatgpt.com", port: 443 }],
   // Its renewals boot the Codex harness's locked image, whatever the Codex plugin's state (p6-design.md D21).
   utility: { image: "codex-app-server", home: "/home/agent", env: {} },
   connect: "device",
@@ -252,7 +284,7 @@ export function codexRenewals(deps: CredentialSourceDeps, log?: (text: string) =
     readStore: (name) => (deps.readKeyFile ? deps.readKeyFile(name, "auth.json", STORE_MAX_BYTES) : none()),
     writeStore: (name, text) => (deps.writeKeyFile ? deps.writeKeyFile(name, "auth.json", text) : none()),
     launch: (signal) => (deps.launch ? deps.launch("renew", undefined, signal) : Promise.reject(new HouseholdError("this Household boots no sign-in VMs here"))),
-    exchange: (vm, input, guard) => vmExchange(vm, input, guard),
+    exchange: (vm, input, guard, accept) => vmExchange(vm, input, guard, { accept }),
     cleanup: (vm) => vmCleanup(vm),
     ...(deps.now ? { now: deps.now } : {}),
     ...(log ? { log } : {}),
@@ -267,16 +299,21 @@ export function startCodexSubscriptions(deps: CredentialSourceDeps, renewals: Co
   /** Each key's sign-in attempt under way (one at a time). */
   const attempts = new Map<string, LoginAttempt>();
   const lock: StoreLock = (name, job) => renewals.lock(name, job);
-  // What older builds and crashes left beside the stores (attempts never promoted, the host refresher's scratch), swept
-  // conservatively, each key's under its store's lock (sweep.ts).
-  void sweepLegacy(deps.root, { lock, ...(deps.removing ? { removing: deps.removing } : {}), ...(deps.log ? { log: deps.log } : {}) });
+  // What older builds and crashes left beside the stores, swept conservatively by core's checked rules, each key's under
+  // its store's lock (infra/legacy-sweep.ts).
+  void deps.sweepLegacy?.(LEGACY, {
+    lock,
+    ...(deps.removing ? { removing: deps.removing } : {}),
+    kept: (key) => deps.log?.(`ChatGPT sign-in '${key}': an older renewal left a copy of its sign-in in its folder; Household kept it there`),
+  }).catch(() => {});
   const read = (name: string) => (deps.readKeyFile ? deps.readKeyFile(name, "auth.json", STORE_MAX_BYTES) : Promise.resolve(undefined));
   return {
     refresh: codexKeeper(read, renewals),
-    info: (key) => codexSigninInfo(deps.root, key),
-    forget: (key) => forgetSubscription(deps.root, key, lock, deps.removeKey),
+    info: (key, value) => codexSigninInfo(deps.readKeyFileSync ? (name) => deps.readKeyFileSync!(name, "auth.json", STORE_MAX_BYTES) : undefined, key, value),
+    forget: (key) => forgetSubscription(deps.root, key, renewals, deps.removeKey),
     hold: (key) => { assertName("key", key); return renewals.hold(key); },
     idle: () => renewals.idle(),
+    exchanging: () => renewals.exchanging(),
     mint: { kind: "device", flow: {
       start: (name, note) => startDeviceLogin(deps.root, deps.keys, name, note, { attempts, lock, saved: (key) => renewals.clearFailure(key), ...(deps.removing ? { removing: deps.removing } : {}) }),
     } },

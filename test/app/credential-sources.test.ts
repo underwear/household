@@ -4,7 +4,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileS
 import { join } from "node:path";
 import { knownCredentialSources, readiness, type PlacedPet } from "../../src/app/agents";
 import { configKeys, credentialRoot, forgetSignin, keepersOf, signinFlows, signinInfo, startCredentialSources } from "../../src/app/credential-sources";
-import { readKeyFile, removeKeyFolder, writeKeyFile } from "../../src/infra/key-folders";
+import { readKeyFile, readKeyFileSync, removeKeyFolder, writeKeyFile } from "../../src/infra/key-folders";
 import { keySecret } from "../../src/app/gateway";
 import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
 import { codexSubscription, startCodexSubscriptions } from "../../src/agent-adapters/codex-app-server/credential-source";
@@ -220,10 +220,10 @@ test("a ChatGPT store is deleted only once a renewal's locked step is over, and 
   const renewals = new CodexRenewals({
     readStore: (name) => readKeyFile(root, name, "auth.json", 65_536), writeStore: (name, text) => writeKeyFile(root, name, "auth.json", text),
     launch: async () => ({ exec: async () => ({ ok: true, output: "" }), close: async () => {} }),
-    exchange: async (_vm, input) => { exchanges++; entered.resolve(); await answer.promise; return { dispatched: true, readBack: input }; },
+    exchange: async (_vm, _input) => { exchanges++; entered.resolve(); await answer.promise; return { dispatched: true, uncertain: false }; },
   });
   const live = startCodexSubscriptions(deps, renewals);
-  renewals.request("k", "account-1");
+  renewals.watch("k", { accountId: "account-1", renewing() {}, landed() {} }); renewals.request("k", "account-1");
   await entered.promise;
   // The exchange holds the store: the deletion waits for it.
   let deleted = false;
@@ -288,4 +288,17 @@ test("a built-in source's forget refuses a key folder named in another case (nev
   mkdirSync(join(root, "here"));
   expect(await removeKeyFolder(root, "here")).toBe("removed");
   for (const each of started) await each.live.stop?.();
+});
+
+test("review M5: a ChatGPT sign-in's details are read by core's checked rules and shown only for the account its key names", async () => {
+  const root = join(tempDir(), "codex-auth");
+  mkdirSync(join(root, "k"), { recursive: true });
+  writeFileSync(join(root, "k", "auth.json"), storeText({ expiresAt: Date.now() + 3_600_000 }));
+  const live = startCodexSubscriptions({ root, keys: noKeys, readKeyFileSync: (key, file, max) => readKeyFileSync(root, key, file, max) });
+  expect(live.info("k", "codex-chatgpt:account-1")).toMatchObject({ email: "owner@example.invalid", subscriptionType: "plus" });
+  // A stale marker (another account's key of that name): nothing of this store's account is shown.
+  expect(live.info("k", "codex-chatgpt:account-2")).toBeUndefined();
+  // Too large, or not a plain file: nothing, and no throw.
+  writeFileSync(join(root, "k", "auth.json"), "x".repeat(70_000));
+  expect(live.info("k", "codex-chatgpt:account-1")).toBeUndefined();
 });

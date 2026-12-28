@@ -553,7 +553,7 @@ test("the gateway judges a bot and a sideworker by their house's rule, a scout a
     expect(await reached("helper")).toEqual(["allow", "deny", "deny"]);
     expect(await reached("sc-1")).toEqual(["deny", "allow", "deny"]);
     expect(await reached("u-1")).toEqual(["deny", "deny", "allow"]);
-    await waitFor(() => env.log().includes("scout 'work'") && env.log().includes("household 'household-auth'"));
+    await waitFor(() => env.log().includes("scout 'work'") && env.log().includes("a sign-in VM"));
     expect(JSON.parse(env.log()).filter((entry: ProxyLogEntry) => entry.pet === "sc-1").map((entry: ProxyLogEntry) => entry.subject)).toContainEqual({ kind: "agent", house: "work", pet: "sc-1", role: "scout" });
   } finally {
     await env.stop();

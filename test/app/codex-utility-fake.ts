@@ -1,4 +1,4 @@
-import { RENEW_FOLDER } from "../../src/agent-adapters/codex-app-server/vm-renew";
+import { DONE_MARKER, RENEW_FOLDER } from "../../src/agent-adapters/codex-app-server/vm-renew";
 import type { FakeRuntime } from "./fake-runtime";
 import { storeText } from "../agent-adapters/codex-store-fixture";
 
@@ -13,6 +13,8 @@ export function fakeCodexUtility(runtime: FakeRuntime, options: {
   gate?: () => Promise<void>;
 } = {}) {
   const written = new Map<string, string>();
+  /** By VM: the completion marker the driver wrote once Codex was gone (its word, whether the store changed). */
+  const markers = new Map<string, string>();
   const seen = { exchanges: 0, inputs: [] as string[], argv: [] as string[][], cleaned: 0, inExchange: false, signals: [] as (AbortSignal | undefined)[] };
   const exec = runtime.exec.bind(runtime);
   const rotate = options.rotate ?? ((input: string) => {
@@ -35,7 +37,13 @@ export function fakeCodexUtility(runtime: FakeRuntime, options: {
       const out = rotate(stdin ?? "");
       if (out !== undefined) written.set(container, out);
       else written.set(container, stdin ?? "");
-      return { ok: true, output: `${options.status ?? "done"}\n` };
+      const word = options.status ?? "done";
+      markers.set(container, JSON.stringify({ word, changed: written.get(container) !== stdin }));
+      return { ok: true, output: `${word}\n` };
+    }
+    if (command[0] === "cat" && command[1] === `${RENEW_FOLDER}/${DONE_MARKER}`) {
+      const marker = markers.get(container);
+      return marker === undefined ? { ok: false, output: "" } : { ok: true, output: marker };
     }
     if (command[0] === "cat" && command[1] === `${RENEW_FOLDER}/auth.json`) {
       const store = written.get(container);

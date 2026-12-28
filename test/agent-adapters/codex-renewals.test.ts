@@ -179,7 +179,7 @@ test("M1: no store lock is held while the VM boots or closes: the store can be l
   const closing = Promise.withResolvers<void>();
   const vm = { exec: async () => ({ ok: true, output: "" }), close: () => closing.promise };
   const { renewals, counts } = memoryRenewals(stores, { launch: () => new Promise<SigninVm>((resolve) => { booted = resolve; }) });
-  renewals.request("codex", "account-1");
+  renewals.watch("codex", { accountId: "account-1", renewing() {}, landed() {} }); renewals.request("codex", "account-1");
   await Bun.sleep(10);
   // Booting: the store's lock is free.
   expect(await Promise.race([renewals.lock("codex", async () => "locked"), Bun.sleep(200).then(() => "stuck")])).toBe("locked");
@@ -194,14 +194,14 @@ test("M1: no store lock is held while the VM boots or closes: the store can be l
 test("H1: input that isn't the key's account's eligible store is never sent: no VM at all, or none used when it changed while booting", async () => {
   const stores = new Map([["codex", storeText({ expiresAt: Date.now() + HOUR, account: "account-2" })]]);
   const { renewals, counts } = memoryRenewals(stores);
-  renewals.request("codex", "account-1");
+  renewals.watch("codex", { accountId: "account-1", renewing() {}, landed() {} }); renewals.request("codex", "account-1");
   await renewals.idle();
   expect(counts.launches).toBe(0);
   // Eligible at the snapshot, another account's at the locked reread: the VM boots, nothing is sent.
   stores.set("codex", storeText({ expiresAt: Date.now() + HOUR }));
   let launched = 0;
   const swap = memoryRenewals(stores, { launch: async () => { launched++; stores.set("codex", storeText({ expiresAt: Date.now() + HOUR, account: "account-2" })); return fakeVm(); } });
-  swap.renewals.request("codex", "account-1");
+  swap.renewals.watch("codex", { accountId: "account-1", renewing() {}, landed() {} }); swap.renewals.request("codex", "account-1");
   await swap.renewals.idle();
   expect([launched, swap.counts.exchanges]).toEqual([1, 0]);
 });
@@ -210,22 +210,22 @@ test("Q4/H9: a rotation whose exchange then failed is saved; none read back is s
   const now = Date.now();
   const stores = new Map([["codex", storeText({ expiresAt: now + HOUR })]]);
   const rotated = storeText({ expiresAt: now + 10 * DAY, issuedAt: now, refresh: "refresh-rotated" });
-  const failedAfter = memoryRenewals(stores, { outcome: () => ({ dispatched: true, readBack: rotated }) });
-  failedAfter.renewals.request("codex", "account-1");
+  const failedAfter = memoryRenewals(stores, { outcome: () => ({ dispatched: true, readBack: rotated, uncertain: false }) });
+  failedAfter.renewals.watch("codex", { accountId: "account-1", renewing() {}, landed() {} }); failedAfter.renewals.request("codex", "account-1");
   await failedAfter.renewals.idle();
   expect(stores.get("codex")).toBe(rotated);
   // Nothing read back after a possible dispatch.
   stores.set("codex", storeText({ expiresAt: now + HOUR }));
-  const lost = memoryRenewals(stores, { outcome: () => ({ dispatched: true }) });
-  lost.renewals.request("codex", "account-1");
+  const lost = memoryRenewals(stores, { outcome: () => ({ dispatched: true, uncertain: true }) });
+  lost.renewals.watch("codex", { accountId: "account-1", renewing() {}, landed() {} }); lost.renewals.request("codex", "account-1");
   await lost.renewals.idle();
   expect(lost.logs).toContain("ChatGPT sign-in 'codex': a renewal may have rotated its token and it could not be read back; if its bots get no answers, sign in again");
   // Changed from outside while it exchanged: that change is kept.
   const before = storeText({ expiresAt: now + HOUR });
   stores.set("codex", before);
   const outside = storeText({ expiresAt: now + 5 * DAY, refresh: "refresh-outside", issuedAt: now });
-  const raced = memoryRenewals(stores, { outcome: () => { stores.set("codex", outside); return { dispatched: true, readBack: rotated }; } });
-  raced.renewals.request("codex", "account-1");
+  const raced = memoryRenewals(stores, { outcome: () => { stores.set("codex", outside); return { dispatched: true, readBack: rotated, uncertain: false }; } });
+  raced.renewals.watch("codex", { accountId: "account-1", renewing() {}, landed() {} }); raced.renewals.request("codex", "account-1");
   await raced.renewals.idle();
   expect(stores.get("codex")).toBe(outside);
   expect(raced.logs).toContain("ChatGPT sign-in 'codex': its store changed while it was renewed; the change was kept");
@@ -241,16 +241,16 @@ test("H5: a hold stops a dispatch; an exchange already dispatched still saves un
     const { renewals, counts } = memoryRenewals(stores, {
       outcome: () => undefined,
       exchange: async (_vm, _input, guard) => {
-        if (!guard.still()) return { dispatched: false, refused: true };
+        if (!guard.still()) return { dispatched: false, refused: true, ran: false };
         counts.exchanges++;
         dispatched.resolve();
         await answer.promise;
-        return { dispatched: true, readBack: rotated };
+        return { dispatched: true, readBack: rotated, uncertain: false };
       },
     });
     let hold: ReturnType<CodexRenewals["hold"]> | undefined;
     if (how === "hold-before") hold = renewals.hold("codex");
-    renewals.request("codex", "account-1");
+    renewals.watch("codex", { accountId: "account-1", renewing() {}, landed() {} }); renewals.request("codex", "account-1");
     if (how !== "hold-before") {
       await dispatched.promise;
       hold = renewals.hold("codex");
@@ -267,7 +267,7 @@ test("a removal while the VM boots gives the renewal up at once; the VM that com
   const stores = new Map([["codex", storeText({ expiresAt: Date.now() + HOUR })]]);
   let boot!: (vm: SigninVm) => void;
   const { renewals, counts } = memoryRenewals(stores, { launch: () => new Promise((resolve) => { boot = resolve; }) });
-  renewals.request("codex", "account-1");
+  renewals.watch("codex", { accountId: "account-1", renewing() {}, landed() {} }); renewals.request("codex", "account-1");
   await Bun.sleep(10);
   const hold = renewals.hold("codex");
   hold.abort();
@@ -284,7 +284,7 @@ test("a stop that comes while the store is being looked at: no VM boots for it (
   const reading = Promise.withResolvers<void>();
   let open = true;
   const { renewals, counts } = memoryRenewals(stores, { readStore: async (name) => { await reading.promise; return stores.get(name); } });
-  renewals.request("codex", "account-1", { mayRenew: () => open });
+  renewals.watch("codex", { accountId: "account-1", renewing() {}, landed() {} }); renewals.request("codex", "account-1", { mayRenew: () => open });
   await Bun.sleep(10);
   open = false;
   reading.resolve();
@@ -330,7 +330,7 @@ test("a real VM's renewal: the driver says failed (chatgpt.com refused) but the 
   const stores = new Map([["codex", storeText({ expiresAt: clock.now() + HOUR })]]);
   let exchanges = 0;
   // What vmExchange gives for a driver that printed `failed` after Codex wrote the rotated store: dispatched, read back.
-  const { renewals, logs } = memoryRenewals(stores, { now: clock.now, outcome: (input) => { exchanges++; return { dispatched: true, readBack: rotateAt(clock.now)(input) }; } });
+  const { renewals, logs } = memoryRenewals(stores, { now: clock.now, outcome: (input) => { exchanges++; return { dispatched: true, readBack: rotateAt(clock.now)(input), uncertain: false }; } });
   const k = await keeper(renewals, stores, clock);
   await clock.advance(1000, settle(renewals));
   expect([exchanges, renewals.failure("codex"), logs, k.logs]).toEqual([1, undefined, [], []]);
@@ -339,4 +339,173 @@ test("a real VM's renewal: the driver says failed (chatgpt.com refused) but the 
   await clock.advance(6 * HOUR, settle(renewals));
   k.stop();
   expect(exchanges).toBe(1);
+});
+
+/** Key `codex` held by a keeper for account-1 (the worker's work is only for keys a keeper holds). */
+const held = (renewals: CodexRenewals, name = "codex", accountId = "account-1") => renewals.watch(name, { accountId, renewing() {}, landed() {} });
+
+test("review H2 (GPT's repro): a sync that fails after the rename is no outside edit: the candidate is written again; one that keeps failing is said plainly", async () => {
+  for (const variant of ["once", "always"] as const) {
+    const now = Date.now();
+    const stores = new Map([["codex", storeText({ expiresAt: now + HOUR })]]);
+    const rotated = storeText({ expiresAt: now + 10 * DAY, issuedAt: now, refresh: "refresh-rotated" });
+    let writes = 0;
+    const { renewals, logs } = memoryRenewals(stores, {
+      outcome: () => ({ dispatched: true, readBack: rotated, uncertain: false }),
+      // The rename lands, then the folder's sync fails.
+      writeStore: async (name, text) => { writes++; stores.set(name, text); if (variant === "always" || writes === 1) throw new Error("EIO on sync"); },
+    });
+    held(renewals);
+    renewals.request("codex", "account-1");
+    await renewals.idle();
+    expect(stores.get("codex")).toBe(rotated);
+    expect(logs.some((line) => line.includes("changed while it was renewed"))).toBe(false);
+    if (variant === "once") expect([writes, logs]).toEqual([2, []]);
+    else expect(logs).toContain("ChatGPT sign-in 'codex': its renewed sign-in is on disk but could not be synced; if the computer stops before it is, sign in again");
+  }
+});
+
+test("review M6 (GPT's repro): work for a key no keeper holds (for that account) is dropped: queued, or given up while its VM boots", async () => {
+  const stores = new Map([["codex", storeText({ expiresAt: Date.now() + HOUR })]]);
+  const none = memoryRenewals(stores);
+  none.renewals.request("codex", "account-1");
+  held(none.renewals, "codex", "account-2");
+  await none.renewals.idle();
+  expect(none.counts.launches).toBe(0);
+  // Its last keeper goes while the VM boots: given up at once, the late VM closed, nothing sent.
+  let boot!: (vm: SigninVm) => void;
+  const booting = memoryRenewals(stores, { launch: () => new Promise((resolve) => { boot = resolve; }) });
+  const unwatch = held(booting.renewals);
+  booting.renewals.request("codex", "account-1");
+  await Bun.sleep(10);
+  unwatch();
+  await booting.renewals.idle();
+  const late = fakeVm();
+  boot(late);
+  await Bun.sleep(10);
+  expect([booting.counts.exchanges, late.closed]).toEqual([0, 1]);
+});
+
+test("review M6 (GPT's repro): a provisional hold makes work not yet dispatched give up at once (the worker never waits on a boot it can't use)", async () => {
+  const stores = new Map([["codex", storeText({ expiresAt: Date.now() + HOUR })], ["next", storeText({ expiresAt: Date.now() + HOUR, account: "account-2" })]]);
+  let launches = 0;
+  const { renewals, counts } = memoryRenewals(stores, { launch: () => { launches++; return launches === 1 ? new Promise<SigninVm>(() => {}) : Promise.resolve(fakeVm()); } });
+  held(renewals);
+  held(renewals, "next", "account-2");
+  renewals.request("codex", "account-1");
+  renewals.request("next", "account-2");
+  await Bun.sleep(10);
+  const hold = renewals.hold("codex");
+  await renewals.idle();
+  hold.release();
+  // The held key's boot was left behind; the next key's renewal went on.
+  expect([launches, counts.exchanges]).toEqual([2, 1]);
+});
+
+test("review minor 9 (GPT's repro): a confirmed removal during the save's reread starts no write; deletion clears the key's backoff and queued work", async () => {
+  const now = Date.now();
+  const stores = new Map([["codex", storeText({ expiresAt: now + HOUR })]]);
+  const rotated = storeText({ expiresAt: now + 10 * DAY, issuedAt: now, refresh: "refresh-rotated" });
+  let reads = 0, writes = 0;
+  let hold: ReturnType<CodexRenewals["hold"]> | undefined;
+  const { renewals } = memoryRenewals(stores, {
+    outcome: () => ({ dispatched: true, readBack: rotated, uncertain: false }),
+    // The fourth read is the save's own reread: the removal is confirmed right then.
+    readStore: async (name) => { reads++; if (reads === 3) { hold = renewals.hold(name); hold.abort(); } return stores.get(name); },
+    writeStore: async () => { writes++; },
+  });
+  held(renewals);
+  renewals.request("codex", "account-1");
+  await renewals.idle();
+  hold?.release();
+  expect(writes).toBe(0);
+  // forget (under the lock) clears what the key had queued and its backoff.
+  renewals.failures.set("codex", { count: 3, retryAt: Date.now() + HOUR });
+  renewals.request("codex", "account-1");
+  renewals.forget("codex");
+  expect([renewals.failure("codex"), renewals.pending("codex")]).toEqual([undefined, false]);
+});
+
+test("review minor 10: keepers hear the outcome before the best-effort cleanup; a driver that ran but sent nothing is cleaned up too; exchanging only after dispatch", async () => {
+  const now = Date.now();
+  const stores = new Map([["codex", storeText({ expiresAt: now + HOUR })]]);
+  const cleanup = Promise.withResolvers<boolean>();
+  const order: string[] = [];
+  let exchangingAtDispatch = false;
+  const { renewals } = memoryRenewals(stores, {
+    rotate: rotateAt(() => Date.now()),
+    cleanup: async () => { order.push("cleanup"); return cleanup.promise; },
+  });
+  renewals.watch("codex", { accountId: "account-1", renewing() {}, landed() { order.push("landed"); } });
+  expect(renewals.exchanging()).toBe(false);
+  renewals.request("codex", "account-1");
+  await Bun.sleep(20);
+  expect(order).toEqual(["landed", "cleanup"]);
+  cleanup.resolve(true);
+  await renewals.idle();
+  // Sent nothing but ran (Codex never started): its VM's copy is cleaned up all the same.
+  stores.set("codex", storeText({ expiresAt: now + HOUR }));
+  let cleaned = 0;
+  const ran = memoryRenewals(stores, { outcome: () => ({ dispatched: false, refused: false, ran: true }), cleanup: async () => { cleaned++; return true; } });
+  held(ran.renewals);
+  ran.renewals.request("codex", "account-1");
+  await ran.renewals.idle();
+  expect(cleaned).toBe(1);
+  // exchanging() is true while a dispatched exchange has no outcome, false while only booting.
+  const gate = Promise.withResolvers<void>();
+  let boot!: (vm: SigninVm) => void;
+  const live = memoryRenewals(stores, {
+    launch: () => new Promise((resolve) => { boot = resolve; }),
+    exchange: async (_vm, _input, guard) => { guard.still(); exchangingAtDispatch = live.renewals.exchanging(); await gate.promise; return { dispatched: true, uncertain: false }; },
+  });
+  held(live.renewals);
+  live.renewals.request("codex", "account-1");
+  await Bun.sleep(10);
+  expect(live.renewals.exchanging()).toBe(false);
+  boot(fakeVm());
+  await Bun.sleep(10);
+  expect(exchangingAtDispatch).toBe(true);
+  gate.resolve();
+  await live.renewals.idle();
+  expect(live.renewals.exchanging()).toBe(false);
+});
+
+test("review M7 (GPT's repro): looks run one at a time: an older, slower read never publishes over the outcome's", async () => {
+  const clock = fakeClock(Date.now());
+  const stores = new Map([["codex", storeText({ expiresAt: clock.now() + HOUR })]]);
+  const before = stores.get("codex")!;
+  const { renewals } = memoryRenewals(stores, { now: clock.now, rotate: rotateAt(clock.now) });
+  let pause: Promise<void> | undefined;
+  const published: (string | undefined)[] = [];
+  const k = await startCodexRefresh({ keys: [key], onToken(_name, token) { published.push(token); } }, {
+    read: async (name) => { const seen = stores.get(name); if (pause) await pause; return seen; },
+    renewals, now: clock.now, after: clock.after,
+  });
+  // A timer's look reads the old store and stalls; meanwhile the renewal lands and asks for a look of its own.
+  const stall = Promise.withResolvers<void>();
+  pause = stall.promise;
+  const timer = clock.advance(1000);
+  await Bun.sleep(10);
+  pause = undefined;
+  await renewals.idle();
+  stall.resolve();
+  await timer;
+  await Bun.sleep(20);
+  k.stop();
+  const fresh = JSON.parse(stores.get("codex")!).tokens.access_token;
+  expect(stores.get("codex")).not.toBe(before);
+  expect(published.at(-1)).toBe(fresh);
+  expect(published.filter((token) => token === JSON.parse(before).tokens.access_token)).toHaveLength(1);
+});
+
+test("review M7 (GPT's measure): a due key whose renewal is queued or booting is read once a minute, not every second", async () => {
+  const clock = fakeClock(Date.now());
+  const stores = new Map([["codex", storeText({ expiresAt: clock.now() + HOUR })]]);
+  const { renewals } = memoryRenewals(stores, { now: clock.now, launch: () => new Promise<SigninVm>(() => {}) });
+  let reads = 0;
+  const k = await startCodexRefresh({ keys: [key], onToken() {} }, { read: async (name) => { reads++; return stores.get(name); }, renewals, now: clock.now, after: clock.after });
+  reads = 0;
+  for (let i = 0; i < 60; i++) await clock.advance(1000, async () => { await Bun.sleep(0); });
+  k.stop();
+  expect(reads).toBeLessThanOrEqual(2);
 });

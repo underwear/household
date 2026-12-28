@@ -593,9 +593,16 @@ lock held and taking the store's lock only for the final reread, the exchange (`
 driver with an inner deadline that reaps Codex's process group, up to three bounded read-backs, never a second exchange),
 the synced write and the outcome. `parseChatgptStore` is the one strict parse of a store (no duplicate keys, no BOM,
 consistent account claims, a marker-safe account id); what isn't the key's account's store is never sent. A first look
-may publish the access token from before a rotation under way for a moment (the outcome wakes the keepers at once): a
-ChatGPT access token stays valid until its own expiry after a refresh (to confirm in P6.4's live check); if it ever does
-not, the in-flight record marks the key `renewing`, so its requests are held for up to 5 s instead. Its device sign-in
+may publish the access token from before a rotation under way for a moment (the outcome wakes the keepers at once),
+assuming a ChatGPT access token stays valid until its own expiry after a refresh (to confirm in P6.4's live check). Today
+nothing holds requests while a token is published: if the old one stops answering, its requests get the provider's
+refusal until the wake-up publishes the new one. Were that seen live, the fix is to withdraw the key's token while its
+exchange runs, so `SourceValues` holds its requests (up to 5 s, as for any key with a renewal under way and no token).
+The guest driver writes a completion marker only once Codex's process group is gone; recovery waits for it (bounded)
+and checks every candidate it reads back, all within the stop's lease wait (85 s for recovery, 95 s for the synced
+write, from the dispatch). A sign-in VM's known, harmless refusal (`vmExpectedMisses`: chatgpt.com's lookup) is an
+informational audit line; any other is a warning. The sweep of older builds' leftovers is core's
+(`infra/legacy-sweep.ts`, from the source's `LegacySweepSpec`). Its device sign-in
 still runs on the host's Codex until P6.4b. Known residual risk until P6.8's `commit()`: a sign-in's file is written
 before its key in household.yaml (one lock orders them, nothing rolls both back). Tests use the plugin
 through `test/plugins/codex-kit.ts` (`codexAppServer`, `withCodex()`; `withClaudeCode()` has both).

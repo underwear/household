@@ -44,7 +44,7 @@ test("the gateway's decisions for a bot, a sideworker, a scout and a sign-in VM,
     "work/helper": ["allow intercept any", "allow any", "deny: host omega.naturgy.es:443 is not allowed by Household for workspace 'work'", "deny: host deb.debian.org:443 is not allowed by Household for workspace 'work'", "deny: host platform.claude.com:443 is not allowed by Household for workspace 'work'"],
     "work/sc-1": ["allow intercept any", "deny: host github.com:443 is not allowed by Household for scout 'work'", "allow any", "allow public", "deny: host platform.claude.com:443 is not allowed by Household for scout 'work'"],
     // A sign-in VM's declared hosts reach public addresses only (never the local network, whatever DNS answers).
-    "household-auth/u-1": ["allow public", "deny: host github.com:443 is not allowed by Household for household 'household-auth'", "deny: host omega.naturgy.es:443 is not allowed by Household for household 'household-auth'", "deny: host deb.debian.org:443 is not allowed by Household for household 'household-auth'", "allow public"],
+    "household-auth/u-1": ["allow public", "deny: host github.com:443 is not allowed by Household for a sign-in VM", "deny: host omega.naturgy.es:443 is not allowed by Household for a sign-in VM", "deny: host deb.debian.org:443 is not allowed by Household for a sign-in VM", "allow public"],
     "household-auth/u-2": targets.map(() => "deny: the caller's workspace has no network policy"),
   });
 });
@@ -113,4 +113,31 @@ test("a scout's successful connections and requests tell the event log nothing o
     { type: "proxy", kind: "request", ts: requested.ts, subject, pet: "sc-1", source: "test", method: "GET", target: "[scout network activity]", status: 200, swapped: true },
   ]);
   expect(JSON.stringify(appended)).not.toMatch(/private-bank|140\.82\.112\.6|accounts/);
+});
+
+test("review M8 (both repros): a sign-in VM's known, harmless refusal (chatgpt.com) is an informational audit line, never a warning; any other stays one; no workspace is named", async () => {
+  const { logLine, matches } = await import("../../src/app/household-log");
+  const { describeSubject } = await import("../../src/core/egress");
+  const folded: ProxyLogEntry[] = [], audits: string[] = [];
+  const to = {
+    fact: () => {}, append: () => {}, fold: (each: ProxyLogEntry) => void folded.push(each), audit: (target: string) => void audits.push(target),
+    known: (_pet: string | undefined, target: { host: string; port: number }) => target.host === "auth.openai.com",
+    expected: (target: { host: string; port: number }) => target.host === "chatgpt.com" && target.port === 443,
+  };
+  const subject = { kind: "agent", house: "household-auth", pet: "u-1", role: "utility" } as const;
+  const deny = (target: string, pet = "u-1"): ProxyLogEntry => ({ kind: "connect", ts: "2026-12-28T10:00:00.000Z", verdict: "DENY", subject: { ...subject, pet }, pet, source: "s", method: "CONNECT", target, reason: "not allowed", policy: true });
+  // Two renewals, two VM identities: both are audit lines only.
+  routeProxyLog(deny("chatgpt.com:443"), to);
+  routeProxyLog(deny("chatgpt.com:443", "u-2"), to);
+  expect([audits, folded]).toEqual([["chatgpt.com:443", "chatgpt.com:443"], []]);
+  // Anything else a sign-in VM is refused is still a warning, masked, under no workspace.
+  routeProxyLog(deny("evil.example.com:443"), to);
+  expect(folded).toHaveLength(1);
+  const line = logLine({ type: "proxy", ...folded[0]! } as never)!;
+  expect([line.level, line.house, line.pet, matches(line, { problems: true })]).toEqual(["warn", undefined, "sign-in VM", true]);
+  expect(line.text).not.toContain("evil");
+  expect(describeSubject(subject)).toBe("a sign-in VM");
+  // An unidentified caller's denial is never taken for an expected one.
+  routeProxyLog({ kind: "connect", ts: "t", verdict: "DENY", source: "s", method: "CONNECT", target: "chatgpt.com:443", policy: true }, to);
+  expect(folded).toHaveLength(2);
 });

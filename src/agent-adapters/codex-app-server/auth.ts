@@ -66,19 +66,47 @@ export function hasDuplicateKeys(text: string): boolean {
 
 const isFields = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const boundedString = (value: unknown, max = TOKEN_MAX): value is string => typeof value === "string" && value.length > 0 && value.length <= max;
-/** A JWT's claims, when `token` is one (three base64url parts, JSON claims); undefined otherwise. */
+/**
+ * A JWT's claims, when `token` is one, decoded strictly: three canonical base64url parts (no padding, nothing a lenient
+ * decoder would drop), claims that are valid UTF-8 JSON with no key twice, an object. Undefined otherwise.
+ */
 function claimsOf(token: string): Record<string, unknown> | undefined {
   const pieces = token.split(".");
   if (pieces.length !== 3 || pieces.some((piece) => !/^[A-Za-z0-9_-]+$/.test(piece))) return undefined;
   try {
-    const claims: unknown = JSON.parse(Buffer.from(pieces[1]!, "base64url").toString("utf8"));
-    return isFields(claims) ? claims : undefined;
+    const bytes = Buffer.from(pieces[1]!, "base64url");
+    if (bytes.toString("base64url") !== pieces[1]) return undefined;
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    if (text.startsWith("\uFEFF")) return undefined;
+    const claims: unknown = JSON.parse(text);
+    return isFields(claims) && !hasDuplicateKeys(text) ? claims : undefined;
   } catch { return undefined; }
 }
-const authClaim = (claims: Record<string, unknown>, field: string): unknown => {
-  const auth = claims["https://api.openai.com/auth"];
-  return isFields(auth) ? auth[field] : undefined;
+const AUTH_CLAIM = "https://api.openai.com/auth";
+/**
+ * Field `field` of the claims' OpenAI auth object. `ambiguous` when that object is there but no object, or the field is
+ * there but no string: a store whose claims can be read two ways is no store.
+ */
+const authClaim = (claims: Record<string, unknown>, field: string): string | undefined | "ambiguous" => {
+  if (!(AUTH_CLAIM in claims)) return undefined;
+  const auth = claims[AUTH_CLAIM];
+  if (!isFields(auth)) return "ambiguous";
+  if (!(field in auth)) return undefined;
+  return typeof auth[field] === "string" ? auth[field] : "ambiguous";
 };
+/** Times a store may hold, epoch ms: 2000-01-01 to 2100-01-01 (a number past them is no time a token has). */
+const SANE_TIME = { from: 946_684_800_000, to: 4_102_444_800_000 };
+const saneTime = (ms: number): boolean => Number.isFinite(ms) && ms >= SANE_TIME.from && ms <= SANE_TIME.to;
+/** A JWT time claim (seconds) as epoch ms, when it is a sane one. */
+const claimTime = (value: unknown): number | undefined => (typeof value === "number" && saneTime(value * 1000) ? value * 1000 : undefined);
+/** `last_refresh` as Codex writes it (`2026-12-28T13:13:03.773876Z`): UTC, seconds, up to nine fraction digits. */
+const LAST_REFRESH = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d{1,9})?Z$/;
+function lastRefreshTime(value: string): number | undefined {
+  const match = LAST_REFRESH.exec(value);
+  if (!match) return undefined;
+  const ms = Date.parse(`${match[1]}${match[2] ? match[2].slice(0, 4).padEnd(4, "0") : ""}Z`);
+  return saneTime(ms) ? ms : undefined;
+}
 const printable = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= PUBLIC_MAX && !/[\0-\x1f\x7f]/.test(value);
 
 /**
@@ -101,23 +129,26 @@ export function parseChatgptStore(text: string): ChatgptStore {
   const access = claimsOf(accessToken);
   const id = claimsOf(idToken);
   if (!access || !id) throw refused();
-  if (typeof access.exp !== "number" || !Number.isFinite(access.exp) || access.exp <= 0) throw refused();
+  const expiresAt = claimTime(access.exp);
+  if (expiresAt === undefined) throw refused();
+  if ("iat" in access && claimTime(access.iat) === undefined) throw refused();
   for (const claims of [access, id]) {
     const claimed = authClaim(claims, "chatgpt_account_id");
-    if (claimed !== undefined && claimed !== accountId) throw refused();
+    if (claimed === "ambiguous" || (claimed !== undefined && claimed !== accountId)) throw refused();
   }
   const lastRefresh = store.last_refresh;
-  if (lastRefresh !== undefined && lastRefresh !== null && (typeof lastRefresh !== "string" || !Number.isFinite(Date.parse(lastRefresh)))) throw refused();
+  if (lastRefresh !== undefined && lastRefresh !== null && (typeof lastRefresh !== "string" || lastRefreshTime(lastRefresh) === undefined)) throw refused();
   const secret = [accessToken, refreshToken, idToken];
   // Shown to the owner: bounded, printable, and never a piece of a token.
   const shown = (value: unknown) => printable(value) && !secret.some((token) => token.includes(value) || value.includes(token)) ? value : undefined;
   const email = shown(id.email);
-  const plan = shown(authClaim(id, "chatgpt_plan_type"));
-  const issuedAt = typeof access.iat === "number" && Number.isFinite(access.iat) ? access.iat * 1000 : undefined;
+  const planClaim = authClaim(id, "chatgpt_plan_type");
+  const plan = planClaim === "ambiguous" ? undefined : shown(planClaim);
+  const issuedAt = claimTime(access.iat);
   return {
-    accountId, accessToken, expiresAt: access.exp * 1000,
+    accountId, accessToken, expiresAt,
     ...(issuedAt !== undefined ? { issuedAt } : {}),
-    ...(typeof lastRefresh === "string" ? { lastRefreshAt: Date.parse(lastRefresh) } : {}),
+    ...(typeof lastRefresh === "string" ? { lastRefreshAt: lastRefreshTime(lastRefresh)! } : {}),
     ...(email ? { email } : {}), ...(plan ? { plan } : {}),
   };
 }

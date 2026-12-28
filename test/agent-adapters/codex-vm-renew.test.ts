@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { driverStatus, refreshDriver, RENEW_CODEX_ARGS, RENEW_FOLDER, vmExchange } from "../../src/agent-adapters/codex-app-server/vm-renew";
+import { DONE_MARKER, driverStatus, parseMarker, refreshDriver, RENEW_CODEX_ARGS, RENEW_FOLDER, vmExchange } from "../../src/agent-adapters/codex-app-server/vm-renew";
 import type { SigninExecGuard, SigninVm } from "../../src/core/credential-source";
 import { tempDir } from "../helpers";
 import { storeText } from "./codex-store-fixture";
@@ -54,16 +54,20 @@ test("the driver writes the store from stdin (0600), asks for one forced refresh
   expect(JSON.parse(readFileSync(join(dir, "env"), "utf8"))).toEqual({ CODEX_HOME: folder, OPENAI_API_KEY: null });
   expect(JSON.parse(readFileSync(join(folder, "auth.json"), "utf8")).tokens.refresh_token).toBe("refresh-rotated");
   expect(statSync(join(folder, "auth.json")).mode & 0o777).toBe(0o600);
+  // Its completion marker, written once Codex was gone: the word, and that the store changed.
+  expect(parseMarker(readFileSync(join(folder, DONE_MARKER), "utf8"))).toEqual({ word: "done", changed: true });
 });
 
 test("the driver's other words: failed (not a ChatGPT account, a request from Codex, Codex exiting), undispatched (no Codex, no store)", async () => {
   const input = storeText({ expiresAt: Date.now() + 3_600_000 });
-  for (const mode of ["apiKey", "request", "exit"] as const) {
+  for (const [mode, changed] of [["apiKey", true], ["request", false], ["exit", false]] as const) {
     const dir = tempDir();
     expect([mode, await drive(join(dir, "renew"), fakeCodex(dir, mode), input)]).toEqual([mode, "failed\n"]);
+    expect([mode, parseMarker(readFileSync(join(dir, "renew", DONE_MARKER), "utf8"))]).toEqual([mode, { word: "failed", changed }]);
   }
   const dir = tempDir();
   expect(await drive(join(dir, "renew"), [join(dir, "missing-codex")], input)).toBe("undispatched\n");
+  expect(parseMarker(readFileSync(join(dir, "renew", DONE_MARKER), "utf8"))).toEqual({ word: "undispatched", changed: false });
   expect(await drive(join(dir, "renew2"), fakeCodex(dir, "chatgpt"), "")).toBe("undispatched\n");
   expect(existsSync(join(dir, "packets"))).toBe(false);
 });
@@ -73,18 +77,20 @@ test("H9: at its inner deadline the driver stops and reaps Codex (one ignoring S
   const start = Date.now();
   expect(await drive(join(dir, "renew"), fakeCodex(dir, "stall"), storeText({ expiresAt: Date.now() + 3_600_000 }), 500)).toBe("uncertain\n");
   expect(Date.now() - start).toBeLessThan(8000);
+  // Reaped (SIGKILL to the group): its marker says so, the store unchanged.
+  expect(parseMarker(readFileSync(join(dir, "renew", DONE_MARKER), "utf8"))).toEqual({ word: "uncertain", changed: false });
 });
 
 test("only exactly one status word counts", () => {
   expect([driverStatus("done\n"), driverStatus(" failed "), driverStatus("done done"), driverStatus("token: x")]).toEqual(["done", "failed", undefined, undefined]);
 });
 
-/** A VM whose execs answer as `answer` says, recorded with their guards. */
+/** A VM whose execs answer as `answer` says (by command and call number), recorded with their timeouts and guards. */
 function scriptedVm(answer: (command: string[], call: number) => { ok: boolean; output: string; unrun?: true } | "throw") {
-  const calls: { command: string[]; stdin?: string; guard?: SigninExecGuard }[] = [];
+  const calls: { command: string[]; stdin?: string; timeout?: number; guard?: SigninExecGuard }[] = [];
   const vm: SigninVm = {
-    exec: async (command, stdin, _timeout, guard) => {
-      calls.push({ command, ...(stdin === undefined ? {} : { stdin }), ...(guard ? { guard } : {}) });
+    exec: async (command, stdin, timeout, guard) => {
+      calls.push({ command, ...(stdin === undefined ? {} : { stdin }), ...(timeout === undefined ? {} : { timeout }), ...(guard ? { guard } : {}) });
       const said = answer(command, calls.length);
       if (said === "throw") throw new Error("msb went away");
       return said;
@@ -94,47 +100,89 @@ function scriptedVm(answer: (command: string[], call: number) => { ok: boolean; 
   return { vm, calls };
 }
 const guard = (signal = new AbortController().signal) => ({ still: () => true, signal });
+const input = storeText({ expiresAt: Date.now() + 3_600_000 });
+const rotated = storeText({ expiresAt: Date.now() + 9e8, refresh: "refresh-rotated" });
+/** The worker's acceptance: a valid store of account-1, not the input. */
+const accept = (candidate: string) => { try { return candidate !== input && JSON.parse(candidate).tokens.account_id === "account-1" && candidate.endsWith("\n"); } catch { return false; } };
+const opts = { accept, pollMs: 1 };
+const marker = (word: string, changed: boolean) => ({ ok: true, output: JSON.stringify({ word, changed }) });
+const isMarker = (command: string[]) => command[0] === "cat" && command[1]!.endsWith(DONE_MARKER);
+const isStore = (command: string[]) => command[0] === "cat" && command[1]!.endsWith("/auth.json");
 
-test("vmExchange: the store goes in by stdin only, the paths are absolute, the driver's output is capped", async () => {
-  const input = storeText({ expiresAt: Date.now() + 3_600_000 });
-  const rotated = storeText({ expiresAt: Date.now() + 9e8, refresh: "refresh-rotated" });
-  const { vm, calls } = scriptedVm((command) => (command[0] === "cat" ? { ok: true, output: rotated } : { ok: true, output: "done\n" }));
-  expect(await vmExchange(vm, input, guard())).toEqual({ dispatched: true, readBack: rotated });
+test("vmExchange: the store goes in by stdin only, the paths are absolute, the driver's word capped; a done driver's changed store is read back", async () => {
+  const { vm, calls } = scriptedVm((command) => (isMarker(command) ? marker("done", true) : isStore(command) ? { ok: true, output: rotated } : { ok: true, output: "done\n" }));
+  expect(await vmExchange(vm, input, guard(), opts)).toEqual({ dispatched: true, readBack: rotated, uncertain: false });
   expect(calls[0]!.command.slice(0, 2)).toEqual(["bun", "-e"]);
   expect(calls[0]!.stdin).toBe(input);
   expect(calls[0]!.guard!.maxOutput).toBe(256);
-  expect(calls[1]!.command).toEqual(["cat", `${RENEW_FOLDER}/auth.json`]);
-  // Nothing of the store on any command line.
+  expect(calls[1]!.command).toEqual(["cat", `${RENEW_FOLDER}/${DONE_MARKER}`]);
+  expect(calls[2]!.command).toEqual(["cat", `${RENEW_FOLDER}/auth.json`]);
   const refresh = JSON.parse(input).tokens.refresh_token as string;
   expect(calls.some(({ command }) => command.join(" ").includes(refresh))).toBe(false);
 });
 
-test("vmExchange: refused before it ran, or Codex never started: nothing sent, nothing read back", async () => {
+test("vmExchange: refused before it ran, or a driver that completed saying Codex never started: nothing sent; a partial 'undispatched' is not trusted", async () => {
   const refused = scriptedVm(() => ({ ok: false, output: "", unrun: true }));
-  expect(await vmExchange(refused.vm, "{}", guard())).toEqual({ dispatched: false, refused: true });
+  expect(await vmExchange(refused.vm, input, guard(), opts)).toEqual({ dispatched: false, refused: true, ran: false });
   const undispatched = scriptedVm(() => ({ ok: true, output: "undispatched\n" }));
-  expect(await vmExchange(undispatched.vm, "{}", guard())).toEqual({ dispatched: false, refused: false });
+  expect(await vmExchange(undispatched.vm, input, guard(), opts)).toEqual({ dispatched: false, refused: false, ran: true });
   expect([refused.calls.length, undispatched.calls.length]).toEqual([1, 1]);
+  // GPT H1: a failed exec whose partial output reads "undispatched": recovery, which finds the rotation.
+  const partial = scriptedVm((command) => (isMarker(command) ? { ok: false, output: "" } : isStore(command) ? { ok: true, output: rotated } : { ok: false, output: "undispatched" }));
+  expect(await vmExchange(partial.vm, input, guard(), { ...opts, deadline: Date.now() + 30_000 })).toEqual({ dispatched: true, readBack: rotated, uncertain: false });
+  // Its marker, when it is there, may say so too: nothing was sent.
+  const marked = scriptedVm((command) => (isMarker(command) ? marker("undispatched", false) : { ok: false, output: "" }));
+  expect(await vmExchange(marked.vm, input, guard(), opts)).toEqual({ dispatched: false, refused: false, ran: true });
 });
 
-test("H9: after a possible dispatch (failed, uncertain, a thrown or garbled exec) the store is read back, retried, and the exchange never run twice", async () => {
-  const rotated = storeText({ expiresAt: Date.now() + 9e8, refresh: "refresh-rotated" });
-  for (const first of [{ ok: true, output: "failed\n" }, { ok: false, output: "" }, "throw" as const, { ok: true, output: "garbled" }]) {
-    // The first read-back fails (the writer may still be finishing), the second has the store.
-    const { vm, calls } = scriptedVm((command, call) => (command[0] === "cat" ? (call === 2 ? { ok: false, output: "" } : { ok: true, output: rotated }) : first));
-    expect(await vmExchange(vm, "{}", guard())).toEqual({ dispatched: true, readBack: rotated });
+test("review H1: a complete driver that left the store as it was: a certain outcome, nothing read back", async () => {
+  const { vm, calls } = scriptedVm((command) => (isMarker(command) ? marker("failed", false) : { ok: true, output: "failed\n" }));
+  expect(await vmExchange(vm, input, guard(), opts)).toEqual({ dispatched: true, uncertain: false });
+  expect(calls.filter(({ command }) => isStore(command))).toHaveLength(0);
+});
+
+test("review H1 (GPT's repros): with completion uncertain, the old file, a truncated one or another account's is read again until the rotation comes", async () => {
+  const wrongAccount = storeText({ expiresAt: Date.now() + 9e8, account: "account-2" });
+  for (const first of [input, rotated.slice(0, 40), wrongAccount]) {
+    // The exec ends early (msb lost), no marker yet: the writer may still be at work.
+    const { vm, calls } = scriptedVm((command, call) => {
+      if (isMarker(command)) return { ok: false, output: "" };
+      if (isStore(command)) return calls.filter((each) => isStore(each.command)).length <= 1 ? { ok: true, output: first } : { ok: true, output: rotated };
+      return call === 1 ? { ok: false, output: "" } : { ok: false, output: "" };
+    });
+    expect(await vmExchange(vm, input, guard(), { ...opts, deadline: Date.now() + 30_000 })).toEqual({ dispatched: true, readBack: rotated, uncertain: false });
     expect(calls.filter(({ command }) => command[0] === "bun")).toHaveLength(1);
   }
-  // Nothing comes back at all: dispatched, nothing read (the worker says so in fixed words).
-  const none = scriptedVm((command) => (command[0] === "cat" ? { ok: false, output: "" } : { ok: true, output: "uncertain\n" }));
-  expect(await vmExchange(none.vm, "{}", guard())).toEqual({ dispatched: true });
-  expect(none.calls.filter(({ command }) => command[0] === "cat")).toHaveLength(3);
-}, 30_000);
+});
 
-test("M5: a removal's signal ends the read-back too", async () => {
+test("review H1: nothing acceptable by the deadline is uncertain (the worker says so); a complete driver whose store changed into no rotation is not read again", async () => {
+  let clock = 0;
+  const none = scriptedVm((command) => { clock += 1000; return isStore(command) ? { ok: true, output: input } : { ok: false, output: "" }; });
+  expect(await vmExchange(none.vm, input, guard(), { ...opts, now: () => clock, deadline: 60_000 })).toEqual({ dispatched: true, uncertain: true });
+  const broken = scriptedVm((command) => (isMarker(command) ? marker("done", true) : isStore(command) ? { ok: true, output: "{\"half\":" } : { ok: true, output: "done\n" }));
+  expect(await vmExchange(broken.vm, input, guard(), opts)).toEqual({ dispatched: true, uncertain: true });
+  expect(broken.calls.filter(({ command }) => isStore(command))).toHaveLength(1);
+});
+
+test("review H1 budget: every exec's timeout is cut to what is left of the renewal's deadline less msb's margin; none starts with less than a second", async () => {
+  let clock = 0;
+  const { vm, calls } = scriptedVm((command) => { clock += 7000; return command[0] === "bun" ? { ok: false, output: "" } : { ok: false, output: "" }; });
+  expect(await vmExchange(vm, input, guard(), { ...opts, now: () => clock, deadline: 85_000 })).toEqual({ dispatched: true, uncertain: true });
+  // The driver's own cap, then each read within what was left when it started (6 s of msb's margin kept).
+  expect(calls[0]!.timeout).toBe(45_000);
+  let at = 7000;
+  for (const call of calls.slice(1)) {
+    expect(call.timeout!).toBeLessThanOrEqual(85_000 - at - 6000);
+    expect(call.timeout!).toBeGreaterThanOrEqual(1000);
+    at += 7000;
+  }
+  expect(at).toBeLessThanOrEqual(85_000 + 7000);
+});
+
+test("M5: a removal's signal ends the recovery too", async () => {
   const controller = new AbortController();
   const { vm, calls } = scriptedVm((command) => { if (command[0] === "bun") controller.abort(); return { ok: false, output: "" }; });
-  expect(await vmExchange(vm, "{}", guard(controller.signal))).toEqual({ dispatched: true });
+  expect(await vmExchange(vm, input, guard(controller.signal), opts)).toEqual({ dispatched: true, uncertain: true });
   expect(calls.map(({ command }) => command[0])).toEqual(["bun"]);
   expect(calls[0]!.guard!.signal).toBe(controller.signal);
 });

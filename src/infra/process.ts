@@ -12,13 +12,13 @@ type CommandProcess = {
 
 /** A command's deadline includes draining its pipes: a detached descendant can keep them open after it exits. */
 /**
- * `maxBytes`: at most that many bytes of each stream, counted before decoding; past it the command is killed and fails
- * (`refused: "size"`) with nothing of its output kept. `strict`: output must be valid UTF-8 (`refused: "encoding"`
- * otherwise, nothing kept), a byte order mark kept as it came (never stripped quietly).
+ * `maxBytes`: at most that many bytes of stdout (and of stderr, unless `maxStderrBytes` says otherwise), counted before
+ * decoding; past it the command is killed and fails (`refused: "size"`) with nothing of its output kept. `strict`: output
+ * must be valid UTF-8 (`refused: "encoding"` otherwise, nothing kept), a byte order mark kept as it came.
  */
 export async function collectCommand(
   child: CommandProcess,
-  { timeoutMs, signal, maxBytes, strict }: { timeoutMs?: number; signal?: AbortSignal; maxBytes?: number; strict?: boolean },
+  { timeoutMs, signal, maxBytes, maxStderrBytes, strict }: { timeoutMs?: number; signal?: AbortSignal; maxBytes?: number; maxStderrBytes?: number; strict?: boolean },
 ): Promise<{ ok: boolean; stdout: string; stderr: string; code?: number; refused?: "size" | "encoding" }> {
   const output = { stdout: "", stderr: "" };
   let refusal: "size" | "encoding" | undefined;
@@ -36,7 +36,8 @@ export async function collectCommand(
         const { done, value } = await reader.read();
         if (done) break;
         bytes += value.byteLength;
-        if (maxBytes !== undefined && bytes > maxBytes) { refuse("size"); return; }
+        const limit = key === "stderr" ? maxStderrBytes ?? maxBytes : maxBytes;
+        if (limit !== undefined && bytes > limit) { refuse("size"); return; }
         try { output[key] += decoder.decode(value, { stream: true }); } catch { refuse("encoding"); return; }
       }
       try { output[key] += decoder.decode(); } catch { refuse("encoding"); }

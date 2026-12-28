@@ -13,20 +13,27 @@ import { parseChatgptStore, parseSubscriptionMarker, publishable, type ChatgptSt
  *   The VM is closed outside it. Failures and retry times are the worker's, so they outlive any keeper.
  */
 
-/** What a renewal's exchange came to: nothing sent (`dispatched: false`), or possibly sent, with what was read back. */
+/**
+ * What a renewal's exchange came to: nothing sent (`dispatched: false`; `ran`: the driver ran, so the VM holds a copy of
+ * the store to clean up), or possibly sent, with the rotated store read back (`readBack`), or `uncertain`: a rotation may
+ * have happened that could not be read back (said in fixed words).
+ */
 export type ExchangeOutcome =
-  | { dispatched: false; refused: boolean }
-  | { dispatched: true; readBack?: string };
+  | { dispatched: false; refused: boolean; ran: boolean }
+  | { dispatched: true; readBack?: string; uncertain: boolean };
 
 export interface CodexRenewalDeps {
-  /** Key `name`'s store, read by core's checked rules (bounded); undefined when there is none. Throws on a refusal. */
+  /** Key `name`'s store, read by core's checked rules (bounded, strict UTF-8); undefined when there is none. */
   readStore(name: string): Promise<string | undefined>;
   /** Key `name`'s store written whole and synced. */
   writeStore(name: string, text: string): Promise<void>;
   /** Boots a renewal VM; `signal` gives up one still waiting for a place or booting. */
   launch(signal: AbortSignal): Promise<SigninVm>;
-  /** The exchange in `vm` with `input` (the store's bytes), and the recovery of what it wrote (`vmExchange`). */
-  exchange(vm: SigninVm, input: string, guard: { still(): boolean; signal: AbortSignal }): Promise<ExchangeOutcome>;
+  /**
+   * The exchange in `vm` with `input` (the store's bytes), and the recovery of what it wrote (`vmExchange`): `accept`
+   * says whether a candidate read back is the rotated store.
+   */
+  exchange(vm: SigninVm, input: string, guard: { still(): boolean; signal: AbortSignal }, accept: (candidate: string) => boolean): Promise<ExchangeOutcome>;
   /** Best effort, after the outcome: what of the store the VM still holds goes. False: it could not be cleaned up. */
   cleanup?(vm: SigninVm): Promise<boolean>;
   now?(): number;
@@ -35,15 +42,17 @@ export interface CodexRenewalDeps {
   maxRetryMs?: number;
   /** Fixed words only (never what Codex or the VM said). */
   log?(text: string): void;
-  /** Writes tried again within one renewal before its outcome is said to be lost (H9). */
+  /** Writes tried within one renewal before its outcome is said not to be on disk for sure (H9). */
   writeTries?: number;
 }
 
 /** How a renewal is asked for: a token a keeper had published now unusable (`force`: even during a backoff). */
 export interface RenewalAsk { force?: boolean; mayRenew?(): boolean; log?(text: string): void }
 
-/** What a keeper is told of a key's renewals. */
+/** What a keeper is told of a key's renewals, and which account it holds the key for. */
 export interface RenewalWatcher {
+  /** The account the keeper's key names (its marker): only work for it is wanted. */
+  accountId: string;
   /** A renewal of the key started (`true`) or has its outcome (`false`). */
   renewing(underway: boolean): void;
   /** Its outcome is on disk: read the store again. */
@@ -57,6 +66,11 @@ const DAY_MS = 24 * 60 * 60_000;
  * 5 minutes of expiry or, for a token without an expiry, when `last_refresh` is older than that.
  */
 const CODEX_REFRESH_AGE_MS = 8 * DAY_MS;
+/**
+ * From the dispatch, the end of a renewal's write and sync (its recovery ends at 85 s, vm-renew.ts `RECOVERY_MS`): under
+ * the stop's lease wait of 100 s from its signal, which no dispatch follows.
+ */
+const SAVE_MS = 95_000;
 
 /**
  * When a store is due for a refresh: a day before its access token expires (half its lifetime for a token that
@@ -82,7 +96,11 @@ function storeOf(text: string | undefined, accountId: string): ChatgptStore | un
 
 const waitWords = (ms: number) => (ms < 60_000 ? `${Math.ceil(ms / 1000)} s` : `${Math.ceil(ms / 60_000)} min`);
 
-interface InFlight { accountId: string; controller: AbortController; aborted: boolean; over: Promise<void> }
+/**
+ * A renewal under way: `cancel` gives up what comes before its dispatch (a hold, a removal, its key no longer wanted);
+ * `removal` (a confirmed removal alone) ends the exchange and its recovery too, and `aborted` says nothing is written.
+ */
+interface InFlight { accountId: string; cancel: AbortController; removal: AbortController; aborted: boolean; dispatched: boolean; over: Promise<void> }
 
 /** The renewals of one live source's ChatGPT sign-ins: one at a time, their outcomes and backoffs kept here. */
 export class CodexRenewals {
@@ -109,8 +127,19 @@ export class CodexRenewals {
   /** Key `name` is renewed or signed in anew (seen not due): nothing failing to wait on any more. */
   clearFailure(name: string): void { this.failures.delete(name); }
 
+  /** Whether a renewal of key `name` is queued or under way (a keeper waits for its outcome, never asks again). */
+  pending(name: string): boolean { return this.inFlight.has(name) || this.asks.has(name); }
+
   /** Whether a renewal of key `name` is under way (booting, exchanging or recovering). */
   underway(name: string): boolean { return this.inFlight.has(name); }
+
+  /** Whether an exchange has been dispatched and its outcome is not in yet (a stop's words are for these alone). */
+  exchanging(): boolean { return [...this.inFlight.values()].some((entry) => entry.dispatched); }
+
+  /** Whether a live keeper holds key `name` for account `accountId` (work for no keeper is dropped). */
+  private wanted(name: string, accountId: string): boolean {
+    return [...this.watchers.get(name) ?? []].some((watcher) => watcher.accountId === accountId);
+  }
 
   /** Runs `job` holding key `name`'s store, once every job before it has ended. */
   lock<T>(name: string, job: () => Promise<T>): Promise<T> {
@@ -128,7 +157,13 @@ export class CodexRenewals {
     all.add(watcher);
     this.watchers.set(name, all);
     if (this.inFlight.has(name)) watcher.renewing(true);
-    return () => { all.delete(watcher); if (!all.size && this.watchers.get(name) === all) this.watchers.delete(name); };
+    return () => {
+      all.delete(watcher);
+      if (!all.size && this.watchers.get(name) === all) this.watchers.delete(name);
+      // Its last keeper gone: what is not dispatched yet is given up (an exchange under way finishes and saves).
+      const entry = this.inFlight.get(name);
+      if (entry && !entry.dispatched && !this.wanted(name, entry.accountId)) entry.cancel.abort();
+    };
   }
 
   private tell(name: string, each: (watcher: RenewalWatcher) => void): void {
@@ -163,16 +198,19 @@ export class CodexRenewals {
   }
 
   /**
-   * Holds key `name`'s renewals: none is dispatched while held (one booting or queued is given up); an exchange already
-   * dispatched goes on and saves, unless `abort` (a confirmed removal) ends it first: its outcome is then never written.
+   * Holds key `name`'s renewals: none is dispatched while held, and one queued, booting or waiting for its lock gives up
+   * at once; an exchange already dispatched goes on and saves (a failed edit keeps the key, and its only token must not
+   * be lost), unless `abort` (a confirmed removal) ends it: its outcome is then never written.
    */
   hold(name: string): RenewalHold {
     this.holds.set(name, (this.holds.get(name) ?? 0) + 1);
+    const entry = this.inFlight.get(name);
+    if (entry && !entry.dispatched) entry.cancel.abort();
     let released = false;
     return {
       abort: () => {
-        const entry = this.inFlight.get(name);
-        if (entry) { entry.aborted = true; entry.controller.abort(); }
+        const current = this.inFlight.get(name);
+        if (current) { current.aborted = true; current.cancel.abort(); current.removal.abort(); }
       },
       release: () => {
         if (released) return;
@@ -182,6 +220,14 @@ export class CodexRenewals {
         else this.holds.delete(name);
       },
     };
+  }
+
+  /** Key `name`'s sign-in deleted (under its lock, by its `forget`): its queued work and its backoff go with it. */
+  forget(name: string): void {
+    this.failures.delete(name);
+    this.asks.delete(name);
+    const at = this.queue.indexOf(name);
+    if (at >= 0) this.queue.splice(at, 1);
   }
 
   /** Every renewal under way or queued has ended (a stop waits: a rotation's tokens may be the only ones until saved). */
@@ -204,90 +250,115 @@ export class CodexRenewals {
   private async renew(name: string, ask: { accountId: string } & RenewalAsk): Promise<void> {
     const { accountId } = ask;
     const closed = () => ask.mayRenew?.() === false;
-    if (this.held(name) || closed()) return;
+    /** Whether this work may still go on before its dispatch: not held, not stopping, its key still a keeper's. */
+    const mayGo = () => !this.held(name) && !closed() && this.wanted(name, accountId);
+    if (!mayGo()) return;
     const failing = this.failures.get(name);
     if (failing && this.now() < failing.retryAt && !ask.force) return;
     // Its store as it is now, no lock held: nothing eligible (none, malformed, another account's) boots nothing.
     const snapshot = storeOf(await this.deps.readStore(name).catch(() => undefined), accountId);
     if (!snapshot || !this.due(snapshot)) return;
-    // Asked again right before a VM boots for it: none once Household is stopping or the key is held.
-    if (this.held(name) || closed()) return;
-    const controller = new AbortController();
+    // Asked again right before a VM boots for it.
+    if (!mayGo()) return;
+    const cancel = new AbortController();
+    const removal = new AbortController();
     const { promise: over, resolve: done } = Promise.withResolvers<void>();
-    const entry: InFlight = { accountId, controller, aborted: false, over };
+    const entry: InFlight = { accountId, cancel, removal, aborted: false, dispatched: false, over };
     this.inFlight.set(name, entry);
     this.tell(name, (watcher) => watcher.renewing(true));
     let vm: SigninVm | undefined;
-    let sent = false;
+    let ran = false;
+    let told = false;
+    const tellOutcome = () => {
+      if (told) return;
+      told = true;
+      this.inFlight.delete(name);
+      done();
+      this.tell(name, (watcher) => watcher.renewing(false));
+      this.tell(name, (watcher) => watcher.landed());
+    };
     try {
-      // Its VM, no lock held: a place, the network's reload, the image and the boot. A removal gives it up at once (a VM
-      // that comes after is closed when it does).
-      const launched = this.deps.launch(controller.signal);
+      // Its VM, no lock held: a place, the network's reload, the image and the boot. Given up at once when its work is
+      // (a hold, a removal, no keeper for it): a VM that comes after is closed when it does.
+      const launched = this.deps.launch(cancel.signal);
       const gaveUp = new Promise<undefined>((resolve) => {
-        if (controller.signal.aborted) resolve(undefined);
-        else controller.signal.addEventListener("abort", () => resolve(undefined), { once: true });
+        if (cancel.signal.aborted) resolve(undefined);
+        else cancel.signal.addEventListener("abort", () => resolve(undefined), { once: true });
       });
       try { vm = await Promise.race([launched, gaveUp]); } catch {
-        if (!controller.signal.aborted && !this.held(name) && !closed()) this.failed(name, ask, publishable(snapshot, this.now()));
+        if (!cancel.signal.aborted && mayGo()) this.failed(name, ask, publishable(snapshot, this.now()));
         return;
       }
       if (!vm) { void launched.then((late) => late.close()).catch(() => {}); return; }
       const booted = vm;
       await this.lock(name, async () => {
-        // A hold prevents dispatch (a removal, or a failed edit while it decides); a stop closes renewals.
-        if (controller.signal.aborted || this.held(name) || closed()) return;
+        // A hold prevents dispatch (a removal, or a failed edit while it decides); a stop closes renewals; a key no keeper
+        // holds for this account any more is left alone.
+        if (cancel.signal.aborted || !mayGo()) return;
         const input = await this.deps.readStore(name).catch(() => undefined);
         const current = storeOf(input, accountId);
         // Gone, malformed, another account's: never sent. Renewed meanwhile (a sign-in anew): nothing to do.
         if (input === undefined || !current) return;
         if (!this.due(current)) { this.failures.delete(name); return; }
+        if (cancel.signal.aborted || !mayGo()) return;
+        const dispatchedAt = this.now();
         const outcome = await this.deps.exchange(booted, input, {
-          still: () => !controller.signal.aborted && !this.held(name) && !closed(),
-          signal: controller.signal,
-        });
+          still: () => { const go = !cancel.signal.aborted && mayGo(); if (go) entry.dispatched = true; return go; },
+          signal: removal.signal,
+        }, (candidate) => candidate !== input && storeOf(candidate, accountId) !== undefined);
+        ran = outcome.dispatched || outcome.ran;
         if (!outcome.dispatched) {
-          // Refused right before it ran (a hold, a stop, a removal): no failure. Anything else is one.
-          if (!controller.signal.aborted && !this.held(name) && !closed()) this.failed(name, ask, publishable(current, this.now()));
+          // Refused right before it ran (a hold, a stop, a removal, no keeper): no failure. Anything else is one.
+          if (!cancel.signal.aborted && mayGo()) this.failed(name, ask, publishable(current, this.now()));
           return;
         }
-        sent = true;
+        entry.dispatched = true;
         // A confirmed removal ended it: whatever it rotated is never written (core deletes the folder next).
         if (entry.aborted) return;
-        const fresh = storeOf(outcome.readBack, accountId);
-        if (fresh && outcome.readBack !== input) await this.save(name, input, outcome.readBack!);
-        else if (outcome.readBack === undefined) this.deps.log?.(`ChatGPT sign-in '${name}': a renewal may have rotated its token and it could not be read back; if its bots get no answers, sign in again`);
+        if (outcome.readBack !== undefined) await this.save(name, input, outcome.readBack, entry, dispatchedAt + SAVE_MS);
+        else if (outcome.uncertain) this.deps.log?.(`ChatGPT sign-in '${name}': a renewal may have rotated its token and it could not be read back; if its bots get no answers, sign in again`);
+        if (entry.aborted) return;
         const after = storeOf(await this.deps.readStore(name).catch(() => undefined), accountId);
         if (!after || this.due(after)) this.failed(name, ask, after !== undefined && publishable(after, this.now()));
         else this.failures.delete(name);
       });
-      if (sent && this.deps.cleanup && !(await this.deps.cleanup(booted).catch(() => false))) {
+      // The outcome is on disk: the keepers hear it now, before the best-effort cleanup.
+      tellOutcome();
+      if (ran && this.deps.cleanup && !(await this.deps.cleanup(booted).catch(() => false))) {
         this.deps.log?.(`ChatGPT sign-in '${name}': its renewal VM's copy of the sign-in could not be cleaned up; the VM is removed now`);
       }
     } finally {
-      this.inFlight.delete(name);
-      done();
-      this.tell(name, (watcher) => watcher.renewing(false));
-      this.tell(name, (watcher) => watcher.landed());
+      tellOutcome();
       // Its removal outside the store's lock, never waited for here (its place passes on once it is gone).
       if (vm) void vm.close().catch(() => {});
     }
   }
 
   /**
-   * The rotated store written, never over a store changed from outside since it was sent (that one is kept: two sign-ins
-   * can't both be right). Tried a few times: the new bytes are the only copy of the rotated token.
+   * The rotated store written. What is on disk decides each try: the input still (written), this very candidate (an
+   * earlier try renamed it and then failed: written again, so it is synced for sure), anything else (changed from
+   * outside since it was sent: kept, two sign-ins can't both be right). A confirmed removal stops it before any try.
+   * Tried a few times within `until`: the new bytes are the only copy of the rotated token.
    */
-  private async save(name: string, input: string, text: string): Promise<void> {
+  private async save(name: string, input: string, candidate: string, entry: InFlight, until: number): Promise<void> {
     const tries = this.deps.writeTries ?? 3;
+    let visible = false;
     for (let attempt = 1; ; attempt++) {
+      if (entry.aborted) return;
       try {
         const now = await this.deps.readStore(name);
-        if (now !== input) { this.deps.log?.(`ChatGPT sign-in '${name}': its store changed while it was renewed; the change was kept`); return; }
-        await this.deps.writeStore(name, text);
+        if (entry.aborted) return;
+        if (now !== input && now !== candidate) { this.deps.log?.(`ChatGPT sign-in '${name}': its store changed while it was renewed; the change was kept`); return; }
+        visible = now === candidate;
+        await this.deps.writeStore(name, candidate);
         return;
       } catch {
-        if (attempt >= tries) {
-          this.deps.log?.(`ChatGPT sign-in '${name}': a renewal rotated its token and it could not be saved; if its bots get no answers, sign in again`);
+        if (attempt >= tries || this.now() >= until || entry.aborted) {
+          if (entry.aborted) return;
+          const there = visible || (await this.deps.readStore(name).catch(() => undefined)) === candidate;
+          this.deps.log?.(there
+            ? `ChatGPT sign-in '${name}': its renewed sign-in is on disk but could not be synced; if the computer stops before it is, sign in again`
+            : `ChatGPT sign-in '${name}': a renewal rotated its token and it could not be saved; if its bots get no answers, sign in again`);
           return;
         }
         await new Promise((resolve) => setTimeout(resolve, 200 * attempt));
@@ -331,7 +402,8 @@ export interface CodexRefreshDependencies {
  * usable one never fails the others). The first look only reads and publishes; every renewal it or a later look asks
  * for waits until the reload that started it has handed its keys over and finished (`reloaded`, else `committed`), and
  * none is asked once that reload failed or was replaced. Tokens go out with their usable cutoff, so their withdrawal
- * never waits for a renewal. A renewal's outcome wakes the keeper to read again.
+ * never waits for a renewal. A renewal's outcome wakes the keeper to read again. Its looks run one at a time (one asked
+ * for meanwhile runs once more after, with a fresh read): a slower, older read never publishes over a newer one.
  */
 export async function startCodexRefresh(options: CodexRefreshOptions, deps: CodexRefreshDependencies): Promise<{ stop(): void }> {
   if (options.keys.length === 0) return { stop() {} };
@@ -369,26 +441,21 @@ export async function startCodexRefresh(options: CodexRefreshOptions, deps: Code
   };
   /** Each key's renewals as this keeper said them (balanced: its stop ends what it opened). */
   const open = new Map<string, number>();
-  const unwatch = keys.map(({ name }) => renewals.watch(name, {
+  let first = true;
+  const unwatch = keys.map(({ name, accountId }) => renewals.watch(name, {
+    accountId,
     renewing: (underway) => {
       if (stopped) return;
       const count = open.get(name) ?? 0;
       if (underway) { open.set(name, count + 1); options.renewing?.(name, true); }
       else if (count > 0) { open.set(name, count - 1); options.renewing?.(name, false); }
     },
-    landed: () => {
-      if (stopped || first) return;
-      void update().catch(() => { options.log?.("Codex credential publication failed"); schedule(30_000); });
-    },
+    landed: () => { if (!stopped && !first) void look(); },
   }));
-  let first = true;
   const schedule = (ms: number) => {
     if (stopped) return;
     cancel?.();
-    cancel = after(Math.max(1000, ms), () => update().catch(() => {
-      options.log?.("Codex credential publication failed");
-      schedule(30_000);
-    }));
+    cancel = after(Math.max(1000, ms), () => look());
   };
   const read = async ({ name, accountId }: Kept): Promise<ChatgptStore | undefined> => {
     try { return storeOf(await deps.read(name), accountId); } catch { return undefined; }
@@ -398,32 +465,52 @@ export async function startCodexRefresh(options: CodexRefreshOptions, deps: Code
     const stores = new Map<string, ChatgptStore | undefined>();
     for (const kept of keys) if (!renewals.held(kept.name)) stores.set(kept.name, await read(kept));
     if (stopped) return;
-    let wake = now() + intervalMs;
+    const at = now();
+    let wake = at + intervalMs;
+    /** A time to look again, only one still ahead (one past was acted on in this look). */
+    const wakeAt = (time: number) => { if (time > at) wake = Math.min(wake, time); };
     for (const kept of keys) {
       if (renewals.held(kept.name)) continue;
       const store = stores.get(kept.name);
-      const usable = store !== undefined && publishable(store, now());
-      const due = !usable || now() >= refreshDueAt(store!);
+      const usable = store !== undefined && publishable(store, at);
+      const due = !usable || at >= refreshDueAt(store!);
       // Not due (renewed, signed in anew, fixed from outside): nothing failing to wait on any more.
       if (!due) renewals.clearFailure(kept.name);
       const failing = renewals.failure(kept.name);
+      const pending = renewals.pending(kept.name);
       // A token this keeper handed out that is unusable now: renewed at once, even during a backoff, before it goes.
       const lapsed = published.get(kept.name) !== undefined && !usable;
-      if (due && !renewals.underway(kept.name) && (!failing || now() >= failing.retryAt || lapsed)) {
-        ask(kept, lapsed);
-      }
-      if (failing) wake = Math.min(wake, failing.retryAt);
+      if (due && !pending && (!failing || at >= failing.retryAt || lapsed)) ask(kept, lapsed);
+      if (failing) wakeAt(failing.retryAt);
       if (usable) {
-        if (!failing) wake = Math.min(wake, refreshDueAt(store!));
-        wake = Math.min(wake, store!.expiresAt - USABLE_MARGIN_MS);
+        // Its due time only while nothing is asked for it yet (its outcome wakes this keeper).
+        if (!failing && !pending) wakeAt(refreshDueAt(store!));
+        wakeAt(store!.expiresAt - USABLE_MARGIN_MS);
       }
     }
     for (const kept of keys) if (!renewals.held(kept.name)) await publish(kept.name, (() => { const store = stores.get(kept.name); return store && publishable(store, now()) ? store : undefined; })());
     schedule(wake - now());
   };
+  /** One look at a time; one asked for meanwhile runs once more after it, reading afresh. */
+  let running: Promise<void> | undefined;
+  let again = false;
+  const look = (): Promise<void> => {
+    if (running) { again = true; return running; }
+    running = (async () => {
+      do {
+        again = false;
+        try { await update(); } catch {
+          options.log?.("Codex credential publication failed");
+          schedule(30_000);
+        }
+      } while (again && !stopped);
+    })().finally(() => { running = undefined; });
+    return running;
+  };
   for (const { name } of unusable) await publish(name, undefined);
   if (keys.length === 0) return { stop() { stopped = true; } };
-  await update();
+  running = update().finally(() => { running = undefined; });
+  await running;
   return {
     stop() {
       stopped = true;

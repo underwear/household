@@ -67,15 +67,17 @@ export function memoryRenewals(stores: Map<string, string>, options: Partial<Cod
     readStore: async (name) => stores.get(name),
     writeStore: async (name, text) => { stores.set(name, text); },
     launch: async () => { counts.launches++; const vm = fakeVm(); counts.vms.push(vm); return vm; },
-    exchange: async (_vm, input, guard) => {
-      if (!guard.still()) return { dispatched: false, refused: true };
+    exchange: async (_vm, input, guard, accept) => {
+      if (!guard.still()) return { dispatched: false, refused: true, ran: false };
       counts.exchanges++;
       counts.inputs.push(input);
       const decided = options.outcome?.(input);
       if (decided) return decided;
       const name = [...stores].find(([, text]) => text === input)?.[0] ?? "";
       const rotated = options.rotate?.(input, name);
-      return { dispatched: true, readBack: rotated ?? input };
+      // As vmExchange does: Codex left the store as it was (certain, nothing to save), or the rotated one, accepted.
+      if (rotated === undefined || rotated === input) return { dispatched: true, uncertain: false };
+      return accept(rotated) ? { dispatched: true, readBack: rotated, uncertain: false } : { dispatched: true, uncertain: true };
     },
     log: (text) => { logs.push(text); },
     ...options,

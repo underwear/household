@@ -85,7 +85,9 @@ export function logLine(event: HouseholdEvent, expected: readonly ExpectedMiss[]
     return { at: event.ts, kind: "agent", level: failed ? "warn" : "info", house: event.house, pet: event.pet, text: escapeControls(describeAgent(event.event)) };
   }
   if (event.type === "proxy") {
-    const whose = { ...(event.subject ? { house: houseOf(event.subject) } : {}), ...(event.pet ? { pet: event.pet } : {}) };
+    // Household's own sign-in VMs are no workspace's: named as what they are, under no workspace.
+    const utility = event.subject?.kind === "agent" && event.subject.role === "utility";
+    const whose = utility ? { pet: "sign-in VM" } : { ...(event.subject ? { house: houseOf(event.subject) } : {}), ...(event.pet ? { pet: event.pet } : {}) };
     const why = event.reason ? ` — ${event.reason}` : "";
     if (event.kind === "request") {
       // The gateway's own 426 to a WebSocket tells the client to use HTTPS, which it then does: no problem. A host's

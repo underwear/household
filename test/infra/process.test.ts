@@ -60,3 +60,9 @@ test("M7: strict output must be UTF-8 (a character split across chunks is fine);
   // Without strict, as before: lossy.
   expect((await collectCommand(child([new Uint8Array([0x7b, 0xff, 0x7d])]).proc, {})).ok).toBe(true);
 });
+
+test("review H1: msb's own stderr has its own, larger bound: it never kills a command whose stdout is capped small", async () => {
+  const noisy = child([bytes("done\n")], [bytes("w".repeat(4096))]);
+  expect(await collectCommand(noisy.proc, { maxBytes: 256, maxStderrBytes: 65_536, strict: true })).toMatchObject({ ok: true, stdout: "done\n" });
+  expect(await collectCommand(child([bytes("x".repeat(300))]).proc, { maxBytes: 256, maxStderrBytes: 65_536 })).toMatchObject({ ok: false, refused: "size" });
+});

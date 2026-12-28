@@ -105,8 +105,12 @@ export type Decision =
 /** How the log names an agent subject, by its role: a utility as Household's own, as it always has. */
 const AGENT_SUBJECT_WORD: { readonly [R in AgentRole]: string } = { bot: "bot", sideworker: "sideworker", scout: "scout", utility: "household" };
 
-/** A subject as the log and the gateway's refusals name it: `house 'work'`, `scout 'work'`, `household 'household-auth'`. */
+/**
+ * A subject as the log and the gateway's refusals name it: `workspace 'work'`, `scout 'work'`; Household's own sign-in VMs
+ * as what they are (`a sign-in VM`), never as a workspace the owner never made.
+ */
 export function describeSubject(subject: Subject): string {
+  if (subject.kind === "agent" && subject.role === "utility") return "a sign-in VM";
   return subject.kind === "house" ? `workspace '${subject.name}'` : `${AGENT_SUBJECT_WORD[subject.role]} '${subject.house}'`;
 }
 

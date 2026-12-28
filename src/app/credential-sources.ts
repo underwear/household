@@ -4,7 +4,8 @@ import type { AgentSubject } from "../core/egress";
 import type { Endpoint } from "../core/network-policy";
 import type { KeyRef } from "../core/plugin";
 import type { ConfigStore } from "../infra/config-store";
-import { readKeyFile, removeKeyFolder, writeKeyFile } from "../infra/key-folders";
+import { readKeyFile, readKeyFileSync, removeKeyFolder, writeKeyFile } from "../infra/key-folders";
+import { sweepLegacy } from "../infra/legacy-sweep";
 import type { SubjectSpec } from "./gateway";
 import type { KeySource } from "./source-values";
 
@@ -63,6 +64,8 @@ export function startCredentialSources(sources: Iterable<CredentialSource>, conf
       root, removeKey: async (key) => { await removeKeyFolder(root, key); },
       readKeyFile: (key, file, max) => readKeyFile(root, key, file, max),
       writeKeyFile: (key, file, text) => writeKeyFile(root, key, file, text),
+      readKeyFileSync: (key, file, max) => readKeyFileSync(root, key, file, max),
+      sweepLegacy: (spec, sweep) => sweepLegacy(root, spec, sweep),
       ...deps(source),
     }) };
   });
@@ -153,9 +156,9 @@ export function keeperSources(started: readonly StartedSource[], extra: Readonly
 }
 
 /** Whose sign-in key `key` is, from the first source holding one of that name. */
-export function signinInfo(started: readonly StartedSource[], key: string): SigninInfo | undefined {
+export function signinInfo(started: readonly StartedSource[], key: string, value?: string): SigninInfo | undefined {
   for (const { live } of started) {
-    const info = live.info(key);
+    const info = live.info(key, value);
     if (info) return info;
   }
   return undefined;
