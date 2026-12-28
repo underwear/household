@@ -1,0 +1,165 @@
+import { expect, test } from "bun:test";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
+import { credentialRoot } from "../../src/app/credential-sources";
+import { keySecret } from "../../src/app/gateway";
+import { INSIDE_RELOAD_WORDS } from "../../src/app/utility-vms";
+import { waitFor } from "../helpers";
+import { storeText } from "../agent-adapters/codex-store-fixture";
+import { fakeCodexUtility } from "./codex-utility-fake";
+import { FIXTURE, householdFixture, type HouseholdFixture } from "./household-fixture";
+
+/*
+ * ChatGPT sign-ins renewed in VMs of the Codex image through the whole daemon (P6.4a): the real placement, network
+ * reloads on the VM's open and close, `SourceValues`, the gateway's token file, the stop and key removal. The fake Codex
+ * in the fake image rotates the store (codex-utility-fake.ts); nothing reaches OpenAI, no real VM boots.
+ */
+
+const HOUR = 3_600_000;
+
+/** A ChatGPT key `chatgpt` with store `text`, and a Codex bot on it (a source keeps only keys a placed bot runs on). */
+async function codexKey(f: HouseholdFixture, text: string) {
+  const home = join(credentialRoot(f.paths.configFile, codexSubscription), "chatgpt");
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, "auth.json"), text, { mode: 0o600 });
+  await f.config.addKey("chatgpt", { provider: "openai", value: "codex-chatgpt:own-account" });
+  await f.config.addPet(FIXTURE.house, "coder", { title: "Coder", agent: "codex-app-server", key: "chatgpt" });
+  f.runtime.output = () => JSON.stringify({ ready: true, busy: false, dialog: false });
+  return home;
+}
+const storeOf = (home: string) => readFileSync(join(home, "auth.json"), "utf8");
+const refreshOf = (home: string) => { try { return String(JSON.parse(storeOf(home)).tokens.refresh_token); } catch { return ""; } };
+const gatewayToken = (f: HouseholdFixture) => { try { return readFileSync(join(f.paths.gatewaySecretsDir, keySecret("chatgpt")), "utf8"); } catch { return ""; } };
+const renewSpecs = (f: HouseholdFixture) => f.runtime.specs.filter((spec) => spec.env?.HOUSEHOLD_UTILITY === "renew");
+
+test("M1: a due key renews through the real placement: the VM's open and close reloads run, an unrelated reload answers meanwhile, the gateway gets the new token, nothing is left", async () => {
+  const f = await householdFixture();
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const codex = fakeCodexUtility(f.runtime, { gate: () => held });
+  const home = await codexKey(f, storeText({ expiresAt: Date.now() + HOUR, account: "own-account", refresh: "refresh-first" }));
+  const daemon = await f.start();
+  try {
+    // The first look published the store's token, inside the start's reload; the renewal came after it.
+    await waitFor(() => codex.inExchange, 10_000);
+    const before = gatewayToken(f);
+    expect(before.length > 0).toBe(true);
+    // Mid-exchange (its VM's network reload done, the store's lock held): an unrelated reload answers.
+    const answered = await Promise.race([f.reload().then(() => "answered"), Bun.sleep(8000).then(() => "stuck")]);
+    expect(answered).toBe("answered");
+    release();
+    await waitFor(() => refreshOf(home).startsWith("refresh-rotated-"), 10_000);
+    // The keeper woke to the outcome: the gateway has the new token.
+    await waitFor(() => gatewayToken(f) === JSON.parse(storeOf(home)).tokens.access_token, 10_000);
+    expect(gatewayToken(f)).not.toBe(before);
+    // Its VM closed (its subject's reload scheduled), and cleaned up first.
+    await waitFor(() => renewSpecs(f).every((spec) => !f.runtime.containers.has(spec.name)), 10_000);
+    expect(codex.cleaned).toBe(1);
+    expect(codex.exchanges).toBe(1);
+    expect(f.lines.join("\n")).not.toContain(INSIDE_RELOAD_WORDS);
+    // The store went in by stdin alone: never on a command line.
+    expect(codex.argv.flat().join(" ")).not.toContain("refresh-first");
+    expect(codex.inputs[0]).toContain("refresh-first");
+  } finally {
+    release();
+    await daemon.stop();
+  }
+}, 40_000);
+
+test("M2: a renewal that leaves the store as it was is one failure: the reloads its own VM causes start no second one", async () => {
+  const f = await householdFixture();
+  const codex = fakeCodexUtility(f.runtime, { rotate: (input) => input, status: "failed" });
+  await codexKey(f, storeText({ expiresAt: Date.now() + HOUR, account: "own-account" }));
+  const daemon = await f.start();
+  try {
+    await waitFor(() => codex.exchanges === 1, 10_000);
+    await Bun.sleep(4000);
+    await f.reload();
+    await Bun.sleep(500);
+    expect(codex.exchanges).toBe(1);
+    expect(f.lines.some((line) => line.includes("Codex subscription refresh failed; its current token stays in use, next try in 30 s"))).toBe(true);
+  } finally {
+    await daemon.stop();
+  }
+}, 40_000);
+
+test("M3: an expired store at a start: its bot waits unplaced (Codex refuses a key without a token), then is placed once the renewal brings one", async () => {
+  const f = await householdFixture();
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const codex = fakeCodexUtility(f.runtime, { gate: () => held });
+  await codexKey(f, storeText({ expiresAt: Date.now() - HOUR, account: "own-account" }));
+  const daemon = await f.start();
+  const coder = () => f.runtime.specs.some((spec) => spec.labels?.["household.pet"] === "coder");
+  try {
+    await waitFor(() => codex.inExchange, 10_000);
+    expect(coder()).toBe(false);
+    release();
+    await waitFor(coder, 15_000);
+  } finally {
+    release();
+    await daemon.stop();
+  }
+}, 40_000);
+
+test("stop: an exchange under way still saves before the stop returns; one past the deadline is said in fixed words", async () => {
+  for (const variant of ["saves", "deadline"] as const) {
+    const f = await householdFixture();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const codex = fakeCodexUtility(f.runtime, { gate: () => held });
+    const home = await codexKey(f, storeText({ expiresAt: Date.now() + HOUR, account: "own-account", refresh: "refresh-first" }));
+    const daemon = await f.start({ stopLeaseWaitMs: variant === "saves" ? 10_000 : 1500 });
+    let stopped = false;
+    try {
+      await waitFor(() => codex.inExchange, 10_000);
+      const stopping = daemon.stop().then(() => { stopped = true; });
+      await Bun.sleep(300);
+      expect(stopped).toBe(false);
+      if (variant === "saves") {
+        release();
+        await stopping;
+        expect(refreshOf(home)).toStartWith("refresh-rotated-");
+        expect(f.runtime.lastingExecs.some((each) => each.includes(": bun -e"))).toBe(true);
+      } else {
+        await stopping;
+        expect(f.lines.some((line) => line.includes("a ChatGPT sign-in's renewal did not finish before Household stopped; if its bots get no answers, sign in again"))).toBe(true);
+        release();
+      }
+    } finally {
+      release();
+      if (!stopped) await daemon.stop().catch(() => {});
+    }
+  }
+}, 60_000);
+
+test("a key removed mid-exchange: its renewal is cut (the exec's own signal aborted), nothing is written, its folder goes and stays gone", async () => {
+  const f = await householdFixture();
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const codex = fakeCodexUtility(f.runtime, { gate: () => held });
+  const home = await codexKey(f, storeText({ expiresAt: Date.now() + HOUR, account: "own-account", refresh: "refresh-first" }));
+  // Another key for the bot, so the in-use key may be removed (a key a bot names is refused).
+  await f.config.addKey("pasted", { provider: "openai", value: "sk-proj-pasted-key-of-the-test-0123456789" });
+  const daemon = await f.start();
+  try {
+    await waitFor(() => codex.inExchange, 10_000);
+    // The exchange runs on its own (removal) signal.
+    expect(f.runtime.leasedExecs.some((each) => each.includes(": bun -e"))).toBe(true);
+    await f.config.updatePet(FIXTURE.house, "coder", { key: "pasted" });
+    await f.reload();
+    expect(codex.signals[0]?.aborted).toBe(false);
+    const removed = await f.api("DELETE", "/api/keys/chatgpt");
+    expect(removed!.status).toBeLessThan(300);
+    // Cut at once: the exchange's own signal is aborted while it still runs (msb kills it; the fake only records it).
+    await waitFor(() => codex.signals[0]?.aborted === true, 5000);
+    release();
+    await waitFor(() => !existsSync(home), 10_000);
+    await Bun.sleep(500);
+    expect(existsSync(home)).toBe(false);
+  } finally {
+    release();
+    await daemon.stop();
+  }
+}, 40_000);

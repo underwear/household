@@ -157,6 +157,8 @@ export interface CredentialSourceDeps {
   readKeyFile?(key: string, file: string, max: number): Promise<string | undefined>;
   /** File `file` of key `key`'s folder written whole or not at all, synced to disk, by the same rules. */
   writeKeyFile?(key: string, file: string, text: string): Promise<void>;
+  /** Fixed words only (never what a provider, a harness or a VM said): Household's log, as a warning. */
+  log?(text: string): void;
   now?: () => number;
 }
 

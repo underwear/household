@@ -81,7 +81,7 @@ import { guardStrayErrors, type StrayErrors } from "./stray-errors";
 import { petDisplay, petTitle, withoutPets, type House, type Household } from "../core/household";
 import { instructionsMovedNotice } from "../core/prompts";
 import { ENVIRONMENT_SETUP_RECOVERY_PROMPT } from "../core/instructions";
-import { sameEndpoint, type Endpoint } from "../core/network-policy";
+import { formatEndpoint, parseTarget, sameEndpoint, type Endpoint } from "../core/network-policy";
 import { ConfigStore, NotFoundError } from "../infra/config-store";
 import { serveAgentApi } from "../infra/agent-api";
 import { serveControl } from "../infra/control-socket";
@@ -567,11 +567,29 @@ export function houseSubject(house: House, pets: PlacedPet[]): SubjectSpec {
 }
 
 /**
- * Where an entry of the gateway's log goes. A scout's traffic is told to its run (`fact`) alone: the event log gets only
- * that it went out, never where (its host, the address it went to) or why. Anyone else's goes to the log through the
- * folding of repeated denies (`fold`).
+ * What a gateway entry may show of traffic whose text no one vouches for (p6-design.md P6.4a H4): a sign-in VM's (it
+ * holds a refresh token, and anything it sends may be made to carry it) and one whose caller is not identified yet. Kept:
+ * who (the subject), the verdict and a fixed reason; the endpoint only as a label known independently of the traffic
+ * (`known`: one its VM was declared to reach). Never the method, the target as sent, the address or a diagnostic.
  */
-export function routeProxyLog(entry: ProxyLogEntry, to: { fact: (house: string, pet: string, target: string, outcome: string) => void; append: (event: HouseholdEvent) => void; fold: (entry: ProxyLogEntry) => void }): void {
+export function withheldProxyEntry(entry: ProxyLogEntry, known: (pet: string | undefined, target: Endpoint) => boolean): ProxyLogEntry {
+  const utility = entry.subject?.kind === "agent" && entry.subject.house === UTILITY_SUBJECT;
+  const parsed = utility ? parseTarget(entry.target) : undefined;
+  const target = parsed && known(entry.pet, parsed) ? formatEndpoint(parsed) : utility ? "[an undeclared host]" : "[a request from an unidentified caller]";
+  if (entry.kind === "request") return { ...entry, method: "REQUEST", target, reason: undefined };
+  const reason = entry.verdict === "ALLOW" ? undefined : utility ? (entry.policy ? "not one of its declared hosts" : "refused") : "unidentified caller";
+  return { ...entry, method: "CONNECT", target, address: undefined, reason };
+}
+
+/**
+ * Where an entry of the gateway's log goes. A sign-in VM's and an unidentified caller's are first cut to what may be
+ * shown (`withheldProxyEntry`). A scout's traffic is told to its run (`fact`) alone: the event log gets only that it went
+ * out, never where (its host, the address it went to) or why. Anyone else's goes to the log through the folding of
+ * repeated denies (`fold`).
+ */
+export function routeProxyLog(raw: ProxyLogEntry, to: { fact: (house: string, pet: string, target: string, outcome: string) => void; append: (event: HouseholdEvent) => void; fold: (entry: ProxyLogEntry) => void; known?: (pet: string | undefined, target: Endpoint) => boolean }): void {
+  const untrusted = !raw.subject || (raw.subject.kind === "agent" && raw.subject.house === UTILITY_SUBJECT);
+  const entry = untrusted ? withheldProxyEntry(raw, to.known ?? (() => false)) : raw;
   if (entry.subject?.kind !== "agent" || entry.subject.role !== "scout") return to.fold(entry);
   to.fact(entry.subject.house, entry.pet!, entry.target, entry.kind === "connect" ? entry.verdict : String(entry.status));
   const where = { target: "[scout network activity]", reason: undefined };
@@ -1183,6 +1201,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   const sources = startCredentialSources(knownCredentialSources(), paths.configFile, (source) => ({
     keys: configKeys(config),
     removing: (name: string) => keyDeletions.refusal(name),
+    log: (text: string) => events.warn(text),
     ...(source.vmHosts ? { launch: launchSigninVm(source) } : {}),
     // A key a sign-in saved takes effect.
     apply: async () => { await applyConfig(); },
@@ -1710,7 +1729,16 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
    * for, so none is cut by the runtime's last cancel. Resolves to whether the VMs were all done in time.
    */
   const renewalsThenDrain = async (deadline: number): Promise<boolean> => {
-    await Promise.race([Promise.all([sourceValues.settled(), plugins.leasesSettled(), ...sources.map(({ live }) => live.idle?.())]), Bun.sleep(Math.max(0, deadline - Date.now()))]);
+    // Each built-in source's own renewals, told apart: one still under way at the deadline is said in fixed words (the
+    // plugin lease line covers plugins only).
+    const own = sources.flatMap(({ source, live }) => {
+      if (!live.idle) return [];
+      const each = { service: source.service, done: false, over: Promise.resolve() };
+      each.over = live.idle().then(() => { each.done = true; }, () => { each.done = true; });
+      return [each];
+    });
+    await Promise.race([Promise.all([sourceValues.settled(), plugins.leasesSettled(), ...own.map(({ over }) => over)]), Bun.sleep(Math.max(0, deadline - Date.now()))]);
+    for (const each of own) if (!each.done) events.warn(`stopping: a ${each.service} sign-in's renewal did not finish before Household stopped; if its bots get no answers, sign in again`);
     plugins.endOpenLeases();
     return utilityVms.drain();
   };
@@ -3750,7 +3778,12 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       } catch { events.error("Monitoring unavailable: could not open metrics database"); }
       await startWeb(loaded.daemon.webPort ?? deps.defaultPorts?.web ?? DEFAULT_WEB_PORT);
       await network.reset((entry) => {
-        routeProxyLog(entry, { fact: (house, pet, target, outcome) => scouts.networkFact(house, pet, target, outcome), append: (event) => events.append(event), fold: (each) => denies.log(each) });
+        routeProxyLog(entry, {
+          fact: (house, pet, target, outcome) => scouts.networkFact(house, pet, target, outcome), append: (event) => events.append(event), fold: (each) => denies.log(each),
+          // A sign-in VM's endpoint, shown only when its VM (or, once it is gone, a built-in source) was declared to reach it.
+          known: (pet, target) => (pet !== undefined && (utilities.get(pet)?.policy.allow ?? []).some((each) => sameEndpoint(each, target)))
+            || knownCredentialSources().some((source) => (source.vmHosts ?? []).some((each) => sameEndpoint(each, target))),
+        });
       }, {
         guard: (pet, target) => allowances.guard(pet, target), observe: (pet, target, headers) => allowances.observe(pet, target, headers),
         // A sign-in's key, or an owner's secret a plugin's credential source keeps: whether a value is coming.

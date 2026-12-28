@@ -1,11 +1,12 @@
 import { chmodSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
-import { mkdtemp, readdir, rename, rm } from "node:fs/promises";
+import { mkdtemp, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { codexAuthEnvironment, readLocalCodexAuth, type LocalCodexAuth } from "./host-auth";
 import { hostCodex } from "./host-codex";
 import { parseChatgptStore, parseSubscriptionMarker, STORE_MAX_BYTES, SUBSCRIPTION_MARKER, SUBSCRIPTION_PREFIX } from "./auth";
 import { CodexRenewals, startCodexRefresh } from "./renewals";
 import { vmCleanup, vmExchange } from "./vm-renew";
+import { ATTEMPT_PREFIX, sweepLegacy } from "./sweep";
 import { KeyKindChanged, type CredentialKeys, type CredentialSource, type CredentialSourceDeps, type DeviceLogin, type Keeper, type LiveCredentialSource, type SigninInfo } from "../../core/credential-source";
 import { HouseholdError } from "../../core/errors";
 import { assertName } from "../../core/names";
@@ -58,8 +59,6 @@ function dedicatedHome(root: string, name: string) {
   return { home, file };
 }
 
-/** Where each sign-in attempt writes, beside the stores: nothing of it is a key's until it is promoted. */
-const ATTEMPT_PREFIX = ".signin-";
 
 /** A sign-in attempt of a key: replaced (cancelled) by a newer one until it starts saving, then it is the one saved. */
 export interface LoginAttempt { cancelled: boolean; saving: boolean }
@@ -221,12 +220,6 @@ async function forgetSubscription(root: string, name: string, lock: StoreLock, r
   await lock(name, () => (remove ? remove(name) : rm(join(root, name), { recursive: true, force: true })));
 }
 
-/** The attempts' folders left in `root` (`ATTEMPT_PREFIX`) removed. */
-async function clearAttempts(root: string): Promise<void> {
-  let names: string[] = [];
-  try { names = await readdir(root); } catch { return; }
-  for (const each of names) if (each.startsWith(ATTEMPT_PREFIX)) await rm(join(root, each), { recursive: true, force: true }).catch(() => {});
-}
 
 /** Household's ChatGPT subscriptions, as their harness declares them. */
 export const codexSubscription: CredentialSource = {
@@ -270,12 +263,13 @@ export function codexRenewals(deps: CredentialSourceDeps, log?: (text: string) =
  * The subscriptions started: one renewal worker of their stores (one renewal at a time, its outcomes and backoffs
  * outliving every keeper), each reload's keeper reading and publishing, the device sign-ins on the host.
  */
-export function startCodexSubscriptions(deps: CredentialSourceDeps, renewals: CodexRenewals = codexRenewals(deps)): LiveCredentialSource {
+export function startCodexSubscriptions(deps: CredentialSourceDeps, renewals: CodexRenewals = codexRenewals(deps, deps.log)): LiveCredentialSource {
   /** Each key's sign-in attempt under way (one at a time). */
   const attempts = new Map<string, LoginAttempt>();
-  // What attempts a stop or a crash left (each its own folder beside the stores) goes: none was promoted.
-  void clearAttempts(deps.root);
   const lock: StoreLock = (name, job) => renewals.lock(name, job);
+  // What older builds and crashes left beside the stores (attempts never promoted, the host refresher's scratch), swept
+  // conservatively, each key's under its store's lock (sweep.ts).
+  void sweepLegacy(deps.root, { lock, ...(deps.removing ? { removing: deps.removing } : {}), ...(deps.log ? { log: deps.log } : {}) });
   const read = (name: string) => (deps.readKeyFile ? deps.readKeyFile(name, "auth.json", STORE_MAX_BYTES) : Promise.resolve(undefined));
   return {
     refresh: codexKeeper(read, renewals),

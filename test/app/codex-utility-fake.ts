@@ -13,7 +13,7 @@ export function fakeCodexUtility(runtime: FakeRuntime, options: {
   gate?: () => Promise<void>;
 } = {}) {
   const written = new Map<string, string>();
-  const seen = { exchanges: 0, inputs: [] as string[], argv: [] as string[][], cleaned: 0, inExchange: false };
+  const seen = { exchanges: 0, inputs: [] as string[], argv: [] as string[][], cleaned: 0, inExchange: false, signals: [] as (AbortSignal | undefined)[] };
   const exec = runtime.exec.bind(runtime);
   const rotate = options.rotate ?? ((input: string) => {
     const account = JSON.parse(input).tokens.account_id as string;
@@ -28,6 +28,7 @@ export function fakeCodexUtility(runtime: FakeRuntime, options: {
       seen.exchanges++;
       seen.argv.push(command);
       seen.inputs.push(stdin ?? "");
+      seen.signals.push(execOptions?.signal);
       seen.inExchange = true;
       await options.gate?.();
       seen.inExchange = false;

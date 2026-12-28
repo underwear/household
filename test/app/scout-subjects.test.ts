@@ -58,11 +58,42 @@ test("a scout's traffic goes to its run alone: the event log hears that it went 
   expect(appended).toEqual([{ ...entry({ kind: "agent", house: "work", pet: "sc-1", role: "scout" }, "sc-1"), type: "proxy", target: "[scout network activity]", reason: undefined }]);
   expect(JSON.stringify(appended)).not.toContain("secret.example.com");
   expect(folded).toEqual([]);
-  const others = [entry({ kind: "house", name: "work" }, "sibling"), entry({ kind: "agent", house: "household-auth", pet: "u-1", role: "utility" }, "u-1"), entry(undefined, "ghost")];
-  for (const other of others) routeProxyLog(other, to);
-  expect(folded).toEqual(others);
+  const house = entry({ kind: "house", name: "work" }, "sibling");
+  const utility = entry({ kind: "agent", house: "household-auth", pet: "u-1", role: "utility" }, "u-1");
+  const ghost = entry(undefined, "ghost");
+  for (const other of [house, utility, ghost]) routeProxyLog(other, to);
+  // A workspace's as it came; a sign-in VM's and an unidentified caller's cut to what may be shown (P6.4a H4).
+  expect(folded).toEqual([
+    house,
+    { ...utility, target: "[an undeclared host]", reason: "not one of its declared hosts", address: undefined },
+    { ...ghost, target: "[a request from an unidentified caller]", reason: "unidentified caller", address: undefined },
+  ]);
   expect(facts).toHaveLength(1);
   expect(appended).toHaveLength(1);
+});
+
+test("H4: a sign-in VM's traffic and an unidentified caller's show only the subject, the verdict, a fixed reason and a declared endpoint", () => {
+  const folded: ProxyLogEntry[] = [];
+  const to = { fact: () => {}, append: () => {}, fold: (each: ProxyLogEntry) => void folded.push(each), known: (pet: string | undefined, target: { host: string; port: number }) => pet === "u-1" && target.host === "auth.openai.com" && target.port === 443 };
+  const secret = "refresh-SECRET-0123456789";
+  const subject = { kind: "agent", house: "household-auth", pet: "u-1", role: "utility" } as const;
+  const sent: ProxyLogEntry[] = [
+    { kind: "connect", ts: "t", verdict: "ALLOW", subject, pet: "u-1", source: "s", method: "CONNECT", target: "auth.openai.com:443", address: "203.0.113.7" },
+    { kind: "connect", ts: "t", verdict: "DENY", subject, pet: "u-1", source: "s", method: `CONNECT ${secret}`, target: `${secret}.example.com:443`, reason: `host ${secret} said`, policy: true },
+    { kind: "connect", ts: "t", verdict: "FAIL", subject, pet: "u-1", source: "s", method: "GET", target: `garbage ${secret}`, reason: `parse error near ${secret}` },
+    { kind: "connect", ts: "t", verdict: "DENY", source: "s", method: `POST /${secret}`, target: `${secret}:1`, reason: `bad token ${secret}` },
+    { kind: "request", ts: "t", subject, pet: "u-1", source: "s", method: "POST", target: `auth.openai.com:443/oauth/token?${secret}`, status: 200, swapped: false, reason: secret },
+  ];
+  for (const each of sent) routeProxyLog(each, to);
+  expect(JSON.stringify(folded)).not.toContain("SECRET");
+  expect(folded.map((each) => [each.kind === "connect" ? each.verdict : each.status, each.target, each.reason, each.method])).toEqual([
+    ["ALLOW", "auth.openai.com:443", undefined, "CONNECT"],
+    ["DENY", "[an undeclared host]", "not one of its declared hosts", "CONNECT"],
+    ["FAIL", "[an undeclared host]", "refused", "CONNECT"],
+    ["DENY", "[a request from an unidentified caller]", "unidentified caller", "CONNECT"],
+    [200, "[an undeclared host]", undefined, "REQUEST"],
+  ]);
+  expect(folded[0]!.kind === "connect" && folded[0]!.address).toBe(undefined);
 });
 
 test("a scout's successful connections and requests tell the event log nothing of where they went: no host, no address", () => {
