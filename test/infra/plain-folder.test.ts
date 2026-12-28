@@ -122,10 +122,17 @@ test("case: an entry named in another case is no match (missing to a read, refus
   if (insensitive) await expect(writePlainFile(root, ["k", "auth.json"], "lower", "x")).rejects.toThrow("another case");
   else await writePlainFile(root, ["k", "auth.json"], "lower", "x");
   expect(readFileSync(join(root, "K", "auth.json"), "utf8")).toBe("upper");
-  // A removal takes it for a conflict, never for gone: refused where the disk matches it, absent where it can't.
+  // A removal takes it for a conflict, never for gone: refused where the disk matches it. Where it can't, `k` is its
+  // own folder (the write above made it): that one goes, and the alias `K` is left untouched.
   if (insensitive) await expect(removePlainEntry(root, ["k"], "x")).rejects.toThrow("another case");
-  else expect(await removePlainEntry(root, ["k"], "x")).toBe("absent");
-  expect(existsSync(join(root, "K", "auth.json"))).toBe(true);
+  else expect(await removePlainEntry(root, ["k"], "x")).toBe("removed");
+  expect(readFileSync(join(root, "K", "auth.json"), "utf8")).toBe("upper");
+  // A name whose only spelling on disk is another case (`M`): refused, or absent where the disk tells them apart.
+  mkdirSync(join(root, "M"), { mode: 0o700 });
+  writeFileSync(join(root, "M", "auth.json"), "upper");
+  if (insensitive) await expect(removePlainEntry(root, ["m"], "x")).rejects.toThrow("another case");
+  else expect(await removePlainEntry(root, ["m"], "x")).toBe("absent");
+  expect(readFileSync(join(root, "M", "auth.json"), "utf8")).toBe("upper");
   // The folder named right and the file in another case: the same, file by file.
   mkdirSync(join(root, "j"), { mode: 0o700 });
   writeFileSync(join(root, "j", "AUTH.json"), "upper");
@@ -134,8 +141,9 @@ test("case: an entry named in another case is no match (missing to a read, refus
   else await writePlainFile(root, ["j", "auth.json"], "lower", "x");
   expect(readFileSync(join(root, "j", "AUTH.json"), "utf8")).toBe("upper");
   // And core's deletion of a key folder matches the name exactly too.
-  if (insensitive) await expect(removeKeyFolder(root, "k")).rejects.toThrow("named in another case");
-  else expect(await removeKeyFolder(root, "k")).toBe("absent");
+  if (insensitive) await expect(removeKeyFolder(root, "m")).rejects.toThrow("named in another case");
+  else expect(await removeKeyFolder(root, "m")).toBe("absent");
+  expect(readFileSync(join(root, "M", "auth.json"), "utf8")).toBe("upper");
   // The source's folder itself named in another case: a conflict too, never "nothing there".
   const config = join(root, "..");
   mkdirSync(join(config, "Other-Auth", "k"), { recursive: true });
