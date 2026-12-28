@@ -1,5 +1,5 @@
 import { z, type ZodType } from "zod";
-import type { ApprovalPreview } from "./approvals";
+import { clockSeconds, type ApprovalPreview } from "./approvals";
 import { parsePlaceKey } from "./channels";
 import { HOUSEHOLD_BRAND, HouseholdError, type Brand } from "./errors";
 
@@ -529,6 +529,58 @@ export interface ApprovalExecutor<P = unknown, C = unknown> {
   execute(context: ApprovalContext, content: C, blobs: readonly ApprovalBlob[], signal: AbortSignal, built?: unknown): Promise<unknown>;
 }
 
+/**
+ * Why a card is not up, in one of a few fixed classes (`CardDelivery.problem`): all a bot is ever told of it, never a
+ * messenger's own words. `refused`: the messenger refused the post; `unreachable`: it could not be reached;
+ * `rate-limited`: it asked Household to wait; `uncertain`: no answer in time, so the post may still have gone;
+ * `channel-closed`: its channel closed (a reload) while the card was on its way or up; `nowhere`: there was no chat to
+ * post it in; `failed`: any other failure.
+ */
+export type CardProblem = "refused" | "unreachable" | "rate-limited" | "uncertain" | "channel-closed" | "nowhere" | "failed";
+
+/** Each `CardProblem` in words: the same for the owner and the bot (fixed text, nothing of the messenger's). */
+export const CARD_PROBLEM_WORDS: Record<CardProblem, string> = {
+  refused: "the messenger refused the post", unreachable: "the messenger could not be reached", "rate-limited": "the messenger asked Household to wait",
+  uncertain: "the messenger's answer was unclear (none in time, one Household can't read, or its own trouble), so the card may be in the chat, but if it is, its buttons won't work: resend it, or decide in Approvals", "channel-closed": "its chat channel closed (a reload) while the card was on its way or up",
+  nowhere: "there was no chat to post it in", failed: "the post failed",
+};
+
+/**
+ * Where the card asking the owner for a waiting record stands when no card that can be answered is up in a chat
+ * (`ApprovalView.card`), apart from the decision, which this never touches: `unconfirmed`, its post has not been
+ * confirmed (longer than a post takes, or no answer in time); `failed`, its post failed (`problem`), tried again at
+ * `retryAt`; `none`, no card for it that can be answered is up or being posted (none could be put anywhere, or Household
+ * restarted and no fresh card could go where the first one was). `attempts`: posts tried this run. `resendable`: a fresh
+ * card can be asked for now (the admin, `house approvals resend`, its bot asking again); else from `resendAt`, when
+ * given. `detail`: the owner's views only, the messenger's own words with secrets taken out; a bot never gets it.
+ */
+export interface CardDelivery {
+  state: "unconfirmed" | "failed" | "none";
+  problem?: CardProblem;
+  detail?: string;
+  attempts: number;
+  retryAt?: string;
+  /** A post of it is under way again, or scheduled (`retryAt`). */
+  retrying?: true;
+  resendable: boolean;
+  resendAt?: string;
+}
+
+/** A card not delivered, in words built from its class alone (never `detail`): what the admin, `house approvals` and the bot's status say first. */
+export function cardDeliveryWords(card: Pick<CardDelivery, "state" | "problem" | "retrying">): string {
+  const why = card.problem !== undefined ? `: ${CARD_PROBLEM_WORDS[card.problem]}` : "";
+  if (card.state === "unconfirmed") return `Card not delivered yet: Household could not confirm its card is up in the chat${why}`;
+  if (card.state === "none") return "Card not delivered: no card for it that can be answered is up in a chat";
+  return `Card not delivered${why}${card.retrying ? "; Household is trying again" : ""}`;
+}
+
+/** What the owner can do about a card not delivered, besides deciding: resend it now, from a time, or not at all. */
+export function cardResendWords(card: Pick<CardDelivery, "resendable" | "resendAt">, command: string, timezone?: string): string {
+  if (card.resendable) return `its card can be resent (${command})`;
+  if (card.resendAt !== undefined) return `its card can be resent from ${clockSeconds(new Date(card.resendAt), timezone)}`;
+  return "its card can't be resent: decide it in Approvals in the admin, or with house approvals";
+}
+
 /** An approval as the admin and `house approvals` show it (`/api/approvals`): no bytes, no keys. */
 export interface ApprovalView {
   id: string;
@@ -549,6 +601,8 @@ export interface ApprovalView {
   state: ApprovalState;
   /** Kept at a start and not yet checked against who runs now: no decision until it is. */
   checking?: true;
+  /** Waiting, with no card confirmed up in a chat: where its card stands (`CardDelivery`); none once one is up. */
+  card?: CardDelivery;
   detail?: string;
   decidedBy?: ApprovalDecider;
   createdAt: string;

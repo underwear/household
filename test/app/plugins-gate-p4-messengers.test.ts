@@ -507,7 +507,7 @@ test("Draining: on again within the window it waits and says so, nothing written
     const records = messengerSnapshot(g).kv;
     const polls = tgSent(g, "getUpdates").length;
     const on = (await g.api("POST", "/api/plugins/telegram/enable", {}))!.body as { done: string; plugin: { state: string } };
-    expect(on.done).toMatch(/^turning on in [12] s: the previous run is still finishing$/);
+    expect(on.done).toMatch(/^turning on in [12] s: its previous run may still save data for a minute after it ended$/);
     expect(on.plugin.state).toBe("disabled");
     // Watched until its new activation: while it waits, Telegram is never asked, and its records never change.
     const meanwhile = new Set<string>();
@@ -656,3 +656,53 @@ test("Release build: the compiled binary loads Household's bundled Telegram and 
   expect(shown.copies).toEqual({ telegram: { scan: [], preview: expect.any(String) }, slack: { scan: [], preview: expect.any(String) } });
   expect(shown.attributed).toEqual({ telegram: "telegram", slack: "slack" });
 }, 180_000);
+
+test("#165 a messenger plugin whose notice, or its piece count, throws synchronously with a marked secret: through the plugin host and MCP, neither the bot's request nor its status gets the messenger's words; the owner's view gets them redacted; nothing runs", async () => {
+  const MARK = "rooms-marked-secret-0042abcd";
+  const BEARER = "Bearer zyxwvutsrqponmlkjihg9876";
+  const g = await seeded({ rooms: true });
+  const platform = new RoomsPlatform();
+  platform.marked.push(MARK);
+  const service = new LedgerService();
+  const { bundled } = spiedBundled([roomsBundled(platform), ledgerBundled(service)]);
+  const daemon = await g.start({ plugins: { bundled } });
+  try {
+    await waitFor(() => g.polling() && platform.listeners.has(ROOMS_BOT), 10_000);
+    const connection = await ledgerConnection(g);
+    const leaks = (text: string) => [MARK, "zyxwvutsrqponmlkjihg9876"].filter((secret) => text.includes(secret));
+    for (const [which, throwing] of [["notice", () => { platform.noticeThrows = `room refused ${MARK} (${BEARER})`; }], ["noticePosts", () => { platform.noticePostsThrows = `room refused ${MARK} (${BEARER})`; }]] as const) {
+      platform.noticeThrows = undefined;
+      platform.noticePostsThrows = undefined;
+      // A's turn in the room: what it asks for now is put to the owner there.
+      platform.deliver(ROOMS_BOT, { type: "message", room: "r1", id: which === "notice" ? 1 : 2, user: { id: ROOMS_OWNER, name: "Ann" }, text: `start ${which}` });
+      await g.take(A, `start ${which}`);
+      throwing();
+      const text = `entry ${which}`;
+      const asked = g.mcp(A, { method: "tools/call", params: { name: "household_connectors_ledger_request", arguments: { connection, operation: "entries.add", clientRequestId: `ask-${which}`, params: { text } } } });
+      await waitFor(() => ledgerRecords(g).some((each) => JSON.stringify(each.params).includes(text)), 5_000);
+      const id = ledgerRecords(g).find((each) => JSON.stringify(each.params).includes(text))!.id;
+      await waitFor(() => g.lines.some((line) => line.includes("a card for its owner is not up in the chat") && line.includes("room refused")), 5_000);
+      // The bot's status: its class only.
+      const status = JSON.stringify(await g.call(A, "household_connectors_write_status", { request: id }));
+      expect(leaks(status)).toEqual([]);
+      expect(status).toContain('"state":"pending"');
+      expect(status).toContain("the post failed");
+      // The owner's views: its words, redacted; the log too.
+      const view = JSON.stringify((await g.api("GET", `/api/approvals/${encodeURIComponent(id)}`))!.body);
+      expect(leaks(view)).toEqual([]);
+      expect(view).toContain("room refused");
+      for (const line of g.lines) expect(leaks(line)).toEqual([]);
+      // Decided in the admin: the bot's request ends, saying nothing of the messenger; nothing was done.
+      const record = ledgerRecords(g).find((each) => each.id === id)!;
+      expect((await g.api("POST", `/api/approvals/${encodeURIComponent(id)}/decision`, { decision: "deny", fingerprint: record.fingerprint }))!.status).toBe(200);
+      const answer = JSON.stringify(await asked);
+      expect(leaks(answer)).toEqual([]);
+      const recent = JSON.stringify((await g.api("GET", "/api/approvals?state=recent"))!.body);
+      expect(leaks(recent)).toEqual([]);
+      await g.events(A, [{ kind: "turn-finished", text: "done", turn: `start ${which}` }]);
+    }
+    expect(service.sent).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+}, 60_000);

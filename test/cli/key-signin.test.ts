@@ -92,6 +92,15 @@ test("with a daemon running, no credential source runs in the CLI: sign-ins of e
   expect(spies.started).toEqual([]);
 }, 20_000);
 
+test("a removal whose sign-in is still being deleted when the daemon answers says so, with why", async () => {
+  const { paths, config } = household();
+  await config.addKey("stuck", { provider: "anthropic", value: "claude-signin:org-1" });
+  const why = "could not be deleted (Claude sign-ins must be kept in a plain folder): tried again";
+  await fakeDaemon(paths, config, { signinDeletions: [{ key: "other", source: "claude-signin", why: "being deleted now" }, { key: "stuck", source: "claude-signin", why }] });
+  const run = deps(paths, config, spySources().sources);
+  expect(await keyRemove(run.keyDeps, "stuck")).toEqual({ deleting: why });
+}, 20_000);
+
 test("what a sign-in's kind takes no part of, a source none declares, and a name that is no key's are refused before anything is asked", async () => {
   const { paths, config } = household();
   const spies = spySources();

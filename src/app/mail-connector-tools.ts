@@ -24,7 +24,7 @@ export function mailConnectorTools(connectors: MailConnectors): McpTool<PetIdent
       if (typeof connection !== "string") throw new HouseholdError("connection is required");
       return JSON.stringify(await connectors.sendMessage(c, connection, input, signal));
     }),
-    tool("send_status", "List your recent send requests, including pending approval, and their request IDs; optionally select one request. Use this to inspect a send after an interrupted call without submitting a new email.", schema({ request: id }), async (c, a) => {
+    tool("send_status", "List your recent send requests, including pending approval, and their request IDs; optionally select one request. Use this to inspect a send after an interrupted call without submitting a new email. A pending one with card has no approval card confirmed in the owner's chat: follow its hint.", schema({ request: id }), async (c, a) => {
       if (a.request !== undefined && typeof a.request !== "string") throw new HouseholdError("request must be a string");
       return JSON.stringify(connectors.sendStatus(c, a.request as string | undefined));
     }),

@@ -6,8 +6,9 @@ import type { HeldWorkspace, PlacementProblem } from "../app/daemon";
 import { pausedWords } from "../core/resource-state";
 import { troubleLine, type ProviderTrouble } from "../app/provider-health";
 import { signedOutLine, type SignedOutKey } from "../app/agents";
-import { unreadableApprovalsLine } from "../app/approval-routes";
+import { undeliveredApprovalsLine, unreadableApprovalsLine } from "../app/approval-routes";
 import { strayErrorsLine } from "../app/stray-errors";
+import { signinDeletionLine, type SigninDeletion } from "../app/key-deletions";
 import { channelProblemLine, type ChannelProblem } from "../core/channels";
 import { outboundOverridesLine } from "../core/outbound";
 
@@ -90,10 +91,11 @@ export function signedOutLines(report: { signedOut?: SignedOutKey[] }): string[]
 }
 
 /** What `house status` says of approvals: how many wait for the owner, and records that cannot be read. */
-export function approvalLines(report: { approvals?: { waiting: number; unreadable: number } }): string[] {
-  const { waiting = 0, unreadable = 0 } = report.approvals ?? {};
+export function approvalLines(report: { approvals?: { waiting: number; unreadable: number; undelivered?: number } }): string[] {
+  const { waiting = 0, unreadable = 0, undelivered = 0 } = report.approvals ?? {};
   return [
     ...(waiting ? [`approvals: ${waiting} waiting for your decision (house approvals, or Approvals in the admin)`] : []),
+    ...(undelivered ? [`approvals: ${undeliveredApprovalsLine(undelivered)}`] : []),
     ...(unreadable ? [`approvals: ${unreadableApprovalsLine(unreadable)} (house doctor)`] : []),
   ];
 }
@@ -105,9 +107,9 @@ export const pythonLines = (report: { python?: string | null }): string[] => { c
 export const pluginLines = (report: { plugins?: PluginStatus[] }): string[] => (report.plugins ?? []).map(pluginLine);
 
 /** What `house status` says of the data the database's migration left as it was (`StatusReport.dataProblems`). */
-export function dataLines(report: { dataProblems?: string[]; parked?: string[]; backup?: string[]; strayErrors?: number; outboundOverrides?: string[]; variableClashes?: string[]; downgrade?: string[]; orphanedSourceAccounts?: string[]; connectorRecords?: { problem?: string; warnings: string[]; notes: string[] } }): string[] {
+export function dataLines(report: { dataProblems?: string[]; parked?: string[]; backup?: string[]; strayErrors?: number; outboundOverrides?: string[]; variableClashes?: string[]; downgrade?: string[]; orphanedSourceAccounts?: string[]; signinDeletions?: SigninDeletion[]; connectorRecords?: { problem?: string; warnings: string[]; notes: string[] } }): string[] {
   const connectors = report.connectorRecords;
   return [...(report.dataProblems ?? []).map((problem) => `data: ${problem} (house doctor)`), ...(report.parked ?? []), ...(report.backup ?? []), ...(report.strayErrors ? [strayErrorsLine(report.strayErrors)] : []), ...(report.outboundOverrides?.length ? [outboundOverridesLine(report.outboundOverrides)] : []),
-    ...(report.variableClashes ?? []), ...(report.downgrade ?? []), ...(report.orphanedSourceAccounts ?? []),
+    ...(report.variableClashes ?? []), ...(report.downgrade ?? []), ...(report.orphanedSourceAccounts ?? []), ...(report.signinDeletions ?? []).map(signinDeletionLine),
     ...(connectors ? [...(connectors.problem ? [connectors.problem] : []), ...connectors.warnings, ...connectors.notes] : [])];
 }

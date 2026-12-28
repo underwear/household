@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { HouseholdError, isBranded, ownValue } from "../core/errors";
-import { NotDone, OPEN_STATES, isCard, pinOf, RESTART_DETAIL, type ApprovalPin, type DoneThen, type RestartReason, type ApprovalBlob, type ApprovalBlobInfo, type ApprovalContext, type ApprovalDecider, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalState, type StoredCard } from "../core/approval-records";
+import { NotDone, OPEN_STATES, isCard, pinOf, RESTART_DETAIL, type CardDelivery, type CardProblem, type ApprovalPin, type DoneThen, type RestartReason, type ApprovalBlob, type ApprovalBlobInfo, type ApprovalContext, type ApprovalDecider, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalState, type StoredCard } from "../core/approval-records";
+import { clockSeconds } from "../core/approvals";
 import { basisBlobs, type ApprovalChange, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
 import type { Admission, CallerGate } from "./revocations";
 
@@ -101,6 +102,13 @@ export interface ApprovalServiceOptions {
   log?: (line: string) => void;
   /** The blobs' store (none: it could not be opened; nothing that needs blobs is taken). */
   blobs?: () => ApprovalBlobs | undefined;
+  /** Household's timezone: what times it tells are in (when a card can be resent), as its cards tell them. */
+  timezone?: () => string | undefined;
+  /**
+   * A card of `record` was posted in this run (`cardPosted`): its channel takes posts again, so cards an earlier run left
+   * open there may be closed now (the daemon's `closeOldCards`, tried again).
+   */
+  cardUp?: (record: StoredApproval) => void;
 }
 
 /**
@@ -133,6 +141,35 @@ const storeGone = (error: unknown): boolean => error instanceof RangeError && /c
 /** A blob a record carries is not stored as its basis says (gone, or not what it was). */
 class MissingBlob extends Error {}
 
+/**
+ * How long a card's post may take before it shows as not confirmed (`CardDelivery` `unconfirmed`): a messenger's own
+ * time-out for a post, or a short rate-limit wait. Nothing is posted again for it by itself meanwhile, nor for a post
+ * its messenger did not answer in time (`uncertain`): either may still land. Only a resend gives it up for a fresh one.
+ */
+export const CARD_CONFIRM_MS = 30_000;
+/** How long after a failed post a resend may be asked for, at the least (longer when its messenger asked to wait). */
+export const CARD_RESEND_GAP_MS = 15_000;
+/** How often its bot asking again may resend one request's card, at most (the owner's resends are not counted). */
+export const BOT_RESEND_MS = 60_000;
+
+/**
+ * One post of a waiting record's card, as what asks the owner reports it (`ApprovalCardHooks.delivery`): being posted
+ * (`abandon`: given up, for a fresh one at once, when one is asked for while it hangs), or not posted (`problem`, its
+ * class, and `detail`, its messenger's words already redacted; `retryAt`, when it is tried again by itself, none when it
+ * is not; `waitMs`, the least its messenger asked to wait; `again`: try now), or over (nothing more is posted for it).
+ */
+export type CardAttempt =
+  | { attempt: number; posting: true; abandon(): void }
+  | { attempt: number; posting: false; problem: CardProblem; detail: string; retryAt?: number; waitMs?: number; again(): void }
+  /** Nothing more is posted for it (closed, or a fresh card after a restart that can't go where the first one was). */
+  | { attempt: number; over: true };
+
+/** Whether a card may be posted for a record now (`ApprovalService.cardAskable`): it waits, it is being decided, or neither. */
+export type CardAskable = "yes" | "deciding" | "no";
+
+/** What a resend of a card came to (`ApprovalService.resendCard`): posted again now, or why not, in the owner's words. */
+export type CardResend = { resent: true } | { refused: string };
+
 /** What a withdrawal says (its call ended, its bot's access was revoked, it expired while prepared); a stop says Household restarted. */
 export const WITHDRAWN = "Approval expired, access was revoked or the call was cancelled.";
 
@@ -159,6 +196,18 @@ export class ApprovalService {
   private readonly deferred = new Map<string, { words: string; cancelExpiry: () => void }>();
   /** The cards being closed (`closeOldCards`): one pass after another. */
   private closing: Promise<number> = Promise.resolve(0);
+  /**
+   * The card of each waiting record of this run that is not confirmed up yet: its last post as reported (`cardAttempt`),
+   * when it was, and why the one before failed (a retry under way still says it). Gone once a card is up or it ends.
+   */
+  private readonly attempts = new Map<string, Exclude<CardAttempt, { over: true }> & { at: number; failed?: { problem: CardProblem; detail: string } }>();
+  /**
+   * The card of each waiting record of this run that is up and can be answered now, by its ref: what counts as delivered
+   * whether or not its record could keep it (a failed save is tried again). Gone once another post starts or it ends.
+   */
+  private readonly upCards = new Map<string, string>();
+  /** When its bot last resent each record's card (`resendCard` by `bot`): at most once per `BOT_RESEND_MS`. */
+  private readonly botResends = new Map<string, number>();
 
   constructor(private readonly options: ApprovalServiceOptions) {
     this.store = options.store;
@@ -377,12 +426,106 @@ export class ApprovalService {
   }
 
   /**
-   * A card the record was asked on, posted: kept with it (to close it later, whatever happened meanwhile). `reposts`:
-   * how many fresh cards were posted for it after restarts, this one included.
+   * A card the record was asked on, posted: up, and kept with it (to close it later, whatever happened meanwhile).
+   * `reposts`: how many fresh cards were posted for it after restarts, this one included. It counts as delivered at
+   * once; one its record could not keep is logged (never what it says) and kept again later, never posted again.
    */
   cardPosted(id: string, card: Omit<StoredCard, "run" | "reposts">, reposts = 0): void {
+    this.attempts.delete(id);
+    // Up for one that still waits (one landing after its request ended is only kept, to be closed with its end).
+    if (this.live.has(id) || this.store.get(id)?.state === "pending") this.upCards.set(id, card.ref);
+    this.keepCard(id, { ...card, run: this.run, reposts }, 0);
+    // A card of an earlier run left open (its channel was down then): closed now, its channel taking posts again.
+    try {
+      const record = this.store.get(id);
+      if (record?.cards.some((each) => each.run !== this.run && !each.closed)) this.options.cardUp?.(record);
+    } catch { /* tried again at the next reload */ }
+  }
+
+  /** `card` kept with its record (once), tried again after a failure at 1 s, 5 s and 30 s; never posted again. */
+  private keepCard(id: string, card: StoredCard, tries: number): void {
+    try {
+      const record = this.store.get(id);
+      if (!record || record.cards.some((each) => each.ref === card.ref && each.run === card.run)) return;
+      this.store.update(id, [record.state], { cards: [...record.cards, card] }, this.now());
+    } catch (error) {
+      if (storeGone(error) || this.stopped) return;
+      const wait = [1_000, 5_000, 30_000][tries];
+      this.log(`approval ${id.slice(0, 8)}: its card is up, but its record could not keep it (${error instanceof Error ? error.name : "error"}); ${wait === undefined ? "not tried again: its card may be left with its buttons after a restart" : "tried again shortly"}`);
+      if (wait !== undefined) this.after(wait, () => this.keepCard(id, card, tries + 1));
+    }
+  }
+
+  /**
+   * A post of a waiting record's card, as what asks the owner reports it (`CardAttempt`): what its record shows of its
+   * card until one is up (`cardDelivery`), and how a resend reaches it (`resendCard`). A failed one is logged by its
+   * class only (the chat's own line says more). Nothing here touches its decision.
+   */
+  cardAttempt(id: string, attempt: CardAttempt): void {
+    // Another post started (or none will): the card that was up, if any, is not the one to answer any more.
+    this.upCards.delete(id);
     const record = this.store.get(id);
-    if (record) this.store.update(id, [record.state], { cards: [...record.cards, { ...card, run: this.run, reposts }] }, this.now());
+    if (record?.state !== "pending" || "over" in attempt) { this.attempts.delete(id); return; }
+    const before = this.attempts.get(id);
+    const failed = attempt.posting ? (before?.posting === false ? { problem: before.problem, detail: before.detail } : before?.failed) : undefined;
+    const kept = attempt.posting ? attempt : { ...attempt, detail: attempt.detail.slice(0, 300) };
+    this.attempts.set(id, { ...kept, at: this.now(), ...(failed !== undefined ? { failed } : {}) });
+    if (!attempt.posting) this.log(`approval ${id.slice(0, 8)} ${record.provider} ${record.operation} ${record.house}/${record.agent}: its card was not posted (try ${attempt.attempt}, ${attempt.problem}${attempt.retryAt === undefined ? ", not tried again by itself" : ""})`);
+  }
+
+  /** Whether a card may be posted for `id` now: it waits for a decision, is being decided (wait), or no longer waits. */
+  cardAskable(id: string): CardAskable {
+    if (this.store.get(id)?.state !== "pending") return "no";
+    return this.live.get(id)?.lockedAt !== undefined ? "deciding" : "yes";
+  }
+
+  /**
+   * Where a waiting record's card stands when no card that can be answered is up (`CardDelivery`); undefined once one
+   * is (or while its first post is within `CARD_CONFIRM_MS`), and for a record that no longer waits. Only a card this
+   * run confirmed up, and still answerable, counts (`upCards`): a ref its record keeps never does. With none up and none being posted, it is
+   * `none`, and can't be resent (nothing in this run knows where a card for it may go).
+   */
+  cardDelivery(record: StoredApproval): CardDelivery | undefined {
+    if (record.state !== "pending") return undefined;
+    const now = this.now();
+    const last = this.attempts.get(record.id);
+    const at = (ms: number) => new Date(ms).toISOString();
+    // Only a card confirmed up and answerable now: the refs its record keeps are for closing them later, never proof.
+    if (!last) return this.upCards.has(record.id) ? undefined : { state: "none", attempts: 0, resendable: false };
+    const hung = now - last.at >= CARD_CONFIRM_MS;
+    if (last.posting) {
+      if (last.failed !== undefined) return { state: "failed", ...last.failed, attempts: last.attempt - 1, retrying: true, resendable: hung, ...(hung ? {} : { resendAt: at(last.at + CARD_CONFIRM_MS) }) };
+      return hung ? { state: "unconfirmed", attempts: last.attempt, resendable: true } : undefined;
+    }
+    // A resend no sooner than the gap after it failed, nor than its messenger asked.
+    const from = last.at + Math.max(CARD_RESEND_GAP_MS, last.waitMs ?? 0);
+    return {
+      state: last.problem === "uncertain" ? "unconfirmed" : "failed", problem: last.problem, detail: last.detail, attempts: last.attempt,
+      ...(last.retryAt !== undefined ? { retryAt: at(last.retryAt), retrying: true as const } : {}),
+      resendable: now >= from, ...(now >= from ? {} : { resendAt: at(from) }),
+    };
+  }
+
+  /**
+   * A fresh card for a waiting record whose card is not up: posted now (its post failed), or in place of a post that
+   * hangs past `CARD_CONFIRM_MS` (given up first); never sooner than `cardDelivery` says (`resendAt`), and at most once a
+   * `BOT_RESEND_MS` when its bot asks (`by`). Never a decision: whichever card or page decides it, it runs once.
+   */
+  resendCard(id: string, by: "owner" | "bot" = "owner"): CardResend {
+    const record = this.store.get(id);
+    if (record?.state !== "pending") return { refused: "It no longer waits for a decision" };
+    const delivery = this.cardDelivery(record), last = this.attempts.get(id);
+    if (!delivery) return { refused: last ? "Its card is being posted now" : "Its card is up in the chat already" };
+    if (!last) return { refused: "No card can be posted for it now: decide it in Approvals (or with house approvals)" };
+    if (!delivery.resendable) return { refused: delivery.resendAt !== undefined ? `Its card can be resent from ${clockSeconds(new Date(delivery.resendAt), this.options.timezone?.())}` : "Its card is being posted now" };
+    if (by === "bot") {
+      const lastAsked = this.botResends.get(id);
+      if (lastAsked !== undefined && this.now() - lastAsked < BOT_RESEND_MS) return { refused: "Its card was resent a moment ago" };
+      this.botResends.set(id, this.now());
+    }
+    if (last.posting) last.abandon();
+    else last.again();
+    return { resent: true };
   }
 
   /** A card of the record had its end written in this run: closed, never closed again after a restart. */
@@ -610,6 +753,9 @@ export class ApprovalService {
    * is told so at once; its card is left as it is (the next run closes it, or posts a fresh one).
    */
   private waitsOn(record: StoredApproval, live: Live): void {
+    this.attempts.delete(record.id);
+    this.upCards.delete(record.id);
+    this.botResends.delete(record.id);
     live.cancelExpiry?.();
     live.release();
     this.live.delete(record.id);
@@ -861,6 +1007,7 @@ export class ApprovalService {
   private closeOut(id: string, to: ApprovalState, record: StoredApproval, error?: unknown): void {
     // Ended: its files go (its basis keeps what they were); nothing ever sends them again.
     if (ENDED.includes(to)) { try { this.options.blobs?.()?.delete(id); } catch { /* the daily sweep takes them */ } }
+    if (ENDED.includes(to)) { this.attempts.delete(id); this.upCards.delete(id); this.botResends.delete(id); }
     const live = this.live.get(id);
     if (live && ENDED.includes(to)) {
       if (error !== undefined) live.error = error;

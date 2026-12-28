@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { CardDelivery } from "./approval-records";
 import { adoptedPolicy, connectorWritePolicySchema, type ConnectorWritePolicy } from "./connector-write-policy";
 import { textOf, writtenNames } from "./connector-entries";
 import type { AdoptedBinding, FailClosedShape } from "./connector-lists";
@@ -55,6 +56,8 @@ export interface MailSendView {
   state: MailSendState; messageId: string; createdAt: string; expiresAt: string; detail?: string;
   /** Sent, its copy in Sent never confirmed (Household stopped while it was saved): it stays so. */
   sentCopy?: "unconfirmed";
+  /** Its bot's status only: waiting with no card confirmed up in the owner's chat, and what to do about it (`hint`). */
+  card?: CardDelivery & { hint: string };
 }
 
 export const mailWritePolicy = (c: { writePolicy?: ConnectorWritePolicy; sendPolicy: MailSendPolicy; allowManage: boolean }): ConnectorWritePolicy => c.writePolicy ?? (c.sendPolicy !== "disabled" ? c.sendPolicy : c.allowManage ? "auto" : "disabled");

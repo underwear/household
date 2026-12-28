@@ -264,11 +264,18 @@ export async function keySignin(deps: KeyCommandDeps, source: string, key: strin
  * a sign-in's removal recorded, the key out of the config, its folder deleted, no source started. `pending`: its
  * sign-in could not all be deleted now, and the next start of Household finishes it. Resolves to where it ran.
  */
-export async function keyRemove(deps: KeyCommandDeps, key: string): Promise<"daemon" | "here" | "pending"> {
+export async function keyRemove(deps: KeyCommandDeps, key: string): Promise<"daemon" | "here" | "pending" | { deleting: string }> {
   assertName("key", key); // before it can become a path
   let pending = false;
+  let deleting: string | undefined;
   const { via } = await deps.edit({
-    daemon: async (send) => { await send({ method: "DELETE", path: `/api/keys/${enc(key)}`, expects: "keys" }); },
+    daemon: async (send) => {
+      const answer = await send({ method: "DELETE", path: `/api/keys/${enc(key)}`, expects: "keys" });
+      // Its sign-in's deletion not over when the answer came (`KeysView.signinDeletions`): why, as `house status` says it.
+      const listed = Array.isArray(answer.signinDeletions) ? (answer.signinDeletions as unknown[]) : [];
+      const mine = listed.find((each): each is { why: string } => !!each && typeof each === "object" && (each as { key?: unknown }).key === key && typeof (each as { why?: unknown }).why === "string");
+      deleting = mine?.why;
+    },
     here: async (config) => {
       const records = new StateRecords(deps.paths.database);
       try {
@@ -278,5 +285,5 @@ export async function keyRemove(deps: KeyCommandDeps, key: string): Promise<"dae
       }
     },
   });
-  return pending ? "pending" : via;
+  return pending ? "pending" : deleting !== undefined ? { deleting } : via;
 }

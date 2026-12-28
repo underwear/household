@@ -202,6 +202,8 @@ export class PluginProcesses {
   private readonly root: string;
   /** python3 found by a run after the host's start (`resolvePython`). */
   private found: string | undefined;
+  /** The python3 a run found gone (ENOENT): not used again until a lookup finds one (`resolvePython`). */
+  private lost: string | undefined;
 
   constructor(private readonly deps: PluginProcessesDeps) {
     this.now = deps.now ?? Date.now;
@@ -210,14 +212,17 @@ export class PluginProcesses {
   }
 
   /** python3 as found (at the host's start, or by a run since): a plugin with programs is degraded without it. */
-  get python(): string | undefined { return this.found ?? this.deps.python; }
+  get python(): string | undefined {
+    const path = this.found ?? this.deps.python;
+    return path !== undefined && path === this.lost ? undefined : path;
+  }
 
   /** python3, looked up again when none is known yet (`findPython`): what a run starts with. */
   resolvePython(): string | undefined {
     if (this.python) return this.python;
     let found: string | undefined;
     try { found = this.deps.findPython?.(); } catch { found = undefined; }
-    if (found) this.found = found;
+    if (found) { this.found = found; this.lost = undefined; }
     return this.python;
   }
 
@@ -330,6 +335,11 @@ export class PluginProcesses {
           started: (exited) => { ledger.runs++; call.dispatched(); call.started(exited); },
         });
         if (outcome.leftover) ledger.leftovers++;
+        if (outcome.ended === "unstarted" && outcome.why === "failed" && outcome.missing) {
+          // python3 gone since it was found: not ready any more (status, doctor, its plugins degraded) until a run finds one.
+          this.lost = python;
+          return refuse(NO_PYTHON);
+        }
         if (outcome.ended === "unstarted") return outcome.why === "failed" ? refuse(outcome.reason) : unstarted("before it started");
         ledger.stderrBytes += outcome.stderrBytes;
         if (outcome.ended === "exited") return { code: outcome.code, stdout: outcome.stdout };

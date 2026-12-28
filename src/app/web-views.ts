@@ -174,6 +174,8 @@ export interface SourceSigninStateView {
 /** A write to the keys' answer: the keys after it. */
 export interface KeysView {
   keys: KeyView[];
+  /** Removed keys' sign-ins still being deleted (key, source, why), as `house status` and `house doctor` say them. */
+  signinDeletions?: { key: string; source: string; why: string }[];
   /** Saved, but Household is still applying it (a bot starting holds every reload); it goes on by itself. */
   applying?: true;
 }

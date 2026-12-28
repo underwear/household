@@ -127,9 +127,11 @@ their settings.
   - **The plugin off:** mailbox inboxes are not checked, and each says "not checked: it needs plugin Mail, which is off";
     their settings and events are kept, and **Test connection** says the same. The other inboxes go on.
   - **On again:** each mailbox inbox goes on from where its last check stopped.
-  - Without `python3` where Household runs, the plugin works on, marked as not working fully, and says why; once
-    `python3` is installed, the next check finds it, without a restart. `house status`, `house doctor` and the
-    Plugins page say which `python3` Household uses.
+  - Without `python3` where Household runs, the plugin works on, marked as not working fully, and says why, and so
+    does each mailbox inbox ("not checked: plugin Mail can't read it, because python3 is not installed"); once
+    `python3` is installed, the next check finds it, without a restart. A `python3` removed while Household runs is
+    noticed at the next check the same way. `house status`, `house doctor` and the Plugins page say which `python3`
+    Household uses.
   - **Going back to an older release:** it reads mailboxes itself again, even if you had turned Mail off (it doesn't
     know the plugin).
 - **HTTP previews** lets bots ask to [show you a web app](../previews/) from their VM by a link. It is on by default,
@@ -477,9 +479,14 @@ sign-in renewal already under way when you turned it off is given up to 3 minute
 old ones stop working as soon as the provider has answered ("turning off: a sign-in renewal is finishing (N s)"). Code
 of it still running after that gets nothing from Household, and waits a second each time it asks. While it is turning
 off, it can't be removed, replaced or added again, and turning it on again waits: "turns on once its previous run has
-finished", and it comes on by itself then. A plugin that keeps data in Household's records may also need a minute to
-finish writing what it renewed: turning it on again right away says "turning on in N s: the previous run is still
-finishing", and it comes on by itself then.
+finished", and it comes on by itself then. A plugin that keeps data in Household's records may go on saving what it
+renewed for a minute after its run ended, so its new run waits for that minute: turning it on again right away says
+"turning on in N s: its previous run may still save data for a minute after it ended", and it comes on by itself then.
+
+Claude sign-in keys are an exception for now: Household renews them itself, not through the Claude Code plugin, so
+turning Claude Code off shows it off at once. A renewal that has already handed its refresh token in is never cut: it
+finishes in the background, within about a minute, and saves the new tokens; if it fails, the log says so, and whether
+the token in use still holds. Household's stop waits for it too ([Run it in the background](operating.md#run-it-in-the-background)).
 
 If a local plugin's code changed while Household was running, turning it on again asks you to restart Household
 first.

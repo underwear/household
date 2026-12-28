@@ -115,7 +115,7 @@
   },
   {
    "name": "household_connectors_write_status",
-   "description": "Inspect your connector changes awaiting approval or recently completed. Optionally select a request ID. unknown means the operation may have happened: inspect the account and never automatically retry with a new clientRequestId. SMTP email sends use household_connectors_mail_send_status instead.",
+   "description": "Inspect your connector changes awaiting approval or recently completed. Optionally select a request ID. unknown means the operation may have happened: inspect the account and never automatically retry with a new clientRequestId. A pending change with card has no approval card confirmed in the owner's chat: follow its hint. SMTP email sends use household_connectors_mail_send_status instead.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -325,7 +325,7 @@
   },
   {
    "name": "household_connectors_mail_send_status",
-   "description": "List your recent send requests, including pending approval, and their request IDs; optionally select one request. Use this to inspect a send after an interrupted call without submitting a new email.",
+   "description": "List your recent send requests, including pending approval, and their request IDs; optionally select one request. Use this to inspect a send after an interrupted call without submitting a new email. A pending one with card has no approval card confirmed in the owner's chat: follow its hint.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -1955,7 +1955,7 @@
   },
   {
    "name": "household_connectors_write_status",
-   "description": "Inspect your connector changes awaiting approval or recently completed. Optionally select a request ID. unknown means the operation may have happened: inspect the account and never automatically retry with a new clientRequestId. SMTP email sends use household_connectors_mail_send_status instead.",
+   "description": "Inspect your connector changes awaiting approval or recently completed. Optionally select a request ID. unknown means the operation may have happened: inspect the account and never automatically retry with a new clientRequestId. A pending change with card has no approval card confirmed in the owner's chat: follow its hint. SMTP email sends use household_connectors_mail_send_status instead.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -2165,7 +2165,7 @@
   },
   {
    "name": "household_connectors_mail_send_status",
-   "description": "List your recent send requests, including pending approval, and their request IDs; optionally select one request. Use this to inspect a send after an interrupted call without submitting a new email.",
+   "description": "List your recent send requests, including pending approval, and their request IDs; optionally select one request. Use this to inspect a send after an interrupted call without submitting a new email. A pending one with card has no approval card confirmed in the owner's chat: follow its hint.",
    "inputSchema": {
     "type": "object",
     "properties": {

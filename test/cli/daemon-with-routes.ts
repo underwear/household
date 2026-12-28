@@ -37,9 +37,11 @@ export interface RoutesDaemonOptions {
   startingFor?: number;
   /** A device start's first phase, told at once, and how long the start then takes (ms) before its code. */
   deviceStart?: { phase: "queued" | "image" | "booting"; ms: number };
+  /** Removed keys' sign-ins still being deleted, as the daemon lists them (`KeyDeletions.deleting`). */
+  signinDeletions?: { key: string; source: string; why: string }[];
 }
 
-export async function daemonWithRoutes(paths: Paths, config: ConfigStore, { deviceDoneAt = Infinity, deviceFails, startingFor = 0, deviceStart }: RoutesDaemonOptions = {}) {
+export async function daemonWithRoutes(paths: Paths, config: ConfigStore, { deviceDoneAt = Infinity, deviceFails, startingFor = 0, deviceStart, signinDeletions = [] }: RoutesDaemonOptions = {}) {
   const calls: ApiCall[] = [];
   /** The ids of the sign-ins the routes started, in order. */
   const started: string[] = [];
@@ -91,7 +93,7 @@ export async function daemonWithRoutes(paths: Paths, config: ConfigStore, { devi
     checks: withHttpChecks(channelChecks()), features: httpFeatures(), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
     removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
     state: () => "running", version: "0.1.0", events: new EventLog(join(tempDir(), "events.jsonl"), () => {}),
-    sourceSignins, signins: (key) => signedIn.get(key.name), removeSignin: async (_key, edit) => ({ value: await edit({}), done: Promise.resolve() }),
+    sourceSignins, signins: (key) => signedIn.get(key.name), removeSignin: async (_key, edit) => ({ value: await edit({}), done: Promise.resolve() }), signinDeletions: () => signinDeletions,
   });
   // The daemon's lock, as a running Household holds it from its first step: a `house` command takes it first and, finding
   // it the daemon's, goes through `/api`.

@@ -49,7 +49,7 @@ export type { ChatWatchStartView, ChatWatchView };
 
 import type { ChatAgentsView, ChatChannelsView, ChatEntryView, ChatLiveView, ChatPageView } from "../src/core/chat-view";
 import type { ApprovalView } from "../src/core/approval-records";
-import type { ApprovalsView, DecisionView } from "../src/app/approval-routes";
+import type { ApprovalsView, CardResendView, DecisionView } from "../src/app/approval-routes";
 import type { PluginFinishView, PluginPendingView, PluginSettingsView, PluginsView, PluginToggleView } from "../src/app/plugin-routes";
 export type { PluginView } from "../src/app/plugin-host";
 export type { ConnectorPendingView } from "../src/app/plugin-routes";
@@ -225,6 +225,8 @@ export const api = {
   approvals: (state: "waiting" | "recent", house?: string) => call<ApprovalsView>("GET", `/api/approvals?state=${state}${house ? `&house=${encodeURIComponent(house)}` : ""}`),
   /** The owner's decision, on the fingerprint of what they were shown (a 409 says why it was not taken). */
   decideApproval: (id: string, decision: "approve" | "deny", fingerprint: string) => call<DecisionView>("POST", `/api/approvals/${encodeURIComponent(id)}/decision`, { decision, fingerprint }),
+  /** Its card posted in the chat again, when it was not delivered (a 409 says why not); it decides nothing. */
+  resendApprovalCard: (id: string) => call<CardResendView>("POST", `/api/approvals/${encodeURIComponent(id)}/card`, {}),
   sideworkers: (house: string) => call<SideworkerRecord[]>("GET", `${housePath(house)}/sideworkers`),
   closeSideworker: (house: string, name: string) => call<void>("DELETE", `${housePath(house)}/sideworkers/${encodeURIComponent(name)}`),
   previews: (house: string, pet: string) => call<PreviewView[]>("GET", `${housePath(house)}/pets/${encodeURIComponent(pet)}/previews`),
