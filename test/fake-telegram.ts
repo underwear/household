@@ -14,7 +14,8 @@ export interface BotCall {
  * TOPIC_NOT_MODIFIED for the same name; deleteForumTopic deletes them) and sendMessage with fresh message ids (kept in `messages`). `fail` makes the next calls of a method fail.
  * Files added with `file` are given by getFile and downloaded from `/file/bot<token>/<path>` (method `file` for `fail`).
  * An inbox's reads (GETs, their parameters in the query) are taken as a channel's are; getWebhookInfo says no webhook
- * unless `webhook.url` is set (getUpdates then answers 409, as Telegram does; deleteWebhook clears it).
+ * unless `webhook.url` is set (getUpdates then answers 409, as Telegram does; deleteWebhook clears it, and its waiting
+ * updates with `drop_pending_updates`).
  */
 export function fakeTelegram(token: string, ...others: string[]) {
   const calls: BotCall[] = [];
@@ -104,7 +105,12 @@ export function fakeTelegram(token: string, ...others: string[]) {
       }
       // No webhook unless one is set: a bot polled (an inbox's reads look first), with what is waiting for it.
       if (method === "getWebhookInfo") return Response.json({ ok: true, result: { url: webhook.url, pending_update_count: updates.length } });
-      if (method === "deleteWebhook") { webhook.url = ""; return Response.json({ ok: true, result: true }); }
+      if (method === "deleteWebhook") {
+        webhook.url = "";
+        // Its waiting updates go too when asked (`drop_pending_updates`), as Telegram drops them.
+        if (params.drop_pending_updates) updates?.splice(0);
+        return Response.json({ ok: true, result: true });
+      }
       if (method === "getMe") return Response.json({ ok: true, result: { id: Number(bot.slice(3).split(":")[0]), is_bot: true, username: "fake_bot", ...botInfo } });
       if (method === "getChat") return Response.json({ ok: true, result: chatInfo });
       if (method === "getChatMember") return Response.json({ ok: true, result: botMember });

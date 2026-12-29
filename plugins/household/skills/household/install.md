@@ -13,8 +13,9 @@ Done when the user writes to their bot in their messenger and it answers. `house
    until then use `~/.household/bin/house`. `house --version` shows the release.
 3. **Check the host**: `house doctor` says whether microVMs can run here.
 
-Steps 4–8 are what `house onboard --cli` asks for, one at a time, in a terminal (`house onboard` opens the same setup in the browser); the user can run it instead of you
-doing them (it needs a real terminal, it asks questions).
+Steps 4–6 and 8 are what onboarding sets up (from v0.28 `house onboard --cli` asks for them in a terminal, and
+`house onboard` opens the same setup in the browser; in v0.27 `house onboard` is the terminal's); the user can run
+it instead of you doing them. Onboarding turns no helpers on: step 7 is the user's decision.
 
 4. **A key** for the harness the user wants. Ask which account: the bots work as it, and use its plan.
    - **Claude subscription, recommended: Household's own sign-in.** It runs in the daemon (started in the
@@ -34,7 +35,8 @@ doing them (it needs a real terminal, it asks questions).
    (`--harness codex-app-server` for Codex). On a sign-in key, the account's connectors are one setting away, if
    the user wants the bot to act as that account in them: `--setting claudeAiConnectors=true` (Claude's
    claude.ai connectors) or `--setting chatgptApps=true` (ChatGPT's apps). A pasted token or an API key has none.
-7. **Scouts on**: `house features my-workspace scouts=on`.
+7. **Scouts, if the user wants them** (off in a new workspace): `house features my-workspace scouts=on`. Ask first:
+   a scout runs a task in its own VM with only the access the user gives it.
 8. **A channel** for the workspace, for example a **Telegram group with topics**:
    - the user creates a bot with @BotFather, makes a group with **Topics** on, and adds the bot as an admin
      with Manage topics and Delete messages; the group's id (`-100…`) is after `#` in its Telegram Web address;

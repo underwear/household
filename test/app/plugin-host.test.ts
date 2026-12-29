@@ -1219,6 +1219,40 @@ describe("the frozen messenger contract (messenger@1) on the host", () => {
     expect(fixed).toEqual(["t room-dm webhook"]);
   });
 
+  test("a setup's answers and errors never carry the credential it was given, nor a value the plugin marked: in a problem's words, its id, an error", async () => {
+    const roomKind = (lib: PluginLib) => ({ spec: { kind: "room-dm", platform: "room", audience: "private", label: "Room DM", description: "A room.", chat: { key: "chat", label: "Room" }, fields: [] }, schema: lib.z.strictObject({ chat: lib.z.string(), token: lib.z.string() }) });
+    const describeRooms = (lib: PluginLib) => ({ messenger: { platforms: [{ platform: "room", label: "Room", icon: { viewBox: "0 0 1 1", d: "" }, ownerId: { label: "Room user" }, valid: () => true }], kinds: [roomKind(lib)] } });
+    // Opaque values of no known shape: the one submitted, and one the plugin marks (its own copy of the secret part).
+    const SUBMITTED = "opaquesubmittedvalue7731";
+    const MARKED = "plugin-marked-secret-0042";
+    const answers: unknown[] = [
+      { id: "webhook", says: `It sends ${SUBMITTED} and ${MARKED} elsewhere.`, ask: `Remove ${SUBMITTED}?`, declined: "It stays." },
+      { id: `x-${SUBMITTED}`, says: "x", ask: "y", declined: "z" },
+    ];
+    const plugin = bundled("rooms", {
+      describe: describeRooms,
+      activate: (ctx: PluginContext) => {
+        ctx.secrets.mark("room/1", MARKED);
+        return { messenger: { reconcile: () => new Map(), setup: {
+          botProblem: async () => answers.shift(),
+          fixBotProblem: async (token: string) => { throw ctx.lib.userError(`cannot fix ${token} (${MARKED})`); },
+          botName: async (token: string) => { throw ctx.lib.userError(`no name for ${token}`); },
+        } } };
+      },
+    }, { grants: ["messenger"], provides: { platforms: ["room"], channelKinds: ["room-dm"] } });
+    const { host } = setup({ bundled: [plugin] });
+    await start(host, on("rooms"));
+    const wrapped = host.messengerSetup("rooms") as Exclude<ReturnType<typeof host.messengerSetup>, "off" | "failed" | undefined>;
+    const problem = await wrapped.botProblem!(SUBMITTED, "room-dm");
+    expect(problem).toEqual({ id: "webhook", says: "It sends [redacted] and [redacted] elsewhere.", ask: "Remove [redacted]?", declined: "It stays." });
+    // An id carrying it is refused, never altered (it is said back to the plugin).
+    await expect(wrapped.botProblem!(SUBMITTED, "room-dm")).rejects.toThrow("botProblem gave no problem");
+    const words = async (call: Promise<unknown>) => call.then(() => "", (error: Error) => error.message);
+    const fixError = await words(wrapped.fixBotProblem!(SUBMITTED, "room-dm", "webhook"));
+    expect(fixError).toBe("cannot fix [redacted] ([redacted])");
+    expect(await words(wrapped.botName!(SUBMITTED, "room-dm"))).toBe("no name for [redacted]");
+  });
+
   test("a setup's watchChats lists a bot's chats for its own kinds that pick their chat: what it sees is checked, and it ends with the plugin", async () => {
     const chatKind = (lib: PluginLib, name: string, pickChat: boolean) => ({ spec: { kind: name, platform: "room", audience: "group", label: name, description: "A room.", ...(pickChat ? { pickChat: true } : {}), chat: { key: "chat", label: "Room" }, fields: [] }, schema: lib.z.strictObject({ chat: lib.z.string(), token: lib.z.string() }) });
     const asked: { token: string; kind: string; maxUpdates: number }[] = [];

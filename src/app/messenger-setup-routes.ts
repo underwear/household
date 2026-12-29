@@ -211,7 +211,10 @@ function routes(deps: MessengerSetupDeps) {
     if (action === "bot-problem" && request.method === "POST") {
       const { house, kind, token } = await bodyOf(request, tokenBody);
       ownKind(setup, id, kind);
-      const own = await checked(await deps.config.load(), house, kind, { token });
+      const household = await deps.config.load();
+      const own = await checked(household, house, kind, { token });
+      // A bot a channel or an inbox reads already is the daemon's: setup offers no fix it would refuse.
+      if (usedBy(setup, household, kind, own.token!) !== undefined) return json({ problem: null });
       return json({ problem: (await setup.botProblem?.(own.token!, kind)) ?? null });
     }
     if (action === "fix-bot-problem" && request.method === "POST") {

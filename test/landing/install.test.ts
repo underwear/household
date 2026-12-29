@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tempDir } from "../helpers";
 
@@ -20,28 +20,48 @@ type Setup = {
   previous?: string;
   /** ~/.household/bin on PATH. */
   onPath?: boolean;
-  /** Another house in a folder before ~/.household/bin on PATH: a copy of its own, or a link to ours. */
-  otherHouse?: boolean | "link";
+  /**
+   * Another house before ~/.household/bin on PATH: a copy of its own, a link to ours, or a copy found by a relative PATH
+   * entry (`old`, which dash's `command -v` gives back as `old/house`).
+   */
+  otherHouse?: boolean | "link" | "relative";
   /** python3 and openssl on PATH. */
   tools?: boolean;
   /** The release's `house onboard` opens the browser's setup, with `--cli` for the terminal's (false: an older release). */
   browserSetup?: boolean;
+  /** The config has a workspace (as the release's `house ls` says). */
+  workspaces?: boolean;
+  /** The home folder's and Household's folder's names (spaces, quotes). */
+  homeName?: string;
+  householdName?: string;
+  /** No HOME at all (Household's folder from HOUSEHOLD_HOME). */
+  noHome?: boolean;
+  /** The shell, and whether the script comes on its stdin (`curl … | sh`). */
+  shell?: string;
+  piped?: boolean;
 };
 
 /**
  * install.sh run on a machine of its own: a HOME in a temp dir, a release served from files (file:// downloads, no
  * network), uname saying an Apple silicon Mac, and a PATH of only what the case puts on it.
  */
-async function install({ previous, onPath = true, otherHouse = false, tools = true, browserSetup = true }: Setup = {}) {
+async function install({ previous, onPath = true, otherHouse = false, tools = true, browserSetup = true, workspaces = false, homeName = "home", householdName = ".household", noHome = false, shell = "/bin/sh", piped = false }: Setup = {}) {
   const root = tempDir();
-  const home = join(root, "home");
-  const homeDir = join(home, ".household");
+  const home = join(root, homeName);
+  const homeDir = join(home, householdName);
   mkdirSync(home);
 
   const build = join(root, "build", `household-${TAG}-darwin-arm64`, "bin");
   mkdirSync(build, { recursive: true });
   const usage = browserSetup ? "  house onboard [--cli]          set up a workspace" : "  house onboard                  set up a workspace step by step";
-  executable(join(build, "house"), `if [ "$1 $2" = "onboard --help" ]; then echo "usage:"; echo "${usage}"; else echo "household ${TAG}"; fi`);
+  const listed = workspaces ? "home  allow: -  bots: assistant (claude-code-tmux)  owners: telegram 1" : "no workspaces";
+  executable(join(build, "house"), [
+    `case "$1 \${2:-}" in`,
+    `  "onboard --help") echo "usage:"; echo "${usage}" ;;`,
+    `  "ls ") echo "${listed}" ;;`,
+    `  *) echo "household ${TAG}" ;;`,
+    "esac",
+  ].join("\n"));
   const downloads = join(root, "downloads", TAG);
   mkdirSync(downloads, { recursive: true });
   const tar = Bun.spawnSync(["tar", "-czf", join(downloads, ARCHIVE), "-C", join(root, "build"), `household-${TAG}-darwin-arm64`]);
@@ -68,22 +88,25 @@ async function install({ previous, onPath = true, otherHouse = false, tools = tr
   // Its download folder inside the test's own (macOS's mktemp -d alone takes the user's temp folder, not TMPDIR).
   executable(join(toolDir, "mktemp"), `exec ${Bun.which("mktemp")} -d "$TMPDIR/install.XXXXXX"`);
   if (tools) for (const tool of ["python3", "openssl"]) executable(join(toolDir, tool), "exit 0");
-  const otherDir = join(root, "usr-local-bin");
+  const otherDir = otherHouse === "relative" ? join(root, "old") : join(root, "usr-local-bin");
   if (otherHouse) {
     mkdirSync(otherDir);
     if (otherHouse === "link") symlinkSync(join(homeDir, "bin", "house"), join(otherDir, "house"));
     else executable(join(otherDir, "house"), "echo 'usage: …' >&2; exit 1");
   }
 
-  const path = [...(otherHouse ? [otherDir] : []), ...(onPath ? [join(homeDir, "bin")] : []), toolDir].join(":");
+  const path = [...(otherHouse ? [otherHouse === "relative" ? "old" : otherDir] : []), ...(onPath ? [join(homeDir, "bin")] : []), toolDir].join(":");
   const tmp = join(root, "tmp");
   mkdirSync(tmp);
-  const proc = Bun.spawn(["/bin/sh", SCRIPT], {
-    env: { PATH: path, HOME: home, SHELL: "/bin/zsh", TMPDIR: tmp, HOUSEHOLD_VERSION: TAG, HOUSEHOLD_DOWNLOADS: `file://${join(root, "downloads")}` },
-    stdin: "ignore", stdout: "pipe", stderr: "pipe",
-  });
+  const env: Record<string, string> = { PATH: path, SHELL: "/bin/zsh", TMPDIR: tmp, HOUSEHOLD_VERSION: TAG, HOUSEHOLD_DOWNLOADS: `file://${join(root, "downloads")}` };
+  if (noHome) env.HOUSEHOLD_HOME = homeDir;
+  else {
+    env.HOME = home;
+    if (householdName !== ".household") env.HOUSEHOLD_HOME = homeDir;
+  }
+  const proc = Bun.spawn(piped ? [shell] : [shell, SCRIPT], { cwd: root, env, stdin: piped ? Bun.file(SCRIPT) : "ignore", stdout: "pipe", stderr: "pipe" });
   const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-  return { code, out, err, homeDir, otherDir };
+  return { code, out, err, home, homeDir, otherDir, root, tools: toolDir };
 }
 
 /** The lines after the download: what the script says once the release is in place. */
@@ -106,13 +129,13 @@ Next, set up your first workspace (an account, a messenger, your first bot), one
   expect(readlinkSync(join(run.homeDir, "current"))).toBe(`releases/${TAG}`);
 });
 
-test("an upgrade: says what it was, notes the restart a running Household needs, and points at the dashboard", async () => {
-  const run = await install({ previous: "v0.26.1" });
+test("an upgrade with a workspace: says what it was, notes the restart a running Household needs, and points at the dashboard", async () => {
+  const run = await install({ previous: "v0.26.1", workspaces: true });
   expect({ code: run.code, err: run.err }).toEqual({ code: 0, err: "" });
   expect(ending(run.out)).toBe(`✓ Household ${TAG} is installed in ${run.homeDir} (it was v0.26.1)
 
 Note: If Household is running, it keeps the release it started from. Restart it to use ${TAG}:
-  Ctrl-C and \`house start\` again, or restart its service.
+  Ctrl-C where it runs and \`house start\` again, or restart its service.
 
 Next: \`house dashboard\` opens the dashboard (with Household running).
 `);
@@ -120,10 +143,75 @@ Next: \`house dashboard\` opens the dashboard (with Household running).
   expect(existsSync(join(run.homeDir, "releases", "v0.26.1"))).toBe(true);
 });
 
-test("the same release again is no upgrade from itself: no 'it was'", async () => {
+test("the same release again is no upgrade from itself: no 'it was', no restart; no workspace yet, so still the ways to set one up", async () => {
   const run = await install({ previous: TAG });
   expect(run.code).toBe(0);
   expect(ending(run.out).split("\n")[0]).toBe(`✓ Household ${TAG} is installed in ${run.homeDir}`);
+  expect(run.out).not.toContain("Restart it");
+  expect(run.out).toContain("\n    house onboard --cli\n");
+});
+
+test("what comes next follows the config, not an earlier release: a first install over a workspace points at the dashboard; an upgrade with none, at setup", async () => {
+  const configured = await install({ workspaces: true });
+  expect(ending(configured.out)).toEndWith("\nNext: `house dashboard` opens the dashboard (with Household running).\n");
+  const upgraded = await install({ previous: "v0.26.1" });
+  expect(upgraded.out).toContain("Restart it to use");
+  expect(upgraded.out).toContain("\n    house onboard\n");
+});
+
+test("paths with spaces and quotes: each command printed works as pasted, the startup file's line too", async () => {
+  const run = await install({ onPath: false, homeName: "My Home's", householdName: "My Tools" });
+  expect({ code: run.code, err: run.err }).toEqual({ code: 0, err: "" });
+  const lines = ending(run.out).split("\n");
+  const add = lines[lines.findIndex((line) => line.includes("is not on your PATH yet")) + 1]!.trim();
+  const onboard = lines[lines.findIndex((line) => line.includes("In the browser")) + 1]!.trim();
+  expect(onboard).toBe(`'${run.homeDir.replace(/'/g, "'\\''")}/bin/house' onboard`);
+  // Pasted into a shell: the line goes into the startup file as written, and this shell then finds house.
+  const env = { PATH: run.tools, HOME: run.home };
+  const pasted = Bun.spawnSync(["/bin/sh", "-c", `${add}; command -v house`], { env });
+  expect(pasted.stdout.toString().trim()).toBe(`${run.homeDir}/bin/house`);
+  // A new shell reading the startup file finds it too.
+  const later = Bun.spawnSync(["/bin/sh", "-c", `. "$HOME/.zshrc"; command -v house`], { env });
+  expect(later.stdout.toString().trim()).toBe(`${run.homeDir}/bin/house`);
+  // The full path, pasted, runs the installed house.
+  expect(Bun.spawnSync(["/bin/sh", "-c", onboard.replace(" onboard", " --version")], { env }).stdout.toString()).toBe(`household ${TAG}\n`);
+});
+
+test("no HOME: the install still ends well, with this terminal's PATH line and the next steps, and no startup file named", async () => {
+  for (const shell of ["/bin/sh", "/bin/dash"]) {
+    const run = await install({ onPath: false, noHome: true, shell });
+    expect({ shell, code: run.code, err: run.err }).toEqual({ shell, code: 0, err: "" });
+    expect(run.out).toContain(`\n  export PATH=${run.homeDir}/bin:"$PATH"\n`);
+    expect(run.out).not.toContain(".zshrc");
+    expect(run.out).toContain(`\n    ${run.homeDir}/bin/house onboard --cli\n`);
+  }
+});
+
+test("piped into dash with a relative PATH entry first: the copy it finds there is named, and the full path is used", async () => {
+  const run = await install({ otherHouse: "relative", shell: "/bin/dash", piped: true });
+  expect({ code: run.code, err: run.err }).toEqual({ code: 0, err: "" });
+  expect(run.out).toContain("Note: `house` runs another copy here: old/house");
+  expect(run.out).toContain(`\n    ${run.homeDir}/bin/house onboard\n`);
+});
+
+/** install.sh's file comparison, with `test -ef` as a given shell has it: the lines between its markers. */
+function sameFile(ef: string, a: string, b: string): number {
+  const script = readFileSync(SCRIPT, "utf8");
+  const body = script.slice(script.indexOf("# same_file: begin"), script.indexOf("# same_file: end"));
+  return Bun.spawnSync(["/bin/sh", "-c", `${ef}\n${body}\nsame_file "$1" "$2"`, "sh", a, b], { env: { PATH: process.env.PATH! } }).exitCode;
+}
+
+test("a shell whose test has no -ef: the paths resolved instead; when nothing tells, 'can't tell'", () => {
+  const dir = tempDir();
+  const target = join(dir, "house");
+  executable(target, "exit 0");
+  symlinkSync(target, join(dir, "link"));
+  executable(join(dir, "other"), "exit 0");
+  const noEf = `ef_test() { echo "test: -ef: unknown operand" >&2; return 2; }`;
+  expect(sameFile(noEf, join(dir, "link"), target)).toBe(0);
+  expect(sameFile(noEf, join(dir, "other"), target)).toBe(1);
+  // Neither -ef nor a path that resolves: can't tell (the installer then uses the full path).
+  expect(sameFile(noEf, join(dir, "gone", "house"), target)).toBe(2);
 });
 
 test("another house first on PATH: named, with how to fix it, and the next steps use the full path", async () => {
@@ -153,12 +241,12 @@ test("a link to this house in another folder is this house: no note, plain `hous
 });
 
 test("another house, and ~/.household/bin not on PATH: both notes; the restart note on an upgrade uses the full path too", async () => {
-  const run = await install({ otherHouse: true, onPath: false, previous: "v0.26.1" });
+  const run = await install({ otherHouse: true, onPath: false, previous: "v0.26.1", workspaces: true });
   expect(run.code).toBe(0);
   const text = ending(run.out);
   expect(text).toContain(`Note: ${run.homeDir}/bin is not on your PATH yet.`);
   expect(text).toContain(`Note: \`house\` runs another copy here: ${join(run.otherDir, "house")}`);
-  expect(text).toContain(`Ctrl-C and \`${run.homeDir}/bin/house start\` again`);
+  expect(text).toContain(`Ctrl-C where it runs and \`${run.homeDir}/bin/house start\` again`);
   expect(text).toContain(`Next: \`${run.homeDir}/bin/house dashboard\` opens the dashboard`);
 });
 
@@ -168,7 +256,7 @@ test("~/.household/bin not on PATH: how to add it, and the next steps use the fu
   const text = ending(run.out);
   expect(text).toContain(`
 Note: ${run.homeDir}/bin is not on your PATH yet. To add it, for new terminals and this one:
-  echo 'export PATH="${run.homeDir}/bin:$PATH"' >> ${join(run.homeDir, "..", ".zshrc")} && export PATH="${run.homeDir}/bin:$PATH"
+  echo 'export PATH=${run.homeDir}/bin:"$PATH"' >> ${join(run.homeDir, "..", ".zshrc")} && export PATH=${run.homeDir}/bin:"$PATH"
 `);
   expect(text).toContain(`\n    ${run.homeDir}/bin/house onboard\n`);
   expect(text).toContain(`\n    ${run.homeDir}/bin/house onboard --cli\n`);
@@ -196,7 +284,7 @@ test("an older release, whose house onboard asks in the terminal: the browser's 
   then, in a second terminal, open the dashboard and its guided setup:
     house dashboard
 
-  In the terminal, step by step (when it is done, it offers to start Household):
+  In the terminal, step by step:
     house onboard
 `);
   expect(ending(run.out)).not.toContain("--cli");

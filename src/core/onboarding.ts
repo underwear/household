@@ -371,10 +371,44 @@ export function botChoice(harness: BotHarness, given: { model?: string | null; r
     const efforts = declared?.supportedReasoningEfforts?.map(({ reasoningEffort }) => reasoningEffort) ?? [];
     return { refused: efforts.length ? `model '${model}' of ${harness.label} takes no reasoning effort '${effort}': choose one of ${efforts.join(", ")}` : `model '${model}' of ${harness.label} takes no reasoning effort: leave it out` };
   }
+  // An effort of its own is written with the model it was chosen for: the harness's default model may change later.
+  const ownEffort = effort !== undefined && effort !== declared?.defaultReasoningEffort;
   return {
-    ...(model === harness.defaultModel ? {} : { model }),
-    ...(effort === undefined || effort === declared?.defaultReasoningEffort ? {} : { reasoningEffort: effort }),
+    ...(model === harness.defaultModel && !ownEffort ? {} : { model }),
+    ...(ownEffort ? { reasoningEffort: effort } : {}),
   };
+}
+
+/** One choice of setup's bot pickers: what it writes (undefined: nothing, the harness's own default), its words, and whether Enter takes it. */
+export interface BotPick { value: string | undefined; label: string; isDefault: boolean }
+
+/** The words of the choice that follows the harness: its default, named when known. */
+const harnessDefault = (name?: string): string => `Harness default${name ? ` (${name})` : ""}`;
+
+/**
+ * The model picker: the harness's models, its default marked; when its default is none of them (a model it picks
+ * itself, `auto`, say), a first choice that follows it and writes nothing. Enter takes the marked one.
+ */
+export function modelPicks(defaultModel: string, models: readonly BotModelOption[]): BotPick[] {
+  const listed = models.some((each) => each.id === defaultModel);
+  return [
+    ...(listed ? [] : [{ value: undefined, label: harnessDefault(defaultModel), isDefault: true }]),
+    ...models.map((each) => ({ value: each.id, label: each.label, isDefault: listed && each.id === defaultModel })),
+  ];
+}
+
+/**
+ * The effort picker for a model: its efforts, the one it uses unless told marked; with none declared as its own, a first
+ * choice that follows the harness and writes nothing. Empty for a model that takes no effort.
+ */
+export function effortPicks(model: BotModelOption | undefined): BotPick[] {
+  const efforts = model?.efforts ?? [];
+  if (!efforts.length) return [];
+  const declared = model?.defaultEffort;
+  return [
+    ...(declared ? [] : [{ value: undefined, label: harnessDefault(), isDefault: true }]),
+    ...efforts.map((each) => ({ value: each, label: each, isDefault: each === declared })),
+  ];
 }
 
 /** A guide line's pieces: words, `code`, **bold** and [text](url) links, in order. */

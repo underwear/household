@@ -1728,18 +1728,26 @@ test("setup: a webhook on the new bot is named by the messenger's setup (host on
   expect(await ask()).toBeNull();
   telegram.webhook.url = "https://hooks.example.com/s3cr3t?token=abc";
   const problem = await ask();
-  expect(problem).toMatchObject({ id: "webhook", says: expect.stringContaining("a webhook (hooks.example.com)") });
+  const id = problem!.id;
+  expect(id).toMatch(/^webhook-[0-9a-f]{16}$/);
+  expect(problem!.says).toContain("a webhook (hooks.example.com)");
   expect(JSON.stringify(problem)).not.toContain("s3cr3t");
   // Kept: the wait setup hands the bot over by, made without reading the bot: its owner's id typed.
   const kept = await (await call("POST", "/api/plugins/telegram/setup/watch", { house: "lab", kind: "telegram-dm", token: OTHER_BOT, watch: false })).json() as { id: string };
   expect(await (await call("GET", `/api/plugins/telegram/setup/watch/${kept.id}`)).json()).toMatchObject({ status: "manual" });
   expect(telegram.sent("deleteWebhook")).toEqual([]);
-  // Removed on a yes, its pending updates kept; a bot a channel runs already is not touched.
-  expect((await call("POST", "/api/plugins/telegram/setup/fix-bot-problem", { house: "lab", kind: "telegram-dm", token: OTHER_BOT, problem: "webhook" })).status).toBe(200);
-  expect(telegram.sent("deleteWebhook")).toEqual([{ drop_pending_updates: false }]);
+  // Removed on a yes to that check, its waiting messages discarded.
+  const fixed = await call("POST", "/api/plugins/telegram/setup/fix-bot-problem", { house: "lab", kind: "telegram-dm", token: OTHER_BOT, problem: id });
+  expect([fixed.status, await fixed.text()]).toEqual([200, "{}"]);
+  expect(telegram.sent("deleteWebhook")).toEqual([{ drop_pending_updates: true }]);
   expect(await ask()).toBeNull();
-  const running = await call("POST", "/api/plugins/telegram/setup/fix-bot-problem", { house: "work", kind: "telegram-private", token: BOT, problem: "webhook" });
+  // A bot a channel runs already: no problem offered (its fix would be refused), and a fix asked for anyway refused.
+  telegram.webhook.url = "https://hooks.example.com/again";
+  const used = await (await call("POST", "/api/plugins/telegram/setup/bot-problem", { house: "work", kind: "telegram-private", token: BOT })).json();
+  expect(used).toEqual({ problem: null });
+  const running = await call("POST", "/api/plugins/telegram/setup/fix-bot-problem", { house: "work", kind: "telegram-private", token: BOT, problem: "webhook-0000000000000000" });
   expect([running.status, ((await running.json()) as { error: string }).error]).toEqual([400, expect.stringContaining("uses this bot: setup changes nothing on it")]);
+  expect(telegram.sent("deleteWebhook")).toHaveLength(1);
 });
 
 test("setup: core's onboarding routes reach only waits of core's onboarding kinds; a plugin's wait is its own routes'", async () => {

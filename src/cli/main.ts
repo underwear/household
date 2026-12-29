@@ -254,7 +254,14 @@ async function startOnboarding(paths: Paths, { display, setup }: { display: Fact
     watch: async (token, options) => daemonWatch(paths, { path: (kind) => setupPath(kind, "watch") })(token, options),
     checkGroup: async (token, chat, house, kind) => api(paths, "POST", await setupPath(kind, "check-chat"), { house, kind, token, chat }),
     // What keeps a new bot from being read that its messenger's setup can fix, and the fix on a yes: the daemon asks it.
-    botProblem: async (token, house, kind) => (await api<{ problem: SetupBotProblem | null }>(paths, "POST", await setupPath(kind, "bot-problem"), { house, kind, token })).problem ?? undefined,
+    botProblem: async (token, house, kind) => {
+      const answer = await callControl<{ status: number; body: unknown }>(paths.socket, "/api", { method: "POST", path: await setupPath(kind, "bot-problem"), body: { house, kind, token } });
+      if (!answer) throw new HouseholdError("daemon not running; start it with `house start`");
+      // No such route: a running Household of a release before it (restarted, it asks).
+      if (answer.status === 404 || answer.status === 405) return "older";
+      if (answer.status >= 400) throw new HouseholdError((answer.body as { error?: string } | null)?.error ?? `daemon: HTTP ${answer.status}`);
+      return (answer.body as { problem?: SetupBotProblem | null } | null)?.problem ?? undefined;
+    },
     fixBotProblem: async (token, house, kind, problem) => { await api(paths, "POST", await setupPath(kind, "fix-bot-problem"), { house, kind, token, problem }); },
     // Every sign-in through the daemon, which onboarding brings up first: nothing of a source runs here.
     // As Household decides it (the running one's, or read under its lock with the database): never offered, a harness

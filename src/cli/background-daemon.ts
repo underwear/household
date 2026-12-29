@@ -4,7 +4,7 @@ import { HouseholdError } from "../core/errors";
 import { callControl } from "../infra/control-socket";
 
 /** What `house onboard` says to do when the Household it started does not answer in time. */
-const ONBOARD_AGAIN = "run `house onboard` again (what is set up so far is kept)";
+const ONBOARD_AGAIN = "run `house onboard --cli` again (what is set up so far is kept)";
 /** How long a Household started in the background has to answer at all (its control socket). */
 export const START_WAIT_MS = 60_000;
 /**

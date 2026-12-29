@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { withClaudeCode } from "../test/plugins/claude-code-kit";
 import { renderToStaticMarkup } from "react-dom/server";
-import { BotStep, SetupPage, TelegramBot, setupFields, signedInDraft, type SetupDraft } from "./components/setup";
+import { BotStep, DoneStep, SetupPage, TelegramBot, TelegramCheck, botChecks, botStart, setupFields, signedInDraft, withChoice, type AskedProblem, type BotCheckApi, type SetupDraft } from "./components/setup";
 import { CHANNELS, guidePieces } from "../src/core/onboarding";
 import { setupCatalogOf } from "../src/app/agents";
 import { routeOf } from "./router";
@@ -151,10 +151,10 @@ test("the bot's step: its harness's models and the chosen one's efforts, the def
   ] }} onDone={() => {}} />);
   expect(html).toContain("Which model will Assistant run on?");
   expect(html).toContain('opus<span class="soon">Default</span>');
-  expect(html).toMatch(/checked="" value="opus"/);
+  // A default is chosen as the choice that writes nothing (value ""): the bot follows its harness's.
+  expect(html).toMatch(/checked="" value=""\/><span class="stack gap-1"><span class="strong"><span class="setup-option">opus<span class="soon">Default/);
   expect(html).toContain('<legend class="field-label">Reasoning effort</legend>');
-  expect(html).toContain('medium<span class="soon">Default</span>');
-  expect(html).toMatch(/checked="" value="medium"/);
+  expect(html).toMatch(/checked="" value=""\/><span class="stack gap-1"><span class="strong"><span class="setup-option">medium<span class="soon">Default/);
   // A model with no efforts asks none.
   const plain = renderToStaticMarkup(<BotStep bot={{ label: "H", defaultModel: "plain", models: [{ id: "plain", label: "plain", efforts: [] }] }} onDone={() => {}} />);
   expect(plain).not.toContain("Reasoning effort");
@@ -163,11 +163,101 @@ test("the bot's step: its harness's models and the chosen one's efforts, the def
   expect(setupFields({ ...chosen, bot: { model: "sonnet", reasoningEffort: "high" } })).toMatchObject({ bot: { model: "sonnet", reasoningEffort: "high" } });
 });
 
-test("a new bot its messenger can't read (a webhook): what it is, a button to fix it, and keeping it (its ids typed then)", () => {
-  const problem = { id: "webhook", says: "This bot sends its updates to a webhook (hooks.example.com). Household needs it removed to receive messages.", ask: "Remove it?", declined: "The webhook stays, so Household can't see messages to the bot: it asks for the ids instead." };
-  const html = renderToStaticMarkup(<TelegramBot option={CHANNELS[0]!} house="home" back={() => {}} onDone={() => {}} initialProblem={problem} />);
-  expect(html).toContain(problem.says);
-  expect(html).toContain(">Remove it</button>");
-  expect(html).toContain(">Keep it</button>");
-  expect(html).toContain(`If you keep it: ${problem.declined.replace(/'/g, "&#x27;")}`);
+const PROBLEM = { id: "webhook-0123456789abcdef", says: "This bot sends its updates to a webhook (hooks.example.com). Household needs it removed to receive messages.", ask: "Remove it? Messages waiting for that webhook are discarded.", declined: "The webhook stays, so Household can't see messages to the bot: you type your ids instead." };
+const LISTEN = (id: string) => ({ id, bot: "@fake_bot" });
+
+/** The daemon's side of a bot's check, scripted: what each call was, and when a check answers. */
+function checkApi(answers: { problem?: typeof PROBLEM | null; fix?: () => Promise<void> } = {}) {
+  const calls: string[] = [];
+  const pending: (() => void)[] = [];
+  let problem: typeof PROBLEM | null = answers.problem === undefined ? PROBLEM : answers.problem;
+  const io: BotCheckApi = {
+    botProblem: async (_house, _kind, token) => { calls.push(`check ${token}`); await new Promise<void>((resolve) => pending.push(resolve)); return { problem }; },
+    fixBotProblem: async (_house, _kind, token, id) => { calls.push(`fix ${token} ${id}`); await answers.fix?.(); },
+    listenBot: async (_house, _kind, token, read) => { calls.push(`listen ${token}${read === false ? " unread" : ""}`); return LISTEN(token); },
+  };
+  return { io, calls, answer: () => pending.shift()?.(), setProblem: (next: typeof PROBLEM | null) => { problem = next; } };
+}
+
+test("a new bot its messenger can't read (a webhook): what it is, the question, Yes and No, and what a no means", () => {
+  const html = renderToStaticMarkup(<TelegramBot option={CHANNELS[0]!} house="home" back={() => {}} onDone={() => {}} initialProblem={{ token: "A", problem: PROBLEM }} />);
+  expect(html).toContain(PROBLEM.says);
+  expect(html).toContain("<b>Remove it? Messages waiting for that webhook are discarded.</b>");
+  expect(html).toContain(">Yes</button>");
+  expect(html).toContain(">No, keep it</button>");
+  expect(html).toContain(`If you say no: ${PROBLEM.declined.replace(/'/g, "&#x27;")}`);
+});
+
+test("the check's answer is the token's it was asked with: one for an earlier token is dropped; a yes goes to the bot it was found on", async () => {
+  const api = checkApi();
+  const checks = botChecks(api.io, "home", "telegram-dm");
+  const first = checks.check("A");
+  checks.invalidate(); // the token changed to B while A was checked
+  api.answer();
+  expect(await first).toEqual({ stale: true });
+  const second = checks.check("B");
+  api.answer();
+  const asked = await second;
+  expect(asked).toEqual({ asked: { token: "B", problem: PROBLEM } });
+  // Yes: fixed for B alone, then B's wait.
+  expect(await checks.yes((asked as { asked: AskedProblem }).asked)).toEqual({ listen: LISTEN("B") });
+  expect(api.calls).toEqual(["check A", "check B", `fix B ${PROBLEM.id}`, "listen B"]);
+});
+
+test("a yes the daemon refuses (the webhook changed): checked again and asked again, with why; no wait started", async () => {
+  const moved = { ...PROBLEM, id: "webhook-fedcba9876543210", says: "This bot sends its updates to a webhook (elsewhere.example.net)." };
+  const api = checkApi({ fix: async () => { throw new Error("this bot's webhook changed since you were asked (it goes to elsewhere.example.net now): check the bot again"); } });
+  const checks = botChecks(api.io, "home", "telegram-dm");
+  api.setProblem(moved);
+  const step = checks.yes({ token: "A", problem: PROBLEM });
+  await Bun.sleep(0);
+  api.answer();
+  expect(await step).toEqual({ asked: { token: "A", problem: moved }, error: expect.stringContaining("changed since you were asked") });
+  expect(api.calls).toEqual([`fix A ${PROBLEM.id}`, "check A"]);
+});
+
+test("a no: the wait started without reading the bot, its reason kept to the end (the ids typed, no message prompt, no 'write to it')", async () => {
+  const api = checkApi();
+  const checks = botChecks(api.io, "home", "telegram-dm");
+  expect(await checks.no({ token: "A", problem: PROBLEM })).toEqual({ listen: LISTEN("A"), unread: PROBLEM.declined });
+  expect(api.calls).toEqual(["listen A unread"]);
+  const check = renderToStaticMarkup(<TelegramCheck listen={LISTEN("A")} unread={PROBLEM.declined} back={() => {}} onDone={() => {}} />);
+  expect(check).not.toContain("send the bot any message");
+  const house = { name: "home", pets: [{ name: "assistant", display: "Assistant", state: "running" }] } as never;
+  const done = renderToStaticMarkup(<DoneStep house={house} channel={{ kind: "telegram-dm", label: "Telegram, Bot DM Basic", bot: "@fake_bot", telegram: { listen: "A", owner: { id: "777" } }, unread: PROBLEM.declined }} applying={false} />);
+  expect(done).toContain("@fake_bot may not hear you yet.");
+  expect(done).not.toContain("Now write to it");
+  // A setup made with the webhook kept: the request is the usual one, the wait by its id and the owner typed.
+  expect(setupFields({ ...chosen, channel: { kind: "telegram-dm", label: "x", bot: "@fake_bot", telegram: { listen: "A", owner: { id: "777" } }, unread: PROBLEM.declined } })!.channel).toEqual({ telegram: { listen: "A", owner: "777" } });
+});
+
+test("a harness whose default is none of its listed models, or a model with no default effort: a first choice that follows the harness, chosen", () => {
+  const html = renderToStaticMarkup(<BotStep bot={{ label: "H", defaultModel: "auto", models: [
+    { id: "a", label: "a", efforts: ["low", "high"] },
+    { id: "b", label: "b", efforts: [] },
+  ] }} onDone={() => {}} />);
+  expect(html).toMatch(/checked="" value=""\/><span class="stack gap-1"><span class="strong"><span class="setup-option">Harness default \(auto\)<span class="soon">Default/);
+  expect(html).not.toContain('a<span class="soon">Default');
+  // Model a declares efforts but none of its own: "Harness default" first, and chosen.
+  const efforts = renderToStaticMarkup(<BotStep bot={{ label: "H", defaultModel: "auto", models: [{ id: "a", label: "a", efforts: ["low", "high"] }] }} chosen={{ model: "a" }} onDone={() => {}} />);
+  expect(efforts).toMatch(/checked="" value=""\/><span class="stack gap-1"><span class="strong"><span class="setup-option">Harness default<span class="soon">Default/);
+});
+
+test("changing the account to another harness drops the bot's choices; the bot step starts from what still is that harness's", () => {
+  const claude = { name: "claude", provider: "anthropic", label: "subscription" };
+  const openai = { name: "openai", provider: "openai", label: "key" };
+  const chose = { ...chosen, key: claude, bot: { model: "sonnet", reasoningEffort: "high" } };
+  // Another provider, another harness: back to its defaults, in Review's request too.
+  const switched = withChoice(SETUP, chose, "key", openai);
+  expect(switched.bot).toBeUndefined();
+  expect(setupFields(switched)).not.toHaveProperty("bot");
+  // An effort alone goes too.
+  expect(withChoice(SETUP, { ...chose, bot: { reasoningEffort: "high" } }, "key", openai).bot).toBeUndefined();
+  // Another key of the same harness keeps them.
+  expect(withChoice(SETUP, chose, "key", { ...claude, name: "claude-2" }).bot).toEqual({ model: "sonnet", reasoningEffort: "high" });
+  // What the step starts from: a model or effort the harness does not have is left for its defaults.
+  const codex = { label: "Codex", defaultModel: "x", models: [{ id: "x", label: "x", efforts: ["low", "medium"], defaultEffort: "low" }] };
+  expect(botStart(codex, { model: "sonnet", reasoningEffort: "high" })).toEqual({ model: "", effort: "" });
+  expect(botStart(codex, { reasoningEffort: "medium" })).toEqual({ model: "", effort: "medium" });
+  expect(botStart(codex, { model: "x", reasoningEffort: "max" })).toEqual({ model: "x", effort: "" });
 });

@@ -200,7 +200,7 @@ export class TelegramBot {
         // A webhook set on the bot: what it is and how to remove it, as the channel's problem too, not Telegram's words.
         const webhook = isWebhookConflict(error);
         if (webhook) this.refused = WEBHOOK_WORDS;
-        failures.failed(isTelegramError(error) ? failureKind(error) : message, webhook ? `${WEBHOOK_WORDS}; retrying` : `polling failed (${message})${code === 409 ? ", another client polls this bot" : ""}; retrying`);
+        failures.failed(isTelegramError(error) ? failureKind(error) : message, webhook ? `${WEBHOOK_WORDS} (retrying)` : `polling failed (${message})${code === 409 ? ", another client polls this bot" : ""}; retrying`);
         await runtime.pause(retryAfter ? retryAfter * 1000 : wait, signal);
         wait = Math.min(wait * 2, MAX_RETRY_MS);
       }

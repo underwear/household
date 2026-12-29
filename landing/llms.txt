@@ -15,7 +15,7 @@ forwarding on a server). The models themselves are the user's provider (Anthropi
 Setting it up is done when the user writes to their Telegram bot and a bot answers. Work through the
 [setup checklist](https://github.com/underwear/household/blob/main/plugins/household/skills/household/install.md).
 Household installs with `curl -fsSL https://agents-household.dev/install.sh | sh` (no Bun, Docker or sudo);
-`house onboard` then starts Household and opens its setup in the browser, and `house onboard --cli` walks the user through the same in their terminal (an account, a workspace and its budget, a Telegram or Slack channel, a first bot and its model), and `house update`
+`house onboard` then sets up a workspace: from v0.28 it starts Household and opens its setup in the browser, and `house onboard --cli` walks the user through the same in their terminal; in v0.27 `house onboard` is that terminal walk-through (an account, a workspace and its budget, a Telegram or Slack channel, a first bot), and `house update`
 moves to a newer release.
 
 What the machine needs:

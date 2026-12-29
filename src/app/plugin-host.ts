@@ -4712,6 +4712,21 @@ export class PluginHost {
     const own = (kind: string) => { if (!kinds.includes(kind)) throw new HouseholdError(`plugin ${entry.label} sets up ${kinds.join(", ") || "no kind"}, not ${kind}`); };
     const run = <T>(what: string, fn: () => T) => this.call(entry.id, gen, `its messenger's setup's ${what}`, fn);
     const fail = (what: string) => new PluginFailure(entry.label, `its messenger's setup's ${what}`, entry.id);
+    /**
+     * Text the owner is shown of a setup's answer or its own error: the credentials it was given (`values`, as they are,
+     * whatever their shape) and every value a plugin marked (`ctx.secrets.mark`) taken out, before any of it is cut.
+     */
+    const scrub = (text: string, values: readonly string[]) => redactValues(this.redactMarked(text), values);
+    const guarded = async <T>(values: readonly string[], fn: () => Promise<T>): Promise<T> => {
+      try {
+        return await fn();
+      } catch (error) {
+        if (error instanceof HouseholdError) {
+          try { error.message = scrub(error.message, values); } catch { error.message = "(its message withheld)"; }
+        }
+        throw error;
+      }
+    };
     const chatOf = (given: unknown, what: string): SetupChat => {
       const chat = given && typeof given === "object" ? given as Record<string, unknown> : {};
       const problems = Array.isArray(chat.problems) ? chat.problems.slice(0, 10).map((problem) => setupLine(problem, 300)).filter(Boolean) : undefined;
@@ -4740,16 +4755,21 @@ export class PluginHost {
     }
     if (setup.checkChat) {
       const checkChat = setup.checkChat;
-      wrapped.checkChat = async (token, chat, kind) => { own(kind); return chatOf(await run("checkChat", () => checkChat(token, chat, kind)), "checkChat"); };
+      wrapped.checkChat = (token, chat, kind) => guarded([token], async () => {
+        own(kind);
+        const found = chatOf(await run("checkChat", () => checkChat(token, chat, kind)), "checkChat");
+        return { ...found, title: scrub(found.title, [token]), problems: found.problems.map((problem) => scrub(problem, [token])) };
+      });
     }
     if (setup.botName) {
       const botName = setup.botName;
-      wrapped.botName = async (token, kind) => {
+      wrapped.botName = (token, kind) => guarded([token], async () => {
         own(kind);
-        const name = setupLine(await run("botName", () => botName(token, kind)), 100);
+        const given: unknown = await run("botName", () => botName(token, kind));
+        const name = setupLine(typeof given === "string" ? scrub(given, [token]) : given, 100);
         if (!name) throw fail("botName gave no name");
         return name;
-      };
+      });
     }
     if (setup.resolveChat) {
       const resolveChat = setup.resolveChat;
@@ -4766,19 +4786,21 @@ export class PluginHost {
     }
     if (setup.botProblem) {
       const botProblem = setup.botProblem;
-      wrapped.botProblem = async (token, kind) => {
+      wrapped.botProblem = (token, kind) => guarded([token], async () => {
         own(kind);
         const given: unknown = await run("botProblem", () => botProblem(token, kind));
         if (given === undefined || given === null) return undefined;
         const { id, says, ask, declined } = typeof given === "object" ? given as Record<string, unknown> : {};
-        const problem = { says: setupLine(says, 300), ask: setupLine(ask, 100), declined: setupLine(declined, 300) };
-        if (typeof id !== "string" || !/^[a-z][a-z0-9-]{0,39}$/.test(id) || !problem.says || !problem.ask || !problem.declined) throw fail("botProblem gave no problem (id, says, ask, declined)");
+        const line = (value: unknown, max: number) => setupLine(typeof value === "string" ? scrub(value, [token]) : value, max);
+        const problem = { says: line(says, 300), ask: line(ask, 160), declined: line(declined, 300) };
+        // An id is only ever said back to the plugin: one that carries a credential is refused, not altered.
+        if (typeof id !== "string" || !/^[a-z][a-z0-9-]{0,39}$/.test(id) || scrub(id, [token]) !== id || !problem.says || !problem.ask || !problem.declined) throw fail("botProblem gave no problem (id, says, ask, declined)");
         return { id, ...problem };
-      };
+      });
     }
     if (setup.fixBotProblem) {
       const fixBotProblem = setup.fixBotProblem;
-      wrapped.fixBotProblem = async (token, kind, problem) => { own(kind); await run("fixBotProblem", () => fixBotProblem(token, kind, problem)); };
+      wrapped.fixBotProblem = (token, kind, problem) => guarded([token], async () => { own(kind); await run("fixBotProblem", () => fixBotProblem(token, kind, problem)); });
     }
     if (setup.watchChats) {
       const watchChats = setup.watchChats;

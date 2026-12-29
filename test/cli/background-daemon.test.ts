@@ -44,7 +44,7 @@ test("a Household started in the background that never answers: a bounded wait, 
     const ensure = ensureDaemon({ up: daemon.up, start: daemon.start, log: "/state/daemon.log", say: () => {}, timeoutMs: 10_000, wait: async (ms) => { clock += ms; } });
     // Never told to start another (it would meet the first one's lock): it may still be starting.
     const said = await ensure.then(() => "", (error: Error) => error.message);
-    expect(said).toBe("Household did not answer within 10 s of starting in the background: it may still be starting: check `house status`, or see its log: /state/daemon.log; then run `house onboard` again (what is set up so far is kept)");
+    expect(said).toBe("Household did not answer within 10 s of starting in the background: it may still be starting: check `house status`, or see its log: /state/daemon.log; then run `house onboard --cli` again (what is set up so far is kept)");
     expect(said).not.toContain("house start");
   } finally { Date.now = realNow; }
   expect(daemon.state.started).toBe(1);
@@ -62,7 +62,7 @@ test("a Household that answers while still starting is waited for until it runs,
   Date.now = () => clock;
   try {
     const never = ensureDaemon({ up: async () => "starting", start: () => { started++; }, log: "/state/daemon.log", say: () => {}, startingMs: 10_000, wait: async (ms) => { clock += ms; } });
-    expect(await never.then(() => "", (error: Error) => error.message)).toBe("Household did not finish starting within 10 s: it may still be starting: check `house status`, or see its log: /state/daemon.log; then run `house onboard` again (what is set up so far is kept)");
+    expect(await never.then(() => "", (error: Error) => error.message)).toBe("Household did not finish starting within 10 s: it may still be starting: check `house status`, or see its log: /state/daemon.log; then run `house onboard --cli` again (what is set up so far is kept)");
   } finally { Date.now = realNow; }
   expect(started).toBe(0);
 });
@@ -80,7 +80,7 @@ test("one that answers in time but takes minutes to finish starting (its first r
   // Past the five minutes once it answered: the existing words, and still no second start.
   clock = 0;
   const stuck = await ensureDaemon({ up: async () => (clock < 20_000 ? undefined : "starting"), start: () => { started++; }, log: "/state/daemon.log", say: () => {}, wait: async (ms) => { clock += ms; }, now: () => clock }).then(() => "", (error: Error) => error.message);
-  expect(stuck).toBe("Household did not finish starting within 300 s: it may still be starting: check `house status`, or see its log: /state/daemon.log; then run `house onboard` again (what is set up so far is kept)");
+  expect(stuck).toBe("Household did not finish starting within 300 s: it may still be starting: check `house status`, or see its log: /state/daemon.log; then run `house onboard --cli` again (what is set up so far is kept)");
   expect([started, clock]).toEqual([2, 320_000]);
 });
 

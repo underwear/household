@@ -204,6 +204,26 @@ test("the bot step: its harness's models, then the chosen model's efforts, defau
   expect([pet!.model, pet!.reasoningEffort]).toEqual([undefined, undefined]); // it follows the harness's defaults
 });
 
+test("the bot step: a default that is none of the harness's models, or no effort of the model's own: Enter follows the harness and writes nothing", async () => {
+  const base = withClaudeCode();
+  const claude = base.get("claude-code-tmux")!;
+  // A harness that picks its own model ("auto"), its models declaring efforts but none as their own.
+  const auto = { ...claude, defaultModel: "auto", acceptsModel: (id: string) => id === "auto" || claude.models.includes(id), modelOptions: (model: string) => { const { defaultReasoningEffort: _, ...rest } = claude.modelOptions!(model); return rest; } };
+  const map = new Map(base);
+  map.set("claude-code-tmux", auto as never);
+  const agents = Object.assign(map, { installed: base.installed }) as unknown as typeof base;
+  const enter = setup({ agents });
+  const io = await enter.run([...FIRST.slice(0, -3), "", "n"]); // Enter: the harness's own model; no effort asked of it
+  expect(io.said()).toContain("  1) Harness default (auto) [default]");
+  expect(io.said()).not.toContain("reasoning effort");
+  expect((await enter.house()).pets[0]).not.toHaveProperty("model");
+  const opus = setup({ agents });
+  const chose = await opus.run([...FIRST.slice(0, -3), "2", "", "n"]); // opus; Enter: the harness's own effort
+  expect(chose.said()).toContain("  1) Harness default [default]");
+  expect((await opus.house()).pets[0]).toMatchObject({ model: "opus" });
+  expect((await opus.house()).pets[0]).not.toHaveProperty("reasoningEffort");
+});
+
 test("the bot step: another model and effort chosen are written with the bot, here and through the running Household", async () => {
   const chose = [...FIRST.slice(0, -3), "2", "3", "n"]; // sonnet, high
   const here = setup();
@@ -224,12 +244,14 @@ test("the bot step: another model and effort chosen are written with the bot, he
   expect(sent).toMatchObject([{ bot: { model: "sonnet", reasoningEffort: "high" } }]);
 });
 
-test("a new bot its messenger can't read (a webhook): asked first; a yes fixes it and the wait goes on, a no says why and asks for the ids", async () => {
-  const problem = { id: "webhook", says: "This bot sends its updates to a webhook (hooks.example.com). Household needs it removed to receive messages.", ask: "Remove it?", declined: "The webhook stays, so Household can't see messages to the bot: it asks for the ids instead." };
+const WEBHOOK = { id: "webhook-0123456789abcdef", says: "This bot sends its updates to a webhook (hooks.example.com). Household needs it removed to receive messages.", ask: "Remove it? Messages waiting for that webhook are discarded.", declined: "The webhook stays, so Household can't see messages to the bot: you type your ids instead." };
+
+/** A messenger whose new bot has a webhook, scripted: what was fixed and how the bot was waited for. */
+function webhookDeps(over: Partial<OnboardDeps> = {}) {
   const fixed: string[] = [];
   const watched: (boolean | undefined)[] = [];
-  const more = (): Partial<OnboardDeps> => ({
-    botProblem: async () => (fixed.length ? undefined : problem),
+  const deps: Partial<OnboardDeps> = {
+    botProblem: async () => (fixed.length ? undefined : WEBHOOK),
     fixBotProblem: async (_token, house, kind, id) => { fixed.push(`${house} ${kind} ${id}`); },
     async watch(_token, { group, onContact, onGroup, read }) {
       watched.push(read);
@@ -238,24 +260,70 @@ test("a new bot its messenger can't read (a webhook): asked first; a yes fixes i
       if (group) onGroup({ id: GROUP, title: "Home", problems: [] });
       return "done";
     },
-  });
-  // Yes: removed, then the bot watched as ever.
-  const yes = setup(more());
+    ...over,
+  };
+  return { deps, fixed, watched };
+}
+
+test("a new bot its messenger can't read (a webhook): asked first, by the messenger's words; a yes fixes it and the wait goes on", async () => {
+  const { deps, fixed, watched } = webhookDeps();
+  const yes = setup(deps);
   const io = await yes.run([...FIRST.slice(0, 8), "y", ...FIRST.slice(8)]);
-  expect(io.said()).toContain(problem.says);
-  expect(io.asked).toContain("Remove it? [y/N] ");
-  expect(fixed).toEqual(["home telegram-group webhook"]);
-  expect(watched).toEqual([undefined]);
+  expect(io.said()).toContain(WEBHOOK.says);
+  expect(io.asked).toContain("Remove it? Messages waiting for that webhook are discarded. [y/N] ");
+  expect([fixed, watched]).toEqual([["home telegram-group webhook-0123456789abcdef"], [undefined]]);
   expect((await yes.house()).people.owners).toMatchObject([{ id: "777" }]);
-  // No (Enter): said why, not watched (the wait kept unread), the ids typed.
-  fixed.length = 0;
-  watched.length = 0;
-  const no = setup({ ...more(), botProblem: async () => problem });
-  const declined = await no.run([...FIRST.slice(0, 8), "", "999", GROUP, ...FIRST.slice(9)]);
-  expect(declined.said()).toContain(problem.declined);
-  expect(declined.said()).not.toContain("send the bot any message");
+});
+
+test("a no: said why, the bot not read (the wait kept), the ids typed, no message prompt, and the end says the bot may not hear you, not to write to it", async () => {
+  const { deps, fixed, watched } = webhookDeps({ botProblem: async () => WEBHOOK });
+  const no = setup(deps);
+  const io = await no.run([...FIRST.slice(0, 8), "", "999", GROUP, ...FIRST.slice(9)]);
+  expect(io.said()).toContain(WEBHOOK.declined);
+  expect(io.said()).not.toContain("send the bot any message");
   expect([fixed, watched]).toEqual([[], [false]]);
   expect((await no.house()).people.owners).toMatchObject([{ id: "999" }]);
+  const end = io.said().slice(io.said().indexOf("✓ Done:"));
+  expect(end).toContain(`! @house_bot may not hear you yet. ${WEBHOOK.declined}`);
+  expect(end).not.toContain("Write in your Telegram group");
+  expect(end).not.toContain("first answer can take");
+});
+
+test("a yes the fix refuses (the webhook changed meanwhile): said, checked again and asked again; a second yes fixes it", async () => {
+  const moved = { ...WEBHOOK, id: "webhook-fedcba9876543210", says: "This bot sends its updates to a webhook (elsewhere.example.net)." };
+  let fixes = 0;
+  const { deps, watched } = webhookDeps({
+    botProblem: async () => (fixes === 0 ? WEBHOOK : fixes === 1 ? moved : undefined),
+    fixBotProblem: async (_token, _house, _kind, id) => {
+      fixes++;
+      if (id === WEBHOOK.id) throw new HouseholdError("this bot's webhook changed since you were asked (it goes to elsewhere.example.net now): check the bot again");
+    },
+  });
+  const run = setup(deps);
+  const io = await run.run([...FIRST.slice(0, 8), "y", "y", ...FIRST.slice(8)]);
+  expect(io.said()).toContain("changed since you were asked");
+  expect(io.said()).toContain(moved.says);
+  expect([fixes, watched]).toEqual([2, [undefined]]);
+});
+
+test("a check that fails is said and can be tried again; given up, the bot is taken as one kept (ids typed, the end says why)", async () => {
+  let checks = 0;
+  const { deps, watched } = webhookDeps({ botProblem: async () => { checks++; throw new HouseholdError("Telegram getWebhookInfo failed: no answer in time"); } });
+  const run = setup(deps);
+  const io = await run.run([...FIRST.slice(0, 8), "", "n", "999", GROUP, ...FIRST.slice(9)]); // check again: yes, then no
+  expect(checks).toBe(2);
+  expect(io.said()).toContain("Household could not check the bot (Telegram getWebhookInfo failed: no answer in time).");
+  expect(watched).toEqual([false]);
+  expect(io.said()).toContain("may not hear you yet. Household could not check whether anything keeps it from being read");
+});
+
+test("a running Household of an older release, which can't check: said once, and the bot waited for as ever", async () => {
+  const { deps, watched } = webhookDeps({ botProblem: async () => "older" });
+  const run = setup(deps);
+  const io = await run.run(FIRST);
+  expect(io.said()).toContain("The running Household is older: restart it to use this setup.");
+  expect(watched).toEqual([undefined]);
+  expect((await run.house()).people.owners).toMatchObject([{ id: "777" }]);
 });
 
 test("the ChatGPT step signs in through the daemon's real routes: its link and code shown, the key it saves used for the bot", async () => {

@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ensureDaemon } from "../../src/cli/background-daemon";
 import { canOpenBrowser, onboardInBrowser, type WebOnboardDeps } from "../../src/cli/onboard-web";
 import { tempDir } from "../helpers";
+import { serveControl } from "../../src/infra/control-socket";
+import { resolvePaths } from "../../src/infra/paths";
 
 /*
  * `house onboard` in the browser: Household brought up (only when it is not running), then the admin opened with the
@@ -83,12 +84,21 @@ test("a browser is seen only without SSH, and on Linux only with a display", () 
   expect(canOpenBrowser({ WAYLAND_DISPLAY: "wayland-0" }, "linux")).toBe(true);
 });
 
-test("main.ts: house onboard opens the browser's setup; --cli runs the terminal's", () => {
-  const main = readFileSync(join(import.meta.dir, "..", "..", "src", "cli", "main.ts"), "utf8");
-  const branch = main.slice(main.indexOf('if (command === "onboard" && args.length === 0) {'), main.indexOf('if (command === "update"'));
-  expect(branch.indexOf("if (!values.cli)")).toBeLessThan(branch.indexOf("onboardInBrowser({"));
-  expect(branch.indexOf("onboardInBrowser({")).toBeLessThan(branch.indexOf("startOnboarding("));
-});
+test("house onboard (the command): a running Household's sign-in link, landing on setup; over SSH printed, with the terminal's setup named", async () => {
+  const dirs = { HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() };
+  const paths = resolvePaths(dirs);
+  // A Household that runs, as its control socket answers: its state and a sign-in link.
+  const control = await serveControl(paths.socket, {
+    "/status": async () => ({ state: "running" }),
+    "/dashboard": async () => ({ url: LINK }),
+  });
+  try {
+    const cli = join(import.meta.dir, "..", "..", "src", "cli", "main.ts");
+    const proc = Bun.spawn([process.execPath, cli, "onboard"], { env: { ...process.env, ...dirs, SSH_CONNECTION: "192.0.2.1 5 192.0.2.2 22" }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    expect({ code, err, out }).toEqual({ code: 0, err: "", out: `Open this in a browser on this computer (it works once, for 60 s):\n  ${LINK}&next=%2Fsetup\nOr set up in the terminal: house onboard --cli\n` });
+  } finally { await control.stop(); }
+}, 15_000);
 
 test("house onboard --cli is the terminal's setup: it asks questions, so it needs a terminal", async () => {
   const dirs = { HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() };
