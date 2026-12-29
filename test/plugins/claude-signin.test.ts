@@ -5,6 +5,7 @@ import { credentialsFile, forVerification, metaFile, metaProblem, parseCredentia
 import { knownCredentialSources, knownSigninStores, shownKeyNote } from "../../src/app/agents";
 import { bundledManifest, bundledPlugins } from "../../src/app/plugins";
 import type { KeySigninAttempt } from "../../src/plugin-api";
+import type { SourceReach } from "../../src/core/harness-contract";
 import { credentials, FACTS, FakeClock, fakeContext, FakeStore, ORG, statusJson, vmScript } from "./claude-signin-kit";
 
 /*
@@ -179,4 +180,18 @@ test("an attempt ended while its link is out (cancelled, replaced, timed out) cl
   await Bun.sleep(0);
   expect(r.script.closed).toBe(1);
   await expect(r.flow.finish(r.attempt, "abcdEFGH1234")).rejects.toMatchObject({ signinRefused: "expired" });
+});
+
+test("the harness restriction: only Claude Code may declare a use of the Claude sign-in source, and only to the hosts its facts name", async () => {
+  const { describedHarnessProblem } = await import("../../src/core/harness-contract");
+  const { CLAUDE_CODE } = await import("../../src/plugins/claude-code/daemon");
+  const { CLAUDE_CODE_MANIFEST } = await import("./claude-code-kit");
+  const reach = new Map<string, SourceReach>([["claude-signin", { harnesses: FACTS.harnesses, hosts: FACTS.hosts }], ["codex-chatgpt", "codex-app-server"]]);
+  expect(describedHarnessProblem(CLAUDE_CODE, CLAUDE_CODE_MANIFEST, reach)).toBeUndefined();
+  // Another harness declaring the same use: refused.
+  const other = { ...CLAUDE_CODE, name: "other-harness" };
+  expect(describedHarnessProblem(other, { ...CLAUDE_CODE_MANIFEST, name: "other-harness" }, reach)).toContain("that source's sign-ins reach only harness claude-code-tmux");
+  // Claude Code's own use sending the token elsewhere than the facts' hosts: refused.
+  const elsewhere = new Map<string, SourceReach>([...reach, ["claude-signin", { harnesses: FACTS.harnesses, hosts: ["mcp-proxy.anthropic.com"] }]]);
+  expect(describedHarnessProblem(CLAUDE_CODE, CLAUDE_CODE_MANIFEST, elsewhere)).toContain("not among the hosts that source's tokens may go to");
 });

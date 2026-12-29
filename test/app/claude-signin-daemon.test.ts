@@ -216,3 +216,29 @@ test("m9: `house key rm` with Household stopped deletes a stored Claude key's fo
   expect(existsSync(join(configDir(f), FACTS.folder, "orphan"))).toBe(false);
   store.close();
 });
+
+test("registry facts with the plugin missing (not bundled) or failed: the key keeps its source, a typed marker is refused, no sign-in starts, and nothing is served from a plugin that isn't working", async () => {
+  const { bundledPlugins, bundledManifest } = await import("../../src/app/plugins");
+  const without = bundledPlugins().filter((each) => bundledManifest(each)?.id !== "claude-signin");
+  const failing = bundledPlugins().map((each) => (bundledManifest(each)?.id === "claude-signin" ? { ...each, load: async () => ({ ...(await each.load() as object), activate: () => { throw new Error("would not start"); } }) } : each));
+  for (const [variant, bundled] of [["missing", without], ["failed", failing]] as const) {
+    const f = await householdFixture();
+    seedLegacyPair(configDir(f), "sub", credentials(Date.now() + 6 * HOUR, { refreshTokenExpiresAt: Date.now() + 20 * 24 * HOUR }));
+    await f.config.addKey("sub", { provider: "anthropic", value: MARKER });
+    await f.config.addPet(FIXTURE.house, "chair", { title: "Chair", agent: "claude-code-tmux", key: "sub" });
+    f.runtime.output = () => "READY";
+    answerClaude(f, claudeVm());
+    const daemon = await f.start({ plugins: { bundled } });
+    try {
+      await Bun.sleep(500);
+      expect({ variant, token: gatewayToken(f, "sub") }).toEqual({ variant, token: "" });
+      expect(await keyView(f, "sub")).toMatchObject({ source: "claude-signin" });
+      const typed = await f.api("POST", "/api/keys", { name: "typed", provider: "anthropic", value: "claude-signin:org-x" });
+      expect([variant, typed!.status]).toEqual([variant, 400]);
+      const started = await f.api("POST", "/api/sources/claude-signin/signin", { key: "other" });
+      expect([variant, started!.status]).toEqual([variant, 400]);
+      // Its files stay as they were: core's, whatever the plugin's state.
+      expect(existsSync(storeFile(f, "sub", "credentials.json"))).toBe(true);
+    } finally { await daemon.stop(); }
+  }
+}, 60_000);
