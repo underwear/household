@@ -36,7 +36,15 @@ export class ChatgptDeviceFlow implements DeviceFlow {
     const agents = this.ctx.agents;
     if (!agents) throw new SigninRefused("unfinished");
     // Core's refusal of the VM (Household starting, the plugin turned off) goes through as it is: core says it in its words.
-    const vm = await agents.utility(this.source, "signin", progress);
+    // Raced against the attempt's end (a cancel during the image or the boot ends the start at once): a VM that comes
+    // after is closed when it does.
+    const launched = agents.utility(this.source, "signin", progress);
+    const gone = new Promise<undefined>((resolve) => {
+      if (attempt.signal.aborted) resolve(undefined);
+      else attempt.signal.addEventListener("abort", () => resolve(undefined), { once: true });
+    });
+    const vm = await Promise.race([launched, gone]);
+    if (!vm) { void launched.then((late) => late.close()).catch(() => {}); throw new SigninRefused("unfinished"); }
     const close = () => { this.runs.delete(attempt.id); void vm.close().catch(() => {}); };
     if (attempt.signal.aborted) { close(); throw new SigninRefused("unfinished"); }
     attempt.signal.addEventListener("abort", close, { once: true });

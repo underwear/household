@@ -79,6 +79,9 @@ export interface VmScript {
   /** The driver's word (default: done when it rotated, failed otherwise); `noMarker`: none written (a cut). */
   word?: (rotated: boolean) => string;
   noMarker?: boolean;
+  /** A boot held until it resolves (a place, the image); `bootFails`: boots refused this many times more. */
+  bootHold?: Promise<void>;
+  bootFails?: number;
   /** The device login: its log (the prompt), whether it exits 0, what it saved. */
   log: string;
   loginOk: boolean;
@@ -153,7 +156,23 @@ export class FakeStore implements PluginSigninStore {
 
   current(): boolean { return this.life; }
   withheld() { return !this.life ? undefined : this.verdict ? "foreign" as const : this.candidateText !== undefined ? "pending" as const : this.withheldAs; }
-  async read(file: string) { if (!this.life) throw new Error("revoked"); if (file !== "auth.json") throw new Error("not its file"); return this.text === undefined ? undefined : { text: this.text, rev: this.rev }; }
+  /** Reads made, and a one-shot stall of the next one (it takes its snapshot first, then waits: a slow read). */
+  reads = 0;
+  readStall?: Promise<void>;
+  /** Candidate writes refused this many times more (the file system's error). */
+  failWrites = 0;
+  /** Verify leases asked for. */
+  verifyAsks = 0;
+  async read(file: string) {
+    if (!this.life) throw new Error("revoked");
+    if (file !== "auth.json") throw new Error("not its file");
+    this.reads++;
+    const seen = this.text === undefined ? undefined : { text: this.text, rev: this.rev };
+    const stall = this.readStall;
+    this.readStall = undefined;
+    if (stall) await stall;
+    return seen;
+  }
   readNow(file: string) { return this.life && file === "auth.json" ? this.text : undefined; }
   async candidate() {
     if (!this.life) throw new Error("revoked");
@@ -167,10 +186,10 @@ export class FakeStore implements PluginSigninStore {
     return lease;
   }
   lease(_label: string) { return this.withheld() !== undefined ? undefined : this.take("exchange"); }
-  verifyLease(_label: string) { return this.withheld() === "pending" ? this.take("verify") : undefined; }
+  verifyLease(_label: string) { this.verifyAsks++; return this.withheld() === "pending" ? this.take("verify") : undefined; }
   whenFree() { return this.holder ? new Promise<void>((resolve) => this.waiters.push(resolve)) : Promise.resolve(); }
   private holds(lease: Lease) { return this.holder?.lease === lease && !(lease as { ended?: boolean }).ended; }
-  async writeCandidate(text: string, lease: Lease) { if (!this.holds(lease)) throw new Error("not its lease"); this.candidateText = text; this.rev++; }
+  async writeCandidate(text: string, lease: Lease) { if (!this.holds(lease)) throw new Error("not its lease"); if (this.failWrites > 0) { this.failWrites--; throw new Error("EIO"); } this.candidateText = text; this.rev++; }
   async promote(d: string, verified: { account: string }, lease: Lease) {
     if (!this.holds(lease) || this.candidateText === undefined || digest(this.candidateText) !== d || verified.account !== this.account) throw new Error("not promoted");
     this.text = this.candidateText; this.candidateText = undefined; this.rev++; this.promoted++;
@@ -216,7 +235,16 @@ export function fakeContext(clock: FakeClock, stores: Map<string, FakeStore>, sc
     log: { info: (text: string) => lines.push(text), warn: (text: string) => lines.push(text), error: (text: string) => lines.push(text), infoAsync: async () => {}, errorAsync: async () => {} },
     // Its sleeps yield to what is under way (microtasks only: never at the mercy of a busy event loop).
     timers: { timeout: clock.timeout, interval: () => () => {}, sleep: async (_ms: number, signal?: AbortSignal) => { if (signal?.aborted) throw new Error("aborted"); for (let i = 0; i < 5; i++) await Promise.resolve(); } },
-    agents: { utility: async () => { const vm = fakeVm(script); vms.push(vm); return vm; } },
+    agents: {
+      utility: async (_source: string, _purpose: string, progress?: (phase: string) => void) => {
+        progress?.("queued"); progress?.("image"); progress?.("booting");
+        if (script.bootHold) await script.bootHold;
+        if (script.bootFails) { script.bootFails--; throw new Error("no VM"); }
+        const vm = fakeVm(script);
+        vms.push(vm);
+        return vm;
+      },
+    },
     signins: { store: (ref: KeyRef) => { const store = stores.get(ref.key); if (!store || !store.life) throw new Error("revoked"); return store; } },
   } as unknown as Pick<PluginContext, "signins" | "agents" | "timers" | "log" | "signal">;
   return { ctx, abort, vms };

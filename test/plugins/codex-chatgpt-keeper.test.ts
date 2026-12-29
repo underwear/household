@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { ChatgptKeeper, INTERVAL_MS, MAX_RETRY_MS, refreshDueAt, RETRY_MS } from "../../src/plugins/codex-chatgpt/keeper";
+import { ChatgptKeeper, INTERVAL_MS, MAX_RETRY_MS, refreshDueAt, RETRY_MS, type KeeperDeps } from "../../src/plugins/codex-chatgpt/keeper";
 import { storeOf, USABLE_MARGIN_MS } from "../../src/plugins/codex-chatgpt/facts";
 import { ACCOUNT, accessOf, FakeClock, fakeContext, fakeOut, FakeStore, outLog, refOf, settle, storeText, vmScript } from "./codex-chatgpt-kit";
 
@@ -12,13 +12,13 @@ import { ACCOUNT, accessOf, FakeClock, fakeContext, fakeOut, FakeStore, outLog, 
 
 const DAY = 86_400_000;
 
-function rig(stores: Record<string, string | undefined>) {
+function rig(stores: Record<string, string | undefined>, exchange?: KeeperDeps["exchange"]) {
   const clock = new FakeClock();
   const script = vmScript();
   const lines: string[] = [];
   const map = new Map(Object.entries(stores).map(([key, text]) => [key, new FakeStore(key, text)] as const));
   const { ctx, abort, vms } = fakeContext(clock, map, script, lines);
-  const keeper = new ChatgptKeeper({ ctx, source: "codex-chatgpt", now: () => clock.now });
+  const keeper = new ChatgptKeeper({ ctx, source: "codex-chatgpt", now: () => clock.now, ...(exchange ? { exchange } : {}) });
   const log = outLog();
   const { out, commit } = fakeOut(log);
   const keep = () => keeper.keep(1, [...map.keys()].map((key) => refOf(key)), out);
@@ -171,4 +171,408 @@ test("a token this keeper published that ran out during a backoff is withdrawn a
   expect(r.log.withdrawn.map((each) => each.key)).toContain("chatgpt");
   expect(r.script.booted).toBe(booted + 1);
   expect(r.stores.get("chatgpt")!.promoted).toBe(1);
+});
+
+// ---- ported from P6.4's renewal suite (codex-renewals.test.ts), on core's store -------------------------------------------
+
+const HOUR = 3_600_000;
+/** Everything under way settled: the worker idle, the keepers' looks done. */
+async function drain(r: ReturnType<typeof rig>) { await settle(); await r.keeper.idle(); await settle(); }
+const dispatches = (r: ReturnType<typeof rig>) => r.script.ran.filter((each) => each.dispatch).length;
+
+test("refreshDueAt: a day before expiry, half the lifetime of a short-lived token, or 8 days after the last refresh, whichever is first", () => {
+  const now = Date.parse("2027-01-10T08:00:00Z");
+  expect(refreshDueAt({ expiresAt: now + 10 * DAY })).toBe(now + 9 * DAY);
+  expect(refreshDueAt({ expiresAt: now + 10 * DAY, issuedAt: now })).toBe(now + 9 * DAY);
+  // A token living 6 hours: due at half of it.
+  expect(refreshDueAt({ expiresAt: now + 6 * HOUR, issuedAt: now })).toBe(now + 3 * HOUR);
+  // Its last refresh 8 days ago comes first.
+  expect(refreshDueAt({ expiresAt: now + 10 * DAY, issuedAt: now, lastRefreshAt: now - 8 * DAY })).toBe(now);
+  // An issue time after the expiry (no lifetime to halve): a day before expiry.
+  expect(refreshDueAt({ expiresAt: now + 10 * DAY, issuedAt: now + 11 * DAY })).toBe(now + 9 * DAY);
+});
+
+test("a reload that failed or was replaced: its keeper asks for no renewal, ever", async () => {
+  const r = rig({});
+  r.stores.set("chatgpt", new FakeStore("chatgpt", dueStore(r.clock)));
+  await r.keep();
+  r.commit(false);
+  await drain(r);
+  await r.clock.advance(2 * HOUR);
+  await drain(r);
+  expect(r.script.booted).toBe(0);
+});
+
+test("no store, one of another account, or a ref without a life: no token, and nothing is ever sent to a VM", async () => {
+  const r = rig({});
+  r.stores.set("none", new FakeStore("none", undefined));
+  r.stores.set("other", new FakeStore("other", storeText({ expiresAt: r.clock.now - HOUR, account: "someone-else" })));
+  await r.keep();
+  r.commit();
+  await drain(r);
+  await r.clock.advance(HOUR);
+  await drain(r);
+  expect(r.script.booted).toBe(0);
+  expect(r.log.published).toEqual([]);
+  // Not signed in here: said once, never "ended"; another account's store: ended, said once.
+  expect(r.lines.filter((line) => line.includes("'none' is not signed in on this Household"))).toHaveLength(1);
+  expect(r.log.ended).toEqual(["other"]);
+  expect(r.lines.filter((line) => line.includes("'other': its sign-in data doesn't match the key"))).toHaveLength(1);
+  // A ref core handed without a life (no stored source's): ignored.
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  await r.keeper.keep(2, [{ target: "key", key: "none", account: ACCOUNT }], out);
+  commit();
+  await drain(r);
+  expect([log.published, log.withdrawn, r.script.booted]).toEqual([[], [], 0]);
+});
+
+test("an hour on a fresh token exchanges nothing; a token near its expiry is renewed exactly once, its new token published", async () => {
+  const r = rig({});
+  r.stores.set("chatgpt", new FakeStore("chatgpt", storeText({ expiresAt: r.clock.now + 10 * DAY, issuedAt: r.clock.now })));
+  r.script.rotate = fresh(r.clock);
+  await r.keep();
+  r.commit();
+  for (let i = 0; i < 6; i++) { await r.clock.advance(10 * 60_000); await drain(r); }
+  expect(r.script.booted).toBe(0);
+  // Near its expiry now (edited from outside: read at the next look).
+  r.stores.get("chatgpt")!.text = storeText({ expiresAt: r.clock.now + 2 * HOUR, issuedAt: r.clock.now - 9 * DAY });
+  await r.clock.advance(INTERVAL_MS);
+  await drain(r);
+  await r.clock.advance(INTERVAL_MS);
+  await drain(r);
+  expect(dispatches(r)).toBe(1);
+  expect(r.log.published.at(-1)!.token).toBe(accessOf(r.stores.get("chatgpt")!.text!));
+});
+
+test("the backoff outlives the keeper that asked: one started by the next reload does not retry at once", async () => {
+  const r = rig({});
+  r.stores.set("chatgpt", new FakeStore("chatgpt", dueStore(r.clock)));
+  await r.keep();
+  r.commit();
+  await drain(r);
+  expect(r.keeper.failure(refOf("chatgpt"))!.count).toBe(1);
+  const booted = r.script.booted;
+  // The next reload's keeper, in force at once: it sees the backoff, boots nothing until it ends.
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  await r.keeper.keep(2, [refOf("chatgpt")], out);
+  commit();
+  await drain(r);
+  await r.clock.advance(RETRY_MS - 1000);
+  await drain(r);
+  expect(r.script.booted).toBe(booted);
+  await r.clock.advance(1000);
+  await drain(r);
+  expect(r.script.booted).toBe(booted + 1);
+  expect(r.keeper.failure(refOf("chatgpt"))!.count).toBe(2);
+});
+
+test("once Household is stopping (the activation's signal) nothing is renewed and no failure is said", async () => {
+  const r = rig({});
+  r.stores.set("chatgpt", new FakeStore("chatgpt", dueStore(r.clock)));
+  await r.keep();
+  r.abort.abort();
+  r.commit();
+  await drain(r);
+  await r.clock.advance(HOUR);
+  await drain(r);
+  expect(r.script.booted).toBe(0);
+  expect(r.lines.filter((line) => line.includes("failed"))).toEqual([]);
+});
+
+test("two due keys keep their own cutoffs while they renew one after the other", async () => {
+  const r = rig({});
+  const a = storeText({ expiresAt: r.clock.now + 2 * HOUR, issuedAt: r.clock.now - 9 * DAY });
+  const b = storeText({ expiresAt: r.clock.now + 5 * HOUR, issuedAt: r.clock.now - 9 * DAY });
+  r.stores.set("a", new FakeStore("a", a));
+  r.stores.set("b", new FakeStore("b", b));
+  await r.keep();
+  expect(r.log.published.map(({ key, expiresAt }) => [key, expiresAt])).toEqual([
+    ["a", storeOf(a)!.expiresAt - USABLE_MARGIN_MS],
+    ["b", storeOf(b)!.expiresAt - USABLE_MARGIN_MS],
+  ]);
+});
+
+test("H1: a store that changed into another account's while the VM booted is never sent", async () => {
+  const r = rig({});
+  const store = new FakeStore("chatgpt", dueStore(r.clock));
+  r.stores.set("chatgpt", store);
+  let boot!: () => void;
+  r.script.bootHold = new Promise<void>((resolve) => { boot = resolve; });
+  await r.keep();
+  r.commit();
+  await settle();
+  store.text = storeText({ expiresAt: r.clock.now + HOUR, account: "someone-else" });
+  boot();
+  await drain(r);
+  expect(dispatches(r)).toBe(0);
+  expect(r.script.closed).toBe(r.script.booted);
+});
+
+test("a removal while the VM boots (its life gone) gives the renewal up: no lease, no dispatch, the late VM closed, nothing said", async () => {
+  const r = rig({});
+  const store = new FakeStore("chatgpt", dueStore(r.clock));
+  r.stores.set("chatgpt", store);
+  let boot!: () => void;
+  r.script.bootHold = new Promise<void>((resolve) => { boot = resolve; });
+  await r.keep();
+  r.commit();
+  await settle();
+  store.life = false;
+  boot();
+  await drain(r);
+  expect([dispatches(r), r.script.booted, r.script.closed]).toEqual([0, 1, 1]);
+  expect(r.lines).toEqual([]);
+  // Its keeper stops quietly from then on (a new life brings a new keep).
+  await r.clock.advance(2 * HOUR);
+  await drain(r);
+  expect([r.script.booted, r.lines]).toEqual([1, []]);
+});
+
+test("a stop that comes while the store is being looked at: no VM boots for it", async () => {
+  const r = rig({});
+  const store = new FakeStore("chatgpt", dueStore(r.clock));
+  r.stores.set("chatgpt", store);
+  await r.keep();
+  // The renewal's own read (before any VM) stalls; the stop comes meanwhile.
+  let release!: () => void;
+  store.readStall = new Promise<void>((resolve) => { release = resolve; });
+  r.commit();
+  await settle();
+  r.abort.abort();
+  release();
+  await drain(r);
+  expect(r.script.booted).toBe(0);
+});
+
+test("a store with no usable token that is repaired from outside is published at the next look, nothing sent for it", async () => {
+  const r = rig({});
+  const store = new FakeStore("chatgpt", storeText({ expiresAt: r.clock.now - HOUR }));
+  r.stores.set("chatgpt", store);
+  await r.keep();
+  r.commit();
+  await drain(r);
+  expect(r.keeper.failure(refOf("chatgpt"))!.count).toBe(1);
+  const dispatched = dispatches(r);
+  store.text = storeText({ expiresAt: r.clock.now + 10 * DAY, issuedAt: r.clock.now });
+  await r.clock.advance(RETRY_MS);
+  await drain(r);
+  expect(dispatches(r)).toBe(dispatched);
+  expect(r.log.published.at(-1)!.token).toBe(accessOf(store.text));
+  expect(r.keeper.failure(refOf("chatgpt"))).toBeUndefined();
+});
+
+test("a real VM's renewal: the driver says failed (chatgpt.com refused) but the store rotated: a success, no failure counted, nothing said", async () => {
+  const r = rig({});
+  r.stores.set("chatgpt", new FakeStore("chatgpt", dueStore(r.clock)));
+  r.script.rotate = fresh(r.clock);
+  r.script.word = () => "failed";
+  await r.keep();
+  r.commit();
+  await drain(r);
+  expect(r.stores.get("chatgpt")!.promoted).toBe(1);
+  expect(r.keeper.failure(refOf("chatgpt"))).toBeUndefined();
+  expect(r.lines).toEqual([]);
+});
+
+test("review M6: work for a key no keeper holds any more is dropped while its VM boots (the reload that replaced its keeper dropped the key)", async () => {
+  const r = rig({});
+  r.stores.set("chatgpt", new FakeStore("chatgpt", dueStore(r.clock)));
+  let boot!: () => void;
+  r.script.bootHold = new Promise<void>((resolve) => { boot = resolve; });
+  await r.keep();
+  r.commit();
+  await settle();
+  const { out, commit } = fakeOut(outLog());
+  await r.keeper.keep(2, [], out);
+  commit();
+  await settle();
+  boot();
+  await drain(r);
+  expect([dispatches(r), r.script.closed]).toEqual([0, r.script.booted]);
+  expect(r.lines).toEqual([]);
+});
+
+test("review minor 10: a driver that ran and sent nothing is cleaned up too (under the lease, before it ends), and it is one failure", async () => {
+  const r = rig({});
+  r.stores.set("chatgpt", new FakeStore("chatgpt", dueStore(r.clock)));
+  r.script.word = () => "undispatched";
+  await r.keep();
+  r.commit();
+  await drain(r);
+  const rm = r.script.ran.find((each) => each.command.startsWith("rm "));
+  expect(rm).toMatchObject({ lease: true });
+  expect(r.keeper.failure(refOf("chatgpt"))!.count).toBe(1);
+  // A rotation's VM is cleaned up as well.
+  const r2 = rig({});
+  r2.stores.set("chatgpt", new FakeStore("chatgpt", dueStore(r2.clock)));
+  r2.script.rotate = fresh(r2.clock);
+  await r2.keep();
+  r2.commit();
+  await drain(r2);
+  expect(r2.script.ran.filter((each) => each.command.startsWith("rm "))).toHaveLength(1);
+});
+
+test("review M7: looks run one at a time: an older, slower read never publishes over the outcome's", async () => {
+  const r = rig({});
+  const store = new FakeStore("chatgpt", dueStore(r.clock));
+  r.stores.set("chatgpt", store);
+  r.script.rotate = fresh(r.clock);
+  let boot!: () => void;
+  r.script.bootHold = new Promise<void>((resolve) => { boot = resolve; });
+  await r.keep();
+  r.commit();
+  await settle();
+  // A timer's look reads the old store and stalls; meanwhile the renewal lands and asks for a look of its own.
+  let release!: () => void;
+  store.readStall = new Promise<void>((resolve) => { release = resolve; });
+  await r.clock.advance(INTERVAL_MS);
+  boot();
+  await drain(r);
+  release();
+  await drain(r);
+  expect(store.promoted).toBe(1);
+  expect(r.log.published.at(-1)!.token).toBe(accessOf(store.text!));
+});
+
+test("review M7: a due key whose renewal is booting is read once a minute, not every second", async () => {
+  const r = rig({});
+  const store = new FakeStore("chatgpt", dueStore(r.clock));
+  r.stores.set("chatgpt", store);
+  r.script.bootHold = new Promise<void>(() => {});
+  await r.keep();
+  r.commit();
+  await settle();
+  store.reads = 0;
+  for (let i = 0; i < 60; i++) await r.clock.advance(1000);
+  expect(store.reads).toBeLessThanOrEqual(2);
+});
+
+test("round 3 (two generations): a successor's first look that read the old store while the renewal landed reads again: it never stays on the old token", async () => {
+  const r = rig({});
+  const store = new FakeStore("chatgpt", storeText({ expiresAt: r.clock.now - HOUR }));
+  r.stores.set("chatgpt", store);
+  r.script.rotate = fresh(r.clock);
+  let boot!: () => void;
+  r.script.bootHold = new Promise<void>((resolve) => { boot = resolve; });
+  await r.keep();
+  r.commit();
+  await settle();
+  // The successor's first look takes its snapshot (expired) and stalls.
+  let release!: () => void;
+  store.readStall = new Promise<void>((resolve) => { release = resolve; });
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  const successor = r.keeper.keep(2, [refOf("chatgpt")], out);
+  await settle();
+  boot();
+  await drain(r);
+  release();
+  await successor;
+  commit();
+  await drain(r);
+  expect(store.promoted).toBe(1);
+  expect(log.published.at(-1)!.token).toBe(accessOf(store.text!));
+});
+
+test("a renewal whose new token is still due (a short-lived one) backs off as a failure would, never looping", async () => {
+  const r = rig({});
+  r.stores.set("chatgpt", new FakeStore("chatgpt", dueStore(r.clock)));
+  r.script.rotate = () => storeText({ expiresAt: r.clock.now + 10 * DAY, lastRefreshAt: r.clock.now - 9 * DAY });
+  await r.keep();
+  r.commit();
+  await drain(r);
+  expect(r.stores.get("chatgpt")!.promoted).toBe(1);
+  expect(r.keeper.failure(refOf("chatgpt"))!.count).toBe(1);
+  await r.clock.advance(RETRY_MS - 1000);
+  await drain(r);
+  expect(dispatches(r)).toBe(1);
+});
+
+test("an exchange that may have rotated and could not be read back is said in fixed words, and is one failure", async () => {
+  const r = rig({}, async () => ({ dispatched: true, uncertain: true }));
+  r.stores.set("chatgpt", new FakeStore("chatgpt", dueStore(r.clock)));
+  await r.keep();
+  r.commit();
+  await drain(r);
+  expect(r.lines).toContain("ChatGPT sign-in 'chatgpt': a renewal may have rotated its token and it could not be read back; if its bots get no answers, sign in again (house key signin codex-chatgpt chatgpt)");
+  expect(r.keeper.failure(refOf("chatgpt"))!.count).toBe(1);
+});
+
+test("a rotation whose candidate can't be written (the file system's error, three times) is said plainly; the key has no live token said", async () => {
+  const r = rig({});
+  const store = new FakeStore("chatgpt", dueStore(r.clock));
+  store.failWrites = 3;
+  r.stores.set("chatgpt", store);
+  r.script.rotate = fresh(r.clock);
+  await r.keep();
+  r.commit();
+  await drain(r);
+  expect(store.candidateText).toBeUndefined();
+  expect(r.lines).toContain("ChatGPT sign-in 'chatgpt': a renewal rotated its token and it could not be saved; if its bots get no answers, sign in again (house key signin codex-chatgpt chatgpt)");
+  expect(r.keeper.failure(refOf("chatgpt"))!.count).toBe(1);
+  // Written on its second try: promoted, nothing said.
+  const r2 = rig({});
+  const store2 = new FakeStore("chatgpt", dueStore(r2.clock));
+  store2.failWrites = 1;
+  r2.stores.set("chatgpt", store2);
+  r2.script.rotate = fresh(r2.clock);
+  await r2.keep();
+  r2.commit();
+  await drain(r2);
+  expect([store2.promoted, r2.lines]).toEqual([1, []]);
+});
+
+test("an exchange refused right before it ran (a removal, a reset, the stop: unrun) is no failure, and is looked at again in a while, not at once", async () => {
+  let asked = 0;
+  const r = rig({}, async () => { asked++; return { dispatched: false, refused: true, ran: false }; });
+  r.stores.set("chatgpt", new FakeStore("chatgpt", dueStore(r.clock)));
+  await r.keep();
+  r.commit();
+  await drain(r);
+  expect(asked).toBe(1);
+  expect(r.keeper.failure(refOf("chatgpt"))).toBeUndefined();
+  expect(r.lines).toEqual([]);
+  await r.clock.advance(RETRY_MS - 1000);
+  await drain(r);
+  expect(asked).toBe(1);
+  await r.clock.advance(1000);
+  await drain(r);
+  expect(asked).toBe(2);
+});
+
+test("a waiting candidate that can't be decided now (its verify lease refused) backs off quietly: never a loop", async () => {
+  const r = rig({});
+  const store = new FakeStore("chatgpt", dueStore(r.clock));
+  store.candidateText = storeText({ expiresAt: r.clock.now + 10 * DAY });
+  store.refuseLeases = 2;
+  r.stores.set("chatgpt", store);
+  await r.keep();
+  r.commit();
+  await drain(r);
+  expect(store.verifyAsks).toBe(1);
+  await r.clock.advance(RETRY_MS - 1000);
+  await drain(r);
+  expect(store.verifyAsks).toBe(1);
+  await r.clock.advance(1000);
+  await drain(r);
+  expect(store.verifyAsks).toBe(2);
+  // Its next backoff doubles; then decided.
+  await r.clock.advance(2 * RETRY_MS);
+  await drain(r);
+  expect([store.verifyAsks, store.promoted, r.script.booted, r.lines]).toEqual([3, 1, 0, []]);
+});
+
+test("a waiting candidate of another account is rejected under its verify lease: the key ended, said once", async () => {
+  const r = rig({});
+  const store = new FakeStore("chatgpt", dueStore(r.clock));
+  store.candidateText = storeText({ expiresAt: r.clock.now + 10 * DAY, account: "someone-else" });
+  r.stores.set("chatgpt", store);
+  await r.keep();
+  r.commit();
+  await drain(r);
+  expect([store.rejected, store.promoted, r.script.booted]).toEqual([1, 0, 0]);
+  expect(r.log.ended).toEqual(["chatgpt"]);
+  expect(r.lines.filter((line) => line.includes("another account"))).toHaveLength(1);
 });

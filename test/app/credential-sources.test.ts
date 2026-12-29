@@ -4,12 +4,12 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileS
 import { join } from "node:path";
 import { knownCredentialSources, readiness, type PlacedPet } from "../../src/app/agents";
 import { configKeys, credentialRoot, forgetSignin, keepersOf, signinFlows, signinInfo, startCredentialSources } from "../../src/app/credential-sources";
-import { readKeyFile, readKeyFileSync, removeKeyFolder, writeKeyFile } from "../../src/infra/key-folders";
+import { removeKeyFolder } from "../../src/infra/key-folders";
 import { keySecret } from "../../src/app/gateway";
 import { CLAUDE as claudeSignin } from "../plugins/claude-signin-kit";
-import { codexSubscription, startCodexSubscriptions } from "../../src/agent-adapters/codex-app-server/credential-source";
-import { CodexRenewals } from "../../src/agent-adapters/codex-app-server/renewals";
+import { CODEX_FACTS, codexSubscription } from "./codex-source";
 import { storeText } from "../plugins/codex-chatgpt-kit";
+import { signinDisplay } from "../../src/core/signin-facts";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { ConfigStore } from "../../src/infra/config-store";
 import type { AgentAdapter, KeyUse } from "../../src/core/agent";
@@ -26,10 +26,9 @@ const noKeys: CredentialKeys = { find: async () => undefined, add: async () => {
 test("the registry lists every source this build knows, whatever harnesses run; each one's marker is the one its harness's use names (p6-design.md A.2.5)", () => {
   const agents = withClaudeCode();
   const sources = knownCredentialSources();
-  // Claude's from its shipped facts (P6.8: its plugin keeps its keys), Codex's built-in.
-  expect(sources.map((source) => source.id)).toEqual([claudeSignin.id, codexSubscription.id]);
-  expect(sources[1]).toBe(codexSubscription);
-  // Each one's marker is the one its harness's use names (Claude's built from the same facts each time: the same rule).
+  // Both from their shipped facts (P6.8, P6.9): their plugins keep their keys.
+  expect(sources.map((source) => [source.id, source.stored === true])).toEqual([[claudeSignin.id, true], [codexSubscription.id, true]]);
+  // Each one's marker is the one its harness's use names (built from the same facts each time: the same rule).
   for (const source of sources) {
     const marker = agents.get(source.harness)?.accepts?.find((use) => use.source === source.id)?.marker;
     expect([marker?.prefix, marker?.label]).toEqual([source.marker.prefix, source.marker.label]);
@@ -42,7 +41,7 @@ test("the registry lists every source this build knows, whatever harnesses run; 
 test("a key's source is the one whose marker its value is, of its provider; a credential, or a sign-in none registered keeps, has none", () => {
   const sources = knownCredentialSources();
   expect(credentialSourceOf(sources, { provider: "anthropic", value: "claude-signin:org-1" })?.id).toBe(claudeSignin.id);
-  expect(credentialSourceOf(sources, { provider: "openai", value: "codex-chatgpt:account-1" })).toBe(codexSubscription);
+  expect(credentialSourceOf(sources, { provider: "openai", value: "codex-chatgpt:account-1" })?.id).toBe(codexSubscription.id);
   // Pasted credentials: no source.
   expect(credentialSourceOf(sources, { provider: "anthropic", value: "sk-ant-oat01-fixture" })).toBeUndefined();
   expect(credentialSourceOf(sources, { provider: "openai", value: "sk-fixture" })).toBeUndefined();
@@ -59,11 +58,11 @@ test("started sources are found by what they declare: their keepers and sign-ins
     roots.push(each.source.folder);
     return each;
   });
-  expect([...keepersOf(started).keys()]).toEqual([codexSubscription.id]);
-  // Each flow under its source, of the kind it declares without being started (`connect`).
-  expect(signinFlows(started).map(({ source, mint }) => [source.id, mint.kind])).toEqual([[codexSubscription.id, "device"]]);
-  for (const { source, mint } of signinFlows(started)) expect(mint.kind).toBe(source.connect!);
-  expect(roots).toEqual(["codex-auth"]);
+  // No source is built in any more (P6.9): a stored one is never started here, its plugin keeps its keys, core its files.
+  expect([...keepersOf(started).keys()]).toEqual([]);
+  expect(signinFlows(started)).toEqual([]);
+  expect(codexSubscription.connect).toBe("device");
+  expect(roots).toEqual([]);
   // Neither holds a sign-in it was never given.
   expect(signinInfo(started, { name: "nobody", provider: "anthropic", value: "claude-signin:org-1" })).toBeUndefined();
   expect(signinFlows([])).toEqual([]);
@@ -214,43 +213,9 @@ test("each built-in source (Codex's) deletes a removed key's sign-in under its o
   }
 });
 
-test("a ChatGPT store is deleted only once a renewal's locked step is over, and a held store is never renewed", async () => {
-  const root = join(tempDir(), "codex-auth");
-  const now = Date.now();
-  mkdirSync(join(root, "k"), { recursive: true });
-  writeFileSync(join(root, "k", "auth.json"), storeText({ expiresAt: now + 3_600_000 }));
-  const answer = Promise.withResolvers<void>();
-  const entered = Promise.withResolvers<void>();
-  let exchanges = 0;
-  const deps = { root, keys: noKeys, readKeyFile: (key: string, file: string, max: number) => readKeyFile(root, key, file, max), writeKeyFile: (key: string, file: string, text: string) => writeKeyFile(root, key, file, text), removeKey: async (key: string) => { await removeKeyFolder(root, key); } };
-  const renewals = new CodexRenewals({
-    readStore: (name) => readKeyFile(root, name, "auth.json", 65_536), writeStore: (name, text) => writeKeyFile(root, name, "auth.json", text),
-    launch: async () => ({ exec: async () => ({ ok: true, output: "" }), close: async () => {} }),
-    exchange: async (_vm, _input) => { exchanges++; entered.resolve(); await answer.promise; return { dispatched: true, uncertain: false }; },
-  });
-  const live = startCodexSubscriptions(deps, renewals);
-  renewals.watch("k", { accountId: "account-1", renewing() {}, landed() {} }); renewals.request("k", "account-1");
-  await entered.promise;
-  // The exchange holds the store: the deletion waits for it.
-  let deleted = false;
-  const forgetting = live.forget!("k").then(() => { deleted = true; });
-  await Bun.sleep(30);
-  expect([deleted, existsSync(join(root, "k"))]).toEqual([false, true]);
-  answer.resolve();
-  await forgetting;
-  expect([deleted, existsSync(join(root, "k"))]).toEqual([true, false]);
-  // A due store a removal holds: nothing of it is looked at or renewed.
-  mkdirSync(join(root, "due"), { recursive: true });
-  writeFileSync(join(root, "due", "auth.json"), storeText({ expiresAt: now + 3_600_000 }));
-  const hold = live.hold!("due");
-  const published: (string | undefined)[] = [];
-  const keeper = await live.refresh({ keys: [{ name: "due", provider: "openai", value: "codex-chatgpt:account-1" }], onToken(_name, token) { published.push(token); } });
-  await Bun.sleep(30);
-  await renewals.idle();
-  keeper.stop();
-  hold.release();
-  expect([exchanges, published]).toEqual([1, []]);
-});
+// P6.4's "a ChatGPT store is deleted only once a renewal's locked step is over" is core's since P6.9: a stored source's
+// key folder is deleted under the key's mutex, after any write under way (P6.8a: deletionSources, the signin-keys and
+// plugin-leases suites), and a removal's fence refuses any lease (test/plugins/codex-chatgpt-keeper.test.ts: no dispatch).
 
 test("a source's update of its key is asked again under the config's lock: another kind of key there now is never replaced", async () => {
   const config = new ConfigStore(join(tempDir(), "household.yaml"), knownChannelKinds, []);
@@ -297,17 +262,15 @@ test("a built-in source's forget refuses a key folder named in another case (nev
   for (const each of started) await each.live.stop?.();
 });
 
-test("review M5: a ChatGPT sign-in's details are read by core's checked rules and shown only for the account its key names", async () => {
-  const root = join(tempDir(), "codex-auth");
-  mkdirSync(join(root, "k"), { recursive: true });
-  writeFileSync(join(root, "k", "auth.json"), storeText({ expiresAt: Date.now() + 3_600_000 }));
-  const live = startCodexSubscriptions({ root, keys: noKeys, readKeyFileSync: (key, file, max) => readKeyFileSync(root, key, file, max) });
-  expect(live.info("k", "codex-chatgpt:account-1")).toMatchObject({ email: "owner@example.invalid", subscriptionType: "plus" });
+test("review M5: a ChatGPT sign-in's details are read by core's checks from the store and shown only for the account its key names", () => {
+  const echo = { secrets: [], prefixes: ["claude-signin:", "codex-chatgpt:"] };
+  const text = storeText({ expiresAt: Date.now() + 3_600_000 });
+  expect(signinDisplay(CODEX_FACTS, text, "account-1", echo)).toEqual({ email: "owner@example.invalid" });
   // A stale marker (another account's key of that name): nothing of this store's account is shown.
-  expect(live.info("k", "codex-chatgpt:account-2")).toBeUndefined();
-  // Too large, or not a plain file: nothing, and no throw.
-  writeFileSync(join(root, "k", "auth.json"), "x".repeat(70_000));
-  expect(live.info("k", "codex-chatgpt:account-1")).toBeUndefined();
+  expect(signinDisplay(CODEX_FACTS, text, "account-2", echo)).toEqual({});
+  // Too large, or no store at all: nothing, and no throw.
+  expect(signinDisplay(CODEX_FACTS, "x".repeat(70_000), "account-1", echo)).toEqual({});
+  expect(signinDisplay(CODEX_FACTS, undefined, "account-1", echo)).toEqual({});
 });
 
 test("round 3 (GPT's repro): the key list asks the source the key's marker names, for that account only: a Claude store under a ChatGPT key's name is not shown", async () => {
@@ -320,6 +283,7 @@ test("round 3 (GPT's repro): the key list asks the source the key's marker names
   const codexRoot = credentialRoot(configFile, codexSubscription);
   mkdirSync(join(codexRoot, "k"), { recursive: true });
   writeFileSync(join(codexRoot, "k", "auth.json"), storeText({ expiresAt: now + 3_600_000 }));
-  expect(signinInfo(started, { name: "k", provider: "openai", value: "codex-chatgpt:account-1" })).toMatchObject({ email: "owner@example.invalid" });
+  // A ChatGPT or Claude key is no built-in source's any more (P6.8, P6.9: core's display of their stores).
+  expect(signinInfo(started, { name: "k", provider: "openai", value: "codex-chatgpt:account-1" })).toBeUndefined();
   expect(signinInfo(started, { name: "k", provider: "anthropic", value: "claude-signin:org-1" })).toBeUndefined();
 });

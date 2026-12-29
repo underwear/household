@@ -1,0 +1,146 @@
+import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { checkSignin, signinDisplay, staticSource } from "../../src/core/signin-facts";
+import type { CodeFlowCall } from "../../src/app/signin-attempts";
+import { DEVICE_PAGE } from "../../src/plugins/codex-chatgpt/facts";
+import { storeText } from "../plugins/codex-chatgpt-kit";
+import { CODEX_FACTS } from "./codex-source";
+import { attemptsOf, dispatched, folderOf, reconcileLives, rig } from "./signin-kit";
+
+/*
+ * Core's device mode of a sign-in attempt (P6.9), on the ChatGPT source's shipped facts over a real household.yaml and
+ * store folder: the page and the code a flow shows are checked by the pin and the pattern before either is shown, the
+ * code marked secret, then its finish's answer is checked (C0) and saved by core: an absent key added (the owner's note
+ * or the fixed one), a present key of the same account reset then added (A2), another account refused before anything
+ * changes (D1).
+ */
+
+const ACCOUNT = "3f9c2a6e-7d41-4b8a-9e21-0c5d6b7a8f90"; // shaped as ChatGPT's account ids are: token-shaped itself
+const CODE = "FRZT-9KQ2M";
+const DAY = 86_400_000;
+
+/** A device flow (fake): it shows `shown`, then answers with `answer`; each call counted, its attempt's signal kept. */
+function deviceFlow(answer: () => unknown, shown: () => unknown = () => ({ url: DEVICE_PAGE, code: CODE })) {
+  const flow = {
+    starts: 0, finishes: 0, signals: [] as AbortSignal[], release: Promise.resolve(),
+    start: async (attempt: { signal: AbortSignal }) => { flow.starts++; flow.signals.push(attempt.signal); return shown() as never; },
+    finish: async (attempt: { signal: AbortSignal }) => { flow.finishes++; await flow.release; if (attempt.signal.aborted) throw new Error("cancelled"); return answer() as never; },
+  };
+  return flow;
+}
+
+const answerOf = (text: string, account = ACCOUNT) => ({ files: { "auth.json": text }, account, plan: "plus" });
+
+function codexRig() {
+  const r = rig(undefined, CODEX_FACTS, "codex-chatgpt");
+  const secrets: string[] = [];
+  const saved: string[] = [];
+  return { r, secrets, saved, attempts: (flow: ReturnType<typeof deviceFlow>) => {
+    const attempts = attemptsOf(r, () => flow as unknown as CodeFlowCall, (key) => saved.push(key));
+    (attempts as unknown as { deps: { secret: (code: string) => void } }).deps.secret = (code) => secrets.push(code);
+    return attempts.device();
+  } };
+}
+
+test("a device sign-in shows the pinned page and the code alone, marks the code secret, then saves Codex's bytes under an added key", async () => {
+  const { r, secrets, saved, attempts } = codexRig();
+  const text = storeText({ expiresAt: Date.now() + 10 * DAY, account: ACCOUNT, email: "owner@example.org" });
+  const flow = deviceFlow(() => answerOf(text));
+  const login = await attempts(flow).start("chatgpt", "my own note");
+  expect({ url: login.url, code: login.code }).toEqual({ url: DEVICE_PAGE, code: CODE });
+  expect(secrets).toEqual([CODE]);
+  await login.done;
+  expect(flow.finishes).toBe(1);
+  const key = (await r.config.load()).keys.find((each) => each.name === "chatgpt")!;
+  expect({ provider: key.provider, value: key.value, note: key.note }).toEqual({ provider: "openai", value: `codex-chatgpt:${ACCOUNT}`, note: "my own note" });
+  // Exactly Codex's bytes: a store that is its own metadata is never rewritten by core (no safe projection).
+  expect(readFileSync(join(r.root, "chatgpt", "auth.json"), "utf8")).toBe(text);
+  expect(Object.keys(folderOf(r.root, "chatgpt"))).toEqual(["auth.json"]);
+  expect(saved).toEqual(["chatgpt"]);
+  // An email core wouldn't show is not cut out of the store (its tokens' claims are Codex's): the bytes stay, the owner's view hides it.
+  const odd = storeText({ expiresAt: Date.now() + 10 * DAY, account: ACCOUNT, email: "not an email" });
+  await (await attempts(deviceFlow(() => answerOf(odd))).start("odd")).done;
+  expect(readFileSync(join(r.root, "odd", "auth.json"), "utf8")).toBe(odd);
+  // Without a note of the owner's: the fixed one.
+  const other = await attempts(deviceFlow(() => answerOf(storeText({ expiresAt: Date.now() + 10 * DAY, account: ACCOUNT })))).start("second");
+  await other.done;
+  expect((await r.config.load()).keys.find((each) => each.name === "second")!.note).toBe("Household ChatGPT subscription");
+});
+
+test("a page or a code core would not pass on is refused before anything is shown: a query, a second link, another host, a code of another shape", async () => {
+  for (const shown of [
+    { url: `${DEVICE_PAGE}?next=https://evil.example`, code: CODE },
+    { url: `${DEVICE_PAGE} https://evil.example`, code: CODE },
+    { url: "https://auth.openai.com.evil.example/codex/device", code: CODE },
+    { url: `${DEVICE_PAGE}#x`, code: CODE },
+    { url: DEVICE_PAGE, code: "FRZT-9KQ2M EXTRA" },
+    { url: DEVICE_PAGE, code: " FRZT-9KQ2M" },
+    { url: DEVICE_PAGE, code: "frzt-9kq2m" },
+    { url: DEVICE_PAGE },
+  ]) {
+    const { r, secrets, attempts } = codexRig();
+    const flow = deviceFlow(() => answerOf(storeText({ expiresAt: Date.now() + DAY, account: ACCOUNT })), () => shown);
+    await expect(attempts(flow).start("chatgpt")).rejects.toThrow("nothing was saved; try again");
+    expect([JSON.stringify(shown), flow.finishes, secrets.length, r.fences.of("chatgpt")]).toEqual([JSON.stringify(shown), 0, 0, undefined]);
+  }
+});
+
+test("D1: a present key signed in again with another account is refused before its reset: its store and key as they were", async () => {
+  const { r, attempts } = codexRig();
+  const first = storeText({ expiresAt: Date.now() + 10 * DAY, account: ACCOUNT });
+  await (await attempts(deviceFlow(() => answerOf(first))).start("chatgpt")).done;
+  await reconcileLives(r);
+  const other = storeText({ expiresAt: Date.now() + 10 * DAY, account: "other-account" });
+  const refused = await attempts(deviceFlow(() => answerOf(other, "other-account"))).start("chatgpt");
+  await expect(refused.done).rejects.toThrow("of another account than key 'chatgpt'");
+  expect(readFileSync(join(r.root, "chatgpt", "auth.json"), "utf8")).toBe(first);
+  expect((await r.config.load()).keys.find((each) => each.name === "chatgpt")!.value).toBe(`codex-chatgpt:${ACCOUNT}`);
+  expect(r.fences.of("chatgpt")).toBeUndefined();
+  // The same account again: checked, reset, then added into the signed-out key (the key and its note stay).
+  const again = storeText({ expiresAt: Date.now() + 10 * DAY, account: ACCOUNT, refresh: "refresh-again" });
+  await (await attempts(deviceFlow(() => answerOf(again))).start("chatgpt", "ignored for a present key")).done;
+  expect(readFileSync(join(r.root, "chatgpt", "auth.json"), "utf8")).toBe(again);
+  expect((await r.config.load()).keys.find((each) => each.name === "chatgpt")!.note).toBe("Household ChatGPT subscription");
+});
+
+test("a cancel while the person is at the page ends it (its flow's signal), nothing saved, the name free; one saving can't be cancelled", async () => {
+  const { r, attempts } = codexRig();
+  const flow = deviceFlow(() => answerOf(storeText({ expiresAt: Date.now() + DAY, account: ACCOUNT })));
+  let release!: () => void;
+  flow.release = new Promise<void>((resolve) => { release = resolve; });
+  const login = await attempts(flow).start("chatgpt");
+  expect(login.cancel()).toBe(true);
+  expect(flow.signals[0]!.aborted).toBe(true);
+  release();
+  await expect(login.done).rejects.toThrow("cancelled or replaced");
+  expect(r.fences.of("chatgpt")).toBeUndefined();
+  expect((await r.config.load()).keys).toEqual([]);
+  // Saving: too late (its outcome still comes).
+  r.seams.push({ at: "config", how: "kill" });
+  const saving = await attempts(deviceFlow(() => answerOf(storeText({ expiresAt: Date.now() + DAY, account: ACCOUNT })))).start("late");
+  for (let i = 0; i < 100 && !r.reached.includes("config"); i++) await Bun.sleep(5);
+  expect(saving.cancel()).toBe(false);
+});
+
+test("C0 on a store that names its own account: the account's own text is no echo of a secret; a token of the store echoed is", () => {
+  const text = storeText({ expiresAt: Date.now() + DAY, account: ACCOUNT });
+  expect(checkSignin(CODEX_FACTS, answerOf(text), { secrets: [], prefixes: [] })).toMatchObject({ account: ACCOUNT });
+  const refresh = "rt-0123456789abcdefghijklmnopqrstuv";
+  const echoing = storeText({ expiresAt: Date.now() + DAY, account: refresh.slice(0, 20), refresh });
+  expect(checkSignin(CODEX_FACTS, answerOf(echoing, refresh.slice(0, 20)), { secrets: [], prefixes: [] })).toEqual({ refused: "echo" });
+  // The owner's view of it: its email and plan from the claims, each checked at display time.
+  expect(signinDisplay(CODEX_FACTS, storeText({ expiresAt: Date.now() + DAY, account: ACCOUNT, email: "owner@example.org" }), ACCOUNT, { secrets: [], prefixes: [] })).toEqual({ email: "owner@example.org" });
+  expect(signinDisplay(CODEX_FACTS, storeText({ expiresAt: Date.now() + DAY, account: ACCOUNT, email: "not an email" }), ACCOUNT, { secrets: [], prefixes: [] })).toEqual({ email: "(hidden)" });
+  expect(staticSource(CODEX_FACTS).connect).toBe("device");
+});
+
+test("a store that is its own metadata is never written apart from a promotion: writeMeta refused, even under its dispatched lease", async () => {
+  const { r, attempts } = codexRig();
+  await (await attempts(deviceFlow(() => answerOf(storeText({ expiresAt: Date.now() + DAY, account: ACCOUNT })))).start("chatgpt")).done;
+  await reconcileLives(r);
+  const life = r.lives.of(CODEX_FACTS.id, "chatgpt")!;
+  const lease = dispatched(r, "chatgpt", life.id);
+  await expect(r.keys.writeMeta(CODEX_FACTS.id, "chatgpt", life.id, storeText({ expiresAt: Date.now() + DAY, account: ACCOUNT }), lease)).rejects.toThrow("only a promotion changes it");
+  lease.end();
+});
