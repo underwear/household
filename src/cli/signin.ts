@@ -6,6 +6,7 @@ import { storeDeletionSources, type SigninStoreSpec } from "../app/signin-stores
 import { StateRecords } from "../infra/state-records";
 import type { CredentialSource } from "../core/credential-source";
 import { HouseholdError } from "../core/errors";
+import { deviceCodeRefusal } from "../core/onboarding";
 import { assertName } from "../core/names";
 import type { ConfigStore } from "../infra/config-store";
 import type { EditPlan } from "../app/config-writes";
@@ -39,6 +40,11 @@ export interface SigninOptions {
   pollMs?: number;
   /** How long a device sign-in is waited for before it is given up (its code lasts less). */
   waitMs?: number;
+  /**
+   * `house onboard`'s: only what to do (its link, its code) and what went wrong; no line before it starts and none when
+   * it is done (the step says its own ✓).
+   */
+  brief?: boolean;
 }
 
 /** A device code is given up on by its provider well within this; asked a little longer, then let go. */
@@ -58,7 +64,7 @@ const keyList = z.array(keyEntry);
 /** A sign-in's code taken: the keys after it (`KeysView`). */
 const keysWritten = z.object({ keys: keyList });
 /** `GET /api/sources`. */
-const sourceList = z.array(z.object({ id: z.string(), service: z.string(), flow: z.enum(["code", "device"]), about: z.array(z.string()) }));
+const sourceList = z.array(z.object({ id: z.string(), service: z.string(), flow: z.enum(["code", "device"]), about: z.array(z.string()), help: z.string().optional() }));
 /** `POST /api/sources/:id/signin`. */
 const startedSignin = z.discriminatedUnion("flow", [
   z.object({ id: z.string(), key: z.string(), flow: z.literal("code"), url: z.string() }),
@@ -113,10 +119,16 @@ export async function signInThroughDaemon(paths: Paths, io: SigninIo, source: st
   if (view.flow === "device") return deviceAtTerminal(paths, io, view, key, options);
   if (options.link) return codeLink(paths, io, view, key);
   if (options.code !== undefined) return said(io, view, key, await answer(keysWritten, paths, "POST", `/api/sources/${enc(source)}/keys/${enc(key)}/code`, { code: options.code }));
-  return codeAtTerminal(paths, io, view, key, options.pollMs ?? 2000);
+  return codeAtTerminal(paths, io, view, key, options.pollMs ?? 2000, options.brief === true);
 }
 
-async function deviceAtTerminal(paths: Paths, io: SigninIo, view: SigninSourceView, key: string, options: SigninOptions): Promise<void> {
+/** A device sign-in that did not finish, said with what to allow when its service refuses device codes (`view.help`). */
+function deviceFailed(view: z.infer<typeof sourceList>[number], message: string): HouseholdError {
+  const refusal = deviceCodeRefusal(view.service, view.help);
+  return new HouseholdError(refusal ? `${message.replace(/\.$/, "")}. ${refusal.words}: ${refusal.help}` : message);
+}
+
+async function deviceAtTerminal(paths: Paths, io: SigninIo, view: z.infer<typeof sourceList>[number], key: string, options: SigninOptions): Promise<void> {
   const replaces = (await answer(keyList, paths, "GET", "/api/keys")).some((each) => each.name === key);
   // Its id is this command's own, chosen before the start is asked for: a Ctrl-C while the VM comes up cancels exactly
   // this sign-in (never one started elsewhere since), and the handler is there before the request goes.
@@ -127,9 +139,8 @@ async function deviceAtTerminal(paths: Paths, io: SigninIo, view: SigninSourceVi
   };
   const undo = onInterrupt(cancel);
   try {
-    io.say(`Starting a new ${view.service} sign-in for key '${key}'.`);
+    if (!options.brief) io.say(`Signing key '${key}' in to ${view.service}…`);
     if (replaces) io.say(`A new sign-in replaces the one key '${key}' has.`);
-    for (const line of view.about) io.say(line);
     const started = await withProgress(io, paths, view.id, key, options.pollMs ?? 2000, answer(startedSignin, paths, "POST", signinPath(view.id), { key, attempt, ...(options.note === undefined ? {} : { note: options.note }) }), attempt);
     if (started.flow !== "device") throw new HouseholdError(`the ${view.service} sign-in did not give a code to enter`);
     io.say(`Open ${inline(started.url)} on any device, sign in, and enter the code ${inline(started.code)}.`);
@@ -137,17 +148,17 @@ async function deviceAtTerminal(paths: Paths, io: SigninIo, view: SigninSourceVi
       const state = await answer(signinState, paths, "GET", keyPath(view.id, key));
       if (state.id !== started.id) throw new HouseholdError(state.id === null ? "the sign-in ended before it finished; no key was saved" : `another sign-in of key '${key}' started meanwhile; this one ended`);
       if (state.status === "done") break;
-      if (state.status === "failed") throw new HouseholdError(state.error ?? `the ${view.service} sign-in did not finish; no key was saved`);
+      if (state.status === "failed") throw deviceFailed(view, state.error ?? `the ${view.service} sign-in did not finish; no key was saved`);
       if (Date.now() > deadline) {
         await cancel().catch(() => undefined);
-        throw new HouseholdError(`the ${view.service} sign-in did not finish in time; no key was saved`);
+        throw deviceFailed(view, `the ${view.service} sign-in did not finish in time; no key was saved`);
       }
       await Bun.sleep(options.pollMs ?? 2000);
     }
   } finally {
     undo();
   }
-  io.say(`key '${key}' signed in; its sign-in stays with Household`);
+  if (!options.brief) io.say(`✓ key '${key}' signed in to ${view.service}`);
 }
 
 /** `--link`: starts key `key`'s sign-in and prints its link, without waiting (the daemon keeps it 10 minutes). */
@@ -159,31 +170,33 @@ async function codeLink(paths: Paths, io: SigninIo, view: SigninSourceView, key:
   io.say(`Then: house key signin ${view.id} ${key} --code <the code ${view.service} shows>`);
 }
 
-/** Key `key` as a code sign-in: its link, then the code its page shows typed back; asked again on a refused code. */
-async function codeAtTerminal(paths: Paths, io: SigninIo, view: SigninSourceView, key: string, pollMs: number): Promise<void> {
-  io.say(`Sign in to ${view.service} for key '${key}'`);
-  for (const line of view.about) io.say(`  · ${line}`);
+/**
+ * Key `key` as a code sign-in: its link, then the code its page shows typed back; asked again on a refused code. `brief`:
+ * `house onboard`'s (nothing before the link, nothing after the code: its step says its own ✓).
+ */
+async function codeAtTerminal(paths: Paths, io: SigninIo, view: SigninSourceView, key: string, pollMs: number, brief: boolean): Promise<void> {
+  if (!brief) io.say(`Signing key '${key}' in to ${view.service}…`);
   let current: string | undefined;
   // Before its link: the start under way ends; after: that sign-in, if it still is the key's.
   const undo = onInterrupt(() => api(paths, "DELETE", keyPath(view.id, key, current)));
   try {
     for (;;) {
       current = undefined;
-      io.say(`  Starting the ${view.service} sign-in…`);
       const started = await withProgress(io, paths, view.id, key, pollMs, answer(startedSignin, paths, "POST", signinPath(view.id), { key }));
       current = started.id;
-      io.say("  1. Open this on any device and sign in to the account your bots should use:");
-      io.say(`     ${inline(started.url)}`);
-      const code = await io.ask(`  2. Paste the code ${view.service} shows: `);
+      io.say("Open this on any device and sign in to the account your bots should use:");
+      io.say(`  ${inline(started.url)}`);
+      const code = await io.ask(`Paste the code ${view.service} shows: `);
       if (!code) {
         await api(paths, "DELETE", keyPath(view.id, key, started.id)).catch(() => undefined);
         throw new HouseholdError("no code, so no sign-in: run it again when you have one");
       }
       try {
-        return said(io, view, key, await answer(keysWritten, paths, "POST", `${signinPath(view.id)}/${enc(started.id)}/code`, { code }));
+        const written = await answer(keysWritten, paths, "POST", `${signinPath(view.id)}/${enc(started.id)}/code`, { code });
+        return brief ? undefined : said(io, view, key, written);
       } catch (error) {
-        io.say(`  ${inline((error as Error).message)}`);
-        if ((await io.ask("  Try again with a new link? [Y/n] ")).toLowerCase().startsWith("n")) throw new HouseholdError("not signed in");
+        io.say(inline((error as Error).message));
+        if ((await io.ask("Try again with a new link? [Y/n] ")).toLowerCase().startsWith("n")) throw new HouseholdError("not signed in");
       }
     }
   } finally {
@@ -195,7 +208,7 @@ async function codeAtTerminal(paths: Paths, io: SigninIo, view: SigninSourceView
 function said(io: SigninIo, view: SigninSourceView, key: string, { keys }: z.infer<typeof keysWritten>): void {
   const signin = keys.find((each) => each.name === key)?.signin;
   const who = [signin?.email, signin?.orgName, signin?.subscriptionType].filter(Boolean).join(" · ");
-  io.say(`✓ key '${key}' signed in${who ? `: ${inline(who)}` : ""}.`);
+  io.say(`✓ key '${key}' signed in to ${view.service}${who ? `: ${inline(who)}` : ""}`);
   if (signin?.endsAt) io.say(`  Household renews it by itself; sign in again by ${new Date(signin.endsAt).toLocaleDateString()} (house key signin ${view.id} ${key}).`);
 }
 
@@ -212,13 +225,13 @@ async function withProgress<T>(io: SigninIo, paths: Paths, source: string, key: 
   let done = false;
   const look = async () => {
     const state = await answer(signinState, paths, "GET", keyPath(source, key)).catch(() => undefined);
-    // A device start's progress is its own (by its id), never another's of the key; its first phase is said whatever it
-    // is (a cached image goes straight to the boot). A code sign-in's start says its first boot itself.
+    // A device start's progress is its own (by its id), never another's of the key. Each phase is said as it is seen,
+    // the first whatever it is (a cached image goes straight to the boot); a start done within `pollMs` says none.
     if (attempt !== undefined && state?.id !== attempt) return;
     const phase = state?.progress?.phase;
-    if (done || !phase || phase === said || (attempt === undefined && phase === "booting" && !said)) return;
+    if (done || !phase || phase === said) return;
     said = phase;
-    io.say(`  ${PHASES[phase]}`);
+    io.say(PHASES[phase]);
   };
   const timer = setInterval(() => void look(), pollMs);
   try { return await starting; } finally { done = true; clearInterval(timer); }

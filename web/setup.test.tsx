@@ -19,7 +19,7 @@ const steps = (html: string) => [...html.matchAll(/<li class="setup-step (\w+)"/
 const chosen: SetupDraft = {
   key: { name: "claude", provider: "anthropic", label: "subscription" },
   workspace: { name: "home", cpus: 4, memoryMiB: 8192 },
-  channel: { kind: "telegram-group", label: "Telegram group with topics", bot: "@home_bot", telegram: { listen: "w1", owner: { id: "777", name: "Igor" }, group: { id: "-1001234567890", title: "Family" } } },
+  channel: { kind: "telegram-group", label: "Telegram, Groups with topics", bot: "@home_bot", telegram: { listen: "w1", owner: { id: "777", name: "Igor" }, group: { id: "-1001234567890", title: "Family" } } },
 };
 
 test("/setup is the guided setup", () => {
@@ -58,13 +58,19 @@ test("the model: saved keys apart from adding a new one; each way to sign in has
   expect(bare).not.toContain(">Claude<");
 });
 
-test("channels: a Telegram group with topics recommended, the bot's own threads marked beta, plain DM and Slack too", () => {
+test("channels: the plain Bot DM first and chosen, then the threaded one, a group with topics and Slack, no marks", () => {
   const html = page({ initial: { key: chosen.key, workspace: chosen.workspace } });
-  expect(CHANNELS.map((channel) => channel.kind)).toEqual(["telegram-group", "telegram-private", "telegram-dm", "slack-private"]);
-  expect(html).toContain('Telegram group with topics<span class="soon">Recommended</span>');
-  expect(html).toContain('Telegram, a thread per bot<span class="soon">Beta</span>');
+  expect(CHANNELS.map((channel) => [channel.kind, channel.label])).toEqual([
+    ["telegram-dm", "Telegram, Bot DM Basic"],
+    ["telegram-private", "Telegram, Bot DM Threaded"],
+    ["telegram-group", "Telegram, Groups with topics"],
+    ["slack-private", "Slack DM"],
+  ]);
+  for (const { label } of CHANNELS) expect(html).toContain(label);
+  expect(html).not.toContain('<span class="soon">Beta</span>');
+  expect(html).not.toContain('Groups with topics<span class="soon">');
   expect(html).toContain(">Skip for now<");
-  expect(html).toMatch(/checked="" value="telegram-group"/);
+  expect(html).toMatch(/checked="" value="telegram-dm"/);
 });
 
 test("review: everything chosen in one list, each with Change, setup's own bot, and one button that makes it all", () => {
@@ -72,7 +78,7 @@ test("review: everything chosen in one list, each with Change, setup's own bot, 
   expect(current(html)).toBe("Review");
   expect(html).toContain("Nothing is made yet");
   expect(html).toContain("Claude · key claude");
-  expect(html).toContain("Telegram group with topics · @home_bot");
+  expect(html).toContain("Telegram, Groups with topics · @home_bot");
   expect(html).toContain("owner Igor · group Family");
   expect(html).toContain("🤖 Assistant");
   expect(html).toContain("Claude Code · 2 vCPU · 1 GiB");

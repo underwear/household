@@ -22,7 +22,7 @@ export type LoginStatus = { status: "starting" } | { status: "waiting" } | { sta
 
 /** A source and how it makes a new sign-in (`signinFlows`, app/credential-sources.ts). */
 export interface SourceFlow {
-  source: Pick<CredentialSource, "id" | "service" | "about">;
+  source: Pick<CredentialSource, "id" | "service" | "about" | "setup">;
   mint: SigninMint;
 }
 
@@ -75,7 +75,7 @@ export class SourceSignins {
 
   /** The sources that make sign-ins, in the registry's order. */
   list(): SigninSourceView[] {
-    return [...this.flows.values()].map(({ source, mint }) => ({ id: source.id, service: source.service, flow: mint.kind, about: [...source.about ?? []] }));
+    return [...this.flows.values()].map(({ source, mint }) => ({ id: source.id, service: source.service, flow: mint.kind, about: [...source.about ?? []], ...(source.setup?.help ? { help: source.setup.help } : {}) }));
   }
 
   /** Whether source `id` makes sign-ins here. */

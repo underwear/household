@@ -8,7 +8,9 @@ Done when the user writes to their bot in their messenger and it answers. `house
    nested virtualization, or a VPS that offers KVM. Intel Macs only through such a Linux VM.
 2. **Household**: `curl -fsSL https://agents-household.dev/install.sh | sh` installs the newest release into
    `~/.household` (its own microsandbox and Codex inside; no Bun, Docker or sudo) and says what is missing:
-   `~/.household/bin` on `PATH`, `python3` and `openssl` on the machine. `house --version` shows the release.
+   `~/.household/bin` on `PATH`, `python3` and `openssl` on the machine. It also names another `house` that comes
+   first on `PATH` (an older copy answers `house onboard` with its usage): remove it or put `~/.household/bin` first;
+   until then use `~/.household/bin/house`. `house --version` shows the release.
 3. **Check the host**: `house doctor` says whether microVMs can run here.
 
 Steps 4–8 are what `house onboard` asks for, one at a time, in a terminal; the user can run it instead of you

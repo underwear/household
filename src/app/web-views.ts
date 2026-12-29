@@ -151,6 +151,8 @@ export interface SigninSourceView {
   flow: "code" | "device";
   /** What signing in through it means, said before a sign-in starts. */
   about: string[];
+  /** Where its service says what to allow when it refuses the sign-in (an https address): the terminal says it on a failure. */
+  help?: string;
 }
 
 /** A sign-in started (`POST /api/sources/:id/signin`): its id, the link to open and, for a device sign-in, the code to enter there. */

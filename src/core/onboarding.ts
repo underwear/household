@@ -121,6 +121,14 @@ export interface SetupSource {
   readonly setup?: SigninSetup;
 }
 
+/**
+ * What to do when `service` refuses a device sign-in, with where it says how (`help`, an https address): in setup's
+ * steps (the admin) and said by the terminal only when a sign-in failed. Undefined without a usable address.
+ */
+export function deviceCodeRefusal(service: string, help: string | undefined): { words: string; help: string } | undefined {
+  return help && /^https:\/\/[^\s)]+$/.test(help) ? { words: `If ${service} refuses device codes, allow them in its security settings`, help } : undefined;
+}
+
 /** A sign-in's steps, in core's words, by its flow kind: the same for every source of that kind. */
 function signinSteps(flow: "code" | "device", service: string, harness: string, help: string | undefined): string[] {
   if (flow === "code") {
@@ -130,7 +138,8 @@ function signinSteps(flow: "code" | "device", service: string, harness: string, 
       `Paste the code ${service} shows. Household keeps the sign-in fresh, and asks you to sign in again when ${service} ends it.`,
     ];
   }
-  const allow = help && /^https:\/\/[^\s)]+$/.test(help) ? ` If ${service} refuses device codes, allow them in its security settings ([help](${help})).` : "";
+  const refusal = deviceCodeRefusal(service, help);
+  const allow = refusal ? ` ${refusal.words} ([help](${refusal.help})).` : "";
   return [
     "Start the sign-in: Household shows a link and a one-time code.",
     `Open the link, sign in to ${service} and enter the code.${allow}`,
@@ -217,13 +226,11 @@ export const runnableProviders = (setup: SetupCatalog): ProviderOption[] => setu
 
 export type SetupChannelKind = "telegram-group" | "telegram-private" | "telegram-dm" | "slack-private";
 
-/** A channel setup connects: its kind, what to get ready, and how its owner is found. */
+/** A channel setup connects: its kind, what to get ready, and how its owner is found. The first is the one Enter takes. */
 export interface ChannelOption {
   kind: SetupChannelKind;
   label: string;
   description: string;
-  recommended?: true;
-  beta?: true;
   steps: string[];
 }
 
@@ -232,21 +239,16 @@ const BOTFATHER = "In Telegram, open [@BotFather](https://t.me/BotFather), send 
 export const CHANNELS: ChannelOption[] = [
   {
     // plugin-ids: setup's catalog (the admin's /setup, house onboard) offers Telegram's kinds until plugins bring their own setup (step 5)
-    kind: "telegram-group", recommended: true,
-    label: "Telegram group with topics",
-    description: "A Telegram group of yours with Topics on: a topic per bot, scout and sideworker. Others you add can talk to the bots as guests.",
-    steps: [
-      BOTFATHER,
-      "Create a group (or open yours) and turn on **Topics** in its settings.",
-      "Add your bot to the group and make it an admin with **Manage topics** and **Delete messages**.",
-      "Paste the token here: Household finds the group by itself and checks it.",
-    ],
+    kind: "telegram-dm",
+    label: "Telegram, Bot DM Basic",
+    description: "Your private chat with a bot of yours. Every bot answers there: call one by name, or reply to it.",
+    steps: [BOTFATHER, "Paste the token here."],
   },
   {
     // plugin-ids: setup's catalog (the admin's /setup, house onboard) offers Telegram's kinds until plugins bring their own setup (step 5)
-    kind: "telegram-private", beta: true,
-    label: "Telegram, a thread per bot",
-    description: "Your private chat with a Telegram bot, with a thread per bot. Uses Telegram's bot Threaded Mode, which is still in beta.",
+    kind: "telegram-private",
+    label: "Telegram, Bot DM Threaded",
+    description: "Your private chat with a bot of yours, a thread per bot. Needs Threaded Mode on in BotFather.",
     steps: [
       BOTFATHER,
       "In BotFather's Mini App (the menu button), open your bot → **Bot Settings → Threads Settings**.",
@@ -256,16 +258,21 @@ export const CHANNELS: ChannelOption[] = [
   },
   {
     // plugin-ids: setup's catalog (the admin's /setup, house onboard) offers Telegram's kinds until plugins bring their own setup (step 5)
-    kind: "telegram-dm",
-    label: "Telegram, one plain chat",
-    description: "An ordinary private chat. Every bot answers there; call one by name (“Chef, …”) or reply to its message.",
-    steps: [BOTFATHER, "Paste the token here."],
+    kind: "telegram-group",
+    label: "Telegram, Groups with topics",
+    description: "A group of yours with Topics on, a topic per bot. People you add can talk to the bots as guests.",
+    steps: [
+      BOTFATHER,
+      "Create a group (or open yours) and turn on **Topics** in its settings.",
+      "Add your bot to the group and make it an admin with **Manage topics** and **Delete messages**.",
+      "Paste the token here: Household finds the group by itself and checks it.",
+    ],
   },
   {
     // plugin-ids: setup's catalog (the admin's /setup, house onboard) offers Slack's DM until plugins bring their own setup (step 5)
     kind: "slack-private",
     label: "Slack DM",
-    description: "A direct message with a Slack app of yours, in your Slack workspace. Bots answer in threads.",
+    description: "A direct message with a Slack app of yours. Bots answer in threads.",
     steps: [
       "Create a Slack app from the Household manifest and install it in your workspace ([guide](https://agents-household.dev/docs/channels/#slack)).",
       "In the app's settings, copy the **Bot User OAuth Token** (OAuth & Permissions, `xoxb-…`).",
@@ -311,9 +318,6 @@ export const SLACK_MEMBER_STEPS = ["In Slack, open your profile → **More** (�
 export const TELEGRAM_GROUP_ID = /^-100\d{5,16}$/;
 /** A Telegram user's id. */
 export const TELEGRAM_USER_ID = /^[1-9]\d{0,15}$/;
-
-/** The helpers setup turns on in a new workspace, as its bot's first tools (sideworkers are on by default anyway). */
-export const SETUP_FEATURES = { scouts: true } as const;
 
 /** The bot setup makes in a new workspace: an assistant, of the default size as far as the budget allows. */
 export const DEFAULT_BOT = { name: "assistant", title: "Assistant" };

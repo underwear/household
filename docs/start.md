@@ -21,7 +21,7 @@ curl -fsSL https://agents-household.dev/install.sh | sh
 house doctor
 ```
 
-The installer puts Household into `~/.household`, without Docker or sudo, and tells you how to add `~/.household/bin` to your `PATH`. Fix the ✗ lines `house doctor` shows about the machine; the ones about the config and daemon settle after setup.
+The installer puts Household into `~/.household`, without Docker or sudo, and ends with what to do next: the two ways to set up below. Before that it notes anything to fix first: `~/.household/bin` missing from your `PATH` (with the line that adds it), or another `house` that comes first on your `PATH`, such as an older copy, which would run instead of this one. Until you fix those, run Household by its full path, `~/.household/bin/house`, as the installer shows. Fix the ✗ lines `house doctor` shows about the machine; the ones about the config and daemon settle after setup.
 
 ⚠️ On Linux, bots cannot start without a usable `/dev/kvm`. Add yourself to the group that owns it and log in again, or pick a VM or VPS with KVM.
 

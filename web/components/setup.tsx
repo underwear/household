@@ -298,8 +298,8 @@ function WorkspaceStep({ houses, host, chosen, onDone }: { houses: WorkspaceView
       <TextField label="Name" mono value={name} onChange={setName} maxLength={31} hint="Lowercase letters, digits and dashes." error={nameError} />
       <Stack gap={3}>
         <p className="hint">
-          How much of this machine ({host.cpus} vCPU, {gib(host.memoryMiB)}) the workspace may use. Each bot reserves its own share;
-          scouts and sideworkers take theirs from the rest while they run.
+          How much of this machine ({host.cpus} vCPU, {gib(host.memoryMiB)}) the workspace may use. Each bot reserves its own share
+          of it.
         </p>
         <FormGrid>
           <StepperField label="CPUs" value={cpus} onChange={setCpus} step={1} min={1} max={host.cpus} unit="vCPU" />
@@ -325,7 +325,7 @@ export function ChannelStep({ sub, go, house, onDone, onSkip }: { sub: number; g
       <Screen title="Where will you talk to your bots?" hint="You can add more channels later on the workspace's Channels page." extra={<button className="btn" onClick={onSkip}>Skip for now</button>} primary={<button className="btn primary" onClick={() => go(1)}>Next</button>}>
         <ChoiceList label="Messenger" value={kind} onChange={(value) => { setKind(value as ChannelOption["kind"]); setListen(undefined); setSlack(undefined); }} options={CHANNELS.map((each) => ({
           value: each.kind,
-          label: <span className="setup-option">{each.label}{each.recommended && <span className="soon">Recommended</span>}{each.beta && <span className="soon">Beta</span>}</span>,
+          label: each.label,
           description: each.description,
         }))} />
       </Screen>

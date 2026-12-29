@@ -105,13 +105,13 @@ function setup(overrides: Partial<OnboardDeps> = {}) {
 /** The group the bot is found in. */
 const GROUP = "-1001234567890";
 /**
- * The first run with Enter everywhere, not starting the daemon: Claude by subscription, workspace home with its
- * suggested budget, a Telegram group (recommended, the first offered) found by watching the bot; then the bot.
+ * The first run with Enter nearly everywhere, not starting the daemon: Claude by subscription, workspace home with its
+ * suggested budget, a Telegram group with topics found by watching the bot; then the bot.
  */
 const FIRST = [
   "", "2", "sk-ant-oat01-onboard-test", // Claude, its subscription token, the token
   "", "", "",                          // home, 4 vCPU, 8 GiB (half of the 8 / 16 GiB machine)
-  "", TOKEN, "",                       // a group: the bot; Igor wrote, "that's me"; the group was found
+  "3", TOKEN, "",                      // a group with topics: the bot; Igor wrote, "that's me"; the group was found
   "n",
 ];
 
@@ -124,21 +124,55 @@ test("Enter all the way: a Claude key, a workspace with a budget, a group found 
   expect(home.people.owners).toMatchObject([{ platform: "telegram", id: "777" }]);
   expect(home.channels).toMatchObject([{ kind: "telegram-group", chat: GROUP, token: TOKEN, pets: ["assistant"] }]);
   expect(home.pets).toMatchObject([{ name: "assistant", title: "Assistant", agent: "claude-code-tmux", key: "claude", cpus: 2, memoryMiB: 1024 }]);
-  expect(houseFeatures(home)).toMatchObject({ scouts: true, sideworkers: true });
-  expect(home.scouts?.length).toBeGreaterThan(0); // the General scout, seeded as the features are written
+  // Setup turns no helper on, and asks about none: no scouts (nor their General scout).
+  expect(houseFeatures(home).scouts).toBe(false);
+  expect(home.scouts ?? []).toEqual([]);
   expect(calls).toEqual(["start"]);
   const said = io.said();
   expect(said).toContain("1/3  Model");
   expect(said).not.toContain("4/");
   expect(said).not.toContain("Saved keys"); // none yet
-  expect(said).toContain("Telegram group with topics [recommended]");
-  expect(said).toContain("Telegram, a thread per bot [beta]");
+  // The messengers, in this order, with no marks: Enter takes the first.
+  expect(said).toContain([
+    "Where will you talk to your bots?",
+    "  1) Telegram, Bot DM Basic — Your private chat with a bot of yours. Every bot answers there: call one by name, or reply to it.",
+    "  2) Telegram, Bot DM Threaded — Your private chat with a bot of yours, a thread per bot. Needs Threaded Mode on in BotFather.",
+    "  3) Telegram, Groups with topics — A group of yours with Topics on, a topic per bot. People you add can talk to the bots as guests.",
+    "  4) Slack DM — A direct message with a Slack app of yours. Bots answer in threads.",
+    "  5) Skip for now — add a channel later in the admin",
+  ].join("\n"));
+  expect(said).not.toContain("[beta]");
+  expect(said).not.toMatch(/scout|sideworker/i); // not set up here, nor asked about
   expect(said).toContain("1. In Telegram, open @BotFather (https://t.me/BotFather), send /newbot");
   expect(said).toContain("✓ message from Igor (@igor)");
-  expect(said).toContain("✓ group Home is ready.");
-  expect(said.indexOf("✓ Got everything. Setting it up, please wait…")).toBeGreaterThan(said.indexOf("✓ group Home is ready."));
-  expect(said).toContain("Added: key claude, workspace home, @house_bot with owner Igor, bot assistant");
-  expect(said).toContain("write in your Telegram group: each bot has its own topic there.");
+  expect(said).toContain("✓ group Home");
+  // Each step ends on one ✓ line, a blank line before it and one before what comes next.
+  for (const done of ["✓ Got your Claude subscription token", "✓ Workspace home: 4 vCPU, 8 GiB", "✓ @house_bot is ready in group Home"]) {
+    const at = io.saidLines().indexOf(done);
+    expect([io.saidLines()[at - 1], io.saidLines()[at + 1]]).toEqual(["", ""]);
+  }
+  expect(said.indexOf("✓ Got everything. Setting it up, please wait…")).toBeGreaterThan(said.indexOf("✓ @house_bot is ready in group Home"));
+  // Never two blank lines in a row.
+  expect(io.saidLines().filter((text, index, all) => text === "" && all[index - 1] === "")).toEqual([]);
+  // The end, Household stopped: one ✓ block, then starting it offered; accepted, what to do next, then it starts.
+  const lines = io.saidLines().join("\n");
+  const end = lines.slice(lines.indexOf("✓ Got everything."));
+  expect(end).toStartWith([
+    "✓ Got everything. Setting it up, please wait…",
+    "",
+    "✓ Done: workspace home, bot assistant in @house_bot",
+    "",
+    "<answer>", // Start Household now?
+    "",
+    "Then:",
+    "  Write in your Telegram group: each bot has its own topic there. Its first answer can take a minute or two, while the bot's image downloads.",
+    "  house dashboard   open the web admin",
+    "  house status      see when it is ready",
+    "",
+    "Tip: the household plugin lets your coding assistant run Household for you:",
+  ].join("\n"));
+  expect(end).not.toContain("Added:");
+  expect(end).not.toContain("house start");
   // Every answer is followed by a blank line: no wall of text.
   expect(io.saidLines().filter((text, index, all) => all[index - 1] === "<answer>" && text !== "")).toEqual([]);
 });
@@ -148,14 +182,34 @@ test("the ChatGPT step signs in through the daemon's real routes: its link and c
   // The real routes behind the control socket (the sign-in's Codex faked): what onboarding reads is what they answer.
   const daemon = await daemonWithRoutes(paths, config, { deviceDoneAt: 2 });
   try {
-    const io = await run(["2", "", "lab", "1", "0.5", "3", TOKEN, "n", "555"], {
-      signin: (source, name, terminal) => signInThroughDaemon(paths, terminal, source, name, { pollMs: 5 }),
+    const io = await run(["2", "", "lab", "1", "0.5", "1", TOKEN, "n", "555"], {
+      signin: (source, name, terminal) => signInThroughDaemon(paths, terminal, source, name, { pollMs: 5, brief: true }),
     });
-    expect(io.said()).toContain(`Open ${DEVICE_URL} on any device, sign in, and enter the code ${DEVICE_CODE}.`);
-    expect(io.said()).toContain("key 'chatgpt' signed in; its sign-in stays with Household");
+    // The step says only what to do, then a blank line, its ✓, and a blank line before the next step: no steps first,
+    // nothing on starting Household or on what the sign-in is.
+    const lines = io.saidLines();
+    const open = lines.indexOf(`Open ${DEVICE_URL} on any device, sign in, and enter the code ${DEVICE_CODE}.`);
+    expect(lines.slice(open - 2, open + 5)).toEqual(["<answer>", "", lines[open]!, "", "✓ Signed in to ChatGPT", "", "2/3  Workspace"]);
+    for (const padding of ["Start the sign-in", "Starting", "Signing key", "Household's own", "stays with Household", "Setup goes on by itself", "device codes", "Sign in to ChatGPT\n"]) expect(io.said()).not.toContain(padding);
     expect((await config.load()).keys).toMatchObject([{ name: "chatgpt", provider: "openai", value: "codex-chatgpt:own-account" }]);
     expect((await house("lab")).pets).toMatchObject([{ name: "assistant", agent: "codex-app-server", key: "chatgpt" }]);
     expect(daemon.said()).toContain("POST /api/sources/codex-chatgpt/signin");
+  } finally { await daemon.stop(); }
+}, 20_000);
+
+test("the Claude step signs in through the daemon's real routes: its link, the code asked for, then one ✓ line", async () => {
+  const { config, paths, run } = setup({ daemonUp: async () => true });
+  const daemon = await daemonWithRoutes(paths, config);
+  try {
+    const io = await run(["1", "1", "code-from-page", "lab", "1", "0.5", "5"], {
+      signin: (source, name, terminal) => signInThroughDaemon(paths, terminal, source, name, { pollMs: 5, brief: true }),
+    });
+    const lines = io.saidLines();
+    const open = lines.indexOf("Open this on any device and sign in to the account your bots should use:");
+    expect(lines.slice(open - 2, open + 7)).toEqual(["<answer>", "", lines[open]!, "  https://claude.example/oauth?state=abc", "<answer>", "", "✓ Signed in to Claude", "", "2/3  Workspace"]);
+    expect(io.asked).toContain("Paste the code Claude shows: ");
+    for (const padding of ["Signing key", "Starting", "Household renews it", "this account's connectors.", "Sign in to Claude\n"]) expect(io.said()).not.toContain(padding);
+    expect((await config.load()).keys.map(({ name }) => name)).toEqual(["claude"]);
   } finally { await daemon.stop(); }
 }, 20_000);
 
@@ -165,7 +219,7 @@ test("wrong answers are said and asked again; Codex signs in; a plain chat; a ru
     "2", "",                     // ChatGPT / OpenAI, with ChatGPT
     "Bad Name", "lab",           // workspace
     "0", "1", "0.3", "0.5",      // its budget: outside, then inside the bounds
-    "3", "123:nope", TOKEN,      // one plain chat; the token refused, then good
+    "", "123:nope", TOKEN,       // Enter: Bot DM Basic, the first; the token refused, then good
     "n", "abc", "555",           // not me; a typed id, wrong then right
   ]);
   const lab = await house("lab");
@@ -177,7 +231,7 @@ test("wrong answers are said and asked again; Codex signs in; a plain chat; a ru
   expect(calls).toEqual(["ensure", "codex-chatgpt chatgpt"]);
   expect(io.said()).toContain("Telegram does not know this bot token");
   expect(io.said()).toContain("a whole number from 1 to 8");
-  expect(io.said()).toContain("write to @house_bot in Telegram.");
+  expect(io.said()).toContain("Write to @house_bot in Telegram.");
 });
 
 test("run again with Enter: saved keys apart from new ones; what there is is picked and kept; nothing is added", async () => {
@@ -202,20 +256,20 @@ test("run again with a new key: an Anthropic API key, with its guide; the bot st
   expect(io.said()).toContain("API keys in the Claude Console (https://platform.claude.com/settings/keys)");
   expect((await config.load()).keys.map((key) => key.name)).toEqual(["claude", "anthropic"]);
   expect((await house()).pets.map((pet) => [pet.name, pet.key])).toEqual([["assistant", "claude"]]);
-  expect(io.said()).toContain("Added: key anthropic.");
+  expect(io.said()).toContain("✓ Got your Anthropic API key");
 });
 
 test("a workspace there is keeps its channel: a new bot or another channel is the admin's, said so (its check goes through Household, whose setup makes new workspaces only)", async () => {
   const { run, house } = setup();
   await run(FIRST);
   const io = await run(["", "", "n"]);
-  expect(io.said()).toContain("'home' talks through @house_bot. To change it or add another, use the admin (house dashboard).");
+  expect(io.said()).toContain("To change its channel or add another, use the admin (house dashboard).\n\n✓ home talks through @house_bot\n");
   expect((await house()).channels).toMatchObject([{ chat: GROUP, token: TOKEN }]);
 });
 test("a new workspace next to one there is: its own name, budget, channel and bot", async () => {
   const { config, run } = setup();
   await run(FIRST);
-  await run(["", "2", "home", "", "", "", "", OTHER, "", "n"]); // home is taken: the offered name
+  await run(["", "2", "home", "", "", "", "3", OTHER, "", "n"]); // home is taken: the offered name
   const houses = (await config.load()).houses;
   expect(houses.map((house) => house.name)).toEqual(["home", "home-2"]);
   expect(houses[1]).toMatchObject({ resources: { cpus: 4, memoryMiB: 8192 }, channels: [{ token: OTHER, chat: GROUP }], pets: [{ name: "assistant", key: "claude" }] });
@@ -231,7 +285,7 @@ test("nothing found by watching, or the watch fails: the ids are asked for, and 
     expect((await house()).channels).toMatchObject([{ chat: GROUP }]);
     expect(io.said()).toContain("a negative number starting with -100");
     expect(io.said()).toContain("! group Home still needs: turn on Topics in the group's settings");
-    expect(io.said()).toContain("✓ group Home is ready.");
+    expect(io.said()).toContain("✓ @house_bot is ready in group Home");
     expect(checks).toBe(2);
   }
 });
@@ -260,7 +314,7 @@ test("Slack: the app's two tokens, then the member ID finds the DM; the member b
   expect(home.people.owners).toMatchObject([{ platform: "slack", id: "T0123456789:U0123456789" }]);
   expect(io.said()).toContain("paste the Bot User OAuth Token");
   expect(io.said()).toContain("Copy your member ID from your Slack profile");
-  expect(io.said()).toContain("write to it in your DM with the Slack app.");
+  expect(io.said()).toContain("Write to it in your DM with the Slack app.");
 });
 
 test("the channel can wait: the bot joins none, and the summary says so", async () => {
@@ -554,9 +608,18 @@ test("written through the running Household: its answer says whether it is still
     return routed(async () => ({ house: { pets: [{ name: "assistant" }] }, applying: true }));
   } });
   expect(calls).toEqual([]);
-  expect(io.said()).toContain("Household is running and is still applying the changes (house status shows when it is done)");
-  // What was added, the bot its setup made too, as a run with Household stopped says it.
-  expect(io.said()).toContain("  Added: key claude, workspace home, @house_bot with owner Igor, bot assistant.");
+  // Running already: never `house start`; what to do next first, in one block with what there is now.
+  const end = io.said().slice(io.said().indexOf("✓ Done:"));
+  expect(end).toStartWith([
+    "✓ Done: workspace home, bot assistant in @house_bot (Household is still applying it)",
+    "",
+    "Next:",
+    "  Write in your Telegram group: each bot has its own topic there. Its first answer can take a minute or two, while the bot's image downloads.",
+    "  house dashboard   open the web admin",
+    "  house status      see when it is ready",
+  ].join("\n"));
+  expect(io.said()).not.toContain("house start");
+  expect(io.said()).not.toContain("Start Household now");
 });
 
 /** Setup's write as the `house` command makes it with Household stopped: the daemon's lock, then a store made in its scope. */
@@ -569,7 +632,7 @@ test("run again with Household stopped, through the command's own stores (a read
   const before = await house();
   const display = await pluginFacts(paths.configFile);
   const io = await run(["", "", "n"], { config: readerWith(paths.configFile, display), commit: offlineVia(paths, (gate) => changeStore(paths.configFile, display, gate)) });
-  expect(io.said()).toContain("'home' talks through @house_bot.");
+  expect(io.said()).toContain("✓ home talks through @house_bot");
   expect(io.said()).not.toContain("changed while you were answering");
   expect((await house()).channels).toEqual(before.channels);
 });

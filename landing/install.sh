@@ -69,24 +69,69 @@ for old in "$HOME_DIR"/releases/*; do
 done
 
 "$HOME_DIR/bin/house" --version >/dev/null || fail "the installed house does not run"
-say "✓ installed in $HOME_DIR"
+
+# What it says last: that it worked, notes (none of them an error), then what to do next. Nothing on stderr.
+was="${previous#releases/}"
+if [ -z "$previous" ] || [ "$was" = "$tag" ]; then say "✓ Household $tag is installed in $HOME_DIR"
+else say "✓ Household $tag is installed in $HOME_DIR (it was $was)"; fi
+
+noted=""
+note() { [ -n "$noted" ] || say ""; noted=1; say "Note: $*"; }
 
 for tool in python3 openssl; do
-  command -v "$tool" >/dev/null 2>&1 || say "! Household also needs $tool: install it (macOS: brew install $tool; Linux: your package manager)."
+  command -v "$tool" >/dev/null 2>&1 || note "Household also needs $tool: install it (macOS: brew install $tool; Linux: your package manager)."
 done
 
-case ":$PATH:" in
-  *":$HOME_DIR/bin:"*) house_cmd="house" ;;
-  *)
-    house_cmd="$HOME_DIR/bin/house"
-    shell_rc="$HOME/.profile"
-    case "${SHELL:-}" in */zsh) shell_rc="$HOME/.zshrc" ;; */bash) shell_rc="$HOME/.bashrc" ;; esac
-    say ""
-    say "Add house to your PATH:"
-    say "  echo 'export PATH=\"$HOME_DIR/bin:\$PATH\"' >> $shell_rc && export PATH=\"$HOME_DIR/bin:\$PATH\""
-    ;;
-esac
+# The house this shell would run: ours (by any path or link to it), another one that comes first (an older install,
+# another program), or none.
+found="$(command -v house 2>/dev/null || true)"
+other=""
+case "$found" in /*) [ "$found" = "$HOME_DIR/bin/house" ] || [ "$found" -ef "$HOME_DIR/bin/house" ] || other="$found" ;; esac
+on_path=""
+case ":$PATH:" in *":$HOME_DIR/bin:"* | *":$HOME_DIR/bin/:"*) on_path=1 ;; esac
+[ -z "$found" ] || [ -n "$other" ] || on_path=1
+house_cmd="house"
+[ -n "$on_path" ] && [ -z "$other" ] || house_cmd="$HOME_DIR/bin/house"
+
+if [ -z "$on_path" ]; then
+  shell_rc="$HOME/.profile"
+  case "${SHELL:-}" in */zsh) shell_rc="$HOME/.zshrc" ;; */bash) shell_rc="$HOME/.bashrc" ;; esac
+  note "$HOME_DIR/bin is not on your PATH yet. To add it, for new terminals and this one:"
+  say "  echo 'export PATH=\"$HOME_DIR/bin:\$PATH\"' >> $shell_rc && export PATH=\"$HOME_DIR/bin:\$PATH\""
+fi
+if [ -n "$other" ]; then
+  note "\`house\` runs another copy here: $other (an older Household, or another program)."
+  say "  Remove it, or put $HOME_DIR/bin first in your PATH. Until then, use the full path, as below."
+fi
+if [ -n "$previous" ]; then
+  note "If Household is running, it keeps the release it started from. Restart it to use $tag:"
+  say "  Ctrl-C and \`$house_cmd start\` again, or restart its service."
+fi
+
+# `house onboard` opens the browser's setup in a release that has `--cli` for the terminal's; an older one asks in the
+# terminal, and the browser's setup is the dashboard's.
+browser_setup=""
+"$HOME_DIR/bin/house" onboard --help 2>/dev/null | grep -q -e "--cli" && browser_setup=1
 
 say ""
-say "Next: $house_cmd onboard    (a key, a Telegram bot, a bot, step by step)"
-say "Running already? Restart it to use $tag: Ctrl-C and \`house start\`, or restart its service."
+if [ -n "$previous" ]; then
+  say "Next: \`$house_cmd dashboard\` opens the dashboard (with Household running)."
+elif [ -n "$browser_setup" ]; then
+  say "Next, set up your first workspace (an account, a messenger, your first bot), one of two ways:"
+  say ""
+  say "  In the browser (it starts Household and opens its setup):"
+  say "    $house_cmd onboard"
+  say ""
+  say "  In the terminal, step by step:"
+  say "    $house_cmd onboard --cli"
+else
+  say "Next, set up your first workspace (an account, a messenger, your first bot), one of two ways:"
+  say ""
+  say "  In the browser: start Household and leave it running,"
+  say "    $house_cmd start"
+  say "  then, in a second terminal, open the dashboard and its guided setup:"
+  say "    $house_cmd dashboard"
+  say ""
+  say "  In the terminal, step by step (when it is done, it offers to start Household):"
+  say "    $house_cmd onboard"
+fi

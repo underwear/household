@@ -9,7 +9,7 @@ import type { InboxDestinations } from "./inbox-destinations";
 import { pausedWords } from "../core/resource-state";
 import { defaultInboxTitle, houseInboxSchema, inboxSubscriberSchema, keepInboxCredentials, namesAddress, pollSourceSchema, type HouseInbox, type InboxDestinationView, type PollSource } from "../core/house-inboxes";
 import type { Previews } from "./previews";
-import { FeatureRegistry, houseFeatures, previewSettings } from "../core/house-features";
+import { FeatureRegistry, previewSettings } from "../core/house-features";
 import { sideworkerProfileProblems } from "./agents";
 import { sideworkerProfilesSchema } from "../infra/config-schema";
 import type { Sideworkers } from "./sideworkers";
@@ -60,7 +60,7 @@ import type { SourceSignins } from "./source-signins";
 import type { KeySignin } from "./keys";
 import type { Onboarding } from "./onboarding";
 import type { ChatWatches } from "./chat-watches";
-import { DEFAULT_BOT, SETUP_FEATURES, defaultBotSize, offHarnessWords, setupCatalog, type SetupCatalog } from "../core/onboarding";
+import { DEFAULT_BOT, defaultBotSize, offHarnessWords, setupCatalog, type SetupCatalog } from "../core/onboarding";
 import { harnessWantedIn } from "./bundled-kinds";
 import { assertName } from "../core/names";
 import type { AlsoChannel } from "../infra/config-store";
@@ -955,9 +955,8 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
         // Under the config's lock, with the config this edit writes: an off committed first counts before the registry hears of it.
         precondition: (locked) => (runsNow() && harnessWantedIn(locked.plugins, agent) ? undefined : offHarnessWords(offered)),
       });
-      // Setup's helpers on (scouts going on seed the workspace's General scout).
-      const written = findHouse(await tx.load(), house)!;
-      return tx.setHouseFeatures(house, { features: { ...houseFeatures(written), ...SETUP_FEATURES }, preview: previewSettings(written) });
+      // The workspace's features as a new one has them: setup turns none on (scouts, sideworkers) and asks about none.
+      return tx.load();
     }));
     if (channel?.listen) onboarding().finish(channel.listen);
     events.info(`web: workspace ${house} set up: key ${keyName}, ${channel ? `a ${channel.fields.kind} channel, ` : ""}bot ${pet}`);

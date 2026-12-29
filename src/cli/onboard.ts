@@ -4,13 +4,12 @@ import { bundledPlugins, type BundledPlugin } from "../app/plugins";
 import { roleOf } from "../core/agent-profile";
 import { shownKind } from "../core/channels";
 import { HouseholdError } from "../core/errors";
-import { houseFeatures, previewSettings } from "../core/house-features";
 import { findHouse, type Household, type House } from "../core/household";
 import { DEFAULT_LIFECYCLE } from "../core/lifecycle";
 import { assertName, shownName } from "../core/names";
 import type { Provider } from "../core/keys";
 import { UnknownOutcome } from "../infra/control-socket";
-import { CHANNELS, DEFAULT_BOT, SETUP_FEATURES, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize, guidePieces, noHarnessWords, offHarnessWords, runnableProviders, suggestedBudget, type ChannelOption, type Contact, type FoundGroup, type KeyMethod, type SetupCatalog, type WatchBot } from "../core/onboarding";
+import { CHANNELS, DEFAULT_BOT, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize, guidePieces, noHarnessWords, offHarnessWords, runnableProviders, suggestedBudget, type ChannelOption, type Contact, type FoundGroup, type KeyMethod, type SetupCatalog, type WatchBot } from "../core/onboarding";
 import { gib, petCpuSchema, petMemorySchema, workspaceBudget, type HostCapacity } from "../core/resources";
 import type { AlsoChannel, ConfigStore } from "../infra/config-store";
 import type { EditPlan, Routed } from "../app/config-writes";
@@ -122,17 +121,30 @@ function guide(t: Terminal, steps: string[]): void {
 /** An option's label: its words, its marks, and a dim line on what it is. */
 const option = (label: string, description: string, marks: string[] = []) => `${label}${marks.map((mark) => ` ${yellow(`[${mark}]`)}`).join("")} ${dim(`— ${description}`)}`;
 
-/** The terminal with a blank line after every answer, so each exchange stands apart. */
+/** The terminal with a blank line after every answer, so each exchange stands apart, and never two blank lines in a row. */
 function spaced(t: Terminal): Terminal {
+  let blank = false;
+  const say = (text = "") => {
+    if (!text && blank) return;
+    blank = !text;
+    t.say(text);
+  };
   return {
-    say: (text) => t.say(text),
-    ask: async (question, signal) => { const answer = await t.ask(question, signal); t.say(); return answer; },
-    secret: async (question) => { const answer = await t.secret(question); t.say(); return answer; },
+    say,
+    ask: async (question, signal) => { blank = false; const answer = await t.ask(question, signal); say(); return answer; },
+    secret: async (question) => { blank = false; const answer = await t.secret(question); say(); return answer; },
   };
 }
 
-/** What a run added and what it found and left as it was, for the summary at the end. */
-interface Outcome { added: string[]; kept: string[] }
+/** A step done: one ✓ line in the users' words, a blank line before it and one before what comes next. */
+function done(t: Terminal, text: string): void {
+  t.say();
+  t.say(`${green("✓")} ${text}`);
+  t.say();
+}
+
+/** What a run found and left as it was, for the summary at the end (what it adds, each step's ✓ says). */
+interface Outcome { kept: string[] }
 /** The channel a run ends with: what to call it, its chat, and its bot for Telegram. */
 interface Connected { label: string; kind: string; chat: string; bot?: string }
 
@@ -146,7 +158,7 @@ interface Connected { label: string; kind: string; chat: string; bot?: string }
 export async function onboard(given: OnboardDeps): Promise<void> {
   const deps = { ...given, terminal: spaced(given.terminal) };
   const { terminal: t, config } = deps;
-  const outcome: Outcome = { added: [], kept: [] };
+  const outcome: Outcome = { kept: [] };
   const before = await config.load();
   t.say(bold("Household setup"));
   if (before.keys.length || before.houses.length) {
@@ -180,27 +192,39 @@ export async function onboard(given: OnboardDeps): Promise<void> {
   const { pet, via, applying } = await commit(plan, (store) => commitHere(deps, store, plan, outcome));
   // Written through the running Household (its setup applies it itself, said as it answered), or here with it stopped.
   const up = via === "daemon";
-  // Its setup makes the workspace's bot (a new workspace has none): said as a run with Household stopped says it.
-  if (up) outcome.added.push(`bot ${pet}`);
-  t.say(`${green("✓ Done.")} Workspace ${bold(house.name)}: bot ${bold(pet)}${channel ? ` in ${("bot" in channel ? channel.bot : undefined) ?? channel.label}` : ", no channel yet"}.`);
-  if (outcome.added.length) t.say(`  Added: ${outcome.added.join(", ")}.`);
-  if (outcome.kept.length) t.say(dim(`  Kept as it was: ${outcome.kept.join(", ")}.`));
-  t.say(`
-  ${bold("house start")}       run Household ${dim("(a new bot's first start downloads its image: a minute or two)")}
-  ${bold("house dashboard")}   sign in to the web admin: a one-time link, opened in your browser
-  ${bold("house status")}      what runs;  ${bold("house doctor")}  what is missing;  ${bold("house --help")}  everything else
-
-${bold("Bonus:")} the household skill lets your coding assistant set up and run Household for you
-${dim("(as a login service, more bots, secrets, scouts):")}
-  Claude Code  claude plugin marketplace add underwear/household && claude plugin install household@household
-  Codex        codex plugin marketplace add underwear/household && codex plugin add household@household
-`);
   const where = whereToWrite(channel);
-  if (up) return t.say(`Household is running and ${applying ? "is still applying the changes (house status shows when it is done)" : "has the changes"}${where ? `: ${where}` : "."}`);
-  if (await confirm(t, `Start Household now (in this terminal, Ctrl-C stops it)?`)) {
-    if (where) t.say(dim(`Then ${where}`));
-    await deps.startDaemon();
+  const shown = `workspace ${bold(house.name)}, bot ${bold(pet)}${channel ? ` in ${("bot" in channel ? channel.bot : undefined) ?? channel.label}` : ", no channel yet"}`;
+  // One block: what there is now, and whether the running Household has it; then what to do next, first.
+  done(t, `Done: ${shown}${up ? (applying ? dim(" (Household is still applying it)") : dim(" (Household is running it)")) : ""}`);
+  if (outcome.kept.length) t.say(dim(`Kept as it was: ${outcome.kept.join(", ")}.`));
+  const next = [
+    ...(where ? [`${where} ${dim("Its first answer can take a minute or two, while the bot's image downloads.")}`] : []),
+    `${bold("house dashboard")}   open the web admin`,
+    `${bold("house status")}      see when it is ready`,
+  ];
+  const tip = () => {
+    t.say();
+    t.say(dim("Tip: the household plugin lets your coding assistant run Household for you:"));
+    t.say(dim("  claude plugin marketplace add underwear/household && claude plugin install household@household"));
+    t.say(dim("  codex plugin marketplace add underwear/household && codex plugin add household@household"));
+  };
+  if (up) {
+    t.say("Next:");
+    for (const line of next) t.say(`  ${line}`);
+    return tip();
   }
+  // Not running (written here, with Household stopped): starting it is the next step, offered here.
+  if (await confirm(t, `Start Household now (in this terminal, Ctrl-C stops it)?`)) {
+    t.say("Then:");
+    for (const line of next) t.say(`  ${line}`);
+    tip();
+    await deps.startDaemon();
+    return;
+  }
+  t.say("Next:");
+  t.say(`  ${bold("house start")}       run Household`);
+  for (const line of next) t.say(`  ${line}`);
+  tip();
 }
 
 /** Where to say hi, by the channel's kind; undefined for none. */
@@ -208,11 +232,11 @@ function whereToWrite(planned: PlannedChannel | undefined): string | undefined {
   const channel: Connected | undefined = planned && { label: planned.label, kind: planned.kind, chat: planned.chat, ...("bot" in planned && planned.bot ? { bot: planned.bot } : {}) };
   if (!channel) return undefined;
   // plugin-ids: house onboard offers Telegram's kinds from setup's catalog (core/onboarding.ts) until plugins bring their own setup (step 5)
-  if (channel.kind === "telegram-group") return "write in your Telegram group: each bot has its own topic there.";
+  if (channel.kind === "telegram-group") return "Write in your Telegram group: each bot has its own topic there.";
   // plugin-ids: house onboard offers Slack's DM from setup's catalog (core/onboarding.ts) until plugins bring their own setup (step 5)
-  if (channel.kind === "slack-private") return "write to it in your DM with the Slack app.";
+  if (channel.kind === "slack-private") return "Write to it in your DM with the Slack app.";
   // plugin-ids: house onboard offers Telegram's kinds from setup's catalog (core/onboarding.ts) until plugins bring their own setup (step 5)
-  return `write to ${channel.bot ?? "your bot"} in Telegram${channel.kind === "telegram-private" ? ": it answers in its own thread." : "."}`;
+  return `Write to ${channel.bot ?? "your bot"} in Telegram${channel.kind === "telegram-private" ? ": it answers in its own thread." : "."}`;
 }
 
 /** What the config has, a line each: its keys, then each house with its channels and pets. */
@@ -256,6 +280,7 @@ async function modelKey(deps: OnboardDeps, outcome: Outcome): Promise<{ key: Set
   const known = saved.find((key) => `key:${key.name}` === picked);
   if (known) {
     outcome.kept.push(`key ${known.name}`);
+    done(t, `Your bots will use key ${known.name}`);
     return { key: { name: known.name, kept: true, shown: JSON.stringify(known), saw: { provider: known.provider, kind: keyKind(deps.agents ?? knownAgents(), known) ?? null } }, provider: known.provider as Provider };
   }
   const provider = picked as Provider;
@@ -268,7 +293,7 @@ async function modelKey(deps: OnboardDeps, outcome: Outcome): Promise<{ key: Set
   const method = methods.find((each) => each.id === methodId)!;
   const name = freeName(household.keys.map((key) => key.name), method.name);
   const typed = await connectKey(deps, method, name);
-  outcome.added.push(`key ${name}`);
+  done(t, typed ? `Got your ${method.label}` : `Signed in to ${method.input.kind === "signin" ? method.input.service : method.label}`);
   if (typed) return { key: { name, kept: false, typed }, provider };
   // Signed in (the daemon saved it): as it is now, what setup is bound to.
   const signed = (await config.load()).keys.find((each) => each.name === name);
@@ -282,18 +307,15 @@ async function modelKey(deps: OnboardDeps, outcome: Outcome): Promise<{ key: Set
  */
 async function connectKey(deps: OnboardDeps, method: KeyMethod, name: string): Promise<{ provider: Provider; value: string; note: string } | undefined> {
   const { terminal: t } = deps;
-  t.say(bold(method.label));
   const input = method.input;
   if (input.kind === "signin") {
-    // A device sign-in's steps are said here; a code sign-in says its own as it goes (its link, then the code).
-    if (input.flow === "device") guide(t, method.steps);
+    // Only what to do: the sign-in says its link and code as it goes (and what to allow, should it fail); no steps first.
     // Every sign-in is the daemon's (a code sign-in's VM, a device sign-in's store): it runs first, started in the
-    // background when it does not run yet; nothing of the sign-in runs in this process.
+    // background (quietly) when it does not run yet; nothing of the sign-in runs in this process.
     await deps.ensureDaemon();
     for (;;) {
       try {
         await deps.signin(input.source, name, t);
-        t.say();
         return undefined;
       } catch (error) {
         t.say(yellow(`  ${inline((error as Error).message)}`));
@@ -302,6 +324,7 @@ async function connectKey(deps: OnboardDeps, method: KeyMethod, name: string): P
     }
   }
   // What to run or open to get the key is the guide's to say: nothing is run here.
+  t.say(bold(method.label));
   guide(t, method.steps);
   const value = await until(t, () => t.secret(`${input.label} (hidden): `), async (value) => {
     if (!value.startsWith(input.prefix)) throw new Error(input.wrong);
@@ -327,7 +350,11 @@ async function houseOf(deps: OnboardDeps, outcome: Outcome, provider: Provider):
       ...houses.map((house, index) => ({ value: house.name, label: `${house.name} ${dim(`— ${house.pets.map((pet) => pet.name).join(", ") || "no bots yet"}`)}`, ...(index === 0 ? { heading: "Your workspaces" } : {}) })),
       { value: "", label: "A new workspace", heading: "Or" },
     ]);
-    if (picked) { outcome.kept.push(`workspace ${picked}`); return { name: picked, kept: true, shown: JSON.stringify(houses.find((each) => each.name === picked)) }; }
+    if (picked) {
+      outcome.kept.push(`workspace ${picked}`);
+      done(t, `Workspace ${picked}`);
+      return { name: picked, kept: true, shown: JSON.stringify(houses.find((each) => each.name === picked)) };
+    }
   }
   const house = await until(t, () => askOr(t, "Name", freeName(houses.map((each) => each.name), "home")), async (name) => {
     assertName("house", name);
@@ -337,7 +364,7 @@ async function houseOf(deps: OnboardDeps, outcome: Outcome, provider: Provider):
   const host = deps.capacity;
   const suggested = suggestedBudget(host);
   t.say(dim(`How much of this machine (${host.cpus} vCPU, ${gib(host.memoryMiB)}) the workspace may use. Each bot reserves its own`));
-  t.say(dim("share; scouts and sideworkers take theirs from the rest while they run. Change it later on its Resources page."));
+  t.say(dim("share of it. Change it later on its Resources page."));
   const cpus = await until(t, () => askOr(t, "CPUs", String(suggested.cpus)), (answer) => {
     const value = Number(answer);
     if (!petCpuSchema.safeParse(value).success || value > host.cpus) throw new Error(`a whole number from 1 to ${host.cpus}`);
@@ -349,7 +376,7 @@ async function houseOf(deps: OnboardDeps, outcome: Outcome, provider: Provider):
     return value;
   });
   await ensureRunnable(deps, provider);
-  outcome.added.push(`workspace ${house}`);
+  done(t, `Workspace ${house}: ${cpus} vCPU, ${gib(memoryMiB)}`);
   return { name: house, kept: false, cpus, memoryMiB };
 }
 
@@ -371,12 +398,13 @@ async function channelOf(deps: OnboardDeps, planned: SetupPlan["house"], outcome
     }
     const shown = await channelName(deps, house, present);
     const label = CHANNELS.find((each) => each.kind === present.kind)?.label ?? shownKind(present.kind);
-    t.say(`'${house}' talks through ${shown}. ${dim("To change it or add another, use the admin (house dashboard).")}`);
+    t.say(dim("To change its channel or add another, use the admin (house dashboard)."));
     outcome.kept.push(shown);
+    done(t, `${house} talks through ${shown}`);
     return { how: "keep", label, kind: present.kind, chat: present.chat, ...(present.kind.startsWith("telegram") ? { bot: shown } : {}), shown: JSON.stringify(present) };
   }
   const kind = await choose(t, "Where will you talk to your bots?", [
-    ...CHANNELS.map((each) => ({ value: each.kind as string, label: option(each.label, each.description, [...(each.recommended ? ["recommended"] : []), ...(each.beta ? ["beta"] : [])]) })),
+    ...CHANNELS.map((each) => ({ value: each.kind as string, label: option(each.label, each.description) })),
     { value: "", label: `Skip for now ${dim("— add a channel later in the admin")}` },
   ]);
   if (!kind) return undefined;
@@ -384,7 +412,7 @@ async function channelOf(deps: OnboardDeps, planned: SetupPlan["house"], outcome
   t.say(bold(chosen.label));
   guide(t, chosen.steps);
   // plugin-ids: house onboard offers Slack's DM from setup's catalog (core/onboarding.ts) until plugins bring their own setup (step 5)
-  return chosen.kind === "slack-private" ? slack(deps, house, chosen, outcome) : telegram(deps, house, chosen, outcome);
+  return chosen.kind === "slack-private" ? slack(deps, house, chosen) : telegram(deps, house, chosen);
 }
 
 /**
@@ -392,7 +420,7 @@ async function channelOf(deps: OnboardDeps, planned: SetupPlan["house"], outcome
  * group the bot is in, both found by watching the bot, the group checked until it has what it needs. A bot
  * Household runs already is not watched (its updates are the daemon's): the ids are asked for instead.
  */
-async function telegram(deps: OnboardDeps, house: string, chosen: ChannelOption, outcome: Outcome): Promise<PlannedChannel> {
+async function telegram(deps: OnboardDeps, house: string, chosen: ChannelOption): Promise<PlannedChannel> {
   const { terminal: t, config } = deps;
   const { token, bot } = await until(t, () => t.secret("Bot token (hidden): "), async (value) => ({ token: value, ...(await deps.checkBot(value, await config.load(), house, chosen.kind)) }));
   t.say(`${green("✓")} ${bot}.`);
@@ -469,17 +497,15 @@ async function telegram(deps: OnboardDeps, house: string, chosen: ChannelOption,
       });
       group = await check(other || group.id);
     }
-    t.say(`${green("✓")} group ${inline(group.title)} is ready.`);
-    t.say();
     chat = group.id;
   }
-  outcome.added.push(`${bot} with owner ${contact ? inline(contact.name) : id}`);
+  done(t, group ? `${bot} is ready in group ${inline(group.title)}` : `${bot} is ready`);
   // plugin-ids: house onboard offers Telegram's kinds from setup's catalog (core/onboarding.ts) until plugins bring their own setup (step 5)
   return { how: "bot", label: chosen.label, kind: chosen.kind, chat, bot, token, platform: "telegram", owner: id, group: needsGroup, ...(listen ? { listen } : {}) };
 }
 
 /** A Slack DM: the app's two tokens, then the owner's member ID, from which their DM with the app is found. */
-async function slack(deps: OnboardDeps, house: string, chosen: ChannelOption, outcome: Outcome): Promise<PlannedChannel> {
+async function slack(deps: OnboardDeps, house: string, chosen: ChannelOption): Promise<PlannedChannel> {
   const { terminal: t, config } = deps;
   const token = await until(t, () => t.secret(`Bot token ${dim("(xoxb-…, hidden)")}: `), (value) => {
     if (!/^xoxb-[A-Za-z0-9-]{20,}$/.test(value)) throw new Error("paste the Bot User OAuth Token (xoxb-…)");
@@ -492,9 +518,7 @@ async function slack(deps: OnboardDeps, house: string, chosen: ChannelOption, ou
   t.say(bold("Your Slack account") + dim(" — it becomes the workspace's owner"));
   guide(t, SLACK_MEMBER_STEPS);
   const found = await until(t, () => t.ask("Member ID: "), async (member) => ({ member, ...(await deps.checkSlack({ token, appToken }, member, await config.load(), house, chosen.kind)) }));
-  t.say(`${green("✓")} found your DM with the app.`);
-  t.say();
-  outcome.added.push(`Slack DM with owner ${found.owner}`);
+  done(t, "Found your DM with the app");
   // plugin-ids: house onboard's Slack step (its owner on Slack's platform) until plugins bring their own setup (step 5)
   return { how: "member", label: chosen.label, kind: chosen.kind, chat: found.chat, tokens: { token, appToken }, platform: "slack", member: found.member, owner: found.owner, own: found.own };
 }
@@ -523,7 +547,6 @@ async function botOf(deps: OnboardDeps, config: ConfigStore, house: string, prov
     // `scoped`: written here, its harness one of those the change's store was made with (the database read too).
     precondition: async (locked) => ((scoped === undefined || (scoped.has(agent) && harnessWantedIn(locked.plugins, agent))) && (!runnable || (await runnable(agent, locked))) ? undefined : offHarnessWords(offered)),
   });
-  outcome.added.push(`bot ${pet}`);
   return pet;
 }
 
@@ -574,11 +597,7 @@ async function commitHere(deps: OnboardDeps, config: ConfigStore, plan: SetupPla
       await tx.addChannel(house.name, { kind: channel.kind, ...own, chat: channel.chat }, also, { platform: channel.platform, id: channel.owner });
     }
     const pet = await botOf(deps, tx, house.name, plan.provider, key.name, channel?.chat, outcome, deps.harnessesIn?.(config) ?? deps.agents);
-    if (!house.kept) {
-      // Setup's helpers on (scouts going on seed the workspace's General scout).
-      const made = findHouse(await tx.load(), house.name)!;
-      await tx.setHouseFeatures(house.name, { features: { ...houseFeatures(made), ...SETUP_FEATURES }, preview: previewSettings(made) });
-    }
+    // A new workspace's features as it has them: setup turns none on (scouts, sideworkers) and asks about none.
     return { pet, created: !house.kept, via: "here" as const };
   });
 }

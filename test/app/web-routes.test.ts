@@ -1709,6 +1709,9 @@ test("setup: the steps only check: the owner (first to write privately) and the 
   expect(applied).toEqual(["reload"]); // one reload for all of it
   const lab = (await store.load()).houses.find((house) => house.name === "lab")!;
   expect(lab).toMatchObject({ resources: { cpus: 2, memoryMiB: 2048 }, channels: [{ token: OTHER_BOT }], pets: [{ cpus: 2, memoryMiB: 1024 }] });
+  // Setup turns no helper on: no scouts (nor their General scout), the workspace's features as a new one has them.
+  expect(lab.features?.scouts).not.toBe(true);
+  expect(lab.scouts ?? []).toEqual([]);
   expect((await call("GET", `/api/onboarding/telegram/${listen.id}`)).status).toBe(404); // the watch is over
 });
 
