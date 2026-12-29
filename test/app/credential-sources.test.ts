@@ -228,39 +228,31 @@ test("a source's update of its key is asked again under the config's lock: anoth
   expect((await config.load()).keys[0]!.value).toBe("sk-ant-api03-another-pasted-key-test");
 });
 
-test("H2: a built-in source's forget deletes through core's checked removal, under its own lock: a source folder that is a link to the other's is refused, and the other source's sign-in of that name survives; both directions", async () => {
-  // Codex's the built-in one now; Claude's folder the other (its store is core's: P6.8).
-  for (const [linked, other] of [[codexSubscription, claudeSignin]] as const) {
-    const dir = tempDir();
-    const config = join(dir, "household.yaml");
-    const otherRoot = join(dir, other.folder);
-    mkdirSync(join(otherRoot, "k"), { recursive: true });
-    writeFileSync(join(otherRoot, "k", "successor.json"), "the other source's sign-in");
-    symlinkSync(otherRoot, join(dir, linked.folder));
-    const started = startCredentialSources(knownCredentialSources(), config, () => ({ keys: noKeys }));
-    const live = started.find(({ source }) => source.id === linked.id)!.live;
-    await expect(live.forget!("k")).rejects.toThrow("not a plain folder");
-    expect(readFileSync(join(otherRoot, "k", "successor.json"), "utf8")).toBe("the other source's sign-in");
-    for (const each of started) await each.live.stop?.();
-  }
+test("H2: no source is built in any more (P6.8, P6.9): a key folder is deleted by core's checked removal, which refuses a store folder that is a link to another's (that sign-in survives)", async () => {
+  const dir = tempDir();
+  const otherRoot = join(dir, claudeSignin.folder);
+  mkdirSync(join(otherRoot, "k"), { recursive: true });
+  writeFileSync(join(otherRoot, "k", "successor.json"), "the other source's sign-in");
+  symlinkSync(otherRoot, join(dir, codexSubscription.folder));
+  expect(startCredentialSources(knownCredentialSources(), join(dir, "household.yaml"), () => ({ keys: noKeys }))).toEqual([]);
+  await expect(removeKeyFolder(join(dir, codexSubscription.folder), "k")).rejects.toThrow("not a plain folder");
+  expect(readFileSync(join(otherRoot, "k", "successor.json"), "utf8")).toBe("the other source's sign-in");
 });
 
-test("a built-in source's forget refuses a key folder named in another case (never taken as gone), and says removed or absent otherwise", async () => {
+test("core's checked removal refuses a key folder named in another case (never taken as gone), and says removed or absent otherwise", async () => {
   const dir = tempDir();
-  const config = join(dir, "household.yaml");
   const root = join(dir, codexSubscription.folder);
   mkdirSync(join(root, "K"), { recursive: true });
-  writeFileSync(join(root, "K", "credentials.json"), "{}");
+  writeFileSync(join(root, "K", "auth.json"), "{}");
   const insensitive = existsSync(join(root, "k"));
-  const started = startCredentialSources([codexSubscription], config, () => ({ keys: noKeys }));
-  if (insensitive) await expect(started[0]!.live.forget!("k")).rejects.toThrow("named in another case");
-  else await started[0]!.live.forget!("k");
-  expect(existsSync(join(root, "K", "credentials.json"))).toBe(true);
+  if (insensitive) await expect(removeKeyFolder(root, "k")).rejects.toThrow("named in another case");
+  else expect(await removeKeyFolder(root, "k")).toBe("absent");
+  expect(existsSync(join(root, "K", "auth.json"))).toBe(true);
   expect(await removeKeyFolder(root, "absent")).toBe("absent");
   mkdirSync(join(root, "here"));
   expect(await removeKeyFolder(root, "here")).toBe("removed");
-  for (const each of started) await each.live.stop?.();
 });
+
 
 test("review M5: a ChatGPT sign-in's details are read by core's checks from the store and shown only for the account its key names", () => {
   const echo = { secrets: [], prefixes: ["claude-signin:", "codex-chatgpt:"] };

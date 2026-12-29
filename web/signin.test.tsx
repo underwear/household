@@ -125,12 +125,15 @@ test("Sign in again, by the key's own source: a code sign-in starts with its lin
   expect(device).toContain(">Sign in with ChatGPT<");
   // Whose it is now, with the service's name when the provider says nothing more.
   const signin = { email: null, orgName: null, subscriptionType: null, expiresAt: 0, endsAt: null, renewedAt: null, withheld: null, problem: null };
-  // Opus M1 / GPT M4: each source's own policy. A Claude key stays with its organization (A5); a ChatGPT one may move.
+  // Opus M1 / GPT M4: each source's own policy. A Claude key stays with its organization (A5), a ChatGPT one with its
+  // account (D1, P6.9); the words name neither's kind of account.
   const claude = dialog({ again: key({ name: "home", source: "claude-signin", signin }) });
   expect(claude).toContain("Now: Claude account. It stays with this account: another one goes under another key name.");
   expect(claude).not.toContain("Another account moves its bots there");
   const gpt = dialog({ again: key({ name: "gpt", provider: "openai", kind: "subscription", source: "codex-chatgpt", signin }) });
-  expect(gpt).toContain("Another account moves its bots there.");
+  expect(gpt).toContain("It stays with this account: another one goes under another key name.");
+  expect(gpt).not.toContain("Another account moves its bots there");
+  expect(gpt).not.toContain("organization");
 });
 
 test("the provider and way to sign in come from the catalog alone: another harness's words, none of the built-in ones", () => {
