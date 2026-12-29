@@ -29,7 +29,7 @@ afterEach(() => { Date.now = realNow; });
 
 type Transport = (url: string, init: PluginFetchInit) => Promise<Response>;
 /** The plugin's source over `transport` (what `ctx.net.fetch` would answer), its lock never asked for here. */
-const plugin = (transport: Transport) => botUpdatesSource({ lib, fetch: transport, holdBot: async () => undefined, mark: () => {} });
+const plugin = (transport: Transport) => botUpdatesSource({ lib, fetch: transport, holdBot: async () => undefined, mark: () => {}, log: { info() {}, error() {} } });
 
 /** A fake Bot API: queued updates, a webhook to set, a status to fail with; every URL it was asked. */
 function fixture() {
@@ -165,7 +165,7 @@ test("feed equivalence: the plugin's items and cursors are byte for byte the v0.
 
 test("its lease takes the inbox's own bot through the messenger's lock, by the bot's id; a cancelled poll says so", async () => {
   const held: string[] = [];
-  const source2 = botUpdatesSource({ lib, fetch: async () => new Response(null, { status: 500 }), holdBot: async (bot) => { held.push(String(bot)); return () => {}; }, mark: () => {} });
+  const source2 = botUpdatesSource({ lib, fetch: async () => new Response(null, { status: 500 }), holdBot: async (bot) => { held.push(String(bot)); return () => {}; }, mark: () => {}, log: { info() {}, error() {} } });
   const release = await source2.lease!({ kind: "telegram-bot", token }, signal(), () => {});
   expect(typeof release).toBe("function");
   expect(held).toEqual(["12345"]);

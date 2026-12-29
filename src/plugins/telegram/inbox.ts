@@ -1,5 +1,7 @@
 import type { DescribedInboxSource, InboxSourceContribution, PluginLib, PollResult } from "../../plugin-api/index.ts";
+import { noAnswerClass, noAnswerError, type TelegramError } from "./bot-api.ts";
 import { tokenBot } from "./kind.ts";
+import { failureKind, PollFailures } from "./poll-failures.ts";
 import { BOT_API, type TelegramRuntime } from "./runtime.ts";
 
 /*
@@ -25,8 +27,20 @@ export function describedBotUpdates(lib: Pick<PluginLib, "z">): DescribedInboxSo
 /** A source as Household hands it: its kind's own field, parsed by its schema. */
 interface Source { kind: string; token: string }
 
-/** A source's own diagnostic: fixed words, never the token, an address or what Telegram said. */
-class SourceError extends Error {}
+/**
+ * A source's own diagnostic: fixed words, never the token, an address or what Telegram said. A request that got no
+ * answer carries, for the log alone, why and after how long, as a channel's poller says it (`noAnswer`: rebuilt from
+ * known parts, the token taken out); the owner's words stay the fixed ones.
+ */
+class SourceError extends Error {
+  constructor(message: string, readonly noAnswer?: TelegramError) { super(message); }
+}
+
+/** What the owner is told of a request that got no answer (or was redirected). */
+const TRANSPORT_FAILED = "Telegram request failed. Check the bot token and connection.";
+
+/** What the owner is told of a poll that failed otherwise (an unreadable cursor). */
+const POLL_FAILED = "Poll failed. Check connection, credentials and source format.";
 
 /** A response's body as JSON, at most 2 MB (the inbox readers' bound). */
 async function readJson(response: Response): Promise<unknown> {
@@ -60,6 +74,7 @@ export function botUpdatesReader(runtime: Pick<TelegramRuntime, "fetch" | "lib" 
     // Its token kept out of every line Household writes, by its bot (`ctx.secrets.mark`, as its channels' clients do): a
     // draft's being tested too, before any inbox holds it; a rotated one replaces it, the old one redacted a while more.
     runtime.mark(source.token.split(":")[0] ?? "", source.token);
+    const started = Date.now();
     try {
       const url = new URL(`${BOT_API}/bot${source.token}/${method}`);
       for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
@@ -69,7 +84,7 @@ export function botUpdatesReader(runtime: Pick<TelegramRuntime, "fetch" | "lib" 
       // awaited it). A request Household parks (one after the plugin's drain: never dispatched) settles within its park.
       // No redirect is followed (Household gives a 3xx back): taken as a request that failed, as it always was.
       const response = await runtime.fetch(url.href, { method: "GET", signal: bounded, timeoutMs: 20000, maxBytes: 4_000_000 });
-      if (response.status >= 300 && response.status < 400) { await response.body?.cancel(); throw new Error("redirected"); }
+      if (response.status >= 300 && response.status < 400) { await response.body?.cancel(); throw new SourceError(TRANSPORT_FAILED); }
       if (!response.ok) {
         await response.body?.cancel();
         if (response.status === 409) throw new SourceError("Telegram update queue is in use by a webhook or another poller. Use a dedicated bot.");
@@ -82,8 +97,10 @@ export function botUpdatesReader(runtime: Pick<TelegramRuntime, "fetch" | "lib" 
     } catch (error) {
       if (signal.aborted) throw new SourceError("Poll cancelled");
       if (error instanceof SourceError) throw error;
-      // Transport errors contain the URL, which contains the token. Never forward them.
-      throw new SourceError("Telegram request failed. Check the bot token and connection.");
+      // Transport errors contain the URL, which contains the token. Never forward them: the log is told why and how long
+      // in ctx.net's known forms alone (`noAnswerError`).
+      const secret = source.token.slice(source.token.indexOf(":") + 1);
+      throw new SourceError(TRANSPORT_FAILED, noAnswerError(runtime.lib, method, noAnswerClass(error, false), error, started, false, (text) => runtime.lib.redact(text, [source.token, secret])));
     }
   }
   async function webhook(source: Source, signal: AbortSignal) {
@@ -145,10 +162,29 @@ export function botUpdatesReader(runtime: Pick<TelegramRuntime, "fetch" | "lib" 
 /**
  * The kind as `activate` gives it: `poll` and `test` by the reader, their failures in their own fixed words (a
  * `lib.userError`), never the token; `lease`, the bot's one lock for the inbox's whole run (`ctx.messenger.holdBot`:
- * Household names the inbox to whoever waits for it).
+ * Household names the inbox to whoever waits for it). Its polls' failures are logged as a channel's poller logs its own
+ * (`PollFailures`: quiet the first time in a row), each inbox's row of them its own (by Household's scope of it).
  */
-export function botUpdatesSource(runtime: Pick<TelegramRuntime, "fetch" | "lib" | "holdBot" | "mark">): InboxSourceContribution {
+export function botUpdatesSource(runtime: Pick<TelegramRuntime, "fetch" | "lib" | "holdBot" | "mark" | "log">): InboxSourceContribution {
   const reader = botUpdatesReader(runtime);
+  /** The inboxes whose last poll failed, by their scope: one that polls fine again is let go. */
+  const failing = new Map<string, PollFailures>();
+  const polled = async (scope: string, name: string, work: () => Promise<PollResult>, signal: AbortSignal): Promise<PollResult> => {
+    let result: PollResult;
+    try { result = await work(); } catch (error) {
+      // Cancelled (the inbox stopping, the plugin turning off): no failure of its source.
+      if (!signal.aborted) {
+        const told = error instanceof SourceError ? error : undefined;
+        let failures = failing.get(scope);
+        if (!failures) failing.set(scope, failures = new PollFailures(runtime.log, `telegram inbox «${runtime.lib.sanitizeDescription(name, 100)}»`));
+        failures.failed(told?.noAnswer ? failureKind(told.noAnswer) : told?.message ?? POLL_FAILED, `polling failed (${told?.noAnswer?.message ?? told?.message ?? POLL_FAILED}); retrying`);
+      }
+      throw error;
+    }
+    failing.get(scope)?.succeeded();
+    failing.delete(scope);
+    return result;
+  };
   const fields = (source: unknown): Source => {
     const token = (source as { token?: unknown } | null)?.token;
     if (typeof token !== "string") throw runtime.lib.userError("This inbox's source settings are not ones its kind takes");
@@ -157,12 +193,12 @@ export function botUpdatesSource(runtime: Pick<TelegramRuntime, "fetch" | "lib" 
   const worded = async (work: () => Promise<PollResult>, signal: AbortSignal): Promise<PollResult> => {
     try { return await work(); } catch (error) {
       if (signal.aborted) throw runtime.lib.userError("Poll cancelled");
-      throw runtime.lib.userError(error instanceof SourceError ? error.message : "Poll failed. Check connection, credentials and source format.");
+      throw runtime.lib.userError(error instanceof SourceError ? error.message : POLL_FAILED);
     }
   };
   return {
     kind: BOT_UPDATES_KIND,
-    poll: (source, cursor, initial, signal) => worded(() => reader.poll(fields(source), cursor, initial, signal), signal),
+    poll: (source, cursor, initial, signal, name, scope) => worded(() => polled(scope, name, () => reader.poll(fields(source), cursor, initial, signal), signal), signal),
     // Never acknowledges or competes for updates: the bot and its webhook are only looked at.
     test: (source, signal) => worded(() => reader.test(fields(source), signal), signal),
     lease: (source, signal, waiting) => {

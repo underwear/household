@@ -94,6 +94,20 @@ function netReason(lib: PluginLib, error: unknown): string | undefined {
   return undefined;
 }
 
+/** The class of a call that got no answer: cancelled by its caller or out of time ("no answer in time"), else "unreachable". */
+export const noAnswerClass = (error: unknown, aborted: boolean): string =>
+  aborted || /longer than|timed? ?out|abort/i.test(String((error as Error)?.message ?? error)) ? "no answer in time" : "unreachable";
+
+/**
+ * A call that got no answer, in its class (`words`), with how long it ran since `started` and why (`netReason`, the
+ * bot's token taken out all the same by `redact`); cancelled by its caller (`aborted`), never why: the caller's reason
+ * is its own.
+ */
+export function noAnswerError(lib: PluginLib, method: string, words: string, error: unknown, started: number, aborted: boolean, redact: (text: string) => string): TelegramError {
+  const reason = aborted ? undefined : netReason(lib, error);
+  return telegramError(lib, method, 0, words, undefined, { ...(reason === undefined ? {} : { reason: redact(reason) }), elapsedMs: Date.now() - started });
+}
+
 /** Whether `error` is a TelegramError (by what it carries: errors cross Household's wrapping as they are). */
 export const isTelegramError = (error: unknown): error is TelegramError =>
   !!error && typeof error === "object" && (error as { telegram?: unknown }).telegram === true && typeof (error as { code?: unknown }).code === "number";
@@ -164,7 +178,7 @@ export class BotApi {
       })), signal);
     } catch (error) {
       const aborted = signal?.aborted === true;
-      throw this.noAnswer(method, aborted || /longer than|timed? ?out|abort/i.test(String((error as Error)?.message ?? error)) ? "no answer in time" : "unreachable", error, started, aborted);
+      throw this.noAnswer(method, noAnswerClass(error, aborted), error, started, aborted);
     }
     // Its body read as the request was: an abort ends the wait for it at once (a channel stopped mid-body never holds up
     // `leave`, nor the reload waiting on it), while the read itself stays tracked until it settles (`settled`).
@@ -195,8 +209,7 @@ export class BotApi {
    * bot's token taken out all the same); cancelled by its caller (`aborted`), never why: the caller's reason is its own.
    */
   private noAnswer(method: string, words: string, error: unknown, started: number, aborted: boolean): TelegramError {
-    const reason = aborted ? undefined : netReason(this.runtime.lib, error);
-    return telegramError(this.runtime.lib, method, 0, words, undefined, { ...(reason === undefined ? {} : { reason: this.redacted(reason) }), elapsedMs: Date.now() - started });
+    return noAnswerError(this.runtime.lib, method, words, error, started, aborted, (text) => this.redacted(text));
   }
 
   /** `text` without this bot's token, in any form, or its secret part alone. */
