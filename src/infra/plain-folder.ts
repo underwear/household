@@ -152,19 +152,19 @@ export async function renamePlainEntry(root: string, inside: readonly string[], 
   if (!(await present(join(folder, name))) || !(await namedExactly(folder, name))) throw new HouseholdError(`${shown} is not there`);
   if (await present(join(folder, to))) throw new HouseholdError(`${shown}: ${to} is taken`);
   // The caller's final guard, synchronously right before the rename (no other check after it).
-  await guardNow(seams, join(folder, to));
+  { const pending = guardNow(seams, join(folder, to)); if (pending) await pending; }
   await rename(join(folder, name), join(folder, to));
   // Moved, its folder not synced: told apart from a move not done (P6.8a review M3).
   try { await syncFolder(folder, shown, seams); } catch (error) { throw new RenamedNotSynced(shown, error); }
 }
 
 /**
- * The caller's final guard before a rename (`checked`, step `rename`): called synchronously, awaited only when it answers
- * with a promise (a test's), so nothing of Household's runs between a synchronous guard and the rename.
+ * The caller's final guard before a rename or a removal (`checked`): called synchronously; its own answer is returned,
+ * so a call site awaits only a promise (a test's) and a synchronous guard and the syscall's submission run in the same
+ * turn, nothing of anyone's between them (P6.8a review E).
  */
-async function guardNow(seams: PlainFolderSeams, path: string, step: "rename" | "remove" = "rename"): Promise<void> {
-  const answer = seams.checked?.(path, step);
-  if (answer) await answer;
+function guardNow(seams: PlainFolderSeams, path: string, step: "rename" | "remove" = "rename"): void | Promise<void> {
+  return seams.checked?.(path, step);
 }
 
 /** The temporary files a write of `name` makes beside it: dotfiles, never a name a path may have. */
@@ -224,7 +224,7 @@ export async function writePlainFile(root: string, inside: readonly string[], te
     const now = await present(target);
     if (now && !now.isFile()) throw notPlain(shown);
     // The caller's final guard right before the rename: every file system check is behind it (H5).
-    await guardNow(seams, target);
+    { const pending = guardNow(seams, target); if (pending) await pending; }
     await rename(temporary, target);
   } catch (error) {
     await rm(temporary, { force: true }).catch(() => {});
@@ -248,7 +248,7 @@ export async function removePlainEntry(root: string, inside: readonly string[], 
   const info = await present(path);
   if (info && !(await namedExactly(folder, name))) throw otherCase(shown);
   // The caller's final guard right before the removal (a save's grace: H5), nothing awaited after it but the removal.
-  if (info) await guardNow(seams, path, "remove");
+  if (info) { const pending = guardNow(seams, path, "remove"); if (pending) await pending; }
   if (info?.isDirectory()) await rm(path, { recursive: true, force: true }); // links inside go as links
   else if (info) await unlink(path);
   // Its removal on disk before anyone takes it as done (a deletion's record is retired after this).
@@ -302,7 +302,7 @@ export async function replacePlainEntry(root: string, from: readonly string[], t
   // The source checked again: still the plain file with one name that was read; then the caller's final guard.
   const source = await present(join(fromFolder, fromName));
   if (!source?.isFile() || source.nlink !== 1) throw new HouseholdError(`${shown} changed before it was renamed: not renamed`);
-  await guardNow(seams, target);
+  { const pending = guardNow(seams, target); if (pending) await pending; }
   await rename(join(fromFolder, fromName), target);
   try {
     await syncFolder(toFolder, shown, seams);

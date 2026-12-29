@@ -406,3 +406,33 @@ test("round 3 #9 (M6): a cancel by key while the key saves says too late", async
   hold();
   await saving;
 });
+
+test("review E: a synchronous final guard and the journal's unlink run in the same turn (a clock moved by a queued task never lands between them)", async () => {
+  const fsp = await import("node:fs/promises");
+  const { spyOn } = await import("bun:test");
+  const { SigninSaves } = await import("../../src/app/signin-saves");
+  let t = 0;
+  let nextRead: number | undefined;
+  const clock = () => {
+    if (nextRead !== undefined) { const value = nextRead; nextRead = undefined; queueMicrotask(() => { t = 20; }); t = value; }
+    return t;
+  };
+  const r = rig();
+  const saves = new SigninSaves(clock);
+  const journal = join(r.root, "k", ".household-next", "commit.json");
+  const issuedAt: number[] = [];
+  const realUnlink = fsp.unlink;
+  const unlinks = spyOn(fsp, "unlink").mockImplementation(async (path) => { if (String(path) === journal) issuedAt.push(t); return realUnlink(path); });
+  try {
+    const before = r.keys.deps.seam!;
+    r.keys.deps.seam = async (point, key) => {
+      if (point === "install:manifest") { saves.close(15); nextRead = 10; }
+      return before(point, key);
+    };
+    const fence = r.fences.take("k", "saving");
+    if ("refused" in fence) throw new Error(fence.refused);
+    await saves.run((op) => r.commits.commit(op, r.def, "k", checked("org-a"), fence, { present: false })).catch(() => undefined);
+    // Issued by the check that passed at 10, in that turn: never at 20, past the deadline (15).
+    expect(issuedAt).toEqual([10]);
+  } finally { unlinks.mockRestore(); }
+});
