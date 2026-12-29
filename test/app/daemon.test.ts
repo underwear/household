@@ -866,8 +866,9 @@ test("one bot's wrong model or key holds up no other: it keeps its last working 
   const daemon = await startDaemon(deps);
   try {
     runtime.calls = [];
+    // Its features as createHouse wrote them, kept in each rewrite: a switch changed would restart its bots too.
     const keys = `keys:\n  claude: {provider: anthropic, value: ${KEY}}\n  gpt: {provider: openai, value: sk-x}\n`;
-    await Bun.write(paths.configFile, `${keys}houses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {key: claude, model: opus-typo}\n      chair: {key: gpt}\n      cousin: {key: claude}\n`);
+    await Bun.write(paths.configFile, `${keys}houses:\n  work:\n    network: {allow: []}\n    features: {scouts: false, sideworkers: false}\n    pets:\n      sibling: {key: claude, model: opus-typo}\n      chair: {key: gpt}\n      cousin: {key: claude}\n`);
     const { warnings } = (await callControl<ReloadReport>(paths.socket, "/reload"))!;
     expect(warnings).toContain("workspace work: bot sibling runs on its last working model: unknown model 'opus-typo' for harness claude-code-tmux (its models: opus, sonnet, haiku, fable)");
     expect(warnings).toContain("workspace work: bot chair is unavailable: needs its key: key 'gpt' is an openai key, and claude-code-tmux takes anthropic keys");
@@ -882,7 +883,7 @@ test("one bot's wrong model or key holds up no other: it keeps its last working 
 
     // Fixed: the next reload starts it again, and the typo's bot moves to the model it names now.
     runtime.calls = [];
-    await Bun.write(paths.configFile, `${keys}houses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {key: claude, model: sonnet}\n      chair: {key: claude}\n      cousin: {key: claude}\n`);
+    await Bun.write(paths.configFile, `${keys}houses:\n  work:\n    network: {allow: []}\n    features: {scouts: false, sideworkers: false}\n    pets:\n      sibling: {key: claude, model: sonnet}\n      chair: {key: claude}\n      cousin: {key: claude}\n`);
     expect((await callControl<ReloadReport>(paths.socket, "/reload"))!.warnings.filter((warning) => warning.includes("unavailable") || warning.includes("last working"))).toEqual([]);
     expect(runtime.calls).toContain("start household.work.chair");
     expect(await placement(paths)).toEqual({ unavailable: [], onLast: [], states: ["sibling running", "chair running", "cousin running"] });
@@ -4566,6 +4567,7 @@ test("a previously failed setup is still announced as degraded without automatic
 test("a resumed sideworker holds restored follow-ups until ready and dispatches its initial task first", async () => {
   const { config, deps } = setup();
   await config.createHouse("work");
+  await config.setHouseFeatures("work", { features: { sideworkers: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } }); // off in a new workspace
   await config.addPet("work", "sibling", { agent: "claude-code-tmux", key: "claude" });
   await connect(config, "work");
   const sent: string[] = [];
@@ -4616,6 +4618,7 @@ test("a sideworker whose bot is unavailable mid-start waits, and starts from the
   let signedIn = false;
   const keepers = new Map([["claude-signin", async ({ keys, onToken }: KeeperOptions) => { for (const { name } of keys) await onToken(name, signedIn ? "token-of-the-sign-in" : undefined); return { stop() {} }; }]]);
   await config.createHouse("work");
+  await config.setHouseFeatures("work", { features: { sideworkers: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } }); // off in a new workspace
   await config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
   await config.addPet("work", "sibling", { key: "sub", agent: "tester" });
   await connect(config, "work");

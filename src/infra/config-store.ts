@@ -2,7 +2,7 @@ import { roleOf } from "../core/agent-profile";
 import { configInboxSchema, type HouseInbox } from "../core/house-inboxes";
 import { scoutBase, scoutBaseChanges, staleDraftMessage, type CapabilityDefinition, type ScoutAgent, type ScoutBase, type ScoutDefinition, type ScoutLimits } from "../core/scouts";
 import { CAPABILITY_TEMPLATES, GENERAL_SCOUT } from "../builtin-capabilities";
-import { featureSettingsSchema, houseFeatureSettingsSchema, type FeatureSettings, type HouseFeatures, type KeptSwitch, type PreviewSettings } from "../core/house-features";
+import { NEW_WORKSPACE_FEATURES, featureSettingsSchema, houseFeatureSettingsSchema, type FeatureSettings, type HouseFeatures, type KeptSwitch, type PreviewSettings } from "../core/house-features";
 import { DEFAULT_WORKSPACE_RESOURCES, budgetProblems, gib, liveBudgetExcess, workspaceResourcesSchema, type ResourceAllocation, type PetResources } from "../core/resources";
 import type { SideworkerProfile } from "../core/household";
 import { nestingIn, volumeFieldsSchema, volumeNameSchema, volumePathProblem, type Volume, type VolumeFields } from "../core/volumes";
@@ -756,8 +756,9 @@ export class ConfigStore {
     return this.edit((doc, household) => {
       assertCanCreateHouse(household, name);
       for (const check of this.creating) check(name);
-      // Nothing beyond what its pets' agents need (the app adds those hosts); the owner extends `allow`.
-      setIn(doc, ["houses", name], doc.createNode({ resources: DEFAULT_WORKSPACE_RESOURCES, network: { allow: [] } }));
+      // Nothing beyond what its pets' agents need (the app adds those hosts); the owner extends `allow`. Its features
+      // written out, scouts and sideworkers off (`NEW_WORKSPACE_FEATURES`): the owner turns them on.
+      setIn(doc, ["houses", name], doc.createNode({ resources: DEFAULT_WORKSPACE_RESOURCES, network: { allow: [] }, features: { ...NEW_WORKSPACE_FEATURES } }));
     }, false, options);
   }
 
