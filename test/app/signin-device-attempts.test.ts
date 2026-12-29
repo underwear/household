@@ -144,3 +144,28 @@ test("a store that is its own metadata is never written apart from a promotion: 
   await expect(r.keys.writeMeta(CODEX_FACTS.id, "chatgpt", life.id, storeText({ expiresAt: Date.now() + DAY, account: ACCOUNT }), lease)).rejects.toThrow("only a promotion changes it");
   lease.end();
 });
+
+test("a parked restore into a stored source's folder, as a running Household makes it: household.yaml checked again under the key's lock (the key changed since: nothing written), then the key's life ends so the next reload mints it afresh", async () => {
+  const { PluginSignins } = await import("../../src/app/plugin-signins");
+  const { r } = codexRig();
+  const signins = new PluginSignins({
+    stores: [r.def], config: r.commitConfig,
+    keyNow: (key) => r.config.loadSync().keys.find((each) => each.name === key),
+    deletion: () => "missing", flow: () => ({ off: "none" }), secrets: () => [], secret: () => {},
+    saved: async () => {}, changed: () => {}, log: { info: () => {}, warn: () => {} },
+  });
+  await r.config.addKey("chatgpt", { provider: "openai", value: `codex-chatgpt:${ACCOUNT}` });
+  await signins.reconcile(signins.livesRead(), await r.config.load());
+  const before = signins.lives.of(CODEX_FACTS.id, "chatgpt")!;
+  // Found for another account than household.yaml names now (it changed while the restore waited): nothing written.
+  let wrote = 0;
+  await expect(signins.restoring(CODEX_FACTS.id, [{ name: "chatgpt", account: "another-account" }], async () => { wrote++; })).rejects.toThrow("changed since the restore began");
+  await expect(signins.restoring(CODEX_FACTS.id, [{ name: "gone", account: ACCOUNT }], async () => { wrote++; })).rejects.toThrow("changed since the restore began");
+  expect(wrote).toBe(0);
+  expect(signins.lives.of(CODEX_FACTS.id, "chatgpt")).toBe(before);
+  // As found: written under the lock, and the key's life ends (the reload that follows mints a new one).
+  await signins.restoring(CODEX_FACTS.id, [{ name: "chatgpt", account: ACCOUNT }], async () => { wrote++; });
+  expect(wrote).toBe(1);
+  expect(signins.lives.of(CODEX_FACTS.id, "chatgpt")?.state ?? "revoked").toBe("revoked");
+  expect(signins.fences.of("chatgpt")).toBeUndefined();
+});

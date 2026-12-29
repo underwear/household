@@ -76,13 +76,16 @@ const keyView = async (f: HouseholdFixture, name: string) => ((await f.api("GET"
 test("a ChatGPT device sign-in through the API with the bundled plugin: the pinned page and code out, the key added (marker, note), Codex's bytes kept, the owner shown whose and until when, a bot's token at the gateway; the log never holds a token, the code or the email", async () => {
   const f = await householdFixture();
   let next = freshStore();
-  const { daemon } = await start(f, { store: () => next });
+  const { daemon, codex } = await start(f, { store: () => next });
   try {
     const first = next;
     const { started, outcome } = await signin(f, "chatgpt");
     expect(started.status).toBe(201);
     expect(started.body).toMatchObject({ key: "chatgpt", flow: "device", url: DEVICE_PAGE, code: "FRZT-9KQ2M" });
     expect(outcome).toMatchObject({ status: "done" });
+    // Codex's login waits up to 16 minutes (the device code's 15): its exec is bounded by the sign-in VM's own lifetime,
+    // not a renewal's 5 minutes.
+    expect(codex.loginTimeouts[0]).toBe(16 * 60_000);
     expect((await f.config.load()).keys.find((each) => each.name === "chatgpt")).toMatchObject({ provider: "openai", value: MARKER, note: "Household ChatGPT subscription" });
     expect(readFileSync(storeFile(f, "chatgpt"), "utf8")).toBe(first);
     expect(await keyView(f, "chatgpt")).toMatchObject({ source: "codex-chatgpt", signin: { email: "owner@example.invalid", subscriptionType: "plus", expiresAt: storeOf(first)!.expiresAt, withheld: null, problem: null } });

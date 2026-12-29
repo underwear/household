@@ -22,7 +22,7 @@ export function fakeCodexUtility(runtime: FakeRuntime, options: {
   const logins = new Map<string, { prompt: string; store?: string }>();
   /** By VM: the completion marker the driver wrote once Codex was gone (its word, whether the store changed). */
   const markers = new Map<string, string>();
-  const seen = { logins: 0, exchanges: 0, inputs: [] as string[], argv: [] as string[][], cleaned: 0, inExchange: false, signals: [] as (AbortSignal | undefined)[] };
+  const seen = { logins: 0, exchanges: 0, inputs: [] as string[], argv: [] as string[][], cleaned: 0, inExchange: false, signals: [] as (AbortSignal | undefined)[], loginTimeouts: [] as (number | undefined)[] };
   const exec = runtime.exec.bind(runtime);
   const rotate = options.rotate ?? ((input: string) => {
     const account = JSON.parse(input).tokens.account_id as string;
@@ -35,6 +35,7 @@ export function fakeCodexUtility(runtime: FakeRuntime, options: {
     if ((ran as { fenced?: true }).fenced) return ran;
     if (command[0] === "bun" && command[2]?.includes("--device-auth")) {
       seen.logins++;
+      seen.loginTimeouts.push(timeoutMs);
       logins.set(container, { prompt: options.login?.prompt ?? CODEX_PROMPT });
       await (options.login?.finish?.() ?? new Promise((resolve) => setTimeout(resolve, 50)));
       if (options.login) logins.get(container)!.store = options.login.store();
