@@ -4,7 +4,11 @@
  * has its top-level code run, and the bundler sees every file. Only this module imports a plugin (AGENTS.md, Layers).
  */
 import claudeCode from "../plugins/claude-code/package.json" with { type: "json" };
+import claudeSignin from "../plugins/claude-signin/package.json" with { type: "json" };
+import { CLAUDE_SIGNIN } from "../plugins/claude-signin/facts.ts";
 import codex from "../plugins/codex/package.json" with { type: "json" };
+import codexChatgpt from "../plugins/codex-chatgpt/package.json" with { type: "json" };
+import { CODEX_CHATGPT } from "../plugins/codex-chatgpt/facts.ts";
 import cron from "../plugins/cron/package.json" with { type: "json" };
 import githubApp from "../plugins/github-app/package.json" with { type: "json" };
 import google from "../plugins/google/package.json" with { type: "json" };
@@ -25,6 +29,7 @@ import { COMPILED, releaseShare } from "../infra/release";
 import type { InstalledHarness } from "./agents";
 import type { LegacyBotRows } from "../infra/legacy-bot-rows";
 import { legacyContext, type LegacyGrant } from "./plugin-host";
+import type { SigninFacts } from "../core/signin-facts";
 import { VERSION } from "./version";
 
 /** The digests of the bundled plugins' files, by id, as the release build computed them (`--define`); none from source. */
@@ -110,6 +115,13 @@ export const bundledPlugins = (): readonly BundledPlugin[] => [
   { manifest: claudeCode, load: () => import("../plugins/claude-code/daemon.ts"), files: () => bundledFiles("claude-code"), guestRoot: () => bundledGuestRoot("claude-code"), since: "0.25.0", ...withFolder("claude-code") },
   // Plugin `codex` from the same release: a v0.23.1 local plugin of that id left its section behind (`since`).
   { manifest: codex, load: () => import("../plugins/codex/daemon.ts"), files: () => bundledFiles("codex"), guestRoot: () => bundledGuestRoot("codex"), since: "0.25.0", ...withFolder("codex") },
+  // Household's Claude sign-ins (P6.8): their store and facts are core's (`LEGACY_GRANTS["claude-signin"]`), its VMs boot
+  // Claude Code's image whatever that harness's state.
+  // Bundled from the release that ships P6.8 (`since`): a local plugin of this id an older Household allowed blocks it.
+  { manifest: claudeSignin, load: () => import("../plugins/claude-signin/daemon.ts"), files: () => bundledFiles("claude-signin"), guestRoot: () => bundledGuestRoot("claude-signin"), since: "0.28.0" },
+  // Household's ChatGPT sign-ins (P6.9): their store and facts are core's (`LEGACY_GRANTS["codex-chatgpt"]`), its VMs boot
+  // Codex's image whatever that harness's state. Bundled from the same release (`since`).
+  { manifest: codexChatgpt, load: () => import("../plugins/codex-chatgpt/daemon.ts"), files: () => bundledFiles("codex-chatgpt"), guestRoot: () => bundledGuestRoot("codex-chatgpt"), since: "0.28.0" },
 ];
 
 /** `folder` of bundled plugin `id`, when this Household has its folder (a checkout). */
@@ -205,11 +217,16 @@ export const LEGACY_GRANTS: Readonly<Record<string, LegacyGrant>> = {
   // provide one. Claude Code's plugin provides its own (P6.6), Codex's its own (P6.7).
   "claude-code": { harnesses: ["claude-code-tmux"] },
   codex: { harnesses: ["codex-app-server"] },
-  // The sign-ins' stores (p6-design.md §4.5, §4.11): the plugins they become in P6.8 and P6.9, each the one of its source
-  // (its folder, provider and marker are the source's declaration's), with the files one key's folder holds. No bundled
-  // plugin has these ids yet: core owns the stores (app/signin-stores.ts), and nothing hands one out until one does.
-  "claude-signin": { signinStore: { source: "claude-signin", files: ["credentials.json", "account.json"] } },
-  "codex-chatgpt": { signinStore: { source: "codex-chatgpt", files: ["auth.json"] } },
+  // Claude sign-ins (p68-design.md §2.1, P6.8): the shipped facts of its key source, which core stores and checks whatever
+  // plugin is installed, on, off, failed or overridden: its folder and files with their schemas, its marker, code, pinned
+  // link, commands and words (plugins/claude-signin/facts.ts). Only the bundled plugin of this id runs the source.
+  // Its provider and where its tokens may go (Claude Code's wire and its connectors' proxy) are said here.
+  "claude-signin": { signinSource: { ...CLAUDE_SIGNIN, provider: "anthropic", hosts: Object.freeze(["api.anthropic.com", "mcp-proxy.anthropic.com"]) } satisfies SigninFacts },
+  // ChatGPT sign-ins (p68-design.md §5, P6.9): the shipped facts of its key source, which core stores and checks whatever
+  // plugin is installed, on, off, failed or overridden: its folder and file with its strict reading, its marker, device
+  // page and code, exchange command, what older releases left, and words (plugins/codex-chatgpt/facts.ts). Only the
+  // bundled plugin of this id runs the source. Its provider and where its tokens may go (Codex's wire) are said here.
+  "codex-chatgpt": { signinSource: { ...CODEX_CHATGPT, provider: "openai", hosts: Object.freeze(["chatgpt.com"]) } satisfies SigninFacts },
   // Microsoft To Do, as Household kept it before it was a plugin (p4-design.md §3.4, §7.1): its connections' list (its
   // tokens, adopted in place; their bots and access are Household's records'), and the variable that names another OAuth
   // client (a source build's). No lock keys: none of its changes holds one. Its bots' tools keep their names: they are

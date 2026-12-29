@@ -40,7 +40,7 @@ import { web, webChat } from "../../src/channel-adapters/web";
 import { cookieValue, sessionCookieName, WebAuth } from "../../src/app/web-auth";
 import { fieldErrors, webRoutes, withoutPaths, type WebRoutesDeps } from "../../src/app/web-routes";
 import { houseInboxSchema } from "../../src/core/house-inboxes";
-import { FeatureRegistry } from "../../src/core/house-features";
+import { FeatureRegistry, houseFeatures } from "../../src/core/house-features";
 import type { HouseView, KeysView, KeyView, MeView, WriteView } from "../../src/app/web-views";
 import { ConfigStore, type EditOptions } from "../../src/infra/config-store";
 import { HouseholdError } from "../../src/core/errors";
@@ -355,7 +355,11 @@ test("create a house, add and remove hosts, delete it: in household.yaml with it
   await signIn();
   const created = await call("POST", "/api/houses", { name: "lab" });
   expect(created.status).toBe(201);
-  expect(await created.json()).toEqual({ house: { name: "lab", features: { preview: false, sideworkers: true, scouts: false, inboxes: false, httpChannels: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" }, resources: expect.any(Object), sideworkerProfiles: [], allow: [], owners: [], channels: [], pets: [] } } satisfies WriteView);
+  expect(await created.json()).toEqual({ house: { name: "lab", features: { preview: false, sideworkers: false, scouts: false, inboxes: false, httpChannels: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" }, resources: expect.any(Object), sideworkerProfiles: [], allow: [], owners: [], channels: [], pets: [] } } satisfies WriteView);
+  // A new workspace: scouts and sideworkers written out off (the owner turns them on); "work", which sets none, reads as ever.
+  const after = await store.load();
+  expect(after.houses.find((house) => house.name === "lab")!.features).toEqual({ scouts: false, sideworkers: false });
+  expect(houseFeatures(after.houses.find((house) => house.name === "work")!)).toEqual({ scouts: false, sideworkers: true });
   expect(applied).toEqual(["reload"]);
 
   const added = await call("POST", "/api/houses/work/allow", { host: "db.internal:5432" });
@@ -1556,8 +1560,9 @@ test("/api/me carries setup's catalog as the registry declares it, and each harn
   const me = await (await call("GET", "/api/me")).json() as MeView;
   expect(me.setup).toEqual(setupCatalogOf(withClaudeCode()));
   expect(me.setup.methods.filter((method) => method.input.kind === "signin").map((method) => method.input)).toEqual([
-    { kind: "signin", source: "claude-signin", service: "Claude", flow: "code", connectors: "claude.ai connectors" },
-    { kind: "signin", source: "codex-chatgpt", service: "ChatGPT", flow: "device", connectors: "ChatGPT apps" },
+    { kind: "signin", source: "claude-signin", service: "Claude", flow: "code", connectors: "claude.ai connectors", keepsAccount: true },
+    // A stored source since P6.9: a ChatGPT key stays with its account too (D1).
+    { kind: "signin", source: "codex-chatgpt", service: "ChatGPT", flow: "device", connectors: "ChatGPT apps", keepsAccount: true },
   ]);
   expect(me.agents.map(({ name, label, accountSignin }) => [name, label, accountSignin])).toEqual([
     ["claude-code-tmux", "Claude Code", { service: "Claude", connectors: "claude.ai connectors" }],
@@ -1713,6 +1718,7 @@ test("setup: the steps only check: the owner (first to write privately) and the 
   expect(lab.features?.scouts).not.toBe(true);
   expect(lab.scouts ?? []).toEqual([]);
   expect((await call("GET", `/api/onboarding/telegram/${listen.id}`)).status).toBe(404); // the watch is over
+  expect((await store.load()).houses.find((house) => house.name === "lab")!.features?.sideworkers).toBe(false); // made by createHouse: written out off
 });
 
 test("setup: a webhook on the new bot is named by the messenger's setup (host only), removed only when asked; kept, the wait is made without reading it (ids typed)", async () => {

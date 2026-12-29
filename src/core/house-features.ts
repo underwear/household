@@ -1,7 +1,11 @@
 import { z } from "zod";
 import { roleOf } from "./agent-profile";
 
-/** House-owned capabilities. Skills stay discoverable even when their capability is disabled. */
+/**
+ * House-owned capabilities. Skills stay discoverable even when their capability is disabled. `default` is how a
+ * workspace that does not set a switch reads it (as it always has); a workspace Household makes sets each one
+ * (`NEW_WORKSPACE_FEATURES`).
+ */
 export const HOUSE_FEATURES = {
   scouts: { label: "Scouts", description: "Bots can call specialists with their own access. You review everything that passes between them.", default: false },
   sideworkers: { label: "Sideworkers", description: "A bot can start sideworkers: harnesses in VMs of their own. Off pauses the running ones.", default: true },
@@ -23,6 +27,12 @@ export type KeptSwitch = keyof typeof KEPT_SWITCHES;
 /** Whether `name` is a switch core keeps reading though a plugin brings it (`KEPT_SWITCHES`). */
 export const isKeptSwitch = (name: string): name is KeptSwitch => Object.hasOwn(KEPT_SWITCHES, name);
 export type HouseFeatures = { -readonly [K in HouseFeature]: boolean };
+/**
+ * The switches a workspace Household makes is written with: scouts and sideworkers off, written out, so the owner turns
+ * them on. A workspace that sets none (one from before, or typed into household.yaml) reads `HOUSE_FEATURES`' defaults,
+ * sideworkers on: existing configs are never rewritten for it.
+ */
+export const NEW_WORKSPACE_FEATURES: Readonly<HouseFeatures> = { scouts: false, sideworkers: false };
 /**
  * A workspace's `features` as household.yaml has them: a switch (true or false) by name. The names `HOUSE_FEATURES`
  * registers are read, each with its default when absent; any other (a feature this build does not have: removed, or

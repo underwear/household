@@ -55,6 +55,11 @@ test("a waiting approval whose card was not delivered in the chat says so apart 
   expect(none).toContain("Its card can&#x27;t be resent.");
   expect(none).not.toContain("Resend card");
   expect(renderToStaticMarkup(<WaitingApproval view={view()} onDecided={noop} notify={noop} />)).not.toContain("Card not delivered");
+  // After a restart, a latest card never confirmed: it may be answered in the chat, never resent.
+  const unconfirmed = renderToStaticMarkup(<WaitingApproval view={view({ card: { state: "unconfirmed", problem: "uncertain", attempts: 0, resendable: false } })} onDecided={noop} notify={noop} />);
+  expect(unconfirmed).toContain("If you see the latest card, try it. If its buttons don&#x27;t work, decide in Approvals.");
+  expect(unconfirmed).toContain("Its card can&#x27;t be resent.");
+  expect(unconfirmed).not.toContain("Resend card");
 });
 
 test("what steers a terminal shows as its code, in a quote and on one line alike: a message's text, a quoted fact, a file's name and type, a draft's subject", () => {
@@ -104,7 +109,8 @@ test("its expiry in the owner's words", () => {
 test("the navigation has Approvals with how many wait: Household's in all, a workspace's its own", () => {
   const me = { state: "running", version: "0" } as unknown as MeView;
   const shell = (workspace?: string) => renderToStaticMarkup(
-    <Shell me={me} houses={[house]} house={workspace} path="/approvals" theme="light" onToggleTheme={noop} onSignOut={noop} onNewWorkspace={noop} approvalsWaiting={{ work: 2, home: 1 }}>x</Shell>,
+    // On /approvals the app names no workspace; on a workspace's page it does.
+    <Shell me={me} houses={[house]} house={workspace} path={workspace ? `/workspaces/${workspace}/bots` : "/approvals"} theme="light" onToggleTheme={noop} onSignOut={noop} onNewWorkspace={noop} approvalsWaiting={new Map([["work", 2], ["home", 1]])}>x</Shell>,
   );
   expect(shell()).toContain(`aria-label="3 waiting"`);
   expect(shell("work")).toContain(`aria-label="2 waiting"`);

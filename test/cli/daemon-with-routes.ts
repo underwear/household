@@ -4,7 +4,7 @@ import { channelChecks } from "../../src/app/channel-fields";
 import { apiAnswerOf, type ApiCall } from "../../src/app/daemon";
 import { Deletions } from "../../src/app/deletions";
 import { SourceSignins } from "../../src/app/source-signins";
-import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
+import { CODEX_CHATGPT } from "../../src/plugins/codex-chatgpt/facts";
 import { WebAuth } from "../../src/app/web-auth";
 import { webRoutes } from "../../src/app/web-routes";
 import type { CodeSignin, DeviceSignin, SigninInfo } from "../../src/core/credential-source";
@@ -87,7 +87,7 @@ export async function daemonWithRoutes(paths: Paths, config: ConfigStore, { devi
     flows: [
       { source: { id: "claude-signin", service: "Claude", about: ["Your bots can use this account's connectors."] }, mint: { kind: "code", flow: code } },
       // Where ChatGPT says what to allow when it refuses device codes, as its source declares it.
-      { source: { id: "codex-chatgpt", service: "ChatGPT", about: ["It's Household's own sign-in."], setup: codexSubscription.setup }, mint: { kind: "device", flow: device } },
+      { source: { id: "codex-chatgpt", service: "ChatGPT", about: ["It's Household's own sign-in."], setup: CODEX_CHATGPT.setup }, mint: { kind: "device", flow: device } },
     ],
   });
   const handle = webRoutes({

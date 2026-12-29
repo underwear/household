@@ -125,9 +125,14 @@ export interface SigninView {
   email: string | null;
   orgName: string | null;
   subscriptionType: string | null;
+  /** When its current token runs out (renewed well before); 0 when not known. */
   expiresAt: number;
   endsAt: number | null;
   renewedAt: number | null;
+  /** Why its token is served to no one now (p68-design.md §3.6, A4); null: served as kept. */
+  withheld: "pending" | "unconfirmed" | "foreign" | "mismatch" | "incomplete" | "stuck" | null;
+  /** That, in words, with its repair; null when not withheld. */
+  problem: string | null;
 }
 
 /** A code sign-in under way, as the old routes answer it (TODO(v0.24): goes with them): the link to open; the code it shows goes back with `id`. */
@@ -138,7 +143,7 @@ export interface CodeSigninView {
 
 /** A code sign-in's start while its VM comes up, as the old routes answer it (TODO(v0.24): goes with them). */
 export interface CodeSigninProgressView {
-  progress: { phase: "queued" | "image" | "booting" | "login"; since: number; startedAt: number } | null;
+  progress: { phase: "renewal" | "queued" | "image" | "booting" | "login"; since: number; startedAt: number } | null;
   /** Its link is out, waiting for the code. */
   waiting: boolean;
 }
@@ -169,7 +174,7 @@ export interface SourceSigninStateView {
   flow: "code" | "device";
   id: string | null;
   status: "none" | "starting" | "waiting" | "done" | "failed";
-  progress: { phase: "queued" | "image" | "booting" | "login"; since: number; startedAt: number } | null;
+  progress: { phase: "renewal" | "queued" | "image" | "booting" | "login"; since: number; startedAt: number } | null;
   error?: string;
 }
 

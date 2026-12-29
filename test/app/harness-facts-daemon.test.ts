@@ -4,18 +4,18 @@ import { backupContributors } from "../../src/app/backup-data";
 import { UTILITY_SUBJECT } from "../../src/app/credential-sources";
 import { credentialRoot } from "../../src/app/credential-sources";
 import { bundledManifest, bundledPlugins, type BundledPlugin } from "../../src/app/plugins";
-import { claudeSignin, SigninStore } from "../../src/agent-adapters/claude-code-tmux/credential-source";
+import { seedLegacyPair } from "../plugins/claude-signin-kit";
 import type { HouseholdPlugin } from "../../src/plugin-api";
 import { waitFor } from "../helpers";
 import { decide } from "../../src/core/egress";
 import { credentialsOf } from "../../src/infra/gateway-policy";
 import { echoBundled } from "../plugins/fixture-harness";
-import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
+import { codexSubscription } from "./codex-source";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { FIXTURE, householdFixture } from "./household-fixture";
 import { fakeCodexUtility } from "./codex-utility-fake";
-import { storeText } from "../agent-adapters/codex-store-fixture";
+import { storeText } from "../plugins/codex-chatgpt-kit";
 
 /*
  * Credential sources and their sign-in VMs without their harness (p6-design.md A.2.5, A.3, P6.5c2's gate rows, rerun on
@@ -32,12 +32,12 @@ const claudeFailing = (): BundledPlugin[] => bundledPlugins().map((plugin) => (b
 }));
 
 for (const variant of ["off", "failed"] as const) {
-  test(`sources without harnesses: with Claude Code ${variant}, both sources are known, Claude's is started, a backup declares it left out with its words, and a sign-in boots the bundled image with no registry asked`, async () => {
+  test(`sources without harnesses: with Claude Code ${variant}, both sources are known, Claude's plugin runs its sign-ins, a backup declares it left out with its words, and a sign-in boots the bundled image with no registry asked`, async () => {
     expect(knownCredentialSources().map((source) => source.id)).toEqual(["claude-signin", "codex-chatgpt"]);
     expect(backupContributors(knownCredentialSources()).find((each) => each.id === "claude-signin")!.data).toEqual({ kind: "excluded", label: "Claude sign-in", why: "each renewal (every few hours) kills the tokens before it, so a copy is dead within hours" });
     const f = await householdFixture();
     expect(f.agents.has("claude-code-tmux")).toBe(false);
-    f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?code=true&state=fixture" : "READY");
+    f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?z-5ZKx9cfAuozgUxafFhnRw3NUTSsmQHFGEfmhgbGNM6A" : "READY");
     const contexts = new Map<string, string | undefined>();
     const prepare = f.runtime.prepareImage.bind(f.runtime);
     Object.assign(f.runtime, { prepareImage: async (tag: string, context?: string) => { contexts.set(tag, context); return prepare(tag); } });
@@ -66,7 +66,7 @@ for (const variant of ["off", "failed"] as const) {
       // It went to no registry for it.
       expect(asked).not.toContain("claude-code-tmux");
       expect(f.gateway.policy.tokens.some((entry) => entry.house === UTILITY_SUBJECT)).toBe(true);
-      expect(claudeSignin.utility).toEqual({ image: "claude-code-tmux", home: "/home/agent", env: { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1" } });
+
     } finally {
       await daemon.stop();
     }
@@ -76,7 +76,7 @@ for (const variant of ["off", "failed"] as const) {
 test("a renewal armed while Claude Code ran still renews once it has failed (its bot kept): the bundled image, with no harness of that name running", async () => {
   const f = await householdFixture();
   // A sign-in due for renewal: the keeper's first look publishes it, its timer renews it a second later.
-  await new SigninStore(credentialRoot(f.paths.configFile, claudeSignin)).save("sub", { accessToken: "sk-ant-oat01-due", refreshToken: "sk-ant-ort01-due", expiresAt: Date.now() + 30 * 60_000, refreshTokenExpiresAt: Date.now() + 20 * 86_400_000, scopes: ["user:inference"] }, { orgId: "org-1" }, Date.now());
+  seedLegacyPair(dirname(f.paths.configFile), "sub", { accessToken: "sk-ant-oat01-due-0123456789", refreshToken: "sk-ant-ort01-due-0123456789", expiresAt: Date.now() + 30 * 60_000, refreshTokenExpiresAt: Date.now() + 20 * 86_400_000, scopes: ["user:inference"] }, { orgId: "org-1" });
   await f.config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
   await f.config.addPet(FIXTURE.house, "chair", { title: "Chair", agent: "claude-code-tmux", key: "sub" });
   f.runtime.output = () => "READY";

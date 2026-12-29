@@ -58,6 +58,7 @@ import type { AgentView, FeatureView, ChannelKindView, ChatWatchStartView, CodeS
 import type { SigninAccount } from "../core/credential-source";
 import type { SourceSignins } from "./source-signins";
 import type { KeySignin } from "./keys";
+import { namesFacts, type SigninFacts } from "../core/signin-facts";
 import type { Onboarding } from "./onboarding";
 import type { ChatWatches } from "./chat-watches";
 import { DEFAULT_BOT, botChoice, defaultBotSize, offHarnessWords, setupCatalog, type SetupCatalog } from "../core/onboarding";
@@ -80,10 +81,10 @@ import { homeVolume } from "./homes";
  * Why key `name` can't be given value `value` (p6-design.md §4.11): it is a credential source's sign-in now, and a
  * sign-in is removed (its data deleted) before a pasted key takes its name, never replaced in place. None: no new value.
  */
-function signinReplaced(household: Household, name: string, value: string | undefined): string | undefined {
+function signinReplaced(household: Household, name: string, value: string | undefined, stores: readonly SigninFacts[] = []): string | undefined {
   if (!value?.trim()) return undefined;
   const current = household.keys.find((key) => key.name === name);
-  if (!current || !knownCredentialSources().some((source) => namesSource(source, current))) return undefined;
+  if (!current || !(knownCredentialSources().some((source) => namesSource(source, current)) || stores.some((facts) => namesFacts(facts, current)))) return undefined;
   return `key '${name}' is a sign-in, so remove it first (house key rm ${name}) and then add the pasted key`;
 }
 
@@ -227,6 +228,8 @@ export interface WebRoutesDeps {
   setup?: SetupCatalog | (() => SetupCatalog);
   /** A key's sign-in as its source last saved it (whose, until when); undefined for a pasted key. */
   signins?: (key: Pick<AgentKey, "name" | "provider" | "value">) => KeySignin | undefined;
+  /** The plugin key sources' shipped facts (p68-design.md §2.1): their keys shown as theirs, generated notes as fixed ones. */
+  signinStores?: () => readonly SigninFacts[];
   /**
    * Removes a key through `edit` (given the options to pass on), its sign-in's data deleted in a task of its own, any
    * renewal of it ended first (p6-design.md §4.11): `done` once that deletion is over.
@@ -434,6 +437,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   const refuseTypedKey = (value: string) => {
     const problem = typedKeyProblem(deps.agents, value);
     if (problem) throw new HouseholdError(problem);
+    // A plugin key source's marker too (its shipped facts, H8): typed, it is no key.
+    const stored = (deps.signinStores?.() ?? []).find((facts) => value.trim().startsWith(facts.marker.prefix));
+    if (stored) throw new HouseholdError(`that value is how Household refers to a ${stored.marker.label} it keeps itself, not a key: sign in through Household instead (on the Keys page of the admin, or with the sign-in command \`house help\` lists)`);
   };
 
   /** What setup offers now: the harnesses known now (a plugin's on included), with their sources. */
@@ -619,7 +625,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
 
   /** The keys as the API shows them: no values (write-only), their times as noted (a projection never notes: `reconcileCredentials`). */
   const keysOf = (household: Household) => {
-    return keyViews(deps.agents, household, deps.allowances, deps.signins, deps.credentialTimes && ((scope) => deps.credentialTimes!.of(scope)));
+    return keyViews(deps.agents, household, deps.allowances, deps.signins, deps.credentialTimes && ((scope) => deps.credentialTimes!.of(scope)), undefined, deps.signinStores?.() ?? []);
   };
   /** A workspace's secrets as the API shows them, likewise. */
   const secretsOf = (household: Household, houseName: string) => {
@@ -866,7 +872,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   /** A code sign-in saved its key: said in the log (whose, never a token or the code), and the keys after it. */
   const signedIn = async (source: string, account: SigninAccount) => {
     const service = sourceSignins().list().find(({ id }) => id === source)?.service ?? source;
-    events.info(`${service} sign-in saved (${[account.email, account.orgName].filter(Boolean).join(", ")})`);
+    // Fixed words (A7): what a provider said of the account (an email, an org name) never goes into the log.
+    events.info(`${service} sign-in saved`);
+    void account;
     return json({ keys: keysOf(await config.load()) } satisfies KeysView, 201);
   };
 
@@ -1220,7 +1228,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
         if ("problem" in found) throw new HouseholdError(`sideworker ${house.name}/${pet.name}: ${found.problem}`);
       }
       // A sign-in never becomes a pasted key in place (its sign-in's data would outlive its removal): asked under the lock.
-      return keysWritten(await config.updateKey(name!, fields, { precondition: (household) => signinReplaced(household, name!, fields.value) }), `${name} changed`);
+      return keysWritten(await config.updateKey(name!, fields, { precondition: (household) => signinReplaced(household, name!, fields.value, deps.signinStores?.() ?? []) }), `${name} changed`);
     }],
     ["DELETE", /^\/api\/keys\/([^/]+)$/, async ({ params: [name] }) => {
       const active = (await loadEffective()).houses.flatMap(house => house.pets.filter(pet => roleOf(pet) === "sideworker" && pet.key === name).map(pet => `${house.name}/${pet.name}`));

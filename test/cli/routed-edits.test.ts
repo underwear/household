@@ -48,6 +48,7 @@ test("with Household running, each command goes through its route: the daemon's 
   await ok(["allow", "lab", "*.example.com"]);
   let read = await config.load();
   const lab = read.houses.find((each) => each.name === "lab")!;
+  expect(lab.features).toEqual({ scouts: false, sideworkers: false }); // a new workspace's, by the daemon's create
   expect(read.keys.find((each) => each.name === "spare")).toMatchObject({ provider: "anthropic", allowOverage: true, houses: ["lab"] });
   expect(lab.secrets).toMatchObject([{ name: "token", env: "EXAMPLE_KEY" }]);
   expect(lab.network.allow.map((entry) => entry.host)).toContain("docs.example.com");

@@ -1,4 +1,4 @@
-import { keyKind, knownAgents, setupCatalogOf, typedKeyProblem, type HarnessMap } from "../app/agents";
+import { keyKind, knownAgents, setupCatalogOf, shownKeyNote, typedKeyProblem, type HarnessMap } from "../app/agents";
 import { describedHarnesses, harnessWantedIn, readBundled } from "../app/bundled-kinds";
 import { bundledPlugins, type BundledPlugin } from "../app/plugins";
 import { roleOf } from "../core/agent-profile";
@@ -285,7 +285,8 @@ async function modelKey(deps: OnboardDeps, outcome: Outcome): Promise<{ key: Set
   const picked = await choose<string>(t, "Which account will your bots run on?", [
     ...saved.map((key, index) => ({
       value: `key:${key.name}`,
-      label: `${key.name} ${dim(`— ${providers.find((each) => each.id === key.provider)!.label}${key.note ? `, ${key.note}` : ""}`)}`,
+      // Its note as the owner is shown it (M4): an older release's generated note of a sign-in as the fixed note.
+      label: `${key.name} ${dim(`— ${providers.find((each) => each.id === key.provider)!.label}${shownKeyNote(key) ? `, ${shownKeyNote(key)}` : ""}`)}`,
       ...(index === 0 ? { heading: "Saved keys" } : {}),
     })),
     ...providers.map((each, index) => ({ value: each.id, label: option(each.label, each.description), ...(index === 0 && saved.length ? { heading: "Add a new key" } : {}) })),

@@ -4,7 +4,7 @@ import type { SlackBot } from "./bot.ts";
 import { isSlackError, statusCall } from "./api.ts";
 import { isSlackChat, isSlackOwner } from "./kind.ts";
 import { parseInbound, senderRef, messageRef, timestamp, type SlackPayload } from "./events.ts";
-import { blocks, cut, escapeSlack, pieces, plainHtml, quietMarkdown, slackCommandsHtml, slackCommandsPlain, statusText } from "./render.ts";
+import { blocks, choiceValue, cut, escapeSlack, pieces, plainHtml, quietMarkdown, slackCommandsHtml, slackCommandsPlain, statusText } from "./render.ts";
 import type { SlackState } from "./runtime.ts";
 
 interface Shown { text: string; notice?: boolean; }
@@ -259,11 +259,16 @@ export class SlackChannel implements Channel {
       const action = body.actions?.[0];
       const ts = body.container?.message_ts ?? body.message?.ts;
       const user = body.user?.id;
-      if (!action || !timestamp(ts) || !user || !/^[UW][A-Z0-9]+$/.test(user) || !/^household_choice_\d+$/.test(action.action_id ?? "") || !/^\d+$/.test(action.value ?? "")) return;
-      if (action.action_id !== `household_choice_${action.value}` || !timestamp(action.action_ts)) return;
+      const value = choiceValue(action?.value);
+      if (!action || !value || !timestamp(ts) || !user || !/^[UW][A-Z0-9]+$/.test(user) || !/^household_choice_\d+$/.test(action.action_id ?? "")) return;
+      if (action.action_id !== `household_choice_${value.index}` || !timestamp(action.action_ts)) return;
       const ref = this.postRef(ts);
+      // A card of Household's whose post's answer never came (its text never kept here): its text as Slack shows it, so
+      // its buttons can still be taken away (`setChoices`, `resolve`) with the text left as it is.
+      const shownText = body.message?.text;
+      if (!this.state.get(this.key("card", ts)) && typeof shownText === "string" && shownText.length > 0 && shownText.length <= 40_000) this.remember(ref, { text: shownText, notice: true });
       const place = this.state.get(this.key("place", body.message?.thread_ts ?? body.container?.thread_ts ?? ""));
-      const answer = await this.handler({ kind: "choice", ref: messageRef(this.prefix, `${ts}.${user}.${action.action_ts}`), ...(place ? { place } : {}), from: { ref: senderRef(this.team, user), name: body.user?.name ?? "Slack user" }, external: {}, answersTo: ref, index: Number(action.value), label: action.text?.text ?? "" });
+      const answer = await this.handler({ kind: "choice", ref: messageRef(this.prefix, `${ts}.${user}.${action.action_ts}`), ...(place ? { place } : {}), from: { ref: senderRef(this.team, user), name: body.user?.name ?? "Slack user" }, external: {}, answersTo: ref, index: value.index, label: action.text?.text ?? "", ...(value.tag === undefined ? {} : { tag: value.tag }) });
       if (answer) await this.bot.api.call("chat.postEphemeral", { channel: this.chat, user, text: answer, ...(body.message?.thread_ts ? { thread_ts: body.message.thread_ts } : {}) });
       return;
     }

@@ -4,6 +4,8 @@ import { HouseholdError } from "../core/errors";
 import type { AgentKey } from "../core/keys";
 import type { EditOptions } from "../infra/config-store";
 import { removeKeyFolder } from "../infra/key-folders";
+import { plainEntryKind } from "../infra/plain-folder";
+import { NotFoundError } from "../infra/config-store";
 import type { KeyListing, KeyValueStore } from "../infra/sqlite-store";
 
 /*
@@ -68,6 +70,11 @@ export interface KeyDeletionsDeps {
    * record kept for the next start's `resume`.
    */
   once?: boolean;
+  /**
+   * A pending removal decided from household.yaml (a start's record, a removal whose edit failed once its record was
+   * written): `kept` (it never committed), `deleted` (its sign-in deleted). What held the name for it lets go then (M4).
+   */
+  decided?(key: string, outcome: "kept" | "deleted", source: string): void;
 }
 
 /** What a sign-in or a key of a name whose removed key's sign-in is still being deleted is told (p6-design.md §4.11). */
@@ -149,6 +156,30 @@ export class KeyDeletions {
   }
 
   /**
+   * The sign-in data of key `key`, a name household.yaml no longer has, deleted from the sources whose folder holds some
+   * (`holding`): each source's record written first (a start finishes it if this run doesn't), then deleted in a task of
+   * its own (p68-design.md §3.8: `house key rm` of an absent name with data).
+   */
+  removeData(key: string, holding: readonly string[]): { done: Promise<void> } {
+    const parts = this.deps.sources().filter((source) => holding.includes(source.id)).map((source) => {
+      const raw = JSON.stringify({ id: this.deps.newId?.() ?? randomUUID(), at: Date.now() });
+      this.deps.records.set(deletionRecord(source.id, key), raw);
+      return { source, raw };
+    });
+    return { done: parts.length ? this.track(this.run(key, parts)) : Promise.resolve() };
+  }
+
+  /** The sources whose folder holds sign-in data of key `key` (its folder there, whatever it is). */
+  async holding(key: string): Promise<string[]> {
+    const found: string[] = [];
+    for (const source of this.deps.sources()) {
+      if (source.root === undefined) continue;
+      try { if ((await plainEntryKind(source.root, [key], `key '${key}'s sign-in`)) !== "absent") found.push(source.id); } catch { found.push(source.id); }
+    }
+    return found;
+  }
+
+  /**
    * Why nothing of key `key` may be written now: a removed key of that name whose sign-in is still being deleted (a
    * record of it in any source), or the records can't be read now. Asked under the config's lock as a key is added, and
    * by the sources under their own.
@@ -205,6 +236,7 @@ export class KeyDeletions {
     if (!this.parses(part.raw)) this.say("info", `key ${key}: a pending deletion of its sign-in in ${part.source.id} could not be read; ${kept ? "the key is there as that sign-in: kept" : "it is deleted"}`);
     if (kept) await this.retire(part.source.id, key, part.raw);
     else await this.run(key, [part]);
+    try { this.deps.decided?.(key, kept ? "kept" : "deleted", part.source.id); } catch { /* its listener's failure is never the deletion's */ }
   }
 
   /**
@@ -217,6 +249,11 @@ export class KeyDeletions {
     try { await this.resumed(key, part); } finally {
       try { hold?.release(); } catch { /* released as far as it can be */ }
     }
+  }
+
+  /** The sources whose record of key `key`'s removal is there now (or can't be read: counted, never taken for none). */
+  pendingSources(key: string): string[] {
+    return this.deps.sources().filter((source) => this.read(deletionRecord(source.id, key)).state !== "missing").map((source) => source.id);
   }
 
   /**
@@ -392,7 +429,16 @@ export async function removeKeyStopped(deps: {
   const deletions = new KeyDeletions({ records: deps.records, sources: () => deps.sources, keys: () => deps.config.conclusiveKeys(), log: deps.log, once: true });
   let signin = false;
   try {
-    const removal = await deletions.remove(key, (options) => deps.config.removeKey(key, options));
+    let removal: { done: Promise<void>; signin: boolean };
+    try {
+      removal = await deletions.remove(key, (options) => deps.config.removeKey(key, options));
+    } catch (error) {
+      // A name household.yaml has not (any more) whose sign-in data is still in a store's folder: that folder alone is
+      // recorded and deleted (a second removal after an earlier one stopped half way, say).
+      const holding = error instanceof NotFoundError && !(await deps.config.conclusiveKeys()).some((each) => each.name === key) ? await deletions.holding(key) : [];
+      if (!holding.length) throw error;
+      removal = { ...deletions.removeData(key, holding), signin: true };
+    }
     signin = removal.signin;
     await removal.done;
   } finally {

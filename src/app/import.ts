@@ -33,7 +33,9 @@ import { approvalRunFile } from "../infra/approval-store";
 import { parkedLock, carryIn, parkedAlready, copyParked, parkedLine, planParked, writeParked, type Parking } from "./parked";
 import { randomBytes } from "node:crypto";
 import { credentialRoot } from "./credential-sources";
-import { knownDataContributors } from "./agents";
+import { knownDataContributors, knownSigninFolders } from "./agents";
+import { pendingKeys } from "../infra/signin-folders";
+import { plainEntryKind } from "../infra/plain-folder";
 import { homeVolume } from "./homes";
 import { withBuiltinChannels } from "./channels";
 import { parseId } from "../core/ids";
@@ -295,13 +297,26 @@ function mergeCutOff(prior: Committing, planned: Committing): Committing {
 
 /** The import itself, its lock held: `lock` records its phase (what it moves aside, writes and replaces) before it commits. */
 async function importHeld(
-  { paths, runtime, log, now = () => new Date(), contributors = knownDataContributors(), freeBytes = freeOn, bundled = bundledPlugins() }: BackupDeps,
+  { paths, runtime, log, now = () => new Date(), contributors = knownDataContributors(), freeBytes = freeOn, bundled = bundledPlugins(), signinFolders = knownSigninFolders() }: BackupDeps,
   lock: BackupLock,
   file: string,
   { force = false, signal }: { force?: boolean; signal?: AbortSignal } = {},
   prior?: Committing,
 ): Promise<void> {
   if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) throw new HouseholdError(`no such file: ${file}`);
+  // A sign-in being saved or checked here (a stage, a candidate: A3): refused before anything changes, whatever --force
+  // says. Recovery never promotes, and a restored key of the same name and marker must not meet an unfinished save.
+  for (const folder of signinFolders) {
+    // Absent: nothing to check. A link or anything not a plain folder: refused by the restore's own checks below, in their
+    // words. One that can't be looked at: refused here (fail closed).
+    const kind = await plainEntryKind(dirname(paths.configFile), [folder], folder).catch(() => "error" as const);
+    if (kind === "error") throw new HouseholdError(`the sign-in folder ${folder} can't be read: nothing was restored; fix its permissions and try again`);
+    if (kind !== "folder") continue;
+    let found: { pending: string[]; unreadable: string[] };
+    try { found = await pendingKeys(join(dirname(paths.configFile), folder)); } catch { throw new HouseholdError(`the sign-in folder ${folder} can't be read: nothing was restored; fix its permissions and try again`); }
+    if (found.unreadable.length) throw new HouseholdError(`the sign-in data of ${found.unreadable.map((key) => `key ${key}`).join(", ")} can't be read: nothing was restored; fix its permissions (or remove the key) and try again`);
+    if (found.pending.length) throw new HouseholdError(`a sign-in of ${found.pending.map((key) => `key ${key}`).join(", ")} was being saved or checked when Household last stopped: nothing was restored (--force doesn't skip this). Start Household once so it finishes; if it stays, sign that key in again or remove it, then restore`);
+  }
   // The archive unpacked (every secret in it): in the state dir (0700), swept by the next export, import or start if
   // this one is killed.
   const staging = newStaging(paths.stateDir, "import", lock.nonce);

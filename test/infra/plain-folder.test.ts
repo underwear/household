@@ -97,8 +97,9 @@ test("a swap between the check and the open or the rename: refused, nothing outs
   // Read: replaced by another plain file (another inode) before it is opened.
   await writePlainFile(root, ["j", "auth.json"], "mine", "x");
   await expect(readPlainFile(root, ["j", "auth.json"], FILE_MAX_BYTES, "x", { checked: (path) => { renameSync(path, `${path}.old`); writeFileSync(path, "planted"); } })).rejects.toThrow("changed while it was read");
-  // Write: a folder planted under the name before the rename.
-  await expect(writePlainFile(root, ["m", "auth.json"], "mine", "x", { checked: (path) => { mkdirSync(path); } })).rejects.toThrow("not a plain folder or file");
+  // Write: a folder planted under the name before the rename (after the final guard, which is the last thing before it:
+  // P6.8a H5): the rename itself refuses it (a file never replaces a folder), nothing written.
+  await expect(writePlainFile(root, ["m", "auth.json"], "mine", "x", { checked: (path) => { mkdirSync(path); } })).rejects.toThrow();
   expect(readdirSync(join(root, "m"))).toEqual(["auth.json"]); // its temporary file gone with the failure
   expect(readFileSync(join(outside, "secret"), "utf8")).toBe("outside-secret");
 });

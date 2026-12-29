@@ -75,7 +75,11 @@ export interface UtilityAsk {
  * What a leased command runs under (p6-design.md §4.7): refused unless `still` right before it starts; run on `signal`;
  * at most `maxOutput` bytes of each stream (`UTILITY_OUTPUT_MAX` unless given), valid UTF-8.
  */
-export interface ExecGuard { still?: () => boolean; signal?: AbortSignal; maxOutput?: number }
+/**
+ * `precheck`: asked here, as often as needed, with no effect; `still`: asked by the runtime synchronously at the actual
+ * spawn (a store's dispatch happens there, H4). Without a precheck, `still` is asked here too.
+ */
+export interface ExecGuard { still?: () => boolean; precheck?: () => boolean; signal?: AbortSignal; maxOutput?: number }
 /** The most bytes a utility VM's command may print on each stream, and take in, unless its guard says less (M7). */
 export const UTILITY_OUTPUT_MAX = 64 * 1024;
 
@@ -346,7 +350,7 @@ export class UtilityVms {
     return Object.freeze({
       exec: async (command: string[], stdin?: string, timeoutMs?: number, guard?: ExecGuard): Promise<{ ok: boolean; output: string; unrun?: true }> => {
         if (closing) return { ok: false, output: "", unrun: true };
-        if (guard?.still && !guard.still()) return { ok: false, output: "", unrun: true };
+        if (guard?.precheck ? !guard.precheck() : guard?.still && !guard.still()) return { ok: false, output: "", unrun: true };
         // What goes in and comes out is bounded before anything reads it (M7): a throwaway VM's answers are untrusted.
         if (stdin !== undefined && Buffer.byteLength(stdin, "utf8") > UTILITY_OUTPUT_MAX) return { ok: false, output: "", unrun: true };
         const bounded = { ...guard, maxOutput: Math.min(guard?.maxOutput ?? UTILITY_OUTPUT_MAX, UTILITY_OUTPUT_MAX) };

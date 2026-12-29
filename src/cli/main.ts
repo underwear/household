@@ -5,7 +5,7 @@ import { OPTIONS } from "./options";
 import { parseArgs } from "node:util";
 import { runDaemon, type DashboardLink, type ReloadReport, type StatusReport } from "../app/daemon";
 import { formatVersion, householdVersion } from "../app/version";
-import { DEFAULT_AGENT, harnessVariableWords, keyKind, knownCredentialSources, knownSigninStores, LEGACY_SIGNIN_WORDS, takenProviders, typedKeyProblem, type HarnessMap } from "../app/agents";
+import { DEFAULT_AGENT, harnessVariableWords, keyKind, knownCredentialSources, knownSigninStores, LEGACY_SIGNIN_WORDS, shownKeyNote, takenProviders, typedKeyProblem, type HarnessMap } from "../app/agents";
 import { shownName } from "../core/names";
 import { unavailableWords } from "../app/channels";
 import { ChannelRegistry, configCheck, householdConfig, knownChannelKinds } from "../app/kinds";
@@ -392,7 +392,9 @@ async function list(paths: Paths, registry: ChannelRegistry, agents: HarnessMap)
   const taken = new Set(takenProviders(agents));
   for (const key of household.keys) {
     const usable = taken.has(key.provider);
-    say(`key ${key.name}  ${usable ? key.provider : shownName(key.provider, "provider")}  ${keyKind(agents, key) ?? "unknown kind"}  ${credentialWords(describeCredential(key.value, usable ? keyCredentialKind(key.value) : "opaque"))}${dated(`key:${key.name}`)}${key.houses ? `  workspaces: ${key.houses.join(", ")}` : ""}${key.note ? `  (${key.note})` : ""}${usable ? "" : "  ! no harness of this Household takes its provider: no bot runs on it"}`);
+    // An older release's generated note of a sign-in shows as its fixed note (M4); an owner's as written.
+    const note = shownKeyNote(key);
+    say(`key ${key.name}  ${usable ? key.provider : shownName(key.provider, "provider")}  ${keyKind(agents, key) ?? "unknown kind"}  ${credentialWords(describeCredential(key.value, usable ? keyCredentialKind(key.value) : "opaque"))}${dated(`key:${key.name}`)}${key.houses ? `  workspaces: ${key.houses.join(", ")}` : ""}${note ? `  (${note})` : ""}${dated(`signin:${key.name}`)}${usable ? "" : "  ! no harness of this Household takes its provider: no bot runs on it"}`);
   }
   // A source's secret: which source and account give its value (its marker is no credential to describe).
   const valueWords = (value: string) => { const marker = sourceMarker(value); return marker ? `from ${marker.source} account ${marker.account}` : isSourceManaged(value) ? "from a credential source (unreadable)" : credentialWords(describeCredential(value, "opaque")); };

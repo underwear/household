@@ -1,0 +1,26 @@
+{
+  "name": "household-plugin-codex-chatgpt",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "household": {
+    "id": "codex-chatgpt",
+    "label": "ChatGPT sign-in",
+    "description": "Household's own ChatGPT sign-ins: made with a device code and renewed by Codex in throwaway VMs, kept by Household, so bots on Codex run on the subscription.",
+    "defaultEnabled": true,
+    "entry": { "daemon": "./daemon.ts" },
+    "grants": ["credential-source"],
+    "provides": {
+      "credentialSources": [{
+        "id": "codex-chatgpt",
+        "hosts": ["chatgpt.com"],
+        "utility": {
+          "image": { "harness": "codex-app-server" },
+          "home": "/home/agent",
+          "hosts": ["auth.openai.com"]
+        }
+      }]
+    }
+  }
+}

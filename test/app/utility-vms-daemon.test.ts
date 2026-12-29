@@ -4,7 +4,7 @@ import { bundledPlugins, type BundledPlugin } from "../../src/app/plugins";
 import { INSIDE_RELOAD_WORDS } from "../../src/app/utility-vms";
 import { credentialRoot } from "../../src/app/credential-sources";
 import { readFileSync, writeFileSync } from "node:fs";
-import { claudeSignin, SigninStore } from "../../src/agent-adapters/claude-code-tmux/credential-source";
+import { claudeSignin, SigninStore } from "../fixtures/v0261/credential-source";
 import { decide } from "../../src/core/egress";
 import type { ContainerSpec } from "../../src/infra/runtime";
 import type { HouseholdPlugin, PluginContext, PluginUtilityVm, UtilityPhase } from "../../src/plugin-api";
@@ -91,7 +91,7 @@ function expectUtilityRules(f: HouseholdFixture, spec: ContainerSpec, hosts: rea
 
 test("the built-in Claude sign-in boots through core's utility VMs: the bundled locked image, its own subject reaching its sign-in hosts alone, never intercepted, no relay or MCP tools", async () => {
   const f = await householdFixture();
-  f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?code=true&state=fixture" : "READY");
+  f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?z-5ZKx9cfAuozgUxafFhnRw3NUTSsmQHFGEfmhgbGNM6A" : "READY");
   const daemon = await f.start();
   try {
     const signin = await f.api("POST", "/api/sources/claude-signin/signin", { key: "claude-fixture" });
@@ -114,7 +114,7 @@ test("the built-in Claude sign-in boots through core's utility VMs: the bundled 
 
 test("a release-like start: a sign-in VM's image is the lock's, by name, with no folder to build", async () => {
   const f = await householdFixture();
-  f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?code=true&state=fixture" : "READY");
+  f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?z-5ZKx9cfAuozgUxafFhnRw3NUTSsmQHFGEfmhgbGNM6A" : "READY");
   const contexts = new Map<string, string | undefined>();
   const prepare = f.runtime.prepareImage.bind(f.runtime);
   Object.assign(f.runtime, { prepareImage: async (tag: string, context?: string) => { contexts.set(tag, context); return prepare(tag); } });
@@ -266,7 +266,7 @@ test("refused while Household is still starting (a plugin asking from a timer be
   // A workspace named household-auth (Household refuses to make one; a hand edit can): no sign-in VM boots.
   {
     const f = await householdFixture();
-    f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?code=true&state=fixture" : "READY");
+    f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?z-5ZKx9cfAuozgUxafFhnRw3NUTSsmQHFGEfmhgbGNM6A" : "READY");
     await f.config.createHouse("authx");
     writeFileSync(f.paths.configFile, readFileSync(f.paths.configFile, "utf8").replaceAll("authx", "household-auth"));
     const daemon = await f.start();
@@ -285,7 +285,7 @@ test("refused while Household is still starting (a plugin asking from a timer be
 
 test("a stop with two sign-ins waiting for their codes and a renewal queued behind them is prompt: the queued renewal is refused (it handed nothing in), none boots, before or after the queue drains", async () => {
   const f = await householdFixture();
-  f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?code=true&state=fixture" : "READY");
+  f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?z-5ZKx9cfAuozgUxafFhnRw3NUTSsmQHFGEfmhgbGNM6A" : "READY");
   // A sign-in due for renewal on a placed bot: the keeper renews it a second after the start's reload.
   await new SigninStore(credentialRoot(f.paths.configFile, claudeSignin)).save("sub", { accessToken: "sk-ant-oat01-due", refreshToken: "sk-ant-ort01-due", expiresAt: Date.now() + 30 * 60_000, refreshTokenExpiresAt: Date.now() + 20 * 86_400_000, scopes: ["user:inference"] }, { orgId: "org-1" }, Date.now());
   await f.config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
@@ -433,7 +433,7 @@ test("one deadline for the stop's VM work: a renewal VM's first removal that nev
 
 test("a sign-in request whose VM's removal is held unwinds at the stop's deadline, refused: the stop no longer waits for it through the control socket", async () => {
   const f = await householdFixture();
-  f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?code=true&state=fixture" : "READY");
+  f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?z-5ZKx9cfAuozgUxafFhnRw3NUTSsmQHFGEfmhgbGNM6A" : "READY");
   const boot = holdBoots(f);
   const daemon = await f.start({ stopLeaseWaitMs: 2000 });
   let stopped = false;
@@ -496,7 +496,7 @@ test("an active built-in renewal exchange still saves at a stop: its rotated tok
   const f = await householdFixture();
   f.runtime.output = () => "READY";
   await dueRenewal(f);
-  const { credentialsFile } = await import("../../src/agent-adapters/claude-code-tmux/signin");
+  const { credentialsFile } = await import("../fixtures/v0261/signin");
   const fresh = { accessToken: "sk-ant-oat01-renewed", refreshToken: "sk-ant-ort01-renewed", expiresAt: Date.now() + 8 * 3_600_000, refreshTokenExpiresAt: Date.now() + 20 * 86_400_000, scopes: ["user:inference"] };
   // The exchange (`claude auth login` with the refresh token) waits until released; then Claude Code's files are read.
   let exchange!: () => void;
@@ -531,7 +531,7 @@ test("an active built-in renewal exchange still saves at a stop: its rotated tok
 
 test("the next start's sweep removes a sign-in VM a stop left behind (this instance's label), and no other's", async () => {
   const f = await householdFixture();
-  f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?code=true&state=fixture" : "READY");
+  f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?z-5ZKx9cfAuozgUxafFhnRw3NUTSsmQHFGEfmhgbGNM6A" : "READY");
   const first = await f.start();
   let labels: Record<string, string>;
   try {
@@ -555,7 +555,7 @@ test("the next start's sweep removes a sign-in VM a stop left behind (this insta
 
 test("the renewal wait takes what is left of the one deadline: a slow close before it leaves it no time of its own", async () => {
   const f = await householdFixture();
-  f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?code=true&state=fixture" : "READY");
+  f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?z-5ZKx9cfAuozgUxafFhnRw3NUTSsmQHFGEfmhgbGNM6A" : "READY");
   await dueRenewal(f);
   // The renewal's exchange never ends; a sign-in VM waits for its code.
   let inExchange = false;

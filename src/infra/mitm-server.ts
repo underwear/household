@@ -83,10 +83,15 @@ export interface InterceptorOptions {
  * refused at once (403) with its own words; `"source-failed"`: one whose source's plugin (`label`) is not working and
  * holds no token for it any more (p6-design.md §4.8), likewise.
  */
-export type TokenOutlook = { ended: true | "source-off" | "source-failed"; label?: string; elsewhere?: true } | { renewal?: Promise<void>; none?: true };
+export type TokenOutlook = { ended: true | "source-off" | "source-failed"; label?: string; elsewhere?: true } | { moved: true; none?: never; renewal?: never; life?: never } | { renewal?: Promise<void>; none?: true; life?: string };
 
 /** What a request on a managed key without a token now is told (503), fixed: it names no key, file or secret. */
 export const TOKEN_UNAVAILABLE = "the key's sign-in has no token right now (it is being renewed); try again shortly";
+/**
+ * What a request on a sign-in's key is told when the key's sign-in changed while it waited or came in (signed in again,
+ * removed and added: another life, p68-design.md §3.7): 503, try again; never the successor's token for it.
+ */
+export const SIGNIN_CHANGED = "the key's sign-in changed while the request waited: try again";
 /** What a request is told when the rule that filled its credential no longer allows it for this host (503: try again). */
 export const CREDENTIAL_NO_LONGER_ALLOWED = "the request's credential is no longer allowed for this host: try again";
 /** What one is told when the value it carried was replaced while it came in (503: try again with the new one). */
@@ -210,6 +215,8 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
          * in by: asked again right before it goes (a body read in between), never filled again.
          */
         const filledIn: { key: boolean; rule: CredentialRule; value: string }[] = [];
+        /** The life each stored sign-in's key was first vetted under (p68-design.md §3.7): a request stays bound to it. */
+        const intended = new Map<CredentialRule, string>();
         if (keys.length > 0) {
           const read = () => keys.map((credential) => ({ credential, secret: options.readSecret(credential.secret) }));
           let secrets = read();
@@ -221,13 +228,15 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
            * off, or its sign-in ended, is refused at once (403), never told to try again.
            */
           const vet = (signal: AbortSignal) => {
-            const said = secrets.filter(({ credential }) => credential.managed).map(({ credential, secret }) => ({ credential, outlook: options.tokenComing?.(credential.secret, signal, undefined, secret) ?? {} }));
+            const said = secrets.filter(({ credential }) => credential.managed).map(({ credential, secret }) => ({ credential, outlook: options.tokenComing?.(credential.secret, signal, intended.get(credential), secret) ?? {} }));
             secrets = secrets.map((entry) => (said.some(({ credential, outlook }) => credential === entry.credential && "none" in outlook && outlook.none) ? { ...entry, secret: undefined } : entry));
             return said;
           };
           const hold = new AbortController();
           const first = vet(hold.signal);
           if (first.some(({ outlook }) => "ended" in outlook)) { hold.abort(); return refuse(endedWords(first.map(({ outlook }) => outlook))); }
+          // Each stored sign-in's key bound to the life it has now: what the hold, and the check before it goes, hold it to.
+          for (const { credential, outlook } of first) if ("life" in outlook && outlook.life !== undefined) intended.set(credential, outlook.life);
           if (missing().length > 0) {
             // A sign-in between tokens: held while its renewal is under way (bounded), then tried once more. Still none:
             // 503 with when to try again (it may be back in a moment), never anything sent without it.
@@ -242,6 +251,8 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
               settled.abort();
               const after = vet(settled.signal);
               if (after.some(({ outlook }) => "ended" in outlook)) return refuse(endedWords(after.map(({ outlook }) => outlook)));
+              // Its sign-in changed while it waited (signed in again, removed and added): tried again, never the successor's token.
+              if (after.some(({ outlook }) => "moved" in outlook)) return refuse(SIGNIN_CHANGED, 503, { "retry-after": String(TOKEN_RETRY_AFTER_S) });
             }
             hold.abort();
             if (missing().length > 0) return refuse(TOKEN_UNAVAILABLE, 503, { "retry-after": String(TOKEN_RETRY_AFTER_S) });
@@ -316,8 +327,9 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
               continue;
             }
             if (used.key) {
-              const said = options.tokenComing?.(used.rule.secret, now.signal, undefined, used.value) ?? {};
+              const said = options.tokenComing?.(used.rule.secret, now.signal, intended.get(used.rule), used.value) ?? {};
               if ("ended" in said) return refuse(endedWords([said]));
+              if ("moved" in said) return later(SIGNIN_CHANGED);
               if (said.none || options.readSecret(used.rule.secret) !== used.value) return unavailable(true);
               continue;
             }

@@ -2,12 +2,12 @@ import { expect, spyOn, test } from "bun:test";
 import * as childProcess from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
+import { codexSubscription } from "./codex-source";
 import { credentialRoot } from "../../src/app/credential-sources";
 import { keySecret } from "../../src/app/gateway";
 import { INSIDE_RELOAD_WORDS } from "../../src/app/utility-vms";
 import { waitFor } from "../helpers";
-import { storeText } from "../agent-adapters/codex-store-fixture";
+import { storeText } from "../plugins/codex-chatgpt-kit";
 import { fakeCodexUtility } from "./codex-utility-fake";
 import { FIXTURE, householdFixture, type HouseholdFixture } from "./household-fixture";
 
@@ -86,7 +86,7 @@ test("M2: a renewal that leaves the store as it was is one failure: the reloads 
     await f.reload();
     await Bun.sleep(500);
     expect(codex.exchanges).toBe(1);
-    expect(f.lines.some((line) => line.includes("Codex subscription refresh failed; its current token stays in use, next try in 30 s"))).toBe(true);
+    expect(f.lines.some((line) => line.includes("ChatGPT sign-in 'chatgpt': renewal failed; its current token stays in use, next try in 30 s"))).toBe(true);
   } finally {
     await daemon.stop();
   }
@@ -132,7 +132,8 @@ test("stop: an exchange under way still saves before the stop returns; one past 
         expect(f.runtime.lastingExecs.some((each) => each.includes(": bun -e"))).toBe(true);
       } else {
         await stopping;
-        expect(f.lines.some((line) => line.includes("a ChatGPT sign-in's renewal did not finish before Household stopped; if its bots get no answers, sign in again"))).toBe(true);
+        // The plugin's lease ended at the stop's deadline, said in the stop's fixed words (P6.9: the plugin's renewal).
+        expect(f.lines.some((line) => line.includes("plugin ChatGPT sign-in: a renewal (renewal of ChatGPT sign-in chatgpt) did not finish before Household stopped; if its bots get no answers, sign in again"))).toBe(true);
         release();
       }
     } finally {
@@ -204,13 +205,15 @@ test("review M6 (GPT's repro): a queued renewal of a key whose last bot moved to
   const daemon = await f.start();
   try {
     await waitFor(() => codex.inExchange, 10_000);
-    // The second key's only bot moves to a pasted key while its renewal waits behind the first.
-    await f.config.updatePet(FIXTURE.house, "coder2", { key: "pasted" });
+    // Both keys are due at once: the worker takes them one at a time, in no promised order (P6.9's keeper asks per key).
+    // The other key's only bot moves to a pasted key while its renewal waits behind the first.
+    const first = JSON.parse(codex.inputs[0]!).tokens.account_id as string;
+    await f.config.updatePet(FIXTURE.house, first === "own-account" ? "coder2" : "coder", { key: "pasted" });
     await f.reload();
     release();
     await Bun.sleep(3000);
     const accounts = codex.inputs.map((input) => JSON.parse(input).tokens.account_id);
-    expect(accounts).toEqual(["own-account"]);
+    expect(accounts).toEqual([first]);
   } finally {
     release();
     await daemon.stop();
@@ -219,7 +222,7 @@ test("review M6 (GPT's repro): a queued renewal of a key whose last bot moved to
 
 const signinStore = () => storeText({ expiresAt: Date.now() + 10 * 86_400_000, issuedAt: Date.now(), account: "own-account", refresh: "refresh-signed-in" });
 
-test("review H3 (GPT's repro): a stop that comes while a sign-in is being saved waits for it (bounded): the key and its store land together", async () => {
+test("review H3 (GPT's repro), under core's saves (p68-design.md §3.4): a stop that comes while a sign-in's save waits before its first rename waits for it (bounded), then refuses it: neither the key nor its store lands", async () => {
   const f = await householdFixture();
   fakeCodexUtility(f.runtime, { login: { store: signinStore } });
   f.runtime.output = () => JSON.stringify({ ready: true, busy: false, dialog: false });
@@ -239,15 +242,16 @@ test("review H3 (GPT's repro): a stop that comes while a sign-in is being saved 
     expect(stopped).toBe(false);
     release.resolve();
     await stopping;
-    expect((await f.config.load()).keys.some((key) => key.name === "chatgpt")).toBe(true);
-    expect(existsSync(join(credentialRoot(f.paths.configFile, codexSubscription), "chatgpt", "auth.json"))).toBe(true);
+    // Past the stop's cutoff a save that has not issued its first rename is refused (A3): nothing published, no file.
+    expect((await f.config.load()).keys.some((key) => key.name === "chatgpt")).toBe(false);
+    expect(existsSync(join(credentialRoot(f.paths.configFile, codexSubscription), "chatgpt", "auth.json"))).toBe(false);
   } finally {
     release.resolve();
     if (!stopped) await daemon.stop().catch(() => {});
   }
 }, 40_000);
 
-test("review M4 (GPT's repro): a sign-in under way never reclaims a name after a pasted key of that name was removed", async () => {
+test("review M4, under the name fences (p68-design.md §3.1, A9): a paste of a name a sign-in is under way for is refused, so no pasted key's removal can race its save; the sign-in saves its own key", async () => {
   const f = await householdFixture();
   const finish = Promise.withResolvers<void>();
   fakeCodexUtility(f.runtime, { login: { store: signinStore, finish: () => finish.promise } });
@@ -255,12 +259,11 @@ test("review M4 (GPT's repro): a sign-in under way never reclaims a name after a
   try {
     const started = await f.api("POST", "/api/sources/codex-chatgpt/signin", { key: "reused" });
     expect(started!.status).toBe(201);
-    // Meanwhile a pasted key takes the name, and is removed.
-    expect((await f.api("POST", "/api/keys", { name: "reused", provider: "openai", value: "sk-proj-pasted-key-of-the-test-0123456789" }))!.status).toBeLessThan(300);
-    expect((await f.api("DELETE", "/api/keys/reused"))!.status).toBeLessThan(300);
+    const pasted = await f.api("POST", "/api/keys", { name: "reused", provider: "openai", value: "sk-proj-pasted-key-of-the-test-0123456789" });
+    expect(pasted!.status).toBeGreaterThanOrEqual(400);
+    expect(JSON.stringify(pasted!.body)).toContain("a sign-in of key 'reused' is under way");
     finish.resolve();
-    await Bun.sleep(1000);
-    expect((await f.config.load()).keys.some((key) => key.name === "reused")).toBe(false);
+    await waitFor(() => existsSync(join(credentialRoot(f.paths.configFile, codexSubscription), "reused", "auth.json")), 10_000);
   } finally {
     finish.resolve();
     await daemon.stop();
@@ -268,14 +271,13 @@ test("review M4 (GPT's repro): a sign-in under way never reclaims a name after a
 }, 40_000);
 
 for (const late of [false, true]) {
-  test(`review M4 round 2 (GPT's repro): a removal holding the config's lock while the sign-in saves${late ? ", its confirmation late (the save gets the lock first)" : ""}: the save publishes nothing`, async () => {
+  test(`review M4 round 2, with the name's own Codex key (Opus m11): a removal holding the config's lock while a re-sign-in saves${late ? ", its confirmation late" : ""}: the save publishes nothing`, async () => {
     const { ConfigStore } = await import("../../src/infra/config-store");
     const f = await householdFixture();
     const finish = Promise.withResolvers<void>();
     fakeCodexUtility(f.runtime, { login: { store: signinStore, finish: () => finish.promise } });
-    // The real DELETE's edit: in its precondition, under the config's lock, the login is let go and the removal waits
-    // 125 ms (the sign-in reaches its save meanwhile and waits for that lock). `late`: the removal's edit is told done
-    // only 1.5 s after it let the lock go, the save's edit running in between.
+    // The name is a Codex sign-in already (a paste meanwhile is refused now by the sign-in's fence: p68-design.md §3.1).
+    await f.config.addKey("reused", { provider: "openai", value: "codex-chatgpt:own-account" });
     const realRemove = ConfigStore.prototype.removeKey;
     const remove = spyOn(ConfigStore.prototype, "removeKey").mockImplementation(async function (this: InstanceType<typeof ConfigStore>, name, options = {}) {
       const written = await realRemove.call(this, name, { ...options, precondition: async (household) => {
@@ -290,12 +292,11 @@ for (const late of [false, true]) {
     try {
       const started = await f.api("POST", "/api/sources/codex-chatgpt/signin", { key: "reused" });
       expect(started!.status).toBe(201);
-      expect((await f.api("POST", "/api/keys", { name: "reused", provider: "openai", value: "sk-proj-pasted-key-of-the-test-0123456789" }))!.status).toBeLessThan(300);
       const removed = await f.api("DELETE", "/api/keys/reused");
       expect(removed!.status).toBe(200);
       await Bun.sleep(1500);
       expect((await f.config.load()).keys.some((key) => key.name === "reused")).toBe(false);
-      expect(existsSync(join(credentialRoot(f.paths.configFile, codexSubscription), "reused", "auth.json"))).toBe(false);
+      await waitFor(() => !existsSync(join(credentialRoot(f.paths.configFile, codexSubscription), "reused", "auth.json")), 5000);
     } finally {
       remove.mockRestore();
       finish.resolve();

@@ -203,11 +203,24 @@ export async function credentialDatesFor(paths: Paths, houses: readonly string[]
   };
   const keys = await view<KeyView[]>("/api/keys");
   if (!keys) return dates;
-  for (const key of keys) dates.set(`key:${key.name}`, credentialDates(key.createdAt, key.updatedAt, cliDay));
+  for (const key of keys) {
+    dates.set(`key:${key.name}`, credentialDates(key.createdAt, key.updatedAt, cliDay));
+    // A sign-in's: whose (checked by the daemon), until when, or why its token is withheld with its repair (m7).
+    if (key.signin) dates.set(`signin:${key.name}`, signinWords(key.signin));
+  }
   for (const house of houses) {
     for (const secret of (await view<SecretView[]>(`${housePath(house)}/secrets`)) ?? []) dates.set(`secret:${house}/${secret.name}`, credentialDates(secret.createdAt, secret.updatedAt, cliDay));
   }
   return dates;
+}
+
+/** A sign-in key's line as `house ls` says it: why it is withheld (with its repair), or whose it is and until when. */
+export function signinWords(signin: NonNullable<KeyView["signin"]>, now = Date.now()): string {
+  if (signin.problem) return `! ${signin.problem}`;
+  const who = [signin.email, signin.orgName, signin.subscriptionType].filter(Boolean).join(" · ");
+  const token = signin.expiresAt > now ? `token until ${new Date(signin.expiresAt).toLocaleString()}` : "";
+  const again = signin.endsAt === null ? "" : signin.endsAt <= now ? "its sign-in has ended: sign in again" : `sign in again by ${cliDay(signin.endsAt)}`;
+  return `signed in${who ? `: ${who}` : ""}${[token, again].filter(Boolean).map((part) => `, ${part}`).join("")}`;
 }
 
 /** Calls the daemon's web API; its error message when it answers with one. */

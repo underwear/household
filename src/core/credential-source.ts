@@ -74,11 +74,37 @@ export interface SigninInfo {
   email?: string;
   orgName?: string;
   subscriptionType?: string;
-  /** When its current token runs out (renewed well before). */
+  /** When its current token runs out (renewed well before); 0 when not known. */
   expiresAt: number;
   /** When the sign-in itself ends. */
   endsAt?: number;
   renewedAt?: number;
+  /** Why its token is served to no one now (a stored source's key: p68-design.md §3.6, A4), with its repair (`withheldWords`). */
+  withheld?: SigninWithheld;
+  /** Why no plugin keeps it now (its plugin off, failed, missing or replaced: GPT M6), in core's words; served to no one. */
+  unavailable?: string;
+}
+
+/**
+ * Why a stored sign-in's token is served to no one (p68-design.md §3.6, A4): a renewal's result waits to be checked
+ * (`pending`), a check found it another account's (`foreign`), its files don't match its key (`mismatch`), a crash left
+ * its data unfinished (`incomplete`), or it couldn't be checked as Household started (`stuck`).
+ */
+export type SigninWithheld = "pending" | "unconfirmed" | "foreign" | "mismatch" | "incomplete" | "stuck";
+
+/** What the owner is told of a withheld sign-in, with its repair (`again`: how to sign key `key` in again). */
+export function withheldWords(state: SigninWithheld, again: string): string {
+  switch (state) {
+    // One text for every stored source (P6.9 M5): each checks on its own cadence, only while its plugin is on and a bot
+    // uses the key; no source's retry arithmetic in it.
+    case "pending": return `the renewed sign-in is waiting for a check; its bots get no answers meanwhile. Household retries automatically while the sign-in plugin is on and a bot uses this key; if it stays so, sign in again: ${again}`;
+    // Its checks given up (`pending` and said ended by its keeper): one state, the same in status, the key view and the gateway.
+    case "unconfirmed": return `couldn't confirm the account after its renewal (Household stopped checking): sign in again (${again})`;
+    case "foreign": return `a renewal came back signed in to another account: it is kept aside and never used. Sign in again (${again}), or remove the key`;
+    case "mismatch": return `its sign-in data doesn't match the key: sign in again (${again})`;
+    case "incomplete": return `a crash left its sign-in data unfinished: sign in again (${again}), or remove the key`;
+    case "stuck": return `its sign-in data couldn't be checked as Household started: restart Household to check it again, or sign in again (${again}), or remove the key`;
+  }
 }
 
 /** The account a new sign-in is of, as its provider says. */
@@ -95,7 +121,7 @@ export type SigninVmMode = "signin" | "renew";
  * How far a sign-in VM's boot has got: waiting for one of its source's two places, getting its image (the first one
  * downloads it), booting, its harness's login.
  */
-export type SigninPhase = "queued" | "image" | "booting" | "login";
+export type SigninPhase = "renewal" | "queued" | "image" | "booting" | "login";
 /**
  * What a command in a sign-in VM runs under: `still`, asked synchronously right before it is spawned (false: nothing
  * runs, `unrun`); `signal`, its own abort (a removed key's renewal ended); `maxOutput`, the most bytes of each stream it
@@ -225,8 +251,11 @@ export interface SigninProgress { phase: SigninPhase; since: number; startedAt: 
 
 /** A sign-in by a link out and a code typed back: one per key at a time, each for a while. */
 export interface CodeSignin {
-  /** Starts key `key`'s sign-in and gives its link; a start for a key whose start is under way joins it. */
-  start(key: string): Promise<PendingSignin>;
+  /**
+   * Starts key `key`'s sign-in and gives its link; a start for a key whose start is under way joins it. `attempt`: the
+   * caller's own id for it, where the flow takes one (a cancel by it before the link exists ends it).
+   */
+  start(key: string, attempt?: string): Promise<PendingSignin>;
   /** Hands the person's code to sign-in `id`; saves its key. */
   finish(id: string, code: string): Promise<SigninAccount>;
   cancel(id: string): Promise<void>;
@@ -346,7 +375,13 @@ export interface CredentialSource {
    * Household signs in again (its keys say so).
    */
   readonly backup: BackupData;
-  start(deps: CredentialSourceDeps): LiveCredentialSource;
+  /**
+   * A source whose sign-ins core stores for the registry's plugin of it (p68-design.md §2.1: its declaration built from
+   * Household's shipped facts, `staticSource`): never started here; its plugin keeps its keys, core its files.
+   */
+  readonly stored?: true;
+  /** Starts it (a built-in source's); absent for a stored one (its plugin does the IO). */
+  start?(deps: CredentialSourceDeps): LiveCredentialSource;
 }
 
 /** The VM a credential source's sign-ins and renewals boot (`CredentialSource.utility`). */

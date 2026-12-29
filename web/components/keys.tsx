@@ -112,7 +112,12 @@ export function KeysSection({ keys, houses, providers, setup, noteMax, refresh, 
               {key.problem && <span className="error">{key.problem}</span>}
             </Cell>
             <Cell lines>
-              {key.signin ? (
+              {key.signin?.problem ? (
+                <>
+                  {(key.signin.email || key.signin.orgName) && <span>Signed in · {signinAccount(key.signin, signinOf(setup, key)?.service ?? "its")}</span>}
+                  <span className="error">Its bots get no token: {key.signin.problem}</span>
+                </>
+              ) : key.signin ? (
                 <>
                   <span>Signed in · {signinAccount(key.signin, signinOf(setup, key)?.service ?? "its")}</span>
                   <SigninLine signin={key.signin} />
@@ -138,6 +143,7 @@ export function KeysSection({ keys, houses, providers, setup, noteMax, refresh, 
           providers={providers}
           noteMax={noteMax}
           keyView={editing}
+          keepsAccount={signinOf(setup, editing)?.keepsAccount === true}
           onClose={() => setEditing(undefined)}
           save={(name, fields) => save(api.updateKey(name, fields), `Key ${name} saved`)}
         />
@@ -199,6 +205,8 @@ interface KeyDialogProps {
   noteMax?: number;
   /** The key to edit; none: a new one. */
   keyView?: KeyView;
+  /** Its sign-in keeps its account when signed in again (a stored source's, A5). */
+  keepsAccount?: boolean;
   onClose: () => void;
   save: (name: string, fields: KeyFields) => Promise<void>;
 }
@@ -207,7 +215,7 @@ interface KeyDialogProps {
  * A key's form: its name (new keys only), provider, value and note; the config's errors show in it. The value is
  * write-only: an edit starts empty, a new one typed in replaces it, and left empty the key keeps its own.
  */
-export function KeyDialog({ houses = [], providers, noteMax, keyView, onClose, save }: KeyDialogProps) {
+export function KeyDialog({ houses = [], providers, noteMax, keyView, keepsAccount = false, onClose, save }: KeyDialogProps) {
   const [name, setName] = useState(keyView?.name ?? "");
   const [provider, setProvider] = useState<string>(keyView?.provider ?? providers[0] ?? "");
   const [value, setValue] = useState("");
@@ -230,7 +238,7 @@ export function KeyDialog({ houses = [], providers, noteMax, keyView, onClose, s
           <>
             {!keyView && <TextField label="Name" mono value={name} onChange={setName} placeholder="work" />}
             {keyView && signedIn(keyView) ? (
-              <p className="hint">A sign-in: its tokens stay with Household. To change the account, use Sign in again.</p>
+              <p className="hint">A sign-in: its tokens stay with Household. {keepsAccount ? "Sign in again renews it for the same account; another account goes under another key name." : "Sign in again to renew it, or to move it to another account."}</p>
             ) : (
               <>
                 <SelectField label="Provider" value={provider} onChange={setProvider} options={[...(keyView && !providers.includes(keyView.provider) ? [{ value: keyView.provider, label: `${keyView.provider} (no harness takes it)` }] : []), ...providers.map((each) => ({ value: each, label: each }))]} />

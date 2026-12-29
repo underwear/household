@@ -81,7 +81,10 @@
 //   or a template with whitespace anywhere in its text, JSX text), comments and module specifiers don't count; the
 //   code inside a template's substitutions does. Homes, where a vendor may be named (AGENTS.md's seams): the adapter
 //   folders, the six registries, a bundled harness plugin's folder (`src/plugins/claude-code/`: what an agent adapter's
-//   folder was, p6-design.md D15), and a folder or file named after the vendor or `<vendor>-connector…` files or folders.
+//   folder was, p6-design.md D15), and a folder or file named after the vendor or `<vendor>-connector…` files or folders,
+//   or a bundled sign-in plugin's folder `src/plugins/<vendor>-signin/` (p68-design.md §2.1), only there, or a bundled
+//   sign-in plugin's folder for its own vendors (`src/plugins/codex-chatgpt/`: a credential source booting a harness's
+//   image, P6.9).
 // - home-paths counts, outside src/app/homes.ts and src/core/names.ts (where they are defined), every reference to
 //   `petVolume` or `homesDirectory` (and the homes module's names outside its allowlist and marked daemon lines),
 //   every template or concatenation ending in `.home` or into `homes/`, every `join(…)` or `resolve(…)` with a literal
@@ -340,15 +343,21 @@ function vendorOfPackage(pkg: string): string | undefined {
 /**
  * Where a vendor's name may appear: anywhere in the adapters and the registries, and in modules named after the
  * vendor: a folder (`infra/slack/`), a file (`infra/inbox-pollers/telegram.ts`) or `<vendor>-connector…`, a file
- * (`app/slack-connectors.ts`, `core/whatsapp-connectors.ts`) or a folder (a connector plugin's, `plugins/slack-connector/`).
+ * (`app/slack-connectors.ts`, `core/whatsapp-connectors.ts`) or a folder (a connector plugin's, `plugins/slack-connector/`),
+ * and a sign-in plugin's folder (`plugins/claude-signin/`, or a bundled one's for its own vendors: `plugins/codex-chatgpt/`).
  */
 export function vendorHome(file: string, vendor: string, plugins: PluginNames = NO_PLUGIN_NAMES): boolean {
   if (isAdapterPath(file) || REGISTRIES.has(file)) return true;
   // A bundled harness plugin (one with an image folder): an agent adapter's folder, moved (p6-design.md §3.3, D15).
   const plugin = pluginDir(file);
   if (plugin !== undefined && plugins.images?.has(plugin)) return true;
+  // A bundled sign-in plugin (a credential source booting a harness's image): the seam of the vendors it is for (its
+  // folder's name, its sign-in VM's harness, its hosts), never of another (P6.9).
+  if (plugin !== undefined && plugins.signins?.get(plugin)?.has(vendor)) return true;
   const segments = file.split("/");
   const base = segments.pop()!.replace(/\.tsx?$/, "");
+  // A bundled sign-in plugin's own folder (`src/plugins/<vendor>-signin/`): that vendor's home, nowhere else.
+  if (segments[0] === "src" && segments[1] === "plugins" && segments[2] === `${vendor}-signin`) return true;
   return segments.some((segment) => segment === vendor || segment.startsWith(`${vendor}-connector`)) || base === vendor || base.startsWith(`${vendor}-connector`);
 }
 
@@ -574,6 +583,11 @@ export interface PluginNames {
   toolPrefixes: ReadonlyMap<string, string>;
   /** Each bundled harness plugin's image folders (plugin-image): `src/plugins/<id>` → its contexts and their shared files, as repository paths. */
   images?: ReadonlyMap<string, readonly PluginImage[]>;
+  /**
+   * Each bundled sign-in plugin's folder (`src/plugins/<id>`: one providing a credential source with sign-in VMs,
+   * `utility`) → the vendors it is for: those its folder's name, its id, its sign-in VM's harness and its hosts name.
+   */
+  signins?: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
 /** A harness's image folder in a bundled plugin (plugin-image): the context and the files of it the daemon shares, as repository paths. */
@@ -592,6 +606,7 @@ export function pluginNames(root: string): PluginNames {
   const tags = new Map<string, string>();
   const toolPrefixes = new Map<string, string>();
   const images = new Map<string, PluginImage[]>();
+  const signins = new Map<string, Set<string>>();
   // In name order: which of two plugins a clash names does not depend on the file system.
   for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
     const path = `${PLUGINS}/${entry.name}/package.json`;
@@ -626,6 +641,13 @@ export function pluginNames(root: string): PluginNames {
       else names.set(name, { plugin: id, sorts: new Set([...(names.get(name)?.sorts ?? []), sort]) });
     }
     toolPrefixes.set(`${id.replaceAll("-", "_")}_`, id);
+    // A sign-in plugin: a credential source whose sign-ins boot a harness's image (`utility`), a vendor's seam (P6.9).
+    const sources = provides.credentialSources;
+    const signing = Array.isArray(sources) ? (sources as { hosts?: unknown; utility?: { image?: { harness?: unknown }; hosts?: unknown } }[]).filter((source) => source?.utility !== undefined) : [];
+    if (signing.length) {
+      const named = [entry.name, id, ...signing.flatMap((source) => [source.utility?.image?.harness, ...(Array.isArray(source.utility?.hosts) ? source.utility.hosts : []), ...(Array.isArray(source.hosts) ? source.hosts : [])])].filter((each): each is string => typeof each === "string").join(" ");
+      signins.set(`${PLUGINS}/${entry.name}`, new Set([...named.matchAll(VENDORS)].map((match) => match[0].toLowerCase())));
+    }
     // Its harnesses' image folders (plugin-image), each a folder of its own and its shared files inside it.
     const harnesses = provides.harnesses;
     if (harnesses !== undefined && !Array.isArray(harnesses)) throw bad("household.provides.harnesses is not a list");
@@ -640,7 +662,7 @@ export function pluginNames(root: string): PluginNames {
       images.set(folder, [...(images.get(folder) ?? []), { context, shared: new Set((shared as string[]).map((file) => posix.normalize(posix.join(context, file)))) }]);
     }
   }
-  return { names, tags, toolPrefixes, images };
+  return { names, tags, toolPrefixes, images, signins };
 }
 
 /** The sort of plugin name a property, variable or parameter of this name holds (`kind`, `channelKinds`, `PLATFORMS`, `pluginId`), if any. */
