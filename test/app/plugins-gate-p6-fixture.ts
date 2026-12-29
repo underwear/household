@@ -212,6 +212,8 @@ export async function p6Gate(options: { due?: boolean } = {}) {
     },
     /** What Household told `pet`'s chats (its notices), as its chat history keeps them (every bot under the name). */
     notices: (pet: string) => noticesOf(f, pet),
+    /** The format each of those notices was sent in (`plain` or `html`), in turn. */
+    noticeFormats: (pet: string) => noticesOf(f, pet, 0, true),
     /** The same, of the bot under the name now only: its chat history from its incarnation's floor on. */
     lifeNotices: (pet: string) => noticesOf(f, pet, f.read((store) => store.incarnations.current(W, pet)?.historyFloor ?? 0)),
     /** The texts typed and submitted into `pet`'s Claude Code VM, or sent to its Codex bridge, with `words` in them. */
@@ -389,11 +391,11 @@ function filesUnder(root: string, folders: readonly string[]): Record<string, st
 }
 
 /** Household's notices to `pet` as its chat history keeps them (their texts), those after `floor` (a record's key). */
-function noticesOf(f: HouseholdFixture, pet: string, floor = 0): string[] {
+function noticesOf(f: HouseholdFixture, pet: string, floor = 0, formats = false): string[] {
   const db = new Database(fixtureDatabase(f.paths.stateDir), { readonly: true });
   try {
-    const rows = db.query("SELECT text FROM chat_messages WHERE house = ? AND pet = ? AND id > ? AND json_extract(sender, '$.kind') = 'household' ORDER BY id").all(W, pet, floor) as { text: string }[];
-    return rows.map((row) => row.text);
+    const rows = db.query("SELECT text, json_extract(look, '$.format') AS format FROM chat_messages WHERE house = ? AND pet = ? AND id > ? AND json_extract(sender, '$.kind') = 'household' ORDER BY id").all(W, pet, floor) as { text: string; format: string | null }[];
+    return rows.map((row) => (formats ? `${row.format ?? "plain"}: ${row.text}` : row.text));
   } catch {
     return [];
   } finally { db.close(); }

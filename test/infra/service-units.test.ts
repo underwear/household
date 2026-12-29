@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { chmodSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { checkedSystemServices, installedServices, systemdSeconds, systemServices } from "../../src/infra/service-units";
+import { checkedInstalledServices, checkedSystemServices, installedServices, systemdSeconds, systemServices } from "../../src/infra/service-units";
 import { serviceStopFindings } from "../../src/app/doctor";
 import { SERVICE_STOP_TIMEOUT_S, STOP_BOUND_MS, STOP_LEASE_WAIT_MS } from "../../src/core/stop-bounds";
 import { tempDir } from "../helpers";
@@ -148,12 +148,12 @@ test("GPT C: discovery fails closed: a regular file that can't be read or is too
   mkdirSync(folder, { recursive: true });
   chmodSync(folder, 0o000);
   try {
-    expect(await checkedSystemServices("linux", closed)).toEqual({ found: [], unchecked: [folder] });
+    expect(await checkedSystemServices("linux", closed)).toEqual({ found: [], unchecked: [folder], unclear: [] });
   } finally { chmodSync(folder, 0o755); }
-  expect(await checkedSystemServices("linux", tempDir())).toEqual({ found: [], unchecked: [] });
+  expect(await checkedSystemServices("linux", tempDir())).toEqual({ found: [], unchecked: [], unclear: [] });
 });
 
-test("GPT C: definitions read from their structure: a comment inside the plist, a continued ExecStart; one that names house but can't be told is unchecked", async () => {
+test("GPT C: definitions read from their structure: a comment inside the plist, a continued ExecStart; one that runs house some other way is unclear, one that doesn't parse unchecked", async () => {
   const root = tempDir();
   const daemons = join(root, "Library", "LaunchDaemons");
   mkdirSync(daemons, { recursive: true });
@@ -164,15 +164,69 @@ test("GPT C: definitions read from their structure: a comment inside the plist, 
   writeFileSync(join(daemons, "d.other.plist"), "<plist><dict><key>Label</key><string>local.household-backup</string><key>ProgramArguments</key><array><string>/usr/bin/rsync</string></array></dict></plist>");
   const mac = await checkedSystemServices("darwin", root);
   expect(mac.found.map(({ file, program }) => [file.split("/").pop(), program])).toEqual([["a.commented.plist", "/opt/bin/house"]]);
-  expect(mac.unchecked.map((file) => file.split("/").pop())).toEqual(["b.program.plist", "c.broken.plist"]);
+  expect(mac.unclear.map((file) => file.split("/").pop())).toEqual(["b.program.plist"]);
+  expect(mac.unchecked.map((file) => file.split("/").pop())).toEqual(["c.broken.plist"]);
   const units = join(root, "etc", "systemd", "system");
   mkdirSync(units, { recursive: true });
   writeFileSync(join(units, "a.continued.service"), "[Service]\n# ExecStart=/usr/bin/true\nExecStart=/opt/bin/house \\\n  start\n");
-  writeFileSync(join(units, "b.wrapped.service"), "[Service]\nExecStart=/usr/local/bin/run-house\n"); // names house some other way
+  writeFileSync(join(units, "b.wrapped.service"), "[Service]\nExecStart=/usr/bin/env house start --here\n"); // runs house some other way
+  writeFileSync(join(units, "b.runner.service"), "[Service]\nExecStart=/usr/local/bin/run-house\n"); // the letters, no house: someone else's
   writeFileSync(join(units, "c.other.service"), "[Service]\nExecStart=/usr/bin/true\n");
   // A comment line ending in a backslash continues nothing (it is dropped first).
   writeFileSync(join(units, "d.commented.service"), "[Service]\n# was: /usr/bin/true \\\nExecStart=/opt/other/house start\n");
   const linux = await checkedSystemServices("linux", root);
   expect(linux.found.map(({ file, program }) => [file.split("/").pop(), program])).toEqual([["a.continued.service", "/opt/bin/house"], ["d.commented.service", "/opt/other/house"]]);
-  expect(linux.unchecked.map((file) => file.split("/").pop())).toEqual(["b.wrapped.service"]);
+  expect(linux.unclear.map((file) => file.split("/").pop())).toEqual(["b.wrapped.service"]);
+  expect(linux.unchecked).toEqual([]);
+});
+
+/** QA280 M2: services shaped like the ones QA met, each readable and naming the letters `house` without running it. */
+const plist = (label: string, args: string[], env: Record<string, string> = {}) =>
+  `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>Label</key><string>${label}</string>`
+  + (Object.keys(env).length ? `<key>EnvironmentVariables</key><dict>${Object.entries(env).map(([key, value]) => `<key>${key}</key><string>${value}</string>`).join("")}</dict>` : "")
+  + `<key>ProgramArguments</key><array>${args.map((arg) => `<string>${arg}</string>`).join("")}</array><key>KeepAlive</key><true/></dict></plist>\n`;
+const QUEUE = plist("local.videobook.telegram-queue", ["/opt/homebrew/bin/node", "/Users/a/videobook/queue.js"], { PATH: "/Users/a/.household/bin:/opt/homebrew/bin:/usr/bin:/bin", HOME: "/Users/a" });
+const RUNNER = plist("local.ghrunner", ["/Users/ghrunner/actions-runner/run.sh"], {
+  ACTIONS_RUNNER_HOOK_JOB_COMPLETED: "/usr/local/libexec/household-runner/job-completed.sh", ACTIONS_RUNNER_HOOK_JOB_STARTED: "/usr/local/libexec/household-runner/job-started.sh", PATH: "/opt/homebrew/bin:/usr/bin:/bin",
+});
+const SWEEP = plist("local.ghrunner.sweep", ["/bin/bash", "/usr/local/libexec/household-runner/sweep.sh"]);
+const DIRECT_RUNNER = plist("local.runner.direct", ["/usr/local/libexec/household-runner"]);
+
+test("QA280 M2: a readable service whose command doesn't run house is no service of it, whatever PATH or program names the letters; XML and binary", async () => {
+  const home = tempDir();
+  writeFileSync(join(launchAgents(home), "local.videobook.telegram-queue.plist"), QUEUE);
+  const root = tempDir();
+  const daemons = join(root, "Library", "LaunchDaemons");
+  mkdirSync(daemons, { recursive: true });
+  writeFileSync(join(daemons, "local.ghrunner.plist"), RUNNER);
+  writeFileSync(join(daemons, "local.ghrunner.sweep.plist"), SWEEP);
+  writeFileSync(join(daemons, "local.runner.direct.plist"), DIRECT_RUNNER);
+  // The binary form: a converter that gives back the XML each one was made of.
+  const binaries: Record<string, string> = { "local.ghrunner.bin.plist": RUNNER, "local.ghrunner.sweep.bin.plist": SWEEP, "local.runner.direct.bin.plist": DIRECT_RUNNER };
+  for (const name of Object.keys(binaries)) writeFileSync(join(daemons, name), "bplist00 household-runner");
+  const toXml = async (file: string) => binaries[file.split("/").pop()!];
+  expect(await checkedInstalledServices(home, "darwin", toXml)).toEqual({ found: [], unchecked: [], unclear: [] });
+  expect(await checkedSystemServices("darwin", root, toXml)).toEqual({ found: [], unchecked: [], unclear: [] });
+  // Beside them, Household's own system service is still found, and a file that really can't be read is still unchecked.
+  writeFileSync(join(daemons, "local.household.plist"), plist("local.household", ["/bin/sh", "-c", 'exec "/Users/household/.household/bin/house" start'], { PATH: "/Users/household/.household/bin:/usr/bin" }));
+  writeFileSync(join(daemons, "z.locked.plist"), QUEUE);
+  chmodSync(join(daemons, "z.locked.plist"), 0o000);
+  try {
+    const checked = await checkedSystemServices("darwin", root, toXml);
+    expect(checked.found.map(({ file }) => file.split("/").pop())).toEqual(["local.household.plist"]);
+    expect(checked.unchecked.map((file) => file.split("/").pop())).toEqual(process.getuid?.() === 0 ? [] : ["z.locked.plist"]);
+    expect(checked.unclear).toEqual([]);
+  } finally { chmodSync(join(daemons, "z.locked.plist"), 0o644); }
+});
+
+test.skipIf(process.platform !== "darwin")("QA280 M2: the same services as binary plists, converted by plutil, are no service of house", async () => {
+  const root = tempDir();
+  const daemons = join(root, "Library", "LaunchDaemons");
+  mkdirSync(daemons, { recursive: true });
+  for (const [name, text] of [["local.ghrunner.plist", RUNNER], ["local.ghrunner.sweep.plist", SWEEP], ["local.videobook.telegram-queue.plist", QUEUE]] as const) {
+    writeFileSync(join(daemons, name), text);
+    expect(await Bun.spawn(["/usr/bin/plutil", "-convert", "binary1", join(daemons, name)]).exited).toBe(0);
+    expect(readFileSync(join(daemons, name)).subarray(0, 6).toString("latin1")).toBe("bplist");
+  }
+  expect(await checkedSystemServices("darwin", root)).toEqual({ found: [], unchecked: [], unclear: [] });
 });

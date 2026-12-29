@@ -24,7 +24,7 @@ import type { ChannelRecords, ChatIds, KeyValueStore } from "../infra/sqlite-sto
 import { ChatChannels, type OpenChannels, type Spot, type Target } from "./chat-channels";
 import { quote } from "./dialog-cards";
 import type { Board, Dialogs } from "./dialogs";
-import type { Delivery, DeliveryUpdate } from "./delivery";
+import { BLOCKED_TELL_MS, type Delivery, type DeliveryUpdate } from "./delivery";
 import type { Conversation } from "./history";
 import { TokenBucket } from "./token-bucket";
 import { knownChannelKinds, knownPlatforms, type ChannelKinds, type Platforms } from "./kinds";
@@ -1367,10 +1367,11 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
   /**
    * A notice from Household for the pet (`household`: its conversation when it is in one, else its home). `kind` says
    * what its text is: Household's own words (`notice`), a bot's message passed on (`peer`), or Household's words around
-   * outside text it quotes: a VM's output, a harness's message, a person's words (`relay`). Never throws.
+   * outside text it quotes: a VM's output, a harness's message, a person's words (`relay`). `format`: `html` for a text
+   * of Household's markup (its values escaped), as a live notice's; plain otherwise. Never throws.
    */
-  notice(house: string, pet: string, text: string, kind: NoticeKind, scope: NoticeScope): Promise<void> {
-    return this.noticeTo(house, pet, this.scoped(house, pet, scope), text, undefined, kind);
+  notice(house: string, pet: string, text: string, kind: NoticeKind, scope: NoticeScope, format?: "html"): Promise<void> {
+    return this.noticeTo(house, pet, this.scoped(house, pet, scope), text, undefined, kind, format);
   }
 
   /**
@@ -1643,7 +1644,7 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       return this.live.lost(house, pet, update.why === "failed" ? "failed" : "other", update.turn);
     }
     const { messages } = update;
-    if (update.kind === "failed" || update.kind === "silent") {
+    if (update.kind === "failed" || update.kind === "silent" || update.kind === "blocked") {
       const found = this.channels.spotsOf(house, pet).found;
       const told = !!found && profileOf(found).internalFailureTold;
       // Nobody waits for an answer to a cron's message, nor to a group's line nobody addressed to the pet.
@@ -1651,7 +1652,9 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       if (!first) return;
       const what = more.length === 0 ? quote(first.text) : `${quote(first.text)} and ${more.length} more`;
       const text =
-        update.kind === "silent" && update.harness === "waiting"
+        update.kind === "blocked"
+          ? `${what} waits: the bot hasn't taken a message for ${BLOCKED_TELL_MS / 60_000} min (${update.reason}). It is kept in the queue. ${this.terminalHint(house, pet, "Look in its terminal (`house bot attach`), or restart the bot (`house bot restart`).")}`
+          : update.kind === "silent" && update.harness === "waiting"
           ? `${what} waits: the bot's harness works again, but the bot hasn't been seen idle with no dialog on its screen since. ${this.terminalHint(house, pet, "`house bot attach`")}`
           : update.kind === "silent" && update.harness === "answering"
           ? `The bot's harness stopped working while it was answering ${what}; no reply has come since it works again. If none comes, write again.`
@@ -2172,26 +2175,26 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
    * in now, only the log gets it, saying why. Never throws. `pet`: its name, or the pet as bound when the operation the
    * notice belongs to began (`bind`).
    */
-  private noticeTo(house: string, pet: string | Bound, target: Target, text: string, about?: readonly MessageRef[], kind: NoticeKind = "notice"): Promise<void> {
+  private noticeTo(house: string, pet: string | Bound, target: Target, text: string, about?: readonly MessageRef[], kind: NoticeKind = "notice", format?: "html"): Promise<void> {
     if (target.problem) {
       this.events.error(`bot ${house}/${typeof pet === "string" ? pet : pet.name}: notice dropped (${target.problem}): ${text}`);
       return Promise.resolve();
     }
-    return this.noticeIn(house, pet, target.spot, text, about, kind);
+    return this.noticeIn(house, pet, target.spot, text, about, kind, format);
   }
 
   /**
    * A notice from Household in a place, in pet's conversation; the log gets it when the chat cannot. Never throws.
    * `about`: the person's messages it is about (a one-way channel shows it only to the request of one of them).
-   * `kind`: as for `notice`. `pet`: its name (bound now), or the pet as bound when the operation began.
+   * `kind`, `format`: as for `notice`. `pet`: its name (bound now), or the pet as bound when the operation began.
    */
-  private async noticeIn(house: string, bound: string | Bound, spot: { channel?: Channel; place: Place } | undefined, text: string, about?: readonly MessageRef[], kind: NoticeKind = "notice"): Promise<void> {
+  private async noticeIn(house: string, bound: string | Bound, spot: { channel?: Channel; place: Place } | undefined, text: string, about?: readonly MessageRef[], kind: NoticeKind = "notice", format?: "html"): Promise<void> {
     const who = typeof bound === "string" ? this.bind(house, bound) : bound;
     const pet = who.name;
     if (!spot?.channel) return this.events.info(`bot ${house}/${pet}: notice (no chat): ${text}`);
     try {
       const live = this.live.turnOf(house, pet);
-      const refs = await spot.channel.notice(spot.place, text, undefined, undefined, about);
+      const refs = await spot.channel.notice(spot.place, text, undefined, format, about);
       this.live.replied(live, { channel: spot.channel, place: spot.place });
       this.posted(house, who, spot.place, refs, { kind: "household" }, text, kind);
     } catch (error) {

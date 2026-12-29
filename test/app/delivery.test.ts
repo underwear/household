@@ -12,7 +12,7 @@ import type { Message } from "../../src/core/message";
 import type { DialogAnswer, DialogQuestion } from "../../src/core/dialog";
 import { claudeCodeTmux } from "../plugins/claude-code-kit";
 import { codexAppServer } from "../plugins/codex-kit";
-import { Delivery, PAUSED_FENCE, type AskPerson, type DeliveryUpdate } from "../../src/app/delivery";
+import { BLOCKED_TELL_MS, Delivery, PAUSED_FENCE, type AskPerson, type DeliveryUpdate } from "../../src/app/delivery";
 import type { AttachmentFetcher } from "../../src/app/attachments";
 import type { Attachment, FileRef } from "../../src/core/attachment";
 import { EventLog } from "../../src/infra/event-log";
@@ -224,6 +224,91 @@ test("a refused message is retried with growing waits, and the reason is logged 
     expect(has("message kept in queue (the input box is not empty)")).toBe(1);
   } finally {
     delivery.stop();
+  }
+});
+
+test("QA280 M1: a harness that refuses every message for long has its person told once that they wait, never for a dialog; once one goes, the count starts anew", async () => {
+  const refused = { status: "refused", reason: "the input box is not empty" } as const;
+  const { delivery, sent, has, send, clock, updates } = setup({ sends: [refused, refused, refused, { status: "sent" }, refused, refused] });
+  const blocked = () => updates.filter((update) => update.kind === "blocked");
+  try {
+    send("hi");
+    await waitFor(() => has("message kept in queue") === 1);
+    expect(blocked()).toEqual([]);
+    clock.tick(BLOCKED_TELL_MS - 1);
+    await waitFor(() => sent.length === 2);
+    await Bun.sleep(5);
+    expect(blocked()).toEqual([]);
+    clock.tick(1);
+    await waitFor(() => blocked().length === 1);
+    expect(blocked()).toMatchObject([{ kind: "blocked", house: "work", pet: "sibling", messages: [{ text: "hi" }], reason: "the input box is not empty" }]);
+    expect(has("its harness has refused messages for 5 min (the input box is not empty)")).toBe(1);
+    await waitFor(() => has("message delivered") === 1);
+    expect(blocked()).toHaveLength(1);
+    // One went: refused again later, it is counted from then.
+    clock.tick(BLOCKED_TELL_MS * 10);
+    send("again");
+    await waitFor(() => sent.length === 6);
+    await Bun.sleep(5);
+    expect(blocked()).toHaveLength(1);
+  } finally {
+    delivery.stop();
+  }
+  // A dialog on screen, or one Household follows, has its own card or notice: never told as blocked, its time not counted.
+  const dialog = { status: "refused", reason: "a dialog is on screen", blockedBy: "dialog" } as const;
+  const other = setup({ sends: [dialog, dialog, dialog] });
+  try {
+    other.send("hi");
+    await waitFor(() => other.has("message kept in queue") === 1);
+    other.clock.tick(BLOCKED_TELL_MS * 2);
+    await waitFor(() => other.has("message delivered") === 1);
+    expect(other.updates.filter((update) => update.kind === "blocked")).toEqual([]);
+  } finally {
+    other.delivery.stop();
+  }
+  const closed = { status: "refused", reason: "submission is no longer allowed" } as const;
+  const asking = setup({ sends: [closed, closed, closed, closed, closed, closed], answer: () => new Promise(() => {}), visible: async () => true });
+  try {
+    asking.send("hi");
+    await waitFor(() => asking.has("message kept in queue") === 1);
+    await asking.post({ kind: "dialog-opened", dialog: "permission", summary: "Bash: rm", input: "fa" });
+    asking.clock.tick(BLOCKED_TELL_MS * 2);
+    await asking.post({ kind: "dialog-closed" });
+    // Refused again once it closed: counted from then, so nothing is told yet.
+    const before = asking.sent.length;
+    await waitFor(() => asking.sent.length > before);
+    await Bun.sleep(5);
+    expect(asking.updates.filter((update) => update.kind === "blocked")).toEqual([]);
+  } finally {
+    asking.delivery.stop();
+  }
+});
+
+test("QA280 M1: a failed turn ends what it had been given: failed, and a restart never takes it up as a turn that goes on", async () => {
+  const store = new SqliteStore(":memory:");
+  const { delivery, sent, post, send, has } = setup({ store });
+  try {
+    send("hi");
+    await waitFor(() => has("message delivered") === 1);
+    await post({ kind: "prompt-accepted", text: sent[0]!.text });
+    expect(store.unfinished("work", "sibling").map((message) => message.status)).toEqual(["delivered"]);
+    await post({ kind: "turn-failed", error: "authentication_failed" });
+    expect(store.unfinished("work", "sibling")).toEqual([]);
+  } finally {
+    delivery.stop();
+  }
+  // Household restarts, the bot's VM ran on: nothing of it waits for a turn's answer, nobody is told it was interrupted.
+  const after = setup({ store, idle: async () => true });
+  try {
+    after.delivery.setPets([after.pet], [], { flush: false });
+    after.delivery.tellInterrupted([{ house: "work", pet: "sibling" }]);
+    after.clock.tick(60_000);
+    await Bun.sleep(5);
+    expect(after.has("ran on through the restart")).toBe(0);
+    expect(after.updates.filter((update) => update.kind === "failed" || update.kind === "silent")).toEqual([]);
+  } finally {
+    after.delivery.stop();
+    store.close();
   }
 });
 

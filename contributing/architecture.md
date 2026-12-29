@@ -359,7 +359,9 @@ handed over from inside the daemon, deferred or detached. The daemon only shows 
 Decisions (refuse rather than track):
 
 - **One Household at a time.** Install and restart refuse beside another supervisor of Household: another user service
-  of this state folder, any system service of `house start`, an unchecked file, or a service that runs the lock holder
+  of this state folder, any system service of `house start`, an unchecked file (unreadable, or naming `house` without
+  being a property list), an unclear one (its command runs `house` some way not read; one whose command doesn't run
+  `house` is someone else's, whatever its PATH says), or a service that runs the lock holder
   as its own (`Supervisor.supervisorOf`: launchd's `launchctl list`; systemd's innermost `.service` of the process's
   cgroup with its scope, counted only when its `MainPID` is that process or its `ExecStart` runs `house start`). The
   refusal says how to recover for that case, never a bare bootout.

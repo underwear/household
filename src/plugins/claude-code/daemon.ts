@@ -86,11 +86,18 @@ const FIRST_RUN = [
  */
 const INPUT_BOX = /^─{20,}\n❯([^]*?)\n─{20,}$/m;
 
-/** Shown in an empty input box while claude works through messages queued earlier. */
-const PLACEHOLDER = "Press up to edit queued messages";
+/**
+ * What an empty input box of Claude Code's looks like: nothing, or only its own ghost text, which is never typed. That
+ * is how it draws every placeholder and hint of its own, whatever the words: "Press up to edit queued messages" while
+ * queued messages wait, `Try "…"` at a start, "Once fixed, send a message" after an API error (a gateway's refusal, a
+ * lapsed sign-in), a suggested next prompt. Ghost text is dim, or in its muted grays (`GHOST_GRAYS`, the 256-colour ones;
+ * `GHOST_BRIGHT_BLACK`, the basic one); a person's text, the same words too, is drawn plain.
+ */
+const GHOST_GRAYS = [242, 244, 246];
+const GHOST_BRIGHT_BLACK = 90;
 const plainScreen = (screen: string) => screen.replace(/\x1b\[[0-9;]*m/g, "");
 
-/** What the input box holds (`""`: empty), or undefined when no input box is on screen: a dialog is. */
+/** What the input box holds (`""`: empty, its ghost text too), or undefined when no input box is on screen: a dialog is. */
 export function inputBox(screen: string): string | undefined {
   // Keep attributes long enough to distinguish ghost text from someone typing the same words.
   const plain = plainScreen(screen);
@@ -99,11 +106,11 @@ export function inputBox(screen: string): string | undefined {
   const typed = match?.[1]!.trim();
   const firstLine = match ? plain.slice(0, match.index).split("\n").length : 0;
   const rawInput = match ? screen.split("\n").slice(firstLine, firstLine + match[1]!.split("\n").length).join("\n") : "";
-  if (typed && (typed === PLACEHOLDER || /^Try ["“«].+["”»]$/.test(typed)) && ghostInput(rawInput)) return "";
+  if (typed && ghostInput(rawInput)) return "";
   return typed;
 }
 
-/** Ghost text is dim/muted. tmux's reverse-video cursor can split its first letter from the rest. */
+/** All of it ghost text (above): dim or muted. tmux's reverse-video cursor can split its first letter from the rest. */
 function ghostInput(raw: string): boolean {
   let dim = false, muted = false, prompt = false, first = true, seen = false;
   for (const token of raw.matchAll(/\x1b\[([0-9;]*)m|([^\x1b])/gu)) {
@@ -114,9 +121,9 @@ function ghostInput(raw: string): boolean {
         if (code === 0) { dim = false; muted = false; }
         else if (code === 2) dim = true;
         else if (code === 22) dim = false;
-        else if (code === 39 || (code! >= 30 && code! <= 37) || (code! >= 90 && code! <= 97)) muted = code === 90;
+        else if (code === 39 || (code! >= 30 && code! <= 37) || (code! >= 90 && code! <= 97)) muted = code === GHOST_BRIGHT_BLACK;
         else if (code === 38 || code === 48) {
-          if (codes[i + 1] === 5) { if (code === 38) muted = [242, 244, 246].includes(codes[i + 2]!); i += 2; }
+          if (codes[i + 1] === 5) { if (code === 38) muted = GHOST_GRAYS.includes(codes[i + 2]!); i += 2; }
           else if (codes[i + 1] === 2) { if (code === 38) muted = false; i += 4; }
         }
       }

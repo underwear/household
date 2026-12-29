@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { placementLines } from "../../src/cli/status";
 import { afterEach, expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -301,14 +302,17 @@ test("Zero plugins: with the step's four plugins off in household.yaml, Househol
     const msb = async (args: string[]) => ({ ok: true, stdout: args[0] === "--version" ? `msb ${MICROSANDBOX_VERSION}` : "", stderr: "" });
     const findings = await doctor({ paths: g.paths, config: g.config, agents: g.agents, run: healthy, msb });
     // doctor runs, and says why each bot doesn't (and nothing else is wrong).
-    const off = (pet: string, plugin: string, harness: string, id: string, kept: string) => `bot ${W}/${pet}: unavailable, needs its plugin: harness ${harness} is plugin ${plugin}'s, which is off: turn it on (Settings → Plugins, or \`house plugin enable ${id}\`) (${kept})`;
-    const ran = "one that has run since Household last started keeps its last working model or effort if only those are wrong; otherwise it is stopped, everything of it kept, until this is fixed";
-    expect(findings.filter(({ ok }) => !ok).map(({ text }) => text)).toEqual([
-      off(A, "Claude Code", "claude-code-tmux", "claude-code", ran),
-      off(B, "Codex", "codex-app-server", "codex", ran),
-      off(C, "Claude Code", "claude-code-tmux", "claude-code", ran),
-      off(S, "Claude Code", "claude-code-tmux", "claude-code", "stopped, everything of it kept, until this is fixed"),
+    // In status's words (QA280 m3), nothing of models for a harness that is off.
+    const off = (pet: string, plugin: string, harness: string, id: string) => `bot ${W}/${pet}: unavailable: needs its plugin: harness ${harness} is plugin ${plugin}'s, which is off: turn it on (Settings → Plugins, or \`house plugin enable ${id}\`) (stopped; its messages, memory and grants are kept until this is fixed)`;
+    const failing = findings.filter(({ ok }) => !ok).map(({ text }) => text);
+    expect(failing).toEqual([
+      off(A, "Claude Code", "claude-code-tmux", "claude-code"),
+      off(B, "Codex", "codex-app-server", "codex"),
+      off(C, "Claude Code", "claude-code-tmux", "claude-code"),
+      off(S, "Claude Code", "claude-code-tmux", "claude-code"),
     ]);
+    const said = placementLines(await g.status());
+    for (const line of failing) expect(said).toContain(line);
   } finally {
     await daemon.stop();
   }
@@ -422,6 +426,8 @@ for (const plugin of ["claude-signin", "codex-chatgpt"] as const) {
       const run = claude ? undefined : await g.scoutRun();
       await g.turn(plugin, false);
       await waitFor(() => g.notices(bot).includes(told), 5000);
+      // QA280 m1: sent as the HTML it is, never as text showing its tags.
+      expect(g.noticeFormats(bot)).toContain(`html: ${told}`);
       // Past the grace period: nothing else (no lapse notice), and nobody else told.
       await Bun.sleep(1500);
       await g.reload();
@@ -471,6 +477,7 @@ test("A real lapse with its plugin on keeps the lapse words: B's ChatGPT token r
   try {
     expect(g.placed(B)).toBe(true);
     await waitFor(() => g.notices(B).some((text) => text.includes("not signed in on this Household any more")), 20_000);
+    expect(g.noticeFormats(B).filter((text) => text.includes("not signed in on this Household any more")).map((text) => text.slice(0, text.indexOf(":")))).toEqual(["html"]); // QA280 m1
     expect(await g.problem(B)).toBe(`key '${CHATGPT_KEY}': ChatGPT subscription is not signed in (no token)`);
     expect(g.notices(B).filter((text) => text.includes("sign in again"))).toHaveLength(1);
     expect(g.notices(B).filter((text) => text.includes("signs in through"))).toEqual([]);
@@ -751,7 +758,7 @@ test("A start that finds a sign-in plugin off tells nothing (§4.9): Codex and C
     // The turn-on's own placement: the bot's line and the key's agree, as doctor says them.
     const found = (await doctorOf(g)).filter(({ ok }) => !ok).map(({ text }) => text);
     expect(found.filter((text) => text.includes(`${W}/${B}`))).toEqual([
-      expect.stringContaining(`bot ${W}/${B}: unavailable, needs its key: key '${CHATGPT_KEY}': ${words}`),
+      expect.stringContaining(`bot ${W}/${B}: unavailable: needs its key: key '${CHATGPT_KEY}': ${words}`),
       `key ${CHATGPT_KEY} (ChatGPT subscription): its bots (${W}/${B}) get no answers: ${words}`,
     ]);
     expect(found.filter((text) => text.includes("not signed in"))).toEqual([]);

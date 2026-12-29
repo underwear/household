@@ -93,17 +93,27 @@ async function texts(folder: string, suffix: string, toXml?: PlistToXml, onlyHou
   return { read, unchecked };
 }
 
-/** The services of `house start` in `folder`, files of `manager` (`home` stands for systemd's `%h`), and the files that couldn't be told. */
-async function servicesIn(folder: string, manager: ServiceManager, home: string, toXml?: PlistToXml, onlyHouse = false): Promise<{ found: ServiceStop[]; unchecked: string[] }> {
+/** What a folder's services come to: those of `house start`, the files that couldn't be read, those that run `house` some way not read. */
+export interface CheckedServices { found: ServiceStop[]; unchecked: string[]; unclear: string[] }
+
+/**
+ * The services of `house start` in `folder`, files of `manager` (`home` stands for systemd's `%h`); the files that
+ * couldn't be read (one naming `house` that isn't a property list among them); and those whose command runs `house`
+ * some way that isn't read here. A file read whose command doesn't run `house` is no service of it, whatever else in it
+ * names those letters (a PATH with `~/.household`, a program `household-runner`).
+ */
+async function servicesIn(folder: string, manager: ServiceManager, home: string, toXml?: PlistToXml, onlyHouse = false): Promise<CheckedServices> {
   const { read, unchecked } = await texts(folder, manager === "launchd" ? ".plist" : ".service", toXml, onlyHouse);
   const found: ServiceStop[] = [];
+  const unclear: string[] = [];
   for (const { file, text } of read) {
     const settings = classifyService(manager, text, home);
-    // One that names `house` but can't be told to run it or not: unchecked, never taken for someone else's.
-    if (settings === "unknown") { if (/house/.test(text)) unchecked.push(file); continue; }
+    // Not a property list, and naming `house`: it can't be read, never taken for someone else's.
+    if (settings === "unparsed") { if (/house/.test(text)) unchecked.push(file); continue; }
+    if (settings === "unknown") { unclear.push(file); continue; }
     if (settings !== "no") found.push({ file, ...settings });
   }
-  return { found, unchecked };
+  return { found, unchecked, unclear };
 }
 
 /** The services of `house start` installed for the user whose home is `home`, on `platform`. */
@@ -112,9 +122,9 @@ export async function installedServices(home: string, platform: NodeJS.Platform,
 }
 
 /** `installedServices`, and the files (or the folder) it couldn't tell. */
-export async function checkedInstalledServices(home: string, platform: NodeJS.Platform, toXml: PlistToXml = plutil): Promise<{ found: ServiceStop[]; unchecked: string[] }> {
+export async function checkedInstalledServices(home: string, platform: NodeJS.Platform, toXml: PlistToXml = plutil): Promise<CheckedServices> {
   const manager = serviceManagerOf(platform);
-  if (!manager) return { found: [], unchecked: [] };
+  if (!manager) return { found: [], unchecked: [], unclear: [] };
   return servicesIn(manager === "launchd" ? join(home, "Library", "LaunchAgents") : join(home, ".config", "systemd", "user"), manager, home, toXml, true);
 }
 
@@ -127,9 +137,9 @@ export async function systemServices(platform: NodeJS.Platform, root = "/", toXm
 }
 
 /** `systemServices`, and the files it couldn't tell (a binary plist that doesn't convert, past its count or time). */
-export async function checkedSystemServices(platform: NodeJS.Platform, root = "/", toXml: PlistToXml = plutil): Promise<{ found: ServiceStop[]; unchecked: string[] }> {
+export async function checkedSystemServices(platform: NodeJS.Platform, root = "/", toXml: PlistToXml = plutil): Promise<CheckedServices> {
   const manager = serviceManagerOf(platform);
-  if (!manager) return { found: [], unchecked: [] };
+  if (!manager) return { found: [], unchecked: [], unclear: [] };
   return servicesIn(manager === "launchd" ? join(root, "Library", "LaunchDaemons") : join(root, "etc", "systemd", "system"), manager, "/root", toXml, true);
 }
 

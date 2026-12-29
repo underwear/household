@@ -20,7 +20,7 @@ import { ChannelRegistry, configWarnings, messengerBots, workspaceOwnerProblems 
 import { readBundled, describedHarnesses, describedMessengers, offBundled, pluginDoctorFindings, type BundledRead } from "./bundled-kinds";
 import { budgetProblems } from "../core/resources";
 import { workspaceProblems } from "../core/workspace-problems";
-import { pausedWords } from "../core/resource-state";
+import { pausedWords, unavailableLine, unavailablePrefix } from "../core/resource-state";
 import type { StatusReport } from "./daemon";
 import { pluginLine, pluginsDir } from "./plugin-host";
 import { keptVmLine, leftoverHomeLine, unresolvedHomeLine } from "./deletions";
@@ -242,7 +242,7 @@ export async function doctor({ paths, config, agents = knownAgents(), run, image
     }
     // Each bot that cannot run as configured holds up nothing else: said on its own, with what it needs.
     for (const { house, pet, state } of unavailable) {
-      findings.push({ ok: false, text: `${unavailableBot(house, pet)}${state.needs}: ${state.reason} (one that has run since Household last started keeps its last working model or effort if only those are wrong; otherwise it is stopped, everything of it kept, until this is fixed)` });
+      findings.push({ ok: false, text: unavailableLine(house, pet, state.needs, state.reason, state.needs === "model" || state.needs === "reasoning effort") });
     }
     // What this build keeps as written and does not use (pauses nothing): said as the daemon says it.
     const features = {
@@ -460,13 +460,13 @@ export function placementFindings(status: Pick<StatusReport, "unavailable" | "on
   const said = (house: string, pet: string) => named.some((finding) => finding.text.startsWith(`bot ${house}/${pet}: `));
   return [
     // A workspace's agents unavailable for their workspace: said once, for the workspace (`heldFindings`).
-    ...(status.unavailable ?? []).filter(({ house, pet, needs }) => needs !== "workspace" && !said(house, pet)).map(({ house, pet, needs, reason }): Finding => ({ ok: false, text: `bot ${house}/${pet}: unavailable, needs its ${needs}: ${reason} (stopped, everything of it kept, until this is fixed)` })),
+    ...(status.unavailable ?? []).filter(({ house, pet, needs }) => needs !== "workspace" && !said(house, pet)).map(({ house, pet, needs, reason }): Finding => ({ ok: false, text: unavailableLine(house, pet, needs, reason) })),
     ...(status.onLast ?? []).map(({ house, pet, needs, reason }): Finding => ({ ok: true, warning: true, text: `bot ${house}/${pet}: runs on its last working settings: its ${needs} as configured is wrong: ${reason}` })),
   ];
 }
 
 /** How the config check starts its line on a bot that cannot run as configured. */
-const unavailableBot = (house: string, pet: string) => `bot ${house}/${pet}: unavailable, needs its `;
+const unavailableBot = unavailablePrefix;
 
 /** How the config check starts its line on a workspace whose config cannot apply. */
 const configCannotApply = (house: string) => `workspace ${house}: its config cannot apply: `;

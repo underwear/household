@@ -15,7 +15,7 @@ const CURRENT = serviceUnit({ manager: "launchd", home: HOME, house: HOUSE }).te
  * The CLI over a fake machine: the real login service (app/login-service.ts) on a fake supervisor, files and lock; a
  * daemon on the control socket (pid 77, outside the service) that answers or not and stops when asked; a terminal.
  */
-function world(options: { file?: string; state?: SupervisorState; daemon?: "answers" | "silent"; load?: "starts" | "fails"; interactive?: boolean; answer?: string; api?: (method: string) => ApiReply | Promise<ApiReply> } = {}) {
+function world(options: { file?: string; state?: SupervisorState; daemon?: "answers" | "silent"; load?: "starts" | "fails"; interactive?: boolean; answer?: string; api?: (method: string) => ApiReply | Promise<ApiReply>; unclear?: string[] } = {}) {
   const said: string[] = [];
   const notes: string[] = [];
   const asked: string[] = [];
@@ -44,7 +44,7 @@ function world(options: { file?: string; state?: SupervisorState; daemon?: "answ
   };
   const service = createLoginService({
     platform: "darwin", home: HOME, paths: { configFile: `${HOME}/.config/household/household.yaml`, stateDir: `${HOME}/.local/state/household` }, house: HOUSE,
-    supervisor, files, services: async () => ({ user: [], system: [], unchecked: [] }),
+    supervisor, files, services: async () => ({ user: [], system: [], unchecked: [], unclear: options.unclear ?? [] }),
     holder: () => (holder === undefined ? undefined : { pid: holder, holder: "daemon", started: "" }),
     alive: (pid) => pid === holder, onPath: () => true, wait: async () => {}, answers: async () => answering === "running",
   });
@@ -208,6 +208,8 @@ test("onboarding's offer: asked only with no service of Household's, nothing els
   // Nothing running, but a service of Household's there (loaded, its Household not up yet), or a job under its name.
   expect(await onboardingOffer(world({ file: CURRENT, state: { loaded: true } }).deps).offer()).toBeUndefined();
   expect(await onboardingOffer(world({ state: { loaded: true } }).deps).offer()).toBeUndefined();
+  // A service file that runs `house` some way not read: no offer (install would refuse it).
+  expect(await onboardingOffer(world({ unclear: ["/Library/LaunchDaemons/odd.plist"] }).deps).offer()).toBeUndefined();
   // --yes: no offer, not even made.
   let made = 0;
   expect(offerUnlessYes(true, () => { made++; return onboardingOffer(world().deps); })).toBeUndefined();

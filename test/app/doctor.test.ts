@@ -1,4 +1,5 @@
 import { knownChannelKinds } from "../../src/app/kinds";
+import { placementLines } from "../../src/cli/status";
 import { withBundledKinds } from "../plugins/http-channel-kit";
 import { afterAll, expect, test } from "bun:test";
 import { serveControl } from "../../src/infra/control-socket";
@@ -99,7 +100,7 @@ test("each problem is said in plain words: no docker or openssl, a config others
 
   // Its only key gone, by hand: the config check says so.
   writeFileSync(paths.configFile, (await Bun.file(paths.configFile).text()).replace(/keys:\n(  .*\n)+/, ""));
-  expect((await check()).some((finding) => !finding.ok && finding.text.includes("bot work/sibling: unavailable, needs its key: unknown key 'claude' (the Household has none: add one under keys:)"))).toBe(true);
+  expect((await check()).some((finding) => !finding.ok && finding.text.includes("bot work/sibling: unavailable: needs its key: unknown key 'claude' (the Household has none: add one under keys:)"))).toBe(true);
 });
 
 test("a private chat without owners is a warning, not a config or reload failure", async () => {
@@ -120,7 +121,7 @@ test("a bot that cannot run fails its own finding; the config is valid and the o
   const config = findings.find((finding) => finding.text.startsWith("config:"))!;
   expect([config.ok, config.text.includes("config: valid, workspaces: work, bots: 0 (and 1 that cannot run)")]).toEqual([true, true]);
   const bot = findings.find((finding) => finding.text.startsWith("bot work/sibling"))!;
-  expect([bot.ok, bot.text.includes("bot work/sibling: unavailable, needs its harness: unknown harness 'codex'")]).toEqual([false, true]);
+  expect([bot.ok, bot.text.includes("bot work/sibling: unavailable: needs its harness: unknown harness 'codex'")]).toEqual([false, true]);
 });
 
 test("every bot that cannot run is named, one finding each, with what it needs", async () => {
@@ -128,13 +129,15 @@ test("every bot that cannot run is named, one finding each, with what it needs",
   mkdirSync(dirname(paths.configFile), { recursive: true });
   writeFileSync(paths.configFile, "houses:\n  work:\n    pets:\n      sibling: { agent: codex }\n      cousin: {}\n    network: { allow: [] }\n", { mode: 0o600 });
   const found = (await check()).filter((finding) => finding.text.startsWith("bot work/"));
-  // The fallback to the last working model lasts only while Household runs: said so.
-  expect(found.every((finding) => finding.text.includes("(one that has run since Household last started keeps its last working model or effort"))).toBe(true);
-  const bots = found.map((finding) => finding.text.split(" (one that has run")[0]);
-  expect(bots).toEqual([
-    "bot work/sibling: unavailable, needs its harness: unknown harness 'codex' (known harnesses: claude-code-tmux, codex-app-server)",
-    "bot work/cousin: unavailable, needs its key: no key: name the key it runs on (key:; the Household has none: add one under keys:)",
+  // As status says them (QA280 m3): what it needs and what comes of it, nothing of models for a harness or a key.
+  expect(found.map((finding) => finding.text)).toEqual([
+    "bot work/sibling: unavailable: needs its harness: unknown harness 'codex' (known harnesses: claude-code-tmux, codex-app-server) (stopped; its messages, memory and grants are kept until this is fixed)",
+    "bot work/cousin: unavailable: needs its key: no key: name the key it runs on (key:; the Household has none: add one under keys:) (stopped; its messages, memory and grants are kept until this is fixed)",
   ]);
+  expect(found.map((finding) => finding.text)).toEqual(placementLines({ unavailable: [
+    { house: "work", pet: "sibling", needs: "harness", reason: "unknown harness 'codex' (known harnesses: claude-code-tmux, codex-app-server)" },
+    { house: "work", pet: "cousin", needs: "key", reason: "no key: name the key it runs on (key:; the Household has none: add one under keys:)" },
+  ] }));
 });
 
 test("an owner the config names wrong, or bots past the budget, fail their workspace alone: the config and the other workspaces are checked on", async () => {
@@ -315,8 +318,8 @@ test("what the daemon says of bots that do not run as configured: unavailable fo
     onLast: [{ house: "work", pet: "chair", needs: "model" as const, reason: "unknown model 'opus-typo'" }],
   };
   // The config check named sibling already: said once.
-  expect(placementFindings(status, [{ ok: false, text: "bot work/sibling: unavailable, needs its harness: unknown harness 'tester'" }])).toEqual([
-    { ok: false, text: "bot work/signed: unavailable, needs its key: key 'sub': Claude sign-in is not signed in (no token) (stopped, everything of it kept, until this is fixed)" },
+  expect(placementFindings(status, [{ ok: false, text: "bot work/sibling: unavailable: needs its harness: unknown harness 'tester'" }])).toEqual([
+    { ok: false, text: "bot work/signed: unavailable: needs its key: key 'sub': Claude sign-in is not signed in (no token) (stopped; its messages, memory and grants are kept until this is fixed)" },
     { ok: true, warning: true, text: "bot work/chair: runs on its last working settings: its model as configured is wrong: unknown model 'opus-typo'" },
   ]);
 });
@@ -329,9 +332,11 @@ test("a bot the daemon runs on its last working settings is only its warning: no
   // By hand: a model the harness does not know (offline, the config check finds the bot unavailable).
   writeFileSync(paths.configFile, (await Bun.file(paths.configFile).text()).replace("key: claude", "key: claude\n        model: opus-typo"), { mode: 0o600 });
   const offline = (await check()).filter((finding) => finding.text.startsWith("bot work/sibling"));
-  expect(offline.map(({ ok, text }) => [ok, text.split(":").slice(0, 2).join(":")])).toEqual([[false, "bot work/sibling: unavailable, needs its model"]]);
+  expect(offline.map(({ ok, text }) => [ok, text.split(":").slice(0, 3).join(":")])).toEqual([[false, "bot work/sibling: unavailable: needs its model"]]);
+  // From the config alone, of a model: the fallback to the last working one, which lasts only while Household runs.
+  expect(offline[0]!.text).toEndWith("(stopped; its messages, memory and grants are kept until this is fixed; one that has run since Household last started runs on its last working model meanwhile)");
   // The daemon runs it on its last working model.
-  const reason = offline[0]!.text.split("needs its model: ")[1]!.split(" (one that has run")[0]!;
+  const reason = offline[0]!.text.split("needs its model: ")[1]!.split(" (stopped;")[0]!;
   mkdirSync(dirname(paths.socket), { recursive: true });
   const daemon = Bun.serve({ unix: paths.socket, fetch: () => Response.json({ result: { state: "running", pets: [{ house: "work", pet: "sibling", agent: "claude-code-tmux", container: "household.work.sibling", state: "running" }], subjects: [], onLast: [{ house: "work", pet: "sibling", needs: "model", reason }] } }) });
   try {

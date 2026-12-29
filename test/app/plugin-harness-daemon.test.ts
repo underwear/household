@@ -55,6 +55,9 @@ test("a bot on a plugin's harness runs while the plugin is on; off, it needs the
     await waitFor(() => offNotices(COUSIN).length === 1, 5000);
     await f.reload();
     expect([offNotices(COUSIN), offNotices(FIXTURE.bot)]).toEqual([[told], []]);
+    // QA280 m1: sent as the HTML it is (its name in bold), never as text showing its tags.
+    const offFormats = (pet: string) => f.read((store) => ((store as unknown as { db: Database }).db.query("SELECT json_extract(look, '$.format') AS format FROM chat_messages WHERE house = ? AND pet = ? AND text LIKE '%was turned off in Household%'").all(FIXTURE.house, pet) as { format: string | null }[]).map((row) => row.format));
+    expect(offFormats(COUSIN)).toEqual(["html"]);
     const view = (await f.api("GET", `/api/houses/${FIXTURE.house}`))!.body as HouseView;
     expect(view.pets.find((pet) => pet.name === COUSIN)).toMatchObject({ state: "unavailable", availability: { needs: "plugin" } });
     // Its fields stay editable while off (the config check leaves them unjudged: plugin-harness.test.ts), and another bot's edit applies.

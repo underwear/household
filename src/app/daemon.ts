@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import { ConnectorWrites, oldCardClosing } from "./connector-writes";
-import { noProviderDetail } from "../core/approval-records";
+import { noProviderDetail, type StoredCard } from "../core/approval-records";
 import { ApprovalService, restoredCheck } from "./approvals";
 import { approvalRoutes, unreadableApprovalCount } from "./approval-routes";
 import { loginServiceRoutes } from "./login-service-routes";
@@ -1457,6 +1457,9 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   /** Every approval's state goes through it: a decision, from a chat card or the admin, is taken there only. */
   /** Closes the cards an earlier run left open (`closeOldCards`): at each reload, and once a fresh card is up again. */
   let closeOldCards: () => Promise<unknown> = () => Promise.resolve();
+  /** How an approval's card that ended shows it: the first provider that knows the record, else its record alone. */
+  const cardClosing = (record: StoredApproval, card: Pick<StoredCard, "headline" | "format">) =>
+    oldCardClosing(record, card, [(each) => connectorWrites.closing(each, timezone), ...connectors.map((connector) => (each: StoredApproval) => connector.closing?.(each, timezone))], approvalService.run, Date.now(), timezone);
   const approvalService = new ApprovalService({
     store: records.approvals, log: (line) => events.info(line), blobs: () => approvalBlobs, gate: revocations, timezone: () => timezone,
     // A fresh card up again (its channel takes posts now): the old cards left open meanwhile are closed too.
@@ -1464,6 +1467,14 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     // After a restart, a press naming the tag of a card whose newest post's answer was lost: that post taken as the card,
     // by the first that knows the record (a connector's change through the writes, a connector's own such as an email).
     adoptCard: (record, post) => connectorWrites.adopt(record, post) ?? connectors.reduce<Promise<boolean> | undefined>((found, connector) => found ?? connector.adopt?.(record, post), undefined),
+    // A press naming the tag of a card that ended elsewhere, on a post whose answer was lost: its end written on that post
+    // as on any card that ended (one split over posts gets its buttons taken away instead: its headline isn't kept).
+    closeTagged: async (record, post) => {
+      if (post.split) return false;
+      const card = { channel: post.channel, place: post.place, ref: post.ref, split: false, headline: "", format: "html" as const };
+      const closing = cardClosing(record, card);
+      return chat.closeCard(record.house, card, { name: record.agent, ...(record.incarnation !== undefined ? { life: record.incarnation } : {}) }, closing.text, closing.line);
+    },
     ...(deps.approvalTimers ? { after: deps.approvalTimers } : {}),
   });
   const connectorWrites = new ConnectorWrites(records, approvals.connector, Date.now, undefined, incarnationOf, revocations, approvalService);
@@ -2332,7 +2343,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         const label = (pet: PlacedPet) => use(pet)?.marker.label ?? "sign-in";
         for (const pet of gone) {
           events.info(`bot ${pet.house}/${pet.pet}: unavailable: key '${key}' (${label(pet)}) has no token; its chat is told`);
-          void chat.notice(pet.house, pet.pet, signinLapsedNotice(lifecycleTitle(pet.house, pet.pet), key, label(pet), use(pet)?.source), "notice", "home")
+          void chat.notice(pet.house, pet.pet, signinLapsedNotice(lifecycleTitle(pet.house, pet.pet), key, label(pet), use(pet)?.source), "notice", "home", "html")
             .catch((error) => logFailure(() => `bot ${pet.house}/${pet.pet}: the notice that it is unavailable was not sent: ${loggable(error)}`));
         }
       }).catch((error) => logFailure(() => `key ${key}: its bots could not be held for want of its token: ${loggable(error)}`));
@@ -3405,7 +3416,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       for (const each of stillKept) {
         const name = `${each.house}/${each.pet}`;
         if (keptTold.has(name) || roleWord(household, each.house, each.pet) !== "bot") continue;
-        void chat.notice(each.house, each.pet, keptNotice(lifecycleTitle(each.house, each.pet), each.label), "notice", "home").catch(() => {});
+        void chat.notice(each.house, each.pet, keptNotice(lifecycleTitle(each.house, each.pet), each.label), "notice", "home", "html").catch(() => {});
       }
       keptTold = new Set(stillKept.map(({ house, pet }) => `${house}/${pet}`));
       // Who may be told of an off (p6-design.md §4.9): a bot (never a helper: told with its bot), its owner's turned on,
@@ -3420,7 +3431,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         const label = (agents.installed?.() ?? []).find((each) => each.name === harness)!.pluginLabel;
         for (const house of household.houses) for (const pet of house.pets) {
           if ((pet.agent ?? DEFAULT_AGENT) !== harness || !mayBeTold(house.name, pet.name)) continue;
-          void chat.notice(house.name, pet.name, harnessOffNotice(lifecycleTitle(house.name, pet.name), label), "notice", "home").catch(() => {});
+          void chat.notice(house.name, pet.name, harnessOffNotice(lifecycleTitle(house.name, pet.name), label), "notice", "home", "html").catch(() => {});
         }
       }
       harnessOffWas = harnessOffNow;
@@ -3444,7 +3455,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
           if (use?.source !== source || told.has(life) || !mayBeTold(pet.house, pet.pet)) continue;
           told.add(life);
           events.info(`bot ${name}: key '${pet.key}' gets no token: its sign-in's plugin is off; its chat is told`);
-          void chat.notice(pet.house, pet.pet, sourceOffNotice(lifecycleTitle(pet.house, pet.pet), pet.key, state, use.withoutToken === "refuse"), "notice", "home").catch(() => {});
+          void chat.notice(pet.house, pet.pet, sourceOffNotice(lifecycleTitle(pet.house, pet.pet), pet.key, state, use.withoutToken === "refuse"), "notice", "home", "html").catch(() => {});
         }
       }
       sourceOffWas = sourceOffNow;
@@ -3464,7 +3475,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       // The approvals' cards an earlier run posted are closed now that the chat knows the places, saying how each ended
       // (or where to decide it); again at each reload, for a channel not open yet. Never awaited by the reload.
       closeOldCards = () => approvalService.closeOldCards((record, card) => {
-        const closing = oldCardClosing(record, card, [(each) => connectorWrites.closing(each, timezone), ...connectors.map((connector) => (each: StoredApproval) => connector.closing?.(each, timezone))], approvalService.run, Date.now(), timezone);
+        const closing = cardClosing(record, card);
         return chat.closeCard(record.house, card, { name: record.agent, ...(record.incarnation !== undefined ? { life: record.incarnation } : {}) }, closing.text, closing.line);
       });
       void reposting.then(() => closeOldCards());

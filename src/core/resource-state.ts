@@ -49,6 +49,17 @@ export type ResourceNeed = (typeof RESOURCE_NEEDS)[number];
 /** A resource unavailable until `needs` is put right, for `reason`. */
 export const unavailable = (needs: ResourceNeed, reason: string): Unavailable => ({ kind: "unavailable", needs, reason });
 
+/** How `house status` and `house doctor` start their line on a bot (or other agent) that can't run as configured. */
+export const unavailablePrefix = (house: string, pet: string) => `bot ${house}/${pet}: unavailable: needs its `;
+
+/**
+ * A bot that can't run as configured as `house status` and `house doctor` both say it: what it needs, why, and what
+ * comes of it. `lastWorking`: said from the config alone (Household not asked), of a model or effort that is wrong: one
+ * that has run since Household started runs on its last working one meanwhile.
+ */
+export const unavailableLine = (house: string, pet: string, needs: string, reason: string, lastWorking = false) =>
+  `${unavailablePrefix(house, pet)}${needs}: ${reason} (stopped; its messages, memory and grants are kept until this is fixed${lastWorking ? `; one that has run since Household last started runs on its last working ${needs} meanwhile` : ""})`;
+
 /**
  * A paused workspace (its config cannot apply: an owner its platform cannot have, more than its budget) as its owner is
  * told, after "workspace <name> " or "This workspace ": why, and what comes of it.

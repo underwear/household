@@ -116,6 +116,12 @@ export interface ApprovalServiceOptions {
    * not resent after a restart. Resolves to whether it was taken (the chat follows it); undefined when no provider has it.
    */
   adoptCard?: (record: StoredApproval, post: AdoptedPost) => Promise<boolean> | undefined;
+  /**
+   * Writes how `record` ended on `post`, a post of its card a press named by its tag after it ended elsewhere (the post's
+   * answer was lost, so its end could not be written on it then): its outcome, its buttons gone, as any card that has
+   * ended shows it (the daemon: `oldCardClosing` through the chat's `closeCard`). Resolves to whether it was written.
+   */
+  closeTagged?: (record: StoredApproval, post: AdoptedPost) => Promise<boolean>;
 }
 
 /**
@@ -535,7 +541,8 @@ export class ApprovalService {
     const tags = record ? cardTagsOf(record.data) : [];
     const entry = tags.find((each) => each.tag === tag);
     if (!record || !entry || entry.channel !== channel) return undefined;
-    if (record.state !== "pending") return record.state === "preparing" ? undefined : { words: endedWords(record), ended: true };
+    if (record.state === "preparing") return undefined;
+    if (record.state !== "pending") return this.endedTagged(record, entry, ref);
     // Only its newest post (a resend gave the older ones up, the one just asked for too), and only as the post it is, once known.
     if (tags.at(-1)!.tag !== tag || (entry.ref !== undefined && entry.ref !== ref) || this.superseding.has(record.id)) return undefined;
     // Still waiting, but not to be taken now: said so, its buttons left for a later press.
@@ -556,6 +563,21 @@ export class ApprovalService {
     const done = adoption.catch(() => false);
     this.adopting.set(record.id, { ref, done });
     try { return (await done) ? { taken: true } : this.notTaken(record.id); } finally { if (this.adopting.get(record.id)?.done === done) this.adopting.delete(record.id); }
+  }
+
+  /**
+   * A press naming the tag of a card whose record ended (decided in the admin or from the CLI, expired…) on a post of it
+   * (`ref`, the one its tag was given to, if that was ever learned): how it ended is written on that post as on any card
+   * that has ended (`closeTagged`), and the press told where it was decided. Where that can't be written, the chat at
+   * least takes its buttons away, saying where it was decided (`ended`).
+   */
+  private async endedTagged(record: StoredApproval, entry: CardTag, ref: string): Promise<{ words: string; ended?: true }> {
+    const words = endedWords(record);
+    // Still being carried out: its outcome isn't known yet, so only its buttons go.
+    if (!this.options.closeTagged || OPEN_STATES.includes(record.state) || (entry.ref !== undefined && entry.ref !== ref)) return { words, ended: true };
+    const post: AdoptedPost = { tag: entry.tag, channel: entry.channel, place: entry.place, ref, split: entry.split, ...(entry.number !== undefined ? { number: entry.number } : {}) };
+    const written = await this.options.closeTagged(record, post).catch(() => false);
+    return written ? { words } : { words, ended: true };
   }
 
   /**
