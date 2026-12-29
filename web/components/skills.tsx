@@ -577,21 +577,28 @@ export function BuiltinSkillsDialog({ skills, onClose }: { skills: BuiltinSkill[
   );
 }
 
+/** Whether a click on a button came from the keyboard (Enter or Space give it no clicks: `detail` 0). */
+export const viewedByKey = (detail: number) => detail === 0;
+
 /** The built-in skills, a row each (its name, its plugin if one gives it, what it is for); a row opens its text below the list. */
 export function BuiltinSkills({ skills }: { skills: BuiltinSkill[] }) {
   const [open, setOpen] = useState<string>();
+  /** Opened from the keyboard: the focus goes to the text (Tab from Hide, above, would scroll it away again). */
+  const [byKey, setByKey] = useState(false);
   const preview = useRef<HTMLDivElement>(null);
   // Opened under the list: brought into view (in the dialog's body, which scrolls), not left below its fold.
   useEffect(() => {
-    if (open) preview.current?.scrollIntoView({ block: "nearest" });
-  }, [open]);
+    if (!open) return;
+    if (byKey) preview.current?.focus();
+    else preview.current?.scrollIntoView({ block: "nearest" });
+  }, [open, byKey]);
   if (!skills.length) return null;
   const shown = skills.find((skill) => skill.name === open);
   return (
     <>
       <List columns="minmax(0, 1fr) auto">
         {skills.map((skill) => (
-          <ListRow key={skill.name} actions={<button type="button" className="btn small" aria-label={`${open === skill.name ? "Hide" : "View"} ${skill.name}`} aria-expanded={open === skill.name} onClick={() => setOpen(open === skill.name ? undefined : skill.name)}>{open === skill.name ? "Hide" : "View"}</button>}>
+          <ListRow key={skill.name} actions={<button type="button" className="btn small" aria-label={`${open === skill.name ? "Hide" : "View"} ${skill.name}`} aria-expanded={open === skill.name} onClick={(event) => { setByKey(viewedByKey(event.detail)); setOpen(open === skill.name ? undefined : skill.name); }}>{open === skill.name ? "Hide" : "View"}</button>}>
             <Cell>
               <span className="cell-lines">
                 <span className="strong mono ellipsis">{skill.name}</span>
@@ -601,7 +608,7 @@ export function BuiltinSkills({ skills }: { skills: BuiltinSkill[] }) {
           </ListRow>
         ))}
       </List>
-      {shown && <div ref={preview} className="builtin-skill" aria-label={`${shown.name}: its SKILL.md`} role="region"><SkillPreview content={shown.content} /></div>}
+      {shown && <div ref={preview} className="builtin-skill" aria-label={`${shown.name}: its SKILL.md`} role="region" tabIndex={-1}><SkillPreview content={shown.content} /></div>}
     </>
   );
 }

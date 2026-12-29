@@ -4,9 +4,9 @@ import type { MeView, WorkspaceView } from "./api";
 import { ApprovalsPage, waitingCounts } from "./components/approvals";
 import { Shell, temporaryAccess, untilPast } from "./components/shell";
 import { WorkspacesTable } from "./components/workspaces";
-import { withBudgets } from "./components/workspace-resources";
+import { budgetSync, keepNewer, withBudgets, type StampedBudget } from "./components/workspace-resources";
 import { approvalsFilter, nextPlace } from "./router";
-import { workspaceBudget } from "../src/core/resources";
+import { workspaceBudget, type WorkspaceBudget } from "../src/core/resources";
 
 const house: WorkspaceView = { name: "work", allow: [], owners: [], channels: [], pets: [] };
 const shell = (view: WorkspaceView, path = "/workspaces/work/bots", workspace: string | null = "work", waiting: ReadonlyMap<string, number> = new Map()) => renderToStaticMarkup(
@@ -94,18 +94,87 @@ test("Network's count drops as a grant ends: the next end is when the sidebar re
   expect(untilPast(now + 2 ** 40, now)).toBe(2 ** 31 - 1); // within what setTimeout can wait
 });
 
-test("the over-capacity dot follows what Resources polled: the newer budget replaces the fetched one everywhere", () => {
-  const fetched = workspaceBudget({ resources: { cpus: 4, memoryMiB: 8192 }, pets: [{ name: "sibling" }] }, [{ name: "s", kind: "scout", cpus: 3, memoryMiB: 1024, state: "running" }]);
-  const over = { ...house, resources: { ...fetched, reserved: { ...fetched.reserved, cpus: 2 } } };
+const fetchedBudget = workspaceBudget({ resources: { cpus: 4, memoryMiB: 8192 }, pets: [{ name: "sibling" }] }, [{ name: "s", kind: "scout", cpus: 3, memoryMiB: 1024, state: "running" }]);
+const overBudget = { ...fetchedBudget, reserved: { ...fetchedBudget.reserved, cpus: 2 } }; // 2 + 3 of 4 vCPU
+const freeBudget = workspaceBudget({ resources: { cpus: 4, memoryMiB: 8192 }, pets: [{ name: "sibling" }] }, []); // the scout finished
+
+test("the over-capacity dot shows the admin's one budget for the workspace: the newest, wherever it came from", () => {
+  const over = { ...house, resources: overBudget };
   expect(shell(over)).toContain('aria-label="over capacity"');
-  const polled = workspaceBudget({ resources: { cpus: 4, memoryMiB: 8192 }, pets: [{ name: "sibling" }] }, []); // the scout finished
-  const [shown] = withBudgets([over], new Map([["work", polled]]));
-  expect(shown!.resources).toBe(polled);
+  const [shown] = withBudgets([over], new Map([["work", { budget: freeBudget, at: 2 }]]));
+  expect(shown!.resources).toBe(freeBudget);
   expect(shell(shown!)).not.toContain("over capacity");
-  // Another workspace's poll changes nothing here; none polled: the same list.
-  expect(withBudgets([over], new Map([["home", polled]]))[0]).toBe(over);
+  // Another workspace's changes nothing here; its own fetched budget leaves it as it is; none: the same list.
+  expect(withBudgets([over], new Map([["home", { budget: freeBudget, at: 2 }]]))[0]).toBe(over);
+  expect(withBudgets([over], new Map([["work", { budget: overBudget, at: 1 }]]))[0]).toBe(over);
   const list = [over];
   expect(withBudgets(list, new Map())).toBe(list);
+});
+
+test("an answer counts only if no request started after it has answered: by start, not by arrival", () => {
+  const book = new Map([["work", { budget: freeBudget, at: 3 }]]);
+  expect(keepNewer(book, [["work", { budget: overBudget, at: 2 }]])).toBe(book); // started before: dropped
+  expect(keepNewer(book, [["work", { budget: overBudget, at: 3 }]])).toBe(book);
+  expect(keepNewer(book, [["work", { budget: overBudget, at: 4 }]]).get("work")).toEqual({ budget: overBudget, at: 4 });
+  const same = keepNewer(book, [["work", { budget: JSON.parse(JSON.stringify(freeBudget)), at: 5 }]]).get("work")!;
+  expect(same.budget).toBe(freeBudget); // the same budget again: the same object, a later stamp
+  expect(same.at).toBe(5);
+  expect(keepNewer(new Map(), [["work", { budget: overBudget, at: 1 }]]).get("work")!.budget).toBe(overBudget);
+});
+
+/** A promise settled from outside: a response held back and released when the test says. */
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+/** The app's wiring of `budgetSync`: a book (its state) and the polls it answers with held-back responses. */
+function wiring() {
+  let book: ReadonlyMap<string, StampedBudget> = new Map();
+  const answers: ReturnType<typeof deferred<WorkspaceBudget>>[] = [];
+  const sync = budgetSync(() => { const answer = deferred<WorkspaceBudget>(); answers.push(answer); return answer.promise; }, (change) => { book = change(book); });
+  const shown = () => withBudgets([{ ...house, resources: overBudget }], book)[0]!;
+  return { sync, answers, shown };
+}
+
+test("a workspaces fetch that started before a poll cannot bring back what the poll cleared (it answered later)", async () => {
+  const { sync, answers, shown } = wiring();
+  const started = sync.start(); // the focus refresh starts; its keys are slow
+  const polled = sync.poll("work"); // Resources' poll starts after it
+  answers[0]!.resolve(freeBudget);
+  await polled;
+  expect(shell(shown())).not.toContain("over capacity");
+  sync.fetched([{ ...house, resources: overBudget }], started); // the refresh ends, with its older snapshot
+  expect(shown().resources).toBe(freeBudget);
+  expect(shell(shown())).not.toContain("over capacity");
+});
+
+test("a poll that started before a workspaces fetch cannot bring back what the fetch cleared (it answered later)", async () => {
+  const { sync, answers, shown } = wiring();
+  const polled = sync.poll("work"); // an old poll, held back
+  const started = sync.start();
+  sync.fetched([{ ...house, resources: freeBudget }], started); // a newer refresh: nothing over
+  expect(shell(shown())).not.toContain("over capacity");
+  answers[0]!.resolve(overBudget);
+  await polled;
+  expect(shown().resources).toBe(freeBudget);
+  expect(shell(shown())).not.toContain("over capacity");
+  // A poll started after the fetch counts again.
+  const next = sync.poll("work");
+  answers[1]!.resolve(overBudget);
+  await next;
+  expect(shell(shown())).toContain('aria-label="over capacity"');
+});
+
+test("two polls answering out of order: the later-started one stays", async () => {
+  const { sync, answers, shown } = wiring();
+  const first = sync.poll("work");
+  const second = sync.poll("work");
+  answers[1]!.resolve(freeBudget);
+  answers[0]!.resolve(overBudget);
+  await Promise.all([first, second]);
+  expect(shown().resources).toBe(freeBudget);
 });
 
 test("links to a workspace land on its Bots: the workspaces list", () => {

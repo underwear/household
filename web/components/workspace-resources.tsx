@@ -21,12 +21,56 @@ export const resourcesText = ({ cpus, memoryMiB }: PetResources) => `${cpus} vCP
 export const overBudget = (budget: WorkspaceBudget) =>
   (["cpus", "memoryMiB"] as const).some((key) => budget.reserved[key] + budget.helpers[key] > budget.total[key]);
 
-/** The workspaces with each one's budget as last polled (`budgets`, by name) in place of the one they were fetched with. */
-export function withBudgets(houses: WorkspaceView[], budgets: ReadonlyMap<string, WorkspaceBudget>): WorkspaceView[] {
-  if (budgets.size === 0) return houses;
+/** A workspace's budget and the generation of the request that brought it: when it started (larger is later). */
+export interface StampedBudget {
+  budget: WorkspaceBudget;
+  at: number;
+}
+
+/**
+ * `book` with each of `updates` whose request started after the one that brought what `book` holds for that
+ * workspace; an answer superseded by a later-started request's is dropped, whichever came back first. The same
+ * `book` when nothing is newer; the same budget object when a newer answer says the same.
+ */
+export function keepNewer(book: ReadonlyMap<string, StampedBudget>, updates: Iterable<readonly [string, StampedBudget]>): ReadonlyMap<string, StampedBudget> {
+  let next: Map<string, StampedBudget> | undefined;
+  for (const [house, stamped] of updates) {
+    const known = (next ?? book).get(house);
+    if (known && known.at >= stamped.at) continue;
+    next ??= new Map(book);
+    next.set(house, known && JSON.stringify(known.budget) === JSON.stringify(stamped.budget) ? { budget: known.budget, at: stamped.at } : stamped);
+  }
+  return next ?? book;
+}
+
+/**
+ * The one budget per workspace the whole admin shows (the Resources page, the sidebar's over-capacity dot), from
+ * both the workspaces' fetch and Resources' poll. Every request takes a generation as it starts; its answer counts
+ * only if no request started after it has answered already (`keepNewer`). `update` changes the book (a state setter).
+ */
+export function budgetSync(resources: (house: string) => Promise<WorkspaceBudget>, update: (change: (book: ReadonlyMap<string, StampedBudget>) => ReadonlyMap<string, StampedBudget>) => void) {
+  let generation = 0;
+  return {
+    /** A fetch of the workspaces starts: its generation, for `fetched`. */
+    start: () => ++generation,
+    /** What the fetch started at `at` brought: each workspace's budget, unless a later-started request's is there. */
+    fetched: (houses: readonly WorkspaceView[], at: number) =>
+      update((book) => keepNewer(book, houses.flatMap((house) => (house.resources ? [[house.name, { budget: house.resources, at }] as const] : [])))),
+    /** Polls one workspace's budget, kept on the same terms; rejects as its request does. */
+    poll: async (house: string) => {
+      const at = ++generation;
+      const budget = await resources(house);
+      update((book) => keepNewer(book, [[house, { budget, at }]]));
+    },
+  };
+}
+
+/** The workspaces, each with the budget of `book` (the newest) in place of the one it was fetched with. */
+export function withBudgets(houses: WorkspaceView[], book: ReadonlyMap<string, StampedBudget>): WorkspaceView[] {
+  if (book.size === 0) return houses;
   return houses.map((house) => {
-    const budget = budgets.get(house.name);
-    return budget ? { ...house, resources: budget } : house;
+    const budget = book.get(house.name)?.budget;
+    return budget && budget !== house.resources ? { ...house, resources: budget } : house;
   });
 }
 
@@ -78,18 +122,26 @@ const KIND: Record<ResourceAllocation["kind"], string> = { pet: "Bot", scout: "S
  * Workspace · Resources: what its VMs may take of this machine, and who holds what. Bots keep their size reserved
  * (even paused); scouts and sideworkers start from what is left and give it back once their VM is gone.
  */
-export function ResourcesPage({ house, host, refresh, notify, onBudget }: { house: WorkspaceView; host: HostCapacity; refresh: () => Promise<void>; notify: Notify; /** Each budget polled, for the rest of the admin. */ onBudget?: (budget: WorkspaceBudget) => void }) {
-  const [budget, setBudget] = useState(house.resources);
+export function ResourcesPage({ house, host, refresh, notify, poll }: {
+  /** Its `resources`: the admin's one budget for it (`budgetSync`), which `poll` keeps current. */
+  house: WorkspaceView;
+  host: HostCapacity;
+  refresh: () => Promise<void>;
+  notify: Notify;
+  /** Asks for the workspace's budget now (every 5 s here); the answer reaches `house` unless a newer one did. */
+  poll: () => Promise<void>;
+}) {
+  const budget = house.resources;
   const [error, setError] = useState<string>();
   const [changing, setChanging] = useState(false);
-  // The latest callback, so a new one each render does not restart the poll.
-  const shared = useRef(onBudget);
-  shared.current = onBudget;
+  // The latest `poll`, so a new one each render does not restart the timer.
+  const latest = useRef(poll);
+  latest.current = poll;
   useEffect(() => {
     let active = true;
-    const poll = () => void api.resources(house.name).then((value) => { if (active) { setBudget(value); setError(undefined); shared.current?.(value); } }, (e: Error) => { if (active) setError(e.message); });
-    poll();
-    const timer = setInterval(poll, 5000);
+    const ask = () => void latest.current().then(() => { if (active) setError(undefined); }, (e: Error) => { if (active) setError(e.message); });
+    ask();
+    const timer = setInterval(ask, 5000);
     return () => { active = false; clearInterval(timer); };
   }, [house.name]);
   const bots = new Set(house.pets.map((pet) => pet.name));
@@ -134,7 +186,7 @@ export function ResourcesPage({ house, host, refresh, notify, onBudget }: { hous
         <CapacityDialog house={house.name} budget={budget} host={host} onClose={() => setChanging(false)}
           save={async (value) => {
             const warning = await written(api.setWorkspaceResources(house.name, value));
-            setBudget(await api.resources(house.name));
+            await poll();
             await refresh();
             notify(warning ?? `Capacity set to ${resourcesText(value)}`, warning !== undefined);
           }} />

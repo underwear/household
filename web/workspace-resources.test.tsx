@@ -13,7 +13,7 @@ const budget = workspaceBudget({ resources: { cpus: 8, memoryMiB: 8192 }, pets: 
 const house = { name: "work", pets: [{ name: "sibling" }], resources: budget } as unknown as WorkspaceView;
 
 test("Workspace · Resources: a meter per resource in words for screen readers, then who holds what, each state in words", () => {
-  const html = renderToStaticMarkup(<ResourcesPage house={house} host={host} refresh={async () => {}} notify={() => {}} />);
+  const html = renderToStaticMarkup(<ResourcesPage house={house} host={host} refresh={async () => {}} notify={() => {}} poll={async () => {}} />);
   expect(html).toContain(">Resources<");
   expect(html).toContain("Change capacity…");
   expect(html).toContain('aria-label="CPU: 2 vCPU for bots, 4 vCPU for scouts and sideworkers, 2 vCPU free of 8 vCPU"');
@@ -30,7 +30,7 @@ test("more held than the capacity (an old config) is flagged; a capacity below w
   const over = { ...budget, total: { cpus: 4, memoryMiB: 8192 } };
   expect(overBudget(budget)).toBe(false);
   expect(overBudget(over)).toBe(true);
-  const page = renderToStaticMarkup(<ResourcesPage house={{ ...house, resources: over } as WorkspaceView} host={host} refresh={async () => {}} notify={() => {}} />);
+  const page = renderToStaticMarkup(<ResourcesPage house={{ ...house, resources: over } as WorkspaceView} host={host} refresh={async () => {}} notify={() => {}} poll={async () => {}} />);
   expect(page).toContain("Over capacity");
   expect(page).toContain('class="resource-bar over"');
   // By the server's rule: the bot and the scout running (the sideworker being closed holds nothing it counts).

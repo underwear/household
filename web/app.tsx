@@ -19,8 +19,7 @@ import { Shell } from "./components/shell";
 import { SignIn } from "./components/sign-in";
 import { Toast, type ToastSpec } from "./components/toast";
 import { approvalsFilter, workspacePath, navigate, redirect, routeOf, usePlace } from "./router";
-import { withBudgets } from "./components/workspace-resources";
-import type { WorkspaceBudget } from "../src/core/resources";
+import { budgetSync, withBudgets, type StampedBudget } from "./components/workspace-resources";
 import { savedTheme, saveTheme } from "./theme";
 
 /** Signed in: the shell and the page of the route; otherwise the sign-in screen. Data is refetched after writes. */
@@ -37,12 +36,11 @@ export function App() {
   const [me, setMe] = useState<MeView | null>();
   const [fetched, setWorkspaces] = useState<WorkspaceView[]>();
   /**
-   * What a page polled since the workspaces were fetched (Resources: its budget, every 5 s), by workspace: shown
-   * everywhere in place of the older snapshot (the sidebar's over-capacity badge), until the next fetch.
+   * Each workspace's one budget, from the workspaces' fetch and Resources' poll (every 5 s), the newest by when its
+   * request started: shown everywhere (the Resources page, the sidebar's over-capacity dot).
    */
-  const [budgets, setBudgets] = useState<ReadonlyMap<string, WorkspaceBudget>>(() => new Map());
-  // The same budget polled again changes nothing (no new workspace object for the pages to react to).
-  const budgetSeen = useCallback((house: string, budget: WorkspaceBudget) => setBudgets((last) => (JSON.stringify(last.get(house)) === JSON.stringify(budget) ? last : new Map(last).set(house, budget))), []);
+  const [budgets, setBudgets] = useState<ReadonlyMap<string, StampedBudget>>(() => new Map());
+  const [budgetsSync] = useState(() => budgetSync((house) => api.resources(house), setBudgets));
   const houses = useMemo(() => fetched && withBudgets(fetched, budgets), [fetched, budgets]);
   const [keys, setKeys] = useState<KeyView[]>([]);
   const [problem, setProblem] = useState<string>();
@@ -55,15 +53,16 @@ export function App() {
 
   const refresh = useCallback(async () => {
     try {
+      const started = budgetsSync.start();
       const [foundWorkspaces, foundKeys] = await Promise.all([api.houses(), api.keys()]);
       setWorkspaces(foundWorkspaces);
-      setBudgets(new Map()); // the fetch is newer than what was polled before it
+      budgetsSync.fetched(foundWorkspaces, started); // its budgets, unless a poll started after it has answered
       setKeys(foundKeys);
       setProblem(undefined);
     } catch (error) {
       if (!(error instanceof SignedOut)) setProblem((error as Error).message);
     }
-  }, []);
+  }, [budgetsSync]);
 
   useEffect(() => {
     whenSignedOut(() => setMe(null));
@@ -146,7 +145,7 @@ export function App() {
           </Page>
         )}
         {route.page === "backup" && <BackupPage notify={notify} />}
-        {route.page === "workspace" && house && <WorkspacePage key={house.name} house={house} tab={route.tab} bot={route.bot} known={me} keys={keys} capacity={capacity} refresh={refresh} notify={notify} onBudget={budgetSeen} />}
+        {route.page === "workspace" && house && <WorkspacePage key={house.name} house={house} tab={route.tab} bot={route.bot} known={me} keys={keys} capacity={capacity} refresh={refresh} notify={notify} pollBudget={budgetsSync.poll} />}
         {route.page === "capability" && house && <CapabilityPage key={`${house.name}/${route.capability}`} house={house} name={route.capability} reservedEnv={me.reservedEnv} refresh={refresh} notify={notify} />}
         {route.page === "scout-draft" && house && <ScoutDraftPage key={`${house.name}/${route.draft}`} house={house} id={route.draft} refresh={refresh} notify={notify} />}
         {route.page === "scout" && house && <ScoutDetailPage key={`${house.name}/${route.scout}`} house={house} name={route.scout} tab={route.tab} agents={me.agents} keys={keys} refresh={refresh} notify={notify} />}

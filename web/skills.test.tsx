@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { BuiltinSkillsDialog, SkillPreview, SkillsPage, frontmatterOf } from "./components/skills";
+import { BuiltinSkillsDialog, SkillPreview, SkillsPage, frontmatterOf, viewedByKey } from "./components/skills";
 import { Dialog } from "./components/dialog";
 import { trapKey } from "./components/focus-trap";
 import { routeOf } from "./router";
@@ -75,6 +75,9 @@ test("the built-in skills' dialog opens over either state: each skill's name, pl
     expect(dialog).toContain("They change with Household&#x27;s updates.");
     expect(dialog.match(/aria-expanded="false">View<\/button>/g)?.length).toBe(2);
     for (const { name } of BUILTIN) expect(dialog).toContain(`aria-label="View ${name}"`); // which View, read out
+    // Opened from the keyboard (a click with no clicks counted), the focus goes to the text; by a pointer it is only scrolled to.
+    expect(viewedByKey(0)).toBe(true);
+    expect(viewedByKey(1)).toBe(false);
     expect(dialog).not.toContain("Save");
     expect(inline(html)).toBeNull(); // still none on the page under it
   }
