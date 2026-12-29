@@ -316,11 +316,19 @@ test("GPT M1: the gateway's hold on a renewal ends only once the renewed token i
   const renewing = out.renewing;
   out.renewing = (ref, underway) => { if (underway) holds.push(underway); renewing(ref, underway); };
   await r.keeper.keep(1, [refOf("sub")], out);
+  // The store's reads after the promotion are slow (a busy disk): the hold must outlast them.
+  const read = r.store.read.bind(r.store);
+  r.store.read = async (file: string) => { if (r.store.promoted > 0) await new Promise((resolve) => setTimeout(resolve, 30)); return read(file); };
   commit();
-  await r.clock.advance(2_000);
-  expect(holds).toHaveLength(1);
-  let seenAtSettle: string | undefined;
-  await holds[0]!.then(() => { seenAtSettle = log.published.at(-1)?.token; });
+  const settled: (string | undefined)[] = [];
+  const watch = setInterval(() => {}, 5);
+  try {
+    for (let i = 0; i < 50 && holds.length === 0; i++) await r.clock.advance(200);
+    expect(holds).toHaveLength(1);
+    void holds[0]!.then(() => { settled.push(log.published.at(-1)?.token); });
+    for (let i = 0; i < 40 && settled.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  } finally { clearInterval(watch); }
+  const seenAtSettle = settled[0];
   expect(seenAtSettle).toBe(parseCredentials(r.store.files["credentials.json"]!)!.accessToken);
 });
 

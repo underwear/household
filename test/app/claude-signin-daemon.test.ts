@@ -393,3 +393,27 @@ test("GPT M3: the sources the owner signs in through say what signing in means: 
     expect(FACTS.about!.length).toBe(3);
   } finally { await daemon.stop(); }
 }, 60_000);
+
+test("GPT M2: ctx.agents.utility gives up a VM still waiting for its boot when its caller's signal aborts: the call rejects at once, its place freed, the VM never handed over", async () => {
+  const { signerState, signinDaemon } = await import("./signin-daemon-kit");
+  const f = await householdFixture();
+  const state = signerState();
+  const gate = Promise.withResolvers<void>();
+  const run = f.runtime.runContainer.bind(f.runtime);
+  let booting = 0;
+  f.runtime.runContainer = async (spec) => { await run(spec); if (spec.name.startsWith("household-utility-")) { booting++; await gate.promise; } };
+  const daemon = await signinDaemon(f, state);
+  try {
+    await waitFor(() => state.ctx !== undefined, 10_000);
+    await Bun.sleep(500); // out of the start's reload
+    const abort = new AbortController();
+    let outcome = "pending";
+    void state.ctx!.agents!.utility("fixture-signin", "renew", undefined, abort.signal).then(() => { outcome = "handed"; }, () => { outcome = "rejected"; });
+    await waitFor(() => booting === 1, 10_000);
+    const began = Date.now();
+    abort.abort();
+    await waitFor(() => outcome !== "pending", 3_000);
+    expect([outcome, Date.now() - began < 2_000]).toEqual(["rejected", true]);
+    gate.resolve();
+  } finally { gate.resolve(); await daemon.stop(); }
+}, 60_000);
