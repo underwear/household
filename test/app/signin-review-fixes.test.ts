@@ -114,7 +114,7 @@ test("H10: a lease ended while its candidate is being written leaves the slot un
   const r = rig();
   const life = await signedInKey(r);
   const lease = dispatched(r, "k", life.id);
-  const paused = pauseAt(r, "candidate:descriptor");
+  const paused = pauseAt(r, "candidate:prepare");
   const writing = r.keys.writeCandidate(S, "k", life.id, rotated(1), lease).catch(() => undefined);
   await Bun.sleep(30);
   lease.end();

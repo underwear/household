@@ -165,3 +165,16 @@ test("M6: a cancel with the client's id for another key leaves the sign-in alone
     expect((await f.api("POST", `/api/sources/fixture-signin/signin/${attempt}/code`, { code: CODE }))!.status).toBe(201);
   } finally { await daemon.stop(); }
 }, 60_000);
+
+test("m2: a stored source's sign-in VM runs commands for its sign-in flow only (never another continuation's)", async () => {
+  const f = await householdFixture();
+  const state = signerState();
+  const daemon = await signinDaemon(f, state);
+  try {
+    const vm = await state.ctx!.agents!.utility("fixture-signin", "signin");
+    await expect(vm.exec(["fixture", "exchange"], "x")).rejects.toThrow("runs commands for its sign-in only");
+    await vm.close();
+    // Its flow still runs its own commands there.
+    expect((await apiSignin(f, "sub")).status).toBe(201);
+  } finally { await daemon.stop(); }
+}, 60_000);

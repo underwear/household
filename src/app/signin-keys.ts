@@ -409,6 +409,7 @@ export class SigninKeys {
     if (typeof text !== "string" || text.includes("\u0000") || !text.isWellFormed() || new TextEncoder().encode(text).length > spec.maxBytes || spec.check(text) !== undefined) throw new HouseholdError(`key '${key}': that candidate is not its sign-in's file`);
     const guard = () => { if (!this.alive(source, key, life) || this.holding(source, key, lease, life) !== holder) throw new StoreRevoked(key); };
     await this.issued(source, key, () => this.locked(source, key, async () => {
+      await this.seam("candidate:prepare", key);
       guard();
       const folder = this.folder(def, key, guard);
       // A quarantine a failed cleanup left is resolved first (H10), never taken for one waiting.
