@@ -645,6 +645,32 @@ test("a file is downloaded with the bot's token, which no failure shows; one ove
   expect(error.message.includes(TOKEN)).toBe(false);
 });
 
+test("an offset that can't be saved twice in a row is an ERROR on the second; the line that it polls again comes once, after its batch is confirmed", async () => {
+  const said: string[] = [];
+  const records = new Map<string, string>();
+  let refusals = 2;
+  const state: TelegramState = {
+    get: (key) => records.get(key),
+    set: (key, value) => {
+      if (key.endsWith(".offset") && refusals-- > 0) throw new Error("the records refused the write");
+      records.set(key, value);
+      said.push(`offset ${value}`);
+    },
+  };
+  const { api, open, listen } = setup({ state, log: { info: (line) => said.push(line), error: (line) => said.push(`ERROR ${line}`) } });
+  api.push({ message: fromOwner({ text: "one" }, 1) });
+  listen(open());
+  await waitFor(() => said.some((line) => line.includes("polling again")));
+  expect(said.filter((line) => line.includes("polling") || line.startsWith("offset"))).toEqual([
+    "telegram house work: polling failed (the records refused the write); retrying",
+    "ERROR telegram house work: polling failed (the records refused the write); retrying",
+    "offset 2",
+    "telegram house work: polling again after 2 failures",
+  ]);
+  // Each failed poll was asked again from the offset it had: nothing was confirmed until the write went through.
+  expect(api.sent("getUpdates").map((params) => params.offset).slice(0, 3)).toEqual([0, 0, 0]);
+});
+
 test("a failed call says which method and why, and never shows the token", async () => {
   const { lines, open, listen } = setup({ apiBase: "http://127.0.0.1:1" });
   const channel = listen(open());

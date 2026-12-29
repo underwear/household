@@ -176,7 +176,6 @@ export class TelegramBot {
       try {
         const params = { offset: Number(state.get(offset) ?? 0), timeout: pollSeconds, allowed_updates: ["message", "edited_message", "callback_query", "message_reaction", "widget_query", "my_chat_member"] };
         const updates = await this.api.call<Update[]>("getUpdates", params, { timeoutMs: (pollSeconds + 10) * 1000, signal });
-        failures.succeeded();
         delete this.refused;
         wait = retryMs;
         for (const update of updates) {
@@ -187,6 +186,9 @@ export class TelegramBot {
           // After handling: a crash in between replays the update, and the receiver drops repeats by ref.
           state.set(offset, String(update.update_id + 1));
         }
+        // Only once its batch is handled and confirmed: a poll whose update could not be handled or whose offset could
+        // not be saved failed (it is asked again from the same offset), however well Telegram answered it.
+        failures.succeeded();
       } catch (error) {
         if (signal.aborted) return;
         const { message, code, retryAfter } = isTelegramError(error) ? error : { message: (error as Error)?.message ?? String(error), code: 0, retryAfter: undefined };
