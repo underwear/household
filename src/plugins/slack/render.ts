@@ -38,8 +38,22 @@ export function pieces(lib: Refuse, text: string, limit = 2800, labelled = false
   }
   return result;
 }
+/** A tag as Household gives one (`Choices.tag`): carried in each button's value after its index; anything else left out. */
+const TAG = /^[A-Za-z0-9_-]{16,32}$/;
+
+/**
+ * The index (as Household writes it: no leading zero) and the tag (when there is one) a button's value names; undefined
+ * for anything else (a value Household never made, or not text at all).
+ */
+export function choiceValue(value: unknown): { index: number; tag?: string } | undefined {
+  if (typeof value !== "string") return undefined;
+  const match = /^(0|[1-9]\d{0,2})(?:\.([A-Za-z0-9_-]{16,32}))?$/.exec(value);
+  return match ? { index: Number(match[1]), ...(match[2] === undefined ? {} : { tag: match[2] }) } : undefined;
+}
+
 export function choiceBlocks(lib: Refuse, choices: Choices = []): object[] {
   const labels = choices.flat();
+  const tag = typeof choices.tag === "string" && TAG.test(choices.tag) ? `.${choices.tag}` : "";
   const primary = /^(Run|Continue|Save|Yes, save|Yes, update|Запустить|Продолжить|Сохранить)$/i.test(labels[0] ?? "");
   const blocks: object[] = [];
   // Telegram keyboard rows are not Slack layout rows. Keep a compact action bar and let Slack wrap it.
@@ -47,7 +61,7 @@ export function choiceBlocks(lib: Refuse, choices: Choices = []): object[] {
     blocks.push({ type: "actions", elements: labels.slice(offset, offset + 5).map((label, within) => {
       const index = offset + within;
       return {
-        type: "button", action_id: `household_choice_${index}`, value: String(index),
+        type: "button", action_id: `household_choice_${index}`, value: `${index}${tag}`,
         text: { type: "plain_text", text: cut(label || "Choose", 75), emoji: true },
         ...(index === 0 && /^Yes, delete$/i.test(label) ? { style: "danger" } : index === 0 && primary ? { style: "primary" } : {}),
       };

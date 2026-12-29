@@ -1,5 +1,5 @@
 import type { Attachment, AttachmentKind, External, FileRef, InboundMessage, MessageRef, PostRef, SenderRef } from "../../plugin-api/index.ts";
-import { pressedIndex, type InlineKeyboard } from "./keyboard.ts";
+import { pressedChoice, type InlineKeyboard } from "./keyboard.ts";
 import { richMessageText } from "./rich-text.ts";
 
 /** The parts of a Bot API Update that Household reads. */
@@ -255,8 +255,9 @@ function whereOf(message: TelegramMessage, placeOf: ChatContext["placeOf"]): { t
 function choiceOf(callback: CallbackQuery, { chat: id, prefix: chat, placeOf }: ChatContext): Parsed {
   const { from, message } = callback;
   if (message?.chat.id !== id) return { skipped: `a press in another chat` };
-  const index = pressedIndex(callback.data ?? "");
-  if (index === undefined) return { skipped: "a press on a button Household did not make", answer: INACTIVE };
+  const pressed = pressedChoice(callback.data);
+  if (pressed === undefined) return { skipped: "a press on a button Household did not make", answer: INACTIVE };
+  const { index, tag } = pressed;
   const label = message.reply_markup?.inline_keyboard.flat().find((button) => "callback_data" in button && button.callback_data === callback.data)?.text;
   const { thread, place } = whereOf(message, placeOf);
   return {
@@ -268,6 +269,8 @@ function choiceOf(callback: CallbackQuery, { chat: id, prefix: chat, placeOf }: 
       ...facts(known({ thread, user: from.id, username: from.username })),
       answersTo: postRef(chat, message.message_id),
       index,
+      // The card's tag its button carried (`Choices.tag`): how Household finds a card whose post's answer it never got.
+      ...(tag === undefined ? {} : { tag }),
       // A button the message does not have (any more): Household only answers it (an ended card says where it ended), else INACTIVE.
       ...(label === undefined ? { label: "", stale: true as const } : { label }),
     },

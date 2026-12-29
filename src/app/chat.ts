@@ -4,8 +4,8 @@ import type { HouseInbox, InboxItem } from "../core/house-inboxes";
 import { tagFreeJson } from "../core/tags";
 import type { SecretRequests } from "./secret-requests";
 import { withFiles, type OutgoingAttachment, type Attachment } from "../core/attachment";
-import { DownloadRefused, QUEUED_UNAVAILABLE, RateLimited, postFailureKind, rateLimitedMs, refShaped, type Channel, type Choices, type ReplyMode, type InboundMessage, type Place, type MessageRef, type SenderRef, type PostRef, type PostedNotice, type SeenChat, type StatusView } from "../core/channel";
-import type { CardProblem } from "../core/approval-records";
+import { DownloadRefused, QUEUED_UNAVAILABLE, RateLimited, choiceTag, postFailureKind, rateLimitedMs, refShaped, taggedChoices, type Channel, type Choices, type ReplyMode, type InboundMessage, type Place, type MessageRef, type SenderRef, type PostRef, type PostedNotice, type SeenChat, type StatusView } from "../core/channel";
+import type { AdoptedPost, CardProblem } from "../core/approval-records";
 import { sanitizeDescription } from "../core/redact";
 import { audienceOf, defaultPet, homeChannel, inboxKey, channelKey, channelName, channelsOf, parsePlaceKey, petPlaceKey, type ChannelConfig } from "../core/channels";
 import type { DialogAnswer, DialogQuestion } from "../core/dialog";
@@ -42,6 +42,8 @@ const NOT_HERE = "That is not in this bot's chat";
 
 /** What a person who is not the owner is told when they press one of Household's cards. */
 const OWNER_ONLY = "Only the owner can answer";
+/** What a press naming a card's tag is told when looking it up failed on the way: its buttons stay. */
+const TAG_PRESS_FAILED = "Household couldn't take this press just now: try again in a moment";
 /** What a channel calls content Household cannot take yet, as people do. */
 const UNSUPPORTED_NAMES: Record<string, string> = { poll: "Polls", dice: "Dice", game: "Games", story: "Stories" };
 
@@ -152,6 +154,12 @@ interface Card {
   view: () => LiveCard | undefined;
 }
 
+/**
+ * An owner's press through channel `channel` (its key) on post `post`, naming card tag `tag` (`Chat`'s `taggedCard`):
+ * taken as the card it was given to (followed now), answered with words, or nothing of it (undefined).
+ */
+export type TaggedCard = (house: string, channel: string, tag: string, post: PostRef) => Promise<{ taken: true } | { words: string; ended?: true } | undefined>;
+
 /** A followed card of Household's as it shows now (`Chat.liveCard`), raw: its buttons, the note asking them, its text. */
 export interface LiveCard { rows: Choices; note?: string; text: string }
 
@@ -186,6 +194,18 @@ export interface OwnerCard<S> {
   endedElsewhere?: boolean;
   /** The card is up: its handle, to rewrite it later (`rewrite`), after it is answered, and how to end it with no state kept. */
   posted?(notice: PostedCard): void;
+  /**
+   * A token for its post about to be made in channel `channel` (its key) at `place` (`split`: over several posts, showing
+   * `number`, «Card 3»), carried in its buttons (`Choices.tag`) where the messenger can: a press naming it is how a post
+   * whose answer was lost is found again (`adoptCard`). None: posted without one. Asked once per post; never for a card
+   * taken as a post already there.
+   */
+  tagFor?(where: { channel: string; place: string; split: boolean; number?: number }): string | undefined;
+  /**
+   * The post a press took as this card while this post of it was being made (by its tag), said before this post was given
+   * up for it: whenever this post's answer comes, it is never this card's (nor said to be replaced).
+   */
+  takenAs?(): string | undefined;
   /**
    * The card is not up, and nothing of it waits any more (the promise resolves undefined): there was nowhere to post it,
    * its channel refused it or could not be reached, or a reload took its channel while it was posted or up (that card
@@ -409,7 +429,7 @@ export class Chat {
      */
     private readonly records: ChannelRecords & ChatIds & KeyValueStore & { readonly incarnations: Pick<IncarnationStore, "current" | "historyFloor"> },
     private readonly limits = LIMITS,
-    options: { timing?: LiveTiming; clock?: Clock; commands?: ChatCommands; endedCard?: (house: string, channel: string, post: PostRef) => string | undefined; known?: { kinds(): ChannelKinds; platforms(): Platforms }; tags?: () => readonly string[]; redact?: (text: string) => string } = {},
+    options: { timing?: LiveTiming; clock?: Clock; commands?: ChatCommands; endedCard?: (house: string, channel: string, post: PostRef) => string | undefined; taggedCard?: TaggedCard; cardNumbers?: () => number; known?: { kinds(): ChannelKinds; platforms(): Platforms }; tags?: () => readonly string[]; redact?: (text: string) => string } = {},
   ) {
     this.redact = options.redact ?? ((text) => text);
     this.tags = options.tags ?? (() => CORE_TAGS);
@@ -418,7 +438,22 @@ export class Chat {
     this.live = new Live(events, options.timing ?? LIVE_TIMING, options.clock ?? CLOCK);
     this.commands = options.commands ?? coreChatCommands();
     this.endedCard = options.endedCard;
+    this.taggedCard = options.taggedCard;
+    this.cardNumbers = options.cardNumbers;
   }
+
+  /**
+   * The highest number a card from before this run that may still be answered shows («Card 3»): a new split card's is
+   * above it, never the same.
+   */
+  private readonly cardNumbers?: () => number;
+
+  /**
+   * What an owner's press naming a card's tag (`Choices.tag`) on a post this chat knows nothing of comes to, by whoever
+   * gave the tag (an approval's card whose post's answer was lost): taken as that card (it is followed now: the press
+   * goes on to it), words to answer it with (`ended`: its request is over, the post's buttons go), or nothing of it.
+   */
+  private readonly taggedCard?: TaggedCard;
 
   /**
    * What a press on one of Household's cards that ended is answered with, by whoever ended it (an approval decided in
@@ -881,8 +916,25 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     return this.ownerCardAt(house, pet, spot, card, signal);
   }
 
-  /** `bound`: the pet as bound when the operation the card belongs to began (`bind`); bound now when left out. */
-  private ownerCardAt<S>(house: string, pet: string, at: Spot, card: OwnerCard<S>, signal: AbortSignal, bound?: Bound): Promise<S | undefined> {
+  /**
+   * A card taken as `post`, a post of it already in the chat that a press named by its tag (`OwnerCard.tagFor`), its
+   * answer never learned: followed there as `ownerCard` follows a card it posted, nothing posted. Only while that is still
+   * a place of the pet in its workspace, in the same channel (its key), for the same life of it (`life`, when given), and
+   * not a one-way channel; undefined at once otherwise.
+   */
+  adoptCard<S>(house: string, pet: string, life: string | undefined, post: AdoptedPost, card: OwnerCard<S>, signal: AbortSignal): Promise<S | undefined> {
+    if (signal.aborted || !refShaped(post.ref) || (life !== undefined && life !== this.bind(house, pet).life)) return Promise.resolve(undefined);
+    let spot: Spot;
+    try { spot = this.channels.chosenPlace(house, pet, this.channels.publicPlace(house, { id: post.place, kind: "pet-thread", title: pet }).id); } catch { return Promise.resolve(undefined); }
+    if (!spot.channel || spot.channel.oneWay || spot.place.id !== post.place || spot.key !== post.channel) return Promise.resolve(undefined);
+    return this.ownerCardAt(house, pet, spot, card, signal, undefined, { ref: post.ref as PostRef, split: post.split, ...(post.number !== undefined ? { number: post.number } : {}) });
+  }
+
+  /**
+   * `bound`: the pet as bound when the operation the card belongs to began (`bind`); bound now when left out. `adopt`: a
+   * post of it already up (`adoptCard`): taken as it, nothing posted.
+   */
+  private ownerCardAt<S>(house: string, pet: string, at: Spot, card: OwnerCard<S>, signal: AbortSignal, bound?: Bound, adopt?: { ref: PostRef; split: boolean; number?: number }): Promise<S | undefined> {
     // Nothing is pressed in a one-way channel: the card goes where the pet's owner can answer it (its home, else the web chat).
     const spot = at.channel?.oneWay ? this.household(house, pet, undefined, false).spot ?? at : at;
     if (signal.aborted) return Promise.resolve(undefined);
@@ -905,7 +957,10 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     let pieces: number;
     try { pieces = channel.noticePosts?.(referenced(`Card ${this.cardNumber + 1}`), card.format) ?? 1; }
     catch (error) { this.unposted(house, pet, card, this.unpostedOf(error), true); return Promise.resolve(undefined); }
-    const reference = pieces > 1 ? `Card ${++this.cardNumber}` : undefined;
+    // A post taken as the card (`adopt`) keeps the number its pieces showed when posted (none kept: a new one).
+    const next = () => { this.cardNumber = Math.max(this.cardNumber, this.cardNumbers?.() ?? 0) + 1; return this.cardNumber; };
+    const number = adopt ? (adopt.split ? adopt.number ?? next() : undefined) : pieces > 1 ? next() : undefined;
+    const reference = number !== undefined ? `Card ${number}` : undefined;
     const posting = reference ? referenced(reference) : card.text;
     // An approval is granted only for what the owner sees in full (D-50): one too long to show everywhere is never
     // posted, and the request it is for is refused (its own failure path tells the bot).
@@ -953,14 +1008,29 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     signal.addEventListener("abort", abort, { once: true });
     const live = this.live.turnOf(house, pet);
     let noticed: Promise<PostRef[]>;
-    try { noticed = channel.notice(spot.place, posting, first.choices, card.format); } catch (error) { noticed = Promise.reject(error); }
+    if (adopt) noticed = Promise.resolve([adopt.ref]);
+    else {
+      // Its token in its buttons, where the card gives one (an approval's): a press naming it finds this card again.
+      let choices = first.choices;
+      try {
+        const tag = choiceTag(card.tagFor?.({ channel: spot.key, place: spot.place.id, split: pieces > 1, ...(number !== undefined ? { number } : {}) }));
+        if (tag !== undefined) choices = taggedChoices(first.choices, tag);
+      } catch { /* posted without one */ }
+      try { noticed = channel.notice(spot.place, posting, choices, card.format); } catch (error) { noticed = Promise.reject(error); }
+    }
     void noticed.then((refs) => {
-      this.live.replied(live, { channel, place: spot.place });
+      // Given up while it was posted, for a post a press took as the card by its tag (`takenAs`, said before it was given
+      // up), or landing once that post is followed: that card's business, nothing of this post recorded, followed or
+      // edited (it is that very post; or, the post taken failing, it is left as it is, its buttons answered by a later press).
+      if (!adopt && (card.takenAs?.() !== undefined || (refs.length > 0 && this.cards.has(postKey(house, spot.key, refs.at(-1)!))))) { finish(); return; }
+      if (!adopt) this.live.replied(live, { channel, place: spot.place });
       this.posted(house, who, spot.place, refs, { kind: "household" }, posting, "card");
       const posted = refs.at(-1)!;
       ref = posted;
+      // A post taken as the card is its piece pressed (its buttons'): its first piece unknown, its answer and result reply
+      // to that piece instead.
       start = refs[0];
-      split = refs.length > 1;
+      split = adopt ? adopt.split : refs.length > 1;
       // Followed as the post of this channel: only a press through it moves the card (D11).
       const followed = postKey(house, spot.key, posted);
       keep(this.ownerCards, followed, () => this.ownerCards.set(followed, { channel, pet: who, place: spot.place, format: card.format, headline, split, start: refs[0]! }));
@@ -2198,6 +2268,24 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
         this.events.error(`workspace ${house}: a press through channel ${channelName(this.known.kinds(), config)} on a post that channel did not make was ignored`);
       }
       return;
+    }
+    // A press naming a card's tag on a post nothing here knows (its post's answer was lost): only its owner's counts, and
+    // only once whoever gave the tag takes this post as that card (`taggedCard`); then it is a press on that card, as any.
+    const tag = choiceTag(choice.tag);
+    if (tag !== undefined && !post && this.taggedCard) {
+      // Anyone else's leaves its buttons as they are: the owner may still press them.
+      if (envelope.from.trust !== "owner") return OWNER_ONLY;
+      // Whatever failed on the way tells nothing: its buttons stay, for a later press.
+      const taken = await this.taggedCard(house, key, tag, choice.answersTo).catch((): { words: string; ended?: true } => ({ words: TAG_PRESS_FAILED }));
+      if (taken && "words" in taken) {
+        if (taken.ended) await this.resolve(house, key, channel, choice.answersTo, taken.words);
+        return taken.words;
+      }
+      if (taken) {
+        // Taken, but closed at once (its channel reloaded meanwhile): the card's own words say so, its post left as it is.
+        const card = this.cards.get(at);
+        return card?.house === house && !this.endedCards.has(at) ? card.onPress(choice.index, choice.label) : undefined;
+      }
     }
     await this.resolve(house, key, channel, choice.answersTo, "No longer relevant");
   }

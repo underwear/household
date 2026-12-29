@@ -99,7 +99,7 @@ export function WaitingApproval({ view, onDecided, notify }: { view: ApprovalVie
           {view.card.detail !== undefined && <>{asSentence(`The messenger said: ${oneLine(view.card.detail)}`)}{" "}</>}
           {view.card.resendable ? <button type="button" className="btn small" disabled={busy} onClick={() => void resend()}>Resend card</button>
             : view.card.resendAt !== undefined ? <>Its card can be resent from {new Date(view.card.resendAt).toLocaleTimeString()}.</>
-            : view.card.state === "none" ? <>Its card can't be resent.</> : null}
+            : <>Its card can't be resent.</>}
         </p>
       )}
       {view.state === "pending" && !view.checking && (

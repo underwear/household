@@ -55,6 +55,11 @@ test("a waiting approval whose card was not delivered in the chat says so apart 
   expect(none).toContain("Its card can&#x27;t be resent.");
   expect(none).not.toContain("Resend card");
   expect(renderToStaticMarkup(<WaitingApproval view={view()} onDecided={noop} notify={noop} />)).not.toContain("Card not delivered");
+  // After a restart, a latest card never confirmed: it may be answered in the chat, never resent.
+  const unconfirmed = renderToStaticMarkup(<WaitingApproval view={view({ card: { state: "unconfirmed", problem: "uncertain", attempts: 0, resendable: false } })} onDecided={noop} notify={noop} />);
+  expect(unconfirmed).toContain("If you see the latest card, try it. If its buttons don&#x27;t work, decide in Approvals.");
+  expect(unconfirmed).toContain("Its card can&#x27;t be resent.");
+  expect(unconfirmed).not.toContain("Resend card");
 });
 
 test("what steers a terminal shows as its code, in a quote and on one line alike: a message's text, a quoted fact, a file's name and type, a draft's subject", () => {

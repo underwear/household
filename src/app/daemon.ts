@@ -1146,8 +1146,9 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       log: (line) => events.info(line),
     });
   }
-  // A press on an approval's card that ended (decided in the admin…) is told so, whatever the messenger.
-  const chat = new Chat(delivery, openChannels, events, new Dialogs(events), records, undefined, { commands: coreChatCommands(), endedCard: (house, channel, post) => approvalService.endedCard(house, channel, post), known: channelRegistry, tags: () => [...CORE_TAGS, ...plugins.contextTags()], redact: (text) => pluginRedact(redactSecrets(text, loggedSecrets())) });
+  // A press on an approval's card that ended (decided in the admin…) is told so, whatever the messenger; one naming the
+  // tag of a card whose post's answer was lost is taken on that card, when it is its current post's.
+  const chat = new Chat(delivery, openChannels, events, new Dialogs(events), records, undefined, { commands: coreChatCommands(), endedCard: (house, channel, post) => approvalService.endedCard(house, channel, post), taggedCard: (house, channel, tag, post) => approvalService.pressTagged(house, channel, tag, post), cardNumbers: () => approvalService.highestCardNumber(), known: channelRegistry, tags: () => [...CORE_TAGS, ...plugins.contextTags()], redact: (text) => pluginRedact(redactSecrets(text, loggedSecrets())) });
   const houseMessages = new HouseMessages(house => {
     const configured = appliedHousehold?.houses.find(item => item.name === house);
     return configured?.pets.filter(pet=>roleOf(pet)!=="scout").map(pet => ({ name: pet.name, title: petDisplay(pet), parent: pet.sideworker?.parent, enabled: pet.enabled })) ?? [];
@@ -1331,6 +1332,9 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     store: records.approvals, log: (line) => events.info(line), blobs: () => approvalBlobs, gate: revocations, timezone: () => timezone,
     // A fresh card up again (its channel takes posts now): the old cards left open meanwhile are closed too.
     cardUp: () => { void closeOldCards(); },
+    // After a restart, a press naming the tag of a card whose newest post's answer was lost: that post taken as the card,
+    // by the first that knows the record (a connector's change through the writes, a connector's own such as an email).
+    adoptCard: (record, post) => connectorWrites.adopt(record, post) ?? connectors.reduce<Promise<boolean> | undefined>((found, connector) => found ?? connector.adopt?.(record, post), undefined),
     ...(deps.approvalTimers ? { after: deps.approvalTimers } : {}),
   });
   const connectorWrites = new ConnectorWrites(records, approvals.connector, Date.now, undefined, incarnationOf, revocations, approvalService);
