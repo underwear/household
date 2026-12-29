@@ -42,7 +42,7 @@ const backoff = (n: number) => Math.min(VERIFY_MAX_MS, RETRY_MS * 2 ** Math.max(
 const MAX_TIMER_MS = 2_147_483_647;
 
 /** How a renewal or verification ended, for the keeper that waits on it. */
-export type Outcome = "renewed" | "not-due" | "pending" | "foreign" | "failed" | "lost" | "unrun" | "gone" | "withheld" | "stopped";
+export type Outcome = "renewed" | "not-due" | "pending" | "foreign" | "failed" | "lost" | "unrun" | "gone" | "withheld" | "stopped" | "busy";
 
 export interface KeeperDeps {
   ctx: Pick<PluginContext, "signins" | "agents" | "timers" | "log" | "signal"> & Partial<Pick<PluginContext, "secrets">>;
@@ -92,6 +92,8 @@ export class ClaudeKeeper {
    * activation's end, or at a bound. Never by a retired keeper's read (M1).
    */
   private readonly liveWaits = new Map<string, Set<() => void>>();
+  /** The keepers (by generation) whose publication read of a waited-for key life failed since its wait began. */
+  private readonly failedReads = new Map<string, Set<number>>();
   /** Each key's life's wait for its renewed token to be live, set before its job wakes any keeper. */
   private readonly liveAfter = new Map<string, Promise<void>>();
   /** The generations not stopped yet, newest last. */
@@ -186,7 +188,21 @@ export class ClaudeKeeper {
   private release(id: string): void {
     const waits = this.liveWaits.get(id);
     this.liveWaits.delete(id);
+    this.failedReads.delete(id);
     for (const done of waits ?? []) done();
+  }
+
+  /**
+   * A keeper's publication read of key life `ref` failed: once every keeper holding that life has failed since the wait
+   * began, the wait is over at once (a definite failure: the rotation is on disk, each keeper's retry republishes later).
+   */
+  private readFailed(gen: Generation, ref: KeyRef): void {
+    const id = jobOf(ref);
+    const failed = this.failedReads.get(id);
+    if (!failed || !this.liveWaits.has(id)) return;
+    failed.add(gen.id);
+    const holders = this.generations.filter((each) => !each.stopped && each.refs.get(ref.key)?.life === ref.life);
+    if (holders.every((each) => failed.has(each.id))) this.release(id);
   }
 
   /** Waits for key life `id`'s renewed token to be live (see `liveWaits`); at once when no keeper holds it. */
@@ -196,7 +212,14 @@ export class ClaudeKeeper {
     const { promise, resolve } = Promise.withResolvers<void>();
     let cancel: Cancel | undefined;
     const quit = () => { this.deps.ctx.signal.removeEventListener("abort", done); cancel?.(); };
-    const done = () => { quit(); this.liveWaits.get(id)?.delete(done); resolve(); };
+    const done = () => {
+      quit();
+      const left = this.liveWaits.get(id);
+      left?.delete(done);
+      if (left?.size === 0) { this.liveWaits.delete(id); this.failedReads.delete(id); }
+      resolve();
+    };
+    if (!this.failedReads.has(id)) this.failedReads.set(id, new Set());
     const waits = this.liveWaits.get(id) ?? new Set();
     waits.add(done);
     this.liveWaits.set(id, waits);
@@ -286,6 +309,7 @@ export class ClaudeKeeper {
     } catch {
       // Its life gone or its revision moved while it read (a promotion, a reset, a removal): the store says so, quietly.
       if (!store.current() || gen.stopped) return;
+      this.readFailed(gen, ref);
       this.later(gen, RETRY_MS, ref);
     }
   }
@@ -336,12 +360,13 @@ export class ClaudeKeeper {
       this.retryAt.set(id, this.now() + backoff(n));
       return;
     }
-    if (outcome === "failed" || outcome === "lost") {
-      // No check at all (its VM didn't start, the slot taken): its own delay, never the limit; said as it is (M3).
+    if (outcome === "failed" || outcome === "lost" || outcome === "busy") {
+      // No check at all (its VM didn't start, or its slot was taken): its own delay, never the limit; said as it is (M3).
       const n = (this.bootFailures.get(id) ?? 0) + 1;
       this.bootFailures.set(id, n);
       this.retryAt.set(id, this.now() + backoff(n));
-      this.log("warn", `Claude sign-in '${ref.key}': its renewal's new tokens couldn't be checked (the check's VM didn't start); its bots get no answers from Claude meanwhile; trying again in ${Math.round(backoff(n) / 60_000)} minutes`);
+      const why = outcome === "busy" ? "another check of this key is running" : "the check's VM didn't start";
+      this.log("warn", `Claude sign-in '${ref.key}': its renewal's new tokens couldn't be checked (${why}); its bots get no answers from Claude meanwhile; trying again in ${Math.round(backoff(n) / 60_000)} minutes`);
     }
   }
 
@@ -556,7 +581,7 @@ export class ClaudeKeeper {
     const vm = await this.vm(signal);
     if (!vm) return signal.aborted ? "stopped" : "failed";
     const lease = store.verifyLease(`check of Claude sign-in ${ref.key}`);
-    if (!lease) { await vm.close().catch(() => {}); return store.current() ? "failed" : "gone"; }
+    if (!lease) { await vm.close().catch(() => {}); return store.current() ? "busy" : "gone"; }
     try {
       const status = await vm.exec([...VERIFY], stdin, STATUS_MS, lease);
       return await this.decide(ref, store, lease, status.ok ? status.output : undefined, candidate.digest, candidate.text, false);

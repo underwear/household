@@ -553,3 +553,33 @@ test("round 4 M2: turned off with a short lease cap while the candidate write is
     expect(Date.now() - began).toBeLessThan(1_500);
   } finally { writeGate.resolve(); paused.gate.resolve(); if (!stopped) await daemon.stop(); }
 }, 60_000);
+
+test("final round (GPT r4 M2): publication reads failing in every keeper after a promotion end the renewal's wait at once: with no request held, the stop is quick", async () => {
+  const { spyOn } = await import("bun:test");
+  const { SigninKeys } = await import("../../src/app/signin-keys");
+  const f = await householdFixture();
+  const claude = claudeVm();
+  let rotated: ClaudeCredentials | undefined;
+  claude.renewed = () => (rotated = credentials(Date.now() + 8 * HOUR, { refreshTokenExpiresAt: Date.now() + 20 * 24 * HOUR }));
+  seedLegacyPair(configDir(f), "sub", credentials(Date.now() + 30 * 60_000, { refreshTokenExpiresAt: Date.now() + 20 * 24 * HOUR }));
+  await f.config.addKey("sub", { provider: "anthropic", value: MARKER });
+  await f.config.addPet(FIXTURE.house, "chair", { title: "Chair", agent: "claude-code-tmux", key: "sub" });
+  f.runtime.output = () => "READY";
+  answerClaude(f, claude);
+  // Once the renewal's status is asked, every read of the canonical file throws (an injected storage failure).
+  const read = SigninKeys.prototype.read;
+  const spy = spyOn(SigninKeys.prototype, "read").mockImplementation(async function (this: InstanceType<typeof SigninKeys>, source: string, key: string, life: string, file: string) {
+    if (file === "credentials.json" && claude.ran.some((each) => each.command === RENEW_STATUS.join(" "))) throw new Error("injected read failure");
+    return read.call(this, source, key, life, file);
+  });
+  let stopped = false;
+  const daemon = await f.start({ stopLeaseWaitMs: 14_000 });
+  try {
+    await waitFor(() => rotated !== undefined && readFileSync(storeFile(f, "sub", "credentials.json"), "utf8") === credentialsFile(rotated), 15_000);
+    await Bun.sleep(400);
+    const began = Date.now();
+    await daemon.stop();
+    stopped = true;
+    expect(Date.now() - began).toBeLessThan(1_000);
+  } finally { spy.mockRestore(); if (!stopped) await daemon.stop(); }
+}, 60_000);

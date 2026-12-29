@@ -636,3 +636,33 @@ test("round 4 (H1/M2 in the keeper): a draining run's dispatched lease (closing)
   await s.clock.advance(2_000);
   expect(tries).toBe(1);
 });
+
+test("final round: a refused verification slot is said as such ('another check of this key is running'), never as a VM that didn't start, with the same retry", async () => {
+  const r = rig(30 * 60_000);
+  r.store.candidateText = credentialsFile(credentials(r.clock.now + 6 * HOUR));
+  r.store.refuseLeases = 1;
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  await r.keeper.keep(1, [refOf("sub")], out);
+  commit();
+  await r.clock.advance(6 * 60_000);
+  expect(r.lines.filter((line) => line.includes("another check of this key is running") && line.includes("trying again in 5 minutes"))).toHaveLength(1);
+  expect(r.lines.filter((line) => line.includes("VM didn't start"))).toEqual([]);
+  await r.clock.advance(6 * 60_000);
+  expect(r.store.promoted).toBe(1);
+});
+
+test("final round: a wait that times out leaves no empty entry behind", async () => {
+  const r = rig(5 * HOUR);
+  const { out, commit } = fakeOut(outLog());
+  await r.keeper.keep(1, [refOf("sub")], out);
+  commit();
+  await settle(); // its commit's handover done (what it published is live): the wait below hears no publication
+  const keeper = r.keeper as unknown as { waitLive: (ref: unknown) => Promise<void>; liveWaits: Map<string, Set<unknown>> };
+  let over = false;
+  void keeper.waitLive(refOf("sub")).then(() => { over = true; });
+  expect(keeper.liveWaits.size).toBe(1);
+  await r.clock.advance(10_500);
+  expect(over).toBe(true);
+  expect(keeper.liveWaits.size).toBe(0);
+});
