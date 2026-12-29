@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { petCredentials } from "../../src/app/gateway";
 import type { SubjectRule } from "../../src/core/egress";
 import { ensureCertificates } from "../../src/infra/certificates";
-import { CREDENTIAL_NO_LONGER_ALLOWED, CREDENTIAL_REPLACED, SIGNIN_ENDED, SIGNIN_SOURCE_OFF, signinSourceFailed, SOURCE_NOT_FOR_HOST, SOURCE_UNAVAILABLE, SOURCE_VALUE_UNAVAILABLE, startInterceptor, TOKEN_UNAVAILABLE, WEBSOCKET_REFUSED, type Interceptor, type TokenOutlook } from "../../src/infra/mitm-server";
+import { CREDENTIAL_NO_LONGER_ALLOWED, CREDENTIAL_REPLACED, SIGNIN_CHANGED, SIGNIN_ENDED, SIGNIN_SOURCE_OFF, signinSourceFailed, SOURCE_NOT_FOR_HOST, SOURCE_UNAVAILABLE, SOURCE_VALUE_UNAVAILABLE, startInterceptor, TOKEN_UNAVAILABLE, WEBSOCKET_REFUSED, type Interceptor, type TokenOutlook } from "../../src/infra/mitm-server";
 import type { GatewayPolicy } from "../../src/infra/gateway-policy";
 import { startProxy, type ProxyLogEntry } from "../../src/infra/proxy-server";
 import { tempDir } from "../helpers";
@@ -234,6 +234,51 @@ test("a sign-in's key between tokens: 503 with when to try again, never sent; he
   expect(requests[0]).toMatchObject({ pet: "signed", swapped: false });
   // The log never names the token.
   expect(JSON.stringify(logs)).not.toContain("RENEWED-TOKEN");
+});
+
+test("P6.8b request binding: a request on a stored sign-in's key is bound to the life it was first vetted under; held across a life change (signed in again, removed and added) it is 503 and tried again, never sent with the successor's token", async () => {
+  seen.length = 0;
+  logs.length = 0;
+  const asked: (string | undefined)[] = [];
+  const answer = async () => {
+    const response = await call("/v1/messages", { authorization: "Bearer placeholder" });
+    return { status: response.status, retryAfter: response.headers.get("retry-after"), body: await response.text() };
+  };
+  try {
+    at("signed");
+    // Held for a renewal under life L1; meanwhile the key is signed in again (life L2) and its token arrives: refused.
+    let life = "L1";
+    coming = (_secret, _signal, binding) => {
+      asked.push(binding);
+      if (binding !== undefined && binding !== life) return { moved: true };
+      return binding === undefined ? { none: true, life, renewal: new Promise<void>((done) => setTimeout(() => { life = "L2"; secrets["key.sub"] = "SUCCESSOR-TOKEN"; done(); }, 50)) } : { life };
+    };
+    expect(await answer()).toEqual({ status: 503, retryAfter: "10", body: `Household gateway: ${SIGNIN_CHANGED}\n` });
+    expect(asked).toEqual([undefined, "L1"]);
+    expect(seen).toEqual([]);
+    // Tried again: bound to L2 from the start (asked after its hold and right before it goes), sent with L2's token.
+    asked.length = 0;
+    expect((await answer()).status).toBe(200);
+    expect(asked).toEqual([undefined, "L2", "L2"]);
+    expect(seen.map(({ headers }) => headers.authorization)).toEqual(["Bearer SUCCESSOR-TOKEN"]);
+    // Not held at all, its life changed while its body came in: asked again right before it goes, 503, never sent.
+    seen.length = 0;
+    let calls = 0;
+    coming = (_secret, _signal, binding) => (++calls === 1 ? { life: "L2" } : binding === "L2" ? { moved: true } : { life: "L3" });
+    expect(await answer()).toEqual({ status: 503, retryAfter: "10", body: `Household gateway: ${SIGNIN_CHANGED}\n` });
+    expect(seen).toEqual([]);
+    // A renewal within the same life (a promotion) is what a hold waits for: sent with the renewed token.
+    seen.length = 0;
+    delete secrets["key.sub"];
+    coming = (_secret, _signal, binding) => (binding !== undefined && binding !== "L2" ? { moved: true } : binding === undefined ? { none: true, life: "L2", renewal: new Promise<void>((done) => setTimeout(() => { secrets["key.sub"] = "RENEWED-TOKEN"; done(); }, 50)) } : { life: "L2" });
+    expect((await answer()).status).toBe(200);
+    expect(seen.map(({ headers }) => headers.authorization)).toEqual(["Bearer RENEWED-TOKEN"]);
+  } finally {
+    coming = undefined;
+    delete secrets["key.sub"];
+    at("sibling");
+  }
+  expect(JSON.stringify(logs)).not.toContain("SUCCESSOR-TOKEN");
 });
 
 test("a sign-in's key whose source's plugin is not working, past its hold: 403 naming the plugin (p6-design.md §4.8), never sent; a label that is no plain words is not quoted", async () => {

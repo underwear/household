@@ -25,6 +25,9 @@ import type { House } from "./household";
  * `pickChat` lists the chats a bot no channel runs sees), and the messenger's `checks` (field checks given at activation,
  * which may ask the messenger's service, in place of the described ones while the plugin is on). Each is optional, and
  * core has a defined behaviour without it (no list of chats; the described checks).
+ * Added under rule 1 (#165): `Choices.tag` and the `tag` of a press (`InboundMessage`'s choice), a card post's token a
+ * messenger may carry in its buttons' press data and give back with a press. A messenger that ignores it works as
+ * before (a card whose post's answer was lost then can't be answered in the chat, only resent or decided elsewhere).
  */
 
 /** The version of the messenger contract this Household implements (p4-design.md §4.2, rule 5). */

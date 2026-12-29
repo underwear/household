@@ -3,10 +3,8 @@ import type { ChannelKinds } from "../core/channels";
 import { houseFeatures, keptSwitches, type KeptSwitch } from "../core/house-features";
 import { setupCatalog, type SetupCatalog } from "../core/onboarding";
 import { systemPrompt, type ContributedSection, type PromptRole } from "../core/prompts";
-import { codexSubscription } from "../agent-adapters/codex-app-server/credential-source";
-import { claudeSignin } from "../agent-adapters/claude-code-tmux/credential-source";
 import { DEFAULT_HARNESS, keyUse, placeholderMatches, layoutOfFiles, type HarnessLayout, placedKeyUse, sourceUseOf, type AgentAdapter, type ExpectedMiss, type HarnessFacts, type KeyUse, type SubscriptionMarker } from "../core/agent";
-import { namesSource, type CredentialSource } from "../core/credential-source";
+import { namesSource, withheldWords, type CredentialSource, type SigninWithheld } from "../core/credential-source";
 import type { PetEnvironment } from "../core/environment";
 import { HouseholdError } from "../core/errors";
 import { html } from "../core/card";
@@ -19,6 +17,8 @@ import { volumesOf, type Volume } from "../core/volumes";
 import { kept as keptState, unavailable as unavailableState, type Kept, type ResourceNeed, type Unavailable } from "../core/resource-state";
 import { notWorking, type HarnessFiles } from "../core/plugin-manifest";
 import { bundledHarnesses, LEGACY_GRANTS } from "./plugins";
+import type { LegacyGrant } from "./plugin-host";
+import { legacyGeneratedNote, namesFacts, signinMarker, staticSource } from "../core/signin-facts";
 import { compileSigninStores, type SigninStoreSpec } from "./signin-stores";
 import { backupContributors, type DataContributor } from "./backup-data";
 
@@ -131,17 +131,45 @@ export function byHarnessName<A>(harnesses: Iterable<readonly [string, A]>): Map
  * the keys placed bots run on, so listing one whose harness is off starts nothing for it. A sign-in key no source here
  * keeps never gets a token: its hosts stay closed.
  */
-export function knownCredentialSources(): CredentialSource[] {
-  return [claudeSignin, codexSubscription];
+export function knownCredentialSources(grants: Readonly<Record<string, LegacyGrant>> = LEGACY_GRANTS): CredentialSource[] {
+  // The stored sources from Household's shipped facts (Claude's, P6.8; ChatGPT's, P6.9): their plugins keep their keys.
+  const stored = Object.values(grants).flatMap((grant) => (grant.signinSource ? [staticSource(grant.signinSource)] : []));
+  return stored;
 }
 
 /**
  * The sign-ins' stores core owns (app/signin-stores.ts), compiled from Household's registry and this build's source
  * declarations: what core deletes of a removed key, backs up, and hands a store of to the plugin of each (P6.8, P6.9).
  */
-export function knownSigninStores(): SigninStoreSpec[] {
-  return compileSigninStores(knownCredentialSources(), LEGACY_GRANTS);
+export function knownSigninStores(grants: Readonly<Record<string, LegacyGrant>> = LEGACY_GRANTS): SigninStoreSpec[] {
+  // The built-in sources' stores, then every plugin key source's from its shipped facts (H8): what offline removal,
+  // absent-name cleanup and backup know of, whatever plugin is installed.
+  const stored = Object.entries(grants).flatMap(([plugin, grant]): SigninStoreSpec[] => {
+    const facts = grant.signinSource;
+    return facts ? [Object.freeze({ plugin, source: facts.id, provider: facts.provider, marker: signinMarker(facts), folder: facts.folder, files: Object.freeze(facts.files.map((file) => file.name)), backup: staticSource(facts).backup })] : [];
+  });
+  const all = [...stored, ...compileSigninStores(knownCredentialSources(grants), grants)];
+  // One owner per plugin, source, folder and marker across both groups, no marker another's start (GPT minor 5): a build's
+  // mistake, never an owner's.
+  for (const of of [(each: SigninStoreSpec) => each.plugin, (each: SigninStoreSpec) => each.source, (each: SigninStoreSpec) => each.folder]) {
+    const seen = all.map(of);
+    if (new Set(seen).size !== seen.length) throw new Error("two sign-in stores share a plugin, a source or a folder");
+  }
+  for (const a of all) for (const b of all) if (a !== b && b.marker.prefix.startsWith(a.marker.prefix)) throw new Error("two sign-in stores' markers overlap");
+  return all;
 }
+
+/**
+ * Key `key`'s note as the owner is shown it (M4): an older release's note generated from a sign-in's answer (an email,
+ * an org name) shows as its source's fixed note; an owner's note as written.
+ */
+export function shownKeyNote(key: Pick<AgentKey, "provider" | "value" | "note">, grants: Readonly<Record<string, LegacyGrant>> = LEGACY_GRANTS): string | undefined {
+  const facts = Object.values(grants).find((grant) => grant.signinSource && namesFacts(grant.signinSource, key))?.signinSource;
+  return facts && legacyGeneratedNote(facts, key.note) ? facts.note : key.note;
+}
+
+/** The folders of every sign-in store this build knows beside household.yaml: the built-in sources' and the plugin key sources' (shipped facts). */
+export const knownSigninFolders = (): string[] => [...new Set(knownSigninStores().map((store) => store.folder))];
 
 /** The data contributors of a backup (app/backup-data.ts): the sign-ins' stores, each by its source's declaration. */
 export const knownDataContributors = (): DataContributor[] =>
@@ -156,7 +184,7 @@ export const markerSource = (value: string, sources: readonly CredentialSource[]
  * release: `house key <word> <name>`, `/api/keys/<word>/signin…` and `/api/keys/:key/<word>-signin…` (code sign-ins),
  * `/api/onboarding/<word>/login…` (device sign-ins). Each names its source's id.
  */
-export const LEGACY_SIGNIN_WORDS: ReadonlyMap<string, string> = new Map([["claude", claudeSignin.id], ["codex", codexSubscription.id]]);
+export const LEGACY_SIGNIN_WORDS: ReadonlyMap<string, string> = new Map([["claude", "claude-signin"], ["codex", "codex-chatgpt"]]);
 
 /**
  * What setup offers for a model (the admin's setup and Keys, `house onboard`): the key kinds of the harnesses of
@@ -425,7 +453,7 @@ export function readiness(placed: readonly PlacedPet[], keys: readonly AgentKey[
  * A sign-in key bots run on that has no token on this Household: they get no answers until it is signed in again
  * (`house key signin <source> <key>`). `ended`: its sign-in has ended (its keeper said so), not only missing here.
  */
-export interface SignedOutKey { key: string; label: string; source: string; ended?: true; bots: string[] }
+export interface SignedOutKey { key: string; label: string; source: string; ended?: true; /** Why a stored sign-in's token is served to no one (m7). */ withheld?: SigninWithheld; bots: string[] }
 
 /**
  * The sign-in keys `placed` bots run on with no live token now (`hasToken`): a harness that places its bots without one
@@ -433,13 +461,14 @@ export interface SignedOutKey { key: string; label: string; source: string; ende
  * here. One that refuses has them unavailable instead (`readiness`) once its grace period is over: the daemon gives
  * those too, as they were placed, while they wait for the key.
  */
-export function signedOutKeys(placed: readonly PlacedPet[], keys: readonly AgentKey[], hasToken: (key: string) => boolean, ended: (key: string) => boolean = () => false): SignedOutKey[] {
+export function signedOutKeys(placed: readonly PlacedPet[], keys: readonly AgentKey[], hasToken: (key: string) => boolean, ended: (key: string) => boolean = () => false, withheld: (key: AgentKey) => SigninWithheld | undefined = () => undefined): SignedOutKey[] {
   const out = new Map<string, SignedOutKey>();
   for (const pet of placed) {
-    const value = keys.find((each) => each.name === pet.key)?.value;
-    const signin = value === undefined ? undefined : sourceUseOf(pet.agent, value);
-    if (!signin || hasToken(pet.key)) continue;
-    const entry = out.get(pet.key) ?? out.set(pet.key, { key: pet.key, label: signin.marker.label, source: signin.source, ...(ended(pet.key) ? { ended: true as const } : {}), bots: [] }).get(pet.key)!;
+    const key = keys.find((each) => each.name === pet.key);
+    const signin = key === undefined ? undefined : sourceUseOf(pet.agent, key.value);
+    if (!key || !signin || hasToken(pet.key)) continue;
+    const why = withheld(key);
+    const entry = out.get(pet.key) ?? out.set(pet.key, { key: pet.key, label: signin.marker.label, source: signin.source, ...(ended(pet.key) ? { ended: true as const } : {}), ...(why ? { withheld: why } : {}), bots: [] }).get(pet.key)!;
     entry.bots.push(`${pet.house}/${pet.pet}`);
   }
   return [...out.values()];
@@ -460,8 +489,9 @@ export const signinLapsedNotice = (title: string, key: string, label: string, so
   `${html(title)} is unavailable: key <b>${html(key)}</b> (${html(label)}) is not signed in on this Household any more, so it would get no answers. Messages to it wait. It starts again by itself once the sign-in is renewed; if it isn't, sign in again: ${source ? `<code>house key signin ${html(source)} ${html(key)}</code>, or ` : ""}Settings → Keys in the admin.`;
 
 /** What status and `house doctor` say of such a key: that its sign-in has ended when it has, and how to sign in again. */
-export const signedOutLine = ({ key, label, source, ended, bots }: SignedOutKey) =>
-  `key ${key} (${label}): ${ended ? "its sign-in has ended" : "not signed in on this Household"}, so its bots (${bots.join(", ")}) get no answers until it is signed in again: ${signInAgain(source, key)}`;
+export const signedOutLine = ({ key, label, source, ended, withheld, bots }: SignedOutKey) =>
+  withheld ? `key ${key} (${label}): its bots (${bots.join(", ")}) get no answers: ${withheldWords(withheld, signInAgain(source, key))}`
+    : `key ${key} (${label}): ${ended ? "its sign-in has ended" : "not signed in on this Household"}, so its bots (${bots.join(", ")}) get no answers until it is signed in again: ${signInAgain(source, key)}`;
 
 /**
  * The pets placed; or, if any could not be, the config error that names each (one line each), before any container is

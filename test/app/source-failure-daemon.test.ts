@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { bundledPlugins, type BundledPlugin } from "../../src/app/plugins";
 import { credentialRoot } from "../../src/app/credential-sources";
 import { deletionRecord } from "../../src/app/key-deletions";
-import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
+import { CLAUDE as claudeSignin } from "../plugins/claude-signin-kit";
 import type { HouseholdPlugin, PluginContext } from "../../src/plugin-api";
 import { waitFor } from "../helpers";
 import { householdFixture, type HouseholdFixture } from "./household-fixture";

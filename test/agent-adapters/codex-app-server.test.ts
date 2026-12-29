@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createPlaceholderJwt, PLACEHOLDER_API_KEY } from "../../src/plugins/codex/daemon";
 import { answerFor, askOf, codexAppServer, translatePacket } from "../plugins/codex-kit";
-import { codexAccountId } from "../../src/agent-adapters/codex-app-server/auth";
+import { parseSubscriptionMarker as codexAccountId } from "../../src/plugins/codex-chatgpt/facts";
 import { failureFileFor, runBridge } from "../../src/plugins/codex/image/entrypoint";
 import { CODEX_MODES, codexPermissions } from "../../src/plugins/codex/image/modes";
 import { agentOf } from "../../src/app/agents";

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { signinReminder } from "../../src/app/signin-reminders";
-import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
-import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
+import { CLAUDE as claudeSignin } from "../plugins/claude-signin-kit";
+import { codexSubscription } from "./codex-source";
 
 const DAY = 86_400_000;
 const now = Date.UTC(2026, 11, 1, 12);

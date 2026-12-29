@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
 import { agentSubjects, type PlacedPet } from "../../src/app/agents";
 import { utilitySubject } from "../../src/app/credential-sources";
-import { SIGNIN_HOSTS } from "../../src/agent-adapters/claude-code-tmux/credential-source";
+import { CLAUDE as claudeSignin } from "../plugins/claude-signin-kit";
+
+/** What the Claude sign-in plugin's VMs reach (its manifest's `utility.hosts`). */
+const SIGNIN_HOSTS = ["platform.claude.com", "api.anthropic.com", "claude.ai", "claude.com"].map((host) => ({ host, port: 443 }));
 import { houseSubject, routeProxyLog } from "../../src/app/daemon";
 import { decide } from "../../src/core/egress";
 import type { House } from "../../src/core/household";
@@ -144,8 +147,7 @@ test("review M8 (both repros): a sign-in VM's known, harmless refusal (chatgpt.c
 
 test("round 3 (GPT's repro): a known miss is the launching source's own: a Claude sign-in VM refused chatgpt.com still warns; a VM with no source known too", async () => {
   const { expectedMissOf } = await import("../../src/app/daemon");
-  const { claudeSignin } = await import("../../src/agent-adapters/claude-code-tmux/credential-source");
-  const { codexSubscription } = await import("../../src/agent-adapters/codex-app-server/credential-source");
+  const { codexSubscription } = await import("./codex-source");
   const owners = new Map([["u-codex", codexSubscription.id], ["u-claude", claudeSignin.id]]);
   const expected = expectedMissOf((pet) => owners.get(pet), [claudeSignin, codexSubscription]);
   const chatgpt = { host: "chatgpt.com", port: 443 };

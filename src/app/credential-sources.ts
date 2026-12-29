@@ -50,11 +50,13 @@ async function keyEdit(name: string, run: (options: EditOptions) => Promise<unkn
 }
 
 /** The config's keys as a source reads and saves its own, each edit telling its outcome (`keyEdit`). */
-export function configKeys(config: Pick<ConfigStore, "load" | "addKey" | "updateKey">): CredentialKeys {
+export function configKeys(config: Pick<ConfigStore, "load" | "addKey" | "updateKey">, permit?: unknown): CredentialKeys {
   return {
     find: async (name) => (await config.load()).keys.find((key) => key.name === name),
+    // `permit`: what its adds carry to the key guards (a built-in source's own, its attempt's fence lets it through).
     add: (name, fields, still) => keyEdit(name, (options) => config.addKey(name, fields, {
       ...options,
+      ...(permit === undefined ? {} : { permit }),
       ...(still ? { precondition: () => (still() ? undefined : "no longer wanted") } : {}),
     })),
     // A source's own replacement, asked again under the config's lock: never over another kind of key put there
@@ -79,7 +81,8 @@ export interface StartedSource { source: CredentialSource; live: LiveCredentialS
 
 /** The sources started, in the registry's order, each in its own folder beside `configFile`. */
 export function startCredentialSources(sources: Iterable<CredentialSource>, configFile: string, deps: (source: CredentialSource) => Omit<CredentialSourceDeps, "root">): StartedSource[] {
-  return [...sources].map((source) => {
+  // A stored source (its plugin keeps its keys, core its files: p68-design.md §2.1) is never started here.
+  return [...sources].flatMap((source) => (source.start ? [source as CredentialSource & Required<Pick<CredentialSource, "start">>] : [])).map((source) => {
     const root = credentialRoot(configFile, source);
     // Its forget deletes through core's checked removal (infra/key-folders.ts), under its own lock.
     return { source, live: source.start({

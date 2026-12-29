@@ -13,8 +13,8 @@ import { SIGNIN_ENDED, SIGNIN_SOURCE_OFF, SOURCE_NOT_FOR_HOST, TOKEN_UNAVAILABLE
 import { keeperSource } from "../../src/app/credential-sources";
 import type { AgentAdapter } from "../../src/core/agent";
 import type { KeeperOptions, SigninVm } from "../../src/core/credential-source";
-import { claudeSignin, SigninState, SigninStore, startClaudeRefresh } from "../../src/agent-adapters/claude-code-tmux/credential-source";
-import { credentialsFile } from "../../src/agent-adapters/claude-code-tmux/signin";
+import { claudeSignin, SigninState, SigninStore, startClaudeRefresh } from "../fixtures/v0261/credential-source";
+import { credentialsFile } from "../fixtures/v0261/signin";
 import type { KeySource } from "../../src/app/source-values";
 import { petKeys } from "../../src/app/keys";
 import type { PlacedPet } from "../../src/app/agents";

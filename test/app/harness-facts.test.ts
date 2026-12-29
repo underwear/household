@@ -18,7 +18,6 @@ import { loadLocalPlugin } from "../../src/app/plugin-loader";
 import { bundledHarnesses, bundledManifest, LEGACY_GRANTS, type BundledPlugin } from "../../src/app/plugins";
 import { CLAUDE_IMAGE, claudeCodeBundled, claudeCodeTmux, withClaudeCode } from "../plugins/claude-code-kit";
 import { CODEX_IMAGE, codexAppServer, codexBundled } from "../plugins/codex-kit";
-import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
 import { utilityProblem } from "../../src/core/credential-source";
 import type { AgentAdapter, HarnessFacts } from "../../src/core/agent";
 import type { Household, House, Pet } from "../../src/core/household";
@@ -249,7 +248,8 @@ test("the Keys page with a sign-in's harness off: its provider taken, its source
 test("a sign-in VM's env: a proxy or a credential- or endpoint-like name refused, a relative home refused; one setting HOME or HOUSEHOLD_UTILITY gets core's value", async () => {
   const utility = { image: "claude-code-tmux", home: "/home/agent", env: { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" } };
   expect(utilityProblem(utility)).toBeUndefined();
-  expect(utilityProblem(claudeSignin.utility!)).toBeUndefined();
+  // The Claude sign-in plugin's VMs, as its manifest declares them.
+  expect(utilityProblem({ image: "claude-code-tmux", home: "/home/agent", env: { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1" } })).toBeUndefined();
   for (const [env, words] of [
     [{ HTTPS_PROXY: "http://elsewhere:3128" }, "its sign-in VM's env names HTTPS_PROXY, which Household sets itself (or which steers its traffic)"],
     [{ no_proxy: "*" }, "its sign-in VM's env names no_proxy, which Household sets itself"],

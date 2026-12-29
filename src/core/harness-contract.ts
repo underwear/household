@@ -171,7 +171,13 @@ export interface KnownKeys {
  * literals may not look like. Its functions run here as the plugin's code (a source use's `env` with the probe
  * account): a throw is the caller's to catch.
  */
-export function describedHarnessProblem(value: unknown, manifest: ManifestHarness, sources: ReadonlyMap<string, string>, declared: DeclaredKeyEnv = declaredKeyEnv(), known: KnownKeys = { kinds: [], markers: [] }): string | undefined {
+/**
+ * Where a credential source's sign-ins may reach: its one harness (a built-in source's), or a key source's shipped facts'
+ * harnesses and the hosts its tokens may go to (p68-design.md §2.1, M8).
+ */
+export type SourceReach = string | { readonly harnesses: readonly string[]; readonly hosts: readonly string[] };
+
+export function describedHarnessProblem(value: unknown, manifest: ManifestHarness, sources: ReadonlyMap<string, SourceReach>, declared: DeclaredKeyEnv = declaredKeyEnv(), known: KnownKeys = { kinds: [], markers: [] }): string | undefined {
   const where = `its harness ${manifest.name}`;
   const say = (what: string) => `${where}: ${what}`;
   if (!isRecord(value)) return say("is not described");
@@ -257,8 +263,16 @@ export function describedHarnessProblem(value: unknown, manifest: ManifestHarnes
       if (!sources.has(use.source)) return say(`${at}: this Household has no such credential source`);
       // Kept by source since P6.2 (`SourceValues`), but a built-in source declares no hosts for its tokens yet: another
       // harness's wire would take them wherever it names. Only its own harness, until P6.8.
-      const reaches = sources.get(use.source);
-      if (reaches !== manifest.name) return say(`${at}: that source's sign-ins reach only harness ${reaches}`);
+      const reaches = sources.get(use.source)!;
+      const harnesses = typeof reaches === "string" ? [reaches] : reaches.harnesses;
+      if (!harnesses.includes(manifest.name)) return say(`${at}: that source's sign-ins reach only harness ${harnesses.join(", ")}`);
+      // A key source's tokens go only to the hosts its shipped facts name (M8), whatever the harness's wire says.
+      if (typeof reaches !== "string" && Array.isArray(use.wire)) {
+        for (const each of use.wire as unknown[]) {
+          const target = isRecord(each) ? targetOf(each.target) : undefined;
+          if (target && !reaches.hosts.includes(formatTarget(target))) return say(`${at}: its wire goes to ${formatTarget(target)}, which is not among the hosts that source's tokens may go to`);
+        }
+      }
       if (!isText(use.kind, 40)) return say(`${at}: its kind is what people call it, at most 40 characters`);
       const useWords = plainWordsProblem(use.kind, { code: false });
       if (useWords) return say(`${at}: its kind ${useWords}`);

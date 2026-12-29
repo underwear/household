@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants, type Stats } from "node:fs";
 import { chmod, lstat, mkdir, open, readdir, rename, rm, unlink } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -20,7 +20,7 @@ import { HouseholdError } from "../core/errors";
 /** A test's way to act between a check and the use it guards (a swap, a crash): never given in production. */
 export interface PlainFolderSeams {
   /** After `path` was checked and before it is opened or renamed onto. */
-  checked?(path: string, step: "open" | "read" | "rename"): void | Promise<void>;
+  checked?(path: string, step: "open" | "read" | "rename" | "remove"): void | Promise<void>;
   /** In place of the folder's sync: what the file system answered (a throw is its error). */
   sync?(folder: string): void | Promise<void>;
 }
@@ -151,8 +151,20 @@ export async function renamePlainEntry(root: string, inside: readonly string[], 
   const name = inside.at(-1)!;
   if (!(await present(join(folder, name))) || !(await namedExactly(folder, name))) throw new HouseholdError(`${shown} is not there`);
   if (await present(join(folder, to))) throw new HouseholdError(`${shown}: ${to} is taken`);
+  // The caller's final guard, synchronously right before the rename (no other check after it).
+  { const pending = guardNow(seams, join(folder, to)); if (pending) await pending; }
   await rename(join(folder, name), join(folder, to));
-  await syncFolder(folder, shown, seams);
+  // Moved, its folder not synced: told apart from a move not done (P6.8a review M3).
+  try { await syncFolder(folder, shown, seams); } catch (error) { throw new RenamedNotSynced(shown, error); }
+}
+
+/**
+ * The caller's final guard before a rename or a removal (`checked`): called synchronously; its own answer is returned,
+ * so a call site awaits only a promise (a test's) and a synchronous guard and the syscall's submission run in the same
+ * turn, nothing of anyone's between them (P6.8a review E).
+ */
+function guardNow(seams: PlainFolderSeams, path: string, step: "rename" | "remove" = "rename"): void | Promise<void> {
+  return seams.checked?.(path, step);
 }
 
 /** The temporary files a write of `name` makes beside it: dotfiles, never a name a path may have. */
@@ -209,9 +221,10 @@ export async function writePlainFile(root: string, inside: readonly string[], te
     } finally {
       await handle.close();
     }
-    await seams.checked?.(target, "rename");
     const now = await present(target);
     if (now && !now.isFile()) throw notPlain(shown);
+    // The caller's final guard right before the rename: every file system check is behind it (H5).
+    { const pending = guardNow(seams, target); if (pending) await pending; }
     await rename(temporary, target);
   } catch (error) {
     await rm(temporary, { force: true }).catch(() => {});
@@ -234,9 +247,72 @@ export async function removePlainEntry(root: string, inside: readonly string[], 
   const path = join(folder, name);
   const info = await present(path);
   if (info && !(await namedExactly(folder, name))) throw otherCase(shown);
+  // The caller's final guard right before the removal (a save's grace: H5), nothing awaited after it but the removal.
+  if (info) { const pending = guardNow(seams, path, "remove"); if (pending) await pending; }
   if (info?.isDirectory()) await rm(path, { recursive: true, force: true }); // links inside go as links
   else if (info) await unlink(path);
   // Its removal on disk before anyone takes it as done (a deletion's record is retired after this).
   await syncFolder(folder, shown, seams);
   return info ? "removed" : "absent";
+}
+
+/** What a checked rename (`replacePlainEntry`) expects at each end: the source's bytes by digest, the destination absent or by digest. */
+export interface ReplaceExpect {
+  /** The source's bytes' SHA-256 (hex): read and compared before the rename. */
+  source: string;
+  /** The destination: `"absent"` (nothing there by any case), or the SHA-256 (hex) of the bytes it must hold. */
+  destination: "absent" | string;
+  /** The most bytes either end may hold. */
+  max: number;
+}
+
+/** A file's bytes' SHA-256, hex. */
+export const sha256Hex = (bytes: Uint8Array | string): string => createHash("sha256").update(bytes).digest("hex");
+
+/**
+ * Renames file `from` of `root` to `to` of `root` (folders of their own, possibly different), checked at both ends
+ * (p68-design.md §3.3): the source a plain file with one name whose bytes have the expected digest, the destination
+ * absent (nothing there by any case) or a plain file with one name holding the expected digest; nothing followed through
+ * a link, every folder on the way plain and named exactly, a name in another case at either end a conflict. Both folders
+ * synced after. The caller holds the key's lock throughout (nothing of Household's own writes there meanwhile): the
+ * checks keep a crash's leftovers or another writer's file from being taken for what was meant, not a concurrent
+ * process of the same user. Refused with words before anything is renamed; a rename asked for and not told done throws
+ * the file system's error (`renamed` says which).
+ */
+export async function replacePlainEntry(root: string, from: readonly string[], to: readonly string[], expect: ReplaceExpect, shown: string, seams: PlainFolderSeams = {}): Promise<void> {
+  if (!from.length || !to.length) throw new HouseholdError(`${shown}: not renamed`);
+  const fromFolder = await folderAt(root, from.slice(0, -1), false, shown, "conflict");
+  const toFolder = await folderAt(root, to.slice(0, -1), false, shown, "conflict");
+  if (fromFolder === undefined || toFolder === undefined) throw new HouseholdError(`${shown} is not there`);
+  const bytes = await readPlainBytes(root, from, expect.max, shown, seams);
+  if (bytes === undefined) throw new HouseholdError(`${shown} is not there`);
+  if (sha256Hex(bytes) !== expect.source) throw new HouseholdError(`${shown} is not the file that was checked: not renamed`);
+  const fromName = from.at(-1)!, toName = to.at(-1)!;
+  const target = join(toFolder, toName);
+  const there = await present(target);
+  if (there && !(await namedExactly(toFolder, toName))) throw otherCase(shown);
+  if (!there && (await readdir(toFolder)).some((entry) => entry.toLowerCase() === toName.toLowerCase())) throw otherCase(shown);
+  if (expect.destination === "absent") {
+    if (there) throw new HouseholdError(`${shown}: something is already there: not renamed`);
+  } else {
+    if (!there) throw new HouseholdError(`${shown}: what it replaces is not there: not renamed`);
+    const current = await readPlainBytes(root, to, expect.max, shown, seams);
+    if (current === undefined || sha256Hex(current) !== expect.destination) throw new HouseholdError(`${shown}: what it replaces changed: not renamed`);
+  }
+  // The source checked again: still the plain file with one name that was read; then the caller's final guard.
+  const source = await present(join(fromFolder, fromName));
+  if (!source?.isFile() || source.nlink !== 1) throw new HouseholdError(`${shown} changed before it was renamed: not renamed`);
+  { const pending = guardNow(seams, target); if (pending) await pending; }
+  await rename(join(fromFolder, fromName), target);
+  try {
+    await syncFolder(toFolder, shown, seams);
+    if (fromFolder !== toFolder) await syncFolder(fromFolder, shown, seams);
+  } catch (error) {
+    throw new RenamedNotSynced(shown, error);
+  }
+}
+
+/** A checked rename that was done, whose folders could not be synced after: told apart from one not done. */
+export class RenamedNotSynced extends HouseholdError {
+  constructor(shown: string, readonly reason: unknown) { super(`${shown}: renamed, but its folder could not be synced to disk`); }
 }

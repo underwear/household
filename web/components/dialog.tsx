@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { X } from "lucide-react";
 import { useFocusTrap } from "./focus-trap";
 import { focusPage } from "./layout";
 
@@ -32,6 +33,11 @@ export interface DialogSpec {
   confirmDisabled?: boolean;
   /** Names the step on screen, for a dialog of steps: a new one gets the focus as a new dialog does. */
   step?: string;
+  /**
+   * Nothing to decide, only to look through (Household's built-in skills): × beside the title closes it as Escape
+   * and a click outside do, and its one button is the confirmation (`confirmLabel`, «Close»), no Cancel.
+   */
+  readOnly?: boolean;
 }
 
 /** What a form control is, as far as the first focus goes. */
@@ -173,6 +179,11 @@ export function Dialog({ spec, onClose }: { spec: DialogSpec; onClose: () => voi
         }}
       >
         <h2 className="dialog-title">{spec.title}</h2>
+        {spec.readOnly && (
+          <button type="button" className="icon-btn dialog-close" aria-label="Close" onClick={close}>
+            <X size={18} strokeWidth={1.75} aria-hidden />
+          </button>
+        )}
         <div ref={body} className={`dialog-body${edges.above ? " more-above" : ""}${edges.below ? " more-below" : ""}`}>
           {spec.body && <p className="dialog-text">{spec.body}</p>}
           {spec.children}
@@ -208,9 +219,11 @@ export function Dialog({ spec, onClose }: { spec: DialogSpec; onClose: () => voi
             </>
           ) : (
             <>
-              <button type="button" name="cancel" className="btn" onClick={onClose} disabled={busy}>
-                {spec.cancelLabel ?? "Cancel"}
-              </button>
+              {!spec.readOnly && (
+                <button type="button" name="cancel" className="btn" onClick={onClose} disabled={busy}>
+                  {spec.cancelLabel ?? "Cancel"}
+                </button>
+              )}
               {spec.skip && (
                 <button
                   type="button"

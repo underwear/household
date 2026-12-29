@@ -346,7 +346,7 @@ test("house key rm with no daemon deletes that key's sign-in folder, and only it
   expect(readFileSync(paths.configFile, "utf8")).not.toContain("org-1");
 }, 30_000);
 
-test("with no daemon, a name no longer in the config is an unknown key, whatever folders of that name remain (nothing deletes outside a recorded removal)", async () => {
+test("with no daemon, a name no longer in the config whose store folder holds data: that folder alone is recorded and deleted (p68-design.md §3.8); a name with no data anywhere is an unknown key", async () => {
   const { paths } = household();
   const config = new ConfigStore(paths.configFile, knownChannelKinds, reservedEnvOf(), configCheck(knownAgents()));
   await config.addKey("kept", { provider: "openai", value: "codex-chatgpt:account-1" });
@@ -354,8 +354,10 @@ test("with no daemon, a name no longer in the config is an unknown key, whatever
   const folder = join(credentialRoot(paths.configFile, spies.sources[0]!), "leftover");
   mkdirSync(folder, { recursive: true });
   const run = deps(paths, config, spies.sources);
-  await expect(keyRemove(run.keyDeps, "leftover")).rejects.toThrow("unknown key 'leftover'");
-  expect(existsSync(folder)).toBe(true);
+  await keyRemove(run.keyDeps, "leftover");
+  expect(existsSync(folder)).toBe(false);
+  expect((await config.load()).keys.map((key) => key.name)).toEqual(["kept"]);
+  await expect(keyRemove(run.keyDeps, "nowhere")).rejects.toThrow("unknown key 'nowhere'");
 });
 
 test("with no daemon, records this Household would refuse to start on (a newer schema, or its own data newer than it knows) are never written: the removal is refused in the start's words, household.yaml, the folder and the records untouched", async () => {

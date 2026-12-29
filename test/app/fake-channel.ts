@@ -46,12 +46,16 @@ export class FakeChannel implements Channel {
   noticeError?: unknown;
   /** How many notices were asked for (failed or not). */
   noticeCalls = 0;
+  /** The tag of each notice's choices (`Choices.tag`), as asked, in turn (failed or not). */
+  noticeTags: (string | undefined)[] = [];
 
   async notice(place: Place, text: string, choices?: Choices, _format?: "plain" | "html", about?: readonly MessageRef[]): Promise<PostRef[]> {
     this.noticeCalls++;
     const gate = this.noticeGate;
     this.noticeGate = undefined;
     if (gate) { this.noticing = true; await gate; this.noticing = false; }
+    // The tag its choices carried (`Choices.tag`), in turn, failed or not: what its buttons give back with a press.
+    this.noticeTags.push(choices?.tag);
     if (this.noticeError !== undefined) throw this.noticeError;
     this.noticesAbout.push(about);
     // A notice too long for one post (`splitNotices`): its pieces, its choices on the last.

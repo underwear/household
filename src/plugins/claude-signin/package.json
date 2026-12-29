@@ -1,0 +1,27 @@
+{
+  "name": "household-plugin-claude-signin",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "household": {
+    "id": "claude-signin",
+    "label": "Claude sign-in",
+    "description": "Household's own Claude sign-ins: made and renewed by Claude Code in throwaway VMs, kept by Household, so bots get the account's claude.ai connectors.",
+    "defaultEnabled": true,
+    "entry": { "daemon": "./daemon.ts" },
+    "grants": ["credential-source"],
+    "provides": {
+      "credentialSources": [{
+        "id": "claude-signin",
+        "hosts": ["api.anthropic.com", "mcp-proxy.anthropic.com"],
+        "utility": {
+          "image": { "harness": "claude-code-tmux" },
+          "home": "/home/agent",
+          "hosts": ["platform.claude.com", "api.anthropic.com", "claude.ai", "claude.com"],
+          "env": { "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1" }
+        }
+      }]
+    }
+  }
+}

@@ -21,8 +21,7 @@ import { VERSION } from "../../src/app/version";
 import { MCP_SERVER as CORE_MCP_SERVER } from "../../src/core/instructions";
 import { SOURCE_MARKER } from "../../src/core/secrets";
 import type { Exec, HarnessDriver, PluginContext } from "../../src/plugin-api";
-import { SUBSCRIPTION_MARKER } from "../../src/agent-adapters/codex-app-server/auth";
-import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
+import { codexSubscription } from "./codex-source";
 import { CLAUDE_CODE } from "../../src/plugins/claude-code/daemon";
 import { activate, CODEX, codexDriver, createPlaceholderJwt, describe, MODEL_LIMITS, PLACEHOLDER_SUFFIX } from "../../src/plugins/codex/daemon";
 import { connectorEnv, type AgentAdapter } from "../../src/core/agent";
@@ -69,9 +68,11 @@ test("the plugin's copies of Household's MCP server name and dialog limits equal
   // Its key kind: the login's fixed literal beside the placeholder (A.1), and its help in core's words of the problem.
   expect(CODEX.keys).toMatchObject([{ provider: "openai", kind: "API key", match: { prefix: "sk-", minLength: 11 }, env: { HOUSEHOLD_CODEX_AUTH: "apiKey", HOUSEHOLD_CODEX_TOKEN: "sk-household-codex-placeholder-not-a-real-key" }, help: "an OpenAI API key" }]);
   expect(codexAppServer.keyProblem).toBe("not a key Codex runs on: ChatGPT subscription (sign in through Household: `house key signin codex-chatgpt <name>`, or Sign in on the admin's Keys page) or API key (sk-…, an OpenAI API key)");
-  // The ChatGPT sign-in source stays core's (src/agent-adapters/codex-app-server/), its harness named as a literal.
-  expect({ harness: codexSubscription.harness, marker: codexSubscription.marker }).toEqual({ harness: "codex-app-server", marker: SUBSCRIPTION_MARKER });
-  expect(codexAppServer.accepts![0]!.marker).toBe(SUBSCRIPTION_MARKER);
+  // The ChatGPT sign-in source is plugin codex-chatgpt's (P6.9), from Household's shipped facts: its keys run on Codex alone.
+  expect(codexSubscription.harness).toBe("codex-app-server");
+  const marker = codexAppServer.accepts![0]!.marker;
+  expect(marker.prefix).toBe(codexSubscription.marker.prefix);
+  for (const value of ["codex-chatgpt:acct-1", "codex-chatgpt:", "codex-chatgpt:a/b", "claude-signin:org"]) expect(marker.account(value)).toBe(codexSubscription.marker.account(value));
 });
 
 test("a sign-in's placeholder is told by its declared suffix as it was by its signature: every account's, trimmed or not; nothing else", () => {

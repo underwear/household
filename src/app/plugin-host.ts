@@ -58,7 +58,8 @@ import { pluginNet, type OutboundIO, type OutboundLedger } from "./plugin-net";
 import { pinnedDialer } from "../infra/outbound";
 import { layoutOfFiles, type AgentAdapter, type HarnessLayout, type KeyKindSpec, type SubscriptionMarker } from "../core/agent";
 import { declaredKeyEnv, describedHarnessProblem, literalsProblem, type DeclaredKeyEnv, type HarnessLiterals } from "../core/harness-contract";
-import type { DescribedHarness, DescribedInboxSource, HarnessDriver, InboxCheck, InboxDeliveryOptions, InboxSourceContribution, PluginAgents, PluginFetchInit, PluginInboxes, PluginUtilityVm, SourceOut, SourceRef, UtilityPhase } from "../core/plugin";
+import type { CodeFlow, DescribedHarness, DeviceFlow, SigninStartPhase, DescribedInboxSource, HarnessDriver, InboxCheck, InboxDeliveryOptions, InboxSourceContribution, KeySigninAttempt, Lease, PluginAgents, PluginFetchInit, PluginInboxes, PluginSigninsApi, PluginUtilityVm, SourceOut, SourceRef, UtilityPhase } from "../core/plugin";
+import { SigninFlowRefused, signinFlowCode, type SigninFacts, type SigninFlowCode, type SigninResultIn } from "../core/signin-facts";
 import { secretHost } from "../core/secrets";
 import { UTILITY_LIFETIME_MS, UTILITY_OUTPUT_MAX, type UtilityVm, type UtilityVms } from "./utility-vms";
 import { describedInboxProblem, knownInboxKind } from "../core/inbox-kinds";
@@ -261,7 +262,7 @@ export class Generation {
  * only in flight. Its exec runs on its `signal` (never a stop's cancel); `vms`: the sign-in VMs it was used on (kept
  * past step 4). Ended once (`end`): by its owner, its VM's close, the disable's cap, the stop, or its generation's finish.
  */
-export interface OpenLease { readonly label: string; readonly signal: AbortSignal; readonly vms: Set<UtilityVm>; readonly ended: boolean; end(): void; /** The call it was taken in: its code alone uses it after step 1. */ readonly record?: CallRecord }
+export interface OpenLease { readonly label: string; readonly signal: AbortSignal; readonly vms: Set<UtilityVm>; readonly ended: boolean; end(): void; /** The call it was taken in: its code alone uses it after step 1. */ readonly record?: CallRecord; /** What the plugin holds of it (its `Lease`). */ token?: object }
 
 /** Why a plugin's run ended: turned off (or removed) by the owner, failed, or Household stopping. */
 export type RunEnd = "off" | "failed" | "stop";
@@ -703,6 +704,13 @@ export interface LegacyGrant {
    * plugin of this id, never to a local one (one added with `--override` included).
    */
   signinStore?: { source: string; files: readonly string[] };
+  /**
+   * The shipped facts of the key source it is the plugin of (p68-design.md §2.1, P6.8): core stores that source's
+   * sign-ins (`ctx.signins`, app/signin-keys.ts) and checks what its flow answers against these, whichever plugin is
+   * installed. The source's id is reserved for the bundled plugin of this id: a local one (an override included) gets no
+   * source of that id, no `ctx.signins` and no sign-in VM for it.
+   */
+  signinSource?: SigninFacts;
 }
 
 /**
@@ -954,6 +962,14 @@ export interface PluginHostDeps {
    * whose manifest declares a source's sign-in VMs (Household's own plugins only). None: such a plugin gets no `ctx.agents`.
    */
   utilityVms?: Pick<UtilityVms, "open">;
+  /**
+   * Plugin sign-in stores (p68-design.md §2.2, §3.3): `ctx.signins` of a source whose shipped facts the registry names
+   * for the plugin (`LegacyGrant.signinSource`), and the guard of a command run under one of their leases.
+   */
+  signinStores?: {
+    api(source: string, run: SigninRun): PluginSigninsApi;
+    execGuard(lease: object, command: readonly string[], dispatch: boolean, alive: () => boolean, stdin?: string): { precheck(): boolean; still(): boolean; settle(unrun: boolean): void } | { refused: string } | undefined;
+  };
   ownerRequests?: {
     preview?: Pick<Previews, "request" | "list" | "close">;
     folder?: Pick<VolumeRequests, "request">;
@@ -1188,11 +1204,23 @@ function copyFlows(flows: unknown): unknown {
 }
 
 /** A credential source `activate` gave, copied (`copyContributions`): its members read once, functions bound to it. */
+/** Whether `manifest` declares key source `facts.id` exactly as Household ships it: its sign-in VMs, its tokens' hosts (M8). */
+function declaredAsShipped(manifest: PluginManifest, facts: SigninFacts): boolean {
+  const declared = manifest.provides.credentialSources?.find((each) => each.id === facts.id);
+  if (!declared || declared.utility === undefined) return false;
+  const hosts = [...declared.hosts].sort(), shipped = [...facts.hosts].sort();
+  return hosts.length === shipped.length && hosts.every((host, index) => host === shipped[index]);
+}
+
 function copySource(raw: unknown): unknown {
   if (!raw || typeof raw !== "object") return raw;
   const own = raw as Record<string, unknown>;
   const disconnect = bound(raw, "disconnect");
-  return Object.freeze({ id: own.id, accounts: bound(raw, "accounts"), keep: bound(raw, "keep"), flows: copyFlows(own.flows), ...(disconnect === undefined ? {} : { disconnect }) });
+  // A key source's code flow (p68-design.md §2.3): its two functions bound to it, read once.
+  const signin = own.signin && typeof own.signin === "object" ? Object.freeze({ start: bound(own.signin, "start"), finish: bound(own.signin, "finish") }) : undefined;
+  // A key source's device flow (P6.9), likewise.
+  const device = own.device && typeof own.device === "object" ? Object.freeze({ start: bound(own.device, "start"), finish: bound(own.device, "finish") }) : undefined;
+  return Object.freeze({ id: own.id, accounts: bound(raw, "accounts"), keep: bound(raw, "keep"), flows: copyFlows(own.flows), ...(disconnect === undefined ? {} : { disconnect }), ...(signin === undefined ? {} : { signin }), ...(device === undefined ? {} : { device }) });
 }
 
 /** An inbox source kind `activate` gave (`InboxSourceContribution`), copied: its kind read once, its functions bound to it. */
@@ -1313,7 +1341,10 @@ function connectorSchemasOf(copy: Described, byIndex: ReadonlyMap<string, unknow
 }
 
 /** A credential source as a harness's describe is checked against: its keys' marker, the harness its sign-ins reach. */
-export interface SourceOfHarness { marker: SubscriptionMarker; harness: string }
+/** What a run hands its sign-in stores (`ctx.signins`): leases, whether it is on, and whether a lease's code is admitted. */
+export interface SigninRun { lease(label: string, onEnd: () => void): Lease | undefined; alive(): boolean; admits(lease: unknown): boolean }
+
+export interface SourceOfHarness { marker: SubscriptionMarker; harness: string; /** A key source's shipped facts: every harness its keys run on, and its tokens' hosts (M8). */ reach?: { harnesses: readonly string[]; hosts: readonly string[] } }
 
 /** Whether two lists name the same names, each once or more, in any order. */
 const sameNames = (a: readonly string[], b: readonly string[]) => new Set(a).size === new Set(b).size && a.every((each) => b.includes(each));
@@ -1350,6 +1381,14 @@ function readScript(path: string): string {
 }
 
 export class PluginHost {
+  /** The calls into a stored source's sign-in flow (`signinFlow`): only their code runs commands on its sign-in VMs (m2). */
+  private readonly signinCalls = new WeakSet<CallRecord>();
+  /**
+   * Core's own refusals of a sign-in VM (`ctx.agents.utility`: Household starting, a workspace named for its sign-in VMs,
+   * the plugin turned off), by identity: a sign-in flow that lets one through is said in core's words, which no plugin
+   * can forge (its own throws are classified, H1).
+   */
+  private readonly coreRefusals = new WeakMap<object, string>();
   private readonly entries = new Map<string, Entry>();
   /**
    * The digest of each local plugin's code this run has tried to import, by id, set before the import (a load that
@@ -1665,6 +1704,70 @@ export class PluginHost {
     return entry.source === "bundled" || entry.record?.override === true ? this.deps.legacy?.[entry.id] : undefined;
   }
 
+  /** The plugin id Household's registry gives key source `source`'s shipped facts to (`LegacyGrant.signinSource`), if any. */
+  private signinKeeperOf(source: string): string | undefined {
+    return Object.entries(this.deps.legacy ?? {}).find(([, grant]) => grant.signinSource?.id === source)?.[0];
+  }
+
+  /**
+   * The shipped facts of `entry`'s key source `source` (p68-design.md §2.1): only for the bundled plugin of the id the
+   * registry gives them to, whose manifest declares that source's sign-in VMs; never to a local plugin (an override
+   * included).
+   */
+  private signinFactsOf(entry: Entry, source: string): SigninFacts | undefined {
+    if (entry.source !== "bundled" || entry.record?.override === true) return undefined;
+    const facts = this.deps.legacy?.[entry.id]?.signinSource;
+    if (!facts || facts.id !== source || !entry.manifest || !declaredAsShipped(entry.manifest, facts)) return undefined;
+    return facts;
+  }
+
+  /** Whether key source `source` of `entry` is one it may not run (another's reserved id, or an override of the keeper's). */
+  private signinReserved(entry: Entry, source: string): boolean {
+    return this.signinKeeperOf(source) !== undefined && this.signinFactsOf(entry, source) === undefined;
+  }
+
+  /**
+   * Key source `source`'s code flow as core calls it (p68-design.md §2.3), each call made as its plugin's code under its
+   * activation now: or why there is none (its plugin not on, no flow, not the registry's plugin of the source). A device
+   * source's flow (its facts' `connect`, P6.9): its `device` contribution, `start` answering its page and code, `finish`
+   * called without one.
+   */
+  signinFlow(source: string): { start(attempt: KeySigninAttempt, progress: (phase: "queued" | "image" | "booting" | "login") => void): Promise<{ prompt?: unknown; url?: unknown; code?: unknown }>; finish(attempt: KeySigninAttempt, code?: string): Promise<SigninResultIn> } | { off: string } {
+    for (const entry of this.sorted()) {
+      const facts = this.signinFactsOf(entry, source);
+      if (!facts) continue;
+      const activation = entry.activation;
+      const contribution = activation?.gen.alive && activation.sourcesRegistered === true ? (activation.contributions.credentialSources?.find((each) => each.id === source) as { signin?: CodeFlow; device?: DeviceFlow } | undefined) : undefined;
+      const device = facts.connect === "device" ? contribution?.device : undefined;
+      const flow: { start(attempt: KeySigninAttempt, progress: (phase: SigninStartPhase) => void): unknown; finish(attempt: KeySigninAttempt, code: string): unknown } | undefined = facts.connect === "device"
+        ? (device && typeof device.start === "function" && typeof device.finish === "function" ? { start: (attempt, progress) => device.start(attempt, progress), finish: (attempt) => device.finish(attempt) } : undefined)
+        : contribution?.signin;
+      if (!activation || !flow || typeof flow.start !== "function" || typeof flow.finish !== "function") return { off: `${entry.label} is not on: turn it on to sign in` };
+      const gen = activation.gen;
+      // Classified inside the host call (H1): what the plugin throws, synchronously or as a rejection, becomes a fixed
+      // code there and is never handed to the call's generic failure (its log line), nor to the owner.
+      // Core's own refusal of its sign-in VM, passed through as it was (by identity), is said in core's words.
+      const classify = (thrown: unknown): { refused: SigninFlowCode } | { core: HouseholdError } => {
+        const words = thrown !== null && typeof thrown === "object" ? this.coreRefusals.get(thrown) : undefined;
+        return words !== undefined ? { core: new HouseholdError(words) } : { refused: signinFlowCode(thrown) };
+      };
+      const guarded = <T>(run: () => T | Promise<T>) => (): Promise<{ value: T } | { refused: SigninFlowCode } | { core: HouseholdError }> => {
+        try { return Promise.resolve(run()).then((value) => ({ value }), classify); }
+        catch (thrown) { return Promise.resolve(classify(thrown)); }
+      };
+      const outcome = <T>(out: { value: T } | { refused: SigninFlowCode } | { core: HouseholdError }): T => {
+        if ("core" in out) throw out.core;
+        if ("refused" in out) throw new SigninFlowRefused(out.refused);
+        return out.value;
+      };
+      return {
+        start: async (attempt, progress) => outcome(await this.call(entry.id, gen, "its sign-in's start", guarded(() => flow.start(attempt, (phase) => { if (["queued", "image", "booting", "login"].includes(phase)) progress(phase); })), { record: (record) => this.signinCalls.add(record) })) as { prompt?: unknown; url?: unknown; code?: unknown },
+        finish: async (attempt, code) => outcome(await this.call(entry.id, gen, "its sign-in's finish", guarded(() => flow.finish(attempt, code ?? "")), { record: (record) => this.signinCalls.add(record) })) as SigninResultIn,
+      };
+    }
+    return { off: "no plugin of this Household makes that sign-in" };
+  }
+
   /**
    * The origins of messages plugin `id` owns (`LegacyGrant.origins`), as Household's registry gives them: to the bundled
    * plugin of the id, or a local one added over it with `--override`; none to any other. What core asks to know a
@@ -1885,6 +1988,13 @@ export class PluginHost {
       if (owner !== manifest.id) return `the connector kind ${kind} is ${owner ? `plugin ${this.label(owner)}'s` : "taken"}: Household keeps its accounts or waiting changes${owner ? "" : ", and no one plugin (installed or removed) is theirs"}`;
     }
     for (const source of own.sources) if (coreSources.has(source)) return `the credential source ${source} is Household's own`;
+    // A key source whose sign-ins core stores (its shipped facts): its id is the registry's plugin's alone.
+    for (const source of own.sources) {
+      const keeper = this.signinKeeperOf(source);
+      if (keeper !== undefined && keeper !== manifest.id) return `the credential source ${source} is reserved for plugin ${keeper}`;
+      // Its own plugin's (a local copy over it too) only as Household ships it: its sign-in VMs and its tokens' hosts (M8).
+      if (keeper !== undefined && !declaredAsShipped(manifest, this.deps.legacy![keeper]!.signinSource!)) return `the credential source ${source} is declared otherwise than Household ships it (its sign-in VMs and its tokens' hosts)`;
+    }
     // Skills (p5-design.md §3.1): Household's own names are never anyone's; a legacy name is its id's alone.
     const coreSkills = new Set(core.skills ?? []);
     for (const skill of own.skills) {
@@ -2268,7 +2378,7 @@ export class PluginHost {
    */
   private harnessesProblem(entry: Entry, harnessList: readonly unknown[]): string | undefined {
     const markers = this.deps.harnessSources?.() ?? new Map<string, SourceOfHarness>();
-    const sources = new Map([...markers].map(([id, source]) => [id, source.harness]));
+    const sources = new Map([...markers].map(([id, source]) => [id, source.reach ?? source.harness]));
     // What its literals may not look like: every installed harness's key kinds (core's, and the plugins' described now),
     // and the sources' markers (core's, and the plugins' sources' `household-source:`).
     const known = { kinds: [...(this.deps.coreKeyShapes?.() ?? []), ...this.otherKinds(entry)], markers: [...[...markers.values()].map((source) => source.marker.prefix), SOURCE_MARKER] };
@@ -2916,6 +3026,21 @@ export class PluginHost {
       ...(manifest.grants.includes("owner-requests") && this.deps.ownerRequests ? { ownerRequests: this.ownerRequestsOf(entry, strict) } : {}),
       ...(manifest.grants.includes("process") && this.deps.processes ? { process: this.processOf(entry, activation) } : {}),
       ...(manifest.grants.includes("credential-source") && this.deps.utilityVms && manifest.provides.credentialSources?.some((source) => source.utility) ? { agents: this.agentsOf(entry, activation, live, strict), drain: this.drainOf(entry, activation) } : {}),
+      ...(() => {
+        // Its key source's sign-in stores, for the registry's plugin of a source with shipped facts only (p68-design.md §2.2).
+        const stored = manifest.grants.includes("credential-source") && this.deps.signinStores && this.deps.utilityVms ? manifest.provides.credentialSources?.find((source) => this.signinFactsOf(entry, source.id)) : undefined;
+        // Bound to this run (H3): a handle reads only while it is on; after its step 1 only the exact finishing holder's
+        // writes pass, under its open lease, by its own code, until the lease's cap.
+        const run = {
+          lease: (label: string, onEnd: () => void) => this.openLease(entry, activation, label, onEnd),
+          alive: () => activation.gen.alive,
+          admits: (lease: unknown) => {
+            const open = lease !== null && typeof lease === "object" ? activation.leaseOf?.get(lease) : undefined;
+            return open !== undefined && !activation.gen.finished && this.leaseLive(entry, activation.gen, open) && (activation.gen.alive || open.record === this.calls.getStore());
+          },
+        };
+        return stored ? { signins: this.deps.signinStores!.api(stored.id, run) } : {};
+      })(),
     };
     return ctx;
   }
@@ -2927,33 +3052,39 @@ export class PluginHost {
    * waits for it (until its lease deadline); its exec runs on its own signal; ended, it is never open again.
    */
   private drainOf(entry: Entry, activation: Activation): NonNullable<PluginContext["drain"]> {
+    return Object.freeze({ lease: (label: string) => this.openLease(entry, activation, label) });
+  }
+
+  /**
+   * A drain lease of `activation` (`ctx.drain.lease`, a sign-in store's lease): none from its end on or once Household is
+   * stopping; `onEnd` hears its end, however it comes (its owner, its VM's close, a cap, the stop).
+   */
+  private openLease(entry: Entry, activation: Activation, label: string, onEnd?: () => void): Lease | undefined {
     const { gen } = activation;
     const leaseOf = activation.leaseOf ??= new WeakMap<object, OpenLease>();
-    return Object.freeze({
-      lease: (label: string) => {
-        if (!gen.alive || !gen.leasesOpen || this.leasesClosed) return undefined;
-        const controller = new AbortController();
-        const shown = this.shownLeaseLabel(label);
-        // The call it is taken in (its record goes with everything that call starts): after step 1, only that code's ctx
-        // calls pass for the lease (`admits`), never another continuation of the generation's.
-        const record = this.calls.getStore();
-        let ended = false;
-        const open: OpenLease = {
-          label: shown, signal: controller.signal, vms: new Set<UtilityVm>(), ...(record && record.plugin === entry.id && record.generation === gen.id ? { record } : {}),
-          get ended() { return ended; },
-          end: () => {
-            if (ended) return;
-            ended = true;
-            gen.leases.delete(open);
-            controller.abort(new HouseholdError(`its renewal's lease (${shown}) has ended`));
-          },
-        };
-        gen.leases.add(open);
-        const lease = Object.freeze({ end: () => open.end() });
-        leaseOf.set(lease, open);
-        return lease;
+    if (!gen.alive || !gen.leasesOpen || this.leasesClosed) return undefined;
+    const controller = new AbortController();
+    const shown = this.shownLeaseLabel(label);
+    // The call it is taken in (its record goes with everything that call starts): after step 1, only that code's ctx
+    // calls pass for the lease (`admits`), never another continuation of the generation's.
+    const record = this.calls.getStore();
+    let ended = false;
+    const open: OpenLease = {
+      label: shown, signal: controller.signal, vms: new Set<UtilityVm>(), ...(record && record.plugin === entry.id && record.generation === gen.id ? { record } : {}),
+      get ended() { return ended; },
+      end: () => {
+        if (ended) return;
+        ended = true;
+        gen.leases.delete(open);
+        controller.abort(new HouseholdError(`its renewal's lease (${shown}) has ended`));
+        try { onEnd?.(); } catch { /* its owner's listener: never the end's failure */ }
       },
-    });
+    };
+    gen.leases.add(open);
+    const lease = Object.freeze({ end: () => open.end() });
+    open.token = lease;
+    leaseOf.set(lease, open);
+    return lease;
   }
 
   /** A lease's label as core's lines name it: its text redacted first (a marked value whole), then one short line of it. */
@@ -3093,16 +3224,18 @@ export class PluginHost {
       for (const [vm, purpose] of [...held]) if (purpose === "signin" || (!unbound && !leased(vm))) void vm.close().catch(() => {});
     };
     return Object.freeze({
-      utility: async (source: string, purpose: "signin" | "renew", progress?: (phase: UtilityPhase) => void): Promise<PluginUtilityVm> => {
+      utility: async (source: string, purpose: "signin" | "renew", progress?: (phase: UtilityPhase) => void, signal?: AbortSignal): Promise<PluginUtilityVm> => {
         strict();
-        const declared = typeof source === "string" ? entry.manifest?.provides.credentialSources?.find((each) => each.id === source)?.utility : undefined;
+        const declared = typeof source === "string" && !this.signinReserved(entry, source) ? entry.manifest?.provides.credentialSources?.find((each) => each.id === source)?.utility : undefined;
         if (!declared) throw new HouseholdError(`plugin ${entry.label}: its credential source ${String(source).slice(0, 60)} boots no sign-in VMs (its manifest declares none)`);
         if (purpose !== "signin" && purpose !== "renew") throw new HouseholdError(`plugin ${entry.label}: a sign-in VM is for a sign-in or a renewal ("signin", "renew")`);
         const label = entry.described?.credentialSources?.find((each) => each.id === source)?.label ?? entry.label;
         const hosts = declared.hosts.flatMap((text) => { const host = secretHost(text); return "problem" in host ? [] : [host]; });
         let handed: UtilityVm | undefined;
-        const vm = await this.deps.utilityVms!.open({
+        const opening = this.deps.utilityVms!.open({
           source, service: label, utility: { image: declared.image.harness, home: declared.home, env: declared.env ?? {} }, hosts, purpose,
+          // The caller's own giving up (a sign-in cancelled, a renewal no longer needed): its wait for a place, image or boot ends.
+          ...(signal instanceof AbortSignal ? { signal } : {}),
           // Its listener is its own code: under its generation, never failing the start.
           ...(typeof progress === "function" ? { progress: (phase: UtilityPhase) => {
             if (!gen.alive) return;
@@ -3124,12 +3257,17 @@ export class PluginHost {
             for (const lease of [...gen.leases]) if (lease.vms.has(handed)) lease.end();
           },
         });
+        const vm = await opening.catch((error: unknown) => {
+          // Its words as core made them, kept apart: what the plugin may do to the object it is handed changes nothing (Opus m1).
+          if (error instanceof HouseholdError) this.coreRefusals.set(error, error.message);
+          throw error;
+        });
         handed = vm;
         // Its run may have ended since that last check (a turn of the event loop): closed, never handed over.
         if (!gen.alive) { await vm.close().catch(() => {}); throw new HouseholdError(`${label} was turned off; start again once it is on`); }
         held.set(vm, purpose);
         return Object.freeze({
-          exec: async (command: string[], stdin?: string, timeoutMs?: number, lease?: unknown) => {
+          exec: async (command: string[], stdin?: string, timeoutMs?: number, lease?: unknown, options?: unknown) => {
             // A renewal's lease (p6-design.md §4.7), on or off, during a stop too: its own, still open, the call's that took
             // it; bound to the renewal VM it is first used on (never a sign-in VM, never moved); asked again right before
             // the command starts (`still`), its deadline too.
@@ -3151,16 +3289,38 @@ export class PluginHost {
             if (open && !this.leaseLive(entry, gen, open)) throw new HouseholdError(`plugin ${entry.label}: that renewal's lease has ended`);
             if (!Array.isArray(command) || !command.length || command.length > 64 || !command.every((part) => typeof part === "string" && part.length <= 4096)) throw new HouseholdError(`plugin ${entry.label}: a sign-in VM's command is a list of at most 64 parts of text`);
             if (stdin !== undefined && (typeof stdin !== "string" || Buffer.byteLength(stdin, "utf8") > UTILITY_OUTPUT_MAX)) throw new HouseholdError(`plugin ${entry.label}: a sign-in VM's stdin is text of at most 64 KiB`);
-            const ms = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) ? Math.min(Math.max(timeoutMs, 1000), UTILITY_LIFETIME_MS.renew) : undefined;
+            // Bounded by the VM's own lifetime (a device sign-in's login waits up to 16 minutes in its 20-minute VM: P6.9).
+            const ms = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) ? Math.min(Math.max(timeoutMs, 1000), UTILITY_LIFETIME_MS[purpose]) : undefined;
             if (gen.finished) throw off();
-            // What a plugin is told of a command: whether it went well and what it printed (bounded), nothing else.
-            const told = (ran: Promise<{ ok: boolean; output: string }>) => ran.then(({ ok, output }) => ({ ok, output }));
+            // A sign-in store's lease (p68-design.md §3.3, M3): its own guard. An exchange lease's first command is its
+            // exchange (`dispatch`), checked at spawn and dispatched once; a verify lease runs only the status check. A
+            // renewal VM of a source whose sign-ins core stores runs nothing outside such a lease.
+            const dispatch = options !== null && typeof options === "object" && (options as { dispatch?: unknown }).dispatch === true;
+            const token = given ? (lease as object) : open?.token;
+            const guard = token && this.deps.signinStores ? this.deps.signinStores.execGuard(token, [...command], dispatch, () => gen.alive, stdin) : undefined;
+            if (guard && "refused" in guard) throw new HouseholdError(`plugin ${entry.label}: ${guard.refused}`);
+            if (dispatch && !guard) throw new HouseholdError(`plugin ${entry.label}: only a sign-in store's lease dispatches an exchange`);
+            if (purpose === "renew" && !guard && this.signinFactsOf(entry, source)) throw new HouseholdError(`plugin ${entry.label}: its renewal VM runs commands under its key's lease only`);
+            // And its sign-in VM only for its sign-in flow's own code (m2): never a renewal's, never another continuation's.
+            if (purpose === "signin" && this.signinFactsOf(entry, source) && !this.signinCalls.has(this.calls.getStore() as CallRecord)) throw new HouseholdError(`plugin ${entry.label}: its sign-in VM runs commands for its sign-in only`);
+            // What a plugin is told of a command: whether it went well and what it printed (bounded), and whether it ran.
+            const told = (ran: Promise<{ ok: boolean; output: string; unrun?: true }>) => ran.then(({ ok, output, unrun }) => {
+              try { guard?.settle(unrun === true); } catch { /* the slot is the store's */ }
+              return { ok, output, ...(unrun ? { unrun } : {}) };
+            });
             if (!open) return told(vm.exec([...command], stdin, ms));
             const binding = !open.vms.size;
             open.vms.add(vm);
             // The last unbound lease bound after step 1: step 4 again (what it no longer keeps closes).
             if (binding && !gen.alive && ![...gen.leases].some((each) => each.vms.size === 0)) { try { activation.stepFour?.(); } catch { /* closed at its finish */ } }
-            return told(vm.exec([...command], stdin, ms, { still: () => !gen.finished && this.leaseLive(entry, gen, open), signal: open.signal }));
+            // Repeatable checks first; the store's final transition last, at spawn (`still` may be asked more than once).
+            const held = () => !gen.finished && this.leaseLive(entry, gen, open);
+            // An exchange its caller gave up before the spawn (no keeper needs it any more, M2) is never dispatched.
+            const wanted = dispatch && options !== null && typeof options === "object" && (options as { signal?: unknown }).signal instanceof AbortSignal ? (options as { signal: AbortSignal }).signal : undefined;
+            let spawned = false;
+            const willing = () => spawned || !wanted?.aborted;
+            const still = () => { const ok = held() && willing() && (guard ? guard.still() : true); if (ok) spawned = true; return ok; };
+            return told(vm.exec([...command], stdin, ms, { precheck: () => held() && willing() && (guard ? guard.precheck() : true), still, signal: open.signal }));
           },
           close: () => vm.close(),
         });
@@ -4109,7 +4269,7 @@ export class PluginHost {
     return this.sorted().flatMap((entry) => {
       const manifest = entry.manifest;
       if (!manifest || entry.clashed) return [];
-      return (manifest.provides.credentialSources ?? []).filter((source) => source.utility !== undefined).map((source): KeySource => {
+      return (manifest.provides.credentialSources ?? []).filter((source) => source.utility !== undefined && !this.signinReserved(entry, source.id)).map((source): KeySource => {
         const contribution = () => {
           const activation = entry.activation;
           if (!activation?.gen.alive || activation.sourcesRegistered !== true) return undefined;

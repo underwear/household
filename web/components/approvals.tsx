@@ -99,7 +99,7 @@ export function WaitingApproval({ view, onDecided, notify }: { view: ApprovalVie
           {view.card.detail !== undefined && <>{asSentence(`The messenger said: ${oneLine(view.card.detail)}`)}{" "}</>}
           {view.card.resendable ? <button type="button" className="btn small" disabled={busy} onClick={() => void resend()}>Resend card</button>
             : view.card.resendAt !== undefined ? <>Its card can be resent from {new Date(view.card.resendAt).toLocaleTimeString()}.</>
-            : view.card.state === "none" ? <>Its card can't be resent.</> : null}
+            : <>Its card can't be resent.</>}
         </p>
       )}
       {view.state === "pending" && !view.checking && (
@@ -175,18 +175,26 @@ export function ApprovalsPage({ houses, workspace, notify, initial }: { houses: 
   );
 }
 
+/**
+ * How many pending approvals each workspace has. A Map: a workspace's name is any name (`constructor` too), never
+ * an object's inherited key.
+ */
+export function waitingCounts(approvals: readonly { house: string; state: string }[]): ReadonlyMap<string, number> {
+  const counts = new Map<string, number>();
+  for (const view of approvals) if (view.state === "pending") counts.set(view.house, (counts.get(view.house) ?? 0) + 1);
+  return counts;
+}
+
 /** How many approvals wait for a decision, by workspace, read every ten seconds: the counts beside Approvals. */
-export function useApprovalsWaiting(enabled: boolean): Record<string, number> {
-  const [counts, setCounts] = useState<Record<string, number>>({});
+export function useApprovalsWaiting(enabled: boolean): ReadonlyMap<string, number> {
+  const [counts, setCounts] = useState<ReadonlyMap<string, number>>(() => new Map());
   useEffect(() => {
     if (!enabled) return;
     let live = true;
     const load = async () => {
       try {
         const { approvals } = await api.approvals("waiting");
-        const next: Record<string, number> = {};
-        for (const view of approvals) if (view.state === "pending") next[view.house] = (next[view.house] ?? 0) + 1;
-        if (live) setCounts(next);
+        if (live) setCounts(waitingCounts(approvals));
       } catch { /* the counts stay as they were */ }
     };
     void load();

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { declaredFile, expandPaths, shownName, validRelative } from "../../src/core/backup-data";
-import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
-import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
+import { CLAUDE as claudeSignin } from "../plugins/claude-signin-kit";
+import { codexSubscription } from "../app/codex-source";
 import { knownCredentialSources } from "../../src/app/agents";
 import { printable } from "../../src/infra/parked-data";
 

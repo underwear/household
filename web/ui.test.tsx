@@ -21,7 +21,6 @@ import { AllowlistSection, TemporaryNetworkSection, allowDialog, presetDialog, r
 import { OwnerDialog, OwnersSection } from "./components/owners";
 import { BotDialog, BotsPage, botNameFrom, harnessLabel, keyLabel, effortForModel, useHarnessForm } from "./components/bots";
 import { BotResources } from "./components/bot-resources";
-import { WorkspaceOverviewPage } from "./components/workspace-overview";
 import { BotEnvironment, TEMPLATES } from "./components/bot-environment";
 import { BotDetailPage } from "./components/bot-detail";
 import { SignIn } from "./components/sign-in";
@@ -351,8 +350,8 @@ test("media queries use only the breakpoints of tokens.css", () => {
   }
 });
 
-test("routes: a workspace's pages by its name, its own path its first page; anything else is a missing page", () => {
-  expect(routeOf("/workspaces/work")).toEqual({ page: "workspace", name: "work", tab: "overview" });
+test("routes: a workspace's pages by its name, its own path leading to its first page; anything else is a missing page", () => {
+  expect(routeOf("/workspaces/work")).toEqual({ page: "redirect", to: "/workspaces/work/bots" });
   expect(routeOf("/workspaces/work/bots/sibling")).toEqual({page: "bot", workspace: "work", bot: "sibling", tab: "overview"});
   expect(routeOf("/workspaces/work/bots/sibling/tasks")).toEqual({page: "bot", workspace: "work", bot: "sibling", tab: "tasks"});
   expect(routeOf("/workspaces/work/bots/sibling/environment")).toEqual({page: "bot", workspace: "work", bot: "sibling", tab: "environment"});
@@ -546,15 +545,6 @@ test("bot environment editor separates installation from startup and offers expl
   expect(TEMPLATES.setup).toContain("# sudo apt-get update");
 });
 
-test("a workspace's overview: a tile per page with what is there, its bots each a link to its page", () => {
-  const html = renderToStaticMarkup(<WorkspaceOverviewPage house={work} agents={agents} />);
-  expect(html).toContain('<h1 class="h1" tabindex="-1">work</h1>');
-  expect(html).toContain('href="/workspaces/work/bots" class="stat"');
-  expect(html).toContain("1 running");
-  expect(html).toContain('<span class="stat-sub error">1 not open</span>'); // a channel whose token is not a bot's
-  expect(html).toContain('href="/workspaces/work/bots/sibling" class="strong ellipsis row-link"');
-});
-
 test("a bot's page: its words in the text's face, its ids in mono, the mode named as in its form", () => {
   const html = renderToStaticMarkup(<BotDetailPage house={work} pet={work.pets[0]!} agents={agents} keys={[]} capacity={capacity} refresh={async () => {}} notify={() => {}} />);
   expect(html).toContain(">Permission mode<");
@@ -647,7 +637,7 @@ test("Claude connectors render as a bot switch and are absent from scout setting
 test("Claude connectors need a signed-in key: on a pasted token the switch is off, disabled, and says where to get one", () => {
   const claude = { ...agents[0]!, settings: [...claudeCodeTmux.settings!] };
   const signedIn: KeyView = { ...keys[0]!, name: "signed", kind: "sign-in", accountConnectors: true, source: "claude-signin",
-    signin: { email: "me@example.com", orgName: "Home", subscriptionType: "max", expiresAt: 0, endsAt: null, renewedAt: null } };
+    signin: { email: "me@example.com", orgName: "Home", subscriptionType: "max", expiresAt: 0, endsAt: null, renewedAt: null, withheld: null, problem: null } };
   function Form({ chosen }: { chosen: string }) {
     return <>{useHarnessForm([claude], [keys[0]!, signedIn], { ...work.pets[0]!, agent: claude.name, key: chosen, settings: {} }).fields}</>;
   }

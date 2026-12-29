@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { codexSigninInfo } from "../../src/agent-adapters/codex-app-server/credential-source";
+import { storeFields } from "../../src/plugins/codex-chatgpt/facts";
 import { microsandboxSockets } from "../../src/app/doctor";
 import { expectedMissLine, routeProxyLog } from "../../src/app/daemon";
 import { OncePerVm } from "../../src/app/deny-folding";
@@ -9,7 +9,7 @@ import { HouseholdError } from "../../src/core/errors";
 import { MicrosandboxStorageWatch, socketPathProblem } from "../../src/infra/microsandbox-paths";
 import { MicrosandboxRuntime, type MicrosandboxRun } from "../../src/infra/microsandbox-runtime";
 import type { ProxyLogEntry } from "../../src/infra/proxy-server";
-import { storeText } from "../agent-adapters/codex-store-fixture";
+import { storeText } from "../plugins/codex-chatgpt-kit";
 import { tempDir } from "../helpers";
 
 /*
@@ -70,9 +70,10 @@ test("O1: a sign-in VM's network line is named as one in house logs, never '-'",
 test("O2: a ChatGPT sign-in says when it was last renewed: its saved store's last refresh", () => {
   const lastRefreshAt = Date.parse("2026-12-29T00:43:22.000Z");
   const text = storeText({ expiresAt: lastRefreshAt + 10 * 86_400_000, account: "account-1", lastRefreshAt });
-  expect(codexSigninInfo(() => text, "chatgpt", "codex-chatgpt:account-1")).toMatchObject({ renewedAt: lastRefreshAt });
+  // The fields core reads of the store (the owner's view, P6.9): its account and when Codex last refreshed it.
+  expect(storeFields(text)).toMatchObject({ account: "account-1", renewedAt: lastRefreshAt });
   // None recorded: none said.
-  expect(codexSigninInfo(() => storeText({ expiresAt: lastRefreshAt + 86_400_000, account: "account-1" }), "chatgpt", "codex-chatgpt:account-1")!.renewedAt).toBeUndefined();
+  expect(storeFields(storeText({ expiresAt: lastRefreshAt + 86_400_000, account: "account-1" }))!.renewedAt).toBeUndefined();
 });
 
 test("O3: a sign-in VM's known miss is said once per VM and host, however often it tries; another VM's is said again", () => {

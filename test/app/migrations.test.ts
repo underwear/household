@@ -96,6 +96,11 @@ test("a first start is no news: a config written without a version and a new dat
   expect((await migrateHousehold({ config, records: store, key: KEY, log: (text) => logged.push(text) })).map((each) => each.id)).toEqual(MIGRATIONS.map((each) => each.id));
   expect(logged).toEqual([]);
   expect(await config.version()).toBe(CONFIG_VERSION);
+  // No step writes a workspace's switches: one that sets none reads them as ever (sideworkers on, scouts off).
+  const { houseFeatures } = await import("../../src/core/house-features");
+  const [work] = (await config.load()).houses;
+  expect([work!.features, houseFeatures(work!)]).toEqual([undefined, { sideworkers: true, scouts: false }]);
+  expect(readFileSync(paths.configFile, "utf8")).not.toContain("features");
   store.close();
   // An old config with something to change, over records kept before: each change is said.
   const old = household();

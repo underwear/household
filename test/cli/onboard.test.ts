@@ -124,7 +124,7 @@ test("Enter all the way: a Claude key, a workspace with a budget, a group found 
   expect(home.people.owners).toMatchObject([{ platform: "telegram", id: "777" }]);
   expect(home.channels).toMatchObject([{ kind: "telegram-group", chat: GROUP, token: TOKEN, pets: ["assistant"] }]);
   expect(home.pets).toMatchObject([{ name: "assistant", title: "Assistant", agent: "claude-code-tmux", key: "claude", cpus: 2, memoryMiB: 1024 }]);
-  expect(houseFeatures(home)).toMatchObject({ scouts: true, sideworkers: true });
+  expect(houseFeatures(home)).toMatchObject({ scouts: true, sideworkers: false });
   expect(home.scouts?.length).toBeGreaterThan(0); // the General scout, seeded as the features are written
   expect(calls).toEqual(["start"]);
   const said = io.said();
@@ -193,6 +193,16 @@ test("run again with Enter: saved keys apart from new ones; what there is is pic
   expect(said).toContain("Kept as it was: key claude, workspace home, @house_bot, bots assistant");
   expect(said).not.toContain("Added:");
   expect(await config.load()).toEqual(before);
+});
+
+test("GPT M5: a saved Claude sign-in key whose note an older release generated (its email, its org) is offered with the fixed note", async () => {
+  const { config, run } = setup();
+  await run(FIRST);
+  await config.addKey("old", { provider: "anthropic", value: "claude-signin:org-1", note: "Claude sign-in: someone@example.org · Example Org" });
+  const said = (await run(["", "", "n"])).said();
+  expect(said).toContain("old ");
+  expect(said).toContain("Claude sign-in");
+  expect(said).not.toContain("someone@example.org");
 });
 
 test("run again with a new key: an Anthropic API key, with its guide; the bot stays as it is", async () => {
