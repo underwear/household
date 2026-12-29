@@ -20,7 +20,7 @@ import { HouseholdError } from "../core/errors";
 /** A test's way to act between a check and the use it guards (a swap, a crash): never given in production. */
 export interface PlainFolderSeams {
   /** After `path` was checked and before it is opened or renamed onto. */
-  checked?(path: string, step: "open" | "read" | "rename"): void | Promise<void>;
+  checked?(path: string, step: "open" | "read" | "rename" | "remove"): void | Promise<void>;
   /** In place of the folder's sync: what the file system answered (a throw is its error). */
   sync?(folder: string): void | Promise<void>;
 }
@@ -154,15 +154,16 @@ export async function renamePlainEntry(root: string, inside: readonly string[], 
   // The caller's final guard, synchronously right before the rename (no other check after it).
   await guardNow(seams, join(folder, to));
   await rename(join(folder, name), join(folder, to));
-  await syncFolder(folder, shown, seams);
+  // Moved, its folder not synced: told apart from a move not done (P6.8a review M3).
+  try { await syncFolder(folder, shown, seams); } catch (error) { throw new RenamedNotSynced(shown, error); }
 }
 
 /**
  * The caller's final guard before a rename (`checked`, step `rename`): called synchronously, awaited only when it answers
  * with a promise (a test's), so nothing of Household's runs between a synchronous guard and the rename.
  */
-async function guardNow(seams: PlainFolderSeams, path: string): Promise<void> {
-  const answer = seams.checked?.(path, "rename");
+async function guardNow(seams: PlainFolderSeams, path: string, step: "rename" | "remove" = "rename"): Promise<void> {
+  const answer = seams.checked?.(path, step);
   if (answer) await answer;
 }
 
@@ -246,6 +247,8 @@ export async function removePlainEntry(root: string, inside: readonly string[], 
   const path = join(folder, name);
   const info = await present(path);
   if (info && !(await namedExactly(folder, name))) throw otherCase(shown);
+  // The caller's final guard right before the removal (a save's grace: H5), nothing awaited after it but the removal.
+  if (info) await guardNow(seams, path, "remove");
   if (info?.isDirectory()) await rm(path, { recursive: true, force: true }); // links inside go as links
   else if (info) await unlink(path);
   // Its removal on disk before anyone takes it as done (a deletion's record is retired after this).

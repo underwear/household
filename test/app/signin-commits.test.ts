@@ -227,7 +227,7 @@ test("M2: an install that throws has the start's undo run before the fence goes:
   expect(next.lines).toEqual([]);
 });
 
-test("M2: an install that throws and an undo that throws too leave the name unavailable until a restart recovers it", async () => {
+test("M2: an install that throws and an undo that throws too leave the name unavailable to every add and attempt; an owner's removal may take it over (round 3 #7); a restart recovers it", async () => {
   const r = rig();
   r.seams.push({ at: "install:credentials.json", how: "throw" }, { at: "undo:account.json", how: "throw" });
   const fence = fenceOf(r, "k");
@@ -236,7 +236,13 @@ test("M2: an install that throws and an undo that throws too leave the name unav
   expect(r.fences.of("k")?.kind).toBe("stuck");
   r.fences.release(fence);
   expect(r.fences.of("k")?.kind).toBe("stuck");
-  expect(r.fences.take("k", "removing")).toEqual({ refused: expect.stringContaining("restart Household") });
+  expect(r.fences.addRefusal("k")).toContain("remove the key (house key rm k) or sign it in again");
+  expect(r.fences.take("k", "adding")).toEqual({ refused: expect.stringContaining("remove the key") });
+  // A removal takes it over; let go unrepaired, the name is stuck again.
+  const removal = r.fences.take("k", "removing");
+  expect("refused" in removal).toBe(false);
+  r.fences.release(removal as never);
+  expect(r.fences.of("k")?.kind).toBe("stuck");
   const next = rig(r.dir);
   await next.commits.recover(next.def);
   expect(folderOf(r.root, "k")).toEqual({});

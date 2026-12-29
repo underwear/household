@@ -63,6 +63,8 @@ export interface SigninAttemptsDeps {
   fences: SigninFences;
   commits: SigninCommits;
   saves: SigninSaves;
+  /** Why no sign-in of the source may start now (its store unavailable this run), or undefined. */
+  unavailable?(): string | undefined;
   /** Key `key` as household.yaml was last read (where the attempt begins). */
   keyNow(key: string): Pick<AgentKey, "name" | "provider" | "value"> | undefined;
   /** What a result may not echo besides its own code: known tokens, every marker's prefix. */
@@ -112,6 +114,8 @@ export class SigninAttempts implements CodeSignin {
   start(key: string, attemptId?: string): Promise<PendingSignin> {
     assertName("key", key);
     if (this.closed) return Promise.reject(new HouseholdError("Household is stopping: sign in once it has started again"));
+    const unavailable = this.deps.unavailable?.();
+    if (unavailable) return Promise.reject(new HouseholdError(unavailable));
     this.prune();
     if (attemptId !== undefined && (!/^[A-Za-z0-9-]{8,64}$/.test(attemptId) || this.attempts.has(attemptId) || this.retired.has(attemptId))) return Promise.reject(new HouseholdError("that sign-in was started or cancelled already: start a new one"));
     const under = this.ofKey(key);
@@ -257,8 +261,15 @@ export class SigninAttempts implements CodeSignin {
   }
 
   async cancelKey(key: string): Promise<void> {
+    this.cancelKeyFor(key);
+  }
+
+  /** Ends key `key`'s sign-in under way, unless it saves: too late then, said (round 3 #9). */
+  cancelKeyFor(key: string): { tooLate: boolean } {
     const attempt = this.ofKey(key);
-    if (attempt && attempt.state !== "saving") this.end(attempt);
+    if (attempt?.state === "saving") return { tooLate: true };
+    if (attempt) this.end(attempt);
+    return { tooLate: false };
   }
 
   waitingFor(key: string): PendingSignin | undefined {

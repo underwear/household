@@ -86,6 +86,7 @@ export class PluginSignins {
       attempts = new SigninAttempts({
         def, flow: () => this.deps.flow(def.facts.id), keys: this.keys, fences: this.fences, commits: this.commits, saves: this.saves,
         keyNow: (key) => this.deps.keyNow(key),
+        unavailable: () => this.unavailable(def.facts.id),
         echo: () => ({ secrets: this.deps.secrets(), prefixes: this.deps.stores.map((each) => each.facts.marker.prefix) }),
         secret: (code) => this.deps.secret(code),
         saved: (key) => this.deps.saved(key),
@@ -112,7 +113,7 @@ export class PluginSignins {
       let entries: string[] | undefined;
       try { entries = await listPlainFolder(def.root, [], `sign-in folder ${def.facts.id}`); } catch { entries = undefined; this.broken.add(def.facts.id); }
       try {
-        if (!entries && this.broken.has(def.facts.id)) throw new Error("unlisted");
+        if (!entries && this.broken.has(def.facts.id)) { this.broken.delete(def.facts.id); throw new Error("unlisted"); }
         for (const key of entries ?? []) {
           if (key.startsWith(".") || !/^[a-z][a-z0-9-]{0,30}$/.test(key)) continue;
           if ((await plainEntryKind(def.root, [key], def.facts.id).catch(() => "other" as const)) !== "folder") continue;
@@ -126,10 +127,13 @@ export class PluginSignins {
           else this.fences.release(fence);
         }
       } catch {
-        // A store that can't be listed or recovered: none of its keys gets a life until a restart (M4).
-        this.broken.add(def.facts.id);
-        this.deps.log.warn(`the sign-ins of ${def.facts.service} could not be checked as Household started; none of their keys is served until it is restarted`);
-        for (const fence of held) this.fences.move(fence, "stuck");
+        // A store that can't be listed or recovered: none of its keys gets a life until its recovery succeeds, tried
+        // again with backoff (M4, round 3 #7); its names wait for it.
+        for (const fence of held) this.fences.release(fence);
+        this.breakStore(def.facts.id, async () => {
+          for (const name of await this.commits.recover(def)) { const fence = this.fences.take(name, "startup"); if (!("refused" in fence)) this.fences.move(fence, "stuck"); }
+          return true;
+        });
       }
     }));
   }
@@ -137,11 +141,32 @@ export class PluginSignins {
   /** Stores that could not be listed or recovered at the start: their keys get no life in this run (M4). */
   private readonly broken = new Set<string>();
 
-  /** Store `source` held whole for this run (its records or its folder can't be listed at the start: M4). */
-  breakStore(source: string): void {
-    if (this.broken.has(source)) return;
-    this.broken.add(source);
-    this.deps.log.warn(`the sign-ins of ${this.def(source)?.facts.service ?? source} could not be checked as Household started; none of their keys is served until it is restarted`);
+  /**
+   * Store `source` held whole (its records or its folder can't be listed at the start: M4) until `retry` succeeds, tried
+   * again with backoff (round 3 #7): its keys get no life and no sign-in of it starts meanwhile; then a reload.
+   */
+  breakStore(source: string, retry?: () => Promise<boolean> | boolean): void {
+    if (!this.broken.has(source)) {
+      this.broken.add(source);
+      this.deps.log.warn(`the sign-ins of ${this.def(source)?.facts.service ?? source} could not be checked as Household started; none of their keys is served until that succeeds (tried again)`);
+    }
+    if (!retry) return;
+    const again = (wait: number) => {
+      const timer = setTimeout(() => {
+        void Promise.resolve().then(retry).then((ok) => {
+          if (!ok) { again(Math.min(wait * 2, 60_000)); return; }
+          this.broken.delete(source);
+          void this.deps.saved("").catch(() => undefined);
+        }, () => again(Math.min(wait * 2, 60_000)));
+      }, wait);
+      timer.unref?.();
+    };
+    again(1000);
+  }
+
+  /** Why no sign-in of `source` may start now (its store unavailable this run), or undefined. */
+  unavailable(source: string): string | undefined {
+    return this.broken.has(source) ? `the sign-ins of ${this.def(source)?.facts.service ?? source} can't be checked right now: try again in a moment` : undefined;
   }
 
   /**
@@ -164,8 +189,11 @@ export class PluginSignins {
       const def = this.defOfKey(key);
       return def && signinMarker(def.facts).account(key.value) !== undefined ? [{ source: def.facts.id, key: key.name, marker: key.value }] : [];
     });
-    const blocked = (key: string) => this.fences.of(key) !== undefined || keys.some((each) => each.key === key && this.broken.has(each.source));
-    await this.lives.reconcile(read, keys, blocked, (key) => this.commits.withheld(this.def(key.source)!, key));
+    const unavailable = (key: string) => keys.some((each) => each.key === key && this.broken.has(each.source));
+    const blocked = (key: string) => this.fences.of(key) !== undefined || unavailable(key);
+    // Held for good (stuck, held for a removal's decision, its store unavailable): what lets it go wakes the reload.
+    const held = (key: string) => unavailable(key) || this.fences.of(key)?.kind === "stuck" || this.fences.of(key)?.kind === "startup";
+    await this.lives.reconcile(read, keys, blocked, (key) => this.commits.withheld(this.def(key.source)!, key), held);
   }
 
   /** Whether the last reconciliation skipped a name (the next full reload is woken for it). */
@@ -262,6 +290,8 @@ export class PluginSignins {
       if (committed) this.lives.revoke(def.facts.id, key);
       else if (op !== undefined) this.lives.resume(def.facts.id, key, op);
     }
+    // A committed removal deletes whatever a stuck save left (a repair: round 3 #7).
+    if (committed) this.fences.repaired(fence);
     this.fences.release(fence);
     // A resumed key's value comes back with a reload (its keeper publishes again under the new revision: M4).
     if (!committed && op !== undefined) void this.deps.saved(key).catch(() => undefined);

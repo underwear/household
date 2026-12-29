@@ -818,10 +818,11 @@ export class SourceValues {
     for (const [file, value] of Object.entries(secrets)) {
       const key = keyOfSecret(file);
       if (key === undefined || value === "") continue;
-      // Only a sign-in's key (one a source keeps): a pasted key's value is the owner's, written as it is.
-      const managed = [this.keysInForce, this.keysPending].some((stage) => stage?.managed.some((each) => each.key.name === key));
-      if (!managed) continue;
-      if (value !== this.currentToken(this.keysInForce, key) && value !== this.currentToken(this.keysPending, key)) out[file] = "";
+      // Only a sign-in's key in the publication being written (the generation being applied, else the one in force): a
+      // literal key that took the name is the owner's, written as it is (round 3 #8), whatever an older generation kept.
+      const incoming = this.keysPending ?? this.keysInForce;
+      if (!incoming?.managed.some((each) => each.key.name === key)) continue;
+      if (value !== this.currentToken(incoming, key)) out[file] = "";
     }
     return out;
   }

@@ -3,7 +3,7 @@ import type { Household } from "../core/household";
 import type { AgentKey } from "../core/keys";
 import { markerValue, namesFacts, type CheckedSignin } from "../core/signin-facts";
 import type { EditOptions } from "../infra/config-store";
-import { listPlainFolder, plainEntryKind, sha256Hex } from "../infra/plain-folder";
+import { listPlainFolder, plainEntryKind, RenamedNotSynced, sha256Hex } from "../infra/plain-folder";
 import { CANDIDATE, DESCRIPTOR, DISPOSAL_PREFIX, listDisposals, MANIFEST, parseManifest, removeDisposal, STAGE, VERDICT, type CommitManifest, type KeyFolder } from "../infra/signin-folders";
 import type { Fence, FencePermit, SigninFences } from "./signin-fences";
 import type { SigninKeys, SigninStoreDef } from "./signin-keys";
@@ -29,7 +29,7 @@ export const unfinishedSaveWords = (key: string) => `key ${key}: a sign-in didn'
 export const SAVE_UNCERTAIN_WORDS = (key: string) => `key '${key}' may or may not be saved: if it shows signed out, sign in again`;
 export const NOT_SAVED_WORDS = (key: string) => `the sign-in of key '${key}' was not saved; sign in again`;
 export const LEFT_DATA_WORDS = (key: string) => `key '${key}' still has sign-in data from before: house key rm ${key}`;
-export const heldSaveWords = (key: string) => `key ${key}: a sign-in's save left evidence that can't be checked now; the key stays unavailable: restart Household, and if it stays, remove the key`;
+export const heldSaveWords = (key: string) => `key ${key}: a sign-in's save left evidence that can't be checked; the key stays unavailable until it is removed (house key rm ${key}) or signed in again`;
 export const heldCandidateWords = (key: string) => `key ${key}: its sign-in's renewal can't be checked now (its file can't be read); it is kept and the key stays unavailable until a restart reads it`;
 export const RESET_REFUSED_WORDS = (key: string) => `key '${key}' changed while it was being signed in again: nothing was changed; sign in again`;
 
@@ -140,11 +140,11 @@ export class SigninCommits {
       }
       // C3: the install, decided now; an exception has the start's undo run before the fence goes (M2).
       try {
-        await this.install(op, def, this.keys.folder(def, key, renaming), key, { op: op.id, key, marker, files: digests });
+        await this.install(op, def, this.keys.folder(def, key, renaming, { removals: true }), key, { op: op.id, key, marker, files: digests });
       } catch {
         let undone: UndoOutcome = "held";
         // Past the save's grace nothing more is written: its journal stays for the start's undo.
-        try { if (op.mayWrite()) undone = await this.undo(def, key, folder, () => op.mayWrite()); } catch { undone = "held"; }
+        try { if (op.mayWrite()) undone = await this.undo(def, key, this.keys.folder(def, key, staging, { removals: true }), () => op.mayWrite()); } catch { undone = "held"; }
         if (undone === "held") this.deps.fences.move(fence, "stuck");
         throw new HouseholdError(SAVE_UNCERTAIN_WORDS(key));
       }
@@ -190,11 +190,11 @@ export class SigninCommits {
       await folder.replace([STAGE, file.name], [file.name], { source: manifest.files[file.name]!, destination: "absent", max: file.maxBytes });
     }
     await this.keys.seam("install:manifest", key);
-    // The journal's unlink is the add's last step: past the save's grace it stays (the start undoes the pair).
-    op.rename();
+    // The journal's unlink is the add's last step, its guard (the save's grace) right before the unlink itself: past it
+    // the journal stays and the start undoes the pair (H5).
     await folder.remove([STAGE, MANIFEST]);
-    // Its journal gone, the add is done: an empty stage folder left behind changes nothing.
-    try { await folder.remove([STAGE]); } catch { /* removed at the next start or reset */ }
+    // Its journal gone, the add is done: the empty stage folder goes (tried twice; one left is no evidence: `emptyStage`).
+    for (let tried = 0; tried < 2; tried++) { try { await this.keys.seam("install:stage", key); await this.keys.folder(def, key).remove([STAGE]); break; } catch { /* an empty stage is cleaned by the next look */ } }
   }
 
   /** The stage dropped (best effort: a stage left is undone at the next start). */
@@ -220,7 +220,12 @@ export class SigninCommits {
       await folder.remove(inside);
     };
     const journalKind = await folder.kind([STAGE, MANIFEST]).catch(() => "other" as const);
-    if (journalKind === "absent") { await step("undo:stage", [STAGE]); return "undone"; }
+    if (journalKind === "absent") {
+      // An empty stage (a completed add's leftover folder) is no unfinished save: removed quietly.
+      const empty = await this.emptyStage(def, key);
+      await step("undo:stage", [STAGE]);
+      return empty ? "none" : "undone";
+    }
     let journal: { text: string } | undefined;
     try { journal = await folder.read([STAGE, MANIFEST]); } catch { return "held"; }
     const manifest = journal && parseManifest(journal.text, facts.files.map((file) => file.name));
@@ -244,6 +249,11 @@ export class SigninCommits {
     return "undone";
   }
 
+  /** Whether key `key`'s stage folder is proven empty (no journal, no staged file; a crashed write's temporary only). */
+  private async emptyStage(def: SigninStoreDef, key: string): Promise<boolean> {
+    try { return ((await listPlainFolder(def.root, [key, STAGE], def.facts.id)) ?? []).every((entry) => entry.startsWith(".")); } catch { return false; }
+  }
+
   /**
    * A reset (A2, §3.8, H1, M1, M3): under the key's mutex, household.yaml checked conclusively under its lock that the key
    * is still exactly what the attempt began on (present, this source's, the same marker, no removal pending); while that
@@ -263,8 +273,11 @@ export class SigninCommits {
         if (!now || !namesFacts(facts, now) || now.value !== origin.marker || this.deps.deletion(key) !== "missing" || !this.deps.fences.holds(fence)) throw new HouseholdError(RESET_REFUSED_WORDS(key));
         if (!op.mayWrite()) throw new HouseholdError(NOT_SAVED_WORDS(key));
         await this.keys.seam("reset:dispose", key);
-        await folder.dispose(op.id);
+        // Moved with its folder's sync failing is moved (M3): its life goes all the same; only a move not done keeps it.
+        try { await folder.dispose(op.id); } catch (error) { if (!(error instanceof RenamedNotSynced)) throw error; }
         this.keys.deps.lives.revoke(source, key);
+        // Moved aside: whatever a stuck save left there is gone with it (a repair: round 3 #7).
+        this.deps.fences.repaired(fence);
       }).catch((error: unknown) => { throw error instanceof HouseholdError ? error : new HouseholdError(RESET_REFUSED_WORDS(key)); });
       await this.keys.seam("reset:remove", key);
       try { await removeDisposal(def.root, name); } catch { this.deps.log.warn(`key ${key}: its old sign-in data was moved aside and could not be removed yet; the next start removes it`); }
@@ -344,12 +357,19 @@ export class SigninCommits {
     const { facts } = def;
     const folder = this.keys.folder(def, key.key);
     const account = key.marker.slice(facts.marker.prefix.length);
-    if ((await folder.kind([STAGE])) !== "absent") return "incomplete";
+    // A stage left is unresolved evidence, unless it is proven empty (a completed add's folder whose cleanup failed: #6).
+    if ((await folder.kind([STAGE])) !== "absent" && !(await this.emptyStage(def, key.key))) return "incomplete";
     if ((await folder.kind([CANDIDATE])) !== "absent") {
       const found = await this.keys.quarantine(def, folder);
       if (found.malformed || !found.descriptor || !found.candidate || found.candidate.digest !== found.descriptor.candidate) return "incomplete";
       if (found.descriptor.account !== account) return "mismatch";
       if (found.verdict?.candidate === found.descriptor.candidate) return "foreign";
+      // The live metadata too (round 3 #3): missing, or naming another account, is a mismatch (no verification issued).
+      const metaSpec = facts.files.find((file) => file.name === facts.meta.file)!;
+      const metaRead = await folder.read([facts.meta.file], metaSpec.maxBytes);
+      let metaAccount: unknown;
+      try { metaAccount = metaRead ? (JSON.parse(metaRead.text) as Record<string, unknown>)[facts.meta.account] : undefined; } catch { metaAccount = undefined; }
+      if (metaAccount !== account) return "mismatch";
       this.keys.notePending(facts.id, key.key, found.descriptor.candidate);
       return "pending";
     }

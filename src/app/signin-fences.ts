@@ -27,6 +27,10 @@ export interface Fence {
   readonly seq: number;
   /** Called when another owner action ends this attempt (a removal): it ends what it runs, at once. */
   readonly ended?: () => void;
+  /** The stuck fence an owner's repair took the name over from (round 3 #7): put back unless the repair is done. */
+  readonly over?: Fence;
+  /** The repair is done (the old data moved aside or removed): the stuck fence it took over is not put back. */
+  repaired?: true;
 }
 
 /** What a fenced name is said as to whoever is refused. */
@@ -38,7 +42,7 @@ export function fencedWords(name: string, kind: FenceKind): string {
     case "removing": return `key '${name}' is being removed: try again in a moment`;
     case "adding": return `key '${name}' is being added: try again in a moment`;
     case "startup": return `key '${name}' is still being checked as Household starts: try again in a moment`;
-    case "stuck": return `key '${name}': a sign-in's save could neither be finished nor undone: restart Household to recover it`;
+    case "stuck": return `key '${name}': its sign-in data is left from a save that could neither be finished nor undone: remove the key (house key rm ${name}) or sign it in again`;
   }
 }
 
@@ -58,13 +62,17 @@ export class SigninFences {
    */
   take(name: string, kind: Exclude<FenceKind, "stuck">, options: { source?: string; ended?: () => void } = {}): Fence | { refused: string } {
     const there = this.held.get(name);
-    if (there) {
+    // An owner's repair (a removal, or a sign-in that resets) may take over a stuck name: it is put back unless the
+    // repair moves the old data aside or removes it (round 3 #7: no restart needed to repair).
+    const repairs = there?.kind === "stuck" && (kind === "removing" || kind === "attempt");
+    if (there && !repairs) {
       const ends = (kind === "removing" || kind === "resetting") && there.kind === "attempt";
       if (!ends) return { refused: fencedWords(name, there.kind) };
       this.held.delete(name);
       try { there.ended?.(); } catch { /* its end is its own; the name is taken all the same */ }
     }
-    const fence: Fence = { id: randomUUID(), name, kind, seq: ++this.seq, ...(options.source === undefined ? {} : { source: options.source }), ...(options.ended ? { ended: options.ended } : {}) };
+    const over = repairs ? there : there?.over;
+    const fence: Fence = { id: randomUUID(), name, kind, seq: ++this.seq, ...(options.source === undefined ? {} : { source: options.source }), ...(options.ended ? { ended: options.ended } : {}), ...(over ? { over } : {}) };
     this.held.set(name, fence);
     return fence;
   }
@@ -81,10 +89,15 @@ export class SigninFences {
 
   /** `fence` let go; a fence no longer on its name changes nothing (a late release never frees a successor). */
   release(fence: Fence): void {
-    // A stuck save's name stays unavailable until a restart's recovery (M2), whoever lets its fence go.
+    // A stuck save's name stays unavailable until a repair or a restart's recovery (M2), whoever lets its fence go.
     if (fence.kind === "stuck") return;
-    if (this.held.get(fence.name) === fence) this.held.delete(fence.name);
+    if (this.held.get(fence.name) !== fence) return;
+    if (fence.over && !fence.repaired) this.held.set(fence.name, fence.over);
+    else this.held.delete(fence.name);
   }
+
+  /** `fence`'s repair is done: a stuck fence it took over is not put back at its release. */
+  repaired(fence: Fence): void { fence.repaired = true; }
 
   /** The words refusing a key add of `name` (`adding` or anything else), or undefined; `permit`: a commit's own add. */
   addRefusal(name: string, permit?: FencePermit): string | undefined {

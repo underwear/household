@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { HouseholdError } from "../core/errors";
 import type { SigninFacts } from "../core/signin-facts";
-import { RenamedNotSynced, sha256Hex, type PlainFolderSeams } from "../infra/plain-folder";
+import { listPlainFolder, RenamedNotSynced, sha256Hex, type PlainFolderSeams } from "../infra/plain-folder";
 import { CANDIDATE, DESCRIPTOR, KeyFolder, parseDescriptor, parseVerdict, VERDICT, type CandidateDescriptor, type CandidateVerdict } from "../infra/signin-folders";
 import type { SigninFences } from "./signin-fences";
 import type { Life, SigninLives } from "./signin-lives";
@@ -69,6 +69,8 @@ export interface SigninKeysDeps {
   fences: SigninFences;
   /** A test's point of a write (a crash, an error): never given in production. */
   seam?(point: string, key: string): void | Promise<void>;
+  /** A test's folder sync (its answer, or a throw: the file system's error): never given in production. */
+  sync?(folder: string): void | Promise<void>;
 }
 
 const at = (source: string, key: string) => `${source}\n${key}`;
@@ -139,8 +141,12 @@ export class SigninKeys {
   }
 
   /** Key `key`'s folder in its store, with `guard` asked synchronously right before every rename in it. */
-  folder(def: SigninStoreDef, key: string, guard?: () => void): KeyFolder {
-    const seams: PlainFolderSeams = guard ? { checked: (_path, step) => { if (step === "rename") guard(); } } : {};
+  folder(def: SigninStoreDef, key: string, guard?: () => void, options: { removals?: boolean } = {}): KeyFolder {
+    // `removals`: the guard before each removal too (a save's journal and undo: they change what a key publishes).
+    const seams: PlainFolderSeams = {
+      ...(guard ? { checked: (_path: string, step: string) => { if (step === "rename" || (step === "remove" && options.removals)) guard(); } } : {}),
+      ...(this.deps.sync ? { sync: this.deps.sync } : {}),
+    };
     return new KeyFolder(def.root, key, seams);
   }
 
@@ -205,7 +211,7 @@ export class SigninKeys {
       const check = () => {
         const now = this.deps.lives.of(source, key);
         const gone = !now || now.id !== life || now.state === "revoked";
-        if (gone || (!state.holder && !state.busy && now.state === "live" && !this.deps.fences.of(key))) { state.waiters.delete(check); clearInterval(poll); resolve(); }
+        if (gone || (!state.holder && !state.busy && !state.dirty && now.state === "live" && !this.deps.fences.of(key))) { state.waiters.delete(check); clearInterval(poll); resolve(); }
       };
       // Lives and fences change without the slot: looked at again now and then too.
       const poll = setInterval(check, 1000);
@@ -455,8 +461,12 @@ export class SigninKeys {
       await folder.remove([CANDIDATE, def.facts.canonical]);
       await folder.remove([CANDIDATE, DESCRIPTOR]);
       await folder.remove([CANDIDATE]);
+    } else if (!found.descriptor && !found.candidate && !found.verdict && !found.malformed) {
+      // Its descriptor already gone (the cleanup failed later): an empty or temporary-only folder, removed (round 3 #1).
+      const left = await listPlainFolder(def.root, [key, CANDIDATE], def.facts.id);
+      if (!left?.some((entry) => !entry.startsWith("."))) await folder.remove([CANDIDATE]);
     }
-    if ((await folder.kind([CANDIDATE])) === "absent") delete state.dirty;
+    if ((await folder.kind([CANDIDATE])) === "absent") { delete state.dirty; this.wake(def.facts.id, key); }
   }
 
   /** Resolves a quarantine a failed cleanup left (H10), retried until it can be: no exchange of the key meanwhile. */
@@ -478,7 +488,7 @@ export class SigninKeys {
    * failure removing it leaves the key unavailable to an exchange until that is resolved (H10).
    */
   async promote(source: string, key: string, life: string, digest: string, verified: { account: string }, lease: unknown): Promise<void> {
-    const def = this.need(source);
+    this.need(source);
     const holder = this.holding(source, key, lease, life);
     if (!holder || (holder.kind === "verify" && holder.candidate !== digest)) throw new HouseholdError(`key '${key}': a candidate is promoted under its exchange's or its verify lease only`);
     const account = verified && typeof verified === "object" ? verified.account : undefined;
@@ -491,13 +501,23 @@ export class SigninKeys {
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
     };
-    await undecided();
+    // A removal undecided when the final guard looks (a suspension arriving during its reads) is waited for outside the
+    // mutex, then the promotion tried again (round 3 #1): never a refusal that leaves the rotation unpromoted.
     const guard = () => {
       const now = this.alive(source, key, life);
-      if (!now || now.state !== "live" || !this.holding(source, key, lease, life)) throw new StoreRevoked(key);
+      if (!now || !this.holding(source, key, lease, life)) throw new StoreRevoked(key);
+      if (now.state === "suspended") throw new Undecided();
+      if (now.state !== "live") throw new StoreRevoked(key);
     };
-    await this.issued(source, key, () => this.locked(source, key, async () => {
+    for (;;) {
       await undecided();
+      try { await this.promoteOnce(source, key, life, digest, account, lease, holder, guard); return; } catch (error) { if (!(error instanceof Undecided)) throw error; }
+    }
+  }
+
+  private async promoteOnce(source: string, key: string, life: string, digest: string, account: string | undefined, lease: unknown, holder: ExchangeHolder | VerifyHolder, guard: () => void): Promise<void> {
+    const def = this.need(source);
+    await this.issued(source, key, () => this.locked(source, key, async () => {
       guard();
       const now = this.deps.lives.of(source, key)!;
       if (holder.kind === "verify" && holder.marker !== now.marker) throw new HouseholdError(`key '${key}': its marker changed since the check began: not promoted`);
@@ -509,6 +529,16 @@ export class SigninKeys {
       if (!found.descriptor || !found.candidate || found.descriptor.candidate !== digest || found.candidate.digest !== digest || found.descriptor.account !== account) throw new HouseholdError(`key '${key}': that is not the candidate waiting: not promoted`);
       if (found.verdict?.candidate === digest) throw new HouseholdError(`key '${key}': that candidate was found another account's: not promoted`);
       if (!base || base.digest !== found.descriptor.base) throw new HouseholdError(`key '${key}': its sign-in changed since the candidate: not promoted`);
+      // The live pair checked against the marker before withholding is cleared (round 3 #3): metadata missing or naming
+      // another account keeps the key withheld as a mismatch, for repair, its candidate untouched and no verdict.
+      const metaSpec = def.facts.files.find((each) => each.name === def.facts.meta.file)!;
+      const meta = await folder.read([def.facts.meta.file], metaSpec.maxBytes);
+      let metaAccount: unknown;
+      try { metaAccount = meta ? (JSON.parse(meta.text) as Record<string, unknown>)[def.facts.meta.account] : undefined; } catch { metaAccount = undefined; }
+      if (metaAccount !== account) {
+        this.deps.lives.bump(source, key, "mismatch");
+        throw new HouseholdError(`key '${key}': its sign-in's metadata names another account: not promoted; sign in again`);
+      }
       await this.seam("promote:rename", key);
       try {
         await folder.replace([CANDIDATE, def.facts.canonical], [def.facts.canonical], { source: digest, destination: base.digest, max: spec.maxBytes });
@@ -521,6 +551,7 @@ export class SigninKeys {
       try {
         await this.seam("promote:descriptor", key);
         await folder.remove([CANDIDATE, DESCRIPTOR]);
+        await this.seam("promote:folder", key);
         await folder.remove([CANDIDATE]);
       } catch {
         // The descriptor left over a promoted canonical file: no new exchange until it is resolved (H10).
@@ -591,6 +622,9 @@ export class SigninKeys {
     return def;
   }
 }
+
+/** A promotion's final guard saw a removal undecided: it waits outside the mutex and tries again. */
+class Undecided extends Error {}
 
 /** Ends lease `lease` (core's drain lease: its `end`). */
 function endOf(lease: LeaseToken): void {

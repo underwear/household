@@ -134,6 +134,7 @@ import { configKeys, credentialRoot, keeperSources, signinFlows, signinInfo, sta
 import { KeyDeletions, stillRemovingWords, type SigninDeletion } from "./key-deletions";
 import { SourceSignins } from "./source-signins";
 import { PluginSignins, signinStoreDefs } from "./plugin-signins";
+import { RemovalHolds } from "./removal-holds";
 import { SigninFences, type FencePermit } from "./signin-fences";
 import { signinMarker } from "../core/signin-facts";
 import { namesSource, type CredentialSource, type Keeper, type SigninPhase, type SigninVm, type SigninVmMode, type SourceUtility } from "../core/credential-source";
@@ -1323,15 +1324,13 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     keys: () => config.conclusiveKeys(),
     log: { info: (text) => events.info(text), warn: (text) => events.warn(text) },
     // A pending removal decided: whatever held its name for it lets go, and a reload republishes or mints (M4).
-    decided: (key, outcome) => { removalDecided(key, outcome); },
+    decided: (key, outcome, source) => { removalDecided(key, outcome, source); },
   });
-  // Names held for a pending removal's decision (a record found at the start, a removal whose edit failed after its
-  // record was written): each let go once `KeyDeletions` decides it (M4).
-  const pendingRemovals = new Map<string, (outcome: "kept" | "deleted") => void>();
-  const removalDecided = (key: string, outcome: "kept" | "deleted") => {
-    const settle = pendingRemovals.get(key);
-    pendingRemovals.delete(key);
-    try { settle?.(outcome); } finally { reloadSoon(); }
+  // Names held for pending removals' decisions, each by the exact sources whose records hold it (M4, round 3 #2).
+  const removalHolds = new RemovalHolds();
+  const holdRemoval = (key: string, sources: readonly string[], done: (deleted: boolean) => void) => removalHolds.hold(key, sources, done);
+  const removalDecided = (key: string, outcome: "kept" | "deleted", source: string) => {
+    try { removalHolds.decided(key, outcome, source); } finally { reloadSoon(); }
   };
   // And to every key added to household.yaml, under its lock (a paste, a source's save, the setup's).
   // And to the name fences (p68-design.md §3.1): an add holds `adding` from its check under the lock to its outcome; a
@@ -3640,10 +3639,13 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
           } catch (error) {
             // An edit that failed once its record was written is decided by `KeyDeletions` from household.yaml: the life
             // stays suspended and the name held until then (M4); a refusal before any record ends here.
-            let pending = false;
-            try { pending = !committed && published && keyDeletions.stillPending(key); } catch { pending = published; }
-            if (pending) pendingRemovals.set(key, (outcome) => pluginSignins.removalDone(key, fence, outcome === "deleted"));
-            else pluginSignins.removalDone(key, fence, committed);
+            // Responsibility moves with the record, whether or not publication began (round 3 #2): suspended now if not yet.
+            let pending: string[] = [];
+            try { pending = committed ? [] : keyDeletions.pendingSources(key); } catch { pending = []; }
+            if (pending.length) {
+              if (!published) pluginSignins.removalPublishing(key, op);
+              holdRemoval(key, pending, (deleted) => pluginSignins.removalDone(key, fence, deleted));
+            } else pluginSignins.removalDone(key, fence, committed);
             throw error;
           }
         },
@@ -3977,14 +3979,29 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     // The start order (p68-design.md §3.9): every store's pending removals listed and their names held until each is
     // decided (a store whose records can't be listed is held whole); every plugin sign-in store's stages undone and
     // quarantines decided before the first reload; the removed keys' deletions resume after it (M4).
+    const heldBy = new Map<string, string[]>();
     for (const def of pluginSignins.defs()) {
       const prefix = `${def.facts.id}.delete.v1.`;
       let names: string[];
-      try { names = records.keysWithPrefix(prefix).map((record) => record.slice(prefix.length)); } catch { pluginSignins.breakStore(def.facts.id); continue; }
-      for (const name of names) {
-        const release = pluginSignins.holdName(name);
-        if (release) pendingRemovals.set(name, () => release());
+      try { names = records.keysWithPrefix(prefix).map((record) => record.slice(prefix.length)); } catch {
+        // Listed again with backoff (round 3 #7): each record still there then holds its name until decided.
+        pluginSignins.breakStore(def.facts.id, () => {
+          for (const record of records.keysWithPrefix(prefix)) {
+            const name = record.slice(prefix.length);
+            const release = pluginSignins.holdName(name);
+            if (!release) continue;
+            if (records.get(record) === undefined) release();
+            else holdRemoval(name, [def.facts.id], () => release());
+          }
+          return true;
+        });
+        continue;
       }
+      for (const name of names) heldBy.set(name, [...(heldBy.get(name) ?? []), def.facts.id]);
+    }
+    for (const [name, stores] of heldBy) {
+      const release = pluginSignins.holdName(name);
+      if (release) holdRemoval(name, stores, () => release());
     }
     await pluginSignins.recover();
     await reload();

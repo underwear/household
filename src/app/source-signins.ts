@@ -220,7 +220,12 @@ export class SourceSignins {
     const flow = this.flow(id);
     assertName("key", key);
     if (flow.mint.kind === "code") {
-      if (signin === undefined) await flow.mint.flow.cancelKey(key);
+      if (signin === undefined) {
+        // By key: a flow that tells it says too late while its sign-in saves (round 3 #9).
+        const own = flow.mint.flow as { cancelKeyFor?: (key: string) => { tooLate: boolean } };
+        if (own.cancelKeyFor) return own.cancelKeyFor(key);
+        await flow.mint.flow.cancelKey(key);
+      }
       // By its id only: that sign-in, waiting or still starting (a client's own id, before its link exists), never another.
       // (One not seen yet is remembered by a flow that takes the caller's ids: its POST never starts.)
       else {

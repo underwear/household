@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { bundledPlugins } from "../../src/app/plugins";
 import type { KeyRef } from "../../src/plugin-api";
@@ -176,5 +176,90 @@ test("m2: a stored source's sign-in VM runs commands for its sign-in flow only (
     await vm.close();
     // Its flow still runs its own commands there.
     expect((await apiSignin(f, "sub")).status).toBe(201);
+  } finally { await daemon.stop(); }
+}, 60_000);
+
+// ---- round 3 (GPT re-check of b8f5cec7) -------------------------------------------------------------------------
+
+test("round 3 #8 (M5): a literal key that takes a sign-in's name in household.yaml is written as it is by the first reload", async () => {
+  const f = await householdFixture();
+  const { daemon } = await signedIn(f);
+  try {
+    // A hand edit: Echo's own provider and a literal key of it under the same name.
+    const { parseDocument } = await import("yaml");
+    const doc = parseDocument(readFileSync(f.paths.configFile, "utf8"));
+    doc.setIn(["keys", "sub", "provider"], "echo");
+    doc.setIn(["keys", "sub", "value"], "echo-k-literal-0123456789");
+    writeFileSync(f.paths.configFile, doc.toString());
+    await f.reload();
+    await waitFor(() => gatewayToken(f, "sub") === "echo-k-literal-0123456789", 5000);
+  } finally { await daemon.stop(); }
+}, 60_000);
+
+test("round 3 #9 (M6): a cancel by key alone while the key saves says too late", async () => {
+  const f = await householdFixture();
+  let open!: () => void;
+  const gate = new Promise<void>((resolve) => { open = resolve; });
+  const reached: string[] = [];
+  const daemon = await signinDaemon(f, signerState(), { seam: async (point) => { reached.push(point); if (point === "stage:manifest") await gate; } });
+  try {
+    const started = await f.api("POST", "/api/sources/fixture-signin/signin", { key: "sub" });
+    const answer = f.api("POST", `/api/sources/fixture-signin/signin/${(started!.body as { id: string }).id}/code`, { code: CODE });
+    await waitFor(() => reached.includes("stage:manifest"), 5000);
+    expect((await f.api("DELETE", "/api/sources/fixture-signin/signin/sub"))!.body).toEqual({ tooLate: true });
+    open();
+    expect((await answer)!.status).toBe(201);
+  } finally { open(); await daemon.stop(); }
+}, 60_000);
+
+test("round 3 #2 (M4): a removal whose edit fails once its record is written (before publishing) keeps the key's renewals held until it is decided", async () => {
+  const { ConfigStore } = await import("../../src/infra/config-store");
+  const { spyOn } = await import("bun:test");
+  const f = await householdFixture();
+  const state = signerState();
+  const daemon = await signinDaemon(f, state);
+  let gate!: () => void;
+  const decided = new Promise<void>((resolve) => { gate = resolve; });
+  let failRemoval = true;
+  const remove = spyOn(ConfigStore.prototype, "removeKey").mockImplementation(async function (this: InstanceType<typeof ConfigStore>, _name, options = {}) {
+    // As the real edit: its precondition (whose sign-in it is), its record written, then a write that fails before publishing.
+    await options.precondition?.(await this.load());
+    options.beforeWrite?.({ before: "a", after: "b" });
+    if (failRemoval) throw new Error("the write failed");
+    return undefined as never;
+  });
+  const realKeys = ConfigStore.prototype.conclusiveKeys;
+  const keys = spyOn(ConfigStore.prototype, "conclusiveKeys").mockImplementation(async function (this: InstanceType<typeof ConfigStore>) { await decided; return realKeys.call(this); });
+  try {
+    expect((await apiSignin(f, "sub")).status).toBe(201);
+    await botOn(f, "sub");
+    await waitFor(() => state.refs.get("sub")?.ref.life !== undefined, 5000);
+    const store = state.ctx!.signins!.store(state.refs.get("sub")!.ref);
+    expect((await f.api("DELETE", "/api/keys/sub"))!.status).toBeGreaterThanOrEqual(400);
+    failRemoval = false;
+    expect(store.lease("renewal while undecided")).toBeUndefined();
+    gate();
+    // Decided kept (household.yaml still has it): the name let go, a new life after the reload takes a lease.
+    await waitFor(() => f.read((store) => store.get("fixture-signin.delete.v1.sub")) === undefined, 5000);
+    await f.reload();
+    let why = "";
+    await waitFor(() => { try { const now = state.ctx!.signins!.store(state.refs.get("sub")!.ref); const lease = now.lease("after"); lease?.end(); why = "no lease"; return lease !== undefined; } catch (error) { why = (error as Error).message; return false; } }, 5000).catch((error) => { throw new Error(`${error}: ${why}`); });
+  } finally { remove.mockRestore(); keys.mockRestore(); gate(); await daemon.stop(); }
+}, 60_000);
+
+test("round 3 #7: a journal that can't be checked holds its name without a reload loop, and the owner removes the key without a restart", async () => {
+  const f = await householdFixture();
+  const root = storeRoot(f);
+  mkdirSync(join(root, "held", ".household-next"), { recursive: true });
+  writeFileSync(join(root, "held", ".household-next", "commit.json"), "{");
+  await f.config.addKey("held", { provider: "anthropic", value: MARKER("org-a") });
+  const daemon = await signinDaemon(f, signerState());
+  try {
+    const reconciled = () => f.lines.filter((line) => line.includes("reconciled:")).length;
+    const before = reconciled();
+    await Bun.sleep(3000);
+    expect(reconciled() - before).toBeLessThanOrEqual(1);
+    expect((await f.api("DELETE", "/api/keys/held"))!.status).toBe(200);
+    await waitFor(() => !existsSync(join(root, "held")), 5000);
   } finally { await daemon.stop(); }
 }, 60_000);

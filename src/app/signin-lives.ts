@@ -77,21 +77,24 @@ export class SigninLives {
    * whether a name may not be minted over now (fenced, held at the start); `withheld(key)`, what its store says of it
    * (asked for a life about to be minted). Lives of keys no longer there, or whose marker changed, are revoked.
    */
-  async reconcile(read: LivesRead, keys: readonly StoreKey[], blocked: (key: string) => boolean, withheld: (key: StoreKey) => Promise<Withheld | undefined>): Promise<void> {
+  async reconcile(read: LivesRead, keys: readonly StoreKey[], blocked: (key: string) => boolean, withheld: (key: StoreKey) => Promise<Withheld | undefined>, held: (key: string) => boolean = () => false): Promise<void> {
+    // A name held for good (stuck, or its store unavailable) is left without waking another reload: what releases it
+    // wakes one itself (round 3 #7: no reload loop over it).
+    const skip = (key: string) => { if (!held(key)) this.skipped = true; };
     // What this reconciliation changed itself is no change since its read.
     const own = new Map<string, number>();
     const changedSince = (name: string) => { const now = this.table.get(name)?.version ?? 0; return now !== (read.names.get(name) ?? 0) && now !== own.get(name); };
     const wanted = new Map(keys.map((key) => [at(key.source, key.key), key]));
     for (const [name, life] of this.table) {
       if (life.state === "revoked" || wanted.get(name)?.marker === life.marker) continue;
-      if (blocked(life.key) || life.state === "suspended" || changedSince(name)) { this.skipped = true; continue; }
+      if (blocked(life.key) || life.state === "suspended" || changedSince(name)) { skip(life.key); continue; }
       this.revoke(life.source, life.key);
       own.set(name, life.version);
     }
     for (const [name, key] of wanted) {
       const life = this.table.get(name);
       if (life && life.state !== "revoked" && life.marker === key.marker) continue;
-      if (blocked(key.key) || life?.state === "suspended" || changedSince(name)) { this.skipped = true; continue; }
+      if (blocked(key.key) || life?.state === "suspended" || changedSince(name)) { skip(key.key); continue; }
       let state: Withheld | undefined;
       try { state = await withheld(key); } catch { this.skipped = true; continue; }
       // Changed while its store was read (a removal, another reload): left for the next one.

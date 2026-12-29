@@ -74,6 +74,8 @@ export interface Rig {
   reached: string[];
   deletions: Map<string, "there" | "unreadable">;
   commitConfig: CommitConfig;
+  /** A folder sync's failure, when set (the folder's path): what the file system answers. */
+  syncs: { fail?: (folder: string) => void };
 }
 
 /** The core pieces over `dir` (a fresh one when not given): what a fresh process would have. */
@@ -86,8 +88,10 @@ export function rig(dir: string = tempDir()): Rig {
   const seams: SeamAction[] = [];
   const reached: string[] = [];
   const lines: string[] = [];
+  const syncs: { fail?: (folder: string) => void } = {};
   const keys = new SigninKeys({
     stores: () => [def], lives, fences,
+    sync: (folder) => syncs.fail?.(folder),
     seam: async (point) => {
       reached.push(point);
       const action = seams.find((each) => each.at === point && (each.times ?? 1) > 0);
@@ -105,7 +109,7 @@ export function rig(dir: string = tempDir()): Rig {
   };
   const commits = new SigninCommits({ keys, fences, config: commitConfig, deletion: (key) => deletions.get(key) ?? "missing", log: { info: (text) => lines.push(text), warn: (text) => lines.push(text) } });
   const saves = new SigninSaves();
-  return { dir, root, config, def, fences, lives, keys, commits, saves, lines, seams, reached, deletions, commitConfig };
+  return { dir, root, config, def, fences, lives, keys, commits, saves, lines, seams, reached, deletions, commitConfig, syncs };
 }
 
 /** The files of key `key`'s folder, recursively (names relative to it), each with its text. */

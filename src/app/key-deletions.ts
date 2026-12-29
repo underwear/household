@@ -74,7 +74,7 @@ export interface KeyDeletionsDeps {
    * A pending removal decided from household.yaml (a start's record, a removal whose edit failed once its record was
    * written): `kept` (it never committed), `deleted` (its sign-in deleted). What held the name for it lets go then (M4).
    */
-  decided?(key: string, outcome: "kept" | "deleted"): void;
+  decided?(key: string, outcome: "kept" | "deleted", source: string): void;
 }
 
 /** What a sign-in or a key of a name whose removed key's sign-in is still being deleted is told (p6-design.md §4.11). */
@@ -236,7 +236,7 @@ export class KeyDeletions {
     if (!this.parses(part.raw)) this.say("info", `key ${key}: a pending deletion of its sign-in in ${part.source.id} could not be read; ${kept ? "the key is there as that sign-in: kept" : "it is deleted"}`);
     if (kept) await this.retire(part.source.id, key, part.raw);
     else await this.run(key, [part]);
-    try { this.deps.decided?.(key, kept ? "kept" : "deleted"); } catch { /* its listener's failure is never the deletion's */ }
+    try { this.deps.decided?.(key, kept ? "kept" : "deleted", part.source.id); } catch { /* its listener's failure is never the deletion's */ }
   }
 
   /**
@@ -249,6 +249,11 @@ export class KeyDeletions {
     try { await this.resumed(key, part); } finally {
       try { hold?.release(); } catch { /* released as far as it can be */ }
     }
+  }
+
+  /** The sources whose record of key `key`'s removal is there now (or can't be read: counted, never taken for none). */
+  pendingSources(key: string): string[] {
+    return this.deps.sources().filter((source) => this.read(deletionRecord(source.id, key)).state !== "missing").map((source) => source.id);
   }
 
   /**

@@ -6,6 +6,8 @@ import { SAVE_UNCERTAIN_WORDS } from "../../src/app/signin-commits";
 import { sha256Hex } from "../../src/infra/plain-folder";
 import { attemptsOf, CODE, dispatched, drainLeases, fakeFlow, FIXTURE_FACTS, folderOf, LINK, pair, reconcileLives, rig, signedInKey, type Rig } from "./signin-kit";
 
+const tokenOf = (text: string): string => (JSON.parse(text) as { token: string }).token;
+
 /*
  * The P6.8a review's reproductions (GPT and Opus reviews of 289f5e81), each as a regression test at the coordinator:
  * the finding's id in each test's name.
@@ -252,4 +254,155 @@ test("A3 with a candidate: the import's stage check finds a quarantine too", asy
   const r = rig();
   mkdirSync(join(r.root, "k", ".household-candidate"), { recursive: true });
   expect(await pendingKeys(r.root)).toEqual({ pending: ["k"], unreadable: [] });
+});
+
+// ---- round 3 (GPT re-check of b8f5cec7) -------------------------------------------------------------------------
+
+test("round 3 #1 (H10): an empty candidate folder a failed cleanup left is removed and the key reopens; whenFree waits for it", async () => {
+  const r = rig();
+  const life = await signedInKey(r);
+  const lease = dispatched(r, "k", life.id);
+  await r.keys.writeCandidate(S, "k", life.id, rotated(1), lease);
+  r.seams.push({ at: "promote:folder", how: "throw" });
+  await r.keys.promote(S, "k", life.id, sha256Hex(rotated(1)), { account: "org-a" }, lease);
+  lease.end();
+  expect(existsSync(join(r.root, "k", ".household-candidate", "candidate.json"))).toBe(false);
+  const current = r.lives.of(S, "k")!;
+  let free = false;
+  const waiting = r.keys.whenFree(S, "k", current.id).then(() => { free = true; });
+  await Bun.sleep(20);
+  expect([free, r.keys.lease(S, "k", current.id, drainLeases())]).toEqual([false, undefined]);
+  await waiting;
+  expect(existsSync(join(r.root, "k", ".household-candidate"))).toBe(false);
+  expect(r.keys.lease(S, "k", current.id, drainLeases())).toBeDefined();
+});
+
+test("round 3 #1 (H10): a suspension arriving at the promotion's final guard is waited for, then the promotion completes", async () => {
+  const r = rig();
+  const life = await signedInKey(r);
+  const lease = dispatched(r, "k", life.id);
+  await r.keys.writeCandidate(S, "k", life.id, rotated(1), lease);
+  const before = r.keys.deps.seam!;
+  let suspended = false;
+  r.keys.deps.seam = async (point, key) => { if (point === "promote:rename" && !suspended) { suspended = true; r.lives.suspend(S, "k", "removal-1"); setTimeout(() => r.lives.resume(S, "k", "removal-1"), 100); } return before(point, key); };
+  await r.keys.promote(S, "k", life.id, sha256Hex(rotated(1)), { account: "org-a" }, lease);
+  expect(folderOf(r.root, "k")["credentials.json"]).toBe(rotated(1));
+  expect(r.lives.of(S, "k")!.withheld).toBeUndefined();
+});
+
+test("round 3 #3 (M1): a pending candidate over metadata naming another account (or none) is withheld as a mismatch; a promotion then refuses", async () => {
+  for (const meta of [JSON.stringify({ account: "org-b" }), undefined]) {
+    const r = rig();
+    const life = await signedInKey(r);
+    const lease = dispatched(r, "k", life.id);
+    await r.keys.writeCandidate(S, "k", life.id, rotated(1), lease);
+    const file = join(r.root, "k", "account.json");
+    if (meta) writeFileSync(file, meta); else (await import("node:fs")).rmSync(file);
+    await expect(r.keys.promote(S, "k", life.id, sha256Hex(rotated(1)), { account: "org-a" }, lease)).rejects.toThrow("metadata names another account");
+    expect(r.lives.of(S, "k")!.withheld).toBe("mismatch");
+    const next = rig(r.dir);
+    await next.commits.recover(next.def);
+    await reconcileLives(next);
+    expect(next.lives.of(S, "k")!.withheld).toBe("mismatch");
+    expect(existsSync(join(r.root, "k", ".household-candidate", "verdict.json"))).toBe(false);
+  }
+});
+
+test("round 3 #4 (H5): a grace that runs out right before the journal's unlink leaves the journal (the start undoes the pair)", async () => {
+  const r = rig();
+  const paused = pauseAt(r, "install:manifest");
+  const fence = r.fences.take("k", "saving");
+  if ("refused" in fence) throw new Error(fence.refused);
+  const save = r.saves.run((op) => r.commits.commit(op, r.def, "k", checked("org-a"), fence, { present: false }));
+  await Bun.sleep(50);
+  r.saves.close(0);
+  paused.go();
+  await expect(save).rejects.toThrow();
+  expect(existsSync(join(r.root, "k", ".household-next", "commit.json"))).toBe(true);
+  const next = rig(r.dir);
+  await next.commits.recover(next.def);
+  expect(folderOf(r.root, "k")).toEqual({});
+});
+
+test("round 3 #5 (M3): a reset whose move is done and whose folder sync fails counts as moved: the old life revoked", async () => {
+  const r = rig();
+  const life = await signedInKey(r);
+  r.syncs.fail = (folder) => { if (folder === r.root) throw Object.assign(new Error("io"), { code: "EIO" }); };
+  const fence = r.fences.take("k", "resetting", { source: S });
+  if ("refused" in fence) throw new Error(fence.refused);
+  await r.saves.run((op) => r.commits.reset(op, r.def, "k", fence, { present: true, marker: MARKER("org-a") }));
+  expect(existsSync(join(r.root, "k"))).toBe(false);
+  expect(r.lives.of(S, "k")).toMatchObject({ id: life.id, state: "revoked" });
+});
+
+test("round 3 #6: a completed add whose empty stage folder can't be removed is usable (not withheld), and a start removes the folder quietly", async () => {
+  const r = rig();
+  r.seams.push({ at: "install:stage", how: "throw", times: 2 });
+  const life = await signedInKey(r);
+  expect(existsSync(join(r.root, "k", ".household-next"))).toBe(true);
+  expect(life.withheld).toBeUndefined();
+  const next = rig(r.dir);
+  await next.commits.recover(next.def);
+  expect(existsSync(join(r.root, "k", ".household-next"))).toBe(false);
+  expect(next.lines).toEqual([]);
+});
+
+test("round 3 #7: a name held for good wakes no reload loop; an owner's re-sign-in repairs it (the reset moves the evidence aside); a store being retried refuses sign-ins", async () => {
+  const r = rig();
+  await signedInKey(r);
+  const stuck = r.fences.take("k", "startup");
+  if ("refused" in stuck) throw new Error(stuck.refused);
+  r.fences.move(stuck, "stuck");
+  r.lives.takeSkipped();
+  await r.config.updateKey("k", { value: MARKER("org-b") });
+  const read = r.lives.read();
+  const keys = [{ source: S, key: "k", marker: MARKER("org-b") }];
+  await r.lives.reconcile(read, keys, () => true, async () => undefined, (key) => r.fences.of(key)?.kind === "stuck");
+  expect(r.lives.takeSkipped()).toBe(false);
+  await r.config.updateKey("k", { value: MARKER("org-a") });
+  // The owner's re-sign-in takes the stuck name over; its reset moves the old data aside: repaired.
+  const attempts = attemptsOf(r, () => fakeFlow(() => ({ files: pair("org-a", "tok-repaired-0123456789abcdefghij"), account: "org-a" })));
+  const started = await attempts.start("k");
+  await attempts.finish(started.id, CODE);
+  expect(r.fences.of("k")).toBeUndefined();
+  expect(tokenOf(folderOf(r.root, "k")["credentials.json"]!)).toBe("tok-repaired-0123456789abcdefghij");
+  // Cancelled before any reset: stuck again.
+  const again = r.fences.take("k", "startup");
+  if ("refused" in again) throw new Error(again.refused);
+  r.fences.move(again, "stuck");
+  const second = await attempts.start("k");
+  await attempts.cancel(second.id);
+  expect(r.fences.of("k")?.kind).toBe("stuck");
+  // A store being retried refuses a new sign-in.
+  const unavailable = new (await import("../../src/app/signin-attempts")).SigninAttempts({ ...(attempts as unknown as { deps: object }).deps, unavailable: () => "the sign-ins of Fixture can't be checked right now: try again in a moment" } as never);
+  await expect(unavailable.start("j")).rejects.toThrow("can't be checked right now");
+});
+
+test("round 3 #2 (M4): a name held for removals in two sources is let go only once both are decided; another source's decision never releases it", async () => {
+  const { RemovalHolds } = await import("../../src/app/removal-holds");
+  const holds = new RemovalHolds();
+  const released: boolean[] = [];
+  holds.hold("sub", ["fixture-signin"], (deleted) => released.push(deleted));
+  expect(holds.decided("sub", "deleted", "claude-signin")).toBe(false);
+  expect(holds.has("sub")).toBe(true);
+  expect(holds.decided("sub", "kept", "fixture-signin")).toBe(true);
+  expect(released).toEqual([false]);
+  holds.hold("two", ["a", "b"], (deleted) => released.push(deleted));
+  expect(holds.decided("two", "deleted", "a")).toBe(false);
+  expect(holds.decided("two", "kept", "b")).toBe(true);
+  expect(released).toEqual([false, true]);
+});
+
+test("round 3 #9 (M6): a cancel by key while the key saves says too late", async () => {
+  const r = rig();
+  let hold!: () => void;
+  const held = new Promise<void>((resolve) => { hold = resolve; });
+  r.keys.deps.seam = async (point) => { if (point === "stage:manifest") await held; };
+  const attempts = attemptsOf(r, () => fakeFlow(() => ({ files: pair("org-a"), account: "org-a" })));
+  const started = await attempts.start("k");
+  const saving = attempts.finish(started.id, CODE);
+  await Bun.sleep(30);
+  expect(attempts.cancelKeyFor("k")).toEqual({ tooLate: true });
+  hold();
+  await saving;
 });
