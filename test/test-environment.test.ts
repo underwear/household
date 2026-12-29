@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lutimesSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { constants } from "node:os";
 import { join } from "node:path";
 import { runCommand } from "../src/infra/process";
-import { removeAside, tempDir, waitFor } from "./helpers";
+import { removeTree, RUN_OWNER_FILE, STALE_TREE_MS, sweepStaleTrees, tempDir, waitFor } from "./helpers";
 
 test("the preload removes inherited launch settings and proxies but retains explicit native QA opt-in", async () => {
   const fixture = join(tempDir(), "environment.test.ts");
@@ -98,13 +99,106 @@ test("writes", () => {
   }
 });
 
-test("the run's temp tree leaves at once, however large: moved aside in one rename, removed by a process not waited for", async () => {
+test("a tree a test left locked is removed whole, synchronously: folders chmod 000 and 500, a link out of it not followed", () => {
   const parent = tempDir();
   const tree = join(parent, "household-test-x");
-  for (let n = 0; n < 200; n++) { mkdirSync(join(tree, `t-${n}`), { recursive: true }); writeFileSync(join(tree, `t-${n}`, "household.db"), "x".repeat(4096)); }
-  const started = Date.now();
-  removeAside(tree);
-  expect(Date.now() - started).toBeLessThan(1000);
-  expect(existsSync(tree)).toBe(false);
-  await waitFor(() => readdirSync(parent).length === 0, 10_000);
+  const outside = join(parent, "outside");
+  mkdirSync(join(tree, "t-a", "real", "deep"), { recursive: true });
+  writeFileSync(join(tree, "t-a", "real", "deep", "household.db"), "x".repeat(4096));
+  mkdirSync(join(tree, "t-b"));
+  mkdirSync(outside);
+  chmodSync(outside, 0o750); // chmod: a umask would narrow a creation mode
+  writeFileSync(join(outside, "kept"), "kept");
+  symlinkSync(outside, join(tree, "t-b", "out"));
+  chmodSync(join(tree, "t-a", "real", "deep"), 0o000);
+  chmodSync(join(tree, "t-a", "real"), 0o000);
+  chmodSync(join(tree, "t-b"), 0o500);
+  removeTree(tree);
+  expect(readdirSync(parent)).toEqual(["outside"]);
+  expect([statSync(outside).mode & 0o777, readFileSync(join(outside, "kept"), "utf8")]).toEqual([0o750, "kept"]);
 });
+
+test("a run sweeps only the trees of runs that are gone: named as a run's, this user's folders, stale, their pid answering no process", () => {
+  const parent = tempDir();
+  const dead = Bun.spawnSync(["true"]).pid;
+  const old = Date.now() - STALE_TREE_MS - 60 * 60 * 1000;
+  const folder = (name: string, at = old, owner?: number) => {
+    mkdirSync(join(parent, name, "t-x"), { recursive: true });
+    writeFileSync(join(parent, name, "t-x", "household.db"), "x");
+    if (owner !== undefined) writeFileSync(join(parent, name, RUN_OWNER_FILE), `${owner}\n`);
+    utimesSync(join(parent, name), new Date(at), new Date(at));
+  };
+  const gone = ["household-test-AbC123", "household-test-Dead01", `household-test-Old123.removing-${dead}-${old}`];
+  for (const name of gone) folder(name, old, name === "household-test-Dead01" ? dead : undefined);
+  mkdirSync(join(parent, gone[0]!, "t-x", "real"));
+  chmodSync(join(parent, gone[0]!, "t-x", "real"), 0o000); // a test's chmod 000 left behind
+  utimesSync(join(parent, gone[0]!), new Date(old), new Date(old));
+  const kept: [string, number, number?][] = [
+    ["household-test-Live01", old, process.pid], // a live run's, however long untouched
+    [`household-test-Old456.removing-${process.pid}-${old}`, old], // a live run removing it
+    ["household-test-Young1", Date.now()], // touched lately, no pid in it (by its age alone)
+    ["household-test-Young2", Date.now(), dead],
+    [`household-test-Old789.removing-${dead}-${Date.now()}`, old], // claimed lately
+    ["household-testing-AbC123", old], // other names
+    ["household-test-AbC123-notes", old],
+    ["notes", old],
+  ];
+  for (const [name, at, owner] of kept) folder(name, at, owner);
+  const outside = tempDir();
+  writeFileSync(join(outside, "kept"), "kept");
+  symlinkSync(outside, join(parent, "household-test-Link01"));
+  lutimesSync(join(parent, "household-test-Link01"), new Date(old), new Date(old));
+  writeFileSync(join(parent, "household-test-File01"), "x");
+  utimesSync(join(parent, "household-test-File01"), new Date(old), new Date(old));
+  expect(sweepStaleTrees(parent).sort()).toEqual([...gone].sort());
+  expect(readdirSync(parent).sort()).toEqual([...kept.map(([name]) => name), "household-test-Link01", "household-test-File01"].sort());
+  expect(readFileSync(join(outside, "kept"), "utf8")).toBe("kept");
+});
+
+const lockedFixture = (ready?: string) => `import { test } from "bun:test";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tempDir } from ${JSON.stringify(join(import.meta.dir, "helpers.ts"))};
+test("leaves a folder locked", async () => {
+  const dir = tempDir();
+  mkdirSync(join(dir, "real", "deep"), { recursive: true });
+  writeFileSync(join(dir, "real", "deep", "household.db"), "x");
+  chmodSync(join(dir, "real"), 0o000);
+  ${ready ? `writeFileSync(${JSON.stringify(ready)}, dir); await Bun.sleep(20_000);` : ""}
+}, 30_000);`;
+
+test("a run leaves no tree of its own, even with a folder a test left locked; before it makes its own it removes a stale one left behind", async () => {
+  const parent = tempDir(); // the inner run's temp dir
+  const left = join(parent, "household-test-Left01");
+  mkdirSync(join(left, "t-x", "real"), { recursive: true });
+  chmodSync(join(left, "t-x", "real"), 0o000);
+  const old = new Date(Date.now() - STALE_TREE_MS - 60_000);
+  utimesSync(left, old, old);
+  mkdirSync(join(parent, "household-test-Young1"));
+  const fixture = join(tempDir(), "locked.test.ts");
+  writeFileSync(fixture, lockedFixture());
+  const result = await runCommand([process.execPath, "test", "--preload", join(import.meta.dir, "helpers.ts"), fixture], {
+    timeoutMs: 15_000, env: { TMPDIR: parent, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" },
+  });
+  expect(result).toMatchObject({ ok: true });
+  expect(readdirSync(parent)).toEqual(["household-test-Young1"]);
+});
+
+for (const signal of ["SIGTERM", "SIGALRM"] as const) {
+  test(`a run stopped by ${signal} (a job cancelled, a timeout) removes its tree before it exits`, async () => {
+    const parent = tempDir();
+    const ready = join(tempDir(), "ready");
+    const fixture = join(tempDir(), "locked.test.ts");
+    writeFileSync(fixture, lockedFixture(ready));
+    const run = Bun.spawn([process.execPath, "test", "--preload", join(import.meta.dir, "helpers.ts"), fixture], {
+      env: { ...process.env, TMPDIR: parent, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" }, stdin: "ignore", stdout: "ignore", stderr: "ignore",
+    });
+    try {
+      await waitFor(() => existsSync(ready), 15_000);
+      expect(readdirSync(parent)).toHaveLength(1);
+      run.kill(signal);
+      expect(await run.exited).toBe(128 + constants.signals[signal]);
+      expect(readdirSync(parent)).toEqual([]);
+    } finally { run.kill("SIGKILL"); }
+  });
+}

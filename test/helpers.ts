@@ -1,5 +1,5 @@
 import { afterAll, mock, setDefaultTimeout } from "bun:test";
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import osDefault, * as osModule from "node:os";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,12 +24,25 @@ for (const name of Object.keys(process.env)) {
   if (proxy || household) delete process.env[name];
 }
 
-// Preloaded (bunfig.toml), so this afterAll is global and runs once after all test files, within Bun's hook timeout
-// (5 s), attributed to the last test of the last file. The temp tree of a whole run is large (over a GB, tens of
-// thousands of entries: compiled binaries, databases, archives) and removing it in place took 2.6 s to over 5 s on CI's
-// Linux runners: so the hook only moves it aside (one rename, whatever its size) and a process of its own removes it,
-// not waited for. Where that cannot start, it is removed here, as before.
+// The run's temp tree: household-test-XXXXXX in this user's temp dir, with the run's pid in it (RUN_OWNER_FILE; not in
+// its name, which would lengthen the control sockets' paths under it past macOS's 104 bytes). Several runs share that
+// dir (three CI runners and the live Household on one Mac, nested `bun test` runs of the tests themselves), and a run
+// that ends without its cleanup (killed with SIGKILL, a crash) leaves its tree, often over a GB. So before its own tree
+// is made, a run removes the trees of runs that are gone: by name, age and owner, never by a plain glob (see
+// sweepStaleTrees).
+
+/** How long a run's tree goes untouched before a later run may take it for left behind: far more than any run lasts. */
+export const STALE_TREE_MS = 3 * 60 * 60 * 1000;
+
+/** A run's tree (`household-test-XXXXXX`), or one being removed (`<tree>.removing-<pid of its remover>-<ms>`). */
+const RUN_TREE = /^household-test-[A-Za-z0-9_]{6}(?:\.removing-([1-9][0-9]*)-([0-9]+))?$/;
+
+/** In a run's tree: the pid of the run whose it is. */
+export const RUN_OWNER_FILE = ".owner-pid";
+
+sweepStaleTrees(tmpdir());
 const root = mkdtempSync(join(tmpdir(), "household-test-"));
+writeFileSync(join(root, RUN_OWNER_FILE), `${process.pid}\n`);
 
 // Tests must not write into the home folder of whoever runs them either: its ~/.codex or ~/.claude holds a real
 // sign-in. The run gets a home of its own in its temp tree, with no Codex, Claude or XDG folder of the machine's: in
@@ -68,15 +81,31 @@ const GUARDED = new Set([".codex", ".claude", ".config", ".local", ".household",
 /** What other programs on a busy machine make there meanwhile: temp files, backups, histories, locks. */
 const TRANSIENT = /\.tmp\b|\.tmp$|^\.#|~$|\.(bak|swp|swo|lock|old)$|_history$|\.sw[a-z]$/;
 
+// Preloaded (bunfig.toml), so this afterAll is global and runs once after all test files (`--rerun-each`: after each
+// rerun; tempDir() makes the tree again). It removes the tree synchronously, before the process ends: a removal handed
+// to a process not waited for was killed with its job on CI, and left `.removing-*` trees behind. The tree is large
+// (over a GB, tens of thousands of entries) and its removal takes seconds, past Bun's 5 s for a hook: hence the bound.
+// A run stopped by a signal (a job cancelled, a timeout's SIGTERM or SIGALRM, ^C) removes it before it exits.
 afterAll(() => {
-  removeAside(root);
+  removeRunTree();
   if (!realHomeBefore) return;
   const added = [...homeEntries(realHome)].filter(name => !realHomeBefore.has(name) && !TRANSIENT.test(name));
   const guarded = added.filter(name => GUARDED.has(name) || (name.startsWith(".claude") && isDirectory(join(realHome, name))));
   const others = added.filter(name => !guarded.includes(name));
   if (others.length > 0) process.stderr.write(`warning: ${others.map(name => join(realHome, name)).join(", ")} appeared in the real home folder during the run (a test, or another program?)\n`);
   if (guarded.length > 0) throw new Error(`${guarded.map(name => join(realHome, name)).join(", ")} appeared in the real home folder during the run: give the code under test a tempDir() (or a home from tempDir()) instead`);
-});
+}, 120_000);
+
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGALRM"] as const) {
+  process.on(signal, () => {
+    removeRunTree();
+    process.exit(128 + (osModule.constants.signals[signal] ?? 0));
+  });
+}
+
+function removeRunTree(): void {
+  try { removeTree(root); } catch (error) { process.stderr.write(`warning: the run's temp tree ${root} could not be removed (${(error as Error).message}): the next run removes it once it is stale\n`); }
+}
 
 function homeEntries(home: string): Set<string> {
   try { return new Set(readdirSync(home)); } catch { return new Set(); }
@@ -86,24 +115,76 @@ function isDirectory(path: string): boolean {
   try { return lstatSync(path).isDirectory(); } catch { return false; }
 }
 
-/** `dir` gone from where it was at once (renamed aside), and removed by an `rm -rf` this process does not wait for. */
-export function removeAside(dir: string): void {
-  const aside = `${dir}.removing-${process.pid}-${Date.now()}`;
-  try { renameSync(dir, aside); } catch { rmSync(dir, { recursive: true, force: true }); return; }
-  try {
-    Bun.spawn(["rm", "-rf", aside], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).unref();
-  } catch {
-    rmSync(aside, { recursive: true, force: true });
+/**
+ * `path` removed with all in it, synchronously. A folder a test left locked (a chmod 000 or 500 it did not undo: the
+ * test failed or timed out before its finally) stops `rm`: then the folders under `path` get u+rwx back and the removal
+ * is tried again, as it is when a process still writing there refilled a folder meanwhile. Links are never followed.
+ */
+export function removeTree(path: string): void {
+  for (let attempt = 1; ; attempt++) {
+    try { rmSync(path, { recursive: true, force: true }); return; } catch (error) { if (attempt === 3) throw error; }
+    unlock(path);
   }
 }
 
-/** A fresh temp dir, removed after the test run (`--rerun-each` runs the global afterAll between reruns: made again). */
+/** Every folder in `path` (itself included, links not followed) readable, writable and searchable by its owner. */
+function unlock(path: string): void {
+  let stat;
+  try { stat = lstatSync(path); } catch { return; }
+  if (!stat.isDirectory()) return;
+  if ((stat.mode & 0o700) !== 0o700) { try { chmodSync(path, (stat.mode & 0o7777) | 0o700); } catch { /* rm says what stays */ } }
+  let entries;
+  try { entries = readdirSync(path, { withFileTypes: true }); } catch { return; }
+  for (const entry of entries) if (entry.isDirectory()) unlock(join(path, entry.name));
+}
+
+/**
+ * Removes from `dir` (this user's temp dir) the trees of runs that are gone, and returns their names. Only folders
+ * named as a run's tree, owned by this user and not links; untouched for `staleMs` (their mtime, and the time in a
+ * `.removing-` name); and of a pid no process has (a tree with no pid in it, from before runs wrote one or a run
+ * killed in between, by its age alone). Each is first renamed to `.removing-<this pid>-<now>`, so two runs sweeping
+ * at once never remove the same tree, and one interrupted is taken up later. A live run is never touched: its pid
+ * answers, and it touches its tree as it goes.
+ */
+export function sweepStaleTrees(dir: string, staleMs = STALE_TREE_MS): string[] {
+  const removed: string[] = [];
+  let names: string[];
+  try { names = readdirSync(dir); } catch { return removed; }
+  for (const name of names) {
+    const match = RUN_TREE.exec(name);
+    if (!match) continue;
+    const path = join(dir, name);
+    let stat;
+    try { stat = lstatSync(path); } catch { continue; }
+    if (!stat.isDirectory() || stat.uid !== process.getuid?.()) continue;
+    if (Date.now() - Math.max(stat.mtimeMs, Number(match[2] ?? 0)) < staleMs) continue;
+    const owner = match[1] ?? runOwner(path);
+    if (owner !== undefined && isRunning(Number(owner))) continue;
+    const claimed = `${path.replace(/\.removing-[0-9]+-[0-9]+$/, "")}.removing-${process.pid}-${Date.now()}`;
+    try { renameSync(path, claimed); } catch { continue; } // another run took it first
+    try { removeTree(claimed); removed.push(name); } catch { /* left for a later run */ }
+  }
+  return removed;
+}
+
+/** The pid in a run's tree, if it says one. */
+function runOwner(tree: string): string | undefined {
+  try { return /^([1-9][0-9]*)\n?$/.exec(readFileSync(join(tree, RUN_OWNER_FILE), "utf8"))?.[1]; } catch { return undefined; }
+}
+
+/** Whether a process has `pid`: one of another user's, or one a sandbox hides (EPERM), counts. */
+function isRunning(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+}
+
 /**
  * A resolver for a daemon under test: every name answers one public documentation-like address, never the network
  * (owner destinations classify the inboxes' names a test configures: p5-design.md §3.6).
  */
 export const publicResolve = async (_host: string): Promise<string[]> => ["93.184.215.14"];
 
+/** A fresh temp dir, removed after the test run (`--rerun-each` runs the global afterAll between reruns: made again). */
 export function tempDir(): string {
   mkdirSync(keepsRealHome ? root : testHome, { recursive: true });
   return mkdtempSync(join(root, "t-"));
