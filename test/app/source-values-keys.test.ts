@@ -623,3 +623,32 @@ test("M5 (P6.8a review): key files a publication is about to write are checked a
   await sessions[0]!.onToken("codex", undefined);
   expect(manager.revalidate(snapshot)).toEqual({ [keySecret("codex")]: "", [keySecret("pasted")]: "sk-ant-api03-pasted" });
 });
+
+test("P6.8b request binding: a stored source's key is told with its life; asked again with that binding after the key's life changed (signed in again), it is `moved`, never served the successor's value", async () => {
+  const claudeKey = { name: "claude", provider: "anthropic" as const, value: "claude-signin:org-1" };
+  const claudeUse = keyUse(claudeCodeTmux, claudeKey.provider, claudeKey.value);
+  if ("problem" in claudeUse) throw new Error(claudeUse.problem);
+  const claudePet: PlacedPet = { house: "work", pet: "sibling", agent: claudeCodeTmux, key: "claude", keyUse: claudeUse, model: "opus" };
+  let life = "L1";
+  const values = new SourceValues({
+    directory: tempDir(), sources: () => [], mark: () => {}, log: { info: () => {}, warn: () => {}, error: () => {} },
+    keySources: [{ id: "claude-signin", keep: (_generation, refs, out) => { for (const ref of refs) out.publish({ ...ref, rev: 1 } as KeyRef, `sk-ant-oat01-token-of-${life}`); }, stop: () => {} }],
+    keyLives: {
+      stored: (id) => id === "claude-signin",
+      life: () => life,
+      current: (_source, _key, given) => given === life,
+      publishable: (_source, _key, given, rev) => given === life && rev === 1,
+      holds: () => true,
+    },
+  });
+  const staged = await stageSignins(values, [claudePet], [claudeKey]);
+  staged.commit();
+  const file = keySecret("claude");
+  expect(values.outlook(file, undefined, undefined, "sk-ant-oat01-token-of-L1")).toEqual({ life: "L1" });
+  expect(values.outlook(file, undefined, "L1", "sk-ant-oat01-token-of-L1")).toEqual({ life: "L1" });
+  // Signed in again: another life. A request bound to L1 is moved (503, tried again); one bound to L2 is told as usual.
+  life = "L2";
+  expect(values.outlook(file, undefined, "L1", "sk-ant-oat01-token-of-L1")).toEqual({ moved: true });
+  expect("moved" in values.outlook(file, undefined, "L2")).toBe(false);
+  values.stop();
+});
