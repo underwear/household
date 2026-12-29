@@ -395,3 +395,38 @@ test("round 2 H-A: a rotation kept beside an unusable file is never promoted, ev
   expect(existsSync(join(dir, ".household-candidate", "auth.json"))).toBe(true);
   expect(next.lives.of(CODEX_FACTS.id, "k")!.withheld).toBe("incomplete");
 });
+
+// ---- P6.9 round 3 (GPT's probes) -------------------------------------------------------------------------------------
+
+for (const mode of ["missing", "truncated", "removed"] as const) {
+  test(`round 3 H1 (${mode}): ${mode === "removed" ? "a key folder gone (a removed key) is never recreated for a rotation" : "a live file gone or cut mid-character under a live lease keeps the rotation as a conflict, withheld for repair across a restart"}`, async () => {
+    const { mkdirSync, writeFileSync, existsSync, renameSync, rmSync } = await import("node:fs");
+    const r = rig(undefined, CODEX_FACTS, "codex-chatgpt");
+    const dir = join(r.root, "k"), path = join(dir, "auth.json");
+    mkdirSync(dir, { recursive: true });
+    const old = storeText({ expiresAt: Date.now() - 1e5, account: ACCOUNT }), fresh = storeText({ expiresAt: Date.now() + 9e8, account: ACCOUNT, refresh: "rotated-fake" });
+    writeFileSync(path, old, { mode: 0o600 });
+    await r.config.addKey("k", { provider: CODEX_FACTS.provider, value: `${CODEX_FACTS.marker.prefix}${ACCOUNT}` });
+    await reconcileLives(r);
+    const id = r.lives.of(CODEX_FACTS.id, "k")!.id, lease = dispatched(r, "k", id, old);
+    if (mode === "missing") renameSync(path, `${path}.old`);
+    if (mode === "truncated") writeFileSync(path, Buffer.from([123, 34, 195]));
+    if (mode === "removed") rmSync(dir, { recursive: true, force: true });
+    if (mode === "removed") {
+      await expect(r.keys.writeCandidate(CODEX_FACTS.id, "k", id, fresh, lease)).rejects.toThrow();
+      lease.end();
+      expect(existsSync(dir)).toBe(false);
+      return;
+    }
+    expect(await r.keys.writeCandidate(CODEX_FACTS.id, "k", id, fresh, lease)).toBe("conflict");
+    lease.end();
+    const candidate = join(dir, ".household-candidate", "auth.json");
+    expect(readFileSync(candidate, "utf8")).toBe(fresh);
+    expect(r.lives.of(CODEX_FACTS.id, "k")!.withheld).toBe("incomplete");
+    const next = rig(r.dir, CODEX_FACTS, "codex-chatgpt");
+    await next.commits.recover(next.def);
+    await reconcileLives(next);
+    expect(existsSync(candidate) && readFileSync(candidate, "utf8") === fresh).toBe(true);
+    expect(next.lives.of(CODEX_FACTS.id, "k")!.withheld).toBe("incomplete");
+  });
+}

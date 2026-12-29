@@ -441,17 +441,23 @@ export class SigninKeys {
       const folder = this.folder(def, key, guard);
       // A quarantine a failed cleanup left is resolved first (H10), never taken for one waiting.
       await this.settleLeftover(def, key, folder);
-      const base = await folder.read([def.facts.canonical], spec.maxBytes);
-      if (!base) throw new StoreRevoked(key);
+      // The live file as it is now. For an exchange bound to its input, one that is gone or can't be read (an outside
+      // writer cut off: P6.9 round 3 H1) is no reason to lose the rotation: kept as a conflict below, its base evidence
+      // the input the exchange went out with. Never into a key folder that is gone (a removed key is never recreated).
+      let base: { text: string; digest: string } | undefined;
+      try { base = await folder.read([def.facts.canonical], spec.maxBytes); } catch (error) { if (holder.input === undefined) throw error; base = undefined; }
+      if (!base && (holder.input === undefined || (await folder.entries()) === undefined)) throw new StoreRevoked(key);
+      guard();
       const marker = this.deps.lives.of(source, key)!.marker;
       const account = marker.slice(def.facts.marker.prefix.length);
-      const baseCredential = credentialDigest(def.facts, base.text);
+      const baseDigest = base?.digest ?? holder.input!;
+      const baseCredential = base ? credentialDigest(def.facts, base.text) : holder.inputCredential;
       // Not the file its exchange went out with (H3), decided by credential, never bytes (H-A): the same credential
       // reformatted or rewritten goes on; a complete sign-in of the key's account with another credential (one saved
       // meanwhile from outside) is kept and the rotation discarded (said by the caller, nothing of either file in the
       // words); anything else (half a file, another account's) keeps the rotation beside it for repair, neither chosen.
-      let conflict = false;
-      if (holder.input !== undefined && base.digest !== holder.input) {
+      let conflict = base === undefined;
+      if (base !== undefined && holder.input !== undefined && base.digest !== holder.input) {
         const same = baseCredential !== undefined && baseCredential === holder.inputCredential;
         if (!same) {
           if (def.facts.credential === undefined) return "changed";
@@ -463,15 +469,17 @@ export class SigninKeys {
       const candidate = sha256Hex(text);
       this.deps.lives.bump(source, key, conflict ? "incomplete" : "pending");
       if (!conflict) this.notePending(source, key, candidate);
-      const descriptor = JSON.stringify({ v: 1, base: base.digest, candidate, account, ...(baseCredential === undefined ? {} : { baseCredential }), ...(conflict ? { conflict: true } : {}) });
+      const expected = { v: 1, base: baseDigest, candidate, account, ...(baseCredential === undefined ? {} : { baseCredential }), ...(conflict ? { conflict: true as const } : {}) };
+      const descriptor = JSON.stringify(expected);
+      // The descriptor read back is this one, every field of it.
+      const isOurs = (there: CandidateDescriptor | undefined) => there !== undefined && there.base === expected.base && there.candidate === candidate && there.account === account && there.baseCredential === expected.baseCredential && (there.conflict === true) === conflict;
       // A write renamed into place whose folder's sync failed is written (m3): taken as done, never retried as missing.
       const landed = async (write: () => Promise<unknown>) => { try { await write(); } catch (error) { if (!(error instanceof RenamedNotSynced)) throw error; } };
       try {
         await this.seam("candidate:descriptor", key);
         // A descriptor renamed into place whose folder's sync then failed (H-B): this exact descriptor read back goes on.
         await this.writeOrLanded(folder, [CANDIDATE, DESCRIPTOR], descriptor, async () => {
-          const there = await this.quarantine(def, folder);
-          return there.descriptor !== undefined && there.descriptor.candidate === candidate && there.descriptor.base === base.digest && there.descriptor.account === account;
+          return isOurs((await this.quarantine(def, folder)).descriptor);
         });
         await this.seam("candidate:file", key);
         await landed(() => folder.write([CANDIDATE, def.facts.canonical], text));
@@ -481,7 +489,7 @@ export class SigninKeys {
         // descriptor is taken as written, never retried as missing.
         try {
           const there = await this.quarantine(def, folder);
-          if (there.descriptor?.candidate === candidate && there.descriptor.base === base.digest && there.candidate?.digest === candidate) return conflict ? "conflict" : undefined;
+          if (isOurs(there.descriptor) && there.candidate?.digest === candidate) return conflict ? "conflict" : undefined;
         } catch { /* decided below */ }
         // Nothing of the candidate kept (a descriptor without its file is nothing saved): the key is as it was.
         try {
