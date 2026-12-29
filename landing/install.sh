@@ -162,11 +162,22 @@ fi
 # terminal, and the browser's setup is the dashboard's. Whether a workspace is set up: the config, as the release reads it.
 browser_setup=""
 "$ours" onboard --help 2>/dev/null | grep -q -e "--cli" && browser_setup=1
-set_up=""
-listed=$("$ours" ls 2>/dev/null) && [ -n "$listed" ] && ! printf '%s\n' "$listed" | grep -qx "no workspaces" && set_up=1
+# Its `house ls` failing (a config it can't read): not known either way, so both are said.
+set_up="" unknown=""
+if listed=$("$ours" ls 2>/dev/null) && [ -n "$listed" ]; then
+  printf '%s\n' "$listed" | grep -qx "no workspaces" || set_up=1
+else
+  unknown=1
+fi
 
 say ""
-if [ -n "$set_up" ]; then
+if [ -n "$unknown" ]; then
+  if [ -n "$browser_setup" ]; then
+    say "Next: if you haven't set up a workspace yet, \`$house_cmd onboard\` (or \`$house_cmd onboard --cli\`). Otherwise: \`$house_cmd dashboard\`."
+  else
+    say "Next: if you haven't set up a workspace yet, \`$house_cmd onboard\`. Otherwise: \`$house_cmd dashboard\` (with Household running)."
+  fi
+elif [ -n "$set_up" ]; then
   say "Next: \`$house_cmd dashboard\` opens the dashboard (with Household running)."
 elif [ -n "$browser_setup" ]; then
   say "Next, set up your first workspace (an account, a messenger, your first bot), one of two ways:"

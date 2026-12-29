@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { withClaudeCode } from "../test/plugins/claude-code-kit";
 import { renderToStaticMarkup } from "react-dom/server";
-import { BotStep, DoneStep, SetupPage, TelegramBot, TelegramCheck, botChecks, forSelection, botStart, setupFields, signedInDraft, withChoice, type AskedProblem, type BotCheckApi, type SetupDraft } from "./components/setup";
-import { CHANNELS, guidePieces } from "../src/core/onboarding";
+import { BotStep, DoneStep, SetupPage, TelegramBot, TelegramCheck, botChecks, botDraftOf, forSelection, botStart, setupFields, signedInDraft, withChoice, type AskedProblem, type BotCheckApi, type SetupDraft } from "./components/setup";
+import { CHANNELS, botChoice, guidePieces } from "../src/core/onboarding";
 import { setupCatalogOf } from "../src/app/agents";
 import { routeOf } from "./router";
 import type { KeyView } from "./api";
@@ -301,4 +301,23 @@ test("a check left behind (Basic, Back, then Groups) never completes the step: s
   expect(done).toEqual([]);
   forSelection(() => selected, "telegram-group", (listen: { id: string }) => done.push(listen.id))(LISTEN("B"));
   expect(done).toEqual(["B"]);
+});
+
+test("the bot step's draft: nothing for both defaults; an effort of its own with the model shown, which the setup then makes even if the default changed", () => {
+  const bot = { label: "Claude Code", defaultModel: "opus", models: [{ id: "opus", label: "opus", efforts: ["low", "medium", "high"], defaultEffort: "medium" }, { id: "sonnet", label: "sonnet", efforts: ["low", "high"] }] };
+  expect(botDraftOf(bot, "", "")).toEqual({});
+  expect(botDraftOf(bot, "sonnet", "")).toEqual({ model: "sonnet" });
+  expect(botDraftOf(bot, "", "high")).toEqual({ model: "opus", reasoningEffort: "high" });
+  const fields = setupFields({ ...chosen, bot: botDraftOf(bot, "", "high") })!;
+  expect(fields.bot).toEqual({ model: "opus", reasoningEffort: "high" });
+  // As setup checks it after the harness's default became sonnet: opus, as reviewed, is what is made.
+  const claude = withClaudeCode().get("claude-code-tmux")!;
+  expect(botChoice({ ...claude, defaultModel: "sonnet" }, fields.bot!)).toEqual({ model: "opus", reasoningEffort: "high" });
+});
+
+test("the guide before a group's token says what Household finds by itself; the steps themselves do not", () => {
+  const groups = CHANNELS.find((channel) => channel.kind === "telegram-group")!;
+  expect(groups.steps.join(" ")).not.toContain("finds the group by itself");
+  expect(groups.found).toBe("Household finds the group by itself and checks it.");
+  expect(renderToStaticMarkup(<TelegramBot option={groups} house="home" back={() => {}} onDone={() => {}} />)).toContain("Household finds the group by itself and checks it.");
 });

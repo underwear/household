@@ -452,6 +452,7 @@ export function TelegramBot({ option, house, back, onDone, initialProblem, io = 
       </button>
     }>
       <Guide steps={option.steps} />
+      {option.found && <p className="hint">{option.found}</p>}
       {/* Frozen while it is checked: what is asked about is this token's bot. */}
       <TextField label="Bot token" type="password" mono value={token} onChange={(value) => { checks.invalidate(); setToken(value); }} placeholder="123456789:AAH…" readOnly={action.busy} />
       {action.shown}
@@ -622,6 +623,15 @@ export function botStart(bot: BotHarnessView, chosen?: BotDraft): { model: strin
   return { model, effort };
 }
 
+/**
+ * The bot's draft from the step's pickers ("": a default): nothing when both are defaults; an effort of its own with the
+ * model it was chosen for, as shown (the harness's default then), so what is made is what was reviewed.
+ */
+export function botDraftOf(bot: BotHarnessView, model: string, effort: string): BotDraft {
+  if (!effort) return model ? { model } : {};
+  return { model: model || bot.defaultModel, reasoningEffort: effort };
+}
+
 /** The bot step's pickers' value of a choice: "" for the one that follows the harness, and for a marked default. */
 const pickValue = (pick: BotPick) => (pick.isDefault ? "" : pick.value ?? "");
 
@@ -638,7 +648,7 @@ export function BotStep({ bot, chosen, onDone }: { bot: BotHarnessView | undefin
   };
   return (
     <Screen title={`Which model will ${DEFAULT_BOT.title} run on?`} hint={`${bot.label}'s models. Optional: the defaults are chosen until you choose another.`}
-      primary={<button className="btn primary" onClick={() => onDone({ ...(model ? { model } : {}), ...(effort ? { reasoningEffort: effort } : {}) })}>Next</button>}>
+      primary={<button className="btn primary" onClick={() => onDone(botDraftOf(bot, model, effort))}>Next</button>}>
       <ChoiceList label="Model" value={model} onChange={pick} options={modelPicks(bot.defaultModel, bot.models).map((each) => ({ value: pickValue(each), label: marked(each.label, each.isDefault) }))} />
       {efforts.length > 1 && <ChoiceList label="Reasoning effort" value={effort} onChange={setEffort} options={efforts.map((each) => ({ value: pickValue(each), label: marked(each.label, each.isDefault) }))} />}
     </Screen>

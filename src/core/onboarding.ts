@@ -239,6 +239,11 @@ export interface ChannelOption {
   label: string;
   description: string;
   steps: string[];
+  /**
+   * What Household finds by itself once it reads the bot (a group it is in): said beside the steps where it does, never
+   * where it can't (a webhook kept: nothing is read, the ids are typed).
+   */
+  found?: string;
 }
 
 const BOTFATHER = "In Telegram, open [@BotFather](https://t.me/BotFather), send `/newbot`, choose a name and a username. It gives you a token.";
@@ -272,8 +277,9 @@ export const CHANNELS: ChannelOption[] = [
       BOTFATHER,
       "Create a group (or open yours) and turn on **Topics** in its settings.",
       "Add your bot to the group and make it an admin with **Manage topics** and **Delete messages**.",
-      "Paste the token here: Household finds the group by itself and checks it.",
+      "Paste the token here.",
     ],
+    found: "Household finds the group by itself and checks it.",
   },
   {
     // plugin-ids: setup's catalog (the admin's /setup, house onboard) offers Slack's DM until plugins bring their own setup (step 5)

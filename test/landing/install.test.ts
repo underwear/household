@@ -29,8 +29,8 @@ type Setup = {
   tools?: boolean;
   /** The release's `house onboard` opens the browser's setup, with `--cli` for the terminal's (false: an older release). */
   browserSetup?: boolean;
-  /** The config has a workspace (as the release's `house ls` says). */
-  workspaces?: boolean;
+  /** The config has a workspace (as the release's `house ls` says); "fails": its `house ls` can't read the config. */
+  workspaces?: boolean | "fails";
   /** The home folder's and Household's folder's names (spaces, quotes). */
   homeName?: string;
   householdName?: string;
@@ -58,7 +58,7 @@ async function install({ previous, onPath = true, otherHouse = false, tools = tr
   executable(join(build, "house"), [
     `case "$1 \${2:-}" in`,
     `  "onboard --help") echo "usage:"; echo "${usage}" ;;`,
-    `  "ls ") echo "${listed}" ;;`,
+    workspaces === "fails" ? `  "ls ") echo "house: household.yaml can't be read" >&2; exit 1 ;;` : `  "ls ") echo "${listed}" ;;`,
     `  *) echo "household ${TAG}" ;;`,
     "esac",
   ].join("\n"));
@@ -157,6 +157,12 @@ test("what comes next follows the config, not an earlier release: a first instal
   const upgraded = await install({ previous: "v0.26.1" });
   expect(upgraded.out).toContain("Restart it to use");
   expect(upgraded.out).toContain("\n    house onboard\n");
+});
+
+test("its house ls failing (a config it can't read): both next steps said, as conditions, and still exit 0", async () => {
+  const run = await install({ workspaces: "fails" });
+  expect({ code: run.code, err: run.err }).toEqual({ code: 0, err: "" });
+  expect(ending(run.out)).toEndWith("\nNext: if you haven't set up a workspace yet, `house onboard` (or `house onboard --cli`). Otherwise: `house dashboard`.\n");
 });
 
 test("paths with spaces and quotes: each command printed works as pasted, the startup file's line too", async () => {

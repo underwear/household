@@ -148,6 +148,7 @@ test("Enter all the way: a Claude key, a workspace with a budget, a group found 
   expect(said).not.toContain("[beta]");
   expect(said).not.toMatch(/scout|sideworker/i); // not set up here, nor asked about
   expect(said).toContain("1. In Telegram, open @BotFather (https://t.me/BotFather), send /newbot");
+  expect(said).toContain("Household finds the group by itself: Add @house_bot to your group as an admin"); // read, it is found
   expect(said).toContain("✓ message from Igor (@igor)");
   expect(said).toContain("✓ group Home");
   // Each step ends on one ✓ line, a blank line before it and one before what comes next.
@@ -227,6 +228,20 @@ test("the bot step: a default that is none of the harness's models, or no effort
   expect((await opus.house()).pets[0]).not.toHaveProperty("reasoningEffort");
 });
 
+test("the bot step: an effort of its own goes with the model shown, so a default changed before setup writes is not the one made", async () => {
+  const base = withClaudeCode();
+  const claude = base.get("claude-code-tmux")!;
+  // What the change's own store reads as setup writes: the harness's default has become sonnet meanwhile.
+  const map = new Map(base);
+  map.set("claude-code-tmux", { ...claude, defaultModel: "sonnet" } as never);
+  const later = Object.assign(map, { installed: base.installed }) as unknown as typeof base;
+  const sent: unknown[] = [];
+  const run = setup({ harnessesIn: () => later });
+  await run.run([...FIRST.slice(0, -3), "", "3", "n"], { commit: async (plan, offline) => { sent.push(plan.bot); return offline(run.config); } }); // Enter: opus, as shown; effort high
+  expect(sent).toEqual([{ model: "opus", reasoningEffort: "high" }]);
+  expect((await run.house()).pets[0]).toMatchObject({ model: "opus", reasoningEffort: "high" });
+});
+
 test("the bot step: another model and effort chosen are written with the bot, here and through the running Household", async () => {
   const chose = [...FIRST.slice(0, -3), "2", "3", "n"]; // sonnet, high
   const here = setup();
@@ -286,7 +301,8 @@ test("a no: said why, the bot not read (the wait kept), the ids typed, no messag
   expect(io.said()).not.toContain("send the bot any message");
   // Its group: what it needs, its id typed; nothing said to be found by itself.
   expect(io.said()).toContain("Add @house_bot to your group as an admin (Manage topics, Delete messages), and type the group's id below.");
-  expect(io.said()).not.toContain("Household finds the group by itself: ");
+  // Nothing is read, so nothing is found by itself: not before the token either.
+  expect(io.said()).not.toContain("finds the group by itself");
   expect([fixed, watched]).toEqual([[], [false]]);
   expect((await no.house()).people.owners).toMatchObject([{ id: "999" }]);
   const end = io.said().slice(io.said().indexOf("✓ Done:"));

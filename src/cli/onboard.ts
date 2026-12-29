@@ -646,8 +646,9 @@ async function botStep(deps: OnboardDeps, house: SetupPlan["house"], provider: P
   const effort = chose(await pick("How hard should it think (reasoning effort)?", effortPicks(declared)));
   const shownEffort = effort ?? declared?.defaultEffort;
   done(t, `Bot ${DEFAULT_BOT.title}: ${offered.harnessLabel} · ${declared?.label ?? model ?? harness.defaultModel}${shownEffort ? ` · effort ${shownEffort}` : ""}`);
-  // As chosen: what is a default, setup writes as nothing (`botChoice`), an effort with its model.
-  const chosen = { ...(model === undefined ? {} : { model }), ...(effort === undefined ? {} : { reasoningEffort: effort }) };
+  // As chosen: both defaults, nothing; an effort of its own with the model it was chosen for, as shown (so what is made
+  // is what was asked, should the harness's default change before setup writes).
+  const chosen = effort === undefined ? (model === undefined ? {} : { model }) : { model: model ?? declared?.id ?? harness.defaultModel, reasoningEffort: effort };
   return Object.keys(chosen).length ? chosen : undefined;
 }
 
