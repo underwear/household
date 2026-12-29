@@ -12,7 +12,7 @@ import type { FreezeState } from "./freezes";
 import { ENVIRONMENT_SETUP_HOST_TIMEOUT_MS, environmentScript, type EnvironmentSetupResult } from "./environment-setup";
 import { GUEST_SERVICES_INSTALL, GUEST_SERVICES_READY, GUEST_SERVICES_SCRIPT } from "./guest-services";
 import { containedFile, folderSize, freeAt, imageUse, type FolderSize, type MsbDirs } from "./host-storage";
-import { fileIdentity, MicrosandboxStorageWatch, touchPin, type FolderIdentities, type MicrosandboxSnapshot } from "./microsandbox-paths";
+import { fileIdentity, MicrosandboxStorageWatch, socketPathProblem, touchPin, type FolderIdentities, type MicrosandboxSnapshot } from "./microsandbox-paths";
 import type { MsbReach } from "./microsandbox-isolation";
 import { HouseholdError } from "../core/errors";
 import type { ImageSource, PinnedImage } from "../core/image-lock";
@@ -150,6 +150,11 @@ export interface MicrosandboxOptions {
   msbDirs?: MsbDirs;
   /** msb's config as validated at the start, what pins its processes, and the fence (`runtime-services` makes it). */
   storage?: MicrosandboxStorageWatch;
+  /**
+   * The platform whose Unix socket limit msb's home is held to before a VM is created (`socketPathProblem`): this one,
+   * as `runtime-services` makes it. None: not checked (tests' stand-in msb, under deep temporary folders).
+   */
+  socketPlatform?: NodeJS.Platform;
   /**
    * The msb executable every process is started from, resolved once (`resolveMsbExecutable`); null: none acceptable,
    * so no msb runs. Never searched for on PATH here.
@@ -625,6 +630,10 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
   }
 
   private async create(spec: ContainerSpec): Promise<void> {
+    // A home msb would refuse (its sockets' paths too long): said in Household's words, before msb fails with its own.
+    const home = this.storage.snapshot()?.storage.home;
+    const deep = home === undefined || this.options.socketPlatform === undefined ? undefined : socketPathProblem(home, this.options.socketPlatform);
+    if (deep) throw new HouseholdError(deep);
     this.configureEnvironmentSetup(spec.name, spec.environmentSetup, spec.environmentOnStart);
     if (spec.afterSetup) this.afterSetup.set(spec.name, spec.afterSetup); else this.afterSetup.delete(spec.name);
     const still = spec.still;

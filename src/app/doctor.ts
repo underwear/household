@@ -1,5 +1,5 @@
 import { MICROSANDBOX_VERSION } from "../infra/microsandbox-runtime";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { isHouseFeature } from "../core/house-features";
 import { outboundOverridesLine } from "../core/outbound";
@@ -36,7 +36,7 @@ import { microvmRuntime, standaloneMsbIsolation } from "./runtime-services";
 import { strayErrorsLine } from "./stray-errors";
 import { signinDeletionLine } from "./key-deletions";
 import { overlapOf, protectedFolderList } from "../infra/volume-folders";
-import { defaultMicrosandboxPaths, microsandboxPaths, relocatedMicrosandboxPaths, type MicrosandboxPathOptions } from "../infra/microsandbox-paths";
+import { defaultMicrosandboxPaths, microsandboxPaths, relocatedMicrosandboxPaths, socketPathProblem, type MicrosandboxPathOptions } from "../infra/microsandbox-paths";
 import { installedServices, type ServiceStop } from "../infra/service-units";
 import { SERVICE_STOP_TIMEOUT_S, STOP_BOUND_MS, STOP_LEASE_WAIT_MS } from "../core/stop-bounds";
 
@@ -72,6 +72,8 @@ export interface DoctorDeps {
   services?: { home: string; platform: NodeJS.Platform };
   /** Where a command is found on this process's PATH (the CLI passes `Bun.which`): the python3 doctor shows; none: not shown. */
   which?: (command: string) => string | undefined;
+  /** The platform whose Unix socket limit msb's home is held to (`microsandboxSockets`; the CLI passes this one). None: not checked. */
+  socketPlatform?: NodeJS.Platform;
 }
 
 /**
@@ -129,7 +131,7 @@ const firstLine = (text: string) => text.split("\n")[0]!.trim();
  * Checks what Household needs, in plain words: Docker (only to build images the release does not publish), openssl, the config (only its owner may read it: it holds
  * the keys and bot tokens; each pet has a key), each configured bot with its messenger (the only network calls), the daemon.
  */
-export async function doctor({ paths, config, agents = knownAgents(), run, images = async () => ({ kind: "build" }), microsandbox = {}, msb = (args) => microvmRuntime(paths).invoke(args), systemTmp, bundled = bundledPlugins(), services, which = () => undefined }: DoctorDeps): Promise<Finding[]> {
+export async function doctor({ paths, config, agents = knownAgents(), run, images = async () => ({ kind: "build" }), microsandbox = {}, msb = (args) => microvmRuntime(paths).invoke(args), systemTmp, bundled = bundledPlugins(), services, which = () => undefined, socketPlatform }: DoctorDeps): Promise<Finding[]> {
   const findings: Finding[] = [];
   // A migration restore not finished, before either store is read: nothing else is checked until it is (the database
   // and the config may be half one backup's).
@@ -169,6 +171,7 @@ export async function doctor({ paths, config, agents = knownAgents(), run, image
     findings.push(ready.ok ? { ok: true, text: `microsandbox: ${MICROSANDBOX_VERSION}, virtualization ready` } : { ok: false, text: "microsandbox: virtualization unavailable; run msb doctor (Linux requires /dev/kvm)" });
   }
   findings.push(...microsandboxStorage(microsandbox.env, microsandbox));
+  if (socketPlatform) findings.push(...microsandboxSockets(microsandbox.env, microsandbox, socketPlatform));
   const python = await run(["python3", "--version"]);
   if (running && running.python !== undefined) {
     // A running Household says which python3 it runs plugins' programs with (or that it found none): that one, never this
@@ -353,6 +356,18 @@ export function microsandboxStorage(env: Record<string, string | undefined> = pr
   } catch (error) {
     return [{ ok: false, text: `microsandbox storage: ${(error as Error).message}` }];
   }
+}
+
+/**
+ * msb's home, as msb would run with it (links resolved, as a daemon pins it), too deep for its VMs' sockets: msb starts
+ * no VM there, and says so only when one is asked for (`socketPathProblem`).
+ */
+export function microsandboxSockets(env: Record<string, string | undefined> | undefined, options: MicrosandboxPathOptions, platform: NodeJS.Platform): Finding[] {
+  let home: string;
+  try { home = microsandboxPaths(env ?? process.env, options).home; } catch { return []; } // said by microsandboxStorage
+  try { home = realpathSync(home); } catch { /* not made yet: as named */ }
+  const problem = socketPathProblem(home, platform);
+  return problem ? [{ ok: false, text: `microsandbox: ${problem}` }] : [];
 }
 
 /**

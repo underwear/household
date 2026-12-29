@@ -502,3 +502,17 @@ export function locateMsb(env: Record<string, string | undefined> = process.env,
   }
   return undefined;
 }
+
+/**
+ * Why msb would start no VM with its home at `home` (the folder it runs with, `MicrosandboxPaths.home`), or undefined:
+ * each VM's runtime sockets are `<home>/run/sandboxes/<24 hex>/agent.sock` and `control.sock` (v0.7.13,
+ * crates/runtime/lib/client/ipc.rs `RuntimeSocketPaths::new`), and a Unix socket path must be shorter than the
+ * platform's `sun_path` (104 bytes on macOS, 108 on Linux; `validate_socket_pair`). Its longer fallbacks are longer
+ * still, so a home past this starts none.
+ */
+export function socketPathProblem(home: string, platform: NodeJS.Platform): string | undefined {
+  const capacity = platform === "darwin" ? 104 : 108;
+  const longest = Buffer.byteLength(join(home, "run", "sandboxes", "0".repeat(24), "control.sock"));
+  if (longest < capacity) return undefined;
+  return `microsandbox's folder ${home} is too deep: its VMs' socket paths would be ${longest} bytes, and this system takes fewer than ${capacity}, so msb starts no VM there; set MSB_HOME to a shorter folder (${Buffer.byteLength(home) - (longest - capacity + 1)} bytes long at most)`;
+}

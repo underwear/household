@@ -178,7 +178,7 @@ export function microvmRuntime(paths: Paths, pinned?: BorrowedPin, msb: { env?: 
   const runtime = new MicrosandboxRuntime({
     msb: executable ?? null, ...(reachable instanceof Error ? { msbRefusal: `${reachable.message}: Household runs no msb command` } : {}),
     builder: new DockerCli(), images: imageSources(),
-    homesDir: homesRoot(paths), proxyPort: ports.proxy, relayPort: ports.relay, storage, isolation: guard,
+    homesDir: homesRoot(paths), proxyPort: ports.proxy, relayPort: ports.relay, storage, isolation: guard, socketPlatform: process.platform,
     ...(freezes ? { freezes } : {}),
   });
   guard.track(() => liveMounts(runtime));

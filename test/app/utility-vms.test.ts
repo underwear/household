@@ -630,3 +630,27 @@ test("review M2: a sign-in cancelled after its VM may have started ends at once,
   await waitFor(() => r.vms.load("codex-chatgpt").held === 0);
   expect(r.removed).toHaveLength(1);
 });
+
+test("QA F1: a sign-in VM that can't be made is said as a problem, in fixed words: Household's own reason when it has one, never a runtime's text", async () => {
+  const { HouseholdError } = await import("../../src/core/errors");
+  const warned: string[] = [];
+  // Household's own words (a microsandbox folder too deep): said as they are.
+  const deep = rig({ warn: (text) => warned.push(text), boot: async (_image, _identity, _env, options) => { options.progress?.("booting"); throw new HouseholdError("microsandbox's folder /x is too deep"); } });
+  await expect(deep.vms.open(ask())).rejects.toThrow("too deep");
+  // A runtime's own failure once booting: fixed words, nothing of its text.
+  const boot = rig({ warn: (text) => warned.push(text), boot: async (_image, _identity, _env, options) => { options.progress?.("booting"); throw new Error("msb: guest said something secret"); } });
+  await expect(boot.vms.open(ask())).rejects.toThrow("guest said");
+  // Before booting (its image): the image's words.
+  const image = rig({ warn: (text) => warned.push(text), boot: async () => { throw new Error("docker build failed: layer text"); } });
+  await expect(image.vms.open(ask())).rejects.toThrow("layer text");
+  expect(warned).toEqual([
+    "Fixture sign-in VM could not be started: microsandbox's folder /x is too deep",
+    "Fixture sign-in VM could not be started: microsandbox could not start it; house doctor checks microsandbox",
+    "Fixture sign-in VM could not be started: its image could not be made ready; house doctor checks the images (and Docker, in a checkout)",
+  ]);
+  // Given up (its caller gone): no problem to say.
+  const controller = new AbortController();
+  const gone = rig({ warn: (text) => warned.push(text), boot: async () => { controller.abort(); throw new Error("cut"); } });
+  await expect(gone.vms.open(ask({ signal: controller.signal }))).rejects.toThrow();
+  expect(warned).toHaveLength(3);
+});
