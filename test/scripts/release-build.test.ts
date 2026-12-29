@@ -37,6 +37,10 @@ test("the release compiles house in production mode with no development builds o
   expect(inputs(join(out, "meta.json")).filter((path) => path.startsWith("src/plugins/codex/image/")).sort()).toEqual(["src/plugins/codex/image/models.ts", "src/plugins/codex/image/modes.ts"]);
   expect(readFileSync(join(REPO, "src/plugins/codex/image/Dockerfile"), "utf8")).toStartWith("# household-image:codex ");
   expect(binary.includes("household-image:codex")).toBe(false);
+  // The step-6 gate's release row (p6-design.md §9): the four bundled plugins of step 6 are compiled in, the two sign-ins'
+  // with their keepers and flows (their renewals run in VMs of the harnesses' locked images: no image of their own).
+  for (const id of ["claude-code", "claude-signin", "codex", "codex-chatgpt"]) expect(inputs(join(out, "meta.json"))).toContain(`src/plugins/${id}/daemon.ts`);
+  for (const id of ["claude-signin", "codex-chatgpt"]) for (const file of ["keeper.ts", "flow.ts", "facts.ts"]) expect(inputs(join(out, "meta.json"))).toContain(`src/plugins/${id}/${file}`);
 }, 60_000);
 
 test("with the release's flags and environment a package resolves to its production build; under another NODE_ENV it would not", () => {

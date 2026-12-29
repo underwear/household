@@ -436,13 +436,14 @@ export function withHeldWorkspaces(effective: Effective, held: ReadonlyMap<strin
  * that has none is unready, and so are its sideworkers and scout runs. Decided once, before any policy, credential or
  * caller directory is published, from the same snapshot those are made of.
  */
-export function readiness(placed: readonly PlacedPet[], keys: readonly AgentKey[], tokens: ReadonlyMap<string, string>): { ready: PlacedPet[]; unready: UnplacedPet[] } {
+export function readiness(placed: readonly PlacedPet[], keys: readonly AgentKey[], tokens: ReadonlyMap<string, string>, sourceOff: (source: string) => SourceOff | undefined = () => undefined): { ready: PlacedPet[]; unready: UnplacedPet[] } {
   const unready: UnplacedPet[] = [];
   const own = placed.filter((pet) => {
     const value = keys.find((each) => each.name === pet.key)?.value;
     const signin = value === undefined ? undefined : sourceUseOf(pet.agent, value);
     if (signin?.withoutToken !== "refuse" || tokens.get(pet.key)) return true;
-    unready.push({ house: pet.house, pet: pet.pet, state: unavailableState("key", `key '${pet.key}': ${signin.marker.label} is not signed in (no token)`) });
+    const off = sourceOff(signin.source);
+    unready.push({ house: pet.house, pet: pet.pet, state: unavailableState("key", `key '${pet.key}': ${off ? sourceOffWords(off) : `${signin.marker.label} is not signed in (no token)`}`) });
     return false;
   });
   const held = withoutHelpersOf(own, unready);
@@ -453,7 +454,26 @@ export function readiness(placed: readonly PlacedPet[], keys: readonly AgentKey[
  * A sign-in key bots run on that has no token on this Household: they get no answers until it is signed in again
  * (`house key signin <source> <key>`). `ended`: its sign-in has ended (its keeper said so), not only missing here.
  */
-export interface SignedOutKey { key: string; label: string; source: string; ended?: true; /** Why a stored sign-in's token is served to no one (m7). */ withheld?: SigninWithheld; bots: string[] }
+export interface SignedOutKey { key: string; label: string; source: string; ended?: true; /** Why a stored sign-in's token is served to no one (m7). */ withheld?: SigninWithheld; /** Its source's plugin is off: no token until it is on (p6-design.md §4.9). */ off?: SourceOff; bots: string[] }
+
+/** A sign-in's source that is off (its plugin turned off), with that plugin when known. */
+export interface SourceOff { plugin?: { id: string; label: string } }
+
+/** Why a key whose source is off gets no token, and what turns it on: never "sign in again" (nothing is wrong with it). */
+export const sourceOffWords = ({ plugin }: SourceOff) => plugin
+  ? `its sign-in comes from plugin ${plugin.label}, which is off: turn it on (Settings → Plugins, or \`house plugin enable ${plugin.id}\`)`
+  : "its sign-in comes from a plugin that is off: turn it on (Settings → Plugins)";
+
+/**
+ * What a bot's chat says, once each time its key's sign-in plugin is turned off (p6-design.md §4.9): no grace period, and
+ * never "sign in again". `held`: the bot doesn't run without a token (`withoutToken: "refuse"`), so its messages wait;
+ * one that runs on (`empty`) is given them, and its provider's answers are refused until the plugin is on.
+ */
+export const sourceOffNotice = (title: string, key: string, { plugin }: SourceOff, held: boolean) =>
+  `${html(title)} gets no answers: key <b>${html(key)}</b> signs in through ${plugin ? `plugin <b>${html(plugin.label)}</b>` : "a plugin"}, which is off. ${held ? "Messages wait." : "Turn it on to get answers again."}`;
+
+/** The sign-in source a key's value names by its marker (one of this build's sources), if any. */
+export const signinSourceOf = (value: string): string | undefined => knownCredentialSources().find((source) => value.startsWith(source.marker.prefix))?.id;
 
 /**
  * The sign-in keys `placed` bots run on with no live token now (`hasToken`): a harness that places its bots without one
@@ -461,14 +481,15 @@ export interface SignedOutKey { key: string; label: string; source: string; ende
  * here. One that refuses has them unavailable instead (`readiness`) once its grace period is over: the daemon gives
  * those too, as they were placed, while they wait for the key.
  */
-export function signedOutKeys(placed: readonly PlacedPet[], keys: readonly AgentKey[], hasToken: (key: string) => boolean, ended: (key: string) => boolean = () => false, withheld: (key: AgentKey) => SigninWithheld | undefined = () => undefined): SignedOutKey[] {
+export function signedOutKeys(placed: readonly PlacedPet[], keys: readonly AgentKey[], hasToken: (key: string) => boolean, ended: (key: string) => boolean = () => false, withheld: (key: AgentKey) => SigninWithheld | undefined = () => undefined, sourceOff: (source: string) => SourceOff | undefined = () => undefined): SignedOutKey[] {
   const out = new Map<string, SignedOutKey>();
   for (const pet of placed) {
     const key = keys.find((each) => each.name === pet.key);
     const signin = key === undefined ? undefined : sourceUseOf(pet.agent, key.value);
     if (!key || !signin || hasToken(pet.key)) continue;
     const why = withheld(key);
-    const entry = out.get(pet.key) ?? out.set(pet.key, { key: pet.key, label: signin.marker.label, source: signin.source, ...(ended(pet.key) ? { ended: true as const } : {}), ...(why ? { withheld: why } : {}), bots: [] }).get(pet.key)!;
+    const off = sourceOff(signin.source);
+    const entry = out.get(pet.key) ?? out.set(pet.key, { key: pet.key, label: signin.marker.label, source: signin.source, ...(ended(pet.key) ? { ended: true as const } : {}), ...(why ? { withheld: why } : {}), ...(off ? { off } : {}), bots: [] }).get(pet.key)!;
     entry.bots.push(`${pet.house}/${pet.pet}`);
   }
   return [...out.values()];
@@ -489,8 +510,9 @@ export const signinLapsedNotice = (title: string, key: string, label: string, so
   `${html(title)} is unavailable: key <b>${html(key)}</b> (${html(label)}) is not signed in on this Household any more, so it would get no answers. Messages to it wait. It starts again by itself once the sign-in is renewed; if it isn't, sign in again: ${source ? `<code>house key signin ${html(source)} ${html(key)}</code>, or ` : ""}Settings → Keys in the admin.`;
 
 /** What status and `house doctor` say of such a key: that its sign-in has ended when it has, and how to sign in again. */
-export const signedOutLine = ({ key, label, source, ended, withheld, bots }: SignedOutKey) =>
-  withheld ? `key ${key} (${label}): its bots (${bots.join(", ")}) get no answers: ${withheldWords(withheld, signInAgain(source, key))}`
+export const signedOutLine = ({ key, label, source, ended, withheld, off, bots }: SignedOutKey) =>
+  off ? `key ${key} (${label}): its bots (${bots.join(", ")}) get no answers: ${sourceOffWords(off)}`
+    : withheld ? `key ${key} (${label}): its bots (${bots.join(", ")}) get no answers: ${withheldWords(withheld, signInAgain(source, key))}`
     : `key ${key} (${label}): ${ended ? "its sign-in has ended" : "not signed in on this Household"}, so its bots (${bots.join(", ")}) get no answers until it is signed in again: ${signInAgain(source, key)}`;
 
 /**
@@ -522,6 +544,8 @@ export const keptFence = (reason: string) => `The bot isn't answering: ${reason}
 
 /** What a bot's chat says, once, as it is kept (`title`: the bot's name as shown; `label`: its harness's). */
 export const keptNotice = (title: string, label: string) => `${html(title)} isn't answering: its harness, <b>${html(label)}</b>, is not working. Messages to it wait.`;
+/** What a bot's chat is told when its harness's plugin is turned off while it runs (p6-design.md §4.9). */
+export const harnessOffNotice = (title: string, label: string) => `${html(title)} is unavailable: its harness, <b>${html(label)}</b>, was turned off in Household. Messages to it wait.`;
 
 /** A pet's agent, model, mode and key as they resolve, the defaults resolved. */
 export interface Resolved<A extends HarnessFacts = AgentAdapter> { agent: A; model: string; reasoningEffort?: string; mode?: string; settings?: Record<string, string>; key: AgentKey; use: KeyUse }
