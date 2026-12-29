@@ -78,6 +78,7 @@ test("missing file is an empty household; a new house starts with an empty allow
         name: "work",
         resources: { cpus: 8, memoryMiB: 8192 },
         network: { kind: "allowlist", allow: [] },
+        features: { scouts: false, sideworkers: false }, // written out off: a new workspace's
         pets: [{ name: "sibling" }],
         people: { owners: [] },
         channels: [],
@@ -86,7 +87,7 @@ test("missing file is an empty household; a new house starts with an empty allow
   });
   expect(await text()).toBe(
     `version: ${CONFIG_VERSION}\n` + // a new config is written at the latest version
-    "houses:\n  work:\n    resources:\n      cpus: 8\n      memoryMiB: 8192\n    network:\n      allow: []\n    pets:\n      sibling: {}\n",
+    "houses:\n  work:\n    resources:\n      cpus: 8\n      memoryMiB: 8192\n    network:\n      allow: []\n    features:\n      scouts: false\n      sideworkers: false\n    pets:\n      sibling: {}\n",
   );
 });
 
@@ -102,7 +103,7 @@ test("valueless keys (YAML null) read as empty and can be edited", async () => {
   const empty = store("houses:\n");
   expect(await empty.config.load()).toEqual({ daemon: {}, keys: [], houses: [] });
   await empty.config.createHouse("work");
-  expect(await empty.text()).toBe("houses:\n  work:\n    resources:\n      cpus: 8\n      memoryMiB: 8192\n    network:\n      allow: []\n");
+  expect(await empty.text()).toBe("houses:\n  work:\n    resources:\n      cpus: 8\n      memoryMiB: 8192\n    network:\n      allow: []\n    features:\n      scouts: false\n      sideworkers: false\n");
 
   const { config, text } = store("houses:\n  work:\n    network:\n      allow:\n    pets:\n");
   expect(await config.load()).toEqual({
@@ -173,7 +174,7 @@ test("a pet's title and aliases, the house's channels and owners are set from th
   await config.addChannel("work", { kind: "telegram-private", token: "4242:work-bot-token", chat: "100200300", pets: ["sibling"], name: "DM" });
   expect(await text()).toBe(
     `version: ${CONFIG_VERSION}\n` + // a new config is written at the latest version
-    "houses:\n  work:\n    resources:\n      cpus: 8\n      memoryMiB: 8192\n    network:\n      allow: []\n    pets:\n      sibling:\n        title: Sibling\n    people:\n      owners:\n        telegram:\n          - 100200300\n" +
+    "houses:\n  work:\n    resources:\n      cpus: 8\n      memoryMiB: 8192\n    network:\n      allow: []\n    features:\n      scouts: false\n      sideworkers: false\n    pets:\n      sibling:\n        title: Sibling\n    people:\n      owners:\n        telegram:\n          - 100200300\n" +
       "    channels:\n      - kind: telegram-private\n        name: DM\n        token: 4242:work-bot-token\n        chat: 100200300\n        pets:\n          - sibling\n",
   );
   const [house] = (await config.load()).houses;
@@ -687,10 +688,13 @@ test("a grant approved from chat is kept apart from the owner's allowlist: publi
   await expect(store("houses:\n  work:\n    network: {allow: [], granted: ['*']}\n").config.load()).rejects.toThrow("a grant names one exact host");
 });
 
-test("house features default previews off and persist owner-controlled preview settings", async () => {
-  const { houseFeatures } = await import("../../src/core/house-features");
+test("a new workspace has scouts, sideworkers and previews off; owner-controlled features and preview settings persist", async () => {
+  const { houseFeatures, previewSwitch } = await import("../../src/core/house-features");
   const { config, text } = store();
   await config.createHouse("work");
+  const made = (await config.load()).houses[0]!;
+  expect([made.features, houseFeatures(made), previewSwitch(made)]).toEqual([{ scouts: false, sideworkers: false }, { sideworkers: false, scouts: false }, false]);
+  await config.setHouseFeatures("work", { features: { sideworkers: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
   expect(houseFeatures((await config.load()).houses[0]!)).toEqual({ sideworkers: true, scouts: false });
   await config.setHouseFeatures("work", { features: { preview: true, sideworkers: false }, preview: { bindAddress: "0.0.0.0", publicHost: "preview.example.com" } });
   expect((await config.load()).houses[0]).toMatchObject({ features: { preview: true, sideworkers: false }, preview: { bindAddress: "0.0.0.0", publicHost: "preview.example.com" } });
@@ -1251,7 +1255,7 @@ test("a key provider, owner platform and feature this build lacks, and plugins' 
   expect(house!.people.owners).toEqual([{ platform: "whatsapp", id: "+34600000000" }, { platform: "telegram", id: "100200300" }]);
   expect(house!.features).toEqual({ scouts: true, teleport: true });
   // The features this build has keep their meaning and defaults; another is ignored.
-  expect(houseFeatures(house!)).toEqual({ scouts: true, sideworkers: true });
+  expect(houseFeatures(house!)).toEqual({ scouts: true, sideworkers: false });
   expect(unknownFeatures(house!)).toEqual(["teleport"]);
   expect(house).not.toHaveProperty("plugins"); // core reads nothing in them
   expect(workspaceProblems(household.houses, withHttpKinds())).toEqual([]);

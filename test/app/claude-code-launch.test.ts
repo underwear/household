@@ -42,7 +42,8 @@ const PETS = (base: string): Pet[] => [
   pet({ name: "s-meter", key: "api", scout: { definition: "meter", parent: "plain", homePath: join(base, "scout-home"), instructions: "Read the meter.", env: { METER_URL: "https://meter.example.com" }, network: NETWORK } }),
 ];
 
-const house = (base: string): House => ({ name: "work", pets: PETS(base), channels: [], people: { owners: [] }, network: { allow: [] }, secrets: [{ name: "tool", env: "TOOL_TOKEN", hosts: ["tool.example.com"], value: "a-secret-value-1234" }] } as unknown as House);
+// Sideworkers on, as a workspace from before they were off by default has them written out (config migration 15).
+const house = (base: string): House => ({ name: "work", features: { sideworkers: true }, pets: PETS(base), channels: [], people: { owners: [] }, network: { allow: [] }, secrets: [{ name: "tool", env: "TOOL_TOKEN", hosts: ["tool.example.com"], value: "a-secret-value-1234" }] } as unknown as House);
 
 /** Each Claude bot's launch, as a fresh plane launches it with `agents`: env, labels (but identity, made of the rest, and lineage) and mounts. */
 export async function claudeLaunches(agents: HarnessMap): Promise<Record<string, unknown>> {

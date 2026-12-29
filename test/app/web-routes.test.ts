@@ -326,7 +326,7 @@ test("houses: list and one, with the hosts their pets' agents add; me", async ()
   expect(telegramPrivate).toMatchObject({ platform: "telegram", audience: "private", chat: { key: "chat" }, fields: [{ key: "token", mono: true, wide: true }] });
   const work: HouseView = {
     name: "work",
-    features: { preview: false, sideworkers: true, scouts: false, inboxes: false, httpChannels: false },
+    features: { preview: false, sideworkers: false, scouts: false, inboxes: false, httpChannels: false }, // it sets none: each off
     preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" },
     resources: expect.any(Object),
     sideworkerProfiles: [],
@@ -355,7 +355,9 @@ test("create a house, add and remove hosts, delete it: in household.yaml with it
   await signIn();
   const created = await call("POST", "/api/houses", { name: "lab" });
   expect(created.status).toBe(201);
-  expect(await created.json()).toEqual({ house: { name: "lab", features: { preview: false, sideworkers: true, scouts: false, inboxes: false, httpChannels: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" }, resources: expect.any(Object), sideworkerProfiles: [], allow: [], owners: [], channels: [], pets: [] } } satisfies WriteView);
+  expect(await created.json()).toEqual({ house: { name: "lab", features: { preview: false, sideworkers: false, scouts: false, inboxes: false, httpChannels: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" }, resources: expect.any(Object), sideworkerProfiles: [], allow: [], owners: [], channels: [], pets: [] } } satisfies WriteView);
+  // A new workspace: scouts and sideworkers written out off, whatever a migration later does with workspaces that set none.
+  expect((await store.load()).houses.find((house) => house.name === "lab")!.features).toEqual({ scouts: false, sideworkers: false });
   expect(applied).toEqual(["reload"]);
 
   const added = await call("POST", "/api/houses/work/allow", { host: "db.internal:5432" });
@@ -1371,7 +1373,7 @@ test("the features list comes from the registry: Household's own in the owner's 
   expect(listed.map((feature) => feature.name)).toEqual(["sideworkers", "scouts", "notes", "preview", "inboxes"]);
   expect(listed.at(-3)).toEqual(contributed[0]!);
   const house = async () => ((await (await env.call("GET", "/api/houses")).json()) as HouseView[]).find((each) => each.name === "work")!;
-  expect((await house()).features).toMatchObject({ notes: true, sideworkers: true });
+  expect((await house()).features).toMatchObject({ notes: true, sideworkers: false });
   const preview = { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" };
   expect((await env.call("PUT", "/api/houses/work/features", { features: { notes: false }, preview })).status).toBe(200);
   expect((await env.store.load()).houses[0]!.features).toMatchObject({ notes: false });

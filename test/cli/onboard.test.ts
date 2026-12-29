@@ -124,7 +124,7 @@ test("Enter all the way: a Claude key, a workspace with a budget, a group found 
   expect(home.people.owners).toMatchObject([{ platform: "telegram", id: "777" }]);
   expect(home.channels).toMatchObject([{ kind: "telegram-group", chat: GROUP, token: TOKEN, pets: ["assistant"] }]);
   expect(home.pets).toMatchObject([{ name: "assistant", title: "Assistant", agent: "claude-code-tmux", key: "claude", cpus: 2, memoryMiB: 1024 }]);
-  expect(houseFeatures(home)).toMatchObject({ scouts: true, sideworkers: true });
+  expect(houseFeatures(home)).toMatchObject({ scouts: true, sideworkers: false });
   expect(home.scouts?.length).toBeGreaterThan(0); // the General scout, seeded as the features are written
   expect(calls).toEqual(["start"]);
   const said = io.said();

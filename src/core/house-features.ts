@@ -1,10 +1,14 @@
 import { z } from "zod";
 import { roleOf } from "./agent-profile";
 
-/** House-owned capabilities. Skills stay discoverable even when their capability is disabled. */
+/**
+ * House-owned capabilities. Skills stay discoverable even when their capability is disabled. Each is off in a new
+ * workspace (`default`, written out when one is made: `NEW_WORKSPACE_FEATURES`); a workspace made before sideworkers
+ * were off by default has its switches written out as they were (config migration 15), so it keeps what it had.
+ */
 export const HOUSE_FEATURES = {
   scouts: { label: "Scouts", description: "Bots can call specialists with their own access. You review everything that passes between them.", default: false },
-  sideworkers: { label: "Sideworkers", description: "A bot can start sideworkers: harnesses in VMs of their own. Off pauses the running ones.", default: true },
+  sideworkers: { label: "Sideworkers", description: "A bot can start sideworkers: harnesses in VMs of their own. Off pauses the running ones.", default: false },
 } as const;
 export type HouseFeature = keyof typeof HOUSE_FEATURES;
 /**
@@ -23,6 +27,11 @@ export type KeptSwitch = keyof typeof KEPT_SWITCHES;
 /** Whether `name` is a switch core keeps reading though a plugin brings it (`KEPT_SWITCHES`). */
 export const isKeptSwitch = (name: string): name is KeptSwitch => Object.hasOwn(KEPT_SWITCHES, name);
 export type HouseFeatures = { -readonly [K in HouseFeature]: boolean };
+/**
+ * The switches a new workspace is made with: each of Household's own at its default, written out, so it reads the same
+ * whatever a later migration or default does with workspaces that set none.
+ */
+export const NEW_WORKSPACE_FEATURES: Readonly<HouseFeatures> = Object.fromEntries(Object.entries(HOUSE_FEATURES).map(([name, feature]) => [name, feature.default])) as HouseFeatures;
 /**
  * A workspace's `features` as household.yaml has them: a switch (true or false) by name. The names `HOUSE_FEATURES`
  * registers are read, each with its default when absent; any other (a feature this build does not have: removed, or

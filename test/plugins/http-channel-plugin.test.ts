@@ -326,10 +326,12 @@ test("upgrade: a household.yaml from before the HTTP channel was a plugin (an en
   expect([response.status, await response.text()]).toEqual([200, "Got it."]);
   expect((await ask("a-wrong-token-of-the-endpoint")).status).toBe(401);
   // Its caller is still the owner its path names; the endpoint, its owner and the switch are as written (no migration:
-  // what the start writes of its own, its version and budget, touches none of them), and no plugins section is added.
+  // what the start writes of its own, its version, budget and the helper switches as they read before (migration 15),
+  // touches none of them), and no plugins section is added.
   const written = parse(readFileSync(paths.configFile, "utf8"));
   const before = parse(yaml);
-  for (const key of ["channels", "people", "features"]) expect(written.houses.work[key]).toEqual(before.houses.work[key]);
+  for (const key of ["channels", "people"]) expect(written.houses.work[key]).toEqual(before.houses.work[key]);
+  expect(written.houses.work.features).toEqual({ ...before.houses.work.features, scouts: false, sideworkers: true });
   expect(written.plugins).toBeUndefined();
   const house = async () => ((await callControl<{ status: number; body: unknown }>(paths.socket, "/api", { method: "GET", path: "/api/houses/work" }))!.body as HouseView);
   expect((await house()).owners).toContainEqual(expect.objectContaining({ platform: "http", id: "homepod", problem: null }));

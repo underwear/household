@@ -1425,7 +1425,7 @@ test("a bot's sideworker taking more than half of what is free never pauses its 
   const sizes: Record<string, number> = { sibling: 2, "sw-one": 5 };
   const list = runtime.listContainers.bind(runtime);
   runtime.listContainers = async (label) => (await list(label)).map((vm) => ({ ...vm, ...(vm.state === "running" ? { resources: { cpus: sizes[vm.labels["household.pet"] ?? ""] ?? 1, memoryMiB: 1024 } } : {}) }));
-  await Bun.write(paths.configFile, houses(workspace("work", { more: "    resources: {cpus: 8, memoryMiB: 8192}\n", pets: ["sibling: {key: claude, cpus: 2}"] })));
+  await Bun.write(paths.configFile, houses(workspace("work", { more: "    resources: {cpus: 8, memoryMiB: 8192}\n    features: {sideworkers: true}\n", pets: ["sibling: {key: claude, cpus: 2}"] })));
   setWorkers(deps.records.agentRecords, ([{ house: "work", name: "sw-one", parent: "sibling", cwd: "/home/agent", createdAt: 1, cpus: 5, memoryMiB: 1024 }]));
   const daemon = await startDaemon(deps);
   try {
@@ -4566,6 +4566,7 @@ test("a previously failed setup is still announced as degraded without automatic
 test("a resumed sideworker holds restored follow-ups until ready and dispatches its initial task first", async () => {
   const { config, deps } = setup();
   await config.createHouse("work");
+  await config.setHouseFeatures("work", { features: { sideworkers: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } }); // off in a new workspace
   await config.addPet("work", "sibling", { agent: "claude-code-tmux", key: "claude" });
   await connect(config, "work");
   const sent: string[] = [];
@@ -4616,6 +4617,7 @@ test("a sideworker whose bot is unavailable mid-start waits, and starts from the
   let signedIn = false;
   const keepers = new Map([["claude-signin", async ({ keys, onToken }: KeeperOptions) => { for (const { name } of keys) await onToken(name, signedIn ? "token-of-the-sign-in" : undefined); return { stop() {} }; }]]);
   await config.createHouse("work");
+  await config.setHouseFeatures("work", { features: { sideworkers: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } }); // off in a new workspace
   await config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
   await config.addPet("work", "sibling", { key: "sub", agent: "tester" });
   await connect(config, "work");

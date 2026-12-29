@@ -1,4 +1,4 @@
-import { isMap, isScalar, isSeq, visit, type Document, type YAMLMap } from "yaml";
+import { isAlias, isMap, isScalar, isSeq, visit, type Document, type Node, type YAMLMap } from "yaml";
 import { CAPABILITY_TEMPLATES, GENERAL_SCOUT, LEGACY_BROWSER_INSTALL_HOSTS, LEGACY_NODE_INSTALLS } from "../builtin-capabilities";
 import { HouseholdError } from "../core/errors";
 import { DEFAULT_WORKSPACE_RESOURCES, workspaceBudget } from "../core/resources";
@@ -33,6 +33,7 @@ export const CONFIG_MIGRATIONS: readonly ConfigMigration[] = [
   { id: 9, store: "config", name: "the browser capability downloads Chromium from Google's storage too", change: migrateBrowserStorage },
   { id: 10, store: "config", name: "inbox names made from what they watch (an address, a server, a bot) become a name by their kind", change: migrateInboxTitles },
   { id: 14, store: "config", name: "owners left behind by removed HTTP endpoints are removed", change: migrateEndpointOwners },
+  { id: 15, store: "config", name: "scouts and sideworkers are off in a new workspace: each workspace has its switches written out as they were", change: migrateHelperSwitches },
 ];
 
 /** The houses the config names. */
@@ -348,5 +349,45 @@ export function migrateEndpointOwners(doc: Document): void {
       node.items = node.items.filter((item) => endpoints.has(idOf(item)));
       if (node.items.length === 0) doc.deleteIn(path);
     } else if (node !== undefined && node !== null && !(isScalar(node) && node.value === null) && !endpoints.has(idOf(node))) doc.deleteIn(path);
+  }
+}
+
+/**
+ * The scouts and sideworkers switches as a workspace without them read before this version, frozen here
+ * (`HOUSE_FEATURES` has today's defaults: both off).
+ */
+const LEGACY_HELPER_SWITCHES = { scouts: false, sideworkers: true } as const;
+
+/** The node at `path`, each YAML alias on the way followed (`getIn` stops at one): undefined where there is none. */
+function resolvedIn(doc: Document, path: readonly string[]): unknown {
+  let node: unknown = doc.contents;
+  for (const key of path) {
+    if (isAlias(node)) node = node.resolve(doc);
+    if (!isMap(node)) return undefined;
+    node = node.get(key, true);
+  }
+  return isAlias(node) ? node.resolve(doc) : node;
+}
+
+/**
+ * Scouts and sideworkers are off in a new workspace now: each workspace gets the switch it does not set written out
+ * as it read before (`LEGACY_HELPER_SWITCHES`), so it keeps what it had; one it sets stays as it is. A switch shared
+ * by YAML alias is written where the alias points: the same value for every workspace that shares it.
+ */
+export function migrateHelperSwitches(doc: Document): void {
+  const missing = (features: unknown) => (Object.keys(LEGACY_HELPER_SWITCHES) as (keyof typeof LEGACY_HELPER_SWITCHES)[]).filter((name) => !(isMap(features) && features.has(name)));
+  for (const house of houseNames(doc)) {
+    const node = resolvedIn(doc, ["houses", house]);
+    const features = resolvedIn(doc, ["houses", house, "features"]);
+    const names = missing(features);
+    if (!names.length) continue;
+    if (isMap(features)) {
+      for (const name of names) features.set(name, doc.createNode(LEGACY_HELPER_SWITCHES[name]));
+      continue;
+    }
+    // No features yet (or an empty `features:`): a map of both, in the workspace's own place.
+    const written = doc.createNode(Object.fromEntries(names.map((name) => [name, LEGACY_HELPER_SWITCHES[name]]))) as Node;
+    if (isMap(node)) node.set("features", written);
+    else if (node === undefined || node === null || (isScalar(node) && node.value === null)) setIn(doc, ["houses", house, "features"], written);
   }
 }

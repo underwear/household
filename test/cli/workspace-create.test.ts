@@ -29,6 +29,8 @@ test("Household stopped: a name with records of kept accounts is refused, one th
   // No database yet: created.
   expect(recordedSources(database, "lab")).toEqual({ sources: [] });
   expect((await house(dirs, "workspace", "create", "lab")).code).toBe(0);
+  // Written out off: a config from before versions, migrated at the next start, takes it for no old workspace.
+  expect(readFileSync(config, "utf8")).toContain("  lab:\n    resources:\n      cpus: 8\n      memoryMiB: 8192\n    network:\n      allow: []\n    features:\n      scouts: false\n      sideworkers: false\n");
   // A workspace "den" deleted keeping its GitHub App accounts: refused, saying how; nothing written.
   const store = new SqliteStore(database);
   store.sourceHouses.track("github-app", "github-app", "den", 1);

@@ -67,7 +67,7 @@ test("each pet is placed with the system prompt of its role", () => {
 
 test("with the HTTP previews plugin not on, its agents are told nothing of previews, not even that they are off; on, as before", () => {
   const worker = { ...pet, name: "pet-w1", sideworker: { parent: "pet", cwd: "/home/agent/work" } } as never;
-  const household: Household = { daemon: {}, keys, houses: [{ name: "work", network: { kind: "allowlist", allow: [] }, features: { preview: false }, pets: [pet, worker], people: { owners: [] }, channels: [] }] };
+  const household: Household = { daemon: {}, keys, houses: [{ name: "work", network: { kind: "allowlist", allow: [] }, features: { preview: false, sideworkers: true }, pets: [pet, worker], people: { owners: [] }, channels: [] }] };
   // Its plugin on, its switch off: "Off in this workspace" names it, for the bot and its sideworker, as before.
   const on = placePets(agents, household, undefined, Object.assign(() => [], { unavailable: () => [] })).placed;
   expect(on[0]!.instructions).toContain("Off in this workspace\n- Scouts, HTTP previews, Inboxes: your human can turn them on");
