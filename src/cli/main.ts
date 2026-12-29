@@ -41,9 +41,8 @@ import type { SetupCatalog } from "../core/onboarding";
 import { onboard, onboardingStart, runnableNow, setupThroughDaemon, type OnboardDeps } from "./onboard";
 import { update } from "./update";
 import { restartAfterUpdate, runService, SERVICE_USAGE, type ServiceCommandDeps } from "./service";
-import { accountOf, machineLoginService, type LoginService } from "../app/login-service";
+import { machineLoginService } from "../app/login-service";
 import { installedHouse } from "../infra/release";
-import { launchdLog, serviceManagerOf } from "../core/login-service";
 import { consoleTerminal } from "./terminal";
 import { daemonWatch } from "./telegram/setup-watch";
 import { daemonLog, daemonState, ensureDaemon, onboardingDaemon, startDetached } from "./background-daemon";
@@ -287,20 +286,21 @@ async function startOnboarding(paths: Paths, { display, setup }: { display: Fact
 
 /** What `house service` and `house update` run with: this machine's login service, its daemon, this terminal. */
 function serviceCommands(paths: Paths): ServiceCommandDeps {
-  let local: LoginService | undefined;
-  const account = accountOf(process.env);
+  let local: ReturnType<typeof machineLoginService> | undefined;
   return {
     call: async (method, path, body, timeoutMs) => {
       const answer = await callControlOnce<ApiAnswer>(paths.socket, "/api", { method, path, ...(body === undefined ? {} : { body }) } satisfies ApiCall, { timeoutMs });
       return "absent" in answer ? "absent" : { status: answer.result.status, body: answer.result.body };
     },
-    local: () => (local ??= machineLoginService({ platform: process.platform, ...account, uid: process.getuid?.() ?? 0, paths, house: installedHouse(), say })),
+    // Its answer is not waited on for good: the lock is what tells the stop is done.
+    stopDaemon: async () => { await callControlOnce(paths.socket, "/stop", {}, { timeoutMs: 10_000 }).catch((error: unknown) => { if (!(error instanceof UnknownOutcome)) throw error; }); },
+    startInBackground: () => startDetached({ execPath: process.execPath, argv: process.argv, env: process.env, stateDir: paths.stateDir }),
+    local: () => (local ??= machineLoginService({ platform: process.platform, uid: process.getuid?.() ?? 0, paths, house: installedHouse(), fallbackHome: homedir(), say })),
     // Bounded: a Household that takes the connection and never answers is no answer.
     state: () => Promise.race([daemonState(paths.socket).catch(() => undefined), Bun.sleep(5_000).then(() => undefined)]),
     asking: { interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY), ask: (question) => consoleTerminal().ask(question) },
-    say, sayJson,
+    say, note, sayJson,
     exitCode: (code) => { process.exitCode = code; },
-    ...(serviceManagerOf(process.platform) === "launchd" ? { log: launchdLog(account.home) } : {}),
   };
 }
 
@@ -555,7 +555,7 @@ async function main(argv: string[]): Promise<void> {
   if (command === "update" && args.length <= 1) {
     const commands = serviceCommands(paths);
     await update({ tag: args[0], restartService: (house) => restartAfterUpdate(house, {
-      installed: async () => (await commands.local().status()).kind !== "missing",
+      installed: async () => (await (await commands.local()).status()).kind !== "missing",
       run: async (each) => Bun.spawn(each, { stdin: "inherit", stdout: "inherit", stderr: "inherit" }).exited,
       local: commands.local, say, commands,
     }) });

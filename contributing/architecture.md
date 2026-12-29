@@ -339,69 +339,65 @@ freezing the daemon.
 
 ### The login service
 
-`house service install | remove | status | restart` and the admin's **Run Household when you log in** (Settings) are
-one implementation, `app/login-service.ts` (`createLoginService`), run in two places: inside the daemon behind
-`/api/service` (`app/login-service-routes.ts`; the admin, and the CLI while Household answers), and in the CLI
-(`cli/service.ts`) when none answers or an older one has no such route (a 404), and always for `restart`. The layers:
+`house service install | remove | status | restart` is one implementation, `app/login-service.ts`
+(`createLoginService`). Every change runs in the CLI (`cli/service.ts`), which is never the process it stops: nothing is
+handed over from inside the daemon, deferred or detached. The daemon only shows the status (`GET /api/service`,
+`app/login-service-routes.ts`; the admin's Settings page, with the commands to copy), and offers its control socket's
+`/stop` (its graceful stop, as a signal does) for an install the owner confirmed. The layers:
 
 - `core/login-service.ts`: the one definition. `serviceUnit` (the launchd plist and the systemd user unit, a pure
   template of the platform, the user database's home, install.sh's `<install home>/bin/house` and the config and state
   folders when not the defaults; a path with a control character is refused), `readServiceText` (any service file of
-  `house start`, as it reads: its program, wrapper, folders, stop settings) and `serviceWarnings` (what it lacks of the
-  rules, or what can't be told from it). Each encoding has its exact reader: XML entities, the `/bin/sh -c` word,
-  systemd's command line (`%` and `$` doubled) and `Environment=` (only `%` doubled), each decoded in one pass; tests
-  hold the round trips. `house doctor` (`serviceStopFindings`) and the generator share the rules: the generator's files
-  read with no warning, and the documented examples equal its text. `SERVICE_TEMPLATE` is raised whenever the written
-  text changes; the marker comment that carries it is what makes a file Household's own.
-- `infra/service-supervisor.ts`: `Supervisor` (launchctl or systemctl, async and bounded through `runCommand`) and
-  `ServiceFiles` (a regular file only, written atomically with mode 644 and every byte, never through a link).
-  `infra/service-units.ts` reads the user's and the system's service files; a binary plist is told by its magic and
-  always converted (`plutil` over stdin, output capped, a count and time budget per folder), and one that can't be is
-  `unchecked`.
+  `house start`: its program, wrapper, folders, stop settings) and `serviceWarnings` (what it lacks of the rules, or
+  what can't be told from it). Each encoding has its exact reader (XML entities, the `/bin/sh -c` word, systemd's
+  command line with `%` and `$` doubled, `Environment=` with only `%` doubled), each decoded in one pass; tests hold the
+  round trips. `house doctor` and the generator share the rules. The marker that makes a file Household's own is a
+  comment line in a fixed place (the unit's first line, the plist's second after its XML declaration), carrying
+  `SERVICE_TEMPLATE`, raised whenever the written text changes.
+- `infra/service-supervisor.ts`: `Supervisor` (launchctl or systemctl, async and bounded) and `ServiceFiles`. A write is
+  an exclusive temporary file beside the target, then a hard link where nothing is (it fails if anything came
+  meanwhile) or a rename only after the target, read again right before, carries the marker; a removal reads the
+  marker again right before.
+- `infra/service-units.ts` reads the user's and the system's service files and fails closed: a regular file that can't
+  be read or is too big, a binary plist that doesn't convert (`plutil` over stdin, bounded), a folder that can't be
+  listed, or a scan past its limits is `unchecked`, which blocks install and restart. An absent folder is nothing.
 - `infra/instance-lock.ts` `lockHolder`: who holds the lock by `holdInstanceLock`'s own rules (alive, this user's,
-  this boot); a lock of another boot is no holder.
+  this boot).
 
 Decisions (refuse rather than track):
 
-- **One Household at a time.** Install refuses beside another supervisor of Household: another user service of this
-  state folder, any system service of `house start`, a system file that can't be told, or a service that runs the lock
-  holder as its own (`Supervisor.supervisorOf`: launchd's `launchctl list`; systemd's cgroup with its scope, counted
-  only when the unit's `MainPID` is that process or its `ExecStart` runs `house start`, so a terminal inside some
-  unit is not a supervisor). A command holding the lock (an export, an import) is refused, not waited for.
-- **Only its own file.** Missing, ours (the marker), foreign (another program's, or a service set up by hand) and
-  unreadable are four cases; only ours is ever written over or removed, and the file is read again before removal.
-  A file of ours that gives Household other folders than the caller's is another Household's: refused, never switched.
-- **No signals.** Nothing signals a process by its pid. A Household running outside the service is handed over only
-  by itself: the owner confirms the hand-over for that pid (`TakeOverNeeded`, a 409 the admin and the CLI turn into a
-  question, asked again when another pid runs now), the service is loaded first with its start asked for (systemd:
-  enabled and started; launchd: loaded, or reloaded when its loaded job has an older file, before anything stops), and
-  then the daemon runs its own graceful stop (`ServiceSelf.stop`). The service's copy is refused by the instance lock
-  until then. A Household that doesn't answer is refused with words; the CLI never stops it.
-- **launchd's cut-off.** launchd may kill a job on `bootout` or `kickstart -k` past its own limit (60 s reported).
-  So a restart with the same file is `launchctl kill SIGTERM` (Household's own stop, `KeepAlive` starts it again); a
-  reload with a changed file and a removal are a detached helper (`LAUNCHD_SCRIPT`): that SIGTERM, a wait until the pid
-  is gone (else nothing more, exit 2), bootout, a wait until launchd lets the job go, and for a reload bootstrap tried
-  again for a minute (exit 1 with the command when it can't). systemd's steps are its own jobs (`--no-block`).
-- **After the answer.** Work that stops the answering daemon is put on its answer (`app/after-answer.ts`
-  `answerThen`): it runs when the body has been handed to the connection whole (the stream's last read), never on a
-  timer, and not at all when the caller went away. The control socket's `/api` takes it off the inner answer and puts
-  it on its own reply. Every change runs alone (one async queue in the service), raises a generation, and deferred work
-  runs only if no change came since and its purpose still holds (checked again when it runs).
-- **Restart and updates.** `restart` runs install's guards and never loads a service that isn't loaded (the owner
-  stopped it), never restarts one while Household runs outside it, and returns `skipped` with what to do. `house
-  update` (the old release's code) runs the new release's `house service restart` (exit 0: done and confirmed); a
-  release without the command (exit 2: going back) is restarted with the running CLI's own, and what to do by hand is
-  said in commands that release has.
-- **Confirmed, not assumed.** A helper started is not a service reloaded: the CLI waits for its exit, then for the
-  old Household's lock to be let go and the lock's new holder to be the very process the service runs, and answering.
-  What can't be confirmed is said, and the command exits 1. A write to the running daemon whose answer doesn't come
-  whole is never sent again, nor done locally; only reads fall back.
+- **One Household at a time.** Install and restart refuse beside another supervisor of Household: another user service
+  of this state folder, any system service of `house start`, an unchecked file, or a service that runs the lock holder
+  as its own (`Supervisor.supervisorOf`: launchd's `launchctl list`; systemd's innermost `.service` of the process's
+  cgroup with its scope, counted only when its `MainPID` is that process or its `ExecStart` runs `house start`). The
+  refusal says how to recover for that case, never a bare bootout.
+- **Only its own file, never a job by name.** Missing, ours, foreign and unreadable are four cases; only ours is ever
+  written over or removed. Without our file at its place, nothing is done to a job loaded under its name. A file of
+  ours for other folders, or whose command can't be read, is refused, its effective folders said.
+- **Install.** No Household running: write, load, and if the load fails remove the file just written. A Household
+  running outside that answers: the owner's word for its pid, then its own `/stop`, the lock waited for (150 s), then the
+  same install; if that fails, Household is started again in the background as onboarding starts it. One that doesn't
+  answer is refused. An older file of ours: what runs stopped and gone first, unloaded, rewritten, loaded, put back if
+  the load fails.
+- **launchd's cut-off.** launchd may kill a job on `bootout` or `kickstart -k` past its own limit (60 s reported). A
+  stop is `launchctl kill SIGTERM`, and a bootout only once the CLI has seen that process gone (else nothing more is
+  done); a bootout is waited for until launchd lets the job go.
+- **Restart and updates act only on affirmative evidence:** our file there, the job loaded, and the lock held by the
+  very process the service runs. Then `launchctl kill SIGTERM` (`KeepAlive` starts it again) or `systemctl --user
+  restart`, with the file as it is (an older one is said, for `house service install`). Anything else is `skipped`, with
+  what to do; a stopped or failed service is never started. `house update` runs the new release's `house service
+  restart` (exit 0: done and confirmed), or this release's own for a release without the command (exit 2).
+- **Confirmed, not assumed.** After a change the CLI waits for the old Household's lock to be let go and the lock's new
+  holder to be the process the service runs, and answering; a stop, for the lock let go with no process of the service
+  holding it. What can't be confirmed is said, and the command exits 1. Only reads of the running daemon fall back to
+  the CLI's own look (no answer, or an older daemon's 404).
 
-Tests: `test/core/login-service.test.ts` (templates, round trips, the shared rules), `test/app/login-service.test.ts`
-(every path and transition over a fake supervisor, both reviews' probes), `test/app/after-answer.test.ts`,
-`test/infra/service-supervisor.test.ts` (the real commands against stub `launchctl` and `systemctl` scripts, and the
-helper script), `test/infra/service-units.test.ts`, `test/cli/service.test.ts` (with the real route behind the real
-control socket), `web/login-service.test.tsx`. Nothing runs a real supervisor or touches a real home.
+Tests: `test/core/login-service.test.ts` (templates, round trips, the marker, the shared rules),
+`test/app/login-service.test.ts` (every decision over a fake supervisor, the reviews' probes),
+`test/infra/service-supervisor.test.ts` (the real commands against stub `launchctl` and `systemctl`, the owned write),
+`test/infra/service-units.test.ts`, `test/cli/service.test.ts`, `test/app/login-service-routes.test.ts` (the status
+over a real control socket and behind the sign-in), `web/login-service.test.tsx`. Nothing runs a real supervisor or
+touches a real home.
 
 ## Bots and their VMs
 

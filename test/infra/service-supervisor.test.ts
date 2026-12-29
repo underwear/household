@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { launchdSupervisor, LAUNCHD_SCRIPT, serviceFiles, spawnDetached, systemdSupervisor } from "../../src/infra/service-supervisor";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { launchdSupervisor, NotOwned, serviceFiles, systemdSupervisor, writeServiceFile } from "../../src/infra/service-supervisor";
+import { serviceMarked } from "../../src/core/login-service";
 import { tempDir } from "../helpers";
 
 /*
  * The supervisors' real commands, run against stub `launchctl`, `systemctl` and `loginctl` scripts in a temporary
- * folder that log their arguments: never the machine's own. The helper script is run for real, its `sleep` a no-op.
+ * folder that log their arguments: never the machine's own.
  */
 
 /** A stub command at `<dir>/<name>`: logs its arguments to `<dir>/calls`, then runs `body` (sh). */
@@ -17,19 +18,11 @@ function stub(dir: string, name: string, body: string): string {
 }
 const calls = (dir: string) => (existsSync(join(dir, "calls")) ? readFileSync(join(dir, "calls"), "utf8").trim().split("\n") : []);
 const noWait = async () => {};
-const ran = { exited: Promise.resolve(0) };
-
-/** Runs the helper script with `sleep` a no-op (its waits are bounded by counts, not time); its exit code and stderr. */
-async function runHelper(args: string[]): Promise<{ code: number; stderr: string }> {
-  const child = Bun.spawn(["/bin/sh", "-c", `sleep() { :; }\n${LAUNCHD_SCRIPT}`, "household-service", ...args], { stdout: "pipe", stderr: "pipe" });
-  const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
-  return { code, stderr };
-}
 
 test("launchd: its state from launchctl print; loaded or not, and the pid it runs", async () => {
   const dir = tempDir();
   const launchctl = stub(dir, "launchctl", `[ -e "${dir}/loaded" ] || exit 113\nprintf '\\tstate = running\\n\\tpid = 4321\\n'`);
-  const supervisor = launchdSupervisor({ uid: 501, launchctl, log: join(dir, "log") });
+  const supervisor = launchdSupervisor({ uid: 501, launchctl });
   expect(await supervisor.state()).toEqual({ loaded: false });
   writeFileSync(join(dir, "loaded"), "");
   expect(await supervisor.state()).toEqual({ loaded: true, pid: 4321 });
@@ -38,94 +31,52 @@ test("launchd: its state from launchctl print; loaded or not, and the pid it run
 test("launchd: a bootstrap refused (the I/O error right after a bootout) is tried again; refused every time, said with launchctl's words", async () => {
   const dir = tempDir();
   const launchctl = stub(dir, "launchctl", `n=$(cat "${dir}/n" 2>/dev/null || echo 0); echo $((n + 1)) > "${dir}/n"\n[ "$n" -ge 2 ] && exit 0\necho "Bootstrap failed: 5: Input/output error" >&2; exit 5`);
-  await launchdSupervisor({ uid: 501, launchctl, log: join(dir, "log"), wait: noWait }).load("/x/agent.plist");
+  await launchdSupervisor({ uid: 501, launchctl, wait: noWait }).load("/x/agent.plist");
   expect(calls(dir)).toEqual(Array(3).fill("bootstrap gui/501 /x/agent.plist"));
   const never = tempDir();
   const refusing = stub(never, "launchctl", 'echo "Bootstrap failed: 5: Input/output error" >&2; exit 5');
-  await expect(launchdSupervisor({ uid: 501, launchctl: refusing, log: join(never, "log"), wait: noWait }).load("/x/agent.plist")).rejects.toThrow("launchctl bootstrap gui/501 /x/agent.plist failed: Bootstrap failed: 5: Input/output error");
+  await expect(launchdSupervisor({ uid: 501, launchctl: refusing, wait: noWait }).load("/x/agent.plist")).rejects.toThrow("launchctl bootstrap gui/501 /x/agent.plist failed: Bootstrap failed: 5: Input/output error");
 });
 
-test("Opus M1: launchd never kills Household: a restart is launchctl kill SIGTERM; a reload and a removal are the helper, with the pid to wait for", async () => {
+test("Opus M1: launchd never kills Household: a stop and a restart are launchctl kill SIGTERM; a bootout is waited for until launchd lets the job go", async () => {
   const dir = tempDir();
-  const launchctl = stub(dir, "launchctl", "exit 0");
-  const spawned: string[][] = [];
-  const supervisor = launchdSupervisor({ uid: 501, launchctl, log: join(dir, "household.log"), spawn: (command) => { spawned.push(command); return ran; } });
-  await supervisor.restart();
-  expect(calls(dir)).toEqual(["kill SIGTERM gui/501/dev.agents-household.house"]);
-  await supervisor.reload("/x/agent.plist", 41);
-  await supervisor.unload(41);
-  await supervisor.unload(undefined);
-  expect(spawned.map((command) => command.slice(4))).toEqual([
-    ["reload", launchctl, "gui/501", "dev.agents-household.house", "/x/agent.plist", "41"],
-    ["remove", launchctl, "gui/501", "dev.agents-household.house", "", "41"],
-    ["remove", launchctl, "gui/501", "dev.agents-household.house", "", ""],
-  ]);
-  expect(spawned[0]!.slice(0, 3)).toEqual(["/bin/sh", "-c", LAUNCHD_SCRIPT]);
-  // forget only removes the file: the job stays loaded until unloaded.
-  const order: string[] = [];
-  await supervisor.forget(() => order.push("rm"));
-  expect(order).toEqual(["rm"]);
-});
-
-test("the helper: SIGTERM through launchd, the pid waited for until it is gone, then bootout, a wait until launchd lets it go, then bootstrap again after an I/O error", async () => {
-  const dir = tempDir();
-  const victim = Bun.spawn(["sleep", "60"]);
   writeFileSync(join(dir, "loaded"), "");
+  // The job lingers a moment after bootout.
   const launchctl = stub(dir, "launchctl", [
     'case "$1" in',
-    `  kill) kill -TERM ${victim.pid} ;;`,
-    `  bootout) rm -f "${dir}/loaded" ;;`,
-    `  print) [ -e "${dir}/loaded" ] || exit 113 ;;`,
-    `  bootstrap) if [ -e "${dir}/refused" ]; then touch "${dir}/loaded"; else touch "${dir}/refused"; echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; fi ;;`,
+    `  bootout) echo 2 > "${dir}/left" ;;`,
+    `  print) n=$(cat "${dir}/left" 2>/dev/null || echo 9); [ "$n" -le 0 ] && exit 113; echo $((n - 1)) > "${dir}/left" ;;`,
     "esac",
   ].join("\n"));
-  expect((await runHelper(["reload", launchctl, "gui/501", "dev.agents-household.house", "/x/agent.plist", String(victim.pid)])).code).toBe(0);
-  await victim.exited;
+  const supervisor = launchdSupervisor({ uid: 501, launchctl, wait: noWait });
+  await supervisor.stop();
+  await supervisor.restart();
+  await supervisor.unload();
+  await supervisor.reread();
   expect(calls(dir)).toEqual([
     "kill SIGTERM gui/501/dev.agents-household.house",
+    "kill SIGTERM gui/501/dev.agents-household.house",
     "bootout gui/501/dev.agents-household.house",
-    "print gui/501/dev.agents-household.house",
-    "bootstrap gui/501 /x/agent.plist",
-    "bootstrap gui/501 /x/agent.plist",
+    "print gui/501/dev.agents-household.house", "print gui/501/dev.agents-household.house", "print gui/501/dev.agents-household.house",
   ]);
-  // A removal stops at bootout.
-  const gone = tempDir();
-  const plain = stub(gone, "launchctl", 'case "$1" in print) exit 113 ;; esac');
-  expect((await runHelper(["remove", plain, "gui/501", "dev.agents-household.house", "", ""])).code).toBe(0);
-  expect(calls(gone)).toEqual(["bootout gui/501/dev.agents-household.house", "print gui/501/dev.agents-household.house"]);
-}, 20_000);
-
-test("GPT M2: the helper never leaves the service unloaded unsaid: a pid that doesn't go stops it before bootout (exit 2); a bootstrap that never takes exits 1 with the command", async () => {
-  const dir = tempDir();
-  const stubborn = Bun.spawn(["sleep", "60"]);
-  try {
-    const launchctl = stub(dir, "launchctl", "exit 0");
-    const stuck = await runHelper(["reload", launchctl, "gui/501", "dev.agents-household.house", "/x/agent.plist", String(stubborn.pid)]);
-    expect(stuck.code).toBe(2);
-    expect(stuck.stderr).toContain("is still stopping: its service is left as it is");
-    expect(calls(dir).filter((line) => line.startsWith("bootout"))).toEqual([]);
-  } finally { stubborn.kill(); }
-  const never = tempDir();
-  const refusing = stub(never, "launchctl", 'case "$1" in print) exit 113 ;; bootstrap) exit 5 ;; esac');
-  const failed = await runHelper(["reload", refusing, "gui/501", "dev.agents-household.house", "/x/agent.plist", ""]);
-  expect(failed.code).toBe(1);
-  expect(failed.stderr).toContain("could not load /x/agent.plist again: run launchctl bootstrap gui/501 /x/agent.plist");
-  expect(calls(never).filter((line) => line.startsWith("bootstrap"))).toHaveLength(30);
-  // launchd refusing the SIGTERM: nothing more done (exit 3).
+  expect(calls(dir).some((line) => line.startsWith("kickstart"))).toBe(false);
+  // GPT G: a job that stays loaded after bootout is a failure, never reported as done.
+  const stays = tempDir();
+  const sticky = stub(stays, "launchctl", "exit 0");
+  await expect(launchdSupervisor({ uid: 501, launchctl: sticky, wait: noWait }).unload()).rejects.toThrow("launchctl bootout gui/501/dev.agents-household.house failed: it is still loaded a minute later");
+  // A SIGTERM launchd refuses: said.
   const deaf = tempDir();
-  const refuser = stub(deaf, "launchctl", 'case "$1" in kill) exit 1 ;; esac');
-  expect((await runHelper(["remove", refuser, "gui/501", "dev.agents-household.house", "", "1"])).code).toBe(3);
-  expect(calls(deaf)).toEqual(["kill SIGTERM gui/501/dev.agents-household.house"]);
-}, 30_000);
+  await expect(launchdSupervisor({ uid: 501, launchctl: stub(deaf, "launchctl", 'echo "Could not find service" >&2; exit 113') }).stop()).rejects.toThrow("launchctl kill SIGTERM gui/501/dev.agents-household.house failed: Could not find service");
+});
 
 test("launchd: which service runs a pid as its own, from launchctl list", async () => {
   const dir = tempDir();
   const launchctl = stub(dir, "launchctl", "printf 'PID\\tStatus\\tLabel\\n4321\\t0\\tdev.agents-household.house\\n-\\t0\\tcom.other\\n99\\t0\\tlocal.household\\n'");
-  const supervisor = launchdSupervisor({ uid: 501, launchctl, log: join(dir, "log") });
+  const supervisor = launchdSupervisor({ uid: 501, launchctl });
   expect([await supervisor.supervisorOf(4321), await supervisor.supervisorOf(99), await supervisor.supervisorOf(7)]).toEqual([{ name: "dev.agents-household.house", scope: "user" }, { name: "local.household", scope: "user" }, undefined]);
 });
 
-test("GPT M1: systemd's enabled, running and failed apart; load, restart, reload, forget, unload as systemctl --user commands in order", async () => {
+test("GPT M1: systemd's enabled, running and failed apart; load, stop, restart, unload, reread as systemctl --user commands", async () => {
   const dir = tempDir();
   writeFileSync(join(dir, "show"), "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nMainPID=321\n");
   const systemctl = stub(dir, "systemctl", `case "$2" in show) cat "${dir}/show" ;; esac`);
@@ -139,22 +90,14 @@ test("GPT M1: systemd's enabled, running and failed apart; load, restart, reload
   expect(await supervisor.state()).toMatchObject({ failed: true, active: false });
   writeFileSync(join(dir, "calls"), "");
   await supervisor.load("/x");
+  await supervisor.stop();
   await supervisor.restart();
-  await supervisor.reload("/x", 9);
-  const order: string[] = [];
-  await supervisor.forget(() => order.push(`rm after ${calls(dir).length} calls`));
-  await supervisor.unload(9);
-  expect(calls(dir)).toEqual([
-    "--user daemon-reload", "--user enable --now household.service",
-    "--user restart --no-block household.service",
-    "--user daemon-reload", "--user restart --no-block household.service",
-    "--user disable household.service", "--user daemon-reload",
-    "--user stop --no-block household.service",
-  ]);
-  expect(order).toEqual(["rm after 6 calls"]); // after disable, before daemon-reload
+  await supervisor.unload();
+  await supervisor.reread();
+  expect(calls(dir)).toEqual(["--user daemon-reload", "--user enable --now household.service", "--user stop household.service", "--user restart household.service", "--user disable household.service", "--user daemon-reload"]);
 });
 
-test("GPT M5, Opus R5: systemd's supervisor of a pid keeps its scope, and counts only when the pid is its main process or it runs house start", async () => {
+test("GPT M5, K, Opus R5: systemd's supervisor of a pid keeps its scope, finds the innermost service of a nested cgroup, and counts only its main process or one running house start", async () => {
   const dir = tempDir();
   const systemctl = stub(dir, "systemctl", [
     'case "$3" in',
@@ -169,13 +112,15 @@ test("GPT M5, Opus R5: systemd's supervisor of a pid keeps its scope, and counts
     79: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/code-server.service\n",
     80: "0::/user.slice/user-1000.slice/session-3.scope\n",
     81: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/wrapper.service\n",
+    82: "0::/system.slice/household.service/worker\n",
   };
   const supervisor = systemdSupervisor({ user: "u", systemctl, cgroup: (pid) => cgroups[pid] });
   expect(await supervisor.supervisorOf(77)).toEqual({ name: "household.service", scope: "system" });
-  expect(await supervisor.supervisorOf(78)).toEqual({ name: "household.service", scope: "user" }); // runs house start
-  expect(await supervisor.supervisorOf(79)).toBeUndefined(); // a terminal inside code-server.service
+  expect(await supervisor.supervisorOf(78)).toEqual({ name: "household.service", scope: "user" });
+  expect(await supervisor.supervisorOf(79)).toBeUndefined();
   expect(await supervisor.supervisorOf(80)).toBeUndefined();
   expect(await supervisor.supervisorOf(81)).toEqual({ name: "wrapper.service", scope: "user" });
+  expect(await supervisor.supervisorOf(82)).toEqual({ name: "household.service", scope: "system" }); // runs house start
   expect(calls(dir)).toContain("--system show household.service --property=MainPID,ExecStart");
 });
 
@@ -190,32 +135,50 @@ test("systemd: a command that fails says systemctl's words; no user manager; lin
   expect(await supervisor.linger()).toBe(false);
 });
 
-test("the service's file: written whole and atomically, mode 644 whatever the umask; a link or a non-file is there but never read", () => {
+const MARKED = "# Written by `house service install` (template 1): `house service remove` removes it.\n[Service]\n";
+
+test("GPT A: the file is written whole (mode 644 whatever the umask), only where nothing is or over its own, checked at the very moment", () => {
   const dir = tempDir();
-  const file = join(dir, "Library", "LaunchAgents", "dev.agents-household.house.plist");
+  const file = join(dir, ".config", "systemd", "user", "household.service");
   const umask = process.umask(0o077);
   try {
-    serviceFiles.write(file, "first");
-    serviceFiles.write(file, "second ".repeat(50_000));
+    serviceFiles.write(file, MARKED, serviceMarked);
+    serviceFiles.write(file, `${MARKED}${"x".repeat(300_000)}\n`, serviceMarked);
   } finally { process.umask(umask); }
-  expect(readFileSync(file, "utf8")).toBe("second ".repeat(50_000));
+  expect(readFileSync(file, "utf8")).toBe(`${MARKED}${"x".repeat(300_000)}\n`);
   expect(statSync(file).mode & 0o777).toBe(0o644);
-  expect(readdirSync(join(dir, "Library", "LaunchAgents"))).toEqual(["dev.agents-household.house.plist"]);
-  expect([serviceFiles.present(file), serviceFiles.linked(file)]).toEqual([true, false]);
-  const link = join(dir, "linked.plist");
-  symlinkSync(join(dir, "nowhere"), link);
-  expect([serviceFiles.read(link), serviceFiles.present(link), serviceFiles.linked(link)]).toEqual([undefined, true, true]);
-  serviceFiles.remove(file);
-  expect([serviceFiles.read(file), serviceFiles.present(file)]).toEqual([undefined, false]);
+  expect(readdirSync(dirname(file))).toEqual(["household.service"]); // no temporary left
+  // Someone else's file there now: never written over, and the temporary goes.
+  writeFileSync(file, "[Service]\nExecStart=/opt/other\n");
+  expect(() => serviceFiles.write(file, MARKED, serviceMarked)).toThrow(NotOwned);
+  expect(readFileSync(file, "utf8")).toBe("[Service]\nExecStart=/opt/other\n");
+  expect(readdirSync(dirname(file))).toEqual(["household.service"]);
+  // A link there (to nothing): never written through.
+  const linked = join(dir, "linked.service");
+  symlinkSync(join(dir, "nowhere"), linked);
+  expect(() => serviceFiles.write(linked, MARKED, serviceMarked)).toThrow(NotOwned);
+  expect(existsSync(join(dir, "nowhere"))).toBe(false);
+  expect([serviceFiles.read(linked), serviceFiles.present(linked)]).toEqual([undefined, true]);
 });
 
-test("a detached helper's log is appended to, never written through a link", async () => {
+test("GPT A: a file that appears where nothing was, between the check and the write, is never written over (the link fails)", () => {
   const dir = tempDir();
-  const log = join(dir, "household.log");
-  expect(await spawnDetached(["/bin/sh", "-c", "echo said"], log).exited).toBe(0);
-  expect(readFileSync(log, "utf8")).toBe("said\n");
-  const linked = join(dir, "linked.log");
-  symlinkSync(join(dir, "elsewhere.log"), linked);
-  expect(() => spawnDetached(["/bin/true"], linked)).toThrow();
-  expect(existsSync(join(dir, "elsewhere.log"))).toBe(false);
+  const file = join(dir, "household.service");
+  mkdirSync(dir, { recursive: true });
+  // The check says nothing is there; by the write, someone's file is.
+  writeFileSync(file, "theirs\n");
+  expect(() => writeServiceFile(file, MARKED, serviceMarked, () => false)).toThrow(NotOwned);
+  expect(readdirSync(dir)).toEqual(["household.service"]);
+  expect(readFileSync(file, "utf8")).toBe("theirs\n");
+});
+
+test("removal only of its own file, read again as it goes", () => {
+  const dir = tempDir();
+  const file = join(dir, "household.service");
+  writeFileSync(file, "[Service]\nExecStart=/opt/other\n");
+  expect(serviceFiles.remove(file, serviceMarked)).toBe(false);
+  expect(existsSync(file)).toBe(true);
+  writeFileSync(file, MARKED);
+  expect(serviceFiles.remove(file, serviceMarked)).toBe(true);
+  expect([existsSync(file), serviceFiles.present(file), serviceFiles.remove(file, serviceMarked)]).toEqual([false, false, false]);
 });

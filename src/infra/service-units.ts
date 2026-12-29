@@ -19,21 +19,33 @@ export { systemdSeconds };
 /** The most of a service file read. */
 const MAX_BYTES = 1024 * 1024;
 
-/** `file`'s bytes when it is a regular file of at most `MAX_BYTES` (no link followed, nothing blocking); else none. */
-function regularFile(file: string): Buffer | undefined {
+/**
+ * `file` read: its bytes when it is a regular file of at most `MAX_BYTES` (no link followed, nothing blocking); `skip`
+ * for what is no regular file (a link, a FIFO, a folder: never read); `unreadable` for a regular file that can't be read
+ * whole (no permission, too big, gone while read).
+ */
+function readEntry(file: string): Buffer | "skip" | "unreadable" {
+  let seen;
+  try { seen = lstatSync(file); } catch { return "unreadable"; }
+  if (!seen.isFile()) return "skip";
+  if (seen.size > MAX_BYTES) return "unreadable";
   try {
-    const seen = lstatSync(file);
-    if (!seen.isFile() || seen.size > MAX_BYTES) return undefined;
     const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const opened = fstatSync(fd);
-      if (!opened.isFile() || opened.size > MAX_BYTES) return undefined;
+      if (!opened.isFile() || opened.size > MAX_BYTES) return "unreadable";
       const bytes = Buffer.alloc(MAX_BYTES + 1);
       let length = 0;
       for (let read; length <= MAX_BYTES && (read = readSync(fd, bytes, length, bytes.length - length, null)) > 0;) length += read;
-      return length > MAX_BYTES ? undefined : bytes.subarray(0, length);
+      return length > MAX_BYTES ? "unreadable" : bytes.subarray(0, length);
     } finally { closeSync(fd); }
-  } catch { return undefined; }
+  } catch { return "unreadable"; }
+}
+
+/** `file`'s bytes when it is a regular file of at most `MAX_BYTES` that reads whole; else none. */
+function regularFile(file: string): Buffer | undefined {
+  const read = readEntry(file);
+  return typeof read === "string" ? undefined : read;
 }
 
 /**
@@ -57,15 +69,19 @@ const FOLDER_BUDGET_MS = 15_000;
 /** The files of `folder` with `suffix`, as text (binary plists as `toXml` converts them), and those that couldn't be read so. */
 async function texts(folder: string, suffix: string, toXml?: PlistToXml, onlyHouse = false, now: () => number = Date.now): Promise<{ read: { file: string; text: string }[]; unchecked: string[] }> {
   let names: string[];
-  try { names = readdirSync(folder).filter((name) => name.endsWith(suffix)).sort(); } catch { return { read: [], unchecked: [] }; }
+  try { names = readdirSync(folder).filter((name) => name.endsWith(suffix)).sort(); } catch (error) {
+    // No such folder: no services there. One that can't be listed can't be told.
+    return { read: [], unchecked: (error as NodeJS.ErrnoException).code === "ENOENT" ? [] : [folder] };
+  }
   const read: { file: string; text: string }[] = [];
   const unchecked: string[] = [];
   const until = now() + FOLDER_BUDGET_MS;
   for (const [index, name] of names.entries()) {
     const file = join(folder, name);
     if (index >= MAX_FILES || now() > until) { unchecked.push(file); continue; }
-    const bytes = regularFile(file);
-    if (!bytes) continue;
+    const bytes = readEntry(file);
+    if (bytes === "skip") continue;
+    if (bytes === "unreadable") { unchecked.push(file); continue; }
     // A binary plist by its magic, before anything else: its strings may be UTF-16 (a non-ASCII path), so it is always
     // converted and its text looked at. A text file that never names `house` is no service of it.
     const binary = bytes.subarray(0, 6).toString("latin1") === "bplist";
@@ -91,9 +107,14 @@ async function servicesIn(folder: string, manager: ServiceManager, home: string,
 
 /** The services of `house start` installed for the user whose home is `home`, on `platform`. */
 export async function installedServices(home: string, platform: NodeJS.Platform, toXml: PlistToXml = plutil): Promise<ServiceStop[]> {
+  return (await checkedInstalledServices(home, platform, toXml)).found;
+}
+
+/** `installedServices`, and the files (or the folder) it couldn't tell. */
+export async function checkedInstalledServices(home: string, platform: NodeJS.Platform, toXml: PlistToXml = plutil): Promise<{ found: ServiceStop[]; unchecked: string[] }> {
   const manager = serviceManagerOf(platform);
-  if (!manager) return [];
-  return (await servicesIn(manager === "launchd" ? join(home, "Library", "LaunchAgents") : join(home, ".config", "systemd", "user"), manager, home, toXml)).found;
+  if (!manager) return { found: [], unchecked: [] };
+  return servicesIn(manager === "launchd" ? join(home, "Library", "LaunchAgents") : join(home, ".config", "systemd", "user"), manager, home, toXml, true);
 }
 
 /**

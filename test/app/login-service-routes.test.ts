@@ -1,68 +1,56 @@
 import { expect, test } from "bun:test";
+import { join } from "node:path";
 import { loginServiceRoutes, SERVICE_ROUTES } from "../../src/app/login-service-routes";
-import { TakeOverNeeded, type ServiceChange } from "../../src/app/login-service";
+import { apiOverControl, type ApiAnswer } from "../../src/app/daemon";
 import { webRoutes } from "../../src/app/web-routes";
+import { runService, type ServiceCommandDeps } from "../../src/cli/service";
+import type { LoginService } from "../../src/app/login-service";
 import type { ServiceView } from "../../src/core/login-service";
+import { callControlOnce, serveControl } from "../../src/infra/control-socket";
+import { tempDir } from "../helpers";
 
-const view: ServiceView = { kind: "missing", installed: false, outdated: false, problems: [], loaded: false, elsewhere: [], missing: [], manager: "launchd", file: "/Users/a/Library/LaunchAgents/dev.agents-household.house.plist" };
-const change = (done: ServiceChange["done"], after?: () => void): ServiceChange => ({ done, words: [done], view, ...(after ? { after } : {}) });
+const view: ServiceView = { kind: "ours", installed: true, outdated: false, problems: [], loaded: true, pid: 901, household: { pid: 901, runs: "service" }, elsewhere: [], missing: [], manager: "launchd", file: "/Users/a/Library/LaunchAgents/dev.agents-household.house.plist" };
+const service = { status: async () => view };
+const options = { auth: { signedIn: () => false }, host: {} } as unknown as Parameters<typeof webRoutes>[0];
 
-/** The router over a fake service that records what it was asked. */
-function router(install: (options: { takeOver?: boolean; pid?: number }) => Promise<ServiceChange> = async () => change("installed")) {
-  const asked: string[] = [];
-  const service = {
-    status: async () => { asked.push("status"); return view; },
-    install: async (options: { takeOver?: boolean; pid?: number } = {}) => { asked.push(`install ${JSON.stringify(options)}`); return install(options); },
-    remove: async () => { asked.push("remove"); return change("removed"); },
-  };
+test("the admin only reads it: GET /api/service, and nothing changes it (405)", async () => {
   const routes = loginServiceRoutes(service);
-  const call = async (method: string, body?: string) => {
-    const response = await routes(new Request("http://admin/api/service", { method, ...(body === undefined ? {} : { body }) }));
-    return { status: response!.status, body: await response!.json() };
-  };
-  return { asked, call, routes, service };
-}
-
-test("status, install and remove, the routes it lists and nothing else", async () => {
-  const { asked, call, routes } = router();
-  expect(SERVICE_ROUTES.map(({ method }) => method)).toEqual(["GET", "POST", "DELETE"]);
-  expect(await call("GET")).toEqual({ status: 200, body: view });
-  expect((await call("POST", JSON.stringify({ takeOver: true, pid: 77 }))).body.done).toBe("installed");
-  expect((await call("POST")).status).toBe(200);
-  expect((await call("DELETE")).body.done).toBe("removed");
-  expect(asked).toEqual(["status", 'install {"takeOver":true,"pid":77}', "install {}", "remove"]);
-  expect((await call("PUT")).status).toBe(405);
+  expect(SERVICE_ROUTES).toEqual([{ method: "GET", pattern: /^\/api\/service$/ }]);
+  const answer = (await routes(new Request("http://admin/api/service")))!;
+  expect([answer.status, answer.headers.get("cache-control"), await answer.json()]).toEqual([200, "no-store", view]);
+  for (const method of ["POST", "DELETE", "PUT"]) expect((await routes(new Request("http://admin/api/service", { method, body: "{}" })))!.status).toBe(405);
   expect(await routes(new Request("http://admin/api/services"))).toBeUndefined();
 });
 
-test("a take-over not confirmed for the Household running now is a 409 with its pid; a body it doesn't take is a 400", async () => {
-  const { call } = router(async () => { throw new TakeOverNeeded(77); });
-  expect(await call("POST", JSON.stringify({ takeOver: true, pid: 76 }))).toEqual({ status: 409, body: { error: "Household is running (pid 77) outside the service. Installing stops it and starts it again under the service (its bots keep running): confirm to go on", takeOver: true, pid: 77 } });
-  expect((await call("POST", "{not json")).status).toBe(400);
-  expect((await call("POST", JSON.stringify({ takeOver: "yes" }))).status).toBe(400);
-  expect((await call("POST", JSON.stringify({ takeOver: true, pid: -1 }))).status).toBe(400);
-  expect((await call("POST", JSON.stringify({ takeOver: true, extra: 1 }))).status).toBe(400);
-});
-
-test("GPT M10: a change's deferred work rides on its answer (never in its body) and runs once that has been read whole", async () => {
-  const ran: string[] = [];
-  const { routes } = router(async () => change("installed", () => ran.push("stop")));
-  const response = (await routes(new Request("http://admin/api/service", { method: "POST", body: "{}" })))!;
-  expect(ran).toEqual([]);
-  expect(await response.json()).toEqual({ done: "installed", words: ["installed"], view });
-  expect(ran).toEqual(["stop"]);
-});
-
-test("behind the admin's sign-in: no session, no change (401); the control socket's own answer is the owner's", async () => {
-  const { asked, service } = router(async () => { throw new TakeOverNeeded(77); });
-  const options = { auth: { signedIn: () => false }, host: {} } as unknown as Parameters<typeof webRoutes>[0];
+test("behind the admin's sign-in: no session, no status (401); the control socket's own read is the owner's", async () => {
   const api = webRoutes({ ...options, serviceRoutes: loginServiceRoutes(service) });
-  const request = () => new Request("http://127.0.0.1:8780/api/service", { method: "POST", body: "{}" });
-  expect((await api(request(), () => {}))!.status).toBe(401);
-  expect(asked).toEqual([]);
-  expect((await api.local(request())).status).toBe(409);
-  // Without the feature (an older daemon's routes): not there.
-  expect((await webRoutes(options).local(request())).status).toBe(404);
-  const owner = webRoutes({ ...options, auth: { signedIn: () => true }, serviceRoutes: loginServiceRoutes(service) } as unknown as Parameters<typeof webRoutes>[0]);
-  expect((await owner(request(), () => {}))!.status).toBe(409);
+  expect((await api(new Request("http://127.0.0.1:8780/api/service"), () => {}))!.status).toBe(401);
+  expect((await api.local(new Request("http://household/api/service"))).status).toBe(200);
+  // An older daemon's routes, without it: 404 (the CLI then looks for itself).
+  expect((await webRoutes(options).local(new Request("http://household/api/service"))).status).toBe(404);
+});
+
+test("real composition: house service status over a real control socket, to the daemon's /api, the real web routes and the route", async () => {
+  const socket = join(tempDir(), "household.sock");
+  const routes = webRoutes({ ...options, serviceRoutes: loginServiceRoutes(service) });
+  const server = await serveControl(socket, { "/api": (body) => apiOverControl(routes.local, body) });
+  const said: string[] = [];
+  try {
+    const deps = {
+      call: async (method: "GET", path: string, body: unknown, timeoutMs: number) => {
+        const answer = await callControlOnce<ApiAnswer>(socket, "/api", { method, path, ...(body === undefined ? {} : { body }) }, { timeoutMs });
+        return "absent" in answer ? "absent" as const : { status: answer.result.status, body: answer.result.body };
+      },
+      local: async () => { throw new Error("not looked for here: the running Household answered"); },
+      say: (text: string) => said.push(text), note: (text: string) => said.push(`note ${text}`), sayJson: (data: unknown) => said.push(JSON.stringify(data)),
+    } as unknown as ServiceCommandDeps;
+    await runService("service", ["status"], { json: true }, deps);
+    expect(JSON.parse(said[0]!)).toEqual(view);
+    // Nothing there: this command's own look (here, its stand-in).
+    await server.stop();
+    const local = { status: async () => ({ ...view, household: undefined }) } as unknown as LoginService;
+    said.length = 0;
+    await runService("service", ["status"], {}, { ...deps, local: async () => local });
+    expect(said[0]).toBe(`Run Household when you log in: on, starting (pid 901) (launchd, ${view.file})`);
+  } finally { await server.stop(); }
 });

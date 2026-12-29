@@ -43,9 +43,9 @@ doing them (it needs a real terminal, it asks questions).
    Other kinds, the same way: `telegram-private` (the bot's own threads: Telegram's Threaded Mode, still beta,
    turned on in BotFather's Mini App → Bot Settings → Threads Settings; the chat is the user's id),
    `telegram-dm` (one plain chat; the chat is the user's id) or a Slack DM (see https://agents-household.dev/docs/channels/#slack).
-9. **Running for good**: `house service install` (asks before it takes over a Household running in a terminal;
-   `--yes` in a script). It writes and loads a launchd agent (macOS) or systemd user unit (Linux) with every setting
-   Household needs (restart on every exit, 150 s to stop, `/bin/sh` on macOS so updates restart on the first try),
+9. **Running for good**: `house service install` in a terminal (asks before it stops a Household running in a
+   terminal and starts it under the service; `--yes` in a script; the admin only shows the state). It writes and
+   loads a launchd agent (macOS) or systemd user unit (Linux) with every setting Household needs (restart on every exit, 150 s to stop, `/bin/sh` on macOS so updates restart on the first try),
    and refuses while something else runs Household (a system service, another supervisor): keep that one, or remove
    it first. `house service status` says what runs and what is missing; on Linux, if lingering is off, the service
    stops at logout: `sudo loginctl enable-linger $USER` (it needs root: ask the user). Only one daemon at a time:

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { checkedSystemServices, installedServices, systemdSeconds, systemServices } from "../../src/infra/service-units";
 import { serviceStopFindings } from "../../src/app/doctor";
@@ -128,4 +128,27 @@ test.skipIf(process.platform !== "darwin")("GPT H4: a binary LaunchDaemon whose 
   expect(readFileSync(file).includes("house")).toBe(false); // UTF-16 in the binary: no ASCII "house"
   const found = await systemServices("darwin", root);
   expect(found.map(({ file: each, program }) => [each.split("/").pop(), program])).toEqual([["local.sync.plist", "/opt/caf\u00e9/bin/house"]]);
+});
+
+test("GPT C: discovery fails closed: a regular file that can't be read or is too big, and a folder that can't be listed, are unchecked; an absent folder is nothing", async () => {
+  const root = tempDir();
+  const daemons = join(root, "Library", "LaunchDaemons");
+  mkdirSync(daemons, { recursive: true });
+  writeFileSync(join(daemons, "a.locked.plist"), "<plist><string>/x/house</string><string>start</string></plist>", { mode: 0o000 });
+  writeFileSync(join(daemons, "b.big.plist"), `<plist>${" ".repeat(1024 * 1024 + 1)}</plist>`);
+  writeFileSync(join(daemons, "c.fine.plist"), "<plist><string>/usr/bin/true</string></plist>");
+  symlinkSync(join(daemons, "c.fine.plist"), join(daemons, "d.link.plist")); // a link: not read, not unchecked
+  try {
+    const checked = await checkedSystemServices("darwin", root);
+    expect(checked.found).toEqual([]);
+    expect(checked.unchecked.map((file) => file.split("/").pop())).toEqual(["a.locked.plist", "b.big.plist"]);
+  } finally { chmodSync(join(daemons, "a.locked.plist"), 0o600); }
+  const closed = tempDir();
+  const folder = join(closed, "etc", "systemd", "system");
+  mkdirSync(folder, { recursive: true });
+  chmodSync(folder, 0o000);
+  try {
+    expect(await checkedSystemServices("linux", closed)).toEqual({ found: [], unchecked: [folder] });
+  } finally { chmodSync(folder, 0o755); }
+  expect(await checkedSystemServices("linux", tempDir())).toEqual({ found: [], unchecked: [] });
 });

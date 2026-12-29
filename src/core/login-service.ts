@@ -28,14 +28,27 @@ export const SYSTEMD_UNIT = "household.service";
  * reads as outdated, and `house service install` (or the restart after `house update`) rewrites it.
  */
 export const SERVICE_TEMPLATE = 1;
-/** What marks a file as written by `house service install` (in a comment), with its template's version. */
+/**
+ * What marks a file as written by `house service install`, with its template's version: a comment line of its own in
+ * a fixed place, the unit's first line (`# …`) or the plist's second, right after its XML declaration (`<!-- … -->`).
+ * The same words anywhere else (a description, a later comment) mark nothing.
+ */
 const MARK_LINE = (template: number) => `Written by \`house service install\` (template ${template}): \`house service remove\` removes it.`;
-const MARK_PATTERN = /Written by `house service install` \(template (\d+)\)/;
+const MARK_WORDS = /^Written by `house service install` \(template (\d+)\): `house service remove` removes it\.$/;
+
+/** The template version `text`'s marker line says; none when it has none in its place. */
+function markOf(text: string): number | undefined {
+  const lines = text.split("\n", 2);
+  const unit = /^# (.*)$/.exec(lines[0] ?? "")?.[1];
+  const plist = lines[0]?.startsWith("<?xml ") ? /^<!-- (.*) -->$/.exec(lines[1] ?? "")?.[1] : undefined;
+  const found = MARK_WORDS.exec(unit ?? plist ?? "")?.[1];
+  return found === undefined ? undefined : Number(found);
+}
 
 export type ServiceManager = "launchd" | "systemd";
 
 /** Whether `text` was written by `house service install` (its marker comment): the only files Household changes or removes. */
-export const serviceMarked = (text: string): boolean => MARK_PATTERN.test(text);
+export const serviceMarked = (text: string): boolean => markOf(text) !== undefined;
 
 /** The PATH the launchd agent gives Household: Homebrew's (Apple silicon, then Intel) and the system's. */
 export const LAUNCHD_PATH = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] as const;
@@ -115,8 +128,8 @@ export function serviceUnit(inputs: ServiceInputs): ServiceUnit {
   if (manager === "launchd") {
     const log = xml(launchdLog(home));
     const text = `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- ${MARK_LINE(SERVICE_TEMPLATE)} -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key><string>${SERVICE_LABEL}</string>
@@ -248,8 +261,7 @@ const isHouse = (program: string | undefined) => program !== undefined && /(?:^|
  * stands for systemd's `%h`.
  */
 export function readServiceText(manager: ServiceManager, text: string, home: string): ServiceSettings | undefined {
-  const marked = MARK_PATTERN.exec(text)?.[1];
-  const template = marked === undefined ? undefined : Number(marked);
+  const template = markOf(text);
   if (manager === "launchd") {
     const args = [.../<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(text)?.[1]?.matchAll(/<string>([\s\S]*?)<\/string>/g) ?? []].map((match) => unxml(match[1]!));
     let program: string | undefined;
@@ -368,8 +380,11 @@ export interface ServiceView {
   handMade?: boolean;
   /** Household's own file, but what `house service install` would write now differs (an older template). */
   outdated: boolean;
-  /** Its file gives Household other folders than this Household's: the service runs another Household. */
-  otherDirs?: { configDir?: string; stateDir?: string };
+  /**
+   * Its file gives Household other folders than this Household's (the service runs another Household), or which ones
+   * can't be read from it (its command not one Household writes): what is wrong, in words. Nothing changes it from here.
+   */
+  mismatch?: string;
   /** What it lacks of Household's rules (`serviceWarnings`). */
   problems: string[];
   /** Its manager has it loaded (launchd), or enabled or running (systemd). */
@@ -387,7 +402,11 @@ export interface ServiceView {
   household?: { pid: number; runs: "service" | "outside" } | { pid: number; runs: "command"; command: string };
   /** What else runs Household on this computer: never a second service beside it. */
   elsewhere: string[];
-  /** System service files that couldn't be told (a binary plist that doesn't convert): nothing is installed until they can. */
+  /**
+   * Service files, or folders of them, that couldn't be read (a file that can't be opened or is too big, a binary plist
+   * that doesn't convert, a folder that can't be listed, past the scan's limits): nothing is installed or restarted until
+   * they can be told.
+   */
   unchecked?: string[];
   /** Linux: whether the user's services run while they are logged out (lingering); none where it can't be told. */
   linger?: boolean;
@@ -397,19 +416,16 @@ export interface ServiceView {
   commands?: { start: string; stop: string; logs: string };
 }
 
-/** What install, remove and restart came to: what was done, in words, and what follows (for the CLI to wait for). */
+/** What install, remove and restart came to: what was done, in words, and what follows (for the CLI to confirm). */
 export interface ServiceOutcome {
-  /** `skipped`: nothing was done, and the words say why and what to do (a restart while Household runs outside the service). */
+  /** `skipped`: nothing was done, and the words say why and what to do instead. */
   done: "installed" | "updated" | "already" | "removed" | "not-installed" | "restarting" | "skipped";
   words: string[];
-  /**
-   * What happens next, outside this answer: Household starts under the service (`start`); the one running stops and the
-   * service starts it (`take-over`); it restarts through the service (`restart`); it stops (`stop`).
-   */
-  next?: "start" | "take-over" | "restart" | "stop";
-  /** The pid of the Household that ran as this was asked: what `next` is waited past. */
+  /** What follows, to be confirmed: Household starts under the service; it restarts through it; it stops. */
+  next?: "start" | "restart" | "stop";
+  /** The pid of the Household that ran as this was asked: what `next` is confirmed past. */
   before?: number;
-  /** What didn't come about (a reload that couldn't load the service again, a stop that didn't end): said, and not done. */
+  /** What didn't come about: said, and the command exits 1. */
   trouble?: string;
   view: ServiceView;
 }
@@ -418,7 +434,7 @@ export interface ServiceOutcome {
 export function serviceNotes(view: ServiceView): string[] {
   const notes: string[] = [];
   for (const other of view.elsewhere) notes.push(`Household already runs under ${other}: one Household at a time, so no service of this one is installed beside it`);
-  if (view.unchecked?.length) notes.push(`${view.unchecked.join(", ")} can't be read here, so Household can't tell whether it runs Household: nothing is installed until it can (\`plutil -lint\` says what is wrong with it)`);
+  if (view.unchecked?.length) notes.push(`${view.unchecked.join(", ")} can't be read here, so Household can't tell whether it runs Household: nothing is installed or restarted until it can (make it readable, or ask whoever set it up)`);
   if (view.kind === "foreign") {
     notes.push(view.handMade
       ? "set up by hand: Household never replaces or removes a service it didn't write. Keep managing it yourself, or remove it (stop it, delete its file) and run `house service install`"
@@ -426,8 +442,8 @@ export function serviceNotes(view: ServiceView): string[] {
   }
   if (view.kind === "unreadable") notes.push(`${view.file} can't be read as a service file (a link, or not a regular file): Household never writes through or removes it. Move it away to install Household's own`);
   for (const problem of view.problems) notes.push(problem);
-  if (view.kind === "ours" && view.outdated && !view.otherDirs) notes.push("its settings are older than this release's: `house service install` updates them");
-  if (view.otherDirs) notes.push(`it runs the Household of ${[view.otherDirs.configDir && `config ${view.otherDirs.configDir}`, view.otherDirs.stateDir && `state ${view.otherDirs.stateDir}`].filter(Boolean).join(" and ")}, not this one: change it from that Household (its HOUSEHOLD_CONFIG_DIR and HOUSEHOLD_STATE_DIR)`);
+  if (view.kind === "ours" && view.outdated && !view.mismatch) notes.push("its settings are older than this release's: `house service install` updates them");
+  if (view.mismatch) notes.push(view.mismatch);
   if (view.missing.length) notes.push(`its PATH (${(view.manager ? servicePath(view.manager) : []).join(":")}) doesn't find ${view.missing.join(" or ")}: install ${view.missing.length === 1 ? "it" : "them"} there`);
   if (view.manager === "systemd" && view.linger === false) notes.push("lingering is off, so your user services stop when you log out: to keep Household running, enable it with `sudo loginctl enable-linger $USER`");
   return notes;
@@ -447,7 +463,7 @@ export function serviceHeadline(view: ServiceView): string {
   if (household?.runs === "service") {
     return `${prefix} on, running (pid ${household.pid})${view.manager === "systemd" && view.enabled === false ? ", but not enabled at login: `house service install` enables it" : ""}${where}`;
   }
-  if (household?.runs === "outside") return `${prefix} on, ${view.loaded ? "loaded" : "not loaded"}, but Household runs outside it (pid ${household.pid}): \`house service install\` hands it over${where}`;
+  if (household?.runs === "outside") return `${prefix} on, ${view.loaded ? "loaded" : "not loaded"}, but Household runs outside it (pid ${household.pid}): \`house service install\` stops it and starts it under the service${where}`;
   if (household?.runs === "command") return `${prefix} on, waiting: \`house ${household.command}\` is running (pid ${household.pid})${where}`;
   if (view.failed) return `${prefix} on, failed: its last start failed (${view.commands?.logs ?? "its log"} says why)${where}`;
   if (view.manager === "systemd" && view.enabled && !view.active) return `${prefix} on, enabled but not running: \`house service install\` starts it${where}`;

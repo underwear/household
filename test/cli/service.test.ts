@@ -1,216 +1,199 @@
 import { expect, test } from "bun:test";
-import { join } from "node:path";
 import { restartAfterUpdate, runService, statusLines, waitFor, type ApiReply, type ServiceCommandDeps } from "../../src/cli/service";
-import { loginServiceRoutes } from "../../src/app/login-service-routes";
-import { apiOverControl, type ApiAnswer, type ApiCall } from "../../src/app/daemon";
 import { createLoginService, type LoginService } from "../../src/app/login-service";
-import { webRoutes } from "../../src/app/web-routes";
-import { serviceUnit, SERVICE_LABEL, type ServiceOutcome, type ServiceView } from "../../src/core/login-service";
-import { callControlOnce, serveControl, UnknownOutcome } from "../../src/infra/control-socket";
-import type { Supervisor, SupervisorState } from "../../src/infra/service-supervisor";
+import { serviceUnit, SERVICE_LABEL, type ServiceView } from "../../src/core/login-service";
+import { UnknownOutcome } from "../../src/infra/control-socket";
+import type { ServiceFiles, Supervisor, SupervisorState } from "../../src/infra/service-supervisor";
 import type { DaemonState } from "../../src/cli/background-daemon";
-import { tempDir } from "../helpers";
 
 const HOME = "/Users/a";
+const HOUSE = `${HOME}/.household/bin/house`;
 const FILE = `${HOME}/Library/LaunchAgents/${SERVICE_LABEL}.plist`;
-const off: ServiceView = { kind: "missing", installed: false, outdated: false, problems: [], loaded: false, elsewhere: [], missing: [], manager: "launchd", file: FILE };
-const on: ServiceView = { ...off, kind: "ours", installed: true, loaded: true, pid: 90, household: { pid: 90, runs: "service" } };
+const CURRENT = serviceUnit({ manager: "launchd", home: HOME, house: HOUSE }).text;
 
-/** The CLI's world over fakes: a daemon that answers (or not), a local service, a lock and a supervisor's pid, a terminal. */
-function world(options: { daemon?: (method: string, body: unknown) => ApiReply | Promise<ApiReply>; view?: ServiceView; outcome?: Partial<ServiceOutcome>; interactive?: boolean; answer?: string; probes?: { holder?: number; servicePid?: number }[]; state?: DaemonState } = {}) {
+/**
+ * The CLI over a fake machine: the real login service (app/login-service.ts) on a fake supervisor, files and lock; a
+ * daemon on the control socket (pid 77, outside the service) that answers or not and stops when asked; a terminal.
+ */
+function world(options: { file?: string; state?: SupervisorState; daemon?: "answers" | "silent"; load?: "starts" | "fails"; interactive?: boolean; answer?: string; api?: (method: string) => ApiReply | Promise<ApiReply> } = {}) {
   const said: string[] = [];
+  const notes: string[] = [];
   const asked: string[] = [];
   const codes: number[] = [];
-  const view = options.view ?? off;
-  const outcome = (done: ServiceOutcome["done"]): ServiceOutcome => ({ done, words: [`${done} it`], view, ...options.outcome });
-  const probes = [...(options.probes ?? [{}])];
-  const local = {
-    status: async () => { asked.push("local status"); return view; },
-    install: async (given: { takeOver?: boolean } = {}) => { asked.push(`local install ${JSON.stringify(given)}`); return outcome("installed"); },
-    remove: async () => { asked.push("local remove"); return outcome("removed"); },
-    restart: async () => { asked.push("local restart"); return outcome("restarting"); },
-    probe: async () => ({ loaded: true, ...(probes.length > 1 ? probes.shift()! : probes[0]!) }),
-    file: FILE,
-  } as unknown as LoginService;
+  let file = options.file;
+  const state: SupervisorState = { loaded: false, ...options.state };
+  let holder: number | undefined = options.daemon ? 77 : state.pid;
+  let answering: DaemonState = options.daemon === "answers" || state.pid ? "running" : undefined;
+  const supervisor: Supervisor = {
+    manager: "launchd", unusable: async () => undefined, state: async () => ({ ...state }), supervisorOf: async () => undefined, linger: async () => undefined,
+    load: async () => {
+      asked.push("load");
+      if (options.load === "fails") throw new Error("Bootstrap failed: 5: Input/output error");
+      state.loaded = true; state.pid = 901; holder = 901; answering = "running";
+    },
+    stop: async () => { asked.push("stop"); if (holder === state.pid) holder = undefined; state.pid = undefined; },
+    restart: async () => { asked.push("restart"); state.pid = 902; holder = 902; },
+    unload: async () => { asked.push("unload"); state.loaded = false; },
+    reread: async () => {},
+  };
+  const files: ServiceFiles = {
+    read: () => file, present: () => file !== undefined,
+    write: (_, text) => { asked.push("write"); file = text; },
+    remove: (_, owned) => { if (file === undefined || !owned(file)) return false; asked.push("rm"); file = undefined; return true; },
+  };
+  const service = createLoginService({
+    platform: "darwin", home: HOME, paths: { configFile: `${HOME}/.config/household/household.yaml`, stateDir: `${HOME}/.local/state/household` }, house: HOUSE,
+    supervisor, files, services: async () => ({ user: [], system: [], unchecked: [] }),
+    holder: () => (holder === undefined ? undefined : { pid: holder, holder: "daemon", started: "" }),
+    alive: (pid) => pid === holder, onPath: () => true, wait: async () => {},
+  });
   let clock = 0;
   const deps: ServiceCommandDeps = {
-    call: async (method, path, body) => {
-      asked.push(`api ${method} ${path}${body === undefined ? "" : ` ${JSON.stringify(body)}`}`);
-      return options.daemon ? options.daemon(method, body) : "absent";
-    },
-    local: () => local,
-    state: async () => options.state ?? "running",
+    call: async (method) => { asked.push(`api ${method}`); return options.api ? options.api(method) : answering ? { status: 200, body: await service.status() } : "absent"; },
+    stopDaemon: async () => { asked.push("api stop"); if (holder === 77) { holder = undefined; answering = undefined; } },
+    startInBackground: () => { asked.push("started again in the background"); holder = 77; answering = "running"; },
+    local: async () => service, state: async () => (options.daemon === "silent" ? undefined : answering),
     asking: { interactive: options.interactive ?? false, ask: async (question) => { said.push(`? ${question}`); return options.answer ?? ""; } },
-    say: (text) => said.push(text), sayJson: (data) => said.push(JSON.stringify(data)), exitCode: (code) => codes.push(code),
+    say: (text) => said.push(text), note: (text) => notes.push(text), sayJson: (data) => said.push(JSON.stringify(data)), exitCode: (code) => codes.push(code),
     wait: async (ms) => { clock += ms; }, now: () => clock,
   };
-  return { deps, said, asked, codes };
+  return { deps, said, notes, asked, codes, file: () => file, service };
 }
-const answering = (view: ServiceView, outcome?: ServiceOutcome) => (method: string): ApiReply => ({ status: 200, body: method === "GET" ? view : outcome });
 
-test("status: through Household when it answers, here when none does; --json as it is", async () => {
-  const up = world({ daemon: answering(on) });
-  expect(await runService("service", [], {}, up.deps)).toBe(true);
-  expect(up.asked).toEqual(["api GET /api/service"]);
-  expect(up.said).toEqual(statusLines(on));
-  const down = world({ view: off });
-  await runService("service", ["status"], { json: true }, down.deps);
-  expect(down.asked).toEqual(["api GET /api/service", "local status"]);
-  expect(JSON.parse(down.said[0]!)).toEqual(off);
-  expect(await runService("services", [], {}, down.deps)).toBe(false);
-  await expect(runService("service", ["frobnicate"], {}, down.deps)).rejects.toThrow("unknown command or missing arguments: house service");
-});
-
-test("GPT M7: an older Household without the route, or one that doesn't answer a read in time, is looked at here; a change it can't hand over is refused", async () => {
-  const outside: ServiceView = { ...off, household: { pid: 77, runs: "outside" } };
-  const older = world({ daemon: () => ({ status: 404, body: { error: "not found" } }), view: outside });
+test("status: the running Household's, else this command's own; GPT I: a silent Household's note goes to stderr, --json stays JSON", async () => {
+  const up = world({ file: CURRENT, state: { loaded: true, pid: 901 } });
+  await runService("service", [], {}, up.deps);
+  expect(up.asked).toEqual(["api GET"]);
+  expect(up.said[0]).toBe(`Run Household when you log in: on, running (pid 901) (launchd, ${FILE})`);
+  const silent = world({ api: () => { throw new UnknownOutcome("no answer within 10 s"); } });
+  await runService("service", ["status"], { json: true }, silent.deps);
+  expect(JSON.parse(silent.said.join("\n")).kind).toBe("missing");
+  expect(silent.notes).toEqual(["! Household didn't answer within 10 s: this is what this command sees itself"]);
+  const older = world({ api: () => ({ status: 404, body: { error: "not found" } }) });
   await runService("service", ["status"], {}, older.deps);
-  expect(older.asked).toEqual(["api GET /api/service", "local status"]);
-  await expect(runService("service", ["install"], { yes: true }, older.deps)).rejects.toThrow("the Household running now (pid 77) is an older release, without this command: stop it, then run this again");
-  const silent = world({ daemon: () => { throw new UnknownOutcome("no answer within 10 s"); }, view: outside });
-  await runService("service", ["status"], {}, silent.deps);
-  expect(silent.said[0]).toBe("! Household didn't answer within 10 s: this is what this command sees itself");
-  await expect(runService("service", ["install"], { yes: true }, silent.deps)).rejects.toThrow("Household is running (pid 77) but not answering: stop it, then run this again");
-  expect(silent.asked.some((each) => each.startsWith("local install"))).toBe(false);
+  expect(older.said[0]).toBe("Run Household when you log in: off");
+  await expect(runService("service", ["frobnicate"], {}, older.deps)).rejects.toThrow("unknown command or missing arguments: house service");
+  expect(await runService("services", [], {}, older.deps)).toBe(false);
 });
 
-test("GPT M7: a change whose answer doesn't come whole is said, never sent again nor done here", async () => {
-  let posts = 0;
-  const m = world({ daemon: (method) => { if (method === "GET") return { status: 200, body: off }; posts++; throw new UnknownOutcome("its answer was not whole"); } });
-  await expect(runService("service", ["install"], {}, m.deps)).rejects.toThrow("may or may not have done it");
-  expect(posts).toBe(1);
-  expect(m.asked.some((each) => each.startsWith("local install"))).toBe(false);
+test("install from a stopped Household: written, loaded, and confirmed: the lock's holder is the service's process, answering", async () => {
+  const m = world({ load: "starts" });
+  await runService("service", ["install"], {}, m.deps);
+  expect(m.asked).toEqual(["write", "load"]);
+  expect(m.said.slice(0, 2)).toEqual([`✓ installed ${FILE}: Household starts now, and whenever you log in`, "✓ Household runs under its login service (pid 901)"]);
+  expect(m.codes).toEqual([]);
+  // Loaded, but nothing of it answers: not confirmed, exit 1.
+  const quiet = world({ load: "starts" });
+  quiet.deps.state = async () => undefined;
+  await runService("service", ["install"], {}, quiet.deps);
+  expect(quiet.said).toContain("! not confirmed: no Household of its service answers yet. `house service status` says what runs");
+  expect(quiet.codes).toEqual([1]);
 });
 
-test("install over a Household running outside the service: asked first, for its pid; asked again when another runs now; refused in a script without --yes", async () => {
-  const outside: ServiceView = { ...off, household: { pid: 77, runs: "outside" } };
-  const script = world({ daemon: answering(outside) });
+test("install over a running Household that answers: asked first (no by default), stopped through its API, its lock waited for, then installed and confirmed", async () => {
+  const script = world({ daemon: "answers" });
   await expect(runService("service", ["install"], {}, script.deps)).rejects.toThrow("Household is running (pid 77) outside the service: pass --yes to stop it and run it under the service");
-  const declined = world({ daemon: answering(outside), interactive: true, answer: "n" });
+  const declined = world({ daemon: "answers", interactive: true, answer: "" });
   await runService("service", ["install"], {}, declined.deps);
-  expect(declined.said.at(-1)).toBe("Nothing changed.");
-  // Another Household answers the confirmed one's install: asked again, for it.
-  let posted = 0;
-  const changed = world({ interactive: true, answer: "y", daemon: (method, body) => {
-    if (method === "GET") return { status: 200, body: outside };
-    posted++;
-    if ((body as { pid?: number }).pid === 77) return { status: 409, body: { error: "…", takeOver: true, pid: 88 } };
-    return { status: 200, body: { done: "installed", words: ["installed it"], view: on } satisfies ServiceOutcome };
-  } });
-  await runService("service", ["install"], {}, changed.deps);
-  expect(changed.asked.filter((each) => each.startsWith("api POST"))).toEqual(['api POST /api/service {"takeOver":true,"pid":77}', 'api POST /api/service {"takeOver":true,"pid":88}']);
-  expect(changed.said.filter((each) => each.startsWith("?"))).toHaveLength(2);
-  expect(posted).toBe(2);
+  expect(declined.said).toEqual(["? Household is running (pid 77). Stop it and run it under the login service? [y/N] ", "Nothing changed."]);
+  expect(declined.asked).toEqual([]);
+  const yes = world({ daemon: "answers", interactive: true, answer: "y", load: "starts" });
+  await runService("service", ["install"], {}, yes.deps);
+  expect(yes.asked).toEqual(["api stop", "write", "load"]);
+  expect(yes.said.slice(1, 3)).toEqual([`✓ installed ${FILE}: Household starts now, and whenever you log in`, "✓ Household runs under its login service (pid 901)"]);
 });
 
-test("GPT M6: a removal is confirmed only once the old Household let its lock go; a start only when the lock's holder is the service's process", async () => {
-  // The socket closed, the lock still held: not "stopped".
-  const held = world({ probes: [{ holder: 77 }] });
-  expect(await waitFor("stop", 77, held.deps)).toBe(false);
-  expect(held.said.at(-1)).toBe("! not confirmed: Household (pid 77) still holds its lock. `house service status` says when it has stopped");
-  const freed = world({ probes: [{ holder: 77 }, {}] });
-  expect(await waitFor("stop", 77, freed.deps)).toBe(true);
-  expect(freed.said.at(-1)).toBe("✓ Household stopped");
-  // Another Household answers, not the service's process: not confirmed.
-  const stray = world({ probes: [{ holder: 88, servicePid: 901 }] });
-  expect(await waitFor("restart", 77, stray.deps)).toBe(false);
-  expect(stray.said.at(-1)).toStartWith("! not confirmed: no Household of its service answers yet");
-  const good = world({ probes: [{ holder: 77, servicePid: 77 }, { holder: 901, servicePid: 901 }] });
-  expect(await waitFor("restart", 77, good.deps)).toBe(true);
-  expect(good.said.at(-1)).toBe("✓ Household runs under its login service (pid 901)");
+test("the stop-then-install whose load fails starts Household again in the background, and says both", async () => {
+  const m = world({ daemon: "answers", load: "fails" });
+  await expect(runService("service", ["install"], { yes: true }, m.deps)).rejects.toThrow("Bootstrap failed: 5: Input/output error. The Household that ran was started again in the background: nothing else changed");
+  expect(m.asked).toEqual(["api stop", "write", "load", "rm", "started again in the background"]);
+  expect(m.file()).toBeUndefined();
 });
 
-test("not done, or not confirmed, exits 1: a restart skipped, a reload's trouble, a wait that timed out", async () => {
-  const skipped = world({ outcome: { done: "skipped", words: ["Household runs outside its service (pid 77): restart it yourself, or `house service install` to hand it over"] } });
-  await runService("service", ["restart"], {}, skipped.deps);
-  expect(skipped.codes).toEqual([1]);
-  expect(skipped.asked[0]).toBe("local restart"); // never through the running Household
-  const trouble = world({ outcome: { trouble: "its service couldn't be loaded again: launchctl bootstrap gui/501 x" } });
-  await runService("service", ["restart"], {}, trouble.deps);
-  expect(trouble.said).toContain("! its service couldn't be loaded again: launchctl bootstrap gui/501 x");
-  expect(trouble.codes).toEqual([1]);
-  const unconfirmed = world({ outcome: { next: "restart", before: 77 }, probes: [{ holder: 77, servicePid: 77 }] });
-  await runService("service", ["restart"], {}, unconfirmed.deps);
-  expect(unconfirmed.codes).toEqual([1]);
-  const confirmed = world({ outcome: { next: "restart", before: 77 }, probes: [{ holder: 901, servicePid: 901 }] });
-  await runService("service", ["restart"], {}, confirmed.deps);
-  expect(confirmed.codes).toEqual([]);
+test("install over a running Household that doesn't answer: refused, nothing done", async () => {
+  const m = world({ daemon: "silent" });
+  await expect(runService("service", ["install"], { yes: true }, m.deps)).rejects.toThrow("Household is running (pid 77) but not answering: stop it, then run this again");
+  expect(m.asked).toEqual([]);
 });
 
-test("remove asks first while the service runs Household (no by default)", async () => {
-  const declined = world({ daemon: answering(on), interactive: true, answer: "" });
+test("remove: asked first while the service runs Household (no by default); stopped, unloaded, removed, its lock let go", async () => {
+  const declined = world({ file: CURRENT, state: { loaded: true, pid: 901 }, interactive: true });
   await runService("service", ["remove"], {}, declined.deps);
-  expect(declined.asked).toEqual(["api GET /api/service"]);
   expect(declined.said.at(-1)).toBe("Nothing changed.");
-  const yes = world({ daemon: answering(on, { done: "removed", words: ["removed it"], view: off, next: "stop", before: 90 }), probes: [{}] });
+  expect(declined.asked).toEqual([]);
+  const yes = world({ file: CURRENT, state: { loaded: true, pid: 901 } });
   await runService("service", ["remove"], { yes: true }, yes.deps);
-  expect(yes.asked).toEqual(["api GET /api/service", "api DELETE /api/service"]);
-  expect(yes.said).toEqual(["✓ removed it", "✓ Household stopped"]);
+  expect(yes.asked).toEqual(["stop", "unload", "rm"]);
+  expect(yes.said).toEqual([`✓ removed ${FILE}: Household won't start when you log in`, "✓ Household stopped"]);
+  // GPT B: no file of its own, a job loaded under its name: nothing done.
+  const orphan = world({ state: { loaded: true, pid: 901 } });
+  await runService("service", ["remove"], { yes: true }, orphan.deps);
+  expect(orphan.asked).toEqual([]);
+  expect(orphan.said[0]).toStartWith(`nothing to remove: Household's file isn't at ${FILE}`);
 });
 
-test("after house update: the new release's own restart; a release without it (exit 2) restarted with this one's, said in that release's commands; no service, nothing", async () => {
+test("GPT M6, G: a stop is confirmed only once the lock is let go and no process of the service holds it again", async () => {
+  const deps = (probes: { holder?: number; servicePid?: number }[]) => {
+    const said: string[] = [];
+    let clock = 0;
+    const queue = [...probes];
+    const service = { probe: async () => ({ loaded: true, ...(queue.length > 1 ? queue.shift()! : queue[0]!) }) } as unknown as LoginService;
+    return { said, deps: { local: async () => service, state: async () => "running" as const, say: (text: string) => said.push(text), wait: async (ms: number) => { clock += ms; }, now: () => clock } };
+  };
+  const held = deps([{ holder: 77 }]);
+  expect(await waitFor("stop", 77, held.deps)).toBe(false);
+  const taken = deps([{ holder: 88, servicePid: 88 }]); // the service started another at once
+  expect(await waitFor("stop", 77, taken.deps)).toBe(false);
+  const freed = deps([{ holder: 77 }, {}]);
+  expect(await waitFor("stop", 77, freed.deps)).toBe(true);
+  const stray = deps([{ holder: 88, servicePid: 901 }]);
+  expect(await waitFor("restart", 77, stray.deps)).toBe(false);
+  const good = deps([{ holder: 77, servicePid: 77 }, { holder: 902, servicePid: 902 }]);
+  expect(await waitFor("restart", 77, good.deps)).toBe(true);
+  expect(good.said.at(-1)).toBe("✓ Household runs under its login service (pid 902)");
+});
+
+test("restart and house update: with affirmative evidence, through the manager, confirmed; without, nothing done and exit 1", async () => {
+  const good = world({ file: CURRENT, state: { loaded: true, pid: 901 } });
+  await runService("service", ["restart"], {}, good.deps);
+  expect(good.asked).toEqual(["restart"]);
+  expect(good.said.slice(0, 2)).toEqual(["✓ Household restarts through its service", "✓ Household runs under its login service (pid 902)"]);
+  expect(good.codes).toEqual([]);
+  const outside = world({ file: CURRENT, state: { loaded: true }, daemon: "answers" });
+  await runService("service", ["restart"], {}, outside.deps);
+  expect(outside.asked).toEqual([]);
+  expect(outside.codes).toEqual([1]);
+  const dormant = world({ file: CURRENT });
+  await runService("service", ["restart"], {}, dormant.deps);
+  expect([dormant.asked, dormant.codes]).toEqual([[], [1]]);
+});
+
+test("after house update: the new release's own restart (exit 0: done); exit 1 said; a release without it (exit 2) restarted with this one's, said without house service", async () => {
   const said: string[] = [];
   const ran: string[][] = [];
-  let restartOutcome: ServiceOutcome = { done: "restarting", words: ["Household restarts through its service"], view: on };
-  const local = { restart: async () => restartOutcome, status: async () => on } as unknown as LoginService;
-  const deps = (code: number, installed = true) => ({ installed: async () => installed, run: async (command: string[]) => { ran.push(command); return code; }, local: () => local, say: (text: string) => said.push(text) });
-  expect(await restartAfterUpdate("/h/releases/v2/bin/house", deps(0, false))).toBe(false);
+  const good = world({ file: CURRENT, state: { loaded: true, pid: 901 } });
+  const after = (code: number, local: LoginService, installed = true) => ({ installed: async () => installed, run: async (command: string[]) => { ran.push(command); return code; }, local: async () => local, say: (text: string) => said.push(text), commands: good.deps });
+  expect(await restartAfterUpdate("/h/releases/v2/bin/house", after(0, good.service, false))).toBe(false);
   expect(ran).toEqual([]);
-  expect(await restartAfterUpdate("/h/releases/v2/bin/house", deps(0))).toBe(true);
+  expect(await restartAfterUpdate("/h/releases/v2/bin/house", after(0, good.service))).toBe(true);
   expect(ran).toEqual([["/h/releases/v2/bin/house", "service", "restart"]]);
   said.length = 0;
-  expect(await restartAfterUpdate("/h/releases/v2/bin/house", deps(1))).toBe(true);
-  expect(said.at(-1)).toBe("! Household was not restarted through its login service (above, why): restart it yourself, or `house service install` to hand it over");
+  await restartAfterUpdate("/h/releases/v2/bin/house", after(1, good.service));
+  expect(said.at(-1)).toBe("! Household was not restarted through its login service (above, why): restart it the way it runs now to use the new release");
   said.length = 0;
-  expect(await restartAfterUpdate("/h/releases/v1/bin/house", deps(2))).toBe(true);
+  await restartAfterUpdate("/h/releases/v1/bin/house", after(2, good.service));
   expect(said).toEqual(["Restarting Household through its login service…", "✓ Household restarts through its service"]);
-  // Opus minor 6: going back to a release without `house service`, what to do is said in commands it has.
+  expect(good.said).toContain("✓ Household runs under its login service (pid 902)"); // confirmed, through the command's own terminal
+  // Without affirmative evidence (Household outside it): nothing done, and no bootout or `house service` suggested.
+  const outside = world({ file: CURRENT, state: { loaded: true }, daemon: "answers" });
   said.length = 0;
-  restartOutcome = { done: "skipped", words: ["Household runs outside its service (pid 77): restart it yourself, or `house service install` to hand it over"], view: on };
-  await restartAfterUpdate("/h/releases/v1/bin/house", deps(2));
-  expect(said.at(-1)).toBe(`! Household was not restarted through its login service: restart it yourself (launchctl bootout gui/$(id -u)/${SERVICE_LABEL}, then launchctl bootstrap gui/$(id -u) ${FILE})`);
+  await restartAfterUpdate("/h/releases/v1/bin/house", after(2, outside.service));
+  expect(outside.asked).toEqual([]);
+  expect(said.at(-1)).toBe("! Household was not restarted through its login service: restart it the way it runs now to use that release (the release you went back to has no `house service`)");
+  expect(said.join("\n")).not.toContain("bootout");
 });
 
-test("real composition: the CLI over a real control socket to the daemon's own /api and the real route and service; the hand-over runs after the CLI has its answer, then is confirmed", async () => {
-  // One machine both sides see: the daemon (pid 77, outside the service) and this CLI.
-  const machine = { file: undefined as string | undefined, state: { loaded: false } as SupervisorState, holder: 77 as number | undefined, stops: [] as string[] };
-  const supervisor: Supervisor = {
-    manager: "launchd", unusable: async () => undefined, state: async () => ({ ...machine.state }),
-    load: async () => { machine.state = { loaded: true }; },
-    restart: async () => ({ exited: Promise.resolve(0) }), reload: async () => ({ exited: Promise.resolve(0) }),
-    forget: async (rm) => rm(), unload: async () => ({ exited: Promise.resolve(0) }),
-    supervisorOf: async () => undefined, linger: async () => undefined,
-  };
-  const files = {
-    read: () => machine.file, present: () => machine.file !== undefined, linked: () => false,
-    write: (_: string, text: string) => { machine.file = text; }, remove: () => { machine.file = undefined; },
-  };
-  const base = {
-    platform: "darwin", home: HOME, paths: { configFile: `${HOME}/.config/household/household.yaml`, stateDir: `${HOME}/.local/state/household` },
-    house: `${HOME}/.household/bin/house`, supervisor, files, services: async () => ({ user: [], system: [], unchecked: [] }),
-    holder: () => (machine.holder === undefined ? undefined : { pid: machine.holder, holder: "daemon", started: "" }), onPath: () => true,
-  };
-  // Its own graceful stop: the lock let go, then the service's copy (pid 901) takes it.
-  const daemon = createLoginService({ ...base, self: { pid: 77, stop: () => { machine.stops.push("stop"); machine.holder = 901; machine.state = { loaded: true, pid: 901 }; } } });
-  const options = { auth: { signedIn: () => false }, host: {} } as unknown as Parameters<typeof webRoutes>[0];
-  const routes = webRoutes({ ...options, serviceRoutes: loginServiceRoutes(daemon) });
-  const socket = join(tempDir(), "household.sock");
-  const server = await serveControl(socket, { "/api": (body) => apiOverControl(routes.local, body) });
-  const said: string[] = [];
-  try {
-    const cli = createLoginService(base);
-    const deps: ServiceCommandDeps = {
-      call: async (method, path, body, timeoutMs) => {
-        const answer = await callControlOnce<ApiAnswer>(socket, "/api", { method, path, ...(body === undefined ? {} : { body }) } satisfies ApiCall, { timeoutMs });
-        return "absent" in answer ? "absent" : { status: answer.result.status, body: answer.result.body };
-      },
-      local: () => cli, state: async () => "running", asking: { interactive: false, ask: async () => "" },
-      say: (text) => said.push(text), sayJson: () => {}, exitCode: (code) => said.push(`exit ${code}`), wait: (ms) => Bun.sleep(Math.min(ms, 5)),
-    };
-    await runService("service", ["install"], { yes: true }, deps);
-    expect(machine.stops).toEqual(["stop"]);
-    expect(machine.file).toBe(serviceUnit({ manager: "launchd", home: HOME, house: base.house }).text);
-    expect(said.slice(0, 3)).toEqual([`✓ installed ${FILE}`, "✓ this Household stops now and starts again under the service in a minute or two; its bots keep running", "✓ Household runs under its login service (pid 901)"]);
-    expect(said).not.toContain("exit 1");
-  } finally { await server.stop(); }
+test("the status's lines", () => {
+  const view: ServiceView = { kind: "missing", installed: false, outdated: false, problems: [], loaded: false, elsewhere: ["the system service /x.plist"], missing: [], manager: "launchd", file: FILE };
+  expect(statusLines(view)).toEqual(["Run Household when you log in: off", "  ! Household already runs under the system service /x.plist: one Household at a time, so no service of this one is installed beside it"]);
 });

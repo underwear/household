@@ -130,7 +130,7 @@ export function App() {
         {route.page === "settings" && (
           <Page title="Settings">
             <TimezoneSettings />
-            <LoginServiceSection notify={notify} />
+            <LoginServiceSection />
             <KeysSection keys={keys} houses={houses.map((each) => each.name)} providers={me.providers} setup={me.setup} noteMax={me.noteMax} refresh={refresh} notify={notify} />
             <PluginsSection notify={notify} />
           </Page>

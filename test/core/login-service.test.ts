@@ -1,14 +1,14 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { readServiceText, serviceCommands, serviceFile, serviceHeadline, serviceNotes, serviceUnit, serviceWarnings, SERVICE_TEMPLATE, type ServiceView } from "../../src/core/login-service";
+import { readServiceText, serviceCommands, serviceMarked, serviceFile, serviceHeadline, serviceNotes, serviceUnit, serviceWarnings, SERVICE_TEMPLATE, type ServiceView } from "../../src/core/login-service";
 import { serviceStopFindings } from "../../src/app/doctor";
 import { installedServices } from "../../src/infra/service-units";
 import { tempDir } from "../helpers";
 
 const LAUNCHD = `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- Written by \`house service install\` (template 1): \`house service remove\` removes it. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key><string>dev.agents-household.house</string>
@@ -131,13 +131,13 @@ test("what status says: on or off and what runs, then each warning", () => {
   expect(serviceHeadline(view({ kind: "unreadable" }))).toBe(`Run Household when you log in: unknown (${FILE} can't be read)`);
   expect(serviceNotes(view({ ...ours, outdated: true, linger: false, missing: ["python3"], elsewhere: ["the system service /etc/systemd/system/household.service"], unchecked: ["/Library/LaunchDaemons/x.plist"] }))).toEqual([
     "Household already runs under the system service /etc/systemd/system/household.service: one Household at a time, so no service of this one is installed beside it",
-    "/Library/LaunchDaemons/x.plist can't be read here, so Household can't tell whether it runs Household: nothing is installed until it can (`plutil -lint` says what is wrong with it)",
+    "/Library/LaunchDaemons/x.plist can't be read here, so Household can't tell whether it runs Household: nothing is installed or restarted until it can (make it readable, or ask whoever set it up)",
     "its settings are older than this release's: `house service install` updates them",
     "its PATH (/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin) doesn't find python3: install it there",
     "lingering is off, so your user services stop when you log out: to keep Household running, enable it with `sudo loginctl enable-linger $USER`",
   ]);
   expect(serviceNotes(view({ kind: "foreign", handMade: true }))).toEqual(["set up by hand: Household never replaces or removes a service it didn't write. Keep managing it yourself, or remove it (stop it, delete its file) and run `house service install`"]);
-  expect(serviceNotes(view({ ...ours, outdated: true, otherDirs: { stateDir: "/srv/hh" } }))).toEqual(["it runs the Household of state /srv/hh, not this one: change it from that Household (its HOUSEHOLD_CONFIG_DIR and HOUSEHOLD_STATE_DIR)"]);
+  expect(serviceNotes(view({ ...ours, outdated: true, mismatch: "it runs another Household" }))).toEqual(["it runs another Household"]);
 });
 
 test("round trips: every folder and path written reads back exactly, whatever it holds (review: $, %, %h, quotes, backslashes, spaces, non-ASCII)", () => {
@@ -184,4 +184,18 @@ test("the commands to manage it by hand are ready to paste: a path with a space 
     stop: "launchctl bootout gui/501/dev.agents-household.house",
     logs: "tail -f '/Users/A B/Library/Logs/household.log'",
   });
+});
+
+test("GPT A: the marker is a comment line in its place, the unit's first line or the plist's second; the same words elsewhere mark nothing", () => {
+  const markLine = SYSTEMD.split("\n")[0]!;
+  expect([serviceMarked(SYSTEMD), serviceMarked(LAUNCHD)]).toEqual([true, true]);
+  expect(LAUNCHD.split("\n")[1]).toBe("<!-- Written by `house service install` (template 1): `house service remove` removes it. -->");
+  // In a description, a later comment, a line too many: not Household's file.
+  expect(serviceMarked(`[Unit]\nDescription=${markLine.slice(2)}\n[Service]\nExecStart=/bin/true\n`)).toBe(false);
+  expect(serviceMarked(`[Unit]\n${markLine}\n`)).toBe(false);
+  expect(serviceMarked(`${markLine} and more\n`)).toBe(false);
+  expect(serviceMarked(LAUNCHD.replace("<?xml", "<!-- x -->\n<?xml"))).toBe(false);
+  expect(serviceMarked(`<plist>\n${LAUNCHD.split("\n")[1]}\n`)).toBe(false);
+  // An older template's marker is a marker: its file is Household's own, outdated.
+  expect(readServiceText("systemd", SYSTEMD.replace("(template 1)", "(template 0)"), linux.home)?.template).toBe(0);
 });

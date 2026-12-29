@@ -209,15 +209,11 @@ export type ParkedView = import("../src/app/parked").ParkedView;
 export interface ParkedList { entries: ParkedView[]; unreadable: string[] }
 const parkedPath = (id: string) => `/api/parked/${id.split("/").map(encodeURIComponent).join("/")}`;
 
-export type { ServiceOutcome, ServiceView } from "../src/core/login-service";
+export type { ServiceView } from "../src/core/login-service";
 
 export const api = {
-  /** Household's login service: whether it runs Household when the owner logs in, and what runs now. */
+  /** Household's login service: whether it runs Household when the owner logs in, and what runs now (changed only from a terminal). */
   service: () => call<import("../src/core/login-service").ServiceView>("GET", "/api/service"),
-  /** Installs it; `takeOver`: the Household running outside it (this one, `pid`) stops and starts again under it. */
-  installService: (takeOver: boolean, pid?: number) => call<import("../src/core/login-service").ServiceOutcome>("POST", "/api/service", { takeOver, ...(pid === undefined ? {} : { pid }) }),
-  /** Removes it: when it runs this Household, this Household stops. */
-  removeService: () => call<import("../src/core/login-service").ServiceOutcome>("DELETE", "/api/service"),
   plugins: () => call<PluginsView>("GET", "/api/plugins"),
   togglePlugin: (id: string, on: boolean) => call<PluginToggleView>("POST", `/api/plugins/${encodeURIComponent(id)}/${on ? "enable" : "disable"}`, {}),
   pluginSettings: (id: string) => call<PluginSettingsView>("GET", `/api/plugins/${encodeURIComponent(id)}/settings`),
