@@ -106,7 +106,8 @@ test("a tree a test left locked is removed whole, synchronously: folders chmod 0
   mkdirSync(join(tree, "t-a", "real", "deep"), { recursive: true });
   writeFileSync(join(tree, "t-a", "real", "deep", "household.db"), "x".repeat(4096));
   mkdirSync(join(tree, "t-b"));
-  mkdirSync(outside, { mode: 0o750 });
+  mkdirSync(outside);
+  chmodSync(outside, 0o750); // chmod: a umask would narrow a creation mode
   writeFileSync(join(outside, "kept"), "kept");
   symlinkSync(outside, join(tree, "t-b", "out"));
   chmodSync(join(tree, "t-a", "real", "deep"), 0o000);
