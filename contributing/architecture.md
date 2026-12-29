@@ -1423,10 +1423,10 @@ each call through its `run`):
 
 **Keys (P6.2, p6-design.md §4.3, D8).** `SourceValues` keeps the sign-ins' keys as well (it absorbed
 `SubscriptionKeys`): a source's `target` is `"secret"` or `"key"`, and a ref is a `SecretRef` (a workspace's secret) or
-a `KeyRef` (`{target: "key", key, account}`: keys are Household-wide, so no workspace). Household's built-in sources
-(Claude's on this branch) run their keepers (`Keeper`) as key sources through `keeperSource` (`app/credential-sources.ts`),
-by source id; a stored source's keys (ChatGPT's since P6.9) are filled by its bundled plugin's `keep`, each publication
-bound to the key's life and revision; any other plugin describing `target: "key"` fills none.
+a `KeyRef` (`{target: "key", key, account}`: keys are Household-wide, so no workspace). No sign-in source is built in any
+more: a stored source's keys (Claude's since P6.8, ChatGPT's since P6.9) are filled by its bundled plugin's `keep`, each
+publication bound to the key's life and revision; any other plugin describing `target: "key"` fills none. The built-in
+keeper path (`Keeper` through `keeperSource`, `app/credential-sources.ts`, by source id) is what tests inject (`deps.keepers`).
 - **Prepare** (given the bots about to be placed): each key one of them runs on that names a sign-in is resolved by the
   source its bot's harness's use names; each key source that is on is told what to keep (a generation, its `out`, none
   listed: none needed), one after another, and its first look is waited for. `SourceStage.signins` gives one snapshot of

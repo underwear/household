@@ -679,7 +679,7 @@ test("Opus R3: a look whose read races a revision moving is quiet and looks agai
   expect(r.lines.filter((line) => line.includes("couldn't be read just now"))).toHaveLength(1);
 });
 
-test("H3: a sign-in saved from outside while the exchange ran is kept (core answers changed): the rotation set aside, said without contents, no failure", async () => {
+test("H3: a sign-in saved from outside while the exchange ran is kept (core answers changed): the renewal's result discarded, said which copy was kept, no failure", async () => {
   const r = rig({});
   const store = new FakeStore("chatgpt", dueStore(r.clock));
   const outside = storeText({ expiresAt: r.clock.now + 9 * DAY, issuedAt: r.clock.now, refresh: "refresh-outside" });
@@ -692,7 +692,7 @@ test("H3: a sign-in saved from outside while the exchange ran is kept (core answ
   expect([store.candidateText, store.promoted, r.keeper.failure(refOf("chatgpt")), store.text]).toEqual([undefined, 0, undefined, outside]);
   // The outside sign-in is the one published.
   expect(r.log.published.at(-1)).toMatchObject({ token: accessOf(outside), rev: store.rev });
-  expect(r.lines).toEqual(["ChatGPT sign-in 'chatgpt': its store changed while it was renewed; the change was kept"]);
+  expect(r.lines).toEqual(["ChatGPT sign-in 'chatgpt': another sign-in was saved for it while it was renewed; Household kept that sign-in and discarded the renewal's result"]);
 });
 
 test("minor 2: the tokens of every store it reads, read back or checks are marked for the log's redaction, the refresh and id tokens too", async () => {
@@ -710,3 +710,76 @@ test("minor 2: the tokens of every store it reads, read back or checks are marke
     for (const token of [tokens.access_token!, tokens.refresh_token!, tokens.id_token!]) expect(values.has(token)).toBe(true);
   }
 });
+
+// ---- P6.9 fix round 2 (GPT's probes B) ------------------------------------------------------------------------------
+
+for (const mode of ["expired", "seconds"] as const) {
+  test(`round 2 M-C (${mode}): a rotation whose new token is already unusable is said as having no live token, withdrawn, and not exchanged again before its backoff`, async () => {
+    const r = rig({});
+    r.clock.sleepsAdvance = true;
+    const store = new FakeStore("k", storeText({ expiresAt: r.clock.now + 120_000 }));
+    r.stores.set("k", store);
+    let exchanges = 0;
+    const fresh = storeText({ expiresAt: r.clock.now + (mode === "expired" ? -1000 : 15_000), refresh: "rotated-fake" });
+    r.script.rotate = () => (++exchanges === 1 ? fresh : undefined);
+    await r.keep();
+    r.commit();
+    await drain(r);
+    const at = r.clock.now;
+    expect(exchanges).toBe(1);
+    expect(r.log.withdrawn.map((each) => each.key)).toEqual(["k"]);
+    expect(r.lines.join(" ")).not.toContain("stays in use");
+    expect(r.lines.some((line) => line.includes("it has no live token") && line.includes("next try in 30 s"))).toBe(true);
+    expect(r.keeper.failure(refOf("k"))!.retryAt).toBe(at + RETRY_MS);
+  });
+}
+
+test("round 2 minor (second input): a store read under the lease that differs from the last look's is marked before it goes out", async () => {
+  const r = rig({});
+  const store = new FakeStore("k", storeText({ expiresAt: r.clock.now + 120_000 }));
+  r.stores.set("k", store);
+  const read = store.read.bind(store);
+  store.read = async (file: string) => {
+    if (store.reads === 2) store.text = storeText({ expiresAt: r.clock.now + 120_000, refresh: "different-fake" });
+    return read(file);
+  };
+  r.script.rotate = () => storeText({ expiresAt: r.clock.now + 9e8, refresh: "rotated-fake" });
+  await r.keep();
+  r.commit();
+  await drain(r);
+  expect(r.script.ran.some((each) => each.dispatch && each.stdin?.includes("different-fake"))).toBe(true);
+  expect(r.marks.some((mark) => mark.value === "different-fake")).toBe(true);
+});
+
+test("round 2 H-B (sync-budget): a candidate folder whose sync keeps failing still keeps the rotation, through core's real store", async () => {
+  const { mkdirSync, writeFileSync, readFileSync, existsSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { rig: coreRig, dispatched, reconcileLives } = await import("../app/signin-kit");
+  const { CODEX_FACTS: F } = await import("../app/codex-source");
+  const r = rig({});
+  r.clock.sleepsAdvance = true;
+  const old = storeText({ expiresAt: r.clock.now + 120_000 });
+  const a = new FakeStore("k", old);
+  r.stores.set("k", a);
+  const fresh = storeText({ expiresAt: r.clock.now + 9e8, refresh: "rotated-fake" });
+  let exchanges = 0;
+  r.script.rotate = () => (++exchanges === 1 ? fresh : undefined);
+  const c = coreRig(undefined, F, F.id), dir = join(c.root, "k"), path = join(dir, "auth.json");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path, old, { mode: 0o600 });
+  await c.config.addKey("k", { provider: F.provider, value: `${F.marker.prefix}account-1` });
+  await reconcileLives(c);
+  const id = c.lives.of(F.id, "k")!.id, lease = dispatched(c, "k", id, old);
+  c.syncs.fail = (folder) => { if (folder.endsWith(".household-candidate")) throw new Error("sync failed"); };
+  a.writeCandidate = async (text: string) => c.keys.writeCandidate(F.id, "k", id, text, lease);
+  a.promote = async (digest: string, verified: { account: string }) => c.keys.promote(F.id, "k", id, digest, verified, lease);
+  a.read = async (file: string) => c.keys.read(F.id, "k", id, file);
+  await r.keep();
+  r.commit();
+  await drain(r);
+  r.keeper.stopAll();
+  lease.end();
+  expect(readFileSync(path, "utf8") === fresh || existsSync(join(dir, ".household-candidate", "auth.json"))).toBe(true);
+  expect(exchanges).toBe(1);
+  expect(r.lines.join(" ")).not.toContain("could not be saved");
+}, 30_000);

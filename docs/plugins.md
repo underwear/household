@@ -176,7 +176,8 @@ their settings.
   Household then. No other plugin may take its harness's name (`claude-code-tmux`) while it is installed, on or off.
 
 - **Claude sign-in** makes and renews your [Claude sign-ins](../keys/#signing-in-again), each in a small throwaway VM
-  of Claude Code's image, whether Claude Code is on or off. It is on by default, so a household that signed in to Claude
+  of Claude Code's image. You can start a sign-in whether Claude Code is on or off; a sign-in is renewed only while a
+  bot uses its key. It is on by default, so a household that signed in to Claude
   before keeps those keys as they were: the same names, the same stored logins, renewed as before. Household keeps the
   stored logins and checks what the plugin saves whatever its state. Turned off, a request on such a key is told its
   sign-in comes from a plugin that is off, nothing is renewed and no sign-in starts; a renewal under way finishes first.
@@ -185,7 +186,8 @@ their settings.
   none of the sign-ins. Its VMs reach only Claude's sign-in and token hosts; its tokens go only where Claude Code's do.
 
 - **ChatGPT sign-in** makes and renews your [ChatGPT sign-ins](../keys/#signing-in-to-chatgpt-again), each in a small
-  throwaway VM of Codex's image, whether Codex is on or off. It is on by default, so a household that signed in to
+  throwaway VM of Codex's image. You can start a sign-in whether Codex is on or off; a sign-in is renewed only while a
+  bot uses its key. It is on by default, so a household that signed in to
   ChatGPT before keeps those keys as they were: the same names, the same stored logins, renewed as before. Household
   keeps the stored logins and checks what the plugin saves whatever its state. Turned off, a request on such a key is
   told its sign-in comes from a plugin that is off, nothing is renewed and no sign-in starts; a renewal under way

@@ -222,8 +222,8 @@ interface Generation {
   readonly out: SourceOut;
   readonly refs: Map<string, KeyRef>;
   readonly timers: Map<string, Cancel>;
-  /** What it last published of each key, and under which revision (M3: a revision moved is published again). */
-  readonly published: Map<string, { token: string | undefined; rev: number }>;
+  /** What it last published of each key, under which revision (M3) and until when (M-C: a lapse is that token's own expiry). */
+  readonly published: Map<string, { token: string | undefined; rev: number; until?: number }>;
   /** Keys whose look is running, and those asked for again meanwhile (one more after, reading afresh). */
   readonly looking: Set<string>;
   readonly again: Set<string>;
@@ -352,8 +352,8 @@ export class ChatgptKeeper {
     try {
       if (token) gen.out.publish(withRev(ref, rev), token, store!.expiresAt - USABLE_MARGIN_MS);
       else gen.out.withdraw(withRev(ref, rev));
-      // Recorded only once it went (M3).
-      gen.published.set(ref.key, { token, rev });
+      // Recorded only once it went (M3), with its usable cutoff.
+      gen.published.set(ref.key, token ? { token, rev, until: store!.expiresAt - USABLE_MARGIN_MS } : { token, rev });
     } catch { /* a late generation's out: ignored by core */ }
   }
 
@@ -416,8 +416,10 @@ export class ChatgptKeeper {
       if (!due) this.failures.delete(job);
       const failing = this.failures.get(job);
       const asked = pending();
-      // A token this keeper handed out that is unusable now: renewed at once, even during a backoff, before it goes.
-      const lapsed = gen.published.get(name)?.token !== undefined && !usable;
+      // A token this keeper handed out that has itself run out: renewed at once, even during a backoff, before it goes
+      // (M-C: never because a newer revision's token is unusable, which its own backoff covers).
+      const last = gen.published.get(name);
+      const lapsed = last?.token !== undefined && last.until !== undefined && last.until <= at;
       if (due && !asked && (!failing || at >= failing.retryAt || lapsed)) this.ask(gen, ref, store, { force: lapsed });
       else if (asked) this.renewing(gen, ref);
       this.publish(gen, ref, read.rev, usable ? current : undefined);
@@ -517,7 +519,7 @@ export class ChatgptKeeper {
       return undefined;
     }
     if (outcome === "failed") { const wait = this.backOff(job); return () => this.failed(ask, result, wait); }
-    if (outcome === "renewed" && result.stillDue) { const wait = this.backOff(job); return () => this.failed(ask, { outcome, usable: true }, wait); }
+    if (outcome === "renewed" && result.stillDue) { const wait = this.backOff(job); return () => this.failed(ask, { outcome, usable: result.usable === true }, wait); }
     if (outcome === "pending") this.backOff(job);
     else if (outcome === "renewed" || outcome === "not-due" || outcome === "foreign" || outcome === "changed") this.failures.delete(job);
     return undefined;
@@ -636,6 +638,8 @@ export class ChatgptKeeper {
     // Gone, malformed, another account's: never sent. Renewed meanwhile: nothing to do.
     if (input === undefined) return { outcome: store.current() ? "not-due" : "gone" };
     if (!current) return { outcome: "held" };
+    // What goes out is marked before it does (a file changed since the last look included).
+    this.mark(ref, input);
     if (!this.due(current)) return { outcome: "not-due" };
     const usable = () => publishable(current, this.now());
     const accept = (candidate: string) => candidate !== input && storeOf(candidate) !== undefined;
@@ -660,7 +664,7 @@ export class ChatgptKeeper {
     const keepUntil = this.now() + KEEP_ROTATED_MS;
     const lost = (): Result => (this.revoked(store) ? { outcome: "gone" } : { outcome: "failed", usable: false, why: "lost" });
     for (;;) {
-      let wrote: void | "changed";
+      let wrote: void | "changed" | "conflict";
       try { wrote = await store.writeCandidate(text, lease); } catch {
         const state = (() => { try { return store.leaseState(lease); } catch { return "ended" as const; } })();
         if (state === "ended" || (state === "live" && this.now() >= keepUntil)) return lost();
@@ -669,9 +673,16 @@ export class ChatgptKeeper {
         continue;
       }
       if (wrote === "changed") {
-        // H3: a sign-in saved from outside while it exchanged is the key's now; the rotation is set aside (said, no contents).
-        this.log("warn", `ChatGPT sign-in '${ref.key}': its store changed while it was renewed; the change was kept`);
+        // H3, H-A: a sign-in of the key's account with another credential, saved from outside while it exchanged, is the
+        // key's now; the renewal's result is discarded. Said which copy was kept (nothing of either in the words).
+        this.log("warn", `ChatGPT sign-in '${ref.key}': another sign-in was saved for it while it was renewed; Household kept that sign-in and discarded the renewal's result`);
         return { outcome: "changed" };
+      }
+      if (wrote === "conflict") {
+        // H-A: its store turned into no sign-in of the key (half a file, another account's) while it exchanged: the
+        // renewal's result is kept beside it and the key withheld for repair, neither chosen; never sent again at once.
+        this.log("warn", `ChatGPT sign-in '${ref.key}': its stored sign-in changed into something unusable while it was renewed; Household kept both and holds the key back: sign in again (house key signin ${this.deps.source} ${ref.key}) or remove it`);
+        return { outcome: "held" };
       }
       break;
     }
@@ -695,8 +706,9 @@ export class ChatgptKeeper {
     } catch {
       return { outcome: store.current() ? "pending" : "gone" };
     }
-    // A renewal whose new token is still due (a short-lived one) backs off as a failure would, never looping.
-    return { outcome: "renewed", ...(renewal && this.due(candidate) ? { stillDue: true } : {}) };
+    // A renewal whose new token is still due (a short-lived one) backs off as a failure would, never looping; said with
+    // whether that new token is usable at all (M-C).
+    return { outcome: "renewed", ...(renewal && this.due(candidate) ? { stillDue: true, usable: publishable(candidate, this.now()) } : {}) };
   }
 
   /**

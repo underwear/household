@@ -444,6 +444,10 @@ export const CODEX_CHATGPT = Object.freeze({
   // The exchange takes the store itself by stdin: core binds its digest to the lease (a store saved meanwhile is kept).
   exchangeStdin: "canonical" as const,
   secrets: secretsOf,
+  // What the gateway may serve of it: the access token alone.
+  published: (canonical: string) => storeOf(canonical)?.accessToken,
+  // The credential it carries (its refresh token): what tells a real replacement from the same store reformatted.
+  credential: (canonical: string) => storeTokens(canonical)?.refresh,
   times: (canonical: string) => { const store = storeOf(canonical); return store ? { expiresAt: store.expiresAt } : undefined; },
   legacy: LEGACY,
   // Codex's account/read looks its workspace up on chatgpt.com after the exchange; refused, it only says it failed.

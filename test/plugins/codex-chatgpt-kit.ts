@@ -196,7 +196,7 @@ export class FakeStore implements PluginSigninStore {
   private holds(lease: Lease) { return this.holder?.lease === lease && !(lease as { ended?: boolean }).ended; }
   /** The store saved from outside while its exchange ran (H3: it becomes the canonical file, core answers "changed"). */
   changedUnder?: string;
-  async writeCandidate(text: string, lease: Lease): Promise<void | "changed"> { if (!this.holds(lease)) throw new Error("not its lease"); if (this.failWrites > 0) { this.failWrites--; throw new Error("EIO"); } if (this.changedUnder !== undefined) { this.text = this.changedUnder; delete this.changedUnder; this.rev++; return "changed"; } this.candidateText = text; this.rev++; }
+  async writeCandidate(text: string, lease: Lease): Promise<void | "changed" | "conflict"> { if (!this.holds(lease)) throw new Error("not its lease"); if (this.failWrites > 0) { this.failWrites--; throw new Error("EIO"); } if (this.changedUnder !== undefined) { this.text = this.changedUnder; delete this.changedUnder; this.rev++; return "changed"; } this.candidateText = text; this.rev++; }
   async promote(d: string, verified: { account: string }, lease: Lease) {
     if (!this.holds(lease) || this.candidateText === undefined || digest(this.candidateText) !== d || verified.account !== this.account) throw new Error("not promoted");
     this.text = this.candidateText; this.candidateText = undefined; this.rev++; this.promoted++;

@@ -346,7 +346,7 @@ for (const fault of ["exchange", "marker", "store"] as const) {
   }, 60_000);
 }
 
-test("H3 (GPT outside): a sign-in saved from outside while the exchange runs is kept; the rotation is set aside and said without contents", async () => {
+test("H3 (GPT outside): a sign-in saved from outside while the exchange runs is kept; the renewal's result discarded, said which copy was kept", async () => {
   const f = await householdFixture();
   const { daemon, codex, gate, rotated } = await renewalRig(f);
   try {
@@ -354,7 +354,7 @@ test("H3 (GPT outside): a sign-in saved from outside while the exchange runs is 
     const outside = storeText({ expiresAt: Date.now() + 9 * DAY, issuedAt: Date.now(), refresh: "refresh-outside-fake" });
     writeFileSync(storeFile(f, "k"), outside);
     gate.resolve();
-    await waitFor(() => f.lines.some((line) => line.includes("its store changed while it was renewed; the change was kept")), 20_000);
+    await waitFor(() => f.lines.some((line) => line.includes("another sign-in was saved for it while it was renewed; Household kept that sign-in and discarded the renewal's result")), 20_000);
     await waitFor(() => utilitiesGone(f), 10_000);
     expect(readFileSync(storeFile(f, "k"), "utf8")).toBe(outside);
     expect(existsSync(storeFile(f, "k", ".household-candidate"))).toBe(false);
@@ -396,3 +396,28 @@ test("the plugin turned off and on again during a renewal: the dispatched exchan
     expect(codex.exchanges).toBe(1);
   } finally { gate.resolve(); await daemon.stop(); }
 }, 90_000);
+
+// ---- P6.9 fix round 2 (GPT's probes A) ------------------------------------------------------------------------------
+
+for (const mode of ["broken", "reformatted"] as const) {
+  test(`H-A (GPT ${mode}): ${mode === "broken" ? "an outside write cut after one brace keeps the rotation beside it, the key held back for repair" : "the store merely reserialized while the exchange runs is no change: the rotation lands"}; one exchange`, async () => {
+    const f = await householdFixture();
+    const { daemon, codex, gate, old, rotated } = await renewalRig(f);
+    try {
+      await waitFor(() => codex.inExchange, 10_000);
+      writeFileSync(storeFile(f, "k"), mode === "broken" ? "{" : JSON.stringify(JSON.parse(old)));
+      gate.resolve();
+      if (mode === "broken") {
+        await waitFor(() => existsSync(storeFile(f, "k", ".household-candidate", "auth.json")), 20_000);
+        await waitFor(() => utilitiesGone(f), 10_000);
+        expect(readFileSync(storeFile(f, "k", ".household-candidate", "auth.json"), "utf8")).toBe(rotated);
+        expect(readFileSync(storeFile(f, "k"), "utf8")).toBe("{");
+        await until(async () => (await keyView(f, "k"))?.signin?.withheld === "incomplete", 10_000);
+        expect(f.lines.some((line) => line.includes("Household kept both and holds the key back"))).toBe(true);
+      } else {
+        await waitFor(() => readFileSync(storeFile(f, "k"), "utf8") === rotated, 20_000);
+      }
+      expect(codex.exchanges).toBe(1);
+    } finally { gate.resolve(); await daemon.stop(); }
+  }, 60_000);
+}

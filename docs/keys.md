@@ -92,7 +92,7 @@ Removing a key or signing it in again while its sign-in is being saved is refuse
 Household serves a ChatGPT sign-in's token only when the stored login is of the key's own account. When it isn't, the key's bots get no answers, and the Keys page and `house ls` say why and what to do, as do `house status` and `house doctor` for a key a bot runs on:
 
 - **A renewal's new login waits to be checked.** Each renewal's new login is checked against the key's account before it is used. Household retries automatically while the ChatGPT sign-in plugin is on and a bot uses the key; if it stays this way, sign in again.
-- **A sign-in was saved beside a renewal.** If the key's stored login changes while a renewal is under way (an older Household, or a copy put back by hand), Household keeps that login and sets the renewal's result aside.
+- **A sign-in was saved beside a renewal.** If the key's stored login changes while a renewal is under way (an older Household, or a copy put back by hand) and it is a sign-in of the same account, Household keeps that sign-in and discards the renewal's result; the same sign-in merely rewritten changes nothing. If what is left there is no usable sign-in, Household keeps both and holds the key back: sign in again, or remove the key.
 - **A renewal came back signed in to another account.** Household keeps that login aside and never uses it, also after a restart. Sign in again, or remove the key.
 - **Its sign-in data doesn't match the key.** The stored login is of another account than the key, or can't be read. Sign in again.
 - **Its sign-in data was left unfinished.** A crash, or an older Household stopped in the middle of writing it, left it so; Household keeps what is there for repair. Sign in again, or remove the key.
