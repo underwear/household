@@ -866,8 +866,9 @@ test("one bot's wrong model or key holds up no other: it keeps its last working 
   const daemon = await startDaemon(deps);
   try {
     runtime.calls = [];
+    // Its features as createHouse wrote them, kept in each rewrite: a switch changed would restart its bots too.
     const keys = `keys:\n  claude: {provider: anthropic, value: ${KEY}}\n  gpt: {provider: openai, value: sk-x}\n`;
-    await Bun.write(paths.configFile, `${keys}houses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {key: claude, model: opus-typo}\n      chair: {key: gpt}\n      cousin: {key: claude}\n`);
+    await Bun.write(paths.configFile, `${keys}houses:\n  work:\n    network: {allow: []}\n    features: {scouts: false, sideworkers: false}\n    pets:\n      sibling: {key: claude, model: opus-typo}\n      chair: {key: gpt}\n      cousin: {key: claude}\n`);
     const { warnings } = (await callControl<ReloadReport>(paths.socket, "/reload"))!;
     expect(warnings).toContain("workspace work: bot sibling runs on its last working model: unknown model 'opus-typo' for harness claude-code-tmux (its models: opus, sonnet, haiku, fable)");
     expect(warnings).toContain("workspace work: bot chair is unavailable: needs its key: key 'gpt' is an openai key, and claude-code-tmux takes anthropic keys");
@@ -882,7 +883,7 @@ test("one bot's wrong model or key holds up no other: it keeps its last working 
 
     // Fixed: the next reload starts it again, and the typo's bot moves to the model it names now.
     runtime.calls = [];
-    await Bun.write(paths.configFile, `${keys}houses:\n  work:\n    network: {allow: []}\n    pets:\n      sibling: {key: claude, model: sonnet}\n      chair: {key: claude}\n      cousin: {key: claude}\n`);
+    await Bun.write(paths.configFile, `${keys}houses:\n  work:\n    network: {allow: []}\n    features: {scouts: false, sideworkers: false}\n    pets:\n      sibling: {key: claude, model: sonnet}\n      chair: {key: claude}\n      cousin: {key: claude}\n`);
     expect((await callControl<ReloadReport>(paths.socket, "/reload"))!.warnings.filter((warning) => warning.includes("unavailable") || warning.includes("last working"))).toEqual([]);
     expect(runtime.calls).toContain("start household.work.chair");
     expect(await placement(paths)).toEqual({ unavailable: [], onLast: [], states: ["sibling running", "chair running", "cousin running"] });
@@ -1425,7 +1426,7 @@ test("a bot's sideworker taking more than half of what is free never pauses its 
   const sizes: Record<string, number> = { sibling: 2, "sw-one": 5 };
   const list = runtime.listContainers.bind(runtime);
   runtime.listContainers = async (label) => (await list(label)).map((vm) => ({ ...vm, ...(vm.state === "running" ? { resources: { cpus: sizes[vm.labels["household.pet"] ?? ""] ?? 1, memoryMiB: 1024 } } : {}) }));
-  await Bun.write(paths.configFile, houses(workspace("work", { more: "    resources: {cpus: 8, memoryMiB: 8192}\n    features: {sideworkers: true}\n", pets: ["sibling: {key: claude, cpus: 2}"] })));
+  await Bun.write(paths.configFile, houses(workspace("work", { more: "    resources: {cpus: 8, memoryMiB: 8192}\n", pets: ["sibling: {key: claude, cpus: 2}"] })));
   setWorkers(deps.records.agentRecords, ([{ house: "work", name: "sw-one", parent: "sibling", cwd: "/home/agent", createdAt: 1, cpus: 5, memoryMiB: 1024 }]));
   const daemon = await startDaemon(deps);
   try {

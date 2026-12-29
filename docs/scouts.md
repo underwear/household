@@ -1,6 +1,6 @@
 # Scouts
 
-A scout is a specialist your bot calls for one errand it shouldn't do itself: "buy me a bus ticket for Friday", "read the reviews on this unfamiliar site". It starts in a fresh VM with only what that errand needs, waits for your OK, and is deleted when it's done. Scouts are off in a new workspace: turn them on in the workspace's settings (**Features**) or with `house features <workspace> scouts=on`.
+A scout is a specialist your bot calls for one errand it shouldn't do itself: "buy me a bus ticket for Friday", "read the reviews on this unfamiliar site". It starts in a fresh VM with only what that errand needs, waits for your OK, and is deleted when it's done. Household creates new workspaces with scouts off: turn them on in the workspace's **Features** or with `house features <workspace> scouts=on`.
 
 ## Why not let the bot do it
 

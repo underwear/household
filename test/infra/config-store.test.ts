@@ -688,14 +688,18 @@ test("a grant approved from chat is kept apart from the owner's allowlist: publi
   await expect(store("houses:\n  work:\n    network: {allow: [], granted: ['*']}\n").config.load()).rejects.toThrow("a grant names one exact host");
 });
 
-test("a new workspace has scouts, sideworkers and previews off; owner-controlled features and preview settings persist", async () => {
+test("a new workspace has scouts, sideworkers and previews off, written out; owner-controlled features and preview settings persist", async () => {
   const { houseFeatures, previewSwitch } = await import("../../src/core/house-features");
   const { config, text } = store();
   await config.createHouse("work");
   const made = (await config.load()).houses[0]!;
   expect([made.features, houseFeatures(made), previewSwitch(made)]).toEqual([{ scouts: false, sideworkers: false }, { sideworkers: false, scouts: false }, false]);
-  await config.setHouseFeatures("work", { features: { sideworkers: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
-  expect(houseFeatures((await config.load()).houses[0]!)).toEqual({ sideworkers: true, scouts: false });
+  // A workspace typed in by hand without features beside it: as it always read, sideworkers on; nothing rewrites it.
+  const typed = store(`version: ${CONFIG_VERSION}\nhouses:\n  old:\n    network: { allow: [] }\n`);
+  await typed.config.createHouse("fresh");
+  const [old, fresh] = (await typed.config.load()).houses;
+  expect([old!.features, houseFeatures(old!), houseFeatures(fresh!)]).toEqual([undefined, { sideworkers: true, scouts: false }, { sideworkers: false, scouts: false }]);
+  expect(await typed.text()).toStartWith(`version: ${CONFIG_VERSION}\nhouses:\n  old:\n    network: { allow: [] }\n  fresh:\n`);
   await config.setHouseFeatures("work", { features: { preview: true, sideworkers: false }, preview: { bindAddress: "0.0.0.0", publicHost: "preview.example.com" } });
   expect((await config.load()).houses[0]).toMatchObject({ features: { preview: true, sideworkers: false }, preview: { bindAddress: "0.0.0.0", publicHost: "preview.example.com" } });
   const before = await text();
@@ -1255,7 +1259,7 @@ test("a key provider, owner platform and feature this build lacks, and plugins' 
   expect(house!.people.owners).toEqual([{ platform: "whatsapp", id: "+34600000000" }, { platform: "telegram", id: "100200300" }]);
   expect(house!.features).toEqual({ scouts: true, teleport: true });
   // The features this build has keep their meaning and defaults; another is ignored.
-  expect(houseFeatures(house!)).toEqual({ scouts: true, sideworkers: false });
+  expect(houseFeatures(house!)).toEqual({ scouts: true, sideworkers: true });
   expect(unknownFeatures(house!)).toEqual(["teleport"]);
   expect(house).not.toHaveProperty("plugins"); // core reads nothing in them
   expect(workspaceProblems(household.houses, withHttpKinds())).toEqual([]);

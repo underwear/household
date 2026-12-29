@@ -1,28 +1,31 @@
 import { expect, test } from "bun:test";
 import { FeatureRegistry, featureEnabled, HOUSE_FEATURES, houseFeatures, NEW_WORKSPACE_FEATURES, inboxesSwitch, KEPT_SWITCHES, previewSettings, previewSettingsSchema, previewSwitch } from "../../src/core/house-features";
 
-test("feature defaults: scouts, sideworkers and previews off in a workspace that sets none; a new one is made with them written out off", () => {
-  expect(houseFeatures({})).toEqual({ sideworkers: false, scouts: false });
-  expect(houseFeatures({ features: {} })).toEqual({ sideworkers: false, scouts: false });
-  expect(houseFeatures({ features: { inboxes: true } })).toEqual({ sideworkers: false, scouts: false });
-  expect(houseFeatures({ features: { sideworkers: true, scouts: true } })).toEqual({ sideworkers: true, scouts: true });
-  expect(NEW_WORKSPACE_FEATURES).toEqual({ scouts: false, sideworkers: false });
-  expect(new FeatureRegistry().list().filter((feature) => feature.name === "scouts" || feature.name === "sideworkers").map((feature) => [feature.name, feature.default])).toEqual([["sideworkers", false], ["scouts", false]]);
+test("feature defaults keep previews off", () => {
+  expect(houseFeatures({})).toEqual({ sideworkers: true, scouts: false });
   expect(inboxesSwitch({})).toBe(false);
   expect(previewSwitch({})).toBe(false);
   expect(previewSettings({})).toEqual({ bindAddress: "127.0.0.1", publicHost: "127.0.0.1" });
 });
 
+test("a workspace that sets no switch reads them as it always has (sideworkers on, scouts off); one Household makes is written with both off", () => {
+  // As v0.27.0 read them: a workspace from before, or typed into household.yaml, is never rewritten for this.
+  for (const house of [{}, { features: {} }, { features: { inboxes: true } }] as { features?: Record<string, boolean> }[]) expect(houseFeatures(house)).toEqual({ sideworkers: true, scouts: false });
+  expect(houseFeatures({ features: { sideworkers: false } })).toEqual({ sideworkers: false, scouts: false });
+  expect(NEW_WORKSPACE_FEATURES).toEqual({ scouts: false, sideworkers: false });
+  expect(houseFeatures({ features: { ...NEW_WORKSPACE_FEATURES } })).toEqual({ sideworkers: false, scouts: false });
+});
+
 test("a workspace feature is on for a bot configured in a workspace that has it on, never for a helper or an unknown name", () => {
   const houses = [
-    { name: "work", features: { scouts: true, sideworkers: true }, pets: [{ name: "sibling" }, { name: "sw-one", sideworker: { parent: "sibling" } }, { name: "run-1", scout: { parent: "sibling" } }] },
+    { name: "work", features: { scouts: true }, pets: [{ name: "sibling" }, { name: "sw-one", sideworker: { parent: "sibling" } }, { name: "run-1", scout: { parent: "sibling" } }] },
     { name: "home", pets: [{ name: "cat" }] },
   ];
   const on = (house: string, pet: string, feature: "scouts" | "sideworkers") => featureEnabled(houses, { house, pet }, feature);
   expect([on("work", "sibling", "scouts"), on("work", "sibling", "sideworkers")]).toEqual([true, true]);
   expect([on("work", "sw-one", "scouts"), on("work", "run-1", "scouts"), on("work", "ghost", "scouts"), on("other", "sibling", "scouts")]).toEqual([false, false, false, false]);
   // Its own workspace's switches: the default where it has none, never another's.
-  expect([on("home", "cat", "scouts"), on("home", "cat", "sideworkers"), on("work", "cat", "sideworkers")]).toEqual([false, false, false]);
+  expect([on("home", "cat", "scouts"), on("home", "cat", "sideworkers"), on("work", "cat", "sideworkers")]).toEqual([false, true, false]);
   expect(featureEnabled(undefined, { house: "work", pet: "sibling" }, "scouts")).toBe(false);
 });
 
@@ -46,7 +49,7 @@ test("the features registry: Household's own in the owner's order, then the plug
 test("a plugin's switch is on for every agent of its workspace (M3); Household's own keep the bot-only rule", () => {
   const registry = new FeatureRegistry(() => [{ name: "notes", label: "Notes", description: "Bots keep notes.", default: true, plugin: "notes" }]);
   const houses: Parameters<FeatureRegistry["enabled"]>[0] = [
-    { name: "work", features: { scouts: true, sideworkers: true }, pets: [{ name: "sibling" }, { name: "sw-one", sideworker: { parent: "sibling" } }, { name: "run-1", scout: { parent: "sibling" } }] },
+    { name: "work", features: { scouts: true }, pets: [{ name: "sibling" }, { name: "sw-one", sideworker: { parent: "sibling" } }, { name: "run-1", scout: { parent: "sibling" } }] },
     { name: "home", features: { notes: false }, pets: [{ name: "cat" }, { name: "cat-w", sideworker: { parent: "cat" } }] },
   ];
   const on = (house: string, pet: string, feature: string) => registry.enabled(houses, { house, pet }, feature);

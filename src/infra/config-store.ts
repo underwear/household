@@ -745,8 +745,7 @@ export class ConfigStore {
       assertCanCreateHouse(household, name);
       for (const check of this.creating) check(name);
       // Nothing beyond what its pets' agents need (the app adds those hosts); the owner extends `allow`. Its features
-      // written out at their defaults (scouts and sideworkers off): config migration 15, run later on a config this
-      // Household has not started on yet, leaves them as they are.
+      // written out, scouts and sideworkers off (`NEW_WORKSPACE_FEATURES`): the owner turns them on.
       setIn(doc, ["houses", name], doc.createNode({ resources: DEFAULT_WORKSPACE_RESOURCES, network: { allow: [] }, features: { ...NEW_WORKSPACE_FEATURES } }));
     }, false, options);
   }

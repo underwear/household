@@ -2,13 +2,13 @@ import { z } from "zod";
 import { roleOf } from "./agent-profile";
 
 /**
- * House-owned capabilities. Skills stay discoverable even when their capability is disabled. Each is off in a new
- * workspace (`default`, written out when one is made: `NEW_WORKSPACE_FEATURES`); a workspace made before sideworkers
- * were off by default has its switches written out as they were (config migration 15), so it keeps what it had.
+ * House-owned capabilities. Skills stay discoverable even when their capability is disabled. `default` is how a
+ * workspace that does not set a switch reads it (as it always has); a workspace Household makes sets each one
+ * (`NEW_WORKSPACE_FEATURES`).
  */
 export const HOUSE_FEATURES = {
   scouts: { label: "Scouts", description: "Bots can call specialists with their own access. You review everything that passes between them.", default: false },
-  sideworkers: { label: "Sideworkers", description: "A bot can start sideworkers: harnesses in VMs of their own. Off pauses the running ones.", default: false },
+  sideworkers: { label: "Sideworkers", description: "A bot can start sideworkers: harnesses in VMs of their own. Off pauses the running ones.", default: true },
 } as const;
 export type HouseFeature = keyof typeof HOUSE_FEATURES;
 /**
@@ -28,10 +28,11 @@ export type KeptSwitch = keyof typeof KEPT_SWITCHES;
 export const isKeptSwitch = (name: string): name is KeptSwitch => Object.hasOwn(KEPT_SWITCHES, name);
 export type HouseFeatures = { -readonly [K in HouseFeature]: boolean };
 /**
- * The switches a new workspace is made with: each of Household's own at its default, written out, so it reads the same
- * whatever a later migration or default does with workspaces that set none.
+ * The switches a workspace Household makes is written with: scouts and sideworkers off, written out, so the owner turns
+ * them on. A workspace that sets none (one from before, or typed into household.yaml) reads `HOUSE_FEATURES`' defaults,
+ * sideworkers on: existing configs are never rewritten for it.
  */
-export const NEW_WORKSPACE_FEATURES: Readonly<HouseFeatures> = Object.fromEntries(Object.entries(HOUSE_FEATURES).map(([name, feature]) => [name, feature.default])) as HouseFeatures;
+export const NEW_WORKSPACE_FEATURES: Readonly<HouseFeatures> = { scouts: false, sideworkers: false };
 /**
  * A workspace's `features` as household.yaml has them: a switch (true or false) by name. The names `HOUSE_FEATURES`
  * registers are read, each with its default when absent; any other (a feature this build does not have: removed, or

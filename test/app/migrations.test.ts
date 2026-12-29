@@ -88,8 +88,7 @@ test("a new config is written at the latest version: nothing to migrate", async 
 
 test("a first start is no news: a config written without a version and a new database run every step, quietly; a real upgrade still says what changed", async () => {
   const paths = household();
-  // Nothing in it any step rewrites (its helper switches said: migration 15 writes them where a workspace has none).
-  writeFileSync(paths.configFile, "houses:\n  work:\n    network: { allow: [] }\n    resources: { cpus: 4, memoryMiB: 8192 }\n    features: { scouts: false, sideworkers: false }\n");
+  writeFileSync(paths.configFile, "houses:\n  work:\n    network: { allow: [] }\n    resources: { cpus: 4, memoryMiB: 8192 }\n");
   const config = new ConfigStore(paths.configFile, knownChannelKinds, []);
   expect(await config.version()).toBe(0);
   const store = new SqliteStore(paths.database);
@@ -97,6 +96,11 @@ test("a first start is no news: a config written without a version and a new dat
   expect((await migrateHousehold({ config, records: store, key: KEY, log: (text) => logged.push(text) })).map((each) => each.id)).toEqual(MIGRATIONS.map((each) => each.id));
   expect(logged).toEqual([]);
   expect(await config.version()).toBe(CONFIG_VERSION);
+  // No step writes a workspace's switches: one that sets none reads them as ever (sideworkers on, scouts off).
+  const { houseFeatures } = await import("../../src/core/house-features");
+  const [work] = (await config.load()).houses;
+  expect([work!.features, houseFeatures(work!)]).toEqual([undefined, { sideworkers: true, scouts: false }]);
+  expect(readFileSync(paths.configFile, "utf8")).not.toContain("features");
   store.close();
   // An old config with something to change, over records kept before: each change is said.
   const old = household();
@@ -311,126 +315,6 @@ test("migration 7: a workspace that has inboxes keeps them on; one without, or t
   migration.change(parseDocument("keys: {}\n")); // nothing to rewrite: harmless
 });
 
-/** How a Household from before migration 15 read a workspace's helper switches: sideworkers on unless it said off. */
-const legacyHelpers = (features: Record<string, boolean> | null | undefined): { scouts: boolean; sideworkers: boolean } => ({ scouts: features?.scouts ?? false, sideworkers: features?.sideworkers ?? true });
-const HELPERS_TEXT = [
-  "# the owner's notes",
-  "houses:",
-  "  old: # made long ago",
-  "    network: { allow: [] }",
-  "  partial:",
-  "    features: { inboxes: true } # kept",
-  "  chosen:",
-  "    features:",
-  "      scouts: true # mine",
-  "      sideworkers: false",
-  "  half:",
-  "    features: { sideworkers: false }",
-  "  blank:",
-  "    features:",
-  "  shared:",
-  "    features: &f { preview: true }",
-  "  alias:",
-  "    features: *f",
-  "  orig: &w",
-  "    features: { sideworkers: false }",
-  "  copy: *w",
-  "",
-].join("\n");
-
-test("migration 15: each workspace gets the helper switches it does not set written out as it read them (sideworkers on, scouts off); what it sets, the rest of the file and YAML aliases stay; run twice, the same", async () => {
-  const { parseDocument } = await import("yaml");
-  const { houseFeatures, houseFeaturesSchema, featureSwitchesSchema } = await import("../../src/core/house-features");
-  const migration = CONFIG_MIGRATIONS.find((each) => each.id === 15)!;
-  const doc = parseDocument(HELPERS_TEXT);
-  type Houses = Record<string, { features?: Record<string, boolean> | null }>;
-  const before = (doc.toJS() as { houses: Houses }).houses;
-  migration.change(doc);
-  const after = (doc.toJS() as { houses: Houses }).houses;
-  expect(after.old!.features).toEqual({ scouts: false, sideworkers: true });
-  expect(after.partial!.features).toEqual({ inboxes: true, scouts: false, sideworkers: true });
-  expect(after.chosen!.features).toEqual({ scouts: true, sideworkers: false });
-  expect(after.half!.features).toEqual({ sideworkers: false, scouts: false });
-  expect(after.blank!.features).toEqual({ scouts: false, sideworkers: true });
-  expect(after.shared!.features).toEqual({ preview: true, scouts: false, sideworkers: true });
-  expect(after.alias!.features).toEqual({ preview: true, scouts: false, sideworkers: true });
-  // A whole workspace by alias: its switches are the one it points at, said there once, never overwritten.
-  expect([after.orig!.features, after.copy!.features]).toEqual([{ sideworkers: false, scouts: false }, { sideworkers: false, scouts: false }]);
-  for (const [name, house] of Object.entries(after)) {
-    // Today's reader (both off by default) sees what the old one saw before; so does the old one reading it now (a downgrade).
-    expect([name, houseFeatures({ features: house.features ?? {} })]).toEqual([name, legacyHelpers(before[name]!.features)]);
-    expect([name, legacyHelpers(house.features)]).toEqual([name, legacyHelpers(before[name]!.features)]);
-    // Every older Household reads `features` with one of these: the keys written are ones each takes.
-    expect(featureSwitchesSchema.safeParse(house.features).success).toBe(true);
-    expect(houseFeaturesSchema.safeParse(house.features).success).toBe(true);
-  }
-  const text = doc.toString();
-  for (const kept of ["# the owner's notes", "# made long ago", "# kept", "# mine", "&f", "*f", "&w", "*w"]) expect(text).toContain(kept);
-  migration.change(doc);
-  expect(doc.toString()).toBe(text); // once is all it does
-  for (const plain of ["keys: {}\n", "houses: {}\n", "houses:\n  done:\n    features: { scouts: true, sideworkers: true }\n"]) {
-    const nothing = parseDocument(plain);
-    migration.change(nothing);
-    expect(nothing.toString()).toBe(parseDocument(plain).toString()); // nothing to write: harmless
-  }
-});
-
-test("migration 15 at a start: a config of the version before runs it once, comments kept, each workspace reads as before; one at today's version, or a workspace made since, stays off", async () => {
-  const { houseFeatures } = await import("../../src/core/house-features");
-  const paths = household();
-  // The unit test's workspaces, each with the network a config needs.
-  writeFileSync(paths.configFile, HELPERS_TEXT.replace("houses:", "version: 14\nhouses:").replace("  blank:\n    features:\n", "").replace(/ {2}orig: &w\n.*\n {2}copy: \*w\n/, "").replace(/^( {2}(?:partial|chosen|half|blank|shared|alias):)$/gm, "$1\n    network: { allow: [] }"));
-  const config = new ConfigStore(paths.configFile, knownChannelKinds, []);
-  const { parseDocument } = await import("yaml");
-  const before = (parseDocument(readFileSync(paths.configFile, "utf8")).toJS() as { houses: Record<string, { features?: Record<string, boolean> | null }> }).houses;
-  // Created with Household stopped before it started on this version: written out off, never taken for an old one.
-  await config.createHouse("fresh");
-  const records = new SqliteStore(paths.database);
-  try {
-    const ran = await migrateHousehold({ config, records, key: KEY });
-    expect(ran.filter((each) => each.store === "config").map((each) => each.id)).toEqual([15]);
-    const saved = readFileSync(paths.configFile, "utf8");
-    expect(saved).toContain("version: 15");
-    for (const kept of ["# the owner's notes", "# made long ago", "# kept", "# mine"]) expect(saved).toContain(kept);
-    const houses = (await config.load()).houses;
-    for (const house of houses) expect([house.name, houseFeatures(house)]).toEqual([house.name, house.name === "fresh" ? { scouts: false, sideworkers: false } : legacyHelpers(before[house.name]!.features)]);
-    expect(await migrateHousehold({ config, records, key: KEY })).toEqual([]); // once only
-    expect(readFileSync(paths.configFile, "utf8")).toBe(saved);
-  } finally {
-    records.close();
-  }
-  // Today's version: nothing runs, a workspace that sets nothing reads both off.
-  const now = household();
-  const current = `version: ${CONFIG_VERSION}\nhouses:\n  work:\n    network: { allow: [] }\n`;
-  writeFileSync(now.configFile, current);
-  const latest = new ConfigStore(now.configFile, knownChannelKinds, []);
-  const store = new SqliteStore(now.database);
-  try {
-    await migrateHousehold({ config: latest, records: store, key: KEY });
-    expect(readFileSync(now.configFile, "utf8")).toBe(current);
-    expect(houseFeatures((await latest.load()).houses[0]!)).toEqual({ scouts: false, sideworkers: false });
-  } finally {
-    store.close();
-  }
-});
-
-test("migration 15 on a config that can't be read: refused in words, the file as it was, run again once it reads", async () => {
-  const paths = household();
-  const broken = "version: 14\nhouses:\n  work:\n    network: { allow: [] }\n   bad: [\n";
-  writeFileSync(paths.configFile, broken);
-  const config = new ConfigStore(paths.configFile, knownChannelKinds, []);
-  const records = new SqliteStore(paths.database);
-  try {
-    await expect(migrateHousehold({ config, records, key: KEY })).rejects.toThrow("invalid YAML");
-    expect(readFileSync(paths.configFile, "utf8")).toBe(broken);
-    writeFileSync(paths.configFile, "version: 14\nhouses:\n  work:\n    network: { allow: [] }\n");
-    expect((await migrateHousehold({ config, records, key: KEY })).filter((each) => each.store === "config").map((each) => each.id)).toEqual([15]);
-    expect((await config.load()).houses[0]!.features).toEqual({ scouts: false, sideworkers: true });
-  } finally {
-    records.close();
-  }
-});
-
 test("migration 4 copies shared secrets only to existing recipients, preserving capability restrictions and independent ownership", async () => {
   const paths = household();
   const old = `# Owner configuration
@@ -473,7 +357,7 @@ houses:
   expect(readFileSync(join(backup.dir!, "household.yaml"), "utf8")).toBe(old);
   const records = new SqliteStore(paths.database);
   try {
-    expect((await migrateHousehold({ config, records, key: KEY })).map(step => step.id)).toEqual([4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]); // the secrets, the resource budgets, sideworkers' default size, the inboxes switch, the templates' install hosts, Google's storage, the inbox names, the unmasked test logs, the inboxes' ids and stored text, the incarnations, the endpoints' owners, the helper switches
+    expect((await migrateHousehold({ config, records, key: KEY })).map(step => step.id)).toEqual([4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]); // the incarnations last; the secrets, the resource budgets, sideworkers' default size, the inboxes switch, the templates' install hosts, Google's storage, the inbox names, the unmasked test logs, the inboxes' ids and stored text
     const saved = readFileSync(paths.configFile, "utf8");
     expect(saved).not.toMatch(/^secrets:/m);
     expect(saved).toContain("# Owner configuration");
@@ -839,7 +723,7 @@ test("the upgrade, end to end: names made from what inboxes watch become names b
     const old = { name: OLD, title: "RSS / Atom · example.com/feeds/alice/rss", enabled: true, intervalSeconds: 60, channel: "100", pets: ["sibling"], quiet: [], delivery: "announce" as const, initial: "new" as const, source: { kind: "rss" as const, url: "https://example.com/feeds/alice/rss", headers: {} } };
     journalOf(store).recordInbox("work", old, { id: "e1", title: "New on example.com/feeds/alice/rss", text: "body" });
     store.add("work", "sibling", { text: 'External inbox event.\n{"title":"New on example.com/feeds/alice/rss"}', origin: "inbox", ref: `house-inbox:${OLD}:e1:sibling` as never });
-    expect((await migrateHousehold({ config, records: store, key: KEY })).map((step) => step.id)).toEqual([10, 11, 12, 13, 14, 15]);
+    expect((await migrateHousehold({ config, records: store, key: KEY })).map((step) => step.id)).toEqual([10, 11, 12, 13, 14]);
     const inboxes = (await config.load()).houses[0]!.inboxes!;
     expect(inboxes.map((each) => [each.name, each.title])).toEqual([["rss-feed-1-1a2b3c", "RSS feed 1"], ["mailbox-1-0f0f0f", "Mailbox 1"], ["mine", "Mine"], [expect.stringMatching(/^health-check-1-[0-9a-f]{6}$/), "Health check 1"]]);
     // The archived one renamed by its history; a bot's list of archives names only the new ids.

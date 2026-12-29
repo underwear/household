@@ -40,7 +40,7 @@ import { web, webChat } from "../../src/channel-adapters/web";
 import { cookieValue, sessionCookieName, WebAuth } from "../../src/app/web-auth";
 import { fieldErrors, webRoutes, withoutPaths, type WebRoutesDeps } from "../../src/app/web-routes";
 import { houseInboxSchema } from "../../src/core/house-inboxes";
-import { FeatureRegistry } from "../../src/core/house-features";
+import { FeatureRegistry, houseFeatures } from "../../src/core/house-features";
 import type { HouseView, KeysView, KeyView, MeView, WriteView } from "../../src/app/web-views";
 import { ConfigStore, type EditOptions } from "../../src/infra/config-store";
 import { HouseholdError } from "../../src/core/errors";
@@ -326,7 +326,7 @@ test("houses: list and one, with the hosts their pets' agents add; me", async ()
   expect(telegramPrivate).toMatchObject({ platform: "telegram", audience: "private", chat: { key: "chat" }, fields: [{ key: "token", mono: true, wide: true }] });
   const work: HouseView = {
     name: "work",
-    features: { preview: false, sideworkers: false, scouts: false, inboxes: false, httpChannels: false }, // it sets none: each off
+    features: { preview: false, sideworkers: true, scouts: false, inboxes: false, httpChannels: false },
     preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" },
     resources: expect.any(Object),
     sideworkerProfiles: [],
@@ -356,8 +356,10 @@ test("create a house, add and remove hosts, delete it: in household.yaml with it
   const created = await call("POST", "/api/houses", { name: "lab" });
   expect(created.status).toBe(201);
   expect(await created.json()).toEqual({ house: { name: "lab", features: { preview: false, sideworkers: false, scouts: false, inboxes: false, httpChannels: false }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" }, resources: expect.any(Object), sideworkerProfiles: [], allow: [], owners: [], channels: [], pets: [] } } satisfies WriteView);
-  // A new workspace: scouts and sideworkers written out off, whatever a migration later does with workspaces that set none.
-  expect((await store.load()).houses.find((house) => house.name === "lab")!.features).toEqual({ scouts: false, sideworkers: false });
+  // A new workspace: scouts and sideworkers written out off (the owner turns them on); "work", which sets none, reads as ever.
+  const after = await store.load();
+  expect(after.houses.find((house) => house.name === "lab")!.features).toEqual({ scouts: false, sideworkers: false });
+  expect(houseFeatures(after.houses.find((house) => house.name === "work")!)).toEqual({ scouts: false, sideworkers: true });
   expect(applied).toEqual(["reload"]);
 
   const added = await call("POST", "/api/houses/work/allow", { host: "db.internal:5432" });
@@ -1373,7 +1375,7 @@ test("the features list comes from the registry: Household's own in the owner's 
   expect(listed.map((feature) => feature.name)).toEqual(["sideworkers", "scouts", "notes", "preview", "inboxes"]);
   expect(listed.at(-3)).toEqual(contributed[0]!);
   const house = async () => ((await (await env.call("GET", "/api/houses")).json()) as HouseView[]).find((each) => each.name === "work")!;
-  expect((await house()).features).toMatchObject({ notes: true, sideworkers: false });
+  expect((await house()).features).toMatchObject({ notes: true, sideworkers: true });
   const preview = { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" };
   expect((await env.call("PUT", "/api/houses/work/features", { features: { notes: false }, preview })).status).toBe(200);
   expect((await env.store.load()).houses[0]!.features).toMatchObject({ notes: false });
@@ -1712,6 +1714,7 @@ test("setup: the steps only check: the owner (first to write privately) and the 
   const lab = (await store.load()).houses.find((house) => house.name === "lab")!;
   expect(lab).toMatchObject({ resources: { cpus: 2, memoryMiB: 2048 }, channels: [{ token: OTHER_BOT }], pets: [{ cpus: 2, memoryMiB: 1024 }] });
   expect((await call("GET", `/api/onboarding/telegram/${listen.id}`)).status).toBe(404); // the watch is over
+  expect((await store.load()).houses.find((house) => house.name === "lab")!.features?.sideworkers).toBe(false); // made by createHouse: written out off
 });
 
 test("setup: core's onboarding routes reach only waits of core's onboarding kinds; a plugin's wait is its own routes'", async () => {

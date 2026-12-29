@@ -20,7 +20,7 @@ Say you ask your bot: "The site's tests fail since the framework upgrade. Get a 
 
 ## What you decide
 
-- **On or off.** Off in a new workspace: turn them on in the workspace's settings (**Features**) or with `house features <workspace> sideworkers=on`. A workspace from an earlier version keeps what it had. Turned off, running workers pause and bots can't start new ones.
+- **On or off.** Household creates new workspaces with sideworkers off: turn them on in the workspace's **Features** or with `house features <workspace> sideworkers=on`. Turned off, running workers pause and bots can't start new ones. A workspace you typed into `household.yaml` without `features` keeps the old behaviour: sideworkers on.
 - **Which models they may use.** A worker runs on its bot's harness, key and model unless the bot picks a profile you added under **Workspace → Sideworkers → Profiles**, such as `code-review` on another model. The profile's key decides whose allowance or bill the job spends.
 
 ## Good to know
