@@ -196,6 +196,8 @@ export const FAILED_SOURCE_HOLD_MS = 8 * 60 * 60_000;
 
 /** What the log says when key `key`'s token goes: fixed words, never the token. */
 export const tokenWithdrawn = (key: string) => `key ${key}: token withdrawn: bots on key ${key} get no answers until it is renewed or signed in again`;
+/** The same, its source's plugin turned off: nothing to renew or sign in again, only the plugin to turn on. */
+export const tokenWithdrawnOff = (key: string) => `key ${key}: token withdrawn: its sign-in's plugin is off; bots on key ${key} get no answers until it is on again`;
 
 /**
  * One generation of the keys' tokens (a prepare's): `pending` until its commit, then `live` (the one the gateway's key
@@ -870,6 +872,19 @@ export class SourceValues {
     }
   }
 
+  /**
+   * Whether sign-in source `id` is off now (its plugin turned off, or a stored source with none registered), as the
+   * gateway refuses its keys' requests (`source-off`): with its plugin when known. A failed one is not off (N3). Asked
+   * by the source's id (what a bot's source use names), never through a generation's keys, so every reader of one
+   * moment agrees whichever generation holds the key (p6-design.md §4.9).
+   */
+  sourceOff(id: string): { plugin?: { id: string; label: string } } | undefined {
+    const source = this.keySources().find((each) => each.id === id);
+    if (!source) return this.storedSource(id) ? {} : undefined;
+    if (this.failedNow(source) || this.keySourceOn(source)) return undefined;
+    return source.plugin ? { plugin: { id: source.plugin.id, label: source.plugin.label } } : {};
+  }
+
   /** Whether sign-in `key`'s source said it has ended (until a renewal starts or a token comes): what status says of it. */
   hasEnded(key: string): boolean { return this.keysInForce?.ended.has(key) ?? false; }
 
@@ -1198,7 +1213,7 @@ export class SourceValues {
       if (stage.state !== "live" || !touched.length) continue;
       for (const name of touched) this.watchKeyExpiry(stage, name);
       this.writeKeysSafely(stage);
-      for (const name of gone) { this.keyLog(tokenWithdrawn(name)); this.deps.changed?.(name, false); }
+      for (const name of gone) { this.keyLog(how === "off" ? tokenWithdrawnOff(name) : tokenWithdrawn(name)); this.deps.changed?.(name, false); }
     }
     if (!held && !dropped) return;
     const label = own[0]!.plugin!.label;

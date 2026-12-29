@@ -1,12 +1,16 @@
 import { expect, test } from "bun:test";
-import { knownAgents } from "../../src/app/agents";
+import { bundledHarnesses } from "../../src/app/plugins";
+import type { AgentAdapter } from "../../src/core/agent";
+import { claudeCodeTmux } from "../plugins/claude-code-kit";
+import { codexAppServer } from "../plugins/codex-kit";
 import { sendOutcome, sendRecord, type Exec, type ExecResult } from "../../src/core/agent";
 
 /*
  * The send contract every harness keeps (p6-design §2.3, §2.8): a backup's freeze (or a fence) landing at any command
  * of a send gives `refused` (kept, retried) while nothing was typed, and never once something was: then the driver's
  * `stuck` stands, or `sent` if the input was submitted. And every command that writes to the input is marked
- * `writes`: an unmarked writer would let core take a half-typed message for one never typed.
+ * `writes`: an unmarked writer would let core take a half-typed message for one never typed. Every harness Household
+ * ships (its bundled plugins' since P6.6 and P6.7), as the daemon composes it.
  */
 
 const FROZEN: ExecResult = { ok: false, output: "", frozen: true, unrun: true };
@@ -47,10 +51,13 @@ const fakes: Record<string, () => FakeVm> = {
   },
 };
 
+/** The harnesses Household ships, as the daemon composes them with their plugins on. */
+const shipped = new Map<string, AgentAdapter>([[claudeCodeTmux.name, claudeCodeTmux], [codexAppServer.name, codexAppServer]]);
+
 /** One send to a fresh fake VM, every command from index `freezeAt` on refused (frozen before it runs). */
 async function sendFrozenAt(name: string, freezeAt: number) {
   const vm = fakes[name]!();
-  const agent = knownAgents().get(name)!;
+  const agent = shipped.get(name)!;
   let index = 0;
   const unmarked: string[] = [];
   const exec: Exec = async (command, stdin, _still, mark) => {
@@ -65,11 +72,12 @@ async function sendFrozenAt(name: string, freezeAt: number) {
   return { result, commands: index, typed: vm.input() !== fakes[name]!().input(), submitted: vm.submitted(), unmarked };
 }
 
-test("every harness has a fake VM here, so none escapes the send contract", () => {
-  expect([...knownAgents().keys()].filter((name) => !fakes[name])).toEqual([]);
+test("every harness Household ships has a fake VM here, so none escapes the send contract", () => {
+  expect(bundledHarnesses().map((each) => each.name).sort()).toEqual([...shipped.keys()].sort());
+  expect([...shipped.keys()].filter((name) => !fakes[name])).toEqual([]);
 });
 
-for (const name of knownAgents().keys()) {
+for (const name of shipped.keys()) {
   test(`${name}: a freeze at each command of a send gives refused before anything is typed and never after; every writer is marked`, async () => {
     if (!fakes[name]) throw new Error(`no fake VM for harness ${name}`);
     const whole = await sendFrozenAt(name, Number.POSITIVE_INFINITY);
