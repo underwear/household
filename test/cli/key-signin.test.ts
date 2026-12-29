@@ -65,13 +65,18 @@ test("with a daemon running, no credential source runs in the CLI: sign-ins of e
   const { paths, config } = household();
   const spies = spySources();
   const daemon = await fakeDaemon(paths, config, { deviceDoneAt: 3 });
-  // A code sign-in at the terminal: what it means, its link, the code typed back under the sign-in's id.
+  // A code sign-in at the terminal: a line, its link, the code typed back under the sign-in's id; whose it is, and when to
+  // sign in again. No paragraph on what a sign-in means (the admin says it).
   const run = deps(paths, config, spies.sources, ["code-from-page"]);
   await keySignin(run.keyDeps, "claude-signin", "fresh", { pollMs: 20 });
-  expect(run.said).toContain("  · Your bots can use this account's connectors.");
-  expect(run.said).toContain("     https://claude.example/oauth?state=abc");
-  expect(run.said).toContain("✓ key 'fresh' signed in: me@example.com · Home · max.");
-  expect(run.asked).toEqual(["  2. Paste the code Claude shows: "]);
+  expect(run.said).toEqual([
+    "Signing key 'fresh' in to Claude…",
+    "Open this on any device and sign in to the account your bots should use:",
+    "  https://claude.example/oauth?state=abc",
+    "✓ key 'fresh' signed in to Claude: me@example.com · Home · max",
+    ...run.said.slice(4).filter((line) => line.startsWith("  Household renews it by itself")),
+  ]);
+  expect(run.asked).toEqual(["Paste the code Claude shows: "]);
   expect(daemon.calls.find(({ path }) => path === "/api/sources/claude-signin/signin/link-1/code")?.body).toEqual({ code: "code-from-page" });
   // --link prints the link and what to run next; --code gives the code by key.
   const link = deps(paths, config, spies.sources);
@@ -83,8 +88,12 @@ test("with a daemon running, no credential source runs in the CLI: sign-ins of e
   // A device sign-in: its link and code shown as the web shows them, followed by key until done.
   const device = deps(paths, config, spies.sources);
   await keySignin(device.keyDeps, "codex-chatgpt", "fresh", { note: "family", pollMs: 10 });
-  expect(device.said).toContain("Open https://auth.example/device on any device, sign in, and enter the code WXYZ-12345.");
-  expect(device.said).toContain("key 'fresh' signed in; its sign-in stays with Household");
+  expect(device.said).toEqual([
+    "Signing key 'fresh' in to ChatGPT…",
+    "A new sign-in replaces the one key 'fresh' has.", // the code sign-in above made it
+    "Open https://auth.example/device on any device, sign in, and enter the code WXYZ-12345.",
+    "✓ key 'fresh' signed in to ChatGPT",
+  ]);
   expect(daemon.calls.find(({ method, path }) => method === "POST" && path === "/api/sources/codex-chatgpt/signin")?.body).toEqual({ key: "fresh", attempt: expect.stringMatching(/^[0-9a-f-]{36}$/), note: "family" });
   // A removal: the daemon's route.
   expect(await keyRemove(device.keyDeps, "fresh")).toBe("daemon");
@@ -216,7 +225,7 @@ test("with no daemon, a sign-in of either kind starts Household in the backgroun
   const ensure = async () => { ensured++; daemon ??= await fakeDaemon(paths, config, { deviceDoneAt: 2 }); };
   const code = deps(paths, config, spies.sources, ["code-from-page"], ensure);
   await keySignin(code.keyDeps, "claude-signin", "fresh", { pollMs: 20 });
-  expect(code.said).toContain("✓ key 'fresh' signed in: me@example.com · Home · max.");
+  expect(code.said).toContain("✓ key 'fresh' signed in to Claude: me@example.com · Home · max");
   expect(ensured).toBe(1);
   await daemon!.stop();
   daemon = undefined;
@@ -249,7 +258,7 @@ test("a Household still starting is waited for until it runs, never started agai
   const run = deps(paths, config, spies.sources, [], ensure);
   await keySignin(run.keyDeps, "codex-chatgpt", "fresh", { pollMs: 5 });
   expect([started, said]).toEqual([0, ["Household is starting: waiting for it…"]]);
-  expect(run.said).toContain("key 'fresh' signed in; its sign-in stays with Household");
+  expect(run.said).toContain("✓ key 'fresh' signed in to ChatGPT");
   // The key exists: the new sign-in is said to replace its sign-in.
   expect(run.said).toContain("A new sign-in replaces the one key 'fresh' has.");
   expect(daemon.calls.filter(({ method }) => method === "POST").map(({ path }) => path)).toEqual(["/api/sources/codex-chatgpt/signin"]);
@@ -292,7 +301,7 @@ test("house key signin: a code sign-in shows its link as the web does, and Ctrl-
   const { dirs, paths, config } = household();
   const daemon = await fakeDaemon(paths, config);
   const run = house(dirs, "key", "signin", "claude-signin", "fresh");
-  await waitFor(() => run.out().includes("2. Paste the code Claude shows"), 15_000);
+  await waitFor(() => run.out().includes("Paste the code Claude shows"), 15_000);
   expect(run.out()).toContain("https://claude.example/oauth?state=abc");
   run.child.kill("SIGINT");
   expect(await run.done()).toBe(130);
@@ -321,10 +330,10 @@ test("the old commands are aliases: house key claude --link and --code, and hous
   expect(link.out()).toContain("https://claude.example/oauth?state=abc");
   const code = house(dirs, "key", "claude", "fresh", "--code", "code-by-key");
   expect(await code.done()).toBe(0);
-  expect(code.out()).toContain("key 'fresh' signed in: me@example.com · Home · max.");
+  expect(code.out()).toContain("✓ key 'fresh' signed in to Claude: me@example.com · Home · max");
   const device = house(dirs, "key", "codex", "fresh");
   expect(await device.done()).toBe(0);
-  expect(device.out()).toContain("key 'fresh' signed in; its sign-in stays with Household");
+  expect(device.out()).toContain("✓ key 'fresh' signed in to ChatGPT");
   expect(daemon.said().filter((call) => !call.startsWith("GET"))).toEqual([
     "POST /api/sources/claude-signin/signin",
     "POST /api/sources/claude-signin/keys/fresh/code",

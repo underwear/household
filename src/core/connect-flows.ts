@@ -22,13 +22,17 @@ export const CODE_MAX = 4096;
 export const CONNECTOR_KIND_SEGMENT = "[a-z][a-z0-9]{1,30}";
 
 /**
- * The one place `/login` may send a browser after signing in (`next`): a flow's begin link the CLI printed. Anything
- * else goes to the admin's start page, so the sign-in link is never an open redirect.
+ * The places `/login` may send a browser after signing in (`next`): a flow's begin link the CLI printed, and the admin's
+ * setup (`house onboard`'s link). Anything else goes to the admin's start page, so the sign-in link is never an open
+ * redirect.
  */
 export const BEGIN_LINK = new RegExp(`^/api/connectors/${CONNECTOR_KIND_SEGMENT}/begin/[A-Za-z0-9_-]{43}$`);
 
-/** Where `/login` sends a browser once it is signed in: `next` when it is a flow's begin link, else the start page. */
-export const signedInPath = (next: string | null | undefined): string => (typeof next === "string" && BEGIN_LINK.test(next) ? next : "/");
+/** The admin's guided setup, where `house onboard`'s sign-in link lands. */
+export const SETUP_PATH = "/setup";
+
+/** Where `/login` sends a browser once it is signed in: `next` when it is a flow's begin link or the setup, else the start page. */
+export const signedInPath = (next: string | null | undefined): string => (typeof next === "string" && (next === SETUP_PATH || BEGIN_LINK.test(next)) ? next : "/");
 
 /**
  * The cookie that lets a provider's redirect back to a kind's callback carry the owner's session (the dashboard's is

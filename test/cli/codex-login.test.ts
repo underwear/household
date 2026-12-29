@@ -47,7 +47,7 @@ test("with a daemon running, the sign-in goes through its routes by source id, a
   try {
     const result = await setup.run("subscription", ["--note", "family plan"]);
     expect([result.code, existsSync(setup.called)]).toEqual([0, false]);
-    expect(result.out).toContain("Starting a new ChatGPT sign-in for key 'subscription'");
+    expect(result.out).toContain("Signing key 'subscription' in to ChatGPT…");
     expect(result.out).toContain(`Open ${DEVICE_URL} on any device, sign in, and enter the code ${DEVICE_CODE}.`);
     expect(result.out).toContain("key 'subscription' signed in");
     expect(readFileSync(setup.paths.configFile, "utf8")).toContain("family plan"); // saved by the daemon, with its note
@@ -69,7 +69,8 @@ test("with a daemon running, a sign-in that fails there fails the command with i
   try {
     const result = await setup.run();
     expect(result.code).toBe(1);
-    expect(result.out).toContain("the ChatGPT sign-in did not finish; no key was saved");
+    // With what to allow should ChatGPT refuse device codes: said only now, when it failed.
+    expect(result.out).toContain("the ChatGPT sign-in did not finish; no key was saved. If ChatGPT refuses device codes, allow them in its security settings: https://learn.chatgpt.com/docs/auth?surface=cli#login-on-headless-devices");
   } finally { await daemon.stop(); }
 }, 20_000);
 

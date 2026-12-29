@@ -3,7 +3,7 @@
  * bundled plugin nor a local copy ever loads Household's code through it. Run-time values come through `lib` and `ctx`.
  */
 export type {
-  BotRef, Cancel, Contributions, DoctorChannel, MessengerSetup, PluginBot, PluginBotReader, PluginMessenger, PluginShortReader, SetupChat, SetupContact, Described, DescribedKind, FeatureSpec, HouseholdPlugin, HouseRef, ListenOptions, PluginConnection, PluginContext,
+  BotRef, Cancel, Contributions, DoctorChannel, MessengerSetup, PluginBot, PluginBotReader, PluginMessenger, PluginShortReader, SetupBotProblem, SetupChat, SetupContact, Described, DescribedKind, FeatureSpec, HouseholdPlugin, HouseRef, ListenOptions, PluginConnection, PluginContext,
   PluginFetchInit, PluginGrant, PluginKv, PluginLib, XmlNode, PluginLog, PluginMigration, PluginNet, PluginRoute, PluginServer, PluginSocket, PluginSocketOptions, PluginSql, PluginTool, RouteBot, ToolCaller,
   OwnerPreview, PluginOwnerRequests,
   Lease, PluginAgents, PluginDrain, PluginHousehold, PluginProcess, PluginProcessRun, PluginTurns, PluginUtilityVm, UtilityPhase, TurnEvent, TurnStatus, TurnTarget, TurnTask,

@@ -44,6 +44,7 @@ export interface VolumeFields { path: string; access: VolumeAccess; bots: string
 // The web UI's only way to the daemon: its JSON API. The types are the server's (type-only: nothing of it is bundled).
 import type { BotListenStatus, BotListenView, SigninSourceView, SourceSigninStateView, SourceSigninView } from "../src/app/web-views";
 export type { BotListenStatus, BotListenView, SigninSourceView, SourceSigninStateView, SourceSigninView };
+import type { SetupBotProblem } from "../src/core/plugin";
 import type { AgentModelsView as HarnessModelsView, AgentView as HarnessView, AllowView, ChannelKindView, ChannelView, ChatWatchStartView, ChatWatchView, FeatureView, HouseView as WorkspaceView, KeysView, KeyView, MeView, OwnerView, PetView as BotView, PlatformView, SecretView, SigninView, WriteView } from "../src/app/web-views";
 export type { ChatWatchStartView, ChatWatchView };
 
@@ -110,6 +111,8 @@ export interface SetupFields {
   workspace: { name: string; cpus: number; memoryMiB: number };
   /** A Telegram bot watched (`listen`) and its owner (a group's id only when it could not be watched); or a Slack app and its owner's member ID; null: none yet. */
   channel: { telegram: { listen: string; owner: string; chat?: string } } | { slack: { token: string; appToken: string; member: string } } | null;
+  /** Its bot's model and reasoning effort, of what its harness declares; left out: the harness's defaults. */
+  bot?: { model?: string; reasoningEffort?: string };
 }
 
 /** A key as the forms send it: `note` null for none. */
@@ -210,6 +213,9 @@ export interface ParkedList { entries: ParkedView[]; unreadable: string[] }
 const parkedPath = (id: string) => `/api/parked/${id.split("/").map(encodeURIComponent).join("/")}`;
 
 export type { ServiceView } from "../src/core/login-service";
+
+/** Where the guided setup's bot is checked and watched: the setup of the plugin of its kinds (/setup offers Telegram's). */
+const BOT_SETUP = "/api/plugins/telegram/setup";
 
 export const api = {
   /** Household's login service: whether it runs Household when the owner logs in, and what runs now (changed only from a terminal). */
@@ -406,9 +412,13 @@ export const api = {
   /** Key `key`'s sign-in left half-way: only sign-in `signin` when given (if it still is the key's), else whatever is under way. */
   cancelSignin: (source: string, key: string, signin?: string) => call<{ tooLate?: boolean }>("DELETE", `/api/sources/${encodeURIComponent(source)}/signin/${encodeURIComponent(key)}${signin === undefined ? "" : `?id=${encodeURIComponent(signin)}`}`),
   // The guided setup (/setup): a Telegram bot and the wait for its first message.
-  listenBot: (house: string, kind: string, token: string) => call<BotListenView>("POST", "/api/plugins/telegram/setup/watch", { house, kind, token }),
-  botListen: (id: string) => call<BotListenStatus & { bot: string }>("GET", `/api/plugins/telegram/setup/watch/${encodeURIComponent(id)}`),
-  listenAgain: (id: string) => call<BotListenStatus & { bot: string }>("POST", `/api/plugins/telegram/setup/watch/${encodeURIComponent(id)}/again`),
+  // `read` false: the wait kept for setup, the bot not read (the owner keeps its webhook): the ids are typed.
+  listenBot: (house: string, kind: string, token: string, read = true) => call<BotListenView>("POST", `${BOT_SETUP}/watch`, { house, kind, token, ...(read ? {} : { watch: false }) }),
+  /** What keeps a new bot from being read that its messenger's setup can fix (a webhook set elsewhere); null: nothing. */
+  botProblem: (house: string, kind: string, token: string) => call<{ problem: SetupBotProblem | null }>("POST", `${BOT_SETUP}/bot-problem`, { house, kind, token }),
+  fixBotProblem: (house: string, kind: string, token: string, problem: string) => call<Record<string, never>>("POST", `${BOT_SETUP}/fix-bot-problem`, { house, kind, token, problem }),
+  botListen: (id: string) => call<BotListenStatus & { bot: string }>("GET", `${BOT_SETUP}/watch/${encodeURIComponent(id)}`),
+  listenAgain: (id: string) => call<BotListenStatus & { bot: string }>("POST", `${BOT_SETUP}/watch/${encodeURIComponent(id)}/again`),
   /**
    * A new channel's own fields (its tokens) checked, and member `member`'s chat with its bot found, by the setup of plugin
    * `plugin`, whose kind `kind` is: for workspace `house` (one there is, or a new one's name). Nothing is written.
@@ -417,5 +427,5 @@ export const api = {
   /** Everything the setup gathered, made at once. */
   setUp: (setup: SetupFields) => call<WriteView>("POST", "/api/onboarding/setup", setup),
   /** The bot's group asked about again, after its settings changed. */
-  checkGroup: (id: string) => call<BotListenStatus & { bot: string }>("POST", `/api/plugins/telegram/setup/watch/${encodeURIComponent(id)}/check`),
+  checkGroup: (id: string) => call<BotListenStatus & { bot: string }>("POST", `${BOT_SETUP}/watch/${encodeURIComponent(id)}/check`),
 };
