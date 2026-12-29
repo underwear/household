@@ -1,7 +1,6 @@
-import { DONE_MARKER, RENEW_FOLDER } from "../../src/agent-adapters/codex-app-server/vm-renew";
-import { LOGIN_FOLDER, LOGIN_LOG } from "../../src/agent-adapters/codex-app-server/vm-login";
+import { DONE_MARKER, LOGIN_FOLDER, LOGIN_LOG, RENEW_FOLDER } from "../../src/plugins/codex-chatgpt/facts";
 import type { FakeRuntime } from "./fake-runtime";
-import { storeText } from "../agent-adapters/codex-store-fixture";
+import { storeText } from "../plugins/codex-chatgpt-kit";
 
 /** What Codex 0.178.0's device sign-in prints (recorded), colours and all. */
 export const CODEX_PROMPT = "Follow these steps to sign in with ChatGPT using device code authorization:\n\n1. Open this link in your browser and sign in to your account\n   \u001b[94mhttps://auth.openai.com/codex/device\u001b[0m\n\n2. Enter this one-time code \u001b[90m(expires in 15 minutes)\u001b[0m\n   \u001b[94mFRZT-9KQ2M\u001b[0m\n";

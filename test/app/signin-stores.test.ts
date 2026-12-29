@@ -4,7 +4,7 @@ import { backupContributors } from "../../src/app/backup-data";
 import { LEGACY_GRANTS } from "../../src/app/plugins";
 import { compileSigninStores, namesStore } from "../../src/app/signin-stores";
 import { CLAUDE as claudeSignin } from "../plugins/claude-signin-kit";
-import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
+import { codexSubscription } from "./codex-source";
 import { namesSource, type CredentialSource } from "../../src/core/credential-source";
 import { deletionRecord } from "../../src/app/key-deletions";
 
@@ -19,9 +19,10 @@ test("pins: the two stores are the declarations' (Claude's from its shipped fact
     { plugin: "claude-signin", source: "claude-signin", provider: "anthropic", prefix: "claude-signin:", folder: "claude-auth", files: ["credentials.json", "account.json"] },
     { plugin: "codex-chatgpt", source: "codex-chatgpt", provider: "openai", prefix: "codex-chatgpt:", folder: "codex-auth", files: ["auth.json"] },
   ]);
-  // Claude's parser is its facts' (the static source's alike); Codex's is its declaration's very object.
+  // Claude's parser is its facts' (the static source's alike); Codex's too since P6.9 (built from the facts each time).
   for (const value of ["claude-signin:org-1", "claude-signin:bad org", "claude-signin:"]) expect(stores[0]!.marker.account(value)).toBe(claudeSignin.marker.account(value));
-  expect(stores[1]!.marker).toBe(codexSubscription.marker);
+  expect(stores[1]!.marker.prefix).toBe(codexSubscription.marker.prefix);
+  for (const value of ["codex-chatgpt:acct-1", "codex-chatgpt:", "codex-chatgpt:a b"]) expect(stores[1]!.marker.account(value)).toBe(codexSubscription.marker.account(value));
   expect(stores[0]!.backup).toEqual(claudeSignin.backup);
   expect(stores[1]!.backup).toBe(codexSubscription.backup);
   // A removed key's records are keyed by the source's id, as this release's built-in sources write them (P6.8, P6.9 read them).

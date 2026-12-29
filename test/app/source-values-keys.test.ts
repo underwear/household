@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { codexAppServer } from "../plugins/codex-kit";
 import { codexKeeper, codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
 import { credentialRoot, keeperSource } from "../../src/app/credential-sources";
-import { memoryRenewals, storeText } from "../agent-adapters/codex-store-fixture";
+import { memoryRenewals, storeText } from "../plugins/codex-chatgpt-kit";
 import type { KeeperOptions } from "../../src/core/credential-source";
 import { readiness, type PlacedPet } from "../../src/app/agents";
 import { keySecret } from "../../src/app/gateway";

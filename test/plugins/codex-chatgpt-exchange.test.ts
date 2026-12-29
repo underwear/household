@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { DONE_MARKER, driverStatus, parseMarker, refreshDriver, RENEW_CODEX_ARGS, RENEW_FOLDER, vmExchange } from "../../src/agent-adapters/codex-app-server/vm-renew";
-import type { SigninExecGuard, SigninVm } from "../../src/core/credential-source";
+import { DONE_MARKER, EXCHANGE, refreshDriver, RENEW_CODEX_ARGS, RENEW_FOLDER } from "../../src/plugins/codex-chatgpt/facts";
+import { driverStatus, parseMarker, vmExchange } from "../../src/plugins/codex-chatgpt/keeper";
+import type { Lease, PluginUtilityVm, UtilityExecOptions } from "../../src/plugin-api";
 import { tempDir } from "../helpers";
-import { storeText } from "./codex-store-fixture";
+import { storeText } from "./codex-chatgpt-kit";
 
 /** A fake `codex app-server`: records what it got, answers as `mode` says, and rotates the store on a forced refresh. */
 function fakeCodex(dir: string, mode: "chatgpt" | "apiKey" | "request" | "stall" | "exit" | "duplicate" | "stallAfterRead") {
@@ -87,26 +88,28 @@ test("only exactly one status word counts", () => {
   expect([driverStatus("done\n"), driverStatus(" failed "), driverStatus("done done"), driverStatus("token: x")]).toEqual(["done", "failed", undefined, undefined]);
 });
 
-/** A VM whose execs answer as `answer` says (by command and call number), recorded with their timeouts and guards. */
+/** A plugin's sign-in VM whose execs answer as `answer` says (by command and call number), recorded with their timeouts, leases and options. */
 function scriptedVm(answer: (command: string[], call: number) => { ok: boolean; output: string; unrun?: true } | "throw") {
-  const calls: { command: string[]; stdin?: string; timeout?: number; guard?: SigninExecGuard }[] = [];
-  const vm: SigninVm = {
-    exec: async (command, stdin, timeout, guard) => {
-      calls.push({ command, ...(stdin === undefined ? {} : { stdin }), ...(timeout === undefined ? {} : { timeout }), ...(guard ? { guard } : {}) });
+  const calls: { command: string[]; stdin?: string; timeout?: number; lease?: Lease; options?: UtilityExecOptions }[] = [];
+  const vm: PluginUtilityVm = {
+    exec: async (command, stdin, timeout, lease, options) => {
+      calls.push({ command, ...(stdin === undefined ? {} : { stdin }), ...(timeout === undefined ? {} : { timeout }), ...(lease ? { lease } : {}), ...(options ? { options } : {}) });
       const said = answer(command, calls.length);
-      if (said === "throw") throw new Error("msb went away");
+      // As core says it once the lease has ended (a removal's cut, its cap): the command refused.
+      if (said === "throw") throw new Error("that renewal's lease has ended");
       return said;
     },
     close: async () => {},
   };
   return { vm, calls };
 }
-const guard = (signal = new AbortController().signal) => ({ still: () => true, signal });
+/** The renewal's lease, as the plugin holds it. */
+const guard = (): Lease => ({ end: () => {} });
 const input = storeText({ expiresAt: Date.now() + 3_600_000 });
 const rotated = storeText({ expiresAt: Date.now() + 9e8, refresh: "refresh-rotated" });
 /** The worker's acceptance: a valid store of account-1, not the input. */
 const accept = (candidate: string) => { try { return candidate !== input && JSON.parse(candidate).tokens.account_id === "account-1" && candidate.endsWith("\n"); } catch { return false; } };
-const opts = { accept, pollMs: 1 };
+const opts = { accept, pollMs: 1, sleep: async () => {} };
 const marker = (word: string, changed: boolean) => ({ ok: true, output: JSON.stringify({ word, changed }) });
 const isMarker = (command: string[]) => command[0] === "cat" && command[1]!.endsWith(DONE_MARKER);
 const isStore = (command: string[]) => command[0] === "cat" && command[1]!.endsWith("/auth.json");
@@ -114,9 +117,12 @@ const isStore = (command: string[]) => command[0] === "cat" && command[1]!.endsW
 test("vmExchange: the store goes in by stdin only, the paths are absolute, the driver's word capped; a done driver's changed store is read back", async () => {
   const { vm, calls } = scriptedVm((command) => (isMarker(command) ? marker("done", true) : isStore(command) ? { ok: true, output: rotated } : { ok: true, output: "done\n" }));
   expect(await vmExchange(vm, input, guard(), opts)).toEqual({ dispatched: true, readBack: rotated, uncertain: false });
-  expect(calls[0]!.command.slice(0, 2)).toEqual(["bun", "-e"]);
+  // The pinned exchange, dispatched under the lease (core checks it at spawn: P6.8a's guard); every read-back under it too.
+  expect(calls[0]!.command).toEqual([...EXCHANGE]);
+  expect(calls[0]!.options).toEqual({ dispatch: true });
+  expect(calls.every((call) => call.lease !== undefined)).toBe(true);
+  expect(calls.slice(1).every((call) => call.options === undefined)).toBe(true);
   expect(calls[0]!.stdin).toBe(input);
-  expect(calls[0]!.guard!.maxOutput).toBe(256);
   expect(calls[1]!.command).toEqual(["cat", `${RENEW_FOLDER}/${DONE_MARKER}`]);
   expect(calls[2]!.command).toEqual(["cat", `${RENEW_FOLDER}/auth.json`]);
   const refresh = JSON.parse(input).tokens.refresh_token as string;
@@ -185,12 +191,14 @@ test("review H1 budget: every exec's timeout is cut to what is left of the renew
   expect(at).toBeLessThanOrEqual(85_000 + 7000);
 });
 
-test("M5: a removal's signal ends the recovery too", async () => {
-  const controller = new AbortController();
-  const { vm, calls } = scriptedVm((command) => { if (command[0] === "bun") controller.abort(); return { ok: false, output: "" }; });
-  expect(await vmExchange(vm, input, guard(controller.signal), opts)).toEqual({ dispatched: true, uncertain: true });
-  expect(calls.map(({ command }) => command[0])).toEqual(["bun"]);
-  expect(calls[0]!.guard!.signal).toBe(controller.signal);
+test("M5: a lease cut (a removal's cap, the stop's deadline) ends the recovery too: its next command is refused, nothing more is tried", async () => {
+  let cut = false;
+  const { vm, calls } = scriptedVm((command) => { if (command[0] === "bun") { cut = true; return { ok: false, output: "" }; } return cut ? "throw" : { ok: false, output: "" }; });
+  expect(await vmExchange(vm, input, guard(), opts)).toEqual({ dispatched: true, uncertain: true });
+  expect(calls.map(({ command }) => command[0])).toEqual(["bun", "cat"]);
+  // Refused before it could run at all (its lease ended first): nothing went.
+  const refused = scriptedVm(() => "throw");
+  expect(await vmExchange(refused.vm, input, guard(), opts)).toEqual({ dispatched: false, refused: true, ran: false });
 });
 
 test("round 3 (GPT's repro): two answers to initialize send the forced refresh once; packets after the shutdown are ignored", async () => {

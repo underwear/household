@@ -9,7 +9,7 @@ import { keySecret } from "../../src/app/gateway";
 import { CLAUDE as claudeSignin } from "../plugins/claude-signin-kit";
 import { codexSubscription, startCodexSubscriptions } from "../../src/agent-adapters/codex-app-server/credential-source";
 import { CodexRenewals } from "../../src/agent-adapters/codex-app-server/renewals";
-import { storeText } from "../agent-adapters/codex-store-fixture";
+import { storeText } from "../plugins/codex-chatgpt-kit";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { ConfigStore } from "../../src/infra/config-store";
 import type { AgentAdapter, KeyUse } from "../../src/core/agent";

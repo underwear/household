@@ -147,7 +147,7 @@ test("review M8 (both repros): a sign-in VM's known, harmless refusal (chatgpt.c
 
 test("round 3 (GPT's repro): a known miss is the launching source's own: a Claude sign-in VM refused chatgpt.com still warns; a VM with no source known too", async () => {
   const { expectedMissOf } = await import("../../src/app/daemon");
-  const { codexSubscription } = await import("../../src/agent-adapters/codex-app-server/credential-source");
+  const { codexSubscription } = await import("./codex-source");
   const owners = new Map([["u-codex", codexSubscription.id], ["u-claude", claudeSignin.id]]);
   const expected = expectedMissOf((pet) => owners.get(pet), [claudeSignin, codexSubscription]);
   const chatgpt = { host: "chatgpt.com", port: 443 };

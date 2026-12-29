@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { deletionRecord, KeyDeletions, type DeletionSource } from "../../src/app/key-deletions";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { CLAUDE as claudeSignin } from "../plugins/claude-signin-kit";
-import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
+import { codexSubscription } from "./codex-source";
 import { namesSource } from "../../src/core/credential-source";
 import { ConfigStore } from "../../src/infra/config-store";
 import { removeKeyFolder } from "../../src/infra/key-folders";

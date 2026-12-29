@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { hasDuplicateKeys, parseChatgptStore, publishable } from "../../src/agent-adapters/codex-app-server/auth";
-import { fakeJwt, storeText } from "./codex-store-fixture";
+import { hasDuplicateKeys, parseChatgptStore, publishable } from "../../src/plugins/codex-chatgpt/facts";
+import { fakeJwt, storeText } from "./codex-chatgpt-kit";
 
 const REFUSED = "Codex ChatGPT authentication is unavailable or invalid; sign in to Codex again";
 

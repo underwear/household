@@ -6,7 +6,7 @@ import type { KeyRef, SourceOut } from "../../src/core/plugin";
 import type { PlacedPet } from "../../src/app/agents";
 import { keySecret } from "../../src/app/gateway";
 import { FAILED_SOURCE_HOLD_MS, SourceValues, type KeySource } from "../../src/app/source-values";
-import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
+import { codexSubscription } from "./codex-source";
 import { codexAppServer } from "../plugins/codex-kit";
 import { tempDir } from "../helpers";
 import { stageSignins, tick } from "./signin-values";

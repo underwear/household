@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { DEVICE_PAGE, devicePrompt } from "../../src/agent-adapters/codex-app-server/vm-login";
+import { DEVICE_PAGE, devicePrompt } from "../../src/plugins/codex-chatgpt/facts";
 
 /** What Codex 0.178.0's device sign-in prints, colours and all (recorded). */
 const PRINTED = "Follow these steps to sign in with ChatGPT using device code authorization:\n\n1. Open this link in your browser and sign in to your account\n   \u001b[94mhttps://auth.openai.com/codex/device\u001b[0m\n\n2. Enter this one-time code \u001b[90m(expires in 15 minutes)\u001b[0m\n   \u001b[94mFRZT-9KQ2M\u001b[0m\n";
