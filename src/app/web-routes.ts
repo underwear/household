@@ -136,6 +136,8 @@ export interface WebRoutesDeps {
   chatRoutes?: (request: Request) => Promise<Response | undefined>;
   /** The approvals' API (`approvalRoutes`): told which surface asks (the admin, or the CLI over the control socket). */
   approvalRoutes?: (request: Request, surface: "admin" | "cli") => Promise<Response | undefined>;
+  /** The login service's API (`loginServiceRoutes`, `/api/service`). */
+  serviceRoutes?: (request: Request) => Promise<Response | undefined>;
   /** The plugins' API (`pluginRoutes`): adding and removing a plugin's code only from the CLI (the control socket). */
   pluginRoutes?: (request: Request, surface: "admin" | "cli") => Promise<Response | undefined>;
   /** The plugins' own owner routes (`pluginOwnerApi`), under each one's place: behind the same sign-in as every `/api/` path. */
@@ -1825,7 +1827,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   /** An API request's answer: its route's, or the failure its error stands for. */
   async function answer(request: Request, path: string, surface: "admin" | "cli" = "admin"): Promise<Response> {
     try {
-      return await deps.connectorRoutes?.(request) ?? await deps.scoutRoutes?.(request) ?? await deps.chatRoutes?.(request) ?? await deps.approvalRoutes?.(request, surface) ?? await deps.pluginRoutes?.(request, surface) ?? await deps.setupRoutes?.(request) ?? await deps.pluginOwnerApi?.(request) ?? await api(request, path);
+      return await deps.connectorRoutes?.(request) ?? await deps.scoutRoutes?.(request) ?? await deps.chatRoutes?.(request) ?? await deps.approvalRoutes?.(request, surface) ?? await deps.serviceRoutes?.(request) ?? await deps.pluginRoutes?.(request, surface) ?? await deps.setupRoutes?.(request) ?? await deps.pluginOwnerApi?.(request) ?? await api(request, path);
     } catch (error) {
       if (error instanceof InstructionFileError) return failure(error.status, error.message);
       if (error instanceof CronError) return failure(error.status, error.message);

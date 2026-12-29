@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 /**
  * Whether this is a compiled house (`bun build --compile`, a release archive), not `bun src/cli/main.ts` in a
@@ -18,6 +18,18 @@ export const releaseShare = () => join(releaseBin(), "..", "share");
 
 /** Where install.sh puts Household: `releases/<tag>`, `current` (a link to one), `bin/house` (`HOUSEHOLD_HOME`). */
 export const householdHome = (env: Record<string, string | undefined> = process.env) => env.HOUSEHOLD_HOME || join(homedir(), ".household");
+
+/**
+ * The installed `house` install.sh links to the current release (`<install home>/bin/house`, where `releases/<tag>/bin/house`
+ * is this binary): what a login service runs, so an update changes nothing in it. None for a checkout, or a binary
+ * install.sh didn't put there.
+ */
+export function installedHouse(execPath: string = process.execPath, compiled = COMPILED): string | undefined {
+  if (!compiled) return undefined;
+  const releases = dirname(dirname(dirname(execPath)));
+  const link = join(dirname(releases), "bin", "house");
+  return basename(releases) === "releases" && existsSync(link) ? link : undefined;
+}
 
 /**
  * What names the microsandbox CLI: `HOUSEHOLD_MSB`, a compiled house's own (its release's `msb/`), when it is there;

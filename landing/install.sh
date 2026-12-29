@@ -89,4 +89,4 @@ esac
 
 say ""
 say "Next: $house_cmd onboard    (a key, a Telegram bot, a bot, step by step)"
-say "Running already? Restart it to use $tag: Ctrl-C and \`house start\`, or restart its service."
+say "Running already? Restart it to use $tag: \`house service restart\` if it runs as a login service, else Ctrl-C and \`house start\`."

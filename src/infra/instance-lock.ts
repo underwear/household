@@ -85,6 +85,17 @@ function parse(text: string): { state: LockState } | { unreadable: true } {
   }
 }
 
+/**
+ * Who holds the state dir's lock now, as its file says: its pid, what holds it and when it started; none when there is
+ * no lock or it does not read as one. Its pid may be gone (a crash leaves the lock): ask `pidState`.
+ */
+export function lockHolder(stateDir: string): Pick<LockState, "pid" | "holder" | "started"> | undefined {
+  const text = readText(instanceLockFile(stateDir));
+  if (text === undefined) return undefined;
+  const there = parse(text);
+  return "state" in there ? { pid: there.state.pid, holder: there.state.holder, started: there.state.started } : undefined;
+}
+
 /** Who holds it, and what to do, for a refusal: a daemon is stopped; a command is waited for. */
 const heldBy = (state: LockState) => (state.holder === "daemon" ? `a daemon is already running (pid ${state.pid}): stop it first`
   : state.holder === "signin" ? `\`house key rm\` is removing a key's sign-in (pid ${state.pid}): wait for it to finish (Household can start once it has)`

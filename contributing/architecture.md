@@ -337,6 +337,58 @@ The web admin is optional: if its port is taken or the bundle fails, the daemon 
 History search runs in a separate process (`infra/history-runner.ts`) so a slow SQLite query can be killed without
 freezing the daemon.
 
+### The login service
+
+`house service install | remove | status | restart` and the admin's **Run Household when you log in** (Settings) are
+one implementation, `app/login-service.ts` (`createLoginService`), run in two places: inside the daemon behind
+`/api/service` (`app/login-service-routes.ts`; the admin, and the CLI while Household answers), and in the CLI
+(`cli/service.ts`) when none answers, and always for `restart`. The layers:
+
+- `core/login-service.ts`: the one definition. `serviceUnit` (the launchd plist and the systemd user unit, a pure
+  template of the platform, the home, install.sh's `<install home>/bin/house` and the config and state folders when
+  not the defaults), `readServiceText` (any service file of `house start`, as it reads) and `serviceWarnings` (what it
+  lacks of the rules). `house doctor` (`serviceStopFindings`) and the generator share them: a test holds the generator's
+  files to no warning, and the documented examples to the generator's text. `SERVICE_TEMPLATE` is raised whenever the
+  written text changes, so an older file reads as outdated (it carries the version in its marker comment).
+- `infra/service-supervisor.ts`: `Supervisor` (launchctl or systemctl, async and bounded through `runCommand`) and
+  `ServiceFiles` (read a regular file only, written atomically with mode 644). `infra/service-units.ts` reads the
+  user's and the system's service files (`installedServices`, `systemServices`); `infra/process-stop.ts` is the CLI's
+  verified stop.
+
+Decisions:
+
+- **One Household at a time.** Install refuses while anything else supervises Household: another user service of this
+  state folder, any system service of `house start` (a LaunchDaemon or system unit run by a dedicated user), or another
+  service of the same manager running this state folder's daemon (`Supervisor.serviceOf`: `launchctl list`, the
+  process's cgroup). A command holding the instance lock (an export, an import) is waited for.
+- **Taking over a running Household** (one in a terminal, or started in the background by onboarding): asked first
+  (`TakeOverNeeded`, a 409 the admin and the CLI turn into a question), then the service is loaded first and the running
+  one stopped second, never the other way round, so a failed load leaves Household running. The service's copy is
+  refused by the instance lock (before anything is read or written) and its manager starts it again (`KeepAlive`,
+  `Restart=always`) until the old one has stopped. Inside the daemon the old one is the daemon itself: it runs its own
+  graceful stop (`ServiceSelf.stop`, as a signal does) after its answer. In the CLI (a daemon alive but not answering)
+  it is a verified SIGTERM: the lock's pid, only while `ps` shows a `house start` started when the lock says; never
+  SIGKILL (a renewal could lose its tokens), and a refusal leaves the service loaded and says so.
+- **Steps that stop the calling process** (a removal or restart from inside the daemon the service runs) are handed
+  to what outlives it, after the answer (`ServiceSelf.later`): on launchd a detached `/bin/sh` helper in its own session
+  (`LAUNCHD_RESTART_SCRIPT`: bootout, wait until launchd lets the job go, bootstrap tried again for a minute, since a
+  bootstrap right after a bootout can fail with an I/O error; never `kickstart -k`); on systemd its own job queue
+  (`restart --no-block`, `stop --no-block`). A removal removes the file first, so the service no longer starts at login
+  even if the process dies before the rest.
+- **Updates.** The unit runs install.sh's link, so a release switch changes nothing in it. `house update` (the old
+  release's code) then runs the new release's `house service restart`, which rewrites an outdated file of its own
+  (template) and restarts through the service; a release without the command (exit 2: going back) is restarted with
+  the running CLI's own. `restart` always runs in the CLI, never through the running daemon, which is still the old
+  release. Nothing unloads the service without loading it again: a restart that fails is said with its command, and a
+  first start that fails is retried by the service.
+- **Idempotent.** The same text, loaded, is left alone; an outdated or hand-made file at the service's place is
+  rewritten and restarted through the service; a link there is never written through.
+
+Tests: `test/core/login-service.test.ts` (templates, the shared rules), `test/app/login-service.test.ts` (every path
+over a fake supervisor), `test/infra/service-supervisor.test.ts` (the real commands against stub `launchctl` and
+`systemctl` scripts, and the helper script), `test/cli/service.test.ts`, `web/login-service.test.tsx`. Nothing runs a
+real supervisor or touches a real home.
+
 ## Bots and their VMs
 
 Each bot is one microVM run by microsandbox, version pinned in `infra/microsandbox-runtime.ts`. The runtime contract

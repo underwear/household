@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { homedir, tmpdir } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { cliArgs, normalizeCommand, operands } from "./terminology";
 import { OPTIONS } from "./options";
 import { parseArgs } from "node:util";
@@ -40,6 +40,13 @@ import { keyRemove, keySignin, signInThroughDaemon, type KeyCommandDeps } from "
 import type { SetupCatalog } from "../core/onboarding";
 import { onboard, onboardingStart, runnableNow, setupThroughDaemon, type OnboardDeps } from "./onboard";
 import { update } from "./update";
+import { restartAfterUpdate, runService, SERVICE_USAGE, type ServiceCommandDeps } from "./service";
+import { machineLoginService, type LoginService } from "../app/login-service";
+import { installedHouse } from "../infra/release";
+import { lockHolder, pidState } from "../infra/instance-lock";
+import { stopVerified } from "../infra/process-stop";
+import { launchdLog, serviceManagerOf } from "../core/login-service";
+import { SERVICE_STOP_TIMEOUT_S } from "../core/stop-bounds";
 import { consoleTerminal } from "./terminal";
 import { daemonWatch } from "./telegram/setup-watch";
 import { daemonLog, daemonState, ensureDaemon, onboardingDaemon, startDetached } from "./background-daemon";
@@ -67,7 +74,7 @@ import { DEFAULT_LIFECYCLE } from "../core/lifecycle";
 import { HISTORY_PROCESS_COMMAND, runHistoryProcess } from "../infra/history-process";
 import { commandUsage, commandWord, noSuchForm, optionError, spokenCommand, UsageError } from "./usage";
 import { escapeControls, printableLines } from "../infra/event-log";
-import { note, say, warn } from "./print";
+import { note, say, sayJson, warn } from "./print";
 
 /** Every command's entries: a line "  house <command> …" and the indented lines under it (`commandUsage`). */
 const COMMANDS = `  house --version                Household's version (and the commit, from a git checkout)
@@ -76,7 +83,8 @@ const COMMANDS = `  house --version                Household's version (and the 
   house status                   daemon state, network subjects, bots, kept VMs and deletions
   house dashboard [--no-open]    sign in to the web UI: prints a one-time link (60 s) and opens it in the browser
   house reload                   check the config, then apply it to the running daemon
-  house update [<tag>]           install the newest release (or that one) where install.sh put Household; restart to run it
+  house update [<tag>]           install the newest release (or that one) where install.sh put Household; restarts it
+                                 through its login service when it runs as one (else restart it to run the release)
   house doctor                   check images, microsandbox, openssl, the config, the keys, bots and the daemon
   house images [pull]            each harness's image (pinned by digest in a release) and whether it is downloaded and
                                  verified; pull downloads and verifies them now (house update does, for a new release)
@@ -153,6 +161,7 @@ ${CHAT_USAGE}
                                  aside and replaces the bots' homes
   house import --abandon [--yes] after a restore cut off midway: put back what it moved aside
 ${PARKED_USAGE}
+${SERVICE_USAGE}
 ${MORE_USAGE}
 ${ENDPOINT_USAGE}
 ${CONNECTOR_USAGE}
@@ -277,6 +286,27 @@ async function startOnboarding(paths: Paths, { display, setup }: { display: Fact
     notifyDaemon: () => notifyDaemon(paths),
     startDaemon: () => runDaemon(paths),
   });
+}
+
+/** What `house service` and `house update` run with: this machine's login service, its daemon, this terminal. */
+function serviceCommands(paths: Paths): ServiceCommandDeps {
+  let local: LoginService | undefined;
+  const home = homedir();
+  const user = (() => { try { return userInfo().username; } catch { return process.env.USER ?? ""; } })();
+  return {
+    up: async () => (await callControl(paths.socket, "/status")) !== undefined,
+    api: (method, path, body) => api(paths, method, path, body),
+    // Made here only when asked for: outside the daemon, a running Household is stopped by a verified SIGTERM.
+    local: () => (local ??= machineLoginService({
+      platform: process.platform, home, user, uid: process.getuid?.() ?? 0, paths, house: installedHouse(), say,
+      stopOther: (holder) => stopVerified({ pid: holder.pid, started: holder.started, timeoutMs: SERVICE_STOP_TIMEOUT_S * 1000, say }),
+    })),
+    state: () => daemonState(paths.socket),
+    holder: () => { const held = lockHolder(paths.stateDir); return held && pidState(held.pid) === "alive" ? held.pid : undefined; },
+    asking: { interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY), ask: (question) => consoleTerminal().ask(question) },
+    say, sayJson,
+    ...(serviceManagerOf(process.platform) === "launchd" ? { log: launchdLog(home) } : {}),
+  };
 }
 
 async function checkUp(paths: Paths, config: ConfigStore): Promise<void> {
@@ -527,7 +557,16 @@ async function main(argv: string[]): Promise<void> {
     const start = await onboardingStart(edit, (store) => factsIn(store), () => displayFacts(), async () => (await api<{ setup: SetupCatalog }>(paths, "GET", "/api/me")).setup);
     return startOnboarding(paths, start, (store) => factsIn(store), edit);
   }
-  if (command === "update" && args.length <= 1) { await update({ tag: args[0] }); return; }
+  if (command === "update" && args.length <= 1) {
+    const commands = serviceCommands(paths);
+    await update({ tag: args[0], restartService: (house) => restartAfterUpdate(house, {
+      installed: async () => (await commands.local().status()).installed,
+      run: async (each) => Bun.spawn(each, { stdin: "inherit", stdout: "inherit", stderr: "inherit" }).exited,
+      local: commands.local, say, commands,
+    }) });
+    return;
+  }
+  if (await runService(command, args, values, serviceCommands(paths))) return;
   if (command === "status" && args.length === 0) return status(paths);
   if (command === "dashboard" && args.length === 0) return dashboard(paths, !values["no-open"]);
   if (command === "doctor" && args.length === 0) return checkUp(paths, config);

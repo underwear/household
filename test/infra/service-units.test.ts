@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { installedServices, systemdSeconds } from "../../src/infra/service-units";
+import { installedServices, systemdSeconds, systemServices } from "../../src/infra/service-units";
 import { serviceStopFindings } from "../../src/app/doctor";
 import { SERVICE_STOP_TIMEOUT_S, STOP_BOUND_MS, STOP_LEASE_WAIT_MS } from "../../src/core/stop-bounds";
 import { tempDir } from "../helpers";
@@ -48,9 +48,12 @@ test("a service from before (no stop timeout, systemd's signal to everything): a
   const texts = serviceStopFindings([...mac$, ...linux$]).map(({ ok, warning, text }) => ({ ok, warning, text: text.replace(/^service \/\S+\//, "service …/") }));
   expect(texts).toEqual([
     { ok: true, warning: true, text: "service …/direct.plist: gives Household 60 s to stop, and a stop may take up to 120 s after its signal (up to 100 s of it waiting for a sign-in renewal to save its new tokens): add <key>ExitTimeOut</key><integer>150</integer>, then stop and start the service" },
+    // It starts `house` itself, and doesn't start it again after an exit: what else it lacks, a warning each.
+    { ok: true, warning: true, text: "service …/direct.plist: doesn't start Household again when it exits, a clean exit too: add <key>KeepAlive</key><true/>, then stop and start the service" },
+    { ok: true, warning: true, text: "service …/direct.plist: starts its program directly, and macOS refuses its first start after each update: start it through /bin/sh (`house service install` writes it so)" },
     { ok: true, warning: true, text: "service …/household.plist: gives Household launchd's own short default to stop, and a stop may take up to 120 s after its signal (up to 100 s of it waiting for a sign-in renewal to save its new tokens): add <key>ExitTimeOut</key><integer>150</integer>, then stop and start the service" },
     { ok: true, warning: true, text: "service …/household.service: gives Household 90 s (systemd's default) to stop, and a stop may take up to 120 s after its signal (up to 100 s of it waiting for a sign-in renewal to save its new tokens); its stop signal reaches the commands Household waits for: add TimeoutStopSec=150 and KillMode=mixed under [Service], then systemctl --user daemon-reload" },
-    { ok: true, warning: true, text: "service …/short.service: gives Household 120 s to stop, and a stop may take up to 120 s after its signal (up to 100 s of it waiting for a sign-in renewal to save its new tokens): add TimeoutStopSec=150 under [Service], then systemctl --user daemon-reload" },
+    { ok: true, warning: true, text: "service …/short.service: gives Household 120 s to stop, and a stop may take up to 120 s after its signal (up to 100 s of it waiting for a sign-in renewal to save its new tokens); it doesn't start Household again after every exit: add TimeoutStopSec=150 and Restart=always under [Service], then systemctl --user daemon-reload" },
   ]);
   // Nowhere to look on another system, or in a home with no services.
   expect([await installedServices(mac, "win32"), await installedServices(tempDir(), "darwin"), await installedServices(tempDir(), "linux")]).toEqual([[], [], []]);
@@ -92,4 +95,23 @@ test.skipIf(!Bun.which("plutil"))("with the system's plutil, the documented agen
   const found = await installedServices(mac, "darwin");
   expect(found.map(({ timeoutS, set }) => [timeoutS, set])).toEqual([[150, true]]);
   expect(serviceStopFindings(found)).toEqual([]);
+});
+
+test("the system's services of house start (a Household run by a dedicated user): read under the root given, a binary plist converted only when it names house", async () => {
+  const root = tempDir();
+  const daemons = join(root, "Library", "LaunchDaemons");
+  mkdirSync(daemons, { recursive: true });
+  writeFileSync(join(daemons, "local.household.plist"), "<plist><dict><key>Label</key><string>local.household</string><key>UserName</key><string>household</string><key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>exec \"/Users/household/.household/bin/house\" start</string></array><key>KeepAlive</key><true/><key>ExitTimeOut</key><integer>150</integer></dict></plist>");
+  writeFileSync(join(daemons, "com.vendor.agent.plist"), "<plist><dict><key>ProgramArguments</key><array><string>/usr/local/bin/agent</string></array></dict></plist>");
+  writeFileSync(join(daemons, "com.vendor.binary.plist"), "bplist00 nothing of ours");
+  writeFileSync(join(daemons, "com.vendor.ours.plist"), "bplist00 .../house start");
+  const asked: string[] = [];
+  const found = await systemServices("darwin", root, async (file) => { asked.push(file.split("/").pop()!); return undefined; });
+  expect(found.map(({ file, manager, timeoutS, restartsAlways }) => [file.split("/").pop(), manager, timeoutS, restartsAlways])).toEqual([["local.household.plist", "launchd", 150, true]]);
+  expect(asked).toEqual(["com.vendor.ours.plist"]);
+  const linux = tempDir();
+  mkdirSync(join(linux, "etc", "systemd", "system"), { recursive: true });
+  writeFileSync(join(linux, "etc", "systemd", "system", "household.service"), "[Service]\nUser=household\nExecStart=/home/household/.household/bin/house start\nRestart=always\n");
+  expect((await systemServices("linux", linux)).map(({ file }) => file.split("/").pop())).toEqual(["household.service"]);
+  expect(await systemServices("win32", root)).toEqual([]);
 });

@@ -8,13 +8,13 @@ Keep Household current, keep it running, and find what went wrong.
 house update            # the newest release; `house update v0.10.2` for a given one
 ```
 
-The new release takes over when you restart Household. On its first start it copies your config and database aside, then converts them if needed.
+The new release takes over when Household restarts: `house update` restarts it through its [login service](#run-it-in-the-background) when it runs as one; otherwise restart it yourself. On its first start it copies your config and database aside, then converts them if needed.
 
 A restart of Household does not restart the bots: a bot's VM runs on through it, and a bot in the middle of an answer usually still finishes it and replies. Household tells you that no reply will come only when it sees the answer was really lost: the bot stopped without replying, or it had to be restarted itself (a changed setting, a new VM). If a bot still hasn't replied 15 minutes after the restart and Household can't tell whether it is still working, it says the reply may not come. Changes waiting for your approval keep waiting through a restart, whatever the connector, with a fresh card (see [Approvals](../approvals/)).
 
 **To go back**, the order matters: restore with the release you have now, then go back to the older one.
 
-1. Stop Household, and keep it from being started again meanwhile: if it runs as a login service, stop the service (an automatic restart would start it in the middle).
+1. Stop Household, and keep it from being started again meanwhile: if it runs as a login service, `house service remove` (an automatic restart would start it in the middle).
 2. With the current release, restore the copy:
 
    ```sh
@@ -22,7 +22,7 @@ A restart of Household does not restart the bots: a bot's VM runs on through it,
    house migrate restore <backup>
    ```
 
-3. Then `house update <previous tag>`, and start Household.
+3. Then `house update <previous tag>`, and start Household again: `house start`, or `house service install` (a release from before it has no `house service`: set the service up yourself, as in [Run it in the background](#run-it-in-the-background)).
 
 An older release refuses a config or database a newer one has changed, so restore the copy too. An older release also restores without the checks below, so finish the restore (or its abandon) before you go back.
 
@@ -57,18 +57,35 @@ A few changes have no counterpart in the admin, so they're refused while Househo
 
 ## Run it in the background
 
-To keep Household running after you log out and after a reboot, run `house start` as a launchd service on a Mac or a systemd user service on Linux. The service must:
+`house start` runs Household in your terminal, and it stops when you close it. To keep it running after you log out and after a reboot, run it as a login service:
 
-- **start it again whenever it exits, a clean exit too**: `KeepAlive` set to `true` for launchd, `Restart=always` for systemd. A service that restarts only on failure can leave Household down;
-- **give it time to stop**: `TimeoutStopSec=150` and `KillMode=mixed` for systemd, `ExitTimeOut` set to `150` for launchd. A stop takes at most 120 seconds from its signal, then Household exits on its own: up to 100 of them waiting for a sign-in renewal under way to save its new tokens, the only live ones until then, and the rest for everything else (well under a second when nothing else is slow). A service that kills Household sooner can lose that sign-in, and you sign in again. systemd's default is 90 seconds, and `KillMode=mixed` sends the stop to Household alone, not to the renewal it waits for. launchd may hold a service to a shorter limit than its `ExitTimeOut` (60 seconds has been reported), and `launchctl kickstart -k` and `bootout` kill Household once that limit passes. `house doctor` warns about a service of this Household that lacks these settings;
-- **have a `PATH` that finds `python3` and `openssl`.**
+```sh
+house service install    # run Household when you log in, and again whenever it exits
+house service status     # whether it is on, what runs now, and what it still lacks
+house service remove     # stop Household and stop running it at login
+```
 
-Run only one Household at a time. While a service runs it, stop and restart it through the service, not with Ctrl-C or `house start`.
+The admin's **Settings** page has the same switch, **Run Household when you log in**.
+
+On a Mac the service is a launchd agent of your user; on Linux, a systemd user service. What it guarantees:
+
+- **It starts Household again whenever it exits**, a clean exit too: a service that restarts it only after a failure can leave it down.
+- **It gives Household time to stop.** A stop takes at most 120 seconds from its signal, up to 100 of them waiting for a sign-in renewal under way to save its new tokens (the only live ones until then). The service waits 150 seconds before it kills Household, and on Linux it sends the stop to Household alone, not to the renewal it waits for. A service that kills Household sooner can lose that sign-in, and you sign in again.
+- **It survives updates.** It runs the `house` that install.sh links to the current release, so an update changes nothing in it, and on a Mac it starts Household through `/bin/sh`: macOS ties a background service to the exact program it starts, and `/bin/sh` stays the same across updates, so it comes up on the first try after one. `house update` restarts Household through the service once the new release is in place, with that release's settings for the service (`house service restart` does the same by hand). If the new release then fails to start, the service stays installed and keeps trying, and its log says why; go back as below.
+- **One Household at a time.** Installing it while Household runs in a terminal or in the background hands that Household over: the service is loaded first, then that Household stops (`house service install` asks first) and the service starts it again a few seconds after; its bots keep running. While the service runs Household, stop and restart it through the service, not with Ctrl-C or `house start`.
+
+Installing it again changes nothing when it is already there and current; a service from an older release, or one you set up by hand at its place, is rewritten and restarted. `house doctor` warns about any service of this Household that lacks these settings.
+
+**On Linux, lingering** decides whether your user services run while you are logged out. Without it, the service starts when you log in and stops when you log out. `house service status` says when it is off; to keep Household running after you log out, enable it once (it may need an administrator): `sudo loginctl enable-linger $USER`.
+
+**The service's PATH** has to find `python3` and `openssl`. On a Mac it is Homebrew's folders and the system's; on Linux, systemd's default for user services. `house service status` says when one isn't found there.
+
+**If you run Household some other way**, as a system service of a dedicated user, under another supervisor, or with a service of your own, `house service install` sees that and refuses to install a second one beside it: keep managing it that way, or remove the other one first. A service you wrote yourself needs the same settings as the one Household writes (below).
 
 <details>
-<summary>An example for a Mac (launchd)</summary>
+<summary>Managing it yourself</summary>
 
-Save this as `~/Library/LaunchAgents/dev.agents-household.house.plist`, with your user name in place of `YOU`. It starts Household through `/bin/sh`: macOS ties a background service to the exact program it starts, and `/bin/sh` stays the same across updates, so the service restarts on the first try after one.
+`house service install` writes `~/Library/LaunchAgents/dev.agents-household.house.plist` on a Mac, with your home in place of `/Users/YOU` (and a `HOUSEHOLD_CONFIG_DIR` or `HOUSEHOLD_STATE_DIR` when you use other folders than the default ones):
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -84,7 +101,7 @@ Save this as `~/Library/LaunchAgents/dev.agents-household.house.plist`, with you
   </array>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -96,19 +113,11 @@ Save this as `~/Library/LaunchAgents/dev.agents-household.house.plist`, with you
 ```
 
 - Start it: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.agents-household.house.plist`
-- Restart it, after an update say: `launchctl kickstart -k gui/$(id -u)/dev.agents-household.house`. To give a renewal under way its full time, send only the stop signal instead, and `KeepAlive` starts it again: `launchctl kill SIGTERM gui/$(id -u)/dev.agents-household.house`
 - Stop it: `launchctl bootout gui/$(id -u)/dev.agents-household.house`
+- Restart it: stop it, then start it (`bootout`, then `bootstrap`), not `launchctl kickstart -k`, which kills Household once launchd's own limit passes (60 seconds has been reported, whatever `ExitTimeOut` says). If `bootstrap` reports an I/O error right after `bootout`, run it again a moment later.
+- Its output: `~/Library/Logs/household.log`
 
-A service set up from an earlier version of this example may lack `ExitTimeOut`: add it, then stop the service and start it again to load the change.
-
-A service set up from an earlier version of this example starts `house` itself, and after an update macOS refuses its first start; launchd tries again ten seconds later and it comes up. To avoid that, switch its plist to the `/bin/sh` form above (stop it and start it again to load the change), or restart it after each update by stopping and starting it (`bootout`, then `bootstrap`) instead of `kickstart`. If `bootstrap` reports an I/O error right after `bootout`, run it again a moment later.
-
-</details>
-
-<details>
-<summary>An example for Linux (systemd)</summary>
-
-Save this as `~/.config/systemd/user/household.service`:
+On Linux it writes `~/.config/systemd/user/household.service`:
 
 ```ini
 [Unit]
@@ -125,13 +134,12 @@ KillMode=mixed
 WantedBy=default.target
 ```
 
-- Start it, and at every boot: `systemctl --user daemon-reload && systemctl --user enable --now household`
-- Keep it running while you are logged out: `loginctl enable-linger $USER`
-- Restart it, after an update say: `systemctl --user restart household`
-- Stop it: `systemctl --user stop household`
+- Start it, and at every login: `systemctl --user daemon-reload && systemctl --user enable --now household`
+- Stop it: `systemctl --user disable --now household`
+- Restart it: `systemctl --user restart household`
 - Its output: `journalctl --user -u household`
 
-A unit set up from an earlier version of this example lacks `TimeoutStopSec` and `KillMode`: add them, then run `systemctl --user daemon-reload`.
+A service set up from an earlier version of these examples may lack `ExitTimeOut`, `TimeoutStopSec` or `KillMode`, or start `house` itself instead of through `/bin/sh` (macOS then refuses its first start after each update, and launchd tries again ten seconds later): `house service install` replaces it with the current one.
 
 </details>
 
@@ -159,7 +167,7 @@ What a bot or its VM wrote (its logs, its screen, its files, scripts and memory)
 - **`house: command not found`.** Add `~/.household/bin` to your `PATH`.
 - **No virtualization.** On Linux, join the group of `/dev/kvm` and log in again; on a VPS, pick one with KVM.
 - **`python3` or `openssl` missing.** Install it; for a service, check that its `PATH` finds it.
-- **"a daemon is already running".** Your service probably runs it: `house status`.
+- **"a daemon is already running".** Your service probably runs it: `house service status`. In the service's log, a few of these lines right after `house service install` are the service waiting for the Household it takes over to stop.
 - **It stops right after starting.** Read its last lines or the service's log, and run `house doctor`.
 
 ### A bot doesn't start or answer

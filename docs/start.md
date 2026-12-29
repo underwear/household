@@ -52,7 +52,7 @@ Then paste the token into setup. Household asks you to send the bot a private me
 
 If setup did not start Household already, run `house start`. The first start downloads the bot's VM image, so give it a minute or two; `house status` shows your bot as `running` when it is ready.
 
-`house start` stops when you close the terminal. To keep Household running after you log out and after a reboot, see [Run it in the background](../operating/#run-it-in-the-background).
+`house start` stops when you close the terminal. To keep Household running after you log out and after a reboot, run it as a login service: `house service install` (or **Run Household when you log in** on the admin's Settings page); see [Run it in the background](../operating/#run-it-in-the-background).
 
 ## Write to your bot
 

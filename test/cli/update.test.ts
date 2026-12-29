@@ -46,7 +46,7 @@ test("the newest release is unpacked beside the others and made current; the one
   expect(readdirSync(join(home, "releases")).sort()).toEqual(["v0.1.0", "v9.9.9"]);
   expect(existsSync(join(home, "current.new"))).toBe(false);
   expect(asked).toContain(`https://dl.test/v9.9.9/household-v9.9.9-${platform}.tar.gz`);
-  expect(said.join("\n")).toContain("Restart Household to run it: through its service (https://agents-household.dev/docs/operating/#run-it-in-the-background)");
+  expect(said.join("\n")).toContain("Restart Household to run it: `house service restart` if it runs as a login service (https://agents-household.dev/docs/operating/#run-it-in-the-background)");
 });
 
 test("a download that does not match its checksum, or a house that does not run, changes nothing", async () => {
@@ -110,4 +110,21 @@ test("a release from before images were pinned (no lock in its SHA256SUMS: a rol
   expect(asked).toEqual([]);
   expect(said.some((line) => line.includes("harness images"))).toBe(false);
   expect(readlinkSync(join(home, "current"))).toBe(join("releases", "v0.0.5"));
+});
+
+test("with a login service of Household's, the new release restarts it through it, and the owner isn't told to restart", async () => {
+  const { home, binary } = installed(["v0.1.0"]);
+  const { fetchImpl } = await release("v9.9.9");
+  const said: string[] = [];
+  const asked: string[] = [];
+  const restartService = async (house: string) => { asked.push(house); return true; };
+  await update({ binary, fetchImpl, downloads: "https://dl.test", log: (text) => said.push(text), restartService });
+  // Once the new release is current, with its own house.
+  expect(asked).toEqual([join(home, "releases", "v9.9.9", "bin", "house")]);
+  expect(said.join("\n")).not.toContain("Restart Household to run it");
+  // No service (false): told to restart, as before.
+  const again = installed(["v0.1.0"]), served = await release("v9.9.9");
+  const told: string[] = [];
+  await update({ binary: again.binary, fetchImpl: served.fetchImpl, downloads: "https://dl.test", log: (text) => told.push(text), restartService: async () => false });
+  expect(told.at(-1)).toContain("Restart Household to run it: `house service restart` if it runs as a login service");
 });

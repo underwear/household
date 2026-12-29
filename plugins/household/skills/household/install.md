@@ -43,17 +43,14 @@ doing them (it needs a real terminal, it asks questions).
    Other kinds, the same way: `telegram-private` (the bot's own threads: Telegram's Threaded Mode, still beta,
    turned on in BotFather's Mini App → Bot Settings → Threads Settings; the chat is the user's id),
    `telegram-dm` (one plain chat; the chat is the user's id) or a Slack DM (see https://agents-household.dev/docs/channels/#slack).
-9. **Running for good**: `house start` as a launchd / systemd user service that restarts it whenever it exits,
-   a clean exit too (an update's restart, a stop that is not the service's own): launchd `KeepAlive` `true`
-   (not `SuccessfulExit` false), systemd `Restart=always` with `RestartSec=5`. It gives a stop time (systemd
-   `TimeoutStopSec=150` with `KillMode=mixed`; launchd `ExitTimeOut` `150`, which launchd may cap lower): a stop
-   waits up to two minutes for a sign-in renewal to save its new tokens. Its `PATH` finds `openssl` and
-   `python3`. On macOS the service starts Household through `/bin/sh` (ProgramArguments `/bin/sh`, `-c`,
-   `exec "<path>/house" start`), not `house` itself: macOS ties the service to the program it starts, and
-   `/bin/sh` stays the same across `house update`, so the service restarts on the first try after one (example
-   plist: https://agents-household.dev/docs/operating/#run-it-in-the-background). Only one daemon at a time.
-   Stop it through the service (`launchctl bootout …`, `systemctl --user stop household`), or the service starts
-   it again.
+9. **Running for good**: `house service install` (asks before it takes over a Household running in a terminal;
+   `--yes` in a script). It writes and loads a launchd agent (macOS) or systemd user unit (Linux) with every setting
+   Household needs (restart on every exit, 150 s to stop, `/bin/sh` on macOS so updates restart on the first try),
+   and refuses while something else runs Household (a system service, another supervisor): keep that one, or remove
+   it first. `house service status` says what runs and what is missing; on Linux, if lingering is off, the service
+   stops at logout: `sudo loginctl enable-linger $USER` (it needs root: ask the user). Only one daemon at a time:
+   stop it with `house service remove`, not Ctrl-C, or the service starts it again. A hand-made service must have
+   the settings in https://agents-household.dev/docs/operating/#run-it-in-the-background (`house doctor` warns).
 10. **Check**: `house doctor` all ✓, `house status` shows the bot `running` (the first start downloads its image).
 11. **Web UI**: `house dashboard` prints a one-time sign-in link (60 s) and opens it; the UI is at
     http://127.0.0.1:8780, on that machine only. On a remote one: `ssh -L 8780:127.0.0.1:8780 <host>` (the same

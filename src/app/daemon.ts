@@ -1,7 +1,10 @@
+import { homedir, userInfo } from "node:os";
 import { ConnectorWrites, oldCardClosing } from "./connector-writes";
 import { noProviderDetail } from "../core/approval-records";
 import { ApprovalService, restoredCheck } from "./approvals";
 import { approvalRoutes, unreadableApprovalCount } from "./approval-routes";
+import { loginServiceRoutes } from "./login-service-routes";
+import { machineLoginService, type LoginService } from "./login-service";
 import { approvalRunFile, basisBlobs, basisPreview, runLineageFile, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
 import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-store";
 import { holdInstanceLock } from "../infra/instance-lock";
@@ -147,7 +150,7 @@ import { runtimeServices } from "./runtime-services";
 import { wireRequests } from "./wiring/requests";
 import { KEY_CHANGED, PetPlane, type PetStart, type PetStatus } from "./pet-plane";
 import { REPO_ROOT, VERSION } from "./version";
-import { COMPILED, releaseShare } from "../infra/release";
+import { COMPILED, installedHouse, releaseShare } from "../infra/release";
 import { WebAuth } from "./web-auth";
 import { webRoutes, type ApiHandler } from "./web-routes";
 import { Onboarding } from "./onboarding";
@@ -309,6 +312,8 @@ export interface DaemonDeps {
    * to (parsed where the daemon starts). The system's resolver and the pinned dialer, and no override, unless given.
    */
   outbound?: { resolve?: Resolve; dialer?: OutboundDialer; ownAddresses?: () => string[]; origins?: ReadonlyMap<string, OutboundOrigin> };
+  /** Household's login service (app/login-service.ts), run inside this daemon for `/api/service`; none: those routes are not there. */
+  loginService?: Pick<LoginService, "status" | "install" | "remove">;
   plugins?: {
     bundled?: readonly BundledPlugin[]; records?: PluginRecords; storage?: PluginStorage; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number; refreshWindow?: number; executeDrain?: number; devicePoll?: number; leaseCap?: number };
     /** The daemon's environment variables plugins may read (`ctx.hostEnv`), read where it starts (`pluginHostEnv`). */
@@ -3470,6 +3475,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         heldWorkspace: (house) => heldHouses.get(house),
         pausedBy: (house, household) => workspaceVerdict(house, household),
         approvalRoutes: (request, surface) => approvalRouter(request, surface),
+        ...(deps.loginService ? { serviceRoutes: loginServiceRoutes(deps.loginService) } : {}),
         pluginRoutes: (request, surface) => pluginRouter(request, surface),
         // A sideworker's path names its parent's data (as its tools do); memory's old paths still answer, for one release.
         // The paths a messenger plugin's setup answered before it was one (Telegram's `/api/onboarding/telegram…`), for one release.
@@ -4294,6 +4300,16 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
         runtime: { container: (runtime.machine ?? runtime.container)!.bind(runtime), pause: runtime.pause.bind(runtime), unpause: runtime.unpause.bind(runtime) },
         mounts: () => runtime.mountedShares!(), ...(freezes ? { freezes } : {}),
       } } : {}),
+      // Its login service, run in here for the admin and `house service`: a hand-over or a removal stops this very
+      // process, as a signal does, once its answer has gone out.
+      loginService: machineLoginService({
+        platform: process.platform, home: homedir(), user: (() => { try { return userInfo().username; } catch { return process.env.USER ?? ""; } })(), uid: process.getuid?.() ?? 0, paths, house: installedHouse(),
+        self: {
+          pid: process.pid,
+          stop: () => onSignal("handed over to the login service"),
+          later: (work) => { setTimeout(() => { work().catch((error: unknown) => { try { events.error(`login service: ${(error as Error).message}`); } catch { /* said as far as it can be */ } }); }, 500); },
+        },
+      }),
       ...(runtime.container && runtime.pause && runtime.unpause ? { afterBind: () => backupAtDaemonStart(paths.stateDir, { container: runtime.container!.bind(runtime), pause: runtime.pause!.bind(runtime), unpause: runtime.unpause!.bind(runtime) }, (line) => events.info(line)) } : {}),
     });
   } catch (error) {
