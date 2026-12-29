@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
-import type { CodeSignin, PendingSignin, SigninAccount, SigninPhase, SigninProgress } from "../core/credential-source";
+import type { CodeSignin, DeviceLogin, DeviceSignin, PendingSignin, SigninAccount, SigninPhase, SigninProgress } from "../core/credential-source";
 import { HouseholdError } from "../core/errors";
 import { PluginFailure } from "./plugin-host";
 import type { AgentKey } from "../core/keys";
 import { assertName } from "../core/names";
 import type { KeySigninAttempt } from "../core/plugin";
-import { checkSignin, codeProblem, markerValue, namesFacts, pinnedLink, SIGNIN_REFUSED_WORDS, SigninFlowRefused, signinFlowCode, signinMarker, type SigninFlowCode, type SigninResultIn } from "../core/signin-facts";
+import { checkSignin, codeProblem, markerValue, metaFields, namesFacts, pinnedLink, SIGNIN_REFUSED_WORDS, SigninFlowRefused, signinFlowCode, signinMarker, type SigninFlowCode, type SigninResultIn } from "../core/signin-facts";
 import type { SigninCommits, Origin } from "./signin-commits";
 import type { Fence, SigninFences } from "./signin-fences";
 import type { SigninKeys, SigninStoreDef } from "./signin-keys";
@@ -49,10 +49,13 @@ export function flowWords(error: unknown): string {
   return error instanceof HouseholdError && !(error instanceof PluginFailure) ? error.message : NOT_FINISHED;
 }
 
-/** The plugin's code flow as core calls it (each call made as its code, caught and classified there). */
+/**
+ * The plugin's flow as core calls it (each call made as its code, caught and classified there): a code flow's start
+ * answers its prompt, a device flow's (P6.9) its page and code; a device flow's finish is called without a code.
+ */
 export interface CodeFlowCall {
-  start(attempt: KeySigninAttempt, progress: (phase: SigninPhase) => void): Promise<{ prompt: unknown }>;
-  finish(attempt: KeySigninAttempt, code: string): Promise<SigninResultIn>;
+  start(attempt: KeySigninAttempt, progress: (phase: SigninPhase) => void): Promise<{ prompt?: unknown; url?: unknown; code?: unknown }>;
+  finish(attempt: KeySigninAttempt, code?: string): Promise<SigninResultIn>;
 }
 
 export interface SigninAttemptsDeps {
@@ -91,6 +94,10 @@ interface Attempt {
   /** Its absolute deadline before saving (`ATTEMPT_MS`). */
   deadline?: ReturnType<typeof setTimeout>;
   starting?: Promise<PendingSignin>;
+  /** A device sign-in's own note for a key it adds (the owner's words, checked by household.yaml's rule), P6.9. */
+  note?: string;
+  /** A device sign-in's listener of its start's phases (`SourceSignins`). */
+  told?: (phase: SigninPhase) => void;
 }
 
 export class SigninAttempts implements CodeSignin {
@@ -121,23 +128,103 @@ export class SigninAttempts implements CodeSignin {
     const under = this.ofKey(key);
     if (under?.state === "starting" && under.starting && attemptId === undefined) return under.starting;
     if (under && (under.state === "starting" || under.state === "waiting")) this.end(under);
+    let attempt: Attempt;
+    try { attempt = this.open(key, attemptId); } catch (error) { return Promise.reject(error); }
+    attempt.starting = this.begin(attempt);
+    return attempt.starting;
+  }
+
+  /**
+   * Key `key`'s sign-in by a device code (P6.9; `DeviceSignin`): begun as a code sign-in is (its name's fence, where the
+   * key stands, its slot reserved), the page and the code the flow shows checked by the pin and the pattern before
+   * either is shown (the code marked secret), then the flow's `finish` called at once: it waits for the person to enter
+   * the code there and answers the files, checked and saved as a code sign-in's answer is. One per key: a new one
+   * replaces one starting or waiting; one saving can't be (`cancel` says false: its outcome still comes).
+   */
+  device(): DeviceSignin {
+    return Object.freeze({ start: (key: string, note?: string, options?: { progress?(phase: SigninPhase): void; signal?: AbortSignal }) => this.startDevice(key, note, options) });
+  }
+
+  private async startDevice(key: string, note: string | undefined, options: { progress?(phase: SigninPhase): void; signal?: AbortSignal } = {}): Promise<DeviceLogin> {
+    assertName("key", key);
+    if (this.closed) throw new HouseholdError("Household is stopping: sign in once it has started again");
+    const unavailable = this.deps.unavailable?.();
+    if (unavailable) throw new HouseholdError(unavailable);
+    this.prune();
+    const under = this.ofKey(key);
+    if (under?.state === "saving") throw new HouseholdError(`a sign-in of key '${key}' is being saved right now: wait a moment, then sign in again if you still want to`);
+    if (under) this.end(under);
+    const attempt = this.open(key);
+    if (note?.trim()) attempt.note = note.trim();
+    if (options.progress) attempt.told = options.progress;
+    const signal = options.signal;
+    if (signal?.aborted) { this.end(attempt); throw new HouseholdError("this sign-in was cancelled before it started; start again if you still want it"); }
+    signal?.addEventListener("abort", () => { if (attempt.state === "starting") this.end(attempt); }, { once: true });
+    const phase = (next: SigninPhase) => {
+      if (attempt.state !== "starting" || attempt.progress?.phase === next) return;
+      attempt.progress = { phase: next, since: this.now(), startedAt: attempt.progress?.startedAt ?? attempt.startedAt };
+      try { attempt.told?.(next); } catch { /* a listener's failure is never the start's */ }
+    };
+    let shown: { url: string; code: string };
+    try {
+      const flow = this.deps.flow();
+      if ("off" in flow) throw new HouseholdError(flow.off);
+      const release = await this.deps.keys.reserve(this.facts.id, attempt.key, attempt.id, attempt.controller.signal, () => phase("renewal"));
+      if (attempt.state === "ended") { release(); throw new HouseholdError("this sign-in was cancelled or replaced before it started; start again if you still want it"); }
+      attempt.release = release;
+      const given = await flow.start(this.handed(attempt), phase);
+      if (attempt.state !== "starting") throw new HouseholdError("this sign-in was cancelled or replaced before it started; start again if you still want it");
+      // The page alone (exactly one link, the pin's) and one code of the source's shape: nothing else the flow said is shown.
+      const url = typeof given?.url === "string" ? given.url : undefined;
+      const code = typeof given?.code === "string" ? given.code : undefined;
+      const link = url === undefined || /\s/.test(url) ? { problem: "the sign-in gave no link" } : pinnedLink(this.facts, url);
+      if ("problem" in link) throw new HouseholdError(`${link.problem}: nothing was saved; try again`);
+      if (code === undefined || code !== code.trim() || codeProblem(this.facts, code) !== undefined) throw new HouseholdError("the sign-in gave no code Household passes on: nothing was saved; try again");
+      try { this.deps.secret(code); } catch { /* the redaction's failure: the code is still never logged here */ }
+      attempt.url = link.url;
+      attempt.state = "waiting";
+      delete attempt.progress;
+      shown = { url: link.url, code };
+    } catch (error) {
+      this.end(attempt);
+      throw new HouseholdError(flowWords(error));
+    }
+    const done = (async () => {
+      attempt.state = "finishing";
+      const flow = this.deps.flow();
+      let given: SigninResultIn;
+      try {
+        if ("off" in flow) throw new HouseholdError(flow.off);
+        given = await flow.finish(this.handed(attempt));
+      } catch (error) {
+        const ended = (attempt.state as Attempt["state"]) === "ended";
+        this.end(attempt);
+        throw new HouseholdError(ended ? "this sign-in was cancelled or replaced; nothing was saved" : flowWords(error));
+      }
+      await this.save(attempt, given, shown.code);
+    })();
+    done.catch(() => undefined);
+    return { ...shown, done, cancel: () => { if (attempt.state === "saving") return false; this.end(attempt); return true; } };
+  }
+
+  /** A new attempt of key `key`: where it stands, its name's fence, its absolute deadline. Throws the words refusing it. */
+  private open(key: string, attemptId?: string): Attempt {
     const present = this.deps.keyNow(key);
     let origin: Origin = { present: false };
     if (present) {
-      if (!namesFacts(this.facts, present) || signinMarker(this.facts).account(present.value) === undefined) return Promise.reject(new HouseholdError(`key '${key}' is not a ${this.facts.service} sign-in: sign in under another name`));
+      if (!namesFacts(this.facts, present) || signinMarker(this.facts).account(present.value) === undefined) throw new HouseholdError(`key '${key}' is not a ${this.facts.service} sign-in: sign in under another name`);
       origin = { present: true, marker: present.value };
     }
     const id = attemptId ?? randomUUID();
     const controller = new AbortController();
     const attempt = { id, key, origin, controller, state: "starting", startedAt: this.now() } as Attempt;
     const fence = this.deps.fences.take(key, "attempt", { source: this.facts.id, ended: () => this.end(attempt) });
-    if ("refused" in fence) return Promise.reject(new HouseholdError(fence.refused));
+    if ("refused" in fence) throw new HouseholdError(fence.refused);
     attempt.fence = fence;
     this.attempts.set(id, attempt);
     attempt.deadline = setTimeout(() => { if (attempt.state !== "saving") this.end(attempt); }, ATTEMPT_MS);
     attempt.deadline.unref?.();
-    attempt.starting = this.begin(attempt);
-    return attempt.starting;
+    return attempt;
   }
 
   private async begin(attempt: Attempt): Promise<PendingSignin> {
@@ -197,6 +284,14 @@ export class SigninAttempts implements CodeSignin {
       this.end(attempt);
       throw new HouseholdError(flowWords(error));
     }
+    return this.save(attempt, given, typed);
+  }
+
+  /**
+   * Attempt `attempt`'s answer `given` checked (C0, against `typed`, the code it was given or showed) and saved by a
+   * host-owned save (reset first for a present key; a device sign-in's own note for a key it adds). Its account.
+   */
+  private async save(attempt: Attempt, given: SigninResultIn, typed: string): Promise<SigninAccount> {
     if (attempt.state !== "finishing") throw new HouseholdError("this sign-in was cancelled before it was saved; start again if you still want it");
     // What it answered is read once here; an answer whose reading throws ends the attempt (m4): fence and slot let go.
     let checked: ReturnType<typeof checkSignin>;
@@ -219,7 +314,7 @@ export class SigninAttempts implements CodeSignin {
         // From here a removal or another sign-in of the name is refused ("still being saved"), never ends this one.
         this.deps.fences.move(attempt.fence, origin.present ? "resetting" : "saving");
         if (origin.present) await this.deps.commits.reset(op, def, attempt.key, attempt.fence, origin);
-        await this.deps.commits.commit(op, def, attempt.key, checked, attempt.fence, origin);
+        await this.deps.commits.commit(op, def, attempt.key, checked, attempt.fence, origin, attempt.note);
       });
     } catch (error) {
       this.end(attempt);
@@ -234,8 +329,7 @@ export class SigninAttempts implements CodeSignin {
 
   /** The account as the owner sees it, from the safe projection kept (§2.3): fields that passed C0 only. */
   private account(account: string, meta: string | undefined): SigninAccount {
-    let parsed: Record<string, unknown> = {};
-    try { parsed = JSON.parse(meta ?? "{}") as Record<string, unknown>; } catch { parsed = {}; }
+    const parsed: Record<string, unknown> = metaFields(this.facts, meta) ?? {};
     const field = (name: string | undefined) => (name !== undefined && typeof parsed[name] === "string" ? parsed[name] : undefined);
     const email = field(this.facts.meta.email), orgName = field(this.facts.meta.orgName);
     return { orgId: account, ...(email ? { email } : {}), ...(orgName ? { orgName } : {}) };

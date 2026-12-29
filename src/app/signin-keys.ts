@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { HouseholdError } from "../core/errors";
-import type { SigninFacts } from "../core/signin-facts";
+import { metaAccount, type SigninFacts } from "../core/signin-facts";
 import { listPlainFolder, RenamedNotSynced, sha256Hex, type PlainFolderSeams } from "../infra/plain-folder";
 import { CANDIDATE, DESCRIPTOR, KeyFolder, parseDescriptor, parseVerdict, VERDICT, type CandidateDescriptor, type CandidateVerdict } from "../infra/signin-folders";
 import type { SigninFences } from "./signin-fences";
@@ -283,7 +283,8 @@ export class SigninKeys {
     if (!found) return undefined;
     const { source, key, holder } = found;
     const facts = this.def(source)?.facts;
-    const same = (want: readonly string[] | undefined) => want !== undefined && command.length === want.length && command.every((part, index) => part === want[index]);
+    // An empty pinned command matches none (a source whose verification runs no command: P6.9).
+    const same = (want: readonly string[] | undefined) => want !== undefined && want.length > 0 && command.length === want.length && command.every((part, index) => part === want[index]);
     if (this.state(source, key).holder !== holder) return { refused: "that lease no longer holds its key" };
     if (holder.kind === "verify") {
       if (dispatch) return { refused: "a verify-only lease never runs an exchange" };
@@ -538,9 +539,7 @@ export class SigninKeys {
       // another account keeps the key withheld as a mismatch, for repair, its candidate untouched and no verdict.
       const metaSpec = def.facts.files.find((each) => each.name === def.facts.meta.file)!;
       const meta = await folder.read([def.facts.meta.file], metaSpec.maxBytes);
-      let metaAccount: unknown;
-      try { metaAccount = meta ? (JSON.parse(meta.text) as Record<string, unknown>)[def.facts.meta.account] : undefined; } catch { metaAccount = undefined; }
-      if (metaAccount !== account) {
+      if (metaAccount(def.facts, meta?.text) !== account) {
         this.deps.lives.bump(source, key, "mismatch");
         throw new HouseholdError(`key '${key}': its sign-in's metadata names another account: not promoted; sign in again`);
       }
@@ -596,6 +595,8 @@ export class SigninKeys {
   async writeMeta(source: string, key: string, life: string, text: string, lease: unknown): Promise<void> {
     const def = this.need(source);
     if (!this.holding(source, key, lease, life)) throw new HouseholdError(`key '${key}': its metadata is written under its renewal's lease only`);
+    // Metadata read from the canonical file itself (P6.9: ChatGPT's store) is never written apart from it: only a promotion changes it.
+    if (def.facts.meta.file === def.facts.canonical) throw new HouseholdError(`key '${key}': its metadata is its sign-in's own file: only a promotion changes it`);
     const spec = def.facts.files.find((each) => each.name === def.facts.meta.file)!;
     if (typeof text !== "string" || text.includes("\u0000") || !text.isWellFormed() || new TextEncoder().encode(text).length > spec.maxBytes || spec.check(text) !== undefined) throw new HouseholdError(`key '${key}': that is not its sign-in's metadata`);
     let parsed: unknown;

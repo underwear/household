@@ -8,8 +8,11 @@ import type { SigninWithheld } from "../core/credential-source";
 import type { Household } from "../core/household";
 import type { AgentKey } from "../core/keys";
 import type { Lease, PluginSigninsApi, PluginSigninStore } from "../core/plugin";
-import { legacyGeneratedNote, namesFacts, signinDisplay, signinFactsProblem, signinMarker, tokenRuns, type SigninFacts } from "../core/signin-facts";
+import { legacyGeneratedNote, markerValue, metaFields, namesFacts, signinDisplay, signinFactsProblem, signinMarker, tokenRuns, type SigninFacts } from "../core/signin-facts";
 import { removeKeyFolder } from "../infra/key-folders";
+import { CANDIDATE, STAGE } from "../infra/signin-folders";
+import type { BackupKey } from "../core/backup-data";
+import { sweepLegacy } from "../infra/legacy-sweep";
 import { listPlainFolder, plainEntryKind } from "../infra/plain-folder";
 import type { DeletionSource } from "./key-deletions";
 import type { KeySignin } from "./keys";
@@ -108,8 +111,11 @@ export class PluginSignins {
 
   /** The code flows `SourceSignins` serves, one per store (`house key signin`, the admin's Keys page, setup). */
   flows(): SourceFlow[] {
-    // Its words before a sign-in starts (`about`, GPT M3) are the shipped facts', as a built-in source's were its own.
-    return this.deps.stores.map((def) => ({ source: { id: def.facts.id, service: def.facts.service, ...(def.facts.about ? { about: def.facts.about } : {}) }, mint: { kind: "code" as const, flow: this.attemptsOf(def) } }));
+    // A device source's (P6.9) by its device code; what signing in means, said before one starts (its facts' `about`).
+    return this.deps.stores.map((def) => ({
+      source: { id: def.facts.id, service: def.facts.service, ...(def.facts.about ? { about: def.facts.about } : {}) },
+      mint: def.facts.connect === "device" ? { kind: "device" as const, flow: this.attemptsOf(def).device() } : { kind: "code" as const, flow: this.attemptsOf(def) },
+    }));
   }
 
   // ---- the start order (§3.9) --------------------------------------------------------------------------------------
@@ -132,6 +138,15 @@ export class PluginSignins {
           if (!("refused" in fence)) held.push(fence);
         }
         const undecided = await this.commits.recover(def);
+        // What older releases left in its folder (P6.4's attempts and renewal scratch, P6.9), swept by core's checked
+        // rules under each key's mutex; a key being removed is left to its deletion. Never fails the start.
+        if (def.facts.legacy) {
+          await sweepLegacy(def.root, def.facts.legacy, {
+            lock: (key, job) => this.keys.locked(def.facts.id, key, job),
+            removing: (key) => (this.deps.deletion(key) === "missing" ? undefined : "removing"),
+            kept: (key) => this.deps.log.warn(`${def.facts.service} sign-in '${key}': an older renewal left a copy of its sign-in in its folder; Household kept it there`),
+          }).catch(() => undefined);
+        }
         for (const fence of held) {
           // Evidence it can't decide on keeps its name unavailable until a restart (M2, H6).
           if (undecided.includes(fence.name)) this.fences.move(fence, "stuck");
@@ -346,6 +361,47 @@ export class PluginSignins {
     return found;
   }
 
+  // ---- a parked restore (P6.9) --------------------------------------------------------------------------------------
+
+  /**
+   * A parked restore's writes into store `source`'s folders of `keys` (each with the account it was found for), as a
+   * running Household makes them: after the parked store's lock (the caller's), each name fenced (`adding`: refused
+   * while a sign-in, save or removal holds it), then each key's mutex in name order; under them household.yaml read
+   * conclusively and each key found exactly as the restore began (this source's, that account), no removal pending,
+   * no stage or candidate in its folder (A3). Then `write`; the keys' lives end, so the reload that follows mints them
+   * afresh from what was restored (checked as any adopted sign-in is). Another contributor's writes run as they are.
+   */
+  async restoring(source: string, keys: readonly BackupKey[], write: () => Promise<void>): Promise<void> {
+    const def = this.def(source);
+    if (!def) return write();
+    const sorted = [...new Map(keys.map((key) => [key.name, key] as const)).values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    const fences: Fence[] = [];
+    try {
+      for (const key of sorted) {
+        const fence = this.fences.take(key.name, "adding");
+        if ("refused" in fence) throw new HouseholdError(fence.refused);
+        fences.push(fence);
+      }
+      const under = async (at: number): Promise<void> => {
+        if (at < sorted.length) return this.keys.locked(source, sorted[at]!.name, () => under(at + 1));
+        const now = await this.deps.config.conclusiveKeys();
+        for (const key of sorted) {
+          const there = now.find((each) => each.name === key.name);
+          if (!there || !namesFacts(def.facts, there) || there.value !== markerValue(def.facts, key.account)) throw new HouseholdError(`key '${key.name}' changed since the restore began: nothing was restored`);
+          if (this.deps.deletion(key.name) !== "missing") throw new HouseholdError(`key '${key.name}' is still being removed: nothing was restored`);
+          const folder = this.keys.folder(def, key.name);
+          if ((await folder.kind([STAGE])) !== "absent" || (await folder.kind([CANDIDATE])) !== "absent") throw new HouseholdError(`key '${key.name}' has a sign-in being saved or checked: nothing was restored; try again in a moment`);
+        }
+        await write();
+        for (const key of sorted) this.lives.revoke(source, key.name);
+      };
+      await under(0);
+    } finally {
+      for (const fence of fences) this.fences.release(fence);
+    }
+    void this.deps.saved("").catch(() => undefined);
+  }
+
   // ---- the import refusal (A3) and the stop ------------------------------------------------------------------------
 
   /**
@@ -379,10 +435,11 @@ export class PluginSignins {
     const meta = this.keys.readNow(def.facts.id, key.name, life.id, def.facts.meta.file);
     const canonical = this.keys.readNow(def.facts.id, key.name, life.id, def.facts.canonical);
     if (meta === undefined && canonical === undefined) return life.withheld ? { expiresAt: 0, withheld: life.withheld } : undefined;
-    const shown = signinDisplay(def.facts, meta, account, { secrets: [...this.deps.secrets(), ...tokenRuns(canonical ?? "")], prefixes: this.prefixes() });
+    // The canonical file's token-shaped runs, but the account's own text (a store that names its account: P6.9).
+    const shown = signinDisplay(def.facts, meta, account, { secrets: [...this.deps.secrets(), ...tokenRuns(canonical ?? "").filter((run) => run !== account)], prefixes: this.prefixes() });
     let times: { expiresAt?: number; endsAt?: number } | undefined;
     try { times = canonical === undefined ? undefined : def.facts.times?.(canonical); } catch { times = undefined; }
-    const fields = (() => { try { const value: unknown = meta === undefined ? undefined : JSON.parse(meta); return value && typeof value === "object" && !Array.isArray(value) && (value as Record<string, unknown>)[def.facts.meta.account] === account ? value as Record<string, unknown> : {}; } catch { return {}; } })();
+    const fields = (() => { const value = metaFields(def.facts, meta); return value && value[def.facts.meta.account] === account ? value : {}; })();
     const plan = typeof fields.subscriptionType === "string" && (def.facts.plans ?? []).includes(fields.subscriptionType) ? fields.subscriptionType : undefined;
     const renewedAt = typeof fields.renewedAt === "number" && Number.isFinite(fields.renewedAt) ? fields.renewedAt : undefined;
     return {

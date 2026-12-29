@@ -1,6 +1,7 @@
 import type { SubscriptionMarker } from "./agent";
 import type { BackupData } from "./backup-data";
-import type { CredentialSource } from "./credential-source";
+import type { CredentialSource, LegacySweepSpec } from "./credential-source";
+import type { Endpoint } from "./network-policy";
 import type { Provider } from "./keys";
 import type { SigninSetup } from "./onboarding";
 
@@ -33,6 +34,13 @@ export interface SigninMetaFacts {
    * owner when `email` is absent; never written by a new sign-in (left out of what C0 keeps), kept as it was by a renewal.
    */
   readonly legacyEmail?: string;
+  /**
+   * The metadata file's fields as core reads them, for a file that is not a flat JSON object of them (pure; undefined
+   * when it doesn't parse): ChatGPT's store, whose account and email are in its tokens' claims (P6.9). With it, the
+   * metadata file may be the canonical file itself; core then never rewrites it (no safe projection: a shown field that
+   * fails its check is not shown, checked again at display time), and no renewal writes it (`writeMeta` refused).
+   */
+  readonly fields?: (text: string) => Readonly<Record<string, unknown>> | undefined;
 }
 
 /**
@@ -103,6 +111,16 @@ export interface SigninFacts {
   readonly setup?: SigninSetup;
   /** Its data in a backup: absent, excluded with the marker's label. */
   readonly backup?: BackupData;
+  /**
+   * How a sign-in is made (P6.9): `code` (absent), a link out and a code typed back (`CodeFlow`); `device`, a pinned page
+   * and a device code of `code`'s shape shown to the owner, entered there (`DeviceFlow`): the link and the code are both
+   * checked by core before either is shown.
+   */
+  readonly connect?: "code" | "device";
+  /** What older releases left in its folder (P6.4's attempts and renewal scratch), swept by core at a start (P6.9). */
+  readonly legacy?: LegacySweepSpec;
+  /** What its sign-in VMs are known to try and be refused, harmlessly (an audit line, never a warning). */
+  readonly vmExpectedMisses?: readonly Endpoint[];
 }
 
 /** The pins of `facts`' link, as a list. */
@@ -121,10 +139,11 @@ export function signinFactsProblem(facts: SigninFacts): string | undefined {
   const names = facts.files.map((file) => file.name);
   if (!names.length || !names.every((name) => STORE_NAME.test(name)) || new Set(names).size !== names.length) return "its files are plain names, at least one, each once";
   if (!names.includes(facts.canonical)) return "its canonical file is one of its files";
-  if (!names.includes(facts.meta.file) || facts.meta.file === facts.canonical) return "its metadata file is one of its files, not the canonical one";
+  if (!names.includes(facts.meta.file) || (facts.meta.file === facts.canonical && facts.meta.fields === undefined)) return "its metadata file is one of its files, not the canonical one (unless its fields are read from it)";
   if (facts.files.some((file) => !Number.isSafeInteger(file.maxBytes) || file.maxBytes < 1 || file.maxBytes > 1_048_576)) return "each file's bound is at most 1 MiB";
   if (!facts.code.source.startsWith("^") || !facts.code.source.endsWith("$")) return "its code pattern is anchored";
-  if (!facts.status.length || !facts.status.every((part) => typeof part === "string" && part.length > 0)) return "its status command has parts";
+  // An empty status command: a verification decides by the candidate's own content (a parsed store), no command runs.
+  if (!facts.status.every((part) => typeof part === "string" && part.length > 0)) return "its status command has parts";
   if (!facts.exchange.length || !facts.exchange.every((part) => typeof part === "string" && part.length > 0)) return "its exchange command has parts";
   const pins = linkPins(facts);
   if (!pins.length || pins.some((pin) => !/^https:\/\/[a-z0-9.-]+(?::\d+)?$/.test(pin.origin) || !pin.path.startsWith("/"))) return "its link is pinned to an https origin and a path";
@@ -254,6 +273,22 @@ function jsonObject(text: string): Record<string, unknown> | undefined {
 }
 
 /**
+ * The metadata file's fields (`text`) as core reads them: its source's own reading (`meta.fields`), else its top-level
+ * JSON object. A copy (core may drop a field from it); undefined when it doesn't parse or the reading throws.
+ */
+export function metaFields(facts: Pick<SigninFacts, "meta">, text: string | undefined): Record<string, unknown> | undefined {
+  if (text === undefined) return undefined;
+  if (facts.meta.fields === undefined) return jsonObject(text);
+  try {
+    const read = facts.meta.fields(text);
+    return read && typeof read === "object" && !Array.isArray(read) ? { ...read } : undefined;
+  } catch { return undefined; }
+}
+
+/** The account the metadata file `text` names, as core reads it (`metaFields`); undefined when none. */
+export const metaAccount = (facts: Pick<SigninFacts, "meta">, text: string | undefined): unknown => metaFields(facts, text)?.[facts.meta.account];
+
+/**
  * C0 (§3.5, with H1 and H4): a sign-in's answer checked before anything is staged or reset. Exactly the declared files,
  * each text within its bound (no NUL, well formed) and of its schema; an account of the marker's shape; a plan it may
  * say; its metadata naming that very account; an account that echoes neither the code nor a token. The metadata's
@@ -277,13 +312,14 @@ export function checkSignin(facts: SigninFacts, given: SigninResultIn, echo: Ech
   if (typeof account !== "string" || !facts.marker.account.test(account)) return { refused: "account" };
   const plan = raw.plan;
   if (plan !== undefined && (typeof plan !== "string" || !(facts.plans ?? []).includes(plan))) return { refused: "plan" };
-  const meta = jsonObject(copied[facts.meta.file]!);
+  const meta = metaFields(facts, copied[facts.meta.file]!);
   if (!meta || meta[facts.meta.account] !== account) return { refused: "mismatch" };
   // The account goes into the marker (household.yaml, backups): it may echo nothing typed and no secret of this very
   // sign-in, as the shipped parser reads its files (their actual values, not their escaped text: H9).
   let parsed: readonly string[] = [];
   try { parsed = facts.secrets(copied).filter((value) => typeof value === "string" && value.length > 0); } catch { parsed = []; }
-  const secrets = [...echo.secrets, ...tokenRuns(copied[facts.canonical]!), ...parsed];
+  // The canonical file's token-shaped runs, but the account's own text (a store that names its account: ChatGPT's).
+  const secrets = [...echo.secrets, ...tokenRuns(copied[facts.canonical]!).filter((run) => run !== account), ...parsed];
   const full: EchoContext = { ...echo, secrets };
   if (echoes(account, { ...full, prefixes: [] }, ACCOUNT_CODE_RUN)) return { refused: "echo" };
   // Its owner-facing fields: only those that pass are kept (a field that fails is left out, never stored to be hidden).
@@ -294,7 +330,9 @@ export function checkSignin(facts: SigninFacts, given: SigninResultIn, echo: Ech
     if (field === undefined || !Object.hasOwn(meta, field)) continue;
     if (shownFieldProblem(kind, meta[field], full)) { delete meta[field]; projected = true; }
   }
-  if (projected) {
+  // A file core reads through its source's own reading is never rewritten (its fields are inside its tokens): a field
+  // that fails is simply never shown, checked again at display time.
+  if (projected && facts.meta.fields === undefined) {
     const text = JSON.stringify(meta);
     const metaFile = facts.files.find((file) => file.name === facts.meta.file)!;
     if (metaFile.check(text) !== undefined || utf8Bytes(text) > metaFile.maxBytes) return { refused: "malformed" };
@@ -314,7 +352,7 @@ export const HIDDEN_FIELD = "(hidden)";
  * (`shownFieldProblem`), shown as "(hidden)" when it fails; nothing when the file names another account (A4).
  */
 export function signinDisplay(facts: SigninFacts, metaText: string | undefined, account: string, echo: EchoContext): SigninDisplay {
-  const meta = metaText === undefined ? undefined : jsonObject(metaText);
+  const meta = metaFields(facts, metaText);
   if (!meta || meta[facts.meta.account] !== account) return {};
   const out: SigninDisplay = {};
   // An older release's pair keeps its email where that release wrote it (M4): shown, checked the same, when the new field is absent.
@@ -399,7 +437,8 @@ export function staticSource(facts: SigninFacts): CredentialSource {
     provider: facts.provider,
     service: facts.service,
     folder: facts.folder,
-    connect: "code" as const,
+    connect: facts.connect ?? ("code" as const),
+    ...(facts.vmExpectedMisses ? { vmExpectedMisses: facts.vmExpectedMisses } : {}),
     ...(facts.about ? { about: facts.about } : {}),
     ...(facts.setup ? { setup: facts.setup } : {}),
     ...(facts.remindDays === undefined ? {} : { remindDays: facts.remindDays }),

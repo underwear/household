@@ -806,6 +806,11 @@ export interface CredentialSourceContribution {
    * (`ctx.signins`): core runs the attempt, checks the link and the code, and saves the files it answers with.
    */
   signin?: CodeFlow;
+  /**
+   * A key source's sign-in by a device code (P6.9), for a stored source whose shipped facts say `connect: "device"`:
+   * core runs the attempt, checks the link and the code it shows, and saves the files it answers with.
+   */
+  device?: DeviceFlow;
   /** Its accounts in a workspace, from its own data: synchronous, no IO. A secret may name only these. */
   accounts(house: string): ConnectionView[];
   /**
@@ -840,6 +845,17 @@ export type SigninStartPhase = "queued" | "image" | "booting" | "login";
 export interface CodeFlow {
   start(attempt: KeySigninAttempt, progress: (phase: SigninStartPhase) => void): Promise<{ prompt: string }>;
   finish(attempt: KeySigninAttempt, code: string): Promise<{ files: Record<string, string>; account: string; plan?: string }>;
+}
+
+/**
+ * A source's sign-in by a device code (P6.9): `start` boots what it needs and gives the page to open and the code to
+ * enter there (core checks the page against the source's pinned link and the code against its pattern before either
+ * is shown); `finish`, called once right after, waits for the sign-in to end there and answers with the key's files,
+ * the account and its plan, which core checks before anything is saved. Throws as `CodeFlow`'s are said.
+ */
+export interface DeviceFlow {
+  start(attempt: KeySigninAttempt, progress: (phase: SigninStartPhase) => void): Promise<{ url: string; code: string }>;
+  finish(attempt: KeySigninAttempt): Promise<{ files: Record<string, string>; account: string; plan?: string }>;
 }
 
 /**

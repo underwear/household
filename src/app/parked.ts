@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { createWhole, sweepTemporaries, withFileLock } from "../infra/file-lock";
 import { assertDataDestination, dataTarget, readDataFile, writeDataFile, type DataContributor, type FilesContributor } from "./backup-data";
 import type { AgentKey } from "../core/keys";
-import { declaredFile, shownName, validRelative } from "../core/backup-data";
+import { declaredFile, shownName, validRelative, type BackupKey } from "../core/backup-data";
 import { HouseholdError } from "../core/errors";
 import { copyPlainTree, sameFile } from "../infra/plain-tree";
 import { indexedFiles, MAX_INDEX_BYTES, PARKED_INDEX, parkedRoot, parseParkedIndex, readParked, type ParkedEntry, type ParkedIndex, type ParkedReason } from "../infra/parked-data";
@@ -252,7 +252,14 @@ export async function removeParked(stateDir: string, id: string): Promise<void> 
  * stopped: the caller's to say) moves that aside first. Then the entry is gone from the parked data. Resolves to what
  * it wrote.
  */
-export async function restoreParked(stateDir: string, configFile: string, id: string, keys: readonly AgentKey[], contributors: readonly DataContributor[], { force = false, now = new Date() }: { force?: boolean; now?: Date } = {}): Promise<string[]> {
+/**
+ * How a running Household writes a contributor's files of its keys (P6.9: a store core keeps, its key's mutex): `write`
+ * run holding what it must for `keys` (the contributor's, each with the account it was found for), refused (thrown in
+ * words) when any of them changed since (household.yaml, a removal pending, a sign-in under way).
+ */
+export type ParkedWrites = (contributor: string, keys: readonly BackupKey[], write: () => Promise<void>) => Promise<void>;
+
+export async function restoreParked(stateDir: string, configFile: string, id: string, keys: readonly AgentKey[], contributors: readonly DataContributor[], { force = false, now = new Date(), writes }: { force?: boolean; now?: Date; writes?: ParkedWrites } = {}): Promise<string[]> {
   return withFileLock(parkedLock(stateDir), async () => {
     const { dir, index, entry } = parkedEntry(stateDir, id);
     const why = notRestorable(entry, contributors);
@@ -267,33 +274,43 @@ export async function restoreParked(stateDir: string, configFile: string, id: st
       assertDataDestination(contributor, folder, file);
       return { file, content, target: dataTarget(folder, file) };
     });
-    const inTheWay = [...new Set(files.map(({ target }) => target))].filter((target) => lstatSync(target, { throwIfNoEntry: false }));
-    if (inTheWay.length && !force) throw new HouseholdError(`in the way: ${inTheWay.join(", ")}. With Household stopped, \`house parked restore ${id} --force\` moves it aside first`);
-    // All or nothing: what is in the way moved aside, every file written; one that fails undoes what was done.
-    const asides: { target: string; aside: string }[] = [];
-    const written: string[] = [];
-    /** The folders the restore made, outermost first: an undo removes only those (never one that was there). */
-    const made: string[] = [];
-    try {
-      for (const target of inTheWay) {
-        const base = `${target}.bak-${now.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z")}`;
-        let aside = base;
-        for (let n = 2; lstatSync(aside, { throwIfNoEntry: false }); n++) aside = `${base}-${n}`;
-        renameSync(target, aside);
-        asides.push({ target, aside });
+    // The parked store's lock, then (a running Household's) its keys' own, household.yaml and its records checked again
+    // under them; what is in the way is looked at only there.
+    const touched = [...new Map(files.flatMap(({ file }) => (file.key ? [[file.key.name, file.key] as const] : []))).values()];
+    const write = async () => {
+      const inTheWay = [...new Set(files.map(({ target }) => target))].filter((target) => lstatSync(target, { throwIfNoEntry: false }));
+      if (inTheWay.length && !force) throw new HouseholdError(`in the way: ${inTheWay.join(", ")}. With Household stopped, \`house parked restore ${id} --force\` moves it aside first`);
+      writeAll(inTheWay);
+    };
+    const writeAll = (inTheWay: string[]) => {
+      // All or nothing: what is in the way moved aside, every file written; one that fails undoes what was done.
+      const asides: { target: string; aside: string }[] = [];
+      const written: string[] = [];
+      /** The folders the restore made, outermost first: an undo removes only those (never one that was there). */
+      const made: string[] = [];
+      try {
+        for (const target of inTheWay) {
+          const base = `${target}.bak-${now.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z")}`;
+          let aside = base;
+          for (let n = 2; lstatSync(aside, { throwIfNoEntry: false }); n++) aside = `${base}-${n}`;
+          renameSync(target, aside);
+          asides.push({ target, aside });
+        }
+        for (const { file, content } of files) {
+          writeDataFile(folder, file, content, made);
+          written.push(join(folder, file.path));
+        }
+      } catch (error) {
+        // What it wrote, then the folders it made (innermost first; one something else went into stays), then what it
+        // moved aside, back (one that cannot go back stays aside, never lost).
+        for (const path of written) rmSync(path, { force: true });
+        for (const path of [...made].reverse()) try { rmdirSync(path); } catch { /* not empty: not only the restore's */ }
+        for (const { target, aside } of asides) try { renameSync(aside, target); } catch { /* something is there now: it stays aside */ }
+        throw error;
       }
-      for (const { file, content } of files) {
-        writeDataFile(folder, file, content, made);
-        written.push(join(folder, file.path));
-      }
-    } catch (error) {
-      // What it wrote, then the folders it made (innermost first; one something else went into stays), then what it
-      // moved aside, back (one that cannot go back stays aside, never lost).
-      for (const path of written) rmSync(path, { force: true });
-      for (const path of [...made].reverse()) try { rmdirSync(path); } catch { /* not empty: not only the restore's */ }
-      for (const { target, aside } of asides) try { renameSync(aside, target); } catch { /* something is there now: it stays aside */ }
-      throw error;
-    }
+    };
+    if (writes) await writes(contributor.id, touched, write);
+    else await write();
     dropEntry(dir, index, entry);
     return files.map(({ target }) => target);
   });

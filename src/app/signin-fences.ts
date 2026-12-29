@@ -21,7 +21,7 @@ export interface Fence {
   readonly id: string;
   readonly name: string;
   kind: FenceKind;
-  /** The source whose operation it is (built-in Codex's attempt included); none for core's own (an add, a removal). */
+  /** The source whose operation it is (a built-in source's device attempt included); none for core's own (an add, a removal). */
   readonly source?: string;
   /** In order of taking: a removal ends only attempts that began before it. */
   readonly seq: number;
@@ -108,7 +108,7 @@ export class SigninFences {
   }
 
   /**
-   * Why an operation of `source` on `name` must not go on (built-in Codex's start and save, A9): a fence of another
+   * Why an operation of `source` on `name` must not go on (a built-in source's start and save, A9): a fence of another
    * source's operation or of core's own; its own source's attempt is not in its way.
    */
   foreignRefusal(name: string, source: string): string | undefined {
