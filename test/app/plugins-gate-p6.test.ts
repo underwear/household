@@ -32,8 +32,10 @@ import { A, APPROVAL, API_KEY, API_VALUE, B, C, CHATGPT_KEY, CLAUDE_KEY, CLAUDE_
  *                                   before…" and codex-launch.test.ts "Codex bots launch byte for byte as before…"
  *   Zero plugins                    NEW "Zero plugins: …" (the four off; doctor; an archive holding codex-auth's store,
  *                                   claude-signin excluded). A's pending change is cancelled as any of a bot not running
- *                                   at a start is (step 1's rule, approvals.ts `notPlaced`). The CLI with both harnesses
- *                                   off: harness-facts.test.ts "offline with Codex off: …"
+ *                                   at a start is (step 1's rule, approvals.ts `notPlaced`). PARTLY COVERED, the CLI
+ *                                   with both harnesses off: harness-facts.test.ts "offline with Codex off: …" checks
+ *                                   what the CLI judges with (the config check, typed placeholders refused); no `house`
+ *                                   command is run with both off
  *   Claude Code off                 NEW "Claude Code off, and opaque while off: …"; its notice (§4.9) was missing: fixed
  *                                   (`harnessOffNotice`; plugin-harness-daemon.test.ts "a bot on a plugin's harness…")
  *   Claude sign-in off              NEW "Claude sign-in off: …" (403 in the off words through the real gateway, C
@@ -51,7 +53,8 @@ import { A, APPROVAL, API_KEY, API_VALUE, B, C, CHATGPT_KEY, CLAUDE_KEY, CLAUDE_
  *                                   "§4.9: a sign-in source is off …". Who is told, and when (P6.10 review): NEW "Told
  *                                   once per turn-off (§4.9): …", "A start that finds a sign-in plugin off tells nothing
  *                                   (§4.9): …" (status and doctor agree at once), "Only bots that depend on the source,
- *                                   or on the harness, are told (§4.9): …" (the harness notice's too)
+ *                                   or on the harness, are told (§4.9): …" (the harness notice's too), "Told once per
+ *                                   bot, by its life (§4.9): …"
  *   Renewal under a lease           NEW "Renewal under a lease, disabling is off, downgrade: …" (rotated, the write
  *                                   held, the off waits and says so; the old refresh token dead; on again, the new token)
  *   Disable before the lease        COVERED utility-vms-daemon.test.ts "a sign-in VM still booting when its plugin is
@@ -71,9 +74,11 @@ import { A, APPROVAL, API_KEY, API_VALUE, B, C, CHATGPT_KEY, CLAUDE_KEY, CLAUDE_
  *                                   codex-chatgpt-daemon.test.ts "the plugin turned off and on again during a renewal:
  *                                   …" (one exchange, the rotated store served)
  *   Managed hold                    COVERED host-network-plane.test.ts "a sign-in's key through the real interceptor,
- *                                   from SourceValues: …" (held, 503 + retry-after 10, 403 ended, 403 off); a request
- *                                   without the placeholder: mitm-server.test.ts (test/infra) "an owner's secret a
- *                                   credential source keeps: …". The off words through the daemon: NEW rows above
+ *                                   from SourceValues: …" (held, 503 + retry-after 10, 403 ended, 403 off). The off
+ *                                   words through the daemon: NEW rows above. PARTLY COVERED, a request without the
+ *                                   placeholder left untouched: mitm-server.test.ts (test/infra) "an owner's secret a
+ *                                   credential source keeps: …" shows it for a workspace secret a source keeps; no test
+ *                                   sends a sign-in key's host a request without its placeholder
  *   Values never in plugin code     NEW "Values never in plugin code (D4): …"
  *   Env checks                      COVERED plugin-harness-daemon.test.ts (HTTPS_PROXY: degraded, nothing launched);
  *                                   plugin-harness.test.ts (the names; owner text never refused)
@@ -151,9 +156,11 @@ import { A, APPROVAL, API_KEY, API_VALUE, B, C, CHATGPT_KEY, CLAUDE_KEY, CLAUDE_
  *                                   turning a failed source off …", "N3 within one run only: …"; test/infra/
  *                                   mitm-server.test.ts (403 naming the plugin, not working)
  *   `disabling` is off              NEW for keys in "Renewal under a lease, …" (the key off from step 1, 403 in the off
- *                                   words); COVERED plugin-leases.test.ts "disabling is off: …" (descriptions gone from
- *                                   step 1, a messenger's kinds among them: its channels need the plugin from that
- *                                   reload)
+ *                                   words); COVERED plugin-leases.test.ts "disabling is off: …" (a source's descriptions
+ *                                   gone from step 1). PARTLY COVERED, a messenger's channels "needs plugin" from step
+ *                                   1's reload: that test's fixture declares no messenger, and plugins-gate-p4-
+ *                                   messengers.test.ts "Telegram off, re-enabled: …" asserts the words only once the
+ *                                   disable has finished; none while it drains
  *   Sign-in VM booting at step 1    COVERED utility-vms-daemon.test.ts "a sign-in VM still booting when its plugin is
  *                                   turned off (step 1): …"; plugin-utility.test.ts
  *   First look and `committed`      COVERED utility-vms.test.ts "refused at once from inside a reload's job …";
@@ -169,7 +176,11 @@ import { A, APPROVAL, API_KEY, API_VALUE, B, C, CHATGPT_KEY, CLAUDE_KEY, CLAUDE_
  *   Release build                   test/scripts/release-build.test.ts "the release compiles house in production mode
  *                                   …" (the four plugins compiled in, no image folder, no sentinel), "a lock imported
  *                                   as JSON is in the compiled binary, …", the archive rows (no codex binary);
- *                                   test/scripts/image-lock.test.ts; CI's release.yml builds each target with them
+ *                                   test/scripts/image-lock.test.ts; CI's release.yml builds each target with them.
+ *                                   PARTLY COVERED, the four loaded by a compiled daemon: the metafile shows them
+ *                                   compiled in, and claude-code-plugin.test.ts / codex-plugin.test.ts start a
+ *                                   release-like daemon (compiled, no plugin folders) with them on; no test runs the
+ *                                   built `house` and sees the four come up
  *   Linux container                 test/infra/plain-folder.test.ts, in CI's ubuntu leg (ci.yml runs `bun test` on
  *                                   ubuntu-latest and macos-latest). OBSOLETE wording: `ctx.files` became core's
  *                                   plain-folder rules (decision 2026-12-28, "no generic ctx.files")
@@ -262,7 +273,7 @@ test("Adoption: a start over the seed adopts A, B, C and S as they run (nothing 
   }
 }, 60_000);
 
-test("Zero plugins: with the step's four plugins off in household.yaml, Household runs; A, B, C and S are unavailable, needing their plugin, their VMs stopped and kept; homes, records, places, queues, bindings and approvals intact; the admin and doctor work; an archive holds the ChatGPT store and leaves the Claude sign-in out", async () => {
+test("Zero plugins: with the step's four plugins off in household.yaml, Household runs; A, B, C and S are unavailable, needing their plugin, their VMs stopped and kept; homes, records, places, queues and bindings intact (A's pending change cancelled, as any of a bot not running at a start is); the admin and doctor work; an archive holds the ChatGPT store and leaves the Claude sign-in out", async () => {
   const g = await p6Gate();
   const before = p6Snapshot(g);
   for (const plugin of PLUGINS) await g.config.setPlugin(plugin, { enabled: false });
@@ -626,7 +637,7 @@ test("Four concurrent renewals (minor 3): four Claude sign-ins due at one start 
   }
 }, 90_000);
 
-test("Values never in plugin code (D4): every function Claude Code and Codex describe or activate, and every function of their ctx, spied through starts, placements, deliveries, a model listing, a turn-off and on: no key value, secret value or token (any bot token of the run among them) is ever among what their code is given", async () => {
+test("Values never in plugin code (D4): every function Claude Code and Codex describe or activate (its arguments), and what their ctx's functions give back (returns, resolved promises; `lib`'s pure helpers apart), spied through starts, placements, deliveries, a model listing, a turn-off and on: no key value, secret value or token (any bot token of the run among them) is ever among what their code is given", async () => {
   const g = await p6Gate();
   const { bundled, recorded } = spiedHarnesses();
   const daemon = await g.start({ plugins: { bundled } });
@@ -780,6 +791,30 @@ test("Only bots that depend on the source, or on the harness, are told (§4.9): 
     await waitFor(() => harnessOffTold(g, A).length === 1, 5000);
     await Bun.sleep(1000);
     expect([harnessOffTold(g, C), harnessOffTold(g, S)]).toEqual([[], []]);
+  } finally {
+    await daemon.stop();
+  }
+}, 90_000);
+
+test("Told once per bot, by its life (§4.9): with ChatGPT sign-in off, B deleted and a bot made again under its name is told in its own chat, as a new bot beside it is; each once", async () => {
+  const g = await p6Gate();
+  const daemon = await g.start({ signinGraceMs: 300 });
+  const told = (pet: string) => g.lifeNotices(pet).filter((text) => text.includes("signs in through"));
+  try {
+    await g.turn("codex-chatgpt", false);
+    await g.reload();
+    await waitFor(() => told(B).length === 1, 5000);
+    const before = g.read((store) => store.incarnations.current(W, B)!.id);
+    expect((await g.api("DELETE", `/api/houses/${W}/pets/${B}?files=delete`))!.status).toBe(200);
+    for (const [name, title] of [[B, "Second"], ["dora", "Control"]] as const) {
+      expect((await g.api("POST", `/api/houses/${W}/pets`, { name, title, agent: "codex-app-server", key: CHATGPT_KEY }))!.status).toBe(201);
+    }
+    await g.reload();
+    expect(g.read((store) => store.incarnations.current(W, B)!.id)).not.toBe(before);
+    await waitFor(() => told(B).length === 1 && told("dora").length === 1, 5000);
+    await Bun.sleep(1100);
+    await g.reload();
+    expect([told(B).length, told("dora").length]).toEqual([1, 1]);
   } finally {
     await daemon.stop();
   }

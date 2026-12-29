@@ -717,8 +717,9 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   let harnessOffWas: Map<string, boolean> | undefined;
   /**
    * Each sign-in source (by id) as the last reload found it, off or not, the first reload's noted silently; and, for
-   * one seen turned off in this run and off since, the bots told so this time (`told`): each bot that depends on it is
-   * told once per turn-off, one placed later included, never twice; turned on, forgotten (§4.9).
+   * one seen turned off in this run and off since, the bots told so this time, by name and incarnation: each bot that
+   * depends on it is told once per turn-off, one placed later (or made again under a deleted one's name) included,
+   * never twice; turned on, forgotten (§4.9).
    */
   let sourceOffWas: Map<string, boolean> | undefined;
   const toldSourceOff = new Map<string, Set<string>>();
@@ -3393,10 +3394,13 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         if (!told || !state) continue;
         for (const pet of [...wanted, ...keylessNow()]) {
           const name = `${pet.house}/${pet.pet}`;
+          // Told by its life (its incarnation), not its name: a bot made again under a deleted one's name is another
+          // bot, with a chat of its own; the same one paused or unplaced meanwhile keeps its receipt.
+          const life = `${name}#${records.incarnations.current(pet.house, pet.pet)?.id ?? ""}`;
           const value = household.keys.find((each) => each.name === pet.key)?.value;
           const use = value === undefined ? undefined : sourceUseOf(pet.agent, value);
-          if (use?.source !== source || told.has(name) || !mayBeTold(pet.house, pet.pet)) continue;
-          told.add(name);
+          if (use?.source !== source || told.has(life) || !mayBeTold(pet.house, pet.pet)) continue;
+          told.add(life);
           events.info(`bot ${name}: key '${pet.key}' gets no token: its sign-in's plugin is off; its chat is told`);
           void chat.notice(pet.house, pet.pet, sourceOffNotice(lifecycleTitle(pet.house, pet.pet), pet.key, state, use.withoutToken === "refuse"), "notice", "home").catch(() => {});
         }

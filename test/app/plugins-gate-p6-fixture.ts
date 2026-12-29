@@ -210,8 +210,10 @@ export async function p6Gate(options: { due?: boolean } = {}) {
       if (answer.status !== 200) throw new Error(`turning ${id} ${on ? "on" : "off"} answered ${answer.status}: ${JSON.stringify(answer.body)}`);
       return answer.body;
     },
-    /** What Household told `pet`'s chats (its notices), as its chat history keeps them. */
+    /** What Household told `pet`'s chats (its notices), as its chat history keeps them (every bot under the name). */
     notices: (pet: string) => noticesOf(f, pet),
+    /** The same, of the bot under the name now only: its chat history from its incarnation's floor on. */
+    lifeNotices: (pet: string) => noticesOf(f, pet, f.read((store) => store.incarnations.current(W, pet)?.historyFloor ?? 0)),
     /** The texts typed and submitted into `pet`'s Claude Code VM, or sent to its Codex bridge, with `words` in them. */
     given: (pet: string, words: string) => [
       ...typed.filter((each) => each.vm === VM(pet) && each.text.includes(words)).map((each) => each.text),
@@ -330,7 +332,8 @@ export function spiedHarnesses(ids: readonly string[] = ["claude-code", "codex"]
     return value;
   };
   /** What Household hands the plugin's code back: every function of its ctx (its plain parts; `lib`'s pure helpers
-   * apart) records what it returns, settled promises included, as `path => value`. */
+   * apart) records what it returns, as `path => value`, a promise's once it resolves (a rejection's reason is not
+   * recorded: it is an error of Household's, never a value). */
   const given = <T>(value: T, path: string): T => {
     if (typeof value === "function") {
       const fn = value as unknown as (...args: unknown[]) => unknown;
@@ -385,11 +388,11 @@ function filesUnder(root: string, folders: readonly string[]): Record<string, st
   return out;
 }
 
-/** Household's notices to `pet` as its chat history keeps them (their texts). */
-function noticesOf(f: HouseholdFixture, pet: string): string[] {
+/** Household's notices to `pet` as its chat history keeps them (their texts), those after `floor` (a record's key). */
+function noticesOf(f: HouseholdFixture, pet: string, floor = 0): string[] {
   const db = new Database(fixtureDatabase(f.paths.stateDir), { readonly: true });
   try {
-    const rows = db.query("SELECT text FROM chat_messages WHERE house = ? AND pet = ? AND json_extract(sender, '$.kind') = 'household' ORDER BY id").all(W, pet) as { text: string }[];
+    const rows = db.query("SELECT text FROM chat_messages WHERE house = ? AND pet = ? AND id > ? AND json_extract(sender, '$.kind') = 'household' ORDER BY id").all(W, pet, floor) as { text: string }[];
     return rows.map((row) => row.text);
   } catch {
     return [];
