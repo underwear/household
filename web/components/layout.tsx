@@ -1,4 +1,5 @@
 import { Children, useEffect, useRef, type CSSProperties, type ReactNode } from "react";
+import type { LucideIcon } from "lucide-react";
 import { Link } from "./link";
 
 /*
@@ -131,6 +132,21 @@ export function Chip({ lead, title, children }: { lead?: ReactNode; title?: stri
       {lead}
       <span className="ellipsis">{children}</span>
     </span>
+  );
+}
+
+/** A tile (in a `.stats` grid): what it counts, the number, a line on it (or what `children` shows instead); a way to the page that has it. */
+export function Stat({ href, icon: Icon, label, value, sub, warn, children }: { href: string; icon: LucideIcon; label: string; value?: string | number; sub?: ReactNode; warn?: boolean; children?: ReactNode }) {
+  return (
+    <Link href={href} className="stat">
+      <span className="stat-label">
+        <Icon size={14} strokeWidth={1.75} aria-hidden />
+        {label}
+      </span>
+      {value !== undefined && <span className="stat-value">{value}</span>}
+      {sub !== undefined && <span className={warn ? "stat-sub error" : "stat-sub"}>{sub}</span>}
+      {children}
+    </Link>
   );
 }
 

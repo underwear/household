@@ -75,7 +75,7 @@ test("a bot's previews: one list with each link, its port and state; none at all
 });
 
 test("with sideworkers off, the workspace's Sideworkers page says so above everything, with the way back on", () => {
-  const html = renderToStaticMarkup(<WorkspacePage house={{ ...house, features: { scouts: false, preview: false, sideworkers: false, inboxes: false, httpChannels: false } }} tab="sideworkers" known={{ agents: [] } as never} keys={[]} capacity={{ host: { cpus: 8, memoryMiB: 16384 } } as never} refresh={async () => {}} notify={() => {}} />);
+  const html = renderToStaticMarkup(<WorkspacePage pollBudget={async () => {}} house={{ ...house, features: { scouts: false, preview: false, sideworkers: false, inboxes: false, httpChannels: false } }} tab="sideworkers" known={{ agents: [] } as never} keys={[]} capacity={{ host: { cpus: 8, memoryMiB: 16384 } } as never} refresh={async () => {}} notify={() => {}} />);
   expect(html).toContain('<div class="bot-off" role="status">');
   expect(html).toContain("bots cannot start new ones");
   expect(html).toContain('href="/workspaces/work/settings" class="btn small">Turn on in Settings</a>');
@@ -90,7 +90,7 @@ test("a workspace's Previews page: every bot's previews with whose each is, then
   const list = renderToStaticMarkup(<WorkspacePreviews house={on} initial={[preview]} />);
   expect(list).toContain(">Bot<");
   expect(list).toContain('<a href="/workspaces/work/bots/owl" class="row-link ellipsis">Owl</a>');
-  const page = (view: WorkspaceView) => renderToStaticMarkup(<WorkspacePage house={view} tab="previews" known={{ agents: [] } as never} keys={[]} capacity={{ host: { cpus: 8, memoryMiB: 16384 } } as never} refresh={async () => {}} notify={() => {}} />);
+  const page = (view: WorkspaceView) => renderToStaticMarkup(<WorkspacePage pollBudget={async () => {}} house={view} tab="previews" known={{ agents: [] } as never} keys={[]} capacity={{ host: { cpus: 8, memoryMiB: 16384 } } as never} refresh={async () => {}} notify={() => {}} />);
   expect(page(on)).toContain("Who can open the links");
   const off = page({ ...on, features: { scouts: false, preview: false, sideworkers: true, inboxes: false, httpChannels: false } });
   expect(off).toContain("Bots cannot show you web apps");
@@ -113,7 +113,7 @@ test("the sidebar leaves out a feature the workspace has off; its address still 
 });
 
 test("with inboxes off, the workspace's Inboxes page says so, with the way back on", () => {
-  const html = renderToStaticMarkup(<WorkspacePage house={{ ...house, features: { scouts: false, preview: false, sideworkers: true, inboxes: false, httpChannels: false } }} tab="inboxes" known={{ agents: [] } as never} keys={[]} capacity={{ host: { cpus: 8, memoryMiB: 16384 } } as never} refresh={async () => {}} notify={() => {}} />);
+  const html = renderToStaticMarkup(<WorkspacePage pollBudget={async () => {}} house={{ ...house, features: { scouts: false, preview: false, sideworkers: true, inboxes: false, httpChannels: false } }} tab="inboxes" known={{ agents: [] } as never} keys={[]} capacity={{ host: { cpus: 8, memoryMiB: 16384 } } as never} refresh={async () => {}} notify={() => {}} />);
   expect(html).toContain("Household checks no sources");
   expect(html).toContain('href="/workspaces/work/settings"');
 });

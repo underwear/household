@@ -23,7 +23,6 @@ import { ChoiceList, SelectField, TextField } from "./fields";
 import { accountsLine, outcomeLines, type AccountsOutcome } from "../../src/core/secret-sources";
 import { Cluster, Page, Panel, Section, Stack } from "./layout";
 import { BotsPage, type Capacity } from "./bots";
-import { WorkspaceOverviewPage } from "./workspace-overview";
 import { AddForm, ListSection, written, type SectionProps } from "./section";
 import { DeleteWithFilesDialog } from "./delete-dialog";
 
@@ -43,10 +42,12 @@ export interface WorkspacePageProps {
   refresh: () => Promise<void>;
   /** A toast: what was done, or a warning. */
   notify: (text: string, warning?: boolean) => void;
+  /** Asks for a workspace's budget now, into the admin's one budget for it (`budgetSync`): the Resources page's poll. */
+  pollBudget: (house: string) => Promise<void>;
 }
 
 /** A page of a workspace: its bots; its channels and owners; its network (the domains allowlist); its settings (deleting it). */
-export function WorkspacePage({ house, tab, bot, known, keys, capacity, refresh, notify }: WorkspacePageProps) {
+export function WorkspacePage({ house, tab, bot, known, keys, capacity, refresh, notify, pollBudget }: WorkspacePageProps) {
   const dialog = useDialog();
   const save = async (write: Promise<WriteView>, done: string) => {
     try {
@@ -63,7 +64,6 @@ export function WorkspacePage({ house, tab, bot, known, keys, capacity, refresh,
   const props = { house, ask: dialog.open, save };
   return (
     <>
-      {tab === "overview" && <WorkspaceOverviewPage house={house} agents={known.agents} />}
       {tab === "chat" && <ChatPage house={house} bot={bot} notify={notify} refresh={refresh} />}
       {tab === "bots" && <BotsPage {...props} agents={known.agents} keys={keys} capacity={capacity} />}
       {tab === "channels" && <ChannelsPage {...props} kinds={known.channelKinds} platforms={known.platforms} noteMax={known.noteMax} />}
@@ -107,7 +107,7 @@ export function WorkspacePage({ house, tab, bot, known, keys, capacity, refresh,
       )}
       {tab === "secrets" && <SecretsPage key={house.name} house={house.name} allow={house.allow} noteMax={known.noteMax} reservedEnv={known.reservedEnv} refresh={refresh} notify={notify} />}
       {tab === "volumes" && <VolumesPage key={house.name} house={house} notify={notify} />}
-      {tab === "resources" && <ResourcesPage key={house.name} house={house} host={capacity.host} refresh={refresh} notify={notify} />}
+      {tab === "resources" && <ResourcesPage key={house.name} house={house} host={capacity.host} refresh={refresh} notify={notify} poll={() => pollBudget(house.name)} />}
       {tab === "settings" && (
         <Page title="Settings">
           <WorkspaceFeatureSettings key={JSON.stringify([house.name, house.features, house.preview])} house={house} refresh={refresh} notify={notify} />
@@ -277,7 +277,7 @@ export function revokeTemporaryDialog(house: string, pet: string, shown: string,
   };
 }
 
-interface DeleteProps extends Omit<WorkspacePageProps, "tab" | "bot" | "known" | "keys" | "capacity"> {
+interface DeleteProps extends Omit<WorkspacePageProps, "tab" | "bot" | "known" | "keys" | "capacity" | "pollBudget"> {
   ask: (spec: DialogSpec) => void;
 }
 

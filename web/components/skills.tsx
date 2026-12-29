@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { BookOpen, FileCode2, FileText, Lock, Plus, RotateCcw, Trash2 } from "lucide-react";
+import { BookOpen, FileCode2, FileText, Plus, RotateCcw, Trash2 } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { capabilityApi } from "../scout-api";
@@ -88,11 +88,12 @@ export function SkillPreview({ content, parseFrontmatter = true }: { content: st
 
 /**
  * A workspace's skills: every bot in it reads (and may edit) the same files. Its skills on the left, each with its
- * description and, when chosen, its files; under them Household's built-in ones, read-only. The chosen file on the
- * right, in an editor or as it reads. Unsaved edits are kept in the browser per file (sessionStorage), and a save
- * says which revision it replaces, so a bot's edit in the meantime is not overwritten.
+ * description and, when chosen, its files; the chosen file on the right, in an editor or as it reads. Household's
+ * built-in ones, read-only, are a dialog behind «Built-in skills (N)»: in the page's head, or in the empty state
+ * when the workspace has none of its own. Unsaved edits are kept in the browser per file (sessionStorage), and a
+ * save says which revision it replaces, so a bot's edit in the meantime is not overwritten.
  */
-export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout, worker = false, notify }: {
+export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout, worker = false, notify, initial }: {
   house: string;
   /** A bot's Skills tab: its own skills; a line says what else it has (the workspace's, Household's). */
   pet?: string;
@@ -103,13 +104,15 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
   /** The bot is a sideworker: its directory is a project, whose skills are the project's, not its own. */
   worker?: boolean;
   notify: (message: string, warning?: boolean) => void;
+  /** What is there, as if already loaded, and whether the built-in skills' dialog is open (tests render the page with it). */
+  initial?: { entries: SkillEntry[]; builtin: BuiltinSkill[]; builtinOpen?: boolean };
 }) {
   const scope = scout ? `${house}/capability/${scout}` : pet ? `${house}/${pet}` : house;
   const [skillDirectory, setSkillDirectory] = useState<string>();
   const [sharedNames, setSharedNames] = useState<Set<string>>();
-  // Household's own skills: listed under the workspace's, counted on a bot's tab.
-  const [builtin, setBuiltin] = useState<BuiltinSkill[]>([]);
-  const [shownBuiltin, setShownBuiltin] = useState<BuiltinSkill>();
+  // Household's own skills: a dialog on the workspace's page, counted on a bot's tab.
+  const [builtin, setBuiltin] = useState<BuiltinSkill[]>(initial?.builtin ?? []);
+  const [builtinOpen, setBuiltinOpen] = useState(initial?.builtinOpen ?? false);
   useEffect(() => {
     let active = true;
     api.builtinSkills().then((rows) => active && setBuiltin(rows), () => {});
@@ -134,9 +137,9 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
     api.skills(house).then(rows => { if (active) setSharedNames(new Set(skillsOf(rows).filter(skill => skill.files.some(({ path }) => path === `${skill.name}/SKILL.md`)).map(skill => skill.name))); }, () => {});
     return () => { active = false; };
   }, [house, pet, scout]);
-  const [entries, setEntries] = useState<SkillEntry[]>([]);
+  const [entries, setEntries] = useState<SkillEntry[]>(initial?.entries ?? []);
   const [descriptions, setDescriptions] = useState<Record<string, string>>({});
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!initial);
   const [file, setFile] = useState<SkillFile>();
   const [content, setContent] = useState("");
   const contentRef = useRef(content);
@@ -170,7 +173,6 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
   };
 
   const open = useCallback(async (path: string) => {
-    setShownBuiltin(undefined);
     const id = ++request.current;
     setBusy(true);
     setError("");
@@ -329,6 +331,13 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
     `Shared by every bot in ${house}. Bots can edit them too.`
   );
   const newSkill = !loading && skills.length > 0 && <button className="btn small" onClick={() => setAdding({})}>+ New skill</button>;
+  // The workspace's page only (a bot's and a capability's say in their hint what else they get): a button in the
+  // page's head, a link in the empty state; the same dialog either way.
+  const builtinButton = (look: "btn" | "text-btn plain text-link") => !pet && !scout && builtin.length > 0 && (
+    <button type="button" className={look} aria-haspopup="dialog" onClick={() => setBuiltinOpen(true)}>
+      Built-in skills ({builtin.length})
+    </button>
+  );
   const body = (
     <>
       <Section width="wide" title={scout ? "Skills" : pet && (worker ? "Project" : "Personal")} hint={hint} actions={(pet || scout) && newSkill}>
@@ -345,13 +354,14 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
             <button className="btn primary" onClick={() => setAdding({})}>
               + New skill
             </button>
+            {builtinButton("text-btn plain text-link")}
           </div>
         ) : (
           <div className="skills">
             <nav className="skills-nav" aria-label="Skills">
               <ul>
                 {skills.map((skill) => {
-                  const open_ = !shownBuiltin && skill.name === currentSkill;
+                  const open_ = skill.name === currentSkill;
                   return (
                     <li key={skill.name} className={open_ ? "skill open" : "skill"}>
                       <button
@@ -361,10 +371,8 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
                         disabled={busy}
                         onClick={() => {
                           if (open_) return;
-                          // Back from a built-in to the file still open in this skill (its edits kept), or its first.
-                          const first = skill.name === currentSkill ? file : skill.files.find(({ kind }) => kind === "file");
-                          if (skill.name === currentSkill) setShownBuiltin(undefined);
-                          else if (first) void open(first.path);
+                          const first = skill.files.find(({ kind }) => kind === "file");
+                          if (first) void open(first.path);
                         }}
                       >
                         <span className="skill-name">
@@ -414,43 +422,9 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
                   );
                 })}
               </ul>
-              {!pet && !scout && builtin.length > 0 && (
-                <>
-                  <p className="skills-nav-group"><Lock size={12} strokeWidth={2} aria-hidden /> Built-in</p>
-                  <ul>
-                    {builtin.map((skill) => (
-                      <li key={skill.name} className={shownBuiltin?.name === skill.name ? "skill open" : "skill"}>
-                        <button type="button" className="skill-head" aria-expanded={shownBuiltin?.name === skill.name} disabled={busy} onClick={() => setShownBuiltin(skill)}>
-                          <span className="skill-name">{skill.name}</span>
-                          <span className="skill-description">{skill.plugin ? `Plugin ${skill.plugin.label}. ` : ""}{skill.description}</span>
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                </>
-              )}
             </nav>
             <section className="skills-doc" aria-label="Skill editor">
-              {shownBuiltin ? (
-                <>
-                  <header className="skills-doc-head">
-                    <div className="skills-doc-title">
-                      <span className="ellipsis">
-                        <span className="faint">{shownBuiltin.name} / </span>
-                        SKILL.md
-                      </span>
-                      <span className="skills-doc-state">Read-only</span>
-                    </div>
-                  </header>
-                  <div className="skills-doc-body">
-                    <SkillPreview content={shownBuiltin.content} />
-                  </div>
-                  <footer className="skills-doc-foot">
-                    <span>Household's own: every bot has it.</span>
-                    <span>Changes with Household's updates.</span>
-                  </footer>
-                </>
-              ) : file ? (
+              {file ? (
                 <>
                   <header className="skills-doc-head">
                     <div className="skills-doc-title">
@@ -505,6 +479,7 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
           </div>
         )}
       </Section>
+      {builtinOpen && <BuiltinSkillsDialog skills={builtin} onClose={() => setBuiltinOpen(false)} />}
       {adding && <AddSkillDialog save={files.save} skill={adding.skill} taken={entries.map(({ path }) => path)} onClose={() => setAdding(undefined)} onCreated={created} />}
       {dialog.element}
     </>
@@ -515,13 +490,18 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
     <Page
       title="Shared Skills"
       actions={
-        <button className="btn primary" onClick={() => setAdding({})}>
-          + New skill
-        </button>
+        <>
+          {!loading && skills.length > 0 && builtinButton("btn")}
+          {/* None yet: the empty state has it, with the built-in skills' link. */}
+          {(loading || skills.length > 0) && (
+            <button className="btn primary" onClick={() => setAdding({})}>
+              + New skill
+            </button>
+          )}
+        </>
       }
     >
       {body}
-      {!loading && skills.length === 0 && <BuiltinSkills skills={builtin} />}
     </Page>
   );
 }
@@ -577,18 +557,48 @@ function AddSkillDialog({ save, skill, taken, onClose, onCreated }: { save: (pat
 }
 
 /**
- * Household's own skills, for a workspace with none of its own (no workspace to list them in): every bot has them,
- * nobody edits them here (they change with Household). A row opens its text below the list.
+ * Household's own skills, in a dialog the workspace's Skills page opens: every bot has them, nobody edits them here
+ * (they change with Household). Closes with ×, Close, Escape or a click outside; the focus goes back to its button.
  */
+export function BuiltinSkillsDialog({ skills, onClose }: { skills: BuiltinSkill[]; onClose: () => void }) {
+  return (
+    <Dialog
+      onClose={onClose}
+      spec={{
+        title: `Built-in skills (${skills.length})`,
+        body: "Household's own and its plugins': every bot has them, read-only. They change with Household's updates.",
+        readOnly: true,
+        wide: true,
+        confirmLabel: "Close",
+        onConfirm: async () => {},
+        children: <BuiltinSkills skills={skills} />,
+      }}
+    />
+  );
+}
+
+/** Whether a click on a button came from the keyboard (Enter or Space give it no clicks: `detail` 0). */
+export const viewedByKey = (detail: number) => detail === 0;
+
+/** The built-in skills, a row each (its name, its plugin if one gives it, what it is for); a row opens its text below the list. */
 export function BuiltinSkills({ skills }: { skills: BuiltinSkill[] }) {
   const [open, setOpen] = useState<string>();
+  /** Opened from the keyboard: the focus goes to the text (Tab from Hide, above, would scroll it away again). */
+  const [byKey, setByKey] = useState(false);
+  const preview = useRef<HTMLDivElement>(null);
+  // Opened under the list: brought into view (in the dialog's body, which scrolls), not left below its fold.
+  useEffect(() => {
+    if (!open) return;
+    if (byKey) preview.current?.focus();
+    else preview.current?.scrollIntoView({ block: "nearest" });
+  }, [open, byKey]);
   if (!skills.length) return null;
   const shown = skills.find((skill) => skill.name === open);
   return (
-    <Section width="wide" title="Built-in" hint="Household's own and its plugins': every bot has them, read-only.">
+    <>
       <List columns="minmax(0, 1fr) auto">
         {skills.map((skill) => (
-          <ListRow key={skill.name} actions={<button type="button" className="btn small" aria-expanded={open === skill.name} onClick={() => setOpen(open === skill.name ? undefined : skill.name)}>{open === skill.name ? "Hide" : "View"}</button>}>
+          <ListRow key={skill.name} actions={<button type="button" className="btn small" aria-label={`${open === skill.name ? "Hide" : "View"} ${skill.name}`} aria-expanded={open === skill.name} onClick={(event) => { setByKey(viewedByKey(event.detail)); setOpen(open === skill.name ? undefined : skill.name); }}>{open === skill.name ? "Hide" : "View"}</button>}>
             <Cell>
               <span className="cell-lines">
                 <span className="strong mono ellipsis">{skill.name}</span>
@@ -598,7 +608,7 @@ export function BuiltinSkills({ skills }: { skills: BuiltinSkill[] }) {
           </ListRow>
         ))}
       </List>
-      {shown && <div className="builtin-skill"><SkillPreview content={shown.content} /></div>}
-    </Section>
+      {shown && <div ref={preview} className="builtin-skill" aria-label={`${shown.name}: its SKILL.md`} role="region" tabIndex={-1}><SkillPreview content={shown.content} /></div>}
+    </>
   );
 }

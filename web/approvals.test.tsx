@@ -109,7 +109,8 @@ test("its expiry in the owner's words", () => {
 test("the navigation has Approvals with how many wait: Household's in all, a workspace's its own", () => {
   const me = { state: "running", version: "0" } as unknown as MeView;
   const shell = (workspace?: string) => renderToStaticMarkup(
-    <Shell me={me} houses={[house]} house={workspace} path="/approvals" theme="light" onToggleTheme={noop} onSignOut={noop} onNewWorkspace={noop} approvalsWaiting={{ work: 2, home: 1 }}>x</Shell>,
+    // On /approvals the app names no workspace; on a workspace's page it does.
+    <Shell me={me} houses={[house]} house={workspace} path={workspace ? `/workspaces/${workspace}/bots` : "/approvals"} theme="light" onToggleTheme={noop} onSignOut={noop} onNewWorkspace={noop} approvalsWaiting={new Map([["work", 2], ["home", 1]])}>x</Shell>,
   );
   expect(shell()).toContain(`aria-label="3 waiting"`);
   expect(shell("work")).toContain(`aria-label="2 waiting"`);
