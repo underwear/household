@@ -783,3 +783,67 @@ test("round 2 H-B (sync-budget): a candidate folder whose sync keeps failing sti
   expect(exchanges).toBe(1);
   expect(r.lines.join(" ")).not.toContain("could not be saved");
 }, 30_000);
+
+// ---- P6.9 round 3 (GPT's probes) -------------------------------------------------------------------------------------
+
+for (const mode of ["missing", "truncated"] as const) {
+  test(`round 3 H1 (${mode}): through the keeper and core's real store, a live file ${mode === "missing" ? "moved away" : "cut mid-character"} before the first write keeps the rotation, one write, one exchange`, async () => {
+    const { mkdirSync, writeFileSync, readFileSync, existsSync, renameSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { rig: coreRig, dispatched, reconcileLives } = await import("../app/signin-kit");
+    const { CODEX_FACTS: F } = await import("../app/codex-source");
+    const r = rig({});
+    r.clock.sleepsAdvance = true;
+    const old = storeText({ expiresAt: r.clock.now - 60_000 });
+    const a = new FakeStore("k", old);
+    r.stores.set("k", a);
+    const fresh = storeText({ expiresAt: r.clock.now + 9e8, refresh: "rotated-fake" });
+    let exchanges = 0, writes = 0;
+    r.script.rotate = () => (++exchanges === 1 ? fresh : undefined);
+    const c = coreRig(undefined, F, F.id), dir = join(c.root, "k"), path = join(dir, "auth.json");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path, old, { mode: 0o600 });
+    await c.config.addKey("k", { provider: F.provider, value: `${F.marker.prefix}account-1` });
+    await reconcileLives(c);
+    const id = c.lives.of(F.id, "k")!.id, lease = dispatched(c, "k", id, old);
+    a.read = async (file: string) => c.keys.read(F.id, "k", id, file);
+    a.writeCandidate = async (text: string) => {
+      if (!writes++) { if (mode === "missing") renameSync(path, `${path}.old`); else writeFileSync(path, Buffer.from([123, 34, 195])); }
+      return c.keys.writeCandidate(F.id, "k", id, text, lease);
+    };
+    await r.keep();
+    r.commit();
+    await drain(r);
+    r.keeper.stopAll();
+    lease.end();
+    const candidate = join(dir, ".household-candidate", "auth.json");
+    expect(existsSync(candidate) && readFileSync(candidate, "utf8") === fresh).toBe(true);
+    expect([exchanges, writes]).toEqual([1, 1]);
+    expect(r.lines.join(" ")).not.toContain("could not be saved");
+  }, 30_000);
+}
+
+test("round 3 M2 (lapse): an older revision's cutoff passed while the promotion ran is no lapse of the current token: one dispatch, its 30 s backoff honoured", async () => {
+  const r = rig({});
+  r.clock.sleepsAdvance = true;
+  const store = new FakeStore("k", storeText({ expiresAt: r.clock.now + 31_000 }));
+  r.stores.set("k", store);
+  const times: number[] = [];
+  let exchanges = 0;
+  const fresh = storeText({ expiresAt: r.clock.now + 15_000, refresh: "rotated-fake" });
+  r.script.rotate = () => { times.push(r.clock.now); return ++exchanges === 1 ? fresh : undefined; };
+  const promote = store.promote.bind(store);
+  store.promote = async (...args: Parameters<typeof promote>) => { if (!store.promoted) await r.clock.advance(2000); return promote(...args); };
+  await r.keep();
+  r.commit();
+  await drain(r);
+  expect(store.text).toBe(fresh);
+  expect(exchanges).toBe(1);
+  const retryAt = r.keeper.failure(refOf("k"))!.retryAt;
+  await r.clock.advance(retryAt - r.clock.now - 1000);
+  await drain(r);
+  expect(exchanges).toBe(1);
+  await r.clock.advance(1000);
+  await drain(r);
+  expect(exchanges).toBe(2);
+});

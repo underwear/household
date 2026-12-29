@@ -419,7 +419,8 @@ export class ChatgptKeeper {
       // A token this keeper handed out that has itself run out: renewed at once, even during a backoff, before it goes
       // (M-C: never because a newer revision's token is unusable, which its own backoff covers).
       const last = gen.published.get(name);
-      const lapsed = last?.token !== undefined && last.until !== undefined && last.until <= at;
+      // That very revision (round 3 M2): a cutoff of an older one, passed while a promotion ran, isn't the current token's.
+      const lapsed = last?.token !== undefined && last.until !== undefined && last.until <= at && last.rev === read.rev;
       if (due && !asked && (!failing || at >= failing.retryAt || lapsed)) this.ask(gen, ref, store, { force: lapsed });
       else if (asked) this.renewing(gen, ref);
       this.publish(gen, ref, read.rev, usable ? current : undefined);
