@@ -1,0 +1,157 @@
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import type { SigninFacts } from "../../src/core/signin-facts";
+import { knownChannelKinds } from "../../src/app/kinds";
+import { SigninAttempts, type CodeFlowCall } from "../../src/app/signin-attempts";
+import { SigninCommits, type CommitConfig } from "../../src/app/signin-commits";
+import { SigninFences } from "../../src/app/signin-fences";
+import { SigninKeys, type SigninStoreDef } from "../../src/app/signin-keys";
+import { SigninLives } from "../../src/app/signin-lives";
+import { SigninSaves } from "../../src/app/signin-saves";
+import { ConfigStore } from "../../src/infra/config-store";
+import { tempDir } from "../helpers";
+
+/*
+ * A key source's shipped facts for tests (the `signer` plugin's `fixture-signin`), and the core sign-in pieces over a
+ * real household.yaml and a real store folder, with seams that kill (a step that never returns: nothing after it runs,
+ * as a process's death) or throw (an exception: cleanup runs) at a named point.
+ */
+
+const json = (text: string): Record<string, unknown> | undefined => {
+  try { const value: unknown = JSON.parse(text); return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined; } catch { return undefined; }
+};
+
+export const FIXTURE_FACTS: SigninFacts = Object.freeze({
+  id: "fixture-signin",
+  service: "Fixture",
+  provider: "anthropic",
+  harnesses: ["echo-harness"],
+  hosts: ["api.echo-fixture.net"],
+  marker: { prefix: "fixture-signin:", account: /^[A-Za-z0-9_-]{1,128}$/, label: "Fixture sign-in" },
+  folder: "fixture-auth",
+  files: [
+    { name: "credentials.json", maxBytes: 16_384, check: (text: string) => { const value = json(text); return value && typeof value.token === "string" && typeof value.refresh === "string" ? undefined : "not its credentials"; } },
+    { name: "account.json", maxBytes: 4096, check: (text: string) => { const value = json(text); return value && typeof value.account === "string" ? undefined : "not its account"; } },
+  ],
+  canonical: "credentials.json",
+  meta: { file: "account.json", account: "account", email: "email", orgName: "orgName" },
+  code: /^[A-Za-z0-9#_-]{16,128}$/,
+  link: { origin: "https://login.fixture-provider.com", path: "/authorize", params: { client_id: "fixture-client" }, required: ["state"] },
+  plans: ["pro", "max"],
+  note: "Fixture sign-in",
+  legacyNote: /^Fixture account /,
+  status: ["fixture", "status"],
+  remindDays: 5,
+});
+
+export const LINK = "https://login.fixture-provider.com/authorize?client_id=fixture-client&state=s1";
+export const CODE = "CODE-abcdefgh-12345678#state1";
+
+/** A pair of files for `account` (its token `token`). */
+export const pair = (account: string, token = `tok-${account}-0123456789abcdefghijklmnop`, extra: Record<string, unknown> = {}) => ({
+  "credentials.json": JSON.stringify({ token, refresh: `ref-${token}` }),
+  "account.json": JSON.stringify({ account, email: "owner@example.org", orgName: "Example Org", ...extra }),
+});
+
+/** What a seam does at its point: `kill` (never returns), `throw` (an exception), or nothing. */
+export type SeamAction = { at: string; how: "kill" | "throw"; times?: number };
+
+export interface Rig {
+  dir: string;
+  root: string;
+  config: ConfigStore;
+  def: SigninStoreDef;
+  fences: SigninFences;
+  lives: SigninLives;
+  keys: SigninKeys;
+  commits: SigninCommits;
+  saves: SigninSaves;
+  lines: string[];
+  seams: SeamAction[];
+  /** The points reached, in order. */
+  reached: string[];
+  deletions: Map<string, "there" | "unreadable">;
+  commitConfig: CommitConfig;
+}
+
+/** The core pieces over `dir` (a fresh one when not given): what a fresh process would have. */
+export function rig(dir: string = tempDir()): Rig {
+  const config = new ConfigStore(join(dir, "household.yaml"), knownChannelKinds, []);
+  const root = join(dir, FIXTURE_FACTS.folder);
+  const def: SigninStoreDef = { facts: FIXTURE_FACTS, plugin: "signer", root };
+  const fences = new SigninFences();
+  const lives = new SigninLives();
+  const seams: SeamAction[] = [];
+  const reached: string[] = [];
+  const lines: string[] = [];
+  const keys = new SigninKeys({
+    stores: () => [def], lives, fences,
+    seam: async (point) => {
+      reached.push(point);
+      const action = seams.find((each) => each.at === point && (each.times ?? 1) > 0);
+      if (!action) return;
+      action.times = (action.times ?? 1) - 1;
+      if (action.how === "kill") await new Promise<never>(() => {});
+      throw new Error(`injected at ${point}`);
+    },
+  });
+  const deletions = new Map<string, "there" | "unreadable">();
+  const commitConfig: CommitConfig = {
+    addKey: (name, fields, options) => config.addKey(name, fields, options),
+    withCurrent: (work) => config.withCurrent((household) => work(household)) as never,
+    conclusiveKeys: () => config.conclusiveKeys(),
+  };
+  const commits = new SigninCommits({ keys, fences, config: commitConfig, deletion: (key) => deletions.get(key) ?? "missing", log: { info: (text) => lines.push(text), warn: (text) => lines.push(text) } });
+  const saves = new SigninSaves();
+  return { dir, root, config, def, fences, lives, keys, commits, saves, lines, seams, reached, deletions, commitConfig };
+}
+
+/** The files of key `key`'s folder, recursively (names relative to it), each with its text. */
+export function folderOf(root: string, key: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const walk = (at: string, prefix: string) => {
+    if (!existsSync(at)) return;
+    for (const entry of readdirSync(at, { withFileTypes: true })) {
+      const path = join(at, entry.name);
+      if (entry.isDirectory()) walk(path, `${prefix}${entry.name}/`);
+      else out[`${prefix}${entry.name}`] = readFileSync(path, "utf8");
+    }
+  };
+  walk(join(root, key), "");
+  return out;
+}
+
+/** A config lock a killed edit left (a dead process's is stale: here the same pid, so removed by hand). */
+export function releaseConfigLock(dir: string): void {
+  rmSync(join(dir, "household.yaml.lock"), { force: true });
+}
+
+/** Waits until the seams reached `point` (a kill there: the operation is frozen at it). */
+export async function reachedPoint(r: Rig, point: string, ms = 3000): Promise<void> {
+  const until = Date.now() + ms;
+  while (!r.reached.includes(point)) {
+    if (Date.now() > until) throw new Error(`never reached ${point} (reached: ${r.reached.join(", ")})`);
+    await Bun.sleep(5);
+  }
+}
+
+/** A plugin's code flow (fake): a prompt with `link`, then an answer of `result`. */
+export function fakeFlow(result: () => unknown, link: () => string = () => `Open ${LINK} and paste the code`): CodeFlowCall & { starts: number; finishes: string[] } {
+  const flow = {
+    starts: 0, finishes: [] as string[],
+    start: async () => { flow.starts++; return { prompt: link() }; },
+    finish: async (_attempt: unknown, code: string) => { flow.finishes.push(code); return result() as never; },
+  };
+  return flow;
+}
+
+/** Attempts of the fixture source on `r`, over flow `flow`; `saved` hears each key saved. */
+export function attemptsOf(r: Rig, flow: () => CodeFlowCall | { off: string }, saved: (key: string) => void = () => {}): SigninAttempts {
+  return new SigninAttempts({
+    def: r.def, flow, keys: r.keys, fences: r.fences, commits: r.commits, saves: r.saves,
+    keyNow: (key) => r.config.loadSync().keys.find((each) => each.name === key),
+    echo: () => ({ secrets: [], prefixes: [FIXTURE_FACTS.marker.prefix] }),
+    secret: () => {},
+    saved: async (key) => { saved(key); },
+  });
+}

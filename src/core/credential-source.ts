@@ -95,7 +95,7 @@ export type SigninVmMode = "signin" | "renew";
  * How far a sign-in VM's boot has got: waiting for one of its source's two places, getting its image (the first one
  * downloads it), booting, its harness's login.
  */
-export type SigninPhase = "queued" | "image" | "booting" | "login";
+export type SigninPhase = "renewal" | "queued" | "image" | "booting" | "login";
 /**
  * What a command in a sign-in VM runs under: `still`, asked synchronously right before it is spawned (false: nothing
  * runs, `unrun`); `signal`, its own abort (a removed key's renewal ended); `maxOutput`, the most bytes of each stream it

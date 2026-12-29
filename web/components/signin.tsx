@@ -19,6 +19,7 @@ export function signinPhaseText(progress: NonNullable<SourceSigninStateView["pro
   const elapsed = Math.max(0, Math.round((now - progress.since) / 1000));
   const took = elapsed >= 5 ? ` (${elapsed >= 60 ? `${Math.floor(elapsed / 60)} min ${elapsed % 60} s` : `${elapsed} s`})` : "";
   switch (progress.phase) {
+    case "renewal": return `Waiting for the key's renewal under way to finish${took}…`;
     case "queued": return `Waiting for a sign-in VM: two at most run at once${took}…`;
     case "image": return `Downloading the sign-in VM's image: only the first time, it can take several minutes${took}.`;
     case "booting": return `Booting the sign-in VM${took}…`;

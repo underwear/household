@@ -69,7 +69,7 @@ const signinState = z.object({
   flow: z.enum(["code", "device"]),
   id: z.string().nullable(),
   status: z.enum(["none", "starting", "waiting", "done", "failed"]),
-  progress: z.object({ phase: z.enum(["queued", "image", "booting", "login"]), since: z.number(), startedAt: z.number() }).nullable(),
+  progress: z.object({ phase: z.enum(["renewal", "queued", "image", "booting", "login"]), since: z.number(), startedAt: z.number() }).nullable(),
   error: z.string().optional(),
 });
 /** Each route's view (what the route answers, `satisfies` there) gives at least what its schema reads. */
@@ -200,6 +200,7 @@ function said(io: SigninIo, view: SigninSourceView, key: string, { keys }: z.inf
 }
 
 const PHASES: Record<NonNullable<SourceSigninStateView["progress"]>["phase"], string> = {
+  renewal: "Waiting for the key's renewal under way to finish…",
   queued: "Waiting for a sign-in VM (two at most run at once)…",
   image: "Downloading the sign-in VM's image (only the first time: it can take several minutes)…",
   booting: "Booting the sign-in VM…",

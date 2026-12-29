@@ -731,6 +731,12 @@ export interface KeyRef {
   target: "key";
   key: string;
   account: string;
+  /**
+   * The key's life (p68-design.md §3.2), opaque, for a source whose sign-ins core stores (`ctx.signins`): what its store
+   * handle, its leases and its publications are bound to. A publication of such a key carries the life and the revision
+   * its value was read under (`{ ...ref, rev }`, `PluginSigninStore.read`): one of an older life or revision is ignored.
+   */
+  life?: string;
 }
 
 /** What a source keeps a value for: a workspace's secret, or a key (`DescribedCredentialSource.target`). */
@@ -795,6 +801,11 @@ export interface CredentialSourceContribution {
   id: string;
   /** The handlers of the flows it described (`DescribedCredentialSource.connect`). */
   flows: Partial<Record<ConnectFlowKind, ConnectHandlers>>;
+  /**
+   * A key source's sign-in by a link and a code typed back (p68-design.md §2.3), for a source whose sign-ins core stores
+   * (`ctx.signins`): core runs the attempt, checks the link and the code, and saves the files it answers with.
+   */
+  signin?: CodeFlow;
   /** Its accounts in a workspace, from its own data: synchronous, no IO. A secret may name only these. */
   accounts(house: string): ConnectionView[];
   /**
@@ -812,6 +823,59 @@ export interface CredentialSourceContribution {
    */
   disconnect?(house: string, account: string, signal: AbortSignal): Promise<void>;
 }
+
+/** One sign-in attempt as core hands it to a source's flow: its id, its key, and its signal (aborted at its end). */
+export interface KeySigninAttempt { readonly id: string; readonly key: string; readonly signal: AbortSignal }
+
+/** How far a sign-in's start has got, as a flow says it (core adds `renewal`, waiting for a renewal to finish). */
+export type SigninStartPhase = "queued" | "image" | "booting" | "login";
+
+/**
+ * A source's sign-in by a link out and a code typed back (p68-design.md §2.3). `start` boots what it needs and gives a
+ * prompt holding exactly one link (checked against the source's pinned link); `finish` is called once with the code
+ * (checked against its pattern, marked secret) and answers with the key's files, the account and its plan, which core
+ * checks before anything is saved. A throw is said in core's words: one with `signinRefused` (`code-rejected`,
+ * `expired`, `login-failed`) by its own, anything else as "did not finish". Nothing of it is logged.
+ */
+export interface CodeFlow {
+  start(attempt: KeySigninAttempt, progress: (phase: SigninStartPhase) => void): Promise<{ prompt: string }>;
+  finish(attempt: KeySigninAttempt, code: string): Promise<{ files: Record<string, string>; account: string; plan?: string }>;
+}
+
+/**
+ * A key's sign-in store (p68-design.md §2.2), bound to the key's life: its declared files read, its rotations held in
+ * quarantine until checked. Throws `StoreRevoked`'s words once the life is gone (removed, signed in again, reloaded):
+ * an old keeper stops quietly.
+ */
+export interface PluginSigninStore {
+  readonly key: string;
+  readonly account: string;
+  /** Whether its life is still the key's. */
+  current(): boolean;
+  /** One of its files and the revision it was read under (publish with it); undefined when absent. */
+  read(file: string): Promise<{ text: string; rev: number } | undefined>;
+  /** `read`'s text at once (for a synchronous view); undefined when absent, unusable or the life gone. */
+  readNow(file: string): string | undefined;
+  /** The rotation waiting in quarantine, if any (`verdict`: a check found it another account's). */
+  candidate(): Promise<{ text: string; digest: string; verdict?: "foreign" } | undefined>;
+  /** A renewal's exchange lease (provisional until its exchange is dispatched); undefined when it may not start now. */
+  lease(label: string): Lease | undefined;
+  /** A verify-only lease: only while a candidate waits; runs only the status check, never an exchange. */
+  verifyLease(label: string): Lease | undefined;
+  /** Settles once its slot is free and its life live, or its life is gone. */
+  whenFree(): Promise<void>;
+  /** The rotated canonical file, into quarantine (the dispatched exchange's lease only). */
+  writeCandidate(text: string, lease: Lease): Promise<void>;
+  /** The candidate checked as the marker's account: it becomes the canonical file. */
+  promote(digest: string, verified: { account: string }, lease: Lease): Promise<void>;
+  /** The candidate found another account's: kept with its verdict, the key ended. */
+  reject(digest: string, lease: Lease): Promise<void>;
+  /** The metadata file rewritten (never its account). */
+  writeMeta(text: string, lease: Lease): Promise<void>;
+}
+
+/** `ctx.signins`: the stores of the keys a source of this plugin keeps, for the registry's plugin of the source only. */
+export interface PluginSigninsApi { store(ref: KeyRef): PluginSigninStore }
 
 /** A plugin's log: prefixed with its id, and redacted of every secret Household knows before it is written. */
 export interface PluginLog {
@@ -1168,6 +1232,11 @@ export interface PluginContext {
   readonly agents?: PluginAgents;
   /** With `agents`: leases around renewals (`PluginDrain`). */
   readonly drain?: PluginDrain;
+  /**
+   * The sign-in stores of its key source whose shipped facts Household's registry names for this plugin
+   * (`LegacyGrant.signinSource`; the bundled plugin of the id only): `PluginSigninsApi`.
+   */
+  readonly signins?: PluginSigninsApi;
 }
 
 /**
@@ -1202,6 +1271,13 @@ export interface PluginAgents {
   utility(source: string, purpose: "signin" | "renew", progress?: (phase: UtilityPhase) => void): Promise<PluginUtilityVm>;
 }
 
+/**
+ * How a command under a sign-in store's lease runs (p68-design.md §3.3): `dispatch`, it is the renewal's exchange (its
+ * lease's first command, checked at spawn: the key's life live, no fence, no candidate, its first dispatch). `unrun`
+ * in the answer: nothing was spawned (the exchange did not go).
+ */
+export interface UtilityExecOptions { dispatch?: boolean }
+
 /** A sign-in VM handed to a plugin (`PluginAgents.utility`). What its commands print goes to the plugin alone: Household never logs it. */
 export interface PluginUtilityVm {
   /**
@@ -1212,7 +1288,7 @@ export interface PluginUtilityVm {
    * `output` (its stdout) at most 64 KiB, counted before decoding, and valid UTF-8: past either, the command is killed
    * and resolves `ok: false` with no output at all.
    */
-  exec(command: string[], stdin?: string, timeoutMs?: number, lease?: Lease): Promise<{ ok: boolean; output: string }>;
+  exec(command: string[], stdin?: string, timeoutMs?: number, lease?: Lease, options?: UtilityExecOptions): Promise<{ ok: boolean; output: string; unrun?: true }>;
   /** Removes it; never waits for anything else of Household's. */
   close(): Promise<void>;
 }

@@ -1,0 +1,304 @@
+import type { SubscriptionMarker } from "./agent";
+import type { Provider } from "./keys";
+
+/*
+ * The shipped facts of a plugin's key source (p68-design.md §2.1): what core knows of a sign-in source without its
+ * plugin, from Household's registry alone (`LegacyGrant.signinSource`), whatever plugin is installed, on, off, failed or
+ * overridden. Core checks everything a sign-in hands it against these before anything is staged, reset or shown: the
+ * files by their schemas, the account by the marker's pattern, the metadata against the account (H1), the result for an
+ * echo of the code or of a token (H4), the link a sign-in shows by its pin. Data and pure functions only.
+ */
+
+/** One file of a key's sign-in folder: its name, its bound, and its schema (pure: a problem, or undefined). */
+export interface SigninFileFacts {
+  readonly name: string;
+  readonly maxBytes: number;
+  /** Why `text` is not this file as the source writes it (shape only, never its values in the words); undefined: it is. */
+  readonly check: (text: string) => string | undefined;
+}
+
+/** Where the owner-facing fields of a sign-in are, in its metadata file (JSON): field names of its top-level object. */
+export interface SigninMetaFacts {
+  /** The file (one of `files`, never the canonical one). */
+  readonly file: string;
+  /** The field holding the account (the organization): it must equal the checked account. */
+  readonly account: string;
+  readonly email?: string;
+  readonly orgName?: string;
+}
+
+/** A sign-in source's link, pinned: its origin and path exactly, these parameters with these values, these present. */
+export interface SigninLinkPin {
+  readonly origin: string;
+  readonly path: string;
+  readonly params: Readonly<Record<string, string>>;
+  readonly required: readonly string[];
+}
+
+/** What Household ships of a plugin's key source (`LegacyGrant.signinSource`). */
+export interface SigninFacts {
+  /** Its id: a key source of exactly this id, of the registry's plugin, keeps these keys. */
+  readonly id: string;
+  /** What people sign in to through it ("Claude"), in messages. */
+  readonly service: string;
+  readonly provider: Provider;
+  /** The harnesses whose bots run on its keys: only these may declare a use of it. */
+  readonly harnesses: readonly string[];
+  /** The hosts its tokens may go to (`host`, or `host:port` when not 443). */
+  readonly hosts: readonly string[];
+  /** Its keys' marker: `prefix` + an account matching `account` (anchored). */
+  readonly marker: { readonly prefix: string; readonly account: RegExp; readonly label: string };
+  /** Its folder beside household.yaml: one folder per key in it. */
+  readonly folder: string;
+  /** The files a key's folder holds; `canonical` names the one a renewal rotates. */
+  readonly files: readonly SigninFileFacts[];
+  readonly canonical: string;
+  readonly meta: SigninMetaFacts;
+  /** A code typed back: its whole shape. */
+  readonly code: RegExp;
+  readonly link: SigninLinkPin;
+  /** The plans a sign-in may say it is on; absent: it says none. */
+  readonly plans?: readonly string[];
+  /** The note every key it adds gets (fixed: never what a provider said). */
+  readonly note: string;
+  /** Notes older releases wrote from a provider's answer (an email, an org name): shown as `note` instead (M4). */
+  readonly legacyNote?: RegExp;
+  /** The reviewed status command, the only one a verify-only lease runs (M3): exactly these parts. */
+  readonly status: readonly string[];
+  /** Days before a sign-in ends its bots' chats are reminded; absent: never. */
+  readonly remindDays?: number;
+}
+
+/** Plain names of a store (its folder, each file): one lower-case segment, no dotfile. */
+const STORE_NAME = /^(?=.{1,63}$)[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)*$/;
+
+/** Why `facts` can't be a source's (a build's mistake, never an owner's): words, or undefined. */
+export function signinFactsProblem(facts: SigninFacts): string | undefined {
+  if (!/^[a-z][a-z0-9-]{0,62}$/.test(facts.id)) return "its id is not a plain name";
+  if (!facts.marker.prefix.endsWith(":") || facts.marker.prefix.length < 2) return "its marker's prefix ends with ':'";
+  if (!facts.marker.account.source.startsWith("^") || !facts.marker.account.source.endsWith("$")) return "its marker's account pattern is anchored";
+  if (!STORE_NAME.test(facts.folder)) return "its folder is not a plain name";
+  const names = facts.files.map((file) => file.name);
+  if (!names.length || !names.every((name) => STORE_NAME.test(name)) || new Set(names).size !== names.length) return "its files are plain names, at least one, each once";
+  if (!names.includes(facts.canonical)) return "its canonical file is one of its files";
+  if (!names.includes(facts.meta.file) || facts.meta.file === facts.canonical) return "its metadata file is one of its files, not the canonical one";
+  if (facts.files.some((file) => !Number.isSafeInteger(file.maxBytes) || file.maxBytes < 1 || file.maxBytes > 1_048_576)) return "each file's bound is at most 1 MiB";
+  if (!facts.code.source.startsWith("^") || !facts.code.source.endsWith("$")) return "its code pattern is anchored";
+  if (!facts.status.length || !facts.status.every((part) => typeof part === "string" && part.length > 0)) return "its status command has parts";
+  if (!/^https:\/\/[a-z0-9.-]+(?::\d+)?$/.test(facts.link.origin) || !facts.link.path.startsWith("/")) return "its link is pinned to an https origin and a path";
+  if (!facts.harnesses.length) return "it names the harnesses its keys run on";
+  return undefined;
+}
+
+/** The marker of `facts` as `SubscriptionMarker` (the harness use's and the config's view of it). */
+export function signinMarker(facts: SigninFacts): SubscriptionMarker {
+  return Object.freeze({
+    prefix: facts.marker.prefix,
+    label: facts.marker.label,
+    account: (value: string) => {
+      if (!value.startsWith(facts.marker.prefix)) return undefined;
+      const account = value.slice(facts.marker.prefix.length);
+      return facts.marker.account.test(account) ? account : undefined;
+    },
+  });
+}
+
+/** Key value naming `account` of `facts`. */
+export const markerValue = (facts: Pick<SigninFacts, "marker">, account: string) => `${facts.marker.prefix}${account}`;
+
+/** Whether a key (as household.yaml has it) is a sign-in of `facts`: its provider, its value starting with the marker. */
+export const namesFacts = (facts: Pick<SigninFacts, "provider" | "marker">, key: { provider: string; value: string }): boolean =>
+  key.provider === facts.provider && key.value.startsWith(facts.marker.prefix);
+
+/** A run of this many characters or more of `[A-Za-z0-9_-]` reads as a token (never shown, never let into a marker). */
+const TOKEN_RUN = /[A-Za-z0-9_-]{24,}/g;
+
+/** The token-shaped runs of `text` (what a credentials file's secrets look like). */
+export const tokenRuns = (text: string): string[] => [...text.matchAll(TOKEN_RUN)].map((match) => match[0]);
+
+/** The shortest run of a code taken as its echo in a field: four characters (the whole code when it is shorter). */
+const CODE_RUN = 4;
+/** The shortest run of a known token taken as its echo. */
+const SECRET_RUN = 8;
+
+/** Whether `field` holds a run of at least `length` characters of `secret` (case kept). */
+function holdsRun(field: string, secret: string, length: number): boolean {
+  const run = Math.min(length, secret.length);
+  if (run === 0 || field.length < run) return false;
+  for (let at = 0; at + run <= secret.length; at++) if (field.includes(secret.slice(at, at + run))) return true;
+  return false;
+}
+
+/**
+ * What a sign-in's answer may not echo: the code typed back (each of its components, as typed: a `code#state` is two),
+ * the token values its files hold, and the words that make a value a key (its marker's prefix, the key's name prefix).
+ */
+export interface EchoContext {
+  /** The code typed for this sign-in, while it is known (until its save is decided). */
+  readonly code?: string;
+  /** Known secret values (the token-shaped runs of the canonical file, published tokens). */
+  readonly secrets: readonly string[];
+  /** Prefixes no shown field may hold (the markers' prefixes). */
+  readonly prefixes: readonly string[];
+}
+
+/** The components of a typed code an echo check looks for: the whole of it and each part between `#`, `&` or `=`. */
+const codeParts = (code: string): string[] => [...new Set([code, ...code.split(/[#&=]/)].filter((part) => part.length > 0))];
+
+/** Whether `field` echoes anything of `echo`: a code run, a secret run, or a prefix. */
+export function echoes(field: string, echo: EchoContext): boolean {
+  if (echo.code !== undefined && codeParts(echo.code).some((part) => holdsRun(field, part, CODE_RUN))) return true;
+  if (echo.secrets.some((secret) => secret.length >= SECRET_RUN && holdsRun(field, secret, SECRET_RUN))) return true;
+  return echo.prefixes.some((prefix) => prefix.length > 0 && field.includes(prefix));
+}
+
+/** An email as the owner may see it: `local@domain.tld`, ASCII, at most 254 characters, no spaces or controls. */
+const EMAIL = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/;
+
+/**
+ * Whether an owner-facing field passes core's check (§2.3, H4): its shape (an email's, or at most 100 printable
+ * characters), no token-shaped run, and no echo of the code, a known secret or a key's prefix (`echoes`).
+ */
+export function shownFieldProblem(kind: "email" | "orgName", value: unknown, echo: EchoContext): boolean {
+  if (typeof value !== "string" || value.length === 0) return true;
+  if (kind === "email" && (value.length > 254 || !EMAIL.test(value))) return true;
+  if (kind === "orgName" && (value.length > 100 || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(value) || value.trim() !== value)) return true;
+  if (tokenRuns(value).length) return true;
+  return echoes(value, echo);
+}
+
+/** A sign-in's answer, as its plugin's flow gives it (`CodeFlow.finish`), untrusted. */
+export interface SigninResultIn { files?: unknown; account?: unknown; plan?: unknown }
+
+/** A sign-in's answer checked (C0): exactly its files (the safe projection of its metadata), its account and plan. */
+export interface CheckedSignin {
+  readonly files: Readonly<Record<string, string>>;
+  readonly account: string;
+  readonly plan?: string;
+}
+
+/** Why a sign-in's answer is refused, in fixed words (never what it held). */
+export type SigninRefusal =
+  | "malformed" // not its files, too large, not text, not its schema
+  | "account" // no account of the marker's shape
+  | "plan" // a plan it may not say
+  | "mismatch" // its metadata names another account
+  | "echo"; // its account echoes the code or a token
+
+/** What each refusal says to the owner. */
+export const SIGNIN_REFUSED_WORDS: Readonly<Record<SigninRefusal, string>> = {
+  malformed: "the sign-in's answer was not what Household expects: nothing was saved; sign in again",
+  account: "the sign-in's answer named no account Household can keep: nothing was saved; sign in again",
+  plan: "the sign-in's answer named a plan Household doesn't know: nothing was saved; sign in again",
+  mismatch: "the sign-in's answer didn't agree on its account: nothing was saved; sign in again",
+  echo: "the sign-in's answer repeated what was typed: nothing was saved; sign in again",
+};
+
+/** Bytes of `text` in UTF-8. */
+const utf8Bytes = (text: string) => new TextEncoder().encode(text).length;
+
+/** A JSON object's fields, or undefined (not an object). */
+function jsonObject(text: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(text);
+    return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+  } catch { return undefined; }
+}
+
+/**
+ * C0 (§3.5, with H1 and H4): a sign-in's answer checked before anything is staged or reset. Exactly the declared files,
+ * each text within its bound (no NUL, well formed) and of its schema; an account of the marker's shape; a plan it may
+ * say; its metadata naming that very account; an account that echoes neither the code nor a token. The metadata's
+ * owner-facing fields that fail the display check are left out of what is kept (the safe projection, persisted).
+ * Values are copied once.
+ */
+export function checkSignin(facts: SigninFacts, given: SigninResultIn, echo: EchoContext): CheckedSignin | { refused: SigninRefusal } {
+  const raw = given && typeof given === "object" ? given : {};
+  const files = raw.files;
+  if (!files || typeof files !== "object" || Array.isArray(files)) return { refused: "malformed" };
+  const names = Object.keys(files);
+  if (names.length !== facts.files.length || !facts.files.every((file) => Object.hasOwn(files, file.name))) return { refused: "malformed" };
+  const copied: Record<string, string> = {};
+  for (const file of facts.files) {
+    const text: unknown = (files as Record<string, unknown>)[file.name];
+    if (typeof text !== "string" || text.includes("\u0000") || !text.isWellFormed() || utf8Bytes(text) > file.maxBytes) return { refused: "malformed" };
+    if (file.check(text) !== undefined) return { refused: "malformed" };
+    copied[file.name] = `${text}`;
+  }
+  const account = raw.account;
+  if (typeof account !== "string" || !facts.marker.account.test(account)) return { refused: "account" };
+  const plan = raw.plan;
+  if (plan !== undefined && (typeof plan !== "string" || !(facts.plans ?? []).includes(plan))) return { refused: "plan" };
+  const meta = jsonObject(copied[facts.meta.file]!);
+  if (!meta || meta[facts.meta.account] !== account) return { refused: "mismatch" };
+  // The account goes into the marker (household.yaml, backups): it may echo nothing typed and no token (H4).
+  const secrets = [...echo.secrets, ...tokenRuns(copied[facts.canonical]!)];
+  const full: EchoContext = { ...echo, secrets };
+  if (echoes(account, { ...full, prefixes: [] })) return { refused: "echo" };
+  // Its owner-facing fields: only those that pass are kept (a field that fails is left out, never stored to be hidden).
+  let projected = false;
+  for (const [kind, field] of [["email", facts.meta.email], ["orgName", facts.meta.orgName]] as const) {
+    if (field === undefined || !Object.hasOwn(meta, field)) continue;
+    if (shownFieldProblem(kind, meta[field], full)) { delete meta[field]; projected = true; }
+  }
+  if (projected) {
+    const text = JSON.stringify(meta);
+    const metaFile = facts.files.find((file) => file.name === facts.meta.file)!;
+    if (metaFile.check(text) !== undefined || utf8Bytes(text) > metaFile.maxBytes) return { refused: "malformed" };
+    copied[facts.meta.file] = text;
+  }
+  return Object.freeze({ files: Object.freeze(copied), account, ...(plan === undefined ? {} : { plan }) });
+}
+
+/** What the owner is shown of a sign-in (its admin's key view, `house key`): each field checked again as it is shown. */
+export interface SigninDisplay { email?: string; orgName?: string }
+
+/** The word a field that fails its check is shown as. */
+export const HIDDEN_FIELD = "(hidden)";
+
+/**
+ * A key's sign-in as its owner is shown it, from its metadata file's text: each field checked at display time
+ * (`shownFieldProblem`), shown as "(hidden)" when it fails; nothing when the file names another account (A4).
+ */
+export function signinDisplay(facts: SigninFacts, metaText: string | undefined, account: string, echo: EchoContext): SigninDisplay {
+  const meta = metaText === undefined ? undefined : jsonObject(metaText);
+  if (!meta || meta[facts.meta.account] !== account) return {};
+  const out: SigninDisplay = {};
+  for (const [kind, field] of [["email", facts.meta.email], ["orgName", facts.meta.orgName]] as const) {
+    if (field === undefined || !Object.hasOwn(meta, field)) continue;
+    out[kind] = shownFieldProblem(kind, meta[field], echo) ? HIDDEN_FIELD : (meta[field] as string);
+  }
+  return out;
+}
+
+/**
+ * The one link a sign-in's prompt holds, checked by its pin (§2.3): exactly one `https://` link, its origin and path
+ * the pin's, each pinned parameter once with its value, each required one present and not empty. Its URL, or why not.
+ */
+export function pinnedLink(facts: Pick<SigninFacts, "link">, prompt: unknown): { url: string } | { problem: string } {
+  if (typeof prompt !== "string" || prompt.length > 8192) return { problem: "the sign-in gave no link" };
+  const links = prompt.match(/https?:\/\/[^\s"'<>]+/g) ?? [];
+  if (links.length !== 1) return { problem: "the sign-in gave no single link" };
+  let url: URL;
+  try { url = new URL(links[0]!); } catch { return { problem: "the sign-in's link is not a link" }; }
+  if (url.origin !== facts.link.origin || url.pathname !== facts.link.path || url.username || url.password || url.hash) return { problem: "the sign-in's link is not where this sign-in goes" };
+  for (const [name, value] of Object.entries(facts.link.params)) {
+    const values = url.searchParams.getAll(name);
+    if (values.length !== 1 || values[0] !== value) return { problem: "the sign-in's link is not where this sign-in goes" };
+  }
+  for (const name of facts.link.required) {
+    const values = url.searchParams.getAll(name);
+    if (values.length !== 1 || !values[0]) return { problem: "the sign-in's link is not where this sign-in goes" };
+  }
+  return { url: url.href };
+}
+
+/** Why `code` is not a code of `facts` (fixed words), or undefined. */
+export function codeProblem(facts: Pick<SigninFacts, "code">, code: unknown): string | undefined {
+  if (typeof code !== "string" || code.length > 4096 || !facts.code.test(code.trim())) return "that is not the code the sign-in page shows: copy it again";
+  return undefined;
+}
+
+/** Whether a key's note is one an older release generated from the provider's answer (M4): shown as the fixed note. */
+export const legacyGeneratedNote = (facts: Pick<SigninFacts, "legacyNote">, note: string | undefined): boolean =>
+  note !== undefined && facts.legacyNote !== undefined && facts.legacyNote.test(note);

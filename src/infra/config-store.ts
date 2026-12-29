@@ -63,6 +63,11 @@ export interface EditOptions {
    * a problem refuses the edit, nothing written. What a caller's stronger rule needs of the very config it edits.
    */
   precondition?(household: Household): Promise<string | undefined> | string | undefined;
+  /**
+   * What a key add carries to the key guards (`guardKeys`), opaque here: a sign-in commit's own add passes its name's
+   * fence by it (p68-design.md §3.1's private permit).
+   */
+  permit?: unknown;
 }
 export class ScoutRevisionError extends HouseholdError {}
 
@@ -159,6 +164,9 @@ export interface WriteGate {
 }
 
 /** A write admitted by a gate: checked again right before it is published, and handed back once it landed or failed. */
+/** A key guard (`ConfigStore.guardKeys`): words refuse the add; a function is held until the edit's outcome. */
+export type KeyGuard = (name: string, permit?: unknown) => string | (() => void) | undefined;
+
 export interface WriteTicket {
   /** Throws unless the write may still be published (the gate's lock still its holder's). */
   publish(): void;
@@ -174,6 +182,8 @@ interface Session {
   before: ((evidence: ConfigEvidence) => void)[];
   publishing: (() => void)[];
   after: (() => void)[];
+  /** What the key guards hold until the whole edit's outcome (`guardKeys`): let go once it is over, however it ended. */
+  releases: (() => void)[];
 }
 
 /**
@@ -191,7 +201,7 @@ export class ConfigStore {
   /** Asked before a workspace is created, under the config's lock, in the edit that creates it (`onCreate`). */
   private readonly creating: ((name: string) => void)[] = [];
   /** Asked before a key is added, under the config's lock, in the edit that adds it (`guardKeys`): words refuse it. */
-  private readonly keyGuards = new Set<(name: string) => string | undefined>();
+  private readonly keyGuards = new Set<KeyGuard>();
   /** Set only on the store an `inOneEdit` hands its work: its edits change that one document. */
   private session?: Session;
 
@@ -340,10 +350,12 @@ export class ConfigStore {
   }
 
   /**
-   * `guard` is asked, under the config's lock, in every edit that adds a key (its name): words it gives refuse the
-   * edit (a removed key's sign-in still being deleted, p6-design.md §4.11). Returns what lets it go.
+   * `guard` is asked, under the config's lock, in every edit that adds a key (its name, and the edit's `permit`): words it
+   * gives refuse the edit (a removed key's sign-in still being deleted, p6-design.md §4.11; a name another operation
+   * fences, p68-design.md §3.1); a function it gives is what it holds until the edit's outcome (its `adding` fence),
+   * called once that is known, however it ended. Returns what lets the guard go.
    */
-  guardKeys(guard: (name: string) => string | undefined): () => void {
+  guardKeys(guard: KeyGuard): () => void {
     this.keyGuards.add(guard);
     return () => { this.keyGuards.delete(guard); };
   }
@@ -776,10 +788,26 @@ export class ConfigStore {
 
   /** Adds a key the pets may run on (`keys.<name>`, before the houses); its value is written as given (trimmed). */
   async addKey(name: string, { provider, value, note, houses, allowOverage }: KeyFields, options: EditOptions = {}): Promise<Household> {
+    // What the guards hold is let go once the edit's outcome is known: this edit's, or a grouped edit's whole one.
+    const releases: (() => void)[] = [];
+    const session = this.session;
+    try {
+      return await this.addKeyEdit(name, { provider, value, note, houses, allowOverage }, options, releases);
+    } finally {
+      if (session) session.releases.push(...releases);
+      else for (const release of releases) { try { release(); } catch { /* let go as far as it can be */ } }
+    }
+  }
+
+  private async addKeyEdit(name: string, { provider, value, note, houses, allowOverage }: KeyFields, options: EditOptions, releases: (() => void)[]): Promise<Household> {
     return this.edit((doc, household) => {
       assertName("key", name);
       if (household.keys.some((key) => key.name === name)) throw new HouseholdError(`key '${name}' already exists`);
-      for (const guard of this.keyGuards) { const refused = guard(name); if (refused) throw new HouseholdError(refused); }
+      for (const guard of this.keyGuards) {
+        const said = guard(name, options.permit);
+        if (typeof said === "string") throw new HouseholdError(said);
+        if (said) releases.push(said);
+      }
       if (!provider || !value?.trim()) throw new HouseholdError("a key needs a provider and a value");
       keysFirst(doc);
       setIn(doc, ["keys", name], doc.createNode({ provider: providerOf(provider), value: value.trim() }));
@@ -1357,22 +1385,27 @@ export class ConfigStore {
         if (doc.hasIn(["secrets"])) throw new HouseholdError("Legacy secrets need migration before editing: run house migrate apply, or start Household to migrate with a backup");
         if (fresh || !isMap(doc.contents)) setConfigVersion(doc, CONFIG_VERSION);
         const start = doc.toString();
-        const session: Session = { doc, household, count: await this.writeCount(), before: [], publishing: [], after: [] };
+        const session: Session = { doc, household, count: await this.writeCount(), before: [], publishing: [], after: [], releases: [] };
         const tx = Object.create(this) as ConfigStore;
         tx.session = session;
-        const value = await work(tx);
-        const text = session.doc.toString();
-        if (text === start && !fresh) return value;
-        for (const before of session.before) before({ before: configDigest(previousText), after: configDigest(text) });
-        ticket?.publish();
-        const count = await this.countWrite();
-        await writeWhole(this.path, text, () => { for (const publishing of session.publishing) publishing(); });
-        this.noted(session.household, text, count);
-        for (const after of session.after) after();
-        for (const listener of this.written) { try { listener(session.household); } catch { /* derived state */ } }
-        return value;
+        try { return await this.sessionWork(session, tx, work, start, fresh, previousText, ticket); }
+        finally { for (const release of session.releases) { try { release(); } catch { /* let go as far as it can be */ } } }
       });
     });
+  }
+
+  private async sessionWork<T>(session: Session, tx: ConfigStore, work: (tx: ConfigStore) => Promise<T>, start: string, fresh: boolean, previousText: string, ticket: WriteTicket | undefined): Promise<T> {
+    const value = await work(tx);
+    const text = session.doc.toString();
+    if (text === start && !fresh) return value;
+    for (const before of session.before) before({ before: configDigest(previousText), after: configDigest(text) });
+    ticket?.publish();
+    const count = await this.countWrite();
+    await writeWhole(this.path, text, () => { for (const publishing of session.publishing) publishing(); });
+    this.noted(session.household, text, count);
+    for (const after of session.after) after();
+    for (const listener of this.written) { try { listener(session.household); } catch { /* derived state */ } }
+    return value;
   }
 
   /** The config's revision now (its write count, then its text's digest), read without its lock: what a caller compares later. */
