@@ -96,7 +96,7 @@ export function signerPlugin(state: SignerState): BundledPlugin {
  * `whenFree`), a read, the exchange dispatched, the candidate written at once, the status check, then promote or reject.
  * `stopAt`: where it stops (a cut at that step: its lease ended, its VM closed), for the tests of what is left.
  */
-export async function renew(state: SignerState, key: string, stopAt?: "lease" | "dispatch" | "candidate" | "status"): Promise<string> {
+export async function renew(state: SignerState, key: string, stopAt?: "lease" | "dispatch" | "candidate" | "status", afterCandidate?: () => Promise<void>): Promise<string> {
   const ctx = state.ctx!;
   const { ref } = state.refs.get(key)!;
   const store: PluginSigninStore = ctx.signins!.store(ref);
@@ -110,6 +110,7 @@ export async function renew(state: SignerState, key: string, stopAt?: "lease" | 
   if (!exchanged.ok) { lease.end(); await vm.close(); return "failed"; }
   if (stopAt === "dispatch") { lease.end(); await vm.close(); return "cut"; }
   await store.writeCandidate(exchanged.output, lease);
+  await afterCandidate?.();
   if (stopAt === "candidate") { lease.end(); await vm.close(); return "cut"; }
   const status = await vm.exec(["fixture", "status"], undefined, 30_000, lease);
   const candidate = (await store.candidate())!;

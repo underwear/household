@@ -1589,6 +1589,42 @@ older Household keep a name's accounts; export and a DB-only migration restore a
 (a later "paired snapshots" slice). Each removal is followed by a WAL checkpoint.
 `household.db` runs with `secure_delete` on, so a deleted key leaves no copy in the file's free space. `test/plugins/github-app-kit.ts` runs it in a real host over a fake GitHub with the test's clock.
 
+### Plugin sign-ins core stores (P6.8a, p68-design.md)
+
+A key source whose **shipped facts** Household's registry names (`LegacyGrant.signinSource`, `core/signin-facts.ts`:
+its id, provider, harnesses, marker, folder, files with their schemas, metadata fields, code pattern, pinned link,
+plans, fixed note, status command) has its sign-ins stored by core, whatever plugin is installed. Its id is the bundled
+plugin of the grant's alone (another plugin, an override included, gets no source of that id, no `ctx.signins`, no
+sign-in VM for it). The coordinator is `app/plugin-signins.ts`; its parts:
+
+- **Name fences** (`app/signin-fences.ts`), across sources: `attempt`, `resetting`, `saving`, `removing`, `adding`,
+  `startup`, `stuck`, set synchronously, released by the operation's own fence; a second operation is refused, never
+  queued. Config adds take `adding` through `ConfigStore.guardKeys` (held to the edit's outcome); a commit's own add
+  passes by its permit; built-in Codex's start and save are refused while another source fences the name.
+- **Lives** (`app/signin-lives.ts`): minted only by a full reload's reconciliation, from a read of the table taken before
+  household.yaml; never over a fenced, suspended or changed name. A life may be withheld (`pending`, `foreign`,
+  `mismatch`, `incomplete`): nothing served. Its revision moves on candidate entry, every canonical change and every
+  state change; `SourceValues` binds a stored source's publication to (life, revision) and drops the gateway's copy as
+  soon as either moves (`rebind`), checking again at each request.
+- **The store primitive** (`app/signin-keys.ts`): a mutex per key; the lease slot (a renewal's exchange lease,
+  provisional until its exchange is dispatched at spawn, once; a verify-only lease that runs only the status command,
+  only while a candidate waits; a sign-in's reservation); the quarantine (`.household-candidate/`: `writeCandidate`,
+  `promote`, `reject`, `writeMeta`). Store leases are drain leases (`PluginHost.openLease`): a disable and a stop wait
+  for them; a stored source's renewal VM runs nothing outside one.
+- **Commit, reset, recovery** (`app/signin-commits.ts`): add only, into an empty key folder, journaled in
+  `.household-next/commit.json`; the reset moves the key's folder to `.household-disposal-<op>/` after a conclusive check
+  under the config's lock; the start undoes every stage by whole pair (live files removed only while the canonical one
+  is untouched, the journal last) and decides every quarantine, never promoting. A live install that throws runs the
+  same undo before its fence goes; an undo that throws too leaves the name `stuck` until a restart.
+- **Saves** (`app/signin-saves.ts`) are the host's, counted through the stop: past its cutoff one not renamed yet is
+  refused, one renamed finishes within the write grace. **Attempts** (`app/signin-attempts.ts`) check the link by its pin,
+  the code by its pattern, and the answer (C0: schemas, metadata against the account, no echo of the code or a token,
+  the safe projection persisted) before a reset.
+
+Process-crash claims only (no power-loss durability). An import is refused while any store holds a stage or a
+candidate. The owner's display of email and org name is checked again as it is shown, and never logged.
+
+
 ## Other subsystems
 
 - **Inboxes** (`app/house-inboxes.ts`, plugin `src/plugins/inbox/`): host pollers, one per source, that hand new events to bots. Progress is saved

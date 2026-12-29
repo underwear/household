@@ -79,7 +79,10 @@ test("renewal: lease, dispatch, candidate (the value withheld at once), status, 
     const { ref, out } = state.refs.get("sub")!;
     const stale = await state.ctx!.signins!.store(ref).read("credentials.json");
     // Cut right after the candidate: the token is withdrawn while it waits, never served from the old revision.
-    expect(await renew(state, "sub", "candidate")).toBe("cut");
+    // (Seen before its lease ends or its VM closes: the candidate's entry alone withdraws it, in the same step.)
+    let during = "unseen";
+    expect(await renew(state, "sub", "candidate", async () => { during = gatewayToken(f, "sub"); })).toBe("cut");
+    expect(during).toBe("");
     await waitFor(() => gatewayToken(f, "sub") === "", 5000);
     // A normal exchange is refused while it waits; the verify-only check promotes it.
     expect(await renew(state, "sub")).toBe("no lease");
@@ -270,7 +273,7 @@ test("overlaps: a paste or another source's sign-in of a name an attempt holds i
     const removal = await f.api("DELETE", "/api/keys/sub");
     expect(JSON.stringify(removal!.body)).toContain("still being saved");
     open();
-    expect((await answer).status).toBe(201);
+    expect((await answer)!.status).toBe(201);
   } finally { await daemon.stop(); }
 }, 60_000);
 
@@ -301,5 +304,123 @@ test("a marker changed by hand: partial jobs keep the old binding; the next full
     expect(store.current()).toBe(false);
     await waitFor(() => gatewayToken(f, "sub") === "", 5000);
     expect(() => state.ctx!.signins!.store({ ...state.refs.get("sub")!.ref, account: "org-a" })).toThrow();
+  } finally { await daemon.stop(); }
+}, 60_000);
+
+test("the two-phase guard through the real VM path (asked by the VM layer and at spawn): one exchange dispatched; a verify-only lease never exchanges; a stored source's renewal VM runs nothing unleased", async () => {
+  const f = await householdFixture();
+  const state = signerState();
+  const { daemon } = await signedIn(f, state);
+  try {
+    expect(await renew(state, "sub")).toBe("promoted");
+    expect(state.ran.filter((each) => each === "fixture exchange")).toHaveLength(1);
+    const ctx = state.ctx!;
+    const vm = await ctx.agents!.utility("fixture-signin", "renew");
+    await expect(vm.exec(["fixture", "exchange"], "x")).rejects.toThrow("under its key's lease only");
+    // Its lease's first command must be the exchange, dispatched.
+    const store = ctx.signins!.store(state.refs.get("sub")!.ref);
+    const lease = store.lease("renewal")!;
+    await expect(vm.exec(["fixture", "status"], undefined, 30_000, lease)).rejects.toThrow("first command under its lease is its exchange");
+    // A plain drain lease never dispatches.
+    const plain = ctx.drain!.lease("plain")!;
+    await expect(vm.exec(["fixture", "exchange"], "x", 30_000, plain, { dispatch: true })).rejects.toThrow("only a sign-in store's lease dispatches");
+    plain.end();
+    lease.end();
+    // A candidate waiting: a verify lease runs the status check only.
+    expect(await renew(state, "sub", "candidate")).toBe("cut");
+    const verifying = store.verifyLease("verify")!;
+    await expect(vm.exec(["fixture", "exchange"], "x", 30_000, verifying, { dispatch: true })).rejects.toThrow("never runs an exchange");
+    await expect(vm.exec(["sh", "-c", "fixture exchange"], undefined, 30_000, verifying)).rejects.toThrow("only the status check");
+    expect((await vm.exec(["fixture", "status"], undefined, 30_000, verifying)).ok).toBe(true);
+    verifying.end();
+    await vm.close();
+    expect(state.ran.filter((each) => each === "fixture exchange")).toHaveLength(2);
+  } finally { await daemon.stop(); }
+}, 60_000);
+
+test("turned off before its dispatch, a renewal's provisional lease ends at once and nothing is sent", async () => {
+  const f = await householdFixture();
+  const state = signerState();
+  const { daemon } = await signedIn(f, state);
+  try {
+    const ctx = state.ctx!;
+    const store = ctx.signins!.store(state.refs.get("sub")!.ref);
+    const vm = await ctx.agents!.utility("fixture-signin", "renew");
+    const lease = store.lease("renewal")!;
+    await f.api("POST", "/api/plugins/signer/disable", {});
+    await expect(vm.exec(["fixture", "exchange"], "x", 30_000, lease, { dispatch: true })).rejects.toThrow();
+    expect(state.ran.filter((each) => each === "fixture exchange")).toHaveLength(0);
+  } finally { await daemon.stop(); }
+}, 60_000);
+
+test("a sign-in's reservation: a renewal finds no lease, closes its VM before waiting (its place free), and the sign-in boots", async () => {
+  const f = await householdFixture();
+  const state = signerState();
+  const { daemon } = await signedIn(f, state);
+  try {
+    const started = await f.api("POST", "/api/sources/fixture-signin/signin", { key: "sub" });
+    expect(started!.status).toBe(201);
+    const before = f.runtime.containers.size;
+    expect(await renew(state, "sub")).toBe("no lease");
+    await waitFor(() => f.runtime.containers.size <= before, 5000);
+    const store = state.ctx!.signins!.store(state.refs.get("sub")!.ref);
+    let free = false;
+    const waiting = store.whenFree().then(() => { free = true; });
+    await Bun.sleep(50);
+    expect(free).toBe(false);
+    await f.api("DELETE", `/api/sources/fixture-signin/signin/sub?id=${(started!.body as { id: string }).id}`);
+    await waiting;
+  } finally { await daemon.stop(); }
+}, 60_000);
+
+test("H4 through the API: an answer whose account echoes the code is refused before anything is saved; an email echoing it is left out of what is kept and of the owner's view; neither reaches household.yaml or the log", async () => {
+  const f = await householdFixture();
+  const state = signerState();
+  const daemon = await signinDaemon(f, state);
+  try {
+    state.answer = () => ({ files: pair("CODE-abcdefgh"), account: "CODE-abcdefgh" });
+    const refused = await apiSignin(f, "sub");
+    expect(refused.status).toBe(400);
+    expect(JSON.stringify(refused.body)).toContain("repeated what was typed");
+    expect((await f.config.load()).keys.some((each) => each.name === "sub")).toBe(false);
+    state.answer = () => ({ files: pair("org-a", undefined, { email: "CODE@example.org" }), account: "org-a" });
+    expect((await apiSignin(f, "sub")).status).toBe(201);
+    expect(JSON.parse(folderOf(storeRoot(f), "sub")["account.json"]!)).toEqual({ account: "org-a", orgName: "Example Org" });
+    expect(await keyView(f, "sub")).toMatchObject({ signin: { email: null, orgName: "Example Org" } });
+    expect(readFileSync(f.paths.configFile, "utf8")).not.toContain("CODE");
+    expect(f.lines.join("\n")).not.toContain("CODE");
+  } finally { await daemon.stop(); }
+}, 60_000);
+
+test("provenance: a forged life opens no store; a publication with a forged revision is ignored; a generated note of an older release shows as the fixed note", async () => {
+  const f = await householdFixture();
+  const state = signerState();
+  const { daemon, token } = await signedIn(f, state);
+  try {
+    const { ref, out } = state.refs.get("sub")!;
+    expect(() => state.ctx!.signins!.store({ ...ref, life: "forged" })).toThrow("its sign-in changed");
+    expect(() => state.ctx!.signins!.store({ target: "key", key: "sub", account: "org-a" } as never)).toThrow();
+    out.publish({ ...ref, rev: 999 } as never, "tok-forged-0123456789abcdefghijklmn");
+    await Bun.sleep(100);
+    expect(gatewayToken(f, "sub")).toBe(token);
+    await f.config.updateKey("sub", { note: "Fixture account owner@example.org (Example Org)" });
+    expect(await keyView(f, "sub")).toMatchObject({ note: "Fixture sign-in" });
+    await f.config.updateKey("sub", { note: "my own words" });
+    expect(await keyView(f, "sub")).toMatchObject({ note: "my own words" });
+  } finally { await daemon.stop(); }
+}, 60_000);
+
+test("a source's id with shipped facts is reserved for its registry's plugin: another plugin providing it is refused", async () => {
+  const f = await householdFixture();
+  const { signerPlugin: signer, fixtureLegacy } = await import("./signin-daemon-kit");
+  const { bundledPlugins } = await import("../../src/app/plugins");
+  const other = signer(signerState());
+  const impostor = { ...other, manifest: { ...(other.manifest as Record<string, unknown>), name: "household-plugin-impostor", household: { ...(other.manifest as { household: Record<string, unknown> }).household, id: "impostor", label: "Impostor" } } };
+  f.runtime.output = () => "READY";
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), signer(signerState()), impostor], legacy: fixtureLegacy } });
+  try {
+    const listed = ((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string; reason?: string }[] }).plugins.find((each) => each.id === "impostor")!;
+    expect(listed.state).toBe("failed");
+    expect(listed.reason).toContain("reserved for plugin signer");
   } finally { await daemon.stop(); }
 }, 60_000);
