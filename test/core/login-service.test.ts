@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { readServiceText, serviceCommands, serviceMarked, serviceFile, serviceHeadline, serviceNotes, serviceUnit, serviceWarnings, SERVICE_TEMPLATE, type ServiceView } from "../../src/core/login-service";
+import { classifyService, parsePlist, readServiceText, serviceCommands, serviceMarked, serviceFile, serviceHeadline, serviceNotes, serviceUnit, serviceWarnings, SERVICE_TEMPLATE, type ServiceView } from "../../src/core/login-service";
 import { serviceStopFindings } from "../../src/app/doctor";
 import { installedServices } from "../../src/infra/service-units";
 import { tempDir } from "../helpers";
@@ -198,4 +198,13 @@ test("GPT A: the marker is a comment line in its place, the unit's first line or
   expect(serviceMarked(`<plist>\n${LAUNCHD.split("\n")[1]}\n`)).toBe(false);
   // An older template's marker is a marker: its file is Household's own, outdated.
   expect(readServiceText("systemd", SYSTEMD.replace("(template 1)", "(template 0)"), linux.home)?.template).toBe(0);
+});
+
+test("GPT C: a plist's structure, as launchd reads it: comments, CDATA, entities, attributes; what isn't one is none", () => {
+  expect(parsePlist('<?xml version="1.0"?>\n<!DOCTYPE plist PUBLIC "x" "y">\n<!-- a -->\n<plist version="1.0"><dict><key>A</key><!-- b --><array><string>x &amp; <![CDATA[<y>]]></string><integer> 42 </integer><true/><false></false><dict/></array></dict></plist>')).toEqual({ A: ["x & <y>", 42, true, false, {}] });
+  for (const broken of ["<plist><dict><key>A</key></dict></plist>", "<plist><array><string>x</array></plist>", "<plist></plist> trailing", "<dict></dict>", "plain text"]) expect(parsePlist(broken)).toBeUndefined();
+  expect(classifyService("launchd", "<plist><dict><key>Program</key><string>/opt/bin/house</string></dict></plist>", "/h")).toBe("unknown");
+  expect(classifyService("launchd", "<plist><dict><key>ProgramArguments</key><array><string>/usr/bin/true</string></array></dict></plist>", "/h")).toBe("no");
+  expect(classifyService("systemd", "[Service]\nExecStart=/bin/sh -c 'echo house'\n", "/h")).toBe("unknown");
+  expect(classifyService("systemd", "[Service]\nExecStart=/bin/sh -c 'cd /x && exec /opt/house start'\n", "/h")).toMatchObject({ manager: "systemd" });
 });

@@ -1,6 +1,6 @@
 import { serviceHeadline, serviceNotes, type ServiceOutcome, type ServiceView } from "../core/login-service";
 import { HouseholdError } from "../core/errors";
-import type { LoginService } from "../app/login-service";
+import type { LoginService, StopIdentity } from "../app/login-service";
 import type { DaemonState } from "./background-daemon";
 import { UnknownOutcome } from "../infra/control-socket";
 import { noSuchForm, UsageError } from "./usage";
@@ -36,8 +36,11 @@ export type ApiReply = { status: number; body: unknown } | "absent";
 export interface ServiceCommandDeps {
   /** One read of the running Household's `/api`, bounded by `timeoutMs`; throws `UnknownOutcome` when its answer doesn't come whole. */
   call(method: "GET", path: string, body: unknown, timeoutMs: number): Promise<ApiReply>;
-  /** Asks the running Household to stop gracefully (its control socket's `/stop`); an answer that doesn't come is no failure (its lock is waited for). */
-  stopDaemon(): Promise<void>;
+  /**
+   * Asks the running Household to stop gracefully (its control socket's `/stop`), only if it is `identity`'s: it refuses
+   * otherwise (a different Household), and that throws. An answer that doesn't come is no failure (its lock is waited for).
+   */
+  stopDaemon(identity: StopIdentity): Promise<void>;
   /** Starts Household in the background, as onboarding does. */
   startInBackground(): void;
   /** The login service run here (made once, when first asked for). */
@@ -157,19 +160,19 @@ export async function runService(command: string | undefined, args: string[], va
       `Household is running (pid ${running.pid}) outside the service: pass --yes to stop it and run it under the service`, false))) { deps.say("Nothing changed."); return true; }
     return report(await service.install({ pid: running.pid, stop: deps.stopDaemon, startAgain: deps.startInBackground }), deps);
   }
-  if (view.household?.runs === "service" && view.kind === "ours" && !(await confirmed(deps, values, "This stops Household now, and it won't start when you log in. Remove its login service?",
-    "this stops Household now: pass --yes to remove its login service", false))) { deps.say("Nothing changed."); return true; }
-  return report(await service.remove(), deps);
+  // Asked against what the removal finds when it acts, not what was shown before.
+  return report(await service.remove((now) => confirmed(deps, values, `This stops Household${now.pid ? ` (pid ${now.pid})` : ""} now, and it won't start when you log in. Remove its login service?`,
+    "this stops Household now: pass --yes to remove its login service", false)), deps);
 }
 
 /** Says what a change came to, confirms what follows; exit 1 when it wasn't done or can't be confirmed. */
 async function report(outcome: ServiceOutcome, deps: ServiceCommandDeps): Promise<true> {
-  const done = outcome.done !== "already" && outcome.done !== "not-installed" && outcome.done !== "skipped";
+  const done = outcome.done !== "already" && outcome.done !== "not-installed" && outcome.done !== "skipped" && outcome.done !== "declined";
   for (const line of outcome.words) deps.say(done ? `✓ ${line}` : line);
   if (outcome.trouble) { deps.say(`! ${outcome.trouble}`); deps.exitCode(1); }
   else if (outcome.done === "skipped") deps.exitCode(1);
   else if (!(await waitFor(outcome.next, outcome.before, deps))) deps.exitCode(1);
-  if (outcome.done !== "removed" && outcome.done !== "not-installed") for (const line of statusLines(await (await deps.local()).status())) deps.say(line);
+  if (outcome.done !== "removed" && outcome.done !== "not-installed" && outcome.done !== "declined") for (const line of statusLines(await (await deps.local()).status())) deps.say(line);
   return true;
 }
 

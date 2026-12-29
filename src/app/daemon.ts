@@ -7,7 +7,7 @@ import { loginServiceRoutes } from "./login-service-routes";
 import { machineLoginService, type LoginService } from "./login-service";
 import { approvalRunFile, basisBlobs, basisPreview, runLineageFile, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
 import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-store";
-import { holdInstanceLock } from "../infra/instance-lock";
+import { holdInstanceLock, lockHolder } from "../infra/instance-lock";
 import { STOP_BOUND_MS, STOP_DRAIN_CUT_MS, STOP_LEASE_WAIT_MS, STOP_WRITE_GRACE_MS } from "../core/stop-bounds";
 import { approvalCards } from "./approval-cards";
 import { connectorWriteTools } from "./connector-write-tools";
@@ -70,7 +70,7 @@ import { FreezeState } from "../infra/freezes";
 import type { MountedShare } from "../infra/microsandbox-runtime";
 import { lockLive, readBackupLock, STAGING_DIR } from "../infra/backup-lock";
 import { HostHomeStorage, MAX_HOME } from "../infra/home-storage";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { homeProblems, channelKey, channelName, shownKind, type ChannelProblem } from "../core/channels";
 import { CLOCK, type Clock } from "../core/clock";
 import { harnessMayRecover, HarnessWatch, HARNESS_RECOVERIES, HARNESS_WINDOW_MS, type Recovery } from "./harness-watch";
@@ -418,6 +418,22 @@ export async function apiOverControl(local: (request: Request) => Promise<Respon
   }));
   const text = await response.text();
   return apiAnswerOf(response.status, text, response.headers.get("content-type"));
+}
+
+/**
+ * Why `/stop`'s request isn't for this daemon (`own`): its pid, its lock's start (when given) or its folders differ, or
+ * it doesn't say which Household it is for; none when it is this one.
+ */
+export function stopRefusal(body: unknown, own: { pid: number; started?: string; configFile: string; stateDir: string }): string | undefined {
+  const asked = (body ?? {}) as { pid?: unknown; started?: unknown; configFile?: unknown; stateDir?: unknown };
+  if (typeof asked.pid !== "number" || typeof asked.configFile !== "string" || typeof asked.stateDir !== "string") return "which Household to stop wasn't said: nothing was stopped";
+  if (asked.pid !== own.pid || (typeof asked.started === "string" && own.started !== undefined && asked.started !== own.started)) {
+    return `a different Household is running (pid ${own.pid}) than the one confirmed (pid ${asked.pid}): nothing was stopped`;
+  }
+  if (resolve(asked.configFile) !== own.configFile || resolve(asked.stateDir) !== own.stateDir) {
+    return `this Household runs with config ${own.configFile} and state ${own.stateDir}, not the ones asked for (${asked.configFile}, ${asked.stateDir}): nothing was stopped`;
+  }
+  return undefined;
 }
 
 export interface SendRequest {
@@ -3690,8 +3706,12 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
      * Household running outside the service before the service starts it (the CLI then waits for the lock, not this
      * answer). Its stop begins once this has answered.
      */
-    "/stop": async () => {
+    "/stop": async (body) => {
       if (!deps.stopSelf) throw new HouseholdError("this Household can't be stopped from here");
+      // Only the Household the owner confirmed: its pid, its lock's start, its config and state folders. Another one
+      // (a daemon started since, under the same socket; one run with other folders) refuses before anything stops.
+      const refusal = stopRefusal(body, { pid: process.pid, started: lockHolder(deps.paths.stateDir)?.started, configFile: resolve(deps.paths.configFile), stateDir: resolve(deps.paths.stateDir) });
+      if (refusal) return Response.json({ error: refusal }, { status: 409 });
       const stop = deps.stopSelf;
       setImmediate(stop);
       return { stopping: true };

@@ -375,17 +375,38 @@ Decisions (refuse rather than track):
   written over or removed. Without our file at its place, nothing is done to a job loaded under its name. A file of
   ours for other folders, or whose command can't be read, is refused, its effective folders said.
 - **Install.** No Household running: write, load, and if the load fails remove the file just written. A Household
-  running outside that answers: the owner's word for its pid, then its own `/stop`, the lock waited for (150 s), then the
+  running outside that answers: the owner's word for its pid, then its own `/stop`, the lock waited for (170 s: the stop's 150 s and a margin), then the
   same install; if that fails, Household is started again in the background as onboarding starts it. One that doesn't
   answer is refused. An older file of ours: what runs stopped and gone first, unloaded, rewritten, loaded, put back if
   the load fails.
+- **Which Household a stop is for.** `/stop` carries the pid the owner confirmed, its lock's start and the CLI's
+  effective config and state folders (`StopIdentity`); the daemon compares them with its own (`stopRefusal`) and
+  answers 409 before anything stops when they differ (another daemon started since under the same socket, one run with
+  other folders).
+- **Uncertain is no answer.** `Supervisor.state` tells a confirmed absence (launchd's "could not find service") from a
+  query that failed or timed out (`unknown`); `supervisorOf` says `unknown` when it can't tell. Every change refuses on
+  an unknown state. A stop re-reads the job's pid after each SIGTERM and stops a process KeepAlive started meanwhile
+  too (three rounds), and a bootout counts only once launchd confirms the job gone.
+- **A job is never adopted.** A job loaded (or running) under Household's name without our file at its place refuses
+  install, and a bootstrap that finds one already loaded is a collision, never success.
+- **Completed recovery.** After a hand-over, the service's Household is confirmed (the lock's holder its process,
+  answering) before success; a load that answers but brings nothing up counts as a failure. A failure takes away what
+  the install put in place, starts the old Household again in the background, and says so only once it answers;
+  otherwise "Household is not running: start it with house start". Rewriting an older file stages the new one first;
+  any failure after the stop puts the earlier file back, loads and confirms it, and if that fails too both errors are
+  said with where things stand.
+- **Known narrow race.** The ownership check right before a rename or unlink and the rename or unlink itself are two
+  steps: a file put at the service's place by someone else between them is replaced or removed. Creation is safe (a
+  hard link that fails if anything is there). Closing it (moving the target aside without clobbering, checking the
+  captured file, publishing with no-clobber) is in the backlog.
 - **launchd's cut-off.** launchd may kill a job on `bootout` or `kickstart -k` past its own limit (60 s reported). A
   stop is `launchctl kill SIGTERM`, and a bootout only once the CLI has seen that process gone (else nothing more is
-  done); a bootout is waited for until launchd lets the job go.
-- **Restart and updates act only on affirmative evidence:** our file there, the job loaded, and the lock held by the
-  very process the service runs. Then `launchctl kill SIGTERM` (`KeepAlive` starts it again) or `systemctl --user
-  restart`, with the file as it is (an older one is said, for `house service install`). Anything else is `skipped`, with
-  what to do; a stopped or failed service is never started. `house update` runs the new release's `house service
+  done); a bootout is waited for until launchd confirms the job gone.
+- **Restart and updates act only on affirmative evidence:** our file there, the job loaded, the lock held by the very
+  process the service runs (read again right before acting), and its command this installation's stable link. Then
+  `launchctl kill SIGTERM` (`KeepAlive` starts it again) or `systemctl --user try-restart`, with the file as it is (an
+  older one is said, for `house service install`). Anything else is `skipped`, with what to do; a stopped or failed
+  service is never started. `house update` runs the new release's `house service
   restart` (exit 0: done and confirmed), or this release's own for a release without the command (exit 2).
 - **Confirmed, not assumed.** After a change the CLI waits for the old Household's lock to be let go and the lock's new
   holder to be the process the service runs, and answering; a stop, for the lock let go with no process of the service

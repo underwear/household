@@ -95,7 +95,6 @@ function checked(what: string, path: string): string {
 const XML_OUT: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" };
 const XML_IN: Record<string, string> = Object.fromEntries(Object.entries(XML_OUT).map(([raw, entity]) => [entity, raw]));
 const xml = (value: string) => value.replace(/[&<>]/g, (c) => XML_OUT[c]!);
-const unxml = (value: string) => value.replace(/&(?:amp|lt|gt|quot|apos);/g, (entity) => XML_IN[entity]!);
 
 /* `/bin/sh -c`'s word: inside double quotes, `"`, `\`, `$` and the backtick escaped. */
 const shQuoted = (value: string) => `"${value.replace(/["\\$`]/g, "\\$&")}"`;
@@ -256,35 +255,140 @@ function shProgram(script: string): string | undefined {
 
 const isHouse = (program: string | undefined) => program !== undefined && /(?:^|\/)house$/.test(program);
 
+/** A plist value, as `parsePlist` reads it. */
+export type PlistValue = string | number | boolean | PlistValue[] | { [key: string]: PlistValue };
+
 /**
- * `text`, a service file of `manager`, as it reads; none when it does not run `house start` (someone else's). `home`
- * stands for systemd's `%h`.
+ * An XML property list's structure (what launchd reads): `<dict>`, `<array>`, `<string>`, `<integer>`, `<real>`,
+ * `<true/>`, `<false/>`, `<date>`, `<data>`, with comments, processing instructions, the DOCTYPE and CDATA anywhere XML
+ * allows them, and the XML entities. None when it isn't one (a binary plist is converted to XML first, by infra).
  */
-export function readServiceText(manager: ServiceManager, text: string, home: string): ServiceSettings | undefined {
+export function parsePlist(text: string): PlistValue | undefined {
+  let at = 0;
+  const skip = () => {
+    for (;;) {
+      while (at < text.length && /\s/.test(text[at]!)) at++;
+      if (text.startsWith("<!--", at)) { const end = text.indexOf("-->", at + 4); if (end < 0) throw new Error("comment"); at = end + 3; }
+      else if (text.startsWith("<?", at)) { const end = text.indexOf("?>", at + 2); if (end < 0) throw new Error("pi"); at = end + 2; }
+      else if (text.startsWith("<!DOCTYPE", at)) { const end = text.indexOf(">", at); if (end < 0) throw new Error("doctype"); at = end + 1; }
+      else return;
+    }
+  };
+  const entity = (raw: string) => raw.replace(/&(?:amp|lt|gt|quot|apos|#(\d+)|#x([0-9a-fA-F]+));/g, (whole, dec?: string, hex?: string) =>
+    dec ? String.fromCodePoint(Number(dec)) : hex ? String.fromCodePoint(parseInt(hex, 16)) : XML_IN[whole]!);
+  /** The text up to `</name>`: character data, CDATA and comments in it. */
+  const content = (name: string) => {
+    let out = "";
+    for (;;) {
+      const next = text.indexOf("<", at);
+      if (next < 0) throw new Error("unclosed");
+      out += entity(text.slice(at, next));
+      at = next;
+      if (text.startsWith("<![CDATA[", at)) { const end = text.indexOf("]]>", at); if (end < 0) throw new Error("cdata"); out += text.slice(at + 9, end); at = end + 3; continue; }
+      if (text.startsWith("<!--", at)) { const end = text.indexOf("-->", at); if (end < 0) throw new Error("comment"); at = end + 3; continue; }
+      if (text.startsWith(`</${name}>`, at)) { at += name.length + 3; return out; }
+      throw new Error(`markup inside <${name}>`);
+    }
+  };
+  const tag = () => {
+    skip();
+    const match = /^<([a-zA-Z]+)(?:\s+[^<>]*?)?\s*(\/?)>/.exec(text.slice(at, at + 200));
+    if (!match) throw new Error("tag");
+    at += match[0].length;
+    return { name: match[1]!, empty: match[2] === "/" };
+  };
+  const value = (open: { name: string; empty: boolean }): PlistValue => {
+    const { name, empty } = open;
+    if (name === "true" || name === "false") { if (!empty) { skip(); if (!text.startsWith(`</${name}>`, at)) throw new Error(name); at += name.length + 3; } return name === "true"; }
+    if (name === "string" || name === "date" || name === "data") return empty ? "" : content(name);
+    if (name === "integer" || name === "real") { const raw = content(name).trim(); const number = Number(raw); if (!raw || Number.isNaN(number)) throw new Error(name); return number; }
+    if (name === "array") {
+      const items: PlistValue[] = [];
+      if (empty) return items;
+      for (;;) { skip(); if (text.startsWith("</array>", at)) { at += 8; return items; } items.push(value(tag())); }
+    }
+    if (name === "dict") {
+      const entries: { [key: string]: PlistValue } = {};
+      if (empty) return entries;
+      for (;;) {
+        skip();
+        if (text.startsWith("</dict>", at)) { at += 7; return entries; }
+        const key = tag();
+        if (key.name !== "key") throw new Error("key");
+        const name = key.empty ? "" : content("key");
+        entries[name] = value(tag());
+      }
+    }
+    throw new Error(`<${name}>`);
+  };
+  try {
+    const root = tag();
+    if (root.name !== "plist" || root.empty) return undefined;
+    const top = value(tag());
+    skip();
+    if (!text.startsWith("</plist>", at)) return undefined;
+    at += 8;
+    skip();
+    return at >= text.length ? top : undefined;
+  } catch { return undefined; }
+}
+
+/** systemd's logical lines: a line ending in a backslash goes on with the next; comment lines (`#`, `;`) dropped. */
+function unitLines(text: string): string[] {
+  const out: string[] = [];
+  let pending = "";
+  for (const raw of text.split(/\r?\n/)) {
+    if (!pending && /^\s*[#;]/.test(raw)) continue;
+    if (/\\\s*$/.test(raw)) { pending += `${raw.replace(/\\\s*$/, "")} `; continue; }
+    out.push(pending + raw);
+    pending = "";
+  }
+  if (pending) out.push(pending);
+  return out;
+}
+
+/** What a command line (its words) runs: `house … start` (with its program when it can be told), something else, or can't be told. */
+function commandOf(words: readonly string[]): { runs: true; program?: string; wrapper?: string; direct?: boolean } | "no" | "unknown" {
+  const mentions = words.some((word) => /house/.test(word));
+  if (words.length === 2 && words[1] === "start" && isHouse(words[0])) return { runs: true, program: words[0]!, direct: true };
+  if (words.length === 3 && words[1] === "-c") {
+    const program = shProgram(words[2]!);
+    if (isHouse(program)) return { runs: true, program: program!, wrapper: words[0]! };
+    // Another script running `house … start` (a longer one): it is one, its command can't be read.
+    if (/(?:^|[\s/"'])house["']?\s+start(?:\s|$|;|&)/.test(words[2]!)) return { runs: true, wrapper: words[0]! };
+  }
+  return mentions ? "unknown" : "no";
+}
+
+/**
+ * `text`, a service file of `manager`, read from its structure (the plist's, the unit's logical lines): its settings
+ * when it runs `house start`; `no` when it definitely doesn't; `unknown` when it can't be told (it can't be parsed, or
+ * its command names `house` some way that isn't read here). `home` stands for systemd's `%h`.
+ */
+export function classifyService(manager: ServiceManager, text: string, home: string): ServiceSettings | "no" | "unknown" {
   const template = markOf(text);
   if (manager === "launchd") {
-    const args = [.../<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(text)?.[1]?.matchAll(/<string>([\s\S]*?)<\/string>/g) ?? []].map((match) => unxml(match[1]!));
-    let program: string | undefined;
-    let wrapper: string | undefined;
-    let direct = false;
-    if (args.length === 2 && args[1] === "start" && isHouse(args[0])) { program = args[0]; direct = true; }
-    else if (args.length === 3 && args[1] === "-c" && isHouse(shProgram(args[2]!))) { program = shProgram(args[2]!); wrapper = args[0]; }
-    // Some other way of running `house … start` (a longer script): it is one, but its command can't be read from here.
-    else if (!/\/house"?\s+start\b/.test(text)) return undefined;
-    const env = new Map([.../<key>EnvironmentVariables<\/key>\s*<dict>([\s\S]*?)<\/dict>/.exec(text)?.[1]?.matchAll(/<key>([^<]*)<\/key>\s*<string>([\s\S]*?)<\/string>/g) ?? []].map((match) => [unxml(match[1]!), unxml(match[2]!)] as const));
-    const timeout = /<key>ExitTimeOut<\/key>\s*<integer>(\d+)<\/integer>/.exec(text);
+    const plist = parsePlist(text);
+    if (!plist || typeof plist !== "object" || Array.isArray(plist)) return "unknown";
+    const args = plist.ProgramArguments ?? (plist.Program === undefined ? undefined : [plist.Program]);
+    if (!Array.isArray(args) || !args.every((each) => typeof each === "string")) return args === undefined && !/house/.test(text) ? "no" : "unknown";
+    const command = commandOf(args as string[]);
+    if (command === "no") return /house/.test(JSON.stringify(plist.EnvironmentVariables ?? "")) ? "unknown" : "no";
+    if (command === "unknown") return "unknown";
+    const env = plist.EnvironmentVariables && typeof plist.EnvironmentVariables === "object" && !Array.isArray(plist.EnvironmentVariables) ? plist.EnvironmentVariables : {};
+    const timeout = typeof plist.ExitTimeOut === "number" ? plist.ExitTimeOut : undefined;
+    const folder = (name: string) => (typeof env[name] === "string" && env[name] ? { [name === "HOUSEHOLD_CONFIG_DIR" ? "configDir" : "stateDir"]: env[name] as string } : {});
     return {
-      manager, ...(program === undefined ? {} : { program }), ...(wrapper === undefined ? {} : { wrapper }), direct,
-      ...(timeout ? { timeoutS: Number(timeout[1]) } : {}), set: !!timeout,
-      restartsAlways: /<key>KeepAlive<\/key>\s*<true\s*\/>/.test(text),
-      ...(env.get("HOUSEHOLD_CONFIG_DIR") ? { configDir: env.get("HOUSEHOLD_CONFIG_DIR") } : {}),
-      ...(env.get("HOUSEHOLD_STATE_DIR") ? { stateDir: env.get("HOUSEHOLD_STATE_DIR") } : {}),
+      manager, ...(command.program === undefined ? {} : { program: command.program }), ...(command.wrapper === undefined ? {} : { wrapper: command.wrapper }), direct: command.direct === true,
+      ...(timeout === undefined ? {} : { timeoutS: timeout }), set: timeout !== undefined,
+      restartsAlways: plist.KeepAlive === true,
+      ...folder("HOUSEHOLD_CONFIG_DIR"), ...folder("HOUSEHOLD_STATE_DIR"),
       ...(template === undefined ? {} : { template }),
     };
   }
   const settings = new Map<string, string>();
   const env = new Map<string, string>();
-  for (const line of text.split(/\r?\n/)) {
+  for (const line of unitLines(text)) {
     const match = /^\s*([A-Za-z]+)\s*=\s*(.*?)\s*$/.exec(line);
     if (!match) continue;
     settings.set(match[1]!, match[2]!); // the last one counts, as for systemd
@@ -296,14 +400,15 @@ export function readServiceText(manager: ServiceManager, text: string, home: str
       }
     }
   }
-  const command = systemdWords(settings.get("ExecStart") ?? "");
   // systemd's prefixes on the program (`-`, `@`, `:`, `+`, `!`) are not part of its path.
-  const program = command.length === 2 && command[1] === "start" ? resolved(command[0]!.replace(/^[-@:+!]+/, ""), home, true) : undefined;
-  if (!isHouse(program) && !/\bhouse"?\s+start\b/.test(settings.get("ExecStart") ?? "")) return undefined;
+  const words = systemdWords(settings.get("ExecStart") ?? "").map((word, index) => resolved(index === 0 ? word.replace(/^[-@:+!]+/, "") : word, home, true));
+  const command = commandOf(words);
+  if (command === "no") return "no";
+  if (command === "unknown") return "unknown";
   const given = settings.get("TimeoutStopSec") ?? settings.get("TimeoutSec");
   const timeoutS = given === undefined ? undefined : systemdSeconds(given);
   return {
-    manager, ...(isHouse(program) ? { program } : {}),
+    manager, ...(command.program === undefined ? {} : { program: command.program }),
     timeoutS: timeoutS ?? SYSTEMD_DEFAULT_S, set: timeoutS !== undefined,
     killMode: settings.get("KillMode") ?? "control-group",
     restartsAlways: settings.get("Restart") === "always",
@@ -311,6 +416,12 @@ export function readServiceText(manager: ServiceManager, text: string, home: str
     ...(env.get("HOUSEHOLD_STATE_DIR") ? { stateDir: env.get("HOUSEHOLD_STATE_DIR") } : {}),
     ...(template === undefined ? {} : { template }),
   };
+}
+
+/** `classifyService`'s settings; none for a file that doesn't run `house start`, or can't be told to. */
+export function readServiceText(manager: ServiceManager, text: string, home: string): ServiceSettings | undefined {
+  const read = classifyService(manager, text, home);
+  return typeof read === "string" ? undefined : read;
 }
 
 /** A `house` of one release (`…/releases/<tag>/bin/house`): an update leaves it behind. */
@@ -387,6 +498,12 @@ export interface ServiceView {
   mismatch?: string;
   /** What it lacks of Household's rules (`serviceWarnings`). */
   problems: string[];
+  /** Its own file runs another installation's `house` than this one's stable link: what it runs. */
+  otherInstall?: string;
+  /** A job loaded (or running) under Household's name without Household's file at its place: never taken over. */
+  strangerJob?: boolean;
+  /** Its manager didn't answer clearly: what it said. Nothing is changed until it does. */
+  uncertain?: string;
   /** Its manager has it loaded (launchd), or enabled or running (systemd). */
   loaded: boolean;
   /** systemd: enabled at login; running (or starting); its last start failed. */
@@ -419,7 +536,7 @@ export interface ServiceView {
 /** What install, remove and restart came to: what was done, in words, and what follows (for the CLI to confirm). */
 export interface ServiceOutcome {
   /** `skipped`: nothing was done, and the words say why and what to do instead. */
-  done: "installed" | "updated" | "already" | "removed" | "not-installed" | "restarting" | "skipped";
+  done: "installed" | "updated" | "already" | "removed" | "not-installed" | "restarting" | "skipped" | "declined";
   words: string[];
   /** What follows, to be confirmed: Household starts under the service; it restarts through it; it stops. */
   next?: "start" | "restart" | "stop";
@@ -433,6 +550,8 @@ export interface ServiceOutcome {
 /** The warnings `house service status` and the admin say of `view`, each a line. */
 export function serviceNotes(view: ServiceView): string[] {
   const notes: string[] = [];
+  if (view.uncertain) notes.push(`its manager didn't answer clearly (${view.uncertain}): nothing is changed until it does; try again in a moment`);
+  if (view.strangerJob) notes.push(`a job is already loaded under Household's name without Household's file at ${view.file}: Household never takes it over. Remove it the way it was set up, then run house service install`);
   for (const other of view.elsewhere) notes.push(`Household already runs under ${other}: one Household at a time, so no service of this one is installed beside it`);
   if (view.unchecked?.length) notes.push(`${view.unchecked.join(", ")} can't be read here, so Household can't tell whether it runs Household: nothing is installed or restarted until it can (make it readable, or ask whoever set it up)`);
   if (view.kind === "foreign") {
@@ -444,6 +563,7 @@ export function serviceNotes(view: ServiceView): string[] {
   for (const problem of view.problems) notes.push(problem);
   if (view.kind === "ours" && view.outdated && !view.mismatch) notes.push("its settings are older than this release's: `house service install` updates them");
   if (view.mismatch) notes.push(view.mismatch);
+  if (view.otherInstall) notes.push(`it runs another installation's \`house\` (${view.otherInstall}), not this one's: an update of this one doesn't change what it runs`);
   if (view.missing.length) notes.push(`its PATH (${(view.manager ? servicePath(view.manager) : []).join(":")}) doesn't find ${view.missing.join(" or ")}: install ${view.missing.length === 1 ? "it" : "them"} there`);
   if (view.manager === "systemd" && view.linger === false) notes.push("lingering is off, so your user services stop when you log out: to keep Household running, enable it with `sudo loginctl enable-linger $USER`");
   return notes;

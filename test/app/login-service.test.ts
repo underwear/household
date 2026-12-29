@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { accountOf, createLoginService, type LoginServiceDeps } from "../../src/app/login-service";
+import { accountOf, createLoginService, type LoginServiceDeps, type StopIdentity } from "../../src/app/login-service";
 import { serviceMarked, serviceUnit, SERVICE_LABEL } from "../../src/core/login-service";
 import { serviceFiles, type ServiceFiles, type Supervising, type Supervisor, type SupervisorState } from "../../src/infra/service-supervisor";
 import type { ServiceStop } from "../../src/infra/service-units";
@@ -35,6 +35,12 @@ interface Machine {
   load?: "starts" | "fails";
   /** Whether a stopped process goes (the default) or stays. */
   stays?: boolean;
+  /** How many times launchd's KeepAlive starts a new process right after a stop. */
+  respawns?: number;
+  /** Makes the next N loads fail (after the first `load` option's behaviour). */
+  failLoads?: number;
+  /** The staged file's commit fails (a full disk). */
+  failCommit?: boolean;
 }
 
 /** A machine: its files, its supervisor (what it was asked, in order), its lock and live processes. */
@@ -42,6 +48,7 @@ function machine(options: Machine = {}) {
   const files = new Map(Object.entries(options.files ?? {}));
   const asked: string[] = [];
   const state: SupervisorState = { loaded: false, ...options.state };
+  let next = 901, respawns = options.respawns ?? 0, failLoads = options.failLoads ?? 0;
   let holder = options.holder ? { ...options.holder, started: "" } : undefined;
   const living = new Set<number>([...(holder ? [holder.pid] : []), ...(state.pid ? [state.pid] : [])]);
   const which = (file: string) => (files.get(file) === CURRENT || files.get(file) === CURRENT_UNIT ? "current" : files.has(file) ? "other" : "none");
@@ -52,14 +59,18 @@ function machine(options: Machine = {}) {
     state: async () => ({ ...state }),
     load: async (file) => {
       asked.push(`load (${which(file)})`);
-      if (options.load === "fails") throw new Error("Bootstrap failed: 5: Input/output error");
+      if (options.load === "fails" || (failLoads > 0 && failLoads--)) throw new Error("Bootstrap failed: 5: Input/output error");
       state.loaded = true;
       if (linux) { state.enabled = true; state.active = true; }
-      if (options.load === "starts") { state.pid = 901; living.add(901); holder = { pid: 901, holder: "daemon", started: "" }; }
+      if (options.load === "starts") { const pid = next++; state.pid = pid; living.add(pid); holder = { pid, holder: "daemon", started: "" }; }
     },
     stop: async () => {
       asked.push("stop");
-      if (!options.stays && state.pid !== undefined) { living.delete(state.pid); if (holder?.pid === state.pid) holder = undefined; state.pid = undefined; if (linux) state.active = false; }
+      if (!options.stays && state.pid !== undefined) {
+        living.delete(state.pid); if (holder?.pid === state.pid) holder = undefined; state.pid = undefined; if (linux) state.active = false;
+        // KeepAlive: a new process at once.
+        if (respawns > 0) { respawns--; const pid = next++; state.pid = pid; living.add(pid); holder = { pid, holder: "daemon", started: "" }; }
+      }
     },
     restart: async () => { asked.push("restart"); if (state.pid) { living.delete(state.pid); state.pid = 902; living.add(902); holder = { pid: 902, holder: "daemon", started: "" }; } },
     unload: async () => { asked.push("unload"); state.loaded = false; state.enabled = false; },
@@ -76,6 +87,10 @@ function machine(options: Machine = {}) {
       asked.push(`write (${there === undefined ? "new" : "over its own"})`); files.set(file, text);
     },
     remove: (file, owned) => { const there = files.get(file); if (there === undefined || !owned(there)) return false; asked.push("rm"); files.delete(file); return true; },
+    stage: (file, text) => {
+      asked.push("stage");
+      return { commit: (owned) => { if (options.failCommit) throw new Error("No space left on device"); io.write(file, text, owned); }, discard: () => {} };
+    },
   };
   const deps: LoginServiceDeps = {
     platform: options.platform ?? "darwin", home: HOME, paths, house: HOUSE, supervisor, files: io,
@@ -84,8 +99,13 @@ function machine(options: Machine = {}) {
     wait: async () => {}, now: (() => { let clock = 0; return () => (clock += 1_000); })(),
   };
   /** A Household outside the service (pid 77), stopped through its API: its lock goes. */
-  const takeOver = (pid = 77) => ({ pid, stop: async () => { asked.push("api stop"); if (!options.stays) { holder = undefined; living.delete(77); } }, startAgain: () => { asked.push("started again in the background"); } });
-  return { deps, files, asked, state, service: createLoginService(deps), takeOver };
+  const stops: StopIdentity[] = [];
+  const takeOver = (pid = 77, comesBack = true) => ({
+    pid,
+    stop: async (identity: StopIdentity) => { stops.push(identity); asked.push("api stop"); if (!options.stays) { holder = undefined; living.delete(77); } },
+    startAgain: () => { asked.push("started again in the background"); if (comesBack) { holder = { pid: 77, holder: "daemon", started: "" }; living.add(77); } },
+  });
+  return { deps, files, asked, state, stops, service: createLoginService(deps), takeOver, setHolder: (pid: number | undefined) => { holder = pid === undefined ? undefined : { pid, holder: "daemon", started: "" }; if (pid) living.add(pid); } };
 }
 const words = (promise: Promise<unknown>) => promise.then(() => "done", (error: Error) => error.message);
 
@@ -105,40 +125,6 @@ test("a load that fails leaves nothing behind: the file it wrote goes, and it is
   expect(m.asked).toEqual(["write (new)", "load (current)", "rm"]);
 });
 
-test("a running Household that answers: stopped through its API with the owner's word, its lock waited for, then installed", async () => {
-  const m = machine({ holder: { pid: 77, holder: "daemon" }, load: "starts" });
-  expect(await words(m.service.install())).toStartWith("Household is running (pid 77) outside the service: stop it");
-  expect(await words(m.service.install(m.takeOver(78)))).toBe("another Household (pid 77) runs now than the one you confirmed (pid 78): nothing was done, run this again");
-  expect(m.asked).toEqual([]);
-  expect(await m.service.install(m.takeOver())).toMatchObject({ done: "installed", next: "start", before: 77 });
-  expect(m.asked).toEqual(["api stop", "write (new)", "load (current)"]);
-});
-
-test("the stop-then-install whose load fails starts Household again in the background: never nothing running", async () => {
-  const m = machine({ holder: { pid: 77, holder: "daemon" }, load: "fails" });
-  expect(await words(m.service.install(m.takeOver()))).toBe("Bootstrap failed: 5: Input/output error. The Household that ran was started again in the background: nothing else changed");
-  expect(m.asked).toEqual(["api stop", "write (new)", "load (current)", "rm", "started again in the background"]);
-  expect(m.files.has(PLIST)).toBe(false);
-  // One that doesn't stop in time: nothing else done (it stops in its own time).
-  const stuck = machine({ holder: { pid: 77, holder: "daemon" }, stays: true });
-  expect(await words(stuck.service.install(stuck.takeOver()))).toBe("Household (pid 77) is still stopping: nothing else was done. Run this again once it has stopped (house status no longer finds it)");
-  expect(stuck.asked).toEqual(["api stop"]);
-});
-
-test("its own older file: what runs stopped and gone first, unloaded, rewritten over its own, loaded; put back if the load fails", async () => {
-  const m = machine({ files: { [PLIST]: OLDER }, state: { loaded: true, pid: 41 }, holder: { pid: 41, holder: "daemon" }, load: "starts" });
-  expect(await m.service.install()).toMatchObject({ done: "updated", next: "restart", before: 41 });
-  expect(m.asked).toEqual(["stop", "unload", "write (over its own)", "reread", "load (current)"]);
-  const failing = machine({ files: { [PLIST]: OLDER }, state: { loaded: true }, load: "fails" });
-  expect(await words(failing.service.install())).toBe("Bootstrap failed: 5: Input/output error: its earlier settings were put back");
-  expect(failing.files.get(PLIST)).toBe(OLDER);
-  // Opus M1: launchd's bootout never while it still runs.
-  const stuck = machine({ files: { [PLIST]: OLDER }, state: { loaded: true, pid: 41 }, holder: { pid: 41, holder: "daemon" }, stays: true });
-  expect(await stuck.service.install()).toMatchObject({ done: "skipped", trouble: "Household didn't stop in time" });
-  expect(stuck.asked).toEqual(["stop"]);
-  expect(stuck.files.get(PLIST)).toBe(OLDER);
-});
-
 test("GPT H2, A: a file Household didn't write is never replaced or removed: another program's, one set up by hand, one that can't be read", async () => {
   const other = "[Service]\nExecStart=/opt/other/bin/sync\n";
   const cases: [Machine, string][] = [
@@ -155,42 +141,6 @@ test("GPT H2, A: a file Household didn't write is never replaced or removed: ano
       expect(m.asked).toEqual([]);
     }
   }
-});
-
-test("GPT A: a file replaced meanwhile (during the manager's query) is never written over: the real file, checked at the rename", async () => {
-  const home = tempDir();
-  const file = serviceUnit({ manager: "launchd", home, house: `${home}/.household/bin/house` }).file;
-  mkdirSync(dirname(file), { recursive: true });
-  const older = serviceUnit({ manager: "launchd", home, house: `${home}/.household/bin/house` }).text.replace("(template 1)", "(template 0)");
-  writeFileSync(file, older);
-  const m = machine({ state: { loaded: true } });
-  const service = createLoginService({ ...m.deps, home, files: serviceFiles, supervisor: { ...m.deps.supervisor!, unload: async () => { writeFileSync(file, "unmarked replacement"); } }, paths: { configFile: join(home, ".config/household/household.yaml"), stateDir: join(home, ".local/state/household") } });
-  expect(await words(service.install())).toBe(`${file} changed meanwhile, to a file Household didn't write: it is left as it is, and nothing was written`);
-  expect(serviceFiles.read(file)).toBe("unmarked replacement");
-});
-
-test("GPT B: nothing is done to a manager's job by its name when Household's own file isn't there", async () => {
-  const orphan = machine({ state: { loaded: true, pid: 901 } });
-  expect(await orphan.service.remove()).toMatchObject({ done: "not-installed", words: [`nothing to remove: Household's file isn't at ${PLIST}, so the job loaded under its name is left alone (launchctl bootout gui/$(id -u)/${SERVICE_LABEL} stops it, if it is yours)`] });
-  expect(orphan.asked).toEqual([]);
-  expect(await orphan.service.restart()).toMatchObject({ done: "not-installed" });
-  expect(orphan.asked).toEqual([]);
-});
-
-test("remove: its own file; what runs stopped and gone, then unloaded, then the file (read again) deleted", async () => {
-  const m = machine({ files: { [PLIST]: CURRENT }, state: { loaded: true, pid: 41 }, holder: { pid: 41, holder: "daemon" } });
-  expect(await m.service.remove()).toMatchObject({ done: "removed", next: "stop", before: 41 });
-  expect(m.asked).toEqual(["stop", "unload", "rm", "reread"]);
-  const stuck = machine({ files: { [PLIST]: CURRENT }, state: { loaded: true, pid: 41 }, holder: { pid: 41, holder: "daemon" }, stays: true });
-  expect(await stuck.service.remove()).toMatchObject({ done: "skipped", trouble: "Household didn't stop in time" });
-  expect(stuck.asked).toEqual(["stop"]);
-  expect(stuck.files.has(PLIST)).toBe(true);
-  // Replaced by someone else's file right before the delete: left.
-  const swapped = machine({ files: { [PLIST]: CURRENT }, state: { loaded: true } });
-  const unload = swapped.deps.supervisor!.unload;
-  swapped.deps.supervisor!.unload = async () => { swapped.files.set(PLIST, BY_HAND); await unload(); };
-  expect(await createLoginService(swapped.deps).remove()).toMatchObject({ done: "skipped", trouble: "its file changed meanwhile" });
-  expect(swapped.files.get(PLIST)).toBe(BY_HAND);
 });
 
 test("restart (and house update) only on affirmative evidence: its own file, loaded, the lock held by the service's very process", async () => {
@@ -254,17 +204,6 @@ test("GPT M3, I: a file of its own for other folders, or whose command can't be 
   expect(unreadable.asked).toEqual([]);
 });
 
-test("GPT M1: systemd's enabled and running apart: already on needs both; enabled, not running is loaded (enable --now); a lock held by a command refuses", async () => {
-  const both = machine({ platform: "linux", files: { [UNIT]: CURRENT_UNIT }, state: { loaded: true, enabled: true, active: true, pid: 41 }, holder: { pid: 41, holder: "daemon" } });
-  expect(await both.service.install()).toMatchObject({ done: "already" });
-  for (const state of [{ loaded: true, enabled: true, active: false }, { loaded: true, enabled: false, active: true }]) {
-    const m = machine({ platform: "linux", files: { [UNIT]: CURRENT_UNIT }, state });
-    expect(await m.service.install()).toMatchObject({ done: "installed", next: "start" });
-    expect(m.asked).toEqual(["load (current)"]);
-  }
-  expect(await words(machine({ holder: { pid: 5, holder: "export" } }).service.install())).toBe("`house export` is running (pid 5): wait for it to finish, then run this again");
-});
-
 test("refused: another system, a checkout, the user's home not known", async () => {
   expect(await words(machine({ platform: "win32" }).service.install())).toBe("Household runs as a login service on macOS (launchd) and Linux (systemd) only");
   const m = machine();
@@ -287,4 +226,171 @@ test("probe: who holds the lock, and the process the service runs (what the CLI 
   const m = machine({ files: { [PLIST]: CURRENT }, state: { loaded: true, pid: 41 }, holder: { pid: 41, holder: "daemon" } });
   expect(await m.service.probe()).toEqual({ holder: 41, servicePid: 41, loaded: true });
   expect(serviceMarked(m.files.get(PLIST)!)).toBe(true);
+});
+
+test("GPT P, P2: a running Household that answers is stopped only as the one confirmed: its pid, its lock's start and this command's folders go with the stop; then installed and confirmed", async () => {
+  const m = machine({ holder: { pid: 77, holder: "daemon" }, load: "starts" });
+  expect(await words(m.service.install())).toStartWith("Household is running (pid 77) outside the service: stop it");
+  expect(await words(m.service.install(m.takeOver(78)))).toBe("another Household (pid 77) runs now than the one you confirmed (pid 78): nothing was done, run this again");
+  expect(m.asked).toEqual([]);
+  const outcome = await m.service.install(m.takeOver());
+  expect(outcome).toMatchObject({ done: "installed", before: 77, words: [`installed ${PLIST}: Household starts now, and whenever you log in`, "Household runs under its login service (pid 901)"] });
+  expect(outcome.next).toBeUndefined(); // confirmed here already
+  expect(m.asked).toEqual(["api stop", "write (new)", "load (current)"]);
+  expect(m.stops).toEqual([{ pid: 77, started: "", configFile: paths.configFile, stateDir: paths.stateDir }]);
+  // The lock changed hands after the owner confirmed (P): nothing is asked of the new one.
+  const swapped = machine({ holder: { pid: 77, holder: "daemon" } });
+  const services = swapped.deps.services;
+  const service = createLoginService({ ...swapped.deps, services: async () => { swapped.setHolder(88); return services(); } });
+  expect(await words(service.install(swapped.takeOver(77)))).toBe("another Household (pid 88) runs now than the one you confirmed (pid 77): nothing was done, run this again");
+  expect(swapped.asked).toEqual([]);
+  // The daemon refuses (it isn't the one confirmed: 409): nothing is done.
+  const refused = machine({ holder: { pid: 77, holder: "daemon" } });
+  const take = { ...refused.takeOver(), stop: async () => { throw new Error("daemon: a different Household is running (pid 88) than the one confirmed (pid 77): nothing was stopped"); } };
+  expect(await words(refused.service.install(take))).toBe("Household (pid 77) wasn't asked to stop: daemon: a different Household is running (pid 88) than the one confirmed (pid 77): nothing was stopped. Nothing was done");
+  expect(refused.asked).toEqual([]);
+});
+
+test("GPT F1, D2: a failed hand-over brings the Household that ran back, said only once it answers; else that nothing runs", async () => {
+  const m = machine({ holder: { pid: 77, holder: "daemon" }, load: "fails" });
+  expect(await words(m.service.install(m.takeOver()))).toBe("Bootstrap failed: 5: Input/output error. The Household that ran was started again in the background (pid 77): nothing else changed");
+  expect(m.asked).toEqual(["api stop", "write (new)", "load (current)", "rm", "started again in the background"]);
+  expect(m.files.has(PLIST)).toBe(false);
+  const lost = machine({ holder: { pid: 77, holder: "daemon" }, load: "fails" });
+  expect(await words(lost.service.install(lost.takeOver(77, false)))).toBe("Bootstrap failed: 5: Input/output error. Household is not running: start it with house start");
+  // D2: the load answers, but nothing comes up under it: taken away again, and the one that ran comes back.
+  const silent = machine({ holder: { pid: 77, holder: "daemon" } });
+  expect(await words(silent.service.install(silent.takeOver()))).toBe("its service didn't start Household (`house service status` says what is there). The Household that ran was started again in the background (pid 77): nothing else changed");
+  expect(silent.asked).toEqual(["api stop", "write (new)", "load (current)", "unload", "rm", "reread", "started again in the background"]);
+  // A current loaded file (its job waiting on the lock): after the stop, its Household is waited for as ever.
+  const loaded = machine({ files: { [PLIST]: CURRENT }, state: { loaded: true }, holder: { pid: 77, holder: "daemon" } });
+  const quiet = await words(loaded.service.install(loaded.takeOver()));
+  expect(quiet).toStartWith("its service didn't start Household");
+  expect(loaded.asked).toEqual(["api stop", "started again in the background"]);
+  // One that doesn't stop in time: nothing else done.
+  const stuck = machine({ holder: { pid: 77, holder: "daemon" }, stays: true });
+  expect(await words(stuck.service.install(stuck.takeOver()))).toBe("Household (pid 77) is still stopping: nothing else was done. Run this again once it has stopped (house status no longer finds it)");
+  expect(stuck.asked).toEqual(["api stop"]);
+});
+
+test("GPT F2: its own older file: staged first, what runs stopped and gone, unloaded, put in place, loaded and confirmed; any failure after the stop puts the earlier file back and confirms it", async () => {
+  const m = machine({ files: { [PLIST]: OLDER }, state: { loaded: true, pid: 41 }, holder: { pid: 41, holder: "daemon" }, load: "starts" });
+  expect(await m.service.install()).toMatchObject({ done: "updated", before: 41, words: [`updated ${PLIST}: Household runs with this release's settings`, "Household runs under its login service (pid 901)"] });
+  expect(m.asked).toEqual(["stage", "stop", "unload", "write (over its own)", "reread", "load (current)"]);
+  // The commit fails (a full disk): the earlier file loaded again and confirmed.
+  const full = machine({ files: { [PLIST]: OLDER }, state: { loaded: true, pid: 41 }, holder: { pid: 41, holder: "daemon" }, load: "starts", failCommit: true });
+  expect(await words(full.service.install())).toBe("No space left on device: its earlier settings were put back, and Household runs under them again");
+  expect(full.files.get(PLIST)).toBe(OLDER);
+  expect(full.asked.slice(-3)).toEqual(["write (over its own)", "reread", "load (other)"]);
+  // The new file's load fails, the earlier one's too: both said, with where things stand and how to bring them back.
+  const both = machine({ files: { [PLIST]: OLDER }, state: { loaded: true, pid: 41 }, holder: { pid: 41, holder: "daemon" }, load: "starts", failLoads: 2 });
+  expect(await words(both.service.install())).toBe(`Bootstrap failed: 5: Input/output error. Putting its earlier settings back failed too: Bootstrap failed: 5: Input/output error. Household isn't running under its service now, and ${PLIST} holds its earlier settings. To bring it back: launchctl bootstrap gui/$(id -u) ${PLIST}, or house start`);
+  // Staging fails: nothing stopped.
+  const nowhere = machine({ files: { [PLIST]: OLDER }, state: { loaded: true, pid: 41 }, holder: { pid: 41, holder: "daemon" } });
+  nowhere.deps.files.stage = () => { throw new Error("EACCES: permission denied"); };
+  expect(await words(createLoginService(nowhere.deps).install())).toBe("EACCES: permission denied");
+  expect(nowhere.asked).toEqual([]);
+  // Opus M1: never past the stop while it still runs.
+  const stuck = machine({ files: { [PLIST]: OLDER }, state: { loaded: true, pid: 41 }, holder: { pid: 41, holder: "daemon" }, stays: true });
+  expect(await stuck.service.install()).toMatchObject({ done: "skipped", trouble: "its service was left as it was" });
+  expect(stuck.asked).toEqual(["stage", "stop"]);
+  expect(stuck.files.get(PLIST)).toBe(OLDER);
+});
+
+test("GPT A: a file replaced meanwhile (during the manager's query) is never written over: the real file, checked at the commit", async () => {
+  const home = tempDir();
+  const unit = serviceUnit({ manager: "launchd", home, house: `${home}/.household/bin/house` });
+  mkdirSync(dirname(unit.file), { recursive: true });
+  writeFileSync(unit.file, unit.text.replace("(template 1)", "(template 0)"));
+  const m = machine({ state: { loaded: true }, load: "starts" });
+  const service = createLoginService({ ...m.deps, home, files: serviceFiles, supervisor: { ...m.deps.supervisor!, unload: async () => { writeFileSync(unit.file, "unmarked replacement"); } }, paths: { configFile: join(home, ".config/household/household.yaml"), stateDir: join(home, ".local/state/household") } });
+  expect(await words(service.install())).toStartWith(`${unit.file} changed meanwhile, to a file Household didn't write: it is left as it is, and nothing was written`);
+  expect(serviceFiles.read(unit.file)).toBe("unmarked replacement");
+});
+
+test("GPT B: a job loaded under Household's name without its file is never taken over: install refuses, then remove and restart leave it alone", async () => {
+  for (const options of [{ state: { loaded: true, pid: 901 } }, { platform: "linux", state: { loaded: true, active: true, enabled: false, pid: 901 } }] as Machine[]) {
+    const m = machine(options);
+    expect((await m.service.status()).strangerJob).toBe(true);
+    expect(await words(m.service.install())).toStartWith("a job is already loaded under Household's name");
+    expect(m.files.size).toBe(0);
+    expect(await m.service.remove()).toMatchObject({ done: "not-installed" });
+    expect(await m.service.restart()).toMatchObject({ done: "not-installed" });
+    expect(m.asked).toEqual([]);
+  }
+});
+
+test("remove: asked against what it finds when it acts; stopped (KeepAlive's new process too) and confirmed gone, unloaded and confirmed, the file read again and deleted", async () => {
+  const m = machine({ files: { [PLIST]: CURRENT }, state: { loaded: true, pid: 41 }, holder: { pid: 41, holder: "daemon" }, respawns: 1 });
+  const shown: (number | undefined)[] = [];
+  expect(await m.service.remove(async (now) => { shown.push(now.pid); return true; })).toMatchObject({ done: "removed", next: "stop", before: 41 });
+  expect(shown).toEqual([41]);
+  expect(m.asked).toEqual(["stop", "stop", "unload", "rm", "reread"]); // G: the replacement stopped too, before bootout
+  // P4: declined against what runs now.
+  const declined = machine({ files: { [PLIST]: CURRENT }, state: { loaded: true, pid: 41 }, holder: { pid: 41, holder: "daemon" } });
+  expect(await declined.service.remove(async () => false)).toMatchObject({ done: "declined", words: ["Nothing changed."] });
+  expect(declined.asked).toEqual([]);
+  const stuck = machine({ files: { [PLIST]: CURRENT }, state: { loaded: true, pid: 41 }, holder: { pid: 41, holder: "daemon" }, stays: true });
+  expect(await stuck.service.remove()).toMatchObject({ done: "skipped", trouble: "its service was left as it is" });
+  expect(stuck.files.has(PLIST)).toBe(true);
+  const swapped = machine({ files: { [PLIST]: CURRENT }, state: { loaded: true } });
+  const unload = swapped.deps.supervisor!.unload;
+  swapped.deps.supervisor!.unload = async () => { swapped.files.set(PLIST, BY_HAND); await unload(); };
+  expect(await createLoginService(swapped.deps).remove()).toMatchObject({ done: "skipped", trouble: "its file changed meanwhile" });
+  expect(swapped.files.get(PLIST)).toBe(BY_HAND);
+  // G: an unload its manager doesn't confirm: not "removed", the file kept.
+  const sticky = machine({ files: { [PLIST]: CURRENT }, state: { loaded: true } });
+  sticky.deps.supervisor!.unload = async () => { throw new Error("launchctl bootout gui/501/dev.agents-household.house failed: it is still loaded a minute later"); };
+  expect(await createLoginService(sticky.deps).remove()).toMatchObject({ done: "skipped", trouble: "its job wasn't confirmed gone" });
+  expect(sticky.files.has(PLIST)).toBe(true);
+});
+
+test("GPT G, M: on a state its manager doesn't answer clearly, nothing destructive is done", async () => {
+  const m = machine({ files: { [PLIST]: CURRENT }, state: { loaded: false, unknown: "launchctl print gui/501/dev.agents-household.house: timed out" }, holder: { pid: 77, holder: "daemon" } });
+  expect((await m.service.status()).uncertain).toBe("launchctl print gui/501/dev.agents-household.house: timed out");
+  for (const verb of ["install", "remove", "restart"] as const) expect(await words(m.service[verb]())).toStartWith("its manager didn't answer clearly (launchctl print gui/501/dev.agents-household.house: timed out): nothing was done");
+  const list = machine({ holder: { pid: 77, holder: "daemon" }, owner: "unknown" as unknown as Supervising });
+  expect(await words(list.service.install(list.takeOver()))).toStartWith("its manager didn't answer clearly (which service runs Household (pid 77) can't be told)");
+  expect([m.asked, list.asked]).toEqual([[], []]);
+});
+
+test("GPT D1: systemd running, only not enabled at login: enabled, and nothing waited for; already on needs both; a lock held by a command refuses", async () => {
+  const both = machine({ platform: "linux", files: { [UNIT]: CURRENT_UNIT }, state: { loaded: true, enabled: true, active: true, pid: 41 }, holder: { pid: 41, holder: "daemon" } });
+  expect(await both.service.install()).toMatchObject({ done: "already" });
+  const disabled = machine({ platform: "linux", files: { [UNIT]: CURRENT_UNIT }, state: { loaded: true, enabled: false, active: true, pid: 41 }, holder: { pid: 41, holder: "daemon" } });
+  const enabled = await disabled.service.install();
+  expect(enabled).toMatchObject({ done: "updated", words: ["enabled: Household now starts when you log in"] });
+  expect([enabled.next, enabled.before]).toEqual([undefined, undefined]);
+  expect(disabled.asked).toEqual(["load (current)"]);
+  const stopped = machine({ platform: "linux", files: { [UNIT]: CURRENT_UNIT }, state: { loaded: true, enabled: true, active: false } });
+  expect(await stopped.service.install()).toMatchObject({ done: "installed", next: "start" });
+  expect(await words(machine({ holder: { pid: 5, holder: "export" } }).service.install())).toBe("`house export` is running (pid 5): wait for it to finish, then run this again");
+});
+
+test("GPT P3, Q: restart re-reads what runs right before acting, and never restarts another installation's service", async () => {
+  const m = machine({ files: { [PLIST]: CURRENT }, state: { loaded: true, pid: 41 }, holder: { pid: 41, holder: "daemon" } });
+  const state = m.deps.supervisor!.state;
+  let calls = 0;
+  const service = createLoginService({ ...m.deps, supervisor: { ...m.deps.supervisor!, state: async () => (++calls === 2 ? { loaded: true } : state()) } });
+  expect(await service.restart()).toMatchObject({ done: "skipped", words: ["what runs changed meanwhile, so nothing is restarted: `house service status` says what runs"] });
+  expect(m.asked).toEqual([]);
+  const other = serviceUnit({ manager: "launchd", home: HOME, house: `${HOME}/previous/bin/house` }).text;
+  const elsewhere = machine({ files: { [PLIST]: other }, state: { loaded: true, pid: 41 }, holder: { pid: 41, holder: "daemon" } });
+  expect((await elsewhere.service.status()).otherInstall).toBe(`${HOME}/previous/bin/house`);
+  expect(await elsewhere.service.restart()).toMatchObject({ done: "skipped", words: [`this service runs another installation (${HOME}/previous/bin/house), not this one's (${HOUSE}): nothing is restarted, as it wouldn't run this release`] });
+  expect(elsewhere.asked).toEqual([]);
+});
+
+test("GPT I: with the user's home not known, nothing changes, a removal neither", async () => {
+  const m = machine({ files: { [PLIST]: CURRENT }, state: { loaded: true, pid: 41 }, holder: { pid: 41, holder: "daemon" } });
+  const service = createLoginService({ ...m.deps, unavailable: "Household can't tell your home folder from the user database" });
+  for (const verb of ["install", "remove", "restart"] as const) expect(await words(service[verb]())).toBe("Household can't tell your home folder from the user database");
+  expect(m.asked).toEqual([]);
+  expect(await accountOf("darwin", 501, async (command) => ({ ok: command[0] !== "/usr/bin/id", stdout: command[0] === "/usr/bin/id" ? "u" : "NFSHomeDirectory: /Users/u", stderr: "" }))).toBeUndefined();
+});
+
+test("GPT G: \"removed\" only once its manager confirms the job gone after the unload", async () => {
+  const m = machine({ files: { [PLIST]: CURRENT }, state: { loaded: true } });
+  m.deps.supervisor!.unload = async () => { m.asked.push("unload (still listed)"); };
+  expect(await createLoginService(m.deps).remove()).toMatchObject({ done: "skipped", trouble: "its job wasn't confirmed gone" });
 });

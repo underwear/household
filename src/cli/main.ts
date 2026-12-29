@@ -41,7 +41,7 @@ import type { SetupCatalog } from "../core/onboarding";
 import { onboard, onboardingStart, runnableNow, setupThroughDaemon, type OnboardDeps } from "./onboard";
 import { update } from "./update";
 import { restartAfterUpdate, runService, SERVICE_USAGE, type ServiceCommandDeps } from "./service";
-import { machineLoginService } from "../app/login-service";
+import { accountOf, machineLoginService } from "../app/login-service";
 import { installedHouse } from "../infra/release";
 import { consoleTerminal } from "./terminal";
 import { daemonWatch } from "./telegram/setup-watch";
@@ -293,9 +293,9 @@ function serviceCommands(paths: Paths): ServiceCommandDeps {
       return "absent" in answer ? "absent" : { status: answer.result.status, body: answer.result.body };
     },
     // Its answer is not waited on for good: the lock is what tells the stop is done.
-    stopDaemon: async () => { await callControlOnce(paths.socket, "/stop", {}, { timeoutMs: 10_000 }).catch((error: unknown) => { if (!(error instanceof UnknownOutcome)) throw error; }); },
+    stopDaemon: async (identity) => { await callControlOnce(paths.socket, "/stop", identity, { timeoutMs: 10_000 }).catch((error: unknown) => { if (!(error instanceof UnknownOutcome)) throw error; }); },
     startInBackground: () => startDetached({ execPath: process.execPath, argv: process.argv, env: process.env, stateDir: paths.stateDir }),
-    local: () => (local ??= machineLoginService({ platform: process.platform, uid: process.getuid?.() ?? 0, paths, house: installedHouse(), fallbackHome: homedir(), say })),
+    local: () => (local ??= machineLoginService({ platform: process.platform, uid: process.getuid?.() ?? 0, paths, house: installedHouse(), fallbackHome: homedir(), say, answers: async () => (await daemonState(paths.socket).catch(() => undefined)) === "running" })),
     // Bounded: a Household that takes the connection and never answers is no answer.
     state: () => Promise.race([daemonState(paths.socket).catch(() => undefined), Bun.sleep(5_000).then(() => undefined)]),
     asking: { interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY), ask: (question) => consoleTerminal().ask(question) },
@@ -307,7 +307,8 @@ function serviceCommands(paths: Paths): ServiceCommandDeps {
 async function checkUp(paths: Paths, config: ConfigStore): Promise<void> {
   const findings = await doctor({
     paths, config, run: runCommand,
-    images: imageSources(), systemTmp: tmpdir(), services: { home: homedir(), platform: process.platform },
+    // Where launchd and systemd look: the user database's home, whatever HOME says.
+    images: imageSources(), systemTmp: tmpdir(), services: { home: (await accountOf(process.platform, process.getuid?.() ?? 0))?.home ?? homedir(), platform: process.platform },
     which: (command) => Bun.which(command) ?? undefined, socketPlatform: process.platform,
   });
   for (const { ok, text, warning } of findings) say(`${warning ? "!" : ok ? "✓" : "✗"} ${text}`);

@@ -29,6 +29,11 @@ export interface SupervisorState {
   active?: boolean;
   /** systemd: its last start failed (`ActiveState=failed`). */
   failed?: boolean;
+  /**
+   * Its manager didn't answer clearly (a query that failed or timed out, not a confirmed "no such job"): what it said.
+   * Nothing destructive is done on such a state.
+   */
+  unknown?: string;
 }
 
 /** The service that runs a process as its own (its main process, or one that runs `house start`), and in which scope. */
@@ -46,14 +51,20 @@ export interface Supervisor {
    * `stop` (returns once stopped, within the unit's own `TimeoutStopSec`).
    */
   stop(): Promise<void>;
-  /** Restarts it with its file as its manager has it: launchd `kill SIGTERM` (`KeepAlive` starts it again), systemd `restart`. */
+  /**
+   * Restarts it with its file as its manager has it, only if it runs: launchd `kill SIGTERM` (`KeepAlive` starts it
+   * again), systemd `try-restart` (a stopped unit stays stopped).
+   */
   restart(): Promise<void>;
-  /** No longer loaded (launchd: bootout, waited for until launchd lets it go) or enabled (systemd: disable). Only once its process is gone. */
+  /**
+   * No longer loaded (launchd: bootout, waited for until launchd confirms the job gone) or enabled (systemd: disable).
+   * Only once its process is gone. Throws unless that is confirmed.
+   */
   unload(): Promise<void>;
   /** systemd: forget a unit file removed or changed (`daemon-reload`); launchd: nothing. */
   reread(): Promise<void>;
-  /** The service of this manager that runs `pid` as its own, when one does. */
-  supervisorOf(pid: number): Promise<Supervising | undefined>;
+  /** The service of this manager that runs `pid` as its own, when one does; `unknown` when its manager didn't answer clearly. */
+  supervisorOf(pid: number): Promise<Supervising | "unknown" | undefined>;
   /** systemd: whether the user's services run while they are logged out (lingering); none where it doesn't apply or can't be told. */
   linger(): Promise<boolean | undefined>;
 }
@@ -62,6 +73,8 @@ export type Run = (command: string[], options?: { timeoutMs?: number }) => Promi
 /** How long a stop or restart through systemd may take: the stop's whole bound at the manager, and a margin. */
 const STOP_COMMAND_MS = (SERVICE_STOP_TIMEOUT_S + 30) * 1000;
 
+/** launchd's words for a job it doesn't have (print, bootout): a confirmed absence, unlike a query that fails. */
+const NOT_FOUND = /could not find service|no such process|\b113\b/i;
 /** launchd's words for a bootstrap of a service it has loaded already. */
 const ALREADY_LOADED = /already loaded|service is already|bootstrap failed: 17|bootstrap failed: 37/i;
 
@@ -77,22 +90,28 @@ export function launchdSupervisor({ uid, launchctl = "/bin/launchctl", run = run
   const domain = `gui/${uid}`;
   const target = `${domain}/${SERVICE_LABEL}`;
   const failed = (what: string, result: { stderr: string; stdout: string }) => new HouseholdError(`launchctl ${what} failed: ${(result.stderr || result.stdout).trim() || "no reason given"}`);
-  const loaded = async () => (await run([launchctl, "print", target], { timeoutMs: 10_000 })).ok;
+  /** What `launchctl print` says: loaded (and its pid), confirmed absent, or unclear. */
+  const print = async (): Promise<SupervisorState> => {
+    const printed = await run([launchctl, "print", target], { timeoutMs: 10_000 });
+    if (printed.ok) {
+      const pid = Number(/^\s*pid = (\d+)\s*$/m.exec(printed.stdout)?.[1]);
+      return { loaded: true, ...(pid > 0 ? { pid } : {}) };
+    }
+    if (NOT_FOUND.test(`${printed.stderr}\n${printed.stdout}`)) return { loaded: false };
+    return { loaded: false, unknown: `launchctl print ${target}: ${(printed.stderr || printed.stdout).trim() || "no answer"}` };
+  };
   return {
     manager: "launchd",
     unusable: async () => undefined,
-    async state() {
-      const printed = await run([launchctl, "print", target], { timeoutMs: 10_000 });
-      if (!printed.ok) return { loaded: false };
-      const pid = Number(/^\s*pid = (\d+)\s*$/m.exec(printed.stdout)?.[1]);
-      return { loaded: true, ...(pid > 0 ? { pid } : {}) };
-    },
+    state: print,
     async load(file) {
       let last = { stdout: "", stderr: "" };
       for (let attempt = 0; attempt < 5; attempt++) {
         if (attempt) await wait(2_000);
         const result = await run([launchctl, "bootstrap", domain, file], { timeoutMs: 30_000 });
-        if (result.ok || ALREADY_LOADED.test(result.stderr)) return;
+        if (result.ok) return;
+        // A job under its name that came meanwhile: someone else's until proven otherwise, never taken for this one.
+        if (ALREADY_LOADED.test(`${result.stderr}${result.stdout}`)) throw new HouseholdError(`a job is already loaded under Household's name (${SERVICE_LABEL}) that this didn't load: nothing was taken over`);
         last = result;
       }
       throw failed(`bootstrap ${domain} ${file}`, last);
@@ -104,8 +123,11 @@ export function launchdSupervisor({ uid, launchctl = "/bin/launchctl", run = run
     async restart() { await this.stop(); },
     async unload() {
       const result = await run([launchctl, "bootout", target], { timeoutMs: 30_000 });
-      // Until launchd lets it go (a bootout may return first), at most a minute.
-      for (let waited = 0; await loaded(); waited++) {
+      // Until launchd confirms it gone (a bootout may return first), at most a minute; an unclear answer is no "gone".
+      for (let waited = 0; ; waited++) {
+        const now = await print();
+        if (now.unknown) throw failed(`bootout ${target}`, { stdout: "", stderr: `then ${now.unknown}` });
+        if (!now.loaded) return;
         if (waited >= 60) throw failed(`bootout ${target}`, result.ok ? { stdout: "", stderr: "it is still loaded a minute later" } : result);
         await wait(1_000);
       }
@@ -113,7 +135,7 @@ export function launchdSupervisor({ uid, launchctl = "/bin/launchctl", run = run
     reread: async () => {},
     async supervisorOf(pid) {
       const listed = await run([launchctl, "list"], { timeoutMs: 10_000 });
-      if (!listed.ok) return undefined;
+      if (!listed.ok) return "unknown";
       for (const line of listed.stdout.split("\n")) {
         const [first, , label] = line.trim().split(/\s+/);
         if (first === String(pid) && label) return { name: label, scope: "user" };
@@ -152,7 +174,7 @@ export function systemdSupervisor({ user, systemctl = "systemctl", loginctl = "l
     },
     async state() {
       const answer = await run(ctl("show", SYSTEMD_UNIT, "--property=LoadState,ActiveState,UnitFileState,MainPID"), { timeoutMs: 10_000 });
-      if (!answer.ok) return { loaded: false };
+      if (!answer.ok) return { loaded: false, unknown: `systemctl --user show ${SYSTEMD_UNIT}: ${(answer.stderr || answer.stdout).trim() || "no answer"}` };
       const values = shown(answer.stdout);
       const pid = Number(values.get("MainPID"));
       const enabled = values.get("UnitFileState") === "enabled";
@@ -165,7 +187,7 @@ export function systemdSupervisor({ user, systemctl = "systemctl", loginctl = "l
       await must(["enable", "--now", SYSTEMD_UNIT]);
     },
     async stop() { await must(["stop", SYSTEMD_UNIT], STOP_COMMAND_MS); },
-    async restart() { await must(["restart", SYSTEMD_UNIT], STOP_COMMAND_MS); },
+    async restart() { await must(["try-restart", SYSTEMD_UNIT], STOP_COMMAND_MS); },
     async unload() { await must(["disable", SYSTEMD_UNIT]); },
     async reread() { await must(["daemon-reload"]); },
     async supervisorOf(pid) {
@@ -180,7 +202,7 @@ export function systemdSupervisor({ user, systemctl = "systemctl", loginctl = "l
       // Inside a user manager (`…/user@<uid>.service/…`), or the system's.
       const scope = /\/user@\d+\.service\/./.test(path) && name !== path.split("/").find((part) => /^user@\d+\.service$/.test(part)) ? "user" : "system";
       const answer = await run([systemctl, `--${scope}`, "show", name, "--property=MainPID,ExecStart"], { timeoutMs: 10_000 });
-      if (!answer.ok) return undefined;
+      if (!answer.ok) return "unknown";
       const values = shown(answer.stdout);
       // Its own process, or a unit that runs `house start` (with a wrapper between): it supervises Household. A
       // process merely inside a unit (a terminal of code-server.service) is not supervised by it.
@@ -195,17 +217,21 @@ export function systemdSupervisor({ user, systemctl = "systemctl", loginctl = "l
   };
 }
 
+/** A file written beside its target, not yet in place: put in place (`commit`, as `ServiceFiles.write` checks), or thrown away. */
+export interface Staged {
+  commit(owned: (text: string) => boolean): void;
+  discard(): void;
+}
+
 /** The service's file. Household writes and removes only its own (`owned`), checked again at the very moment it does. */
 export interface ServiceFiles {
   /** Its text; none when nothing is there or it can't be read as a regular file (`present` tells them apart). */
   read(file: string): string | undefined;
   /** Whether anything is at `file` (a link too, broken or not). */
   present(file: string): boolean;
-  /**
-   * Writes `text` to `file` (mode 644, every byte, synced): when nothing is there, by a link that fails if something
-   * came meanwhile (never over it); else by a rename, only if what is there right before is `owned`. Throws otherwise,
-   * leaving what is there as it was.
-   */
+  /** Writes `text` beside `file` (every byte, synced, mode 644), to be put in place later: what fails to be written fails here. */
+  stage(file: string, text: string): Staged;
+  /** `stage` and `commit` at once. Throws `NotOwned`, leaving what is there as it was, when it isn't its own. */
   write(file: string, text: string, owned: (text: string) => boolean): void;
   /** Removes `file`, only if what is there right before is `owned`; false when it wasn't (left as it is). */
   remove(file: string, owned: (text: string) => boolean): boolean;
@@ -220,40 +246,53 @@ export class NotOwned extends HouseholdError {
 const present = (file: string) => { try { lstatSync(file); return true; } catch { return false; } };
 
 /**
- * `ServiceFiles.write`: an exclusive temporary file beside it, every byte, synced, mode 644; then, where nothing is
- * (`there` says), a hard link that fails if anything came meanwhile; else a rename, only if what is there right before
- * is `owned`. The temporary goes either way.
+ * `ServiceFiles.stage`: an exclusive temporary file beside `file`, every byte, synced, mode 644. Its commit: where
+ * nothing is (`there` says), a hard link that fails if anything came meanwhile; else a rename, only if what is there right
+ * before is `owned`. The temporary goes either way. (The check and the rename are two steps: a file put there between
+ * them is a known narrow race, contributing/architecture.md.)
  */
-export function writeServiceFile(file: string, text: string, owned: (text: string) => boolean, there: (file: string) => boolean = present): void {
+export function stageServiceFile(file: string, text: string, there: (file: string) => boolean = present): Staged {
   mkdirSync(dirname(file), { recursive: true, mode: 0o755 });
   const temporary = `${file}.${randomBytes(6).toString("hex")}.tmp`;
   const bytes = Buffer.from(text, "utf8");
   const fd = openSync(temporary, "wx", 0o644);
-  let open = true;
   try {
     // A write may take fewer bytes than given: until all are there.
     for (let at = 0; at < bytes.length;) at += writeSync(fd, bytes, at, bytes.length - at);
     fsyncSync(fd);
     closeSync(fd);
-    open = false;
     chmodSync(temporary, 0o644); // whatever the umask
-    if (!there(file)) {
-      try { linkSync(temporary, file); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new NotOwned(file); throw error; }
-      return;
-    }
-    const current = serviceText(file);
-    if (current === undefined || !owned(current)) throw new NotOwned(file);
-    renameSync(temporary, file);
-  } finally {
-    if (open) closeSync(fd);
+  } catch (error) {
+    try { closeSync(fd); } catch { /* closed already */ }
     rmSync(temporary, { force: true });
+    throw error;
   }
+  return {
+    commit(owned) {
+      try {
+        if (!there(file)) {
+          try { linkSync(temporary, file); }
+          catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new NotOwned(file); throw error; }
+          return;
+        }
+        const current = serviceText(file);
+        if (current === undefined || !owned(current)) throw new NotOwned(file);
+        renameSync(temporary, file);
+      } finally { rmSync(temporary, { force: true }); }
+    },
+    discard: () => rmSync(temporary, { force: true }),
+  };
+}
+
+/** `stageServiceFile` and its commit at once. */
+export function writeServiceFile(file: string, text: string, owned: (text: string) => boolean, there: (file: string) => boolean = present): void {
+  stageServiceFile(file, text, there).commit(owned);
 }
 
 export const serviceFiles: ServiceFiles = {
   read: serviceText,
   present,
+  stage: (file, text) => stageServiceFile(file, text),
   write: (file, text, owned) => writeServiceFile(file, text, owned),
   remove(file, owned) {
     const current = serviceText(file);

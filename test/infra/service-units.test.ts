@@ -152,3 +152,27 @@ test("GPT C: discovery fails closed: a regular file that can't be read or is too
   } finally { chmodSync(folder, 0o755); }
   expect(await checkedSystemServices("linux", tempDir())).toEqual({ found: [], unchecked: [] });
 });
+
+test("GPT C: definitions read from their structure: a comment inside the plist, a continued ExecStart; one that names house but can't be told is unchecked", async () => {
+  const root = tempDir();
+  const daemons = join(root, "Library", "LaunchDaemons");
+  mkdirSync(daemons, { recursive: true });
+  const xml = '<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>local.other</string><key>ProgramArguments</key><!-- launch the daemon --><array><string>/opt/bin/house</string><!-- its verb --><string>start</string></array><key>KeepAlive</key><true/></dict></plist>';
+  writeFileSync(join(daemons, "a.commented.plist"), xml);
+  writeFileSync(join(daemons, "b.program.plist"), '<plist><dict><key>Program</key><string>/opt/bin/house</string></dict></plist>'); // house without start: can't be told
+  writeFileSync(join(daemons, "c.broken.plist"), "<plist><dict><key>ProgramArguments</key><array><string>/opt/bin/house"); // names house, doesn't parse
+  writeFileSync(join(daemons, "d.other.plist"), "<plist><dict><key>Label</key><string>local.household-backup</string><key>ProgramArguments</key><array><string>/usr/bin/rsync</string></array></dict></plist>");
+  const mac = await checkedSystemServices("darwin", root);
+  expect(mac.found.map(({ file, program }) => [file.split("/").pop(), program])).toEqual([["a.commented.plist", "/opt/bin/house"]]);
+  expect(mac.unchecked.map((file) => file.split("/").pop())).toEqual(["b.program.plist", "c.broken.plist"]);
+  const units = join(root, "etc", "systemd", "system");
+  mkdirSync(units, { recursive: true });
+  writeFileSync(join(units, "a.continued.service"), "[Service]\n# ExecStart=/usr/bin/true\nExecStart=/opt/bin/house \\\n  start\n");
+  writeFileSync(join(units, "b.wrapped.service"), "[Service]\nExecStart=/usr/local/bin/run-house\n"); // names house some other way
+  writeFileSync(join(units, "c.other.service"), "[Service]\nExecStart=/usr/bin/true\n");
+  // A comment line ending in a backslash continues nothing (it is dropped first).
+  writeFileSync(join(units, "d.commented.service"), "[Service]\n# was: /usr/bin/true \\\nExecStart=/opt/other/house start\n");
+  const linux = await checkedSystemServices("linux", root);
+  expect(linux.found.map(({ file, program }) => [file.split("/").pop(), program])).toEqual([["a.continued.service", "/opt/bin/house"], ["d.commented.service", "/opt/other/house"]]);
+  expect(linux.unchecked.map((file) => file.split("/").pop())).toEqual(["b.wrapped.service"]);
+});

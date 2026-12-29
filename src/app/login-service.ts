@@ -52,18 +52,23 @@ export interface LoginServiceDeps {
   uid?: number;
   /** Why it can't be changed from here, whatever else holds (the user's home can't be told). */
   unavailable?: string;
+  /** Whether a Household answers on the control socket (what confirms one is up, beside its lock). */
+  answers?(): Promise<boolean>;
   /** Progress while something is waited for. */
   say?(line: string): void;
   wait?(ms: number): Promise<void>;
   now?(): number;
 }
 
+/** Which Household a stop is for: it refuses when it isn't that one (its pid, its lock's start, its folders). */
+export interface StopIdentity { pid: number; started: string; configFile: string; stateDir: string }
+
 /** How the CLI stops a Household running outside the service, and starts it again if what follows fails. */
 export interface TakeOver {
   /** The pid the owner confirmed: refused when another holds the lock now. */
   pid: number;
-  /** Asks that Household to stop, through its own API (its graceful stop). */
-  stop(): Promise<void>;
+  /** Asks that Household to stop, through its own control socket (its graceful stop), only if it is `identity`'s. */
+  stop(identity: StopIdentity): Promise<void>;
   /** Starts Household in the background, as onboarding does. */
   startAgain(): void;
 }
@@ -71,6 +76,10 @@ export interface TakeOver {
 const PROGRESS_MS = 15_000;
 /** How long a stop may take: the stop's bound at the manager, and a margin. */
 const STOP_WAIT_MS = (SERVICE_STOP_TIMEOUT_S + 20) * 1000;
+/** How long a start under the service may take to answer (its first reload boots every bot). */
+const START_WAIT_MS = 5 * 60_000;
+/** How long the Household started again in the background may take to answer. */
+const RECOVER_WAIT_MS = 3 * 60_000;
 
 export function createLoginService(deps: LoginServiceDeps) {
   const { home, paths, supervisor, files } = deps;
@@ -124,10 +133,12 @@ export function createLoginService(deps: LoginServiceDeps) {
       ...found.user.filter((service) => service.file !== file && thisState(service.stateDir)).map((service) => `the service ${service.file}`),
       ...found.system.map((service) => `the system service ${service.file}`),
     ];
+    let uncertain = state.unknown;
     // At run time too: the service that runs this state folder's Household as its own, when it isn't this one.
     if (household && household.runs !== "service") {
       const owner = await supervisor.supervisorOf(household.pid);
-      if (owner && !(owner.scope === "user" && owner.name === ownName)) elsewhere.push(`the ${manager} ${owner.scope === "system" ? "system " : ""}service ${owner.name}`);
+      if (owner === "unknown") uncertain ??= `which service runs Household (pid ${household.pid}) can't be told`;
+      else if (owner && !(owner.scope === "user" && owner.name === ownName)) elsewhere.push(`the ${manager} ${owner.scope === "system" ? "system " : ""}service ${owner.name}`);
     }
     // Which Household its own file runs: this one's folders, or another's; one whose command can't be read can't be told.
     let mismatch: string | undefined;
@@ -150,6 +161,10 @@ export function createLoginService(deps: LoginServiceDeps) {
       ...(kind === "foreign" && settings ? { handMade: true } : {}),
       outdated: kind === "ours" && want !== undefined && text !== want,
       ...(mismatch ? { mismatch } : {}),
+      ...(kind === "ours" && settings?.program && deps.house && !same(settings.program, deps.house) ? { otherInstall: settings.program } : {}),
+      // Its name taken by a job that isn't from Household's file here (another path, an earlier setup).
+      ...(kind === "missing" && (state.loaded || state.active) ? { strangerJob: true } : {}),
+      ...(uncertain ? { uncertain } : {}),
       problems: settings ? serviceWarnings(settings) : [],
       loaded: state.loaded,
       ...(manager === "systemd" ? { enabled: state.enabled === true, active: state.active === true, failed: state.failed === true } : {}),
@@ -165,17 +180,22 @@ export function createLoginService(deps: LoginServiceDeps) {
   }
 
   /**
-   * Refuses what no change may go past, each with what to do instead: another system, a checkout, another supervisor of
-   * Household, a file or folder that can't be read, a file at its place Household didn't write, another Household's
-   * file, a command that holds the lock.
+   * Refuses what no change may go past, each with what to do instead: another system, a checkout or an account it can't
+   * tell, its manager not answering clearly, another supervisor of Household, a file or folder that can't be read, a file
+   * at its place Household didn't write, a job under its name that isn't Household's, another Household's file, a command
+   * that holds the lock.
    */
   function refuse(view: ServiceView, what: "install" | "remove" | "restart"): asserts view is ServiceView & { manager: NonNullable<ServiceView["manager"]>; file: string } {
     if (!view.manager || !view.file || !supervisor) throw new HouseholdError(view.unavailable ?? "no login service here");
+    // The user's home not known: no change at all, a removal neither (another home's copy may be what is found).
+    if (deps.unavailable) throw new HouseholdError(deps.unavailable);
     if (what !== "remove" && view.unavailable) throw new HouseholdError(view.unavailable);
+    if (view.uncertain) throw new HouseholdError(`its manager didn't answer clearly (${view.uncertain}): nothing was done. Try again in a moment`);
     if (what !== "remove" && view.elsewhere.length) {
       throw new HouseholdError(`Household already runs under ${view.elsewhere.join(" and ")}: one Household at a time. Keep managing it that way; to let Household's own service run it instead, remove that service the way it was set up (an administrator's, for a system service), then run this again`);
     }
     if (what !== "remove" && view.unchecked?.length) throw new HouseholdError(`${view.unchecked.join(", ")} can't be read here, so Household can't tell whether something else runs Household: nothing is done until it can (make it readable, or ask whoever set it up)`);
+    if (what === "install" && view.strangerJob) throw new HouseholdError(`a job is already loaded under Household's name (${view.manager === "launchd" ? SERVICE_LABEL : SYSTEMD_UNIT}) without Household's file at ${view.file}: Household never takes it over. Remove it the way it was set up, then run this again`);
     if (view.kind === "foreign") {
       throw new HouseholdError(view.handMade
         ? `${view.file} is a service set up by hand: Household never replaces or removes a service it didn't write. Keep managing it yourself, or stop it and delete it, then run house service install`
@@ -190,36 +210,96 @@ export function createLoginService(deps: LoginServiceDeps) {
   const write = (text: string) => files.write(file!, text, serviceMarked);
 
   /**
-   * Stops what the service runs and waits until it is gone (launchd: SIGTERM, then its pid; systemd: `stop`); whether
-   * it went. Nothing more is ever done while it still runs.
+   * Stops what the service runs and waits until it is gone, its pid re-read after each stop: a process its manager
+   * started again meanwhile (launchd's KeepAlive) is stopped too, three rounds at most. `stopped` only once the manager
+   * confirms nothing of it runs; otherwise nothing more may be done.
    */
-  async function stopService(pid: number | undefined): Promise<boolean> {
-    await supervisor!.stop();
-    if (pid === undefined) return true;
-    return until(`Household is stopping (pid ${pid}; a sign-in renewal may take up to two minutes to save)`, () => !deps.alive(pid), STOP_WAIT_MS);
+  async function stopFully(pid: number | undefined): Promise<"stopped" | "running" | "unknown" | "respawning"> {
+    let current = pid;
+    for (let round = 0; round < 3; round++) {
+      const before = await supervisor!.state();
+      if (before.unknown) return "unknown";
+      if (current === undefined && before.pid === undefined && !before.active) return "stopped";
+      await supervisor!.stop();
+      const target = current ?? before.pid;
+      if (target !== undefined && !(await until(`Household is stopping (pid ${target}; a sign-in renewal may take up to two minutes to save)`, () => !deps.alive(target), STOP_WAIT_MS))) return "running";
+      const after = await supervisor!.state();
+      if (after.unknown) return "unknown";
+      if (after.pid === undefined && !after.active) return "stopped";
+      current = after.pid;
+    }
+    return "respawning";
+  }
+  const stopWords = (result: "running" | "unknown" | "respawning", pid: number | undefined) =>
+    result === "running" ? `Household (pid ${pid}) is still stopping, so nothing more was done: run this again once it has stopped`
+    : result === "unknown" ? "its manager didn't answer clearly while Household stopped, so nothing more was done: `house service status` says what is there"
+    : "its manager keeps starting Household again, so nothing more was done: `house service status` says what is there";
+
+  /** Waits until the lock's holder is the very process the service runs, and answers; its pid when it came. */
+  async function confirmService(): Promise<number | undefined> {
+    let pid: number | undefined;
+    const came = await until("Household is starting under its service", async () => {
+      const holder = deps.holder();
+      const state = await supervisor!.state();
+      if (!holder || holder.holder !== "daemon" || holder.pid !== state.pid || (deps.answers && !(await deps.answers()))) return false;
+      pid = holder.pid;
+      return true;
+    }, START_WAIT_MS);
+    return came ? pid : undefined;
   }
 
   async function install(takeOver?: TakeOver): Promise<ServiceOutcome> {
     const first = await look();
     refuse(first.view, "install");
     const running = first.view.household;
-    let stopped = false;
-    if (running?.runs === "outside") {
-      if (!takeOver) throw new HouseholdError(`Household is running (pid ${running.pid}) outside the service: stop it, then run this again (from a terminal, house service install offers to stop it for you)`);
-      if (takeOver.pid !== running.pid) throw new HouseholdError(`another Household (pid ${running.pid}) runs now than the one you confirmed (pid ${takeOver.pid}): nothing was done, run this again`);
-      await takeOver.stop();
-      const gone = await until(`Household is stopping (pid ${running.pid}; a sign-in renewal may take up to two minutes to save)`, () => deps.holder()?.pid !== running.pid, STOP_WAIT_MS);
-      if (!gone) throw new HouseholdError(`Household (pid ${running.pid}) is still stopping: nothing else was done. Run this again once it has stopped (house status no longer finds it)`);
-      stopped = true;
-    }
+    if (running?.runs !== "outside") return installStopped(first, undefined);
+    if (!takeOver) throw new HouseholdError(`Household is running (pid ${running.pid}) outside the service: stop it, then run this again (from a terminal, house service install offers to stop it for you)`);
+    // The very Household the owner confirmed, as the lock says right now; it checks that itself too, before it stops.
+    const holder = deps.holder();
+    if (takeOver.pid !== running.pid || holder?.pid !== takeOver.pid) throw new HouseholdError(`another Household (pid ${holder?.pid ?? running.pid}) runs now than the one you confirmed (pid ${takeOver.pid}): nothing was done, run this again`);
     try {
-      return await installStopped(stopped ? (await look()) : first, stopped ? running?.pid : undefined);
+      await takeOver.stop({ pid: holder.pid, started: holder.started, configFile: resolve(paths.configFile), stateDir: resolve(paths.stateDir) });
     } catch (error) {
-      if (!stopped || !takeOver) throw error;
-      // The Household that ran was stopped for this: never left with nothing running.
-      takeOver.startAgain();
-      throw new HouseholdError(`${(error as Error).message}. The Household that ran was started again in the background: nothing else changed`);
+      throw new HouseholdError(`Household (pid ${holder.pid}) wasn't asked to stop: ${(error as Error).message}. Nothing was done`);
     }
+    const gone = await until(`Household is stopping (pid ${holder.pid}; a sign-in renewal may take up to two minutes to save)`, () => deps.holder()?.pid !== holder.pid, STOP_WAIT_MS);
+    if (!gone) throw new HouseholdError(`Household (pid ${holder.pid}) is still stopping: nothing else was done. Run this again once it has stopped (house status no longer finds it)`);
+    const before = (await look()).view;
+    let outcome: ServiceOutcome;
+    try {
+      outcome = await installStopped(await look(), holder.pid);
+      // A load that answered but whose job doesn't come up is a failure too: the Household that ran comes back.
+      if (outcome.done === "skipped") throw new HouseholdError(outcome.words.join(" "));
+      if (outcome.next !== undefined || outcome.done === "already") {
+        const pid = await confirmService();
+        if (pid === undefined) throw new HouseholdError("its service didn't start Household (`house service status` says what is there)");
+        outcome = { ...outcome, next: undefined, words: [...outcome.words, `Household runs under its login service (pid ${pid})`] };
+      }
+      return outcome;
+    } catch (error) {
+      const undone = await undo(before);
+      takeOver.startAgain();
+      const back = await until("Household is starting again in the background", async () => deps.holder() !== undefined && (!deps.answers || (await deps.answers())), RECOVER_WAIT_MS);
+      throw new HouseholdError(`${(error as Error).message}${undone}. ${back ? `The Household that ran was started again in the background (pid ${deps.holder()?.pid}): nothing else changed` : "Household is not running: start it with house start"}`);
+    }
+  }
+
+  /** After a failed hand-over: what this install put in place taken away again (a new file, its job); what of that failed, in words. */
+  async function undo(before: ServiceView): Promise<string> {
+    if (before.kind !== "missing") return "";
+    const { view, state } = await look();
+    if (view.kind !== "ours") return "";
+    const problems: string[] = [];
+    try {
+      if (state.loaded || state.active) {
+        const stopped = await stopFully(state.pid);
+        if (stopped !== "stopped") throw new HouseholdError(stopWords(stopped, state.pid));
+        await supervisor!.unload();
+      }
+      if (!files.remove(view.file!, serviceMarked)) problems.push(`${view.file} changed meanwhile and was left`);
+      await supervisor!.reread();
+    } catch (error) { problems.push((error as Error).message); }
+    return problems.length ? `; taking the new service away again didn't finish (${problems.join("; ")}): \`house service status\` says what is there` : "";
   }
 
   /** The install proper, with no Household running outside the service (none ran, or the one that ran stopped). */
@@ -233,8 +313,12 @@ export function createLoginService(deps: LoginServiceDeps) {
     const outcome = (done: ServiceOutcome["done"], next: ServiceOutcome["next"], words: string[]): ServiceOutcome =>
       ({ done, words, ...(next ? { next } : {}), ...((before ?? running) !== undefined ? { before: (before ?? running)! } : {}), view });
     if (!changed && supervised) return { done: "already", words: [running ? "already on: Household runs under its login service" : "already on: the service is loaded, and starts Household again shortly"], view };
+    if (!changed && view.manager === "systemd" && state.active && !state.enabled) {
+      // Running, only not enabled at login: enabled, and the Household it runs goes on (nothing to wait for).
+      await supervisor!.load(view.file);
+      return { done: "updated", words: ["enabled: Household now starts when you log in"], view };
+    }
     if (!changed) {
-      // Its own file, current, not running: loaded and started (systemd: enabled too).
       await supervisor!.load(view.file);
       return outcome("installed", "start", [`loaded ${view.file}: Household starts now, and whenever you log in`]);
     }
@@ -249,41 +333,69 @@ export function createLoginService(deps: LoginServiceDeps) {
       }
       return outcome("installed", "start", [`installed ${view.file}: Household starts now, and whenever you log in`]);
     }
-    // Its own older file: stopped (if it runs), unloaded, rewritten and loaded again; put back as it was if that fails.
-    if (state.loaded && !(await stopService(running ?? state.pid))) {
-      return { ...outcome("skipped", undefined, [`Household (pid ${running ?? state.pid}) is still stopping, so its service was left as it was: run this again once it has stopped`]), trouble: "Household didn't stop in time" };
-    }
-    if (state.loaded) await supervisor!.unload();
-    write(text);
-    await supervisor!.reread();
-    try {
-      await supervisor!.load(view.file);
-    } catch (error) {
-      if (current !== undefined) {
-        write(current);
-        await supervisor!.reread();
-        await supervisor!.load(view.file).catch(() => {});
-      }
-      throw new HouseholdError(`${(error as Error).message}: its earlier settings were put back`);
-    }
-    return outcome("updated", running ? "restart" : "start", [`updated ${view.file}: Household starts with this release's settings`]);
+    return rewrite(view, state, current!, text, before ?? running);
   }
 
-  async function remove(): Promise<ServiceOutcome> {
+  /**
+   * Its own older file replaced: the new one staged first (nothing stopped if that fails), then what runs stopped and
+   * gone, unloaded, the new file put in place, loaded and confirmed. Any failure after the stop puts the earlier file
+   * back, loads and confirms it; if that fails too, both are said, with where things stand and how to bring them back.
+   */
+  async function rewrite(view: ServiceView & { file: string }, state: SupervisorState, current: string, text: string, before: number | undefined): Promise<ServiceOutcome> {
+    const staged = files.stage(view.file, text);
+    const target = state.pid;
+    if (state.loaded || state.active) {
+      const stopped = await stopFully(target);
+      if (stopped !== "stopped") { staged.discard(); return { done: "skipped", words: [stopWords(stopped, target)], trouble: "its service was left as it was", view }; }
+    }
+    const load = async () => {
+      await supervisor!.reread();
+      await supervisor!.load(view.file);
+      const pid = await confirmService();
+      if (pid === undefined) throw new HouseholdError("its service didn't start Household");
+      return pid;
+    };
+    try {
+      if (state.loaded) await supervisor!.unload();
+      staged.commit(serviceMarked);
+      const pid = await load();
+      return { done: "updated", words: [`updated ${view.file}: Household runs with this release's settings`, `Household runs under its login service (pid ${pid})`], ...(before === undefined ? {} : { before }), view };
+    } catch (error) {
+      staged.discard();
+      try {
+        write(current);
+        await load();
+      } catch (again) {
+        const there = files.read(view.file);
+        const holds = there === current ? "its earlier settings" : there === text ? "this release's settings" : there === undefined ? "nothing (it is missing)" : "a file Household didn't write";
+        throw new HouseholdError(`${(error as Error).message}. Putting its earlier settings back failed too: ${(again as Error).message}. Household isn't running under its service now, and ${view.file} holds ${holds}. To bring it back: ${view.commands!.start}, or house start`);
+      }
+      throw new HouseholdError(`${(error as Error).message}: its earlier settings were put back, and Household runs under them again`);
+    }
+  }
+
+  async function remove(confirm?: (view: ServiceView) => Promise<boolean>): Promise<ServiceOutcome> {
     const { view, state } = await look();
     if (!view.manager || !view.file || !supervisor) throw new HouseholdError(view.unavailable ?? "no login service here");
+    if (view.uncertain) throw new HouseholdError(`its manager didn't answer clearly (${view.uncertain}): nothing was done. Try again in a moment`);
     // Never a manager's job by its name alone: without Household's own file at its place, nothing is done.
-    if (view.kind === "missing") return { done: "not-installed", words: [view.loaded ? `nothing to remove: Household's file isn't at ${view.file}, so the job loaded under its name is left alone (${view.commands!.stop} stops it, if it is yours)` : "not installed: nothing to remove"], view };
+    if (view.kind === "missing") return { done: "not-installed", words: [view.strangerJob ? `nothing to remove: Household's file isn't at ${view.file}, so the job loaded under its name is left alone (remove it the way it was set up)` : "not installed: nothing to remove"], view };
     refuse(view, "remove");
+    const runs = state.pid !== undefined || state.active === true;
+    // Asked against what is there now, not what was shown before.
+    if (runs && confirm && !(await confirm(view))) return { done: "declined", words: ["Nothing changed."], view };
     const running = view.household?.runs === "service" ? view.household.pid : undefined;
-    if (state.loaded || view.active) {
-      if (!(await stopService(running ?? state.pid))) {
-        return { done: "skipped", words: [`Household (pid ${running ?? state.pid}) is still stopping, so its service was left as it is: run this again once it has stopped`], trouble: "Household didn't stop in time", view };
+    if (state.loaded || state.active) {
+      const stopped = await stopFully(state.pid);
+      if (stopped !== "stopped") return { done: "skipped", words: [stopWords(stopped, state.pid)], trouble: "its service was left as it is", view };
+      try { await supervisor.unload(); } catch (error) {
+        return { done: "skipped", words: [`${(error as Error).message}: its file is kept, \`house service status\` says what is there`], trouble: "its job wasn't confirmed gone", view };
       }
-      await supervisor.unload();
     }
     if (!files.remove(view.file, serviceMarked)) return { done: "skipped", words: [`${view.file} changed meanwhile to a file Household didn't write: it is left as it is`], trouble: "its file changed meanwhile", view };
     await supervisor.reread();
+    const after = await supervisor.state();
+    if (after.unknown || after.loaded) return { done: "skipped", words: [`removed ${view.file}, but its manager ${after.unknown ? "didn't answer clearly" : "still has the job"}: \`house service status\` says what is there`], trouble: "its job wasn't confirmed gone", view };
     return { done: "removed", ...(running === undefined ? {} : { next: "stop" as const, before: running }), words: [`removed ${view.file}: Household won't start when you log in`], view: (await look()).view };
   }
 
@@ -298,6 +410,11 @@ export function createLoginService(deps: LoginServiceDeps) {
     if (household?.runs === "outside") return skip(`Household runs outside its service (pid ${household.pid}): restart it where it runs, or \`house service install\` to stop it and run it under the service`);
     if (!state.loaded) return skip("its service is not loaded (stopped by hand), so nothing is restarted: `house service install` loads it");
     if (household?.runs !== "service" || state.pid !== household.pid) return skip(`its service doesn't run this Household now${view.failed ? " (its last start failed)" : ""}, so nothing is restarted: \`house service status\` says what runs`);
+    if (view.otherInstall) return skip(`this service runs another installation (${view.otherInstall}), not this one's (${deps.house}): nothing is restarted, as it wouldn't run this release`);
+    // Right before acting, again: the same process still holds the lock under the same job.
+    const now = await supervisor.state();
+    const holder = deps.holder();
+    if (now.unknown || !now.loaded || now.pid !== household.pid || holder?.pid !== household.pid) return skip("what runs changed meanwhile, so nothing is restarted: `house service status` says what runs");
     await supervisor.restart();
     return {
       done: "restarting", next: "restart", before: household.pid, view,
@@ -326,7 +443,8 @@ export const onPath = (tool: string, dirs: readonly string[]) => dirs.some((dir)
  */
 export async function accountOf(platform: string, uid: number, run: typeof runCommand = runCommand): Promise<{ home: string; user: string } | undefined> {
   if (platform === "darwin") {
-    const name = (await run(["/usr/bin/id", "-un", String(uid)], { timeoutMs: 5_000 })).stdout.trim();
+    const id = await run(["/usr/bin/id", "-un", String(uid)], { timeoutMs: 5_000 });
+    const name = id.ok ? id.stdout.trim() : "";
     if (!name) return undefined;
     const read = await run(["/usr/bin/dscl", ".", "-read", `/Users/${name}`, "NFSHomeDirectory"], { timeoutMs: 5_000 });
     const home = /NFSHomeDirectory:\s*(\/\S.*)$/m.exec(read.stdout)?.[1]?.trim();
@@ -348,7 +466,7 @@ export async function machineLoginService(options: {
   house?: string;
   /** Where to look when the user database can't say (it is then unavailable). */
   fallbackHome: string;
-} & Pick<LoginServiceDeps, "say">): Promise<LoginService> {
+} & Pick<LoginServiceDeps, "say" | "answers">): Promise<LoginService> {
   const account = await accountOf(options.platform, options.uid);
   const home = account?.home ?? options.fallbackHome;
   const manager = serviceManagerOf(options.platform);
@@ -358,6 +476,7 @@ export async function machineLoginService(options: {
     ...(options.house ? { house: options.house } : {}),
     ...(account ? {} : { unavailable: "Household can't tell your home folder from the user database (dscl on macOS, getent on Linux), so it can't set up a login service from here" }),
     ...(options.say ? { say: options.say } : {}),
+    ...(options.answers ? { answers: options.answers } : {}),
     supervisor,
     files: serviceFiles,
     services: async () => {

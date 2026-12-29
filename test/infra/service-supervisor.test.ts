@@ -21,11 +21,14 @@ const noWait = async () => {};
 
 test("launchd: its state from launchctl print; loaded or not, and the pid it runs", async () => {
   const dir = tempDir();
-  const launchctl = stub(dir, "launchctl", `[ -e "${dir}/loaded" ] || exit 113\nprintf '\\tstate = running\\n\\tpid = 4321\\n'`);
+  const launchctl = stub(dir, "launchctl", `[ -e "${dir}/broken" ] && { echo "Operation timed out" >&2; exit 1; }\n[ -e "${dir}/loaded" ] || { echo "Could not find service \\"dev.agents-household.house\\" in domain for user gui: 501" >&2; exit 113; }\nprintf '\\tstate = running\\n\\tpid = 4321\\n'`);
   const supervisor = launchdSupervisor({ uid: 501, launchctl });
   expect(await supervisor.state()).toEqual({ loaded: false });
   writeFileSync(join(dir, "loaded"), "");
   expect(await supervisor.state()).toEqual({ loaded: true, pid: 4321 });
+  // GPT M: a query that fails is no confirmed absence.
+  writeFileSync(join(dir, "broken"), "");
+  expect(await supervisor.state()).toEqual({ loaded: false, unknown: "launchctl print gui/501/dev.agents-household.house: Operation timed out" });
 });
 
 test("launchd: a bootstrap refused (the I/O error right after a bootout) is tried again; refused every time, said with launchctl's words", async () => {
@@ -45,7 +48,7 @@ test("Opus M1: launchd never kills Household: a stop and a restart are launchctl
   const launchctl = stub(dir, "launchctl", [
     'case "$1" in',
     `  bootout) echo 2 > "${dir}/left" ;;`,
-    `  print) n=$(cat "${dir}/left" 2>/dev/null || echo 9); [ "$n" -le 0 ] && exit 113; echo $((n - 1)) > "${dir}/left" ;;`,
+    `  print) n=$(cat "${dir}/left" 2>/dev/null || echo 9); [ "$n" -le 0 ] && { echo "Could not find service" >&2; exit 113; }; echo $((n - 1)) > "${dir}/left" ;;`,
     "esac",
   ].join("\n"));
   const supervisor = launchdSupervisor({ uid: 501, launchctl, wait: noWait });
@@ -94,7 +97,8 @@ test("GPT M1: systemd's enabled, running and failed apart; load, stop, restart, 
   await supervisor.restart();
   await supervisor.unload();
   await supervisor.reread();
-  expect(calls(dir)).toEqual(["--user daemon-reload", "--user enable --now household.service", "--user stop household.service", "--user restart household.service", "--user disable household.service", "--user daemon-reload"]);
+  // P3: try-restart, so a unit stopped meanwhile stays stopped.
+  expect(calls(dir)).toEqual(["--user daemon-reload", "--user enable --now household.service", "--user stop household.service", "--user try-restart household.service", "--user disable household.service", "--user daemon-reload"]);
 });
 
 test("GPT M5, K, Opus R5: systemd's supervisor of a pid keeps its scope, finds the innermost service of a nested cgroup, and counts only its main process or one running house start", async () => {
@@ -131,7 +135,7 @@ test("systemd: a command that fails says systemctl's words; no user manager; lin
   const supervisor = systemdSupervisor({ user: "someone", systemctl, loginctl });
   await expect(supervisor.load("/x")).rejects.toThrow("systemctl --user daemon-reload failed: Failed to connect to bus: No medium found");
   expect(await supervisor.unusable()).toBe("no systemd user manager answers here (systemctl --user): run it in your own login session, not through sudo or su");
-  expect(await supervisor.state()).toEqual({ loaded: false });
+  expect(await supervisor.state()).toEqual({ loaded: false, unknown: "systemctl --user show household.service: Failed to connect to bus: No medium found" });
   expect(await supervisor.linger()).toBe(false);
 });
 
@@ -181,4 +185,18 @@ test("removal only of its own file, read again as it goes", () => {
   writeFileSync(file, MARKED);
   expect(serviceFiles.remove(file, serviceMarked)).toBe(true);
   expect([existsSync(file), serviceFiles.present(file), serviceFiles.remove(file, serviceMarked)]).toEqual([false, false, false]);
+});
+
+test("GPT B, G, M: a bootstrap that finds a job under its name already is a collision, never success; an unload whose job can't be confirmed gone fails; a failed list is unknown", async () => {
+  const dir = tempDir();
+  const taken = stub(dir, "launchctl", 'echo "Bootstrap failed: 37: Operation already in progress" >&2; exit 37');
+  await expect(launchdSupervisor({ uid: 501, launchctl: taken, wait: noWait }).load("/x.plist")).rejects.toThrow("a job is already loaded under Household's name (dev.agents-household.house) that this didn't load: nothing was taken over");
+  expect(calls(dir)).toEqual(["bootstrap gui/501 /x.plist"]);
+  const unclear = tempDir();
+  const silent = stub(unclear, "launchctl", 'case "$1" in print) echo "Operation timed out" >&2; exit 1 ;; list) exit 1 ;; esac');
+  const supervisor = launchdSupervisor({ uid: 501, launchctl: silent, wait: noWait });
+  await expect(supervisor.unload()).rejects.toThrow("launchctl bootout gui/501/dev.agents-household.house failed: then launchctl print gui/501/dev.agents-household.house: Operation timed out");
+  expect(await supervisor.supervisorOf(77)).toBe("unknown");
+  const sd = systemdSupervisor({ user: "u", systemctl: stub(tempDir(), "systemctl", "exit 1"), cgroup: () => "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.service\n" });
+  expect(await sd.supervisorOf(77)).toBe("unknown");
 });

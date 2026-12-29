@@ -1,6 +1,6 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync } from "node:fs";
 import { join } from "node:path";
-import { readServiceText, serviceManagerOf, systemdSeconds, type ServiceManager, type ServiceSettings } from "../core/login-service";
+import { classifyService, serviceManagerOf, systemdSeconds, type ServiceManager, type ServiceSettings } from "../core/login-service";
 import { collectCommand } from "./process";
 
 /*
@@ -96,13 +96,14 @@ async function texts(folder: string, suffix: string, toXml?: PlistToXml, onlyHou
 /** The services of `house start` in `folder`, files of `manager` (`home` stands for systemd's `%h`), and the files that couldn't be told. */
 async function servicesIn(folder: string, manager: ServiceManager, home: string, toXml?: PlistToXml, onlyHouse = false): Promise<{ found: ServiceStop[]; unchecked: string[] }> {
   const { read, unchecked } = await texts(folder, manager === "launchd" ? ".plist" : ".service", toXml, onlyHouse);
-  return {
-    found: read.flatMap(({ file, text }) => {
-      const settings = readServiceText(manager, text, home);
-      return settings ? [{ file, ...settings }] : [];
-    }),
-    unchecked,
-  };
+  const found: ServiceStop[] = [];
+  for (const { file, text } of read) {
+    const settings = classifyService(manager, text, home);
+    // One that names `house` but can't be told to run it or not: unchecked, never taken for someone else's.
+    if (settings === "unknown") { if (/house/.test(text)) unchecked.push(file); continue; }
+    if (settings !== "no") found.push({ file, ...settings });
+  }
+  return { found, unchecked };
 }
 
 /** The services of `house start` installed for the user whose home is `home`, on `platform`. */

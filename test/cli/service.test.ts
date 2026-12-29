@@ -40,17 +40,18 @@ function world(options: { file?: string; state?: SupervisorState; daemon?: "answ
     read: () => file, present: () => file !== undefined,
     write: (_, text) => { asked.push("write"); file = text; },
     remove: (_, owned) => { if (file === undefined || !owned(file)) return false; asked.push("rm"); file = undefined; return true; },
+    stage: (_, text) => ({ commit: () => { asked.push("write"); file = text; }, discard: () => {} }),
   };
   const service = createLoginService({
     platform: "darwin", home: HOME, paths: { configFile: `${HOME}/.config/household/household.yaml`, stateDir: `${HOME}/.local/state/household` }, house: HOUSE,
     supervisor, files, services: async () => ({ user: [], system: [], unchecked: [] }),
     holder: () => (holder === undefined ? undefined : { pid: holder, holder: "daemon", started: "" }),
-    alive: (pid) => pid === holder, onPath: () => true, wait: async () => {},
+    alive: (pid) => pid === holder, onPath: () => true, wait: async () => {}, answers: async () => answering === "running",
   });
   let clock = 0;
   const deps: ServiceCommandDeps = {
     call: async (method) => { asked.push(`api ${method}`); return options.api ? options.api(method) : answering ? { status: 200, body: await service.status() } : "absent"; },
-    stopDaemon: async () => { asked.push("api stop"); if (holder === 77) { holder = undefined; answering = undefined; } },
+    stopDaemon: async (identity) => { asked.push(`api stop ${identity.pid}`); if (holder === 77) { holder = undefined; answering = undefined; } },
     startInBackground: () => { asked.push("started again in the background"); holder = 77; answering = "running"; },
     local: async () => service, state: async () => (options.daemon === "silent" ? undefined : answering),
     asking: { interactive: options.interactive ?? false, ask: async (question) => { said.push(`? ${question}`); return options.answer ?? ""; } },
@@ -99,14 +100,14 @@ test("install over a running Household that answers: asked first (no by default)
   expect(declined.asked).toEqual([]);
   const yes = world({ daemon: "answers", interactive: true, answer: "y", load: "starts" });
   await runService("service", ["install"], {}, yes.deps);
-  expect(yes.asked).toEqual(["api stop", "write", "load"]);
+  expect(yes.asked).toEqual(["api stop 77", "write", "load"]);
   expect(yes.said.slice(1, 3)).toEqual([`✓ installed ${FILE}: Household starts now, and whenever you log in`, "✓ Household runs under its login service (pid 901)"]);
 });
 
 test("the stop-then-install whose load fails starts Household again in the background, and says both", async () => {
   const m = world({ daemon: "answers", load: "fails" });
-  await expect(runService("service", ["install"], { yes: true }, m.deps)).rejects.toThrow("Bootstrap failed: 5: Input/output error. The Household that ran was started again in the background: nothing else changed");
-  expect(m.asked).toEqual(["api stop", "write", "load", "rm", "started again in the background"]);
+  await expect(runService("service", ["install"], { yes: true }, m.deps)).rejects.toThrow("Bootstrap failed: 5: Input/output error. The Household that ran was started again in the background (pid 77): nothing else changed");
+  expect(m.asked).toEqual(["api stop 77", "write", "load", "rm", "started again in the background"]);
   expect(m.file()).toBeUndefined();
 });
 
