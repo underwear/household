@@ -1,6 +1,7 @@
 import type { SeenChat } from "../../plugin-api/index.ts";
 import { BotApi, isTelegramError } from "./bot-api.ts";
 import { SeenChats } from "./chats.ts";
+import { failureKind, PollFailures } from "./poll-failures.ts";
 import { handOff } from "./release.ts";
 import type { TelegramRuntime } from "./runtime.ts";
 import type { Update } from "./updates.ts";
@@ -119,10 +120,6 @@ export class TelegramBot {
     this.run?.abort.abort();
   }
 
-  /**
-   * Long polling until stopped. Any failure (Telegram, the network, the state store, the log) waits 1 s … a
-   * minute (429: what Telegram asks) and polls again from the saved offset; one log line per kind of failure.
-   */
   /** Who it has waited a while for, to read the bot (another reader holds its lock); none: it reads, or is about to. */
   private waitingFor?: string;
 
@@ -164,18 +161,21 @@ export class TelegramBot {
     }
   }
 
+  /**
+   * Long polling until stopped. Any failure (Telegram, the network, the state store, the log) waits 1 s … a
+   * minute (429: what Telegram asks) and polls again from the saved offset; its log lines as `PollFailures` says them
+   * (the first failure in a row an info line, an ERROR from the second, a line once it polls again after one).
+   */
   private async reading(signal: AbortSignal): Promise<void> {
     const { runtime, name, retryMs = 1_000, pollSeconds = 25 } = this.options;
-    const { state, log } = runtime;
+    const { state } = runtime;
     const offset = `telegram.${this.id}.offset`;
     let wait = retryMs;
-    let failure: string | undefined;
+    const failures = new PollFailures(runtime.log, `telegram ${name}`);
     while (!signal.aborted) {
       try {
         const params = { offset: Number(state.get(offset) ?? 0), timeout: pollSeconds, allowed_updates: ["message", "edited_message", "callback_query", "message_reaction", "widget_query", "my_chat_member"] };
         const updates = await this.api.call<Update[]>("getUpdates", params, { timeoutMs: (pollSeconds + 10) * 1000, signal });
-        if (failure) log.info(`telegram ${name}: polling again`);
-        failure = undefined;
         delete this.refused;
         wait = retryMs;
         for (const update of updates) {
@@ -186,18 +186,17 @@ export class TelegramBot {
           // After handling: a crash in between replays the update, and the receiver drops repeats by ref.
           state.set(offset, String(update.update_id + 1));
         }
+        // Only once its batch is handled and confirmed: a poll whose update could not be handled or whose offset could
+        // not be saved failed (it is asked again from the same offset), however well Telegram answered it.
+        failures.succeeded();
       } catch (error) {
         if (signal.aborted) return;
         const { message, code, retryAfter } = isTelegramError(error) ? error : { message: (error as Error)?.message ?? String(error), code: 0, retryAfter: undefined };
         // 401, 404: Telegram does not know the token (revoked, or mistyped): what the channel says it waits on.
         if (code === 401 || code === 404) this.refused = "Telegram does not accept its bot token (revoked, or mistyped?): replace it in the channel's settings";
-        // Its kind, as one line is written per kind: a call that got no answer by its class and why, not how long it ran.
-        const kind = isTelegramError(error) ? [error.method, error.code, error.description, error.reason ?? ""].join(" ") : message;
-        try {
-          // 409: another getUpdates on this bot (a second poller, a curl).
-          if (kind !== failure) log.error(`telegram ${name}: polling failed (${message})${code === 409 ? ", another client polls this bot" : ""}; retrying`);
-        } catch {} // the log itself failing must not stop polling either
-        failure = kind;
+        // Its kind: a call that got no answer by its class and why, not how long it ran. 409: another getUpdates on this
+        // bot (a second poller, a curl).
+        failures.failed(isTelegramError(error) ? failureKind(error) : message, `polling failed (${message})${code === 409 ? ", another client polls this bot" : ""}; retrying`);
         await runtime.pause(retryAfter ? retryAfter * 1000 : wait, signal);
         wait = Math.min(wait * 2, MAX_RETRY_MS);
       }

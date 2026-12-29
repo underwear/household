@@ -146,7 +146,7 @@ test("a press is answered once Household has taken it, with what Household says 
   expect(api.sent("answerCallbackQuery")).toEqual([{ callback_query_id: "g1", text: "Only the owner can answer" }]);
 });
 
-test("polling outlives 409 and other failures, with one log line per kind; a failing handler does not stop it", async () => {
+test("polling outlives 409 and other failures: the first quiet, then an ERROR line per kind, and one line once it polls again; a failing handler does not stop it", async () => {
   const { api, lines, open, listen } = setup();
   api.fail("getUpdates", 409, "Conflict: terminated by other getUpdates request", 3);
   api.fail("getUpdates", 502, "Bad Gateway");
@@ -158,11 +158,13 @@ test("polling outlives 409 and other failures, with one log line per kind; a fai
     taken.push(message.ref);
   });
   await waitFor(() => taken.length === 1);
+  // The first failure in a row an info line, the second an ERROR, the same one again nothing more; another an ERROR.
   expect(lines.filter((line) => line.includes("409"))).toEqual([
+    "telegram house work: polling failed (Telegram getUpdates failed (409): Conflict: terminated by other getUpdates request), another client polls this bot; retrying",
     "ERROR telegram house work: polling failed (Telegram getUpdates failed (409): Conflict: terminated by other getUpdates request), another client polls this bot; retrying",
   ]);
-  expect(lines.filter((line) => line.includes("502"))).toHaveLength(1);
-  expect(lines).toContain("telegram house work: polling again");
+  expect(lines.filter((line) => line.includes("502"))).toEqual(["ERROR telegram house work: polling failed (Telegram getUpdates failed (502): Bad Gateway); retrying"]);
+  expect(lines).toContain("telegram house work: polling again after 4 failures");
   expect(lines).toContain("ERROR telegram house work: update 1 was not taken: disk full");
   const offsets = api.sent("getUpdates").map((params) => params.offset);
   expect(offsets.slice(0, 4)).toEqual([0, 0, 0, 0]); // failed polls confirm nothing
@@ -643,12 +645,38 @@ test("a file is downloaded with the bot's token, which no failure shows; one ove
   expect(error.message.includes(TOKEN)).toBe(false);
 });
 
+test("an offset that can't be saved twice in a row is an ERROR on the second; the line that it polls again comes once, after its batch is confirmed", async () => {
+  const said: string[] = [];
+  const records = new Map<string, string>();
+  let refusals = 2;
+  const state: TelegramState = {
+    get: (key) => records.get(key),
+    set: (key, value) => {
+      if (key.endsWith(".offset") && refusals-- > 0) throw new Error("the records refused the write");
+      records.set(key, value);
+      said.push(`offset ${value}`);
+    },
+  };
+  const { api, open, listen } = setup({ state, log: { info: (line) => said.push(line), error: (line) => said.push(`ERROR ${line}`) } });
+  api.push({ message: fromOwner({ text: "one" }, 1) });
+  listen(open());
+  await waitFor(() => said.some((line) => line.includes("polling again")));
+  expect(said.filter((line) => line.includes("polling") || line.startsWith("offset"))).toEqual([
+    "telegram house work: polling failed (the records refused the write); retrying",
+    "ERROR telegram house work: polling failed (the records refused the write); retrying",
+    "offset 2",
+    "telegram house work: polling again after 2 failures",
+  ]);
+  // Each failed poll was asked again from the offset it had: nothing was confirmed until the write went through.
+  expect(api.sent("getUpdates").map((params) => params.offset).slice(0, 3)).toEqual([0, 0, 0]);
+});
+
 test("a failed call says which method and why, and never shows the token", async () => {
   const { lines, open, listen } = setup({ apiBase: "http://127.0.0.1:1" });
   const channel = listen(open());
   await expect(channel.post(sibling, "x")).rejects.toThrow("Telegram createForumTopic failed: unreachable (after ");
   await waitFor(() => lines.length > 0);
-  expect(lines[0]).toMatch(/^ERROR telegram house work: polling failed \(Telegram getUpdates failed: unreachable \(after \d+\.\d s\)\); retrying$/);
+  expect(lines[0]).toMatch(/^telegram house work: polling failed \(Telegram getUpdates failed: unreachable \(after \d+\.\d s\)\); retrying$/);
   expect(lines.some((line) => line.includes(TOKEN))).toBe(false);
 });
 
