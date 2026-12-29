@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { lstatSync } from "node:fs";
+import { join } from "node:path";
 import type { SourceFlow } from "./source-signins";
+import type { SigninRun } from "./plugin-host";
 import { HouseholdError } from "../core/errors";
 import type { Household } from "../core/household";
 import type { AgentKey } from "../core/keys";
@@ -10,7 +13,7 @@ import { listPlainFolder, plainEntryKind } from "../infra/plain-folder";
 import type { DeletionSource } from "./key-deletions";
 import type { KeySignin } from "./keys";
 import { SigninAttempts, type CodeFlowCall } from "./signin-attempts";
-import { SigninCommits, type CommitConfig } from "./signin-commits";
+import { LEFT_DATA_WORDS, SigninCommits, type CommitConfig } from "./signin-commits";
 import { SigninFences, type Fence } from "./signin-fences";
 import { SigninKeys, StoreRevoked, type SigninStoreDef } from "./signin-keys";
 import { SigninLives, type LivesRead } from "./signin-lives";
@@ -106,20 +109,48 @@ export class PluginSignins {
   async recover(): Promise<void> {
     await Promise.all(this.deps.stores.map(async (def) => {
       const held: Fence[] = [];
+      let entries: string[] | undefined;
+      try { entries = await listPlainFolder(def.root, [], `sign-in folder ${def.facts.id}`); } catch { entries = undefined; this.broken.add(def.facts.id); }
       try {
-        for (const key of (await listPlainFolder(def.root, [], `sign-in folder ${def.facts.id}`).catch(() => undefined)) ?? []) {
+        if (!entries && this.broken.has(def.facts.id)) throw new Error("unlisted");
+        for (const key of entries ?? []) {
           if (key.startsWith(".") || !/^[a-z][a-z0-9-]{0,30}$/.test(key)) continue;
           if ((await plainEntryKind(def.root, [key], def.facts.id).catch(() => "other" as const)) !== "folder") continue;
           const fence = this.fences.take(key, "startup");
           if (!("refused" in fence)) held.push(fence);
         }
-        await this.commits.recover(def);
-        for (const fence of held) this.fences.release(fence);
+        const undecided = await this.commits.recover(def);
+        for (const fence of held) {
+          // Evidence it can't decide on keeps its name unavailable until a restart (M2, H6).
+          if (undecided.includes(fence.name)) this.fences.move(fence, "stuck");
+          else this.fences.release(fence);
+        }
       } catch {
-        this.deps.log.warn(`the sign-ins of ${def.facts.service} could not be checked as Household started; their keys stay held until it is restarted`);
+        // A store that can't be listed or recovered: none of its keys gets a life until a restart (M4).
+        this.broken.add(def.facts.id);
+        this.deps.log.warn(`the sign-ins of ${def.facts.service} could not be checked as Household started; none of their keys is served until it is restarted`);
         for (const fence of held) this.fences.move(fence, "stuck");
       }
     }));
+  }
+
+  /** Stores that could not be listed or recovered at the start: their keys get no life in this run (M4). */
+  private readonly broken = new Set<string>();
+
+  /** Store `source` held whole for this run (its records or its folder can't be listed at the start: M4). */
+  breakStore(source: string): void {
+    if (this.broken.has(source)) return;
+    this.broken.add(source);
+    this.deps.log.warn(`the sign-ins of ${this.def(source)?.facts.service ?? source} could not be checked as Household started; none of their keys is served until it is restarted`);
+  }
+
+  /**
+   * Holds key `key`'s name for a decision taken elsewhere (a removed key's record found at the start, M4): released by
+   * the returned function once decided. Undefined when the name is held already.
+   */
+  holdName(key: string): (() => void) | undefined {
+    const fence = this.fences.take(key, "startup");
+    return "refused" in fence ? undefined : () => this.fences.release(fence);
   }
 
   // ---- lives at full reloads (§3.2) --------------------------------------------------------------------------------
@@ -133,7 +164,8 @@ export class PluginSignins {
       const def = this.defOfKey(key);
       return def && signinMarker(def.facts).account(key.value) !== undefined ? [{ source: def.facts.id, key: key.name, marker: key.value }] : [];
     });
-    await this.lives.reconcile(read, keys, (key) => this.fences.of(key) !== undefined, (key) => this.commits.withheld(this.def(key.source)!, key));
+    const blocked = (key: string) => this.fences.of(key) !== undefined || keys.some((each) => each.key === key && this.broken.has(each.source));
+    await this.lives.reconcile(read, keys, blocked, (key) => this.commits.withheld(this.def(key.source)!, key));
   }
 
   /** Whether the last reconciliation skipped a name (the next full reload is woken for it). */
@@ -146,38 +178,52 @@ export class PluginSignins {
       life: (source: string, key: string) => { const life = this.lives.of(source, key); return life && life.state !== "revoked" ? life.id : undefined; },
       current: (source: string, key: string, life: unknown) => typeof life === "string" && this.lives.isCurrent(source, key, life),
       publishable: (source: string, key: string, life: unknown, rev: unknown) => this.lives.publishable(source, key, life, rev),
+      holds: (source: string, key: string, life: unknown, value: string) => {
+        const def = this.def(source);
+        if (!def || typeof life !== "string") return false;
+        const text = this.keys.readNow(source, key, life, def.facts.canonical);
+        if (text === undefined) return false;
+        let values: readonly string[] = [];
+        try { values = def.facts.secrets({ [def.facts.canonical]: text }); } catch { values = []; }
+        return values.includes(value) || text.includes(value);
+      },
     };
   }
 
   // ---- the plugin's handles (§2.2) ---------------------------------------------------------------------------------
 
-  /** `ctx.signins` of source `source`'s plugin: store handles bound to a key's life, leases through its run. */
-  api(source: string, run: { lease(label: string, onEnd: () => void): Lease | undefined }): PluginSigninsApi {
+  /** `ctx.signins` of source `source`'s plugin: store handles bound to a key's life and to the issuing run (H3). */
+  api(source: string, run: SigninRun): PluginSigninsApi {
     return Object.freeze({ store: (ref: unknown) => this.store(source, ref, run) });
   }
 
-  private store(source: string, raw: unknown, run: { lease(label: string, onEnd: () => void): Lease | undefined }): PluginSigninStore {
+  private store(source: string, raw: unknown, run: SigninRun): PluginSigninStore {
     const def = this.def(source);
     const ref = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
     const key = ref.key, account = ref.account, life = ref.life;
+    if (!run.alive()) throw new HouseholdError("its run is over: its sign-in stores are closed");
     if (!def || ref.target !== "key" || typeof key !== "string" || typeof account !== "string" || typeof life !== "string") throw new HouseholdError("a sign-in store is opened with a key's ref (its key, account and life) as core handed it");
     const now = this.lives.of(source, key);
     if (!now || now.id !== life || now.state === "revoked" || now.marker !== `${def.facts.marker.prefix}${account}`) throw new StoreRevoked(key);
     const keys = this.keys;
     const label = (text: unknown) => (typeof text === "string" ? text : "a renewal");
+    // Reads and new leases while the run is on; after its step 1, only the finishing holder's writes, by its own code,
+    // under its open lease, until the cap (H3).
+    const on = <T>(fn: () => T): T => { if (!run.alive()) throw new StoreRevoked(key); return fn(); };
+    const held = <T>(lease: unknown, fn: () => T): T => { if (!run.admits(lease)) throw new StoreRevoked(key); return fn(); };
     return Object.freeze({
       key, account,
-      current: () => this.lives.isCurrent(source, key, life),
-      read: (file: string) => keys.read(source, key, life, file),
-      readNow: (file: string) => keys.readNow(source, key, life, file),
-      candidate: () => keys.candidate(source, key, life),
-      lease: (text: string) => keys.lease(source, key, life, (onEnd) => run.lease(label(text), onEnd)) as Lease | undefined,
-      verifyLease: (text: string) => keys.verifyLease(source, key, life, (onEnd) => run.lease(label(text), onEnd)) as Lease | undefined,
-      whenFree: () => keys.whenFree(source, key, life),
-      writeCandidate: (text: string, lease: Lease) => keys.writeCandidate(source, key, life, text, lease),
-      promote: (digest: string, verified: { account: string }, lease: Lease) => keys.promote(source, key, life, digest, verified, lease),
-      reject: (digest: string, lease: Lease) => keys.reject(source, key, life, digest, lease),
-      writeMeta: (text: string, lease: Lease) => keys.writeMeta(source, key, life, text, lease),
+      current: () => run.alive() && this.lives.isCurrent(source, key, life),
+      read: async (file: string) => { const read = await on(() => keys.read(source, key, life, file)); if (!run.alive()) throw new StoreRevoked(key); return read; },
+      readNow: (file: string) => (run.alive() ? keys.readNow(source, key, life, file) : undefined),
+      candidate: async () => { const found = await on(() => keys.candidate(source, key, life)); if (!run.alive()) throw new StoreRevoked(key); return found; },
+      lease: (text: string) => (run.alive() ? keys.lease(source, key, life, (onEnd) => run.lease(label(text), onEnd)) as Lease | undefined : undefined),
+      verifyLease: (text: string) => (run.alive() ? keys.verifyLease(source, key, life, (onEnd) => run.lease(label(text), onEnd)) as Lease | undefined : undefined),
+      whenFree: () => on(() => keys.whenFree(source, key, life)),
+      writeCandidate: (text: string, lease: Lease) => held(lease, () => keys.writeCandidate(source, key, life, text, lease)),
+      promote: (digest: string, verified: { account: string }, lease: Lease) => held(lease, () => keys.promote(source, key, life, digest, verified, lease)),
+      reject: (digest: string, lease: Lease) => held(lease, () => keys.reject(source, key, life, digest, lease)),
+      writeMeta: (text: string, lease: Lease) => held(lease, () => keys.writeMeta(source, key, life, text, lease)),
     });
   }
 
@@ -217,6 +263,8 @@ export class PluginSignins {
       else if (op !== undefined) this.lives.resume(def.facts.id, key, op);
     }
     this.fences.release(fence);
+    // A resumed key's value comes back with a reload (its keeper publishes again under the new revision: M4).
+    if (!committed && op !== undefined) void this.deps.saved(key).catch(() => undefined);
   }
 
   /**
@@ -233,6 +281,17 @@ export class PluginSignins {
     }));
   }
 
+  /**
+   * Why key `key` may not be added now (H8): a store still holds sign-in data of that name. Asked synchronously under the
+   * config's lock; a store that can't be looked at refuses too.
+   */
+  holdingNow(key: string): string | undefined {
+    for (const def of this.deps.stores) {
+      try { if (lstatSync(join(def.root, key), { throwIfNoEntry: false }) !== undefined) return LEFT_DATA_WORDS(key); } catch { return LEFT_DATA_WORDS(key); }
+    }
+    return undefined;
+  }
+
   /** The stores holding sign-in data of key `key` (its folder there): what removing a name absent from household.yaml deletes. */
   async holding(key: string): Promise<SigninStoreDef[]> {
     const found: SigninStoreDef[] = [];
@@ -242,9 +301,13 @@ export class PluginSignins {
 
   // ---- the import refusal (A3) and the stop ------------------------------------------------------------------------
 
-  /** The stop's cutoff (`SigninSaves.close`), and every attempt not saving ends. */
-  close(graceMs: number): void {
-    this.saves.close(graceMs);
+  /**
+   * The stop's signal (H4, H5): every provisional lease ends and none dispatches any more; saves past the cutoff (none
+   * renamed yet: refused; renamed: until the grace, never past `until`); every attempt not saving ends.
+   */
+  close(graceMs: number, until?: number): void {
+    this.keys.close();
+    this.saves.close(graceMs, until);
     for (const attempts of this.attempts.values()) attempts.endAll(true);
   }
 

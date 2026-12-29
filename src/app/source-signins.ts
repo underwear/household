@@ -223,7 +223,14 @@ export class SourceSignins {
       if (signin === undefined) await flow.mint.flow.cancelKey(key);
       // By its id only: that sign-in, waiting or still starting (a client's own id, before its link exists), never another.
       // (One not seen yet is remembered by a flow that takes the caller's ids: its POST never starts.)
-      else if (flow.mint.flow.waitingFor(key)?.id === signin || (flow.mint.flow as { takesAttemptIds?: boolean }).takesAttemptIds === true) await flow.mint.flow.cancel(signin);
+      else {
+        // A flow that takes the caller's ids: that very attempt of that key only, and too late once it saves (M6).
+        const own = flow.mint.flow as { cancelFor?: (key: string, id: string) => { tooLate: boolean } };
+        if (own.cancelFor) return own.cancelFor(key, signin);
+        if (flow.mint.flow.waitingFor(key)?.id === signin) await flow.mint.flow.cancel(signin);
+        // A built-in flow knows no caller's id: before its link, the key's start under way ends, as it always did.
+        else if (flow.mint.flow.waitingFor(key) === undefined && flow.mint.flow.progress(key) !== undefined) await flow.mint.flow.cancelKey(key);
+      }
       return { tooLate: false };
     }
     if (signin !== undefined && !this.devices.has(signin)) this.remember(id, key, signin, true);

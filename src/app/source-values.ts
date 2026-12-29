@@ -117,6 +117,8 @@ export interface SourceValuesDeps {
     life(source: string, key: string): string | undefined;
     current(source: string, key: string, life: unknown): boolean;
     publishable(source: string, key: string, life: unknown, rev: unknown): boolean;
+    /** Whether `value` is one the key's canonical file holds now (m10): a value not read from it is never served. */
+    holds?(source: string, key: string, life: unknown, value: string): boolean;
   };
 }
 
@@ -550,6 +552,7 @@ export class SourceValues {
         // a promotion, a candidate's entry or a reset publishes nothing.
         const bound = boundOf(raw);
         if (stored && !this.deps.keyLives!.publishable(source.id, ref.key, bound.life, bound.rev)) { ignored(`a value it gave for key ${ref.key} was read under an earlier sign-in or revision`); return; }
+        if (stored && this.deps.keyLives!.holds && !this.deps.keyLives!.holds(source.id, ref.key, bound.life, value)) { ignored(`a value it gave for key ${ref.key} is not its sign-in's`); return; }
         try { this.deps.seen?.(value); } catch { /* the log's memory: never the publication's failure */ }
         let until = typeof expiresAt === "number" && Number.isFinite(expiresAt) ? expiresAt : undefined;
         // A failed source's value is held at most FAILED_SOURCE_HOLD_MS from its failure; one with no end is none (N3).
@@ -804,6 +807,23 @@ export class SourceValues {
       if (!binding || !this.deps.keyLives!.publishable(entry.source, key, binding.life, binding.rev)) return undefined;
     }
     return token;
+  }
+
+  /**
+   * The key files a publication is about to write, checked now (M5): a key's value that is no current token of the
+   * generation in force or of the one being applied (its life revoked, its revision moved, run out) is written empty.
+   */
+  revalidate(secrets: Readonly<Record<string, string>>): Record<string, string> {
+    const out: Record<string, string> = { ...secrets };
+    for (const [file, value] of Object.entries(secrets)) {
+      const key = keyOfSecret(file);
+      if (key === undefined || value === "") continue;
+      // Only a sign-in's key (one a source keeps): a pasted key's value is the owner's, written as it is.
+      const managed = [this.keysInForce, this.keysPending].some((stage) => stage?.managed.some((each) => each.key.name === key));
+      if (!managed) continue;
+      if (value !== this.currentToken(this.keysInForce, key) && value !== this.currentToken(this.keysPending, key)) out[file] = "";
+    }
+    return out;
   }
 
   /** Whether source `id`'s keys are bound to lives (their sign-ins core stores). */

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { HouseholdError } from "../core/errors";
 import type { SigninFacts } from "../core/signin-facts";
-import { sha256Hex, type PlainFolderSeams } from "../infra/plain-folder";
+import { RenamedNotSynced, sha256Hex, type PlainFolderSeams } from "../infra/plain-folder";
 import { CANDIDATE, DESCRIPTOR, KeyFolder, parseDescriptor, parseVerdict, VERDICT, type CandidateDescriptor, type CandidateVerdict } from "../infra/signin-folders";
 import type { SigninFences } from "./signin-fences";
 import type { Life, SigninLives } from "./signin-lives";
@@ -47,11 +47,17 @@ interface KeyState {
   holder?: Holder;
   /** Who waits for the slot to be free (or the life gone). */
   waiters: Set<() => void>;
+  /** Store writes issued and not settled: the slot stays unavailable to a successor until they have (H10). */
+  busy: number;
+  /** A quarantine a failed cleanup left (a promotion's, a rejection's): no exchange until it is resolved (H10). */
+  dirty?: true;
 }
 
 /** How a command under a store lease is guarded (the plugin host asks it for each exec on a leased VM). */
 export interface StoreExecGuard {
-  /** Repeatable precheck, and at its first pass the dispatch transition (an exchange's): false, nothing runs. */
+  /** A precheck with no effect, asked as often as the VM layer likes (H4). */
+  precheck(): boolean;
+  /** Asked synchronously at the actual spawn: an exchange's dispatch transition happens here, once (false: nothing runs). */
   still(): boolean;
   /** The command's outcome: `unrun` (nothing was spawned) takes a dispatch back. */
   settle(unrun: boolean): void;
@@ -96,8 +102,32 @@ export class SigninKeys {
 
   private state(source: string, key: string): KeyState {
     let state = this.states.get(at(source, key));
-    if (!state) this.states.set(at(source, key), (state = { tail: Promise.resolve(), waiters: new Set() }));
+    if (!state) this.states.set(at(source, key), (state = { tail: Promise.resolve(), waiters: new Set(), busy: 0 }));
     return state;
+  }
+
+  /** Whether Household's stop has begun: no exchange dispatches any more, no provisional lease is held (H4). */
+  private closed = false;
+
+  /** The stop's signal: every provisional lease ends, and none dispatches from now on (a dispatched one finishes). */
+  close(): void {
+    this.closed = true;
+    for (const [name] of this.states) { const [source, key] = name.split("\n") as [string, string]; this.endProvisional(source, key); }
+  }
+
+  /** `write` as a store write issued for key `key`: the slot unavailable to a successor until it settles (H10). */
+  private async issued<T>(source: string, key: string, write: () => Promise<T>): Promise<T> {
+    const state = this.state(source, key);
+    state.busy++;
+    try { return await write(); } finally {
+      state.busy--;
+      if (state.busy === 0) for (const wake of [...state.waiters]) wake();
+    }
+  }
+
+  /** Wakes whoever waits on key `key`'s slot (a dispatch taken back, a write settled). */
+  private wake(source: string, key: string): void {
+    for (const wake of [...this.state(source, key).waiters]) wake();
   }
 
   /** `job` under key `key`'s mutex (file I/O, at most one config edit): one at a time, in order. */
@@ -140,7 +170,7 @@ export class SigninKeys {
   lease(source: string, key: string, life: string, drain: (onEnd: () => void) => LeaseToken | undefined): LeaseToken | undefined {
     const now = this.deps.lives.of(source, key);
     const state = this.state(source, key);
-    if (!now || now.id !== life || now.state !== "live" || now.withheld !== undefined || state.holder || this.deps.fences.of(key)) return undefined;
+    if (this.closed || !now || now.id !== life || now.state !== "live" || now.withheld !== undefined || state.holder || state.busy || state.dirty || this.deps.fences.of(key)) return undefined;
     let holder: ExchangeHolder | undefined;
     const lease = drain(() => { if (holder) this.free(source, key, holder); });
     if (lease === undefined) return undefined;
@@ -158,7 +188,7 @@ export class SigninKeys {
     const now = this.deps.lives.of(source, key);
     const state = this.state(source, key);
     const candidate = this.pending.get(at(source, key));
-    if (!now || now.id !== life || now.state !== "live" || now.withheld !== "pending" || candidate === undefined || state.holder || this.deps.fences.of(key)) return undefined;
+    if (this.closed || !now || now.id !== life || now.state !== "live" || now.withheld !== "pending" || candidate === undefined || state.holder || state.busy || state.dirty || this.deps.fences.of(key)) return undefined;
     let holder: VerifyHolder | undefined;
     const lease = drain(() => { if (holder) this.free(source, key, holder); });
     if (lease === undefined) return undefined;
@@ -175,7 +205,7 @@ export class SigninKeys {
       const check = () => {
         const now = this.deps.lives.of(source, key);
         const gone = !now || now.id !== life || now.state === "revoked";
-        if (gone || (!state.holder && now.state === "live" && !this.deps.fences.of(key))) { state.waiters.delete(check); clearInterval(poll); resolve(); }
+        if (gone || (!state.holder && !state.busy && now.state === "live" && !this.deps.fences.of(key))) { state.waiters.delete(check); clearInterval(poll); resolve(); }
       };
       // Lives and fences change without the slot: looked at again now and then too.
       const poll = setInterval(check, 1000);
@@ -195,7 +225,16 @@ export class SigninKeys {
     for (let told = false; ;) {
       if (signal.aborted) throw new HouseholdError("this sign-in was cancelled");
       const holder = state.holder;
-      if (!holder) break;
+      if (!holder && !state.busy) break;
+      if (!holder) {
+        if (!told) { told = true; try { waiting?.(); } catch { /* a listener's failure is never the wait's */ } }
+        await new Promise<void>((resolve) => {
+          const wake = () => { state.waiters.delete(wake); signal.removeEventListener("abort", wake); resolve(); };
+          state.waiters.add(wake);
+          signal.addEventListener("abort", wake, { once: true });
+        });
+        continue;
+      }
       if (holder.kind === "exchange" && holder.state === "provisional") { holder.end(); this.free(source, key, holder); continue; }
       if (holder.kind === "attempt") throw new HouseholdError(`a sign-in of key '${key}' is under way: finish or cancel it first`);
       if (!told) { told = true; try { waiting?.(); } catch { /* a listener's failure is never the wait's */ } }
@@ -238,34 +277,53 @@ export class SigninKeys {
     if (!found) return undefined;
     const { source, key, holder } = found;
     const facts = this.def(source)?.facts;
+    const same = (want: readonly string[] | undefined) => want !== undefined && command.length === want.length && command.every((part, index) => part === want[index]);
     if (this.state(source, key).holder !== holder) return { refused: "that lease no longer holds its key" };
     if (holder.kind === "verify") {
       if (dispatch) return { refused: "a verify-only lease never runs an exchange" };
-      if (!facts || command.length !== facts.status.length || command.some((part, index) => part !== facts.status[index])) return { refused: "a verify-only lease runs only the status check" };
-      return {
-        still: () => {
-          const life = this.deps.lives.of(source, key);
-          return alive() && this.state(source, key).holder === holder && life?.id === holder.life && life.state !== "revoked" && life.withheld === "pending";
-        },
-        settle: () => {},
-      };
-    }
-    if (holder.state === "provisional" && !dispatch) return { refused: "a renewal's first command under its lease is its exchange (dispatch)" };
-    if (holder.state === "dispatched" && dispatch) return { refused: "a renewal's lease dispatches one exchange" };
-    let mine = false;
-    return {
-      still: () => {
-        if (!alive() || this.state(source, key).holder !== holder) return false;
+      if (!same(facts?.status)) return { refused: "a verify-only lease runs only the status check" };
+      const ok = () => {
         const life = this.deps.lives.of(source, key);
-        if (!life || life.id !== holder.life || life.state === "revoked") return false;
-        if (!dispatch) return true;
-        if (mine) return life.state === "live" && life.withheld === undefined && !this.deps.fences.of(key);
-        if (holder.state !== "provisional" || life.state !== "live" || life.withheld !== undefined || this.deps.fences.of(key)) return false;
+        return alive() && !this.closed && this.state(source, key).holder === holder && life?.id === holder.life && life.marker === holder.marker && life.state !== "revoked" && life.withheld === "pending";
+      };
+      return { precheck: ok, still: ok, settle: () => {} };
+    }
+    // The exchange is the shipped command, dispatched once (m2): never another command first, never a second time.
+    if (holder.state === "provisional" && !dispatch) return { refused: "a renewal's first command under its lease is its exchange (dispatch)" };
+    if (dispatch && !same(facts?.exchange)) return { refused: "a renewal's exchange is its source's own exchange command" };
+    if (holder.state === "dispatched" && (dispatch || same(facts?.exchange))) return { refused: "a renewal's lease dispatches one exchange" };
+    if (!dispatch) {
+      // The dispatched holder's read-back and status (H2): through a disable or a failure too, until its life is revoked;
+      // the host bounds it by the lease's cap.
+      const ok = () => {
+        const life = this.deps.lives.of(source, key);
+        return this.state(source, key).holder === holder && life !== undefined && life.id === holder.life && life.state !== "revoked";
+      };
+      return { precheck: ok, still: ok, settle: () => {} };
+    }
+    let mine = false;
+    const ready = () => {
+      if (!alive() || this.closed || this.state(source, key).holder !== holder) return false;
+      const life = this.deps.lives.of(source, key);
+      return life !== undefined && life.id === holder.life && life.state === "live" && life.withheld === undefined && !this.deps.fences.of(key);
+    };
+    return {
+      precheck: () => ready() && (mine || holder.state === "provisional"),
+      still: () => {
+        if (!ready()) return false;
+        if (mine) return true;
+        if (holder.state !== "provisional") return false;
         holder.state = "dispatched";
         mine = true;
         return true;
       },
-      settle: (unrun) => { if (mine && unrun && holder.state === "dispatched") { holder.state = "provisional"; mine = false; } },
+      settle: (unrun) => {
+        if (!(mine && unrun && holder.state === "dispatched")) return;
+        holder.state = "provisional";
+        mine = false;
+        // Taken back: whoever waits (a sign-in's reservation) is woken, and ends the provisional lease now (m3).
+        this.wake(source, key);
+      },
     };
   }
 
@@ -315,6 +373,8 @@ export class SigninKeys {
     if (!this.alive(source, key, life)) throw new StoreRevoked(key);
     const folder = this.folder(def, key);
     const found = await this.quarantine(def, folder);
+    // Checked again on return (H3): a life revoked while it was read hands nothing out.
+    if (!this.alive(source, key, life)) throw new StoreRevoked(key);
     if (!found.descriptor || !found.candidate || found.candidate.digest !== found.descriptor.candidate) return undefined;
     return { text: found.candidate.text, digest: found.candidate.digest, ...(found.verdict?.candidate === found.descriptor.candidate ? { verdict: "foreign" as const } : {}) };
   }
@@ -339,6 +399,7 @@ export class SigninKeys {
    * A rotated canonical file held in quarantine (§3.6): by the dispatched exchange lease alone (its narrow right holds
    * through a removal, a reset or a failure until its life is revoked). The descriptor first (its base: the canonical
    * file now; the marker's account), the revision moved before it (no value served from here on), then the candidate.
+   * The slot stays unavailable to a successor until this write has settled (H10).
    */
   async writeCandidate(source: string, key: string, life: string, text: string, lease: unknown): Promise<void> {
     const def = this.need(source);
@@ -347,9 +408,11 @@ export class SigninKeys {
     const spec = def.facts.files.find((each) => each.name === def.facts.canonical)!;
     if (typeof text !== "string" || text.includes("\u0000") || !text.isWellFormed() || new TextEncoder().encode(text).length > spec.maxBytes || spec.check(text) !== undefined) throw new HouseholdError(`key '${key}': that candidate is not its sign-in's file`);
     const guard = () => { if (!this.alive(source, key, life) || this.holding(source, key, lease, life) !== holder) throw new StoreRevoked(key); };
-    await this.locked(source, key, async () => {
+    await this.issued(source, key, () => this.locked(source, key, async () => {
       guard();
       const folder = this.folder(def, key, guard);
+      // A quarantine a failed cleanup left is resolved first (H10), never taken for one waiting.
+      await this.settleLeftover(def, key, folder);
       const base = await folder.read([def.facts.canonical], spec.maxBytes);
       if (!base) throw new StoreRevoked(key);
       if ((await folder.kind([CANDIDATE])) !== "absent") throw new HouseholdError(`key '${key}': a candidate waits already`);
@@ -374,33 +437,69 @@ export class SigninKeys {
         } catch { /* left for the next start's decision (§3.6) */ }
         throw error;
       }
-    });
+    }));
+  }
+
+  /**
+   * A quarantine left by a promotion or rejection whose cleanup failed (H10), resolved under the mutex: the canonical
+   * file already the candidate (and no verdict on it), the descriptor and the folder go; anything else is left as it is.
+   */
+  private async settleLeftover(def: SigninStoreDef, key: string, folder: KeyFolder): Promise<void> {
+    const state = this.state(def.facts.id, key);
+    if (!state.dirty) return;
+    const found = await this.quarantine(def, folder);
+    const spec = def.facts.files.find((each) => each.name === def.facts.canonical)!;
+    const live = await folder.read([def.facts.canonical], spec.maxBytes);
+    if (found.descriptor && live?.digest === found.descriptor.candidate && found.verdict?.candidate !== found.descriptor.candidate) {
+      await folder.remove([CANDIDATE, def.facts.canonical]);
+      await folder.remove([CANDIDATE, DESCRIPTOR]);
+      await folder.remove([CANDIDATE]);
+    }
+    if ((await folder.kind([CANDIDATE])) === "absent") delete state.dirty;
+  }
+
+  /** Resolves a quarantine a failed cleanup left (H10), retried until it can be: no exchange of the key meanwhile. */
+  private resolveLater(def: SigninStoreDef, key: string, wait = 1000): void {
+    const timer = setTimeout(() => {
+      void this.locked(def.facts.id, key, () => this.settleLeftover(def, key, this.folder(def, key))).then(
+        () => { if (this.state(def.facts.id, key).dirty) this.resolveLater(def, key, Math.min(wait * 2, 60_000)); else this.wake(def.facts.id, key); },
+        () => this.resolveLater(def, key, Math.min(wait * 2, 60_000)),
+      );
+    }, wait);
+    timer.unref?.();
   }
 
   /**
    * The candidate promoted (§3.6): bound to that exact candidate (its digest the descriptor's and the file's), its base
    * still the canonical file, the account checked the marker's; by the dispatched exchange's lease or the verify lease
-   * issued for it. A removal still undecided (the life suspended) is waited for. The rename is checked at both ends;
-   * the descriptor goes last.
+   * issued for it. A removal still undecided (the life suspended) is waited for, before the mutex and inside it. The
+   * rename is checked at both ends; once it is done (synced or not) the revision moves; the descriptor goes last, and a
+   * failure removing it leaves the key unavailable to an exchange until that is resolved (H10).
    */
   async promote(source: string, key: string, life: string, digest: string, verified: { account: string }, lease: unknown): Promise<void> {
     const def = this.need(source);
-    for (;;) {
-      const holder = this.holding(source, key, lease, life);
-      if (!holder || (holder.kind === "verify" && holder.candidate !== digest)) throw new HouseholdError(`key '${key}': a candidate is promoted under its exchange's or its verify lease only`);
-      const now = this.alive(source, key, life);
-      if (!now) throw new StoreRevoked(key);
-      if (now.state !== "suspended") break;
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
+    const holder = this.holding(source, key, lease, life);
+    if (!holder || (holder.kind === "verify" && holder.candidate !== digest)) throw new HouseholdError(`key '${key}': a candidate is promoted under its exchange's or its verify lease only`);
     const account = verified && typeof verified === "object" ? verified.account : undefined;
+    const undecided = async () => {
+      for (;;) {
+        if (!this.holding(source, key, lease, life)) throw new HouseholdError(`key '${key}': a candidate is promoted under its exchange's or its verify lease only`);
+        const now = this.alive(source, key, life);
+        if (!now) throw new StoreRevoked(key);
+        if (now.state !== "suspended") return;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    };
+    await undecided();
     const guard = () => {
       const now = this.alive(source, key, life);
       if (!now || now.state !== "live" || !this.holding(source, key, lease, life)) throw new StoreRevoked(key);
     };
-    await this.locked(source, key, async () => {
+    await this.issued(source, key, () => this.locked(source, key, async () => {
+      await undecided();
       guard();
       const now = this.deps.lives.of(source, key)!;
+      if (holder.kind === "verify" && holder.marker !== now.marker) throw new HouseholdError(`key '${key}': its marker changed since the check began: not promoted`);
       if (account !== now.marker.slice(def.facts.marker.prefix.length)) throw new HouseholdError(`key '${key}': that candidate is another account's: not promoted`);
       const folder = this.folder(def, key, guard);
       const found = await this.quarantine(def, folder);
@@ -410,33 +509,53 @@ export class SigninKeys {
       if (found.verdict?.candidate === digest) throw new HouseholdError(`key '${key}': that candidate was found another account's: not promoted`);
       if (!base || base.digest !== found.descriptor.base) throw new HouseholdError(`key '${key}': its sign-in changed since the candidate: not promoted`);
       await this.seam("promote:rename", key);
-      await folder.replace([CANDIDATE, def.facts.canonical], [def.facts.canonical], { source: digest, destination: base.digest, max: spec.maxBytes });
+      try {
+        await folder.replace([CANDIDATE, def.facts.canonical], [def.facts.canonical], { source: digest, destination: base.digest, max: spec.maxBytes });
+      } catch (error) {
+        // Renamed, its folder not synced: the rename is done, and is taken as done (never as a candidate still waiting).
+        if (!(error instanceof RenamedNotSynced)) throw error;
+      }
       this.notePending(source, key, undefined);
       this.deps.lives.bump(source, key, null);
-      await this.seam("promote:descriptor", key);
-      await folder.remove([CANDIDATE, DESCRIPTOR]);
-      await folder.remove([CANDIDATE]);
-    });
+      try {
+        await this.seam("promote:descriptor", key);
+        await folder.remove([CANDIDATE, DESCRIPTOR]);
+        await folder.remove([CANDIDATE]);
+      } catch {
+        // The descriptor left over a promoted canonical file: no new exchange until it is resolved (H10).
+        this.state(source, key).dirty = true;
+        this.resolveLater(def, key);
+      }
+    }));
   }
 
-  /** The candidate found another account's (§3.6): a verdict bound to it, the key ended (withheld), kept across restarts. */
+  /**
+   * The candidate found another account's (§3.6): a verdict bound to it, the key ended (withheld), kept across restarts.
+   * Only under the marker its candidate was taken for (M1): a verdict reached under another marker never condemns it.
+   */
   async reject(source: string, key: string, life: string, digest: string, lease: unknown): Promise<void> {
     const def = this.need(source);
     const holder = this.holding(source, key, lease, life);
     if (!holder || (holder.kind === "verify" && holder.candidate !== digest)) throw new HouseholdError(`key '${key}': a candidate is rejected under its exchange's or its verify lease only`);
     const guard = () => { if (!this.alive(source, key, life) || !this.holding(source, key, lease, life)) throw new StoreRevoked(key); };
-    await this.locked(source, key, async () => {
+    await this.issued(source, key, () => this.locked(source, key, async () => {
       guard();
+      const now = this.deps.lives.of(source, key)!;
+      if (holder.kind === "verify" && holder.marker !== now.marker) throw new HouseholdError(`key '${key}': its marker changed since the check began: no verdict`);
       const folder = this.folder(def, key, guard);
       const found = await this.quarantine(def, folder);
       if (!found.descriptor || !found.candidate || found.descriptor.candidate !== digest || found.candidate.digest !== digest) throw new HouseholdError(`key '${key}': that is not the candidate waiting`);
+      if (found.descriptor.account !== now.marker.slice(def.facts.marker.prefix.length)) throw new HouseholdError(`key '${key}': that candidate was taken for another account than its key's marker now: no verdict`);
       await this.seam("reject:verdict", key);
       await folder.write([CANDIDATE, VERDICT], JSON.stringify({ v: 1, candidate: digest, verdict: "foreign" }));
       this.deps.lives.bump(source, key, "foreign");
-    });
+    }));
   }
 
-  /** The metadata file rewritten (a renewal's time, say) by the dispatched exchange's or the verify lease: never its account. */
+  /**
+   * The metadata file rewritten (a renewal's time, say) by the dispatched exchange's or the verify lease: never its
+   * account, and its owner-facing fields only as they are kept now (m6, H9: a renewal adds no provider text).
+   */
   async writeMeta(source: string, key: string, life: string, text: string, lease: unknown): Promise<void> {
     const def = this.need(source);
     if (!this.holding(source, key, lease, life)) throw new HouseholdError(`key '${key}': its metadata is written under its renewal's lease only`);
@@ -445,12 +564,24 @@ export class SigninKeys {
     let parsed: unknown;
     try { parsed = JSON.parse(text); } catch { parsed = undefined; }
     const marker = this.deps.lives.of(source, key)?.marker ?? "";
-    if (!parsed || typeof parsed !== "object" || (parsed as Record<string, unknown>)[def.facts.meta.account] !== marker.slice(def.facts.marker.prefix.length)) throw new HouseholdError(`key '${key}': its metadata keeps its account`);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || (parsed as Record<string, unknown>)[def.facts.meta.account] !== marker.slice(def.facts.marker.prefix.length)) throw new HouseholdError(`key '${key}': its metadata keeps its account`);
     const guard = () => { if (!this.alive(source, key, life) || !this.holding(source, key, lease, life)) throw new StoreRevoked(key); };
-    await this.locked(source, key, async () => {
+    await this.issued(source, key, () => this.locked(source, key, async () => {
       guard();
-      await this.folder(def, key, guard).write([def.facts.meta.file], text);
-    });
+      const folder = this.folder(def, key, guard);
+      const current = await folder.read([def.facts.meta.file], spec.maxBytes);
+      let kept: Record<string, unknown> = {};
+      try { const value: unknown = current ? JSON.parse(current.text) : {}; if (value && typeof value === "object" && !Array.isArray(value)) kept = value as Record<string, unknown>; } catch { kept = {}; }
+      const next = { ...(parsed as Record<string, unknown>) };
+      for (const field of [def.facts.meta.email, def.facts.meta.orgName]) {
+        if (field === undefined) continue;
+        if (Object.hasOwn(kept, field)) next[field] = kept[field];
+        else delete next[field];
+      }
+      const projected = JSON.stringify(next);
+      if (spec.check(projected) !== undefined || new TextEncoder().encode(projected).length > spec.maxBytes) throw new HouseholdError(`key '${key}': that is not its sign-in's metadata`);
+      await folder.write([def.facts.meta.file], projected);
+    }));
   }
 
   private need(source: string): SigninStoreDef {

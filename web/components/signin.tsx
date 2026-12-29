@@ -50,7 +50,8 @@ export function deviceProgress(state: SourceSigninStateView, started: string, ke
 export function cancelOnLeave(flow: "code" | "device", under: { link?: string; device?: string; attempt?: string; pending: boolean }): { signin: string | undefined } | undefined {
   if (flow === "device") return under.device !== undefined ? { signin: under.device } : under.pending && under.attempt !== undefined ? { signin: under.attempt } : undefined;
   if (under.link !== undefined) return { signin: under.link };
-  return under.pending ? { signin: undefined } : undefined;
+  // A code start under way: by the page's own id when it gave one (never a successor's of the key), else the key's start.
+  return under.pending ? { signin: under.attempt } : undefined;
 }
 
 /** A device sign-in under way, as the page shows it: bound to the key it was started for. */
@@ -113,6 +114,8 @@ export function useSignin(input: SigninInput | undefined, name: string, onSigned
   const service = input?.service ?? "";
   const open = useRef<string | undefined>(undefined);
   const pending = useRef(false);
+  /** A code sign-in's own id while its start is under way (M6). */
+  const codeAttempt = useRef<string | undefined>(undefined);
   /** A device sign-in's start under way, bound to its source, key and own id (M4). */
   const pendingStart = useRef<DeviceStart | undefined>(undefined);
   const signedIn = useRef(onSignedIn);
@@ -138,7 +141,7 @@ export function useSignin(input: SigninInput | undefined, name: string, onSigned
     const { source: from, name: key, flow } = current.current;
     if (from === undefined || flow === undefined) return;
     const cancel = flow === "code"
-      ? cancelOnLeave("code", { ...(open.current ? { link: open.current } : {}), pending: pending.current })
+      ? cancelOnLeave("code", { ...(open.current ? { link: open.current } : {}), ...(codeAttempt.current ? { attempt: codeAttempt.current } : {}), pending: pending.current })
       : cancelOnLeave("device", { ...(pendingStart.current ? { attempt: pendingStart.current.id } : {}), pending: pending.current });
     // A device start is cancelled for the key it was started for, whatever the name field says now.
     const bound = flow === "device" ? pendingStart.current : undefined;
@@ -193,7 +196,10 @@ export function useSignin(input: SigninInput | undefined, name: string, onSigned
     const run = input?.flow === "device" ? new DeviceStart(source, name, { start: api.startSignin, cancel: api.cancelSignin }) : undefined;
     pendingStart.current = run;
     try {
-      const started = run ? await run.start() : await api.startSignin(source, name);
+      // A code sign-in's own id too, chosen before it asks: a cancel before its link names that attempt alone (M6).
+      const attempt = run ? undefined : crypto.randomUUID();
+      codeAttempt.current = attempt;
+      const started = run ? await run.start() : await api.startSignin(source, name, attempt);
       // Cancelled meanwhile (or replaced by another start of this page's): its late answer is not this page's any more.
       if (!started || (run && pendingStart.current !== run)) return;
       if (started.flow === "device") setDevice({ id: started.id, key: run?.key ?? name, url: started.url, code: started.code });

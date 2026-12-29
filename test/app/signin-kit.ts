@@ -41,6 +41,8 @@ export const FIXTURE_FACTS: SigninFacts = Object.freeze({
   note: "Fixture sign-in",
   legacyNote: /^Fixture account /,
   status: ["fixture", "status"],
+  exchange: ["fixture", "exchange"],
+  secrets: (files: Readonly<Record<string, string>>) => { const value = json(files["credentials.json"] ?? ""); return value ? [value.token, value.refresh].filter((each): each is string => typeof each === "string") : []; },
   remindDays: 5,
 });
 

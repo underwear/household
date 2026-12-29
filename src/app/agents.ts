@@ -19,6 +19,8 @@ import { volumesOf, type Volume } from "../core/volumes";
 import { kept as keptState, unavailable as unavailableState, type Kept, type ResourceNeed, type Unavailable } from "../core/resource-state";
 import { notWorking, type HarnessFiles } from "../core/plugin-manifest";
 import { bundledHarnesses, LEGACY_GRANTS } from "./plugins";
+import type { LegacyGrant } from "./plugin-host";
+import { signinMarker } from "../core/signin-facts";
 import { compileSigninStores, type SigninStoreSpec } from "./signin-stores";
 import { backupContributors, type DataContributor } from "./backup-data";
 
@@ -139,12 +141,18 @@ export function knownCredentialSources(): CredentialSource[] {
  * The sign-ins' stores core owns (app/signin-stores.ts), compiled from Household's registry and this build's source
  * declarations: what core deletes of a removed key, backs up, and hands a store of to the plugin of each (P6.8, P6.9).
  */
-export function knownSigninStores(): SigninStoreSpec[] {
-  return compileSigninStores(knownCredentialSources(), LEGACY_GRANTS);
+export function knownSigninStores(grants: Readonly<Record<string, LegacyGrant>> = LEGACY_GRANTS): SigninStoreSpec[] {
+  // The built-in sources' stores, then every plugin key source's from its shipped facts (H8): what offline removal,
+  // absent-name cleanup and backup know of, whatever plugin is installed.
+  const stored = Object.entries(grants).flatMap(([plugin, grant]): SigninStoreSpec[] => {
+    const facts = grant.signinSource;
+    return facts ? [Object.freeze({ plugin, source: facts.id, provider: facts.provider, marker: signinMarker(facts), folder: facts.folder, files: Object.freeze(facts.files.map((file) => file.name)), backup: { kind: "excluded" as const, label: facts.marker.label, why: `a restored Household signs in to ${facts.service} again` } })] : [];
+  });
+  return [...compileSigninStores(knownCredentialSources(), grants), ...stored];
 }
 
 /** The folders of every sign-in store this build knows beside household.yaml: the built-in sources' and the plugin key sources' (shipped facts). */
-export const knownSigninFolders = (): string[] => [...new Set([...knownSigninStores().map((store) => store.folder), ...Object.values(LEGACY_GRANTS).flatMap((grant) => (grant.signinSource ? [grant.signinSource.folder] : []))])];
+export const knownSigninFolders = (): string[] => [...new Set(knownSigninStores().map((store) => store.folder))];
 
 /** The data contributors of a backup (app/backup-data.ts): the sign-ins' stores, each by its source's declaration. */
 export const knownDataContributors = (): DataContributor[] =>

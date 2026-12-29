@@ -97,11 +97,11 @@ test("leases: one holder; the two-phase guard dispatches once however often it i
   expect(lease).toBeDefined();
   expect(r.keys.lease(S, "k", life.id, d.take)).toBeUndefined();
   expect(r.keys.execGuard(lease, ["cat", "x"], false, () => true)).toEqual({ refused: expect.stringContaining("first command") });
-  const guard = r.keys.execGuard(lease, ["exchange"], true, () => true) as { still(): boolean; settle(unrun: boolean): void };
+  const guard = r.keys.execGuard(lease, ["fixture", "exchange"], true, () => true) as { still(): boolean; settle(unrun: boolean): void };
   // The runtime asks twice (its precheck, then at spawn): both pass, one dispatch.
   expect([guard.still(), guard.still()]).toEqual([true, true]);
   expect(r.keys.holderOf(S, "k")).toBe("dispatched");
-  expect(r.keys.execGuard(lease, ["exchange"], true, () => true)).toEqual({ refused: expect.stringContaining("one exchange") });
+  expect(r.keys.execGuard(lease, ["fixture", "exchange"], true, () => true)).toEqual({ refused: expect.stringContaining("one exchange") });
   expect((r.keys.execGuard(lease, ["cat", "x"], false, () => true) as { still(): boolean }).still()).toBe(true);
   // A late end of an earlier holder never releases a successor.
   (lease as { end(): void }).end();
@@ -116,11 +116,11 @@ test("an exchange whose command was never spawned (unrun) takes its dispatch bac
   const life = await signedIn(r);
   const d = drain();
   const lease = r.keys.lease(S, "k", life.id, d.take)!;
-  const guard = r.keys.execGuard(lease, ["exchange"], true, () => true) as { still(): boolean; settle(unrun: boolean): void };
+  const guard = r.keys.execGuard(lease, ["fixture", "exchange"], true, () => true) as { still(): boolean; settle(unrun: boolean): void };
   expect(guard.still()).toBe(true);
   guard.settle(true);
   expect(r.keys.holderOf(S, "k")).toBe("provisional");
-  const again = r.keys.execGuard(lease, ["exchange"], true, () => true) as { still(): boolean };
+  const again = r.keys.execGuard(lease, ["fixture", "exchange"], true, () => true) as { still(): boolean };
   const fence = r.fences.take("k", "adding");
   expect(again.still()).toBe(false);
   r.fences.release(fence as never);
@@ -129,7 +129,7 @@ test("an exchange whose command was never spawned (unrun) takes its dispatch bac
   const other = rig();
   const otherLife = await signedIn(other);
   const l2 = other.keys.lease(S, "k", otherLife.id, drain().take)!;
-  expect((other.keys.execGuard(l2, ["exchange"], true, () => false) as { still(): boolean }).still()).toBe(false);
+  expect((other.keys.execGuard(l2, ["fixture", "exchange"], true, () => false) as { still(): boolean }).still()).toBe(false);
 });
 
 test("the narrow right: a dispatched holder writes its candidate (the value withheld at once), then promotes it; another account's is rejected with a verdict bound to it", async () => {
@@ -139,7 +139,7 @@ test("the narrow right: a dispatched holder writes its candidate (the value with
   const rotated = JSON.stringify({ token: "tok-rotated-0123456789abcdefghijk", refresh: "ref-rot" });
   // Provisional: no candidate.
   await expect(r.keys.writeCandidate(S, "k", life.id, rotated, lease)).rejects.toThrow("dispatched exchange");
-  (r.keys.execGuard(lease, ["exchange"], true, () => true) as { still(): boolean }).still();
+  (r.keys.execGuard(lease, ["fixture", "exchange"], true, () => true) as { still(): boolean }).still();
   // A removal undecided meanwhile (suspended): the candidate is still written (A6)…
   r.lives.suspend(S, "k", "removal-1");
   await r.keys.writeCandidate(S, "k", life.id, rotated, lease);
@@ -158,7 +158,7 @@ test("the narrow right: a dispatched holder writes its candidate (the value with
   const s = rig();
   const l = await signedIn(s);
   const lease2 = s.keys.lease(S, "k", l.id, drain().take)!;
-  (s.keys.execGuard(lease2, ["exchange"], true, () => true) as { still(): boolean }).still();
+  (s.keys.execGuard(lease2, ["fixture", "exchange"], true, () => true) as { still(): boolean }).still();
   await s.keys.writeCandidate(S, "k", l.id, rotated, lease2);
   await expect(s.keys.promote(S, "k", l.id, sha256Hex(rotated), { account: "org-b" }, lease2)).rejects.toThrow("another account's");
   await s.keys.reject(S, "k", l.id, sha256Hex(rotated), lease2);
@@ -171,7 +171,7 @@ test("a revoked life ends its holder and refuses every write of it (a late verdi
   const r = rig();
   const life = await signedIn(r);
   const lease = r.keys.lease(S, "k", life.id, drain().take)! as { ended: boolean };
-  (r.keys.execGuard(lease, ["exchange"], true, () => true) as { still(): boolean }).still();
+  (r.keys.execGuard(lease, ["fixture", "exchange"], true, () => true) as { still(): boolean }).still();
   await r.keys.writeCandidate(S, "k", life.id, JSON.stringify({ token: "tok-x-0123456789abcdefghijklmnopq", refresh: "r" }), lease);
   r.lives.revoke(S, "k");
   expect(lease.ended).toBe(true);
@@ -183,7 +183,7 @@ test("M3: a verify-only lease exists only while a candidate waits, runs only the
   const life = await signedIn(r);
   expect(r.keys.verifyLease(S, "k", life.id, drain().take)).toBeUndefined();
   const lease = r.keys.lease(S, "k", life.id, drain().take)! as { end(): void };
-  (r.keys.execGuard(lease, ["exchange"], true, () => true) as { still(): boolean }).still();
+  (r.keys.execGuard(lease, ["fixture", "exchange"], true, () => true) as { still(): boolean }).still();
   const rotated = JSON.stringify({ token: "tok-pending-0123456789abcdefghijk", refresh: "r" });
   await r.keys.writeCandidate(S, "k", life.id, rotated, lease);
   lease.end(); // cut before its status (a restart's case, in this run)
@@ -191,7 +191,7 @@ test("M3: a verify-only lease exists only while a candidate waits, runs only the
   expect(r.keys.lease(S, "k", life.id, drain().take)).toBeUndefined();
   const digest = sha256Hex(rotated);
   const verify = r.keys.verifyLease(S, "k", life.id, drain().take)!;
-  expect(r.keys.execGuard(verify, ["exchange"], true, () => true)).toEqual({ refused: expect.stringContaining("never runs an exchange") });
+  expect(r.keys.execGuard(verify, ["fixture", "exchange"], true, () => true)).toEqual({ refused: expect.stringContaining("never runs an exchange") });
   expect(r.keys.execGuard(verify, ["sh", "-c", "exchange"], false, () => true)).toEqual({ refused: expect.stringContaining("only the status check") });
   expect((r.keys.execGuard(verify, ["fixture", "status"], false, () => true) as { still(): boolean }).still()).toBe(true);
   await expect(r.keys.writeCandidate(S, "k", life.id, rotated, verify)).rejects.toThrow();
@@ -204,7 +204,7 @@ test("M3 across a restart: a pending candidate's new life is withheld (no value,
   const r = rig();
   const life = await signedIn(r);
   const lease = r.keys.lease(S, "k", life.id, drain().take)!;
-  (r.keys.execGuard(lease, ["exchange"], true, () => true) as { still(): boolean }).still();
+  (r.keys.execGuard(lease, ["fixture", "exchange"], true, () => true) as { still(): boolean }).still();
   const rotated = JSON.stringify({ token: "tok-pending-0123456789abcdefghijk", refresh: "r" });
   await r.keys.writeCandidate(S, "k", life.id, rotated, lease);
   const next = rig(r.dir);
@@ -226,7 +226,7 @@ test("a sign-in's reservation ends a provisional lease at once and waits for a d
   expect(r.keys.holderOf(S, "k")).toBe("attempt");
   release();
   const dispatched = r.keys.lease(S, "k", life.id, drain().take)! as { end(): void };
-  (r.keys.execGuard(dispatched, ["exchange"], true, () => true) as { still(): boolean }).still();
+  (r.keys.execGuard(dispatched, ["fixture", "exchange"], true, () => true) as { still(): boolean }).still();
   let told = false;
   const reserving = r.keys.reserve(S, "k", "a2", new AbortController().signal, () => { told = true; });
   await Bun.sleep(30);

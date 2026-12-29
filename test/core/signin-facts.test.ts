@@ -38,8 +38,8 @@ test("H4: a reflected account id (the code, a part of it, or a token of its own 
   const files = (account: string) => pair(account);
   // The code's first component without its `#`, in the account (it would go into household.yaml's marker).
   expect(checkSignin(FIXTURE_FACTS, { files: files("CODE-abcdefgh"), account: "CODE-abcdefgh" }, echo)).toEqual({ refused: "echo" });
-  // Four characters of it are enough.
-  expect(checkSignin(FIXTURE_FACTS, { files: files("x-5678-y"), account: "x-5678-y" }, echo)).toEqual({ refused: "echo" });
+  // Six characters of it are enough for the account (a field is hidden at four).
+  expect(checkSignin(FIXTURE_FACTS, { files: files("x-345678-y"), account: "x-345678-y" }, echo)).toEqual({ refused: "echo" });
   // The state part alone.
   expect(checkSignin(FIXTURE_FACTS, { files: files("state1"), account: "state1" }, echo)).toEqual({ refused: "echo" });
   // A run of the canonical file's own token.

@@ -90,7 +90,7 @@ export class SigninFences {
   addRefusal(name: string, permit?: FencePermit): string | undefined {
     const there = this.held.get(name);
     if (!there) return undefined;
-    if (permit && permit.fence === there && permit.name === name && there.kind === "saving") return undefined;
+    if (permit && permit.fence === there && permit.name === name && permit.source === there.source && there.kind === "saving") return undefined;
     return fencedWords(name, there.kind);
   }
 

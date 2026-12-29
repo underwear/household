@@ -151,8 +151,19 @@ export async function renamePlainEntry(root: string, inside: readonly string[], 
   const name = inside.at(-1)!;
   if (!(await present(join(folder, name))) || !(await namedExactly(folder, name))) throw new HouseholdError(`${shown} is not there`);
   if (await present(join(folder, to))) throw new HouseholdError(`${shown}: ${to} is taken`);
+  // The caller's final guard, synchronously right before the rename (no other check after it).
+  await guardNow(seams, join(folder, to));
   await rename(join(folder, name), join(folder, to));
   await syncFolder(folder, shown, seams);
+}
+
+/**
+ * The caller's final guard before a rename (`checked`, step `rename`): called synchronously, awaited only when it answers
+ * with a promise (a test's), so nothing of Household's runs between a synchronous guard and the rename.
+ */
+async function guardNow(seams: PlainFolderSeams, path: string): Promise<void> {
+  const answer = seams.checked?.(path, "rename");
+  if (answer) await answer;
 }
 
 /** The temporary files a write of `name` makes beside it: dotfiles, never a name a path may have. */
@@ -209,9 +220,10 @@ export async function writePlainFile(root: string, inside: readonly string[], te
     } finally {
       await handle.close();
     }
-    await seams.checked?.(target, "rename");
     const now = await present(target);
     if (now && !now.isFile()) throw notPlain(shown);
+    // The caller's final guard right before the rename: every file system check is behind it (H5).
+    await guardNow(seams, target);
     await rename(temporary, target);
   } catch (error) {
     await rm(temporary, { force: true }).catch(() => {});
@@ -284,10 +296,10 @@ export async function replacePlainEntry(root: string, from: readonly string[], t
     const current = await readPlainBytes(root, to, expect.max, shown, seams);
     if (current === undefined || sha256Hex(current) !== expect.destination) throw new HouseholdError(`${shown}: what it replaces changed: not renamed`);
   }
-  await seams.checked?.(target, "rename");
-  // The source checked again right before the rename: still the plain file with one name that was read.
+  // The source checked again: still the plain file with one name that was read; then the caller's final guard.
   const source = await present(join(fromFolder, fromName));
   if (!source?.isFile() || source.nlink !== 1) throw new HouseholdError(`${shown} changed before it was renamed: not renamed`);
+  await guardNow(seams, target);
   await rename(join(fromFolder, fromName), target);
   try {
     await syncFolder(toFolder, shown, seams);

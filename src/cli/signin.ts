@@ -168,9 +168,11 @@ async function codeAtTerminal(paths: Paths, io: SigninIo, view: SigninSourceView
   const undo = onInterrupt(() => api(paths, "DELETE", keyPath(view.id, key, current)));
   try {
     for (;;) {
-      current = undefined;
+      // Its own id before it asks: a Ctrl-C before the link names this start alone, never a successor's (M6).
+      const attempt = randomUUID();
+      current = attempt;
       io.say(`  Starting the ${view.service} sign-in…`);
-      const started = await withProgress(io, paths, view.id, key, pollMs, answer(startedSignin, paths, "POST", signinPath(view.id), { key }));
+      const started = await withProgress(io, paths, view.id, key, pollMs, answer(startedSignin, paths, "POST", signinPath(view.id), { key, attempt }));
       current = started.id;
       io.say("  1. Open this on any device and sign in to the account your bots should use:");
       io.say(`     ${inline(started.url)}`);

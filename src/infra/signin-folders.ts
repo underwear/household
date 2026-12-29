@@ -46,7 +46,8 @@ export function parseManifest(text: string, names: readonly string[]): CommitMan
   const files = value.files;
   if (!files || typeof files !== "object" || Array.isArray(files)) return undefined;
   const entries = Object.entries(files as Record<string, unknown>);
-  if (!entries.length || !entries.every(([name, digest]) => names.includes(name) && typeof digest === "string" && SHA.test(digest))) return undefined;
+  // Every file of the store, each once with a digest (M2): a subset is no journal of a whole pair.
+  if (entries.length !== names.length || !entries.every(([name, digest]) => names.includes(name) && typeof digest === "string" && SHA.test(digest))) return undefined;
   return { v: 1, op: value.op, key: value.key, marker: value.marker, files: Object.fromEntries(entries) as Record<string, string> };
 }
 
@@ -132,14 +133,21 @@ export async function removeDisposal(root: string, name: string, seams: PlainFol
   await removePlainEntry(root, [name], `a sign-in being removed in ${root}`, seams);
 }
 
-/** The keys of source folder `root` whose folder holds a stage or a candidate (what an import is refused over, A3). */
-export async function pendingKeys(root: string): Promise<string[]> {
+/**
+ * The keys of source folder `root` whose folder holds a stage or a candidate (what an import is refused over, A3), and
+ * those whose folder can't be looked at (m8: said as such, never as a save under way).
+ */
+export async function pendingKeys(root: string): Promise<{ pending: string[]; unreadable: string[] }> {
   const entries = (await listPlainFolder(root, [], `sign-in folder ${root}`)) ?? [];
-  const found: string[] = [];
+  const pending: string[] = [], unreadable: string[] = [];
   for (const entry of entries) {
-    if (entry.startsWith(".") || (await plainEntryKind(root, [entry], `sign-in folder ${root}`)) !== "folder") continue;
-    const kinds = await Promise.all([STAGE, CANDIDATE].map((name) => plainEntryKind(root, [entry, name], `sign-in folder ${root}`).catch(() => "other" as const)));
-    if (kinds.some((kind) => kind !== "absent")) found.push(entry);
+    if (entry.startsWith(".")) continue;
+    const kind = await plainEntryKind(root, [entry], `sign-in folder ${root}`).catch(() => "error" as const);
+    if (kind === "error") { unreadable.push(entry); continue; }
+    if (kind !== "folder") continue;
+    const kinds = await Promise.all([STAGE, CANDIDATE].map((name) => plainEntryKind(root, [entry, name], `sign-in folder ${root}`).catch(() => "error" as const)));
+    if (kinds.includes("error")) unreadable.push(entry);
+    else if (kinds.some((each) => each !== "absent")) pending.push(entry);
   }
-  return found;
+  return { pending, unreadable };
 }

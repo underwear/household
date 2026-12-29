@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { CodeSignin, PendingSignin, SigninAccount, SigninPhase, SigninProgress } from "../core/credential-source";
 import { HouseholdError } from "../core/errors";
+import { PluginFailure } from "./plugin-host";
 import type { AgentKey } from "../core/keys";
 import { assertName } from "../core/names";
 import type { KeySigninAttempt } from "../core/plugin";
-import { checkSignin, codeProblem, markerValue, namesFacts, pinnedLink, SIGNIN_REFUSED_WORDS, signinMarker, type SigninResultIn } from "../core/signin-facts";
+import { checkSignin, codeProblem, markerValue, namesFacts, pinnedLink, SIGNIN_REFUSED_WORDS, SigninFlowRefused, signinFlowCode, signinMarker, type SigninFlowCode, type SigninResultIn } from "../core/signin-facts";
 import type { SigninCommits, Origin } from "./signin-commits";
 import type { Fence, SigninFences } from "./signin-fences";
 import type { SigninKeys, SigninStoreDef } from "./signin-keys";
@@ -24,21 +25,28 @@ import type { SigninSaves } from "./signin-saves";
 
 /** How long a sign-in waits for its code. */
 const WAIT_MS = 10 * 60_000;
+/** The longest an attempt may take before its save, from its begin (a start or a finish that never answers: M7). */
+const ATTEMPT_MS = 30 * 60_000;
 /** How long a retired attempt id is kept (a POST still on its way with it never starts it). */
 const RETIRED_MS = 20 * 60_000;
 
-/** A flow's refusal in its own fixed code (`lib`'s `SigninRefused`): core says it in its own words. */
-const REFUSED_CODES: Readonly<Record<string, string>> = {
+const NOT_FINISHED = "the sign-in did not finish; nothing was saved";
+/** A flow's refusal in its fixed code: core says it in its own words. */
+const REFUSED_CODES: Readonly<Record<SigninFlowCode, string>> = {
   "code-rejected": "the code was not accepted: start the sign-in again and copy the code once more",
   expired: "the sign-in took too long and expired: start it again",
   "login-failed": "the sign-in could not be started: try again in a moment",
+  unfinished: NOT_FINISHED,
 };
-const NOT_FINISHED = "the sign-in did not finish; nothing was saved";
 
-/** What a plugin's flow throws, said in core's words only (§2.3): its fixed code's, or "did not finish". */
+/**
+ * What a flow call failed with, said in core's words only (§2.3, H1): its classified code's; core's own refusal (its
+ * plugin off, Household stopping) as said; anything else "did not finish". A plugin's own text never passes.
+ */
 export function flowWords(error: unknown): string {
-  const code = error && typeof error === "object" ? (error as { signinRefused?: unknown }).signinRefused : undefined;
-  return typeof code === "string" && Object.hasOwn(REFUSED_CODES, code) ? REFUSED_CODES[code]! : NOT_FINISHED;
+  if (error instanceof SigninFlowRefused) return REFUSED_CODES[error.code];
+  if (error && typeof error === "object" && !(error instanceof HouseholdError)) return REFUSED_CODES[signinFlowCode(error)];
+  return error instanceof HouseholdError && !(error instanceof PluginFailure) ? error.message : NOT_FINISHED;
 }
 
 /** The plugin's code flow as core calls it (each call made as its code, caught and classified there). */
@@ -78,12 +86,12 @@ interface Attempt {
   url?: string;
   release?: () => void;
   timer?: ReturnType<typeof setTimeout>;
+  /** Its absolute deadline before saving (`ATTEMPT_MS`). */
+  deadline?: ReturnType<typeof setTimeout>;
   starting?: Promise<PendingSignin>;
 }
 
 export class SigninAttempts implements CodeSignin {
-  /** It takes the caller's own attempt ids (a cancel by one not seen yet is remembered: that start never runs). */
-  readonly takesAttemptIds = true;
   private readonly attempts = new Map<string, Attempt>();
   private readonly retired = new Map<string, number>();
   private closed = false;
@@ -122,6 +130,8 @@ export class SigninAttempts implements CodeSignin {
     if ("refused" in fence) return Promise.reject(new HouseholdError(fence.refused));
     attempt.fence = fence;
     this.attempts.set(id, attempt);
+    attempt.deadline = setTimeout(() => { if (attempt.state !== "saving") this.end(attempt); }, ATTEMPT_MS);
+    attempt.deadline.unref?.();
     attempt.starting = this.begin(attempt);
     return attempt.starting;
   }
@@ -134,8 +144,11 @@ export class SigninAttempts implements CodeSignin {
     try {
       const flow = this.deps.flow();
       if ("off" in flow) throw new HouseholdError(flow.off);
-      attempt.release = await this.deps.keys.reserve(this.facts.id, attempt.key, attempt.id, attempt.controller.signal, () => phase("renewal"));
-      if (attempt.state === "ended") throw new HouseholdError("this sign-in was cancelled or replaced before it started; start again if you still want it");
+      const release = await this.deps.keys.reserve(this.facts.id, attempt.key, attempt.id, attempt.controller.signal, () => phase("renewal"));
+      // Ended while it waited (a cancel in the same turn, say): its reservation goes at once, never left behind (M7).
+      if (attempt.state === "ended") { release(); throw new HouseholdError("this sign-in was cancelled or replaced before it started; start again if you still want it"); }
+      attempt.release = release;
+      if (attempt.state !== "starting") throw new HouseholdError("this sign-in was cancelled or replaced before it started; start again if you still want it");
       const given = await flow.start(this.handed(attempt), phase);
       if (attempt.state !== "starting") throw new HouseholdError("this sign-in was cancelled or replaced before it started; start again if you still want it");
       const link = pinnedLink(this.facts, given?.prompt);
@@ -148,7 +161,7 @@ export class SigninAttempts implements CodeSignin {
       return { id: attempt.id, key: attempt.key, url: link.url, startedAt: attempt.startedAt };
     } catch (error) {
       this.end(attempt);
-      throw error instanceof HouseholdError ? error : new HouseholdError(flowWords(error));
+      throw new HouseholdError(flowWords(error));
     }
   }
 
@@ -178,11 +191,15 @@ export class SigninAttempts implements CodeSignin {
       given = await flow.finish(this.handed(attempt), typed);
     } catch (error) {
       this.end(attempt);
-      throw error instanceof HouseholdError ? error : new HouseholdError(flowWords(error));
+      throw new HouseholdError(flowWords(error));
     }
     if (attempt.state !== "finishing") throw new HouseholdError("this sign-in was cancelled before it was saved; start again if you still want it");
-    const echo = this.deps.echo();
-    const checked = checkSignin(this.facts, given, { code: typed, secrets: echo.secrets, prefixes: echo.prefixes });
+    // What it answered is read once here; an answer whose reading throws ends the attempt (m4): fence and slot let go.
+    let checked: ReturnType<typeof checkSignin>;
+    try {
+      const echo = this.deps.echo();
+      checked = checkSignin(this.facts, given, { code: typed, secrets: echo.secrets, prefixes: echo.prefixes });
+    } catch { this.end(attempt); throw new HouseholdError(NOT_FINISHED); }
     if ("refused" in checked) { this.end(attempt); throw new HouseholdError(SIGNIN_REFUSED_WORDS[checked.refused]); }
     const origin = attempt.origin;
     if (origin.present && origin.marker !== markerValue(this.facts, checked.account)) {
@@ -190,6 +207,7 @@ export class SigninAttempts implements CodeSignin {
       throw new HouseholdError(`that sign-in is another account's than key '${attempt.key}': its sign-in was left as it was; remove the key, or sign in under another name`);
     }
     attempt.state = "saving";
+    clearTimeout(attempt.deadline);
     const def = this.deps.def;
     try {
       await this.deps.saves.run(async (op) => {
@@ -200,6 +218,8 @@ export class SigninAttempts implements CodeSignin {
       });
     } catch (error) {
       this.end(attempt);
+      // Whatever it changed (a reset that failed, an undo after an install's exception) is reconciled by a reload (M3).
+      void this.deps.saved(attempt.key).catch(() => undefined);
       throw error instanceof HouseholdError ? error : new HouseholdError(`the sign-in of key '${attempt.key}' may or may not be saved: if it shows signed out, sign in again`);
     }
     this.end(attempt);
@@ -221,6 +241,19 @@ export class SigninAttempts implements CodeSignin {
     const attempt = this.attempts.get(id);
     if (!attempt) { this.retire(id); return; }
     if (attempt.state !== "saving") this.end(attempt);
+  }
+
+  /**
+   * Ends sign-in `id` of key `key` only (M6): one of another key is left alone, one saving is too late (said), one not
+   * seen yet is remembered so its start never runs.
+   */
+  cancelFor(key: string, id: string): { tooLate: boolean } {
+    const attempt = this.attempts.get(id);
+    if (!attempt) { if (!this.retired.has(id)) this.retire(id); return { tooLate: false }; }
+    if (attempt.key !== key) return { tooLate: false };
+    if (attempt.state === "saving") return { tooLate: true };
+    this.end(attempt);
+    return { tooLate: false };
   }
 
   async cancelKey(key: string): Promise<void> {
@@ -252,6 +285,7 @@ export class SigninAttempts implements CodeSignin {
     if (attempt.state === "ended") return;
     attempt.state = "ended";
     clearTimeout(attempt.timer);
+    clearTimeout(attempt.deadline);
     attempt.controller.abort();
     try { attempt.release?.(); } catch { /* released as far as it can be */ }
     if (attempt.fence && attempt.fence.kind !== "stuck") this.deps.fences.release(attempt.fence);

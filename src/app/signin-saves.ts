@@ -57,9 +57,12 @@ export class SigninSaves {
     return task;
   }
 
-  /** The stop's cutoff: from now no save starts, none not renamed writes, a renamed one writes until `graceMs` from now. */
-  close(graceMs: number): void {
-    this.cutoff ??= { graceUntil: this.now() + Math.max(0, graceMs) };
+  /**
+   * The stop's cutoff: from now no save starts, none not renamed writes, a renamed one writes until `graceMs` from now,
+   * and never past `until` (the stop's wait for saves: the write window can't outlive it, H5).
+   */
+  close(graceMs: number, until: number = Number.POSITIVE_INFINITY): void {
+    this.cutoff ??= { graceUntil: Math.min(this.now() + Math.max(0, graceMs), until) };
   }
 
   /** Settles once every save is over, or at `deadline` (ms since the epoch). */

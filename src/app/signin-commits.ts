@@ -4,7 +4,7 @@ import type { AgentKey } from "../core/keys";
 import { markerValue, namesFacts, type CheckedSignin } from "../core/signin-facts";
 import type { EditOptions } from "../infra/config-store";
 import { listPlainFolder, plainEntryKind, sha256Hex } from "../infra/plain-folder";
-import { CANDIDATE, DESCRIPTOR, DISPOSAL_PREFIX, listDisposals, MANIFEST, parseManifest, removeDisposal, STAGE, VERDICT, type KeyFolder } from "../infra/signin-folders";
+import { CANDIDATE, DESCRIPTOR, DISPOSAL_PREFIX, listDisposals, MANIFEST, parseManifest, removeDisposal, STAGE, VERDICT, type CommitManifest, type KeyFolder } from "../infra/signin-folders";
 import type { Fence, FencePermit, SigninFences } from "./signin-fences";
 import type { SigninKeys, SigninStoreDef } from "./signin-keys";
 import type { StoreKey, Withheld } from "./signin-lives";
@@ -29,6 +29,8 @@ export const unfinishedSaveWords = (key: string) => `key ${key}: a sign-in didn'
 export const SAVE_UNCERTAIN_WORDS = (key: string) => `key '${key}' may or may not be saved: if it shows signed out, sign in again`;
 export const NOT_SAVED_WORDS = (key: string) => `the sign-in of key '${key}' was not saved; sign in again`;
 export const LEFT_DATA_WORDS = (key: string) => `key '${key}' still has sign-in data from before: house key rm ${key}`;
+export const heldSaveWords = (key: string) => `key ${key}: a sign-in's save left evidence that can't be checked now; the key stays unavailable: restart Household, and if it stays, remove the key`;
+export const heldCandidateWords = (key: string) => `key ${key}: its sign-in's renewal can't be checked now (its file can't be read); it is kept and the key stays unavailable until a restart reads it`;
 export const RESET_REFUSED_WORDS = (key: string) => `key '${key}' changed while it was being signed in again: nothing was changed; sign in again`;
 
 /** household.yaml as a commit edits and checks it. */
@@ -57,16 +59,20 @@ export type Origin = { present: false } | { present: true; marker: string };
 export type CommitOutcome = "committed" | "refused" | "uncertain";
 
 /** A config edit's outcome as the store saw it (never inferred from an error's class). */
-async function editOutcome(run: (options: EditOptions) => Promise<unknown>): Promise<CommitOutcome> {
+async function editOutcome(run: (options: EditOptions) => Promise<unknown>, beforeRename?: () => void): Promise<CommitOutcome> {
   let began = false, committed = false;
   try {
-    await run({ publishing: () => { began = true; }, afterWrite: () => { committed = true; } });
+    // `beforeRename` at the config's actual pre-rename point (H5): one that throws there leaves household.yaml as it was.
+    await run({ publishing: () => { beforeRename?.(); began = true; }, afterWrite: () => { committed = true; } });
     return "committed";
   } catch {
     if (committed) return "committed";
     return began ? "uncertain" : "refused";
   }
 }
+
+/** What undoing a stage found: none there, undone, or held (evidence it can't decide on, kept as it is: M2). */
+export type UndoOutcome = "none" | "undone" | "held";
 
 export class SigninCommits {
   constructor(private readonly deps: SigninCommitsDeps) {}
@@ -76,19 +82,21 @@ export class SigninCommits {
   /**
    * C1–C3 (§3.5): `checked` added as key `key` of store `def`, under the attempt's fence (`saving` now) and save `op`.
    * The caller releases the fence and reloads (C4). Throws `HouseholdError` with fixed words for a refusal, an
-   * uncertain outcome, or a save neither finished nor undone (its fence then left `stuck`, M2).
+   * uncertain outcome, or a save neither finished nor undone (its fence then left `stuck`, M2). The stop's cutoff is
+   * met at the actual pre-rename points (H5): a stage's own writes only while the save may write; the config's rename,
+   * each install rename and the journal's unlink as renames of the save (past the grace: left for the start's undo).
    */
   async commit(op: SaveOp, def: SigninStoreDef, key: string, checked: CheckedSignin, fence: Fence, origin: Origin): Promise<void> {
     const { facts } = def;
     const marker = markerValue(facts, checked.account);
     if (origin.present && origin.marker !== marker) throw new HouseholdError(NOT_SAVED_WORDS(key));
     const source = facts.id;
-    const guard = () => {
-      if (!this.deps.fences.holds(fence) || !op.mayWrite()) throw new HouseholdError(NOT_SAVED_WORDS(key));
-    };
+    const staging = () => { if (!this.deps.fences.holds(fence) || !op.mayWrite()) throw new HouseholdError(NOT_SAVED_WORDS(key)); };
+    const renaming = () => { if (!this.deps.fences.holds(fence)) throw new HouseholdError(NOT_SAVED_WORDS(key)); op.rename(); };
+    const digests = Object.fromEntries(facts.files.map((file) => [file.name, sha256Hex(checked.files[file.name]!)]));
     await this.keys.locked(source, key, async () => {
-      guard();
-      const folder = this.keys.folder(def, key, guard);
+      staging();
+      const folder = this.keys.folder(def, key, staging);
       // C1: the key's folder empty (or not there); the stage, then its journal.
       const there = await folder.entries();
       if (there !== undefined && there.length > 0) throw new HouseholdError(LEFT_DATA_WORDS(key));
@@ -98,7 +106,6 @@ export class SigninCommits {
           await folder.write([STAGE, file.name], checked.files[file.name]!);
         }
         await this.keys.seam("stage:manifest", key);
-        const digests = Object.fromEntries(facts.files.map((file) => [file.name, sha256Hex(checked.files[file.name]!)]));
         await folder.write([STAGE, MANIFEST], JSON.stringify({ v: 1, op: op.id, key, marker, files: digests }));
       } catch (error) {
         await this.dropStage(folder);
@@ -115,10 +122,9 @@ export class SigninCommits {
             if (household.keys.some((each) => each.name === key)) return "the key was added meanwhile";
             if (this.deps.deletion(key) !== "missing") return "the key is still being removed";
             if (!this.deps.fences.holds(fence)) return "no longer wanted";
-            op.rename(); // the add's rename is this save's first (a stop past its cutoff refuses it here)
             return undefined;
           },
-        }));
+        }), () => op.rename());
       } else {
         outcome = await this.deps.config.withCurrent((household) => {
           const now = household.keys.find((each) => each.name === key);
@@ -134,14 +140,12 @@ export class SigninCommits {
       }
       // C3: the install, decided now; an exception has the start's undo run before the fence goes (M2).
       try {
-        await this.install(op, def, folder, key);
+        await this.install(op, def, this.keys.folder(def, key, renaming), key, { op: op.id, key, marker, files: digests });
       } catch {
-        try {
-          await this.undo(def, key, folder);
-        } catch {
-          this.deps.fences.move(fence, "stuck");
-          throw new HouseholdError(SAVE_UNCERTAIN_WORDS(key));
-        }
+        let undone: UndoOutcome = "held";
+        // Past the save's grace nothing more is written: its journal stays for the start's undo.
+        try { if (op.mayWrite()) undone = await this.undo(def, key, folder, () => op.mayWrite()); } catch { undone = "held"; }
+        if (undone === "held") this.deps.fences.move(fence, "stuck");
         throw new HouseholdError(SAVE_UNCERTAIN_WORDS(key));
       }
       // The key's life (of an empty store) ends: the reload that follows mints the new one.
@@ -163,26 +167,31 @@ export class SigninCommits {
     const there = await folder.entries();
     if (!there || there.length !== 1 || there[0] !== STAGE) return false;
     const journal = await folder.read([STAGE, MANIFEST]);
-    return journal !== undefined && JSON.parse(journal.text).op === op;
+    try { return journal !== undefined && JSON.parse(journal.text).op === op; } catch { return false; }
   }
 
-  /** C3's install: every staged digest preflighted, each file renamed into the empty folder (canonical last), the journal removed. */
-  private async install(op: SaveOp, def: SigninStoreDef, folder: KeyFolder, key: string): Promise<void> {
+  /**
+   * C3's install: the journal checked whole against this operation (its op, key, marker and every file's digest as C0
+   * copied them: M2), every staged digest preflighted, each file renamed into the empty folder (canonical last), the
+   * journal removed. Each rename and the journal's unlink are the save's renames (`folder`'s guard).
+   */
+  private async install(op: SaveOp, def: SigninStoreDef, folder: KeyFolder, key: string, expected: CommitManifest | { op: string; key: string; marker: string; files: Record<string, string> }): Promise<void> {
     const { facts } = def;
     const journal = await folder.read([STAGE, MANIFEST]);
     const manifest = journal && parseManifest(journal.text, facts.files.map((file) => file.name));
-    if (!manifest) throw new HouseholdError("its journal is gone");
+    if (!manifest || manifest.op !== expected.op || manifest.key !== expected.key || manifest.marker !== expected.marker || facts.files.some((file) => manifest.files[file.name] !== expected.files[file.name])) throw new HouseholdError("its journal is not this save's");
     for (const file of facts.files) {
       const staged = await folder.read([STAGE, file.name], file.maxBytes);
       if (!staged || staged.digest !== manifest.files[file.name]) throw new HouseholdError("its stage changed");
     }
     const order = [...facts.files.filter((file) => file.name !== facts.canonical), facts.files.find((file) => file.name === facts.canonical)!];
     for (const file of order) {
-      op.rename();
       await this.keys.seam(`install:${file.name}`, key);
       await folder.replace([STAGE, file.name], [file.name], { source: manifest.files[file.name]!, destination: "absent", max: file.maxBytes });
     }
     await this.keys.seam("install:manifest", key);
+    // The journal's unlink is the add's last step: past the save's grace it stays (the start undoes the pair).
+    op.rename();
     await folder.remove([STAGE, MANIFEST]);
     // Its journal gone, the add is done: an empty stage folder left behind changes nothing.
     try { await folder.remove([STAGE]); } catch { /* removed at the next start or reset */ }
@@ -195,56 +204,68 @@ export class SigninCommits {
 
   /**
    * Key `key`'s stage undone (H2), as a start undoes it and as a live install's exception does (M2): the whole live pair
-   * looked at before anything goes. A canonical file another writer changed rules out undoing its companions (the pair
-   * stays for the legacy decision, withheld when it doesn't match); otherwise the canonical file goes first, then each
-   * companion whose bytes are the journal's, then the staged files, the journal last. Repeatable after a crash at each
-   * unlink. Resolves `true` when there was a stage.
+   * looked at before anything goes. No journal at all: a stage never installed, dropped. A journal that can't be read or
+   * doesn't parse, or a canonical file that can't be read: evidence it can't decide on, kept as it is (`held`, the name
+   * unavailable, nothing served). A canonical file another writer changed rules out undoing its companions (the pair
+   * stays for the legacy decision); otherwise the canonical file goes first, then each companion whose bytes are the
+   * journal's, then the staged files, the journal last. Repeatable after a crash at each unlink. `may`: whether it may
+   * still write (a save's grace); once not, it stops, leaving the journal.
    */
-  async undo(def: SigninStoreDef, key: string, folder: KeyFolder = this.keys.folder(def, key)): Promise<boolean> {
+  async undo(def: SigninStoreDef, key: string, folder: KeyFolder = this.keys.folder(def, key), may: () => boolean = () => true): Promise<UndoOutcome> {
     const { facts } = def;
-    if ((await folder.kind([STAGE])) === "absent") return false;
-    const journal = await folder.read([STAGE, MANIFEST]).catch(() => undefined);
+    if ((await folder.kind([STAGE])) === "absent") return "none";
+    const step = async (point: string, inside: readonly string[]) => {
+      await this.keys.seam(point, key);
+      if (!may()) throw new HouseholdError("past its grace");
+      await folder.remove(inside);
+    };
+    const journalKind = await folder.kind([STAGE, MANIFEST]).catch(() => "other" as const);
+    if (journalKind === "absent") { await step("undo:stage", [STAGE]); return "undone"; }
+    let journal: { text: string } | undefined;
+    try { journal = await folder.read([STAGE, MANIFEST]); } catch { return "held"; }
     const manifest = journal && parseManifest(journal.text, facts.files.map((file) => file.name));
-    if (manifest) {
-      const canonical = facts.files.find((file) => file.name === facts.canonical)!;
-      const live = await folder.read([facts.canonical], canonical.maxBytes).catch(() => "unreadable" as const);
-      const untouched = live !== "unreadable" && (live === undefined || live.digest === manifest.files[facts.canonical]);
-      if (untouched) {
-        if (live !== undefined) { await this.keys.seam("undo:canonical", key); await folder.remove([facts.canonical]); }
-        for (const file of facts.files) {
-          if (file.name === facts.canonical) continue;
-          const there = await folder.read([file.name], file.maxBytes).catch(() => undefined);
-          if (there && there.digest === manifest.files[file.name]) { await this.keys.seam(`undo:${file.name}`, key); await folder.remove([file.name]); }
-        }
+    if (!manifest || facts.files.some((file) => manifest.files[file.name] === undefined) || manifest.key !== key) return "held";
+    const canonical = facts.files.find((file) => file.name === facts.canonical)!;
+    let live: { digest: string } | undefined;
+    try { live = await folder.read([facts.canonical], canonical.maxBytes); } catch { return "held"; }
+    const untouched = live === undefined || live.digest === manifest.files[facts.canonical];
+    if (untouched) {
+      if (live !== undefined) await step("undo:canonical", [facts.canonical]);
+      for (const file of facts.files) {
+        if (file.name === facts.canonical) continue;
+        let there: { digest: string } | undefined;
+        try { there = await folder.read([file.name], file.maxBytes); } catch { return "held"; }
+        if (there && there.digest === manifest.files[file.name]) await step(`undo:${file.name}`, [file.name]);
       }
-      for (const file of facts.files) { await this.keys.seam(`undo:stage:${file.name}`, key); await folder.remove([STAGE, file.name]); }
-      await this.keys.seam("undo:manifest", key);
-      await folder.remove([STAGE, MANIFEST]);
     }
+    for (const file of facts.files) await step(`undo:stage:${file.name}`, [STAGE, file.name]);
+    await step("undo:manifest", [STAGE, MANIFEST]);
     await folder.remove([STAGE]);
-    return true;
+    return "undone";
   }
 
   /**
-   * A reset (A2, §3.8, H1, M1): under the key's mutex, household.yaml checked conclusively under its lock that the key
-   * is still exactly what the attempt began on (present, this source's, the same marker, no removal pending), and while
-   * that lock is held the life revoked and the key's whole folder moved aside to its disposal path; then that path
-   * removed. The fence goes on to `saving`. Throws fixed words when the key changed (nothing changed then).
+   * A reset (A2, §3.8, H1, M1, M3): under the key's mutex, household.yaml checked conclusively under its lock that the key
+   * is still exactly what the attempt began on (present, this source's, the same marker, no removal pending); while that
+   * lock is held, the key's whole folder moved aside to its disposal path, the move being the save's first rename (its
+   * guard right before it: the fence, the stop's cutoff, H5); only once it has moved is the life revoked (a failed move
+   * leaves the old sign-in served). Then that path removed. The fence goes on to `saving`. Throws fixed words when the key
+   * changed (nothing changed then).
    */
   async reset(op: SaveOp, def: SigninStoreDef, key: string, fence: Fence, origin: Extract<Origin, { present: true }>): Promise<void> {
     const { facts } = def;
     const source = facts.id;
     const name = `${DISPOSAL_PREFIX}${op.id}`;
     await this.keys.locked(source, key, async () => {
-      const folder = this.keys.folder(def, key, () => { if (!this.deps.fences.holds(fence) || !op.mayWrite()) throw new HouseholdError(NOT_SAVED_WORDS(key)); });
+      const folder = this.keys.folder(def, key, () => { if (!this.deps.fences.holds(fence)) throw new HouseholdError(NOT_SAVED_WORDS(key)); op.rename(); });
       await this.deps.config.withCurrent(async (household) => {
         const now = household.keys.find((each) => each.name === key);
         if (!now || !namesFacts(facts, now) || now.value !== origin.marker || this.deps.deletion(key) !== "missing" || !this.deps.fences.holds(fence)) throw new HouseholdError(RESET_REFUSED_WORDS(key));
-        op.rename();
-        this.keys.deps.lives.revoke(source, key);
+        if (!op.mayWrite()) throw new HouseholdError(NOT_SAVED_WORDS(key));
         await this.keys.seam("reset:dispose", key);
         await folder.dispose(op.id);
-      });
+        this.keys.deps.lives.revoke(source, key);
+      }).catch((error: unknown) => { throw error instanceof HouseholdError ? error : new HouseholdError(RESET_REFUSED_WORDS(key)); });
       await this.keys.seam("reset:remove", key);
       try { await removeDisposal(def.root, name); } catch { this.deps.log.warn(`key ${key}: its old sign-in data was moved aside and could not be removed yet; the next start removes it`); }
     });
@@ -253,33 +274,40 @@ export class SigninCommits {
 
   /**
    * A start's recovery of store `def` (§3.9 steps 2 and 3), before the first reload: disposal folders removed; every
-   * key's stage undone (H2), one fixed event each; every key's quarantine decided (§3.6). Never promotes.
+   * key's stage undone (H2), one fixed event each; every key's quarantine decided (§3.6). Never promotes. Resolves the
+   * keys it had to hold (evidence it can't decide on: M2, H6): their names stay unavailable.
    */
-  async recover(def: SigninStoreDef): Promise<void> {
+  async recover(def: SigninStoreDef): Promise<string[]> {
     for (const name of await listDisposals(def.root)) {
       try { await removeDisposal(def.root, name); } catch { this.deps.log.warn(`sign-in data moved aside in ${def.facts.id} could not be removed; tried again at the next start`); }
     }
+    const held: string[] = [];
     const entries = (await listPlainFolder(def.root, [], `sign-in folder ${def.facts.id}`)) ?? [];
     for (const key of entries) {
       if (key.startsWith(".") || !/^[a-z][a-z0-9-]{0,30}$/.test(key) || (await plainEntryKind(def.root, [key], def.facts.id)) !== "folder") continue;
       await this.keys.locked(def.facts.id, key, async () => {
-        if (await this.undo(def, key)) this.deps.log.warn(unfinishedSaveWords(key));
-        await this.decide(def, key);
+        const undone = await this.undo(def, key).catch(() => "held" as const);
+        if (undone === "undone") this.deps.log.warn(unfinishedSaveWords(key));
+        if (undone === "held") { held.push(key); this.deps.log.warn(heldSaveWords(key)); return; }
+        if ((await this.decide(def, key).catch(() => "held" as const)) === "held") { held.push(key); this.deps.log.warn(heldCandidateWords(key)); }
       });
     }
+    return held;
   }
 
   /**
-   * Key `key`'s quarantine decided at a start (§3.6), idempotent at every unlink: a descriptor without its file, nothing
-   * saved; the canonical file already the candidate, promoted (the candidate's file, the verdict, then the descriptor
-   * go); the canonical file neither base nor candidate, superseded (likewise). A pending or foreign candidate stays (the
-   * key withheld, `withheld`); malformed evidence stays, withheld.
+   * Key `key`'s quarantine decided at a start (§3.6), idempotent at every unlink, on positive evidence only (H6, H7): a
+   * descriptor without its file, nothing saved; a foreign verdict on the candidate over an unchanged base, kept (before
+   * anything else, also when candidate and base are the same bytes); the canonical file read and the candidate's (and
+   * not its base's), promoted; read and neither, superseded (an older release's write: candidate and verdict go). A
+   * canonical file that can't be read, or is missing, decides nothing (`held`): the candidate is kept.
    */
-  private async decide(def: SigninStoreDef, key: string): Promise<void> {
+  private async decide(def: SigninStoreDef, key: string): Promise<"done" | "held"> {
     const folder = this.keys.folder(def, key);
-    if ((await folder.kind([CANDIDATE])) === "absent") return;
+    if ((await folder.kind([CANDIDATE])) === "absent") return "done";
     const found = await this.keys.quarantine(def, folder).catch(() => undefined);
-    if (!found || found.malformed) return;
+    if (!found) return "held";
+    if (found.malformed) return "done"; // malformed evidence: kept and withheld (`withheld`)
     const { descriptor, candidate } = found;
     const removeAll = async () => {
       await folder.remove([CANDIDATE, def.facts.canonical]);
@@ -289,28 +317,38 @@ export class SigninCommits {
     };
     if (!descriptor) {
       if (!candidate) { const left = await listPlainFolder(def.root, [key, CANDIDATE], def.facts.id); if (!left?.some((entry) => !entry.startsWith("."))) await folder.remove([CANDIDATE]); }
-      return; // a candidate without its descriptor: incomplete evidence, kept and withheld
+      return "done"; // a candidate without its descriptor: incomplete evidence, kept and withheld
     }
-    if (!candidate) { await removeAll(); return; }
-    if (candidate.digest !== descriptor.candidate) return; // malformed evidence: kept, withheld
+    if (!candidate) { await removeAll(); return "done"; }
+    if (candidate.digest !== descriptor.candidate) return "done"; // malformed evidence: kept, withheld
     const spec = def.facts.files.find((file) => file.name === def.facts.canonical)!;
-    const live = await folder.read([def.facts.canonical], spec.maxBytes).catch(() => undefined);
-    if (live?.digest === descriptor.candidate) { await removeAll(); return; }
-    if (live?.digest === descriptor.base) return; // pending, or foreign with its verdict: decided at mint (`withheld`)
-    await removeAll(); // superseded (an older release's write): the candidate and any verdict go
+    let live: { digest: string } | undefined;
+    try { live = await folder.read([def.facts.canonical], spec.maxBytes); } catch { return "held"; }
+    if (!live) return "held";
+    const foreign = found.verdict?.candidate === descriptor.candidate;
+    if (live.digest === descriptor.base) return "done"; // pending, or foreign with its verdict (even equal to its base): decided at mint
+    if (live.digest === descriptor.candidate && !foreign) { await removeAll(); return "done"; } // already promoted
+    if (live.digest === descriptor.candidate) return "done"; // foreign and equal to the live file: kept, withheld
+    await removeAll(); // superseded (an older release's write, a third digest): the candidate and any verdict go
+    return "done";
   }
 
   /**
-   * What key `key`'s store says of a life about to be minted for `marker` (§3.6, A4): a candidate waiting (`pending`), one
-   * with its verdict (`foreign`, before `pending`), evidence that can't be decided (`incomplete`), a pair one of whose
-   * files is missing or whose metadata names another account (`mismatch`); none for a matching pair or no store at all.
+   * What key `key`'s store says of a life about to be minted for `marker` (§3.6, A4, M1, M2): a stage left (`incomplete`);
+   * a candidate whose descriptor names another account than the marker (`mismatch`, its verdict untouched); one with its
+   * verdict (`foreign`, before `pending`); one waiting (`pending`); evidence that can't be decided (`incomplete`); a pair
+   * one of whose files is missing or whose metadata names another account (`mismatch`); none for a matching pair or no
+   * store at all.
    */
   async withheld(def: SigninStoreDef, key: StoreKey): Promise<Withheld | undefined> {
     const { facts } = def;
     const folder = this.keys.folder(def, key.key);
+    const account = key.marker.slice(facts.marker.prefix.length);
+    if ((await folder.kind([STAGE])) !== "absent") return "incomplete";
     if ((await folder.kind([CANDIDATE])) !== "absent") {
       const found = await this.keys.quarantine(def, folder);
       if (found.malformed || !found.descriptor || !found.candidate || found.candidate.digest !== found.descriptor.candidate) return "incomplete";
+      if (found.descriptor.account !== account) return "mismatch";
       if (found.verdict?.candidate === found.descriptor.candidate) return "foreign";
       this.keys.notePending(facts.id, key.key, found.descriptor.candidate);
       return "pending";
@@ -323,7 +361,6 @@ export class SigninCommits {
     if (!live || !metaRead) return "mismatch";
     let parsed: unknown;
     try { parsed = JSON.parse(metaRead.text); } catch { return "mismatch"; }
-    const account = key.marker.slice(facts.marker.prefix.length);
     return parsed && typeof parsed === "object" && (parsed as Record<string, unknown>)[facts.meta.account] === account ? undefined : "mismatch";
   }
 }

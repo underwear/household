@@ -65,6 +65,13 @@ export interface SigninFacts {
   readonly legacyNote?: RegExp;
   /** The reviewed status command, the only one a verify-only lease runs (M3): exactly these parts. */
   readonly status: readonly string[];
+  /** The exchange command a renewal dispatches (m2): exactly these parts, once per lease. */
+  readonly exchange: readonly string[];
+  /**
+   * The secret values of a set of the source's files, parsed (H9): what no account or shown field may echo. Pure; a file
+   * that doesn't parse gives none.
+   */
+  readonly secrets: (files: Readonly<Record<string, string>>) => readonly string[];
   /** Days before a sign-in ends its bots' chats are reminded; absent: never. */
   readonly remindDays?: number;
 }
@@ -85,6 +92,7 @@ export function signinFactsProblem(facts: SigninFacts): string | undefined {
   if (facts.files.some((file) => !Number.isSafeInteger(file.maxBytes) || file.maxBytes < 1 || file.maxBytes > 1_048_576)) return "each file's bound is at most 1 MiB";
   if (!facts.code.source.startsWith("^") || !facts.code.source.endsWith("$")) return "its code pattern is anchored";
   if (!facts.status.length || !facts.status.every((part) => typeof part === "string" && part.length > 0)) return "its status command has parts";
+  if (!facts.exchange.length || !facts.exchange.every((part) => typeof part === "string" && part.length > 0)) return "its exchange command has parts";
   if (!/^https:\/\/[a-z0-9.-]+(?::\d+)?$/.test(facts.link.origin) || !facts.link.path.startsWith("/")) return "its link is pinned to an https origin and a path";
   if (!facts.harnesses.length) return "it names the harnesses its keys run on";
   return undefined;
@@ -116,12 +124,14 @@ const TOKEN_RUN = /[A-Za-z0-9_-]{24,}/g;
 /** The token-shaped runs of `text` (what a credentials file's secrets look like). */
 export const tokenRuns = (text: string): string[] => [...text.matchAll(TOKEN_RUN)].map((match) => match[0]);
 
-/** The shortest run of a code taken as its echo in a field: four characters (the whole code when it is shorter). */
+/** The shortest run of a code taken as its echo in a shown field (hidden then, never a refusal). */
 const CODE_RUN = 4;
+/** The shortest run of a code taken as its echo in the account (a refusal: longer, so a coincidence is rare, m1). */
+const ACCOUNT_CODE_RUN = 6;
 /** The shortest run of a known token taken as its echo. */
 const SECRET_RUN = 8;
 
-/** Whether `field` holds a run of at least `length` characters of `secret` (case kept). */
+/** Whether `field` holds a run of at least `length` characters of `secret` (case kept; a shorter secret whole). */
 function holdsRun(field: string, secret: string, length: number): boolean {
   const run = Math.min(length, secret.length);
   if (run === 0 || field.length < run) return false;
@@ -145,9 +155,12 @@ export interface EchoContext {
 /** The components of a typed code an echo check looks for: the whole of it and each part between `#`, `&` or `=`. */
 const codeParts = (code: string): string[] => [...new Set([code, ...code.split(/[#&=]/)].filter((part) => part.length > 0))];
 
-/** Whether `field` echoes anything of `echo`: a code run, a secret run, or a prefix. */
-export function echoes(field: string, echo: EchoContext): boolean {
-  if (echo.code !== undefined && codeParts(echo.code).some((part) => holdsRun(field, part, CODE_RUN))) return true;
+/**
+ * Whether `field` echoes anything of `echo`: a run of `codeRun` characters of a code component at least that long (a
+ * shorter component — `#s`, `x=1` — is no evidence: m1), an 8-character run of a known secret, or a prefix.
+ */
+export function echoes(field: string, echo: EchoContext, codeRun: number = CODE_RUN): boolean {
+  if (echo.code !== undefined && codeParts(echo.code).some((part) => part.length >= codeRun && holdsRun(field, part, codeRun))) return true;
   if (echo.secrets.some((secret) => secret.length >= SECRET_RUN && holdsRun(field, secret, SECRET_RUN))) return true;
   return echo.prefixes.some((prefix) => prefix.length > 0 && field.includes(prefix));
 }
@@ -231,10 +244,13 @@ export function checkSignin(facts: SigninFacts, given: SigninResultIn, echo: Ech
   if (plan !== undefined && (typeof plan !== "string" || !(facts.plans ?? []).includes(plan))) return { refused: "plan" };
   const meta = jsonObject(copied[facts.meta.file]!);
   if (!meta || meta[facts.meta.account] !== account) return { refused: "mismatch" };
-  // The account goes into the marker (household.yaml, backups): it may echo nothing typed and no token (H4).
-  const secrets = [...echo.secrets, ...tokenRuns(copied[facts.canonical]!)];
+  // The account goes into the marker (household.yaml, backups): it may echo nothing typed and no secret of this very
+  // sign-in, as the shipped parser reads its files (their actual values, not their escaped text: H9).
+  let parsed: readonly string[] = [];
+  try { parsed = facts.secrets(copied).filter((value) => typeof value === "string" && value.length > 0); } catch { parsed = []; }
+  const secrets = [...echo.secrets, ...tokenRuns(copied[facts.canonical]!), ...parsed];
   const full: EchoContext = { ...echo, secrets };
-  if (echoes(account, { ...full, prefixes: [] })) return { refused: "echo" };
+  if (echoes(account, { ...full, prefixes: [] }, ACCOUNT_CODE_RUN)) return { refused: "echo" };
   // Its owner-facing fields: only those that pass are kept (a field that fails is left out, never stored to be hidden).
   let projected = false;
   for (const [kind, field] of [["email", facts.meta.email], ["orgName", facts.meta.orgName]] as const) {
@@ -297,6 +313,26 @@ export function pinnedLink(facts: Pick<SigninFacts, "link">, prompt: unknown): {
 export function codeProblem(facts: Pick<SigninFacts, "code">, code: unknown): string | undefined {
   if (typeof code !== "string" || code.length > 4096 || !facts.code.test(code.trim())) return "that is not the code the sign-in page shows: copy it again";
   return undefined;
+}
+
+/** The fixed codes a sign-in flow's failure is said by (§2.3): the plugin's own `signinRefused`, else `unfinished`. */
+export const SIGNIN_FLOW_CODES = ["code-rejected", "expired", "login-failed", "unfinished"] as const;
+export type SigninFlowCode = (typeof SIGNIN_FLOW_CODES)[number];
+
+/**
+ * A sign-in flow's failure as core classified it inside the host call (H1): its code alone. Whatever the plugin threw
+ * (its text, a value it quoted) never leaves that call: no log, no owner, no error message carries it.
+ */
+export class SigninFlowRefused extends Error {
+  constructor(readonly code: SigninFlowCode) { super(`sign-in flow: ${code}`); }
+}
+
+/** A plugin's thrown value classified (never read but for its `signinRefused` code, and never thrown again). */
+export function signinFlowCode(thrown: unknown): SigninFlowCode {
+  try {
+    const code = thrown && typeof thrown === "object" ? (thrown as { signinRefused?: unknown }).signinRefused : undefined;
+    return typeof code === "string" && (SIGNIN_FLOW_CODES as readonly string[]).includes(code) ? (code as SigninFlowCode) : "unfinished";
+  } catch { return "unfinished"; }
 }
 
 /** Whether a key's note is one an older release generated from the provider's answer (M4): shown as the fixed note. */
