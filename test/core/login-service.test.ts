@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { readServiceText, serviceFile, serviceHeadline, serviceNotes, serviceUnit, serviceWarnings, SERVICE_TEMPLATE, type ServiceView } from "../../src/core/login-service";
+import { readServiceText, serviceCommands, serviceFile, serviceHeadline, serviceNotes, serviceUnit, serviceWarnings, SERVICE_TEMPLATE, type ServiceView } from "../../src/core/login-service";
 import { serviceStopFindings } from "../../src/app/doctor";
 import { installedServices } from "../../src/infra/service-units";
 import { tempDir } from "../helpers";
@@ -71,7 +71,8 @@ test("every rule a service must keep is in what install writes: the generator's 
     const settings = readServiceText(manager, text, inputs.home)!;
     expect(settings).toMatchObject({ set: true, timeoutS: 150, restartsAlways: true, template: SERVICE_TEMPLATE });
     if (manager === "launchd") expect(settings.direct).toBe(false);
-    else expect(settings.signalsAll).toBe(false);
+    else expect(settings.killMode).toBe("mixed");
+    expect(settings.program).toBe(inputs.house);
     expect(serviceWarnings(settings)).toEqual([]);
   }
   // House doctor reads the files where install writes them, and finds nothing to say.
@@ -111,19 +112,76 @@ test("the examples docs/operating.md shows are what install writes, without its 
   expect(example("ini")).toBe(SYSTEMD.replace(/^# Written by[^\n]*\n/, ""));
 });
 
-const view = (over: Partial<ServiceView> = {}): ServiceView => ({ installed: false, ours: false, outdated: false, problems: [], loaded: false, elsewhere: [], missing: [], manager: "systemd", file: "/home/YOU/.config/systemd/user/household.service", ...over });
+const view = (over: Partial<ServiceView> = {}): ServiceView => ({ kind: "missing", installed: false, outdated: false, problems: [], loaded: false, elsewhere: [], missing: [], manager: "systemd", file: "/home/YOU/.config/systemd/user/household.service", ...over });
+const FILE = "/home/YOU/.config/systemd/user/household.service";
 
 test("what status says: on or off and what runs, then each warning", () => {
   expect(serviceHeadline(view())).toBe("Run Household when you log in: off");
   expect(serviceHeadline(view({ household: { pid: 7, runs: "outside" } }))).toBe("Run Household when you log in: off; Household runs in a terminal or in the background (pid 7)");
   expect(serviceHeadline(view({ unavailable: "this Household runs from a checkout: install a release with install.sh to run it as a login service" }))).toBe("Run Household when you log in: off (this Household runs from a checkout: install a release with install.sh to run it as a login service)");
-  expect(serviceHeadline(view({ installed: true, ours: true, loaded: true, pid: 9, household: { pid: 9, runs: "service" } }))).toBe("Run Household when you log in: on, running (pid 9) (systemd, /home/YOU/.config/systemd/user/household.service)");
-  expect(serviceHeadline(view({ installed: true, loaded: false }))).toBe("Run Household when you log in: on, not loaded: it starts at your next login, or now with `house service install` (systemd, /home/YOU/.config/systemd/user/household.service)");
-  expect(serviceNotes(view({ installed: true, ours: true, outdated: true, linger: false, missing: ["python3"], elsewhere: ["the system service /etc/systemd/system/household.service"] }))).toEqual([
+  const ours = { kind: "ours" as const, installed: true };
+  expect(serviceHeadline(view({ ...ours, loaded: true, enabled: true, active: true, pid: 9, household: { pid: 9, runs: "service" } }))).toBe(`Run Household when you log in: on, running (pid 9) (systemd, ${FILE})`);
+  expect(serviceHeadline(view({ ...ours, loaded: false }))).toBe(`Run Household when you log in: on, not loaded: it starts at your next login, or now with \`house service install\` (systemd, ${FILE})`);
+  // systemd's states, apart: running but not enabled at login; enabled but not running; failed.
+  expect(serviceHeadline(view({ ...ours, loaded: true, enabled: false, active: true, pid: 9, household: { pid: 9, runs: "service" } }))).toBe(`Run Household when you log in: on, running (pid 9), but not enabled at login: \`house service install\` enables it (systemd, ${FILE})`);
+  expect(serviceHeadline(view({ ...ours, loaded: true, enabled: true, active: false }))).toBe(`Run Household when you log in: on, enabled but not running: \`house service install\` starts it (systemd, ${FILE})`);
+  expect(serviceHeadline(view({ ...ours, loaded: true, enabled: true, active: false, failed: true, commands: { start: "", stop: "", logs: "journalctl --user -u household -f" } }))).toBe(`Run Household when you log in: on, failed: its last start failed (journalctl --user -u household -f says why) (systemd, ${FILE})`);
+  expect(serviceHeadline(view({ kind: "foreign", handMade: true }))).toBe(`Run Household when you log in: by a service set up by hand (${FILE})`);
+  expect(serviceHeadline(view({ kind: "foreign" }))).toBe(`Run Household when you log in: off (another program's file is at ${FILE})`);
+  expect(serviceHeadline(view({ kind: "unreadable" }))).toBe(`Run Household when you log in: unknown (${FILE} can't be read)`);
+  expect(serviceNotes(view({ ...ours, outdated: true, linger: false, missing: ["python3"], elsewhere: ["the system service /etc/systemd/system/household.service"], unchecked: ["/Library/LaunchDaemons/x.plist"] }))).toEqual([
     "Household already runs under the system service /etc/systemd/system/household.service: one Household at a time, so no service of this one is installed beside it",
+    "/Library/LaunchDaemons/x.plist can't be read here, so Household can't tell whether it runs Household: nothing is installed until it can (`plutil -lint` says what is wrong with it)",
     "its settings are older than this release's: `house service install` updates them",
     "its PATH (/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin) doesn't find python3: install it there",
     "lingering is off, so your user services stop when you log out: to keep Household running, enable it with `sudo loginctl enable-linger $USER`",
   ]);
-  expect(serviceNotes(view({ installed: true, ours: false, outdated: true }))).toEqual(["set up by hand: `house service install` replaces it with Household's own"]);
+  expect(serviceNotes(view({ kind: "foreign", handMade: true }))).toEqual(["set up by hand: Household never replaces or removes a service it didn't write. Keep managing it yourself, or remove it (stop it, delete its file) and run `house service install`"]);
+  expect(serviceNotes(view({ ...ours, outdated: true, otherDirs: { stateDir: "/srv/hh" } }))).toEqual(["it runs the Household of state /srv/hh, not this one: change it from that Household (its HOUSEHOLD_CONFIG_DIR and HOUSEHOLD_STATE_DIR)"]);
+});
+
+test("round trips: every folder and path written reads back exactly, whatever it holds (review: $, %, %h, quotes, backslashes, spaces, non-ASCII)", () => {
+  const odd = ["/x/$a/%h", "/data/%%h and 100%", '/q/"quoted" \\back', "/sp ace/caf\u00e9/€", "/plain/dir", "/x/$$/%%"];
+  for (const dir of odd) {
+    for (const [manager, home] of [["launchd", "/Users/YOU"], ["systemd", "/home/YOU"]] as const) {
+      const house = `${home}/${dir.slice(1)}/bin/house`;
+      const { text } = serviceUnit({ manager, home, house, configDir: `${dir}/config`, stateDir: dir });
+      const read = readServiceText(manager, text, home)!;
+      expect({ program: read.program, configDir: read.configDir, stateDir: read.stateDir, template: read.template }).toEqual({ program: house, configDir: `${dir}/config`, stateDir: dir, template: SERVICE_TEMPLATE });
+      expect(serviceWarnings(read)).toEqual([]);
+    }
+  }
+  // systemd: Environment= doubles % only (it expands no $); ExecStart doubles both; a quoted word is quoted whole.
+  const unit = serviceUnit({ manager: "systemd", home: "/home/u", house: "/home/u/my house/bin/house", stateDir: "/x/$a/%h" }).text;
+  expect(unit).toContain("Environment=HOUSEHOLD_STATE_DIR=/x/$a/%%h\n");
+  expect(unit).toContain('ExecStart="%h/my house/bin/house" start\n');
+  expect(serviceUnit({ manager: "systemd", home: "/home/u", house: "/opt/$x/bin/house" }).text).toContain("ExecStart=/opt/$$x/bin/house start\n");
+  // A literal %h written is read back as %h, never as the home (one pass).
+  expect(readServiceText("systemd", "[Service]\nExecStart=/h/house start\nEnvironment=HOUSEHOLD_STATE_DIR=/data/%%h\n", "/home/u")?.stateDir).toBe("/data/%h");
+});
+
+test("a path with a line break or another control character is refused, never written into a service file", () => {
+  expect(() => serviceUnit({ ...linux, configDir: "/line\nbreak" })).toThrow("The config folder has a line break or another control character in its path");
+  expect(() => serviceUnit({ ...mac, house: "/Users/YOU/.household/bin/ho\u0007use" })).toThrow("The installed house has a line break");
+  expect(() => serviceUnit({ ...mac, stateDir: "relative/state" })).toThrow("is not an absolute path");
+});
+
+test("doctor's rules beyond the stop: one release's house, KillMode other than mixed, another shell than /bin/sh, a command it can't read", () => {
+  const pinned = SYSTEMD.replace("%h/.household/bin/house", "/opt/hh/releases/v1/bin/house").replace("KillMode=mixed", "KillMode=none").split("\n").slice(1).join("\n");
+  expect(serviceWarnings(readServiceText("systemd", pinned, linux.home)!)).toEqual([
+    "its KillMode=none doesn't send the stop to Household alone and wait for it: add KillMode=mixed under [Service], then systemctl --user daemon-reload",
+    "runs one release's `house` (/opt/hh/releases/v1/bin/house), which an update leaves behind: run `bin/house` in Household's install folder, the link install.sh keeps on the current release",
+  ]);
+  const bash = LAUNCHD.replace("<string>/bin/sh</string>", "<string>/bin/bash</string>");
+  expect(serviceWarnings(readServiceText("launchd", bash, mac.home)!)).toEqual(["starts it through /bin/bash, not /bin/sh: macOS ties a background service to the program it starts, and only /bin/sh stays the same across updates"]);
+  const script = LAUNCHD.replace('exec "/Users/YOU/.household/bin/house" start', 'cd /tmp &amp;&amp; exec /Users/YOU/.household/bin/house start');
+  expect(serviceWarnings(readServiceText("launchd", script, mac.home)!)).toEqual(["its command can't be read from the file, so Household can't tell whether it runs the `house` that install.sh keeps on the current release"]);
+});
+
+test("the commands to manage it by hand are ready to paste: a path with a space is quoted", () => {
+  expect(serviceCommands("launchd", "/Users/A B/Library/LaunchAgents/dev.agents-household.house.plist", 501)).toEqual({
+    start: "launchctl bootstrap gui/501 '/Users/A B/Library/LaunchAgents/dev.agents-household.house.plist'",
+    stop: "launchctl bootout gui/501/dev.agents-household.house",
+    logs: "tail -f '/Users/A B/Library/Logs/household.log'",
+  });
 });

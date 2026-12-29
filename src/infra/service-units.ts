@@ -1,7 +1,7 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { readServiceText, serviceManagerOf, systemdSeconds, type ServiceManager, type ServiceSettings } from "../core/login-service";
-import { runCommand } from "./process";
+import { collectCommand } from "./process";
 
 /*
  * The services installed to run `house start`, as their files say (core/login-service.ts reads them): the user's (the
@@ -36,44 +36,64 @@ function regularFile(file: string): Buffer | undefined {
   } catch { return undefined; }
 }
 
-/** Converts a binary plist to XML text (`plutil`, bounded); none when it cannot. */
-export type PlistToXml = (file: string) => Promise<string | undefined>;
-const plutil: PlistToXml = async (file) => {
-  const result = await runCommand(["plutil", "-convert", "xml1", "-o", "-", file], { timeoutMs: 5_000 });
-  return result.ok && result.stdout.length <= MAX_BYTES ? result.stdout : undefined;
+/**
+ * Converts a binary plist (its bytes, already read and checked) to XML text; none when it cannot. The default runs
+ * `plutil` on those bytes through stdin (never the file again), its output capped and its time bounded.
+ */
+export type PlistToXml = (file: string, bytes: Uint8Array) => Promise<string | undefined>;
+const plutil: PlistToXml = async (_file, bytes) => {
+  let child;
+  try {
+    child = Bun.spawn(["plutil", "-convert", "xml1", "-o", "-", "-"], { stdin: new Blob([new Uint8Array(bytes)]), stdout: "pipe", stderr: "pipe" });
+  } catch { return undefined; }
+  const result = await collectCommand(child, { timeoutMs: 5_000, maxBytes: MAX_BYTES, maxStderrBytes: 64 * 1024 });
+  return result.ok ? result.stdout : undefined;
 };
 
-/** The files of `folder` with `suffix`, as text (binary plists as `toXml` converts them); none when one cannot be read. */
-async function texts(folder: string, suffix: string, toXml?: PlistToXml, onlyHouse = false): Promise<{ file: string; text: string }[]> {
+/** At most so many files of a folder are looked at, within so long in all: past either, the rest can't be told (`unchecked`). */
+const MAX_FILES = 256;
+const FOLDER_BUDGET_MS = 15_000;
+
+/** The files of `folder` with `suffix`, as text (binary plists as `toXml` converts them), and those that couldn't be read so. */
+async function texts(folder: string, suffix: string, toXml?: PlistToXml, onlyHouse = false, now: () => number = Date.now): Promise<{ read: { file: string; text: string }[]; unchecked: string[] }> {
   let names: string[];
-  try { names = readdirSync(folder).filter((name) => name.endsWith(suffix)).sort(); } catch { return []; }
-  const out: { file: string; text: string }[] = [];
-  for (const name of names) {
+  try { names = readdirSync(folder).filter((name) => name.endsWith(suffix)).sort(); } catch { return { read: [], unchecked: [] }; }
+  const read: { file: string; text: string }[] = [];
+  const unchecked: string[] = [];
+  const until = now() + FOLDER_BUDGET_MS;
+  for (const [index, name] of names.entries()) {
     const file = join(folder, name);
+    if (index >= MAX_FILES || now() > until) { unchecked.push(file); continue; }
     const bytes = regularFile(file);
-    // The system's folders hold many services: a file that never names `house` (a binary plist keeps ASCII strings as
-    // they are) is not converted or read further.
-    if (!bytes || (onlyHouse && !bytes.includes("house"))) continue;
+    if (!bytes) continue;
+    // A binary plist by its magic, before anything else: its strings may be UTF-16 (a non-ASCII path), so it is always
+    // converted and its text looked at. A text file that never names `house` is no service of it.
     const binary = bytes.subarray(0, 6).toString("latin1") === "bplist";
-    const text = binary ? await toXml?.(file) : bytes.toString("utf8");
-    if (text !== undefined) out.push({ file, text });
+    if (!binary && onlyHouse && !bytes.includes("house")) continue;
+    const text = binary ? await toXml?.(file, bytes) : bytes.toString("utf8");
+    if (text === undefined) { if (binary) unchecked.push(file); continue; }
+    read.push({ file, text });
   }
-  return out;
+  return { read, unchecked };
 }
 
-/** The services of `house start` in `folder`, files of `manager` (`home` stands for systemd's `%h`). */
-async function servicesIn(folder: string, manager: ServiceManager, home: string, toXml?: PlistToXml, onlyHouse = false): Promise<ServiceStop[]> {
-  return (await texts(folder, manager === "launchd" ? ".plist" : ".service", toXml, onlyHouse)).flatMap(({ file, text }) => {
-    const settings = readServiceText(manager, text, home);
-    return settings ? [{ file, ...settings }] : [];
-  });
+/** The services of `house start` in `folder`, files of `manager` (`home` stands for systemd's `%h`), and the files that couldn't be told. */
+async function servicesIn(folder: string, manager: ServiceManager, home: string, toXml?: PlistToXml, onlyHouse = false): Promise<{ found: ServiceStop[]; unchecked: string[] }> {
+  const { read, unchecked } = await texts(folder, manager === "launchd" ? ".plist" : ".service", toXml, onlyHouse);
+  return {
+    found: read.flatMap(({ file, text }) => {
+      const settings = readServiceText(manager, text, home);
+      return settings ? [{ file, ...settings }] : [];
+    }),
+    unchecked,
+  };
 }
 
 /** The services of `house start` installed for the user whose home is `home`, on `platform`. */
 export async function installedServices(home: string, platform: NodeJS.Platform, toXml: PlistToXml = plutil): Promise<ServiceStop[]> {
   const manager = serviceManagerOf(platform);
   if (!manager) return [];
-  return servicesIn(manager === "launchd" ? join(home, "Library", "LaunchAgents") : join(home, ".config", "systemd", "user"), manager, home, toXml);
+  return (await servicesIn(manager === "launchd" ? join(home, "Library", "LaunchAgents") : join(home, ".config", "systemd", "user"), manager, home, toXml)).found;
 }
 
 /**
@@ -81,8 +101,13 @@ export async function installedServices(home: string, platform: NodeJS.Platform,
  * daemons and systemd system units, such as a Household run by a dedicated user. Read only, as any user may.
  */
 export async function systemServices(platform: NodeJS.Platform, root = "/", toXml: PlistToXml = plutil): Promise<ServiceStop[]> {
+  return (await checkedSystemServices(platform, root, toXml)).found;
+}
+
+/** `systemServices`, and the files it couldn't tell (a binary plist that doesn't convert, past its count or time). */
+export async function checkedSystemServices(platform: NodeJS.Platform, root = "/", toXml: PlistToXml = plutil): Promise<{ found: ServiceStop[]; unchecked: string[] }> {
   const manager = serviceManagerOf(platform);
-  if (!manager) return [];
+  if (!manager) return { found: [], unchecked: [] };
   return servicesIn(manager === "launchd" ? join(root, "Library", "LaunchDaemons") : join(root, "etc", "systemd", "system"), manager, "/root", toXml, true);
 }
 

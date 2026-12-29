@@ -1,9 +1,9 @@
 #!/usr/bin/env bun
-import { homedir, tmpdir, userInfo } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { cliArgs, normalizeCommand, operands } from "./terminology";
 import { OPTIONS } from "./options";
 import { parseArgs } from "node:util";
-import { runDaemon, type DashboardLink, type ReloadReport, type StatusReport } from "../app/daemon";
+import { runDaemon, type ApiAnswer, type ApiCall, type DashboardLink, type ReloadReport, type StatusReport } from "../app/daemon";
 import { formatVersion, householdVersion } from "../app/version";
 import { DEFAULT_AGENT, harnessVariableWords, keyKind, knownCredentialSources, knownSigninStores, LEGACY_SIGNIN_WORDS, takenProviders, typedKeyProblem, type HarnessMap } from "../app/agents";
 import { shownName } from "../core/names";
@@ -28,7 +28,7 @@ import { callerOwner, channelName, defaultPet, shownKind } from "../core/channel
 import { findHouse, petDisplay, type Household } from "../core/household";
 import { formatEndpoint } from "../core/network-policy";
 import { ConfigStore } from "../infra/config-store";
-import { callControl, UnknownOutcome } from "../infra/control-socket";
+import { callControl, callControlOnce, UnknownOutcome } from "../infra/control-socket";
 import { recordedSources } from "../infra/source-house-store";
 import { openInBrowser, runCommand } from "../infra/process";
 import { resolvePaths, type Paths } from "../infra/paths";
@@ -41,12 +41,9 @@ import type { SetupCatalog } from "../core/onboarding";
 import { onboard, onboardingStart, runnableNow, setupThroughDaemon, type OnboardDeps } from "./onboard";
 import { update } from "./update";
 import { restartAfterUpdate, runService, SERVICE_USAGE, type ServiceCommandDeps } from "./service";
-import { machineLoginService, type LoginService } from "../app/login-service";
+import { accountOf, machineLoginService, type LoginService } from "../app/login-service";
 import { installedHouse } from "../infra/release";
-import { lockHolder, pidState } from "../infra/instance-lock";
-import { stopVerified } from "../infra/process-stop";
 import { launchdLog, serviceManagerOf } from "../core/login-service";
-import { SERVICE_STOP_TIMEOUT_S } from "../core/stop-bounds";
 import { consoleTerminal } from "./terminal";
 import { daemonWatch } from "./telegram/setup-watch";
 import { daemonLog, daemonState, ensureDaemon, onboardingDaemon, startDetached } from "./background-daemon";
@@ -291,21 +288,19 @@ async function startOnboarding(paths: Paths, { display, setup }: { display: Fact
 /** What `house service` and `house update` run with: this machine's login service, its daemon, this terminal. */
 function serviceCommands(paths: Paths): ServiceCommandDeps {
   let local: LoginService | undefined;
-  const home = homedir();
-  const user = (() => { try { return userInfo().username; } catch { return process.env.USER ?? ""; } })();
+  const account = accountOf(process.env);
   return {
-    up: async () => (await callControl(paths.socket, "/status")) !== undefined,
-    api: (method, path, body) => api(paths, method, path, body),
-    // Made here only when asked for: outside the daemon, a running Household is stopped by a verified SIGTERM.
-    local: () => (local ??= machineLoginService({
-      platform: process.platform, home, user, uid: process.getuid?.() ?? 0, paths, house: installedHouse(), say,
-      stopOther: (holder) => stopVerified({ pid: holder.pid, started: holder.started, timeoutMs: SERVICE_STOP_TIMEOUT_S * 1000, say }),
-    })),
-    state: () => daemonState(paths.socket),
-    holder: () => { const held = lockHolder(paths.stateDir); return held && pidState(held.pid) === "alive" ? held.pid : undefined; },
+    call: async (method, path, body, timeoutMs) => {
+      const answer = await callControlOnce<ApiAnswer>(paths.socket, "/api", { method, path, ...(body === undefined ? {} : { body }) } satisfies ApiCall, { timeoutMs });
+      return "absent" in answer ? "absent" : { status: answer.result.status, body: answer.result.body };
+    },
+    local: () => (local ??= machineLoginService({ platform: process.platform, ...account, uid: process.getuid?.() ?? 0, paths, house: installedHouse(), say })),
+    // Bounded: a Household that takes the connection and never answers is no answer.
+    state: () => Promise.race([daemonState(paths.socket).catch(() => undefined), Bun.sleep(5_000).then(() => undefined)]),
     asking: { interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY), ask: (question) => consoleTerminal().ask(question) },
     say, sayJson,
-    ...(serviceManagerOf(process.platform) === "launchd" ? { log: launchdLog(home) } : {}),
+    exitCode: (code) => { process.exitCode = code; },
+    ...(serviceManagerOf(process.platform) === "launchd" ? { log: launchdLog(account.home) } : {}),
   };
 }
 
@@ -560,7 +555,7 @@ async function main(argv: string[]): Promise<void> {
   if (command === "update" && args.length <= 1) {
     const commands = serviceCommands(paths);
     await update({ tag: args[0], restartService: (house) => restartAfterUpdate(house, {
-      installed: async () => (await commands.local().status()).installed,
+      installed: async () => (await commands.local().status()).kind !== "missing",
       run: async (each) => Bun.spawn(each, { stdin: "inherit", stdout: "inherit", stderr: "inherit" }).exited,
       local: commands.local, say, commands,
     }) });

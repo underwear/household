@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { installedServices, systemdSeconds, systemServices } from "../../src/infra/service-units";
+import { checkedSystemServices, installedServices, systemdSeconds, systemServices } from "../../src/infra/service-units";
 import { serviceStopFindings } from "../../src/app/doctor";
 import { SERVICE_STOP_TIMEOUT_S, STOP_BOUND_MS, STOP_LEASE_WAIT_MS } from "../../src/core/stop-bounds";
 import { tempDir } from "../helpers";
@@ -26,7 +26,7 @@ test("the documented launchd agent and systemd unit give a stop enough time, and
   writeFileSync(join(userUnits(linux), "household.service"), example("ini"));
   const found = [...await installedServices(mac, "darwin"), ...await installedServices(linux, "linux")];
   expect(found.map(({ manager, timeoutS, set }) => [manager, timeoutS, set])).toEqual([["launchd", 150, true], ["systemd", 150, true]]);
-  expect(found[1]!.signalsAll).toBe(false);
+  expect(found[1]!.killMode).toBe("mixed");
   expect(serviceStopFindings(found)).toEqual([]);
 });
 
@@ -44,7 +44,7 @@ test("a service from before (no stop timeout, systemd's signal to everything): a
   writeFileSync(join(userUnits(linux), "household.service"), "[Service]\nExecStart=%h/.household/bin/house start\nEnvironment=\"HOUSEHOLD_STATE_DIR=/old\" PATH=/usr/bin\nEnvironment=HOUSEHOLD_STATE_DIR=%h/state\nRestart=always\n");
   writeFileSync(join(userUnits(linux), "short.service"), "[Service]\nExecStart=/opt/house start\nTimeoutStopSec=2min\nKillMode=mixed\n");
   const linux$ = await installedServices(linux, "linux");
-  expect(linux$.map(({ file, timeoutS, set, signalsAll, stateDir }) => [file.split("/").pop(), timeoutS, set, signalsAll, stateDir])).toEqual([["household.service", 90, false, true, join(linux, "state")], ["short.service", 120, true, false, undefined]]);
+  expect(linux$.map(({ file, timeoutS, set, killMode, stateDir }) => [file.split("/").pop(), timeoutS, set, killMode, stateDir])).toEqual([["household.service", 90, false, "control-group", join(linux, "state")], ["short.service", 120, true, "mixed", undefined]]);
   const texts = serviceStopFindings([...mac$, ...linux$]).map(({ ok, warning, text }) => ({ ok, warning, text: text.replace(/^service \/\S+\//, "service …/") }));
   expect(texts).toEqual([
     { ok: true, warning: true, text: "service …/direct.plist: gives Household 60 s to stop, and a stop may take up to 120 s after its signal (up to 100 s of it waiting for a sign-in renewal to save its new tokens): add <key>ExitTimeOut</key><integer>150</integer>, then stop and start the service" },
@@ -97,7 +97,7 @@ test.skipIf(!Bun.which("plutil"))("with the system's plutil, the documented agen
   expect(serviceStopFindings(found)).toEqual([]);
 });
 
-test("the system's services of house start (a Household run by a dedicated user): read under the root given, a binary plist converted only when it names house", async () => {
+test("the system's services of house start (a Household run by a dedicated user): read under the root given, every binary plist converted", async () => {
   const root = tempDir();
   const daemons = join(root, "Library", "LaunchDaemons");
   mkdirSync(daemons, { recursive: true });
@@ -106,12 +106,26 @@ test("the system's services of house start (a Household run by a dedicated user)
   writeFileSync(join(daemons, "com.vendor.binary.plist"), "bplist00 nothing of ours");
   writeFileSync(join(daemons, "com.vendor.ours.plist"), "bplist00 .../house start");
   const asked: string[] = [];
-  const found = await systemServices("darwin", root, async (file) => { asked.push(file.split("/").pop()!); return undefined; });
-  expect(found.map(({ file, manager, timeoutS, restartsAlways }) => [file.split("/").pop(), manager, timeoutS, restartsAlways])).toEqual([["local.household.plist", "launchd", 150, true]]);
-  expect(asked).toEqual(["com.vendor.ours.plist"]);
+  const checked = await checkedSystemServices("darwin", root, async (file) => { asked.push(file.split("/").pop()!); return undefined; });
+  expect(checked.found.map(({ file, manager, timeoutS, restartsAlways }) => [file.split("/").pop(), manager, timeoutS, restartsAlways])).toEqual([["local.household.plist", "launchd", 150, true]]);
+  // GPT H4: every binary plist is converted, whatever its bytes say (its strings may be UTF-16); one that can't be is unchecked.
+  expect(asked).toEqual(["com.vendor.binary.plist", "com.vendor.ours.plist"]);
+  expect(checked.unchecked.map((file) => file.split("/").pop())).toEqual(["com.vendor.binary.plist", "com.vendor.ours.plist"]);
   const linux = tempDir();
   mkdirSync(join(linux, "etc", "systemd", "system"), { recursive: true });
   writeFileSync(join(linux, "etc", "systemd", "system", "household.service"), "[Service]\nUser=household\nExecStart=/home/household/.household/bin/house start\nRestart=always\n");
   expect((await systemServices("linux", linux)).map(({ file }) => file.split("/").pop())).toEqual(["household.service"]);
   expect(await systemServices("win32", root)).toEqual([]);
+});
+
+test.skipIf(process.platform !== "darwin")("GPT H4: a binary LaunchDaemon whose only house is in a non-ASCII path is found, plutil converting its bytes through stdin", async () => {
+  const root = tempDir();
+  const daemons = join(root, "Library", "LaunchDaemons");
+  mkdirSync(daemons, { recursive: true });
+  const file = join(daemons, "local.sync.plist");
+  writeFileSync(file, '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Label</key><string>local.sync</string><key>ProgramArguments</key><array><string>/opt/caf\u00e9/bin/house</string><string>start</string></array><key>KeepAlive</key><true/></dict></plist>');
+  expect(await Bun.spawn(["/usr/bin/plutil", "-convert", "binary1", file]).exited).toBe(0);
+  expect(readFileSync(file).includes("house")).toBe(false); // UTF-16 in the binary: no ASCII "house"
+  const found = await systemServices("darwin", root);
+  expect(found.map(({ file: each, program }) => [each.split("/").pop(), program])).toEqual([["local.sync.plist", "/opt/caf\u00e9/bin/house"]]);
 });

@@ -4,7 +4,7 @@
 import { expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { holdInstanceLock, instanceLockFile, SAME_BOOT_MS, type PidState } from "../../src/infra/instance-lock";
+import { holdInstanceLock, instanceLockFile, lockHolder, SAME_BOOT_MS, type PidState } from "../../src/infra/instance-lock";
 import { tempDir } from "../helpers";
 import { raceTakers } from "./lock-race";
 
@@ -191,4 +191,20 @@ test("a clock stepped back since a file was written (its age negative) counts it
   expect(lockOf(dir).pid).toBe(5151);
   expect(Date.now() - started).toBeLessThan(1000);
   lock.release();
+});
+
+test("Opus M2: lockHolder judges a lock as the instance lock does: alive, this user's and this boot; a lock of another boot is no holder", async () => {
+  const dir = tempDir();
+  const lock = await holdInstanceLock(dir, as(41, {}, BOOT));
+  try {
+    expect(lockHolder(dir, { boot: () => BOOT, pidState: () => "alive" })).toMatchObject({ pid: 41, holder: "daemon" });
+    expect(lockHolder(dir, { boot: () => BOOT + SAME_BOOT_MS - 1, pidState: () => "alive" })?.pid).toBe(41);
+    // Written in another boot: its pid may be anyone's now (a reused pid of this very test, say).
+    expect(lockHolder(dir, { boot: () => BOOT + SAME_BOOT_MS + 1_000, pidState: () => "alive" })).toBeUndefined();
+    expect(lockHolder(dir, { boot: () => BOOT, pidState: () => "dead" })).toBeUndefined();
+    expect(lockHolder(dir, { boot: () => BOOT, pidState: () => "foreign" })).toBeUndefined();
+  } finally { lock.release(); }
+  expect(lockHolder(dir)).toBeUndefined();
+  writeFileSync(instanceLockFile(dir), "not a lock");
+  expect(lockHolder(dir)).toBeUndefined();
 });

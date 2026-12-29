@@ -117,10 +117,11 @@ test("with a login service of Household's, the new release restarts it through i
   const { fetchImpl } = await release("v9.9.9");
   const said: string[] = [];
   const asked: string[] = [];
-  const restartService = async (house: string) => { asked.push(house); return true; };
+  // Asked only once the new release is current (what the service's link then runs).
+  const restartService = async (house: string) => { asked.push(house); asked.push(readlinkSync(join(home, "current"))); return true; };
   await update({ binary, fetchImpl, downloads: "https://dl.test", log: (text) => said.push(text), restartService });
   // Once the new release is current, with its own house.
-  expect(asked).toEqual([join(home, "releases", "v9.9.9", "bin", "house")]);
+  expect(asked).toEqual([join(home, "releases", "v9.9.9", "bin", "house"), join("releases", "v9.9.9")]);
   expect(said.join("\n")).not.toContain("Restart Household to run it");
   // No service (false): told to restart, as before.
   const again = installed(["v0.1.0"]), served = await release("v9.9.9");

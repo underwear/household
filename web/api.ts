@@ -214,8 +214,8 @@ export type { ServiceOutcome, ServiceView } from "../src/core/login-service";
 export const api = {
   /** Household's login service: whether it runs Household when the owner logs in, and what runs now. */
   service: () => call<import("../src/core/login-service").ServiceView>("GET", "/api/service"),
-  /** Installs it; `takeOver`: the Household running outside it (this one) stops and starts again under it. */
-  installService: (takeOver: boolean) => call<import("../src/core/login-service").ServiceOutcome>("POST", "/api/service", { takeOver }),
+  /** Installs it; `takeOver`: the Household running outside it (this one, `pid`) stops and starts again under it. */
+  installService: (takeOver: boolean, pid?: number) => call<import("../src/core/login-service").ServiceOutcome>("POST", "/api/service", { takeOver, ...(pid === undefined ? {} : { pid }) }),
   /** Removes it: when it runs this Household, this Household stops. */
   removeService: () => call<import("../src/core/login-service").ServiceOutcome>("DELETE", "/api/service"),
   plugins: () => call<PluginsView>("GET", "/api/plugins"),

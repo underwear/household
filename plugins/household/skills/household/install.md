@@ -50,7 +50,9 @@ doing them (it needs a real terminal, it asks questions).
    it first. `house service status` says what runs and what is missing; on Linux, if lingering is off, the service
    stops at logout: `sudo loginctl enable-linger $USER` (it needs root: ask the user). Only one daemon at a time:
    stop it with `house service remove`, not Ctrl-C, or the service starts it again. A hand-made service must have
-   the settings in https://agents-household.dev/docs/operating/#run-it-in-the-background (`house doctor` warns).
+   the settings in https://agents-household.dev/docs/operating/#run-it-in-the-background (`house doctor` warns);
+   `house service install` never replaces or removes a file it didn't write, and a Household that doesn't answer
+   is never stopped for you: stop it first.
 10. **Check**: `house doctor` all ✓, `house status` shows the bot `running` (the first start downloads its image).
 11. **Web UI**: `house dashboard` prints a one-time sign-in link (60 s) and opens it; the UI is at
     http://127.0.0.1:8780, on that machine only. On a remote one: `ssh -L 8780:127.0.0.1:8780 <host>` (the same

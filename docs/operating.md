@@ -57,7 +57,7 @@ A few changes have no counterpart in the admin, so they're refused while Househo
 
 ## Run it in the background
 
-`house start` runs Household in your terminal, and it stops when you close it. To keep it running after you log out and after a reboot, run it as a login service:
+`house start` runs Household in your terminal, and it stops when you close it. To keep it running without a terminal, from each login and through a reboot, run it as a login service:
 
 ```sh
 house service install    # run Household when you log in, and again whenever it exits
@@ -67,20 +67,22 @@ house service remove     # stop Household and stop running it at login
 
 The admin's **Settings** page has the same switch, **Run Household when you log in**.
 
-On a Mac the service is a launchd agent of your user; on Linux, a systemd user service. What it guarantees:
+On a Mac the service is a launchd agent of your user: it runs while you are logged in, and stops when you log out (a Household that runs with nobody logged in is a system service, which an administrator sets up and Household leaves alone, below). On Linux it is a systemd user service, which runs while you are logged out only with lingering (below). What it guarantees:
 
 - **It starts Household again whenever it exits**, a clean exit too: a service that restarts it only after a failure can leave it down.
-- **It gives Household time to stop.** A stop takes at most 120 seconds from its signal, up to 100 of them waiting for a sign-in renewal under way to save its new tokens (the only live ones until then). The service waits 150 seconds before it kills Household, and on Linux it sends the stop to Household alone, not to the renewal it waits for. A service that kills Household sooner can lose that sign-in, and you sign in again.
+- **It gives Household time to stop.** A stop takes at most 120 seconds from its signal, up to 100 of them waiting for a sign-in renewal under way to save its new tokens (the only live ones until then). The service asks its manager for 150 seconds before a kill, and on Linux it sends the stop to Household alone, not to the renewal it waits for. launchd may hold a service to a shorter limit (60 seconds has been reported) when it is unloaded or force-restarted, so Household never has launchd kill it: it asks Household to stop, waits until it is gone, and only then unloads the service. A service that kills Household sooner can lose that sign-in, and you sign in again.
 - **It survives updates.** It runs the `house` that install.sh links to the current release, so an update changes nothing in it, and on a Mac it starts Household through `/bin/sh`: macOS ties a background service to the exact program it starts, and `/bin/sh` stays the same across updates, so it comes up on the first try after one. `house update` restarts Household through the service once the new release is in place, with that release's settings for the service (`house service restart` does the same by hand). If the new release then fails to start, the service stays installed and keeps trying, and its log says why; go back as below.
-- **One Household at a time.** Installing it while Household runs in a terminal or in the background hands that Household over: the service is loaded first, then that Household stops (`house service install` asks first) and the service starts it again a few seconds after; its bots keep running. While the service runs Household, stop and restart it through the service, not with Ctrl-C or `house start`.
+- **One Household at a time.** Installing it while Household runs in a terminal or in the background hands that Household over: the service is loaded first, then that Household stops itself (`house service install` and the admin ask first) and the service starts it again a few seconds after; its bots keep running. Only a Household that answers can hand itself over: one that doesn't is never stopped for you, and `house service install` asks you to stop it first. While the service runs Household, stop and restart it through the service, not with Ctrl-C or `house start`.
+- **It touches only its own file.** Installing it again changes nothing when it is already there and current; one from an older release is rewritten and restarted, keeping the config and state folders it gives Household. A file Household didn't write at its place (a service you set up by hand, or another program's) is never replaced or removed: `house service install` and `house service remove` refuse, and say what to do.
+- **A restart never starts a second one.** `house service restart`, and so `house update`, restarts Household only when the service runs it: not while Household runs outside it, nor when you stopped the service by hand. Each says so, and what to do instead.
 
-Installing it again changes nothing when it is already there and current; a service from an older release, or one you set up by hand at its place, is rewritten and restarted. `house doctor` warns about any service of this Household that lacks these settings.
+`house doctor` warns about a service of this Household in your own folders (`~/Library/LaunchAgents`, `~/.config/systemd/user`) that lacks these settings, runs one release's `house` instead of the link, or whose command can't be read from its file (a script of yours, say: its settings are checked, what the script does isn't). System services are not checked by doctor; `house service install` only looks whether one runs Household.
 
 **On Linux, lingering** decides whether your user services run while you are logged out. Without it, the service starts when you log in and stops when you log out. `house service status` says when it is off; to keep Household running after you log out, enable it once (it may need an administrator): `sudo loginctl enable-linger $USER`.
 
 **The service's PATH** has to find `python3` and `openssl`. On a Mac it is Homebrew's folders and the system's; on Linux, systemd's default for user services. `house service status` says when one isn't found there.
 
-**If you run Household some other way**, as a system service of a dedicated user, under another supervisor, or with a service of your own, `house service install` sees that and refuses to install a second one beside it: keep managing it that way, or remove the other one first. A service you wrote yourself needs the same settings as the one Household writes (below).
+**If you run Household some other way**, as a system service of a dedicated user, under another supervisor, or with a service of your own, `house service install` sees that and refuses to install a second one beside it: keep managing it that way, or remove the other one first. It refuses too while a system service file can't be read, as it can't tell whether that one runs Household. A service you wrote yourself needs the same settings as the one Household writes (below).
 
 <details>
 <summary>Managing it yourself</summary>
@@ -113,8 +115,8 @@ Installing it again changes nothing when it is already there and current; a serv
 ```
 
 - Start it: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.agents-household.house.plist`
-- Stop it: `launchctl bootout gui/$(id -u)/dev.agents-household.house`
-- Restart it: stop it, then start it (`bootout`, then `bootstrap`), not `launchctl kickstart -k`, which kills Household once launchd's own limit passes (60 seconds has been reported, whatever `ExitTimeOut` says). If `bootstrap` reports an I/O error right after `bootout`, run it again a moment later.
+- Restart it: `launchctl kill SIGTERM gui/$(id -u)/dev.agents-household.house`. Household stops in its own time and `KeepAlive` starts it again. Never `launchctl kickstart -k` or `bootout` while it runs: both kill Household once launchd's own limit passes (60 seconds has been reported, whatever `ExitTimeOut` says).
+- Stop it: send it that SIGTERM, wait until Household is gone (`house status` no longer answers), then `launchctl bootout gui/$(id -u)/dev.agents-household.house`. After a change to the plist, start it again with `bootstrap`; if that reports an I/O error right after `bootout`, run it again a moment later.
 - Its output: `~/Library/Logs/household.log`
 
 On Linux it writes `~/.config/systemd/user/household.service`:
@@ -139,7 +141,7 @@ WantedBy=default.target
 - Restart it: `systemctl --user restart household`
 - Its output: `journalctl --user -u household`
 
-A service set up from an earlier version of these examples may lack `ExitTimeOut`, `TimeoutStopSec` or `KillMode`, or start `house` itself instead of through `/bin/sh` (macOS then refuses its first start after each update, and launchd tries again ten seconds later): `house service install` replaces it with the current one.
+A service set up from an earlier version of these examples may lack `ExitTimeOut`, `TimeoutStopSec` or `KillMode`, or start `house` itself instead of through `/bin/sh` (macOS then refuses its first start after each update, and launchd tries again ten seconds later): add what it lacks, or stop it, delete it and run `house service install` (which never replaces a file it didn't write).
 
 </details>
 

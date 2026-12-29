@@ -1,10 +1,10 @@
-import { homedir, userInfo } from "node:os";
 import { ConnectorWrites, oldCardClosing } from "./connector-writes";
 import { noProviderDetail } from "../core/approval-records";
 import { ApprovalService, restoredCheck } from "./approvals";
 import { approvalRoutes, unreadableApprovalCount } from "./approval-routes";
 import { loginServiceRoutes } from "./login-service-routes";
-import { machineLoginService, type LoginService } from "./login-service";
+import { answerThen, takeAfter } from "./after-answer";
+import { accountOf, machineLoginService, type LoginService } from "./login-service";
 import { approvalRunFile, basisBlobs, basisPreview, runLineageFile, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
 import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-store";
 import { holdInstanceLock } from "../infra/instance-lock";
@@ -397,6 +397,23 @@ export interface ApiAnswer {
 export function apiAnswerOf(status: number, text: string, contentType: string | null): ApiAnswer {
   if (!text) return { status, body: null };
   try { return { status, body: JSON.parse(text) }; } catch { return { status, body: text, contentType: contentType ?? "text/plain" }; }
+}
+
+/**
+ * The control socket's `/api`: the web UI's API for the CLI (`local`: the routes without a session), the same routes,
+ * checks and answers. Work a route put on its answer to run once that has gone out (`answerThen`) moves onto this reply.
+ */
+export async function apiOverControl(local: (request: Request) => Promise<Response>, body: unknown): Promise<ApiAnswer | Response> {
+  const { method, path, body: payload } = (body ?? {}) as Partial<ApiCall>;
+  if (!method || !path?.startsWith("/api/")) throw new HouseholdError("api needs a method and an /api/ path");
+  const response = await local(new Request(`http://household${path}`, {
+    method,
+    ...(payload === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }),
+  }));
+  const after = takeAfter(response);
+  const text = await response.text();
+  const answer = apiAnswerOf(response.status, text, response.headers.get("content-type"));
+  return after ? answerThen(Response.json({ result: answer }), after) : answer;
 }
 
 export interface SendRequest {
@@ -3658,16 +3675,11 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       return { ...(await report()), warnings };
     },
     /** The web UI's API for the CLI: the same routes, checks and answers (`house pet restart`, `house logs`, …). */
-    "/api": async (body): Promise<ApiAnswer> => {
-      const { method, path, body: payload } = (body ?? {}) as Partial<ApiCall>;
+    "/api": async (body): Promise<ApiAnswer | Response> => {
+      const { method, path } = (body ?? {}) as Partial<ApiCall>;
       if (!method || !path?.startsWith("/api/")) throw new HouseholdError("api needs a method and an /api/ path");
       if (!localApi) throw new HouseholdError("the daemon is still starting: try again in a moment");
-      const response = await localApi.local(new Request(`http://household${path}`, {
-        method,
-        ...(payload === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }),
-      }));
-      const text = await response.text();
-      return apiAnswerOf(response.status, text, response.headers.get("content-type"));
+      return apiOverControl(localApi.local, body);
     },
     /** A one-time sign-in link for the web UI (`house dashboard`). */
     "/dashboard": async (): Promise<DashboardLink> => {
@@ -4303,12 +4315,9 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
       // Its login service, run in here for the admin and `house service`: a hand-over or a removal stops this very
       // process, as a signal does, once its answer has gone out.
       loginService: machineLoginService({
-        platform: process.platform, home: homedir(), user: (() => { try { return userInfo().username; } catch { return process.env.USER ?? ""; } })(), uid: process.getuid?.() ?? 0, paths, house: installedHouse(),
-        self: {
-          pid: process.pid,
-          stop: () => onSignal("handed over to the login service"),
-          later: (work) => { setTimeout(() => { work().catch((error: unknown) => { try { events.error(`login service: ${(error as Error).message}`); } catch { /* said as far as it can be */ } }); }, 500); },
-        },
+        platform: process.platform, ...accountOf(process.env), uid: process.getuid?.() ?? 0, paths, house: installedHouse(),
+        self: { pid: process.pid, stop: () => onSignal("handed over to the login service") },
+        log: (line) => { try { events.info(`login service: ${line}`); } catch { /* said as far as it can be */ } },
       }),
       ...(runtime.container && runtime.pause && runtime.unpause ? { afterBind: () => backupAtDaemonStart(paths.stateDir, { container: runtime.container!.bind(runtime), pause: runtime.pause!.bind(runtime), unpause: runtime.unpause!.bind(runtime) }, (line) => events.info(line)) } : {}),
     });

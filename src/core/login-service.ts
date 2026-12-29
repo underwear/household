@@ -1,3 +1,4 @@
+import { HouseholdError } from "./errors";
 import { SERVICE_STOP_TIMEOUT_S, STOP_BOUND_MS, STOP_LEASE_WAIT_MS } from "./stop-bounds";
 
 /*
@@ -6,13 +7,16 @@ import { SERVICE_STOP_TIMEOUT_S, STOP_BOUND_MS, STOP_LEASE_WAIT_MS } from "./sto
  * every one it finds against the same list), and how such a file reads. Pure: the files and the supervisors are
  * infra's (infra/service-units.ts, infra/service-supervisor.ts), the decisions app's (app/login-service.ts).
  *
- * The rules behind each setting (docs/operating.md, contributing/architecture.md "Login service"):
+ * The rules behind each setting (docs/operating.md, contributing/architecture.md "The login service"):
  * - launchd starts it through `/bin/sh`: macOS ties a background service to the exact program it starts, and
  *   `/bin/sh` stays the same across updates, so the service restarts on the first try after one;
  * - it starts again whenever it exits, a clean exit too (`KeepAlive`, `Restart=always`);
- * - it gets the stop's whole bound and a margin before it is killed (`ExitTimeOut`, `TimeoutStopSec`: core/stop-bounds.ts),
- *   and systemd sends the stop to Household alone (`KillMode=mixed`), never to the renewal it waits for;
+ * - it asks its manager for the stop's whole bound and a margin before a kill (`ExitTimeOut`, `TimeoutStopSec`:
+ *   core/stop-bounds.ts), and systemd sends the stop to Household alone (`KillMode=mixed`), never to the renewal it waits for;
  * - it runs `<install home>/bin/house`, install.sh's link to the current release, so an update changes nothing in it.
+ *
+ * What is written reads back as it was given (`readServiceText`), exactly: the encodings below and their readers are
+ * one pair each (test/core/login-service.test.ts holds every round trip).
  */
 
 /** The launchd label, and the name of its plist. */
@@ -25,11 +29,13 @@ export const SYSTEMD_UNIT = "household.service";
  */
 export const SERVICE_TEMPLATE = 1;
 /** What marks a file as written by `house service install` (in a comment), with its template's version. */
-const MARK = "Written by `house service install`";
-const MARK_LINE = (template: number) => `${MARK} (template ${template}): \`house service remove\` removes it.`;
+const MARK_LINE = (template: number) => `Written by \`house service install\` (template ${template}): \`house service remove\` removes it.`;
 const MARK_PATTERN = /Written by `house service install` \(template (\d+)\)/;
 
 export type ServiceManager = "launchd" | "systemd";
+
+/** Whether `text` was written by `house service install` (its marker comment): the only files Household changes or removes. */
+export const serviceMarked = (text: string): boolean => MARK_PATTERN.test(text);
 
 /** The PATH the launchd agent gives Household: Homebrew's (Apple silicon, then Intel) and the system's. */
 export const LAUNCHD_PATH = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] as const;
@@ -65,25 +71,46 @@ export interface ServiceInputs {
 /** A service's file, as `house service install` writes it. */
 export interface ServiceUnit { manager: ServiceManager; file: string; text: string }
 
-const xml = (value: string) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-/** A word for `/bin/sh -c`, inside double quotes. */
+/** A path a service file can hold: absolute, with no line break or other control character (refused, never encoded). */
+function checked(what: string, path: string): string {
+  if (!path.startsWith("/")) throw new HouseholdError(`${what} (${JSON.stringify(path)}) is not an absolute path: Household can't run it as a login service`);
+  if (/[\u0000-\u001f\u007f]/.test(path)) throw new HouseholdError(`${what} has a line break or another control character in its path: Household can't write it into a service file`);
+  return path;
+}
+
+/* XML: the five entities, written and read in one pass each. */
+const XML_OUT: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" };
+const XML_IN: Record<string, string> = Object.fromEntries(Object.entries(XML_OUT).map(([raw, entity]) => [entity, raw]));
+const xml = (value: string) => value.replace(/[&<>]/g, (c) => XML_OUT[c]!);
+const unxml = (value: string) => value.replace(/&(?:amp|lt|gt|quot|apos);/g, (entity) => XML_IN[entity]!);
+
+/* `/bin/sh -c`'s word: inside double quotes, `"`, `\`, `$` and the backtick escaped. */
 const shQuoted = (value: string) => `"${value.replace(/["\\$`]/g, "\\$&")}"`;
-/** A word of a systemd command line or assignment: `%` and `$` doubled, quoted only when it must be. */
-const systemdWord = (value: string) => {
-  const escaped = value.replaceAll("%", "%%").replaceAll("$", "$$$$");
-  return /[\s"'\\]/.test(escaped) ? `"${escaped.replace(/["\\]/g, "\\$&")}"` : escaped;
+
+/*
+ * systemd: a command line's word has `%` doubled (a specifier) and `$` doubled (a variable); an `Environment=`
+ * assignment only `%` (it expands no variables). Either is quoted whole when it has a space, a quote or a backslash,
+ * those two escaped inside. `%h` is the user's home.
+ */
+const systemdQuoted = (word: string) => (/[\s"'\\]/.test(word) ? `"${word.replace(/["\\]/g, "\\$&")}"` : word);
+const execWord = (path: string, home: string) => {
+  const escape = (text: string) => text.replace(/[%$]/g, "$&$&");
+  return systemdQuoted(path.startsWith(`${home}/`) ? `%h/${escape(path.slice(home.length + 1))}` : escape(path));
 };
+const assignment = (name: string, value: string) => systemdQuoted(`${name}=${value.replaceAll("%", "%%")}`);
 
 /** The variables the service sets for Household: the PATH (launchd) and the folders only when not the default. */
 const variables = ({ manager, configDir, stateDir }: ServiceInputs): [string, string][] => [
   ...(manager === "launchd" ? [["PATH", LAUNCHD_PATH.join(":")] as [string, string]] : []),
-  ...(configDir === undefined ? [] : [["HOUSEHOLD_CONFIG_DIR", configDir] as [string, string]]),
-  ...(stateDir === undefined ? [] : [["HOUSEHOLD_STATE_DIR", stateDir] as [string, string]]),
+  ...(configDir === undefined ? [] : [["HOUSEHOLD_CONFIG_DIR", checked("The config folder", configDir)] as [string, string]]),
+  ...(stateDir === undefined ? [] : [["HOUSEHOLD_STATE_DIR", checked("The state folder", stateDir)] as [string, string]]),
 ];
 
 /** The file `house service install` writes for `inputs`: the same inputs, the same text, byte for byte. */
 export function serviceUnit(inputs: ServiceInputs): ServiceUnit {
-  const { manager, home, house } = inputs;
+  const { manager } = inputs;
+  const home = checked("The home folder", inputs.home);
+  const house = checked("The installed house", inputs.house);
   const file = serviceFile(manager, home);
   if (manager === "launchd") {
     const log = xml(launchdLog(home));
@@ -113,15 +140,13 @@ ${variables(inputs).map(([name, value]) => `    <key>${name}</key><string>${xml(
 `;
     return { manager, file, text };
   }
-  // `%h` is the user's home: the file reads the same for whoever's home it is in, as the documented example did.
-  const program = house.startsWith(`${home}/`) ? `%h/${systemdWord(house.slice(home.length + 1))}` : systemdWord(house);
   const text = `# ${MARK_LINE(SERVICE_TEMPLATE)}
 [Unit]
 Description=Household
 
 [Service]
-ExecStart=${program} start
-${variables(inputs).map(([name, value]) => `Environment=${systemdWord(`${name}=${value}`)}\n`).join("")}Restart=always
+ExecStart=${execWord(house, home)} start
+${variables(inputs).map(([name, value]) => `Environment=${assignment(name, value)}\n`).join("")}Restart=always
 RestartSec=5
 TimeoutStopSec=${SERVICE_STOP_TIMEOUT_S}
 KillMode=mixed
@@ -135,6 +160,12 @@ WantedBy=default.target
 /** A service file of `house start`, as it reads: what Household's rules ask of it. */
 export interface ServiceSettings {
   manager: ServiceManager;
+  /** The `house` it runs, as written (`%h` resolved); none when its command can't be read from the file. */
+  program?: string;
+  /** launchd: the shell it starts `house` through (`/bin/sh` is the rule); none when it starts it itself (`direct`). */
+  wrapper?: string;
+  /** launchd: it starts `house` itself, not through `/bin/sh` (macOS refuses its first start after each update). */
+  direct?: boolean;
   /**
    * Seconds it asks its manager to give a stop before it kills (launchd may give less: `SERVICE_STOP_TIMEOUT_S`);
    * systemd's default when its file sets none (`set` false); none for a launchd job that sets none (launchd's own
@@ -142,13 +173,12 @@ export interface ServiceSettings {
    */
   timeoutS?: number;
   set: boolean;
-  /** systemd: the stop signal goes to every process of the service at once, not only Household (`KillMode=control-group`, its default). */
-  signalsAll?: boolean;
+  /** systemd: its `KillMode` (`control-group` when it sets none, systemd's default); only `mixed` sends the stop to Household alone. */
+  killMode?: string;
   /** It starts Household again whenever it exits, a clean exit too (`KeepAlive` true, `Restart=always`). */
   restartsAlways: boolean;
-  /** launchd: it starts `house` itself, not through `/bin/sh` (macOS refuses its first start after each update). */
-  direct?: boolean;
-  /** The state folder it gives Household (`HOUSEHOLD_STATE_DIR`), as written; none: the default one. */
+  /** The folders it gives Household (`HOUSEHOLD_CONFIG_DIR`, `HOUSEHOLD_STATE_DIR`), as written; none: the default ones. */
+  configDir?: string;
   stateDir?: string;
   /** The template version of `house service install` that wrote it; none: written some other way (by hand). */
   template?: number;
@@ -172,7 +202,46 @@ export function systemdSeconds(value: string): number | undefined {
   return parts.length && text ? total : undefined;
 }
 
-const unxml = (value: string) => value.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
+/** A systemd value split into its words as systemd splits them: quotes (`"…"`, `'…'`) and backslash escapes taken off. */
+export function systemdWords(value: string): string[] {
+  const words: string[] = [];
+  let at = 0;
+  while (at < value.length) {
+    while (at < value.length && /\s/.test(value[at]!)) at++;
+    if (at >= value.length) break;
+    let word = "";
+    while (at < value.length && !/\s/.test(value[at]!)) {
+      const c = value[at]!;
+      if (c === '"' || c === "'") {
+        at++;
+        while (at < value.length && value[at] !== c) {
+          if (value[at] === "\\" && at + 1 < value.length) at++;
+          word += value[at++];
+        }
+        at++;
+      } else if (c === "\\" && at + 1 < value.length) { word += value[at + 1]; at += 2; }
+      else { word += c; at++; }
+    }
+    words.push(word);
+  }
+  return words;
+}
+
+/** A word's specifiers resolved in one left-to-right pass: `%%` is `%`, `%h` the home (others kept); `$$` is `$` in a command line. */
+const resolved = (word: string, home: string, command: boolean) =>
+  word.replace(command ? /%.|\$\$/g : /%./g, (token) => (token === "%%" ? "%" : token === "%h" ? home : token === "$$" ? "$" : token));
+
+/** A `/bin/sh -c` script that only runs `house … start` (`exec` optional): the program, its quotes taken off; none otherwise. */
+function shProgram(script: string): string | undefined {
+  const match = /^\s*(?:exec\s+)?("(?:[^"\\]|\\.)*"|'[^']*'|[^\s"';&|$`\\]+)\s+start\s*$/.exec(script);
+  if (!match) return undefined;
+  const word = match[1]!;
+  if (word.startsWith('"')) return word.slice(1, -1).replace(/\\(["\\$`])/g, "$1");
+  if (word.startsWith("'")) return word.slice(1, -1);
+  return word;
+}
+
+const isHouse = (program: string | undefined) => program !== undefined && /(?:^|\/)house$/.test(program);
 
 /**
  * `text`, a service file of `manager`, as it reads; none when it does not run `house start` (someone else's). `home`
@@ -182,76 +251,106 @@ export function readServiceText(manager: ServiceManager, text: string, home: str
   const marked = MARK_PATTERN.exec(text)?.[1];
   const template = marked === undefined ? undefined : Number(marked);
   if (manager === "launchd") {
-    // Ours: it runs `house … start`, by itself or through `/bin/sh -c 'exec "…/house" start'`.
-    const direct = /<string>[^<]*\/house<\/string>\s*<string>start<\/string>/.test(text);
-    if (!direct && !/\/house"?\s+start\b/.test(text)) return undefined;
+    const args = [.../<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(text)?.[1]?.matchAll(/<string>([\s\S]*?)<\/string>/g) ?? []].map((match) => unxml(match[1]!));
+    let program: string | undefined;
+    let wrapper: string | undefined;
+    let direct = false;
+    if (args.length === 2 && args[1] === "start" && isHouse(args[0])) { program = args[0]; direct = true; }
+    else if (args.length === 3 && args[1] === "-c" && isHouse(shProgram(args[2]!))) { program = shProgram(args[2]!); wrapper = args[0]; }
+    // Some other way of running `house … start` (a longer script): it is one, but its command can't be read from here.
+    else if (!/\/house"?\s+start\b/.test(text)) return undefined;
+    const env = new Map([.../<key>EnvironmentVariables<\/key>\s*<dict>([\s\S]*?)<\/dict>/.exec(text)?.[1]?.matchAll(/<key>([^<]*)<\/key>\s*<string>([\s\S]*?)<\/string>/g) ?? []].map((match) => [unxml(match[1]!), unxml(match[2]!)] as const));
     const timeout = /<key>ExitTimeOut<\/key>\s*<integer>(\d+)<\/integer>/.exec(text);
-    const stateDir = /<key>HOUSEHOLD_STATE_DIR<\/key>\s*<string>([^<]*)<\/string>/.exec(text)?.[1];
     return {
-      manager, ...(timeout ? { timeoutS: Number(timeout[1]) } : {}), set: !!timeout,
-      restartsAlways: /<key>KeepAlive<\/key>\s*<true\s*\/>/.test(text), direct,
-      ...(stateDir ? { stateDir: unxml(stateDir) } : {}), ...(template === undefined ? {} : { template }),
+      manager, ...(program === undefined ? {} : { program }), ...(wrapper === undefined ? {} : { wrapper }), direct,
+      ...(timeout ? { timeoutS: Number(timeout[1]) } : {}), set: !!timeout,
+      restartsAlways: /<key>KeepAlive<\/key>\s*<true\s*\/>/.test(text),
+      ...(env.get("HOUSEHOLD_CONFIG_DIR") ? { configDir: env.get("HOUSEHOLD_CONFIG_DIR") } : {}),
+      ...(env.get("HOUSEHOLD_STATE_DIR") ? { stateDir: env.get("HOUSEHOLD_STATE_DIR") } : {}),
+      ...(template === undefined ? {} : { template }),
     };
   }
   const settings = new Map<string, string>();
-  let stateDir: string | undefined;
+  const env = new Map<string, string>();
   for (const line of text.split(/\r?\n/)) {
     const match = /^\s*([A-Za-z]+)\s*=\s*(.*?)\s*$/.exec(line);
-    if (match) settings.set(match[1]!, match[2]!); // the last one counts, as for systemd
-    // Environment= lines add up; the last assignment of a variable counts. `%h` is the user's home.
-    if (match?.[1] === "Environment") {
-      for (const each of match[2]!.matchAll(/(?:^|\s)(?:"HOUSEHOLD_STATE_DIR=((?:[^"\\]|\\.)*)"|HOUSEHOLD_STATE_DIR=(\S*))/g)) {
-        stateDir = (each[1] === undefined ? each[2]! : each[1].replace(/\\(.)/g, "$1")).replaceAll("%h", home).replaceAll("%%", "%").replaceAll("$$", "$");
+    if (!match) continue;
+    settings.set(match[1]!, match[2]!); // the last one counts, as for systemd
+    // Environment= lines add up; the last assignment of a variable counts.
+    if (match[1] === "Environment") {
+      for (const word of systemdWords(match[2]!)) {
+        const equals = word.indexOf("=");
+        if (equals > 0) env.set(word.slice(0, equals), resolved(word.slice(equals + 1), home, false));
       }
     }
   }
-  if (!/\bhouse"?\s+start\b/.test(settings.get("ExecStart") ?? "")) return undefined;
+  const command = systemdWords(settings.get("ExecStart") ?? "");
+  // systemd's prefixes on the program (`-`, `@`, `:`, `+`, `!`) are not part of its path.
+  const program = command.length === 2 && command[1] === "start" ? resolved(command[0]!.replace(/^[-@:+!]+/, ""), home, true) : undefined;
+  if (!isHouse(program) && !/\bhouse"?\s+start\b/.test(settings.get("ExecStart") ?? "")) return undefined;
   const given = settings.get("TimeoutStopSec") ?? settings.get("TimeoutSec");
   const timeoutS = given === undefined ? undefined : systemdSeconds(given);
   return {
-    manager, timeoutS: timeoutS ?? SYSTEMD_DEFAULT_S, set: timeoutS !== undefined,
-    signalsAll: (settings.get("KillMode") ?? "control-group") === "control-group",
+    manager, ...(isHouse(program) ? { program } : {}),
+    timeoutS: timeoutS ?? SYSTEMD_DEFAULT_S, set: timeoutS !== undefined,
+    killMode: settings.get("KillMode") ?? "control-group",
     restartsAlways: settings.get("Restart") === "always",
-    ...(stateDir ? { stateDir } : {}), ...(template === undefined ? {} : { template }),
+    ...(env.get("HOUSEHOLD_CONFIG_DIR") ? { configDir: env.get("HOUSEHOLD_CONFIG_DIR") } : {}),
+    ...(env.get("HOUSEHOLD_STATE_DIR") ? { stateDir: env.get("HOUSEHOLD_STATE_DIR") } : {}),
+    ...(template === undefined ? {} : { template }),
   };
 }
 
+/** A `house` of one release (`…/releases/<tag>/bin/house`): an update leaves it behind. */
+const pinned = (program: string) => /\/releases\/[^/]+\/bin\/house$/.test(program);
+
 /**
  * What a service of `house start` lacks of Household's rules, each in words after "service <file>: ": what it does
- * wrong and what to add. Empty for the files `serviceUnit` writes (test/core/login-service.test.ts holds it to that).
+ * wrong and what to add; and what can't be told from its file. Empty for the files `serviceUnit` writes
+ * (test/core/login-service.test.ts holds it to that).
  */
-export function serviceWarnings({ manager, timeoutS, set, signalsAll, restartsAlways, direct }: ServiceSettings): string[] {
+export function serviceWarnings({ manager, program, wrapper, direct, timeoutS, set, killMode, restartsAlways }: ServiceSettings): string[] {
   const wait = `a stop may take up to ${STOP_BOUND_MS / 1000} s after its signal (up to ${STOP_LEASE_WAIT_MS / 1000} s of it waiting for a sign-in renewal to save its new tokens)`;
   const short = timeoutS === undefined || timeoutS < SERVICE_STOP_TIMEOUT_S;
   const given = timeoutS === undefined ? "launchd's own short default" : `${timeoutS} s${set ? "" : ` (${manager}'s default)`}`;
+  const runs = program === undefined ? ["its command can't be read from the file, so Household can't tell whether it runs the `house` that install.sh keeps on the current release"]
+    : pinned(program) ? [`runs one release's \`house\` (${program}), which an update leaves behind: run \`bin/house\` in Household's install folder, the link install.sh keeps on the current release`] : [];
   if (manager === "launchd") {
     return [
       ...(short ? [`gives Household ${given} to stop, and ${wait}: add <key>ExitTimeOut</key><integer>${SERVICE_STOP_TIMEOUT_S}</integer>, then stop and start the service`] : []),
       ...(restartsAlways ? [] : ["doesn't start Household again when it exits, a clean exit too: add <key>KeepAlive</key><true/>, then stop and start the service"]),
       ...(direct ? ["starts its program directly, and macOS refuses its first start after each update: start it through /bin/sh (`house service install` writes it so)"] : []),
+      ...(wrapper !== undefined && wrapper !== "/bin/sh" ? [`starts it through ${wrapper}, not /bin/sh: macOS ties a background service to the program it starts, and only /bin/sh stays the same across updates`] : []),
+      ...runs,
     ];
   }
-  const missing = [...(short ? [`TimeoutStopSec=${SERVICE_STOP_TIMEOUT_S}`] : []), ...(signalsAll ? ["KillMode=mixed"] : []), ...(restartsAlways ? [] : ["Restart=always"])];
-  if (!missing.length) return [];
+  const mixed = killMode === "mixed";
+  const missing = [...(short ? [`TimeoutStopSec=${SERVICE_STOP_TIMEOUT_S}`] : []), ...(mixed ? [] : ["KillMode=mixed"]), ...(restartsAlways ? [] : ["Restart=always"])];
   const why = [
     ...(short ? [`gives Household ${given} to stop, and ${wait}`] : []),
-    ...(signalsAll ? ["its stop signal reaches the commands Household waits for"] : []),
+    ...(mixed ? [] : [killMode === "control-group" ? "its stop signal reaches the commands Household waits for" : `its KillMode=${killMode} doesn't send the stop to Household alone and wait for it`]),
     ...(restartsAlways ? [] : ["it doesn't start Household again after every exit"]),
   ].join("; ");
-  return [`${why}: add ${missing.join(" and ")} under [Service], then systemctl --user daemon-reload`];
+  return [...(missing.length ? [`${why}: add ${missing.join(" and ")} under [Service], then systemctl --user daemon-reload`] : []), ...runs];
 }
 
-/** The commands that manage the service by hand, for `manager` (`uid`: launchd's domain). */
+/** `value` as one word for a POSIX shell (single quotes). */
+const shWord = (value: string) => (/^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`);
+
+/** The commands that manage the service by hand, for `manager` (`uid`: launchd's domain), ready to paste. */
 export function serviceCommands(manager: ServiceManager, file: string, uid: number | string = "$(id -u)"): { start: string; stop: string; logs: string } {
   if (manager === "launchd") {
     return {
-      start: `launchctl bootstrap gui/${uid} ${file}`,
+      start: `launchctl bootstrap gui/${uid} ${shWord(file)}`,
       stop: `launchctl bootout gui/${uid}/${SERVICE_LABEL}`,
-      logs: `tail -f ${file.replace(/\/Library\/LaunchAgents\/[^/]+$/, "/Library/Logs/household.log")}`,
+      logs: `tail -f ${shWord(file.replace(/\/Library\/LaunchAgents\/[^/]+$/, "/Library/Logs/household.log"))}`,
     };
   }
   return { start: "systemctl --user daemon-reload && systemctl --user enable --now household", stop: "systemctl --user disable --now household", logs: "journalctl --user -u household -f" };
 }
+
+/** What is at the service's place: nothing, Household's own file, a file Household didn't write, or one it can't read (a link, not a regular file). */
+export type ServiceFileKind = "missing" | "ours" | "foreign" | "unreadable";
 
 /** The service as `house service status` and the admin show it (`GET /api/service`). */
 export interface ServiceView {
@@ -259,18 +358,26 @@ export interface ServiceView {
   manager?: ServiceManager;
   /** Its file (`house service install` writes it there). */
   file?: string;
-  /** Why it can't be installed from here (another system, a Household run from a checkout, no systemd user session). */
+  /** Why it can't be installed from here (another system, a Household run from a checkout, no systemd user manager). */
   unavailable?: string;
-  /** Its file is there. */
+  /** What is at its place. */
+  kind: ServiceFileKind;
+  /** Household's own file is there (`kind` is `ours`): the switch is on. */
   installed: boolean;
-  /** Written by `house service install` (otherwise set up by hand, at the same place). */
-  ours: boolean;
-  /** What `house service install` would write now differs from what is there. */
+  /** A file Household didn't write runs `house start` (a service set up by hand). */
+  handMade?: boolean;
+  /** Household's own file, but what `house service install` would write now differs (an older template). */
   outdated: boolean;
-  /** What it lacks of Household's rules (`serviceWarnings`), or that it is a link (never replaced). */
+  /** Its file gives Household other folders than this Household's: the service runs another Household. */
+  otherDirs?: { configDir?: string; stateDir?: string };
+  /** What it lacks of Household's rules (`serviceWarnings`). */
   problems: string[];
-  /** Its manager has it loaded (launchd) or enabled or running (systemd). */
+  /** Its manager has it loaded (launchd), or enabled or running (systemd). */
   loaded: boolean;
+  /** systemd: enabled at login; running (or starting); its last start failed. */
+  enabled?: boolean;
+  active?: boolean;
+  failed?: boolean;
   /** The process it runs now. */
   pid?: number;
   /**
@@ -280,6 +387,8 @@ export interface ServiceView {
   household?: { pid: number; runs: "service" | "outside" } | { pid: number; runs: "command"; command: string };
   /** What else runs Household on this computer: never a second service beside it. */
   elsewhere: string[];
+  /** System service files that couldn't be told (a binary plist that doesn't convert): nothing is installed until they can. */
+  unchecked?: string[];
   /** Linux: whether the user's services run while they are logged out (lingering); none where it can't be told. */
   linger?: boolean;
   /** Tools the service's PATH doesn't find. */
@@ -290,13 +399,18 @@ export interface ServiceView {
 
 /** What install, remove and restart came to: what was done, in words, and what follows (for the CLI to wait for). */
 export interface ServiceOutcome {
-  done: "installed" | "updated" | "already" | "removed" | "not-installed" | "restarting";
+  /** `skipped`: nothing was done, and the words say why and what to do (a restart while Household runs outside the service). */
+  done: "installed" | "updated" | "already" | "removed" | "not-installed" | "restarting" | "skipped";
   words: string[];
   /**
    * What happens next, outside this answer: Household starts under the service (`start`); the one running stops and the
    * service starts it (`take-over`); it restarts through the service (`restart`); it stops (`stop`).
    */
   next?: "start" | "take-over" | "restart" | "stop";
+  /** The pid of the Household that ran as this was asked: what `next` is waited past. */
+  before?: number;
+  /** What didn't come about (a reload that couldn't load the service again, a stop that didn't end): said, and not done. */
+  trouble?: string;
   view: ServiceView;
 }
 
@@ -304,9 +418,16 @@ export interface ServiceOutcome {
 export function serviceNotes(view: ServiceView): string[] {
   const notes: string[] = [];
   for (const other of view.elsewhere) notes.push(`Household already runs under ${other}: one Household at a time, so no service of this one is installed beside it`);
+  if (view.unchecked?.length) notes.push(`${view.unchecked.join(", ")} can't be read here, so Household can't tell whether it runs Household: nothing is installed until it can (\`plutil -lint\` says what is wrong with it)`);
+  if (view.kind === "foreign") {
+    notes.push(view.handMade
+      ? "set up by hand: Household never replaces or removes a service it didn't write. Keep managing it yourself, or remove it (stop it, delete its file) and run `house service install`"
+      : `${view.file} is another program's file: Household never replaces or removes it. Move it away to install Household's own`);
+  }
+  if (view.kind === "unreadable") notes.push(`${view.file} can't be read as a service file (a link, or not a regular file): Household never writes through or removes it. Move it away to install Household's own`);
   for (const problem of view.problems) notes.push(problem);
-  if (view.installed && view.outdated && view.ours) notes.push("its settings are older than this release's: `house service install` updates them");
-  if (view.installed && !view.ours) notes.push("set up by hand: `house service install` replaces it with Household's own");
+  if (view.kind === "ours" && view.outdated && !view.otherDirs) notes.push("its settings are older than this release's: `house service install` updates them");
+  if (view.otherDirs) notes.push(`it runs the Household of ${[view.otherDirs.configDir && `config ${view.otherDirs.configDir}`, view.otherDirs.stateDir && `state ${view.otherDirs.stateDir}`].filter(Boolean).join(" and ")}, not this one: change it from that Household (its HOUSEHOLD_CONFIG_DIR and HOUSEHOLD_STATE_DIR)`);
   if (view.missing.length) notes.push(`its PATH (${(view.manager ? servicePath(view.manager) : []).join(":")}) doesn't find ${view.missing.join(" or ")}: install ${view.missing.length === 1 ? "it" : "them"} there`);
   if (view.manager === "systemd" && view.linger === false) notes.push("lingering is off, so your user services stop when you log out: to keep Household running, enable it with `sudo loginctl enable-linger $USER`");
   return notes;
@@ -314,14 +435,22 @@ export function serviceNotes(view: ServiceView): string[] {
 
 /** The first line of `house service status`: whether it is on, and what runs. */
 export function serviceHeadline(view: ServiceView): string {
-  if (!view.installed) {
+  const prefix = "Run Household when you log in:";
+  if (view.kind === "unreadable") return `${prefix} unknown (${view.file} can't be read)`;
+  if (view.kind === "foreign") return `${prefix} ${view.handMade ? `by a service set up by hand (${view.file})` : `off (another program's file is at ${view.file})`}`;
+  if (view.kind === "missing") {
     const runs = view.household?.runs === "outside" ? `; Household runs in a terminal or in the background (pid ${view.household.pid})` : "";
-    return `Run Household when you log in: off${view.unavailable ? ` (${view.unavailable})` : runs}`;
+    return `${prefix} off${view.unavailable ? ` (${view.unavailable})` : runs}`;
   }
-  const state = view.household?.runs === "service" ? `running (pid ${view.household.pid})`
-    : view.household?.runs === "outside" ? `${view.loaded ? "loaded" : "not loaded"}, but Household runs outside it (pid ${view.household.pid}): \`house service install\` hands it over`
-    : view.household?.runs === "command" ? `waiting: \`house ${view.household.command}\` is running (pid ${view.household.pid})`
-    : view.loaded ? (view.pid ? `starting (pid ${view.pid})` : "loaded, Household not running: its manager starts it again shortly")
-    : "not loaded: it starts at your next login, or now with `house service install`";
-  return `Run Household when you log in: on, ${state} (${view.manager}, ${view.file})`;
+  const where = ` (${view.manager}, ${view.file})`;
+  const household = view.household;
+  if (household?.runs === "service") {
+    return `${prefix} on, running (pid ${household.pid})${view.manager === "systemd" && view.enabled === false ? ", but not enabled at login: `house service install` enables it" : ""}${where}`;
+  }
+  if (household?.runs === "outside") return `${prefix} on, ${view.loaded ? "loaded" : "not loaded"}, but Household runs outside it (pid ${household.pid}): \`house service install\` hands it over${where}`;
+  if (household?.runs === "command") return `${prefix} on, waiting: \`house ${household.command}\` is running (pid ${household.pid})${where}`;
+  if (view.failed) return `${prefix} on, failed: its last start failed (${view.commands?.logs ?? "its log"} says why)${where}`;
+  if (view.manager === "systemd" && view.enabled && !view.active) return `${prefix} on, enabled but not running: \`house service install\` starts it${where}`;
+  if (view.loaded) return `${prefix} on, ${view.pid ? `starting (pid ${view.pid})` : "loaded, Household not running: its manager starts it again shortly"}${where}`;
+  return `${prefix} on, not loaded: it starts at your next login, or now with \`house service install\`${where}`;
 }

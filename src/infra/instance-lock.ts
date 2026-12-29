@@ -86,14 +86,19 @@ function parse(text: string): { state: LockState } | { unreadable: true } {
 }
 
 /**
- * Who holds the state dir's lock now, as its file says: its pid, what holds it and when it started; none when there is
- * no lock or it does not read as one. Its pid may be gone (a crash leaves the lock): ask `pidState`.
+ * Who holds the state dir's lock now, by the same rules `holdInstanceLock` judges it by: its pid alive and this user's,
+ * and written in this boot (within `SAME_BOOT_MS`); none otherwise (no lock, one that does not read as one, or a stale
+ * one: a crash's, or another boot's whose pid may be anyone's now). One of another boot whose pid lives is no holder
+ * here, as `holdInstanceLock` takes it over unless a daemon answers on the socket.
  */
-export function lockHolder(stateDir: string): Pick<LockState, "pid" | "holder" | "started"> | undefined {
+export function lockHolder(stateDir: string, { boot = bootTime, pidState: stateOf = pidState }: { boot?: () => number; pidState?: (pid: number) => PidState } = {}): Pick<LockState, "pid" | "holder" | "started"> | undefined {
   const text = readText(instanceLockFile(stateDir));
   if (text === undefined) return undefined;
   const there = parse(text);
-  return "state" in there ? { pid: there.state.pid, holder: there.state.holder, started: there.state.started } : undefined;
+  if (!("state" in there)) return undefined;
+  const { state } = there;
+  if (stateOf(state.pid) !== "alive" || Math.abs(state.boot - boot()) > SAME_BOOT_MS) return undefined;
+  return { pid: state.pid, holder: state.holder, started: state.started };
 }
 
 /** Who holds it, and what to do, for a refusal: a daemon is stopped; a command is waited for. */
