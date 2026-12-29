@@ -372,3 +372,26 @@ test("round 2 minor: ChatGPT's facts name what the gateway may serve (the access
   expect(CODEX_FACTS.credential!(store)).toBe("refresh-named");
   expect([CODEX_FACTS.published!("{"), CODEX_FACTS.credential!("{")]).toEqual([undefined, undefined]);
 });
+
+test("round 2 H-A: a rotation kept beside an unusable file is never promoted, even under its own lease, and stays withheld for repair across a restart", async () => {
+  const { mkdirSync, writeFileSync, existsSync } = await import("node:fs");
+  const r = rig(undefined, CODEX_FACTS, "codex-chatgpt");
+  const dir = join(r.root, "k");
+  mkdirSync(dir, { recursive: true });
+  const old = storeText({ expiresAt: Date.now() - 1e5, account: ACCOUNT }), fresh = storeText({ expiresAt: Date.now() + 9e8, account: ACCOUNT, refresh: "rotated-fake" });
+  writeFileSync(join(dir, "auth.json"), old, { mode: 0o600 });
+  await r.config.addKey("k", { provider: CODEX_FACTS.provider, value: `${CODEX_FACTS.marker.prefix}${ACCOUNT}` });
+  await reconcileLives(r);
+  const id = r.lives.of(CODEX_FACTS.id, "k")!.id, lease = dispatched(r, "k", id, old);
+  writeFileSync(join(dir, "auth.json"), "{");
+  expect(await r.keys.writeCandidate(CODEX_FACTS.id, "k", id, fresh, lease)).toBe("conflict");
+  const { sha256Hex } = await import("../../src/infra/plain-folder");
+  await expect(r.keys.promote(CODEX_FACTS.id, "k", id, sha256Hex(fresh), { account: ACCOUNT }, lease)).rejects.toThrow();
+  lease.end();
+  expect(readFileSync(join(dir, "auth.json"), "utf8")).toBe("{");
+  const next = rig(r.dir, CODEX_FACTS, "codex-chatgpt");
+  await next.commits.recover(next.def);
+  await reconcileLives(next);
+  expect(existsSync(join(dir, ".household-candidate", "auth.json"))).toBe(true);
+  expect(next.lives.of(CODEX_FACTS.id, "k")!.withheld).toBe("incomplete");
+});
