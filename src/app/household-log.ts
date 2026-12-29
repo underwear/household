@@ -168,7 +168,8 @@ export function formatLogTime(at: string, date: boolean): string {
 /** «12:04:31  network  work/sibling  allow chatgpt.com:443»: a log line for a terminal. */
 export function formatLogLine(line: LogEvent, date = false): string {
   const time = formatLogTime(line.at, date);
-  const whose = line.house ? `${line.house}${line.pet ? `/${line.pet}` : ""}` : "-";
+  // Under no workspace: what it is (a sign-in VM), else nothing to name.
+  const whose = line.house ? `${line.house}${line.pet ? `/${line.pet}` : ""}` : line.pet ?? "-";
   const mark = line.level === "error" ? "ERROR " : line.level === "warn" ? "WARN  " : "";
   return `${time}  ${(line.kind === "agent" ? "harness" : line.kind).padEnd(7)}  ${whose.padEnd(18)}  ${mark}${line.text}`;
 }

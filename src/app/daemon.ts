@@ -157,7 +157,7 @@ import { backUpBeforeMigrating, backUpDatabase, migrateHousehold } from "./migra
 import { sweepRestoreTemporaries } from "./migrate-restore";
 import { volumeRequestTool, withoutOverlappingVolumes } from "./volumes";
 import { protectedFolderList, protectedFolders } from "../infra/volume-folders";
-import { DenyFolding } from "./deny-folding";
+import { DenyFolding, OncePerVm } from "./deny-folding";
 import { activity, deletionView, Deletions, heldForDeletion, StaleRemovalError, outcomeOf, roleOfIntent, type DeletionIntent, type DeletionOutcome, type DeletionReason, type DeletionRole, type KeptVm, type RemovalDeps, type Teardown } from "./deletions";
 import { homeFolderToRead, homeGone, HomeAccess, homesRoot, homeVolume, scoutInbox } from "./homes"; // home-paths: the names it may use, each marked where used
 import { Revocations } from "./revocations";
@@ -604,18 +604,28 @@ export function expectedMissOf(sourceOf: (pet: string) => string | undefined, so
  * out, never where (its host, the address it went to) or why. Anyone else's goes to the log through the folding of
  * repeated denies (`fold`).
  */
-export function routeProxyLog(raw: ProxyLogEntry, to: { fact: (house: string, pet: string, target: string, outcome: string) => void; append: (event: HouseholdEvent) => void; fold: (entry: ProxyLogEntry) => void; known?: (pet: string | undefined, target: Endpoint) => boolean; expected?: (pet: string | undefined, target: Endpoint) => boolean; audit?: (target: string) => void }): void {
+export function routeProxyLog(raw: ProxyLogEntry, to: { fact: (house: string, pet: string, target: string, outcome: string) => void; append: (event: HouseholdEvent) => void; fold: (entry: ProxyLogEntry) => void; known?: (pet: string | undefined, target: Endpoint) => boolean; expected?: (pet: string | undefined, target: Endpoint) => boolean; audit?: (target: string, pet: string | undefined) => void }): void {
   const untrusted = !raw.subject || (raw.subject.kind === "agent" && raw.subject.house === UTILITY_SUBJECT);
   // A sign-in VM's refusal of a lookup it is known to try and not need (`vmExpectedMisses`): an audit line, no warning.
   if (untrusted && raw.subject && raw.kind === "connect" && raw.verdict === "DENY" && raw.policy) {
     const target = parseTarget(raw.target);
-    if (target && to.expected?.(raw.pet, target) && to.audit) return to.audit(formatEndpoint(target));
+    if (target && to.expected?.(raw.pet, target) && to.audit) return to.audit(formatEndpoint(target), raw.pet);
   }
   const entry = untrusted ? withheldProxyEntry(raw, to.known ?? (() => false)) : raw;
   if (entry.subject?.kind !== "agent" || entry.subject.role !== "scout") return to.fold(entry);
   to.fact(entry.subject.house, entry.pet!, entry.target, entry.kind === "connect" ? entry.verdict : String(entry.status));
   const where = { target: "[scout network activity]", reason: undefined };
   to.append(entry.kind === "connect" ? { type: "proxy", ...entry, ...where, address: undefined } : { type: "proxy", ...entry, ...where });
+}
+
+/**
+ * A sign-in VM's known, harmless refusal of `target`, said once per VM and host (`said`): a renewal's VM tries it
+ * several times, and one line says it.
+ */
+export function expectedMissLine(said: OncePerVm, info: (text: string) => void) {
+  return (target: string, pet: string | undefined): void => {
+    if (said.first(pet, target)) info(`a sign-in VM was refused ${target}, as expected: its work needs only its declared hosts`);
+  };
 }
 
 /** The daemon's msb pin, when it has one. */
@@ -1207,6 +1217,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     boot: (image, identity, env, options) => pets.runUtility(image, identity, env, options),
     remove: (pet) => pets.removeUtility(pet),
     log: (text) => events.info(text),
+    warn: (text) => events.warn(text),
   });
   const launchSigninVm = (source: CredentialSource) => async (mode: SigninVmMode, progress?: (phase: SigninPhase) => void, signal?: AbortSignal): Promise<SigninVm> => {
     if (!source.utility) throw new HouseholdError(`this Household boots no VMs for ${source.service} sign-ins`);
@@ -3726,6 +3737,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   let agentApi: ReturnType<typeof serveAgentApi> | undefined;
   // A bot that keeps trying a host its policy does not allow: one line for the repeats, not one each.
   const denies = new DenyFolding((entry) => events.append({ type: "proxy", ...entry }));
+  const missesSaid = new OncePerVm();
   events.info("starting: host proxy and isolated bot VMs");
   try {
     claimStart();
@@ -3841,7 +3853,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
             || knownCredentialSources().some((source) => (source.vmHosts ?? []).some((each) => sameEndpoint(each, target))),
           // Only the launching source's own known misses, by the VM's identity: one with no source known keeps its warning.
           expected: expectedMissOf((pet) => utilityVms.sourceOf(pet), knownCredentialSources()),
-          audit: (target) => events.info(`a sign-in VM was refused ${target}, as expected: its work needs only its declared hosts`),
+          audit: expectedMissLine(missesSaid, (text) => events.info(text)),
         });
       }, {
         guard: (pet, target) => allowances.guard(pet, target), observe: (pet, target, headers) => allowances.observe(pet, target, headers),

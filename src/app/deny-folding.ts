@@ -63,3 +63,22 @@ export class DenyFolding {
     if (open.count > 0) this.write({ ...open.entry, ts: new Date(this.now()).toISOString(), repeated: { count: open.count, since: open.entry.ts, last: open.last } });
   }
 }
+
+/** How many VM and host pairs `OncePerVm` remembers: far more than run at once (the oldest is forgotten first). */
+const ONCE_PER_VM_MAX = 512;
+
+/**
+ * Whether a line about VM `pet` and `target` is the first: a sign-in VM's known, harmless refusal is said once per VM
+ * (each renewal or sign-in has a VM of its own name), however often it tries.
+ */
+export class OncePerVm {
+  private readonly said = new Set<string>();
+
+  first(pet: string | undefined, target: string): boolean {
+    const key = `${pet ?? ""}\0${target}`;
+    if (this.said.has(key)) return false;
+    this.said.add(key);
+    if (this.said.size > ONCE_PER_VM_MAX) this.said.delete(this.said.values().next().value!);
+    return true;
+  }
+}
