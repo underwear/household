@@ -27,8 +27,14 @@ may restart while the card is on its way or up. Household keeps track of the car
 
 - **It tries again on its own** a few times, never sooner than the messenger asked. A post that may still have
   arrived (the messenger didn't answer in time, answered with something Household can't read, or had trouble of its
-  own) is never repeated by itself. Household never learned which message it is, so if it did appear its buttons
-  won't work: resend the card, or decide on the Approvals page.
+  own) is never repeated by itself.
+- **A card that arrived anyway can still be answered.** Each post of a card carries its own unguessable token in its
+  buttons, and Household keeps it with the request. When you press a card whose post Household never heard back
+  about, the token tells it which request the card is for: from then on that message is the card, its outcome is
+  written on it, and this still works after a restart. Only the newest post of a waiting request counts this way, and
+  only your press: a card replaced by a resend says it is no longer relevant, and one for a request that already
+  ended says how it ended. Telegram and Slack carry the token; with a messenger that doesn't, such a card's buttons do
+  nothing, so resend it or decide on the Approvals page.
 - **Until a card you can answer is up,** the change shows **Card not delivered** on the Approvals page, in
   `house approvals` and in `house status` (`house doctor` warns about it too), with why. The bot learns the same when
   it checks on the request, but only the kind of failure, never what the messenger said. The change keeps waiting and

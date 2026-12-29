@@ -43,8 +43,22 @@ export interface Sender {
 /**
  * Answers the person can give with one press, as rows of labels. Neutral data: each channel draws them its own
  * way (Telegram: an inline keyboard). A press names its choice by `index`, counted across the rows.
+ *
+ * `tag` (optional, added under `messenger@1` rule 1): an unguessable token Household gives one post of a card (`CHOICE_TAG`
+ * shape). A messenger that can carries it in each button's press data and gives it back with a press (`InboundMessage`'s
+ * choice `tag`), so a card whose post's answer never reached Household (none in time, an unreadable one) can still be
+ * answered: the tag names it. A messenger that ignores it works as before; such a card's buttons then do nothing.
  */
-export type Choices = string[][];
+export type Choices = string[][] & { readonly tag?: string };
+
+/** What a card's tag looks like (`Choices.tag`): 16 to 32 URL-safe characters, short enough for any button's data. */
+export const CHOICE_TAG = /^[A-Za-z0-9_-]{16,32}$/;
+
+/** A tag as given back with a press, if it is one (`CHOICE_TAG`); undefined for anything else. */
+export const choiceTag = (value: unknown): string | undefined => (typeof value === "string" && CHOICE_TAG.test(value) ? value : undefined);
+
+/** `rows` with `tag` on them (`Choices.tag`): a copy, the rows as they are. */
+export const taggedChoices = (rows: Choices, tag: string): Choices => Object.assign(rows.map((row) => [...row]), { tag });
 /**
  * A button that opens an address instead of answering (Telegram: an inline URL button). Pressing it comes back as
  * nothing: it is only a way there (a place's own thread, …).
@@ -83,7 +97,12 @@ export type InboundMessage = { ref: MessageRef; place?: string; from: Sender; ex
   | { kind: "unsupported"; what: string }
   | { kind: "choice"; answersTo: PostRef; index: number; label: string;
     /** A press on a button its post no longer has (an ended card's, its buttons gone): only answered, never taken; `label` is empty. */
-    stale?: true }
+    stale?: true;
+    /**
+     * The tag of the choices the pressed button was posted with (`Choices.tag`), as the messenger read it back from the
+     * press; none when it had none or the messenger keeps none. Untrusted: Household checks it against what it gave.
+     */
+    tag?: string }
   | { kind: "reaction"; on: MessageRef | PostRef; added: string[]; removed: string[] }
 );
 

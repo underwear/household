@@ -880,6 +880,14 @@ reference (`postKey` in `app/chat.ts`, `ChannelRecords` and `chat_refs` in `infr
 presser and is logged once; a stored card with no channel key goes by the channel its place names. A reference with a
 control character is no channel's (`refShaped`, `core/channel.ts`): refused coming in and going out, since the store
 keeps a colliding reference behind one.
+An approval card's post carries a token (`Choices.tag`, optional under `messenger@1`): a messenger that can puts it in
+its buttons' press data and gives it back with a press. Each post gets a fresh one, kept in its record's `data.cardTags`
+(never in `cards`, whose entries older releases parse strictly) before the post goes out. When a post's answer is lost
+(no answer in time, an unreadable one) Household never learns its reference; an owner's press naming the newest tag of a
+waiting record, through the channel it was made for, on a post no confirmed tag already names, makes that post the card
+(`ApprovalService.pressTagged`, `Chat.adoptCard`): in this run through the loop asking for it (`approval-cards.ts`,
+`adopt`), after a restart through its provider (`adoptCard` in `connector-writes.ts`). The press then goes through the
+card as any press, so the owner check, the decision rules and the single claim still hold.
 A kind of channel is described by a `ChannelKindSpec` and its messenger by a `PlatformSpec` (`core/channels.ts`); the
 web form and the config check are drawn from these descriptions. A channel in household.yaml is an envelope: the
 config's schema reads its `kind` (any name) and what every channel has (`name`, `note`, `pets`, `default`) and passes

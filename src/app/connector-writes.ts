@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { HouseholdError } from "../core/errors";
 import { approvalCard, asSentence, clockTime, oneLine, type ApprovalFact, type ApprovalPreview, type ApprovalResult } from "../core/approvals";
 import { html } from "../core/card";
-import { cardDeliveryWords, type ApprovalBlob, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalPin, type CardDelivery, type StoredCard } from "../core/approval-records";
+import { cardDeliveryWords, type AdoptedPost, type ApprovalBlob, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalPin, type CardDelivery, type StoredCard } from "../core/approval-records";
 import { ApprovalService, decidedWhere, NOT_WORKING, waitingLine, type ApprovalEnd, type CardAskable, type CardAttempt, type DecisionBy, type DecisionResult, type InRunExecutor } from "./approvals";
 import type { PetIdentity } from "../infra/agent-api";
 import { APPROVAL_STATES, ASKED_CHANGE, ASKED_EMAIL, askedFor, basisOf, connectionRemovedDetail, type ApprovalState } from "../core/approval-records";
@@ -77,7 +77,10 @@ const RETIRED = "retired";
  */
 export interface ApprovalCardHooks {
   decide(answer: "approved" | "denied", by?: Pick<DecisionBy, "channel" | "person">): Promise<DecisionResult>;
-  posted(card: Omit<StoredCard, "run" | "reposts">): void;
+  /** `tag`: the token the post carried (`tag`), which now knows its ref. */
+  posted(card: Omit<StoredCard, "run" | "reposts">, tag?: string): void;
+  /** A token for a post of its card about to be made there (`ApprovalService.cardTag`), kept with its record; none: the post goes without one. */
+  tag?(where: { channel: string; place: string; split: boolean }): string | undefined;
   /** Each post of its card, being made or failed (`ApprovalService.cardAttempt`): what its record shows until one is up. */
   delivery?(attempt: CardAttempt): void;
   /** A card it replaced had its words written (`ApprovalService.cardEnded`): never closed again after a restart. */
@@ -85,6 +88,12 @@ export interface ApprovalCardHooks {
   /** Whether a fresh card may be posted now (`ApprovalService.cardAskable`): none while it is decided, nor once it no longer waits. */
   askable?(): CardAskable;
 }
+/**
+ * Where a card is asked again after a restart (`askAgain`): exactly where its last card was (`place`, of channel `channel`,
+ * for life `life` of its bot); `adopt`: not posted, but a post a press named by its current tag taken as it.
+ */
+export interface AskAgainAt { place: string; life?: string; channel?: string; adopt?: AdoptedPost }
+
 export interface ConnectorWriteApproval {
   /**
    * Its card, put to the owner. `hooks`: its presses go through the approvals' service (a card without them answers
@@ -95,7 +104,7 @@ export interface ConnectorWriteApproval {
    * A fresh card for a change asked before a restart, at exactly the place its first card was (`place`), for the same
    * life of its bot; never anywhere else (undefined at once when it can't go there).
    */
-  askAgain?(caller: PetIdentity, write: ConnectorWriteView, place: { place: string; life?: string; channel?: string }, signal: AbortSignal, hooks: ApprovalCardHooks): Promise<"approved" | "denied" | undefined>;
+  askAgain?(caller: PetIdentity, write: ConnectorWriteView, place: AskAgainAt, signal: AbortSignal, hooks: ApprovalCardHooks): Promise<"approved" | "denied" | undefined>;
   /** Where its card belongs, taken as the bot asks (`Chat.admission`): never a turn that starts while the change is prepared. */
   admit?(caller: PetIdentity): Admission;
   /**
@@ -367,7 +376,7 @@ export function repostCards<V extends { id: string }>(options: {
   now: number;
   ids: readonly string[];
   cardOf(record: StoredApproval): V | undefined;
-  askAgain(caller: PetIdentity, view: V, place: { place: string; life?: string; channel?: string }, signal: AbortSignal, hooks: ApprovalCardHooks): Promise<"approved" | "denied" | undefined>;
+  askAgain(caller: PetIdentity, view: V, place: AskAgainAt, signal: AbortSignal, hooks: ApprovalCardHooks): Promise<"approved" | "denied" | undefined>;
   settled(caller: PetIdentity, view: V, written: (ref: string) => void): void;
 }): Promise<void> {
   const { service } = options;
@@ -377,34 +386,70 @@ export function repostCards<V extends { id: string }>(options: {
     const shown = record && options.cardOf(record);
     const last = record?.cards.at(-1);
     if (!record || !shown || !last || record.state !== "pending" || last.run === service.run || last.reposts >= REPOSTS.max || record.expiresAt - options.now < REPOSTS.leftMs) continue;
-    const caller = { house: record.house, pet: record.agent };
-    const { promise: settled, resolve } = Promise.withResolvers<void>();
-    waits.push(settled);
-    let pressed = false;
-    const hooks: ApprovalCardHooks = {
-      decide: (answer, by) => { pressed = true; return service.decide(id, answer === "approved" ? "approve" : "deny", { via: "chat", ...by, fingerprint: record.fingerprint }); },
-      posted: (card) => { service.cardPosted(id, card, last.reposts + 1); resolve(); },
-      // One not posted is tried again (`approvalCards`): what the old cards say waits for none of that.
-      delivery: (attempt) => { service.cardAttempt(id, attempt); if ("problem" in attempt) resolve(); },
-      closed: (ref) => service.cardEnded(id, ref),
-      askable: () => service.cardAskable(id),
-    };
-    const signal = AbortSignal.any([service.signal(id), service.askingSignal(id)]);
-    void options.askAgain(caller, shown, { place: last.place, channel: last.channel, ...(record.incarnation !== undefined ? { life: record.incarnation } : {}) }, signal, hooks)
-      .then(async (answer) => {
-        if ((answer === "approved" || answer === "denied") && !pressed) await service.decide(id, answer === "approved" ? "approve" : "deny", { via: "chat", fingerprint: record.fingerprint });
-        else if (answer === undefined) service.expireIfDue(id);
-      }, () => undefined)
-      .finally(resolve);
-    // Its end, whichever way and from wherever it is decided, is written on the fresh card. Still waiting as Household
-    // stops, it is not over: its card is left as it is, for the next run to close (or to point to its own fresh one).
-    void service.ended(id)?.then((end) => {
-      if (isWaiting(end.record)) return;
-      const now = options.cardOf(end.record);
-      if (now) options.settled(caller, now, (ref) => service.cardEnded(id, ref));
-    });
+    waits.push(askCardAgain(options, record, shown, { place: last.place, channel: last.channel }, last.reposts + 1).then(() => undefined));
   }
   return Promise.all(waits).then(() => undefined);
+}
+
+/**
+ * The card of a record an earlier run asked for, asked again on a post a press named by its current tag (`CardTag`,
+ * `ApprovalService.pressTagged`), the post Household never learned of then: taken as its card, its presses through the
+ * approvals' service, its end written on it, as a fresh card after a restart (`repostCards`). Resolves to whether it
+ * was taken (the chat follows it).
+ */
+export function adoptCard<V extends { id: string }>(options: {
+  service: ApprovalService;
+  record: StoredApproval;
+  post: AdoptedPost;
+  cardOf(record: StoredApproval): V | undefined;
+  askAgain(caller: PetIdentity, view: V, place: AskAgainAt, signal: AbortSignal, hooks: ApprovalCardHooks): Promise<"approved" | "denied" | undefined>;
+  settled(caller: PetIdentity, view: V, written: (ref: string) => void): void;
+}): Promise<boolean> | undefined {
+  const { record, post } = options;
+  const shown = options.cardOf(record);
+  if (!shown) return undefined;
+  return askCardAgain(options, record, shown, { place: post.place, channel: post.channel, adopt: post }, record.cards.at(-1)?.reposts ?? 0);
+}
+
+/**
+ * Its card asked again (`askAgain`) at `at`, its presses through the approvals' service on the fingerprint it shows,
+ * its end written on it once it ends (`settled`). Resolves once it is up (true), or could not be posted or taken.
+ */
+function askCardAgain<V extends { id: string }>(options: {
+  service: ApprovalService;
+  cardOf(record: StoredApproval): V | undefined;
+  askAgain(caller: PetIdentity, view: V, place: AskAgainAt, signal: AbortSignal, hooks: ApprovalCardHooks): Promise<"approved" | "denied" | undefined>;
+  settled(caller: PetIdentity, view: V, written: (ref: string) => void): void;
+}, record: StoredApproval, shown: V, at: Omit<AskAgainAt, "life">, reposts: number): Promise<boolean> {
+  const { service } = options;
+  const id = record.id;
+  const caller = { house: record.house, pet: record.agent };
+  const { promise: settled, resolve } = Promise.withResolvers<boolean>();
+  let pressed = false;
+  const hooks: ApprovalCardHooks = {
+    decide: (answer, by) => { pressed = true; return service.decide(id, answer === "approved" ? "approve" : "deny", { via: "chat", ...by, fingerprint: record.fingerprint }); },
+    posted: (card, tag) => { service.cardPosted(id, card, reposts, tag); resolve(true); },
+    // One not posted is tried again (`approvalCards`): what the old cards say waits for none of that.
+    delivery: (attempt) => { service.cardAttempt(id, attempt); if ("problem" in attempt) resolve(false); },
+    closed: (ref) => service.cardEnded(id, ref),
+    askable: () => service.cardAskable(id),
+    tag: (where) => service.cardTag(id, where),
+  };
+  const signal = AbortSignal.any([service.signal(id), service.askingSignal(id)]);
+  void options.askAgain(caller, shown, { ...at, ...(record.incarnation !== undefined ? { life: record.incarnation } : {}) }, signal, hooks)
+    .then(async (answer) => {
+      if ((answer === "approved" || answer === "denied") && !pressed) await service.decide(id, answer === "approved" ? "approve" : "deny", { via: "chat", fingerprint: record.fingerprint });
+      else if (answer === undefined) service.expireIfDue(id);
+    }, () => undefined)
+    .finally(() => resolve(false));
+  // Its end, whichever way and from wherever it is decided, is written on the fresh card. Still waiting as Household
+  // stops, it is not over: its card is left as it is, for the next run to close (or to point to its own fresh one).
+  void service.ended(id)?.then((end) => {
+    if (isWaiting(end.record)) return;
+    const now = options.cardOf(end.record);
+    if (now) options.settled(caller, now, (ref) => service.cardEnded(id, ref));
+  });
+  return settled;
 }
 
 /**
@@ -652,10 +697,11 @@ export class ConnectorWrites {
     const fingerprint = this.store.get(w.id)?.fingerprint;
     const hooks: ApprovalCardHooks = {
       decide: (answer, by) => { pressed = true; return this.service.decide(w.id, answer === "approved" ? "approve" : "deny", { via: "chat", ...by, ...(fingerprint !== undefined ? { fingerprint } : {}) }); },
-      posted: (card) => this.service.cardPosted(w.id, card),
+      posted: (card, tag) => this.service.cardPosted(w.id, card, 0, tag),
       delivery: (attempt) => this.service.cardAttempt(w.id, attempt),
       closed: (ref) => this.service.cardEnded(w.id, ref),
       askable: () => this.service.cardAskable(w.id),
+      tag: (where) => this.service.cardTag(w.id, where),
     };
     let answer: "approved" | "denied" | undefined, failure: unknown;
     try { answer = await this.approval?.ask(caller, view(w), AbortSignal.any([signal, this.service.askingSignal(w.id)]), at, hooks); }
@@ -704,6 +750,19 @@ export class ConnectorWrites {
     if (!askAgain) return Promise.resolve();
     return repostCards({
       service: this.service, now: this.now(), ids, cardOf: (record) => { const w = writeOf(record); return w && view(w); },
+      askAgain: (caller, write, place, signal, hooks) => askAgain.call(this.approval, caller, write, place, signal, hooks),
+      settled: (caller, write, written) => { try { this.approval?.settled?.(caller, write, written); } catch { /* the change's record is what counts */ } },
+    });
+  }
+  /**
+   * The card of a change an earlier run asked for, asked again on a post a press named by its current tag (`adoptCard`);
+   * undefined for a record that is not one of these changes (or with no way to ask again).
+   */
+  adopt(record: StoredApproval, post: AdoptedPost): Promise<boolean> | undefined {
+    const askAgain = this.approval?.askAgain;
+    if (!askAgain) return undefined;
+    return adoptCard({
+      service: this.service, record, post, cardOf: (each) => { const w = writeOf(each); return w && view(w); },
       askAgain: (caller, write, place, signal, hooks) => askAgain.call(this.approval, caller, write, place, signal, hooks),
       settled: (caller, write, written) => { try { this.approval?.settled?.(caller, write, written); } catch { /* the change's record is what counts */ } },
     });

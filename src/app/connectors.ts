@@ -9,7 +9,7 @@ import { MAIL_FAIL_CLOSED, mailAdopted } from "../core/mail-connectors";
 import { MICROSOFT_FAIL_CLOSED, microsoftAdopted } from "../core/microsoft-connectors";
 import { SLACK_FAIL_CLOSED, slackAdopted } from "../core/slack-connectors";
 import { WHATSAPP_FAIL_CLOSED, whatsappAdopted } from "../core/whatsapp-connectors";
-import { ASKED_CHANGE, ASKED_EMAIL, askedFor, connectionRemovedDetail, type ApprovalOperationDescriptor } from "../core/approval-records";
+import { ASKED_CHANGE, ASKED_EMAIL, askedFor, connectionRemovedDetail, type AdoptedPost, type ApprovalOperationDescriptor } from "../core/approval-records";
 import type { ConnectorSummary } from "../core/connectors";
 import { connectorAccessSchema, connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
 import { tabled, type RouteEntry } from "./route-table";
@@ -73,6 +73,11 @@ export interface Connector {
    * last card was; a kind whose approvals all go through `ConnectorWrites` has none of its own.
    */
   repost?(ids: readonly string[]): Promise<void>;
+  /**
+   * Its own approval's card an earlier run asked for, asked again on a post a press named by its current tag
+   * (`ApprovalService.pressTagged`); undefined for a record not its own. Resolves to whether it was taken.
+   */
+  adopt?(record: StoredApproval, post: AdoptedPost): Promise<boolean> | undefined;
   /** What a card of its own approval posted before a restart says once closed; undefined for a record not its own. */
   closing?(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined;
   /** How one of its own approvals ended, for the owner's Approvals, when its state and detail don't say it all; undefined otherwise. */
@@ -134,7 +139,7 @@ export function connectionGone(connectors: readonly Connector[], record: Pick<St
 }
 
 /** A service and what the daemon reaches it by (tests make a kind over fakes with it). */
-export function connector<S extends Omit<ConnectorService, "tools" | "routes" | "accounts" | "repost" | "closing" | "ending" | "connected" | "access"> & { accounts(caller: PetIdentity): { id: string }[]; connected?(house: string, id: string): boolean; repost?(ids: readonly string[]): Promise<void>; closing?(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined; ending?(record: StoredApproval): string | undefined }>(
+export function connector<S extends Omit<ConnectorService, "tools" | "routes" | "accounts" | "repost" | "adopt" | "closing" | "ending" | "connected" | "access"> & { accounts(caller: PetIdentity): { id: string }[]; connected?(house: string, id: string): boolean; repost?(ids: readonly string[]): Promise<void>; adopt?(record: StoredApproval, post: AdoptedPost): Promise<boolean> | undefined; closing?(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined; ending?(record: StoredApproval): string | undefined }>(
   service: S, routes: (service: S) => ConnectorRoutes, tools: (service: S) => McpTool<PetIdentity>[],
   access?: (service: S, house: string, id: string, pets: string[], writePolicy?: ConnectorWritePolicy) => unknown,
 ): ConnectorService {
@@ -149,6 +154,7 @@ export function connector<S extends Omit<ConnectorService, "tools" | "routes" | 
     secretValues: () => service.secretValues(),
     claimStart: () => service.claimStart?.(),
     ...(service.repost ? { repost: (ids: readonly string[]) => service.repost!(ids) } : {}),
+    ...(service.adopt ? { adopt: (record: StoredApproval, post: AdoptedPost) => service.adopt!(record, post) } : {}),
     ...(service.closing ? { closing: (record: StoredApproval, timezone?: string) => service.closing!(record, timezone) } : {}),
     ...(service.ending ? { ending: (record: StoredApproval) => service.ending!(record) } : {}),
     ...(service.connected ? { connected: (house: string, id: string) => service.connected!(house, id) } : {}),
@@ -359,6 +365,9 @@ function isolated(kind: ConnectorKind, gate: CallerGate, health: ProviderHealth,
     // cards are closed at a later reload (the admin is where they are decided meanwhile).
     repost: async (ids) => {
       try { await built?.repost?.(ids); } catch { /* no fresh card: decided in the admin */ }
+    },
+    adopt: (record, post) => {
+      try { return built?.adopt?.(record, post)?.catch(() => false); } catch { return undefined; }
     },
     closing: (record, timezone) => {
       try { return built?.closing?.(record, timezone); } catch { return undefined; }

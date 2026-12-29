@@ -1,7 +1,7 @@
 import type { Admission } from "./chat";
 import { callersLost, chosenIncarnations, mayUse, mayUseConnectors, ownerBindings, stillChosen, workspacePets } from "../core/connector-bindings";
-import { botCardHint, repostCards, type ApprovalCardHooks, type ConnectorWrites, type DurableWrite } from "./connector-writes";
-import { APPROVAL_STATES, basisOf, DoneThen, MayHaveHappened, NotDone, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
+import { adoptCard, botCardHint, repostCards, type ApprovalCardHooks, type AskAgainAt, type ConnectorWrites, type DurableWrite } from "./connector-writes";
+import { APPROVAL_STATES, basisOf, DoneThen, MayHaveHappened, NotDone, type AdoptedPost, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
 import { createHash, randomUUID } from "node:crypto";
 import { MAIL_FAIL_CLOSED, mailBindingFields, mailWritePolicy, mailConnectionSchema, mailSendSchema, type MailConnectionInput, type MailConnectionView, type MailConnectorsView, type MailSendInput, type MailSendView } from "../core/mail-connectors";
 import type { House } from "../core/household";
@@ -53,7 +53,7 @@ export interface MailApproval {
    * A fresh card for an email asked before a restart, at exactly the place its first card was (`place`), for the same
    * life of its bot; never anywhere else (undefined at once when it can't go there).
    */
-  askAgain?(caller: PetIdentity, send: MailCardView, place: { place: string; life?: string; channel?: string }, signal: AbortSignal, hooks: ApprovalCardHooks): Promise<"approved" | "denied" | undefined>;
+  askAgain?(caller: PetIdentity, send: MailCardView, place: AskAgainAt, signal: AbortSignal, hooks: ApprovalCardHooks): Promise<"approved" | "denied" | undefined>;
   /** Where its card belongs, taken as the bot asks (`Chat.admission`): never a turn that starts while the mail is composed. */
   admit?(caller: PetIdentity): Admission;
   /**
@@ -581,10 +581,11 @@ export class MailConnectors {
     let pressed = false;
     const hooks: ApprovalCardHooks = {
       decide: (answer, by) => { pressed = true; return service.decide(id, answer === "approved" ? "approve" : "deny", { via: "chat", ...by, fingerprint }); },
-      posted: (posted) => service.cardPosted(id, posted),
+      posted: (posted, tag) => service.cardPosted(id, posted, 0, tag),
       delivery: (attempt) => service.cardAttempt(id, attempt),
       closed: (ref) => service.cardEnded(id, ref),
       askable: () => service.cardAskable(id),
+      tag: (where) => service.cardTag(id, where),
     };
     let answer: "approved" | "denied" | undefined, failure: unknown;
     try { answer = await this.approval?.ask(caller, card, AbortSignal.any([signal, service.askingSignal(id)]), at, hooks); }
@@ -671,6 +672,19 @@ export class MailConnectors {
     if (!this.writes || !askAgain) return Promise.resolve();
     return repostCards({
       service: this.writes.service, now: this.now(), ids, cardOf: mailCardOf,
+      askAgain: (caller, send, place, signal, hooks) => askAgain.call(this.approval, caller, send, place, signal, hooks),
+      settled: (caller, send, written) => { try { this.approval?.settled?.(caller, send, written); } catch { /* the email's record is what counts */ } },
+    });
+  }
+  /**
+   * An email's card an earlier run asked for, asked again on a post a press named by its current tag (`adoptCard`);
+   * undefined for any other record.
+   */
+  adopt(record: StoredApproval, post: AdoptedPost): Promise<boolean> | undefined {
+    const askAgain = this.approval?.askAgain;
+    if (!this.writes || !askAgain) return undefined;
+    return adoptCard({
+      service: this.writes.service, record, post, cardOf: mailCardOf,
       askAgain: (caller, send, place, signal, hooks) => askAgain.call(this.approval, caller, send, place, signal, hooks),
       settled: (caller, send, written) => { try { this.approval?.settled?.(caller, send, written); } catch { /* the email's record is what counts */ } },
     });

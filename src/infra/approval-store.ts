@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { ApprovalPreview } from "../core/approvals";
 import {
-  APPROVAL_STATES, OPEN_STATES, RESTART_DETAIL, TERMINAL_STATES, isCard, move, restartFate,
+  APPROVAL_STATES, OPEN_STATES, RESTART_DETAIL, TERMINAL_STATES, cardTagsOf, isCard, move, restartFate,
   type ApprovalBlobInfo, type ApprovalDecider, type ApprovalKeyNamespace, type ApprovalRecord, type ApprovalState, type RestartContext, type RestartReason, type StoredCard,
 } from "../core/approval-records";
 
@@ -72,6 +72,11 @@ export interface ApprovalStore {
    * `cardChannel`), if any: another channel's card under the same ref is not it (D11).
    */
   byCard(house: string, channel: string, ref: string): StoredApproval | undefined;
+  /**
+   * The record of workspace `house` one of whose card tags (`CardTag`, its `data.cardTags`) is `tag`, if any: which post
+   * it is, and through what channel, is for the caller to check.
+   */
+  byCardTag(house: string, tag: string): StoredApproval | undefined;
   /** The newest record of a request id. */
   byKey(namespace: ApprovalKeyNamespace, key: string): StoredApproval | undefined;
   /** Whether a request id was ever used, and for what request (its hash): kept after its record went. */
@@ -198,6 +203,18 @@ export class SqliteApprovalStore implements ApprovalStore {
     for (const row of rows) {
       const record = toApproval(row);
       if (record?.cards.some((card) => isCard(card, channel, ref))) return record;
+    }
+    return undefined;
+  }
+
+  byCardTag(house: string, tag: string): StoredApproval | undefined {
+    // Its tags read where they are kept; a row whose data is not JSON has none (`json_valid`). The newest that parses.
+    const rows = this.db.query<Row, [string, string]>(
+      "SELECT * FROM approvals WHERE house = ? AND json_valid(data) AND json_type(data, '$.cardTags') = 'array' AND EXISTS (SELECT 1 FROM json_each(approvals.data, '$.cardTags') WHERE json_extract(json_each.value, '$.tag') = ?) ORDER BY rowid DESC",
+    ).all(house, tag);
+    for (const row of rows) {
+      const record = toApproval(row);
+      if (record && cardTagsOf(record.data).some((each) => each.tag === tag)) return record;
     }
     return undefined;
   }

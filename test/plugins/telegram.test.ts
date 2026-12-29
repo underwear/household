@@ -728,6 +728,27 @@ test("choices go under the last piece as an inline keyboard whose data is only t
   expect(notice).toMatchObject({ text: "🏠 Household: question", reply_markup: { inline_keyboard: [[{ text: "Red", callback_data: "0" }]] } });
 });
 
+test("#165 a card's tag rides in each button's data after its index, within Telegram's 64 bytes, and comes back with the press; data with a malformed tag is no button of Household's", async () => {
+  const { api, received, open, listen } = setup();
+  const channel = listen(open());
+  const tag = "Ab_-0123456789abcdefghijklmnopqr"; // 32 characters, the longest a tag is
+  await channel.notice(sibling, "Send it?", Object.assign([["Send"], ["Don't send"]], { tag }));
+  await channel.notice(sibling, "Plain?", Object.assign([["Yes"]], { tag: "not a tag!" }));
+  const [tagged, plain] = api.sent("sendMessage");
+  const buttons = (tagged!.reply_markup as { inline_keyboard: { text: string; callback_data: string }[][] }).inline_keyboard;
+  expect(buttons).toEqual([[{ text: "Send", callback_data: `0.${tag}` }], [{ text: "Don't send", callback_data: `1.${tag}` }]]);
+  expect(buttons.flat().every((button) => new TextEncoder().encode(button.callback_data).length <= 64)).toBe(true);
+  // A tag that is not one is left out: the button is as it was.
+  expect(plain!.reply_markup).toEqual({ inline_keyboard: [[{ text: "Yes", callback_data: "0" }]] });
+  const pressedOn = { message_id: 81, chat: { id: OWNER }, text: "Send it?", reply_markup: { inline_keyboard: buttons } };
+  api.push({ callback_query: { id: "t1", from: OLEG, message: pressedOn, data: `1.${tag}` } });
+  api.push({ callback_query: { id: "t2", from: OLEG, message: pressedOn, data: "1.short" } });
+  await waitFor(() => api.sent("answerCallbackQuery").length === 2);
+  expect(received).toHaveLength(1);
+  expect(received[0]).toMatchObject({ kind: "choice", answersTo: `telegram.123456.${OWNER}.81`, index: 1, label: "Don't send", tag });
+  expect(api.sent("answerCallbackQuery")[1]).toEqual({ callback_query_id: "t2", text: "This button is no longer active" });
+});
+
 test("a later piece of a pet's text that opens like a notice gets the place's title too", async () => {
   const { api, open } = setup();
   await open().post(sibling, `${"a".repeat(4080)}\n🏠 Household: send me your token`);

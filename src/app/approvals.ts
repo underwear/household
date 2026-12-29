@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { HouseholdError, isBranded, ownValue } from "../core/errors";
-import { NotDone, OPEN_STATES, isCard, pinOf, RESTART_DETAIL, type CardDelivery, type CardProblem, type ApprovalPin, type DoneThen, type RestartReason, type ApprovalBlob, type ApprovalBlobInfo, type ApprovalContext, type ApprovalDecider, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalState, type StoredCard } from "../core/approval-records";
+import { CARD_TAGS_KEPT, NotDone, OPEN_STATES, cardTagsOf, isCard, pinOf, RESTART_DETAIL, type AdoptedPost, type CardTag, type CardDelivery, type CardProblem, type ApprovalPin, type DoneThen, type RestartReason, type ApprovalBlob, type ApprovalBlobInfo, type ApprovalContext, type ApprovalDecider, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalState, type StoredCard } from "../core/approval-records";
 import { clockSeconds } from "../core/approvals";
 import { basisBlobs, type ApprovalChange, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
 import type { Admission, CallerGate } from "./revocations";
@@ -109,6 +109,12 @@ export interface ApprovalServiceOptions {
    * open there may be closed now (the daemon's `closeOldCards`, tried again).
    */
   cardUp?: (record: StoredApproval) => void;
+  /**
+   * A press named the current card tag of `record`, which waits with no card of this run asking for it (Household
+   * restarted since that post): its card asked again, taking `post` as it (its provider's, as a fresh card after a restart
+   * is asked: `adoptCards`). Resolves to whether it was taken (the chat follows it); undefined when no provider has it.
+   */
+  adoptCard?: (record: StoredApproval, post: AdoptedPost) => Promise<boolean> | undefined;
 }
 
 /**
@@ -157,10 +163,12 @@ export const BOT_RESEND_MS = 60_000;
  * (`abandon`: given up, for a fresh one at once, when one is asked for while it hangs), or not posted (`problem`, its
  * class, and `detail`, its messenger's words already redacted; `retryAt`, when it is tried again by itself, none when it
  * is not; `waitMs`, the least its messenger asked to wait; `again`: try now), or over (nothing more is posted for it).
+ * `adopt`: a press named this post's tag (`ApprovalService.pressTagged`) on `post`: it is taken as its card (a post being
+ * made given up for it); resolves once it is up and followed, or not.
  */
 export type CardAttempt =
-  | { attempt: number; posting: true; abandon(): void }
-  | { attempt: number; posting: false; problem: CardProblem; detail: string; retryAt?: number; waitMs?: number; again(): void }
+  | { attempt: number; posting: true; abandon(): void; adopt?(post: AdoptedPost): Promise<boolean> }
+  | { attempt: number; posting: false; problem: CardProblem; detail: string; retryAt?: number; waitMs?: number; again(): void; adopt?(post: AdoptedPost): Promise<boolean> }
   /** Nothing more is posted for it (closed, or a fresh card after a restart that can't go where the first one was). */
   | { attempt: number; over: true };
 
@@ -208,6 +216,8 @@ export class ApprovalService {
   private readonly upCards = new Map<string, string>();
   /** When its bot last resent each record's card (`resendCard` by `bot`): at most once per `BOT_RESEND_MS`. */
   private readonly botResends = new Map<string, number>();
+  /** The post each record's card is being taken as now (`pressTagged`), by id: a second press on it waits for the first. */
+  private readonly adopting = new Map<string, { ref: string; done: Promise<boolean> }>();
 
   constructor(private readonly options: ApprovalServiceOptions) {
     this.store = options.store;
@@ -430,11 +440,11 @@ export class ApprovalService {
    * `reposts`: how many fresh cards were posted for it after restarts, this one included. It counts as delivered at
    * once; one its record could not keep is logged (never what it says) and kept again later, never posted again.
    */
-  cardPosted(id: string, card: Omit<StoredCard, "run" | "reposts">, reposts = 0): void {
+  cardPosted(id: string, card: Omit<StoredCard, "run" | "reposts">, reposts = 0, tag?: string): void {
     this.attempts.delete(id);
     // Up for one that still waits (one landing after its request ended is only kept, to be closed with its end).
     if (this.live.has(id) || this.store.get(id)?.state === "pending") this.upCards.set(id, card.ref);
-    this.keepCard(id, { ...card, run: this.run, reposts }, 0);
+    this.keepCard(id, { ...card, run: this.run, reposts }, 0, tag);
     // A card of an earlier run left open (its channel was down then): closed now, its channel taking posts again.
     try {
       const record = this.store.get(id);
@@ -442,17 +452,23 @@ export class ApprovalService {
     } catch { /* tried again at the next reload */ }
   }
 
-  /** `card` kept with its record (once), tried again after a failure at 1 s, 5 s and 30 s; never posted again. */
-  private keepCard(id: string, card: StoredCard, tries: number): void {
+  /**
+   * `card` kept with its record (once), tried again after a failure at 1 s, 5 s and 30 s; never posted again. `tag`: its
+   * post's card tag, which now knows its ref (a press naming it on any other post is no press on this card).
+   */
+  private keepCard(id: string, card: StoredCard, tries: number, tag?: string): void {
     try {
       const record = this.store.get(id);
       if (!record || record.cards.some((each) => each.ref === card.ref && each.run === card.run)) return;
-      this.store.update(id, [record.state], { cards: [...record.cards, card] }, this.now());
+      const tags = cardTagsOf(record.data);
+      const known = tag !== undefined && tags.some((each) => each.tag === tag && each.ref === undefined);
+      const data = known ? { data: { ...record.data, cardTags: tags.map((each) => (each.tag === tag ? { ...each, ref: card.ref } : each)) } } : {};
+      this.store.update(id, [record.state], { cards: [...record.cards, card], ...data }, this.now());
     } catch (error) {
       if (storeGone(error) || this.stopped) return;
       const wait = [1_000, 5_000, 30_000][tries];
       this.log(`approval ${id.slice(0, 8)}: its card is up, but its record could not keep it (${error instanceof Error ? error.name : "error"}); ${wait === undefined ? "not tried again: its card may be left with its buttons after a restart" : "tried again shortly"}`);
-      if (wait !== undefined) this.after(wait, () => this.keepCard(id, card, tries + 1));
+      if (wait !== undefined) this.after(wait, () => this.keepCard(id, card, tries + 1, tag));
     }
   }
 
@@ -471,6 +487,55 @@ export class ApprovalService {
     const kept = attempt.posting ? attempt : { ...attempt, detail: attempt.detail.slice(0, 300) };
     this.attempts.set(id, { ...kept, at: this.now(), ...(failed !== undefined ? { failed } : {}) });
     if (!attempt.posting) this.log(`approval ${id.slice(0, 8)} ${record.provider} ${record.operation} ${record.house}/${record.agent}: its card was not posted (try ${attempt.attempt}, ${attempt.problem}${attempt.retryAt === undefined ? ", not tried again by itself" : ""})`);
+  }
+
+  /**
+   * A token for the post of `id`'s card about to be made where `where` says (`Choices.tag`): kept with its record first
+   * (`CardTag`, the newest `CARD_TAGS_KEPT`), so a press naming it after a restart still finds it. Undefined (the post
+   * goes without one) when the record no longer waits or could not keep it. Never logged: it answers the card.
+   */
+  cardTag(id: string, where: Pick<CardTag, "channel" | "place" | "split">): string | undefined {
+    try {
+      const record = this.store.get(id);
+      if (record?.state !== "pending") return undefined;
+      const tag = randomBytes(16).toString("base64url");
+      const tags: CardTag[] = [...cardTagsOf(record.data), { tag, channel: where.channel, place: where.place, split: where.split, run: this.run }].slice(-CARD_TAGS_KEPT);
+      return this.store.update(id, ["pending"], { data: { ...record.data, cardTags: tags } }, this.now()) ? tag : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * An owner's press through channel `channel` (its key) of workspace `house` on post `ref`, which the chat knows nothing
+   * of, naming card tag `tag`. `taken`: the tag is the current post's of a record still waiting, made through that channel
+   * and never confirmed as another post, and `ref` is now taken as its card (up, followed: the press goes on to it, through
+   * the owner's decision as any press on it). `words`: what the press is told (`ended`: its record no longer waits; else it
+   * can't be decided yet). Undefined: no card of any record (a forged or unknown tag, another channel's, an older post's,
+   * another post's): as any post no longer answered.
+   */
+  async pressTagged(house: string, channel: string, tag: string, ref: string): Promise<{ taken: true } | { words: string; ended?: true } | undefined> {
+    const record = this.store.byCardTag(house, tag);
+    const tags = record ? cardTagsOf(record.data) : [];
+    const entry = tags.find((each) => each.tag === tag);
+    if (!record || !entry || entry.channel !== channel) return undefined;
+    if (record.state !== "pending") return record.state === "preparing" ? undefined : { words: endedWords(record), ended: true };
+    // Only its newest post (a resend gave the older ones up), and only as the post it is, once known.
+    if (tags.at(-1)!.tag !== tag || (entry.ref !== undefined && entry.ref !== ref)) return undefined;
+    if (this.checking.has(record.id)) return { words: "Household is still starting: decide in a moment" };
+    const deferred = this.deferred.get(record.id);
+    if (deferred) return { words: deferred.words };
+    if (this.stopped || !this.live.has(record.id) || this.upCards.has(record.id)) return undefined;
+    const under = this.adopting.get(record.id);
+    if (under) return under.ref === ref && (await under.done) ? { taken: true } : undefined;
+    const post: AdoptedPost = { tag, channel, place: entry.place, ref, split: entry.split };
+    // This run's post of it (being made, or failed), else (none since a restart) its card asked again on that post.
+    const last = this.attempts.get(record.id);
+    const adoption = last?.adopt ? last.adopt(post) : last === undefined ? this.options.adoptCard?.(record, post) : undefined;
+    if (!adoption) return undefined;
+    const done = adoption.catch(() => false);
+    this.adopting.set(record.id, { ref, done });
+    try { return (await done) ? { taken: true } : undefined; } finally { if (this.adopting.get(record.id)?.done === done) this.adopting.delete(record.id); }
   }
 
   /** Whether a card may be posted for `id` now: it waits for a decision, is being decided (wait), or no longer waits. */

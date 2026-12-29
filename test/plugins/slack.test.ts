@@ -156,6 +156,23 @@ test("button indexes, owner identity and resolution survive a channel restart", 
   expect(changed.text).toContain("Approve network?");
 });
 
+test("#165 a card's tag rides in each button's value after its index and comes back with the press; a value with a malformed tag is no press", async () => {
+  const s = setup();
+  const tag = "Ab_-0123456789abcdefghij";
+  const [post] = await s.channel.notice(pet, "Send it?", Object.assign([["Send"], ["Don't send"]], { tag }));
+  const sent = s.calls.find((call) => call.method === "chat.postMessage" && JSON.stringify(call.params.blocks).includes("household_choice"))!;
+  const values = JSON.stringify(sent.params.blocks).match(/"value":"[^"]*"/g);
+  expect(values).toEqual([`"value":"0.${tag}"`, `"value":"1.${tag}"`]);
+  const thread = s.state.get(`slack.TTEST.DTEST.thread.${pet.id}`)!;
+  const ts = post!.slice("slack.TTEST.DTEST.".length);
+  const press = (value: string, at: string): SlackPayload => ({ type: "block_actions", team: { id: "TTEST" }, user: { id: "UOWNER", name: "Owner" }, channel: { id: "DTEST" }, container: { message_ts: ts }, message: { ts, thread_ts: thread }, actions: [{ action_id: "household_choice_1", value, action_ts: at, text: { text: "Don't send" } }] });
+  await s.bot.take(press(`1.${tag}`, "1700000004.000001"));
+  await s.bot.take(press("1.short", "1700000004.000002"));
+  await s.bot.take(press(`0.${tag}`, "1700000004.000003")); // its index is not its action's
+  expect(s.received).toHaveLength(1);
+  expect(s.received[0]).toMatchObject({ kind: "choice", index: 1, label: "Don't send", answersTo: post, tag });
+});
+
 test("status is one editable post with stop, then deleted; errors retain core semantics", async () => {
   const s = setup();
   const status = await s.channel.postStatus(pet, { state: "working", line: "Reading files", stop: "Stop" });

@@ -6,12 +6,12 @@ import { SecretRequests } from "../../src/app/secret-requests";
 import { telegramPrivate } from "../plugins/telegram-kit";
 import { expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
-import { Chat, OPEN_PLACE, type Opened, type OwnerCard } from "../../src/app/chat";
+import { Chat, OPEN_PLACE, type Opened, type OwnerCard, type TaggedCard } from "../../src/app/chat";
 import { networkCard } from "../../src/app/network-requests";
 import { describe } from "../../src/app/live";
 import { Dialogs } from "../../src/app/dialogs";
 import type { Attachment, FileRef, OutgoingAttachment } from "../../src/core/attachment";
-import { DownloadRefused, RateLimited, type Choices, type InboundMessage, type MessageRef, type Place, type PostRef, type PostedNotice, type SenderRef } from "../../src/core/channel";
+import { CHOICE_TAG, DownloadRefused, RateLimited, type Choices, type InboundMessage, type MessageRef, type Place, type PostRef, type PostedNotice, type SenderRef } from "../../src/core/channel";
 import { channelKey, homeProblems, inboxKey, petPlaceKey, topicPlaceKey, type ChannelConfig } from "../../src/core/channels";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { bundledRegistry } from "../plugins/http-channel-kit";
@@ -31,8 +31,8 @@ import { MailConnectors } from "../../src/app/mail-connectors";
 import type { MailDriver } from "../../src/infra/mail/client";
 import { ApprovalService } from "../../src/app/approvals";
 import { ApprovalBlobStore } from "../../src/infra/approval-blob-store";
-import { EXPORTED_HEADLINE, scrubExportedApprovals, type RunLineage } from "../../src/infra/approval-store";
-import type { ApprovalOperationDescriptor } from "../../src/core/approval-records";
+import { EXPORTED_HEADLINE, scrubExportedApprovals, type RunLineage, type StoredApproval } from "../../src/infra/approval-store";
+import { cardTagsOf, type AdoptedPost, type ApprovalOperationDescriptor } from "../../src/core/approval-records";
 import { Database } from "bun:sqlite";
 import { z } from "zod";
 import { whatsappApprovalPreview } from "../../src/infra/whatsapp/operations";
@@ -73,7 +73,7 @@ const FROM = '"from":{"id":"p1","name":"Oleg","trust":"owner"}';
 const CHANNEL = { id: "c1", kind: "telegram-private", name: "Telegram Bot DM (threaded)", audience: "private" as const };
 
 /** `refused`: keys of channels that cannot open (a refused token): each says why instead. */
-function setup({ records = new SqliteStore(":memory:"), replyChars = 100, stopWaitMs = 1000, refused = new Set<string>(), commands = undefined as ChatCommands | undefined, endedCard = undefined as ((house: string, channel: string, post: PostRef) => string | undefined) | undefined, tags = undefined as (() => readonly string[]) | undefined, redact = undefined as ((text: string) => string) | undefined } = {}) {
+function setup({ records = new SqliteStore(":memory:"), replyChars = 100, stopWaitMs = 1000, refused = new Set<string>(), commands = undefined as ChatCommands | undefined, endedCard = undefined as ((house: string, channel: string, post: PostRef) => string | undefined) | undefined, taggedCard = undefined as TaggedCard | undefined, tags = undefined as (() => readonly string[]) | undefined, redact = undefined as ((text: string) => string) | undefined } = {}) {
   const calls: string[] = [];
   const headers: any[] = [];
   const stops: ({ status: "stopped" | "idle" | "failed"; leftover?: string } | { status: "fenced"; reason: string })[] = [];
@@ -147,7 +147,7 @@ function setup({ records = new SqliteStore(":memory:"), replyChars = 100, stopWa
       stopWaitMs,
     },
     // The kinds a daemon with the bundled plugins on knows: core's, Telegram's and the HTTP endpoint's.
-    { timing: { chatGapMs: 10 }, known: bundledRegistry(), ...(commands ? { commands } : {}), ...(endedCard ? { endedCard } : {}), ...(tags ? { tags } : {}), ...(redact ? { redact } : {}) },
+    { timing: { chatGapMs: 10 }, known: bundledRegistry(), ...(commands ? { commands } : {}), ...(endedCard ? { endedCard } : {}), ...(taggedCard ? { taggedCard } : {}), ...(tags ? { tags } : {}), ...(redact ? { redact } : {}) },
   );
   return { chat, calls, opened, byKey, lines, records, stops, headers, webs, delivery };
 }
@@ -4673,11 +4673,14 @@ test("an approval card kept before its channel's key was (an old record) after t
 async function mailRun(dir: string, lineage: RunLineage, options: { channels?: ChannelConfig[]; redact?: (text: string) => string; retryMs?: number[]; now?: () => number; closeWhenUp?: true } = {}) {
   const records = new SqliteStore(join(dir, "household.db")), blobs = new ApprovalBlobStore(join(dir, "approval-blobs.db"));
   const claimed = records.approvals.claimStart({ lineage, now: Date.now(), provider: () => true, operation: () => true, blobs: () => true });
-  const run = setup({ records, ...(options.redact ? { redact: options.redact } : {}) });
+  // As the daemon wires them: a press naming a card's tag is taken on its card; after a restart, asked again on that post.
+  let service: ApprovalService | undefined;
+  let adoptBy: ((record: StoredApproval, post: AdoptedPost) => Promise<boolean> | undefined) | undefined;
+  const run = setup({ records, ...(options.redact ? { redact: options.redact } : {}), taggedCard: async (house, channel, tag, post) => service?.pressTagged(house, channel, tag, post) });
   await run.chat.setHouses([work(options.channels)]);
   // As the daemon wires it: a fresh card up again closes what an earlier run left open (`closeWhenUp`).
   let closeOld: () => void = () => {};
-  const service = new ApprovalService({ store: records.approvals, blobs: () => blobs, ...(options.now ? { now: options.now } : {}), ...(options.closeWhenUp ? { cardUp: () => closeOld() } : {}) });
+  service = new ApprovalService({ store: records.approvals, blobs: () => blobs, ...(options.now ? { now: options.now } : {}), ...(options.closeWhenUp ? { cardUp: () => closeOld() } : {}), adoptCard: (record, post) => adoptBy?.(record, post) });
   service.keep(claimed.kept);
   const life = records.incarnations.ensure("work", "sibling", "bot")?.id;
   const writes = new ConnectorWrites(records, undefined, Date.now, 600_000, () => life, undefined, service);
@@ -4695,6 +4698,7 @@ async function mailRun(dir: string, lineage: RunLineage, options: { channels?: C
     return run.chat.closeCard(record.house, card, { name: record.agent }, closing.text, closing.line);
   });
   closeOld = () => { void close(); };
+  adoptBy = (record, post) => writes.adopt(record, post) ?? mail.adopt(record, post);
   return { records, blobs, run, service, mail, calls, ask, close, connection };
 }
 
@@ -4704,7 +4708,7 @@ async function mailRun(dir: string, lineage: RunLineage, options: { channels?: C
  */
 async function cardRun({ retryMs = [] as number[], redact = undefined as ((text: string) => string) | undefined, recheck = undefined as (() => Promise<void>) | undefined, held = undefined as Promise<void> | undefined, now = Date.now as () => number } = {}) {
   let service: ApprovalService | undefined;
-  const t = setup({ endedCard: (house, channel, post) => service?.endedCard(house, channel, post), ...(redact ? { redact } : {}) });
+  const t = setup({ endedCard: (house, channel, post) => service?.endedCard(house, channel, post), taggedCard: async (house, channel, tag, post) => service?.pressTagged(house, channel, tag, post), ...(redact ? { redact } : {}) });
   await t.chat.setHouses([work()]);
   const logged: string[] = [];
   service = new ApprovalService({ store: t.records.approvals, log: (line) => logged.push(line), now });
@@ -4972,43 +4976,264 @@ test("#165 an email's bot asking again resends its card only when it has a mail 
   await mail.run.chat.stop();
 }, 15_000);
 
-test("#165 QA B4/F4 and E2: a card that did land though its post's answer was unreadable (200 + HTML) or came too late (held past 30 s) can't be answered, and its status says so in plain words; a press on it runs nothing; a resend posts one card that decides it once", async () => {
+/** The fake channel's notices made to post its card but whose answer is lost (`uncertain`, with `words`), the first `lost` of them. */
+function loseAnswers(channel: FakeChannel, words = "Telegram sendMessage failed (200): unreadable answer", lost = 1) {
+  const notice = channel.notice.bind(channel);
+  let left = lost;
+  Object.assign(channel, { notice: async (...args: Parameters<FakeChannel["notice"]>) => {
+    const refs = await notice(...args);
+    if (left === 0) return refs;
+    left--;
+    throw Object.assign(new HouseholdError(words), { postFailure: "uncertain" });
+  } });
+}
+
+/** The last line of `text`: a card's result line. */
+const lastLine = (text: string) => text.split("\n").at(-1)!;
+
+test("#165 QA B4/F4 and E2: a card that did land though its post's answer was unreadable (200 + HTML) or came too late (held past 30 s) is answered by a press on it: its tag names it, it is taken as the card, decides the change once, and its outcome is written on it", async () => {
   for (const words of ["Telegram sendMessage failed (200): unreadable answer", "Telegram sendMessage failed: no answer in time (after 30.0 s)"]) {
-    let clock = Date.now();
-    const r = await cardRun({ retryMs: [0, 0], now: () => clock });
+    const r = await cardRun({ retryMs: [0, 0] });
     const channel = r.opened[0]!;
-    const notice = channel.notice.bind(channel);
-    let orphaned = false;
     // The messenger posts it, but Household never learns its ref.
-    Object.assign(channel, { notice: async (...args: Parameters<FakeChannel["notice"]>) => {
-      const refs = await notice(...args);
-      if (orphaned) return refs;
-      orphaned = true;
-      throw Object.assign(new HouseholdError(words), { postFailure: "uncertain" });
-    } });
+    loseAnswers(channel, words);
     const run = r.writes.run(r.input("orphan"));
     await waitFor(() => r.service.cardDelivery(r.record())?.problem === "uncertain");
     await Bun.sleep(20);
-    // Never posted again by itself; said so: the card may be there, its buttons won't work.
+    // Never posted again by itself; said so: the card may be there, and may still be answered there.
     expect(noticeRefs(channel)).toHaveLength(1);
     expect(r.service.cardDelivery(r.record())).toMatchObject({ state: "unconfirmed", problem: "uncertain" });
     const hint = r.writes.status({ house: "work", pet: "sibling" }, () => true)[0]!.card!.hint;
-    expect(hint).toContain("the messenger's answer was unclear (none in time, one Household can't read, or its own trouble), so the card may be in the chat, but if it is, its buttons won't work: resend it, or decide in Approvals");
-    expect(hint).not.toContain("did not answer in time");
-    // The owner presses the card that landed: nothing runs, the change still waits.
-    await channel.press(noticeRefs(channel)[0]!, 0, "Send", { place: SIBLING });
-    expect(r.record().state).toBe("pending");
-    expect(r.executed()).toBe(0);
-    // A resend after the gap posts one card, which decides it once.
-    clock += 15_000;
-    expect(r.service.resendCard(r.record().id)).toEqual({ resent: true });
-    await waitFor(() => noticeRefs(channel).length === 2 && r.record().cards.length === 1);
-    await channel.press(r.record().cards[0]!.ref as PostRef, 0, "Send", { place: SIBLING });
+    expect(hint).toContain("the messenger's answer was unclear (none in time, one Household can't read, or its own trouble), so the card may be in the chat, and may still be answered there: if its buttons do nothing, resend it, or decide in Approvals");
+    // Its post carried a tag, kept with its record (where it went, its ref unknown), never written to the log.
+    const tag = channel.noticeTags[0]!;
+    expect(tag).toMatch(CHOICE_TAG);
+    expect(cardTagsOf(r.record().data)).toEqual([{ tag, channel: KEY, place: SIBLING, split: false, run: r.service.run }]);
+    expect(r.logged.join("\n")).not.toContain(tag);
+    expect(r.record().cards).toEqual([]);
+    // The owner presses the card that landed: taken as the card, it sends once.
+    const [orphan] = noticeRefs(channel) as PostRef[];
+    await channel.press(orphan!, 0, "Send", { place: SIBLING, tag });
     expect(await run).toEqual({ sent: true });
+    expect(r.executed()).toBe(1);
+    // Followed as the card from now on: kept with its record, its tag knowing its post; nothing was posted again.
+    expect(r.record().cards.map((card) => card.ref)).toEqual([orphan!]);
+    expect(cardTagsOf(r.record().data)[0]!.ref).toBe(orphan);
+    expect(noticeRefs(channel)).toHaveLength(1);
+    // Its outcome is written on it, as on any card.
+    await waitFor(() => channel.replaced.some((edit) => edit.ref === orphan && lastLine(edit.text).startsWith("Sent ✓")));
+    expect(lastLine(channel.replaced.filter((edit) => edit.ref === orphan).at(-1)!.text)).toMatch(/^Sent ✓ \d\d:\d\d$/);
+    // A press on it again moves nothing.
+    expect(await channel.press(orphan!, 0, "Send", { place: SIBLING, tag })).toBe("Already answered");
     expect(r.executed()).toBe(1);
     await r.chat.stop();
   }
 });
+
+test("#165 a press on a card whose post's answer is still held (none yet) takes it as the card at once; the answer landing late, while the change is being sent, changes nothing: one card, sent once, its outcome on it", async () => {
+  let sent!: () => void;
+  const r = await cardRun({ held: new Promise<void>((resolve) => { sent = resolve; }) });
+  const channel = r.opened[0]!;
+  // The messenger posts it at once, but its answer is held until released (as Telegram's held past Household's wait).
+  const notice = channel.notice.bind(channel);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let first: PostRef[] | undefined;
+  Object.assign(channel, { notice: async (...args: Parameters<FakeChannel["notice"]>) => {
+    const refs = await notice(...args);
+    if (first) return refs;
+    first = refs;
+    await held;
+    return refs;
+  } });
+  const run = r.writes.run(r.input("held"));
+  await waitFor(() => first !== undefined);
+  const card = first![0]!;
+  await channel.press(card, 0, "Send", { place: SIBLING, tag: channel.noticeTags[0]! });
+  await waitFor(() => r.record().state === "executing");
+  // Its answer lands now, while the change is being sent.
+  release();
+  await Bun.sleep(30);
+  sent();
+  expect(await run).toEqual({ sent: true });
+  await waitFor(() => channel.replaced.some((edit) => edit.ref === card && lastLine(edit.text).startsWith("Sent ✓")));
+  await Bun.sleep(30);
+  // Never said to be replaced, never posted again, one card kept with its record, sent once.
+  expect(channel.replaced.filter((edit) => edit.ref === card).map((edit) => lastLine(edit.text))).toEqual(["Sending…", expect.stringMatching(/^Sent ✓ \d\d:\d\d$/)]);
+  expect(noticeRefs(channel)).toEqual([card]);
+  expect(r.record().cards.map((each) => each.ref)).toEqual([card]);
+  expect(r.executed()).toBe(1);
+  await r.chat.stop();
+});
+
+test("#165 a tag names its card only as its current post: a press on a post a resend gave up says it is no longer relevant and moves nothing; the newer post's tag (its answer lost too) is taken; it runs once", async () => {
+  let clock = Date.now();
+  const r = await cardRun({ retryMs: [0, 0], now: () => clock });
+  const channel = r.opened[0]!;
+  loseAnswers(channel, undefined, 2);
+  const run = r.writes.run(r.input("superseded"));
+  await waitFor(() => r.service.cardDelivery(r.record())?.problem === "uncertain");
+  // A resend after the gap: a newer post, its answer lost as well.
+  clock += 15_000;
+  expect(r.service.resendCard(r.record().id)).toEqual({ resent: true });
+  await waitFor(() => noticeRefs(channel).length === 2 && r.service.cardDelivery(r.record())?.problem === "uncertain");
+  const [older, newer] = noticeRefs(channel) as PostRef[];
+  const [olderTag, newerTag] = channel.noticeTags;
+  expect(olderTag).not.toBe(newerTag);
+  expect(cardTagsOf(r.record().data).map((each) => each.tag)).toEqual([olderTag!, newerTag!]);
+  // The older post: given up, as any post no longer answered (its buttons go).
+  expect(await channel.press(older!, 0, "Send", { place: SIBLING, tag: olderTag! })).toBeUndefined();
+  expect(channel.calls).toContain(`resolve ${older}: No longer relevant`);
+  expect(r.record()).toMatchObject({ state: "pending", cards: [] });
+  expect(r.executed()).toBe(0);
+  // The newer post is the card.
+  await channel.press(newer!, 0, "Send", { place: SIBLING, tag: newerTag! });
+  expect(await run).toEqual({ sent: true });
+  expect(r.record().cards.map((card) => card.ref)).toEqual([newer!]);
+  expect(r.executed()).toBe(1);
+  await r.chat.stop();
+});
+
+test("#165 a press naming a tag takes nothing it is not: someone else's press leaves the buttons for the owner; a forged or malformed tag, another post of a confirmed card's tag, another channel's or workspace's are as any post no longer answered; then the owner's press runs it once", async () => {
+  const r = await cardRun({ retryMs: [0, 0] });
+  const channel = r.opened[0]!;
+  // One change whose card is confirmed up: its tag knows its post.
+  const confirmed = r.writes.run(r.input("confirmed"));
+  await waitFor(() => r.record().cards.length === 1);
+  const confirmedId = r.record().id;
+  const confirmedTag = channel.noticeTags[0]!;
+  expect(cardTagsOf(r.record().data)[0]!.ref).toBe(r.record().cards[0]!.ref);
+  // Another whose post's answer is lost.
+  loseAnswers(channel);
+  const run = r.writes.run({ ...r.input("orphan"), params: { to: "+34600111222", text: "Running late" } });
+  const orphaned = () => r.records.approvals.list().find((each) => each.cards.length === 0)!;
+  await waitFor(() => orphaned() !== undefined && r.service.cardDelivery(orphaned())?.problem === "uncertain");
+  const orphan = noticeRefs(channel)[1]! as PostRef;
+  const tag = channel.noticeTags[1]!;
+  // Someone else presses it: only the owner answers, and its buttons stay.
+  expect(await channel.press(orphan, 0, "Send", { place: SIBLING, tag, from: { ref: "fake.user.5" as SenderRef, name: "Anna" } })).toBe("Only the owner can answer");
+  expect(channel.calls.filter((call) => call.startsWith(`resolve ${orphan}`))).toEqual([]);
+  // A forged tag, a malformed one, the confirmed card's tag on another post: no card of anything (on posts of their own).
+  for (const [post, forged] of [["post-901", "AAAAAAAAAAAAAAAAAAAAAA"], ["post-902", "short"], ["post-903", confirmedTag]] as const) {
+    expect(await channel.press(post, 0, "Send", { place: SIBLING, tag: forged })).toBeUndefined();
+    expect(channel.calls).toContain(`resolve ${post}: No longer relevant`);
+  }
+  // Through another channel, or in another workspace: not it.
+  expect(await r.service.pressTagged("work", "telegram-private:other", tag, orphan)).toBeUndefined();
+  expect(await r.service.pressTagged("home", KEY, tag, orphan)).toBeUndefined();
+  expect(orphaned()).toMatchObject({ state: "pending", cards: [] });
+  expect(r.executed()).toBe(0);
+  // The owner's press on it, with its own tag: taken, sent once.
+  await channel.press(orphan, 0, "Send", { place: SIBLING, tag });
+  expect(await run).toEqual({ sent: true });
+  expect(r.executed()).toBe(1);
+  const left = r.records.approvals.get(confirmedId)!;
+  await r.service.decide(confirmedId, "deny", { via: "admin", fingerprint: left.fingerprint });
+  await confirmed.catch(() => undefined);
+  await r.chat.stop();
+});
+
+test("#165 a press naming the tag of a request that ended elsewhere is told how, its buttons gone; nothing runs", async () => {
+  const r = await cardRun();
+  const channel = r.opened[0]!;
+  loseAnswers(channel);
+  const run = r.writes.run(r.input("ended"));
+  await waitFor(() => r.service.cardDelivery(r.record())?.problem === "uncertain");
+  expect(await r.admin("deny")).toEqual({ taken: "denied" });
+  await run.catch(() => undefined);
+  const [orphan] = noticeRefs(channel) as PostRef[];
+  expect(await channel.press(orphan!, 0, "Send", { place: SIBLING, tag: channel.noticeTags[0]! })).toBe("Already decided in the admin");
+  expect(channel.calls).toContain(`resolve ${orphan}: Already decided in the admin`);
+  expect(r.record().state).toBe("denied");
+  expect(r.executed()).toBe(0);
+  await r.chat.stop();
+});
+
+test("#165 two presses at once naming a card's tag take it once and run it once", async () => {
+  const r = await cardRun();
+  const channel = r.opened[0]!;
+  loseAnswers(channel);
+  const run = r.writes.run(r.input("twice"));
+  await waitFor(() => r.service.cardDelivery(r.record())?.problem === "uncertain");
+  const [orphan] = noticeRefs(channel) as PostRef[];
+  const tag = channel.noticeTags[0]!;
+  await Promise.all([channel.press(orphan!, 0, "Send", { place: SIBLING, tag }), channel.press(orphan!, 0, "Send", { place: SIBLING, tag })]);
+  expect(await run).toEqual({ sent: true });
+  expect(r.executed()).toBe(1);
+  expect(r.record().cards.map((card) => card.ref)).toEqual([orphan!]);
+  await r.chat.stop();
+});
+
+test("#165 a card's tags are kept in its record's data, never in its cards, whose entries keep the keys an older Household reads strictly (a downgrade reads them)", async () => {
+  const r = await cardRun();
+  const channel = r.opened[0]!;
+  void r.writes.run(r.input("kept")).catch(() => {});
+  await waitFor(() => r.record().cards.length === 1);
+  const row = (r.records as unknown as { db: Database }).db.query<{ cards: string; data: string }, []>("SELECT cards, data FROM approvals").get()!;
+  // v0.26.1's card entry, key for key (its schema is strict: one more key and the whole record would be unreadable there).
+  for (const card of JSON.parse(row.cards) as Record<string, unknown>[]) for (const key of Object.keys(card)) expect(["channel", "place", "ref", "start", "split", "format", "headline", "run", "reposts", "closed"]).toContain(key);
+  expect(JSON.parse(row.data).cardTags).toEqual([{ tag: channel.noticeTags[0], channel: KEY, place: SIBLING, split: false, run: r.service.run, ref: r.record().cards[0]!.ref }]);
+  await r.admin("deny");
+  await r.chat.stop();
+});
+
+test("#165 a press after a restart on a card whose post's answer was lost: its tag, kept with its record, names it; taken as the card, the email is sent once and its outcome written on it", async () => {
+  const dir = tempDir();
+  let last: string | undefined;
+  const lineage: RunLineage = { read: () => last, write: (next) => { last = next; } };
+  const before = await mailRun(dir, lineage);
+  const dm = before.run.opened[0]!;
+  loseAnswers(dm);
+  void before.ask().catch(() => {});
+  await waitFor(() => { const record = before.records.approvals.list()[0]; return record !== undefined && before.service.cardDelivery(record)?.problem === "uncertain"; });
+  const [record] = before.records.approvals.list();
+  expect(record!.cards).toEqual([]);
+  const orphan = noticeRefs(dm)[0]! as PostRef;
+  const tag = dm.noticeTags[0]!;
+  before.records.close(); before.blobs.close();
+  // Household restarts: the email still waits; no card is kept for it, so none is posted again.
+  const after = await mailRun(dir, lineage);
+  const adopted = after.service.adopt(() => undefined);
+  expect(adopted).toEqual([record!.id]);
+  await after.mail.repost(adopted);
+  const channel = after.run.opened[0]!;
+  expect(channel.noticeCalls).toBe(0);
+  expect(after.service.cardDelivery(after.records.approvals.get(record!.id)!)).toMatchObject({ state: "none" });
+  // The owner presses the card that landed before the restart.
+  await channel.press(orphan, 0, "Send", { place: SIBLING, tag });
+  await waitFor(() => after.records.approvals.get(record!.id)!.state === "done");
+  await waitFor(() => channel.replaced.some((edit) => edit.ref === orphan && lastLine(edit.text).startsWith("Sent ✓")));
+  expect(after.calls.filter((call) => call.op === "send")).toHaveLength(1);
+  expect(after.records.approvals.get(record!.id)!.cards.map((card) => card.ref)).toEqual([orphan]);
+  // Nothing was posted for it, and a press again sends nothing more.
+  expect(channel.noticeCalls).toBe(0);
+  await channel.press(orphan, 0, "Send", { place: SIBLING, tag });
+  expect(after.calls.filter((call) => call.op === "send")).toHaveLength(1);
+  await after.run.chat.stop();
+}, 15_000);
+
+test("#165 after a restart, a confirmed card's tag names only its own post: pressed on another post (no fresh card posted for it), nothing is taken and nothing is sent", async () => {
+  const dir = tempDir();
+  let last: string | undefined;
+  const lineage: RunLineage = { read: () => last, write: (next) => { last = next; } };
+  const before = await mailRun(dir, lineage);
+  void before.ask().catch(() => {});
+  await waitFor(() => before.records.approvals.list()[0]?.cards.length === 1);
+  const [record] = before.records.approvals.list();
+  const tag = before.run.opened[0]!.noticeTags[0]!;
+  expect(cardTagsOf(record!.data)).toMatchObject([{ tag, ref: record!.cards[0]!.ref }]);
+  before.records.close(); before.blobs.close();
+  // Restarted, its fresh card not posted (as when it can't go where the first one was).
+  const after = await mailRun(dir, lineage);
+  expect(after.service.adopt(() => undefined)).toEqual([record!.id]);
+  const channel = after.run.opened[0]!;
+  expect(await channel.press("post-77", 0, "Send", { place: SIBLING, tag })).toBeUndefined();
+  expect(channel.calls).toContain("resolve post-77: No longer relevant");
+  await Bun.sleep(20);
+  expect(after.records.approvals.get(record!.id)).toMatchObject({ state: "pending", cards: [{ ref: record!.cards[0]!.ref }] });
+  expect(after.calls.filter((call) => call.op === "send")).toHaveLength(0);
+  await after.run.chat.stop();
+}, 15_000);
 
 test("#165 QA R1: Household restarted while a card was up and the messenger was down: once a fresh card is up again, the old card is closed too, pointing to it", async () => {
   const dir = tempDir();
