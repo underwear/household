@@ -270,3 +270,39 @@ test("M5: the withheld words are source-neutral (no cadence of one source's), an
   expect((error as Error).message).not.toContain("organization");
   void attempts;
 });
+
+test("minor 3: a stored source's device sign-in has one reload owner (core's save): the sign-in route asks for none more", async () => {
+  const { SourceSignins } = await import("../../src/app/source-signins");
+  let applied = 0;
+  const done = Promise.withResolvers<void>();
+  const flow = { start: async () => ({ url: DEVICE_PAGE, code: CODE, done: done.promise, cancel: () => true }) };
+  for (const reloads of [true, false]) {
+    applied = 0;
+    const signins = new SourceSignins({ flows: [{ source: { id: "codex-chatgpt", service: "ChatGPT" }, mint: { kind: "device", flow }, ...(reloads ? { reloads: true as const } : {}) }], apply: async () => { applied++; } });
+    await signins.start("codex-chatgpt", "k");
+    done.resolve();
+    await Bun.sleep(10);
+    expect([reloads, applied]).toEqual([reloads, reloads ? 0 : 1]);
+    signins.stopAll();
+  }
+});
+
+test("M6 (GPT parked): a parked store the live reading refuses is not restored by a running Household: nothing written, the parked entry kept, said why", async () => {
+  const { mkdirSync, writeFileSync, existsSync } = await import("node:fs");
+  const { PluginSignins } = await import("../../src/app/plugin-signins");
+  const { restoreParked } = await import("../../src/app/parked");
+  const { knownDataContributors } = await import("../../src/app/agents");
+  const { PARKED_INDEX, parkedRoot } = await import("../../src/infra/parked-data");
+  const r = rig(undefined, CODEX_FACTS, "codex-chatgpt");
+  const dir = join(parkedRoot(r.dir), "r1");
+  await r.config.addKey("k", { provider: "openai", value: `codex-chatgpt:${ACCOUNT}` });
+  const signins = new PluginSignins({ stores: [r.def], config: r.commitConfig, keyNow: () => undefined, deletion: () => "missing", flow: () => ({ off: "none" }), secrets: () => [], secret: () => {}, saved: async () => {}, changed: () => {}, log: { info: () => {}, warn: () => {} } });
+  mkdirSync(join(dir, CODEX_FACTS.id, "k"), { recursive: true });
+  const legacy = JSON.parse(storeText({ expiresAt: Date.now() + DAY, account: ACCOUNT })) as { tokens: Record<string, unknown> };
+  delete legacy.tokens.id_token;
+  writeFileSync(join(dir, CODEX_FACTS.id, "k", "auth.json"), JSON.stringify(legacy));
+  writeFileSync(join(dir, PARKED_INDEX), JSON.stringify({ archive: { created: "2027-01-01T00:00:00Z", household: "0.26.1" }, parkedAt: "2027-01-02T00:00:00Z", entries: [{ name: CODEX_FACTS.id, label: "Codex subscription", reason: "unclaimed", data: { id: CODEX_FACTS.id, version: 1 }, files: ["k/auth.json"] }] }));
+  await expect(restoreParked(r.dir, join(r.dir, "household.yaml"), `r1/${CODEX_FACTS.id}`, (await r.config.load()).keys, knownDataContributors(), { writes: (contributor, keys, write, files) => signins.restoring(contributor, keys, write, files) })).rejects.toThrow("is not one this Household can use");
+  expect(existsSync(join(dir, CODEX_FACTS.id, "k", "auth.json"))).toBe(true);
+  expect(existsSync(join(r.root, "k", "auth.json"))).toBe(false);
+});

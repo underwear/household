@@ -190,3 +190,26 @@ test("a re-sign-in's disposal folder left at the root is removed by this release
   expect(readdirSync(r.root).some((name) => name.startsWith(".household-disposal-"))).toBe(false);
   expect(existsSync(join(r.root, "k", "auth.json"))).toBe(false);
 }, 30_000);
+
+test("H4 (GPT partial legacy rewrite): v0.26.1's refresher cut after writing a brace through its link leaves no sign-in; re-upgrade keeps the waiting candidate beside it and withholds the key for repair", async () => {
+  const { mkdirSync } = await import("node:fs");
+  const r = rig(undefined, FACTS, FACTS.id);
+  const dir = join(r.root, "k");
+  const live = join(dir, "auth.json");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(live, storeText({ expiresAt: Date.now() - 1e5 }), { mode: 0o600 });
+  await r.config.addKey("k", { provider: FACTS.provider, value: `${FACTS.marker.prefix}${ACCOUNT}` });
+  await reconcileLives(r);
+  const life = r.lives.of(FACTS.id, "k")!.id;
+  const lease = dispatched(r, "k", life);
+  const rotated = storeText({ expiresAt: Date.now() + 9e8, refresh: "new-fake" });
+  await r.keys.writeCandidate(FACTS.id, "k", life, rotated, lease);
+  lease.end();
+  const candidate = join(dir, ".household-candidate", "auth.json");
+  await refreshFile(live, async (home) => { writeFileSync(join(home, "auth.json"), "{"); throw new Error("cut"); }).catch(() => {});
+  const next = rig(r.dir, FACTS, FACTS.id);
+  await next.commits.recover(next.def);
+  await reconcileLives(next);
+  expect(existsSync(candidate) && readFileSync(candidate, "utf8") === rotated).toBe(true);
+  expect(next.lives.of(FACTS.id, "k")?.withheld).toBe("incomplete");
+});

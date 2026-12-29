@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Cancel, KeyRef, Lease, PluginContext, PluginSigninStore, PluginUtilityVm, SourceOut, SourceRef } from "../../plugin-api/index.ts";
-import { DONE_MARKER, EXCHANGE, publishable, RENEW_FOLDER, storeOf, storeOfAccountId, USABLE_MARGIN_MS, type ChatgptStore } from "./facts.ts";
+import { DONE_MARKER, EXCHANGE, publishable, RENEW_FOLDER, storeOf, storeOfAccountId, storeTokens, USABLE_MARGIN_MS, type ChatgptStore } from "./facts.ts";
 
 /*
  * Keeps ChatGPT sign-ins fresh (p68-design.md §5, P6.4a's cadence), split as P6.4 split it, on core's store
@@ -32,11 +32,6 @@ export const RETRY_MS = 30_000;
 export const MAX_RETRY_MS = 30 * 60_000;
 /** Maximum time between reads of a key's store (a read is a file read: it boots nothing and exchanges nothing). */
 export const INTERVAL_MS = 60_000;
-/**
- * From the dispatch, the last moment a candidate's write may start (recovery ends at 75 s): under the stop's lease wait
- * of 100 s from its signal, which no dispatch follows.
- */
-export const SAVE_MS = 95_000;
 /** The driver's exec: the guest's deadline, its reaping and Bun's start, with room to spare. */
 export const DRIVER_EXEC_MS = 45_000;
 /** From the dispatch, how long the marker and the read-backs may take in all: 20 s are kept for the write after. */
@@ -105,69 +100,76 @@ export interface ExchangeOptions {
   pollMs?: number;
   /** How a wait is made (the plugin's timers). */
   sleep(ms: number): Promise<void>;
+  /**
+   * Whether its lease may still run commands (false once it has surely ended: its key's life revoked, its cap): a
+   * command refused while this holds is taken as a transient failure and tried again within the deadline (H2).
+   */
+  alive?(): boolean;
 }
 
 /**
  * The exchange in `vm` under `lease` with `input` (the store's bytes, by stdin), and the recovery of what Codex wrote
- * (P6.4a H9). Nothing was sent when core refused the exec right before it ran (`unrun`: its guard at spawn), or when a
- * driver that completed says Codex never started (its exit and word, or its marker). Otherwise the token may have
- * rotated, and it is run once only:
+ * (P6.4a H9). Nothing was sent only on positive evidence: core refused the exec right before it ran (`unrun`: its guard
+ * at spawn), or a driver that completed says Codex never started (its exit and word, or its marker). Anything else (an
+ * answer lost, a command that threw) may have rotated the token, and it is run once only, never sent again as recovery:
  * - the marker is waited for (bounded): with it, an unchanged store is a certain outcome (nothing to save);
  * - candidates are read back (bounded) until one is `accept`ed, within the deadline: one that isn't (the old bytes,
- *   half a file, nothing) is tried again;
- * - none accepted: `uncertain` (the caller says so in fixed words). A command refused under the lease (it ended: a
- *   removal's cut, its cap) ends it all.
+ *   half a file, nothing), or a read that failed or was refused while the lease may still run commands, is tried again;
+ * - none accepted: `uncertain` (the caller says so in fixed words). A lease that has surely ended ends it all.
  */
 export async function vmExchange(vm: PluginUtilityVm, input: string, lease: Lease, options: ExchangeOptions): Promise<ExchangeOutcome> {
   const folder = options.folder ?? RENEW_FOLDER;
   const now = options.now ?? Date.now;
   const deadline = options.deadline ?? now() + RECOVERY_MS;
   const sleep = (ms: number) => options.sleep(ms);
+  const alive = () => options.alive?.() ?? true;
   const left = () => deadline - now();
   const timeout = (cap: number, reserve = 0) => Math.min(cap, left() - EXEC_MARGIN_MS - reserve);
-  let gone = false;
   let ran: { ok: boolean; output: string; unrun?: true } | undefined;
-  try {
-    ran = await vm.exec([...EXCHANGE.slice(0, 2), exchangeScript(folder)], input, Math.max(1000, timeout(DRIVER_EXEC_MS)), lease, { dispatch: true });
-  } catch { ran = undefined; gone = true; }
+  // Its answer lost (a command that threw): possibly dispatched, recovered as any (H2).
+  try { ran = await vm.exec([...EXCHANGE.slice(0, 2), exchangeScript(folder)], input, Math.max(1000, timeout(DRIVER_EXEC_MS)), lease, { dispatch: true }); } catch { ran = undefined; }
   if (ran?.unrun) return { dispatched: false, refused: true, ran: false };
-  // Refused before it could run (its lease ended, the VM closed): nothing went.
-  if (ran === undefined && gone) return { dispatched: false, refused: true, ran: false };
   // Trusted only from a driver that completed (its exit 0 and exactly that word).
   if (ran?.ok && driverStatus(ran.output) === "undispatched") return { dispatched: false, refused: false, ran: true };
-  const read = async (path: string, cap: number, reserve = 0) => {
+  // A read's text, `undefined` (it ran and gave none), or `null` (it was refused or its answer lost: transient, H2).
+  const read = async (path: string, cap: number, reserve = 0): Promise<string | undefined | null> => {
     const ms = timeout(cap, reserve);
-    if (ms < 1000 || gone) return undefined;
+    if (ms < 1000 || !alive()) return undefined;
     try {
       const back = await vm.exec(["cat", path], undefined, ms, lease);
       return back.ok ? back.output : undefined;
-    } catch { gone = true; return undefined; }
+    } catch { return null; }
   };
   let marker: ReturnType<typeof parseMarker>;
-  for (let first = true; !marker && !gone && timeout(5000, READS_RESERVE_MS) >= 1000; first = false) {
+  for (let first = true; !marker && alive() && timeout(5000, READS_RESERVE_MS) >= 1000; first = false) {
     if (!first) await sleep(options.pollMs ?? POLL_MS);
     const text = await read(`${folder}/${DONE_MARKER}`, 5000, READS_RESERVE_MS);
-    marker = text === undefined ? undefined : parseMarker(text);
+    marker = typeof text === "string" ? parseMarker(text) : undefined;
   }
   if (marker && !marker.changed) {
     // The driver's own word against its marker's: when they disagree (or its exec failed), when Codex said a forced
     // refresh succeeded yet the file is unchanged, or the exchange timed out (a reaped writer stops the file changing,
-    // but the provider may have rotated already): one bounded read looks for a rotated store before cleanup.
+    // but the provider may have rotated already): bounded reads look for a rotated store before cleanup.
     const said = ran?.ok ? driverStatus(ran.output) : undefined;
     if (said !== marker.word || marker.word === "uncertain" || marker.word === "done") {
-      const candidate = await read(`${folder}/auth.json`, 10_000);
-      if (candidate !== undefined && options.accept(candidate)) return { dispatched: true, readBack: candidate, uncertain: false };
+      for (let first = true; alive() && timeout(10_000) >= 1000; first = false) {
+        if (!first) await sleep(options.pollMs ?? POLL_MS);
+        const candidate = await read(`${folder}/auth.json`, 10_000);
+        if (typeof candidate === "string" && options.accept(candidate)) return { dispatched: true, readBack: candidate, uncertain: false };
+        // It ran (no file, or no rotation in it): what the marker says stands. Only a refused read is tried again.
+        if (candidate !== null) break;
+      }
     }
     if (marker.word === "undispatched") return { dispatched: false, refused: false, ran: true };
     // Timed out with nothing recovered: a rotation may have happened that no file shows (said in fixed words).
     return { dispatched: true, uncertain: marker.word === "uncertain" };
   }
-  for (let first = true; !gone && timeout(10_000) >= 1000; first = false) {
+  for (let first = true; alive() && timeout(10_000) >= 1000; first = false) {
     if (!first) await sleep(options.pollMs ?? POLL_MS);
     const candidate = await read(`${folder}/auth.json`, 10_000);
-    if (candidate !== undefined && options.accept(candidate)) return { dispatched: true, readBack: candidate, uncertain: false };
+    if (typeof candidate === "string" && options.accept(candidate)) return { dispatched: true, readBack: candidate, uncertain: false };
     // A complete driver whose store changed into something that isn't the rotated store: reading again won't help.
-    if (marker && candidate !== undefined) break;
+    if (marker && typeof candidate === "string") break;
   }
   return { dispatched: true, uncertain: true };
 }
@@ -183,14 +185,35 @@ export async function vmCleanup(vm: PluginUtilityVm, lease: Lease, folder: strin
 // ---- the keepers and the worker -----------------------------------------------------------------------------------------
 
 /** How a renewal or verification ended. */
-export type Outcome = "renewed" | "not-due" | "foreign" | "failed" | "pending" | "unrun" | "held" | "gone" | "stopped" | "waiting";
+export type Outcome =
+  | "renewed" // promoted (its new token in use)
+  | "not-due" // nothing to do (renewed meanwhile, signed out)
+  | "changed" // a sign-in saved from outside while it exchanged: kept, the rotation set aside (H3)
+  | "foreign" // rejected: another account's
+  | "failed" // a renewal that failed, or a check that couldn't decide
+  | "pending" // a candidate written whose promotion couldn't be made now
+  | "unrun" // refused right before its dispatch
+  | "busy" // the key's slot held (a sign-in's reservation): waited for outside the worker (M1)
+  | "held" // withheld (a candidate waits, its data doesn't match)
+  | "gone" // its life revoked
+  | "stopped" // Household stopping, the plugin turning off, no keeper of it any more
+  | "waiting"; // in its backoff
+
+/** A job's outcome, with what its failure is said by (`usable`: whether its current token holds; `why`: the words' kind). */
+interface Result { outcome: Outcome; usable?: boolean; why?: "uncertain" | "lost"; stillDue?: boolean }
+
+/** How long rotated bytes in hand are tried into quarantine while the lease may still write them (P6.8b's bound). */
+export const KEEP_ROTATED_MS = 170_000;
+/** How soon a look that couldn't read (a revision moving under it) looks again, and after how many in a row it says so. */
+const LOOK_AGAIN_MS = 5_000;
+const LOOK_FAILURES_SAID = 3;
 
 export interface KeeperDeps {
-  ctx: Pick<PluginContext, "signins" | "agents" | "timers" | "log" | "signal">;
+  ctx: Pick<PluginContext, "signins" | "agents" | "timers" | "log" | "signal"> & Partial<Pick<PluginContext, "secrets">>;
   source: string;
   now?: () => number;
   /** The exchange and its recovery (tests give their own deadline or folder). */
-  exchange?: (vm: PluginUtilityVm, input: string, lease: Lease, accept: (candidate: string) => boolean) => Promise<ExchangeOutcome>;
+  exchange?: (vm: PluginUtilityVm, input: string, lease: Lease, accept: (candidate: string) => boolean, alive: () => boolean) => Promise<ExchangeOutcome>;
 }
 
 /** One generation of what core asked to keep (`keep`): its refs, its out, its timers, what it published. */
@@ -199,13 +222,15 @@ interface Generation {
   readonly out: SourceOut;
   readonly refs: Map<string, KeyRef>;
   readonly timers: Map<string, Cancel>;
-  /** What it last published of each key (a token, or none). */
-  readonly published: Map<string, string | undefined>;
+  /** What it last published of each key, and under which revision (M3: a revision moved is published again). */
+  readonly published: Map<string, { token: string | undefined; rev: number }>;
   /** Keys whose look is running, and those asked for again meanwhile (one more after, reading afresh). */
   readonly looking: Set<string>;
   readonly again: Set<string>;
   /** Keys whose ended state this generation has said already. */
   readonly said: Set<string>;
+  /** Looks of each key that couldn't read, in a row (m2: said only past a few). */
+  readonly lookFailures: Map<string, number>;
   stopped: boolean;
 }
 
@@ -216,16 +241,19 @@ const jobOf = (ref: KeyRef) => `${ref.key}\n${ref.life ?? ""}`;
 /** A key's ref with the revision its value was read under (a publication of an older one is ignored by core). */
 const withRev = (ref: KeyRef, rev: number): SourceRef => ({ ...ref, rev } as SourceRef);
 const digestOf = (text: string) => createHash("sha256").update(text).digest("hex");
+const backoff = (count: number) => Math.min(MAX_RETRY_MS, RETRY_MS * 2 ** Math.max(0, count - 1));
 
 export class ChatgptKeeper {
   private readonly now: () => number;
-  /** By key and life: failed renewals in a row and when the next may run (outlives every keeper). */
+  /** By key and life: failed jobs in a row and when the next may run (outlives every keeper), counted once each. */
   private readonly failures = new Map<string, { count: number; retryAt: number }>();
   /** The renewals asked for and not begun, in order, and the one under way: one at a time, whichever keeper asks. */
   private readonly queue: string[] = [];
   private readonly asks = new Map<string, Ask>();
   private readonly underway = new Map<string, Promise<Outcome>>();
   private readonly waiting = new Map<string, { promise: Promise<Outcome>; resolve: (outcome: Outcome) => void }>();
+  /** Keys' lives whose slot is held by someone else (a sign-in): one waiter each, outside the worker (M1). */
+  private readonly waiters = new Set<string>();
   private running: Promise<void> | undefined;
   /** The generations not stopped yet, newest last. */
   private readonly generations: Generation[] = [];
@@ -237,7 +265,7 @@ export class ChatgptKeeper {
 
   /** What core asks to keep from now on (`CredentialSourceContribution.keep`): resolves once each key's first look is done. */
   async keep(_generation: number, refs: readonly SourceRef[], out: SourceOut): Promise<void> {
-    const gen: Generation = { id: ++this.count, out, refs: new Map(), timers: new Map(), published: new Map(), looking: new Set(), again: new Set(), said: new Set(), stopped: false };
+    const gen: Generation = { id: ++this.count, out, refs: new Map(), timers: new Map(), published: new Map(), looking: new Set(), again: new Set(), said: new Set(), lookFailures: new Map(), stopped: false };
     for (const ref of refs) if (ref.target === "key" && ref.life && ref.account && ref.key) gen.refs.set(ref.key, ref);
     this.generations.push(gen);
     // In force once its reload committed: the ones before stop; never in force (failed, replaced first): it stops.
@@ -252,10 +280,10 @@ export class ChatgptKeeper {
   /** Every generation stopped (the activation is ending). */
   stopAll(): void { for (const gen of [...this.generations]) this.stop(gen); }
 
-  /** Whether a renewal of key `key`'s life is queued or under way (tests). */
-  pending(ref: KeyRef): boolean { return this.asks.has(jobOf(ref)) || this.underway.has(jobOf(ref)); }
+  /** Whether a renewal of key `key`'s life is queued, under way, or waiting for its key (tests). */
+  pending(ref: KeyRef): boolean { const job = jobOf(ref); return this.asks.has(job) || this.underway.has(job) || this.waiters.has(job); }
 
-  /** Key `ref`'s failure record, if its last renewals failed (tests). */
+  /** Key `ref`'s failure record, if its last jobs failed (tests). */
   failure(ref: KeyRef): { count: number; retryAt: number } | undefined { return this.failures.get(jobOf(ref)); }
 
   /** Every renewal queued or under way has ended (tests). */
@@ -287,15 +315,46 @@ export class ChatgptKeeper {
     try { this.deps.ctx.log[level](text); } catch { /* never the keeper's failure */ }
   }
 
+  /**
+   * Store `text`'s tokens marked for the log's redaction (minor 2), each in a slot of the key's life (a value replaced
+   * stays redacted for a while): read from its store, read back from a renewal, or waiting as a candidate.
+   */
+  private mark(ref: KeyRef, text: string | undefined, as: "store" | "candidate" = "store"): void {
+    const tokens = storeTokens(text);
+    if (!tokens) return;
+    try {
+      const slot = `${jobOf(ref)}:${as}`;
+      this.deps.ctx.secrets?.mark(`${slot}:access`, tokens.access, Math.max(tokens.expiresAt, this.now() + 3_600_000));
+      this.deps.ctx.secrets?.mark(`${slot}:refresh`, tokens.refresh);
+      this.deps.ctx.secrets?.mark(`${slot}:id`, tokens.id);
+    } catch { /* a mark never fails */ }
+  }
+
+  /**
+   * Whether the dispatched lease may still write (core's `leaseState`, H1): `live`, or `closing` (a disable's or a stop's
+   * drain: its finishing holder keeps its narrow right until the host ends the lease); never once it has `ended` (ended,
+   * past its cap, its life revoked). The host still checks every write.
+   */
+  private leaseMayWrite(store: PluginSigninStore, lease: Lease): boolean {
+    try { return store.leaseState(lease) !== "ended"; } catch { return false; }
+  }
+
+  /** Its life revoked while its run is on (a removal, a sign-in anew): nothing of a rotation to say for it. */
+  private revoked(store: PluginSigninStore): boolean {
+    return !store.current() && !this.deps.ctx.signal.aborted;
+  }
+
   private publish(gen: Generation, ref: KeyRef, rev: number, store: ChatgptStore | undefined): void {
     if (gen.stopped) return;
     const token = store && publishable(store, this.now()) ? store.accessToken : undefined;
-    if (gen.published.has(ref.key) && gen.published.get(ref.key) === token) return;
+    const last = gen.published.get(ref.key);
+    if (last && last.token === token && last.rev === rev) return;
     try {
       if (token) gen.out.publish(withRev(ref, rev), token, store!.expiresAt - USABLE_MARGIN_MS);
       else gen.out.withdraw(withRev(ref, rev));
+      // Recorded only once it went (M3).
+      gen.published.set(ref.key, { token, rev });
     } catch { /* a late generation's out: ignored by core */ }
-    gen.published.set(ref.key, token);
   }
 
   private ended(gen: Generation, ref: KeyRef, words: string): void {
@@ -326,52 +385,59 @@ export class ChatgptKeeper {
     const name = ref.key;
     const again = `house key signin ${this.deps.source} ${name}`;
     const job = jobOf(ref);
+    const pending = () => this.asks.has(job) || this.underway.has(job) || this.waiters.has(job);
     try {
       const withheld = store.withheld();
       if (withheld === "pending") {
         // A renewal's candidate waits to be decided: nothing served; decided by its claims once the reload is over (one
         // that couldn't be decided is looked at again after its backoff).
-        if (this.underway.has(job) || this.asks.has(job)) return;
+        if (pending()) return;
         const failing = this.failures.get(job);
         if (failing && this.now() < failing.retryAt) { this.later(gen, failing.retryAt - this.now(), ref); return; }
         this.ask(gen, ref, store, { verify: true });
         return;
       }
       if (withheld === "foreign") { this.ended(gen, ref, `ChatGPT sign-in '${name}' was renewed for another account: it is kept aside and never used; sign in again (${again})`); return; }
+      if (withheld === "incomplete") { this.ended(gen, ref, `ChatGPT sign-in '${name}': a crash or an older release left its sign-in data unfinished; its bots get no answers from ChatGPT until it is signed in again (${again}) or removed`); return; }
       if (withheld !== undefined) { this.ended(gen, ref, `ChatGPT sign-in '${name}': its sign-in data doesn't match the key; its bots get no answers from ChatGPT until it is signed in again (${again})`); return; }
       const read = await store.read("auth.json");
       if (gen.stopped) return;
+      gen.lookFailures.delete(name);
       // Not signed in on this Household (a re-sign-in cut after its reset, restored without its store): nothing to serve
       // or renew; a sign-in brings a new life and a new keep. Said by status, never "ended".
       if (!read) { if (first) this.log("info", `ChatGPT sign-in '${name}' is not signed in on this Household: its bots get no answers from ChatGPT until it is signed in (${again})`); return; }
       const current = storeOfAccountId(read.text, store.account);
       if (!current) { this.ended(gen, ref, `ChatGPT sign-in '${name}': its sign-in data doesn't match the key; its bots get no answers from ChatGPT until it is signed in again (${again})`); return; }
+      this.mark(ref, read.text);
       const at = this.now();
       const usable = publishable(current, at);
       const due = !usable || at >= refreshDueAt(current);
       // Not due (renewed, signed in anew): nothing failing to wait on any more.
       if (!due) this.failures.delete(job);
       const failing = this.failures.get(job);
-      const pending = this.asks.has(job) || this.underway.has(job);
+      const asked = pending();
       // A token this keeper handed out that is unusable now: renewed at once, even during a backoff, before it goes.
-      const lapsed = gen.published.get(name) !== undefined && !usable;
-      if (due && !pending && (!failing || at >= failing.retryAt || lapsed)) this.ask(gen, ref, store, { force: lapsed });
-      else if (pending) this.renewing(gen, ref);
+      const lapsed = gen.published.get(name)?.token !== undefined && !usable;
+      if (due && !asked && (!failing || at >= failing.retryAt || lapsed)) this.ask(gen, ref, store, { force: lapsed });
+      else if (asked) this.renewing(gen, ref);
       this.publish(gen, ref, read.rev, usable ? current : undefined);
       let wake = at + INTERVAL_MS;
       const wakeAt = (time: number) => { if (time > at) wake = Math.min(wake, time); };
       if (failing) wakeAt(failing.retryAt);
       if (usable) {
         // Its due time only while nothing is asked for it yet (its outcome wakes this keeper).
-        if (!failing && !pending) wakeAt(refreshDueAt(current));
+        if (!failing && !asked) wakeAt(refreshDueAt(current));
         wakeAt(current.expiresAt - USABLE_MARGIN_MS);
       }
       this.later(gen, wake - this.now(), ref);
     } catch {
-      // Its life gone or its revision moved while it read (a promotion, a reset, a removal): the store says so, quietly.
+      // Its life gone (quietly), or its revision moving while it read (a promotion, a removal deciding: m2): looked at
+      // again shortly, said only when it keeps failing.
       if (!store.current() || gen.stopped) return;
-      this.log("warn", "ChatGPT sign-in publication failed");
-      this.later(gen, 30_000, ref);
+      const failed = (gen.lookFailures.get(name) ?? 0) + 1;
+      gen.lookFailures.set(name, failed);
+      if (failed === LOOK_FAILURES_SAID) this.log("warn", `ChatGPT sign-in '${name}': its sign-in couldn't be read just now; Household keeps trying`);
+      this.later(gen, failed < LOOK_FAILURES_SAID ? LOOK_AGAIN_MS : 30_000, ref);
     }
   }
 
@@ -421,29 +487,46 @@ export class ChatgptKeeper {
         const waiting = this.waiting.get(job);
         this.waiting.delete(job);
         if (!ask) { waiting?.resolve("gone"); continue; }
-        const run = (ask.verify ? this.verify(ask) : this.renew(ask)).catch((): Outcome => "failed");
-        this.underway.set(job, run);
-        const outcome = await run;
+        // A job that threw: a failure (counted once, below), or its life gone.
+        const run = (ask.verify ? this.verify(ask) : this.renew(ask)).catch((): Result => ({ outcome: ask.store.current() ? "failed" : "gone" }));
+        const outcome = run.then((result) => result.outcome);
+        this.underway.set(job, outcome);
+        const result = await run;
+        // Its backoff recorded before anyone may ask again; then the keepers told; its words last.
+        const say = this.record(ask, result);
         this.underway.delete(job);
-        this.outcome(ask, outcome);
-        waiting?.resolve(outcome);
+        this.tell(ask, result);
+        waiting?.resolve(result.outcome);
+        await say?.().catch(() => {});
       }
     })().finally(() => { this.running = undefined; if (this.queue.length) this.pump(); });
   }
 
   /**
-   * A job's outcome recorded (its backoff) and told: every keeper holding that key's life reads its store again. A
-   * candidate that couldn't be decided backs off quietly (never a loop); a renewal refused right before its dispatch
-   * (a sign-in or removal taking the key) is looked at again in a while, not at once.
+   * A job's outcome recorded at the worker's boundary, exactly once (M2): a renewal's failure backs off and is said; a
+   * check that couldn't decide backs off quietly; only a renewal or a rejection clears the backoff (a check's "not due"
+   * never does). A key whose slot is held is waited for outside the worker (M1). Then every keeper holding that key's
+   * life reads its store again; one refused right before its dispatch looks again in a while, not at once.
    */
-  private outcome(ask: Ask, outcome: Outcome): void {
+  private record(ask: Ask, result: Result): (() => Promise<void>) | undefined {
     const job = jobOf(ask.ref);
-    if (outcome === "renewed" && !ask.verify) { /* its backoff is the renewal's own (`decide`) */ }
-    else if (outcome === "renewed" || outcome === "not-due" || outcome === "foreign") this.failures.delete(job);
-    if (outcome === "pending" || (ask.verify && outcome === "failed")) {
-      const count = (this.failures.get(job)?.count ?? 0) + 1;
-      this.failures.set(job, { count, retryAt: this.now() + Math.min(MAX_RETRY_MS, RETRY_MS * 2 ** (count - 1)) });
+    const { outcome } = result;
+    if (ask.verify) {
+      if (outcome === "renewed" || outcome === "foreign") this.failures.delete(job);
+      else if (outcome === "failed" || outcome === "pending") this.backOff(job);
+      return undefined;
     }
+    if (outcome === "failed") { const wait = this.backOff(job); return () => this.failed(ask, result, wait); }
+    if (outcome === "renewed" && result.stillDue) { const wait = this.backOff(job); return () => this.failed(ask, { outcome, usable: true }, wait); }
+    if (outcome === "pending") this.backOff(job);
+    else if (outcome === "renewed" || outcome === "not-due" || outcome === "foreign" || outcome === "changed") this.failures.delete(job);
+    return undefined;
+  }
+
+  /** A job's outcome told: a busy key waited for outside the worker; every keeper of its life reads its store again. */
+  private tell(ask: Ask, result: Result): void {
+    const { outcome } = result;
+    if (outcome === "busy") { this.wait(ask); return; }
     for (const gen of [...this.generations]) {
       const held = gen.refs.get(ask.ref.key);
       if (!held || held.life !== ask.ref.life || gen.stopped || outcome === "gone" || outcome === "stopped") continue;
@@ -452,15 +535,43 @@ export class ChatgptKeeper {
     }
   }
 
-  /** A failed renewal of key `ref` recorded: the next waits longer (30 s doubling, at most 30 min); said in fixed words. */
-  private failed(ref: KeyRef, usable: boolean): void {
-    const job = jobOf(ref);
+  private backOff(job: string): number {
     const count = (this.failures.get(job)?.count ?? 0) + 1;
-    const wait = Math.min(MAX_RETRY_MS, RETRY_MS * 2 ** (count - 1));
+    const wait = backoff(count);
     this.failures.set(job, { count, retryAt: this.now() + wait });
+    return wait;
+  }
+
+  /** A failed renewal (its backoff `wait` recorded already) said in fixed words: whether its token still holds. */
+  private async failed(ask: Ask, result: Result, wait: number): Promise<void> {
+    const { ref, store } = ask;
+    if (result.why === "uncertain") this.log("warn", `ChatGPT sign-in '${ref.key}': a renewal may have rotated its token and it could not be read back; if its bots get no answers, sign in again (house key signin ${this.deps.source} ${ref.key})`);
+    if (result.why === "lost") this.log("warn", `ChatGPT sign-in '${ref.key}': a renewal rotated its token and it could not be saved; if its bots get no answers, sign in again (house key signin ${this.deps.source} ${ref.key})`);
+    let usable = result.usable;
+    if (usable === undefined) {
+      const now = storeOfAccountId((await store.read("auth.json").catch(() => undefined))?.text, store.account);
+      usable = now !== undefined && publishable(now, this.now());
+    }
     this.log("warn", usable
       ? `ChatGPT sign-in '${ref.key}': renewal failed; its current token stays in use, next try in ${waitWords(wait)}`
       : `ChatGPT sign-in '${ref.key}': renewal failed; it has no live token, so its bots get no answers from ChatGPT; next try in ${waitWords(wait)} (or sign in again: house key signin ${this.deps.source} ${ref.key})`);
+  }
+
+  /**
+   * Key `ask`'s slot is held by someone else (a sign-in's reservation while its owner is on ChatGPT's page): one waiter
+   * per key and life, outside the worker (M1: other keys renew meanwhile). Once it is free (or its life gone) the
+   * renewal is asked for again, once, if a keeper still wants it; its backoff is rechecked by the renewal itself.
+   */
+  private wait(ask: Ask): void {
+    const job = jobOf(ask.ref);
+    if (this.waiters.has(job)) return;
+    this.waiters.add(job);
+    void ask.store.whenFree().catch(() => undefined).then(() => {
+      this.waiters.delete(job);
+      if (!ask.store.current() || this.deps.ctx.signal.aborted || !this.wanted(ask.ref)) return;
+      const outcome = this.request({ ...ask, force: false, verify: false });
+      for (const gen of this.generations) if (gen.refs.get(ask.ref.key)?.life === ask.ref.life) this.renewing(gen, ask.ref, outcome);
+    });
   }
 
   /** Whether some keeper still holds key `ref`'s life (work for no keeper is dropped before its dispatch). */
@@ -478,90 +589,93 @@ export class ChatgptKeeper {
 
   /**
    * Key `ask`'s renewal: nothing eligible (its store gone, malformed, not due) boots nothing; a VM, then the key's lease
-   * (none: the VM closed first, then `whenFree`, then from the VM again); under the lease the exchange and what follows.
-   * Before the dispatch it is given up quietly once the key isn't wanted (no keeper of its life, Household stopping).
+   * (none: the VM closed first, then the key waited for outside the worker); under the lease the exchange and what
+   * follows. Before the dispatch it is given up quietly once the key isn't wanted (no keeper of its life, stopping).
    */
-  private async renew(ask: Ask): Promise<Outcome> {
+  private async renew(ask: Ask): Promise<Result> {
     const { ref, store } = ask;
     const mayGo = () => store.current() && !this.deps.ctx.signal.aborted && this.wanted(ref);
-    if (!mayGo()) return store.current() ? "stopped" : "gone";
+    const quiet = (): Result => ({ outcome: store.current() ? "stopped" : "gone" });
+    if (!mayGo()) return quiet();
     const failing = this.failures.get(jobOf(ref));
-    if (failing && this.now() < failing.retryAt && !ask.force) return "waiting";
-    // Its store as it is now, no lease held: nothing eligible boots nothing.
-    const snapshot = storeOfAccountId((await store.read("auth.json").catch(() => undefined))?.text, store.account);
-    if (!snapshot || !this.due(snapshot)) return "not-due";
-    for (let round = 0; ; round++) {
-      if (!mayGo()) return store.current() ? "stopped" : "gone";
-      const vm = await this.vm();
-      if (!vm) {
-        if (!mayGo()) return store.current() ? "stopped" : "gone";
-        this.failed(ref, publishable(snapshot, this.now()));
-        return "failed";
-      }
-      const lease = mayGo() ? store.lease(`renewal of ChatGPT sign-in ${ref.key}`) : undefined;
-      if (!lease) {
-        // Its VM goes before it waits (its place passes on: an attempt reserving this key boots its own).
-        await vm.close().catch(() => {});
-        if (!store.current()) return "gone";
-        if (store.withheld() !== undefined) return "held";
-        if (!mayGo()) return "stopped";
-        if (round >= 3) { this.failed(ref, publishable(snapshot, this.now())); return "failed"; }
-        await store.whenFree();
-        continue;
-      }
-      let ran = false;
-      try {
-        const outcome = await this.underLease(ref, store, vm, lease, mayGo, (did) => { ran = did; });
-        if (ran && !(await vmCleanup(vm, lease))) this.log("warn", `ChatGPT sign-in '${ref.key}': its renewal VM's copy of the sign-in could not be cleaned up; the VM is removed now`);
-        return outcome;
-      } finally {
-        lease.end();
-        // Its removal is never waited for here (its place passes on once it is gone).
-        void vm.close().catch(() => {});
-      }
+    if (failing && this.now() < failing.retryAt && !ask.force) return { outcome: "waiting" };
+    // Its store as it is now, no lease held: nothing eligible boots nothing. A read that fails is a failure (M2).
+    const read = await store.read("auth.json");
+    if (read === undefined) return { outcome: "not-due" };
+    const snapshot = storeOfAccountId(read.text, store.account);
+    if (!snapshot) return { outcome: "held" };
+    if (!this.due(snapshot)) return { outcome: "not-due" };
+    if (!mayGo()) return quiet();
+    const vm = await this.vm();
+    if (!vm) return mayGo() ? { outcome: "failed", usable: publishable(snapshot, this.now()) } : quiet();
+    const lease = mayGo() ? store.lease(`renewal of ChatGPT sign-in ${ref.key}`) : undefined;
+    if (!lease) {
+      // Its VM goes before it waits (its place passes on: an attempt reserving this key boots its own).
+      await vm.close().catch(() => {});
+      if (!store.current()) return { outcome: "gone" };
+      if (store.withheld() !== undefined) return { outcome: "held" };
+      return mayGo() ? { outcome: "busy" } : quiet();
+    }
+    let ran = false;
+    try {
+      const result = await this.underLease(ref, store, vm, lease, mayGo, (did) => { ran = did; });
+      if (ran && !(await vmCleanup(vm, lease))) this.log("warn", `ChatGPT sign-in '${ref.key}': its renewal VM's copy of the sign-in could not be cleaned up; the VM is removed now`);
+      return result;
+    } finally {
+      lease.end();
+      // Its removal is never waited for here (its place passes on once it is gone).
+      void vm.close().catch(() => {});
     }
   }
 
   /** Under the key's lease: the store read again, the exchange dispatched once, the rotated store quarantined and decided. */
-  private async underLease(ref: KeyRef, store: PluginSigninStore, vm: PluginUtilityVm, lease: Lease, mayGo: () => boolean, ranIt: (ran: boolean) => void): Promise<Outcome> {
+  private async underLease(ref: KeyRef, store: PluginSigninStore, vm: PluginUtilityVm, lease: Lease, mayGo: () => boolean, ranIt: (ran: boolean) => void): Promise<Result> {
     const read = await store.read("auth.json");
     const input = read?.text;
     const current = storeOfAccountId(input, store.account);
     // Gone, malformed, another account's: never sent. Renewed meanwhile: nothing to do.
-    if (input === undefined) return store.current() ? "not-due" : "gone";
-    if (!current) return "held";
-    if (!this.due(current)) return "not-due";
-    const dispatchedAt = this.now();
+    if (input === undefined) return { outcome: store.current() ? "not-due" : "gone" };
+    if (!current) return { outcome: "held" };
+    if (!this.due(current)) return { outcome: "not-due" };
+    const usable = () => publishable(current, this.now());
     const accept = (candidate: string) => candidate !== input && storeOf(candidate) !== undefined;
-    const outcome = await (this.deps.exchange ?? ((on, text, held, ok) => vmExchange(on, text, held, { accept: ok, now: this.now, sleep: (ms) => this.deps.ctx.timers.sleep(ms).catch(() => {}) })))(vm, input, lease, accept);
+    const alive = () => this.leaseMayWrite(store, lease);
+    const outcome = await (this.deps.exchange ?? ((on, text, held, ok, live) => vmExchange(on, text, held, { accept: ok, alive: live, now: this.now, sleep: (ms) => this.deps.ctx.timers.sleep(ms).catch(() => {}) })))(vm, input, lease, accept, alive);
     ranIt(outcome.dispatched || outcome.ran);
     if (!outcome.dispatched) {
       // Refused right before it ran (a removal, a reset, Household stopping, its guard at spawn): no failure. Anything else is one.
-      if (outcome.refused || !mayGo()) return "unrun";
-      this.failed(ref, publishable(current, this.now()));
-      return "failed";
+      if (outcome.refused || !mayGo()) return { outcome: "unrun" };
+      return { outcome: "failed", usable: usable() };
     }
     if (outcome.readBack === undefined) {
-      if (outcome.uncertain) this.log("warn", `ChatGPT sign-in '${ref.key}': a renewal may have rotated its token and it could not be read back; if its bots get no answers, sign in again (house key signin ${this.deps.source} ${ref.key})`);
-      this.failed(ref, publishable(current, this.now()));
-      return "failed";
+      // Its key removed meanwhile (its life revoked while the run is on): nothing to say of a rotation it can't keep.
+      if (!this.leaseMayWrite(store, lease) && this.revoked(store)) return { outcome: "gone" };
+      return { outcome: "failed", usable: usable(), ...(outcome.uncertain ? { why: "uncertain" as const } : {}) };
     }
-    // The old refresh token is spent from here: the rotated store goes into quarantine at once, retried within the budget.
+    // The old refresh token is spent from here: the rotated store goes into quarantine at once, the same bytes tried
+    // again as P6.8b's keeper does (core's `leaseState`): `closing` (a disable's or a stop's drain) keeps trying until the
+    // host ends the lease, `ended` stops at once, `live` within KEEP_ROTATED_MS (H1). Never "lost" while they can be kept.
     const text = outcome.readBack;
-    let written = false;
-    for (let tries = 0; !written && this.now() < dispatchedAt + SAVE_MS; tries++) {
-      try { await store.writeCandidate(text, lease); written = true; } catch (error) {
-        if (!store.current() || tries >= 2) { if (!store.current()) return "gone"; break; }
-        void error;
-        await this.deps.ctx.timers.sleep(200 * (tries + 1)).catch(() => {});
+    this.mark(ref, text, "candidate");
+    const keepUntil = this.now() + KEEP_ROTATED_MS;
+    const lost = (): Result => (this.revoked(store) ? { outcome: "gone" } : { outcome: "failed", usable: false, why: "lost" });
+    for (;;) {
+      let wrote: void | "changed";
+      try { wrote = await store.writeCandidate(text, lease); } catch {
+        const state = (() => { try { return store.leaseState(lease); } catch { return "ended" as const; } })();
+        if (state === "ended" || (state === "live" && this.now() >= keepUntil)) return lost();
+        await this.deps.ctx.timers.sleep(500).catch(() => {});
+        if (!this.leaseMayWrite(store, lease)) return lost();
+        continue;
       }
+      if (wrote === "changed") {
+        // H3: a sign-in saved from outside while it exchanged is the key's now; the rotation is set aside (said, no contents).
+        this.log("warn", `ChatGPT sign-in '${ref.key}': its store changed while it was renewed; the change was kept`);
+        return { outcome: "changed" };
+      }
+      break;
     }
-    if (!written) {
-      this.log("warn", `ChatGPT sign-in '${ref.key}': a renewal rotated its token and it could not be saved; if its bots get no answers, sign in again (house key signin ${this.deps.source} ${ref.key})`);
-      this.failed(ref, false);
-      return "failed";
-    }
-    return this.decide(ref, store, lease, text, digestOf(text), true);
+    return this.decide(store, lease, text, digestOf(text), true);
   }
 
   /**
@@ -569,34 +683,36 @@ export class ChatgptKeeper {
    * another's rejects it (the key ended). Core checks the digest is the waiting candidate's, under its lease (the narrow
    * right: a turned-off run's finishing holder too). A promotion that can't be made leaves it pending (decided later).
    */
-  private async decide(ref: KeyRef, store: PluginSigninStore, lease: Lease, text: string, digest: string, renewal: boolean): Promise<Outcome> {
+  private async decide(store: PluginSigninStore, lease: Lease, text: string, digest: string, renewal: boolean): Promise<Result> {
     const candidate = storeOf(text);
     try {
       if (!candidate || candidate.accountId !== store.account) {
         // Said by its keepers' next look (the key ended), once.
         await store.reject(digest, lease);
-        return "foreign";
+        return { outcome: "foreign" };
       }
       await store.promote(digest, { account: candidate.accountId }, lease);
     } catch {
-      return store.current() ? "pending" : "gone";
+      return { outcome: store.current() ? "pending" : "gone" };
     }
     // A renewal whose new token is still due (a short-lived one) backs off as a failure would, never looping.
-    if (renewal && this.due(candidate)) this.failed(ref, publishable(candidate, this.now()));
-    else this.failures.delete(jobOf(ref));
-    return "renewed";
+    return { outcome: "renewed", ...(renewal && this.due(candidate) ? { stillDue: true } : {}) };
   }
 
-  /** A candidate left waiting (a cut renewal), decided by its claims under a verify-only lease: no VM, no command. */
-  private async verify(ask: Ask): Promise<Outcome> {
+  /**
+   * A candidate left waiting (a cut renewal), decided by its claims under a verify-only lease: no VM, no command. None
+   * readable while the key is still pending is a check that couldn't decide (it backs off: Opus M1).
+   */
+  private async verify(ask: Ask): Promise<Result> {
     const { ref, store } = ask;
-    if (!store.current()) return "gone";
-    if (this.deps.ctx.signal.aborted) return "stopped";
+    if (!store.current()) return { outcome: "gone" };
+    if (this.deps.ctx.signal.aborted) return { outcome: "stopped" };
     const candidate = await store.candidate();
-    if (!candidate) return "not-due";
-    if (candidate.verdict === "foreign") return "foreign";
+    if (!candidate) return { outcome: store.withheld() === "pending" ? "failed" : "not-due" };
+    if (candidate.verdict === "foreign") return { outcome: "foreign" };
+    this.mark(ref, candidate.text, "candidate");
     const lease = store.verifyLease(`check of ChatGPT sign-in ${ref.key}`);
-    if (!lease) return store.current() ? "failed" : "gone";
-    try { return await this.decide(ref, store, lease, candidate.text, candidate.digest, false); } finally { lease.end(); }
+    if (!lease) return { outcome: store.current() ? "failed" : "gone" };
+    try { return await this.decide(store, lease, candidate.text, candidate.digest, false); } finally { lease.end(); }
   }
 }

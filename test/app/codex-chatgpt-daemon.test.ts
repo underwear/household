@@ -299,3 +299,100 @@ test("a parked ChatGPT store restored while Household runs: refused for a key it
     expect(existsSync(join(parkedRoot(f.paths.stateDir), "r1"))).toBe(false);
   } finally { await daemon.stop(); }
 }, 60_000);
+
+// ---- P6.9 fix round 1 (GPT's probes) -------------------------------------------------------------------------------
+
+/**
+ * A due key (its token already past) whose exchange waits at `gate`, rotating once (a provider that won't refresh the
+ * same input twice), with `fault` injected into the runtime: an answer lost to the exchange, the marker's or the store's
+ * first read. `seam`: core's points of a write (a first candidate write that fails).
+ */
+async function renewalRig(f: HouseholdFixture, fault?: "exchange" | "marker" | "store", seam?: (point: string) => void | Promise<void>) {
+  const gate = Promise.withResolvers<void>();
+  const old = storeText({ expiresAt: Date.now() - 60_000, issuedAt: Date.now() - 10 * DAY });
+  seedStore(f, "k", old);
+  await f.config.addKey("k", { provider: "openai", value: MARKER });
+  await codexBot(f, "k");
+  f.runtime.output = () => JSON.stringify({ ready: true, busy: false, dialog: false });
+  let rotations = 0;
+  const rotated = storeText({ expiresAt: Date.now() + 10 * DAY, issuedAt: Date.now(), refresh: "refresh-rotated-fake" });
+  const codex = fakeCodexUtility(f.runtime, { gate: () => gate.promise, rotate: () => (++rotations === 1 ? rotated : undefined) });
+  const exec = f.runtime.exec.bind(f.runtime);
+  let faulted = false;
+  f.runtime.exec = async (...args: Parameters<typeof exec>) => {
+    const answer = await exec(...args);
+    const [vm, [tool, arg]] = args;
+    if (!faulted && vm.startsWith("household-utility-") && ((fault === "exchange" && tool === "bun" && args[2] === old) || (fault === "marker" && tool === "cat" && arg?.endsWith("-done")) || (fault === "store" && tool === "cat" && arg?.endsWith("/.household-renew/auth.json")))) {
+      faulted = true;
+      throw new Error("transient");
+    }
+    return answer;
+  };
+  const daemon = await f.start(seam ? { signinSeam: async (point) => { await seam(point); } } : {});
+  return { daemon, codex, gate, old, rotated };
+}
+const utilitiesGone = (f: HouseholdFixture) => ![...f.runtime.containers.keys()].some((name) => name.startsWith("household-utility-"));
+
+for (const fault of ["exchange", "marker", "store"] as const) {
+  test(`H2 (GPT ${fault === "exchange" ? "reply" : fault === "marker" ? "marker" : "read"}): one lost answer ${fault === "exchange" ? "to the exchange" : `to the ${fault} read`} doesn't end the recovery: the rotation is saved, the exchange sent once`, async () => {
+    const f = await householdFixture();
+    const { daemon, codex, gate, rotated } = await renewalRig(f, fault);
+    try {
+      await waitFor(() => codex.inExchange, 10_000);
+      gate.resolve();
+      await waitFor(() => readFileSync(storeFile(f, "k"), "utf8") === rotated, 20_000);
+      expect(codex.exchanges).toBe(1);
+    } finally { gate.resolve(); await daemon.stop(); }
+  }, 60_000);
+}
+
+test("H3 (GPT outside): a sign-in saved from outside while the exchange runs is kept; the rotation is set aside and said without contents", async () => {
+  const f = await householdFixture();
+  const { daemon, codex, gate, rotated } = await renewalRig(f);
+  try {
+    await waitFor(() => codex.inExchange, 10_000);
+    const outside = storeText({ expiresAt: Date.now() + 9 * DAY, issuedAt: Date.now(), refresh: "refresh-outside-fake" });
+    writeFileSync(storeFile(f, "k"), outside);
+    gate.resolve();
+    await waitFor(() => f.lines.some((line) => line.includes("its store changed while it was renewed; the change was kept")), 20_000);
+    await waitFor(() => utilitiesGone(f), 10_000);
+    expect(readFileSync(storeFile(f, "k"), "utf8")).toBe(outside);
+    expect(existsSync(storeFile(f, "k", ".household-candidate"))).toBe(false);
+    expect(f.lines.join("\n")).not.toContain("refresh-rotated-fake");
+    void rotated;
+  } finally { gate.resolve(); await daemon.stop(); }
+}, 60_000);
+
+for (const how of ["on", "off"] as const) {
+  test(`H1 (GPT ${how === "on" ? "control" : "disable"}): a first candidate write that fails is tried again with the same bytes${how === "off" ? ", the plugin turning off meanwhile" : ""}: the rotation lands`, async () => {
+    const f = await householdFixture();
+    let tries = 0;
+    const { daemon, codex, gate, rotated } = await renewalRig(f, undefined, (point) => { if (point === "candidate:file" && ++tries === 1) throw new Error("transient"); });
+    try {
+      await waitFor(() => codex.inExchange, 10_000);
+      if (how === "off") {
+        await f.api("POST", "/api/plugins/codex-chatgpt/disable", {});
+        await waitFor(() => f.lines.some((line) => line.includes("renewal is finishing")), 10_000);
+      }
+      gate.resolve();
+      await waitFor(() => readFileSync(storeFile(f, "k"), "utf8") === rotated, 20_000);
+      expect(tries).toBeGreaterThanOrEqual(2);
+      expect(codex.exchanges).toBe(1);
+    } finally { gate.resolve(); await daemon.stop(); }
+  }, 60_000);
+}
+
+test("the plugin turned off and on again during a renewal: the dispatched exchange finishes and lands; on again, the new token is served and nothing is exchanged twice", async () => {
+  const f = await householdFixture();
+  const { daemon, codex, gate, rotated } = await renewalRig(f);
+  try {
+    await waitFor(() => codex.inExchange, 10_000);
+    await f.api("POST", "/api/plugins/codex-chatgpt/disable", {});
+    await waitFor(() => f.lines.some((line) => line.includes("renewal is finishing")), 10_000);
+    gate.resolve();
+    await waitFor(() => readFileSync(storeFile(f, "k"), "utf8") === rotated, 20_000);
+    await until(async () => (await f.api("POST", "/api/plugins/codex-chatgpt/enable", {}))!.status < 300, 30_000);
+    await waitFor(() => gatewayToken(f, "k") === accessOf(rotated), 20_000);
+    expect(codex.exchanges).toBe(1);
+  } finally { gate.resolve(); await daemon.stop(); }
+}, 90_000);

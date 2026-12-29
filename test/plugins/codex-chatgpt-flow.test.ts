@@ -167,3 +167,16 @@ test("closeAll (the activation ending) closes every sign-in VM still open", asyn
   await settle();
   expect(script.closed).toBe(2);
 });
+
+test("minor 2: the store a sign-in hands core has its three tokens marked for the log's redaction first", async () => {
+  const clock = new FakeClock();
+  const script = vmScript();
+  const { ctx, marks } = fakeContext(clock, new Map(), script);
+  const saved = storeText({ expiresAt: clock.now + 10 * 86_400_000 });
+  script.saved = saved;
+  const flow = new ChatgptDeviceFlow(ctx, "codex-chatgpt", poll, () => clock.now);
+  await flow.start(attempt(), () => {});
+  await flow.finish(attempt());
+  const tokens = JSON.parse(saved).tokens as Record<string, string>;
+  expect(new Set(marks.map((mark) => mark.value))).toEqual(new Set([tokens.access_token!, tokens.refresh_token!, tokens.id_token!]));
+});

@@ -191,14 +191,26 @@ test("review H1 budget: every exec's timeout is cut to what is left of the renew
   expect(at).toBeLessThanOrEqual(85_000 + 7000);
 });
 
-test("M5: a lease cut (a removal's cap, the stop's deadline) ends the recovery too: its next command is refused, nothing more is tried", async () => {
+test("M5: a lease that has surely ended (a removal's cut, its cap) ends the recovery: nothing more is tried", async () => {
   let cut = false;
-  const { vm, calls } = scriptedVm((command) => { if (command[0] === "bun") { cut = true; return { ok: false, output: "" }; } return cut ? "throw" : { ok: false, output: "" }; });
-  expect(await vmExchange(vm, input, guard(), opts)).toEqual({ dispatched: true, uncertain: true });
-  expect(calls.map(({ command }) => command[0])).toEqual(["bun", "cat"]);
-  // Refused before it could run at all (its lease ended first): nothing went.
-  const refused = scriptedVm(() => "throw");
-  expect(await vmExchange(refused.vm, input, guard(), opts)).toEqual({ dispatched: false, refused: true, ran: false });
+  const { vm, calls } = scriptedVm((command) => { if (command[0] === "bun") { cut = true; return { ok: false, output: "" }; } return "throw"; });
+  expect(await vmExchange(vm, input, guard(), { ...opts, alive: () => !cut })).toEqual({ dispatched: true, uncertain: true });
+  expect(calls.map(({ command }) => command[0])).toEqual(["bun"]);
+});
+
+test("H2: a refused or lost read while the lease may still run commands is tried again within the deadline; a lost exchange answer is possibly dispatched, recovered, never sent again", async () => {
+  for (const lose of ["marker", "store", "exchange"] as const) {
+    let clock = 0;
+    let lost = false;
+    const { vm, calls } = scriptedVm((command) => {
+      clock += 1000;
+      const which = command[0] === "bun" ? "exchange" : isMarker(command) ? "marker" : "store";
+      if (which === lose && !lost) { lost = true; return "throw"; }
+      return isMarker(command) ? marker("done", true) : isStore(command) ? { ok: true, output: rotated } : { ok: true, output: "done\n" };
+    });
+    expect([lose, await vmExchange(vm, input, guard(), { ...opts, now: () => clock, deadline: 85_000 })]).toEqual([lose, { dispatched: true, readBack: rotated, uncertain: false }]);
+    expect(calls.filter(({ command }) => command[0] === "bun")).toHaveLength(1);
+  }
 });
 
 test("round 3 (GPT's repro): two answers to initialize send the forced refresh once; packets after the shutdown are ignored", async () => {

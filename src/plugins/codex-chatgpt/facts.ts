@@ -124,6 +124,14 @@ function tokensOf(text: string): string[] {
   return [tokens.access_token!, tokens.refresh_token!, tokens.id_token!];
 }
 
+/** Store `text`'s three tokens by name, when it is a store (what the plugin marks for the log's redaction). */
+export function storeTokens(text: string | undefined): { access: string; refresh: string; id: string; expiresAt: number } | undefined {
+  const store = storeOf(text);
+  if (!store || text === undefined) return undefined;
+  const [access, refresh, id] = tokensOf(text);
+  return { access: access!, refresh: refresh!, id: id!, expiresAt: store.expiresAt };
+}
+
 /**
  * Store `text` parsed and checked as one: strict JSON with no key twice and no BOM, a ChatGPT store (no API key), its
  * tokens bounded strings (a refresh token that isn't blank), its access token a JWT with a finite expiry, its account id
@@ -433,6 +441,8 @@ export const CODEX_CHATGPT = Object.freeze({
   // A verification decides by the candidate's own claims (its account): no command runs under a verify lease.
   status: Object.freeze([]),
   exchange: EXCHANGE,
+  // The exchange takes the store itself by stdin: core binds its digest to the lease (a store saved meanwhile is kept).
+  exchangeStdin: "canonical" as const,
   secrets: secretsOf,
   times: (canonical: string) => { const store = storeOf(canonical); return store ? { expiresAt: store.expiresAt } : undefined; },
   legacy: LEGACY,

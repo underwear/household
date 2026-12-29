@@ -566,7 +566,10 @@ value of Household's: the MCP server's name and the dialog limits are copies in 
 reading takes core's plain record as `Headers`. Claude sign-ins are the bundled plugin `claude-signin`
 (`src/plugins/claude-signin/`, P6.8b), on core's store: see "Plugin sign-ins core stores" below. Tests use the plugin as the
 daemon composes it, through `test/plugins/claude-code-kit.ts` (`claudeCodeTmux`, `withClaudeCode()`), or through a
-plugin host. A bundled harness plugin's folder is a vendor home for the repo rules, as an adapter's folder was.
+plugin host. A bundled harness plugin's folder is a vendor home for the repo rules, as an adapter's folder was. A bundled
+sign-in plugin's folder (one providing a credential source with sign-in VMs, `utility`) is the home of its own vendors
+only: those its folder's name, its id, its sign-in VM's harness and its hosts name (`codex-chatgpt`: codex, openai);
+naming any other vendor there is a hit like anywhere else (`pluginNames().signins`).
 
 `codex-app-server` (Codex's app server over JSON-RPC, behind a bridge in the guest) is the bundled plugin `codex`
 (`src/plugins/codex/`, P6.7), in the same layout: `daemon.ts` gives `describe` (`CODEX`) and `activate` (`codexDriver`),
@@ -605,7 +608,13 @@ come and never before `reloaded` (the first-look rule); one worker per activatio
 store by stdin; a guest driver with an inner deadline that reaps Codex's process group and writes a completion marker
 once it is gone), recovers the rotated store (bounded read-backs, never a second exchange), writes it into quarantine at
 once, and decides it by its own claims (`promote` for the marker's account, `reject` otherwise: no VM, no status
-command; a candidate left at a start is decided the same way under a verify lease). Core sweeps P6.4's leftovers at a
+command; a candidate left at a start is decided the same way under a verify lease). The store it sent is bound to the
+lease at the spawn (`SigninFacts.exchangeStdin`): a store saved meanwhile from outside is kept and the rotation set aside
+(`writeCandidate` answers `changed`). Rotated bytes in hand are tried into quarantine while core's `leaseState` says the
+lease may write (`closing` during a disable's or a stop's drain), recovery reads that fail are tried again within the
+deadline, and only a positive "not dispatched" skips recovery. A key whose slot a sign-in holds is waited for outside
+the worker (one waiter per key and life), so other keys renew meanwhile; each job's failure is counted once, at the
+worker's boundary. Every token it reads, reads back or checks is marked for the log's redaction (`ctx.secrets`). Core sweeps P6.4's leftovers at a
 start under each key's mutex (`SigninFacts.legacy`, `infra/legacy-sweep.ts`). A parked restore into its store while
 Household runs takes the parked lock, then each key's fence and mutex, and checks household.yaml and the removal records
 again before it writes (`PluginSignins.restoring`); the keys' lives then end, so the next reload mints them afresh.
@@ -826,7 +835,10 @@ Three checks, each in its own place:
   VM it no longer wants is closed, never handed out; `close()` drops its subject (scheduling the reload, never
   awaiting it), removes the VM, and tells its asker (`UtilityAsk.closed`: the plugin host's generation forgets it). A plugin's source may declare its sign-in VMs (`provides.credentialSources[].utility`: the harness whose
   locked image it boots, home, hosts, env) only in a bundled manifest; that makes it a key source (described `target:
-  "key"`, no connect flows), which is no secrets' provider and is told nothing to keep until the sign-ins move (P6.8). A source mints and refreshes its accounts' tokens on the host (or in a throwaway sign-in
+  "key"`, no connect flows), which is no secrets' provider. The bundled plugin the registry gives a source's shipped facts
+  (`LegacyGrant.signinSource`: ChatGPT's `codex-chatgpt` since P6.9) is told its keys to keep, each `KeyRef` with the
+  key's life; its files are core's (`ctx.signins`: core stores, quarantines and deletes them whatever the plugin's state);
+  any other plugin describing such a source keeps nothing. A source mints and refreshes its accounts' tokens on the host (or in a throwaway sign-in
   VM that reaches only its sign-in hosts) and declares what of its data a backup carries. App code finds sources in
   the registry by what they declare, never by name. A sign-in key that no source keeps never gets a token, so its hosts
   stay closed. New sign-ins are made only in the daemon (`app/source-signins.ts`), found by source id, behind
@@ -1411,9 +1423,10 @@ each call through its `run`):
 
 **Keys (P6.2, p6-design.md §4.3, D8).** `SourceValues` keeps the sign-ins' keys as well (it absorbed
 `SubscriptionKeys`): a source's `target` is `"secret"` or `"key"`, and a ref is a `SecretRef` (a workspace's secret) or
-a `KeyRef` (`{target: "key", key, account}`: keys are Household-wide, so no workspace). Only Household's own sources
-fill keys until the sign-ins become plugins (P6.8, P6.9): a plugin describing `target: "key"` is refused, and the
-built-in keepers (`Keeper`) run as key sources through `keeperSource` (`app/credential-sources.ts`), by source id.
+a `KeyRef` (`{target: "key", key, account}`: keys are Household-wide, so no workspace). Household's built-in sources
+(Claude's on this branch) run their keepers (`Keeper`) as key sources through `keeperSource` (`app/credential-sources.ts`),
+by source id; a stored source's keys (ChatGPT's since P6.9) are filled by its bundled plugin's `keep`, each publication
+bound to the key's life and revision; any other plugin describing `target: "key"` fills none.
 - **Prepare** (given the bots about to be placed): each key one of them runs on that names a sign-in is resolved by the
   source its bot's harness's use names; each key source that is on is told what to keep (a generation, its `out`, none
   listed: none needed), one after another, and its first look is waited for. `SourceStage.signins` gives one snapshot of

@@ -1,5 +1,5 @@
 import type { DeviceFlow, KeySigninAttempt, PluginContext, PluginUtilityVm, SigninStartPhase } from "../../plugin-api/index.ts";
-import { devicePrompt, knownPlan, LOGIN_FOLDER, LOGIN_LOG, loginDriver, publishable, storeOf } from "./facts.ts";
+import { devicePrompt, knownPlan, LOGIN_FOLDER, LOGIN_LOG, loginDriver, publishable, storeOf, storeTokens } from "./facts.ts";
 
 /*
  * A ChatGPT device sign-in (p68-design.md §5, P6.4b): Codex's own `login --device-auth` in a throwaway VM of its
@@ -29,7 +29,7 @@ interface Run { vm: PluginUtilityVm; exited: Promise<boolean> }
 export class ChatgptDeviceFlow implements DeviceFlow {
   private readonly runs = new Map<string, Run>();
 
-  constructor(private readonly ctx: Pick<PluginContext, "agents" | "timers">, private readonly source: string, private readonly poll: Poll = POLL, private readonly now: () => number = Date.now) {}
+  constructor(private readonly ctx: Pick<PluginContext, "agents" | "timers"> & Partial<Pick<PluginContext, "secrets">>, private readonly source: string, private readonly poll: Poll = POLL, private readonly now: () => number = Date.now) {}
 
   /** Codex's device login started in a VM of its own: its page and code once it shows them (within 30 s). */
   async start(attempt: KeySigninAttempt, progress: (phase: SigninStartPhase) => void): Promise<{ url: string; code: string }> {
@@ -85,6 +85,16 @@ export class ChatgptDeviceFlow implements DeviceFlow {
       const text = saved?.ok && saved.output.length ? saved.output : undefined;
       if (text === undefined) throw new SigninRefused("unfinished");
       const store = storeOf(text);
+      // Its tokens marked for the log's redaction before anything else holds them (minor 2): core publishes the access
+      // token once it is saved; the refresh and id tokens are this flow's to mark.
+      const tokens = storeTokens(text);
+      if (tokens) {
+        try {
+          this.ctx.secrets?.mark(`signin:${attempt.id}:access`, tokens.access, Math.max(tokens.expiresAt, this.now() + 3_600_000));
+          this.ctx.secrets?.mark(`signin:${attempt.id}:refresh`, tokens.refresh);
+          this.ctx.secrets?.mark(`signin:${attempt.id}:id`, tokens.id);
+        } catch { /* a mark never fails */ }
+      }
       // A store whose token is already past its use is no sign-in to save (core checks the rest: its shape, its account).
       if (store && !publishable(store, this.now())) throw new SigninRefused("unfinished");
       const plan = knownPlan(store?.plan);

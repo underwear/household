@@ -17,12 +17,12 @@ function rig(stores: Record<string, string | undefined>, exchange?: KeeperDeps["
   const script = vmScript();
   const lines: string[] = [];
   const map = new Map(Object.entries(stores).map(([key, text]) => [key, new FakeStore(key, text)] as const));
-  const { ctx, abort, vms } = fakeContext(clock, map, script, lines);
+  const { ctx, abort, vms, marks } = fakeContext(clock, map, script, lines);
   const keeper = new ChatgptKeeper({ ctx, source: "codex-chatgpt", now: () => clock.now, ...(exchange ? { exchange } : {}) });
   const log = outLog();
   const { out, commit } = fakeOut(log);
   const keep = () => keeper.keep(1, [...map.keys()].map((key) => refOf(key)), out);
-  return { clock, script, lines, stores: map, keeper, log, out, commit, keep, abort, vms };
+  return { clock, script, lines, stores: map, keeper, log, out, commit, keep, abort, vms, marks };
 }
 
 /** A store that is due (its token runs out in 12 hours) and one Codex rotates it into (10 days more). */
@@ -126,9 +126,9 @@ test("a lease refused closes the renewal's VM before it waits for the key, then 
   r.script.rotate = fresh(r.clock);
   await r.keep();
   r.commit();
-  await settle();
-  await r.keeper.idle();
-  await settle();
+  await drain(r);
+  // Waited for outside the worker (M1), then asked for again once the key is free.
+  await drain(r);
   expect(r.script.booted).toBe(2);
   expect(r.script.closed).toBe(2);
   expect(store.promoted).toBe(1);
@@ -500,10 +500,11 @@ test("an exchange that may have rotated and could not be read back is said in fi
   expect(r.keeper.failure(refOf("chatgpt"))!.count).toBe(1);
 });
 
-test("a rotation whose candidate can't be written (the file system's error, three times) is said plainly; the key has no live token said", async () => {
+test("H1: a rotation whose candidate can't be written is tried again, the same bytes, until the lease can't write any more (170 s); only then said plainly", async () => {
   const r = rig({});
   const store = new FakeStore("chatgpt", dueStore(r.clock));
-  store.failWrites = 3;
+  store.failWrites = 1_000_000;
+  r.clock.sleepsAdvance = true;
   r.stores.set("chatgpt", store);
   r.script.rotate = fresh(r.clock);
   await r.keep();
@@ -575,4 +576,136 @@ test("a waiting candidate of another account is rejected under its verify lease:
   expect([store.rejected, store.promoted, r.script.booted]).toEqual([1, 0, 0]);
   expect(r.log.ended).toEqual(["chatgpt"]);
   expect(r.lines.filter((line) => line.includes("another account"))).toHaveLength(1);
+});
+
+// ---- P6.9 fix round 1 ----------------------------------------------------------------------------------------------
+
+test("M1 (Opus R2, GPT blocked): one key's slot held by a sign-in stalls no other key's renewal; the held key renews once its slot is free", async () => {
+  const r = rig({});
+  const a = new FakeStore("a", dueStore(r.clock));
+  const b = new FakeStore("b", dueStore(r.clock));
+  r.stores.set("a", a);
+  r.stores.set("b", b);
+  r.script.rotate = fresh(r.clock);
+  const holding = a.lease("a sign-in's reservation")!;
+  await r.keep();
+  r.commit();
+  await drain(r);
+  await drain(r);
+  expect([b.promoted, a.promoted]).toEqual([1, 0]);
+  // One waiter for A, outside the worker: no busy loop of VMs meanwhile.
+  const booted = r.script.booted;
+  for (let i = 0; i < 3; i++) { await r.clock.advance(60_000); await drain(r); }
+  expect(r.script.booted).toBe(booted);
+  holding.end();
+  await drain(r);
+  await drain(r);
+  expect(a.promoted).toBe(1);
+});
+
+test("M2 (GPT error): a read that throws inside a renewal is one failure, recorded once: no second boot before its 30 s backoff", async () => {
+  const r = rig({});
+  const store = new FakeStore("chatgpt", dueStore(r.clock));
+  const read = store.read.bind(store);
+  let n = 0;
+  store.read = async (file: string) => { if (++n === 3) throw new Error("transient"); return read(file); };
+  r.stores.set("chatgpt", store);
+  r.script.rotate = fresh(r.clock);
+  await r.keep();
+  r.commit();
+  await drain(r);
+  expect(r.keeper.failure(refOf("chatgpt"))?.count).toBe(1);
+  expect(r.script.booted).toBe(1);
+  await r.clock.advance(RETRY_MS - 1000);
+  await drain(r);
+  expect(r.script.booted).toBe(1);
+  await r.clock.advance(1000);
+  await drain(r);
+  expect([r.script.booted, store.promoted]).toEqual([2, 1]);
+  expect(r.keeper.failure(refOf("chatgpt"))).toBeUndefined();
+});
+
+test("M3 (GPT revision): a renewal that rotates only the refresh token publishes the same token again under the new revision", async () => {
+  const r = rig({});
+  const text = dueStore(r.clock);
+  const store = new FakeStore("chatgpt", text);
+  r.stores.set("chatgpt", store);
+  r.script.rotate = (input) => input.replace("refresh-fake-1", "refresh-rotated");
+  await r.keep();
+  r.commit();
+  await drain(r);
+  expect(store.promoted).toBe(1);
+  expect(r.log.published.at(-1)).toMatchObject({ token: accessOf(text), rev: store.rev });
+});
+
+test("Opus R1: a pending key with no readable candidate backs off (no loop of checks); the backoff is never cleared by a check", async () => {
+  const r = rig({});
+  class DescriptorOnly extends FakeStore {
+    calls = 0;
+    withheld() { return "pending" as const; }
+    async candidate() { this.calls++; return undefined; }
+  }
+  const store = new DescriptorOnly("chatgpt", dueStore(r.clock));
+  r.stores.set("chatgpt", store);
+  await r.keep();
+  r.commit();
+  await drain(r);
+  await drain(r);
+  expect(store.calls).toBe(1);
+  expect(r.keeper.failure(refOf("chatgpt"))!.count).toBe(1);
+  await r.clock.advance(RETRY_MS);
+  await drain(r);
+  expect([store.calls, r.keeper.failure(refOf("chatgpt"))!.count]).toEqual([2, 2]);
+  expect(r.script.booted).toBe(0);
+});
+
+test("Opus R3: a look whose read races a revision moving is quiet and looks again shortly; only one that keeps failing is said", async () => {
+  const r = rig({});
+  const store = new FakeStore("chatgpt", storeText({ expiresAt: r.clock.now + 9 * DAY, issuedAt: r.clock.now - DAY }));
+  const read = store.read.bind(store);
+  let busy = 0;
+  store.read = async (file: string) => { if (busy > 0) { busy--; throw new Error("busy"); } return read(file); };
+  r.stores.set("chatgpt", store);
+  await r.keep();
+  r.commit();
+  busy = 1;
+  await r.clock.advance(INTERVAL_MS);
+  await drain(r);
+  expect(r.lines).toEqual([]);
+  expect(r.clock.pending()[0]).toBeLessThanOrEqual(5_000);
+  busy = 10;
+  for (let i = 0; i < 4; i++) { await r.clock.advance(30_000); await drain(r); }
+  expect(r.lines.filter((line) => line.includes("couldn't be read just now"))).toHaveLength(1);
+});
+
+test("H3: a sign-in saved from outside while the exchange ran is kept (core answers changed): the rotation set aside, said without contents, no failure", async () => {
+  const r = rig({});
+  const store = new FakeStore("chatgpt", dueStore(r.clock));
+  const outside = storeText({ expiresAt: r.clock.now + 9 * DAY, issuedAt: r.clock.now, refresh: "refresh-outside" });
+  store.changedUnder = outside;
+  r.stores.set("chatgpt", store);
+  r.script.rotate = fresh(r.clock);
+  await r.keep();
+  r.commit();
+  await drain(r);
+  expect([store.candidateText, store.promoted, r.keeper.failure(refOf("chatgpt")), store.text]).toEqual([undefined, 0, undefined, outside]);
+  // The outside sign-in is the one published.
+  expect(r.log.published.at(-1)).toMatchObject({ token: accessOf(outside), rev: store.rev });
+  expect(r.lines).toEqual(["ChatGPT sign-in 'chatgpt': its store changed while it was renewed; the change was kept"]);
+});
+
+test("minor 2: the tokens of every store it reads, read back or checks are marked for the log's redaction, the refresh and id tokens too", async () => {
+  const r = rig({});
+  const text = dueStore(r.clock);
+  r.stores.set("chatgpt", new FakeStore("chatgpt", text));
+  let rotated = "";
+  r.script.rotate = (input) => { rotated = fresh(r.clock)(input); return rotated; };
+  await r.keep();
+  r.commit();
+  await drain(r);
+  const values = new Set(r.marks.map((mark) => mark.value));
+  for (const stored of [text, rotated]) {
+    const tokens = JSON.parse(stored).tokens as Record<string, string>;
+    for (const token of [tokens.access_token!, tokens.refresh_token!, tokens.id_token!]) expect(values.has(token)).toBe(true);
+  }
 });

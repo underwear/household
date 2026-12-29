@@ -39,6 +39,8 @@ export const accessOf = (text: string): string => storeOf(text)!.accessToken;
 /** A fake clock and timers bound to it (`advance` runs what comes due, in order). */
 export class FakeClock {
   now = Date.parse("2027-01-10T08:00:00Z");
+  /** Whether a plugin's sleep moves this clock by its length (a loop bounded by time, run to its end). */
+  sleepsAdvance = false;
   private readonly timers: { at: number; fn: () => void; id: number }[] = [];
   private next = 0;
   timeout = (fn: () => void, ms: number): (() => void) => {
@@ -188,8 +190,13 @@ export class FakeStore implements PluginSigninStore {
   lease(_label: string) { return this.withheld() !== undefined ? undefined : this.take("exchange"); }
   verifyLease(_label: string) { this.verifyAsks++; return this.withheld() === "pending" ? this.take("verify") : undefined; }
   whenFree() { return this.holder ? new Promise<void>((resolve) => this.waiters.push(resolve)) : Promise.resolve(); }
+  /** Whether its run is draining (a disable, a stop): a holder's lease is `closing` then, not ended. */
+  closing = false;
+  leaseState(lease: Lease) { return !this.life || !this.holds(lease) ? "ended" as const : this.closing ? "closing" as const : "live" as const; }
   private holds(lease: Lease) { return this.holder?.lease === lease && !(lease as { ended?: boolean }).ended; }
-  async writeCandidate(text: string, lease: Lease) { if (!this.holds(lease)) throw new Error("not its lease"); if (this.failWrites > 0) { this.failWrites--; throw new Error("EIO"); } this.candidateText = text; this.rev++; }
+  /** The store saved from outside while its exchange ran (H3: it becomes the canonical file, core answers "changed"). */
+  changedUnder?: string;
+  async writeCandidate(text: string, lease: Lease): Promise<void | "changed"> { if (!this.holds(lease)) throw new Error("not its lease"); if (this.failWrites > 0) { this.failWrites--; throw new Error("EIO"); } if (this.changedUnder !== undefined) { this.text = this.changedUnder; delete this.changedUnder; this.rev++; return "changed"; } this.candidateText = text; this.rev++; }
   async promote(d: string, verified: { account: string }, lease: Lease) {
     if (!this.holds(lease) || this.candidateText === undefined || digest(this.candidateText) !== d || verified.account !== this.account) throw new Error("not promoted");
     this.text = this.candidateText; this.candidateText = undefined; this.rev++; this.promoted++;
@@ -230,11 +237,13 @@ export const outLog = (): OutLog => ({ published: [], withdrawn: [], ended: [], 
 export function fakeContext(clock: FakeClock, stores: Map<string, FakeStore>, script: VmScript, lines: string[] = []) {
   const abort = new AbortController();
   const vms: PluginUtilityVm[] = [];
+  const marks: { slot: string; value: string }[] = [];
   const ctx = {
     signal: abort.signal,
+    secrets: { mark: (slot: string, value: string) => { marks.push({ slot, value }); }, release: () => {} },
     log: { info: (text: string) => lines.push(text), warn: (text: string) => lines.push(text), error: (text: string) => lines.push(text), infoAsync: async () => {}, errorAsync: async () => {} },
     // Its sleeps yield to what is under way (microtasks only: never at the mercy of a busy event loop).
-    timers: { timeout: clock.timeout, interval: () => () => {}, sleep: async (_ms: number, signal?: AbortSignal) => { if (signal?.aborted) throw new Error("aborted"); for (let i = 0; i < 5; i++) await Promise.resolve(); } },
+    timers: { timeout: clock.timeout, interval: () => () => {}, sleep: async (ms: number, signal?: AbortSignal) => { if (signal?.aborted) throw new Error("aborted"); if (clock.sleepsAdvance) clock.now += ms; for (let i = 0; i < 5; i++) await Promise.resolve(); } },
     agents: {
       utility: async (_source: string, _purpose: string, progress?: (phase: string) => void) => {
         progress?.("queued"); progress?.("image"); progress?.("booting");
@@ -247,7 +256,7 @@ export function fakeContext(clock: FakeClock, stores: Map<string, FakeStore>, sc
     },
     signins: { store: (ref: KeyRef) => { const store = stores.get(ref.key); if (!store || !store.life) throw new Error("revoked"); return store; } },
   } as unknown as Pick<PluginContext, "signins" | "agents" | "timers" | "log" | "signal">;
-  return { ctx, abort, vms };
+  return { ctx, abort, vms, marks };
 }
 
 /** Key `key`'s ref as core hands it (its life opaque). */
