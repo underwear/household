@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { checkSignin } from "../../src/core/signin-facts";
 import type { Life } from "../../src/app/signin-lives";
 import { sha256Hex } from "../../src/infra/plain-folder";
-import { attemptsOf, CODE, fakeFlow, FIXTURE_FACTS, folderOf, LINK, pair, rig, type Rig } from "./signin-kit";
+import { attemptsOf, CODE, dispatched, drainLeases, fakeFlow, FIXTURE_FACTS, folderOf, LINK, pair, rig, signedInKey, type Rig } from "./signin-kit";
 
 /*
  * The store primitive and its lease slot (p68-design.md §3.3, §3.6, A6 with the final check's M3), lives (§3.2, A8),
@@ -350,4 +350,19 @@ test("fences across operations: an add or another source's begin is refused whil
   expect(s.fences.take("k", "removing")).toEqual({ refused: "key 'k' is still being saved: try again in a moment" });
   hold();
   await done;
+});
+
+test("core: leaseHolds tells a dispatched holder of a live life apart from a provisional lease, an ended one and a revoked life", async () => {
+  const r = rig();
+  const life = await signedInKey(r, "k");
+  const provisional = r.keys.lease(S, "k", life.id, drainLeases())! as { end(): void };
+  expect(r.keys.leaseHolds(S, "k", life.id, provisional)).toBe(false);
+  provisional.end();
+  const lease = dispatched(r, "k", life.id);
+  expect(r.keys.leaseHolds(S, "k", life.id, lease)).toBe(true);
+  expect(r.keys.leaseHolds(S, "k", "another-life", lease)).toBe(false);
+  r.lives.revoke(S, "k");
+  expect(r.keys.leaseHolds(S, "k", life.id, lease)).toBe(false);
+  lease.end();
+  expect(r.keys.leaseHolds(S, "k", life.id, lease)).toBe(false);
 });

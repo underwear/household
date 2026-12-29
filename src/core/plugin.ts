@@ -870,6 +870,13 @@ export interface PluginSigninStore {
   verifyLease(label: string): Lease | undefined;
   /** Settles once its slot is free and its life live, or its life is gone. */
   whenFree(): Promise<void>;
+  /**
+   * What its holder's lease (a dispatched exchange's or a verification's) may still do: `live`, it holds the key and its
+   * run is on; `closing`, it still holds the key but its run is ending (a disable's or a stop's drain): its writes pass
+   * until the host ends the lease; `ended`, it holds nothing any more (ended, past its cap, its life revoked, never its
+   * holder): a write can't succeed, stop trying. The host still checks every write.
+   */
+  leaseState(lease: Lease): "live" | "closing" | "ended";
   /** The rotated canonical file, into quarantine (the dispatched exchange's lease only). */
   writeCandidate(text: string, lease: Lease): Promise<void>;
   /** The candidate checked as the marker's account: it becomes the canonical file. */

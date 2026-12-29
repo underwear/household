@@ -262,6 +262,9 @@ export class PluginSignins {
       lease: (text: string) => (run.alive() ? keys.lease(source, key, life, (onEnd) => run.lease(label(text), onEnd)) as Lease | undefined : undefined),
       verifyLease: (text: string) => (run.alive() ? keys.verifyLease(source, key, life, (onEnd) => run.lease(label(text), onEnd)) as Lease | undefined : undefined),
       whenFree: () => on(() => keys.whenFree(source, key, life)),
+      // The holder's lease as the host and the store see it now: never a guess from `current()`, which a draining run
+      // turns false while its dispatched lease may still write.
+      leaseState: (lease: Lease) => (!run.admits(lease) || !keys.leaseHolds(source, key, life, lease) ? "ended" as const : run.alive() ? "live" as const : "closing" as const),
       writeCandidate: (text: string, lease: Lease) => held(lease, () => keys.writeCandidate(source, key, life, text, lease)),
       promote: (digest: string, verified: { account: string }, lease: Lease) => held(lease, () => keys.promote(source, key, life, digest, verified, lease)),
       reject: (digest: string, lease: Lease) => held(lease, () => keys.reject(source, key, life, digest, lease)),

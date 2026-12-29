@@ -333,6 +333,11 @@ export class SigninKeys {
     };
   }
 
+  /** Whether `lease` is key `key`'s dispatched exchange or verify lease of life `life`, that life not revoked. */
+  leaseHolds(source: string, key: string, life: string, lease: unknown): boolean {
+    return this.holding(source, key, lease, life) !== undefined && this.alive(source, key, life) !== undefined;
+  }
+
   /** The holder lease `lease` is of key `key`, when it is that key's dispatched exchange or verify lease. */
   private holding(source: string, key: string, lease: unknown, life: string): ExchangeHolder | VerifyHolder | undefined {
     if (!lease || typeof lease !== "object") return undefined;

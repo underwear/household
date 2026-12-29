@@ -171,6 +171,9 @@ export class FakeStore implements PluginSigninStore {
   lease(_label: string) { return this.withheld() !== undefined ? undefined : this.take("exchange"); }
   verifyLease(_label: string) { return this.withheld() === "pending" ? this.take("verify") : undefined; }
   whenFree() { return this.holder ? new Promise<void>((resolve) => this.waiters.push(resolve)) : Promise.resolve(); }
+  /** Its run draining (a disable's step 1): a held lease is `closing`. */
+  closing = false;
+  leaseState(lease: Lease) { return this.life && this.holds(lease) ? (this.closing ? "closing" as const : "live" as const) : "ended" as const; }
   private holds(lease: Lease) { return this.holder?.lease === lease && !(lease as { ended?: boolean }).ended; }
   async writeCandidate(text: string, lease: Lease) { if (!this.holds(lease)) throw new Error("not its lease"); this.candidateText = text; this.rev++; }
   async promote(d: string, verified: { account: string }, lease: Lease) {
