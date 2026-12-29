@@ -3,9 +3,8 @@ import { keyUse } from "../../src/core/agent";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { codexAppServer } from "../plugins/codex-kit";
-import { codexKeeper, codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
-import { credentialRoot, keeperSource } from "../../src/app/credential-sources";
-import { memoryRenewals, storeText } from "../agent-adapters/codex-store-fixture";
+import { codexSubscription } from "./codex-source";
+import { keeperSource } from "../../src/app/credential-sources";
 import type { KeeperOptions } from "../../src/core/credential-source";
 import { readiness, type PlacedPet } from "../../src/app/agents";
 import { keySecret } from "../../src/app/gateway";
@@ -82,36 +81,9 @@ test("a keeper that fails leaves its own keys without a token, never the reload"
   expect(logs).toEqual(["the sign-ins of harness codex-app-server could not be checked; their bots wait for the next reload"]);
 });
 
-test("the keeper reads each key's own store beside the config; none there: no token, and the keeper does not fail", async () => {
-  const dir = tempDir();
-  const root = credentialRoot(join(dir, "config", "household.yaml"), codexSubscription);
-  const asked: string[] = [];
-  const { renewals } = memoryRenewals(new Map());
-  const keeper = codexKeeper(async (name) => { asked.push(join(root, name)); return undefined; }, renewals);
-  const published: [string, string | undefined][] = [];
-  (await keeper({ keys: [key], onToken(name, token) { published.push([name, token]); } })).stop();
-  expect(published).toEqual([["codex", undefined]]);
-  expect(asked).toEqual([join(dir, "config", "codex-auth", "codex")]);
-});
-
-test("keepers built through codexKeeper share one renewal worker: one renewal of a store at a time, one backoff", async () => {
-  const stores = new Map([["codex", storeText({ expiresAt: Date.now() + 2 * 3_600_000, issuedAt: Date.now() - 8 * 3_600_000, account: "account" })]]);
-  // The store stays as it was: the renewal fails, a backoff is recorded.
-  const { renewals, counts } = memoryRenewals(stores);
-  const keeper = codexKeeper(async (name) => stores.get(name), renewals);
-  // Each keeper runs until the renewal it asked for has its outcome (work no keeper holds any more is dropped).
-  const first = await keeper({ keys: [key], onToken() {} });
-  await Bun.sleep(10);
-  await renewals.idle();
-  first.stop();
-  expect([counts.exchanges, renewals.failure("codex")?.count]).toEqual([1, 1]);
-  // A second keeper for the store sees that backoff: no exchange of its own.
-  const second = await keeper({ keys: [key], onToken() {} });
-  await Bun.sleep(10);
-  await renewals.idle();
-  second.stop();
-  expect(counts.exchanges).toBe(1);
-});
+// P6.4's built-in keeper (`codexKeeper`: each key's store read beside the config, one renewal worker shared by its
+// keepers) is the plugin's since P6.9: core reads a key's folder through its store handle (P6.8a's signin-keys suites),
+// and the shared worker and backoff are test/plugins/codex-chatgpt-keeper.test.ts's.
 
 test("the live tokens the keepers publish are what a provider's error is checked against, current as they republish", async () => {
   const { logSafeAgentEvent } = await import("../../src/app/scout-redaction");

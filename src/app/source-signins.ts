@@ -24,6 +24,8 @@ export type LoginStatus = { status: "starting" } | { status: "waiting" } | { sta
 export interface SourceFlow {
   source: Pick<CredentialSource, "id" | "service" | "about">;
   mint: SigninMint;
+  /** Its save's reload is its own (a stored source's: core's save reloads, P6.9): none more here. */
+  reloads?: true;
 }
 
 /**
@@ -111,10 +113,10 @@ export class SourceSignins {
       const { id: signin, url } = await flow.mint.flow.start(key, attempt);
       return { id: signin, key, flow: "code", url };
     }
-    return this.startDevice(id, flow.mint.flow, key, note, attempt);
+    return this.startDevice(id, flow.mint.flow, key, note, attempt, flow.reloads === true);
   }
 
-  private async startDevice(source: string, flow: DeviceSignin, key: string, note: string | undefined, attempt?: string): Promise<SourceSigninView> {
+  private async startDevice(source: string, flow: DeviceSignin, key: string, note: string | undefined, attempt?: string, reloads = false): Promise<SourceSigninView> {
     this.sweep();
     if (attempt !== undefined && (this.devices.has(attempt) || this.isRetired(source, key, attempt))) {
       throw new HouseholdError("that sign-in was started or cancelled already: start a new one");
@@ -159,7 +161,7 @@ export class SourceSignins {
     login.done.then(
       async () => {
         this.letGo(entry);
-        await this.deps.apply().catch(() => undefined);
+        if (!reloads) await this.deps.apply().catch(() => undefined);
         entry.state = { status: "done", key };
         entry.at = this.now();
       },

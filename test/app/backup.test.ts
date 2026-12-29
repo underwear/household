@@ -5,8 +5,8 @@ import { expect, test } from "bun:test";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { credentialRoot } from "../../src/app/credential-sources";
-import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
 import { CLAUDE as claudeSignin } from "../plugins/claude-signin-kit";
+import { codexSubscription } from "./codex-source";
 import { BACKUP, parseManifest, sizeOf, stamp, type BackupDeps } from "../../src/app/backup";
 import { backupRuntime } from "../../src/app/backup-runtime";
 import { exportHousehold } from "../../src/app/export";
@@ -164,7 +164,7 @@ test("export: one archive (mode 600) of the manifest, the config (keys and token
     "tls: ca.crt, ca.key",
     `bot work/sibling: home ${HOME} (paused while saved)`,
     "bot work/stool: no home yet, skipped",
-    expect.stringMatching(/^plugins: claude-code \S+ \(bundled, data version \d+\), claude-signin \S+ \(bundled, data version \d+\), codex \S+ \(bundled, data version \d+\), cron \S+ \(bundled, data version \d+\), github-app \S+ \(bundled, data version \d+\), google \S+ \(bundled, data version \d+\), http-channel \S+ \(bundled, data version \d+\), inbox \S+ \(bundled, data version \d+\), mail \S+ \(bundled, data version \d+\), memory \S+ \(bundled, data version \d+\), microsoft \S+ \(bundled, data version \d+\), preview \S+ \(bundled, data version \d+\), slack \S+ \(bundled, data version \d+\), slack-connector \S+ \(bundled, data version \d+\), telegram \S+ \(bundled, data version \d+\); a local plugin's code is never in a backup$/),
+    expect.stringMatching(/^plugins: claude-code \S+ \(bundled, data version \d+\), claude-signin \S+ \(bundled, data version \d+\), codex \S+ \(bundled, data version \d+\), codex-chatgpt \S+ \(bundled, data version \d+\), cron \S+ \(bundled, data version \d+\), github-app \S+ \(bundled, data version \d+\), google \S+ \(bundled, data version \d+\), http-channel \S+ \(bundled, data version \d+\), inbox \S+ \(bundled, data version \d+\), mail \S+ \(bundled, data version \d+\), memory \S+ \(bundled, data version \d+\), microsoft \S+ \(bundled, data version \d+\), preview \S+ \(bundled, data version \d+\), slack \S+ \(bundled, data version \d+\), slack-connector \S+ \(bundled, data version \d+\), telegram \S+ \(bundled, data version \d+\); a local plugin's code is never in a backup$/),
   ]);
   const dir = tempDir();
   await unpackFile(file, dir, 1e9);

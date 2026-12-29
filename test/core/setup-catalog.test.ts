@@ -42,7 +42,8 @@ test("the catalog from the built-in harnesses and sources: main's providers and 
       "Open the link, sign in to ChatGPT and enter the code. If ChatGPT refuses device codes, allow them in its security settings ([help](https://learn.chatgpt.com/docs/auth?surface=cli#login-on-headless-devices)).",
       "Setup goes on by itself once you are signed in.",
     ],
-    input: { kind: "signin", source: "codex-chatgpt", service: "ChatGPT", flow: "device", connectors: "ChatGPT apps" },
+    // A stored source since P6.9: a ChatGPT key stays with its account too (D1).
+    input: { kind: "signin", source: "codex-chatgpt", service: "ChatGPT", flow: "device", connectors: "ChatGPT apps", keepsAccount: true },
   });
   expect(subscription!.input).toEqual({ kind: "paste", label: "Token", placeholder: "sk-ant-oat01-…", prefix: "sk-ant-", wrong: "That does not look like a Claude token (sk-ant-oat01-…)." });
   expect(subscription!.steps).toEqual([

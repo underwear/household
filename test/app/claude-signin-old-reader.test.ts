@@ -200,11 +200,11 @@ test("re-upgrade after v0.26.1's own keeper renewed a frozen state's key: its ro
   expect(renewed).toBe(6);
 }, 120_000);
 
-test("re-upgrade after a v0.26.1 re-login of a frozen state's key: its new pair is adopted and served; this release's leftovers undone or superseded", async () => {
+for (const org of [ORG, "org-bbbb-2222"]) test(`re-upgrade after a v0.26.1 re-login of a frozen state's key${org === ORG ? "" : " to another organization (P6.9 M-A: checked against the key's marker now)"}: its new pair is adopted and served; this release's leftovers undone or superseded`, async () => {
   for (const state of await frozenStates()) {
     const dir = copyOf(state);
     // v0.26.1's own sign-in: its VM, its link and code, its data, then its key with its generated note.
-    const login = await v026Login(claudeRig(dir), "k", ORG);
+    const login = await v026Login(claudeRig(dir), "k", org);
     const next = claudeRig(dir);
     await next.commits.recover(next.def);
     await reconcileLives(next);

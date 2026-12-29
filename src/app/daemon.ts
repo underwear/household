@@ -1828,7 +1828,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     // Its sources on (synchronously, before any change can reach them): the accounts an ended activation or a crash left
     // unsettled are settled as its whole lists say.
     credentialSources: { register: (plugin) => sourceValues.register(plugin), active: (plugin) => sourceAccounts.reconcile(plugin), ended: (plugin, how) => { pluginSignins.runEnded(plugin); sourceValues.ended(plugin, how); } },
-    signinStores: { api: (source, run) => pluginSignins.api(source, run), execGuard: (lease, command, dispatch, alive) => pluginSignins.execGuard(lease, command, dispatch, alive) },
+    signinStores: { api: (source, run) => pluginSignins.api(source, run), execGuard: (lease, command, dispatch, alive, stdin) => pluginSignins.execGuard(lease, command, dispatch, alive, stdin) },
     // Plugins' programs (grant `process`): their runs' folders swept as the plugins are found, before any activates.
     processes: pluginProcesses,
     // Sign-in VMs of the bundled sources that declare them (`ctx.agents.utility`): core's, as the built-in sources' are.
@@ -3455,7 +3455,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     flows: signinFlows(sources), apply: applyConfig,
     // The plugin sign-in stores' code flows (P6.8a), and a built-in device sign-in's hold on its name across sources (A9).
     more: () => pluginSignins.flows(),
-    fence: (source, key) => { const fence = signinFences.take(key, "attempt", { source }); return "refused" in fence ? fence.refused : () => signinFences.release(fence); },
+    // A stored source's device sign-in (P6.9) fences its name itself (its attempt's): nothing more here.
+    fence: (source, key) => { if (pluginSignins.def(source)) return () => {}; const fence = signinFences.take(key, "attempt", { source }); return "refused" in fence ? fence.refused : () => signinFences.release(fence); },
   });
   const onboarding = new Onboarding({
     // A plugin's kind is watched and checked by its plugin's setup (p4-design.md §4.9), any other refused: a plugin's
@@ -3522,7 +3523,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         parked: {
           list: () => listParked(paths.stateDir, knownDataContributors()),
           restore: async (id) => {
-            const written = await restoreParked(paths.stateDir, paths.configFile, id, (await config.load()).keys, knownDataContributors());
+            // A store core keeps (P6.9: ChatGPT's) is written under its keys' mutexes, household.yaml checked again there.
+            const written = await restoreParked(paths.stateDir, paths.configFile, id, (await config.load()).keys, knownDataContributors(), { writes: (contributor, keys, write, files) => pluginSignins.restoring(contributor, keys, write, files) });
             askReload(); // the source takes up what it keeps again
             return written;
           },

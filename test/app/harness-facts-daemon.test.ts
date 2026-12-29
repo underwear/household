@@ -10,12 +10,12 @@ import { waitFor } from "../helpers";
 import { decide } from "../../src/core/egress";
 import { credentialsOf } from "../../src/infra/gateway-policy";
 import { echoBundled } from "../plugins/fixture-harness";
-import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
+import { codexSubscription } from "./codex-source";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { FIXTURE, householdFixture } from "./household-fixture";
 import { fakeCodexUtility } from "./codex-utility-fake";
-import { storeText } from "../agent-adapters/codex-store-fixture";
+import { storeText } from "../plugins/codex-chatgpt-kit";
 
 /*
  * Credential sources and their sign-in VMs without their harness (p6-design.md A.2.5, A.3, P6.5c2's gate rows, rerun on

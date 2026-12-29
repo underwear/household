@@ -176,13 +176,25 @@ their settings.
   Household then. No other plugin may take its harness's name (`claude-code-tmux`) while it is installed, on or off.
 
 - **Claude sign-in** makes and renews your [Claude sign-ins](../keys/#signing-in-again), each in a small throwaway VM
-  of Claude Code's image, whether Claude Code is on or off. It is on by default, so a household that signed in to Claude
+  of Claude Code's image. You can start a sign-in whether Claude Code is on or off; a sign-in is renewed only while a
+  bot uses its key. It is on by default, so a household that signed in to Claude
   before keeps those keys as they were: the same names, the same stored logins, renewed as before. Household keeps the
   stored logins and checks what the plugin saves whatever its state. Turned off, a request on such a key is told its
   sign-in comes from a plugin that is off, nothing is renewed and no sign-in starts; a renewal under way finishes first.
   If a local plugin named `claude-signin`, added to an older Household, is still installed, Claude sign-in can't start
   until you remove it (`house plugin remove claude-signin`). A local plugin added in its place with `--override` gets
   none of the sign-ins. Its VMs reach only Claude's sign-in and token hosts; its tokens go only where Claude Code's do.
+
+- **ChatGPT sign-in** makes and renews your [ChatGPT sign-ins](../keys/#signing-in-to-chatgpt-again), each in a small
+  throwaway VM of Codex's image. You can start a sign-in whether Codex is on or off; a sign-in is renewed only while a
+  bot uses its key. It is on by default, so a household that signed in to
+  ChatGPT before keeps those keys as they were: the same names, the same stored logins, renewed as before. Household
+  keeps the stored logins and checks what the plugin saves whatever its state. Turned off, a request on such a key is
+  told its sign-in comes from a plugin that is off, nothing is renewed and no sign-in starts; a renewal under way
+  finishes first. If a local plugin named `codex-chatgpt`, added to an older Household, is still installed, ChatGPT
+  sign-in can't start until you remove it (`house plugin remove codex-chatgpt`). A local plugin added in its place with
+  `--override` gets none of the sign-ins. Its VMs reach only ChatGPT's sign-in host; its tokens go only where Codex's
+  ChatGPT sign-in does (`chatgpt.com`).
 
 - **Codex** is the harness your Codex bots run on: OpenAI's agent, in each bot's VM, on a ChatGPT sign-in or an OpenAI
   API key. Like Claude Code it is on by default, so a household whose bots ran Codex before keeps them as they were
@@ -194,8 +206,8 @@ their settings.
   `enabled: false` keeps it off until you turn it on.
   Its bots' keys go only to OpenAI's hosts (`chatgpt.com` for a ChatGPT sign-in, `api.openai.com` for an API key).
   Turned off, its bots, their sideworkers and scout runs stop and are kept; your OpenAI keys and ChatGPT sign-ins stay
-  listed, and you can still sign in to ChatGPT, since Household's own Codex on this computer does that whether the
-  plugin is on or off. A ChatGPT sign-in is renewed only while a bot runs on it. Going back to a Household from before
+  listed, and you can still sign in to ChatGPT, since the ChatGPT sign-in plugin does that in Codex's image whether
+  Codex is on or off. A ChatGPT sign-in is renewed only while a bot runs on it. Going back to a Household from before
   Codex was a plugin, its bots run there whatever you set here. No other plugin may take its harness's name
   (`codex-app-server`) while it is installed, on or off.
 

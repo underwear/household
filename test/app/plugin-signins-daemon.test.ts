@@ -381,7 +381,7 @@ test("H4 through the API: an answer whose account echoes the code is refused bef
     state.answer = () => ({ files: pair("CODE-abcdefgh"), account: "CODE-abcdefgh" });
     const refused = await apiSignin(f, "sub");
     expect(refused.status).toBe(400);
-    expect(JSON.stringify(refused.body)).toContain("repeated what was typed");
+    expect(JSON.stringify(refused.body)).toContain("repeated its code or a token");
     expect((await f.config.load()).keys.some((each) => each.name === "sub")).toBe(false);
     state.answer = () => ({ files: pair("org-a", undefined, { email: "CODE@example.org" }), account: "org-a" });
     expect((await apiSignin(f, "sub")).status).toBe(201);

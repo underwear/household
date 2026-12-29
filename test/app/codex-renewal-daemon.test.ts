@@ -2,12 +2,12 @@ import { expect, spyOn, test } from "bun:test";
 import * as childProcess from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { codexSubscription } from "../../src/agent-adapters/codex-app-server/credential-source";
+import { codexSubscription } from "./codex-source";
 import { credentialRoot } from "../../src/app/credential-sources";
 import { keySecret } from "../../src/app/gateway";
 import { INSIDE_RELOAD_WORDS } from "../../src/app/utility-vms";
 import { waitFor } from "../helpers";
-import { storeText } from "../agent-adapters/codex-store-fixture";
+import { storeText } from "../plugins/codex-chatgpt-kit";
 import { fakeCodexUtility } from "./codex-utility-fake";
 import { FIXTURE, householdFixture, type HouseholdFixture } from "./household-fixture";
 
@@ -86,7 +86,7 @@ test("M2: a renewal that leaves the store as it was is one failure: the reloads 
     await f.reload();
     await Bun.sleep(500);
     expect(codex.exchanges).toBe(1);
-    expect(f.lines.some((line) => line.includes("Codex subscription refresh failed; its current token stays in use, next try in 30 s"))).toBe(true);
+    expect(f.lines.some((line) => line.includes("ChatGPT sign-in 'chatgpt': renewal failed; its current token stays in use, next try in 30 s"))).toBe(true);
   } finally {
     await daemon.stop();
   }
@@ -132,7 +132,8 @@ test("stop: an exchange under way still saves before the stop returns; one past 
         expect(f.runtime.lastingExecs.some((each) => each.includes(": bun -e"))).toBe(true);
       } else {
         await stopping;
-        expect(f.lines.some((line) => line.includes("a ChatGPT sign-in's renewal did not finish before Household stopped; if its bots get no answers, sign in again"))).toBe(true);
+        // The plugin's lease ended at the stop's deadline, said in the stop's fixed words (P6.9: the plugin's renewal).
+        expect(f.lines.some((line) => line.includes("plugin ChatGPT sign-in: a renewal (renewal of ChatGPT sign-in chatgpt) did not finish before Household stopped; if its bots get no answers, sign in again"))).toBe(true);
         release();
       }
     } finally {
@@ -204,13 +205,15 @@ test("review M6 (GPT's repro): a queued renewal of a key whose last bot moved to
   const daemon = await f.start();
   try {
     await waitFor(() => codex.inExchange, 10_000);
-    // The second key's only bot moves to a pasted key while its renewal waits behind the first.
-    await f.config.updatePet(FIXTURE.house, "coder2", { key: "pasted" });
+    // Both keys are due at once: the worker takes them one at a time, in no promised order (P6.9's keeper asks per key).
+    // The other key's only bot moves to a pasted key while its renewal waits behind the first.
+    const first = JSON.parse(codex.inputs[0]!).tokens.account_id as string;
+    await f.config.updatePet(FIXTURE.house, first === "own-account" ? "coder2" : "coder", { key: "pasted" });
     await f.reload();
     release();
     await Bun.sleep(3000);
     const accounts = codex.inputs.map((input) => JSON.parse(input).tokens.account_id);
-    expect(accounts).toEqual(["own-account"]);
+    expect(accounts).toEqual([first]);
   } finally {
     release();
     await daemon.stop();
@@ -219,7 +222,7 @@ test("review M6 (GPT's repro): a queued renewal of a key whose last bot moved to
 
 const signinStore = () => storeText({ expiresAt: Date.now() + 10 * 86_400_000, issuedAt: Date.now(), account: "own-account", refresh: "refresh-signed-in" });
 
-test("review H3 (GPT's repro): a stop that comes while a sign-in is being saved waits for it (bounded): the key and its store land together", async () => {
+test("review H3 (GPT's repro), under core's saves (p68-design.md §3.4): a stop that comes while a sign-in's save waits before its first rename waits for it (bounded), then refuses it: neither the key nor its store lands", async () => {
   const f = await householdFixture();
   fakeCodexUtility(f.runtime, { login: { store: signinStore } });
   f.runtime.output = () => JSON.stringify({ ready: true, busy: false, dialog: false });
@@ -239,8 +242,9 @@ test("review H3 (GPT's repro): a stop that comes while a sign-in is being saved 
     expect(stopped).toBe(false);
     release.resolve();
     await stopping;
-    expect((await f.config.load()).keys.some((key) => key.name === "chatgpt")).toBe(true);
-    expect(existsSync(join(credentialRoot(f.paths.configFile, codexSubscription), "chatgpt", "auth.json"))).toBe(true);
+    // Past the stop's cutoff a save that has not issued its first rename is refused (A3): nothing published, no file.
+    expect((await f.config.load()).keys.some((key) => key.name === "chatgpt")).toBe(false);
+    expect(existsSync(join(credentialRoot(f.paths.configFile, codexSubscription), "chatgpt", "auth.json"))).toBe(false);
   } finally {
     release.resolve();
     if (!stopped) await daemon.stop().catch(() => {});

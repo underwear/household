@@ -127,13 +127,12 @@ web (own package) ──► /api of the daemon; types from src/
   written (a record that can't be written refuses the removal); a pasted key gets none. While a record of a name exists
   the name is refused (`refusal`): to every key added (`ConfigStore.guardKeys`, under its lock) and to a source's
   sign-in (`CredentialSourceDeps.removing`, at its start and again under its own lock right before it saves). A source
-  saves a sign-in's data and its key in one step under that lock (Claude's `state.lock`, Codex's store lock
-  `CodexRenewals.lock`, a Codex attempt writing into a folder of its own until it is promoted), the lock its `forget`
-  takes, so the deletion
+  saves a sign-in's data and its key in one step under that lock (Claude's `state.lock`; a stored source's, ChatGPT's
+  since P6.9, is core's key mutex, `SigninKeys.locked`), the lock its `forget` takes, so the deletion
   always deletes. The task holds the key's renewals and ends the one under way at once (`LiveCredentialSource.hold`;
-  Claude's and ChatGPT's renewals hold their lock only to look and for the exchange and its write, never across a VM's
-  place, image, boot or removal; a ChatGPT hold prevents a dispatch, and only the deletion's `abort` discards a rotation
-  already dispatched, so a failed edit's provisional hold never loses a surviving key's token), deletes in each source on its own (tried again while it fails), and retires its own record once that
+  Claude's renewals hold their lock only to look and for the exchange and its write, never across a VM's place, image,
+  boot or removal; a stored source's renewal holds the key's lease, its dispatched holder keeping the narrow right of
+  p68-design.md A6), deletes in each source on its own (tried again while it fails), and retires its own record once that
   succeeded (tried again on its own). The answer never waits for it. The stop waits for the deletions after its lease
   wait (same deadline): each finishes the step it is in, none is tried again in that run (one waiting for a retry is
   left to the next start, never holding the stop to its deadline). At the next start (`resume`, its reads tried again while they fail) a record whose name
@@ -567,7 +566,10 @@ value of Household's: the MCP server's name and the dialog limits are copies in 
 reading takes core's plain record as `Headers`. Claude sign-ins are the bundled plugin `claude-signin`
 (`src/plugins/claude-signin/`, P6.8b), on core's store: see "Plugin sign-ins core stores" below. Tests use the plugin as the
 daemon composes it, through `test/plugins/claude-code-kit.ts` (`claudeCodeTmux`, `withClaudeCode()`), or through a
-plugin host. A bundled harness plugin's folder is a vendor home for the repo rules, as an adapter's folder was.
+plugin host. A bundled harness plugin's folder is a vendor home for the repo rules, as an adapter's folder was. A bundled
+sign-in plugin's folder (one providing a credential source with sign-in VMs, `utility`) is the home of its own vendors
+only: those its folder's name, its id, its sign-in VM's harness and its hosts name (`codex-chatgpt`: codex, openai);
+naming any other vendor there is a hit like anywhere else (`pluginNames().signins`).
 
 `codex-app-server` (Codex's app server over JSON-RPC, behind a bridge in the guest) is the bundled plugin `codex`
 (`src/plugins/codex/`, P6.7), in the same layout: `daemon.ts` gives `describe` (`CODEX`) and `activate` (`codexDriver`),
@@ -584,47 +586,39 @@ printable characters, no space, shaped like no installed key kind and starting w
 dot-separated parts they have (Codex's 3, its old predicate exactly). Core refuses a typed key that is one, or matches
 that rule (`placeholderMatches`, the one matcher), wherever a typed key comes in (`typedKeyProblem`, from every installed
 harness's manifest: its plugin on, off or failed), and an override keeps the bundled one's. The ChatGPT sign-in
-source stays core's, in `src/agent-adapters/codex-app-server/` (`credential-source.ts`, `renewals.ts`, `vm-renew.ts`,
-`vm-login.ts`, `auth.ts`; its legacy sweep is core's `src/infra/legacy-sweep.ts`), until P6.9. Its renewals run in utility VMs of the Codex
-harness's locked image (P6.4a, whatever the Codex plugin's state): a keeper per reload generation only reads each store
-(`CredentialSourceDeps.readKeyFile`, core's plain-folder rules, 64 KiB) and publishes its token with its usable cutoff;
-one `CodexRenewals` worker per live source renews one key at a time, its backoff outliving keepers, booting the VM with no
-lock held and taking the store's lock only for the final reread, the exchange (`vm-renew.ts`: the store by stdin, a guest
-driver with an inner deadline that reaps Codex's process group, up to three bounded read-backs, never a second exchange),
-the synced write and the outcome. `parseChatgptStore` is the one strict parse of a store (no duplicate keys, no BOM,
-consistent account claims, a marker-safe account id); what isn't the key's account's store is never sent. A first look
-may publish the access token from before a rotation under way for a moment (the outcome wakes the keepers at once),
-assuming a ChatGPT access token stays valid until its own expiry after a refresh (to confirm in P6.4's live check). Today
-nothing holds requests while a token is published: if the old one stops answering, its requests get the provider's
-refusal until the wake-up publishes the new one. Were that seen live, the fix is to withdraw the key's token while its
-exchange runs, so `SourceValues` holds its requests (up to 5 s, as for any key with a renewal under way and no token).
-The guest driver writes a completion marker only once Codex's process group is gone; recovery waits for it (bounded)
-and checks every candidate it reads back, all within the stop's lease wait (85 s for recovery, 95 s for the synced
-write, from the dispatch). A sign-in VM's known, harmless refusal (`vmExpectedMisses`: chatgpt.com's lookup) is an
-informational audit line; any other is a warning. The sweep of older builds' leftovers is core's
-(`infra/legacy-sweep.ts`, from the source's `LegacySweepSpec`). Its device sign-in
-runs in a sign-in VM of the same image too (P6.4b, `vm-login.ts`): Codex's own `login --device-auth` in one long
-exec, its log read back bounded until it shows the pinned device page and a code of the measured shape (anything else is
-refused in fixed words), its saved store read back once it exits 0. Each attempt is registered before anything is
-awaited (`DeviceAttempts`): a replacement, a cancel, a confirmed removal of its key (`hold().abort()`) or the stop's
-signal (`LiveCredentialSource.closeSignins`) ends it unless it has started saving, and it is checked again under the
-store's lock at promotion. Clients give each device sign-in its id before they ask (`attempt` in the POST), so a start
-still coming up can be followed (`starting`, with its phases) and cancelled; a late answer never stands for the next
-attempt; an id once used or cancelled (even before its POST came) is never started for twenty minutes, kept per source and
-key (past 256 of a key, or 4096 in all, a cancel by an id not seen yet is refused, try again, never one forgotten early), and a sign-in already saving can't be
-cancelled or replaced (`tooLate`) and stays to tell its outcome. A cancel ends a start at once through the queue, the
-network's reload, the image and the boot (`UtilityVms.open` races its signal): a place is let go at once when no VM can
-start, held until removal is confirmed when one may have. A key edit's outcome is the config store's to tell
-(`configKeys`, from `publishing`, called right before household.yaml's rename, and `afterWrite`): definitely refused
-before that (`KeyEditRefused`: a check, the lock, the write count, the temporary file; this attempt's file goes back to
-what was there, or goes alone, its folder and siblings kept), uncertain (`KeyEditUncertain`) or committed (the new file
-stays), for every source alike (a Claude sign-in's add removes its data only when refused); a previous store that can't
-be read is never overwritten. A save under way is joined by the stop (bounded), and any removal of a name ends that
-name's sign-ins under way (`endSignins`, called under the config's lock as the removal is written, and once confirmed):
-one already saving is marked, and its config edit, asked under that lock, publishes nothing. The owner reads only fixed words of a
-failure. The release build checks the packed archive's members before upload (exactly `bin/house` under `bin/`).
-Known residual risk until P6.8's `commit()`: a sign-in's file is written
-before its key in household.yaml (one lock orders them, nothing rolls both back). Tests use the plugin
+source is the bundled plugin `codex-chatgpt` (`src/plugins/codex-chatgpt/`, P6.9) on P6.8a's core, as Claude's is on
+`claude-signin`: its shipped facts (`facts.ts`, `LEGACY_GRANTS["codex-chatgpt"].signinSource`: provider `openai`, marker
+`codex-chatgpt:`, folder `codex-auth`, one file `auth.json` with `parseChatgptStore`, the one strict parse of a store: no
+duplicate keys, no BOM, consistent account claims, a marker-safe account id; `secrets`, the pinned exchange driver, the
+pinned device page and code, `chatgpt.com` as an expected miss, Codex alone, backup `files` with the account check, what
+P6.4 left in the folder) are read by core whatever the plugin's state. The store is its own metadata (`meta.fields`: its
+account, email, plan and last refresh come from its tokens' claims), so core never rewrites it and no renewal writes
+metadata. Its device sign-in (`flow.ts`, `DeviceFlow`; core's `SigninAttempts` device mode): Codex's own
+`login --device-auth` in one long exec of a sign-in VM of Codex's image (its exec bounded by the VM's own 20 minutes),
+its log read back bounded until it shows the pinned page and one code of the measured shape (anything else refuses the
+start), both checked again by core (`pinnedLink`, the code pattern) before either is shown, the code marked secret; then
+`finish` reads back the store once Codex exits 0, and core checks it (C0) and saves it as any sign-in: a present key is
+reset then added (A2), another account under the same key name is refused before the reset (D1: a change from P6.4,
+which moved the key to the other account), an absent one is added with the owner's note or the fixed one. Its keeper
+(`keeper.ts`) keeps P6.4a's split and cadence on core's store: a keeper per generation only reads each key's store
+(`ctx.signins`) and publishes its usable token with its cutoff and revision, asking for a renewal when `refreshDueAt` has
+come and never before `reloaded` (the first-look rule); one worker per activation renews one key at a time, its backoff
+(30 s doubling to 30 min) outliving keepers, a lapsed token renewed at once; it boots the VM, then takes the key's lease
+(refused: the VM closed first, then `whenFree`), reads the store again under it, dispatches the pinned exchange once (the
+store by stdin; a guest driver with an inner deadline that reaps Codex's process group and writes a completion marker
+once it is gone), recovers the rotated store (bounded read-backs, never a second exchange), writes it into quarantine at
+once, and decides it by its own claims (`promote` for the marker's account, `reject` otherwise: no VM, no status
+command; a candidate left at a start is decided the same way under a verify lease). The store it sent is bound to the
+lease at the spawn (`SigninFacts.exchangeStdin`): a store saved meanwhile from outside is kept and the rotation set aside
+(`writeCandidate` answers `changed`). Rotated bytes in hand are tried into quarantine while core's `leaseState` says the
+lease may write (`closing` during a disable's or a stop's drain), recovery reads that fail are tried again within the
+deadline, and only a positive "not dispatched" skips recovery. A key whose slot a sign-in holds is waited for outside
+the worker (one waiter per key and life), so other keys renew meanwhile; each job's failure is counted once, at the
+worker's boundary. Every token it reads, reads back or checks is marked for the log's redaction (`ctx.secrets`). Core sweeps P6.4's leftovers at a
+start under each key's mutex (`SigninFacts.legacy`, `infra/legacy-sweep.ts`). A parked restore into its store while
+Household runs takes the parked lock, then each key's fence and mutex, and checks household.yaml and the removal records
+again before it writes (`PluginSignins.restoring`); the keys' lives then end, so the next reload mints them afresh.
+Tests use the plugin
 through `test/plugins/codex-kit.ts` (`codexAppServer`, `withCodex()`; `withClaudeCode()` has both).
 
 Harnesses are listed by name wherever they are offered (`byHarnessName`: the live registry, `describedHarnesses`,
@@ -841,7 +835,10 @@ Three checks, each in its own place:
   VM it no longer wants is closed, never handed out; `close()` drops its subject (scheduling the reload, never
   awaiting it), removes the VM, and tells its asker (`UtilityAsk.closed`: the plugin host's generation forgets it). A plugin's source may declare its sign-in VMs (`provides.credentialSources[].utility`: the harness whose
   locked image it boots, home, hosts, env) only in a bundled manifest; that makes it a key source (described `target:
-  "key"`, no connect flows), which is no secrets' provider and is told nothing to keep until the sign-ins move (P6.8). A source mints and refreshes its accounts' tokens on the host (or in a throwaway sign-in
+  "key"`, no connect flows), which is no secrets' provider. The bundled plugin the registry gives a source's shipped facts
+  (`LegacyGrant.signinSource`: ChatGPT's `codex-chatgpt` since P6.9) is told its keys to keep, each `KeyRef` with the
+  key's life; its files are core's (`ctx.signins`: core stores, quarantines and deletes them whatever the plugin's state);
+  any other plugin describing such a source keeps nothing. A source mints and refreshes its accounts' tokens on the host (or in a throwaway sign-in
   VM that reaches only its sign-in hosts) and declares what of its data a backup carries. App code finds sources in
   the registry by what they declare, never by name. A sign-in key that no source keeps never gets a token, so its hosts
   stay closed. New sign-ins are made only in the daemon (`app/source-signins.ts`), found by source id, behind
@@ -1456,9 +1453,10 @@ each call through its `run`):
 
 **Keys (P6.2, p6-design.md §4.3, D8).** `SourceValues` keeps the sign-ins' keys as well (it absorbed
 `SubscriptionKeys`): a source's `target` is `"secret"` or `"key"`, and a ref is a `SecretRef` (a workspace's secret) or
-a `KeyRef` (`{target: "key", key, account}`: keys are Household-wide, so no workspace). Only Household's own sources
-fill keys until the sign-ins become plugins (P6.8, P6.9): a plugin describing `target: "key"` is refused, and the
-built-in keepers (`Keeper`) run as key sources through `keeperSource` (`app/credential-sources.ts`), by source id.
+a `KeyRef` (`{target: "key", key, account}`: keys are Household-wide, so no workspace). No sign-in source is built in any
+more: a stored source's keys (Claude's since P6.8, ChatGPT's since P6.9) are filled by its bundled plugin's `keep`, each
+publication bound to the key's life and revision; any other plugin describing `target: "key"` fills none. The built-in
+keeper path (`Keeper` through `keeperSource`, `app/credential-sources.ts`, by source id) is what tests inject (`deps.keepers`).
 - **Prepare** (given the bots about to be placed): each key one of them runs on that names a sign-in is resolved by the
   source its bot's harness's use names; each key source that is on is told what to keep (a generation, its `out`, none
   listed: none needed), one after another, and its first look is waited for. `SourceStage.signins` gives one snapshot of
@@ -1630,7 +1628,8 @@ sign-in VM for it). The coordinator is `app/plugin-signins.ts`; its parts:
 - **Name fences** (`app/signin-fences.ts`), across sources: `attempt`, `resetting`, `saving`, `removing`, `adding`,
   `startup`, `stuck`, set synchronously, released by the operation's own fence; a second operation is refused, never
   queued. Config adds take `adding` through `ConfigStore.guardKeys` (held to the edit's outcome); a commit's own add
-  passes by its permit; built-in Codex's start and save are refused while another source fences the name.
+  passes by its permit; a built-in source's start and save are refused while another source fences the name (a stored
+  source's device sign-in, ChatGPT's since P6.9, fences its name itself through its attempt).
 - **Lives** (`app/signin-lives.ts`): minted only by a full reload's reconciliation, from a read of the table taken before
   household.yaml; never over a fenced, suspended or changed name. A life may be withheld (`pending`, `foreign`,
   `mismatch`, `incomplete`): nothing served. Its revision moves on candidate entry, every canonical change and every

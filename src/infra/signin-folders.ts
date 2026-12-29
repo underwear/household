@@ -28,8 +28,13 @@ const OP = /^[A-Za-z0-9-]{1,64}$/;
 
 /** A save's journal (`commit.json`): its operation, key, marker and each staged file's digest. */
 export interface CommitManifest { v: 1; op: string; key: string; marker: string; files: Record<string, string> }
-/** A rotation's quarantine descriptor: the canonical file it was based on, the candidate, the marker's account. */
-export interface CandidateDescriptor { v: 1; base: string; candidate: string; account: string }
+/**
+ * A rotation's quarantine descriptor: the canonical file it was based on, the candidate, the marker's account; the
+ * digest of the base's credential (`baseCredential`: what tells a real replacement from the base reformatted, P6.9 H-A);
+ * and `conflict` when the live file was no sign-in of the key as the rotation came back (kept for repair, never
+ * promoted, never superseded on its own).
+ */
+export interface CandidateDescriptor { v: 1; base: string; candidate: string; account: string; baseCredential?: string; conflict?: true }
 /** A check's verdict on exactly one candidate. */
 export interface CandidateVerdict { v: 1; candidate: string; verdict: "foreign" }
 
@@ -54,7 +59,9 @@ export function parseManifest(text: string, names: readonly string[]): CommitMan
 export function parseDescriptor(text: string): CandidateDescriptor | undefined {
   const value = objectOf(text);
   if (!value || value.v !== 1 || typeof value.base !== "string" || !SHA.test(value.base) || typeof value.candidate !== "string" || !SHA.test(value.candidate) || typeof value.account !== "string") return undefined;
-  return { v: 1, base: value.base, candidate: value.candidate, account: value.account };
+  if (value.baseCredential !== undefined && (typeof value.baseCredential !== "string" || !SHA.test(value.baseCredential))) return undefined;
+  if (value.conflict !== undefined && value.conflict !== true) return undefined;
+  return { v: 1, base: value.base, candidate: value.candidate, account: value.account, ...(value.baseCredential === undefined ? {} : { baseCredential: value.baseCredential }), ...(value.conflict ? { conflict: true as const } : {}) };
 }
 
 export function parseVerdict(text: string): CandidateVerdict | undefined {

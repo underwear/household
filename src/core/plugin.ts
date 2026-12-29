@@ -806,6 +806,11 @@ export interface CredentialSourceContribution {
    * (`ctx.signins`): core runs the attempt, checks the link and the code, and saves the files it answers with.
    */
   signin?: CodeFlow;
+  /**
+   * A key source's sign-in by a device code (P6.9), for a stored source whose shipped facts say `connect: "device"`:
+   * core runs the attempt, checks the link and the code it shows, and saves the files it answers with.
+   */
+  device?: DeviceFlow;
   /** Its accounts in a workspace, from its own data: synchronous, no IO. A secret may name only these. */
   accounts(house: string): ConnectionView[];
   /**
@@ -843,6 +848,17 @@ export interface CodeFlow {
 }
 
 /**
+ * A source's sign-in by a device code (P6.9): `start` boots what it needs and gives the page to open and the code to
+ * enter there (core checks the page against the source's pinned link and the code against its pattern before either
+ * is shown); `finish`, called once right after, waits for the sign-in to end there and answers with the key's files,
+ * the account and its plan, which core checks before anything is saved. Throws as `CodeFlow`'s are said.
+ */
+export interface DeviceFlow {
+  start(attempt: KeySigninAttempt, progress: (phase: SigninStartPhase) => void): Promise<{ url: string; code: string }>;
+  finish(attempt: KeySigninAttempt): Promise<{ files: Record<string, string>; account: string; plan?: string }>;
+}
+
+/**
  * A key's sign-in store (p68-design.md §2.2), bound to the key's life: its declared files read, its rotations held in
  * quarantine until checked. Throws `StoreRevoked`'s words once the life is gone (removed, signed in again, reloaded):
  * an old keeper stops quietly.
@@ -877,8 +893,14 @@ export interface PluginSigninStore {
    * holder): a write can't succeed, stop trying. The host still checks every write.
    */
   leaseState(lease: Lease): "live" | "closing" | "ended";
-  /** The rotated canonical file, into quarantine (the dispatched exchange's lease only). */
-  writeCandidate(text: string, lease: Lease): Promise<void>;
+  /**
+   * The rotated canonical file, into quarantine (the dispatched exchange's lease only). For a source whose exchange takes
+   * its canonical file by stdin (P6.9 H3, H-A), when that file is no longer what the exchange was sent: `"changed"`, it is
+   * a complete sign-in of the key's account with another credential (saved meanwhile from outside): kept, nothing
+   * written, the rotation discarded; `"conflict"`, it is no such sign-in (half a file, another account's): the rotation is
+   * written beside it and the key withheld for repair, neither chosen (never promoted).
+   */
+  writeCandidate(text: string, lease: Lease): Promise<void | "changed" | "conflict">;
   /** The candidate checked as the marker's account: it becomes the canonical file. */
   promote(digest: string, verified: { account: string }, lease: Lease): Promise<void>;
   /** The candidate found another account's: kept with its verdict, the key ended. */
@@ -1305,8 +1327,8 @@ export interface UtilityExecOptions {
 /** A sign-in VM handed to a plugin (`PluginAgents.utility`). What its commands print goes to the plugin alone: Household never logs it. */
 export interface PluginUtilityVm {
   /**
-   * Runs `command` (each part text), `stdin` given to it; one past `timeoutMs` (at most 5 minutes) or once the VM is
-   * closed resolves `ok: false`. `lease`: a renewal's (`ctx.drain.lease`), refused once ended and asked again right
+   * Runs `command` (each part text), `stdin` given to it; one past `timeoutMs` (at most the VM's own lifetime: 5 minutes
+   * for a renewal's, 20 for a sign-in's) or once the VM is closed resolves `ok: false`. `lease`: a renewal's (`ctx.drain.lease`), refused once ended and asked again right
    * before the command starts; the command then runs on the lease's own signal (only its end or its cap stops it).
    * Bounds (a throwaway VM's answers are untrusted): `stdin` at most 64 KiB of UTF-8 (more is refused with words);
    * `output` (its stdout) at most 64 KiB, counted before decoding, and valid UTF-8: past either, the command is killed

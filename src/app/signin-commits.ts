@@ -1,12 +1,12 @@
 import { HouseholdError } from "../core/errors";
 import type { Household } from "../core/household";
 import type { AgentKey } from "../core/keys";
-import { markerValue, namesFacts, type CheckedSignin } from "../core/signin-facts";
+import { markerValue, metaAccount, namesFacts, signinMarker, type CheckedSignin } from "../core/signin-facts";
 import type { EditOptions } from "../infra/config-store";
 import { listPlainFolder, plainEntryKind, RenamedNotSynced, sha256Hex } from "../infra/plain-folder";
 import { CANDIDATE, DESCRIPTOR, DISPOSAL_PREFIX, listDisposals, MANIFEST, parseManifest, removeDisposal, STAGE, VERDICT, type CommitManifest, type KeyFolder } from "../infra/signin-folders";
 import type { Fence, FencePermit, SigninFences } from "./signin-fences";
-import type { SigninKeys, SigninStoreDef } from "./signin-keys";
+import { credentialDigest, type SigninKeys, type SigninStoreDef } from "./signin-keys";
 import type { StoreKey, Withheld } from "./signin-lives";
 import type { SaveOp } from "./signin-saves";
 
@@ -86,7 +86,7 @@ export class SigninCommits {
    * met at the actual pre-rename points (H5): a stage's own writes only while the save may write; the config's rename,
    * each install rename and the journal's unlink as renames of the save (past the grace: left for the start's undo).
    */
-  async commit(op: SaveOp, def: SigninStoreDef, key: string, checked: CheckedSignin, fence: Fence, origin: Origin): Promise<void> {
+  async commit(op: SaveOp, def: SigninStoreDef, key: string, checked: CheckedSignin, fence: Fence, origin: Origin, note?: string): Promise<void> {
     const { facts } = def;
     const marker = markerValue(facts, checked.account);
     if (origin.present && origin.marker !== marker) throw new HouseholdError(NOT_SAVED_WORDS(key));
@@ -116,7 +116,7 @@ export class SigninCommits {
       let outcome: CommitOutcome;
       if (!origin.present) {
         const permit: FencePermit = { fence, source, name: key, marker };
-        outcome = await editOutcome((options) => this.deps.config.addKey(key, { provider: facts.provider, value: marker, note: facts.note }, {
+        outcome = await editOutcome((options) => this.deps.config.addKey(key, { provider: facts.provider, value: marker, note: note ?? facts.note }, {
           ...options, permit,
           precondition: (household) => {
             if (household.keys.some((each) => each.name === key)) return "the key was added meanwhile";
@@ -334,16 +334,42 @@ export class SigninCommits {
     }
     if (!candidate) { await removeAll(); return "done"; }
     if (candidate.digest !== descriptor.candidate) return "done"; // malformed evidence: kept, withheld
+    if (descriptor.conflict) return "done"; // kept beside a changed sign-in for repair (H-A): withheld, never decided here
     const spec = def.facts.files.find((file) => file.name === def.facts.canonical)!;
-    let live: { digest: string } | undefined;
+    let live: { text: string; digest: string } | undefined;
     try { live = await folder.read([def.facts.canonical], spec.maxBytes); } catch { return "held"; }
     if (!live) return "held";
     const foreign = found.verdict?.candidate === descriptor.candidate;
     if (live.digest === descriptor.base) return "done"; // pending, or foreign with its verdict (even equal to its base): decided at mint
     if (live.digest === descriptor.candidate && !foreign) { await removeAll(); return "done"; } // already promoted
     if (live.digest === descriptor.candidate) return "done"; // foreign and equal to the live file: kept, withheld
-    await removeAll(); // superseded (an older release's write, a third digest): the candidate and any verdict go
+    // A third digest. Decided by what household.yaml names now (M-A: an older release's re-login may have moved the key
+    // to another account) and by credential, never bytes (H-A):
+    // - a complete sign-in of the key's current account with another credential than the candidate's base, or of another
+    //   account than the candidate was for: a real replacement; the candidate and any verdict go;
+    // - the candidate's own base reformatted (the same credential): the candidate still renews it, its base moved there;
+    // - anything else (half a file, no conclusive read, an older descriptor without its base's credential): both kept,
+    //   the key withheld for repair (`withheld`: incomplete), neither installed.
+    const current = await this.currentAccount(def, key);
+    if (current === undefined || !(await this.keys.completeSignin(def, folder, live.text, current))) return "done";
+    const liveCredential = credentialDigest(def.facts, live.text);
+    if (def.facts.credential !== undefined && current === descriptor.account) {
+      if (descriptor.baseCredential === undefined || liveCredential === undefined) return "done";
+      if (liveCredential === descriptor.baseCredential) {
+        if (!foreign) await folder.write([CANDIDATE, DESCRIPTOR], JSON.stringify({ ...descriptor, base: live.digest }));
+        return "done";
+      }
+    }
+    await removeAll(); // superseded: the candidate and any verdict go
     return "done";
+  }
+
+  /** The account household.yaml names now for key `key` as a sign-in of `def`, from a conclusive read; undefined otherwise. */
+  private async currentAccount(def: SigninStoreDef, key: string): Promise<string | undefined> {
+    try {
+      const now = (await this.deps.config.conclusiveKeys()).find((each) => each.name === key);
+      return now !== undefined && namesFacts(def.facts, now) ? signinMarker(def.facts).account(now.value) : undefined;
+    } catch { return undefined; }
   }
 
   /**
@@ -362,14 +388,19 @@ export class SigninCommits {
     if ((await folder.kind([CANDIDATE])) !== "absent") {
       const found = await this.keys.quarantine(def, folder);
       if (found.malformed || !found.descriptor || !found.candidate || found.candidate.digest !== found.descriptor.candidate) return "incomplete";
+      // A rotation kept beside a sign-in that changed under it (H-A): for repair, never decided by a check.
+      if (found.descriptor.conflict) return "incomplete";
       if (found.descriptor.account !== account) return "mismatch";
+      // The live file neither the candidate's base nor the candidate (an older release's write left beside it): kept as
+      // it is, for repair (H4), never decided by a check.
+      const canonicalSpec = facts.files.find((file) => file.name === facts.canonical)!;
+      const liveNow = await folder.read([facts.canonical], canonicalSpec.maxBytes);
+      if (!liveNow || (liveNow.digest !== found.descriptor.base && liveNow.digest !== found.descriptor.candidate)) return "incomplete";
       if (found.verdict?.candidate === found.descriptor.candidate) return "foreign";
       // The live metadata too (round 3 #3): missing, or naming another account, is a mismatch (no verification issued).
       const metaSpec = facts.files.find((file) => file.name === facts.meta.file)!;
       const metaRead = await folder.read([facts.meta.file], metaSpec.maxBytes);
-      let metaAccount: unknown;
-      try { metaAccount = metaRead ? (JSON.parse(metaRead.text) as Record<string, unknown>)[facts.meta.account] : undefined; } catch { metaAccount = undefined; }
-      if (metaAccount !== account) return "mismatch";
+      if (metaAccount(facts, metaRead?.text) !== account) return "mismatch";
       this.keys.notePending(facts.id, key.key, found.descriptor.candidate);
       return "pending";
     }
@@ -382,8 +413,6 @@ export class SigninCommits {
     // Each file of the pair as the source reads it (its schema, GPT M8): one the keeper can't read is no sign-in to show
     // as signed in, said the same way everywhere.
     if (canonical.check(live.text) !== undefined || meta.check(metaRead.text) !== undefined) return "mismatch";
-    let parsed: unknown;
-    try { parsed = JSON.parse(metaRead.text); } catch { return "mismatch"; }
-    return parsed && typeof parsed === "object" && (parsed as Record<string, unknown>)[facts.meta.account] === account ? undefined : "mismatch";
+    return metaAccount(facts, metaRead.text) === account ? undefined : "mismatch";
   }
 }

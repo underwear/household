@@ -58,7 +58,7 @@ import { pluginNet, type OutboundIO, type OutboundLedger } from "./plugin-net";
 import { pinnedDialer } from "../infra/outbound";
 import { layoutOfFiles, type AgentAdapter, type HarnessLayout, type KeyKindSpec, type SubscriptionMarker } from "../core/agent";
 import { declaredKeyEnv, describedHarnessProblem, literalsProblem, type DeclaredKeyEnv, type HarnessLiterals } from "../core/harness-contract";
-import type { CodeFlow, DescribedHarness, DescribedInboxSource, HarnessDriver, InboxCheck, InboxDeliveryOptions, InboxSourceContribution, KeySigninAttempt, Lease, PluginAgents, PluginFetchInit, PluginInboxes, PluginSigninsApi, PluginUtilityVm, SourceOut, SourceRef, UtilityPhase } from "../core/plugin";
+import type { CodeFlow, DescribedHarness, DeviceFlow, SigninStartPhase, DescribedInboxSource, HarnessDriver, InboxCheck, InboxDeliveryOptions, InboxSourceContribution, KeySigninAttempt, Lease, PluginAgents, PluginFetchInit, PluginInboxes, PluginSigninsApi, PluginUtilityVm, SourceOut, SourceRef, UtilityPhase } from "../core/plugin";
 import { SigninFlowRefused, signinFlowCode, type SigninFacts, type SigninFlowCode, type SigninResultIn } from "../core/signin-facts";
 import { secretHost } from "../core/secrets";
 import { UTILITY_LIFETIME_MS, UTILITY_OUTPUT_MAX, type UtilityVm, type UtilityVms } from "./utility-vms";
@@ -968,7 +968,7 @@ export interface PluginHostDeps {
    */
   signinStores?: {
     api(source: string, run: SigninRun): PluginSigninsApi;
-    execGuard(lease: object, command: readonly string[], dispatch: boolean, alive: () => boolean): { precheck(): boolean; still(): boolean; settle(unrun: boolean): void } | { refused: string } | undefined;
+    execGuard(lease: object, command: readonly string[], dispatch: boolean, alive: () => boolean, stdin?: string): { precheck(): boolean; still(): boolean; settle(unrun: boolean): void } | { refused: string } | undefined;
   };
   ownerRequests?: {
     preview?: Pick<Previews, "request" | "list" | "close">;
@@ -1218,7 +1218,9 @@ function copySource(raw: unknown): unknown {
   const disconnect = bound(raw, "disconnect");
   // A key source's code flow (p68-design.md §2.3): its two functions bound to it, read once.
   const signin = own.signin && typeof own.signin === "object" ? Object.freeze({ start: bound(own.signin, "start"), finish: bound(own.signin, "finish") }) : undefined;
-  return Object.freeze({ id: own.id, accounts: bound(raw, "accounts"), keep: bound(raw, "keep"), flows: copyFlows(own.flows), ...(disconnect === undefined ? {} : { disconnect }), ...(signin === undefined ? {} : { signin }) });
+  // A key source's device flow (P6.9), likewise.
+  const device = own.device && typeof own.device === "object" ? Object.freeze({ start: bound(own.device, "start"), finish: bound(own.device, "finish") }) : undefined;
+  return Object.freeze({ id: own.id, accounts: bound(raw, "accounts"), keep: bound(raw, "keep"), flows: copyFlows(own.flows), ...(disconnect === undefined ? {} : { disconnect }), ...(signin === undefined ? {} : { signin }), ...(device === undefined ? {} : { device }) });
 }
 
 /** An inbox source kind `activate` gave (`InboxSourceContribution`), copied: its kind read once, its functions bound to it. */
@@ -1726,13 +1728,20 @@ export class PluginHost {
 
   /**
    * Key source `source`'s code flow as core calls it (p68-design.md §2.3), each call made as its plugin's code under its
-   * activation now: or why there is none (its plugin not on, no flow, not the registry's plugin of the source).
+   * activation now: or why there is none (its plugin not on, no flow, not the registry's plugin of the source). A device
+   * source's flow (its facts' `connect`, P6.9): its `device` contribution, `start` answering its page and code, `finish`
+   * called without one.
    */
-  signinFlow(source: string): { start(attempt: KeySigninAttempt, progress: (phase: "queued" | "image" | "booting" | "login") => void): Promise<{ prompt: unknown }>; finish(attempt: KeySigninAttempt, code: string): Promise<SigninResultIn> } | { off: string } {
+  signinFlow(source: string): { start(attempt: KeySigninAttempt, progress: (phase: "queued" | "image" | "booting" | "login") => void): Promise<{ prompt?: unknown; url?: unknown; code?: unknown }>; finish(attempt: KeySigninAttempt, code?: string): Promise<SigninResultIn> } | { off: string } {
     for (const entry of this.sorted()) {
-      if (!this.signinFactsOf(entry, source)) continue;
+      const facts = this.signinFactsOf(entry, source);
+      if (!facts) continue;
       const activation = entry.activation;
-      const flow = activation?.gen.alive && activation.sourcesRegistered === true ? (activation.contributions.credentialSources?.find((each) => each.id === source) as { signin?: CodeFlow } | undefined)?.signin : undefined;
+      const contribution = activation?.gen.alive && activation.sourcesRegistered === true ? (activation.contributions.credentialSources?.find((each) => each.id === source) as { signin?: CodeFlow; device?: DeviceFlow } | undefined) : undefined;
+      const device = facts.connect === "device" ? contribution?.device : undefined;
+      const flow: { start(attempt: KeySigninAttempt, progress: (phase: SigninStartPhase) => void): unknown; finish(attempt: KeySigninAttempt, code: string): unknown } | undefined = facts.connect === "device"
+        ? (device && typeof device.start === "function" && typeof device.finish === "function" ? { start: (attempt, progress) => device.start(attempt, progress), finish: (attempt) => device.finish(attempt) } : undefined)
+        : contribution?.signin;
       if (!activation || !flow || typeof flow.start !== "function" || typeof flow.finish !== "function") return { off: `${entry.label} is not on: turn it on to sign in` };
       const gen = activation.gen;
       // Classified inside the host call (H1): what the plugin throws, synchronously or as a rejection, becomes a fixed
@@ -1752,8 +1761,8 @@ export class PluginHost {
         return out.value;
       };
       return {
-        start: async (attempt, progress) => outcome(await this.call(entry.id, gen, "its sign-in's start", guarded(() => flow.start(attempt, (phase) => { if (["queued", "image", "booting", "login"].includes(phase)) progress(phase); })), { record: (record) => this.signinCalls.add(record) })),
-        finish: async (attempt, code) => outcome(await this.call(entry.id, gen, "its sign-in's finish", guarded(() => flow.finish(attempt, code)), { record: (record) => this.signinCalls.add(record) })) as SigninResultIn,
+        start: async (attempt, progress) => outcome(await this.call(entry.id, gen, "its sign-in's start", guarded(() => flow.start(attempt, (phase) => { if (["queued", "image", "booting", "login"].includes(phase)) progress(phase); })), { record: (record) => this.signinCalls.add(record) })) as { prompt?: unknown; url?: unknown; code?: unknown },
+        finish: async (attempt, code) => outcome(await this.call(entry.id, gen, "its sign-in's finish", guarded(() => flow.finish(attempt, code ?? "")), { record: (record) => this.signinCalls.add(record) })) as SigninResultIn,
       };
     }
     return { off: "no plugin of this Household makes that sign-in" };
@@ -3280,14 +3289,15 @@ export class PluginHost {
             if (open && !this.leaseLive(entry, gen, open)) throw new HouseholdError(`plugin ${entry.label}: that renewal's lease has ended`);
             if (!Array.isArray(command) || !command.length || command.length > 64 || !command.every((part) => typeof part === "string" && part.length <= 4096)) throw new HouseholdError(`plugin ${entry.label}: a sign-in VM's command is a list of at most 64 parts of text`);
             if (stdin !== undefined && (typeof stdin !== "string" || Buffer.byteLength(stdin, "utf8") > UTILITY_OUTPUT_MAX)) throw new HouseholdError(`plugin ${entry.label}: a sign-in VM's stdin is text of at most 64 KiB`);
-            const ms = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) ? Math.min(Math.max(timeoutMs, 1000), UTILITY_LIFETIME_MS.renew) : undefined;
+            // Bounded by the VM's own lifetime (a device sign-in's login waits up to 16 minutes in its 20-minute VM: P6.9).
+            const ms = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) ? Math.min(Math.max(timeoutMs, 1000), UTILITY_LIFETIME_MS[purpose]) : undefined;
             if (gen.finished) throw off();
             // A sign-in store's lease (p68-design.md §3.3, M3): its own guard. An exchange lease's first command is its
             // exchange (`dispatch`), checked at spawn and dispatched once; a verify lease runs only the status check. A
             // renewal VM of a source whose sign-ins core stores runs nothing outside such a lease.
             const dispatch = options !== null && typeof options === "object" && (options as { dispatch?: unknown }).dispatch === true;
             const token = given ? (lease as object) : open?.token;
-            const guard = token && this.deps.signinStores ? this.deps.signinStores.execGuard(token, [...command], dispatch, () => gen.alive) : undefined;
+            const guard = token && this.deps.signinStores ? this.deps.signinStores.execGuard(token, [...command], dispatch, () => gen.alive, stdin) : undefined;
             if (guard && "refused" in guard) throw new HouseholdError(`plugin ${entry.label}: ${guard.refused}`);
             if (dispatch && !guard) throw new HouseholdError(`plugin ${entry.label}: only a sign-in store's lease dispatches an exchange`);
             if (purpose === "renew" && !guard && this.signinFactsOf(entry, source)) throw new HouseholdError(`plugin ${entry.label}: its renewal VM runs commands under its key's lease only`);

@@ -1,4 +1,7 @@
-import type { SubscriptionMarker } from "../../core/agent";
+// FROZEN: P6.4's ChatGPT store reader (`git show household-p68a:src/agent-adapters/codex-app-server/auth.ts`, the release
+// that would have been v0.27), its imports pointed at today's core and nothing else changed; plus its keeper's `storeOf`
+// (renewals.ts). The old reader of P6.9's release gate (old-reader fixtures, re-upgrade). Never edit its behaviour.
+import type { SubscriptionMarker } from "../../../src/core/agent";
 
 /** A reference to a host-managed subscription, containing no credential. */
 export const SUBSCRIPTION_PREFIX = "codex-chatgpt:";
@@ -155,3 +158,13 @@ export function parseChatgptStore(text: string): ChatgptStore {
 
 /** Whether `store` may be published now: its access token's usable cutoff is still ahead. */
 export const publishable = (store: Pick<ChatgptStore, "expiresAt">, now: number): boolean => store.expiresAt - USABLE_MARGIN_MS > now;
+
+
+/** Store `text` of account `accountId`, parsed; undefined when it is none (malformed, another account's, absent). (P6.4's renewals.ts) */
+export function storeOf(text: string | undefined, accountId: string): ChatgptStore | undefined {
+  if (text === undefined) return undefined;
+  try {
+    const store = parseChatgptStore(text);
+    return store.accountId === accountId ? store : undefined;
+  } catch { return undefined; }
+}

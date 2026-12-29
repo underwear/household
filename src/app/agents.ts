@@ -3,7 +3,6 @@ import type { ChannelKinds } from "../core/channels";
 import { houseFeatures, keptSwitches, type KeptSwitch } from "../core/house-features";
 import { setupCatalog, type SetupCatalog } from "../core/onboarding";
 import { systemPrompt, type ContributedSection, type PromptRole } from "../core/prompts";
-import { codexSubscription } from "../agent-adapters/codex-app-server/credential-source";
 import { DEFAULT_HARNESS, keyUse, placeholderMatches, layoutOfFiles, type HarnessLayout, placedKeyUse, sourceUseOf, type AgentAdapter, type ExpectedMiss, type HarnessFacts, type KeyUse, type SubscriptionMarker } from "../core/agent";
 import { namesSource, withheldWords, type CredentialSource, type SigninWithheld } from "../core/credential-source";
 import type { PetEnvironment } from "../core/environment";
@@ -133,9 +132,9 @@ export function byHarnessName<A>(harnesses: Iterable<readonly [string, A]>): Map
  * keeps never gets a token: its hosts stay closed.
  */
 export function knownCredentialSources(grants: Readonly<Record<string, LegacyGrant>> = LEGACY_GRANTS): CredentialSource[] {
-  // The stored sources from Household's shipped facts (Claude's, P6.8: its plugin keeps its keys), then the built-in ones.
+  // The stored sources from Household's shipped facts (Claude's, P6.8; ChatGPT's, P6.9): their plugins keep their keys.
   const stored = Object.values(grants).flatMap((grant) => (grant.signinSource ? [staticSource(grant.signinSource)] : []));
-  return [...stored, codexSubscription];
+  return stored;
 }
 
 /**
@@ -185,7 +184,7 @@ export const markerSource = (value: string, sources: readonly CredentialSource[]
  * release: `house key <word> <name>`, `/api/keys/<word>/signin…` and `/api/keys/:key/<word>-signin…` (code sign-ins),
  * `/api/onboarding/<word>/login…` (device sign-ins). Each names its source's id.
  */
-export const LEGACY_SIGNIN_WORDS: ReadonlyMap<string, string> = new Map([["claude", "claude-signin"], ["codex", codexSubscription.id]]);
+export const LEGACY_SIGNIN_WORDS: ReadonlyMap<string, string> = new Map([["claude", "claude-signin"], ["codex", "codex-chatgpt"]]);
 
 /**
  * What setup offers for a model (the admin's setup and Keys, `house onboard`): the key kinds of the harnesses of

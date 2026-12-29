@@ -1561,7 +1561,8 @@ test("/api/me carries setup's catalog as the registry declares it, and each harn
   expect(me.setup).toEqual(setupCatalogOf(withClaudeCode()));
   expect(me.setup.methods.filter((method) => method.input.kind === "signin").map((method) => method.input)).toEqual([
     { kind: "signin", source: "claude-signin", service: "Claude", flow: "code", connectors: "claude.ai connectors", keepsAccount: true },
-    { kind: "signin", source: "codex-chatgpt", service: "ChatGPT", flow: "device", connectors: "ChatGPT apps" },
+    // A stored source since P6.9: a ChatGPT key stays with its account too (D1).
+    { kind: "signin", source: "codex-chatgpt", service: "ChatGPT", flow: "device", connectors: "ChatGPT apps", keepsAccount: true },
   ]);
   expect(me.agents.map(({ name, label, accountSignin }) => [name, label, accountSignin])).toEqual([
     ["claude-code-tmux", "Claude Code", { service: "Claude", connectors: "claude.ai connectors" }],

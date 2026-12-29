@@ -201,6 +201,8 @@ export const CLAUDE_SIGNIN = Object.freeze({
   secrets: secretsOf,
   // What the gateway may serve of it: the access token alone.
   published: (canonical: string) => parseCredentials(canonical)?.accessToken,
+  // The credential it carries (its refresh token): what tells a real replacement from the same file reformatted.
+  credential: (canonical: string) => parseCredentials(canonical)?.refreshToken,
   remindDays: 5,
   times: (canonical: string) => {
     const credentials = parseCredentials(canonical);

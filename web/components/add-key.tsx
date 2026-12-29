@@ -113,5 +113,5 @@ export function AddKeyDialog({ keys, setup, again, onClose, onDone }: {
  */
 export function againPolicy(input: { kind: string; keepsAccount?: true; connectors?: string }): string {
   if (input.kind !== "signin" || !input.keepsAccount) return "Another account moves its bots there.";
-  return `It stays with this account: another one goes under another key name. Someone else of the same organization signing in here gives its bots their ${input.connectors ?? "account's connectors"}.`;
+  return `It stays with this account: another one goes under another key name. Someone else signing in here to the same account gives its bots their ${input.connectors ?? "account's connectors"}.`;
 }
