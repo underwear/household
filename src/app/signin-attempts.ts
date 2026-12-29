@@ -82,6 +82,8 @@ interface Attempt {
 }
 
 export class SigninAttempts implements CodeSignin {
+  /** It takes the caller's own attempt ids (a cancel by one not seen yet is remembered: that start never runs). */
+  readonly takesAttemptIds = true;
   private readonly attempts = new Map<string, Attempt>();
   private readonly retired = new Map<string, number>();
   private closed = false;

@@ -35,6 +35,7 @@ import { randomBytes } from "node:crypto";
 import { credentialRoot } from "./credential-sources";
 import { knownDataContributors, knownSigninFolders } from "./agents";
 import { pendingKeys } from "../infra/signin-folders";
+import { plainEntryKind } from "../infra/plain-folder";
 import { homeVolume } from "./homes";
 import { withBuiltinChannels } from "./channels";
 import { parseId } from "../core/ids";
@@ -306,6 +307,8 @@ async function importHeld(
   // A sign-in being saved or checked here (a stage, a candidate: A3): refused before anything changes, whatever --force
   // says. Recovery never promotes, and a restored key of the same name and marker must not meet an unfinished save.
   for (const folder of signinFolders) {
+    // A store's folder that is not a plain one is refused by the restore's own checks below, in their words.
+    if ((await plainEntryKind(dirname(paths.configFile), [folder], folder).catch(() => "other" as const)) !== "folder") continue;
     let pending: string[];
     try { pending = await pendingKeys(join(dirname(paths.configFile), folder)); } catch { throw new HouseholdError("the sign-ins' folders can't be checked: nothing was restored; try again"); }
     if (pending.length) throw new HouseholdError(`a sign-in of ${pending.map((key) => `key ${key}`).join(", ")} was being saved or checked when Household last stopped: start Household once so it finishes, then restore (nothing was restored; --force doesn't skip this)`);
