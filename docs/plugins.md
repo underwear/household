@@ -175,6 +175,15 @@ their settings.
   Household from before Claude Code was a plugin, its bots run there whatever you set here, as Claude Code was part of
   Household then. No other plugin may take its harness's name (`claude-code-tmux`) while it is installed, on or off.
 
+- **Claude sign-in** makes and renews your [Claude sign-ins](../keys/#signing-in-again), each in a small throwaway VM
+  of Claude Code's image, whether Claude Code is on or off. It is on by default, so a household that signed in to Claude
+  before keeps those keys as they were: the same names, the same stored logins, renewed as before. Household keeps the
+  stored logins and checks what the plugin saves whatever its state. Turned off, a request on such a key is told its
+  sign-in comes from a plugin that is off, nothing is renewed and no sign-in starts; a renewal under way finishes first.
+  If a local plugin named `claude-signin`, added to an older Household, is still installed, Claude sign-in can't start
+  until you remove it (`house plugin remove claude-signin`). A local plugin added in its place with `--override` gets
+  none of the sign-ins. Its VMs reach only Claude's sign-in and token hosts; its tokens go only where Claude Code's do.
+
 - **Codex** is the harness your Codex bots run on: OpenAI's agent, in each bot's VM, on a ChatGPT sign-in or an OpenAI
   API key. Like Claude Code it is on by default, so a household whose bots ran Codex before keeps them as they were
   configured: the same keys and sign-ins, models, reasoning efforts, modes, ChatGPT apps setting, homes and threads, and

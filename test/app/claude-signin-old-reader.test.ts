@@ -5,7 +5,9 @@ import { checkSignin, type CheckedSignin } from "../../src/core/signin-facts";
 import type { Origin } from "../../src/app/signin-commits";
 import { sha256Hex } from "../../src/infra/plain-folder";
 import { credentialsFile } from "../../src/plugins/claude-signin/facts";
-import { SigninState, SigninStore, startClaudeRefresh } from "../fixtures/v0261/credential-source";
+import { ClaudeSignins, SigninState, SigninStore, startClaudeRefresh } from "../fixtures/v0261/credential-source";
+import type { ClaudeCredentials } from "../../src/plugins/claude-signin/facts";
+import { statusJson } from "../plugins/claude-signin-kit";
 import { tempDir } from "../helpers";
 import { credentials, FACTS, ORG } from "../plugins/claude-signin-kit";
 import { dispatched, folderOf, reachedPoint, reconcileLives, releaseConfigLock, rig, type Rig } from "./signin-kit";
@@ -54,8 +56,63 @@ async function v026Serves(r: Rig, key: string): Promise<string | undefined> {
   return published.at(-1);
 }
 
-/** A state frozen at `point` of an operation `run` starts (killed there), and its tokens: the old one, the new one, a foreign one. */
-interface Frozen { name: string; dir: string; old?: string; fresh?: string; foreign?: string; present: boolean }
+/**
+ * A state frozen at `point` of an operation `run` starts (killed there), its tokens (the old one, the new one, a foreign
+ * one), and exactly what v0.26.1 must serve of it (`serves`).
+ */
+interface Frozen { name: string; dir: string; old?: string; fresh?: string; foreign?: string; present: boolean; serves: "old" | "fresh" | "none" }
+
+/** A fake VM answering v0.26.1's renewal (its `sh -c` login with the refresh token, its read-back, its status) and its sign-in. */
+function v026Vm(rotated: ClaudeCredentials, org: string, ran: string[]) {
+  return async () => ({
+    exec: async (command: string[], stdin?: string) => {
+      const words = command.join(" ");
+      ran.push(command[0] === "sh" ? `sh:${stdin?.split("\n")[0] ?? ""}` : words);
+      if (words.startsWith("tmux capture-pane")) return { ok: true, output: "visit https://claude.ai/oauth/authorize?z-5ZKx9cfAuozgUxafFhnRw3NUTSsmQHFGEfmhgbGNM6A" };
+      if (words.startsWith("tmux send-keys")) return { ok: true, output: "" };
+      if (command[0] === "sh") return { ok: true, output: "" };
+      if (command[0] === "cat") return { ok: true, output: credentialsFile(rotated) };
+      if (words.includes("claude auth status")) return { ok: true, output: statusJson({ orgId: org }) };
+      return { ok: false, output: "" };
+    },
+    close: async () => {},
+  });
+}
+
+/**
+ * v0.26.1's own keeper renewing key `key` (its token made due by its clock): its VM's exchange, the rotated tokens saved
+ * before its status, whose they are said by `org`. Resolves once its renewal is over.
+ */
+async function v026Renew(r: Rig, key: string, org: string): Promise<{ rotated: ClaudeCredentials; ran: string[] }> {
+  const store = new SigninStore(r.root);
+  const current = await store.credentials(key);
+  const rotated = credentials(Date.now() + 8 * HOUR, { refreshTokenExpiresAt: Date.now() + 20 * 24 * HOUR });
+  const ran: string[] = [];
+  const keys = (await r.config.load()).keys.filter((each) => each.name === key);
+  // Its clock 30 minutes before the token runs out: due; its renewal timer fires a second after the first look.
+  const skew = current.expiresAt - 30 * 60_000 - Date.now();
+  const keeper = await startClaudeRefresh({ keys, onToken: () => {}, committed: Promise.resolve(true), reloaded: Promise.resolve(true) }, { store, state: new SigninState(), launch: v026Vm(rotated, org, ran), now: () => Date.now() + skew });
+  for (const until = Date.now() + 5_000; !ran.some((each) => each.includes("claude auth status")) && Date.now() < until;) await Bun.sleep(50);
+  await Bun.sleep(100);
+  keeper.stop();
+  return { rotated, ran };
+}
+
+/** v0.26.1's own sign-in of key `key` for `org` (its ClaudeSignins: VM, link, code, its data then its key with its generated note). */
+async function v026Login(r: Rig, key: string, org: string): Promise<ClaudeCredentials> {
+  const login = credentials(Date.now() + 8 * HOUR, { refreshTokenExpiresAt: Date.now() + 29 * 24 * HOUR });
+  const signins = new ClaudeSignins({
+    store: new SigninStore(r.root), state: new SigninState(), launch: v026Vm(login, org, []),
+    saveKey: async (name, value, account) => {
+      const note = `Claude sign-in: ${[account.email, account.orgName].filter(Boolean).join(" · ")}`;
+      if ((await r.config.load()).keys.some((each) => each.name === name)) await r.config.updateKey(name, { provider: "anthropic", value, note });
+      else await r.config.addKey(name, { provider: "anthropic", value, note });
+    },
+  });
+  const started = await signins.start(key);
+  await signins.finish(started.id, "abcdEFGH1234#state-12345678");
+  return login;
+}
 
 async function frozenStates(): Promise<Frozen[]> {
   const states: Frozen[] = [];
@@ -67,7 +124,7 @@ async function frozenStates(): Promise<Frozen[]> {
     void add(r, "k", false, given).catch(() => {});
     await reachedPoint(r, point);
     releaseConfigLock(r.dir);
-    states.push({ name: `new key, killed at ${point}`, dir: r.dir, fresh: given.token, present: (await r.config.load()).keys.some((each) => each.name === "k") });
+    states.push({ name: `new key, killed at ${point}`, dir: r.dir, fresh: given.token, present: (await r.config.load()).keys.some((each) => each.name === "k"), serves: point === "install:manifest" ? "fresh" : "none" });
   }
   // A re-sign-in (reset, then add) killed at each point.
   for (const point of ["reset:dispose", "reset:remove", "stage:manifest", "install:account.json", "install:credentials.json", "install:manifest"]) {
@@ -78,7 +135,7 @@ async function frozenStates(): Promise<Frozen[]> {
     void add(r, "k", true, given).catch(() => {});
     await reachedPoint(r, point);
     releaseConfigLock(r.dir);
-    states.push({ name: `re-sign-in, killed at ${point}`, dir: r.dir, old, fresh: given.token, present: true });
+    states.push({ name: `re-sign-in, killed at ${point}`, dir: r.dir, old, fresh: given.token, present: true, serves: point === "reset:dispose" ? "old" : point === "install:manifest" ? "fresh" : "none" });
   }
   // A renewal: its candidate pending (cut before its status), its candidate rejected (another organization's), and a
   // promotion killed half way.
@@ -97,7 +154,7 @@ async function frozenStates(): Promise<Frozen[]> {
       void r.keys.promote(FACTS.id, "k", life.id, sha256Hex(text), { account: ORG }, lease).catch(() => {});
       await reachedPoint(r, how);
     }
-    states.push({ name: `renewal, ${how}`, dir: r.dir, old, ...(how === "foreign" ? { foreign: rotated.accessToken } : { fresh: rotated.accessToken }), present: true });
+    states.push({ name: `renewal, ${how}`, dir: r.dir, old, ...(how === "foreign" ? { foreign: rotated.accessToken } : { fresh: rotated.accessToken }), present: true, serves: how === "promote:descriptor" ? "fresh" : "old" });
   }
   return states;
 }
@@ -114,45 +171,45 @@ test("every frozen state opened by v0.26.1: it reads without failing and never s
     const r = claudeRig(copyOf(state));
     const served = await v026Serves(r, "k");
     expect({ state: state.name, foreign: served !== undefined && served === state.foreign }).toEqual({ state: state.name, foreign: false });
-    expect({ state: state.name, known: served === undefined || served === state.old || served === state.fresh }).toEqual({ state: state.name, known: true });
+    // Exactly what each row leaves it (GPT: never "nothing anywhere" passing for a reader that reads nothing).
+    const want = state.serves === "old" ? state.old : state.serves === "fresh" ? state.fresh : undefined;
+    expect({ state: state.name, served }).toEqual({ state: state.name, served: want });
     // v0.26.1's owner view: whose it is, for the marker's organization only.
     const info = new SigninStore(r.root).infoNow("k");
     if (info) expect(info.orgId).toBe(ORG);
   }
 }, 60_000);
 
-test("re-upgrade after v0.26.1 renewed a frozen state's key: its rotation is adopted (a candidate superseded, staging undone by what is provably ours), served, nothing of this release's left", async () => {
+test("re-upgrade after v0.26.1's own keeper renewed a frozen state's key: its rotation is adopted (a candidate superseded, staging undone by what is provably ours), served, nothing of this release's left", async () => {
+  let renewed = 0;
   for (const state of await frozenStates()) {
     const dir = copyOf(state);
-    const old = new SigninStore(join(dir, FACTS.folder));
-    const had = await old.credentials("k").catch(() => undefined);
     const yaml = claudeRig(dir);
-    if (!had || !(await yaml.config.load()).keys.some((each) => each.name === "k")) continue; // signed out there: v0.26.1 renews nothing
-    const rotated = credentials(Date.now() + 8 * HOUR, { refreshTokenExpiresAt: Date.now() + 20 * 24 * HOUR });
-    await old.saveCredentials("k", rotated, Date.now());
+    if (state.serves === "none") continue; // signed out there: v0.26.1 renews nothing
+    const { rotated, ran } = await v026Renew(yaml, "k", ORG);
+    expect({ state: state.name, exchanged: ran.some((each) => each.startsWith("sh:sk-ant-ort")) }).toEqual({ state: state.name, exchanged: true });
+    renewed++;
     const next = claudeRig(dir);
     await next.commits.recover(next.def);
     await reconcileLives(next);
     const life = next.lives.of(FACTS.id, "k");
-    expect({ state: state.name, withheld: life?.withheld }).toEqual({ state: state.name, withheld: undefined });
+    expect({ state: state.name, live: life?.state, withheld: life?.withheld }).toEqual({ state: state.name, live: "live", withheld: undefined });
     expect({ state: state.name, canonical: folderOf(next.root, "k")["credentials.json"] }).toEqual({ state: state.name, canonical: credentialsFile(rotated) });
     expect({ state: state.name, left: Object.keys(folderOf(next.root, "k")).filter((name) => name.startsWith(".")) }).toEqual({ state: state.name, left: [] });
   }
-}, 60_000);
+  expect(renewed).toBe(6);
+}, 120_000);
 
 test("re-upgrade after a v0.26.1 re-login of a frozen state's key: its new pair is adopted and served; this release's leftovers undone or superseded", async () => {
   for (const state of await frozenStates()) {
     const dir = copyOf(state);
-    const old = new SigninStore(join(dir, FACTS.folder));
-    const login = credentials(Date.now() + 8 * HOUR, { refreshTokenExpiresAt: Date.now() + 29 * 24 * HOUR });
-    // v0.26.1's save (its data, then its key: `saveKey`), as its ClaudeSignins does.
-    await old.save("k", login, { orgId: ORG, email: "owner@example.org", orgName: "Example Org", subscriptionType: "max" }, Date.now());
-    const yaml = claudeRig(dir);
-    if (!(await yaml.config.load()).keys.some((each) => each.name === "k")) await yaml.config.addKey("k", { provider: "anthropic", value: MARKER, note: "Claude sign-in: owner@example.org · Example Org" });
+    // v0.26.1's own sign-in: its VM, its link and code, its data, then its key with its generated note.
+    const login = await v026Login(claudeRig(dir), "k", ORG);
     const next = claudeRig(dir);
     await next.commits.recover(next.def);
     await reconcileLives(next);
-    expect({ state: state.name, withheld: next.lives.of(FACTS.id, "k")?.withheld }).toEqual({ state: state.name, withheld: undefined });
+    const life = next.lives.of(FACTS.id, "k");
+    expect({ state: state.name, live: life?.state, withheld: life?.withheld }).toEqual({ state: state.name, live: "live", withheld: undefined });
     expect({ state: state.name, canonical: folderOf(next.root, "k")["credentials.json"] }).toEqual({ state: state.name, canonical: credentialsFile(login) });
     expect({ state: state.name, left: Object.keys(folderOf(next.root, "k")).filter((name) => name.startsWith(".")) }).toEqual({ state: state.name, left: [] });
   }
@@ -172,16 +229,16 @@ test("re-upgrade after v0.26.1 removed a frozen state's key: its folder and key 
   }
 }, 60_000);
 
-test("documented residual (H3, A4): a v0.26 renewal that came back for another organization saved its tokens under matching metadata; this release adopts that pair as it is", async () => {
+test("documented residual (H3, A4): v0.26.1's own renewal that came back for another organization saved its tokens under matching metadata; this release adopts that pair as it is", async () => {
   const r = claudeRig();
   await add(r, "k", false);
-  // v0.26.1 persisted the rotated tokens before its status said another organization (it kept the rejection in memory).
-  const foreign = credentials(Date.now() + 8 * HOUR);
-  await new SigninStore(r.root).saveCredentials("k", foreign, Date.now());
+  // v0.26.1's keeper persists the rotated tokens before its status says another organization (the rejection kept in memory).
+  const { rotated: foreign } = await v026Renew(r, "k", "org-other-2222");
+  expect(folderOf(r.root, "k")["credentials.json"]).toBe(credentialsFile(foreign));
   const next = claudeRig(r.dir);
   await next.commits.recover(next.def);
   await reconcileLives(next);
-  // Nothing on disk tells it apart: served (docs/keys.md and the release notes say so; sign in again).
+  // Nothing on disk tells it apart: a live life, served (docs/keys.md and the release notes say so; sign in again).
+  expect(next.lives.of(FACTS.id, "k")).toMatchObject({ state: "live" });
   expect(next.lives.of(FACTS.id, "k")?.withheld).toBeUndefined();
-  expect(folderOf(next.root, "k")["credentials.json"]).toBe(credentialsFile(foreign));
 });

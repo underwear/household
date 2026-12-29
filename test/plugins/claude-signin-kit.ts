@@ -217,7 +217,8 @@ export function fakeContext(clock: FakeClock, stores: Map<string, FakeStore>, sc
   const ctx = {
     signal: abort.signal,
     log: { info: (text: string) => lines.push(text), warn: (text: string) => lines.push(text), error: (text: string) => lines.push(text), infoAsync: async () => {}, errorAsync: async () => {} },
-    timers: { timeout: clock.timeout, interval: () => () => {}, sleep: async (_ms: number, signal?: AbortSignal) => { if (signal?.aborted) throw new Error("aborted"); await settle(); } },
+    // Its sleeps yield to what is under way (microtasks only: never at the mercy of a busy event loop).
+    timers: { timeout: clock.timeout, interval: () => () => {}, sleep: async (_ms: number, signal?: AbortSignal) => { if (signal?.aborted) throw new Error("aborted"); for (let i = 0; i < 5; i++) await Promise.resolve(); } },
     agents: { utility: async () => fakeVm(script) },
     signins: { store: (ref: KeyRef) => { const store = stores.get(ref.key); if (!store || !store.life) throw new Error("revoked"); return store; } },
   } as unknown as Pick<PluginContext, "signins" | "agents" | "timers" | "log" | "signal">;

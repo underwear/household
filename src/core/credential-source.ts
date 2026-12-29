@@ -81,6 +81,8 @@ export interface SigninInfo {
   renewedAt?: number;
   /** Why its token is served to no one now (a stored source's key: p68-design.md §3.6, A4), with its repair (`withheldWords`). */
   withheld?: SigninWithheld;
+  /** Why no plugin keeps it now (its plugin off, failed, missing or replaced: GPT M6), in core's words; served to no one. */
+  unavailable?: string;
 }
 
 /**
@@ -93,7 +95,8 @@ export type SigninWithheld = "pending" | "foreign" | "mismatch" | "incomplete" |
 /** What the owner is told of a withheld sign-in, with its repair (`again`: how to sign key `key` in again). */
 export function withheldWords(state: SigninWithheld, again: string): string {
   switch (state) {
-    case "pending": return `a renewal's new tokens wait to be checked (Household checks again every 5 minutes); its bots get no answers meanwhile. If it stays so, sign in again: ${again}`;
+    // Checked again only while a bot runs on the key and its plugin is on (GPT M9), for a few hours (Opus M2).
+    case "pending": return `a renewal's new tokens couldn't be confirmed for the key's account yet; its bots get no answers meanwhile. Household checks again for a few hours while a bot runs on the key and its plugin is on; with none, or if it stays so, sign in again: ${again}`;
     case "foreign": return `a renewal came back signed in to another account: it is kept aside and never used. Sign in again (${again}), or remove the key`;
     case "mismatch": return `its sign-in data doesn't match the key: sign in again (${again})`;
     case "incomplete": return `a crash left its sign-in data unfinished: sign in again (${again}), or remove the key`;

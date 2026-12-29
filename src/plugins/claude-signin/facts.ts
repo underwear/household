@@ -199,6 +199,8 @@ export const CLAUDE_SIGNIN = Object.freeze({
   status: VERIFY,
   exchange: EXCHANGE,
   secrets: secretsOf,
+  // What the gateway may serve of it: the access token alone.
+  published: (canonical: string) => parseCredentials(canonical)?.accessToken,
   remindDays: 5,
   times: (canonical: string) => {
     const credentials = parseCredentials(canonical);

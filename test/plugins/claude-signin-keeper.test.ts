@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { ClaudeKeeper, RENEW_BEFORE_MS, RETRY_MS } from "../../src/plugins/claude-signin/keeper";
+import { ClaudeKeeper, RENEW_BEFORE_MS, RETRY_MS, VERIFY_TRIES } from "../../src/plugins/claude-signin/keeper";
 import { credentialsFile, EXCHANGE, parseCredentials, RENEW_STATUS, VERIFY } from "../../src/plugins/claude-signin/facts";
 import { credentials, FakeClock, fakeContext, fakeOut, FakeStore, ORG, outLog, pairFiles, refOf, settle, statusJson, vmScript } from "./claude-signin-kit";
 
@@ -159,8 +159,10 @@ test("a renewal that comes back for another organization is rejected (kept with 
   expect(exchanges(r.script)).toHaveLength(1);
 });
 
-test("a renewal whose status fails leaves its candidate pending (nothing served); a verification every 5 minutes runs the status check alone, without the refresh token, and never an exchange", async () => {
+test("a renewal whose status fails leaves its candidate pending (nothing served); verifications (after 5, then 5, 10, 20 minutes, doubling) run the status check alone, without the refresh token, and never an exchange", async () => {
   const r = rig(30 * 60_000);
+  // The renewal's tokens last 40 minutes: they run out while the verifications go on.
+  r.script.exchange = () => credentials(r.clock.now + 40 * 60_000, { refreshTokenExpiresAt: r.clock.now + 20 * 24 * HOUR });
   r.script.renewStatus = () => undefined;
   r.script.verifyStatus = () => undefined;
   const log = outLog();
@@ -171,9 +173,11 @@ test("a renewal whose status fails leaves its candidate pending (nothing served)
   expect(r.store.withheld()).toBe("pending");
   expect(r.lines.at(-1)).toContain("wait to be checked");
   // The candidate's access token runs out: Claude Code, given the refresh token, would refresh (counted by the fake).
-  await r.clock.advance(9 * HOUR);
+  await r.clock.advance(78 * 60_000);
   const verifications = r.script.ran.filter((each) => each.command === VERIFY.join(" "));
-  expect(verifications.length).toBeGreaterThanOrEqual(2);
+  expect(verifications).toHaveLength(4);
+  // Each said nothing on its own (one line for the renewal's pending candidate, none per try).
+  expect(r.lines.filter((line) => line.includes("wait to be checked"))).toHaveLength(1);
   for (const each of verifications) {
     expect(each.lease).toBe(true);
     expect(each.dispatch).toBeUndefined();
@@ -185,7 +189,8 @@ test("a renewal whose status fails leaves its candidate pending (nothing served)
   // Status answers again: promoted; its token has run out meanwhile, so it is renewed at once, and that published.
   r.script.verifyStatus = () => statusJson({ orgId: ORG });
   r.script.renewStatus = () => statusJson({ orgId: ORG });
-  await r.clock.advance(RETRY_MS + 1_000);
+  r.script.exchange = () => credentials(r.clock.now + 8 * HOUR, { refreshTokenExpiresAt: r.clock.now + 20 * 24 * HOUR });
+  await r.clock.advance(41 * 60_000);
   expect(r.store.withheld()).toBeUndefined();
   expect(r.store.promoted).toBe(2);
   expect(exchanges(r.script)).toHaveLength(2);
@@ -256,6 +261,8 @@ test("one job per key's life across keepers: a reload's keeper looking while the
   expect(r.store.promoted).toBe(1);
   // The current keeper (the reload's) is woken on the outcome: it publishes the rotated token.
   expect(secondLog.published.at(-1)).toMatchObject({ token: parseCredentials(r.store.files["credentials.json"]!)!.accessToken, rev: r.store.rev });
+  // One next look for the key (GPT minor 3: the join and the wake never arm two).
+  expect(r.clock.pending()).toHaveLength(1);
 });
 
 test("a key whose files don't match it (withheld: mismatch) is ended at once and never renewed", async () => {
@@ -281,4 +288,63 @@ test("a key whose life is gone (removed, signed in again) stays quiet: nothing p
   await r.clock.advance(HOUR);
   expect(r.script.booted).toBe(0);
   expect(r.lines).toEqual([]);
+});
+
+test("Opus M2: verifications that can't decide back off to hourly and give up after VERIFY_TRIES: the key ended with honest words, no VM boots any more", async () => {
+  const r = rig(30 * 60_000);
+  r.script.renewStatus = () => undefined;
+  r.script.verifyStatus = () => undefined;
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  await r.keeper.keep(1, [refOf("sub")], out);
+  commit();
+  await r.clock.advance(5_000);
+  await r.clock.advance(12 * HOUR);
+  expect(r.script.ran.filter((each) => each.command === VERIFY.join(" "))).toHaveLength(VERIFY_TRIES);
+  expect(log.ended).toContain("sub");
+  expect(r.lines.filter((line) => line.includes("couldn't confirm the account after its renewal"))).toHaveLength(1);
+  const booted = r.script.booted;
+  await r.clock.advance(6 * HOUR);
+  expect(r.script.booted).toBe(booted);
+});
+
+test("GPT M1: the gateway's hold on a renewal ends only once the renewed token is published (never at the job's bare outcome)", async () => {
+  const r = rig(30 * 60_000);
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  const holds: Promise<void>[] = [];
+  const renewing = out.renewing;
+  out.renewing = (ref, underway) => { if (underway) holds.push(underway); renewing(ref, underway); };
+  await r.keeper.keep(1, [refOf("sub")], out);
+  commit();
+  await r.clock.advance(2_000);
+  expect(holds).toHaveLength(1);
+  let seenAtSettle: string | undefined;
+  await holds[0]!.then(() => { seenAtSettle = log.published.at(-1)?.token; });
+  expect(seenAtSettle).toBe(parseCredentials(r.store.files["credentials.json"]!)!.accessToken);
+});
+
+test("GPT M2: a renewal waiting for its VM is given up once no keeper holds the key's life (its key removed): no exchange after the boot", async () => {
+  const r = rig(30 * 60_000);
+  const gate = Promise.withResolvers<void>();
+  const signals: AbortSignal[] = [];
+  const utility = (r.keeper as unknown as { deps: { ctx: { agents: { utility: (...args: unknown[]) => Promise<unknown> } } } }).deps.ctx.agents;
+  const boot = utility.utility;
+  utility.utility = async (...args: unknown[]) => { signals.push(args[3] as AbortSignal); await gate.promise; return boot(...args); };
+  const log = outLog();
+  const first = fakeOut(log);
+  await r.keeper.keep(1, [refOf("sub")], first.out);
+  first.commit();
+  await r.clock.advance(2_000);
+  expect(signals).toHaveLength(1);
+  // A reload without the key (removed, or no bot on it any more) commits: the waiting renewal is given up.
+  const second = fakeOut(outLog());
+  await r.keeper.keep(2, [], second.out);
+  second.commit();
+  await settle();
+  expect(signals[0]!.aborted).toBe(true);
+  gate.resolve();
+  await r.clock.advance(2_000);
+  expect(exchanges(r.script)).toHaveLength(0);
+  expect(r.lines.filter((line) => line.includes("renewal failed"))).toEqual([]);
 });

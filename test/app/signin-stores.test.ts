@@ -57,3 +57,11 @@ test("the compile refuses two owners of a plugin, a source, a marker or a folder
   }
   expect(() => compileSigninStores([...sources, { ...other, folder: "../other" }], { ...LEGACY_GRANTS, more: { signinStore: { source: "other-signin", files: ["a.json"] } } })).toThrow("folder is not a plain name");
 });
+
+test("GPT minor 5: the stored and built-in stores are checked together: a stored source sharing a built-in store's folder or marker is refused", async () => {
+  const { LEGACY_GRANTS } = await import("../../src/app/plugins");
+  const facts = LEGACY_GRANTS["claude-signin"]!.signinSource!;
+  expect(() => knownSigninStores({ ...LEGACY_GRANTS, other: { signinSource: { ...facts, id: "other-signin", folder: "codex-auth", marker: { ...facts.marker, prefix: "other-signin:" } } } })).toThrow("share a plugin, a source or a folder");
+  expect(() => knownSigninStores({ ...LEGACY_GRANTS, other: { signinSource: { ...facts, id: "other-signin", folder: "other-auth", marker: { ...facts.marker, prefix: "codex-chatgpt:x" } } } })).toThrow("overlap");
+  expect(knownSigninStores().map((each) => each.source)).toEqual(["claude-signin", "codex-chatgpt"]);
+});

@@ -82,7 +82,7 @@
 //   code inside a template's substitutions does. Homes, where a vendor may be named (AGENTS.md's seams): the adapter
 //   folders, the six registries, a bundled harness plugin's folder (`src/plugins/claude-code/`: what an agent adapter's
 //   folder was, p6-design.md D15), and a folder or file named after the vendor or `<vendor>-connector…` files or folders,
-//   or a `<vendor>-signin` folder (a sign-in plugin's, `plugins/claude-signin/`: p68-design.md §2.1).
+//   or a bundled sign-in plugin's folder `src/plugins/<vendor>-signin/` (p68-design.md §2.1), only there.
 // - home-paths counts, outside src/app/homes.ts and src/core/names.ts (where they are defined), every reference to
 //   `petVolume` or `homesDirectory` (and the homes module's names outside its allowlist and marked daemon lines),
 //   every template or concatenation ending in `.home` or into `homes/`, every `join(…)` or `resolve(…)` with a literal
@@ -351,7 +351,9 @@ export function vendorHome(file: string, vendor: string, plugins: PluginNames = 
   if (plugin !== undefined && plugins.images?.has(plugin)) return true;
   const segments = file.split("/");
   const base = segments.pop()!.replace(/\.tsx?$/, "");
-  return segments.some((segment) => segment === vendor || segment.startsWith(`${vendor}-connector`) || segment === `${vendor}-signin`) || base === vendor || base.startsWith(`${vendor}-connector`);
+  // A bundled sign-in plugin's own folder (`src/plugins/<vendor>-signin/`): that vendor's home, nowhere else.
+  if (segments[0] === "src" && segments[1] === "plugins" && segments[2] === `${vendor}-signin`) return true;
+  return segments.some((segment) => segment === vendor || segment.startsWith(`${vendor}-connector`)) || base === vendor || base.startsWith(`${vendor}-connector`);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

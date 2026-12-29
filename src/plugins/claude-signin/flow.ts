@@ -22,20 +22,27 @@ export class SigninRefused extends Error {
 export interface Poll { tries: number; everyMs: number }
 const POLL: Poll = { tries: 60, everyMs: 500 };
 
-/** The link a pane shows, alone (core checks the prompt holds exactly one, of its pin). */
-export function linkOf(pane: string): string | undefined { return LINK.exec(pane)?.[0]; }
+/**
+ * The link a pane shows, alone (core checks it against its pin): only when the pane holds exactly one link of any kind,
+ * so a second one is never dropped on the way to core's check (it waits, then the attempt ends).
+ */
+export function linkOf(pane: string): string | undefined {
+  const links = pane.match(/https?:\/\/[^\s"'<>]+/g) ?? [];
+  return links.length === 1 ? LINK.exec(links[0]!)?.[0] : undefined;
+}
 
 /** Claude sign-ins: one VM per attempt, closed at its end (its signal), once the code is in, or when it fails. */
 export class ClaudeSigninFlow implements CodeFlow {
   private readonly vms = new Map<string, PluginUtilityVm>();
 
-  constructor(private readonly ctx: Pick<PluginContext, "agents" | "timers">, private readonly source: string, private readonly poll: Poll = POLL) {}
+  constructor(private readonly ctx: Pick<PluginContext, "agents" | "timers"> & Partial<Pick<PluginContext, "secrets">>, private readonly source: string, private readonly poll: Poll = POLL) {}
 
   async start(attempt: KeySigninAttempt, progress: (phase: SigninStartPhase) => void): Promise<{ prompt: string }> {
     const agents = this.ctx.agents;
     if (!agents) throw new SigninRefused("unfinished");
     // Core's refusal of the VM (Household starting, the plugin turned off) goes through as it is: core says it in its words.
-    const vm = await agents.utility(this.source, "signin", progress);
+    // The attempt's end (cancelled, replaced, timed out) gives up its VM's wait for a place, its image and its boot.
+    const vm = await agents.utility(this.source, "signin", progress, attempt.signal);
     const close = () => { this.vms.delete(attempt.id); void vm.close().catch(() => {}); };
     if (attempt.signal.aborted) { close(); throw new SigninRefused("unfinished"); }
     attempt.signal.addEventListener("abort", close, { once: true });
@@ -69,6 +76,11 @@ export class ClaudeSigninFlow implements CodeFlow {
         if (saved.ok && saved.output.trim()) {
           const credentials = parseCredentials(saved.output);
           if (!credentials) throw new SigninRefused("login-failed");
+          // Its tokens marked for the log's redaction at once (an attempt's slots), before anything else can fail.
+          try {
+            this.ctx.secrets?.mark(`attempt:${attempt.id}:access`, credentials.accessToken, credentials.expiresAt);
+            this.ctx.secrets?.mark(`attempt:${attempt.id}:refresh`, credentials.refreshToken);
+          } catch { /* a mark never fails */ }
           const status = await vm.exec(["env", `CLAUDE_CONFIG_DIR=${CONFIG}`, "claude", "auth", "status"], undefined, 30_000);
           const account = status.ok ? parseStatus(status.output) : undefined;
           // Signed in, but not to a claude.ai account (an API key or a Console login): not a sign-in it keeps.

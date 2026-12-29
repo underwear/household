@@ -1312,6 +1312,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     changed: (source, key) => sourceValues.rebind(source, key),
     log: { info: (text) => events.info(text), warn: (text) => events.warn(text) },
     ...(deps.signinSeam ? { seam: deps.signinSeam } : {}),
+    prefixes: () => knownCredentialSources().map((source) => source.marker.prefix),
   }, signinFences);
   // A removed key's sign-in, deleted with it (its renewal cut at once), outside the reload queue, under its source's own
   // lock, its pending record written with the removal (p6-design.md §4.11). The built-in sources are always on, each
@@ -4114,10 +4115,14 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       for (const key of household.keys.filter((key) => namesSource(source, key))) {
         const info = infoOf(key);
         const said = `${source.id}.reminded.v1.${key.name}`;
-        const reminder = info && signinReminder(source, key.name, info, Date.now(), records.get(said));
-        if (!reminder) continue;
+        const told = info && signinReminder(source, key.name, info, Date.now(), records.get(said));
+        if (!told) continue;
+        // A stored source whose plugin isn't on: signing in again is refused until it is, so the reminder says so (Opus m4).
+        const reminder = source.stored && !pluginSignins.flowOn(source.id) ? { ...told, text: `${told.text} Its plugin is not on: turn it on first (Settings → Plugins).` } : told;
         const tellers = new Map<string, string>();
         for (const pet of placed) if (pet.key === key.name && roleOf(pet) !== "scout" && !tellers.has(pet.house)) tellers.set(pet.house, pet.pet);
+        // No bot on it to say it: nothing said, nothing recorded (a bot put on it later is told that day).
+        if (!tellers.size) continue;
         for (const [house, pet] of tellers) await chat.notice(house, pet, reminder.text, "notice", "home").catch(() => {});
         events.info(`${source.marker.label} '${key.name}': ${info.endsAt !== undefined && info.endsAt <= Date.now() ? "ended" : "ends soon"}; reminded`);
         records.set(said, reminder.day);

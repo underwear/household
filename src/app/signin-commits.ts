@@ -379,6 +379,9 @@ export class SigninCommits {
     const metaRead = await folder.read([facts.meta.file], meta.maxBytes);
     if (!live && !metaRead) return undefined;
     if (!live || !metaRead) return "mismatch";
+    // Each file of the pair as the source reads it (its schema, GPT M8): one the keeper can't read is no sign-in to show
+    // as signed in, said the same way everywhere.
+    if (canonical.check(live.text) !== undefined || meta.check(metaRead.text) !== undefined) return "mismatch";
     let parsed: unknown;
     try { parsed = JSON.parse(metaRead.text); } catch { return "mismatch"; }
     return parsed && typeof parsed === "object" && (parsed as Record<string, unknown>)[facts.meta.account] === account ? undefined : "mismatch";

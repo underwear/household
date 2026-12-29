@@ -1274,7 +1274,11 @@ export type UtilityPhase = "queued" | "image" | "booting";
  * and never handed over. Its VMs are closed at the end of its run.
  */
 export interface PluginAgents {
-  utility(source: string, purpose: "signin" | "renew", progress?: (phase: UtilityPhase) => void): Promise<PluginUtilityVm>;
+  /**
+   * `signal`, the caller's own: aborted while it waits for a place, its image or its boot, the VM is given up (its place
+   * freed at once, one that boots anyway closed): a sign-in cancelled, a key removed, a renewal no keeper needs.
+   */
+  utility(source: string, purpose: "signin" | "renew", progress?: (phase: UtilityPhase) => void, signal?: AbortSignal): Promise<PluginUtilityVm>;
 }
 
 /**

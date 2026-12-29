@@ -149,7 +149,15 @@ export function knownSigninStores(grants: Readonly<Record<string, LegacyGrant>> 
     const facts = grant.signinSource;
     return facts ? [Object.freeze({ plugin, source: facts.id, provider: facts.provider, marker: signinMarker(facts), folder: facts.folder, files: Object.freeze(facts.files.map((file) => file.name)), backup: staticSource(facts).backup })] : [];
   });
-  return [...stored, ...compileSigninStores(knownCredentialSources(grants), grants)];
+  const all = [...stored, ...compileSigninStores(knownCredentialSources(grants), grants)];
+  // One owner per plugin, source, folder and marker across both groups, no marker another's start (GPT minor 5): a build's
+  // mistake, never an owner's.
+  for (const of of [(each: SigninStoreSpec) => each.plugin, (each: SigninStoreSpec) => each.source, (each: SigninStoreSpec) => each.folder]) {
+    const seen = all.map(of);
+    if (new Set(seen).size !== seen.length) throw new Error("two sign-in stores share a plugin, a source or a folder");
+  }
+  for (const a of all) for (const b of all) if (a !== b && b.marker.prefix.startsWith(a.marker.prefix)) throw new Error("two sign-in stores' markers overlap");
+  return all;
 }
 
 /**

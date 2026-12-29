@@ -652,3 +652,18 @@ test("P6.8b request binding: a stored source's key is told with its life; asked 
   expect("moved" in values.outlook(file, undefined, "L2")).toBe(false);
   values.stop();
 });
+
+test("GPT M6: a stored source's key with no source registered for it (its plugin missing, or a local copy in its place) is refused as unavailable at once, never told to wait", async () => {
+  const claudeKey = { name: "claude", provider: "anthropic" as const, value: "claude-signin:org-1" };
+  const claudeUse = keyUse(claudeCodeTmux, claudeKey.provider, claudeKey.value);
+  if ("problem" in claudeUse) throw new Error(claudeUse.problem);
+  const claudePet: PlacedPet = { house: "work", pet: "sibling", agent: claudeCodeTmux, key: "claude", keyUse: claudeUse, model: "opus" };
+  const values = new SourceValues({
+    directory: tempDir(), sources: () => [], mark: () => {}, log: { info: () => {}, warn: () => {}, error: () => {} },
+    keySources: [],
+    keyLives: { stored: (id) => id === "claude-signin", life: () => "L1", current: () => true, publishable: () => true, holds: () => true },
+  });
+  (await stageSignins(values, [claudePet], [claudeKey])).commit();
+  expect(values.outlook(keySecret("claude"))).toEqual({ ended: "source-off" });
+  values.stop();
+});

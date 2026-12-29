@@ -757,8 +757,13 @@ export class SourceValues {
 
   /** Key `key`'s source, when it is a registered one (the generation in force's, else the one being applied's). */
   private keySourceOf(key: string): KeySource | undefined {
-    const id = (this.keysInForce?.managed ?? this.keysPending?.managed)?.find((each) => each.key.name === key)?.source;
+    const id = this.managedSourceOf(key);
     return id === undefined ? undefined : this.keySources().find((each) => each.id === id);
+  }
+
+  /** The source id key `key`'s managed entry names (its harness's use of its marker), whatever source is registered now. */
+  private managedSourceOf(key: string): string | undefined {
+    return (this.keysInForce?.managed ?? this.keysPending?.managed)?.find((each) => each.key.name === key)?.source;
   }
 
   /**
@@ -770,12 +775,18 @@ export class SourceValues {
    */
   private keyOutlook(key: string, signal?: AbortSignal, value?: string, intended?: string): { ended: true | "source-off" | "source-failed"; label?: string } | { moved: true } | { renewal?: Promise<void>; none?: true; life?: string } {
     const source = this.keySourceOf(key);
+    const id = this.managedSourceOf(key);
     // A stored source's key (its sign-ins core stores): the request is bound to the life it was first vetted under
     // (`life`, "" while the key has none); asked again with that binding (after a hold, right before it goes), a life
     // changed meanwhile (signed in again, removed and added) is `moved`: 503, tried again, never the successor's token.
-    const life = source && this.storedSource(source.id) ? this.liveLife(source.id, key) : undefined;
+    // Bound by the managed entry's source id, registered now or not (GPT M6).
+    const stored = id !== undefined && this.storedSource(id);
+    const life = stored ? this.liveLife(id, key) : undefined;
     if (intended !== undefined && life !== undefined && intended !== life) return { moved: true };
     const bound = life === undefined ? {} : { life };
+    // A stored source with no source registered for it (its plugin missing, or replaced by a local copy that gets none):
+    // unavailable, refused at once in the off words (§2.1's static unavailable entry), never "being renewed".
+    if (stored && !source) return { ended: "source-off" };
     // A failed plugin's source (N3) is neither on nor off: what it holds is used until its hold ends, then refused.
     const failed = source && this.failedNow(source) ? source : undefined;
     if (source && !failed && !this.keySourceOn(source)) return { ended: "source-off", ...(source.plugin ? { label: source.plugin.label } : {}) };

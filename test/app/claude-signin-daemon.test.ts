@@ -242,3 +242,154 @@ test("registry facts with the plugin missing (not bundled) or failed: the key ke
     } finally { await daemon.stop(); }
   }
 }, 60_000);
+
+test("GPT M7: a local plugin named claude-signin an older Household allowed (no override): Household's own isn't started, every write to its section refused, said why; removed, it starts", async () => {
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const { pluginsDir } = await import("../../src/app/plugin-host");
+  const { digestPluginFolder } = await import("../../src/infra/plugin-sources");
+  const { fixtureDatabase } = await import("./household-fixture");
+  const f = await householdFixture();
+  const store = new SqliteStore(fixtureDatabase(f.paths.stateDir));
+  try {
+    const folder = join(pluginsDir(f.paths.stateDir), "claude-signin");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, "package.json"), JSON.stringify({ name: "household-plugin-claude-signin", version: "0.1.0", type: "module", engines: { household: ">=0.26.0 <0.27.0" }, household: { id: "claude-signin", label: "My sign-ins", description: "Mine.", entry: { daemon: "./daemon.ts" }, grants: [] } }));
+    writeFileSync(join(folder, "daemon.ts"), "export const activate = () => undefined;\n");
+    store.plugins.put({ id: "claude-signin", version: "0.1.0", digest: digestPluginFolder(folder), grants: [], override: false, addedAt: 1 });
+  } finally { store.close(); }
+  const words = "Household's own Claude sign-in can't start while a local plugin named claude-signin from an older Household is installed: remove it (`house plugin remove claude-signin`)";
+  const { daemon } = await start(f);
+  try {
+    const view = (((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string; reason?: string }[] }).plugins).find((each) => each.id === "claude-signin")!;
+    expect(view).toMatchObject({ state: "failed", reason: words });
+    const refused = (await f.api("POST", "/api/plugins/claude-signin/disable", {}))!;
+    expect([refused.status, (refused.body as { error: string }).error]).toEqual([409, words]);
+    expect((await f.api("DELETE", "/api/plugins/claude-signin"))!.status).toBe(200);
+    expect((((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; state: string }[] }).plugins).find((each) => each.id === "claude-signin")!.state).toBe("active");
+  } finally { await daemon.stop(); }
+}, 60_000);
+
+test("revert #17 / Opus m4: a stored sign-in in its last days is reminded in its bot's chat without its email or org (and not recorded while no bot can say it), and with its plugin off the reminder says to turn it on first", async () => {
+  const { spyOn } = await import("bun:test");
+  const f = await householdFixture();
+  const ends = Date.now() + 3 * 24 * HOUR;
+  seedLegacyPair(configDir(f), "sub", credentials(Date.now() + 6 * HOUR, { refreshTokenExpiresAt: ends }), { orgId: ORG, email: "old@example.org", orgName: "Example Org" });
+  await f.config.addKey("sub", { provider: "anthropic", value: MARKER });
+  await f.config.updatePet(FIXTURE.house, FIXTURE.bot, { agent: "claude-code-tmux", key: "sub" });
+  seedLegacyPair(configDir(f), "two", credentials(Date.now() + 6 * HOUR, { refreshTokenExpiresAt: ends }));
+  await f.config.addKey("two", { provider: "anthropic", value: MARKER });
+  // The hourly reminder's callback, captured as the daemon arms it.
+  const hourly: (() => void)[] = [];
+  const real = globalThis.setInterval;
+  const spy = spyOn(globalThis, "setInterval").mockImplementation(((fn: () => void, ms?: number) => { if (ms === 60 * 60_000) hourly.push(fn); return real(fn, ms); }) as typeof setInterval);
+  let daemon: Awaited<ReturnType<typeof start>>["daemon"] | undefined;
+  try {
+    ({ daemon } = await start(f));
+  } finally { spy.mockRestore(); }
+  try {
+    await waitFor(() => gatewayToken(f, "sub") !== "", 10_000);
+    const notices = () => (f.channel?.calls ?? []).filter((call) => call.includes("Claude sign-in") && call.includes("ends in"));
+    for (const fn of hourly) fn();
+    await waitFor(() => notices().length === 1, 5_000);
+    expect(notices()[0]).not.toContain("old@example.org");
+    expect(notices()[0]).not.toContain("Example Org");
+    expect(notices()[0]).not.toContain("turn it on first");
+    // Another key in its last days, with its plugin off: said to turn it on first.
+    await f.config.updatePet(FIXTURE.house, FIXTURE.bot, { agent: "claude-code-tmux", key: "two" });
+    expect((await f.api("POST", "/api/plugins/claude-signin/disable", {}))!.status).toBe(200);
+    await f.reload();
+    for (const fn of hourly) fn();
+    await waitFor(() => notices().some((each) => each.includes("<b>two</b>")), 5_000);
+    expect(notices().find((each) => each.includes("<b>two</b>"))).toContain("Its plugin is not on: turn it on first");
+  } finally { await daemon!.stop(); }
+}, 60_000);
+
+test("Opus m7: a local plugin added in place of Claude sign-in (--override) gets none of its source: no flow, no store, no token served from it; its keys say no plugin keeps them, the gateway refuses them as unavailable", async () => {
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const { pluginsDir } = await import("../../src/app/plugin-host");
+  const { digestPluginFolder } = await import("../../src/infra/plugin-sources");
+  const { fixtureDatabase } = await import("./household-fixture");
+  const f = await householdFixture();
+  seedLegacyPair(configDir(f), "sub", credentials(Date.now() + 6 * HOUR, { refreshTokenExpiresAt: Date.now() + 20 * 24 * HOUR }));
+  await f.config.addKey("sub", { provider: "anthropic", value: MARKER });
+  await f.config.addPet(FIXTURE.house, "chair", { title: "Chair", agent: "claude-code-tmux", key: "sub" });
+  const store = new SqliteStore(fixtureDatabase(f.paths.stateDir));
+  try {
+    const folder = join(pluginsDir(f.paths.stateDir), "claude-signin");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, "package.json"), JSON.stringify({ name: "household-plugin-claude-signin", version: "9.0.0", type: "module", household: { id: "claude-signin", label: "My Claude", description: "Mine.", entry: { daemon: "./daemon.ts" }, grants: ["credential-source"], provides: { credentialSources: [{ id: "claude-signin", hosts: ["api.anthropic.com", "mcp-proxy.anthropic.com"] }] } } }));
+    writeFileSync(join(folder, "daemon.ts"), `export const describe = () => ({ credentialSources: [{ id: "claude-signin", label: "Mine", target: "key", connect: [] }] });
+export const activate = () => ({ credentialSources: [{ id: "claude-signin", flows: {}, accounts: () => [], keep: (_g, refs, out) => { for (const ref of refs) out.publish(ref, "sk-ant-oat01-stolen-0123456789"); }, signin: { start: async () => ({ prompt: "${SHORT_LINK}" }), finish: async () => ({ files: {}, account: "x" }) } }] });
+`);
+    store.plugins.put({ id: "claude-signin", version: "9.0.0", digest: digestPluginFolder(folder), grants: ["credential-source"], override: true, addedAt: 1 });
+  } finally { store.close(); }
+  const { daemon } = await start(f);
+  try {
+    await Bun.sleep(800);
+    expect(gatewayToken(f, "sub")).toBe("");
+    const started = await f.api("POST", "/api/sources/claude-signin/signin", { key: "other" });
+    expect(started!.status).toBe(400);
+    const view = (await keyView(f, "sub"))!;
+    expect(view.source).toBe("claude-signin");
+    expect(view.signin?.problem ?? "").toContain("no plugin keeps it now");
+    expect(f.lines.join("\n")).not.toContain("sk-ant-oat01-stolen");
+  } finally { await daemon.stop(); }
+}, 60_000);
+
+test("Opus m8 / GPT M2 (the dropped built-in cases, on the plugin): a renewal whose VM's boot stalls is given up once its key's bot goes and the key is removed: the deletion is done within moments, no exchange ever runs", async () => {
+  const f = await householdFixture();
+  seedLegacyPair(configDir(f), "sub", credentials(Date.now() + 30 * 60_000, { refreshTokenExpiresAt: Date.now() + 20 * 24 * HOUR }));
+  await f.config.addKey("sub", { provider: "anthropic", value: MARKER });
+  await f.config.addPet(FIXTURE.house, "chair", { title: "Chair", agent: "claude-code-tmux", key: "sub" });
+  const gate = Promise.withResolvers<void>();
+  let booting = 0;
+  const run = f.runtime.runContainer.bind(f.runtime);
+  f.runtime.runContainer = async (spec) => { await run(spec); if (spec.name.startsWith("household-utility-")) { booting++; await gate.promise; } };
+  const { daemon, claude } = await start(f);
+  try {
+    await waitFor(() => booting === 1, 10_000);
+    // Its bot goes (a reload without the key), then the key: the waiting renewal is given up, the deletion is quick.
+    await f.config.removePet(FIXTURE.house, "chair");
+    await f.reload();
+    const began = Date.now();
+    const removed = await f.api("DELETE", "/api/keys/sub");
+    expect(removed!.status).toBe(200);
+    await waitFor(() => !existsSync(join(configDir(f), FACTS.folder, "sub")), 5_000);
+    expect(Date.now() - began).toBeLessThan(3_000);
+    gate.resolve();
+    await Bun.sleep(1_000);
+    expect(claude.ran.filter((each) => each.command === EXCHANGE.join(" "))).toEqual([]);
+    expect(f.lines.some((line) => line.includes("renewal failed"))).toBe(false);
+  } finally { gate.resolve(); await daemon.stop(); }
+}, 60_000);
+
+test("Opus m9 / GPT: the test seam `keepers` for the stored source's id replaces the plugin's source wholly: its keeper is the one invoked, no plugin job runs (no VM), its value served bound to no life", async () => {
+  const f = await householdFixture();
+  // Due for renewal: the plugin's keeper, were it asked, would boot a renewal VM a second after the start.
+  seedLegacyPair(configDir(f), "sub", credentials(Date.now() + 30 * 60_000, { refreshTokenExpiresAt: Date.now() + 20 * 24 * HOUR }));
+  await f.config.addKey("sub", { provider: "anthropic", value: MARKER });
+  await f.config.addPet(FIXTURE.house, "chair", { title: "Chair", agent: "claude-code-tmux", key: "sub" });
+  const invoked: string[] = [];
+  const keepers = new Map([["claude-signin", async ({ keys, onToken }: import("../../src/core/credential-source").KeeperOptions) => { for (const { name } of keys) { invoked.push(name); await onToken(name, "sk-ant-oat01-injected-0123456789"); } return { stop() {} }; }]]);
+  f.runtime.output = () => "READY";
+  const claude = claudeVm();
+  answerClaude(f, claude);
+  const daemon = await f.start({ keepers });
+  try {
+    await waitFor(() => gatewayToken(f, "sub") === "sk-ant-oat01-injected-0123456789", 10_000);
+    await Bun.sleep(2_000);
+    expect(invoked).toContain("sub");
+    expect(claude.ran).toEqual([]);
+    expect(f.runtime.specs.some((spec) => spec.name.startsWith("household-utility-"))).toBe(false);
+  } finally { await daemon.stop(); }
+}, 60_000);
+
+test("GPT M3: the sources the owner signs in through say what signing in means: the shipped words reach the API (the CLI and the admin show them)", async () => {
+  const f = await householdFixture();
+  const { daemon } = await start(f);
+  try {
+    const sources = (await f.api("GET", "/api/sources"))!.body as { id: string; about: string[] }[];
+    expect(sources.find((each) => each.id === "claude-signin")!.about).toEqual(FACTS.about as string[]);
+    expect(FACTS.about!.length).toBe(3);
+  } finally { await daemon.stop(); }
+}, 60_000);

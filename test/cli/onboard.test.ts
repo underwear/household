@@ -195,6 +195,16 @@ test("run again with Enter: saved keys apart from new ones; what there is is pic
   expect(await config.load()).toEqual(before);
 });
 
+test("GPT M5: a saved Claude sign-in key whose note an older release generated (its email, its org) is offered with the fixed note", async () => {
+  const { config, run } = setup();
+  await run(FIRST);
+  await config.addKey("old", { provider: "anthropic", value: "claude-signin:org-1", note: "Claude sign-in: someone@example.org · Example Org" });
+  const said = (await run(["", "", "n"])).said();
+  expect(said).toContain("old ");
+  expect(said).toContain("Claude sign-in");
+  expect(said).not.toContain("someone@example.org");
+});
+
 test("run again with a new key: an Anthropic API key, with its guide; the bot stays as it is", async () => {
   const { config, run, house } = setup();
   await run(FIRST);

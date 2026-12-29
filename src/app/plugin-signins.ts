@@ -50,6 +50,8 @@ export interface PluginSigninsDeps {
   log: { info(text: string): void; warn(text: string): void };
   /** A test's points of a write (a crash, an error). */
   seam?(point: string, key: string): void | Promise<void>;
+  /** Every marker prefix Household knows (the built-in sources' too): what no shown field may hold (GPT minor 6). */
+  prefixes?(): readonly string[];
 }
 
 export class PluginSignins {
@@ -80,6 +82,13 @@ export class PluginSignins {
     return this.deps.stores.find((each) => namesFacts(each.facts, key));
   }
 
+  /** The prefixes no shown field or account may hold: every store's and every other source's Household knows. */
+  private prefixes(): string[] {
+    let more: readonly string[] = [];
+    try { more = this.deps.prefixes?.() ?? []; } catch { more = []; }
+    return [...new Set([...this.deps.stores.map((each) => each.facts.marker.prefix), ...more])];
+  }
+
   /** Source `source`'s attempts (made once). */
   attemptsOf(def: SigninStoreDef): SigninAttempts {
     let attempts = this.attempts.get(def.facts.id);
@@ -88,7 +97,7 @@ export class PluginSignins {
         def, flow: () => this.deps.flow(def.facts.id), keys: this.keys, fences: this.fences, commits: this.commits, saves: this.saves,
         keyNow: (key) => this.deps.keyNow(key),
         unavailable: () => this.unavailable(def.facts.id),
-        echo: () => ({ secrets: this.deps.secrets(), prefixes: this.deps.stores.map((each) => each.facts.marker.prefix) }),
+        echo: () => ({ secrets: this.deps.secrets(), prefixes: this.prefixes() }),
         secret: (code) => this.deps.secret(code),
         saved: (key) => this.deps.saved(key),
       });
@@ -99,7 +108,8 @@ export class PluginSignins {
 
   /** The code flows `SourceSignins` serves, one per store (`house key signin`, the admin's Keys page, setup). */
   flows(): SourceFlow[] {
-    return this.deps.stores.map((def) => ({ source: { id: def.facts.id, service: def.facts.service }, mint: { kind: "code" as const, flow: this.attemptsOf(def) } }));
+    // Its words before a sign-in starts (`about`, GPT M3) are the shipped facts', as a built-in source's were its own.
+    return this.deps.stores.map((def) => ({ source: { id: def.facts.id, service: def.facts.service, ...(def.facts.about ? { about: def.facts.about } : {}) }, mint: { kind: "code" as const, flow: this.attemptsOf(def) } }));
   }
 
   // ---- the start order (§3.9) --------------------------------------------------------------------------------------
@@ -212,6 +222,8 @@ export class PluginSignins {
         if (!def || typeof life !== "string") return false;
         const text = this.keys.readNow(source, key, life, def.facts.canonical);
         if (text === undefined) return false;
+        // The served value only, when the facts name it (an access token: never a refresh token published by mistake).
+        if (def.facts.published) { try { return def.facts.published(text) === value; } catch { return false; } }
         let values: readonly string[] = [];
         try { values = def.facts.secrets({ [def.facts.canonical]: text }); } catch { values = []; }
         return values.includes(value) || text.includes(value);
@@ -364,7 +376,7 @@ export class PluginSignins {
     const meta = this.keys.readNow(def.facts.id, key.name, life.id, def.facts.meta.file);
     const canonical = this.keys.readNow(def.facts.id, key.name, life.id, def.facts.canonical);
     if (meta === undefined && canonical === undefined) return life.withheld ? { expiresAt: 0, withheld: life.withheld } : undefined;
-    const shown = signinDisplay(def.facts, meta, account, { secrets: [...this.deps.secrets(), ...tokenRuns(canonical ?? "")], prefixes: this.deps.stores.map((each) => each.facts.marker.prefix) });
+    const shown = signinDisplay(def.facts, meta, account, { secrets: [...this.deps.secrets(), ...tokenRuns(canonical ?? "")], prefixes: this.prefixes() });
     let times: { expiresAt?: number; endsAt?: number } | undefined;
     try { times = canonical === undefined ? undefined : def.facts.times?.(canonical); } catch { times = undefined; }
     const fields = (() => { try { const value: unknown = meta === undefined ? undefined : JSON.parse(meta); return value && typeof value === "object" && !Array.isArray(value) && (value as Record<string, unknown>)[def.facts.meta.account] === account ? value as Record<string, unknown> : {}; } catch { return {}; } })();
@@ -377,7 +389,18 @@ export class PluginSignins {
       ...(typeof times?.endsAt === "number" && Number.isFinite(times.endsAt) ? { endsAt: times.endsAt } : {}),
       ...(renewedAt === undefined ? {} : { renewedAt }),
       ...(life.withheld ? { withheld: life.withheld } : {}),
+      ...this.offNow(def),
     };
+  }
+
+  /** Whether source `source`'s plugin runs its sign-ins now (a reminder to sign in again says to turn it on first otherwise). */
+  flowOn(source: string): boolean {
+    try { return !("off" in this.deps.flow(source)); } catch { return false; }
+  }
+
+  /** Why no plugin runs source `def`'s flow now (off, failed, missing, overridden), as its view says it (GPT M6). */
+  private offNow(def: SigninStoreDef): { unavailable?: string } {
+    try { const flow = this.deps.flow(def.facts.id); return "off" in flow ? { unavailable: flow.off } : {}; } catch { return {}; }
   }
 
   /** Why store key `key` (as household.yaml has it) is withheld now, if it is (status and doctor say it, m7). */
@@ -389,11 +412,15 @@ export class PluginSignins {
     return life && life.state !== "revoked" ? life.withheld : undefined;
   }
 
-  /** Each store key's times as reminders read them (its sign-in's end), from its canonical file; none when withheld. */
+  /**
+   * Each store key's times as reminders read them (its sign-in's end), from its canonical file: a key held back for a
+   * renewal's check or another account's tokens too (its canonical file is still its own sign-in, Opus m4); none for a
+   * pair that doesn't match its key or that a crash left unfinished.
+   */
   times(key: Pick<AgentKey, "name" | "provider" | "value">): { endsAt?: number } | undefined {
     const def = this.defOfKey(key);
     const life = def && this.lives.of(def.facts.id, key.name);
-    if (!def || !life || life.state === "revoked" || life.withheld) return undefined;
+    if (!def || !life || life.state === "revoked" || life.withheld === "mismatch" || life.withheld === "incomplete") return undefined;
     const canonical = this.keys.readNow(def.facts.id, key.name, life.id, def.facts.canonical);
     try { return canonical === undefined ? undefined : def.facts.times?.(canonical); } catch { return undefined; }
   }

@@ -90,6 +90,11 @@ export interface SigninFacts {
   readonly secrets: (files: Readonly<Record<string, string>>) => readonly string[];
   /** Days before a sign-in ends its bots' chats are reminded; absent: never. */
   readonly remindDays?: number;
+  /**
+   * The one value of its canonical file the gateway may serve (an access token, never the refresh token), pure;
+   * absent: any secret of the file (`secrets`).
+   */
+  readonly published?: (canonical: string) => string | undefined;
   /** Its canonical file's times (pure; undefined when it doesn't parse): the owner's `expiresAt`, reminders' end. */
   readonly times?: (canonical: string) => SigninTimes | undefined;
   /** What signing in through it means for the owner, said before a sign-in starts (plain sentences). */

@@ -1386,7 +1386,7 @@ export class PluginHost {
    * the plugin turned off), by identity: a sign-in flow that lets one through is said in core's words, which no plugin
    * can forge (its own throws are classified, H1).
    */
-  private readonly coreRefusals = new WeakSet<object>();
+  private readonly coreRefusals = new WeakMap<object, string>();
   private readonly entries = new Map<string, Entry>();
   /**
    * The digest of each local plugin's code this run has tried to import, by id, set before the import (a load that
@@ -1738,7 +1738,10 @@ export class PluginHost {
       // Classified inside the host call (H1): what the plugin throws, synchronously or as a rejection, becomes a fixed
       // code there and is never handed to the call's generic failure (its log line), nor to the owner.
       // Core's own refusal of its sign-in VM, passed through as it was (by identity), is said in core's words.
-      const classify = (thrown: unknown): { refused: SigninFlowCode } | { core: HouseholdError } => (thrown instanceof HouseholdError && this.coreRefusals.has(thrown) ? { core: thrown } : { refused: signinFlowCode(thrown) });
+      const classify = (thrown: unknown): { refused: SigninFlowCode } | { core: HouseholdError } => {
+        const words = thrown !== null && typeof thrown === "object" ? this.coreRefusals.get(thrown) : undefined;
+        return words !== undefined ? { core: new HouseholdError(words) } : { refused: signinFlowCode(thrown) };
+      };
       const guarded = <T>(run: () => T | Promise<T>) => (): Promise<{ value: T } | { refused: SigninFlowCode } | { core: HouseholdError }> => {
         try { return Promise.resolve(run()).then((value) => ({ value }), classify); }
         catch (thrown) { return Promise.resolve(classify(thrown)); }
@@ -3212,7 +3215,7 @@ export class PluginHost {
       for (const [vm, purpose] of [...held]) if (purpose === "signin" || (!unbound && !leased(vm))) void vm.close().catch(() => {});
     };
     return Object.freeze({
-      utility: async (source: string, purpose: "signin" | "renew", progress?: (phase: UtilityPhase) => void): Promise<PluginUtilityVm> => {
+      utility: async (source: string, purpose: "signin" | "renew", progress?: (phase: UtilityPhase) => void, signal?: AbortSignal): Promise<PluginUtilityVm> => {
         strict();
         const declared = typeof source === "string" && !this.signinReserved(entry, source) ? entry.manifest?.provides.credentialSources?.find((each) => each.id === source)?.utility : undefined;
         if (!declared) throw new HouseholdError(`plugin ${entry.label}: its credential source ${String(source).slice(0, 60)} boots no sign-in VMs (its manifest declares none)`);
@@ -3222,6 +3225,8 @@ export class PluginHost {
         let handed: UtilityVm | undefined;
         const opening = this.deps.utilityVms!.open({
           source, service: label, utility: { image: declared.image.harness, home: declared.home, env: declared.env ?? {} }, hosts, purpose,
+          // The caller's own giving up (a sign-in cancelled, a renewal no longer needed): its wait for a place, image or boot ends.
+          ...(signal instanceof AbortSignal ? { signal } : {}),
           // Its listener is its own code: under its generation, never failing the start.
           ...(typeof progress === "function" ? { progress: (phase: UtilityPhase) => {
             if (!gen.alive) return;
@@ -3244,7 +3249,8 @@ export class PluginHost {
           },
         });
         const vm = await opening.catch((error: unknown) => {
-          if (error instanceof HouseholdError) this.coreRefusals.add(error);
+          // Its words as core made them, kept apart: what the plugin may do to the object it is handed changes nothing (Opus m1).
+          if (error instanceof HouseholdError) this.coreRefusals.set(error, error.message);
           throw error;
         });
         handed = vm;

@@ -98,10 +98,20 @@ export function AddKeyDialog({ keys, setup, again, onClose, onDone }: {
           )}
           {/* A device sign-in's start coming up (an image, a boot): cancellable already, while the dialog is busy. */}
           {connect.startingDevice && <button type="button" className="btn" onClick={connect.cancel}>Cancel sign-in</button>}
-          {again?.signin && <p className="hint">Now: {signinAccount(again.signin, method.input.kind === "signin" ? method.input.service : "its")}. Another account moves its bots there.</p>}
+          {again?.signin && <p className="hint">Now: {signinAccount(again.signin, method.input.kind === "signin" ? method.input.service : "its")}. {againPolicy(method.input)}</p>}
           {connect.body}
         </>
       ),
     }} />
   );
+}
+
+/**
+ * What signing a key in again does with another account, by its source's policy: a stored source's key stays with its
+ * account (its organization, A5: another is refused; another member of it signing in gives the bots that member's
+ * connectors); another source's moves its bots to the account signed in.
+ */
+export function againPolicy(input: { kind: string; keepsAccount?: true; connectors?: string }): string {
+  if (input.kind !== "signin" || !input.keepsAccount) return "Another account moves its bots there.";
+  return `It stays with this account: another one goes under another key name. Someone else of the same organization signing in here gives its bots their ${input.connectors ?? "account's connectors"}.`;
 }

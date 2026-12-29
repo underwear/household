@@ -195,3 +195,23 @@ test("the harness restriction: only Claude Code may declare a use of the Claude 
   const elsewhere = new Map<string, SourceReach>([...reach, ["claude-signin", { harnesses: FACTS.harnesses, hosts: ["mcp-proxy.anthropic.com"] }]]);
   expect(describedHarnessProblem(CLAUDE_CODE, CLAUDE_CODE_MANIFEST, elsewhere)).toContain("not among the hosts that source's tokens may go to");
 });
+
+test("GPT M2 / Opus m11: a sign-in's VM is asked with its attempt's signal (a cancel gives up its place, image and boot); a pane holding two links hands core none", async () => {
+  const r = flowRig();
+  const asked: unknown[] = [];
+  const ctx = (r.flow as unknown as { ctx: { agents: { utility: (...args: unknown[]) => Promise<unknown> } } }).ctx;
+  const boot = ctx.agents.utility;
+  ctx.agents.utility = async (...args: unknown[]) => { asked.push(args[3]); return boot(...args); };
+  await r.flow.start(r.attempt, () => {});
+  expect(asked).toEqual([r.attempt.signal]);
+  const two = flowRig();
+  two.script.pane = "visit https://claude.ai/oauth/authorize?z-5ZKx9cfAuozgUxafFhnRw3NUTSsmQHFGEfmhgbGNM6A or https://evil.example/x";
+  await expect(two.flow.start(two.attempt, () => {})).rejects.toMatchObject({ signinRefused: "unfinished" });
+  expect(linkOf("one https://claude.ai/oauth/authorize?z-5ZKx9cfAuozgUxafFhnRw3NUTSsmQHFGEfmhgbGNM6A and https://claude.ai/oauth/authorize?z-5ZKx9cfAuozgUxafFhnRw3NUTSsmQHFGEfmhgbGNA")).toBeUndefined();
+});
+
+test("GPT: the gateway may serve the access token alone (never the refresh token, published by mistake)", () => {
+  const creds = credentials(1_800_000_000_000);
+  expect(FACTS.published!(credentialsFile(creds))).toBe(creds.accessToken);
+  expect(FACTS.published!("{")).toBeUndefined();
+});

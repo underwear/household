@@ -111,7 +111,8 @@ function signinView(info: KeySignin | undefined, again: string): SigninView | nu
   if (!info) return null;
   return {
     email: info.email ?? null, orgName: info.orgName ?? null, subscriptionType: info.subscriptionType ?? null, expiresAt: info.expiresAt, endsAt: info.endsAt ?? null, renewedAt: info.renewedAt ?? null,
-    withheld: info.withheld ?? null, problem: info.withheld ? withheldWords(info.withheld, `${again}, or Sign in again in the admin`) : null,
+    withheld: info.withheld ?? null,
+    problem: info.withheld ? withheldWords(info.withheld, `${again}, or Sign in again in the admin`) : info.unavailable ? `no plugin keeps it now (${info.unavailable}): it gets no new token until one does` : null,
   };
 }
 
