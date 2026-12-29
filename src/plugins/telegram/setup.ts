@@ -5,6 +5,7 @@ import { handOff } from "./release.ts";
 import { checkGroup, watchSetup } from "./first-contact.ts";
 import type { TelegramRuntime } from "./runtime.ts";
 import { botIdOf, getMe } from "./token.ts";
+import { isWebhookConflict, removeWebhook, WEBHOOK_WORDS, webhookProblem } from "./webhook.ts";
 
 /** How long a bot's name may take to come, as a form waits for it. */
 const NAME_TIMEOUT_MS = 10_000;
@@ -26,7 +27,10 @@ export function telegramSetup(runtime: TelegramRuntime, { releaseCapMs }: { rele
       const release = await runtime.takeBot(bot, { kind: "setup", stop: (said) => { why = said; stop.abort(); } }, signal);
       const api = new BotApi(runtime, token);
       try {
-        const end = await watchSetup(runtime, token, { timeoutMs, signal: AbortSignal.any([signal, stop.signal]), group, onContact, onGroup, api });
+        // A webhook set since setup asked: said in plain words, not Telegram's.
+        const end = await watchSetup(runtime, token, { timeoutMs, signal: AbortSignal.any([signal, stop.signal]), group, onContact, onGroup, api }).catch((error: unknown) => {
+          throw isWebhookConflict(error) ? runtime.lib.userError(WEBHOOK_WORDS) : error;
+        });
         // Stopped for another reader of the bot: said, so the setup shows why it no longer watches.
         if (why !== undefined && !signal.aborted) throw runtime.lib.userError(`Household stopped watching the bot: ${why}`);
         return end;
@@ -41,6 +45,8 @@ export function telegramSetup(runtime: TelegramRuntime, { releaseCapMs }: { rele
       if (!me.username) throw runtime.lib.userError("Telegram did not say the bot's name");
       return `@${me.username}`;
     },
+    botProblem: (token) => webhookProblem(runtime, token),
+    fixBotProblem: (token, _kind, problem) => removeWebhook(runtime, token, problem),
     watchChats: (token, { signal, timeoutMs, maxUpdates, seen, settled }) => watchChats(runtime, token, { signal, timeoutMs, maxUpdates, seen, ...(settled ? { settled } : {}), ...(releaseCapMs === undefined ? {} : { releaseCapMs }) }),
   };
 }

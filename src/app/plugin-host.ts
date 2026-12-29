@@ -26,7 +26,7 @@ import type { ContextBlock } from "../core/context";
 import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
-import { grantWords, type OwnerRequestKind, type PluginOwnerRequests, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, NET_TIMEOUT_MAX_MS, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type PluginTurns, type PluginProcess, type ProcessLedger, type RouteBot, type ToolCaller, type TurnEvent, type TurnTarget, type ConnectorContribution, type DescribedConnector, type PluginConnectors, type CredentialSourceContribution } from "../core/plugin";
+import { grantWords, type OwnerRequestKind, type PluginOwnerRequests, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, NET_TIMEOUT_MAX_MS, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupBotProblem, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type PluginTurns, type PluginProcess, type ProcessLedger, type RouteBot, type ToolCaller, type TurnEvent, type TurnTarget, type ConnectorContribution, type DescribedConnector, type PluginConnectors, type CredentialSourceContribution } from "../core/plugin";
 import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, SCRIPT_MAX_BYTES, ownTablePrefix, PLUGIN_ID, pluginSection, sectionWarning, validateManifest, type HarnessFiles, type PluginManifest } from "../core/plugin-manifest";
 import { pluginSettings } from "../core/plugin-settings";
 import { errorRef, type McpTool } from "../infra/mcp-server";
@@ -1278,7 +1278,7 @@ function narrowed(entry: { manifest?: PluginManifest; described?: Described }, w
 const MESSENGER_PROBLEM_MAX = 300;
 
 /** What a messenger's setup may have (`MessengerSetup`): each optional, each a function. */
-const SETUP_MEMBERS: ReadonlySet<string> = new Set(["watch", "checkChat", "botName", "resolveChat", "watchChats"]);
+const SETUP_MEMBERS: ReadonlySet<string> = new Set(["watch", "checkChat", "botName", "resolveChat", "watchChats", "botProblem", "fixBotProblem"]);
 /** A field check's members: each read once from what a messenger gives at activation (`Contributions.messenger.checks`). */
 const CHECK_MEMBERS = ["accept", "identityOf", "identify", "describe"] as const;
 
@@ -1291,6 +1291,8 @@ export interface WrappedSetup {
   botName?(token: string, kind: string): Promise<string>;
   resolveChat?(fields: Record<string, string>, member: string, kind: string): Promise<{ chat: string; owner: string; url: string }>;
   watchChats?: MessengerSetup["watchChats"];
+  botProblem?(token: string, kind: string): Promise<SetupBotProblem | undefined>;
+  fixBotProblem?(token: string, kind: string, problem: string): Promise<void>;
 }
 
 /** One line of a plugin's setup's text as the owner may be shown it: printable, at most `max` characters; empty when it is not text. */
@@ -2761,7 +2763,7 @@ export class PluginHost {
     if (setup !== undefined) {
       if (!setup || typeof setup !== "object") return "its messenger's setup is not an object of functions";
       for (const [name, member] of Object.entries(setup)) {
-        if (!SETUP_MEMBERS.has(name)) return `its messenger's setup has ${JSON.stringify(name.slice(0, 40))}, which is none of watch, checkChat, botName, resolveChat and watchChats`;
+        if (!SETUP_MEMBERS.has(name)) return `its messenger's setup has ${JSON.stringify(name.slice(0, 40))}, which is none of ${[...SETUP_MEMBERS].join(", ")}`;
         if (member !== undefined && typeof member !== "function") return `its messenger's setup's ${name} is not a function`;
       }
     }
@@ -4601,6 +4603,22 @@ export class PluginHost {
         if (!word(chat) || !word(owner) || link?.protocol !== "https:") throw fail("resolveChat gave no chat, owner and https link");
         return { chat: chat as string, owner: owner as string, url: link.href };
       };
+    }
+    if (setup.botProblem) {
+      const botProblem = setup.botProblem;
+      wrapped.botProblem = async (token, kind) => {
+        own(kind);
+        const given: unknown = await run("botProblem", () => botProblem(token, kind));
+        if (given === undefined || given === null) return undefined;
+        const { id, says, ask, declined } = typeof given === "object" ? given as Record<string, unknown> : {};
+        const problem = { says: setupLine(says, 300), ask: setupLine(ask, 100), declined: setupLine(declined, 300) };
+        if (typeof id !== "string" || !/^[a-z][a-z0-9-]{0,39}$/.test(id) || !problem.says || !problem.ask || !problem.declined) throw fail("botProblem gave no problem (id, says, ask, declined)");
+        return { id, ...problem };
+      };
+    }
+    if (setup.fixBotProblem) {
+      const fixBotProblem = setup.fixBotProblem;
+      wrapped.fixBotProblem = async (token, kind, problem) => { own(kind); await run("fixBotProblem", () => fixBotProblem(token, kind, problem)); };
     }
     if (setup.watchChats) {
       const watchChats = setup.watchChats;

@@ -106,12 +106,13 @@ function setup(overrides: Partial<OnboardDeps> = {}) {
 const GROUP = "-1001234567890";
 /**
  * The first run with Enter nearly everywhere, not starting the daemon: Claude by subscription, workspace home with its
- * suggested budget, a Telegram group with topics found by watching the bot; then the bot.
+ * suggested budget, a Telegram group with topics found by watching the bot; then the bot, on its harness's defaults.
  */
 const FIRST = [
   "", "2", "sk-ant-oat01-onboard-test", // Claude, its subscription token, the token
   "", "", "",                          // home, 4 vCPU, 8 GiB (half of the 8 / 16 GiB machine)
   "3", TOKEN, "",                      // a group with topics: the bot; Igor wrote, "that's me"; the group was found
+  "", "",                              // its bot: the harness's default model and effort
   "n",
 ];
 
@@ -129,8 +130,8 @@ test("Enter all the way: a Claude key, a workspace with a budget, a group found 
   expect(home.scouts ?? []).toEqual([]);
   expect(calls).toEqual(["start"]);
   const said = io.said();
-  expect(said).toContain("1/3  Model");
-  expect(said).not.toContain("4/");
+  expect(said).toContain("1/4  Account");
+  expect(said).not.toContain("5/");
   expect(said).not.toContain("Saved keys"); // none yet
   // The messengers, in this order, with no marks: Enter takes the first.
   expect(said).toContain([
@@ -177,19 +178,99 @@ test("Enter all the way: a Claude key, a workspace with a budget, a group found 
   expect(io.saidLines().filter((text, index, all) => all[index - 1] === "<answer>" && text !== "")).toEqual([]);
 });
 
+test("the bot step: its harness's models, then the chosen model's efforts, defaults marked; Enter keeps them and writes none", async () => {
+  const { run, house } = setup();
+  const io = await run([...FIRST.slice(0, -1), ""]);
+  const said = io.said();
+  expect(said).toContain([
+    "4/4  Bot",
+    "Which model will Assistant run on?",
+    "  1) opus [default]",
+    "  2) sonnet",
+    "  3) haiku",
+    "  4) fable",
+  ].join("\n"));
+  expect(said).toContain([
+    "How hard should it think (reasoning effort)?",
+    "  1) low",
+    "  2) medium [default]",
+    "  3) high",
+    "  4) xhigh",
+    "  5) max",
+  ].join("\n"));
+  expect(io.asked).toContain("[2] "); // Enter takes the marked effort, not the first
+  expect(said).toContain("✓ Bot Assistant: Claude Code · opus · effort medium");
+  const [pet] = (await house()).pets;
+  expect([pet!.model, pet!.reasoningEffort]).toEqual([undefined, undefined]); // it follows the harness's defaults
+});
+
+test("the bot step: another model and effort chosen are written with the bot, here and through the running Household", async () => {
+  const chose = [...FIRST.slice(0, -3), "2", "3", "n"]; // sonnet, high
+  const here = setup();
+  await here.run(chose);
+  expect((await here.house()).pets).toMatchObject([{ name: "assistant", model: "sonnet", reasoningEffort: "high" }]);
+  const sent: unknown[] = [];
+  const running = setup({ daemonUp: async () => true, async watch(_token, { group, onContact, onGroup, onListen }) {
+    onListen?.("listen-1");
+    onContact({ id: "777", name: "Igor" });
+    if (group) onGroup({ id: GROUP, title: "Home", problems: [] });
+    return "done";
+  } });
+  await running.run(chose.slice(0, -1), { commit: async (plan) => {
+    const routed = setupThroughDaemon(plan);
+    if (typeof routed === "string") throw new HouseholdError(routed);
+    return routed(async (call) => { sent.push(call.body); return { house: { pets: [{ name: "assistant" }] } }; });
+  } });
+  expect(sent).toMatchObject([{ bot: { model: "sonnet", reasoningEffort: "high" } }]);
+});
+
+test("a new bot its messenger can't read (a webhook): asked first; a yes fixes it and the wait goes on, a no says why and asks for the ids", async () => {
+  const problem = { id: "webhook", says: "This bot sends its updates to a webhook (hooks.example.com). Household needs it removed to receive messages.", ask: "Remove it?", declined: "The webhook stays, so Household can't see messages to the bot: it asks for the ids instead." };
+  const fixed: string[] = [];
+  const watched: (boolean | undefined)[] = [];
+  const more = (): Partial<OnboardDeps> => ({
+    botProblem: async () => (fixed.length ? undefined : problem),
+    fixBotProblem: async (_token, house, kind, id) => { fixed.push(`${house} ${kind} ${id}`); },
+    async watch(_token, { group, onContact, onGroup, read }) {
+      watched.push(read);
+      if (read === false) return "timeout";
+      onContact({ id: "777", name: "Igor", username: "igor" });
+      if (group) onGroup({ id: GROUP, title: "Home", problems: [] });
+      return "done";
+    },
+  });
+  // Yes: removed, then the bot watched as ever.
+  const yes = setup(more());
+  const io = await yes.run([...FIRST.slice(0, 8), "y", ...FIRST.slice(8)]);
+  expect(io.said()).toContain(problem.says);
+  expect(io.asked).toContain("Remove it? [y/N] ");
+  expect(fixed).toEqual(["home telegram-group webhook"]);
+  expect(watched).toEqual([undefined]);
+  expect((await yes.house()).people.owners).toMatchObject([{ id: "777" }]);
+  // No (Enter): said why, not watched (the wait kept unread), the ids typed.
+  fixed.length = 0;
+  watched.length = 0;
+  const no = setup({ ...more(), botProblem: async () => problem });
+  const declined = await no.run([...FIRST.slice(0, 8), "", "999", GROUP, ...FIRST.slice(9)]);
+  expect(declined.said()).toContain(problem.declined);
+  expect(declined.said()).not.toContain("send the bot any message");
+  expect([fixed, watched]).toEqual([[], [false]]);
+  expect((await no.house()).people.owners).toMatchObject([{ id: "999" }]);
+});
+
 test("the ChatGPT step signs in through the daemon's real routes: its link and code shown, the key it saves used for the bot", async () => {
   const { config, paths, run, house } = setup({ daemonUp: async () => true });
   // The real routes behind the control socket (the sign-in's Codex faked): what onboarding reads is what they answer.
   const daemon = await daemonWithRoutes(paths, config, { deviceDoneAt: 2 });
   try {
-    const io = await run(["2", "", "lab", "1", "0.5", "1", TOKEN, "n", "555"], {
+    const io = await run(["2", "", "lab", "1", "0.5", "1", TOKEN, "n", "555", "", ""], {
       signin: (source, name, terminal) => signInThroughDaemon(paths, terminal, source, name, { pollMs: 5, brief: true }),
     });
     // The step says only what to do, then a blank line, its ✓, and a blank line before the next step: no steps first,
     // nothing on starting Household or on what the sign-in is.
     const lines = io.saidLines();
     const open = lines.indexOf(`Open ${DEVICE_URL} on any device, sign in, and enter the code ${DEVICE_CODE}.`);
-    expect(lines.slice(open - 2, open + 5)).toEqual(["<answer>", "", lines[open]!, "", "✓ Signed in to ChatGPT", "", "2/3  Workspace"]);
+    expect(lines.slice(open - 2, open + 5)).toEqual(["<answer>", "", lines[open]!, "", "✓ Signed in to ChatGPT", "", "2/4  Workspace"]);
     for (const padding of ["Start the sign-in", "Starting", "Signing key", "Household's own", "stays with Household", "Setup goes on by itself", "device codes", "Sign in to ChatGPT\n"]) expect(io.said()).not.toContain(padding);
     expect((await config.load()).keys).toMatchObject([{ name: "chatgpt", provider: "openai", value: "codex-chatgpt:own-account" }]);
     expect((await house("lab")).pets).toMatchObject([{ name: "assistant", agent: "codex-app-server", key: "chatgpt" }]);
@@ -201,12 +282,12 @@ test("the Claude step signs in through the daemon's real routes: its link, the c
   const { config, paths, run } = setup({ daemonUp: async () => true });
   const daemon = await daemonWithRoutes(paths, config);
   try {
-    const io = await run(["1", "1", "code-from-page", "lab", "1", "0.5", "5"], {
+    const io = await run(["1", "1", "code-from-page", "lab", "1", "0.5", "5", "", ""], {
       signin: (source, name, terminal) => signInThroughDaemon(paths, terminal, source, name, { pollMs: 5, brief: true }),
     });
     const lines = io.saidLines();
     const open = lines.indexOf("Open this on any device and sign in to the account your bots should use:");
-    expect(lines.slice(open - 2, open + 7)).toEqual(["<answer>", "", lines[open]!, "  https://claude.example/oauth?state=abc", "<answer>", "", "✓ Signed in to Claude", "", "2/3  Workspace"]);
+    expect(lines.slice(open - 2, open + 7)).toEqual(["<answer>", "", lines[open]!, "  https://claude.example/oauth?state=abc", "<answer>", "", "✓ Signed in to Claude", "", "2/4  Workspace"]);
     expect(io.asked).toContain("Paste the code Claude shows: ");
     for (const padding of ["Signing key", "Starting", "Household renews it", "this account's connectors.", "Sign in to Claude\n"]) expect(io.said()).not.toContain(padding);
     expect((await config.load()).keys.map(({ name }) => name)).toEqual(["claude"]);
@@ -221,6 +302,7 @@ test("wrong answers are said and asked again; Codex signs in; a plain chat; a ru
     "0", "1", "0.3", "0.5",      // its budget: outside, then inside the bounds
     "", "123:nope", TOKEN,       // Enter: Bot DM Basic, the first; the token refused, then good
     "n", "abc", "555",           // not me; a typed id, wrong then right
+    "", "",                      // its bot: the defaults
   ]);
   const lab = await house("lab");
   expect(lab.resources).toEqual({ cpus: 1, memoryMiB: 512 });
@@ -269,7 +351,7 @@ test("a workspace there is keeps its channel: a new bot or another channel is th
 test("a new workspace next to one there is: its own name, budget, channel and bot", async () => {
   const { config, run } = setup();
   await run(FIRST);
-  await run(["", "2", "home", "", "", "", "3", OTHER, "", "n"]); // home is taken: the offered name
+  await run(["", "2", "home", "", "", "", "3", OTHER, "", "", "", "n"]); // home is taken: the offered name
   const houses = (await config.load()).houses;
   expect(houses.map((house) => house.name)).toEqual(["home", "home-2"]);
   expect(houses[1]).toMatchObject({ resources: { cpus: 4, memoryMiB: 8192 }, channels: [{ token: OTHER, chat: GROUP }], pets: [{ name: "assistant", key: "claude" }] });
@@ -280,7 +362,7 @@ test("nothing found by watching, or the watch fails: the ids are asked for, and 
     let checks = 0;
     const checkGroup = async (_token: string, chat: string) => ({ id: chat, title: "Home", problems: checks++ === 0 ? ["turn on Topics in the group's settings"] : [] });
     const { run, house } = setup({ watch, checkGroup });
-    const io = await run([...FIRST.slice(0, 8), "999", "12345", GROUP, "", "n"]); // the owner's id; the group's, wrong then right; Enter to check again
+    const io = await run([...FIRST.slice(0, 8), "999", "12345", GROUP, "", "", "", "n"]); // the owner's id; the group's, wrong then right; Enter to check again
     expect((await house()).people.owners).toMatchObject([{ id: "999" }]);
     expect((await house()).channels).toMatchObject([{ chat: GROUP }]);
     expect(io.said()).toContain("a negative number starting with -100");
@@ -300,7 +382,7 @@ test("a group found with something missing: said as it is found, and checked aga
     },
     checkGroup: async (_token, chat) => { const problems = fixed ? [] : ["give the bot the Delete messages right"]; fixed = true; return { id: chat, title: "Home", problems }; },
   });
-  const io = await run([...FIRST.slice(0, 9), "", "", "n"]); // that's me; Enter to check again, twice
+  const io = await run([...FIRST.slice(0, 9), "", "", "", "", "n"]); // that's me; Enter to check again, twice
   expect((await house()).channels).toMatchObject([{ kind: "telegram-group", chat: GROUP }]);
   expect(io.said()).toContain("! group Home still needs: make the bot an administrator");
   expect(io.said()).toContain("! group Home still needs: give the bot the Delete messages right");
@@ -308,7 +390,7 @@ test("a group found with something missing: said as it is found, and checked aga
 
 test("Slack: the app's two tokens, then the member ID finds the DM; the member becomes the owner", async () => {
   const { run, house } = setup();
-  const io = await run([...FIRST.slice(0, 6), "4", "xoxb-not-it", `xoxb-${"1".repeat(24)}`, `xapp-${"2".repeat(24)}`, "me", "U0123456789", ""]); // and start: where to write is said
+  const io = await run([...FIRST.slice(0, 6), "4", "xoxb-not-it", `xoxb-${"1".repeat(24)}`, `xapp-${"2".repeat(24)}`, "me", "U0123456789", "", "", ""]); // and start: where to write is said
   const home = await house();
   expect(home.channels).toMatchObject([{ kind: "slack-private", chat: "T0123456789:D0123456789", pets: ["assistant"] }]);
   expect(home.people.owners).toMatchObject([{ platform: "slack", id: "T0123456789:U0123456789" }]);
@@ -319,7 +401,7 @@ test("Slack: the app's two tokens, then the member ID finds the DM; the member b
 
 test("the channel can wait: the bot joins none, and the summary says so", async () => {
   const { run, house } = setup();
-  const io = await run([...FIRST.slice(0, 6), "5", "n"]);
+  const io = await run([...FIRST.slice(0, 6), "5", "", "", "n"]);
   const home = await house();
   expect(home.channels).toEqual([]);
   expect(home.pets).toMatchObject([{ name: "assistant" }]);
@@ -434,7 +516,7 @@ test("while it waits, Enter says again what it is waiting for; once the wait end
       return new Promise((resolve) => setTimeout(() => resolve("timeout"), 30));
     },
   });
-  const io = await run([...FIRST.slice(0, 8), "", "<wait>", "", GROUP, "n"]); // Enter while it waits; then it ends: that's me; the group's id
+  const io = await run([...FIRST.slice(0, 8), "", "<wait>", "", GROUP, "", "", "n"]); // Enter while it waits; then it ends: that's me; the group's id
   expect(io.said()).toContain("Waiting for the group: Add @house_bot to your group as an admin (Manage topics, Delete messages); if it is in the group already, send /start@house_bot there.");
   expect(io.said()).not.toContain("Waiting for your private message"); // Igor wrote already
   expect((await house()).channels).toMatchObject([{ kind: "telegram-group", chat: GROUP }]);
@@ -450,7 +532,7 @@ test("a group stuck on something: another group's id can be typed at the check, 
     },
     checkGroup: async (_token, chat) => { checked.push(chat); return { id: chat, title: "Ours", problems: chat === GROUP ? [] : ["turn on Topics in the group's settings"] }; },
   });
-  const io = await run([...FIRST.slice(0, 8), "", "", "12345", GROUP, "n"]); // that's me; Enter: check again; a wrong id, then the right one
+  const io = await run([...FIRST.slice(0, 8), "", "", "12345", GROUP, "", "", "n"]); // that's me; Enter: check again; a wrong id, then the right one
   expect(checked).toEqual(["-5198099867", GROUP]);
   expect(io.said()).toContain("a negative number starting with -100");
   expect((await house()).channels).toMatchObject([{ kind: "telegram-group", chat: GROUP }]);
@@ -482,7 +564,7 @@ test("the config written meanwhile (even a workspace deleted and made again just
     await config.createHouse("home");
     return offline(config);
   };
-  await expect(run(["", "2", "sk-ant-oat01-onboard-test", "", "n"], { commit })).rejects.toThrow("the config changed while you were answering: nothing more was written");
+  await expect(run(["", "2", "sk-ant-oat01-onboard-test", "", "", "", "n"], { commit })).rejects.toThrow("the config changed while you were answering: nothing more was written");
   expect(replaced).toBe(true);
   expect(await house()).toEqual(made); // the same as it was made again: nothing of setup in it
   expect((await config.load()).keys).toEqual([]);
@@ -495,7 +577,7 @@ test("a key chosen is replaced under its name before setup writes (another provi
     await config.addKey("main", { provider: "openai", value: "sk-proj-replaced-0123456789" });
     return offline(config);
   };
-  await expect(run(["", "", "", "", "5"], { commit })).rejects.toThrow("changed while you were answering");
+  await expect(run(["", "", "", "", "5", "", ""], { commit })).rejects.toThrow("changed while you were answering");
   expect((await config.load()).houses).toEqual([]);
 });
 test("whoever writes to the bot first and the group's title, under any name: their controls shown as codes", async () => {
@@ -549,7 +631,7 @@ test("with Household running, setup's answers go once through its own setup: a n
   expect((await config.load()).houses).toEqual([]); // nothing written here
   // A workspace there is, kept: its setup there makes a new one, so it is refused, said where to go.
   await config.createHouse("home");
-  await expect(run(["", "2", "sk-ant-oat01-onboard-test", ""], { commit: (plan) => through(plan) })).rejects.toThrow("Household is running: its setup makes a new workspace, and you chose to keep 'home'");
+  await expect(run(["", "2", "sk-ant-oat01-onboard-test", "", "", ""], { commit: (plan) => through(plan) })).rejects.toThrow("Household is running: its setup makes a new workspace, and you chose to keep 'home'");
   // A bot it was not watching for this setup (no wait to take over): refused.
   const plan: SetupPlan = { provider: "anthropic", revision: { count: 0, digest: "" }, key: { name: "claude", kept: false, saw: { provider: "anthropic", kind: null } }, house: { name: "lab", kept: false, cpus: 1, memoryMiB: 512 }, channel: { how: "bot", label: "Telegram", kind: "telegram-private", chat: "777", bot: "@house_bot", token: TOKEN, platform: "telegram", owner: "777", group: false } };
   expect(setupThroughDaemon(plan)).toContain("was not watching @house_bot for this setup");
@@ -575,7 +657,7 @@ test("a group Household watched for (by its wait) is checked again through that 
     if (typeof routed === "string") throw new HouseholdError(routed);
     return routed(async (call) => { sent.push(call.body); return { house: { pets: [{ name: "assistant" }] } }; });
   };
-  await run([...FIRST.slice(0, 8), "", ""], { commit: (plan) => through(plan) }); // that's me; Enter: checked again
+  await run([...FIRST.slice(0, 8), "", "", "", ""], { commit: (plan) => through(plan) }); // that's me; Enter: checked again
   expect([fixed, rechecked]).toEqual([true, ["listen-1"]]);
   expect(sent).toMatchObject([{ channel: { telegram: { listen: "listen-1", owner: "777", chat: GROUP } } }]);
   // Another group's id typed at that step: refused there.

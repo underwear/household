@@ -56,8 +56,7 @@ Read https://agents-household.dev/llms.txt and help me set up Household on my ma
 
 ```sh
 curl -fsSL https://agents-household.dev/install.sh | sh
-house onboard   # a model key, a workspace, a Telegram or Slack channel, a first bot — step by step
-house start
+house onboard   # starts Household and opens its setup in the browser (house onboard --cli: step by step in the terminal)
 ```
 
 `house dashboard` signs you in to the web admin, `house update` moves to the newest release, `house --help` lists everything else.

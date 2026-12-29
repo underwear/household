@@ -13,7 +13,7 @@ Done when the user writes to their bot in their messenger and it answers. `house
    until then use `~/.household/bin/house`. `house --version` shows the release.
 3. **Check the host**: `house doctor` says whether microVMs can run here.
 
-Steps 4–8 are what `house onboard` asks for, one at a time, in a terminal; the user can run it instead of you
+Steps 4–8 are what `house onboard --cli` asks for, one at a time, in a terminal (`house onboard` opens the same setup in the browser); the user can run it instead of you
 doing them (it needs a real terminal, it asks questions).
 
 4. **A key** for the harness the user wants. Ask which account: the bots work as it, and use its plan.
@@ -35,15 +35,15 @@ doing them (it needs a real terminal, it asks questions).
    the user wants the bot to act as that account in them: `--setting claudeAiConnectors=true` (Claude's
    claude.ai connectors) or `--setting chatgptApps=true` (ChatGPT's apps). A pasted token or an API key has none.
 7. **Scouts on**: `house features my-workspace scouts=on`.
-8. **A channel** for the workspace. Recommended: a **Telegram group with topics**:
+8. **A channel** for the workspace, for example a **Telegram group with topics**:
    - the user creates a bot with @BotFather, makes a group with **Topics** on, and adds the bot as an admin
      with Manage topics and Delete messages; the group's id (`-100…`) is after `#` in its Telegram Web address;
    - the user presses Start in a private chat with the bot;
    - `house owner add my-workspace telegram <their numeric user id>` (e.g. from @userinfobot);
    - `house channel add my-workspace --kind telegram-group --chat <group id> --bots assistant` (token on stdin).
 
-   Other kinds, the same way: `telegram-private` (the bot's own threads: Telegram's Threaded Mode, still beta,
-   turned on in BotFather's Mini App → Bot Settings → Threads Settings; the chat is the user's id),
+   Other kinds, the same way: `telegram-private` (the bot's own threads: Telegram's Threaded Mode, turned on in
+   BotFather's Mini App → Bot Settings → Threads Settings; the chat is the user's id),
    `telegram-dm` (one plain chat; the chat is the user's id) or a Slack DM (see https://agents-household.dev/docs/channels/#slack).
 9. **Running for good**: `house start` as a launchd / systemd user service that restarts it whenever it exits,
    a clean exit too (an update's restart, a stop that is not the service's own): launchd `KeepAlive` `true`

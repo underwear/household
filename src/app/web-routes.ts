@@ -60,7 +60,7 @@ import type { SourceSignins } from "./source-signins";
 import type { KeySignin } from "./keys";
 import type { Onboarding } from "./onboarding";
 import type { ChatWatches } from "./chat-watches";
-import { DEFAULT_BOT, defaultBotSize, offHarnessWords, setupCatalog, type SetupCatalog } from "../core/onboarding";
+import { DEFAULT_BOT, botChoice, defaultBotSize, offHarnessWords, setupCatalog, type SetupCatalog } from "../core/onboarding";
 import { harnessWantedIn } from "./bundled-kinds";
 import { assertName } from "../core/names";
 import type { AlsoChannel } from "../infra/config-store";
@@ -298,6 +298,8 @@ const setupBody = z.strictObject({
     z.strictObject({ telegram: z.strictObject({ listen: z.string(), owner: z.string(), chat: z.string().nullish() }) }),
     z.strictObject({ slack: z.strictObject({ token: z.string(), appToken: z.string(), member: z.string() }) }),
   ]).nullish(),
+  // Its bot's model and reasoning effort, of what its harness declares; left out: the harness's defaults.
+  bot: z.strictObject({ model: z.string().nullish(), reasoningEffort: z.string().nullish() }).nullish(),
 });
 /** What the admin says of an owner on a platform this Household does not have. */
 const UNKNOWN_PLATFORM_OWNER = "This Household doesn't have this platform (one removed, or the config is from a newer Household): the owner is kept as written and makes nobody an owner. Remove it, or add the platform back.";
@@ -904,6 +906,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
     if (!agent) throw new HouseholdError(`Setup adds keys for ${setup.providers.map((each) => each.label).join(" or ") || "no provider"} only, not ${shownName(provider ?? "", "provider")}`);
     // Its harness runs bots now (checked again here, at creation: a plugin may have gone off since the page was read).
     if (!offered.runnable || !deps.agents.has(agent)) throw new HouseholdError(offHarnessWords(offered));
+    // Its bot's model and effort, checked against what the harness declares (only what is not a default is written).
+    const chosen = botChoice(deps.agents.get(agent)!, body.bot ?? {});
+    if ("refused" in chosen) throw new HouseholdError(chosen.refused);
     // The channel, checked with its service before anything is written.
     let channel: { fields: { kind: string; chat: string } & Record<string, string>; also: AlsoChannel[]; owner: { platform: string; id: string }; listen?: string } | undefined;
     if (body.channel && "telegram" in body.channel) {
@@ -951,7 +956,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       await tx.createHouse(house, options);
       await tx.setWorkspaceResources(house, budget);
       if (channel) await tx.addChannel(house, channel.fields, channel.also, channel.owner);
-      await tx.addPet(house, pet, { agent, key: keyName, title: DEFAULT_BOT.title, ...defaultBotSize(budget), lifecycle: DEFAULT_LIFECYCLE }, channel ? [channel.fields.chat] : [], {
+      await tx.addPet(house, pet, { agent, key: keyName, title: DEFAULT_BOT.title, ...defaultBotSize(budget), lifecycle: DEFAULT_LIFECYCLE, ...chosen }, channel ? [channel.fields.chat] : [], {
         // Under the config's lock, with the config this edit writes: an off committed first counts before the registry hears of it.
         precondition: (locked) => (runsNow() && harnessWantedIn(locked.plugins, agent) ? undefined : offHarnessWords(offered)),
       });

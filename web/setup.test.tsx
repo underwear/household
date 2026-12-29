@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { withClaudeCode } from "../test/plugins/claude-code-kit";
 import { renderToStaticMarkup } from "react-dom/server";
-import { SetupPage, setupFields, signedInDraft, type SetupDraft } from "./components/setup";
+import { BotStep, SetupPage, TelegramBot, setupFields, signedInDraft, type SetupDraft } from "./components/setup";
 import { CHANNELS, guidePieces } from "../src/core/onboarding";
 import { setupCatalogOf } from "../src/app/agents";
 import { routeOf } from "./router";
@@ -11,8 +11,10 @@ const HOST = { cpus: 8, memoryMiB: 16384 };
 /** What /api/me gives: the catalog of the built-in harnesses and sources. */
 const SETUP = setupCatalogOf(withClaudeCode());
 const claude = { name: "claude", provider: "anthropic", kind: "subscription" } as KeyView;
+/** The harnesses as /api/me describes them: their models, each with its efforts. */
+const AGENTS = [...withClaudeCode().values()].map(({ name, label, models, defaultModel, modelOptions }) => ({ name, label, models, defaultModel, modelOptions: models.map((id) => modelOptions?.(id) ?? { id, label: id }) }));
 const page = (props: Partial<Parameters<typeof SetupPage>[0]>) =>
-  renderToStaticMarkup(<SetupPage houses={[]} keys={[]} agents={[{ name: "claude-code-tmux" }, { name: "codex-app-server" }]} setup={SETUP} host={HOST} refresh={async () => {}} {...props} />);
+  renderToStaticMarkup(<SetupPage houses={[]} keys={[]} agents={AGENTS} setup={SETUP} host={HOST} refresh={async () => {}} {...props} />);
 const current = (html: string) => /<li class="setup-step current" aria-current="step">.*?<span class="setup-name">([^<]+)</.exec(html)?.[1];
 const steps = (html: string) => [...html.matchAll(/<li class="setup-step (\w+)"/g)].map((match) => match[1]);
 
@@ -28,17 +30,19 @@ test("/setup is the guided setup", () => {
 
 test("the stepper: every step, the current one with its screens; what is chosen is said and can be opened again", () => {
   const fresh = page({});
-  expect(current(fresh)).toBe("Model");
-  expect(steps(fresh)).toEqual(["current", "todo", "todo", "todo"]);
+  expect(current(fresh)).toBe("Account");
+  expect(steps(fresh)).toEqual(["current", "todo", "todo", "todo", "todo"]);
   expect(fresh).toContain('<ol class="setup-subs"><li class="current"><span class="setup-sub">Provider</span></li><li><span class="setup-sub">Sign-in</span></li><li><span class="setup-sub">Connect</span></li></ol>');
   expect(fresh).not.toContain('<button type="button" class="setup-head">'); // nothing chosen, nothing to go back to
 
   const channel = page({ initial: { key: chosen.key, workspace: chosen.workspace } });
   expect(current(channel)).toBe("Channel");
-  expect(steps(channel)).toEqual(["done", "done", "current", "todo"]);
+  // The bot's step is done as soon as the account is known: its harness's defaults, chosen until another is.
+  expect(steps(channel)).toEqual(["done", "done", "current", "done", "todo"]);
   expect(channel).toContain('<span class="setup-summary">Claude · claude</span>');
   expect(channel).toContain('<span class="setup-summary">home · 4 vCPU · 8 GiB</span>');
-  expect(channel.match(/<button type="button" class="setup-head">/g)).toHaveLength(2);
+  expect(channel).toContain('<span class="setup-summary">Claude Code · opus · effort medium</span>');
+  expect(channel.match(/<button type="button" class="setup-head">/g)).toHaveLength(3);
 });
 
 test("the model: saved keys apart from adding a new one; each way to sign in has its own guide", () => {
@@ -81,8 +85,10 @@ test("review: everything chosen in one list, each with Change, setup's own bot, 
   expect(html).toContain("Telegram, Groups with topics · @home_bot");
   expect(html).toContain("owner Igor · group Family");
   expect(html).toContain("🤖 Assistant");
-  expect(html).toContain("Claude Code · 2 vCPU · 1 GiB");
-  expect(html.match(/>Change</g)).toHaveLength(3); // the bot is setup's own
+  expect(html).toContain("Claude Code · opus · effort medium · 2 vCPU · 1 GiB");
+  expect(html.match(/>Change</g)).toHaveLength(4); // the bot's too: its model and effort
+  // What was chosen in the bot's step, in its row.
+  expect(page({ initial: { ...chosen, bot: { model: "sonnet", reasoningEffort: "high" } } })).toContain("Claude Code · sonnet · effort high · 2 vCPU · 1 GiB");
   expect(html).toContain(">Set it all up<");
 });
 
@@ -136,4 +142,32 @@ test("a key a sign-in saved goes on as it is now (its provider and kind: setup r
   for (const keys of [[claude], [{ ...saved, provider: "openai" }], [{ ...saved, source: null, kind: "API key" }]] as KeyView[][]) {
     expect(() => signedInDraft(method, "claude-2", keys)).toThrow("The key claude-2 is not the one this sign-in saved: sign in again");
   }
+});
+
+test("the bot's step: its harness's models and the chosen one's efforts, the defaults marked and chosen; only what is not a default is sent", () => {
+  const html = renderToStaticMarkup(<BotStep bot={{ label: "Claude Code", defaultModel: "opus", models: [
+    { id: "opus", label: "opus", efforts: ["low", "medium", "high"], defaultEffort: "medium" },
+    { id: "plain", label: "plain", efforts: [] },
+  ] }} onDone={() => {}} />);
+  expect(html).toContain("Which model will Assistant run on?");
+  expect(html).toContain('opus<span class="soon">Default</span>');
+  expect(html).toMatch(/checked="" value="opus"/);
+  expect(html).toContain('<legend class="field-label">Reasoning effort</legend>');
+  expect(html).toContain('medium<span class="soon">Default</span>');
+  expect(html).toMatch(/checked="" value="medium"/);
+  // A model with no efforts asks none.
+  const plain = renderToStaticMarkup(<BotStep bot={{ label: "H", defaultModel: "plain", models: [{ id: "plain", label: "plain", efforts: [] }] }} onDone={() => {}} />);
+  expect(plain).not.toContain("Reasoning effort");
+  // The request: the defaults as nothing, another choice as it is.
+  expect(setupFields({ ...chosen, bot: {} })).not.toHaveProperty("bot");
+  expect(setupFields({ ...chosen, bot: { model: "sonnet", reasoningEffort: "high" } })).toMatchObject({ bot: { model: "sonnet", reasoningEffort: "high" } });
+});
+
+test("a new bot its messenger can't read (a webhook): what it is, a button to fix it, and keeping it (its ids typed then)", () => {
+  const problem = { id: "webhook", says: "This bot sends its updates to a webhook (hooks.example.com). Household needs it removed to receive messages.", ask: "Remove it?", declined: "The webhook stays, so Household can't see messages to the bot: it asks for the ids instead." };
+  const html = renderToStaticMarkup(<TelegramBot option={CHANNELS[0]!} house="home" back={() => {}} onDone={() => {}} initialProblem={problem} />);
+  expect(html).toContain(problem.says);
+  expect(html).toContain(">Remove it</button>");
+  expect(html).toContain(">Keep it</button>");
+  expect(html).toContain(`If you keep it: ${problem.declined.replace(/'/g, "&#x27;")}`);
 });

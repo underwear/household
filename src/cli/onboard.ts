@@ -9,9 +9,10 @@ import { DEFAULT_LIFECYCLE } from "../core/lifecycle";
 import { assertName, shownName } from "../core/names";
 import type { Provider } from "../core/keys";
 import { UnknownOutcome } from "../infra/control-socket";
-import { CHANNELS, DEFAULT_BOT, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize, guidePieces, noHarnessWords, offHarnessWords, runnableProviders, suggestedBudget, type ChannelOption, type Contact, type FoundGroup, type KeyMethod, type SetupCatalog, type WatchBot } from "../core/onboarding";
+import { CHANNELS, DEFAULT_BOT, SLACK_MEMBER_STEPS, botChoice, botModelOptions, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize, guidePieces, noHarnessWords, offHarnessWords, runnableProviders, suggestedBudget, type ChannelOption, type Contact, type FoundGroup, type KeyMethod, type SetupCatalog, type WatchBot } from "../core/onboarding";
 import { gib, petCpuSchema, petMemorySchema, workspaceBudget, type HostCapacity } from "../core/resources";
 import type { AlsoChannel, ConfigStore } from "../infra/config-store";
+import type { SetupBotProblem } from "../core/plugin";
 import type { EditPlan, Routed } from "../app/config-writes";
 import { askOr, bold, choose, confirm, dim, green, until, yellow, type Terminal } from "./terminal";
 import { inline } from "./print";
@@ -47,6 +48,13 @@ export interface OnboardDeps {
   /** Key `name` signed in through source `source`, by the daemon (it makes every sign-in), at `terminal`. */
   signin(source: string, name: string, terminal: Terminal): Promise<void>;
   capacity: HostCapacity;
+  /**
+   * What keeps Household from reading a new bot of `kind` for workspace `house` that the owner may fix, once asked (its
+   * messenger's words: a webhook set elsewhere, say); none when the messenger says nothing, or no daemon runs it.
+   */
+  botProblem?(token: string, house: string, kind: string): Promise<SetupBotProblem | undefined>;
+  /** Fixes it (by its id), after the owner said yes. */
+  fixBotProblem?(token: string, house: string, kind: string, problem: string): Promise<void>;
   /** What this machine still lacks to run pets (said up front, not a stop). */
   missing(): Promise<string[]>;
   daemonUp(): Promise<boolean>;
@@ -86,6 +94,8 @@ export interface SetupPlan {
   /** A workspace there is (`shown`: as it was when it was chosen), or a new one with its budget. */
   house: { name: string; kept: true; shown: string } | { name: string; kept: false; cpus: number; memoryMiB: number };
   channel?: PlannedChannel;
+  /** Its bot's model and reasoning effort, as chosen (setup writes only what is not a default); absent: the defaults. */
+  bot?: { model?: string; reasoningEffort?: string };
   /**
    * The config's revision as the workspace was chosen (its write count and digest): changed by the time setup writes,
    * what was chosen of it (a key, a workspace, a channel there) can't be told to be the same (one deleted and made again
@@ -109,7 +119,7 @@ export type PlannedChannel =
 /** What setup wrote: the workspace's bot, whether the workspace is new, where (`via`), and whether it was still applying. */
 export interface Committed { pet: string; created: boolean; via: "daemon" | "here"; applying?: boolean }
 
-const STEPS = 3;
+const STEPS = 4;
 const step = (terminal: Terminal, n: number, title: string) => terminal.say(`${bold(`${n}/${STEPS}  ${title}`)}`);
 
 /** A guide line for the terminal: `code` and **bold** in bold, a link as its words and then its address. */
@@ -172,7 +182,7 @@ export async function onboard(given: OnboardDeps): Promise<void> {
   for (const problem of await deps.missing()) t.say(yellow(`  ! ${problem}`));
   t.say();
 
-  step(t, 1, "Model");
+  step(t, 1, "Account");
   t.say(dim("Bots never see the key: Household's gateway adds it to their requests."));
   const { key, provider } = await modelKey(deps, outcome);
 
@@ -186,8 +196,11 @@ export async function onboard(given: OnboardDeps): Promise<void> {
   t.say(dim("Where you talk to your bots. More channels can be added later in the admin."));
   const channel = await channelOf(deps, house, outcome);
 
+  step(t, 4, "Bot");
+  const bot = await botStep(deps, house, provider);
+
   t.say(`${green("✓")} Got everything. Setting it up, please wait…`);
-  const plan: SetupPlan = { provider, key, house, revision, ...(channel ? { channel } : {}) };
+  const plan: SetupPlan = { provider, key, house, revision, ...(channel ? { channel } : {}), ...(bot ? { bot } : {}) };
   const commit = deps.commit ?? ((_plan, offline) => offline(config));
   const { pet, via, applying } = await commit(plan, (store) => commitHere(deps, store, plan, outcome));
   // Written through the running Household (its setup applies it itself, said as it answered), or here with it stopped.
@@ -269,7 +282,7 @@ async function modelKey(deps: OnboardDeps, outcome: Outcome): Promise<{ key: Set
   const providers = runnableProviders(deps.setup);
   if (!providers.length) throw new HouseholdError(noHarnessWords(deps.setup));
   const saved = household.keys.filter((key) => providers.some((each) => each.id === key.provider));
-  const picked = await choose<string>(t, "Which model will your bots use?", [
+  const picked = await choose<string>(t, "Which account will your bots run on?", [
     ...saved.map((key, index) => ({
       value: `key:${key.name}`,
       label: `${key.name} ${dim(`— ${providers.find((each) => each.id === key.provider)!.label}${key.note ? `, ${key.note}` : ""}`)}`,
@@ -431,8 +444,24 @@ async function telegram(deps: OnboardDeps, house: string, chosen: ChannelOption)
   let contact: Contact | undefined;
   let group: FoundGroup | undefined;
   let listen: string | undefined;
+  // What keeps Household from reading the bot (a webhook set elsewhere), asked about before it is waited for: fixed only on a yes.
+  const problem = running ? undefined : await deps.botProblem?.(token, house, chosen.kind);
+  let kept = false;
+  if (problem) {
+    t.say(problem.says);
+    if (await confirm(t, problem.ask, false)) {
+      await deps.fixBotProblem!(token, house, chosen.kind, problem.id);
+      t.say(`${green("✓")} Done.`);
+    } else {
+      t.say(dim(problem.declined));
+      kept = true;
+    }
+  }
   if (running) {
     t.say(dim(`Household already runs ${bot}, so it cannot watch it here.`));
+  } else if (kept) {
+    // Not read, but the wait kept for setup (a running Household hands the bot over by it): the ids are asked for below.
+    await deps.watch(token, { group: needsGroup, house, kind: chosen.kind, signal: AbortSignal.timeout(30_000), read: false, onListen: (found) => { listen = found; }, onContact: () => {}, onGroup: () => {} }).catch(() => "timeout" as const);
   } else {
     const groupHow = `Add ${bot} to your group as an admin (Manage topics, Delete messages); if it is in the group already, send ${bold(`/start@${bot.slice(1)}`)} there.`;
     t.say(`Now open ${bold(`https://t.me/${bot.slice(1)}`)} and send the bot any message in a private chat (Start works): you become the workspace's owner.`);
@@ -525,8 +554,42 @@ async function slack(deps: OnboardDeps, house: string, chosen: ChannelOption): P
 
 // ── The bot ─────────────────────────────────────────────────────────────────────────────────────────────────
 
+/**
+ * The new bot's model, then its reasoning effort, from what its harness declares; Enter keeps each default (marked).
+ * None asked when the workspace keeps the bot it has; no effort asked of a model that takes none.
+ */
+async function botStep(deps: OnboardDeps, house: SetupPlan["house"], provider: Provider): Promise<SetupPlan["bot"]> {
+  const { terminal: t } = deps;
+  const kept = house.kept ? findHouse(await deps.config.load(), house.name)?.pets.find((pet) => roleOf(pet) === "bot") : undefined;
+  if (kept) {
+    done(t, `Bot ${kept.title ?? kept.name}, as it is`);
+    return undefined;
+  }
+  const offered = deps.setup.providers.find((each) => each.id === provider);
+  const harness = offered && (deps.agents ?? knownAgents()).get(offered.harness);
+  if (!offered || !harness) return undefined;
+  const models = botModelOptions(harness.models, (id) => harness.modelOptions?.(id));
+  const defaultAt = Math.max(0, models.findIndex((each) => each.id === harness.defaultModel));
+  const model = models.length > 1
+    ? await choose(t, `Which model will ${DEFAULT_BOT.title} run on?`, models.map((each, index) => ({ value: each.id, label: index === defaultAt ? `${each.label} ${yellow("[default]")}` : each.label })), defaultAt)
+    : harness.defaultModel;
+  const declared = models.find((each) => each.id === model);
+  const efforts = declared?.efforts ?? [];
+  const effortAt = Math.max(0, efforts.indexOf(declared?.defaultEffort ?? ""));
+  const effort = efforts.length > 1
+    ? await choose(t, "How hard should it think (reasoning effort)?", efforts.map((each, index) => ({ value: each, label: index === effortAt && declared?.defaultEffort ? `${each} ${yellow("[default]")}` : each })), effortAt)
+    : undefined;
+  done(t, `Bot ${DEFAULT_BOT.title}: ${offered.harnessLabel} · ${declared?.label ?? model}${effort ? ` · effort ${effort}` : ""}`);
+  // Only what is not a default: a bot left on them follows its harness's.
+  const chosen = {
+    ...(model === harness.defaultModel ? {} : { model }),
+    ...(effort === undefined || effort === declared?.defaultEffort ? {} : { reasoningEffort: effort }),
+  };
+  return Object.keys(chosen).length ? chosen : undefined;
+}
+
 /** The house's bot: the one it has, or setup's own (DEFAULT_BOT) on the key chosen, sized within the budget left. */
-async function botOf(deps: OnboardDeps, config: ConfigStore, house: string, provider: Provider, key: string, chat: string | undefined, outcome: Outcome, scoped?: HarnessMap): Promise<string> {
+async function botOf(deps: OnboardDeps, config: ConfigStore, house: string, provider: Provider, key: string, chat: string | undefined, outcome: Outcome, scoped?: HarnessMap, given: SetupPlan["bot"] = {}): Promise<string> {
   const found = findHouse(await config.load(), house)!;
   const own = found.pets.filter((pet) => roleOf(pet) === "bot");
   if (own.length) {
@@ -542,8 +605,13 @@ async function botOf(deps: OnboardDeps, config: ConfigStore, house: string, prov
   // Checked again as the bot is made: its harness runs bots now, asked afresh under the config's lock with the config
   // the bot is written into (`addPet`'s precondition): an off committed first counts.
   if (!offered.runnable || (deps.agents && !deps.agents.has(agent))) throw new HouseholdError(offHarnessWords(offered));
+  // Its model and effort as the admin's setup checks them: of what the harness declares, only what is not a default.
+  // A harness the store does not have is refused by the precondition below, in its words.
+  const facts = (scoped ?? deps.agents ?? knownAgents()).get(agent) ?? deps.agents?.get(agent);
+  const chosen = facts ? botChoice(facts, given) : {};
+  if ("refused" in chosen) throw new HouseholdError(chosen.refused);
   const runnable = deps.runnable;
-  await config.addPet(house, pet, { agent, key, title: DEFAULT_BOT.title, ...defaultBotSize(free), lifecycle: DEFAULT_LIFECYCLE }, chat ? [chat] : [], {
+  await config.addPet(house, pet, { agent, key, title: DEFAULT_BOT.title, ...defaultBotSize(free), lifecycle: DEFAULT_LIFECYCLE, ...chosen }, chat ? [chat] : [], {
     // `scoped`: written here, its harness one of those the change's store was made with (the database read too).
     precondition: async (locked) => ((scoped === undefined || (scoped.has(agent) && harnessWantedIn(locked.plugins, agent))) && (!runnable || (await runnable(agent, locked))) ? undefined : offHarnessWords(offered)),
   });
@@ -596,7 +664,7 @@ async function commitHere(deps: OnboardDeps, config: ConfigStore, plan: SetupPla
       const { own, also } = await fields(config, tx, channel.kind, given, read, house.name);
       await tx.addChannel(house.name, { kind: channel.kind, ...own, chat: channel.chat }, also, { platform: channel.platform, id: channel.owner });
     }
-    const pet = await botOf(deps, tx, house.name, plan.provider, key.name, channel?.chat, outcome, deps.harnessesIn?.(config) ?? deps.agents);
+    const pet = await botOf(deps, tx, house.name, plan.provider, key.name, channel?.chat, outcome, deps.harnessesIn?.(config) ?? deps.agents, plan.bot);
     // A new workspace's features as it has them: setup turns none on (scouts, sideworkers) and asks about none.
     return { pet, created: !house.kept, via: "here" as const };
   });
@@ -620,6 +688,7 @@ export function setupThroughDaemon(plan: SetupPlan): ((send: (call: Routed) => P
     // plugin-ids: house onboard hands Telegram's and Slack's channel steps to the running Household's setup until plugins bring their own setup (step 5)
     channel: channel?.how === "bot" ? { [channel.platform]: { listen: channel.listen!, owner: channel.owner, ...(channel.group ? { chat: channel.chat } : {}) } }
       : channel?.how === "member" ? { [channel.platform]: { ...channel.tokens, member: channel.member } } : null,
+    ...(plan.bot ? { bot: plan.bot } : {}),
   };
   return async (send) => {
     const answer = await send({ method: "POST", path: "/api/onboarding/setup", body, expects: "house", of: house.name }) as { house: { pets: { name: string }[] }; applying?: unknown };

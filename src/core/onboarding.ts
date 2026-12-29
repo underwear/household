@@ -1,3 +1,4 @@
+import type { AgentModel } from "./agent";
 import type { Provider } from "./keys";
 import { DEFAULT_PET_CPUS, DEFAULT_PET_MEMORY_MIB } from "./resources";
 
@@ -309,6 +310,8 @@ export type WatchBot = (token: string, options: {
    * to hand the bot over to it by that id (`POST /api/onboarding/setup`); none when the watch runs no such wait.
    */
   onListen?: (id: string) => void;
+  /** False: the wait kept for setup, but the bot not read (it can't be: a webhook the owner keeps); the ids are typed. */
+  read?: boolean;
 }) => Promise<"done" | "timeout">;
 
 /** How a Slack member finds their member ID, for the owner's step. */
@@ -323,6 +326,49 @@ export const TELEGRAM_USER_ID = /^[1-9]\d{0,15}$/;
 export const DEFAULT_BOT = { name: "assistant", title: "Assistant" };
 export function defaultBotSize(budget: { cpus: number; memoryMiB: number }): { cpus: number; memoryMiB: number } {
   return { cpus: Math.max(1, Math.min(DEFAULT_PET_CPUS, budget.cpus)), memoryMiB: Math.max(512, Math.min(DEFAULT_PET_MEMORY_MIB, budget.memoryMiB)) };
+}
+
+/** A model setup offers its bot: its id and label, its reasoning efforts (none: it takes none) and the one it uses unless told. */
+export interface BotModelOption { id: string; label: string; efforts: string[]; defaultEffort?: string }
+
+/** A harness as setup offers its bot's model and effort: what it declares (`AgentAdapter` / `HarnessFacts`). */
+export interface BotHarness {
+  readonly label: string;
+  readonly models: readonly string[];
+  readonly defaultModel: string;
+  acceptsModel?(id: string): boolean;
+  modelOptions?(model: string): AgentModel;
+  acceptsReasoningEffort?(model: string, effort: string): boolean;
+}
+
+/** The models setup offers for its bot, as the harness declares them (in its order), each with its reasoning efforts. */
+export function botModelOptions(models: readonly string[], option: (id: string) => AgentModel | undefined): BotModelOption[] {
+  return models.map((id) => {
+    const declared = option(id);
+    const efforts = declared?.supportedReasoningEfforts?.map(({ reasoningEffort }) => reasoningEffort) ?? [];
+    const defaultEffort = declared?.defaultReasoningEffort;
+    return { id, label: declared?.label ?? id, efforts, ...(defaultEffort && efforts.includes(defaultEffort) ? { defaultEffort } : {}) };
+  });
+}
+
+/**
+ * The bot's model and reasoning effort as setup writes them: each only when it is not the default (the harness's model,
+ * the model's own effort), so a bot left on the defaults follows them; or why they are refused (a model the harness
+ * does not take, an effort its model does not).
+ */
+export function botChoice(harness: BotHarness, given: { model?: string | null; reasoningEffort?: string | null }): { model?: string; reasoningEffort?: string } | { refused: string } {
+  const model = given.model || harness.defaultModel;
+  if (!harness.models.includes(model) && !harness.acceptsModel?.(model)) return { refused: `${harness.label} has no model '${model}': choose one of ${harness.models.join(", ")}` };
+  const effort = given.reasoningEffort || undefined;
+  const declared = harness.modelOptions?.(model);
+  if (effort !== undefined && !harness.acceptsReasoningEffort?.(model, effort)) {
+    const efforts = declared?.supportedReasoningEfforts?.map(({ reasoningEffort }) => reasoningEffort) ?? [];
+    return { refused: efforts.length ? `model '${model}' of ${harness.label} takes no reasoning effort '${effort}': choose one of ${efforts.join(", ")}` : `model '${model}' of ${harness.label} takes no reasoning effort: leave it out` };
+  }
+  return {
+    ...(model === harness.defaultModel ? {} : { model }),
+    ...(effort === undefined || effort === declared?.defaultReasoningEffort ? {} : { reasoningEffort: effort }),
+  };
 }
 
 /** A guide line's pieces: words, `code`, **bold** and [text](url) links, in order. */

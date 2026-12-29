@@ -19,7 +19,7 @@
       "src/infra/config-schema.ts": 2,
       "src/infra/sqlite-store.ts": 5,
       "src/infra/volume-folders.ts": 2,
-      "web/api.ts": 31,
+      "web/api.ts": 28,
       "web/components/channels.tsx": 8,
       "web/components/setup.tsx": 48,
       "web/components/slack-setup.tsx": 10,

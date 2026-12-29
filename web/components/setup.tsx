@@ -1,20 +1,22 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Check } from "lucide-react";
 import { gib, type HostCapacity } from "../../src/core/resources";
-import { api, type BotListenStatus, type BotListenView, type KeyView, type SetupFields, type WorkspaceView } from "../api";
+import type { SetupBotProblem } from "../../src/core/plugin";
+import { api, type BotListenStatus, type HarnessView, type BotListenView, type KeyView, type SetupFields, type WorkspaceView } from "../api";
 import { botPath, navigate, workspacePath } from "../router";
 import { ChoiceList, StepperField, TextField } from "./fields";
 import { Cell, Cluster, FormGrid, List, ListRow, Page, Panel, Stack } from "./layout";
 import { Link } from "./link";
 import { Guide, useKeyConnect } from "./key-connect";
 import { petState } from "./bot-state";
-import { CHANNELS, DEFAULT_BOT, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize, noHarnessWords, runnableProviders, suggestedBudget, type ChannelOption, type KeyMethod, type SetupCatalog } from "../../src/core/onboarding";
+import { CHANNELS, DEFAULT_BOT, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, botModelOptions, defaultBotSize, noHarnessWords, runnableProviders, suggestedBudget, type BotModelOption, type ChannelOption, type KeyMethod, type SetupCatalog } from "../../src/core/onboarding";
 
 /** The setup's steps, each with its own screens (listed under it in the stepper while it is the current one). */
 export const SETUP_STEPS = [
-  { id: "model", label: "Model", subs: ["Provider", "Sign-in", "Connect"] },
+  { id: "account", label: "Account", subs: ["Provider", "Sign-in", "Connect"] },
   { id: "workspace", label: "Workspace", subs: [] },
   { id: "channel", label: "Channel", subs: ["Messenger", "Setup", "Check"] },
+  { id: "bot", label: "Bot", subs: [] },
   { id: "review", label: "Review", subs: [] },
 ] as const;
 type StepId = (typeof SETUP_STEPS)[number]["id"];
@@ -42,13 +44,18 @@ export interface ChannelDraft {
   telegram?: { listen: string; owner: { id: string; name?: string }; group?: { id: string; title: string } };
   slack?: { token: string; appToken: string; member: string; owner: string };
 }
+/** The bot's model and reasoning effort, as chosen; absent: its harness's defaults (preselected, so the step is never a stop). */
+export interface BotDraft { model?: string; reasoningEffort?: string }
 /** Everything chosen so far; a channel of null was skipped. */
-export interface SetupDraft { key?: KeyDraft; workspace?: WorkspaceDraft; channel?: ChannelDraft | null }
+export interface SetupDraft { key?: KeyDraft; workspace?: WorkspaceDraft; channel?: ChannelDraft | null; bot?: BotDraft }
+
+/** A harness as setup reads it: its models and their efforts (`AgentView`). */
+export type SetupAgent = Pick<HarnessView, "name" | "label" | "models" | "defaultModel" | "modelOptions">;
 
 export interface SetupProps {
   houses: WorkspaceView[];
   keys: KeyView[];
-  agents: { name: string }[];
+  agents: SetupAgent[];
   /** What setup offers for a model (from the harnesses' and sources' declarations). */
   setup: SetupCatalog;
   host: HostCapacity;
@@ -67,7 +74,8 @@ export interface SetupProps {
 export function SetupPage({ houses, keys, agents, setup, host, refresh, initial = {} }: SetupProps) {
   const [draft, setDraft] = useState<SetupDraft>(initial);
   const [made, setMade] = useState<{ house: WorkspaceView; channel?: ChannelDraft; applying: boolean }>();
-  const done: Record<StepId, boolean> = { model: !!draft.key, workspace: !!draft.workspace, channel: draft.channel !== undefined, review: !!made };
+  // The bot's step is done once the account is chosen: its harness's defaults are chosen until another is.
+  const done: Record<StepId, boolean> = { account: !!draft.key, workspace: !!draft.workspace, channel: draft.channel !== undefined, bot: !!draft.key, review: !!made };
   const firstOpen = SETUP_STEPS.find((step) => !done[step.id])?.id ?? "review";
   const [at, setAt] = useState<{ step: StepId; sub: number }>({ step: firstOpen, sub: 0 });
 
@@ -75,16 +83,17 @@ export function SetupPage({ houses, keys, agents, setup, host, refresh, initial 
   const choose = <K extends keyof SetupDraft>(from: StepId, key: K, value: SetupDraft[K]) => {
     const next = { ...draft, [key]: value };
     setDraft(next);
-    const now = { model: !!next.key, workspace: !!next.workspace, channel: next.channel !== undefined, review: false };
+    const now = { account: !!next.key, workspace: !!next.workspace, channel: next.channel !== undefined, bot: !!next.key, review: false };
     const index = SETUP_STEPS.findIndex((step) => step.id === from);
     const open = SETUP_STEPS.slice(index + 1).find((step) => !now[step.id]) ?? SETUP_STEPS.at(-1)!;
     setAt({ step: open.id, sub: 0 });
   };
   const go = (sub: number) => setAt({ step: at.step, sub });
   const summary: Record<StepId, string | undefined> = {
-    model: draft.key && `${providerLabel(setup, draft.key.provider)} · ${draft.key.name}`,
+    account: draft.key && `${providerLabel(setup, draft.key.provider)} · ${draft.key.name}`,
     workspace: draft.workspace && `${draft.workspace.name} · ${draft.workspace.cpus} vCPU · ${gib(draft.workspace.memoryMiB)}`,
     channel: draft.channel === null ? "Skipped" : draft.channel ? [draft.channel.label, draft.channel.bot].filter(Boolean).join(" · ") : undefined,
+    bot: draft.key ? botSummary(botOf(setup, agents, draft.key.provider), draft.bot) : undefined,
     review: undefined,
   };
   // Once it is all made, nothing goes back; until then, any step chosen, and the first open one.
@@ -124,12 +133,14 @@ export function SetupPage({ houses, keys, agents, setup, host, refresh, initial 
           </ol>
         </nav>
         <div className="setup-body">
-          {at.step === "model" && <ModelStep sub={at.sub} go={go} keys={keys} setup={setup} refresh={refresh} onDone={(key) => choose("model", "key", key)} />}
+          {at.step === "account" && <AccountStep sub={at.sub} go={go} keys={keys} setup={setup} refresh={refresh} onDone={(key) => choose("account", "key", key)} />}
           {at.step === "workspace" && <WorkspaceStep houses={houses} host={host} chosen={draft.workspace} onDone={(workspace) => choose("workspace", "workspace", workspace)} />}
           {at.step === "channel" && draft.workspace && (
             <ChannelStep sub={at.sub} go={go} house={draft.workspace.name} onDone={(channel) => choose("channel", "channel", channel)} onSkip={() => choose("channel", "channel", null)} />
           )}
           {at.step === "channel" && !draft.workspace && <Missing step="Workspace" onOpen={() => setAt({ step: "workspace", sub: 0 })} />}
+          {at.step === "bot" && draft.key && <BotStep bot={botOf(setup, agents, draft.key.provider)} chosen={draft.bot} onDone={(bot) => choose("bot", "bot", bot)} />}
+          {at.step === "bot" && !draft.key && <Missing step="Account" onOpen={() => setAt({ step: "account", sub: 0 })} />}
           {at.step === "review" && !made && <ReviewStep draft={draft} agents={agents} setup={setup} open={(step) => setAt({ step, sub: 0 })} refresh={refresh}
             onMade={(house, applying) => setMade({ house, applying, ...(draft.channel ? { channel: draft.channel } : {}) })} />}
           {at.step === "review" && made && <DoneStep house={houses.find((each) => each.name === made.house.name) ?? made.house} channel={made.channel} applying={made.applying} />}
@@ -184,9 +195,9 @@ function useAction() {
   return { busy, run, fail: setError, shown: error ? <p className="error" role="alert">{error}</p> : null };
 }
 
-// ── Model: a provider, how to sign in, then what that needs ─────────────────────────────────────────────────
+// ── Account: a provider, how to sign in, then what that needs ───────────────────────────────────────────────
 
-function ModelStep({ sub, go, keys, setup, refresh, onDone }: { sub: number; go: (sub: number) => void; keys: KeyView[]; setup: SetupCatalog; refresh: () => Promise<void>; onDone: (key: KeyDraft) => void }) {
+function AccountStep({ sub, go, keys, setup, refresh, onDone }: { sub: number; go: (sub: number) => void; keys: KeyView[]; setup: SetupCatalog; refresh: () => Promise<void>; onDone: (key: KeyDraft) => void }) {
   // Only harnesses that run bots now: a saved key or a provider of one whose plugin is off would make a bot that waits.
   const runnable = runnableProviders(setup);
   const fitting = keys.filter((key) => runnable.some((provider) => provider.id === key.provider));
@@ -199,14 +210,14 @@ function ModelStep({ sub, go, keys, setup, refresh, onDone }: { sub: number; go:
 
   if (sub === 0 && !runnable.length) {
     return (
-      <Screen title="Which model will your bots use?" hint="Bots never see the key: Household's gateway adds it to their requests." primary={<button className="btn primary" disabled>Next</button>}>
+      <Screen title="Which account will your bots run on?" hint="Bots never see the key: Household's gateway adds it to their requests." primary={<button className="btn primary" disabled>Next</button>}>
         <p className="hint" role="status">{noHarnessWords(setup)}</p>
       </Screen>
     );
   }
   if (sub === 0) {
     return (
-      <Screen title="Which model will your bots use?" hint="Bots never see the key: Household's gateway adds it to their requests." primary={
+      <Screen title="Which account will your bots run on?" hint="Bots never see the key: Household's gateway adds it to their requests." primary={
         <button className="btn primary" onClick={() => {
           const known = fitting.find((key) => `key:${key.name}` === choice);
           if (known) return onDone({ name: known.name, provider: known.provider, label: known.kind ?? "key", saw: { provider: known.provider, kind: known.kind } });
@@ -344,12 +355,33 @@ export function ChannelStep({ sub, go, house, onDone, onSkip }: { sub: number; g
       onDone={(owner, group) => onDone({ kind, label: option.label, bot: listen!.bot, telegram: { listen: listen!.id, owner, ...(group ? { group } : {}) } })} />;
 }
 
-function TelegramBot({ option, house, back, onDone }: { option: ChannelOption; house: string; back: () => void; onDone: (listen: BotListenView) => void }) {
+export function TelegramBot({ option, house, back, onDone, initialProblem }: { option: ChannelOption; house: string; back: () => void; onDone: (listen: BotListenView) => void; initialProblem?: SetupBotProblem }) {
   const [token, setToken] = useState("");
+  /** What keeps Household from reading the bot (a webhook set elsewhere): asked about before it is watched. */
+  const [problem, setProblem] = useState<SetupBotProblem | undefined>(initialProblem);
   const action = useAction();
+  const start = async (read = true) => onDone(await api.listenBot(house, option.kind, token.trim(), read));
+  if (problem) {
+    return (
+      <Screen title={option.label} back={() => setProblem(undefined)}
+        extra={<button className="btn" disabled={action.busy} onClick={() => action.run(() => start(false))}>Keep it</button>}
+        primary={<button className="btn primary" disabled={action.busy} onClick={() => action.run(async () => {
+          await api.fixBotProblem(house, option.kind, token.trim(), problem.id);
+          await start();
+        })}>{problem.ask.replace(/\?$/, "")}</button>}>
+        <p role="status">{problem.says}</p>
+        <p className="hint">If you keep it: {problem.declined}</p>
+        {action.shown}
+      </Screen>
+    );
+  }
   return (
     <Screen title={option.label} back={back} primary={
-      <button className="btn primary" disabled={action.busy || !token.trim()} onClick={() => action.run(async () => onDone(await api.listenBot(house, option.kind, token.trim())))}>
+      <button className="btn primary" disabled={action.busy || !token.trim()} onClick={() => action.run(async () => {
+        const found = (await api.botProblem(house, option.kind, token.trim())).problem;
+        if (found) return setProblem(found);
+        await start();
+      })}>
         {action.busy ? "Checking…" : "Check the bot"}
       </button>
     }>
@@ -479,6 +511,51 @@ function SlackOwner({ house, kind, tokens, back, onDone }: { house: string; kind
   );
 }
 
+// ── Bot: its model and reasoning effort ─────────────────────────────────────────────────────────────────────
+
+/** The bot's harness (the one the chosen key's provider runs) and the models it offers, as `/api/me` describes it. */
+interface BotHarnessView { label: string; defaultModel: string; models: BotModelOption[] }
+
+function botOf(setup: SetupCatalog, agents: SetupAgent[], provider: string): BotHarnessView | undefined {
+  const offered = setup.providers.find((each) => each.id === provider);
+  const agent = agents.find((each) => each.name === offered?.harness);
+  if (!offered || !agent) return undefined;
+  return { label: offered.harnessLabel, defaultModel: agent.defaultModel, models: botModelOptions(agent.models, (id) => agent.modelOptions?.find((each) => each.id === id)) };
+}
+
+/** The bot's harness, model and effort in a line: what is chosen, else the defaults. */
+function botSummary(bot: BotHarnessView | undefined, chosen: BotDraft | undefined): string {
+  if (!bot) return "No harness";
+  const model = bot.models.find((each) => each.id === (chosen?.model ?? bot.defaultModel));
+  const effort = chosen?.reasoningEffort ?? model?.defaultEffort;
+  return [bot.label, model?.label ?? chosen?.model ?? bot.defaultModel, effort && `effort ${effort}`].filter(Boolean).join(" · ");
+}
+
+/** A choice's label, with the default marked. */
+const marked = (label: string, isDefault: boolean) => <span className="setup-option">{label}{isDefault && <span className="soon">Default</span>}</span>;
+
+export function BotStep({ bot, chosen, onDone }: { bot: BotHarnessView | undefined; chosen?: BotDraft; onDone: (bot: BotDraft) => void }) {
+  const [model, setModel] = useState(chosen?.model ?? bot?.defaultModel ?? "");
+  const declared = bot?.models.find((each) => each.id === model);
+  const [effort, setEffort] = useState(chosen?.reasoningEffort ?? declared?.defaultEffort ?? "");
+  if (!bot) return <Screen title="Which model will the bot run on?"><p className="hint" role="status">No harness runs this key's bots now.</p></Screen>;
+  const efforts = declared?.efforts ?? [];
+  const pick = (id: string) => {
+    setModel(id);
+    setEffort(bot.models.find((each) => each.id === id)?.defaultEffort ?? "");
+  };
+  return (
+    <Screen title={`Which model will ${DEFAULT_BOT.title} run on?`} hint={`${bot.label}'s models; the defaults are chosen until you choose another.`}
+      primary={<button className="btn primary" onClick={() => onDone({
+        ...(model !== bot.defaultModel ? { model } : {}),
+        ...(effort && effort !== declared?.defaultEffort ? { reasoningEffort: effort } : {}),
+      })}>Next</button>}>
+      <ChoiceList label="Model" value={model} onChange={pick} options={bot.models.map((each) => ({ value: each.id, label: marked(each.label, each.id === bot.defaultModel) }))} />
+      {efforts.length > 1 && <ChoiceList label="Reasoning effort" value={effort} onChange={setEffort} options={efforts.map((each) => ({ value: each, label: marked(each, each === declared?.defaultEffort) }))} />}
+    </Screen>
+  );
+}
+
 // ── Review: everything chosen, made at once ─────────────────────────────────────────────────────────────────
 
 /** The setup's choices as the one request that makes them; undefined while one is missing. */
@@ -491,10 +568,11 @@ export function setupFields(draft: SetupDraft): SetupFields | undefined {
     channel: channel?.telegram ? { telegram: { listen: channel.telegram.listen, owner: channel.telegram.owner.id, ...(channel.telegram.group ? { chat: channel.telegram.group.id } : {}) } }
       : channel?.slack ? { slack: { token: channel.slack.token, appToken: channel.slack.appToken, member: channel.slack.member } }
       : null,
+    ...(draft.bot && (draft.bot.model || draft.bot.reasoningEffort) ? { bot: draft.bot } : {}),
   };
 }
 
-export function ReviewStep({ draft, agents, setup, open, refresh, onMade }: { draft: SetupDraft; agents: { name: string }[]; setup: SetupCatalog; open: (step: StepId) => void; refresh: () => Promise<void>; onMade: (house: WorkspaceView, applying: boolean) => void }) {
+export function ReviewStep({ draft, agents, setup, open, refresh, onMade }: { draft: SetupDraft; agents: SetupAgent[]; setup: SetupCatalog; open: (step: StepId) => void; refresh: () => Promise<void>; onMade: (house: WorkspaceView, applying: boolean) => void }) {
   const action = useAction();
   const [slow, setSlow] = useState(false);
   const fields = setupFields(draft);
@@ -524,10 +602,10 @@ export function ReviewStep({ draft, agents, setup, open, refresh, onMade }: { dr
       })}>{action.busy ? "Setting up…" : "Set it all up"}</button>}
     >
       <List columns="minmax(0, 0.5fr) minmax(0, 1.5fr) auto">
-        {row("model", "Model", key ? `${providerLabel(setup, key.provider)} · key ${key.name}` : "—", key?.pasted ? "pasted here; saved with the rest" : undefined)}
+        {row("account", "Account", key ? `${providerLabel(setup, key.provider)} · key ${key.name}` : "—", key?.pasted ? "pasted here; saved with the rest" : undefined)}
         {row("workspace", "Workspace", workspace ? workspace.name : "—", workspace && `${workspace.cpus} vCPU · ${gib(workspace.memoryMiB)}`)}
         {row("channel", "Channel", channel === null ? "None yet" : channel ? [channel.label, channel.bot].filter(Boolean).join(" · ") : "—", owner)}
-        {row(undefined, "Bot", `🤖 ${DEFAULT_BOT.title}`, size && `${(offered ?? setup.providers[0])?.harnessLabel ?? "No harness"} · ${size.cpus} vCPU · ${gib(size.memoryMiB)}`)}
+        {row(key ? "bot" : undefined, "Bot", `🤖 ${DEFAULT_BOT.title}`, size && [key ? botSummary(botOf(setup, agents, key.provider), draft.bot) : (offered ?? setup.providers[0])?.harnessLabel ?? "No harness", `${size.cpus} vCPU`, gib(size.memoryMiB)].join(" · "))}
       </List>
       {action.busy && <p className="setup-state"><span className="dot busy" aria-hidden />Got everything. Setting it up, please wait…</p>}
       {slow && <p className="hint">Still setting up: Household applies changes one at a time, and a bot that is starting holds them for a moment.</p>}

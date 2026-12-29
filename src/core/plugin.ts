@@ -1422,6 +1422,19 @@ export interface SetupChat {
 }
 
 /**
+ * Something on a new bot that keeps Household from reading it, which the owner may fix from setup once asked (a webhook
+ * set elsewhere, for a messenger that sends a bot's updates to one or the other): its id (what `fixBotProblem` is
+ * told), what it is and why it matters (`says`, one line), the yes-or-no question (`ask`), and what follows a no
+ * (`declined`, one line), all in the plugin's words, never a secret.
+ */
+export interface SetupBotProblem {
+  id: string;
+  says: string;
+  ask: string;
+  declined: string;
+}
+
+/**
  * A messenger's setup (p4-design.md §4.9): what connecting a new bot asks of its messenger, served by core at
  * `/api/plugins/<id>/setup/*` for the plugin's own kinds only, each request's credential checked first by the kind's
  * field check. Every member is optional; each resolves within its own bound, and what it gives is checked by core.
@@ -1453,6 +1466,13 @@ export interface MessengerSetup {
    * only then, or at its cap (`NET_TIMEOUT_MAX_MS`). Not told: on its end.
    */
   watchChats?(token: string, options: { kind: string; signal: AbortSignal; timeoutMs: number; maxUpdates: number; seen(chats: SeenChat[]): void; settled?(settling: Promise<unknown>): void }): Promise<"timeout" | "full" | "stopped">;
+  /**
+   * What keeps Household from reading the new bot `token` that the owner may fix from setup (`SetupBotProblem`), asked
+   * before its first message is waited for; undefined when nothing does. Added under the evolution rules: optional.
+   */
+  botProblem?(token: string, kind: string): Promise<SetupBotProblem | undefined>;
+  /** Fixes the problem `botProblem` gave (by its id), only once the owner said yes. Optional, as `botProblem`. */
+  fixBotProblem?(token: string, kind: string, problem: string): Promise<void>;
 }
 
 /** What `activate` gives back, as data: registered whole or not at all. Each needs its grant. */

@@ -51,9 +51,9 @@ The `house` commands that change settings work whether Household runs or not. Wh
 A few changes have no counterpart in the admin, so they're refused while Household runs, with what to do instead:
 
 - `house secret set --keep-value` with a `--host` the secret didn't go to: sending a typed secret's saved value to another host. The admin asks for the value again instead; give it with `--value`, or stop Household first. Narrowing a secret's hosts, or adding a host to a value a credential source gives, goes through.
-- `house onboard` for a workspace you already have: with Household running, onboarding makes a new workspace through Household's own setup, so it offers only a new one. Change an existing workspace, or its channels, in the admin (`house dashboard`).
+- `house onboard --cli` for a workspace you already have: with Household running, onboarding makes a new workspace through Household's own setup, so it offers only a new one. Change an existing workspace, or its channels, in the admin (`house dashboard`).
 
-`house onboard` asks everything first and saves at the end, as one change: if something it chose changed while you answered (another command or the admin wrote the settings meanwhile, a key was replaced), it stops, and nothing is written. A key you sign in to on the way is saved as you sign in, and stays.
+`house onboard --cli` asks everything first and saves at the end, as one change: if something it chose changed while you answered (another command or the admin wrote the settings meanwhile, a key was replaced), it stops, and nothing is written. A key you sign in to on the way is saved as you sign in, and stays.
 
 ## Run it in the background
 

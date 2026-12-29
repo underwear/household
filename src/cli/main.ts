@@ -40,6 +40,7 @@ import { keyRemove, keySignin, signInThroughDaemon, type KeyCommandDeps } from "
 import type { SetupCatalog } from "../core/onboarding";
 import { onboard, onboardingStart, runnableNow, setupThroughDaemon, type OnboardDeps } from "./onboard";
 import { canOpenBrowser, onboardInBrowser } from "./onboard-web";
+import type { SetupBotProblem } from "../core/plugin";
 import { update } from "./update";
 import { consoleTerminal } from "./terminal";
 import { daemonWatch } from "./telegram/setup-watch";
@@ -252,6 +253,9 @@ async function startOnboarding(paths: Paths, { display, setup }: { display: Fact
     // The daemon's own setup wait watches the bot (one reader per bot), under its plugin's setup.
     watch: async (token, options) => daemonWatch(paths, { path: (kind) => setupPath(kind, "watch") })(token, options),
     checkGroup: async (token, chat, house, kind) => api(paths, "POST", await setupPath(kind, "check-chat"), { house, kind, token, chat }),
+    // What keeps a new bot from being read that its messenger's setup can fix, and the fix on a yes: the daemon asks it.
+    botProblem: async (token, house, kind) => (await api<{ problem: SetupBotProblem | null }>(paths, "POST", await setupPath(kind, "bot-problem"), { house, kind, token })).problem ?? undefined,
+    fixBotProblem: async (token, house, kind, problem) => { await api(paths, "POST", await setupPath(kind, "fix-bot-problem"), { house, kind, token, problem }); },
     // Every sign-in through the daemon, which onboarding brings up first: nothing of a source runs here.
     // As Household decides it (the running one's, or read under its lock with the database): never offered, a harness
     // that can't start.

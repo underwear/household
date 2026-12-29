@@ -191,25 +191,21 @@ house doctor
 <p>The installer puts Household into <code>~/.household</code>, without Docker or sudo, and ends with what to do next: the two ways to set up below. Before that it notes anything to fix first: <code>~/.household/bin</code> missing from your <code>PATH</code> (with the line that adds it), or another <code>house</code> that comes first on your <code>PATH</code>, such as an older copy, which would run instead of this one. Until you fix those, run Household by its full path, <code>~/.household/bin/house</code>, as the installer shows. Fix the ✗ lines <code>house doctor</code> shows about the machine; the ones about the config and daemon settle after setup.</p>
 <p><svg class="warn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-label="Warning" role="img"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg> On Linux, bots cannot start without a usable <code>/dev/kvm</code>. Add yourself to the group that owns it and log in again, or pick a VM or VPS with KVM.</p>
 <h2 id="set-it-up">Set it up</h2>
-<p>Setup asks for three things:</p>
+<p>Setup asks for four things:</p>
 <ol>
-<li><strong>Model</strong>: sign in to your subscription, or paste a token or an API key. See <a href="../keys/">Provider keys</a>.</li>
+<li><strong>Account</strong>: what your bots run on: sign in to your subscription, or paste a token or an API key. See <a href="../keys/">Provider keys</a>.</li>
 <li><strong>Workspace</strong>: a name, and how much CPU and memory it may use.</li>
-<li><strong>Channel</strong>: a <strong>Telegram group with topics</strong>, or another kind from <a href="../channels/">Channels</a>.</li>
+<li><strong>Channel</strong>: a private chat with a Telegram bot of yours, threaded or plain, a Telegram group with topics, a Slack DM, or another kind from <a href="../channels/">Channels</a>.</li>
+<li><strong>Bot</strong>: the model your first bot, <strong>Assistant</strong>, runs on and how hard it thinks (its reasoning effort). Its harness's defaults are chosen unless you pick others.</li>
 </ol>
-<p>At the end, Household makes your first bot, <strong>Assistant</strong>. Run setup one of two ways:</p>
+<p>Setup turns on no helpers: <a href="../scouts/">scouts</a> and <a href="../sideworkers/">sideworkers</a> are yours to turn on later, in the workspace's settings. Run setup one of two ways:</p>
 <ul>
-<li><strong>In the web admin:</strong> run <code>house start</code> and leave it running, then <code>house dashboard</code> in a second terminal. With no workspace yet, the admin opens the guided setup.</li>
-<li><strong>In a terminal:</strong> run <code>house onboard</code>. When it is done, it offers to start Household.</li>
+<li><strong>In the browser:</strong> run <code>house onboard</code>. It starts Household if it isn't running and opens the admin's guided setup with a one-time sign-in link. With no browser at hand (over SSH, say), it prints the link instead.</li>
+<li><strong>In a terminal:</strong> run <code>house onboard --cli</code>. It asks the same things, one at a time, and offers to start Household when it is done.</li>
 </ul>
 <h3 id="before-you-connect-telegram">Before you connect Telegram</h3>
-<p>For a Telegram group with topics, do this in Telegram first:</p>
-<ol>
-<li>Open <a href="https://t.me/BotFather">@BotFather</a>, send <code>/newbot</code>, and choose a name and a username. It gives you a token.</li>
-<li>Create a group, or open one of yours, and turn on <strong>Topics</strong> in its settings.</li>
-<li>Add your new bot to the group and make it an admin with <strong>Manage topics</strong> and <strong>Delete messages</strong>.</li>
-</ol>
-<p>Then paste the token into setup. Household asks you to send the bot a private message (pressing <strong>Start</strong> works): that is how it learns who you are and makes you the owner. It finds the group itself and tells you if anything is missing.</p>
+<p>Every Telegram channel starts with a bot of yours: open <a href="https://t.me/BotFather">@BotFather</a>, send <code>/newbot</code>, and choose a name and a username. It gives you a token. For a threaded private chat, also turn on <strong>Threaded Mode</strong> in BotFather's bot settings. For a group with topics, also create a group, or open one of yours, turn on <strong>Topics</strong> in its settings, and make your bot an admin with <strong>Manage topics</strong> and <strong>Delete messages</strong>.</p>
+<p>Then paste the token into setup. Household asks you to send the bot a private message (pressing <strong>Start</strong> works): that is how it learns who you are and makes you the owner. For a group, it finds the group itself and tells you if anything is missing. Household reads a bot's messages itself, so a bot that sends them to a webhook (one another service set up) can't be used as it is: setup says so and offers to remove the webhook, and does it only if you agree.</p>
 <h2 id="start-it">Start it</h2>
 <p>If setup did not start Household already, run <code>house start</code>. The first start downloads the bot's VM image, so give it a minute or two; <code>house status</code> shows your bot as <code>running</code> when it is ready.</p>
 <p><code>house start</code> stops when you close the terminal. To keep Household running after you log out and after a reboot, see <a href="../operating/#run-it-in-the-background">Run it in the background</a>.</p>
