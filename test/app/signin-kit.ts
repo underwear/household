@@ -157,3 +157,35 @@ export function attemptsOf(r: Rig, flow: () => CodeFlowCall | { off: string }, s
     saved: async (key) => { saved(key); },
   });
 }
+
+/** A key `key` signed in as `account` through a commit, its life minted by a full reload's reconciliation. */
+export async function signedInKey(r: Rig, key = "k", account = "org-a", token?: string) {
+  const { checkSignin } = await import("../../src/core/signin-facts");
+  const fence = r.fences.take(key, "saving");
+  if ("refused" in fence) throw new Error(fence.refused);
+  const checked = checkSignin(FIXTURE_FACTS, { files: pair(account, token), account }, { secrets: [], prefixes: [] });
+  if ("refused" in checked) throw new Error(checked.refused);
+  try { await r.saves.run((op) => r.commits.commit(op, r.def, key, checked, fence, { present: false })); } finally { r.fences.release(fence); }
+  await reconcileLives(r);
+  return r.lives.of(FIXTURE_FACTS.id, key)!;
+}
+
+/** A full reload's reconciliation of lives over household.yaml as it is. */
+export async function reconcileLives(r: Rig): Promise<void> {
+  const read = r.lives.read();
+  const keys = (await r.config.load()).keys.filter((each) => each.value.startsWith(FIXTURE_FACTS.marker.prefix)).map((each) => ({ source: FIXTURE_FACTS.id, key: each.name, marker: each.value }));
+  await r.lives.reconcile(read, keys, (key) => r.fences.of(key) !== undefined, (key) => r.commits.withheld(r.def, key));
+}
+
+/** A drain lease as the plugin host makes one: ending it calls its owner's `onEnd`. */
+export function drainLeases() {
+  return (onEnd: () => void) => { const lease = { ended: false, end: () => { if (lease.ended) return; lease.ended = true; onEnd(); } }; return lease; };
+}
+
+/** Key `key`'s exchange lease, dispatched (as the host's spawn makes it). */
+export function dispatched(r: Rig, key: string, life: string) {
+  const lease = r.keys.lease(FIXTURE_FACTS.id, key, life, drainLeases())! as { ended: boolean; end(): void };
+  const guard = r.keys.execGuard(lease, ["fixture", "exchange"], true, () => true) as { still(): boolean };
+  if (!guard.still()) throw new Error("not dispatched");
+  return lease;
+}

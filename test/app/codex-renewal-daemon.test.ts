@@ -265,3 +265,38 @@ test("review M4, under the name fences (p68-design.md §3.1, A9): a paste of a n
     await daemon.stop();
   }
 }, 40_000);
+
+for (const late of [false, true]) {
+  test(`review M4 round 2, with the name's own Codex key (Opus m11): a removal holding the config's lock while a re-sign-in saves${late ? ", its confirmation late" : ""}: the save publishes nothing`, async () => {
+    const { ConfigStore } = await import("../../src/infra/config-store");
+    const f = await householdFixture();
+    const finish = Promise.withResolvers<void>();
+    fakeCodexUtility(f.runtime, { login: { store: signinStore, finish: () => finish.promise } });
+    // The name is a Codex sign-in already (a paste meanwhile is refused now by the sign-in's fence: p68-design.md §3.1).
+    await f.config.addKey("reused", { provider: "openai", value: "codex-chatgpt:own-account" });
+    const realRemove = ConfigStore.prototype.removeKey;
+    const remove = spyOn(ConfigStore.prototype, "removeKey").mockImplementation(async function (this: InstanceType<typeof ConfigStore>, name, options = {}) {
+      const written = await realRemove.call(this, name, { ...options, precondition: async (household) => {
+        const answer = await options.precondition?.(household);
+        if (name === "reused") { finish.resolve(); await Bun.sleep(125); }
+        return answer;
+      } });
+      if (late && name === "reused") await Bun.sleep(1500);
+      return written;
+    });
+    const daemon = await f.start();
+    try {
+      const started = await f.api("POST", "/api/sources/codex-chatgpt/signin", { key: "reused" });
+      expect(started!.status).toBe(201);
+      const removed = await f.api("DELETE", "/api/keys/reused");
+      expect(removed!.status).toBe(200);
+      await Bun.sleep(1500);
+      expect((await f.config.load()).keys.some((key) => key.name === "reused")).toBe(false);
+      await waitFor(() => !existsSync(join(credentialRoot(f.paths.configFile, codexSubscription), "reused", "auth.json")), 5000);
+    } finally {
+      remove.mockRestore();
+      finish.resolve();
+      await daemon.stop();
+    }
+  }, 40_000);
+}

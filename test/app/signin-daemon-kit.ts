@@ -29,6 +29,9 @@ export interface SignerState {
   ran: string[];
   /** Keeps: how many, and what each published (key → token). */
   published: { key: string; token: string; rev: unknown }[];
+  /** What the flow's start or finish throws instead of answering (a test's: the plugin's own text, a refusal code). */
+  startThrows?: () => unknown;
+  finishThrows?: () => unknown;
 }
 
 export const fixtureLegacy = { ...LEGACY_GRANTS, signer: { signinSource: FIXTURE_FACTS } };
@@ -37,7 +40,7 @@ export const fixtureLegacy = { ...LEGACY_GRANTS, signer: { signinSource: FIXTURE
 export const tokenOf = (text: string): string => (JSON.parse(text) as { token: string }).token;
 
 /** The signer plugin as a stored key source: its keep publishes from its store; its code flow; a renewal on demand. */
-export function signerPlugin(state: SignerState): BundledPlugin {
+export function signerPlugin(state: SignerState, hosts: readonly string[] = ["api.echo-fixture.net"]): BundledPlugin {
   const plugin: HouseholdPlugin = {
     describe: () => ({ credentialSources: [{ id: "fixture-signin", label: "Fixture sign-in", target: "key", connect: [] }] }),
     activate: (ctx) => {
@@ -61,6 +64,7 @@ export function signerPlugin(state: SignerState): BundledPlugin {
         },
         signin: {
           start: async (attempt, progress) => {
+            if (state.startThrows) throw state.startThrows();
             const vm = await ctx.agents!.utility("fixture-signin", "signin", progress);
             attempt.signal.addEventListener("abort", () => void vm.close().catch(() => {}), { once: true });
             vms.set(attempt.id, vm);
@@ -70,6 +74,7 @@ export function signerPlugin(state: SignerState): BundledPlugin {
           finish: async (attempt, code) => {
             const vm = vms.get(attempt.id)!;
             await vm.exec(["fixture", "code"], code);
+            if (state.finishThrows) throw state.finishThrows();
             await vm.close();
             return state.answer();
           },
@@ -84,7 +89,7 @@ export function signerPlugin(state: SignerState): BundledPlugin {
       household: {
         id: "signer", label: "Signer", description: "A fixture key source with sign-ins core stores.", entry: { daemon: "./daemon.ts" }, defaultEnabled: true,
         grants: ["credential-source", "storage"],
-        provides: { credentialSources: [{ id: "fixture-signin", hosts: ["api.echo-fixture.net"], utility: { image: { harness: "claude-code-tmux" }, home: "/home/agent", hosts: ["login.fixture-provider.com"] } }] },
+        provides: { credentialSources: [{ id: "fixture-signin", hosts: [...hosts], utility: { image: { harness: "claude-code-tmux" }, home: "/home/agent", hosts: ["login.fixture-provider.com"] } }] },
       },
     },
     load: async () => plugin,

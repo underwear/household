@@ -610,3 +610,16 @@ test("a renewal the generation in force has under way is carried into its succes
   expect(values.outlook(keySecret("codex"), undefined, undefined, "eyJ-current")).toEqual({ none: true });
   values.stop();
 });
+
+test("M5 (P6.8a review): key files a publication is about to write are checked again after its awaits: a token withdrawn meanwhile is written empty, a pasted key's value as it is", async () => {
+  const dir = tempDir();
+  const sessions: KeeperOptions[] = [];
+  const refresh = async (options: KeeperOptions) => { sessions.push(options); await options.onToken("codex", "host-token"); return { stop() {} }; };
+  const manager = signinValues(join(dir, "secrets"), new Map([[SOURCE, refresh]]));
+  const first = await stageSignins(manager, [pet], [key]);
+  const snapshot = { ...first.credentials([pet]).secrets, [keySecret("pasted")]: "sk-ant-api03-pasted" };
+  expect(manager.revalidate(snapshot)[keySecret("codex")]).toBe("host-token");
+  // Withdrawn between the snapshot and the network's write (a revoked life's rebind, here its keeper's withdrawal).
+  await sessions[0]!.onToken("codex", undefined);
+  expect(manager.revalidate(snapshot)).toEqual({ [keySecret("codex")]: "", [keySecret("pasted")]: "sk-ant-api03-pasted" });
+});
