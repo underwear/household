@@ -15,7 +15,7 @@ import { headAndTail } from "../core/excerpt";
 import type { Header, HeaderEvent, Trust } from "../core/header";
 import { petDisplay, petPlace, petTitle, type House, type Pet } from "../core/household";
 import { expectId } from "../core/ids";
-import { batchable, type ChannelFacts, type ChatRecord, type ChatSender, type HouseholdKind, type Message, type NewChatMessage, type NoticeKind, type PostLook } from "../core/message";
+import { batchable, unaddressed, type ChannelFacts, type ChatRecord, type ChatSender, type HouseholdKind, type Message, type NewChatMessage, type NoticeKind, type PostLook } from "../core/message";
 import { addressee, routedPet } from "../core/routing";
 import { carriesHouseholdTag, CORE_TAGS } from "../core/tags";
 import type { EventLog } from "../infra/event-log";
@@ -125,8 +125,6 @@ const usable = (target: Target | undefined): target is { spot: Spot & { channel:
 /** Where a place shows in its channel: the inbox, for a channel that shows the place there (a group without topics); else itself. */
 const physicalPlace = (channel: Channel, key: string, place: Place) => (place.kind === "house-inbox" || channel.inInbox?.(place) ? inboxKey(key) : place.id);
 
-/** A line of a group's shared conversation that is nobody's in particular (its header says so). */
-const unaddressed = (message: Message) => message.header?.group?.addressed === false;
 
 /**
  * Whether a message in a group's shared conversation is meant for `pet` by what it is: a press on its post, a reaction

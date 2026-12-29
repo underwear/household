@@ -256,11 +256,20 @@ function shProgram(script: string): string | undefined {
 const isHouse = (program: string | undefined) => program !== undefined && /(?:^|\/)house$/.test(program);
 
 /**
- * A word of a command that runs `house` some way: a program named `house`, or a script naming it as a command (`house`
- * as a whole word or a path's last part). The bare letters elsewhere (`~/.household`, `household-runner`, `run-house`)
- * are not it.
+ * Text of a command that names `house` as a program: a word that is `house`, or a path ending in `/house`, as a whole
+ * (a shell's words and redirections around it count as its edges). The bare letters elsewhere (`~/.household`,
+ * `household-runner`, `run-house`) are not it.
  */
-const namesHouse = (word: string) => isHouse(word) || /(?:^|[\s"'`;&|(/])house(?=$|[\s"'`;&|)])/.test(word);
+const namesHouse = (text: string) => isHouse(text) || /(?:^|[\s"'`;&|()<>=/])house(?=$|[\s"'`;&|()<>])/.test(text);
+
+/**
+ * A shell or interpreter, or `env`: a program that runs what its words say (a `-c` string, a script, a variable's
+ * value), so what it runs can't be told from its own name.
+ */
+const isWrapper = (program: string | undefined) => program !== undefined && /(?:^|\/)(?:sh|bash|zsh|dash|ksh|fish|env|python[\d.]*|perl|ruby|node|bun|deno|osascript)$/.test(program);
+
+/** The variables `text` uses (`$NAME`, `${NAME}`). */
+const variablesIn = (text: string) => [...text.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g)].map((match) => match[1]!);
 
 /** A plist value, as `parsePlist` reads it. */
 export type PlistValue = string | number | boolean | PlistValue[] | { [key: string]: PlistValue };
@@ -355,11 +364,15 @@ function unitLines(text: string): string[] {
 }
 
 /**
- * What a command line (its words) runs: `house … start` (with its program when it can be told); something else (`no`,
- * whatever else names the letters `house`); or `house` run some way that isn't read here (`unknown`).
+ * What a command line (its words, its environment `env`) runs: `house … start` (with its program when it can be told);
+ * `house` run some way that isn't read here (`unknown`), failing closed: any word naming `house` as a program, or, for
+ * a shell or interpreter (`isWrapper`), a variable it uses whose value does; else `no`, whatever else names the letters
+ * `house` (a PATH with `~/.household`, a script `household-runner/sweep.sh`). What a script file runs is not read: the
+ * supervisor check of Household's actual lock holder is what holds there (app/login-service.ts).
  */
-function commandOf(words: readonly string[]): { runs: true; program?: string; wrapper?: string; direct?: boolean } | "no" | "unknown" {
-  const mentions = words.some(namesHouse);
+function commandOf(words: readonly string[], env: ReadonlyMap<string, string> = new Map()): { runs: true; program?: string; wrapper?: string; direct?: boolean } | "no" | "unknown" {
+  const resolvesToHouse = (word: string) => variablesIn(word).some((name) => { const value = env.get(name); return value !== undefined && namesHouse(value); });
+  const mentions = words.some(namesHouse) || (isWrapper(words[0]) && words.some(resolvesToHouse));
   if (words.length === 2 && words[1] === "start" && isHouse(words[0])) return { runs: true, program: words[0]!, direct: true };
   if (words.length === 3 && words[1] === "-c") {
     const program = shProgram(words[2]!);
@@ -381,14 +394,20 @@ export function classifyService(manager: ServiceManager, text: string, home: str
   if (manager === "launchd") {
     const plist = parsePlist(text);
     if (!plist || typeof plist !== "object" || Array.isArray(plist)) return "unparsed";
-    const args = plist.ProgramArguments ?? (plist.Program === undefined ? undefined : [plist.Program]);
-    // No command (launchd runs nothing of it), or one launchd can't run (not all strings): `house` only when it is named.
-    if (args === undefined) return "no";
-    if (!Array.isArray(args) || !args.every((each) => typeof each === "string")) return (Array.isArray(args) ? args : [args]).some((each) => typeof each === "string" && namesHouse(each)) ? "unknown" : "no";
-    const command = commandOf(args as string[]);
-    if (command === "no") return "no";
-    if (command === "unknown") return "unknown";
+    const given = plist.ProgramArguments ?? (plist.Program === undefined ? undefined : [plist.Program]);
     const env = plist.EnvironmentVariables && typeof plist.EnvironmentVariables === "object" && !Array.isArray(plist.EnvironmentVariables) ? plist.EnvironmentVariables : {};
+    // No command (launchd runs nothing of it), or one launchd can't run (not all strings): `house` only when it is named.
+    if (given === undefined) return "no";
+    if (!Array.isArray(given) || !given.every((each) => typeof each === "string") || (plist.Program !== undefined && typeof plist.Program !== "string")) {
+      return [plist.Program, ...(Array.isArray(given) ? given : [given])].some((each) => typeof each === "string" && namesHouse(each)) ? "unknown" : "no";
+    }
+    const args = given as string[];
+    // `Program` with `ProgramArguments`: launchd runs `Program`, the arguments its argv (their first only a name).
+    const words = typeof plist.Program === "string" && plist.ProgramArguments !== undefined ? [plist.Program, ...args.slice(1)] : args;
+    const variables = new Map(Object.entries(env).flatMap(([name, value]) => (typeof value === "string" ? [[name, value] as const] : [])));
+    const command = commandOf(words, variables);
+    if (command === "unknown" || (command === "no" && words !== args && namesHouse(args[0] ?? ""))) return "unknown";
+    if (command === "no") return "no";
     const timeout = typeof plist.ExitTimeOut === "number" ? plist.ExitTimeOut : undefined;
     const folder = (name: string) => (typeof env[name] === "string" && env[name] ? { [name === "HOUSEHOLD_CONFIG_DIR" ? "configDir" : "stateDir"]: env[name] as string } : {});
     return {
@@ -415,7 +434,7 @@ export function classifyService(manager: ServiceManager, text: string, home: str
   }
   // systemd's prefixes on the program (`-`, `@`, `:`, `+`, `!`) are not part of its path.
   const words = systemdWords(settings.get("ExecStart") ?? "").map((word, index) => resolved(index === 0 ? word.replace(/^[-@:+!]+/, "") : word, home, true));
-  const command = commandOf(words);
+  const command = commandOf(words, env);
   if (command === "no") return "no";
   if (command === "unknown") return "unknown";
   const given = settings.get("TimeoutStopSec") ?? settings.get("TimeoutSec");

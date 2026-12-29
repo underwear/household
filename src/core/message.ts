@@ -163,6 +163,9 @@ function messageBlock({ text, header, attachments = [] }: Message & { header: He
   return block(MESSAGE_TAG, [renderHeader(header), ...content, ...files], said ? { id: event.id } : {});
 }
 
+/** A line of a group's shared conversation that is nobody's in particular (its header says so). */
+export const unaddressed = (message: Message) => message.header?.group?.addressed === false;
+
 /**
  * What the pet's agent gets. A message from the chat: its `household-message` block. A message from `house pet
  * send` goes as it is. Several messages (that `joins` the first) go as one `household-batch`: their blocks in

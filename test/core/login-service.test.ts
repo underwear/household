@@ -214,6 +214,18 @@ test("GPT C: a plist's structure, as launchd reads it: comments, CDATA, entities
   expect(classifyService("launchd", "<plist><dict><key>Label</key><string>local.household</string></dict></plist>", "/h")).toBe("no");
   expect(classifyService("launchd", "<plist><dict><key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>cd ~/.household &amp;&amp; ./run.sh</string></array></dict></plist>", "/h")).toBe("no");
   expect(classifyService("systemd", "[Service]\nEnvironment=PATH=/home/a/.household/bin\nExecStart=/usr/local/libexec/household-runner\n", "/h")).toBe("no");
+  // Review round 2: a shell or interpreter fails closed: a `house` token at a redirection's edge, a variable whose value
+  // (EnvironmentVariables, Environment=) is a path to `house`, `Program` beside other ProgramArguments: all unknown.
+  expect(classifyService("launchd", "<plist><dict><key>EnvironmentVariables</key><dict><key>BIN</key><string>/usr/local/bin/house</string></dict><key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>exec \"$BIN\" start</string></array></dict></plist>", "/h")).toBe("unknown");
+  expect(classifyService("launchd", "<plist><dict><key>EnvironmentVariables</key><dict><key>BIN</key><string>/usr/local/bin/house</string></dict><key>ProgramArguments</key><array><string>/usr/bin/env</string><string>bash</string><string>-c</string><string>${BIN} start</string></array></dict></plist>", "/h")).toBe("unknown");
+  expect(classifyService("systemd", "[Service]\nExecStart=/bin/sh -c 'exec house</dev/null start'\n", "/h")).toBe("unknown");
+  expect(classifyService("systemd", "[Service]\nEnvironment=BIN=/opt/x/house\nExecStart=/bin/bash -c 'exec \"$BIN\" start'\n", "/h")).toBe("unknown");
+  // `Program` is what launchd runs, `ProgramArguments` its argv: `house start`, found as such.
+  expect(classifyService("launchd", "<plist><dict><key>Program</key><string>/usr/local/bin/house</string><key>ProgramArguments</key><array><string>runner</string><string>start</string></array></dict></plist>", "/h")).toMatchObject({ program: "/usr/local/bin/house" });
+  expect(classifyService("launchd", "<plist><dict><key>Program</key><string>/usr/local/bin/house</string><key>ProgramArguments</key><array><string>runner</string><string>serve</string></array></dict></plist>", "/h")).toBe("unknown");
+  // A variable that resolves elsewhere, or none at all, says nothing; nor does a script file the wrapper runs.
+  expect(classifyService("launchd", "<plist><dict><key>EnvironmentVariables</key><dict><key>BIN</key><string>/usr/local/bin/other</string><key>PATH</key><string>/Users/a/.household/bin:/usr/bin</string></dict><key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>PATH=$PATH exec \"$BIN\" start</string></array></dict></plist>", "/h")).toBe("no");
+  expect(classifyService("systemd", "[Service]\nExecStart=/bin/sh /usr/local/libexec/household-runner/sweep.sh\n", "/h")).toBe("no");
   // `house` run some way not read is still unknown; a file that isn't a property list is unparsed.
   expect(classifyService("launchd", "<plist><dict><key>ProgramArguments</key><array><string>/usr/bin/env</string><string>house</string><string>start</string></array></dict></plist>", "/h")).toBe("unknown");
   expect(classifyService("launchd", "<plist><dict><key>ProgramArguments</key><array><string>/opt/house</string><integer>1</integer></array></dict></plist>", "/h")).toBe("unknown");

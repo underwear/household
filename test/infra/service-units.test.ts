@@ -230,3 +230,21 @@ test.skipIf(process.platform !== "darwin")("QA280 M2: the same services as binar
   }
   expect(await checkedSystemServices("darwin", root)).toEqual({ found: [], unchecked: [], unclear: [] });
 });
+
+test("review round 2: a shell wrapper that runs house through a variable or at a redirection's edge is unclear, beside the QA runners, which stay no service of it", async () => {
+  const root = tempDir();
+  const daemons = join(root, "Library", "LaunchDaemons");
+  mkdirSync(daemons, { recursive: true });
+  writeFileSync(join(daemons, "a.var.plist"), plist("local.var", ["/bin/sh", "-c", 'exec "$BIN" start'], { BIN: "/usr/local/bin/house" }));
+  writeFileSync(join(daemons, "local.ghrunner.plist"), RUNNER);
+  writeFileSync(join(daemons, "local.ghrunner.sweep.plist"), SWEEP);
+  const mac = await checkedSystemServices("darwin", root);
+  expect(mac).toEqual({ found: [], unchecked: [], unclear: [join(daemons, "a.var.plist")] });
+  const units = join(root, "etc", "systemd", "system");
+  mkdirSync(units, { recursive: true });
+  writeFileSync(join(units, "a.redirect.service"), "[Service]\nExecStart=/bin/sh -c 'exec house</dev/null start'\n");
+  writeFileSync(join(units, "b.var.service"), "[Service]\nEnvironment=BIN=/usr/local/bin/house\nExecStart=/bin/sh -c 'exec \"$BIN\" start'\n");
+  writeFileSync(join(units, "c.sweep.service"), "[Service]\nExecStart=/bin/bash /usr/local/libexec/household-runner/sweep.sh\n");
+  const linux = await checkedSystemServices("linux", root);
+  expect(linux).toEqual({ found: [], unchecked: [], unclear: [join(units, "a.redirect.service"), join(units, "b.var.service")] });
+});

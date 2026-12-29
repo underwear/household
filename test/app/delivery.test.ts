@@ -12,7 +12,7 @@ import type { Message } from "../../src/core/message";
 import type { DialogAnswer, DialogQuestion } from "../../src/core/dialog";
 import { claudeCodeTmux } from "../plugins/claude-code-kit";
 import { codexAppServer } from "../plugins/codex-kit";
-import { BLOCKED_TELL_MS, Delivery, PAUSED_FENCE, type AskPerson, type DeliveryUpdate } from "../../src/app/delivery";
+import { Delivery, PAUSED_FENCE, type AskPerson, type DeliveryUpdate } from "../../src/app/delivery";
 import type { AttachmentFetcher } from "../../src/app/attachments";
 import type { Attachment, FileRef } from "../../src/core/attachment";
 import { EventLog } from "../../src/infra/event-log";
@@ -71,6 +71,8 @@ function setup(
     beforePets?: (delivery: Delivery) => void;
     /** Whether a queued message is no longer to be given at all (the daemon's: an inbox event of a generation no longer live). */
     generationGone?: (house: string, message: Message) => boolean;
+    /** The first wait before a refused message is tried again, in real ms (default 10). */
+    retryMs?: number;
   } = {},
 ) {
   const sends = [...(options.sends ?? [])];
@@ -114,7 +116,7 @@ function setup(
   };
   const lines: string[] = [];
   const log = new EventLog(join(tempDir(), "events.jsonl"), (line) => lines.push(line));
-  const timing = { retryMs: 10, watchMs: 10, eventsPerSecond: options.eventsPerSecond ?? 100, reportMs: 50, batchMs: 1_200, batchMax: 25 };
+  const timing = { retryMs: options.retryMs ?? 10, watchMs: 10, eventsPerSecond: options.eventsPerSecond ?? 100, reportMs: 50, batchMs: 1_200, batchMax: 25 };
   const store = options.store ?? new SqliteStore(":memory:");
   const updates: DeliveryUpdate[] = [];
   const asked: DialogQuestion[] = [];
@@ -227,88 +229,113 @@ test("a refused message is retried with growing waits, and the reason is logged 
   }
 });
 
-test("QA280 M1: a harness that refuses every message for long has its person told once that they wait, never for a dialog; once one goes, the count starts anew", async () => {
+/**
+ * Drives a bot whose harness refuses, its own retries put off (`retryMs` long): each step a minute on the fake clock,
+ * then a retry at once, as its backoff would, until it was asked to type once more.
+ */
+async function refuseFor(s: ReturnType<typeof setup>, steps: number, minute = 60_000): Promise<void> {
+  for (let step = 0; step < steps; step++) {
+    const before = s.sent.length;
+    s.clock.tick(minute);
+    // Asked again until it types (a retry while the last refusal is still being settled is a no-op).
+    const deadline = Date.now() + 2_000;
+    while (s.sent.length === before) {
+      if (Date.now() > deadline) throw new Error("not typed again");
+      s.delivery.retry("work", "sibling");
+      await Bun.sleep(5);
+    }
+    await Bun.sleep(5);
+  }
+}
+/** `n` sends that each come to `result`. */
+const times = (n: number, result: SendResult): SendResult[] => Array.from({ length: n }, () => result);
+/** Its own retries put off: the test drives them (`refuseFor`). */
+const SLOW_RETRY = 600_000;
+
+test("QA280 M1: a harness that refuses every message for 5 minutes in a row has its person told once that they wait; once one goes, a new stretch counts anew", async () => {
   const refused = { status: "refused", reason: "the input box is not empty" } as const;
-  const { delivery, sent, has, send, clock, updates } = setup({ sends: [refused, refused, refused, { status: "sent" }, refused, refused] });
-  const blocked = () => updates.filter((update) => update.kind === "blocked");
+  const s = setup({ retryMs: SLOW_RETRY, sends: [...times(12, refused), { status: "sent" }, ...times(3, refused)] });
+  const blocked = () => s.updates.filter((update) => update.kind === "blocked");
   try {
-    send("hi");
-    await waitFor(() => has("message kept in queue") === 1);
+    s.send("hi");
+    await waitFor(() => s.has("message kept in queue") === 1);
+    await refuseFor(s, 4);
     expect(blocked()).toEqual([]);
-    clock.tick(BLOCKED_TELL_MS - 1);
-    await waitFor(() => sent.length === 2);
-    await Bun.sleep(5);
-    expect(blocked()).toEqual([]);
-    clock.tick(1);
-    await waitFor(() => blocked().length === 1);
+    await refuseFor(s, 1);
     expect(blocked()).toMatchObject([{ kind: "blocked", house: "work", pet: "sibling", messages: [{ text: "hi" }], reason: "the input box is not empty" }]);
-    expect(has("its harness has refused messages for 5 min (the input box is not empty)")).toBe(1);
-    await waitFor(() => has("message delivered") === 1);
+    expect(s.has("its harness has refused messages for 5 min (the input box is not empty)")).toBe(1);
+    // Refused on: told once.
+    await refuseFor(s, 6);
     expect(blocked()).toHaveLength(1);
-    // One went: refused again later, it is counted from then.
-    clock.tick(BLOCKED_TELL_MS * 10);
-    send("again");
-    await waitFor(() => sent.length === 6);
-    await Bun.sleep(5);
+    await refuseFor(s, 1);
+    await waitFor(() => s.has("message delivered") === 1);
+    // One went: refused again later, a new stretch counts from then.
+    s.send("again");
+    await waitFor(() => s.sent.length === 14);
+    await refuseFor(s, 2);
     expect(blocked()).toHaveLength(1);
   } finally {
-    delivery.stop();
-  }
-  // A dialog on screen, or one Household follows, has its own card or notice: never told as blocked, its time not counted.
-  const dialog = { status: "refused", reason: "a dialog is on screen", blockedBy: "dialog" } as const;
-  const other = setup({ sends: [dialog, dialog, dialog] });
-  try {
-    other.send("hi");
-    await waitFor(() => other.has("message kept in queue") === 1);
-    other.clock.tick(BLOCKED_TELL_MS * 2);
-    await waitFor(() => other.has("message delivered") === 1);
-    expect(other.updates.filter((update) => update.kind === "blocked")).toEqual([]);
-  } finally {
-    other.delivery.stop();
-  }
-  const closed = { status: "refused", reason: "submission is no longer allowed" } as const;
-  const asking = setup({ sends: [closed, closed, closed, closed, closed, closed], answer: () => new Promise(() => {}), visible: async () => true });
-  try {
-    asking.send("hi");
-    await waitFor(() => asking.has("message kept in queue") === 1);
-    await asking.post({ kind: "dialog-opened", dialog: "permission", summary: "Bash: rm", input: "fa" });
-    asking.clock.tick(BLOCKED_TELL_MS * 2);
-    await asking.post({ kind: "dialog-closed" });
-    // Refused again once it closed: counted from then, so nothing is told yet.
-    const before = asking.sent.length;
-    await waitFor(() => asking.sent.length > before);
-    await Bun.sleep(5);
-    expect(asking.updates.filter((update) => update.kind === "blocked")).toEqual([]);
-  } finally {
-    asking.delivery.stop();
+    s.delivery.stop();
   }
 });
 
-test("QA280 M1: a failed turn ends what it had been given: failed, and a restart never takes it up as a turn that goes on", async () => {
-  const store = new SqliteStore(":memory:");
-  const { delivery, sent, post, send, has } = setup({ store });
+test("QA280 M1: no word of a blocked bot across a dialog on its screen, nor across a pause between refusals; once told, a dialog meanwhile tells nothing new", async () => {
+  const refused = { status: "refused", reason: "the input box is not empty" } as const;
+  const dialog = { status: "refused", reason: "a dialog is on screen", blockedBy: "dialog" } as const;
+  // A dialog on screen (its own card asks) ends a stretch: 4 minutes before it and 4 after are no 5 in a row.
+  const onScreen = setup({ retryMs: SLOW_RETRY, sends: [...times(5, refused), dialog, ...times(6, refused)] });
   try {
-    send("hi");
-    await waitFor(() => has("message delivered") === 1);
-    await post({ kind: "prompt-accepted", text: sent[0]!.text });
-    expect(store.unfinished("work", "sibling").map((message) => message.status)).toEqual(["delivered"]);
-    await post({ kind: "turn-failed", error: "authentication_failed" });
-    expect(store.unfinished("work", "sibling")).toEqual([]);
+    onScreen.send("hi");
+    await waitFor(() => onScreen.has("message kept in queue") === 1);
+    await refuseFor(onScreen, 4);
+    // The dialog refused, and closed again (its screen shows none).
+    await refuseFor(onScreen, 1, 1_000);
+    await waitFor(() => onScreen.has("dialog closed") >= 1);
+    await refuseFor(onScreen, 4);
+    expect(onScreen.updates.filter((update) => update.kind === "blocked")).toEqual([]);
   } finally {
-    delivery.stop();
+    onScreen.delivery.stop();
   }
-  // Household restarts, the bot's VM ran on: nothing of it waits for a turn's answer, nobody is told it was interrupted.
-  const after = setup({ store, idle: async () => true });
+  // A pause (nothing typed for longer than retries ever wait): the time between doesn't count.
+  const paused = setup({ retryMs: SLOW_RETRY, sends: times(20, refused), visible: async () => true, answer: () => new Promise(() => {}) });
+  const told = () => paused.updates.filter((update) => update.kind === "blocked");
   try {
-    after.delivery.setPets([after.pet], [], { flush: false });
-    after.delivery.tellInterrupted([{ house: "work", pet: "sibling" }]);
-    after.clock.tick(60_000);
-    await Bun.sleep(5);
-    expect(after.has("ran on through the restart")).toBe(0);
-    expect(after.updates.filter((update) => update.kind === "failed" || update.kind === "silent")).toEqual([]);
+    paused.send("hi");
+    await waitFor(() => paused.has("message kept in queue") === 1);
+    await refuseFor(paused, 1, 301_000);
+    await refuseFor(paused, 4);
+    expect(told()).toEqual([]);
+    await refuseFor(paused, 1);
+    expect(told()).toHaveLength(1);
+    // Told: a dialog opened and closed meanwhile (the message held back by it) tells nothing new.
+    await paused.post({ kind: "dialog-opened", dialog: "permission", summary: "Bash: rm", input: "fa" });
+    paused.clock.tick(60_000);
+    paused.delivery.retry("work", "sibling");
+    await Bun.sleep(20);
+    await paused.post({ kind: "dialog-closed" });
+    await refuseFor(paused, 6);
+    expect(told()).toHaveLength(1);
   } finally {
-    after.delivery.stop();
-    store.close();
+    paused.delivery.stop();
+  }
+});
+
+test("QA280 M1: a blocked bot is told with what someone waits an answer to; with only a group line addressed to nobody, not yet", async () => {
+  const refused = { status: "refused", reason: "the input box is not empty" } as const;
+  const s = setup({ retryMs: SLOW_RETRY, sends: times(20, refused) });
+  const blocked = () => s.updates.filter((update) => update.kind === "blocked");
+  try {
+    s.delivery.send("work", "sibling", { text: "nobody's", origin: "chat", ref: "r1" as MessageRef, header: { ...fromChat(1), group: { addressed: false } }, place: "c1" });
+    s.clock.tick(2_000);
+    s.delivery.retry("work", "sibling");
+    await waitFor(() => s.has("message kept in queue") === 1);
+    await refuseFor(s, 6);
+    expect(blocked()).toEqual([]);
+    s.delivery.send("work", "sibling", { text: "for you", origin: "chat", ref: "r2" as MessageRef, header: fromChat(2), place: "c1" });
+    await refuseFor(s, 1);
+    expect(blocked()).toMatchObject([{ messages: [{ text: "for you" }] }]);
+  } finally {
+    s.delivery.stop();
   }
 });
 

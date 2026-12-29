@@ -75,8 +75,8 @@ export class Mailbox {
   memoryEpoch = 0;
   /** The last refusal logged, so a pet that keeps refusing gives one line, not one per retry. */
   refusal?: string;
-  /** Since when its sends have been refused in a row (the clock's time), until one goes or nothing waits. */
-  refusedSince?: number;
+  /** Its sends' stretch of refusals (`Delivery.refusedLong`): since when, and the last one (the clock's times). */
+  refusedAt?: { since: number; at: number };
   /** Its person was told its messages wait (`Delivery`'s `blocked`), until one goes. */
   blockedTold = false;
   /** Bumped on every dialog opened, so a screen look that started before it cannot close it. */

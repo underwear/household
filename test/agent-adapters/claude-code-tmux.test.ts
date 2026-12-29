@@ -739,12 +739,12 @@ test.each(["2.1.323", "2.1.354"])("real %s first-run trust menu has no input box
   expect(fake.calls.some(call => call.includes("paste-buffer") || call.includes("send-keys"))).toBe(false);
 });
 
-test("QA280 M1: Claude Code's own hint after an API error is its ghost text, an empty input box: the bot is idle and a message is pasted", async () => {
+test("QA280 M1: Claude Code's own hint after an API error, drawn as its placeholder, is an empty input box: the bot is idle and a message is pasted", async () => {
   // The screen QA captured (without attributes) after the gateway refused a turn: the hint sits in the input box.
   const captured = screen("api-error-hint-2.x");
   const hint = "Once fixed, send a message";
   expect(captured).toContain(`❯\u00a0${hint}\n`);
-  // As Claude Code draws it: tmux's reverse-video cursor on its first letter, the rest dim; or in its muted gray.
+  // As Claude Code draws its placeholders: tmux's reverse-video cursor on its first letter, the rest dim; or its gray.
   const drawn = [
     captured.replace(`❯\u00a0${hint}`, `❯\u00a0\x1b[7m${hint[0]}\x1b[0;2m${hint.slice(1)}\x1b[0m`),
     captured.replace(`❯\u00a0${hint}`, `❯\u00a0\x1b[38;5;246m${hint}\x1b[39m`),
@@ -757,13 +757,22 @@ test("QA280 M1: Claude Code's own hint after an API error is its ghost text, an 
     expect((await claudeCodeTmux.send(exec, "hello", yes)).status).toBe("sent");
     expect(calls.some((call) => call.includes("paste-buffer"))).toBe(true);
   }
-  // Any other hint of its own, drawn so, is empty too; the same words typed by a person (drawn plain) are a draft.
-  expect(inputBox(captured.replace(`❯\u00a0${hint}`, "❯\u00a0\x1b[2mRun /login to sign in again\x1b[22m"))).toBe("");
+  // Only its own placeholders, each the whole box: other dim text, or the hint's words typed by a person, are a draft.
+  expect(inputBox(captured.replace(`❯\u00a0${hint}`, "❯\u00a0\x1b[2mRun /login to sign in again\x1b[22m"))).toBe("Run /login to sign in again");
+  expect(inputBox(captured.replace(`❯\u00a0${hint}`, `❯\u00a0\x1b[2m${hint} now\x1b[22m`))).toBe(`${hint} now`);
   expect(inputBox(captured)).toBe(hint);
   expect(inputBox(captured.replace(`❯\u00a0${hint}`, `❯\u00a0\x1b[39m${hint}`))).toBe(hint);
-  // Typed text after a dim suggestion, or a dim part after typed text: a draft, nothing pasted over it.
-  expect(inputBox(captured.replace(`❯\u00a0${hint}`, `❯\u00a0fix it\x1b[2m and run tests\x1b[22m`))).toBe("fix it and run tests");
   const { exec, calls } = fakeExec([captured]);
   expect(await claudeCodeTmux.send(exec, "hello", yes)).toEqual({ status: "refused", reason: "the input box is not empty" });
   expect(calls.some((call) => call.includes("paste-buffer"))).toBe(false);
+});
+
+test("review round 2: a draft with a dim completion after its first letter, or a gray paste marker, is a draft: refused, nothing pasted", async () => {
+  const rule = "─".repeat(32);
+  const frame = (box: string) => `${rule}\n❯ ${box}\n${rule}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)`;
+  for (const draft of ["f\x1b[2mix the bug\x1b[22m", "\x1b[38;5;246m[Pasted text #1 +4 lines]\x1b[39m"]) {
+    const { exec, calls } = fakeExec([frame(draft), frame("fhello")]);
+    expect(await claudeCodeTmux.send(exec, "hello", yes)).toEqual({ status: "refused", reason: "the input box is not empty" });
+    expect(calls.some((call) => call.includes("paste-buffer") || call.includes("Enter"))).toBe(false);
+  }
 });
