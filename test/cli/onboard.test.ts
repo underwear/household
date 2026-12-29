@@ -1,3 +1,4 @@
+import type { LoginServiceOffer } from "../../src/cli/service";
 import { createPlaceholderJwt } from "../../src/plugins/codex/daemon";
 import { expect, test } from "bun:test";
 import { withClaudeCode } from "../plugins/claude-code-kit";
@@ -950,4 +951,73 @@ test("house onboard with a migration restore not finished: refused before anythi
   const { made, start } = startedAs(paths);
   await expect(start()).rejects.toThrow("a migration restore did not finish");
   expect([made, existsSync(paths.database)]).toEqual([[], false]);
+});
+
+/** The login service offered at the end, faked: what it was asked, and what it answers. */
+function offering(offer: { running?: number } | undefined, result: { ok: true } | { ok: false; words: string[] } = { ok: true }) {
+  const asked: string[] = [];
+  const loginService: LoginServiceOffer = {
+    offer: async () => { asked.push("offer"); return offer; },
+    install: async (running) => { asked.push(`install ${running ?? "-"}`); return result; },
+  };
+  return { asked, loginService };
+}
+/** Onboarding with Household running, as it started it: its own wait watched the bot, its setup writes. */
+const running = () => setup({
+  async watch(_token, { group, onContact, onGroup, onListen }) {
+    onListen?.("listen-1");
+    onContact({ id: "777", name: "Igor" });
+    if (group) onGroup({ id: GROUP, title: "Home", problems: [] });
+    return "done";
+  },
+});
+const viaDaemon: OnboardDeps["commit"] = async (plan) => {
+  const routed = setupThroughDaemon(plan);
+  if (typeof routed === "string") throw new HouseholdError(routed);
+  return routed(async () => ({ house: { pets: [{ name: "assistant" }] }, applying: false }));
+};
+
+test("the login service offered at the end: yes runs house service install's path for the Household onboarding started, then next steps; no changes nothing", async () => {
+  const yes = offering({ running: 4242 });
+  const { run } = running();
+  const io = await run([...FIRST.slice(0, -1), ""], { commit: viaDaemon, loginService: yes.loginService });
+  expect(yes.asked).toEqual(["offer", "install 4242"]);
+  const end = io.said().slice(io.said().indexOf("✓ Done:"));
+  expect(end).toStartWith("✓ Done: workspace home, bot assistant in @house_bot (Household is running it)");
+  expect(io.asked.at(-1)).toContain("Run Household when you log in?");
+  expect(end).toContain("✓ Household starts when you log in\n\nNext:");
+  const no = offering({ running: 4242 });
+  const declined = await running().run([...FIRST.slice(0, -1), "n"], { commit: viaDaemon, loginService: no.loginService });
+  expect(no.asked).toEqual(["offer"]);
+  expect(declined.said()).not.toContain("starts when you log in");
+  expect(declined.said()).toContain("Next:");
+});
+
+test("the offer is not made when a service of Household's is there or something else runs Household (offer says none), nor without it (--yes)", async () => {
+  const none = offering(undefined);
+  const io = await running().run(FIRST.slice(0, -1), { commit: viaDaemon, loginService: none.loginService });
+  expect(none.asked).toEqual(["offer"]);
+  expect(io.asked.some((question) => question.includes("log in"))).toBe(false);
+  const plain = await running().run(FIRST.slice(0, -1), { commit: viaDaemon });
+  expect(plain.asked.some((question) => question.includes("log in"))).toBe(false);
+});
+
+test("an install that fails is said in its own words, and onboarding still finishes (Household back in the background, said by the install)", async () => {
+  const failing = offering({ running: 4242 }, { ok: false, words: ["Bootstrap failed: 5: Input/output error. The Household that ran was started again in the background (pid 4243): nothing else changed"] });
+  const io = await running().run([...FIRST.slice(0, -1), ""], { commit: viaDaemon, loginService: failing.loginService });
+  const said = io.said();
+  expect(said).toContain("! Bootstrap failed: 5: Input/output error. The Household that ran was started again in the background (pid 4243): nothing else changed");
+  expect(said).toContain("Turn it on later with house service install.");
+  expect(said).toContain("Next:");
+  expect(said).not.toContain("✓ Household starts when you log in");
+});
+
+test("with Household stopped (written here): a yes installs the service, which starts it, so starting it in this terminal isn't offered", async () => {
+  const yes = offering({});
+  const { run, calls } = setup();
+  const io = await run([...FIRST.slice(0, -1), ""], { loginService: yes.loginService });
+  expect(yes.asked).toEqual(["offer", "install -"]);
+  expect(io.said()).not.toContain("Start Household now");
+  expect(io.said()).toContain("✓ Household starts when you log in\n\nNext:");
+  expect(calls).toEqual([]);
 });

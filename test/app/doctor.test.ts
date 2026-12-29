@@ -67,7 +67,7 @@ test("a service of this Household that would kill a stop short is a warning afte
   const home = tempDir();
   const agents = join(home, "Library", "LaunchAgents");
   mkdirSync(agents, { recursive: true });
-  const plist = (env: string) => `<plist><dict><key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>exec "/Users/someone/.household/bin/house" start</string></array><key>EnvironmentVariables</key><dict>${env}</dict></dict></plist>`;
+  const plist = (env: string) => `<plist><dict><key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>exec "/Users/someone/.household/bin/house" start</string></array><key>EnvironmentVariables</key><dict>${env}</dict><key>KeepAlive</key><true/></dict></plist>`;
   writeFileSync(join(agents, "household.plist"), plist(`<key>HOUSEHOLD_STATE_DIR</key><string>${paths.stateDir}</string>`));
   writeFileSync(join(agents, "machine.plist"), plist("")); // the machine's own Household, on the default state folder
   const base = { paths, config, agents: knownAgents(), run: healthy, msb };

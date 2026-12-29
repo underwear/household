@@ -2,6 +2,7 @@ import { ScoutDetailPage } from "./components/scouts";
 import { ScoutDraftPage } from "./components/scout-drafts";
 import { CapabilityPage } from "./components/capabilities";
 import { TimezoneSettings } from "./components/timezone-settings";
+import { LoginServiceSection } from "./components/login-service";
 import { PluginsSection } from "./components/plugins";
 import { BackupPage } from "./components/backup";
 import { ApprovalsPage, useApprovalsWaiting } from "./components/approvals";
@@ -140,6 +141,7 @@ export function App() {
         {route.page === "settings" && (
           <Page title="Settings">
             <TimezoneSettings />
+            <LoginServiceSection />
             <KeysSection keys={keys} houses={houses.map((each) => each.name)} providers={me.providers} setup={me.setup} noteMax={me.noteMax} refresh={refresh} notify={notify} />
             <PluginsSection notify={notify} />
           </Page>

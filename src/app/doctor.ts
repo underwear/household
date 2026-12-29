@@ -38,7 +38,7 @@ import { signinDeletionLine } from "./key-deletions";
 import { overlapOf, protectedFolderList } from "../infra/volume-folders";
 import { defaultMicrosandboxPaths, microsandboxPaths, relocatedMicrosandboxPaths, socketPathProblem, type MicrosandboxPathOptions } from "../infra/microsandbox-paths";
 import { installedServices, type ServiceStop } from "../infra/service-units";
-import { SERVICE_STOP_TIMEOUT_S, STOP_BOUND_MS, STOP_LEASE_WAIT_MS } from "../core/stop-bounds";
+import { serviceWarnings } from "../core/login-service";
 
 /** One line of `house doctor`. */
 export interface Finding {
@@ -77,23 +77,12 @@ export interface DoctorDeps {
 }
 
 /**
- * The installed services of `house start` that would kill it before its stop is done (its bound ladder, core/stop-bounds.ts:
- * up to 120 s after the signal, 100 s of it for a sign-in renewal to save its new tokens), or that send their stop signal
- * to the commands it waits for: what to set.
+ * The installed services of `house start` that lack what Household's rules ask of a service (core/login-service.ts, the
+ * same list `house service install` writes): one that kills it before its stop is done (its bound ladder,
+ * core/stop-bounds.ts), sends its stop signal to the commands it waits for, or doesn't start it again after every exit.
  */
 export function serviceStopFindings(services: readonly ServiceStop[]): Finding[] {
-  const wait = `a stop may take up to ${STOP_BOUND_MS / 1000} s after its signal (up to ${STOP_LEASE_WAIT_MS / 1000} s of it waiting for a sign-in renewal to save its new tokens)`;
-  return services.flatMap(({ file, manager, timeoutS, set, signalsAll }): Finding[] => {
-    const short = timeoutS === undefined || timeoutS < SERVICE_STOP_TIMEOUT_S;
-    const given = timeoutS === undefined ? "launchd's own short default" : `${timeoutS} s${set ? "" : ` (${manager}'s default)`}`;
-    if (manager === "launchd") {
-      return short ? [{ ok: true, warning: true, text: `service ${file}: gives Household ${given} to stop, and ${wait}: add <key>ExitTimeOut</key><integer>${SERVICE_STOP_TIMEOUT_S}</integer>, then stop and start the service` }] : [];
-    }
-    const missing = [...(short ? [`TimeoutStopSec=${SERVICE_STOP_TIMEOUT_S}`] : []), ...(signalsAll ? ["KillMode=mixed"] : [])];
-    if (!missing.length) return [];
-    const why = [...(short ? [`gives Household ${given} to stop, and ${wait}`] : []), ...(signalsAll ? ["its stop signal reaches the commands Household waits for"] : [])].join("; ");
-    return [{ ok: true, warning: true, text: `service ${file}: ${why}: add ${missing.join(" and ")} under [Service], then systemctl --user daemon-reload` }];
-  });
+  return services.flatMap((service) => serviceWarnings(service).map((words): Finding => ({ ok: true, warning: true, text: `service ${service.file}: ${words}` })));
 }
 
 /**

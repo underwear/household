@@ -1,3 +1,4 @@
+import { LoginServiceLine } from "./login-service";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Check } from "lucide-react";
 import { gib, type HostCapacity } from "../../src/core/resources";
@@ -735,6 +736,7 @@ export function DoneStep({ house, channel, applying }: { house: WorkspaceView; c
       {!channel?.unread && group && <p>Now write to it in your Telegram group: it has its own topic there.</p>}
       {channel?.kind === "slack-private" /* plugin-ids: the setup page's Slack words until step 5 */ && <p>Now write to it in your DM with the Slack app.</p>}
       {!channel && <p className="hint">Connect a channel on the workspace's Channels page to talk to it.</p>}
+      <LoginServiceLine />
       <p className="hint">Another workspace? <Link className="text-link" href="/setup">Set one up</Link>.</p>
     </Screen>
   );

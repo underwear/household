@@ -15,6 +15,7 @@ import type { AlsoChannel, ConfigStore } from "../infra/config-store";
 import type { SetupBotProblem } from "../core/plugin";
 import type { EditPlan, Routed } from "../app/config-writes";
 import { askOr, bold, choose, confirm, dim, green, until, yellow, type Terminal } from "./terminal";
+import type { LoginServiceOffer } from "./service";
 import { inline } from "./print";
 import type { Facts } from "./stores";
 
@@ -69,6 +70,8 @@ export interface OnboardDeps {
   notifyDaemon(): Promise<void>;
   /** Runs Household in this terminal: the last step only (it runs until stopped). */
   startDaemon(): Promise<void>;
+  /** The login service offered at the end (`house service install`'s own path); none: not offered (`--yes`, tests). */
+  loginService?: LoginServiceOffer;
   /**
    * A channel's fields checked as the web checks them (each field's check, one bot per workspace) against `household`,
    * read through `tx` (the one edit, with its ids), with the facts the change's own store `scope` was made with: at the
@@ -230,6 +233,9 @@ export async function onboard(given: OnboardDeps): Promise<void> {
   // One block: what there is now, and whether the running Household has it; then what to do next, first.
   done(t, `Done: ${shown}${up ? (applying ? dim(" (Household is still applying it)") : dim(" (Household is running it)")) : ""}`);
   if (outcome.kept.length) t.say(dim(`Kept as it was: ${outcome.kept.join(", ")}.`));
+  // Run when the owner logs in, offered once, only where nothing else runs Household: the yes confirms stopping the
+  // Household that runs now (started for this setup) to start it under the service. Onboarding finishes either way.
+  const serviced = await offerService(deps);
   const next = [
     ...(where ? [`${where} ${dim("Its first answer can take a minute or two, while the bot's image downloads.")}`] : []),
     // Not a slow first start: the channel can't hear anyone until what keeps it unread is dealt with.
@@ -243,7 +249,7 @@ export async function onboard(given: OnboardDeps): Promise<void> {
     t.say(dim("  claude plugin marketplace add underwear/household && claude plugin install household@household"));
     t.say(dim("  codex plugin marketplace add underwear/household && codex plugin add household@household"));
   };
-  if (up) {
+  if (up || serviced) {
     t.say("Next:");
     for (const line of next) t.say(`  ${line}`);
     return tip();
@@ -260,6 +266,19 @@ export async function onboard(given: OnboardDeps): Promise<void> {
   t.say(`  ${bold("house start")}       run Household`);
   for (const line of next) t.say(`  ${line}`);
   tip();
+}
+
+/** Asks "Run Household when you log in?" when there is one to offer, and installs it on yes; whether it runs under it now. */
+async function offerService(deps: OnboardDeps): Promise<boolean> {
+  const t = deps.terminal;
+  const offer = await deps.loginService?.offer().catch(() => undefined);
+  if (!offer || !deps.loginService || !(await confirm(t, "Run Household when you log in?"))) return false;
+  t.say(dim("Setting up its login service (a running Household restarts under it: a minute or two)…"));
+  const result = await deps.loginService.install(offer.running);
+  if (result.ok) { done(t, "Household starts when you log in"); return true; }
+  for (const words of result.words) t.say(`${yellow("!")} ${inline(words)}`);
+  t.say(dim("Turn it on later with house service install."));
+  return false;
 }
 
 /** Where to say hi, by the channel's kind; undefined for none. */

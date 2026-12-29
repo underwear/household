@@ -85,6 +85,22 @@ function parse(text: string): { state: LockState } | { unreadable: true } {
   }
 }
 
+/**
+ * Who holds the state dir's lock now, by the same rules `holdInstanceLock` judges it by: its pid alive and this user's,
+ * and written in this boot (within `SAME_BOOT_MS`); none otherwise (no lock, one that does not read as one, or a stale
+ * one: a crash's, or another boot's whose pid may be anyone's now). One of another boot whose pid lives is no holder
+ * here, as `holdInstanceLock` takes it over unless a daemon answers on the socket.
+ */
+export function lockHolder(stateDir: string, { boot = bootTime, pidState: stateOf = pidState }: { boot?: () => number; pidState?: (pid: number) => PidState } = {}): Pick<LockState, "pid" | "holder" | "started"> | undefined {
+  const text = readText(instanceLockFile(stateDir));
+  if (text === undefined) return undefined;
+  const there = parse(text);
+  if (!("state" in there)) return undefined;
+  const { state } = there;
+  if (stateOf(state.pid) !== "alive" || Math.abs(state.boot - boot()) > SAME_BOOT_MS) return undefined;
+  return { pid: state.pid, holder: state.holder, started: state.started };
+}
+
 /** Who holds it, and what to do, for a refusal: a daemon is stopped; a command is waited for. */
 const heldBy = (state: LockState) => (state.holder === "daemon" ? `a daemon is already running (pid ${state.pid}): stop it first`
   : state.holder === "signin" ? `\`house key rm\` is removing a key's sign-in (pid ${state.pid}): wait for it to finish (Household can start once it has)`

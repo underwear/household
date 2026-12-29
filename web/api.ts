@@ -212,10 +212,14 @@ export type ParkedView = import("../src/app/parked").ParkedView;
 export interface ParkedList { entries: ParkedView[]; unreadable: string[] }
 const parkedPath = (id: string) => `/api/parked/${id.split("/").map(encodeURIComponent).join("/")}`;
 
+export type { ServiceView } from "../src/core/login-service";
+
 /** Where the guided setup's bot is checked and watched: the setup of the plugin of its kinds (/setup offers Telegram's). */
 const BOT_SETUP = "/api/plugins/telegram/setup";
 
 export const api = {
+  /** Household's login service: whether it runs Household when the owner logs in, and what runs now (changed only from a terminal). */
+  service: () => call<import("../src/core/login-service").ServiceView>("GET", "/api/service"),
   plugins: () => call<PluginsView>("GET", "/api/plugins"),
   togglePlugin: (id: string, on: boolean) => call<PluginToggleView>("POST", `/api/plugins/${encodeURIComponent(id)}/${on ? "enable" : "disable"}`, {}),
   pluginSettings: (id: string) => call<PluginSettingsView>("GET", `/api/plugins/${encodeURIComponent(id)}/settings`),

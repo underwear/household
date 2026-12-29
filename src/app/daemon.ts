@@ -1,10 +1,13 @@
+import { homedir } from "node:os";
 import { ConnectorWrites, oldCardClosing } from "./connector-writes";
 import { noProviderDetail } from "../core/approval-records";
 import { ApprovalService, restoredCheck } from "./approvals";
 import { approvalRoutes, unreadableApprovalCount } from "./approval-routes";
+import { loginServiceRoutes } from "./login-service-routes";
+import { machineLoginService, type LoginService } from "./login-service";
 import { approvalRunFile, basisBlobs, basisPreview, runLineageFile, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
 import { ApprovalBlobStore, approvalBlobsFile } from "../infra/approval-blob-store";
-import { holdInstanceLock } from "../infra/instance-lock";
+import { holdInstanceLock, lockHolder } from "../infra/instance-lock";
 import { STOP_BOUND_MS, STOP_DRAIN_CUT_MS, STOP_LEASE_WAIT_MS, STOP_WRITE_GRACE_MS } from "../core/stop-bounds";
 import { approvalCards } from "./approval-cards";
 import { connectorWriteTools } from "./connector-write-tools";
@@ -67,7 +70,7 @@ import { FreezeState } from "../infra/freezes";
 import type { MountedShare } from "../infra/microsandbox-runtime";
 import { lockLive, readBackupLock, STAGING_DIR } from "../infra/backup-lock";
 import { HostHomeStorage, MAX_HOME } from "../infra/home-storage";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { homeProblems, channelKey, channelName, shownKind, type ChannelProblem } from "../core/channels";
 import { CLOCK, type Clock } from "../core/clock";
 import { harnessMayRecover, HarnessWatch, HARNESS_RECOVERIES, HARNESS_WINDOW_MS, type Recovery } from "./harness-watch";
@@ -151,7 +154,7 @@ import { runtimeServices } from "./runtime-services";
 import { wireRequests } from "./wiring/requests";
 import { KEY_CHANGED, PetPlane, type PetStart, type PetStatus } from "./pet-plane";
 import { REPO_ROOT, VERSION } from "./version";
-import { COMPILED, releaseShare } from "../infra/release";
+import { COMPILED, installedHouse, releaseShare } from "../infra/release";
 import { WebAuth } from "./web-auth";
 import { webRoutes, type ApiHandler } from "./web-routes";
 import { Onboarding } from "./onboarding";
@@ -321,6 +324,14 @@ export interface DaemonDeps {
    * to (parsed where the daemon starts). The system's resolver and the pinned dialer, and no override, unless given.
    */
   outbound?: { resolve?: Resolve; dialer?: OutboundDialer; ownAddresses?: () => string[]; origins?: ReadonlyMap<string, OutboundOrigin> };
+  /** Household's login service (app/login-service.ts), its status for `GET /api/service`; none: that route is not there. */
+  loginService?: Pick<LoginService, "status">;
+  /**
+   * Stops this daemon as a signal does (its whole graceful stop): the control socket's `/stop`, which `house service
+   * install` asks of a Household running outside the service, with the owner's word, before the service takes over.
+   * None: refused.
+   */
+  stopSelf?: () => void;
   plugins?: {
     bundled?: readonly BundledPlugin[]; records?: PluginRecords; storage?: PluginStorage; marker?: StartMarker; loader?: (load: LocalLoad) => Promise<unknown>; ports?: PortBook; timeouts?: { describe?: number; activate?: number; deactivate?: number; inFlight?: number; refreshWindow?: number; executeDrain?: number; devicePoll?: number; leaseCap?: number };
     /** The daemon's environment variables plugins may read (`ctx.hostEnv`), read where it starts (`pluginHostEnv`). */
@@ -404,6 +415,37 @@ export interface ApiAnswer {
 export function apiAnswerOf(status: number, text: string, contentType: string | null): ApiAnswer {
   if (!text) return { status, body: null };
   try { return { status, body: JSON.parse(text) }; } catch { return { status, body: text, contentType: contentType ?? "text/plain" }; }
+}
+
+/**
+ * The control socket's `/api`: the web UI's API for the CLI (`local`: the routes without a session), the same routes,
+ * checks and answers.
+ */
+export async function apiOverControl(local: (request: Request) => Promise<Response>, body: unknown): Promise<ApiAnswer> {
+  const { method, path, body: payload } = (body ?? {}) as Partial<ApiCall>;
+  if (!method || !path?.startsWith("/api/")) throw new HouseholdError("api needs a method and an /api/ path");
+  const response = await local(new Request(`http://household${path}`, {
+    method,
+    ...(payload === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }),
+  }));
+  const text = await response.text();
+  return apiAnswerOf(response.status, text, response.headers.get("content-type"));
+}
+
+/**
+ * Why `/stop`'s request isn't for this daemon (`own`): its pid, its lock's start (when given) or its folders differ, or
+ * it doesn't say which Household it is for; none when it is this one.
+ */
+export function stopRefusal(body: unknown, own: { pid: number; started?: string; configFile: string; stateDir: string }): string | undefined {
+  const asked = (body ?? {}) as { pid?: unknown; started?: unknown; configFile?: unknown; stateDir?: unknown };
+  if (typeof asked.pid !== "number" || typeof asked.configFile !== "string" || typeof asked.stateDir !== "string") return "which Household to stop wasn't said: nothing was stopped";
+  if (asked.pid !== own.pid || (typeof asked.started === "string" && own.started !== undefined && asked.started !== own.started)) {
+    return `a different Household is running (pid ${own.pid}) than the one confirmed (pid ${asked.pid}): nothing was stopped`;
+  }
+  if (resolve(asked.configFile) !== own.configFile || resolve(asked.stateDir) !== own.stateDir) {
+    return `this Household runs with config ${own.configFile} and state ${own.stateDir}, not the ones asked for (${asked.configFile}, ${asked.stateDir}): nothing was stopped`;
+  }
+  return undefined;
 }
 
 export interface SendRequest {
@@ -3624,6 +3666,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         heldWorkspace: (house) => heldHouses.get(house),
         pausedBy: (house, household) => workspaceVerdict(house, household),
         approvalRoutes: (request, surface) => approvalRouter(request, surface),
+        ...(deps.loginService ? { serviceRoutes: loginServiceRoutes(deps.loginService) } : {}),
         pluginRoutes: (request, surface) => pluginRouter(request, surface),
         // A sideworker's path names its parent's data (as its tools do); memory's old paths still answer, for one release.
         // The paths a messenger plugin's setup answered before it was one (Telegram's `/api/onboarding/telegram…`), for one release.
@@ -3839,15 +3882,25 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     },
     /** The web UI's API for the CLI: the same routes, checks and answers (`house pet restart`, `house logs`, …). */
     "/api": async (body): Promise<ApiAnswer> => {
-      const { method, path, body: payload } = (body ?? {}) as Partial<ApiCall>;
+      const { method, path } = (body ?? {}) as Partial<ApiCall>;
       if (!method || !path?.startsWith("/api/")) throw new HouseholdError("api needs a method and an /api/ path");
       if (!localApi) throw new HouseholdError("the daemon is still starting: try again in a moment");
-      const response = await localApi.local(new Request(`http://household${path}`, {
-        method,
-        ...(payload === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }),
-      }));
-      const text = await response.text();
-      return apiAnswerOf(response.status, text, response.headers.get("content-type"));
+      return apiOverControl(localApi.local, body);
+    },
+    /**
+     * Stops this daemon gracefully, as a signal does: `house service install`, the owner having confirmed it, stops a
+     * Household running outside the service before the service starts it (the CLI then waits for the lock, not this
+     * answer). Its stop begins once this has answered.
+     */
+    "/stop": async (body) => {
+      if (!deps.stopSelf) throw new HouseholdError("this Household can't be stopped from here");
+      // Only the Household the owner confirmed: its pid, its lock's start, its config and state folders. Another one
+      // (a daemon started since, under the same socket; one run with other folders) refuses before anything stops.
+      const refusal = stopRefusal(body, { pid: process.pid, started: lockHolder(deps.paths.stateDir)?.started, configFile: resolve(deps.paths.configFile), stateDir: resolve(deps.paths.stateDir) });
+      if (refusal) return Response.json({ error: refusal }, { status: 409 });
+      const stop = deps.stopSelf;
+      setImmediate(stop);
+      return { stopping: true };
     },
     /** A one-time sign-in link for the web UI (`house dashboard`). */
     "/dashboard": async (): Promise<DashboardLink> => {
@@ -4446,6 +4499,7 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
   process.on("SIGHUP", () => onSignal("SIGHUP"));
   process.on("SIGQUIT", () => onSignal("SIGQUIT"));
   let daemon;
+  let loginService: Promise<LoginService> | undefined;
   const stopped = Promise.withResolvers<void>();
   let exitCode = 0; // 1 once it stops for unexpected errors: its service manager starts it again
   // The one owner of what an error nothing handled does (app/stray-errors.ts), from before the start: while it starts
@@ -4521,6 +4575,12 @@ export async function runDaemon(paths: Paths, services: () => DaemonServices = (
         runtime: { container: (runtime.machine ?? runtime.container)!.bind(runtime), pause: runtime.pause.bind(runtime), unpause: runtime.unpause.bind(runtime) },
         mounts: () => runtime.mountedShares!(), ...(freezes ? { freezes } : {}),
       } } : {}),
+      // Its login service, run in here for the admin and `house service`: a hand-over or a removal stops this very
+      // process, as a signal does, once its answer has gone out.
+      // Its login service's status for the admin (changing it is the CLI's), made when first asked for.
+      loginService: { status: async () => (await (loginService ??= machineLoginService({ platform: process.platform, uid: process.getuid?.() ?? 0, paths, house: installedHouse(), fallbackHome: homedir() }))).status() },
+      // `house service install`'s stop of a Household running outside the service: as a signal does.
+      stopSelf: () => onSignal("asked to stop (house service install)"),
       ...(runtime.container && runtime.pause && runtime.unpause ? { afterBind: () => backupAtDaemonStart(paths.stateDir, { container: runtime.container!.bind(runtime), pause: runtime.pause!.bind(runtime), unpause: runtime.unpause!.bind(runtime) }, (line) => events.info(line)) } : {}),
     });
   } catch (error) {

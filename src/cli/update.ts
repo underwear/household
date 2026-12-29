@@ -32,6 +32,12 @@ export interface UpdateOptions {
    * run for a release whose SHA256SUMS lists no image lock (one from before images were pinned: it has no such command).
    */
   prepull?: (house: string) => Promise<{ ok: boolean; output: string }>;
+  /**
+   * Once the new release is current: restarts Household through its login service, when one of Household's is installed
+   * (`restartAfterUpdate`, cli/service.ts), with the new release's `house` given; whether it did. Not given, or false:
+   * the owner is told to restart it.
+   */
+  restartService?: (house: string) => Promise<boolean>;
 }
 
 /** How long `house update` gives the new release's images to download (several hundred MB each, the first time). */
@@ -97,7 +103,9 @@ export async function update(options: UpdateOptions = {}, env: Record<string, st
     renameSync(join(home, "current.new"), join(home, "current"));
     for (const old of readdirSync(releases)) if (old !== tag && join("releases", old) !== previous) rmSync(join(releases, old), { recursive: true, force: true });
     log(`✓ Household ${tag} installed (${previous.replace("releases/", "")} kept, to go back to)`);
-    log("Restart Household to run it: through its service (https://agents-household.dev/docs/operating/#run-it-in-the-background), or Ctrl-C and `house start`. It migrates and backs up on start.");
+    if (!(await options.restartService?.(join(releases, tag, "bin", "house")))) {
+      log("Restart Household to run it: `house service restart` if it runs as a login service (https://agents-household.dev/docs/operating/#run-it-in-the-background), or Ctrl-C and `house start`. It migrates and backs up on start.");
+    }
     return { tag, changed: true };
   } finally {
     rmSync(staging, { recursive: true, force: true });
