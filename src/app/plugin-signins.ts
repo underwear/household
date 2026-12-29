@@ -8,7 +8,7 @@ import type { SigninWithheld } from "../core/credential-source";
 import type { Household } from "../core/household";
 import type { AgentKey } from "../core/keys";
 import type { Lease, PluginSigninsApi, PluginSigninStore } from "../core/plugin";
-import { legacyGeneratedNote, markerValue, metaFields, namesFacts, signinDisplay, signinFactsProblem, signinMarker, tokenRuns, type SigninFacts } from "../core/signin-facts";
+import { legacyGeneratedNote, markerValue, metaAccount, metaFields, namesFacts, signinDisplay, signinFactsProblem, signinMarker, tokenRuns, type SigninFacts } from "../core/signin-facts";
 import { removeKeyFolder } from "../infra/key-folders";
 import { CANDIDATE, STAGE } from "../infra/signin-folders";
 import type { BackupKey } from "../core/backup-data";
@@ -115,6 +115,8 @@ export class PluginSignins {
     return this.deps.stores.map((def) => ({
       source: { id: def.facts.id, service: def.facts.service, ...(def.facts.about ? { about: def.facts.about } : {}) },
       mint: def.facts.connect === "device" ? { kind: "device" as const, flow: this.attemptsOf(def).device() } : { kind: "code" as const, flow: this.attemptsOf(def) },
+      // Its save reloads (C4, `saved`): the one owner of that reload.
+      reloads: true as const,
     }));
   }
 
@@ -288,8 +290,8 @@ export class PluginSignins {
   }
 
   /** The guard of a command under a store's lease (the plugin host's exec), or undefined when it is no store's lease. */
-  execGuard(lease: object, command: readonly string[], dispatch: boolean, alive: () => boolean) {
-    return this.keys.execGuard(lease, command, dispatch, alive);
+  execGuard(lease: object, command: readonly string[], dispatch: boolean, alive: () => boolean, stdin?: string) {
+    return this.keys.execGuard(lease, command, dispatch, alive, stdin);
   }
 
   /** Plugin `plugin`'s run ended (a disable's step 1, a failure, the stop's signal): provisional leases end, attempts end. */
@@ -371,10 +373,17 @@ export class PluginSignins {
    * no stage or candidate in its folder (A3). Then `write`; the keys' lives end, so the reload that follows mints them
    * afresh from what was restored (checked as any adopted sign-in is). Another contributor's writes run as they are.
    */
-  async restoring(source: string, keys: readonly BackupKey[], write: () => Promise<void>): Promise<void> {
+  async restoring(source: string, keys: readonly BackupKey[], write: () => Promise<void>, files: readonly { path: string; key?: string; content: string }[] = []): Promise<void> {
     const def = this.def(source);
     if (!def) return write();
     const sorted = [...new Map(keys.map((key) => [key.name, key] as const)).values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    // Preflight (P6.9 M6): every key's files whole, each by the live source's own reading, naming the key's account; one
+    // that isn't leaves the parked entry as it is (nothing written), said why.
+    for (const key of sorted) {
+      const of = (name: string) => files.find((file) => file.path === `${key.name}/${name}`)?.content;
+      const whole = def.facts.files.every((file) => { const text = of(file.name); return text !== undefined && file.check(text) === undefined; });
+      if (!whole || metaAccount(def.facts, of(def.facts.meta.file)) !== key.account) throw new HouseholdError(`key '${key.name}': the parked ${def.facts.service} sign-in is not one this Household can use (incomplete, or not of its account): nothing was restored; sign in again instead`);
+    }
     const fences: Fence[] = [];
     try {
       for (const key of sorted) {
@@ -399,7 +408,7 @@ export class PluginSignins {
     } finally {
       for (const fence of fences) this.fences.release(fence);
     }
-    void this.deps.saved("").catch(() => undefined);
+    // The reload that mints the new lives is its caller's (the restore route asks for one): one owner.
   }
 
   // ---- the import refusal (A3) and the stop ------------------------------------------------------------------------
@@ -436,7 +445,10 @@ export class PluginSignins {
     const canonical = this.keys.readNow(def.facts.id, key.name, life.id, def.facts.canonical);
     if (meta === undefined && canonical === undefined) return life.withheld ? { expiresAt: 0, withheld: life.withheld } : undefined;
     // The canonical file's token-shaped runs, but the account's own text (a store that names its account: P6.9).
-    const shown = signinDisplay(def.facts, meta, account, { secrets: [...this.deps.secrets(), ...tokenRuns(canonical ?? "").filter((run) => run !== account)], prefixes: this.prefixes() });
+    // And the secret values of its files as the source parses them (M4: what C0 checked a shown field against).
+    let parsed: readonly string[] = [];
+    try { parsed = def.facts.secrets({ ...(canonical === undefined ? {} : { [def.facts.canonical]: canonical }), ...(meta === undefined ? {} : { [def.facts.meta.file]: meta }) }).filter((value) => typeof value === "string" && value.length > 0); } catch { parsed = []; }
+    const shown = signinDisplay(def.facts, meta, account, { secrets: [...this.deps.secrets(), ...tokenRuns(canonical ?? "").filter((run) => run !== account), ...parsed], prefixes: this.prefixes() });
     let times: { expiresAt?: number; endsAt?: number } | undefined;
     try { times = canonical === undefined ? undefined : def.facts.times?.(canonical); } catch { times = undefined; }
     const fields = (() => { const value = metaFields(def.facts, meta); return value && value[def.facts.meta.account] === account ? value : {}; })();

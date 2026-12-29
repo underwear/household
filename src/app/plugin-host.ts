@@ -968,7 +968,7 @@ export interface PluginHostDeps {
    */
   signinStores?: {
     api(source: string, run: SigninRun): PluginSigninsApi;
-    execGuard(lease: object, command: readonly string[], dispatch: boolean, alive: () => boolean): { precheck(): boolean; still(): boolean; settle(unrun: boolean): void } | { refused: string } | undefined;
+    execGuard(lease: object, command: readonly string[], dispatch: boolean, alive: () => boolean, stdin?: string): { precheck(): boolean; still(): boolean; settle(unrun: boolean): void } | { refused: string } | undefined;
   };
   ownerRequests?: {
     preview?: Pick<Previews, "request" | "list" | "close">;
@@ -3297,7 +3297,7 @@ export class PluginHost {
             // renewal VM of a source whose sign-ins core stores runs nothing outside such a lease.
             const dispatch = options !== null && typeof options === "object" && (options as { dispatch?: unknown }).dispatch === true;
             const token = given ? (lease as object) : open?.token;
-            const guard = token && this.deps.signinStores ? this.deps.signinStores.execGuard(token, [...command], dispatch, () => gen.alive) : undefined;
+            const guard = token && this.deps.signinStores ? this.deps.signinStores.execGuard(token, [...command], dispatch, () => gen.alive, stdin) : undefined;
             if (guard && "refused" in guard) throw new HouseholdError(`plugin ${entry.label}: ${guard.refused}`);
             if (dispatch && !guard) throw new HouseholdError(`plugin ${entry.label}: only a sign-in store's lease dispatches an exchange`);
             if (purpose === "renew" && !guard && this.signinFactsOf(entry, source)) throw new HouseholdError(`plugin ${entry.label}: its renewal VM runs commands under its key's lease only`);

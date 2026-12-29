@@ -257,7 +257,9 @@ export async function removeParked(stateDir: string, id: string): Promise<void> 
  * run holding what it must for `keys` (the contributor's, each with the account it was found for), refused (thrown in
  * words) when any of them changed since (household.yaml, a removal pending, a sign-in under way).
  */
-export type ParkedWrites = (contributor: string, keys: readonly BackupKey[], write: () => Promise<void>) => Promise<void>;
+export type ParkedWrites = (contributor: string, keys: readonly BackupKey[], write: () => Promise<void>, files: readonly ParkedFile[]) => Promise<void>;
+/** A file a restore would write (its path in its contributor's folder, its key's name, its text): what is checked first. */
+export interface ParkedFile { path: string; key?: string; content: string }
 
 export async function restoreParked(stateDir: string, configFile: string, id: string, keys: readonly AgentKey[], contributors: readonly DataContributor[], { force = false, now = new Date(), writes }: { force?: boolean; now?: Date; writes?: ParkedWrites } = {}): Promise<string[]> {
   return withFileLock(parkedLock(stateDir), async () => {
@@ -309,7 +311,7 @@ export async function restoreParked(stateDir: string, configFile: string, id: st
         throw error;
       }
     };
-    if (writes) await writes(contributor.id, touched, write);
+    if (writes) await writes(contributor.id, touched, write, files.map(({ file, content }) => ({ path: file.path, ...(file.key ? { key: file.key.name } : {}), content })));
     else await write();
     dropEntry(dir, index, entry);
     return files.map(({ target }) => target);

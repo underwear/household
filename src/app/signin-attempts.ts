@@ -303,8 +303,8 @@ export class SigninAttempts implements CodeSignin {
     const origin = attempt.origin;
     if (origin.present && origin.marker !== markerValue(this.facts, checked.account)) {
       this.end(attempt);
-      // A5: a key stays with the one account (organization) it was signed in to; another is refused before any reset.
-      throw new HouseholdError(`that ${this.facts.service} sign-in is of another account than key '${attempt.key}' (a key stays with the one account it was first signed in to, its organization): its sign-in data was left as it was. To use the other account, sign it in under another key name, or remove key '${attempt.key}' first`);
+      // A5, D1: a key stays with the one account it was signed in to; another is refused before any reset.
+      throw new HouseholdError(`that ${this.facts.service} sign-in is of another account than key '${attempt.key}' (a key stays with the one account it was first signed in to): nothing changed, and the previous sign-in is unchanged. To use the other account, sign it in under another key name, or remove key '${attempt.key}' first`);
     }
     attempt.state = "saving";
     clearTimeout(attempt.deadline);

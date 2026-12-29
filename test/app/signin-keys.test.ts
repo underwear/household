@@ -292,7 +292,7 @@ test("an attempt's link that is not the pin's, an answer that echoes the code, o
   expect(r.fences.of("k")).toBeUndefined();
   const echo = attemptsOf(r, () => fakeFlow(() => ({ files: pair("abcdefgh"), account: "abcdefgh" })));
   const p = await echo.start("k");
-  await expect(echo.finish(p.id, "CODE-abcdefgh-12345678")).rejects.toThrow("repeated what was typed");
+  await expect(echo.finish(p.id, "CODE-abcdefgh-12345678")).rejects.toThrow("repeated its code or a token");
   const throwing = attemptsOf(r, () => ({ start: async () => ({ prompt: LINK }), finish: async () => { throw new Error(`token sk-secret-${CODE}`); } }));
   const t = await throwing.start("k");
   const said = await throwing.finish(t.id, CODE).catch((error: Error) => error.message);

@@ -188,9 +188,11 @@ export function drainLeases() {
 }
 
 /** Key `key`'s exchange lease, dispatched (as the host's spawn makes it). */
-export function dispatched(r: Rig, key: string, life: string) {
+export function dispatched(r: Rig, key: string, life: string, stdin?: string) {
   const lease = r.keys.lease(r.def.facts.id, key, life, drainLeases())! as { ended: boolean; end(): void };
-  const guard = r.keys.execGuard(lease, r.def.facts.exchange, true, () => true) as { still(): boolean };
+  // What it goes out with: given, or (a source whose exchange takes its canonical file by stdin) that file as it is now.
+  const sent = stdin ?? (r.def.facts.exchangeStdin === "canonical" ? readFileSync(join(r.root, key, r.def.facts.canonical), "utf8") : undefined);
+  const guard = r.keys.execGuard(lease, r.def.facts.exchange, true, () => true, sent) as { still(): boolean };
   if (!guard.still()) throw new Error("not dispatched");
   return lease;
 }

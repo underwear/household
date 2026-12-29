@@ -335,15 +335,30 @@ export class SigninCommits {
     if (!candidate) { await removeAll(); return "done"; }
     if (candidate.digest !== descriptor.candidate) return "done"; // malformed evidence: kept, withheld
     const spec = def.facts.files.find((file) => file.name === def.facts.canonical)!;
-    let live: { digest: string } | undefined;
+    let live: { text: string; digest: string } | undefined;
     try { live = await folder.read([def.facts.canonical], spec.maxBytes); } catch { return "held"; }
     if (!live) return "held";
     const foreign = found.verdict?.candidate === descriptor.candidate;
     if (live.digest === descriptor.base) return "done"; // pending, or foreign with its verdict (even equal to its base): decided at mint
     if (live.digest === descriptor.candidate && !foreign) { await removeAll(); return "done"; } // already promoted
     if (live.digest === descriptor.candidate) return "done"; // foreign and equal to the live file: kept, withheld
-    await removeAll(); // superseded (an older release's write, a third digest): the candidate and any verdict go
+    // A third digest: an older release's write superseded the candidate, but only a complete one of the key's account
+    // does (P6.9 H4: an interrupted older write leaves text that is no sign-in). Anything less keeps both, the key
+    // withheld for repair (`withheld`: incomplete), neither installed.
+    if (!(await this.completeFor(def, folder, live.text, descriptor.account))) return "done";
+    await removeAll(); // superseded: the candidate and any verdict go
     return "done";
+  }
+
+  /** Whether `canonical` (key `folder`'s canonical file now) and its metadata are a complete sign-in of `account`. */
+  private async completeFor(def: SigninStoreDef, folder: KeyFolder, canonical: string, account: string): Promise<boolean> {
+    const { facts } = def;
+    try {
+      if (facts.files.find((file) => file.name === facts.canonical)!.check(canonical) !== undefined) return false;
+      const metaSpec = facts.files.find((file) => file.name === facts.meta.file)!;
+      const meta = facts.meta.file === facts.canonical ? canonical : (await folder.read([facts.meta.file], metaSpec.maxBytes))?.text;
+      return meta !== undefined && metaSpec.check(meta) === undefined && metaAccount(facts, meta) === account;
+    } catch { return false; }
   }
 
   /**
@@ -363,6 +378,11 @@ export class SigninCommits {
       const found = await this.keys.quarantine(def, folder);
       if (found.malformed || !found.descriptor || !found.candidate || found.candidate.digest !== found.descriptor.candidate) return "incomplete";
       if (found.descriptor.account !== account) return "mismatch";
+      // The live file neither the candidate's base nor the candidate (an older release's write left beside it): kept as
+      // it is, for repair (H4), never decided by a check.
+      const canonicalSpec = facts.files.find((file) => file.name === facts.canonical)!;
+      const liveNow = await folder.read([facts.canonical], canonicalSpec.maxBytes);
+      if (!liveNow || (liveNow.digest !== found.descriptor.base && liveNow.digest !== found.descriptor.candidate)) return "incomplete";
       if (found.verdict?.candidate === found.descriptor.candidate) return "foreign";
       // The live metadata too (round 3 #3): missing, or naming another account, is a mismatch (no verification issued).
       const metaSpec = facts.files.find((file) => file.name === facts.meta.file)!;

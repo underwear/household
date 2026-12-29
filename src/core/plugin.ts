@@ -893,8 +893,12 @@ export interface PluginSigninStore {
    * holder): a write can't succeed, stop trying. The host still checks every write.
    */
   leaseState(lease: Lease): "live" | "closing" | "ended";
-  /** The rotated canonical file, into quarantine (the dispatched exchange's lease only). */
-  writeCandidate(text: string, lease: Lease): Promise<void>;
+  /**
+   * The rotated canonical file, into quarantine (the dispatched exchange's lease only). `"changed"`: nothing written, the
+   * canonical file is no longer what the exchange was sent (a source whose exchange takes it by stdin: P6.9 H3); that file
+   * is kept, the rotation is the caller's to set aside.
+   */
+  writeCandidate(text: string, lease: Lease): Promise<void | "changed">;
   /** The candidate checked as the marker's account: it becomes the canonical file. */
   promote(digest: string, verified: { account: string }, lease: Lease): Promise<void>;
   /** The candidate found another account's: kept with its verdict, the key ended. */
@@ -1321,8 +1325,8 @@ export interface UtilityExecOptions {
 /** A sign-in VM handed to a plugin (`PluginAgents.utility`). What its commands print goes to the plugin alone: Household never logs it. */
 export interface PluginUtilityVm {
   /**
-   * Runs `command` (each part text), `stdin` given to it; one past `timeoutMs` (at most 5 minutes) or once the VM is
-   * closed resolves `ok: false`. `lease`: a renewal's (`ctx.drain.lease`), refused once ended and asked again right
+   * Runs `command` (each part text), `stdin` given to it; one past `timeoutMs` (at most the VM's own lifetime: 5 minutes
+   * for a renewal's, 20 for a sign-in's) or once the VM is closed resolves `ok: false`. `lease`: a renewal's (`ctx.drain.lease`), refused once ended and asked again right
    * before the command starts; the command then runs on the lease's own signal (only its end or its cap stops it).
    * Bounds (a throwaway VM's answers are untrusted): `stdin` at most 64 KiB of UTF-8 (more is refused with words);
    * `output` (its stdout) at most 64 KiB, counted before decoding, and valid UTF-8: past either, the command is killed

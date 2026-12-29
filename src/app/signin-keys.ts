@@ -36,7 +36,11 @@ export class StoreBusy extends HouseholdError {
 /** A lease a plugin holds (core's drain lease): its identity alone matters here. */
 export type LeaseToken = object;
 
-interface ExchangeHolder { kind: "exchange"; id: string; lease: LeaseToken; life: string; state: "provisional" | "dispatched"; end(): void }
+interface ExchangeHolder {
+  kind: "exchange"; id: string; lease: LeaseToken; life: string; state: "provisional" | "dispatched"; end(): void;
+  /** The digest of what its exchange was dispatched with (its stdin), bound at the spawn (P6.9 H3): a candidate's base must be it. */
+  input?: string;
+}
 interface VerifyHolder { kind: "verify"; id: string; lease: LeaseToken; life: string; marker: string; candidate: string; end(): void }
 interface AttemptHolder { kind: "attempt"; id: string; attempt: string }
 type Holder = ExchangeHolder | VerifyHolder | AttemptHolder;
@@ -278,7 +282,7 @@ export class SigninKeys {
    * dispatch, and marks it dispatched; after that, read-backs run without `dispatch`. A verify lease runs only the
    * reviewed status command, never `dispatch`.
    */
-  execGuard(lease: LeaseToken, command: readonly string[], dispatch: boolean, alive: () => boolean): StoreExecGuard | { refused: string } | undefined {
+  execGuard(lease: LeaseToken, command: readonly string[], dispatch: boolean, alive: () => boolean, stdin?: string): StoreExecGuard | { refused: string } | undefined {
     const found = this.byLease.get(lease);
     if (!found) return undefined;
     const { source, key, holder } = found;
@@ -321,12 +325,16 @@ export class SigninKeys {
         if (mine) return true;
         if (holder.state !== "provisional") return false;
         holder.state = "dispatched";
+        // What it goes out with, bound to the lease (H3): its candidate is kept only over that very file.
+        if (facts?.exchangeStdin === "canonical") holder.input = sha256Hex(stdin ?? "");
+        else delete holder.input;
         mine = true;
         return true;
       },
       settle: (unrun) => {
         if (!(mine && unrun && holder.state === "dispatched")) return;
         holder.state = "provisional";
+        delete holder.input;
         mine = false;
         // Taken back: whoever waits (a sign-in's reservation) is woken, and ends the provisional lease now (m3).
         this.wake(source, key);
@@ -413,14 +421,14 @@ export class SigninKeys {
    * file now; the marker's account), the revision moved before it (no value served from here on), then the candidate.
    * The slot stays unavailable to a successor until this write has settled (H10).
    */
-  async writeCandidate(source: string, key: string, life: string, text: string, lease: unknown): Promise<void> {
+  async writeCandidate(source: string, key: string, life: string, text: string, lease: unknown): Promise<void | "changed"> {
     const def = this.need(source);
     const holder = this.holding(source, key, lease, life);
     if (!holder || holder.kind !== "exchange") throw new HouseholdError(`key '${key}': a candidate is written under the dispatched exchange's lease only`);
     const spec = def.facts.files.find((each) => each.name === def.facts.canonical)!;
     if (typeof text !== "string" || text.includes("\u0000") || !text.isWellFormed() || new TextEncoder().encode(text).length > spec.maxBytes || spec.check(text) !== undefined) throw new HouseholdError(`key '${key}': that candidate is not its sign-in's file`);
     const guard = () => { if (!this.alive(source, key, life) || this.holding(source, key, lease, life) !== holder) throw new StoreRevoked(key); };
-    await this.issued(source, key, () => this.locked(source, key, async () => {
+    return this.issued(source, key, () => this.locked(source, key, async (): Promise<void | "changed"> => {
       await this.seam("candidate:prepare", key);
       guard();
       const folder = this.folder(def, key, guard);
@@ -428,18 +436,29 @@ export class SigninKeys {
       await this.settleLeftover(def, key, folder);
       const base = await folder.read([def.facts.canonical], spec.maxBytes);
       if (!base) throw new StoreRevoked(key);
+      // Not the file its exchange went out with (H3: written meanwhile from outside, a sign-in of its own): that file is
+      // kept, nothing of the rotation is written over it; the caller says so (nothing of either file in the words).
+      if (holder.input !== undefined && base.digest !== holder.input) return "changed";
       if ((await folder.kind([CANDIDATE])) !== "absent") throw new HouseholdError(`key '${key}': a candidate waits already`);
       const marker = this.deps.lives.of(source, key)!.marker;
       const account = marker.slice(def.facts.marker.prefix.length);
       const candidate = sha256Hex(text);
       this.deps.lives.bump(source, key, "pending");
       this.notePending(source, key, candidate);
+      // A write renamed into place whose folder's sync failed is written (m3): taken as done, never retried as missing.
+      const landed = async (write: () => Promise<unknown>) => { try { await write(); } catch (error) { if (!(error instanceof RenamedNotSynced)) throw error; } };
       try {
         await this.seam("candidate:descriptor", key);
-        await folder.write([CANDIDATE, DESCRIPTOR], JSON.stringify({ v: 1, base: base.digest, candidate, account }));
+        await landed(() => folder.write([CANDIDATE, DESCRIPTOR], JSON.stringify({ v: 1, base: base.digest, candidate, account })));
         await this.seam("candidate:file", key);
-        await folder.write([CANDIDATE, def.facts.canonical], text);
+        await landed(() => folder.write([CANDIDATE, def.facts.canonical], text));
       } catch (error) {
+        // Written all the same (m3: renamed into place, its folder's sync failing after): this very candidate under its own
+        // descriptor is taken as written, never retried as missing.
+        try {
+          const there = await this.quarantine(def, folder);
+          if (there.descriptor?.candidate === candidate && there.descriptor.base === base.digest && there.candidate?.digest === candidate) return;
+        } catch { /* decided below */ }
         // Nothing of the candidate kept (a descriptor without its file is nothing saved): the key is as it was.
         try {
           if ((await folder.kind([CANDIDATE, def.facts.canonical])) === "absent") {

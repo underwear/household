@@ -92,6 +92,12 @@ export interface SigninFacts {
   /** The exchange command a renewal dispatches (m2): exactly these parts, once per lease. */
   readonly exchange: readonly string[];
   /**
+   * What the exchange is sent by stdin (P6.9 H3): `canonical`, the canonical file's bytes as they are. Core then binds
+   * their digest to the lease at the spawn, and a candidate is kept only while the canonical file is still those bytes
+   * (one written meanwhile from outside is kept, the rotation set aside). Absent: what it sends is the plugin's own.
+   */
+  readonly exchangeStdin?: "canonical";
+  /**
    * The secret values of a set of the source's files, parsed (H9): what no account or shown field may echo. Pure; a file
    * that doesn't parse gives none.
    */
@@ -258,7 +264,7 @@ export const SIGNIN_REFUSED_WORDS: Readonly<Record<SigninRefusal, string>> = {
   account: "the sign-in's answer named no account Household can keep: nothing was saved; sign in again",
   plan: "the sign-in's answer named a plan Household doesn't know: nothing was saved; sign in again",
   mismatch: "the sign-in's answer didn't agree on its account: nothing was saved; sign in again",
-  echo: "the sign-in's answer repeated what was typed: nothing was saved; sign in again",
+  echo: "the sign-in's answer repeated its code or a token: nothing was saved; sign in again",
 };
 
 /** Bytes of `text` in UTF-8. */
@@ -328,7 +334,13 @@ export function checkSignin(facts: SigninFacts, given: SigninResultIn, echo: Ech
   if (facts.meta.legacyEmail !== undefined && Object.hasOwn(meta, facts.meta.legacyEmail)) { delete meta[facts.meta.legacyEmail]; projected = true; }
   for (const [kind, field] of [["email", facts.meta.email], ["orgName", facts.meta.orgName]] as const) {
     if (field === undefined || !Object.hasOwn(meta, field)) continue;
-    if (shownFieldProblem(kind, meta[field], full)) { delete meta[field]; projected = true; }
+    if (!shownFieldProblem(kind, meta[field], full)) continue;
+    // A file core never rewrites keeps the field: one that fails only for echoing the code (which display can't know
+    // later) would be shown again after the sign-in, so such an answer is refused (P6.9 M4). Any other failure is the
+    // same at display time (its shape, a token, a secret of the file), which hides it there.
+    if (facts.meta.fields !== undefined && !shownFieldProblem(kind, meta[field], { ...full, code: undefined })) return { refused: "echo" };
+    delete meta[field];
+    projected = true;
   }
   // A file core reads through its source's own reading is never rewritten (its fields are inside its tokens): a field
   // that fails is simply never shown, checked again at display time.

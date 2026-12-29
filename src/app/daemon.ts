@@ -1824,7 +1824,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     // Its sources on (synchronously, before any change can reach them): the accounts an ended activation or a crash left
     // unsettled are settled as its whole lists say.
     credentialSources: { register: (plugin) => sourceValues.register(plugin), active: (plugin) => sourceAccounts.reconcile(plugin), ended: (plugin, how) => { pluginSignins.runEnded(plugin); sourceValues.ended(plugin, how); } },
-    signinStores: { api: (source, run) => pluginSignins.api(source, run), execGuard: (lease, command, dispatch, alive) => pluginSignins.execGuard(lease, command, dispatch, alive) },
+    signinStores: { api: (source, run) => pluginSignins.api(source, run), execGuard: (lease, command, dispatch, alive, stdin) => pluginSignins.execGuard(lease, command, dispatch, alive, stdin) },
     // Plugins' programs (grant `process`): their runs' folders swept as the plugins are found, before any activates.
     processes: pluginProcesses,
     // Sign-in VMs of the bundled sources that declare them (`ctx.agents.utility`): core's, as the built-in sources' are.
@@ -3520,7 +3520,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
           list: () => listParked(paths.stateDir, knownDataContributors()),
           restore: async (id) => {
             // A store core keeps (P6.9: ChatGPT's) is written under its keys' mutexes, household.yaml checked again there.
-            const written = await restoreParked(paths.stateDir, paths.configFile, id, (await config.load()).keys, knownDataContributors(), { writes: (contributor, keys, write) => pluginSignins.restoring(contributor, keys, write) });
+            const written = await restoreParked(paths.stateDir, paths.configFile, id, (await config.load()).keys, knownDataContributors(), { writes: (contributor, keys, write, files) => pluginSignins.restoring(contributor, keys, write, files) });
             askReload(); // the source takes up what it keeps again
             return written;
           },

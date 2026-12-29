@@ -159,13 +159,114 @@ test("a parked restore into a stored source's folder, as a running Household mak
   const before = signins.lives.of(CODEX_FACTS.id, "chatgpt")!;
   // Found for another account than household.yaml names now (it changed while the restore waited): nothing written.
   let wrote = 0;
-  await expect(signins.restoring(CODEX_FACTS.id, [{ name: "chatgpt", account: "another-account" }], async () => { wrote++; })).rejects.toThrow("changed since the restore began");
-  await expect(signins.restoring(CODEX_FACTS.id, [{ name: "gone", account: ACCOUNT }], async () => { wrote++; })).rejects.toThrow("changed since the restore began");
+  const parked = (key: string, account: string, text = storeText({ expiresAt: Date.now() + DAY, account })) => [{ path: `${key}/auth.json`, key, content: text }];
+  await expect(signins.restoring(CODEX_FACTS.id, [{ name: "chatgpt", account: "another-account" }], async () => { wrote++; }, parked("chatgpt", "another-account"))).rejects.toThrow("changed since the restore began");
+  await expect(signins.restoring(CODEX_FACTS.id, [{ name: "gone", account: ACCOUNT }], async () => { wrote++; }, parked("gone", ACCOUNT))).rejects.toThrow("changed since the restore began");
+  // M6: a store the live reading refuses (no id token: what an older backup's tolerant check let through), or another
+  // account's, or none at all, is refused before anything is written.
+  const legacy = JSON.parse(storeText({ expiresAt: Date.now() + DAY, account: ACCOUNT })) as { tokens: Record<string, unknown> };
+  delete legacy.tokens.id_token;
+  for (const files of [parked("chatgpt", ACCOUNT, JSON.stringify(legacy)), parked("chatgpt", "someone-else"), []]) {
+    await expect(signins.restoring(CODEX_FACTS.id, [{ name: "chatgpt", account: ACCOUNT }], async () => { wrote++; }, files)).rejects.toThrow("is not one this Household can use");
+  }
   expect(wrote).toBe(0);
   expect(signins.lives.of(CODEX_FACTS.id, "chatgpt")).toBe(before);
   // As found: written under the lock, and the key's life ends (the reload that follows mints a new one).
-  await signins.restoring(CODEX_FACTS.id, [{ name: "chatgpt", account: ACCOUNT }], async () => { wrote++; });
+  await signins.restoring(CODEX_FACTS.id, [{ name: "chatgpt", account: ACCOUNT }], async () => { wrote++; }, parked("chatgpt", ACCOUNT));
   expect(wrote).toBe(1);
   expect(signins.lives.of(CODEX_FACTS.id, "chatgpt")?.state ?? "revoked").toBe("revoked");
   expect(signins.fences.of("chatgpt")).toBeUndefined();
+});
+
+// ---- P6.9 fix round 1: core -----------------------------------------------------------------------------------------
+
+/** A key `k` of ACCOUNT with store `text`, its life minted: the rig, the life. */
+async function storedKey(text: string) {
+  const r = rig(undefined, CODEX_FACTS, "codex-chatgpt");
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  mkdirSync(join(r.root, "k"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(r.root, "k", "auth.json"), text, { mode: 0o600 });
+  await r.config.addKey("k", { provider: "openai", value: `codex-chatgpt:${ACCOUNT}` });
+  await reconcileLives(r);
+  return { r, life: r.lives.of(CODEX_FACTS.id, "k")! };
+}
+
+test("H3: a candidate is kept only over the very file its exchange went out with: one saved meanwhile from outside is kept, nothing written over it", async () => {
+  const before = storeText({ expiresAt: Date.now() + DAY, account: ACCOUNT });
+  const { r, life } = await storedKey(before);
+  const lease = dispatched(r, "k", life.id, before);
+  const outside = storeText({ expiresAt: Date.now() + 5 * DAY, account: ACCOUNT, refresh: "refresh-outside" });
+  const { writeFileSync } = await import("node:fs");
+  writeFileSync(join(r.root, "k", "auth.json"), outside);
+  expect(await r.keys.writeCandidate(CODEX_FACTS.id, "k", life.id, storeText({ expiresAt: Date.now() + 9 * DAY, account: ACCOUNT, refresh: "refresh-rotated" }), lease)).toBe("changed");
+  expect(folderOf(r.root, "k")).toEqual({ "auth.json": outside });
+  expect(r.lives.of(CODEX_FACTS.id, "k")!.withheld).toBeUndefined();
+  lease.end();
+  // The file it went out with still there: written.
+  const second = dispatched(r, "k", life.id);
+  expect(await r.keys.writeCandidate(CODEX_FACTS.id, "k", life.id, storeText({ expiresAt: Date.now() + 9 * DAY, account: ACCOUNT, refresh: "refresh-rotated-2" }), second)).toBeUndefined();
+  expect(r.lives.of(CODEX_FACTS.id, "k")!.withheld).toBe("pending");
+  second.end();
+});
+
+test("m3: a candidate renamed into place whose folder's sync failed is written: no throw, the key pending, decided as any", async () => {
+  const before = storeText({ expiresAt: Date.now() + DAY, account: ACCOUNT });
+  const { r, life } = await storedKey(before);
+  const lease = dispatched(r, "k", life.id);
+  // The candidate file's own rename lands, its folder's sync after it fails (the descriptor's went through).
+  let syncs = 0;
+  r.syncs.fail = (folder) => { if (folder.endsWith(".household-candidate") && ++syncs === 2) throw new Error("sync failed"); };
+  const rotated = storeText({ expiresAt: Date.now() + 9 * DAY, account: ACCOUNT, refresh: "refresh-rotated" });
+  await r.keys.writeCandidate(CODEX_FACTS.id, "k", life.id, rotated, lease);
+  delete r.syncs.fail;
+  expect(folderOf(r.root, "k")[".household-candidate/auth.json"]).toBe(rotated);
+  expect(r.lives.of(CODEX_FACTS.id, "k")!.withheld).toBe("pending");
+  lease.end();
+});
+
+test("H4: at a start, a third digest supersedes a waiting candidate only when it is a complete sign-in of the key's account; text an interrupted older write left keeps both, the key withheld for repair", async () => {
+  for (const [third, superseded] of [["{", false], [storeText({ expiresAt: Date.now() + DAY, account: "someone-else" }), false], [storeText({ expiresAt: Date.now() + 2 * DAY, account: ACCOUNT, refresh: "refresh-older-release" }), true]] as const) {
+    const before = storeText({ expiresAt: Date.now() - DAY, account: ACCOUNT });
+    const { r, life } = await storedKey(before);
+    const lease = dispatched(r, "k", life.id);
+    const rotated = storeText({ expiresAt: Date.now() + 9 * DAY, account: ACCOUNT, refresh: "refresh-rotated" });
+    await r.keys.writeCandidate(CODEX_FACTS.id, "k", life.id, rotated, lease);
+    lease.end();
+    const { writeFileSync } = await import("node:fs");
+    writeFileSync(join(r.root, "k", "auth.json"), third);
+    const next = rig(r.dir, CODEX_FACTS, "codex-chatgpt");
+    await next.commits.recover(next.def);
+    await reconcileLives(next);
+    const files = folderOf(r.root, "k");
+    expect([third.slice(0, 20), files[".household-candidate/auth.json"] === rotated]).toEqual([third.slice(0, 20), !superseded]);
+    expect(files["auth.json"]).toBe(third);
+    expect(next.lives.of(CODEX_FACTS.id, "k")!.withheld).toBe(superseded ? undefined : "incomplete");
+  }
+});
+
+test("M4: a store core never rewrites whose shown field echoes only the code (display can't know it later) is refused at C0; a field hidden for its own shape stays hidden at display", () => {
+  const code = "TEST-12345";
+  const echoing = storeText({ expiresAt: Date.now() + DAY, account: ACCOUNT, email: "TEST@example.org" });
+  expect(checkSignin(CODEX_FACTS, answerOf(echoing), { code, secrets: [], prefixes: [] })).toEqual({ refused: "echo" });
+  const odd = storeText({ expiresAt: Date.now() + DAY, account: ACCOUNT, email: "not an email" });
+  expect(checkSignin(CODEX_FACTS, answerOf(odd), { code, secrets: [], prefixes: [] })).toMatchObject({ account: ACCOUNT });
+  expect(signinDisplay(CODEX_FACTS, odd, ACCOUNT, { secrets: [], prefixes: [] })).toEqual({ email: "(hidden)" });
+});
+
+test("M5: the withheld words are source-neutral (no cadence of one source's), and the other-account refusal says the previous sign-in is unchanged", async () => {
+  const { withheldWords } = await import("../../src/core/credential-source");
+  const pending = withheldWords("pending", "house key signin codex-chatgpt k");
+  expect(pending).toContain("Household retries automatically while the sign-in plugin is on and a bot uses this key");
+  expect(pending).not.toContain("5 minutes");
+  const { attempts } = codexRig();
+  const { r } = codexRig();
+  void r;
+  const first = storeText({ expiresAt: Date.now() + 10 * DAY, account: ACCOUNT });
+  const own = codexRig();
+  await (await own.attempts(deviceFlow(() => answerOf(first))).start("chatgpt")).done;
+  const refused = await own.attempts(deviceFlow(() => answerOf(storeText({ expiresAt: Date.now() + DAY, account: "other" }), "other"))).start("chatgpt");
+  const error = await refused.done.catch((thrown: unknown) => thrown as Error);
+  expect((error as Error).message).toContain("the previous sign-in is unchanged");
+  expect((error as Error).message).not.toContain("organization");
+  void attempts;
 });
