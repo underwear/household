@@ -32,7 +32,7 @@ test("the catalog from the built-in harnesses and sources: main's providers and 
       "Open the link on any device, your phone too, and sign in to the account your bots should use.",
       "Paste the code Claude shows. Household keeps the sign-in fresh, and asks you to sign in again when Claude ends it.",
     ],
-    input: { kind: "signin", source: "claude-signin", service: "Claude", flow: "code", connectors: "claude.ai connectors" },
+    input: { kind: "signin", source: "claude-signin", service: "Claude", flow: "code", connectors: "claude.ai connectors", keepsAccount: true },
   });
   expect(chatgpt).toEqual({
     id: "codex-chatgpt", provider: "openai", name: "chatgpt", recommended: true,

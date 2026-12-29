@@ -81,7 +81,8 @@
 //   or a template with whitespace anywhere in its text, JSX text), comments and module specifiers don't count; the
 //   code inside a template's substitutions does. Homes, where a vendor may be named (AGENTS.md's seams): the adapter
 //   folders, the six registries, a bundled harness plugin's folder (`src/plugins/claude-code/`: what an agent adapter's
-//   folder was, p6-design.md D15), and a folder or file named after the vendor or `<vendor>-connector…` files or folders.
+//   folder was, p6-design.md D15), and a folder or file named after the vendor or `<vendor>-connector…` files or folders,
+//   or a bundled sign-in plugin's folder `src/plugins/<vendor>-signin/` (p68-design.md §2.1), only there.
 // - home-paths counts, outside src/app/homes.ts and src/core/names.ts (where they are defined), every reference to
 //   `petVolume` or `homesDirectory` (and the homes module's names outside its allowlist and marked daemon lines),
 //   every template or concatenation ending in `.home` or into `homes/`, every `join(…)` or `resolve(…)` with a literal
@@ -340,7 +341,8 @@ function vendorOfPackage(pkg: string): string | undefined {
 /**
  * Where a vendor's name may appear: anywhere in the adapters and the registries, and in modules named after the
  * vendor: a folder (`infra/slack/`), a file (`infra/inbox-pollers/telegram.ts`) or `<vendor>-connector…`, a file
- * (`app/slack-connectors.ts`, `core/whatsapp-connectors.ts`) or a folder (a connector plugin's, `plugins/slack-connector/`).
+ * (`app/slack-connectors.ts`, `core/whatsapp-connectors.ts`) or a folder (a connector plugin's, `plugins/slack-connector/`),
+ * and a sign-in plugin's folder (`plugins/claude-signin/`).
  */
 export function vendorHome(file: string, vendor: string, plugins: PluginNames = NO_PLUGIN_NAMES): boolean {
   if (isAdapterPath(file) || REGISTRIES.has(file)) return true;
@@ -349,6 +351,8 @@ export function vendorHome(file: string, vendor: string, plugins: PluginNames = 
   if (plugin !== undefined && plugins.images?.has(plugin)) return true;
   const segments = file.split("/");
   const base = segments.pop()!.replace(/\.tsx?$/, "");
+  // A bundled sign-in plugin's own folder (`src/plugins/<vendor>-signin/`): that vendor's home, nowhere else.
+  if (segments[0] === "src" && segments[1] === "plugins" && segments[2] === `${vendor}-signin`) return true;
   return segments.some((segment) => segment === vendor || segment.startsWith(`${vendor}-connector`)) || base === vendor || base.startsWith(`${vendor}-connector`);
 }
 

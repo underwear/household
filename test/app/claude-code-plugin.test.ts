@@ -6,7 +6,7 @@ import { harnessImageOf } from "../../src/app/harness-images";
 import { DIALOG_LIMITS as CORE_DIALOG_LIMITS } from "../../src/core/dialog";
 import { MCP_SERVER as CORE_MCP_SERVER } from "../../src/core/instructions";
 import type { Exec, PluginContext } from "../../src/plugin-api";
-import { SIGNIN_SCOPES as SOURCE_SCOPES } from "../../src/agent-adapters/claude-code-tmux/signin";
+import { SIGNIN_SCOPES as SOURCE_SCOPES } from "../../src/plugins/claude-signin/facts";
 import { readAnthropicAllowance } from "../../src/plugins/claude-code/allowance";
 import { activate, CLAUDE_CODE, describe, SIGNIN_SCOPES } from "../../src/plugins/claude-code/daemon";
 import { DIALOG_LIMITS, MCP_SERVER } from "../../src/plugins/claude-code/household";
@@ -84,7 +84,7 @@ test("in a release its plugin has no folder, and its image is the lock's, by nam
 test("a release-like start (compiled, no plugin folders): Claude Code is on under Plugins, a Claude bot and a Claude sign-in VM boot its image from the lock, by name, with no folder", async () => {
   const f = await householdFixture();
   await f.config.addPet(FIXTURE.house, "claude", { title: "Claude", agent: "claude-code-tmux", key: "fake" });
-  f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?code=true&state=fixture" : "READY");
+  f.runtime.output = (container) => (container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?z-5ZKx9cfAuozgUxafFhnRw3NUTSsmQHFGEfmhgbGNM6A" : "READY");
   const contexts = new Map<string, string | undefined>();
   const prepare = f.runtime.prepareImage.bind(f.runtime);
   Object.assign(f.runtime, { prepareImage: async (tag: string, context?: string) => { contexts.set(tag, context); return prepare(tag); } });

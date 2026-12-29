@@ -653,7 +653,8 @@ test("a lease ended at its deadline retires the VM it was used on: a read-back a
   r.host.closeLeases(Date.now() + 100);
   await waitFor(() => r.vms[0]!.closed, 2000);
   release();
-  expect(await call).toEqual({ ok: false, output: "" });
+  // Nothing ran: the plugin is told so (`unrun`, p68-design.md §3.3), never just that it failed.
+  expect(await call).toEqual({ ok: false, output: "", unrun: true });
   expect(r.vms[0]!.execs.length).toBe(1);
   await r.host.stopAll();
 });

@@ -69,7 +69,7 @@ const signinState = z.object({
   flow: z.enum(["code", "device"]),
   id: z.string().nullable(),
   status: z.enum(["none", "starting", "waiting", "done", "failed"]),
-  progress: z.object({ phase: z.enum(["queued", "image", "booting", "login"]), since: z.number(), startedAt: z.number() }).nullable(),
+  progress: z.object({ phase: z.enum(["renewal", "queued", "image", "booting", "login"]), since: z.number(), startedAt: z.number() }).nullable(),
   error: z.string().optional(),
 });
 /** Each route's view (what the route answers, `satisfies` there) gives at least what its schema reads. */
@@ -168,9 +168,11 @@ async function codeAtTerminal(paths: Paths, io: SigninIo, view: SigninSourceView
   const undo = onInterrupt(() => api(paths, "DELETE", keyPath(view.id, key, current)));
   try {
     for (;;) {
-      current = undefined;
+      // Its own id before it asks: a Ctrl-C before the link names this start alone, never a successor's (M6).
+      const attempt = randomUUID();
+      current = attempt;
       io.say(`  Starting the ${view.service} sign-in…`);
-      const started = await withProgress(io, paths, view.id, key, pollMs, answer(startedSignin, paths, "POST", signinPath(view.id), { key }));
+      const started = await withProgress(io, paths, view.id, key, pollMs, answer(startedSignin, paths, "POST", signinPath(view.id), { key, attempt }));
       current = started.id;
       io.say("  1. Open this on any device and sign in to the account your bots should use:");
       io.say(`     ${inline(started.url)}`);
@@ -200,6 +202,7 @@ function said(io: SigninIo, view: SigninSourceView, key: string, { keys }: z.inf
 }
 
 const PHASES: Record<NonNullable<SourceSigninStateView["progress"]>["phase"], string> = {
+  renewal: "Waiting for the key's renewal under way to finish…",
   queued: "Waiting for a sign-in VM (two at most run at once)…",
   image: "Downloading the sign-in VM's image (only the first time: it can take several minutes)…",
   booting: "Booting the sign-in VM…",

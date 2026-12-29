@@ -1556,7 +1556,7 @@ test("/api/me carries setup's catalog as the registry declares it, and each harn
   const me = await (await call("GET", "/api/me")).json() as MeView;
   expect(me.setup).toEqual(setupCatalogOf(withClaudeCode()));
   expect(me.setup.methods.filter((method) => method.input.kind === "signin").map((method) => method.input)).toEqual([
-    { kind: "signin", source: "claude-signin", service: "Claude", flow: "code", connectors: "claude.ai connectors" },
+    { kind: "signin", source: "claude-signin", service: "Claude", flow: "code", connectors: "claude.ai connectors", keepsAccount: true },
     { kind: "signin", source: "codex-chatgpt", service: "ChatGPT", flow: "device", connectors: "ChatGPT apps" },
   ]);
   expect(me.agents.map(({ name, label, accountSignin }) => [name, label, accountSignin])).toEqual([

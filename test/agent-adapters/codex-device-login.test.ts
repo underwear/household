@@ -46,7 +46,7 @@ function rig(options: { removing?: (name: string) => string | undefined; keys?: 
   const root = credentialRoot(configFile, codexSubscription);
   const vms: ReturnType<typeof loginVm>[] = [];
   let launches = 0;
-  const live = codexSubscription.start({
+  const live = codexSubscription.start!({
     root, keys: options.keys ? options.keys(config) : configKeys(config),
     launch: async (mode, progress, signal) => {
       expect(mode).toBe("signin");

@@ -6,7 +6,7 @@ import { knownCredentialSources, readiness, type PlacedPet } from "../../src/app
 import { configKeys, credentialRoot, forgetSignin, keepersOf, signinFlows, signinInfo, startCredentialSources } from "../../src/app/credential-sources";
 import { readKeyFile, readKeyFileSync, removeKeyFolder, writeKeyFile } from "../../src/infra/key-folders";
 import { keySecret } from "../../src/app/gateway";
-import { claudeSignin } from "../../src/agent-adapters/claude-code-tmux/credential-source";
+import { CLAUDE as claudeSignin } from "../plugins/claude-signin-kit";
 import { codexSubscription, startCodexSubscriptions } from "../../src/agent-adapters/codex-app-server/credential-source";
 import { CodexRenewals } from "../../src/agent-adapters/codex-app-server/renewals";
 import { storeText } from "../agent-adapters/codex-store-fixture";
@@ -26,16 +26,22 @@ const noKeys: CredentialKeys = { find: async () => undefined, add: async () => {
 test("the registry lists every source this build knows, whatever harnesses run; each one's marker is the one its harness's use names (p6-design.md A.2.5)", () => {
   const agents = withClaudeCode();
   const sources = knownCredentialSources();
-  expect(sources).toEqual([claudeSignin, codexSubscription]);
-  // Each one's marker is the one its harness's use of it names.
-  for (const source of sources) expect(agents.get(source.harness)?.accepts?.find((use) => use.source === source.id)?.marker).toBe(source.marker);
+  // Claude's from its shipped facts (P6.8: its plugin keeps its keys), Codex's built-in.
+  expect(sources.map((source) => source.id)).toEqual([claudeSignin.id, codexSubscription.id]);
+  expect(sources[1]).toBe(codexSubscription);
+  // Each one's marker is the one its harness's use names (Claude's built from the same facts each time: the same rule).
+  for (const source of sources) {
+    const marker = agents.get(source.harness)?.accepts?.find((use) => use.source === source.id)?.marker;
+    expect([marker?.prefix, marker?.label]).toEqual([source.marker.prefix, source.marker.label]);
+    for (const value of [`${source.marker.prefix}acct-1`, `${source.marker.prefix}`, "sk-x"]) expect(marker?.account(value)).toBe(source.marker.account(value));
+  }
   // The harness its sign-ins reach is a literal of core's (no import of its adapter's).
   expect(sources.map((source) => source.harness)).toEqual(["claude-code-tmux", "codex-app-server"]);
 });
 
 test("a key's source is the one whose marker its value is, of its provider; a credential, or a sign-in none registered keeps, has none", () => {
   const sources = knownCredentialSources();
-  expect(credentialSourceOf(sources, { provider: "anthropic", value: "claude-signin:org-1" })).toBe(claudeSignin);
+  expect(credentialSourceOf(sources, { provider: "anthropic", value: "claude-signin:org-1" })?.id).toBe(claudeSignin.id);
   expect(credentialSourceOf(sources, { provider: "openai", value: "codex-chatgpt:account-1" })).toBe(codexSubscription);
   // Pasted credentials: no source.
   expect(credentialSourceOf(sources, { provider: "anthropic", value: "sk-ant-oat01-fixture" })).toBeUndefined();
@@ -46,24 +52,24 @@ test("a key's source is the one whose marker its value is, of its provider; a cr
   expect(credentialSourceOf([claudeSignin], { provider: "openai", value: "codex-chatgpt:account-1" })).toBeUndefined();
 });
 
-test("started sources are found by what they declare: their keepers and sign-ins by source id, their folders beside the config", () => {
+test("started sources are found by what they declare: their keepers and sign-ins by source id, their folders beside the config; a stored source (Claude's) is never started", () => {
   const config = join(tempDir(), "config", "household.yaml");
   const roots: string[] = [];
   const started = startCredentialSources(knownCredentialSources(), config, () => ({ keys: noKeys })).map((each) => {
     roots.push(each.source.folder);
     return each;
   });
-  expect([...keepersOf(started).keys()]).toEqual([claudeSignin.id, codexSubscription.id]);
+  expect([...keepersOf(started).keys()]).toEqual([codexSubscription.id]);
   // Each flow under its source, of the kind it declares without being started (`connect`).
-  expect(signinFlows(started).map(({ source, mint }) => [source.id, mint.kind])).toEqual([[claudeSignin.id, "code"], [codexSubscription.id, "device"]]);
+  expect(signinFlows(started).map(({ source, mint }) => [source.id, mint.kind])).toEqual([[codexSubscription.id, "device"]]);
   for (const { source, mint } of signinFlows(started)) expect(mint.kind).toBe(source.connect!);
-  expect(roots).toEqual(["claude-auth", "codex-auth"]);
+  expect(roots).toEqual(["codex-auth"]);
   // Neither holds a sign-in it was never given.
   expect(signinInfo(started, { name: "nobody", provider: "anthropic", value: "claude-signin:org-1" })).toBeUndefined();
   expect(signinFlows([])).toEqual([]);
 });
 
-test("a removed key's sign-in is forgotten by every source: its folder goes with it, another key's stays", async () => {
+test("a removed key's sign-in is forgotten by every started source: its folder goes with it, another key's stays", async () => {
   const config = join(tempDir(), "config", "household.yaml");
   const started = startCredentialSources(knownCredentialSources(), config, () => ({ keys: noKeys }));
   const folder = (source: CredentialSource, key: string) => join(credentialRoot(config, source), key);
@@ -73,11 +79,11 @@ test("a removed key's sign-in is forgotten by every source: its folder goes with
   }
   await forgetSignin(started, "gone");
   for (const { source } of started) expect([source.id, existsSync(folder(source, "gone")), existsSync(folder(source, "kept"))]).toEqual([source.id, false, true]);
-  // A name that is no key's is never a path: each source refuses it on its own.
-  for (const { source, live } of started) {
-    const other = started.find((each) => each.source !== source)!.source;
-    await expect(live.forget!(`../${other.folder}`)).rejects.toThrow();
-    expect(existsSync(folder(other, "kept"))).toBe(true);
+  // A name that is no key's is never a path: each source refuses it on its own (Claude's folder beside it untouched).
+  mkdirSync(folder(claudeSignin, "kept"), { recursive: true, mode: 0o700 });
+  for (const { live } of started) {
+    await expect(live.forget!(`../${claudeSignin.folder}`)).rejects.toThrow();
+    expect(existsSync(folder(claudeSignin, "kept"))).toBe(true);
   }
 });
 
@@ -192,7 +198,7 @@ test("a sign-in key no registered source keeps fails closed: no token, no creden
   manager.stop();
 });
 
-test("each built-in source deletes a removed key's sign-in under its own lock for the key, and holds its renewals while asked", async () => {
+test("each built-in source (Codex's) deletes a removed key's sign-in under its own lock for the key, and holds its renewals while asked", async () => {
   const config = join(tempDir(), "config", "household.yaml");
   const started = startCredentialSources(knownCredentialSources(), config, () => ({ keys: noKeys }));
   const folder = (source: CredentialSource, key: string) => join(credentialRoot(config, source), key);
@@ -258,7 +264,8 @@ test("a source's update of its key is asked again under the config's lock: anoth
 });
 
 test("H2: a built-in source's forget deletes through core's checked removal, under its own lock: a source folder that is a link to the other's is refused, and the other source's sign-in of that name survives; both directions", async () => {
-  for (const [linked, other] of [[claudeSignin, codexSubscription], [codexSubscription, claudeSignin]] as const) {
+  // Codex's the built-in one now; Claude's folder the other (its store is core's: P6.8).
+  for (const [linked, other] of [[codexSubscription, claudeSignin]] as const) {
     const dir = tempDir();
     const config = join(dir, "household.yaml");
     const otherRoot = join(dir, other.folder);
@@ -276,11 +283,11 @@ test("H2: a built-in source's forget deletes through core's checked removal, und
 test("a built-in source's forget refuses a key folder named in another case (never taken as gone), and says removed or absent otherwise", async () => {
   const dir = tempDir();
   const config = join(dir, "household.yaml");
-  const root = join(dir, claudeSignin.folder);
+  const root = join(dir, codexSubscription.folder);
   mkdirSync(join(root, "K"), { recursive: true });
   writeFileSync(join(root, "K", "credentials.json"), "{}");
   const insensitive = existsSync(join(root, "k"));
-  const started = startCredentialSources([claudeSignin], config, () => ({ keys: noKeys }));
+  const started = startCredentialSources([codexSubscription], config, () => ({ keys: noKeys }));
   if (insensitive) await expect(started[0]!.live.forget!("k")).rejects.toThrow("named in another case");
   else await started[0]!.live.forget!("k");
   expect(existsSync(join(root, "K", "credentials.json"))).toBe(true);
@@ -304,16 +311,15 @@ test("review M5: a ChatGPT sign-in's details are read by core's checked rules an
 });
 
 test("round 3 (GPT's repro): the key list asks the source the key's marker names, for that account only: a Claude store under a ChatGPT key's name is not shown", async () => {
-  const { claudeSignin: claude, SigninStore } = await import("../../src/agent-adapters/claude-code-tmux/credential-source");
   const configFile = join(tempDir(), "household.yaml");
   const started = startCredentialSources(knownCredentialSources(), configFile, () => ({ keys: noKeys }));
   const now = Date.now();
-  await new SigninStore(credentialRoot(configFile, claude)).save("k", { accessToken: "sk-ant-oat01-x", refreshToken: "sk-ant-ort01-x", expiresAt: now + 3_600_000, scopes: ["user:inference"] }, { orgId: "org-1", email: "claude@example.invalid" });
+  // A Claude store of that name (v0.26's pair): no started source reads it (its plugin and core do).
+  mkdirSync(join(credentialRoot(configFile, claudeSignin), "k"), { recursive: true });
+  writeFileSync(join(credentialRoot(configFile, claudeSignin), "k", "account.json"), JSON.stringify({ orgId: "org-1", email: "claude@example.invalid" }));
   const codexRoot = credentialRoot(configFile, codexSubscription);
   mkdirSync(join(codexRoot, "k"), { recursive: true });
   writeFileSync(join(codexRoot, "k", "auth.json"), storeText({ expiresAt: now + 3_600_000 }));
   expect(signinInfo(started, { name: "k", provider: "openai", value: "codex-chatgpt:account-1" })).toMatchObject({ email: "owner@example.invalid" });
-  // A Claude key of that name: Claude's own store, for its organization only.
-  expect(signinInfo(started, { name: "k", provider: "anthropic", value: "claude-signin:org-1" })).toMatchObject({ email: "claude@example.invalid" });
-  expect(signinInfo(started, { name: "k", provider: "anthropic", value: "claude-signin:org-2" })).toBeUndefined();
+  expect(signinInfo(started, { name: "k", provider: "anthropic", value: "claude-signin:org-1" })).toBeUndefined();
 });

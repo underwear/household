@@ -1,21 +1,23 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { connect } from "node:net";
-import { credentialRoot } from "../../src/app/credential-sources";
-import { claudeSignin, SigninStore } from "../../src/agent-adapters/claude-code-tmux/credential-source";
-import { credentialsFile } from "../../src/agent-adapters/claude-code-tmux/signin";
+import { dirname, join } from "node:path";
+import { credentialsFile, parseCredentials } from "../../src/plugins/claude-signin/facts";
 import { waitFor } from "../helpers";
+import { seedLegacyPair } from "../plugins/claude-signin-kit";
 import { FIXTURE, householdFixture, type HouseholdFixture } from "./household-fixture";
 
 /*
- * A built-in Claude sign-in renewal already handed its refresh token in (its exchange under way) is never cut by what is
- * no removal of its key: turning its harness's plugin off, a reload that replaces its keeper, or Household's stop. Its
- * rotated tokens land, then its VM goes.
+ * A Claude sign-in renewal already handed its refresh token in (its exchange dispatched, under its lease) is never cut by
+ * what is no removal of its key: turning its plugin off (the narrow right, A6), turning its harness's off, a reload that
+ * replaces its keeper, or Household's stop. Its rotated tokens land (candidate, status, promotion), then its VM goes.
+ * Ported from the built-in source's suite (P6.8b).
  */
 
-const fresh = () => ({ accessToken: "sk-ant-oat01-renewed", refreshToken: "sk-ant-ort01-renewed", expiresAt: Date.now() + 8 * 3_600_000, refreshTokenExpiresAt: Date.now() + 20 * 86_400_000, scopes: ["user:inference"] });
+const fresh = () => ({ accessToken: "sk-ant-oat01-renewed-0123456789", refreshToken: "sk-ant-ort01-renewed-0123456789", expiresAt: Date.now() + 8 * 3_600_000, refreshTokenExpiresAt: Date.now() + 20 * 86_400_000, scopes: ["user:inference"] });
 
 async function dueRenewal(f: HouseholdFixture) {
-  await new SigninStore(credentialRoot(f.paths.configFile, claudeSignin)).save("sub", { accessToken: "sk-ant-oat01-due", refreshToken: "sk-ant-ort01-due", expiresAt: Date.now() + 30 * 60_000, refreshTokenExpiresAt: Date.now() + 20 * 86_400_000, scopes: ["user:inference"] }, { orgId: "org-1" }, Date.now());
+  seedLegacyPair(dirname(f.paths.configFile), "sub", { accessToken: "sk-ant-oat01-due-0123456789", refreshToken: "sk-ant-ort01-due-0123456789", expiresAt: Date.now() + 30 * 60_000, refreshTokenExpiresAt: Date.now() + 20 * 86_400_000, scopes: ["user:inference"] }, { orgId: "org-1" });
   await f.config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
   await f.config.addPet(FIXTURE.house, "chair", { title: "Chair", agent: "claude-code-tmux", key: "sub" });
 }
@@ -61,11 +63,11 @@ function holdExchange(f: HouseholdFixture) {
   return { release: () => release(), seen };
 }
 
-const saved = async (f: HouseholdFixture) => (await new SigninStore(credentialRoot(f.paths.configFile, claudeSignin)).credentials("sub")).accessToken;
+const saved = (f: HouseholdFixture) => parseCredentials(readFileSync(join(dirname(f.paths.configFile), "claude-auth", "sub", "credentials.json"), "utf8"))?.accessToken;
 const utilityRunning = (f: HouseholdFixture) => [...f.runtime.containers.keys()].some((name) => name.startsWith("household-utility-"));
 
-for (const how of ["its harness's plugin turned off", "a reload that replaces its keeper"] as const) {
-  test(`a built-in renewal whose exchange is under way finishes and saves through ${how}`, async () => {
+for (const how of ["its harness's plugin turned off", "its own plugin turned off", "a reload that replaces its keeper"] as const) {
+  test(`a renewal whose exchange is under way finishes and saves through ${how}`, async () => {
     const f = await householdFixture();
     f.runtime.output = () => "READY";
     await dueRenewal(f);
@@ -76,6 +78,11 @@ for (const how of ["its harness's plugin turned off", "a reload that replaces it
       if (how === "its harness's plugin turned off") {
         await f.api("POST", "/api/plugins/claude-code/disable");
         await waitFor(() => f.lines.some((line) => line.includes("plugin Claude Code turned off")), 10_000);
+      } else if (how === "its own plugin turned off") {
+        // Turning off waits for the renewal under its lease, said so.
+        void f.api("POST", "/api/plugins/claude-signin/disable");
+        const reason = async () => (((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; reason?: string }[] }).plugins.find((each) => each.id === "claude-signin")?.reason ?? "");
+        for (const until = Date.now() + 10_000; !(await reason()).includes("a sign-in renewal is finishing"); await Bun.sleep(50)) if (Date.now() > until) throw new Error(`never said finishing: ${await reason()}`);
       }
       else { await f.config.addPet(FIXTURE.house, "other", { title: "Other", agent: "claude-code-tmux", key: "sub" }); await f.reload(); }
       await Bun.sleep(500);
@@ -86,7 +93,7 @@ for (const how of ["its harness's plugin turned off", "a reload that replaces it
       exchange.release();
       await waitFor(() => !utilityRunning(f), 10_000);
       expect(exchange.seen.cut).toBe(false);
-      expect(await saved(f)).toBe("sk-ant-oat01-renewed");
+      await waitFor(() => saved(f) === "sk-ant-oat01-renewed-0123456789", 10_000);
     } finally {
       exchange.release();
       await daemon.stop().catch(() => {});
@@ -149,28 +156,20 @@ test("a renewal that fails after its harness's plugin was turned off starts no o
   }
 }, 60_000);
 
-test("a renewal failing during the stop has its line logged before the stop returns, its diagnostic read slow or not", async () => {
+test("a renewal failing during the stop has its line logged before the stop returns", async () => {
   const f = await householdFixture();
   f.runtime.output = () => "READY";
   await dueRenewal(f);
   let fail!: () => void;
   const seen = failingExchanges(f, new Promise<void>((resolve) => { fail = resolve; }));
   const daemon = await f.start({ stopLeaseWaitMs: 10_000 });
-  const read = SigninStore.prototype.credentials;
-  const reads = spyOn(SigninStore.prototype, "credentials");
   try {
     await waitFor(() => seen.exchanges === 1, 10_000);
-    // Once the exchange has failed, every read of the store (the failure line's own) takes 2 s. (Its renewal said over only
-    // after its line is the unit tests' to show: here the reload its VM's close queues reads the store too.)
-    let failed = false;
-    reads.mockImplementation(async function (this: SigninStore, name: string) { if (failed) await Bun.sleep(2_000); return read.call(this, name); });
     const stopping = daemon.stop();
-    failed = true;
     fail();
     await stopping;
     expect(failureLines(f)).toHaveLength(1);
   } finally {
-    reads.mockRestore();
     fail();
     await daemon.stop().catch(() => {});
   }

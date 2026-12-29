@@ -51,7 +51,13 @@ export type HostSubjectStatus = SubjectSpec;
  * The daemon's seams on intercepted requests (`InterceptorOptions`): the allowance meter's, asked before and told after;
  * and whether a sign-in's token is coming (`tokenComing`): what a request on a key between tokens is told, or briefly waits for.
  */
-export type Meter = Pick<InterceptorOptions, "guard" | "observe" | "tokenComing">;
+export type Meter = Pick<InterceptorOptions, "guard" | "observe" | "tokenComing"> & {
+  /**
+   * The key files about to be written, checked again after the publication's awaits (M5): a sign-in's token no longer
+   * current (its life revoked or its revision moved meanwhile) is written empty, never put back on disk.
+   */
+  revalidate?(secrets: Readonly<Record<string, string>>): Record<string, string>;
+};
 
 interface Snapshot {
   policy: GatewayPolicy;
@@ -223,7 +229,9 @@ export class HostNetworkPlane {
         keys: keys.pets.map(({ house, pet, credentials, placement }) => ({ house, pet, credentials: structuredClone(credentials), ...(placement === undefined ? {} : { placement }) })),
         agentApi: access.url,
       };
-      const values = { ...keys.secrets, [AGENT_API_SECRET]: access.secret };
+      let current: Record<string, string> = { ...keys.secrets };
+      try { current = this.meter.revalidate?.(keys.secrets) ?? current; } catch { /* written as staged; the commit after corrects it */ }
+      const values = { ...current, [AGENT_API_SECRET]: access.secret };
       // No await between writing the live secret files and publishing rules: requests cannot see half a table.
       writeSecrets(this.options.gatewaySecretsDir, values);
       pruneSecrets(this.options.gatewaySecretsDir, Object.keys(values));

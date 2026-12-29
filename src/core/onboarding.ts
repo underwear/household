@@ -80,7 +80,11 @@ export interface ProviderOption {
  */
 export type KeyInput =
   | { kind: "paste"; label: string; placeholder: string; prefix: string; wrong: string }
-  | { kind: "signin"; source: string; service: string; flow: "code" | "device"; connectors?: string };
+  | {
+    kind: "signin"; source: string; service: string; flow: "code" | "device"; connectors?: string;
+    /** Signing in again keeps the key's account: another one is refused (a stored source's, A5); absent: it may move. */
+    keepsAccount?: true;
+  };
 
 export interface KeyMethod {
   id: string;
@@ -113,6 +117,8 @@ export interface SetupHarness {
 /** What a credential source declares for setup (`CredentialSource`). */
 export interface SetupSource {
   readonly id: string;
+  /** Its sign-ins are stored by core for its plugin (a key keeps its account when signed in again, A5). */
+  readonly stored?: true;
   /** The harness its sign-ins reach. */
   readonly harness: string;
   readonly provider: Provider;
@@ -152,7 +158,7 @@ export function setupCatalog(harnesses: Iterable<SetupHarness>, sources: readonl
     id: source.id, provider: source.provider, name: source.setup.keyName,
     label: `Sign in to ${source.service}`, description: source.setup.description,
     steps: signinSteps(source.connect, source.service, harnessLabel, source.setup.help),
-    input: { kind: "signin", source: source.id, service: source.service, flow: source.connect, ...(source.setup.connectors ? { connectors: source.setup.connectors } : {}) },
+    input: { kind: "signin", source: source.id, service: source.service, flow: source.connect, ...(source.setup.connectors ? { connectors: source.setup.connectors } : {}), ...(source.stored ? { keepsAccount: true as const } : {}) },
     ...(source.setup.recommended ? { recommended: true as const } : {}),
   });
   const withPlugin = (harness: string) => {

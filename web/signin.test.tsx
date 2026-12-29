@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { api, type KeyView, type SourceSigninStateView, type SourceSigninView } from "./api";
 import { AddKeyDialog } from "./components/add-key";
+import { KeyDialog } from "./components/keys";
 import { SigninAbout, cancelOnLeave, deviceProgress, signinAccount, signinPhaseText } from "./components/signin";
 import { setupCatalogOf } from "../src/app/agents";
 import type { SetupCatalog } from "../src/core/onboarding";
@@ -123,8 +124,13 @@ test("Sign in again, by the key's own source: a code sign-in starts with its lin
   expect(device).toContain("Open the link, sign in to ChatGPT and enter the code.");
   expect(device).toContain(">Sign in with ChatGPT<");
   // Whose it is now, with the service's name when the provider says nothing more.
-  const signin = { email: null, orgName: null, subscriptionType: null, expiresAt: 0, endsAt: null, renewedAt: null };
-  expect(dialog({ again: key({ name: "home", source: "claude-signin", signin }) })).toContain("Now: Claude account. Another account moves its bots there.");
+  const signin = { email: null, orgName: null, subscriptionType: null, expiresAt: 0, endsAt: null, renewedAt: null, withheld: null, problem: null };
+  // Opus M1 / GPT M4: each source's own policy. A Claude key stays with its organization (A5); a ChatGPT one may move.
+  const claude = dialog({ again: key({ name: "home", source: "claude-signin", signin }) });
+  expect(claude).toContain("Now: Claude account. It stays with this account: another one goes under another key name.");
+  expect(claude).not.toContain("Another account moves its bots there");
+  const gpt = dialog({ again: key({ name: "gpt", provider: "openai", kind: "subscription", source: "codex-chatgpt", signin }) });
+  expect(gpt).toContain("Another account moves its bots there.");
 });
 
 test("the provider and way to sign in come from the catalog alone: another harness's words, none of the built-in ones", () => {
@@ -153,7 +159,7 @@ test("a code sign-in's start in words, the same for every source; whose a sign-i
   expect(signinPhaseText({ phase: "booting", since: now - 2_000, startedAt: 0 }, now)).toBe("Booting the sign-in VM…");
   expect(signinPhaseText({ phase: "queued", since: now - 1_000, startedAt: 0 }, now)).toBe("Waiting for a sign-in VM: two at most run at once…");
   expect(signinPhaseText({ phase: "login", since: now - 7_000, startedAt: 0 }, now)).toBe("Starting the sign-in in the VM (7 s)…");
-  expect(signinAccount({ email: "me@example.com", orgName: "Home", subscriptionType: "max", expiresAt: 0, endsAt: null, renewedAt: null }, "S")).toBe("me@example.com · Home · max");
+  expect(signinAccount({ email: "me@example.com", orgName: "Home", subscriptionType: "max", expiresAt: 0, endsAt: null, renewedAt: null, withheld: null, problem: null }, "S")).toBe("me@example.com · Home · max");
 });
 
 test("review M1/M2: a device start is bound at submit to its source, key and id; a cancel ends the wait at once, by that id; a late answer is ignored; too late is told", async () => {
@@ -176,4 +182,10 @@ test("review M1/M2: a device start is bound at submit to its source, key and id;
   const saving = new DeviceStart("codex-chatgpt", "k", { start: () => new Promise(() => {}), cancel: async () => ({ tooLate: true }) }, "a2");
   void saving.start();
   expect(await saving.cancel()).toEqual({ tooLate: true });
+});
+
+test("GPT M4: a sign-in key's edit dialog says its own source's rule: a Claude key keeps its account, a ChatGPT one may move", () => {
+  const edit = (keepsAccount: boolean, view: KeyView) => renderToStaticMarkup(<KeyDialog providers={[]} keyView={view} keepsAccount={keepsAccount} onClose={() => {}} save={async () => {}} />);
+  expect(edit(true, key({ name: "home", source: "claude-signin" }))).toContain("another account goes under another key name");
+  expect(edit(false, key({ name: "gpt", provider: "openai", source: "codex-chatgpt" }))).toContain("or to move it to another account");
 });

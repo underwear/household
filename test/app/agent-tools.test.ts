@@ -125,7 +125,7 @@ test("through the relay, a caller is the pet its token is, whatever it says; a s
     expect((await f.relay(token(FIXTURE.worker), { method: "tools/call", params: { name: "cron_list", arguments: {} } }, posing)).error?.code).toBe(unknownTool);
 
     // A Claude sign-in: its VM boots with a token of its own (the gateway lets it reach Claude's sign-in hosts).
-    f.runtime.output = (container) => container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?code=true&state=fixture" : "READY";
+    f.runtime.output = (container) => container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?z-5ZKx9cfAuozgUxafFhnRw3NUTSsmQHFGEfmhgbGNM6A" : "READY";
     const signin = await f.api("POST", "/api/keys/claude/signin", { name: "claude-fixture" });
     expect(signin!.status).toBe(201);
     const utility = f.gateway.policy.tokens.find((entry) => entry.house === UTILITY_SUBJECT);

@@ -247,7 +247,7 @@ test("review H3 (GPT's repro): a stop that comes while a sign-in is being saved 
   }
 }, 40_000);
 
-test("review M4 (GPT's repro): a sign-in under way never reclaims a name after a pasted key of that name was removed", async () => {
+test("review M4, under the name fences (p68-design.md §3.1, A9): a paste of a name a sign-in is under way for is refused, so no pasted key's removal can race its save; the sign-in saves its own key", async () => {
   const f = await householdFixture();
   const finish = Promise.withResolvers<void>();
   fakeCodexUtility(f.runtime, { login: { store: signinStore, finish: () => finish.promise } });
@@ -255,12 +255,11 @@ test("review M4 (GPT's repro): a sign-in under way never reclaims a name after a
   try {
     const started = await f.api("POST", "/api/sources/codex-chatgpt/signin", { key: "reused" });
     expect(started!.status).toBe(201);
-    // Meanwhile a pasted key takes the name, and is removed.
-    expect((await f.api("POST", "/api/keys", { name: "reused", provider: "openai", value: "sk-proj-pasted-key-of-the-test-0123456789" }))!.status).toBeLessThan(300);
-    expect((await f.api("DELETE", "/api/keys/reused"))!.status).toBeLessThan(300);
+    const pasted = await f.api("POST", "/api/keys", { name: "reused", provider: "openai", value: "sk-proj-pasted-key-of-the-test-0123456789" });
+    expect(pasted!.status).toBeGreaterThanOrEqual(400);
+    expect(JSON.stringify(pasted!.body)).toContain("a sign-in of key 'reused' is under way");
     finish.resolve();
-    await Bun.sleep(1000);
-    expect((await f.config.load()).keys.some((key) => key.name === "reused")).toBe(false);
+    await waitFor(() => existsSync(join(credentialRoot(f.paths.configFile, codexSubscription), "reused", "auth.json")), 10_000);
   } finally {
     finish.resolve();
     await daemon.stop();
@@ -268,14 +267,13 @@ test("review M4 (GPT's repro): a sign-in under way never reclaims a name after a
 }, 40_000);
 
 for (const late of [false, true]) {
-  test(`review M4 round 2 (GPT's repro): a removal holding the config's lock while the sign-in saves${late ? ", its confirmation late (the save gets the lock first)" : ""}: the save publishes nothing`, async () => {
+  test(`review M4 round 2, with the name's own Codex key (Opus m11): a removal holding the config's lock while a re-sign-in saves${late ? ", its confirmation late" : ""}: the save publishes nothing`, async () => {
     const { ConfigStore } = await import("../../src/infra/config-store");
     const f = await householdFixture();
     const finish = Promise.withResolvers<void>();
     fakeCodexUtility(f.runtime, { login: { store: signinStore, finish: () => finish.promise } });
-    // The real DELETE's edit: in its precondition, under the config's lock, the login is let go and the removal waits
-    // 125 ms (the sign-in reaches its save meanwhile and waits for that lock). `late`: the removal's edit is told done
-    // only 1.5 s after it let the lock go, the save's edit running in between.
+    // The name is a Codex sign-in already (a paste meanwhile is refused now by the sign-in's fence: p68-design.md §3.1).
+    await f.config.addKey("reused", { provider: "openai", value: "codex-chatgpt:own-account" });
     const realRemove = ConfigStore.prototype.removeKey;
     const remove = spyOn(ConfigStore.prototype, "removeKey").mockImplementation(async function (this: InstanceType<typeof ConfigStore>, name, options = {}) {
       const written = await realRemove.call(this, name, { ...options, precondition: async (household) => {
@@ -290,12 +288,11 @@ for (const late of [false, true]) {
     try {
       const started = await f.api("POST", "/api/sources/codex-chatgpt/signin", { key: "reused" });
       expect(started!.status).toBe(201);
-      expect((await f.api("POST", "/api/keys", { name: "reused", provider: "openai", value: "sk-proj-pasted-key-of-the-test-0123456789" }))!.status).toBeLessThan(300);
       const removed = await f.api("DELETE", "/api/keys/reused");
       expect(removed!.status).toBe(200);
       await Bun.sleep(1500);
       expect((await f.config.load()).keys.some((key) => key.name === "reused")).toBe(false);
-      expect(existsSync(join(credentialRoot(f.paths.configFile, codexSubscription), "reused", "auth.json"))).toBe(false);
+      await waitFor(() => !existsSync(join(credentialRoot(f.paths.configFile, codexSubscription), "reused", "auth.json")), 5000);
     } finally {
       remove.mockRestore();
       finish.resolve();

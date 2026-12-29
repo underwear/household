@@ -637,7 +637,7 @@ test("Claude connectors render as a bot switch and are absent from scout setting
 test("Claude connectors need a signed-in key: on a pasted token the switch is off, disabled, and says where to get one", () => {
   const claude = { ...agents[0]!, settings: [...claudeCodeTmux.settings!] };
   const signedIn: KeyView = { ...keys[0]!, name: "signed", kind: "sign-in", accountConnectors: true, source: "claude-signin",
-    signin: { email: "me@example.com", orgName: "Home", subscriptionType: "max", expiresAt: 0, endsAt: null, renewedAt: null } };
+    signin: { email: "me@example.com", orgName: "Home", subscriptionType: "max", expiresAt: 0, endsAt: null, renewedAt: null, withheld: null, problem: null } };
   function Form({ chosen }: { chosen: string }) {
     return <>{useHarnessForm([claude], [keys[0]!, signedIn], { ...work.pets[0]!, agent: claude.name, key: chosen, settings: {} }).fields}</>;
   }
