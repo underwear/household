@@ -3,7 +3,7 @@ import { pythonLine } from "../core/plugin";
 import type { PluginStatus } from "../app/daemon";
 import { keptVmLine, leftoverHomeLine, unresolvedHomeLine, type KeptVm } from "../app/deletions";
 import type { HeldWorkspace, PlacementProblem } from "../app/daemon";
-import { pausedWords } from "../core/resource-state";
+import { pausedWords, unavailableLine } from "../core/resource-state";
 import { troubleLine, type ProviderTrouble } from "../app/provider-health";
 import { signedOutLine, type SignedOutKey } from "../app/agents";
 import { undeliveredApprovalsLine, unreadableApprovalsLine } from "../app/approval-routes";
@@ -52,7 +52,7 @@ export function placementLines(report: { unavailable?: PlacementProblem[]; onLas
   return [
     ...(report.workspacesHeld ?? []).map(({ house, reason }) => `workspace ${house} ${pausedWords(reason)}`),
     // A workspace's agents unavailable for their workspace: said once, for the workspace, above.
-    ...(report.unavailable ?? []).filter(({ needs }) => needs !== "workspace").map(({ house, pet, needs, reason }) => `bot ${house}/${pet}: unavailable: needs its ${needs}: ${reason} (stopped; its messages, memory and grants are kept until this is fixed)`),
+    ...(report.unavailable ?? []).filter(({ needs }) => needs !== "workspace").map(({ house, pet, needs, reason }) => unavailableLine(house, pet, needs, reason)),
     ...(report.onLast ?? []).map(({ house, pet, needs, reason }) => `bot ${house}/${pet}: runs on its last working settings: its ${needs} as configured is wrong: ${reason}`),
     ...(report.keptBots ?? []).map(({ house, pet, reason }) => `bot ${house}/${pet}: kept as it is: ${reason} (its VM is left alone, and its messages wait until that works again)`),
   ];

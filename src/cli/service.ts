@@ -241,7 +241,7 @@ export function onboardingOffer(deps: ServiceCommandDeps): LoginServiceOffer {
   return {
     async offer() {
       const view = await (await deps.local()).status();
-      const clear = view.kind === "missing" && !view.strangerJob && !view.unavailable && !view.uncertain && !view.mismatch && view.elsewhere.length === 0 && !view.unchecked?.length;
+      const clear = view.kind === "missing" && !view.strangerJob && !view.unavailable && !view.uncertain && !view.mismatch && view.elsewhere.length === 0 && !view.unchecked?.length && !view.unclear?.length;
       if (!clear) return undefined;
       const running = view.household;
       if (running === undefined) return {};

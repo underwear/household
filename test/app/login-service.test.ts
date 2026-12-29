@@ -29,7 +29,7 @@ interface Machine {
   unreadable?: string[];
   state?: SupervisorState;
   holder?: { pid: number; holder: string };
-  services?: { user?: ServiceStop[]; system?: ServiceStop[]; unchecked?: string[] };
+  services?: { user?: ServiceStop[]; system?: ServiceStop[]; unchecked?: string[]; unclear?: string[] };
   owner?: Supervising;
   /** What the load does: start the service's Household (as pid 901), fail, or nothing. */
   load?: "starts" | "fails";
@@ -94,7 +94,7 @@ function machine(options: Machine = {}) {
   };
   const deps: LoginServiceDeps = {
     platform: options.platform ?? "darwin", home: HOME, paths, house: HOUSE, supervisor, files: io,
-    services: async () => ({ user: options.services?.user ?? [], system: options.services?.system ?? [], unchecked: options.services?.unchecked ?? [] }),
+    services: async () => ({ user: options.services?.user ?? [], system: options.services?.system ?? [], unchecked: options.services?.unchecked ?? [], unclear: options.services?.unclear ?? [] }),
     holder: () => holder, alive: (pid) => living.has(pid), onPath: () => true,
     wait: async () => {}, now: (() => { let clock = 0; return () => (clock += 1_000); })(),
   };
@@ -185,7 +185,12 @@ test("something else runs Household, or a file can't be told: never a second ser
     expect(m.asked).toEqual([]);
   }
   const unknown = machine({ services: { unchecked: ["/Library/LaunchDaemons/odd.plist"] } });
-  expect(await words(unknown.service.install())).toBe("/Library/LaunchDaemons/odd.plist can't be read here, so Household can't tell whether something else runs Household: nothing is done until it can (make it readable, or ask whoever set it up)");
+  expect(await words(unknown.service.install())).toBe("/Library/LaunchDaemons/odd.plist can't be read here (no permission, too big, or not a well-formed service file), so Household can't tell whether it runs Household: nothing is done until it can (make it readable, or ask whoever set it up)");
+  // QA280 M2: a file read whose command runs `house` some way not read: said so, never "can't be read".
+  const unclear = machine({ services: { unclear: ["/Library/LaunchDaemons/odd.plist"] } });
+  expect((await unclear.service.status()).unclear).toEqual(["/Library/LaunchDaemons/odd.plist"]);
+  expect(await words(unclear.service.install())).toBe("/Library/LaunchDaemons/odd.plist runs `house` some other way than `house start`, so Household can't tell whether it runs Household: nothing is done while it is there (if it does, keep managing it that way; if not, change its command or remove it, or ask whoever set it up)");
+  expect(unclear.asked).toEqual([]);
   // Opus R5: a process merely inside some unit is no supervisor.
   expect((await machine({ platform: "linux", holder: { pid: 77, holder: "daemon" } }).service.status()).elsewhere).toEqual([]);
 });

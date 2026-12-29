@@ -1,0 +1,7 @@
+
+∷ API Error: 403 Household gateway: the key's sign-in comes from plugin Claude sign-in, which is off: it gets no token until that plugin is on again
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ Once fixed, send a message
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

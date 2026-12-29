@@ -8,7 +8,7 @@ import type { AgentEvent, DialogKind, TurnProgress } from "../core/agent-events"
 import type { DialogAnswer, DialogQuestion } from "../core/dialog";
 import { HouseholdError } from "../core/errors";
 import type { Activity } from "../core/inbox";
-import { promptText, type Message, type MessageDraft, type MessageStatus } from "../core/message";
+import { promptText, unaddressed, type Message, type MessageDraft, type MessageStatus } from "../core/message";
 import type { EventLog } from "../infra/event-log";
 import type { MessageStore } from "../infra/sqlite-store";
 import type { PlacedPet } from "./agents";
@@ -43,6 +43,11 @@ export type DeliveryUpdate =
    * `waiting`, what waits for it while it is never seen idle with no dialog on screen.
    */
   | { kind: "silent"; house: string; pet: string; messages: Message[]; harness?: "answering" | "waiting" }
+  /**
+   * Its harness has refused messages for `BLOCKED_TELL_MS` in a row, for a reason of its own (`reason`: text in its input
+   * box, say), with no dialog open: they wait, and its person is told once until one goes.
+   */
+  | { kind: "blocked"; house: string; pet: string; messages: Message[]; reason: string }
   | { kind: "turn-started"; house: string; pet: string; turn?: string; messages: Message[] }
   | { kind: "progress"; house: string; pet: string; event: TurnProgress }
   | { kind: "notification"; house: string; pet: string; text: string }
@@ -65,6 +70,13 @@ const CRON_QUIET_MS = 60_000;
  * (a dead agent process in a VM that ran on, say), before its person is told the reply may not come (`silent`), once.
  */
 const RESUMED_SILENT_MS = 15 * 60_000;
+/** How long a bot's harness may refuse every message (no dialog open) before its person is told they wait (`blocked`). */
+export const BLOCKED_TELL_MS = 5 * 60_000;
+/**
+ * Refusals this far apart or more are not one stretch (retries come at most a minute apart): the time between, a pause,
+ * a hold or a dialog (nothing is typed then), doesn't count towards `BLOCKED_TELL_MS`.
+ */
+const BLOCKED_GAP_MS = 3 * 60_000;
 
 /**
  * Puts a pet's dialog to its person; resolves to their answer, or undefined when it stays in the pet's session.
@@ -946,6 +958,25 @@ export class Delivery {
     this.report({ kind: "turn-lost", house, pet, why: "session" });
   }
 
+  /**
+   * A send refused and kept: once its harness has refused every message for `BLOCKED_TELL_MS` in one stretch (refusals
+   * less than `BLOCKED_GAP_MS` apart), its person is told they wait, once, until one goes or nothing waits. Never for a
+   * dialog (its card or notice says messages wait for it): a stretch ends there. Told with what waits that someone waits
+   * an answer to (no scheduled task's, no group line addressed to nobody); while there is none, nothing is told yet.
+   */
+  private refusedLong(house: string, pet: string, box: Mailbox, result: Extract<SendResult, { status: "refused" }>): void {
+    const now = this.clock.now();
+    const dialog = result.blockedBy === "dialog" || box.inbox.activity === "dialog" || box.asking.length > 0;
+    const last = box.refusedAt;
+    box.refusedAt = dialog ? undefined : { since: last && now - last.at < BLOCKED_GAP_MS ? last.since : now, at: now };
+    if (!box.refusedAt || box.blockedTold || now - box.refusedAt.since < BLOCKED_TELL_MS) return;
+    const waiting = box.inbox.queued().filter((message) => message.origin !== "cron" && !unaddressed(message));
+    if (waiting.length === 0) return;
+    box.blockedTold = true;
+    this.events.info(`bot ${house}/${pet}: its harness has refused messages for ${BLOCKED_TELL_MS / 60_000} min (${result.reason}); its person is told`);
+    this.report({ kind: "blocked", house, pet, messages: waiting, reason: result.reason });
+  }
+
   /** An interrupted event may have been seen; summarize it instead of replaying its full body. */
   private recoverInbox(house: string, pet: string, box: Mailbox): void {
     for (const message of box.awaiting) if (message.origin === "inbox") {
@@ -1679,6 +1710,7 @@ export class Delivery {
           if (result.reason !== box.refusal) this.events.info(`${name}: message kept in queue (${result.reason}); retrying`);
           box.refusal = result.reason;
           this.refused(house, pet);
+          this.refusedLong(house, pet, box, result);
           if (result.blockedBy === "dialog" && box.inbox.activity !== "dialog") {
             this.record(house, pet, box, { kind: "dialog-opened", dialog: "unknown", summary: "on screen while sending" });
           }
@@ -1688,6 +1720,8 @@ export class Delivery {
         // Once typed, a message is never typed again: a retry could leave it twice in the agent's input.
         box.inbox.delivered(messages);
         box.refusal = undefined;
+        box.refusedAt = undefined;
+        box.blockedTold = false;
         box.retry.reset();
         const what = messages.length === 1 ? "message" : `batch of ${messages.length} messages`;
         if (result.status === "stuck") {
@@ -1703,6 +1737,12 @@ export class Delivery {
         this.events.info(`${name}: ${what} delivered (${box.inbox.size} left${heldNote(box.inbox, true)})`);
         this.report({ kind: "delivered", house, pet, messages });
         this.watchCron(house, pet, box);
+      }
+      // Nothing waits any more: a refusal later is a new stretch, told anew. (Messages held back meanwhile, by a dialog
+      // say, still wait: what was told stands.)
+      if (box.inbox.size === 0) {
+        box.refusedAt = undefined;
+        box.blockedTold = false;
       }
     } finally {
       box.flushing = false;

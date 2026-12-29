@@ -18,6 +18,7 @@ Projects and long-lived context belong to a bot, a parallel job to a [sideworker
 
 - **Its own computer.** It sees only folders you share and reaches out only through Household, holding placeholders, not your keys ([how it keeps you safe](../#how-it-keeps-you-safe)). For a new host, secret or folder it asks and waits.
 - **Owners give orders.** It answers in the workspace's [channels](../channels/) and acts only for [owners](../channels/#owners-and-guests).
+- **Messages wait their turn.** What comes while it works waits in its queue, in order, and goes once it is free. If its harness keeps refusing messages for 5 minutes (text left in its input box, say), its chat is told once that they wait, and why: clear it in its terminal or restart the bot.
 
 ### What survives what
 

@@ -86,8 +86,12 @@ const FIRST_RUN = [
  */
 const INPUT_BOX = /^─{20,}\n❯([^]*?)\n─{20,}$/m;
 
-/** Shown in an empty input box while claude works through messages queued earlier. */
-const PLACEHOLDER = "Press up to edit queued messages";
+/**
+ * Claude Code's own placeholders, shown in an empty input box, each the box's whole content: while it works through
+ * messages queued earlier; after an API error (a gateway's refusal, a lapsed sign-in). Empty only when drawn as ghost
+ * text too (`ghostInput`): a person typing the same words is a draft.
+ */
+const PLACEHOLDERS = ["Press up to edit queued messages", "Once fixed, send a message"];
 const plainScreen = (screen: string) => screen.replace(/\x1b\[[0-9;]*m/g, "");
 
 /** What the input box holds (`""`: empty), or undefined when no input box is on screen: a dialog is. */
@@ -99,7 +103,7 @@ export function inputBox(screen: string): string | undefined {
   const typed = match?.[1]!.trim();
   const firstLine = match ? plain.slice(0, match.index).split("\n").length : 0;
   const rawInput = match ? screen.split("\n").slice(firstLine, firstLine + match[1]!.split("\n").length).join("\n") : "";
-  if (typed && (typed === PLACEHOLDER || /^Try ["“«].+["”»]$/.test(typed)) && ghostInput(rawInput)) return "";
+  if (typed && (PLACEHOLDERS.includes(typed) || /^Try ["“«].+["”»]$/.test(typed)) && ghostInput(rawInput)) return "";
   return typed;
 }
 

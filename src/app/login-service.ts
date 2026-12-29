@@ -2,7 +2,7 @@ import { accessSync, constants, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { HouseholdError } from "../core/errors";
 import {
-  serviceCommands, serviceFile, serviceManagerOf, serviceMarked, servicePath, serviceUnit, serviceWarnings, readServiceText, SERVICE_LABEL, SERVICE_TOOLS, SYSTEMD_UNIT,
+  serviceCommands, serviceFile, serviceManagerOf, serviceMarked, servicePath, serviceUnit, serviceWarnings, readServiceText, SERVICE_LABEL, SERVICE_TOOLS, SYSTEMD_UNIT, unclearWords, uncheckedWords,
   type ServiceOutcome, type ServiceView,
 } from "../core/login-service";
 import { SERVICE_STOP_TIMEOUT_S } from "../core/stop-bounds";
@@ -41,7 +41,7 @@ export interface LoginServiceDeps {
   supervisor?: Supervisor;
   files: ServiceFiles;
   /** Every service of `house start` found (the user's, the system's), and the files or folders that couldn't be read. */
-  services(): Promise<{ user: ServiceStop[]; system: ServiceStop[]; unchecked: string[] }>;
+  services(): Promise<{ user: ServiceStop[]; system: ServiceStop[]; unchecked: string[]; unclear?: string[] }>;
   /** Who holds this state folder's instance lock now, by the lock's own rules (`lockHolder`): live, this boot. */
   holder(): { pid: number; holder: string; started: string } | undefined;
   /** Whether `pid` is a live process of this user. */
@@ -172,6 +172,7 @@ export function createLoginService(deps: LoginServiceDeps) {
       ...(household ? { household } : {}),
       elsewhere,
       ...(found.unchecked.length ? { unchecked: found.unchecked } : {}),
+      ...(found.unclear?.length ? { unclear: found.unclear } : {}),
       ...(linger === undefined ? {} : { linger }),
       missing: SERVICE_TOOLS.filter((tool) => !deps.onPath(tool, servicePath(manager))),
       commands: serviceCommands(manager, file, deps.uid),
@@ -194,7 +195,8 @@ export function createLoginService(deps: LoginServiceDeps) {
     if (what !== "remove" && view.elsewhere.length) {
       throw new HouseholdError(`Household already runs under ${view.elsewhere.join(" and ")}: one Household at a time. Keep managing it that way; to let Household's own service run it instead, remove that service the way it was set up (an administrator's, for a system service), then run this again`);
     }
-    if (what !== "remove" && view.unchecked?.length) throw new HouseholdError(`${view.unchecked.join(", ")} can't be read here, so Household can't tell whether something else runs Household: nothing is done until it can (make it readable, or ask whoever set it up)`);
+    if (what !== "remove" && view.unchecked?.length) throw new HouseholdError(uncheckedWords(view.unchecked, "nothing is done until it can"));
+    if (what !== "remove" && view.unclear?.length) throw new HouseholdError(unclearWords(view.unclear, "nothing is done while it is there"));
     if (what === "install" && view.strangerJob) throw new HouseholdError(`a job is already loaded under Household's name (${view.manager === "launchd" ? SERVICE_LABEL : SYSTEMD_UNIT}) without Household's file at ${view.file}: Household never takes it over. Remove it the way it was set up, then run this again`);
     if (view.kind === "foreign") {
       throw new HouseholdError(view.handMade
@@ -481,7 +483,7 @@ export async function machineLoginService(options: {
     files: serviceFiles,
     services: async () => {
       const [user, system] = [await checkedInstalledServices(home, options.platform), await checkedSystemServices(options.platform)];
-      return { user: user.found, system: system.found, unchecked: [...user.unchecked, ...system.unchecked] };
+      return { user: user.found, system: system.found, unchecked: [...user.unchecked, ...system.unchecked], unclear: [...user.unclear, ...system.unclear] };
     },
     holder: () => lockHolder(options.paths.stateDir),
     alive: (pid) => pidState(pid) === "alive",

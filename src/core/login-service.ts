@@ -255,6 +255,22 @@ function shProgram(script: string): string | undefined {
 
 const isHouse = (program: string | undefined) => program !== undefined && /(?:^|\/)house$/.test(program);
 
+/**
+ * Text of a command that names `house` as a program: a word that is `house`, or a path ending in `/house`, as a whole
+ * (a shell's words and redirections around it count as its edges). The bare letters elsewhere (`~/.household`,
+ * `household-runner`, `run-house`) are not it.
+ */
+const namesHouse = (text: string) => isHouse(text) || /(?:^|[\s"'`;&|()<>=/])house(?=$|[\s"'`;&|()<>])/.test(text);
+
+/**
+ * A shell or interpreter, or `env`: a program that runs what its words say (a `-c` string, a script, a variable's
+ * value), so what it runs can't be told from its own name.
+ */
+const isWrapper = (program: string | undefined) => program !== undefined && /(?:^|\/)(?:sh|bash|zsh|dash|ksh|fish|env|python[\d.]*|perl|ruby|node|bun|deno|osascript)$/.test(program);
+
+/** The variables `text` uses (`$NAME`, `${NAME}`). */
+const variablesIn = (text: string) => [...text.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g)].map((match) => match[1]!);
+
 /** A plist value, as `parsePlist` reads it. */
 export type PlistValue = string | number | boolean | PlistValue[] | { [key: string]: PlistValue };
 
@@ -347,9 +363,16 @@ function unitLines(text: string): string[] {
   return out;
 }
 
-/** What a command line (its words) runs: `house … start` (with its program when it can be told), something else, or can't be told. */
-function commandOf(words: readonly string[]): { runs: true; program?: string; wrapper?: string; direct?: boolean } | "no" | "unknown" {
-  const mentions = words.some((word) => /house/.test(word));
+/**
+ * What a command line (its words, its environment `env`) runs: `house … start` (with its program when it can be told);
+ * `house` run some way that isn't read here (`unknown`), failing closed: any word naming `house` as a program, or, for
+ * a shell or interpreter (`isWrapper`), a variable it uses whose value does; else `no`, whatever else names the letters
+ * `house` (a PATH with `~/.household`, a script `household-runner/sweep.sh`). What a script file runs is not read: the
+ * supervisor check of Household's actual lock holder is what holds there (app/login-service.ts).
+ */
+function commandOf(words: readonly string[], env: ReadonlyMap<string, string> = new Map()): { runs: true; program?: string; wrapper?: string; direct?: boolean } | "no" | "unknown" {
+  const resolvesToHouse = (word: string) => variablesIn(word).some((name) => { const value = env.get(name); return value !== undefined && namesHouse(value); });
+  const mentions = words.some(namesHouse) || (isWrapper(words[0]) && words.some(resolvesToHouse));
   if (words.length === 2 && words[1] === "start" && isHouse(words[0])) return { runs: true, program: words[0]!, direct: true };
   if (words.length === 3 && words[1] === "-c") {
     const program = shProgram(words[2]!);
@@ -362,20 +385,29 @@ function commandOf(words: readonly string[]): { runs: true; program?: string; wr
 
 /**
  * `text`, a service file of `manager`, read from its structure (the plist's, the unit's logical lines): its settings
- * when it runs `house start`; `no` when it definitely doesn't; `unknown` when it can't be told (it can't be parsed, or
- * its command names `house` some way that isn't read here). `home` stands for systemd's `%h`.
+ * when it runs `house start`; `no` when its command doesn't run `house` (whatever its environment, labels or paths
+ * say); `unknown` when its command runs `house` some way that isn't read here; `unparsed` when it isn't a property list
+ * at all. `home` stands for systemd's `%h`.
  */
-export function classifyService(manager: ServiceManager, text: string, home: string): ServiceSettings | "no" | "unknown" {
+export function classifyService(manager: ServiceManager, text: string, home: string): ServiceSettings | "no" | "unknown" | "unparsed" {
   const template = markOf(text);
   if (manager === "launchd") {
     const plist = parsePlist(text);
-    if (!plist || typeof plist !== "object" || Array.isArray(plist)) return "unknown";
-    const args = plist.ProgramArguments ?? (plist.Program === undefined ? undefined : [plist.Program]);
-    if (!Array.isArray(args) || !args.every((each) => typeof each === "string")) return args === undefined && !/house/.test(text) ? "no" : "unknown";
-    const command = commandOf(args as string[]);
-    if (command === "no") return /house/.test(JSON.stringify(plist.EnvironmentVariables ?? "")) ? "unknown" : "no";
-    if (command === "unknown") return "unknown";
+    if (!plist || typeof plist !== "object" || Array.isArray(plist)) return "unparsed";
+    const given = plist.ProgramArguments ?? (plist.Program === undefined ? undefined : [plist.Program]);
     const env = plist.EnvironmentVariables && typeof plist.EnvironmentVariables === "object" && !Array.isArray(plist.EnvironmentVariables) ? plist.EnvironmentVariables : {};
+    // No command (launchd runs nothing of it), or one launchd can't run (not all strings): `house` only when it is named.
+    if (given === undefined) return "no";
+    if (!Array.isArray(given) || !given.every((each) => typeof each === "string") || (plist.Program !== undefined && typeof plist.Program !== "string")) {
+      return [plist.Program, ...(Array.isArray(given) ? given : [given])].some((each) => typeof each === "string" && namesHouse(each)) ? "unknown" : "no";
+    }
+    const args = given as string[];
+    // `Program` with `ProgramArguments`: launchd runs `Program`, the arguments its argv (their first only a name).
+    const words = typeof plist.Program === "string" && plist.ProgramArguments !== undefined ? [plist.Program, ...args.slice(1)] : args;
+    const variables = new Map(Object.entries(env).flatMap(([name, value]) => (typeof value === "string" ? [[name, value] as const] : [])));
+    const command = commandOf(words, variables);
+    if (command === "unknown" || (command === "no" && words !== args && namesHouse(args[0] ?? ""))) return "unknown";
+    if (command === "no") return "no";
     const timeout = typeof plist.ExitTimeOut === "number" ? plist.ExitTimeOut : undefined;
     const folder = (name: string) => (typeof env[name] === "string" && env[name] ? { [name === "HOUSEHOLD_CONFIG_DIR" ? "configDir" : "stateDir"]: env[name] as string } : {});
     return {
@@ -402,7 +434,7 @@ export function classifyService(manager: ServiceManager, text: string, home: str
   }
   // systemd's prefixes on the program (`-`, `@`, `:`, `+`, `!`) are not part of its path.
   const words = systemdWords(settings.get("ExecStart") ?? "").map((word, index) => resolved(index === 0 ? word.replace(/^[-@:+!]+/, "") : word, home, true));
-  const command = commandOf(words);
+  const command = commandOf(words, env);
   if (command === "no") return "no";
   if (command === "unknown") return "unknown";
   const given = settings.get("TimeoutStopSec") ?? settings.get("TimeoutSec");
@@ -521,10 +553,15 @@ export interface ServiceView {
   elsewhere: string[];
   /**
    * Service files, or folders of them, that couldn't be read (a file that can't be opened or is too big, a binary plist
-   * that doesn't convert, a folder that can't be listed, past the scan's limits): nothing is installed or restarted until
-   * they can be told.
+   * that doesn't convert, one naming `house` that isn't a property list, a folder that can't be listed, past the scan's
+   * limits): nothing is installed or restarted until they can be told.
    */
   unchecked?: string[];
+  /**
+   * Service files, read, whose command runs `house` some way Household doesn't read (not `house start` alone, nor a
+   * script running it): nothing is installed or restarted while they are there.
+   */
+  unclear?: string[];
   /** Linux: whether the user's services run while they are logged out (lingering); none where it can't be told. */
   linger?: boolean;
   /** Tools the service's PATH doesn't find. */
@@ -547,13 +584,22 @@ export interface ServiceOutcome {
   view: ServiceView;
 }
 
+/** What is said of service files (or folders) that couldn't be read, and what follows (`then`). */
+export const uncheckedWords = (files: readonly string[], then: string) =>
+  `${files.join(", ")} can't be read here (no permission, too big, or not a well-formed service file), so Household can't tell whether it runs Household: ${then} (make it readable, or ask whoever set it up)`;
+
+/** What is said of service files that run `house` some way Household doesn't read, and what follows (`then`). */
+export const unclearWords = (files: readonly string[], then: string) =>
+  `${files.join(", ")} ${files.length === 1 ? "runs" : "run"} \`house\` some other way than \`house start\`, so Household can't tell whether ${files.length === 1 ? "it runs" : "they run"} Household: ${then} (if ${files.length === 1 ? "it does" : "one does"}, keep managing it that way; if not, change its command or remove it, or ask whoever set it up)`;
+
 /** The warnings `house service status` and the admin say of `view`, each a line. */
 export function serviceNotes(view: ServiceView): string[] {
   const notes: string[] = [];
   if (view.uncertain) notes.push(`its manager didn't answer clearly (${view.uncertain}): nothing is changed until it does; try again in a moment`);
   if (view.strangerJob) notes.push(`a job is already loaded under Household's name without Household's file at ${view.file}: Household never takes it over. Remove it the way it was set up, then run house service install`);
   for (const other of view.elsewhere) notes.push(`Household already runs under ${other}: one Household at a time, so no service of this one is installed beside it`);
-  if (view.unchecked?.length) notes.push(`${view.unchecked.join(", ")} can't be read here, so Household can't tell whether it runs Household: nothing is installed or restarted until it can (make it readable, or ask whoever set it up)`);
+  if (view.unchecked?.length) notes.push(uncheckedWords(view.unchecked, "nothing is installed or restarted until it can"));
+  if (view.unclear?.length) notes.push(unclearWords(view.unclear, "nothing is installed or restarted while it is there"));
   if (view.kind === "foreign") {
     notes.push(view.handMade
       ? "set up by hand: Household never replaces or removes a service it didn't write. Keep managing it yourself, or remove it (stop it, delete its file) and run `house service install`"

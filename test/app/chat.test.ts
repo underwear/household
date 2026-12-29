@@ -848,6 +848,18 @@ test("failed messages become notices; a notice that cannot be sent goes to the l
   await chat.stop();
 });
 
+test("QA280 M1: messages a bot's harness keeps refusing are said to wait, with why and the way out; never marked seen", async () => {
+  const { chat, opened } = setup();
+  await chat.setHouses([work()]);
+  const channel = opened[0]!;
+  chat.onDelivery({ kind: "blocked", house: "work", pet: "sibling", messages: [message({ text: "question" })], reason: "the input box is not empty" });
+  await waitFor(() => channel.calls.length === 1);
+  expect(channel.calls).toEqual([
+    'notice 🤖 Sibling: "question" waits: the bot hasn\'t taken a message for 5 min (the input box is not empty). It is kept in the queue. Look in its terminal (`house bot attach`), or restart the bot (`house bot restart`).',
+  ]);
+  await chat.stop();
+});
+
 test("channels follow the config on every reload: new ones open, gone ones stop, another bot reopens; renamed or re-placed ones go on; a gone house closes its channels", async () => {
   const { chat, opened, calls, lines } = setup();
   await chat.setHouses([work(), { ...work([]), name: "home" }]);
@@ -4709,14 +4721,21 @@ async function mailRun(dir: string, lineage: RunLineage, options: { channels?: C
  * A real chat, its approval cards (`retryMs`) and a connector's changes on one approvals' service, its log kept: what
  * #165's fixes are tested through, end to end. `recheck`: what the change waits on once approved, before its claim.
  */
-async function cardRun({ retryMs = [] as number[], redact = undefined as ((text: string) => string) | undefined, recheck = undefined as (() => Promise<void>) | undefined, held = undefined as Promise<void> | undefined, now = Date.now as () => number } = {}) {
+async function cardRun({ retryMs = [] as number[], redact = undefined as ((text: string) => string) | undefined, recheck = undefined as (() => Promise<void>) | undefined, held = undefined as Promise<void> | undefined, now = Date.now as () => number, closeTagged = true } = {}) {
   let service: ApprovalService | undefined;
   const t = setup({ endedCard: (house, channel, post) => service?.endedCard(house, channel, post), taggedCard: async (house, channel, tag, post) => service?.pressTagged(house, channel, tag, post), ...(redact ? { redact } : {}) });
   await t.chat.setHouses([work()]);
   const logged: string[] = [];
-  service = new ApprovalService({ store: t.records.approvals, log: (line) => logged.push(line), now });
+  let writes!: ConnectorWrites;
+  // As the daemon wires it: a press naming the tag of a card that ended elsewhere has its end written on that post.
+  const closing = async (record: StoredApproval, post: AdoptedPost) => {
+    const card = { channel: post.channel, place: post.place, ref: post.ref, split: false, headline: "", format: "html" as const };
+    const ended = oldCardClosing(record, card, [(each) => writes.closing(each, "UTC")], service!.run, Date.now(), "UTC");
+    return t.chat.closeCard(record.house, card, { name: record.agent }, ended.text, ended.line);
+  };
+  service = new ApprovalService({ store: t.records.approvals, log: (line) => logged.push(line), now, ...(closeTagged ? { closeTagged: closing } : {}) });
   const cards = approvalCards(t.chat, () => "UTC", Date.now, retryMs);
-  const writes = new ConnectorWrites(t.records, cards.connector, Date.now, 600_000, undefined, undefined, service);
+  writes = new ConnectorWrites(t.records, cards.connector, Date.now, 600_000, undefined, undefined, service);
   let executed = 0;
   const params = { to: "+34600111222", text: "On my way" };
   const input = (clientRequestId: string) => ({
@@ -5137,19 +5156,32 @@ test("#165 a press naming a tag takes nothing it is not: someone else's press le
 });
 
 test("#165 a press naming the tag of a request that ended elsewhere is told how, its buttons gone; nothing runs", async () => {
-  const r = await cardRun();
-  const channel = r.opened[0]!;
-  loseAnswers(channel);
-  const run = r.writes.run(r.input("ended"));
-  await waitFor(() => r.service.cardDelivery(r.record())?.problem === "uncertain");
-  expect(await r.admin("deny")).toEqual({ taken: "denied" });
-  await run.catch(() => undefined);
-  const [orphan] = noticeRefs(channel) as PostRef[];
-  expect(await channel.press(orphan!, 0, "Send", { place: SIBLING, tag: channel.noticeTags[0]! })).toBe("Already decided in the admin");
-  expect(channel.calls).toContain(`resolve ${orphan}: Already decided in the admin`);
-  expect(r.record().state).toBe("denied");
-  expect(r.executed()).toBe(0);
-  await r.chat.stop();
+  // QA280 m2: decided in the admin or from the CLI, its end is written on the post as on any card that ended: its
+  // outcome, no expiry, no buttons. Without a way to write it (`closeTagged`), its buttons still go, saying where.
+  for (const [via, closeTagged] of [["admin", true], ["cli", true], ["admin", false]] as const) {
+    const r = await cardRun({ closeTagged });
+    const channel = r.opened[0]!;
+    loseAnswers(channel);
+    const run = r.writes.run(r.input("ended"));
+    await waitFor(() => r.service.cardDelivery(r.record())?.problem === "uncertain");
+    expect(await r.service.decide(r.record().id, "deny", { via, fingerprint: r.record().fingerprint })).toEqual({ taken: "denied" });
+    await run.catch(() => undefined);
+    const [orphan] = noticeRefs(channel) as PostRef[];
+    const where = via === "admin" ? "in the admin" : "from the CLI";
+    const before = channel.replaced.length;
+    expect(await channel.press(orphan!, 0, "Send", { place: SIBLING, tag: channel.noticeTags[0]! })).toBe(`Already decided ${where}`);
+    if (closeTagged) {
+      const ended = channel.replaced.slice(before).filter((edit) => edit.ref === orphan);
+      expect(ended).toHaveLength(1);
+      expect(channel.calls.filter((call) => call.startsWith(`choices ${orphan}:`)).at(-1)).toBe(`choices ${orphan}: `);
+      expect(lastLine(ended[0]!.text)).toBe(`Not sent · decided ${where}`);
+      expect(ended[0]!.text).not.toContain("Expires in");
+      expect(channel.calls.some((call) => call.startsWith(`resolve ${orphan}`))).toBe(false);
+    } else expect(channel.calls).toContain(`resolve ${orphan}: Already decided ${where}`);
+    expect(r.record().state).toBe("denied");
+    expect(r.executed()).toBe(0);
+    await r.chat.stop();
+  }
 });
 
 test("#165 two presses at once naming a card's tag take it once and run it once", async () => {
@@ -5392,7 +5424,9 @@ test("#165 a tagged press while its request is being decided in the admin is tol
   expect(await admin).toEqual({ taken: "approved" });
   expect(await run).toEqual({ sent: true });
   expect(await channel.press(lost!, 0, "Send", { place: SIBLING, tag })).toBe("Already decided in the admin");
-  expect(channel.calls).toContain(`resolve ${lost}: Already decided in the admin`);
+  // Its end written on it, as on any card that ended (QA280 m2): its outcome, its buttons gone.
+  expect(lastLine(channel.replaced.filter((edit) => edit.ref === lost).at(-1)!.text)).toMatch(/^Sent ✓ \d\d:\d\d · decided in the admin$/);
+  expect(channel.calls.filter((call) => call.startsWith(`choices ${lost}:`)).at(-1)).toBe(`choices ${lost}: `);
   expect(r.executed()).toBe(1);
   await r.chat.stop();
 });

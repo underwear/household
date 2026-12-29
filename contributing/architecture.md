@@ -359,10 +359,15 @@ handed over from inside the daemon, deferred or detached. The daemon only shows 
 Decisions (refuse rather than track):
 
 - **One Household at a time.** Install and restart refuse beside another supervisor of Household: another user service
-  of this state folder, any system service of `house start`, an unchecked file, or a service that runs the lock holder
+  of this state folder, any system service of `house start`, an unchecked file (unreadable, or naming `house` without
+  being a property list), an unclear one (its command names `house` as a program some way not read; for a shell or
+  interpreter, a `-c` string or a variable it uses, through `EnvironmentVariables` or `Environment=`, that does), or a
+  service that runs the lock holder
   as its own (`Supervisor.supervisorOf`: launchd's `launchctl list`; systemd's innermost `.service` of the process's
   cgroup with its scope, counted only when its `MainPID` is that process or its `ExecStart` runs `house start`). The
-  refusal says how to recover for that case, never a bare bootout.
+  refusal says how to recover for that case, never a bare bootout. A readable file whose command names no `house` is
+  someone else's, whatever its PATH or labels say, and so is a wrapper running a script file (`household-runner/sweep.sh`):
+  what a script runs is not read. The real guard there is the supervisor check of the actual lock holder.
 - **Only its own file, never a job by name.** Missing, ours, foreign and unreadable are four cases; only ours is ever
   written over or removed. Without our file at its place, nothing is done to a job loaded under its name. A file of
   ours for other folders, or whose command can't be read, is refused, its effective folders said.

@@ -112,7 +112,7 @@ test("without its harness, at a reload and across a restart, the daemon runs; th
   const healthy = async () => ({ ok: true, stdout: "", stderr: "" });
   const doctorSays = async () => (await doctor({ paths: f.paths, config: f.config, agents: f.agents, run: healthy, msb: healthy }))
     .filter(({ text }) => text.startsWith("bot ")).map(({ ok, text }) => [ok, text.slice(0, text.indexOf(" (known harnesses"))]);
-  const needsHarness = (pet: string) => `bot ${FIXTURE.house}/${pet}: unavailable, needs its harness: unknown harness '${FAKE_HARNESS}'`;
+  const needsHarness = (pet: string) => `bot ${FIXTURE.house}/${pet}: unavailable: needs its harness: unknown harness '${FAKE_HARNESS}'`;
 
   /** With the harness gone: the daemon runs, says the two unavailable everywhere, keeps all they own; the cousin runs. */
   const gone = async (before: Awaited<ReturnType<typeof owned>>, due: typeof before.crons = []) => {
