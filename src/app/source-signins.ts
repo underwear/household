@@ -30,7 +30,7 @@ export interface SourceFlow {
  * A device sign-in, from the moment it is asked for (`starting`, its id the caller's own request id when it gave one, so
  * it can be cancelled before its start answers) to its outcome.
  */
-interface DeviceEntry { source: string; key: string; state: LoginStatus; cancel: () => boolean; startedAt: number; at: number; progress?: SigninProgress }
+interface DeviceEntry { source: string; key: string; state: LoginStatus; cancel: () => boolean; startedAt: number; at: number; progress?: SigninProgress; release?: () => void }
 
 /**
  * How long a retired device sign-in id (cancelled, replaced, finished, or cancelled before its POST came) is kept: past
@@ -48,13 +48,20 @@ const NOT_FINISHED = "the sign-in did not finish; no key was saved";
 
 export interface SourceSigninsDeps {
   flows: readonly SourceFlow[];
+  /** More flows, read at each use (the plugin sign-in stores', P6.8): after `flows`, never one of the same id. */
+  more?(): readonly SourceFlow[];
+  /**
+   * A device sign-in's hold on its key's name (p68-design.md §3.1, A9): words refuse it (another source's operation holds
+   * the name); a function lets it go, called once its sign-in is over however it ended.
+   */
+  fence?(source: string, key: string): string | (() => void);
   /** The config changed (a device sign-in saved its key): the daemon's reload. A code sign-in's source reloads itself. */
   apply: () => Promise<unknown>;
   now?: () => number;
 }
 
 export class SourceSignins {
-  private readonly flows: ReadonlyMap<string, SourceFlow>;
+  private readonly fixed: ReadonlyMap<string, SourceFlow>;
   private readonly devices = new Map<string, DeviceEntry>();
   /**
    * Device sign-in ids no longer usable (M5), by `source/key`, each with when it was retired: a request id once retired,
@@ -67,10 +74,16 @@ export class SourceSignins {
   private readonly sweeper: ReturnType<typeof setInterval>;
 
   constructor(private readonly deps: SourceSigninsDeps) {
-    this.flows = new Map(deps.flows.map((flow) => [flow.source.id, flow]));
+    this.fixed = new Map(deps.flows.map((flow) => [flow.source.id, flow]));
     this.now = deps.now ?? Date.now;
     this.sweeper = setInterval(() => this.sweep(), 60_000);
     this.sweeper.unref?.();
+  }
+
+  /** Every flow now: the built-in sources', then the plugin stores'. */
+  private get flows(): ReadonlyMap<string, SourceFlow> {
+    const more = (() => { try { return this.deps.more?.() ?? []; } catch { return []; } })();
+    return more.length ? new Map([...this.fixed, ...more.filter((flow) => !this.fixed.has(flow.source.id)).map((flow) => [flow.source.id, flow] as const)]) : this.fixed;
   }
 
   /** The sources that make sign-ins, in the registry's order. */
@@ -95,7 +108,7 @@ export class SourceSignins {
     if (problem) throw new HouseholdError(problem);
     if (flow.mint.kind === "code") {
       if (note !== undefined) throw new HouseholdError(`a ${flow.source.service} sign-in notes its account itself: leave out the note`);
-      const { id: signin, url } = await flow.mint.flow.start(key);
+      const { id: signin, url } = await flow.mint.flow.start(key, attempt);
       return { id: signin, key, flow: "code", url };
     }
     return this.startDevice(id, flow.mint.flow, key, note, attempt);
@@ -112,12 +125,15 @@ export class SourceSignins {
       if (other.source !== source || other.key !== key || (other.state.status !== "waiting" && other.state.status !== "starting")) continue;
       if (!this.cancelDevice(id)) throw new HouseholdError(`a sign-in of key '${key}' is being saved right now: wait a moment, then sign in again if you still want to`);
     }
+    // Its key's name held across sources while it runs (A9): refused while another source's operation holds it.
+    const held = this.deps.fence?.(source, key);
+    if (typeof held === "string") throw new HouseholdError(held);
     // Its id first, before anything is awaited: it can be cancelled (and followed) while its VM comes up (M4).
     const id = attempt ?? randomUUID();
     const controller = new AbortController();
     const at = this.now();
     // No phase until one comes (waiting for a place is said only when the start really waits).
-    const entry: DeviceEntry = { source, key, state: { status: "starting" }, cancel: () => { controller.abort(); return true; }, startedAt: at, at };
+    const entry: DeviceEntry = { source, key, state: { status: "starting" }, cancel: () => { controller.abort(); return true; }, startedAt: at, at, ...(held ? { release: held } : {}) };
     this.devices.set(id, entry);
     const phase = (next: SigninPhase) => {
       if (entry.progress?.phase === next) return;
@@ -142,11 +158,13 @@ export class SourceSignins {
     entry.cancel = login.cancel;
     login.done.then(
       async () => {
+        this.letGo(entry);
         await this.deps.apply().catch(() => undefined);
         entry.state = { status: "done", key };
         entry.at = this.now();
       },
       (error) => {
+        this.letGo(entry);
         // Only Household's own words (a source's fixed ones), never another error's text (a config path, say).
         entry.state = { status: "failed", error: error instanceof HouseholdError ? error.message : NOT_FINISHED };
         entry.at = this.now();
@@ -203,7 +221,9 @@ export class SourceSignins {
     assertName("key", key);
     if (flow.mint.kind === "code") {
       if (signin === undefined) await flow.mint.flow.cancelKey(key);
-      else if (flow.mint.flow.waitingFor(key)?.id === signin) await flow.mint.flow.cancel(signin);
+      // By its id only: that sign-in, waiting or still starting (a client's own id, before its link exists), never another.
+      // (One not seen yet is remembered by a flow that takes the caller's ids: its POST never starts.)
+      else await flow.mint.flow.cancel(signin);
       return { tooLate: false };
     }
     if (signin !== undefined && !this.devices.has(signin)) this.remember(id, key, signin, true);
@@ -269,8 +289,16 @@ export class SourceSignins {
     return true;
   }
 
+  /** A device sign-in's hold on its key's name let go (once). */
+  private letGo(entry: DeviceEntry): void {
+    const release = entry.release;
+    delete entry.release;
+    try { release?.(); } catch { /* let go as far as it can be */ }
+  }
+
   /** Sign-in `id` gone from the list, its id never usable again (kept whatever the bounds: it really ran). */
   private retire(id: string, entry: DeviceEntry): void {
+    this.letGo(entry);
     this.devices.delete(id);
     this.remember(entry.source, entry.key, id, false);
   }

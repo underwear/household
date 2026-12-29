@@ -33,7 +33,8 @@ import { approvalRunFile } from "../infra/approval-store";
 import { parkedLock, carryIn, parkedAlready, copyParked, parkedLine, planParked, writeParked, type Parking } from "./parked";
 import { randomBytes } from "node:crypto";
 import { credentialRoot } from "./credential-sources";
-import { knownDataContributors } from "./agents";
+import { knownDataContributors, knownSigninFolders } from "./agents";
+import { pendingKeys } from "../infra/signin-folders";
 import { homeVolume } from "./homes";
 import { withBuiltinChannels } from "./channels";
 import { parseId } from "../core/ids";
@@ -295,13 +296,20 @@ function mergeCutOff(prior: Committing, planned: Committing): Committing {
 
 /** The import itself, its lock held: `lock` records its phase (what it moves aside, writes and replaces) before it commits. */
 async function importHeld(
-  { paths, runtime, log, now = () => new Date(), contributors = knownDataContributors(), freeBytes = freeOn, bundled = bundledPlugins() }: BackupDeps,
+  { paths, runtime, log, now = () => new Date(), contributors = knownDataContributors(), freeBytes = freeOn, bundled = bundledPlugins(), signinFolders = knownSigninFolders() }: BackupDeps,
   lock: BackupLock,
   file: string,
   { force = false, signal }: { force?: boolean; signal?: AbortSignal } = {},
   prior?: Committing,
 ): Promise<void> {
   if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) throw new HouseholdError(`no such file: ${file}`);
+  // A sign-in being saved or checked here (a stage, a candidate: A3): refused before anything changes, whatever --force
+  // says. Recovery never promotes, and a restored key of the same name and marker must not meet an unfinished save.
+  for (const folder of signinFolders) {
+    let pending: string[];
+    try { pending = await pendingKeys(join(dirname(paths.configFile), folder)); } catch { throw new HouseholdError("the sign-ins' folders can't be checked: nothing was restored; try again"); }
+    if (pending.length) throw new HouseholdError(`a sign-in of ${pending.map((key) => `key ${key}`).join(", ")} was being saved or checked when Household last stopped: start Household once so it finishes, then restore (nothing was restored; --force doesn't skip this)`);
+  }
   // The archive unpacked (every secret in it): in the state dir (0700), swept by the next export, import or start if
   // this one is killed.
   const staging = newStaging(paths.stateDir, "import", lock.nonce);

@@ -106,6 +106,18 @@ export interface SourceValuesDeps {
    * are told `reloaded` once it has settled after their commit. None: `reloaded` follows `committed`.
    */
   jobEnded?(): Promise<void> | undefined;
+  /**
+   * The lives of keys whose sign-ins core stores (p68-design.md §3.2, §3.7, A8): such a key's ref carries its life, and
+   * a publication of it counts only with the life and revision its value was read under while they are current
+   * (`publishable`); a value whose binding stops being current is dropped at once (`rebind`) and never used after.
+   * None: no source's keys are bound so.
+   */
+  keyLives?: {
+    stored(source: string): boolean;
+    life(source: string, key: string): string | undefined;
+    current(source: string, key: string, life: unknown): boolean;
+    publishable(source: string, key: string, life: unknown, rev: unknown): boolean;
+  };
 }
 
 /**
@@ -201,6 +213,8 @@ interface KeyGeneration {
   ended: Set<string>;
   /** The keys it keeps, each with its source's id: the files it writes (empty while a key has no token). */
   managed: { key: AgentKey; source: string; account: string }[];
+  /** By key, the life and revision a stored source's token was read under (`SourceValuesDeps.keyLives`). */
+  bindings: Map<string, { life: unknown; rev: unknown }>;
 }
 
 /** A source's secret as one reload resolved it. */
@@ -427,7 +441,7 @@ export class SourceValues {
       try { account = use.marker.account(key.value); } catch { account = undefined; }
       bySource.set(use.source, [...(bySource.get(use.source) ?? []), { key, account: account ?? "" }]);
     }
-    const stage: KeyGeneration = { generation, state: "pending", tokens: new Map(), until: new Map(), expiries: new Map(), ended: new Set(), managed: [...bySource].flatMap(([source, own]) => own.map(({ key, account }) => ({ key, source, account }))) };
+    const stage: KeyGeneration = { generation, state: "pending", tokens: new Map(), until: new Map(), expiries: new Map(), ended: new Set(), managed: [...bySource].flatMap(([source, own]) => own.map(({ key, account }) => ({ key, source, account }))), bindings: new Map() };
     this.keysPending = stage;
     const first = (async () => {
       for (const source of this.keySources()) {
@@ -439,7 +453,9 @@ export class SourceValues {
           continue;
         }
         const own = bySource.get(source.id) ?? [];
-        const refs: readonly KeyRef[] = Object.freeze(own.map(({ key, account }) => Object.freeze({ target: "key" as const, key: key.name, account })));
+        // A stored source's key carries its life (none while it has none: its store opens no handle, nothing is served).
+        const lifeOf = (name: string) => (this.storedSource(source.id) ? this.deps.keyLives!.life(source.id, name) : undefined);
+        const refs: readonly KeyRef[] = Object.freeze(own.map(({ key, account }) => { const life = lifeOf(key.name); return Object.freeze({ target: "key" as const, key: key.name, account, ...(life === undefined ? {} : { life }) }); }));
         const out = this.keyOut(source, stage, new Set(refs.map((ref) => refKey(source.id, ref))), committed, reloaded);
         try { await source.keep(generation, refs, out, { keys: own.map(({ key }) => key), log: (text) => this.keyLog(text), mayRenew: () => this.renewalsOpen }); }
         catch {
@@ -465,7 +481,8 @@ export class SourceValues {
       if (!was || was.source !== id || was.account !== account) continue;
       const token = this.currentToken(before, name);
       const until = before.until.get(name);
-      if (token !== undefined && until !== undefined) { stage.tokens.set(name, token); stage.until.set(name, until); }
+      const binding = before.bindings.get(name);
+      if (token !== undefined && until !== undefined) { stage.tokens.set(name, token); stage.until.set(name, until); if (binding) stage.bindings.set(name, binding); }
       else if (before.ended.has(name)) stage.ended.add(name);
     }
   }
@@ -512,28 +529,48 @@ export class SourceValues {
         && of.managed.some((each) => each.source === source.id && each.key.name === ref.key && each.account === ref.account);
       return [...new Set([stage, this.keysInForce, this.keysPending])].filter(gives);
     };
+    const stored = this.storedSource(source.id);
+    /** A stored source's ref's life and revision as it gave them (never trusted for more than a comparison). */
+    const boundOf = (raw: unknown): { life: unknown; rev: unknown } => ({ life: (raw as { life?: unknown } | null)?.life, rev: (raw as { rev?: unknown } | null)?.rev });
+    /** Whether what a stored source says of `ref` comes from its life now (a withdrawal of a token read under another binding: ignored). */
+    const fromNow = (ref: KeyRef, raw: unknown, binding?: { life: unknown; rev: unknown }): boolean => {
+      if (!stored) return true;
+      const said = boundOf(raw);
+      if (!this.deps.keyLives!.current(source.id, ref.key, said.life)) return false;
+      if (!binding) return true;
+      const held = [stage, this.keysInForce, this.keysPending].map((each) => each?.bindings.get(ref.key)).find((each) => each !== undefined);
+      return this.deps.keyLives!.publishable(source.id, ref.key, said.life, said.rev) || (held !== undefined && held.life === said.life && held.rev === said.rev);
+    };
     return Object.freeze({
       publish: (raw: SourceRef, value: string, expiresAt?: number) => {
         const ref = refOf(raw);
         if (ref === undefined) return;
         if (typeof value !== "string" || value.length === 0) { ignored(`a value it gave for key ${ref.key} was refused: it is not text`); return; }
+        // A stored source's value counts only as read under its key's current life and revision (A8): a late read across
+        // a promotion, a candidate's entry or a reset publishes nothing.
+        const bound = boundOf(raw);
+        if (stored && !this.deps.keyLives!.publishable(source.id, ref.key, bound.life, bound.rev)) { ignored(`a value it gave for key ${ref.key} was read under an earlier sign-in or revision`); return; }
         try { this.deps.seen?.(value); } catch { /* the log's memory: never the publication's failure */ }
         let until = typeof expiresAt === "number" && Number.isFinite(expiresAt) ? expiresAt : undefined;
         // A failed source's value is held at most FAILED_SOURCE_HOLD_MS from its failure; one with no end is none (N3).
         const failedAt = this.failedSince(source);
         if (failedAt !== undefined) until = until === undefined ? failedAt : Math.min(until, failedAt + FAILED_SOURCE_HOLD_MS);
-        for (const into of targets(ref)) this.setKeyToken(into, ref.key, until !== undefined && until <= this.now() ? undefined : value, until);
+        for (const into of targets(ref)) {
+          if (stored) into.bindings.set(ref.key, bound);
+          this.setKeyToken(into, ref.key, until !== undefined && until <= this.now() ? undefined : value, until);
+        }
       },
       withdraw: (raw: SourceRef) => {
         const ref = refOf(raw);
-        if (ref !== undefined) for (const into of targets(ref)) this.setKeyToken(into, ref.key, undefined);
+        if (ref !== undefined && fromNow(ref, raw, boundOf(raw))) for (const into of targets(ref)) this.setKeyToken(into, ref.key, undefined);
       },
       renewing: (raw: SourceRef, underway: Promise<void> | undefined) => {
         const ref = refOf(raw);
-        if (ref !== undefined) this.keyRenewing(stage, ref.key, underway);
+        if (ref !== undefined && fromNow(ref, raw)) this.keyRenewing(stage, ref.key, underway);
       },
       ended: (raw: SourceRef) => {
         const ref = refOf(raw);
+        if (ref !== undefined && !fromNow(ref, raw)) return;
         // Said by a generation whose publications count, while it has no token for it: until a renewal starts or a token comes.
         if (ref !== undefined) for (const into of targets(ref)) if (!into.tokens.has(ref.key)) into.ended.add(ref.key);
       },
@@ -549,7 +586,7 @@ export class SourceValues {
   private setKeyToken(stage: KeyGeneration, key: string, token: string | undefined, until?: number): void {
     const had = stage.tokens.has(key);
     if (token) stage.tokens.set(key, token);
-    else stage.tokens.delete(key);
+    else { stage.tokens.delete(key); stage.bindings.delete(key); }
     if (token && until !== undefined) stage.until.set(key, until);
     else stage.until.delete(key);
     if (token) stage.ended.delete(key);
@@ -759,7 +796,35 @@ export class SourceValues {
     if (!stage || (stage.state !== "live" && stage.state !== "pending")) return undefined;
     const token = stage.tokens.get(key);
     const until = stage.until.get(key);
-    return token !== undefined && (until === undefined || until > this.now()) ? token : undefined;
+    if (token === undefined || (until !== undefined && until <= this.now())) return undefined;
+    // A stored source's token only while the life and revision it was read under are current (checked at each request).
+    const entry = stage.managed.find((each) => each.key.name === key);
+    if (entry && this.storedSource(entry.source)) {
+      const binding = stage.bindings.get(key);
+      if (!binding || !this.deps.keyLives!.publishable(entry.source, key, binding.life, binding.rev)) return undefined;
+    }
+    return token;
+  }
+
+  /** Whether source `id`'s keys are bound to lives (their sign-ins core stores). */
+  private storedSource(id: string): boolean {
+    try { return this.deps.keyLives?.stored(id) === true; } catch { return false; }
+  }
+
+  /**
+   * Key `key` of stored source `source`: its life or revision moved (a candidate's entry, a promotion, an add's install,
+   * a suspension, a revocation). A token no longer bound to what is current goes at once from every generation that
+   * counts, and the gateway's copy with it (its file emptied in the same step).
+   */
+  rebind(source: string, key: string): void {
+    if (!this.storedSource(source)) return;
+    for (const stage of [this.keysInForce, this.keysPending]) {
+      if (!stage || !stage.tokens.has(key)) continue;
+      const entry = stage.managed.find((each) => each.key.name === key);
+      if (!entry || entry.source !== source) continue;
+      const binding = stage.bindings.get(key);
+      if (!binding || !this.deps.keyLives!.publishable(source, key, binding.life, binding.rev)) this.setKeyToken(stage, key, undefined);
+    }
   }
 
   /** Whether sign-in `key`'s source said it has ended (until a renewal starts or a token comes): what status says of it. */

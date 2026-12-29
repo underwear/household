@@ -71,6 +71,14 @@ export class SigninKeys {
   private readonly states = new Map<string, KeyState>();
   /** By lease, its holder: what the plugin host asks a command's guard of. */
   private readonly byLease = new WeakMap<LeaseToken, { source: string; key: string; holder: ExchangeHolder | VerifyHolder }>();
+  /** By key, the digest of the candidate waiting (written in this run, or found at a start): what a verify lease binds to. */
+  private readonly pending = new Map<string, string>();
+
+  /** The candidate of key `key` waiting now (its digest), as written or found pending at a start; none once decided. */
+  notePending(source: string, key: string, digest: string | undefined): void {
+    if (digest === undefined) this.pending.delete(at(source, key));
+    else this.pending.set(at(source, key), digest);
+  }
 
   constructor(readonly deps: SigninKeysDeps) {
     // A life revoked or suspended ends a provisional lease at once, and a revoked one any lease (its writes count no more).
@@ -146,10 +154,11 @@ export class SigninKeys {
    * A verify-only lease on key `key`: only while a candidate waits (its life withheld `pending`), the slot free, bound at
    * issue to the marker and the candidate's digest; it runs only the reviewed status command and never an exchange.
    */
-  verifyLease(source: string, key: string, life: string, candidate: string, drain: (onEnd: () => void) => LeaseToken | undefined): LeaseToken | undefined {
+  verifyLease(source: string, key: string, life: string, drain: (onEnd: () => void) => LeaseToken | undefined): LeaseToken | undefined {
     const now = this.deps.lives.of(source, key);
     const state = this.state(source, key);
-    if (!now || now.id !== life || now.state !== "live" || now.withheld !== "pending" || state.holder || this.deps.fences.of(key)) return undefined;
+    const candidate = this.pending.get(at(source, key));
+    if (!now || now.id !== life || now.state !== "live" || now.withheld !== "pending" || candidate === undefined || state.holder || this.deps.fences.of(key)) return undefined;
     let holder: VerifyHolder | undefined;
     const lease = drain(() => { if (holder) this.free(source, key, holder); });
     if (lease === undefined) return undefined;
@@ -348,6 +357,7 @@ export class SigninKeys {
       const account = marker.slice(def.facts.marker.prefix.length);
       const candidate = sha256Hex(text);
       this.deps.lives.bump(source, key, "pending");
+      this.notePending(source, key, candidate);
       try {
         await this.seam("candidate:descriptor", key);
         await folder.write([CANDIDATE, DESCRIPTOR], JSON.stringify({ v: 1, base: base.digest, candidate, account }));
@@ -358,6 +368,7 @@ export class SigninKeys {
         try {
           if ((await folder.kind([CANDIDATE, def.facts.canonical])) === "absent") {
             await folder.remove([CANDIDATE]);
+            this.notePending(source, key, undefined);
             if (this.alive(source, key, life)) this.deps.lives.bump(source, key, null);
           }
         } catch { /* left for the next start's decision (§3.6) */ }
@@ -400,6 +411,7 @@ export class SigninKeys {
       if (!base || base.digest !== found.descriptor.base) throw new HouseholdError(`key '${key}': its sign-in changed since the candidate: not promoted`);
       await this.seam("promote:rename", key);
       await folder.replace([CANDIDATE, def.facts.canonical], [def.facts.canonical], { source: digest, destination: base.digest, max: spec.maxBytes });
+      this.notePending(source, key, undefined);
       this.deps.lives.bump(source, key, null);
       await this.seam("promote:descriptor", key);
       await folder.remove([CANDIDATE, DESCRIPTOR]);

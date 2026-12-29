@@ -131,8 +131,11 @@ import { orphanLines, SourceAccounts } from "./source-accounts";
 import { INITIAL_REVISION, type SourceHouseStore } from "../infra/source-house-store";
 import { coalesced } from "./coalesced";
 import { configKeys, credentialRoot, keeperSources, signinFlows, signinInfo, startCredentialSources, UTILITY_SUBJECT } from "./credential-sources";
-import { KeyDeletions, type SigninDeletion } from "./key-deletions";
+import { KeyDeletions, stillRemovingWords, type SigninDeletion } from "./key-deletions";
 import { SourceSignins } from "./source-signins";
+import { PluginSignins, signinStoreDefs } from "./plugin-signins";
+import { SigninFences, type FencePermit } from "./signin-fences";
+import { signinMarker } from "../core/signin-facts";
 import { namesSource, type CredentialSource, type Keeper, type SigninPhase, type SigninVm, type SigninVmMode, type SourceUtility } from "../core/credential-source";
 import { workspaceProblems } from "../core/workspace-problems";
 import { ChannelRegistry, channelBotKey, configCheck, configWarnings, knownChannelKinds, knownPlatforms, liveMap, messengerBots, workspaceOwnerProblems } from "./kinds";
@@ -177,6 +180,9 @@ import { QueueJobs } from "./queue-jobs";
 import { armHardStop, HARD_STOP_WORDS, StopController } from "./stop-ladder";
 import { UtilityVms, type UtilityPhase } from "./utility-vms";
 import { HOUSE_FEATURES, KEPT_SWITCHES, type KeptSwitch } from "../core/house-features";
+
+/** How long a plugin sign-in's save past its first rename may still write once the stop has begun (§3.4). */
+const SIGNIN_WRITE_GRACE_MS = 10_000;
 
 export interface DaemonDeps {
   paths: Paths;
@@ -291,6 +297,8 @@ export interface DaemonDeps {
   /** How long a plugin's purge of a deleted bot's data may keep failing before it is left pending (a day unless given: tests). */
   purgeGiveUpMs?: number;
   /** The stop's deadline for the sign-ins' renewals, leases and VMs, after its signal (`STOP_LEASE_WAIT_MS` unless given: tests). */
+  /** A test's points of a plugin sign-in's writes (a crash, an error: p68-design.md §4): never given in production. */
+  signinSeam?(point: string, key: string): void | Promise<void>;
   stopLeaseWaitMs?: number;
   /**
    * The ports used where household.yaml names none (`DEFAULT_AGENT_PORT`, `DEFAULT_WEB_PORT` unless given: tests give 0,
@@ -1220,9 +1228,12 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   };
   // A name whose removed key's sign-in is still being deleted is refused to a source's sign-in (its start, and its save
   // under its own lock: p6-design.md §4.11; `keyDeletions` is made below, asked only later).
+  // Key names fenced across sources (p68-design.md §3.1): a built-in source's start and save are refused while another
+  // source's operation (or core's own) holds the name (A9); its own attempt's fence lets its own save through.
+  const signinFences = new SigninFences();
   const sources = startCredentialSources(knownCredentialSources(), paths.configFile, (source) => ({
-    keys: configKeys(config),
-    removing: (name: string) => keyDeletions.refusal(name),
+    keys: configKeys(config, { builtin: source.id }),
+    removing: (name: string) => keyDeletions.refusal(name) ?? signinFences.foreignRefusal(name, source.id),
     log: (text: string) => events.warn(text),
     ...(source.vmHosts ? { launch: launchSigninVm(source) } : {}),
     // A key a sign-in saved takes effect.
@@ -1252,6 +1263,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     keySources: keeperSources(sources, deps.keepers),
     // The plugins' key-target sources (p6-design.md §4.3): their run's end reaches their keys (N3).
     pluginKeySources: () => plugins.keySources(),
+    // A stored source's values bound to its keys' lives and revisions (p68-design.md §3.7, A8).
+    keyLives: { stored: (id) => pluginSignins.keyLives().stored(id), life: (id, key) => pluginSignins.keyLives().life(id, key), current: (id, key, life) => pluginSignins.keyLives().current(id, key, life), publishable: (id, key, life, rev) => pluginSignins.keyLives().publishable(id, key, life, rev) },
     // The queue's job a prepare runs in, if any: its sources are told once it has finished (`SourceOut.reloaded`).
     jobEnded: () => queueJobs.current()?.ended,
     // A token that goes or comes back after a commit: placement follows (`tokenChanged`, below).
@@ -1259,24 +1272,61 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   });
   liveSubscriptionTokens = () => sourceValues.tokens();
   liveSourceValues = () => sourceValues.values();
+  // A full reload with retries (C4): a key saved, a name skipped by the lives' reconciliation.
+  let reloadRetry: ReturnType<typeof setTimeout> | undefined;
+  const reloadSoon = (attempt = 0): void => {
+    if (reloadRetry !== undefined || stoppingNow) return;
+    reloadRetry = setTimeout(() => {
+      reloadRetry = undefined;
+      void applyConfig().catch(() => reloadSoon(Math.min(attempt + 1, 6)));
+    }, Math.min(60_000, 1000 * 2 ** attempt));
+    reloadRetry.unref?.();
+  };
   /** Ends every source's sign-ins under way. */
   const stopSignins = async () => { for (const { live } of sources) await live.stop?.(); };
+  // Plugin key sources whose sign-ins core stores (p68-design.md §3, P6.8a): from the registry's shipped facts.
+  const pluginSignins = new PluginSignins({
+    stores: signinStoreDefs(deps.plugins?.legacy ?? LEGACY_GRANTS, dirname(paths.configFile), join),
+    config: { addKey: (name, fields, options) => config.addKey(name, fields, options), withCurrent: (work) => config.withCurrent((household) => work(household)) as never, conclusiveKeys: () => config.conclusiveKeys() },
+    keyNow: (key) => { try { return config.loadSync().keys.find((each) => each.name === key); } catch { return lastRead?.keys.find((each) => each.name === key); } },
+    deletion: (key) => { const refused = keyDeletions.refusal(key); return refused === undefined ? "missing" : refused === stillRemovingWords(key) ? "there" : "unreadable"; },
+    flow: (source) => plugins.signinFlow(source),
+    secrets: () => sourceValues.tokens(),
+    secret: (code) => { try { secretsSeen.remember([code]); } catch { /* redacted as far as it can be */ } },
+    saved: async () => { await applyConfig().catch(() => reloadSoon()); },
+    changed: (source, key) => sourceValues.rebind(source, key),
+    log: { info: (text) => events.info(text), warn: (text) => events.warn(text) },
+    ...(deps.signinSeam ? { seam: deps.signinSeam } : {}),
+  }, signinFences);
   // A removed key's sign-in, deleted with it (its renewal cut at once), outside the reload queue, under its source's own
   // lock, its pending record written with the removal (p6-design.md §4.11). The built-in sources are always on, each
   // deleting through its own `forget`.
   const keyDeletions = new KeyDeletions({
     records,
-    sources: () => sources.map(({ source, live }) => ({
-      id: source.id, names: (key) => namesSource(source, key), on: () => true, root: credentialRoot(paths.configFile, source),
+    sources: () => [...sources.map(({ source, live }) => ({
+      id: source.id, names: (key: { provider: string; value: string }) => namesSource(source, key), on: () => true, root: credentialRoot(paths.configFile, source),
       ...(live.hold ? { hold: (key: string) => live.hold!(key) } : {}),
       ...(live.forget ? { forget: (key: string) => live.forget!(key) } : {}),
-    })),
+    })), ...pluginSignins.deletionSources()],
     // Only a read that can tell a key is gone decides a deletion (a missing, blank or unreachable file is tried again).
     keys: () => config.conclusiveKeys(),
     log: { info: (text) => events.info(text), warn: (text) => events.warn(text) },
   });
   // And to every key added to household.yaml, under its lock (a paste, a source's save, the setup's).
-  const unguardKeys = config.guardKeys((name) => keyDeletions.refusal(name));
+  // And to the name fences (p68-design.md §3.1): an add holds `adding` from its check under the lock to its outcome; a
+  // sign-in commit's own add passes by its permit, a built-in source's save by its own attempt's fence.
+  const unguardKeys = config.guardKeys((name, permit) => {
+    const refused = keyDeletions.refusal(name);
+    if (refused) return refused;
+    const there = signinFences.of(name);
+    const builtin = permit && typeof permit === "object" && "builtin" in permit ? (permit as { builtin: string }).builtin : undefined;
+    if (there && builtin !== undefined && there.kind === "attempt" && there.source === builtin) return undefined;
+    const fenced = signinFences.addRefusal(name, builtin === undefined ? (permit as FencePermit | undefined) : undefined);
+    if (fenced) return fenced;
+    if (there) return undefined; // a commit's own add, under its permit
+    const fence = signinFences.take(name, "adding");
+    return "refused" in fence ? fence.refused : () => signinFences.release(fence);
+  });
   // What each subscription key has left, read off the gateway; a used-up key's requests stop there (keys.<k>.allowOverage lets them go on).
   const allowances = new KeyAllowances(records, (text) => events.info(text));
   // When keys and secrets were added and replaced: the config keeps no times, so each reload notes what changed.
@@ -1673,7 +1723,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     // The harness names bots and agents run on (the config's, the live agent records'): each stays its provider's.
     keptHarnessNames: () => keptHarnessNames((appliedHousehold ?? lastRead ?? startRead)?.houses ?? [], records.agentRecords.list()),
     // The sign-ins a plugin harness may run on: core's sources, each with its keys' marker.
-    harnessSources: () => new Map(knownCredentialSources().map((source) => [source.id, source])),
+    harnessSources: () => new Map([...knownCredentialSources().map((source) => [source.id, source] as const), ...pluginSignins.defs().map((def) => [def.facts.id, { marker: signinMarker(def.facts), harness: def.facts.harnesses[0]! }] as const)]),
     // Core's harnesses' key shapes: a plugin harness's fixed key-env literals look like none of them.
     coreLayouts: () => harnessLayouts(deps.agents, []),
     coreKeyShapes: () => [...deps.agents.values()].flatMap((agent) => agent.keys.map((kind) => kind.match)),
@@ -1738,7 +1788,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     // Plugins' credential sources (p4-design.md §5.2): their values count once each is on, and go the moment its run ends.
     // Its sources on (synchronously, before any change can reach them): the accounts an ended activation or a crash left
     // unsettled are settled as its whole lists say.
-    credentialSources: { register: (plugin) => sourceValues.register(plugin), active: (plugin) => sourceAccounts.reconcile(plugin), ended: (plugin, how) => sourceValues.ended(plugin, how) },
+    credentialSources: { register: (plugin) => sourceValues.register(plugin), active: (plugin) => sourceAccounts.reconcile(plugin), ended: (plugin, how) => { pluginSignins.runEnded(plugin); sourceValues.ended(plugin, how); } },
+    signinStores: { api: (source, run) => pluginSignins.api(source, run), execGuard: (lease, command, dispatch, alive) => pluginSignins.execGuard(lease, command, dispatch, alive) },
     // Plugins' programs (grant `process`): their runs' folders swept as the plugins are found, before any activates.
     processes: pluginProcesses,
     // Sign-in VMs of the bundled sources that declare them (`ctx.agents.utility`): core's, as the built-in sources' are.
@@ -2951,6 +3002,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       let identitiesRead = sourceAccounts.identities();
       // The inbox incarnations this read can see: what its entries are bound to, and all its end may retire (`applied`).
       const inboxGenerationsRead = houseInboxes.readPoint();
+      // The plugin sign-ins' lives as they are before household.yaml is read: only this full reload mints from it (§3.2).
+      let livesRead = pluginSignins.livesRead();
       let { household: written, digest } = await config.loadWithDigest();
       lastRead = written;
       seeConfig(written);
@@ -2964,6 +3017,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       if (pluginChanges.length) {
         revisionsRead = revisionsBefore();
         identitiesRead = sourceAccounts.identities();
+        livesRead = pluginSignins.livesRead();
         ({ household: written, digest } = await config.loadWithDigest());
         lastRead = written;
         seeConfig(written);
@@ -2976,6 +3030,9 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       keptUnused = new Set(unused);
       // Until it completes, this config is one a reload failed on: one that throws leaves it so.
       failedOn = digest;
+      // Lives minted, revoked and checked against this read (a name fenced or changed since is left for the next one).
+      await pluginSignins.reconcile(livesRead, written);
+      if (pluginSignins.skipped()) reloadSoon();
       await credentials.now();
       // Removals cut off between their intent and their config edit: in force if the edit landed, dropped if not.
       for (const id of deletions.settle(written, digest)) before.add(id);
@@ -3352,7 +3409,12 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     }
   };
   // Every new sign-in, by its source's id, whoever asks (the web, the CLI, onboarding): made here only.
-  const sourceSignins = new SourceSignins({ flows: signinFlows(sources), apply: applyConfig });
+  const sourceSignins = new SourceSignins({
+    flows: signinFlows(sources), apply: applyConfig,
+    // The plugin sign-in stores' code flows (P6.8a), and a built-in device sign-in's hold on its name across sources (A9).
+    more: () => pluginSignins.flows(),
+    fence: (source, key) => { const fence = signinFences.take(key, "attempt", { source }); return "refused" in fence ? fence.refused : () => signinFences.release(fence); },
+  });
   const onboarding = new Onboarding({
     // A plugin's kind is watched and checked by its plugin's setup (p4-design.md §4.9), any other refused: a plugin's
     // credential never reaches anything but its own plugin.
@@ -3516,7 +3578,9 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         sourceSignins,
         setup: () => setupCatalogOf(agents),
         // Whose each sign-in is, from the first source that holds one of that name.
-        signins: (key) => signinInfo(sources, key),
+        signins: (key) => signinInfo(sources, key) ?? pluginSignins.display(key),
+        // The plugin key sources' shipped facts: their keys shown as theirs, an older release's generated note as the fixed one.
+        signinStores: () => pluginSignins.defs().map((def) => def.facts),
         // Its sign-in's data deleted in a task of its own, its renewal cut first (the answer never waits for it).
         // A confirmed removal of a name ends every sign-in of that name under way, whichever source's the key was (a
         // pasted key's removal too): none reclaims the name later (P6.4b M4). Its deletion stays its owner's.
@@ -3524,9 +3588,30 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         // waits for that lock, publishes nothing; and again once confirmed.
         removeSignin: async (key, edit) => {
           const end = () => { for (const { live } of sources) { try { live.endSignins?.(key); } catch { /* the removal stands */ } } };
-          const removed = await keyDeletions.remove(key, (options) => edit({ ...options, publishing: () => { end(); options.publishing?.(); } }));
-          end();
-          return removed;
+          // Its name's `removing` fence first, outside the queue (p68-design.md §3.1, §3.8): refused while a save or an add
+          // holds it ("still being saved"); a sign-in attempt of another action is ended.
+          const fence = pluginSignins.beginRemoval(key);
+          if ("refused" in fence) throw new HouseholdError(fence.refused);
+          const op = PluginSignins.operation();
+          let committed = false;
+          try {
+            const removed = await keyDeletions.remove(key, (options) => edit({ ...options, publishing: () => { end(); pluginSignins.removalPublishing(key, op); options.publishing?.(); }, afterWrite: () => { committed = true; options.afterWrite?.(); } })).catch(async (error: unknown) => {
+              // A name household.yaml has not whose sign-in data is still in a store's folder: that folder alone is
+              // recorded and deleted (p68-design.md §3.8), the answer the keys as they are.
+              if (!(error instanceof NotFoundError) || (await config.conclusiveKeys()).some((each) => each.name === key)) throw error;
+              const holding = await keyDeletions.holding(key);
+              if (!holding.length) throw error;
+              committed = true;
+              return { value: (await config.load()) as never, ...keyDeletions.removeData(key, holding), signin: true };
+            });
+            committed = true;
+            end();
+            void removed.done.finally(() => pluginSignins.removalDone(key, fence, true));
+            return removed;
+          } catch (error) {
+            pluginSignins.removalDone(key, fence, committed);
+            throw error;
+          }
         },
         signinDeletions: () => keyDeletions.deleting(),
         credentialTimes,
@@ -3852,6 +3937,9 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       ports.coreBound();
     });
     await networkRequests.start();
+    // The start order (p68-design.md §3.9): every plugin sign-in store's stages undone and quarantines decided before
+    // the first reload; the removed keys' deletions resume after it.
+    await pluginSignins.recover();
     await reload();
     plugins.startFinished();
   } catch (error) {
@@ -4014,6 +4102,9 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       stopControl.begin(signalledAt);
       const bounds = stopBounds(stopControl.signalledAt ?? signalledAt);
       const vmDeadline = bounds.leases;
+      // A plugin sign-in's save is the host's (p68-design.md §3.4): from here one that has not issued its first rename is
+      // refused, one that has finishes within the write grace; the stop waits for them below.
+      pluginSignins.close(SIGNIN_WRITE_GRACE_MS);
       // No sign-in VM starts either: those waiting for a place are refused (a queued renewal has handed nothing in yet),
       // and the sign-in VMs are closed; a renewal's VM stays for the exchange the wait below is for.
       await utilityVms.stop(vmDeadline);
@@ -4041,6 +4132,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       // A renewal under way saves the only live tokens: waited for before anything stops, then the VMs drained, until the
       // deadline (`renewalsThenDrain`, shared with a failed start).
       let vmsDone = await renewalsThenDrain(vmDeadline);
+      await pluginSignins.settled(vmDeadline);
       // Then the removed keys' deletions under way (each after its key's renewal, now over), until the same deadline: each
       // finishes the step it is in, none is tried again in this run (one waiting to be, for a household.yaml that can't
       // be read, say, would otherwise hold the stop to the deadline); one left over keeps its record, done at the next

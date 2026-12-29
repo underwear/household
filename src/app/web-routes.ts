@@ -58,6 +58,7 @@ import type { AgentView, FeatureView, ChannelKindView, ChatWatchStartView, CodeS
 import type { SigninAccount } from "../core/credential-source";
 import type { SourceSignins } from "./source-signins";
 import type { KeySignin } from "./keys";
+import type { SigninFacts } from "../core/signin-facts";
 import type { Onboarding } from "./onboarding";
 import type { ChatWatches } from "./chat-watches";
 import { DEFAULT_BOT, SETUP_FEATURES, defaultBotSize, offHarnessWords, setupCatalog, type SetupCatalog } from "../core/onboarding";
@@ -227,6 +228,8 @@ export interface WebRoutesDeps {
   setup?: SetupCatalog | (() => SetupCatalog);
   /** A key's sign-in as its source last saved it (whose, until when); undefined for a pasted key. */
   signins?: (key: Pick<AgentKey, "name" | "provider" | "value">) => KeySignin | undefined;
+  /** The plugin key sources' shipped facts (p68-design.md §2.1): their keys shown as theirs, generated notes as fixed ones. */
+  signinStores?: () => readonly SigninFacts[];
   /**
    * Removes a key through `edit` (given the options to pass on), its sign-in's data deleted in a task of its own, any
    * renewal of it ended first (p6-design.md §4.11): `done` once that deletion is over.
@@ -617,7 +620,7 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
 
   /** The keys as the API shows them: no values (write-only), their times as noted (a projection never notes: `reconcileCredentials`). */
   const keysOf = (household: Household) => {
-    return keyViews(deps.agents, household, deps.allowances, deps.signins, deps.credentialTimes && ((scope) => deps.credentialTimes!.of(scope)));
+    return keyViews(deps.agents, household, deps.allowances, deps.signins, deps.credentialTimes && ((scope) => deps.credentialTimes!.of(scope)), undefined, deps.signinStores?.() ?? []);
   };
   /** A workspace's secrets as the API shows them, likewise. */
   const secretsOf = (household: Household, houseName: string) => {
@@ -864,7 +867,9 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
   /** A code sign-in saved its key: said in the log (whose, never a token or the code), and the keys after it. */
   const signedIn = async (source: string, account: SigninAccount) => {
     const service = sourceSignins().list().find(({ id }) => id === source)?.service ?? source;
-    events.info(`${service} sign-in saved (${[account.email, account.orgName].filter(Boolean).join(", ")})`);
+    // Fixed words (A7): what a provider said of the account (an email, an org name) never goes into the log.
+    events.info(`${service} sign-in saved`);
+    void account;
     return json({ keys: keysOf(await config.load()) } satisfies KeysView, 201);
   };
 

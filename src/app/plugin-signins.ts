@@ -1,0 +1,291 @@
+import { randomUUID } from "node:crypto";
+import type { SourceFlow } from "./source-signins";
+import { HouseholdError } from "../core/errors";
+import type { Household } from "../core/household";
+import type { AgentKey } from "../core/keys";
+import type { Lease, PluginSigninsApi, PluginSigninStore } from "../core/plugin";
+import { legacyGeneratedNote, namesFacts, signinDisplay, signinFactsProblem, signinMarker, tokenRuns, type SigninFacts } from "../core/signin-facts";
+import { removeKeyFolder } from "../infra/key-folders";
+import { listPlainFolder, plainEntryKind } from "../infra/plain-folder";
+import type { DeletionSource } from "./key-deletions";
+import type { KeySignin } from "./keys";
+import { SigninAttempts, type CodeFlowCall } from "./signin-attempts";
+import { SigninCommits, type CommitConfig } from "./signin-commits";
+import { SigninFences, type Fence } from "./signin-fences";
+import { SigninKeys, StoreRevoked, type SigninStoreDef } from "./signin-keys";
+import { SigninLives, type LivesRead } from "./signin-lives";
+import { SigninSaves } from "./signin-saves";
+
+/*
+ * The plugin sign-in coordinator (p68-design.md §3, P6.8a): one per daemon, over the stores Household's registry names
+ * (`LegacyGrant.signinSource`). It owns the name fences, the lives, the per-key store primitive, commits, saves and the
+ * attempts of each source, and is what the daemon wires them through: `ctx.signins` of the registry's plugin, the
+ * guard of commands under its leases, the code flows `SourceSignins` serves, the start order's recovery, the full
+ * reloads' reconciliation of lives, the gateway's binding of values to lives, removals, the import refusal, the owner's
+ * display, and the stop's count of saves.
+ */
+
+export interface PluginSigninsDeps {
+  stores: readonly SigninStoreDef[];
+  config: CommitConfig;
+  /** Key `key` as household.yaml was last read (where an attempt begins). */
+  keyNow(key: string): Pick<AgentKey, "name" | "provider" | "value" | "note"> | undefined;
+  /** Whether a removed key of this name is still being deleted. */
+  deletion(key: string): "missing" | "there" | "unreadable";
+  /** Source `source`'s code flow now (its plugin's), or why there is none. */
+  flow(source: string): CodeFlowCall | { off: string };
+  /** The values a sign-in's answer may not echo (the tokens in force). */
+  secrets(): readonly string[];
+  /** A code typed back, marked secret for the log's redaction. */
+  secret(code: string): void;
+  /** A key saved: the full reload that mints its life, retried with backoff (C4). */
+  saved(key: string): Promise<void>;
+  /** A key's life or revision moved: the gateway drops what it no longer may serve. */
+  changed(source: string, key: string): void;
+  /** Fixed words for the owner's log. */
+  log: { info(text: string): void; warn(text: string): void };
+  /** A test's points of a write (a crash, an error). */
+  seam?(point: string, key: string): void | Promise<void>;
+}
+
+export class PluginSignins {
+  readonly fences: SigninFences;
+  readonly lives = new SigninLives();
+  readonly keys: SigninKeys;
+  readonly commits: SigninCommits;
+  readonly saves = new SigninSaves();
+  private readonly attempts = new Map<string, SigninAttempts>();
+  /** Removals in this run, by key: the operation that suspended its life. */
+  private readonly removals = new Map<string, string>();
+
+  constructor(private readonly deps: PluginSigninsDeps, fences: SigninFences = new SigninFences()) {
+    this.fences = fences;
+    this.keys = new SigninKeys({ stores: () => deps.stores, lives: this.lives, fences, ...(deps.seam ? { seam: deps.seam } : {}) });
+    this.commits = new SigninCommits({ keys: this.keys, fences, config: deps.config, deletion: deps.deletion, log: deps.log });
+    this.lives.onChange((life) => { try { deps.changed(life.source, life.key); } catch { /* the gateway's follow-up never fails a change */ } });
+  }
+
+  /** The stores, each with its facts. */
+  defs(): readonly SigninStoreDef[] { return this.deps.stores; }
+
+  /** Store of source `source`, if Household has one. */
+  def(source: string): SigninStoreDef | undefined { return this.deps.stores.find((each) => each.facts.id === source); }
+
+  /** Store whose sign-in key `key` (as household.yaml has it) is, if any. */
+  defOfKey(key: Pick<AgentKey, "provider" | "value">): SigninStoreDef | undefined {
+    return this.deps.stores.find((each) => namesFacts(each.facts, key));
+  }
+
+  /** Source `source`'s attempts (made once). */
+  attemptsOf(def: SigninStoreDef): SigninAttempts {
+    let attempts = this.attempts.get(def.facts.id);
+    if (!attempts) {
+      attempts = new SigninAttempts({
+        def, flow: () => this.deps.flow(def.facts.id), keys: this.keys, fences: this.fences, commits: this.commits, saves: this.saves,
+        keyNow: (key) => this.deps.keyNow(key),
+        echo: () => ({ secrets: this.deps.secrets(), prefixes: this.deps.stores.map((each) => each.facts.marker.prefix) }),
+        secret: (code) => this.deps.secret(code),
+        saved: (key) => this.deps.saved(key),
+      });
+      this.attempts.set(def.facts.id, attempts);
+    }
+    return attempts;
+  }
+
+  /** The code flows `SourceSignins` serves, one per store (`house key signin`, the admin's Keys page, setup). */
+  flows(): SourceFlow[] {
+    return this.deps.stores.map((def) => ({ source: { id: def.facts.id, service: def.facts.service }, mint: { kind: "code" as const, flow: this.attemptsOf(def) } }));
+  }
+
+  // ---- the start order (§3.9) --------------------------------------------------------------------------------------
+
+  /**
+   * Steps 2 and 3 of a start, before the first reload: every store's stages undone and quarantines decided, each key's
+   * name held (`startup`) until its store's recovery is over. A store that can't be recovered holds its names.
+   */
+  async recover(): Promise<void> {
+    await Promise.all(this.deps.stores.map(async (def) => {
+      const held: Fence[] = [];
+      try {
+        for (const key of (await listPlainFolder(def.root, [], `sign-in folder ${def.facts.id}`).catch(() => undefined)) ?? []) {
+          if (key.startsWith(".") || !/^[a-z][a-z0-9-]{0,30}$/.test(key)) continue;
+          if ((await plainEntryKind(def.root, [key], def.facts.id).catch(() => "other" as const)) !== "folder") continue;
+          const fence = this.fences.take(key, "startup");
+          if (!("refused" in fence)) held.push(fence);
+        }
+        await this.commits.recover(def);
+        for (const fence of held) this.fences.release(fence);
+      } catch {
+        this.deps.log.warn(`the sign-ins of ${def.facts.service} could not be checked as Household started; their keys stay held until it is restarted`);
+        for (const fence of held) this.fences.move(fence, "stuck");
+      }
+    }));
+  }
+
+  // ---- lives at full reloads (§3.2) --------------------------------------------------------------------------------
+
+  /** The lives as a full reload reads them before household.yaml. */
+  livesRead(): LivesRead { return this.lives.read(); }
+
+  /** A full reload's reconciliation of lives with household.yaml as it read it (`read` taken before). */
+  async reconcile(read: LivesRead, household: Household): Promise<void> {
+    const keys = household.keys.flatMap((key) => {
+      const def = this.defOfKey(key);
+      return def && signinMarker(def.facts).account(key.value) !== undefined ? [{ source: def.facts.id, key: key.name, marker: key.value }] : [];
+    });
+    await this.lives.reconcile(read, keys, (key) => this.fences.of(key) !== undefined, (key) => this.commits.withheld(this.def(key.source)!, key));
+  }
+
+  /** Whether the last reconciliation skipped a name (the next full reload is woken for it). */
+  skipped(): boolean { return this.lives.takeSkipped(); }
+
+  /** What the gateway binds a stored source's values to (`SourceValuesDeps.keyLives`). */
+  keyLives() {
+    return {
+      stored: (source: string) => this.def(source) !== undefined,
+      life: (source: string, key: string) => { const life = this.lives.of(source, key); return life && life.state !== "revoked" ? life.id : undefined; },
+      current: (source: string, key: string, life: unknown) => typeof life === "string" && this.lives.isCurrent(source, key, life),
+      publishable: (source: string, key: string, life: unknown, rev: unknown) => this.lives.publishable(source, key, life, rev),
+    };
+  }
+
+  // ---- the plugin's handles (§2.2) ---------------------------------------------------------------------------------
+
+  /** `ctx.signins` of source `source`'s plugin: store handles bound to a key's life, leases through its run. */
+  api(source: string, run: { lease(label: string, onEnd: () => void): Lease | undefined }): PluginSigninsApi {
+    return Object.freeze({ store: (ref: unknown) => this.store(source, ref, run) });
+  }
+
+  private store(source: string, raw: unknown, run: { lease(label: string, onEnd: () => void): Lease | undefined }): PluginSigninStore {
+    const def = this.def(source);
+    const ref = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+    const key = ref.key, account = ref.account, life = ref.life;
+    if (!def || ref.target !== "key" || typeof key !== "string" || typeof account !== "string" || typeof life !== "string") throw new HouseholdError("a sign-in store is opened with a key's ref (its key, account and life) as core handed it");
+    const now = this.lives.of(source, key);
+    if (!now || now.id !== life || now.state === "revoked" || now.marker !== `${def.facts.marker.prefix}${account}`) throw new StoreRevoked(key);
+    const keys = this.keys;
+    const label = (text: unknown) => (typeof text === "string" ? text : "a renewal");
+    return Object.freeze({
+      key, account,
+      current: () => this.lives.isCurrent(source, key, life),
+      read: (file: string) => keys.read(source, key, life, file),
+      readNow: (file: string) => keys.readNow(source, key, life, file),
+      candidate: () => keys.candidate(source, key, life),
+      lease: (text: string) => keys.lease(source, key, life, (onEnd) => run.lease(label(text), onEnd)) as Lease | undefined,
+      verifyLease: (text: string) => keys.verifyLease(source, key, life, (onEnd) => run.lease(label(text), onEnd)) as Lease | undefined,
+      whenFree: () => keys.whenFree(source, key, life),
+      writeCandidate: (text: string, lease: Lease) => keys.writeCandidate(source, key, life, text, lease),
+      promote: (digest: string, verified: { account: string }, lease: Lease) => keys.promote(source, key, life, digest, verified, lease),
+      reject: (digest: string, lease: Lease) => keys.reject(source, key, life, digest, lease),
+      writeMeta: (text: string, lease: Lease) => keys.writeMeta(source, key, life, text, lease),
+    });
+  }
+
+  /** The guard of a command under a store's lease (the plugin host's exec), or undefined when it is no store's lease. */
+  execGuard(lease: object, command: readonly string[], dispatch: boolean, alive: () => boolean) {
+    return this.keys.execGuard(lease, command, dispatch, alive);
+  }
+
+  /** Plugin `plugin`'s run ended (a disable's step 1, a failure, the stop's signal): provisional leases end, attempts end. */
+  runEnded(plugin: string): void {
+    for (const def of this.deps.stores) {
+      if (def.plugin !== plugin) continue;
+      this.keys.endProvisional(def.facts.id);
+      this.attempts.get(def.facts.id)?.endAll();
+    }
+  }
+
+  // ---- removals (§3.8) ---------------------------------------------------------------------------------------------
+
+  /** A removal of key `key` begins: its name's `removing` fence (an attempt of another action ended), or the words refusing it. */
+  beginRemoval(key: string): Fence | { refused: string } {
+    return this.fences.take(key, "removing");
+  }
+
+  /** The removal's edit is publishing (under the config's lock): the key's life suspended, by this removal alone. */
+  removalPublishing(key: string, op: string): void {
+    this.removals.set(key, op);
+    for (const def of this.deps.stores) this.lives.suspend(def.facts.id, key, op);
+  }
+
+  /** The removal's outcome: committed revokes; refused resumes (by its own suspension only); the fence goes. */
+  removalDone(key: string, fence: Fence, committed: boolean): void {
+    const op = this.removals.get(key);
+    this.removals.delete(key);
+    for (const def of this.deps.stores) {
+      if (committed) this.lives.revoke(def.facts.id, key);
+      else if (op !== undefined) this.lives.resume(def.facts.id, key, op);
+    }
+    this.fences.release(fence);
+  }
+
+  /**
+   * Each store as `KeyDeletions` deletes from it: always core's own (whatever its plugin's state), under the key's mutex,
+   * its dispatched holder cut at the deletion's cap (`hold().abort`).
+   */
+  deletionSources(): DeletionSource[] {
+    return this.deps.stores.map((def) => ({
+      id: def.facts.id, root: def.root,
+      names: (key) => namesFacts(def.facts, key),
+      on: () => true,
+      hold: (key) => ({ abort: () => this.keys.cut(def.facts.id, key), release: () => {} }),
+      forget: async (key) => { await this.keys.locked(def.facts.id, key, async () => { this.lives.revoke(def.facts.id, key); await removeKeyFolder(def.root, key); }); },
+    }));
+  }
+
+  /** The stores holding sign-in data of key `key` (its folder there): what removing a name absent from household.yaml deletes. */
+  async holding(key: string): Promise<SigninStoreDef[]> {
+    const found: SigninStoreDef[] = [];
+    for (const def of this.deps.stores) if ((await plainEntryKind(def.root, [key], def.facts.id).catch(() => "absent" as const)) !== "absent") found.push(def);
+    return found;
+  }
+
+  // ---- the import refusal (A3) and the stop ------------------------------------------------------------------------
+
+  /** The stop's cutoff (`SigninSaves.close`), and every attempt not saving ends. */
+  close(graceMs: number): void {
+    this.saves.close(graceMs);
+    for (const attempts of this.attempts.values()) attempts.endAll(true);
+  }
+
+  /** Settles once every save is over, or at `deadline`. */
+  settled(deadline: number): Promise<void> { return this.saves.settled(deadline); }
+
+  // ---- the owner's display (§2.3, M4) -----------------------------------------------------------------------------
+
+  /** Key `key`'s sign-in as its owner is shown it: its email and org name, each checked again now; none when not a store's. */
+  display(key: Pick<AgentKey, "name" | "provider" | "value">): KeySignin | undefined {
+    const def = this.defOfKey(key);
+    if (!def) return undefined;
+    const account = signinMarker(def.facts).account(key.value);
+    const life = this.lives.of(def.facts.id, key.name);
+    if (account === undefined || !life || life.state === "revoked" || life.withheld) return undefined;
+    const meta = this.keys.readNow(def.facts.id, key.name, life.id, def.facts.meta.file);
+    const canonical = this.keys.readNow(def.facts.id, key.name, life.id, def.facts.canonical);
+    if (meta === undefined || canonical === undefined) return undefined;
+    const shown = signinDisplay(def.facts, meta, account, { secrets: [...this.deps.secrets(), ...tokenRuns(canonical)], prefixes: this.deps.stores.map((each) => each.facts.marker.prefix) });
+    return { ...shown, expiresAt: 0 };
+  }
+
+  /** The note a store's key is shown with: an older release's generated note shows as the fixed one (M4), an owner's as written. */
+  shownNote(key: Pick<AgentKey, "provider" | "value" | "note">): string | undefined {
+    const def = this.defOfKey(key);
+    if (!def) return key.note;
+    return legacyGeneratedNote(def.facts, key.note) ? def.facts.note : key.note;
+  }
+
+  /** A new removal's id. */
+  static operation(): string { return randomUUID(); }
+}
+
+/** The stores of the registry's grants with shipped facts, each in its folder beside household.yaml. */
+export function signinStoreDefs(grants: Readonly<Record<string, { signinSource?: SigninFacts }>>, configDir: string, join: (...parts: string[]) => string): SigninStoreDef[] {
+  const defs = Object.entries(grants).flatMap(([plugin, grant]) => (grant.signinSource ? [{ facts: grant.signinSource, plugin, root: join(configDir, grant.signinSource.folder) }] : []));
+  // A build's mistake, never an owner's: facts that can't be a source's, or two stores sharing an id, folder or marker.
+  for (const def of defs) { const problem = signinFactsProblem(def.facts); if (problem) throw new Error(`sign-in source of ${def.plugin}: ${problem}`); }
+  for (const of of [(def: SigninStoreDef) => def.facts.id, (def: SigninStoreDef) => def.facts.folder, (def: SigninStoreDef) => def.facts.marker.prefix]) {
+    const seen = defs.map(of);
+    if (new Set(seen).size !== seen.length) throw new Error("two sign-in sources share an id, a folder or a marker");
+  }
+  return defs;
+}

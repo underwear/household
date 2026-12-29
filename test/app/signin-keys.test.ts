@@ -181,7 +181,7 @@ test("a revoked life ends its holder and refuses every write of it (a late verdi
 test("M3: a verify-only lease exists only while a candidate waits, runs only the reviewed status command, never an exchange, and promotes only that candidate", async () => {
   const r = rig();
   const life = await signedIn(r);
-  expect(r.keys.verifyLease(S, "k", life.id, "0".repeat(64), drain().take)).toBeUndefined();
+  expect(r.keys.verifyLease(S, "k", life.id, drain().take)).toBeUndefined();
   const lease = r.keys.lease(S, "k", life.id, drain().take)! as { end(): void };
   (r.keys.execGuard(lease, ["exchange"], true, () => true) as { still(): boolean }).still();
   const rotated = JSON.stringify({ token: "tok-pending-0123456789abcdefghijk", refresh: "r" });
@@ -190,7 +190,7 @@ test("M3: a verify-only lease exists only while a candidate waits, runs only the
   // A normal exchange is refused while the candidate waits.
   expect(r.keys.lease(S, "k", life.id, drain().take)).toBeUndefined();
   const digest = sha256Hex(rotated);
-  const verify = r.keys.verifyLease(S, "k", life.id, digest, drain().take)!;
+  const verify = r.keys.verifyLease(S, "k", life.id, drain().take)!;
   expect(r.keys.execGuard(verify, ["exchange"], true, () => true)).toEqual({ refused: expect.stringContaining("never runs an exchange") });
   expect(r.keys.execGuard(verify, ["sh", "-c", "exchange"], false, () => true)).toEqual({ refused: expect.stringContaining("only the status check") });
   expect((r.keys.execGuard(verify, ["fixture", "status"], false, () => true) as { still(): boolean }).still()).toBe(true);
@@ -214,7 +214,7 @@ test("M3 across a restart: a pending candidate's new life is withheld (no value,
   expect(minted.withheld).toBe("pending");
   expect(next.lives.publishable(S, "k", minted.id, minted.rev)).toBe(false);
   expect(next.keys.lease(S, "k", minted.id, drain().take)).toBeUndefined();
-  expect(next.keys.verifyLease(S, "k", minted.id, sha256Hex(rotated), drain().take)).toBeDefined();
+  expect(next.keys.verifyLease(S, "k", minted.id, drain().take)).toBeDefined();
 });
 
 test("a sign-in's reservation ends a provisional lease at once and waits for a dispatched one (phase renewal), then boots", async () => {

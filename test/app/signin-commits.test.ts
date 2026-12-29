@@ -329,10 +329,10 @@ test("§3.6 at a start: each state decided under the mutex, idempotent, and what
     const r = rig();
     quarantined(r, each.parts);
     await r.commits.recover(r.def);
-    expect([existsSync(join(r.root, "k", ".household-candidate")), await withheld(r)]).toEqual([each.left, each.state]);
+    expect([existsSync(join(r.root, "k", ".household-candidate")), (await withheld(r)) as string | undefined]).toEqual([each.left, each.state]);
     // Idempotent: a second start decides the same.
     await rig(r.dir).commits.recover(r.def);
-    expect([existsSync(join(r.root, "k", ".household-candidate")), await withheld(r)]).toEqual([each.left, each.state]);
+    expect([existsSync(join(r.root, "k", ".household-candidate")), (await withheld(r)) as string | undefined]).toEqual([each.left, each.state]);
   }
 });
 

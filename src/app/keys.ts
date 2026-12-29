@@ -13,6 +13,7 @@ import { keyKind, knownCredentialSources, takenProviders, type HarnessMap, type 
 import { keyUse, sourceUseOf } from "../core/agent";
 import { keySecret, ownSecret, unfilledSecret } from "./gateway";
 import type { CredentialRule } from "../core/egress";
+import { legacyGeneratedNote, namesFacts, type SigninFacts } from "../core/signin-facts";
 import { describeCredential, keyCredentialKind, keyScope, secretScope, type CredentialTimesView } from "./credentials";
 
 /** What the admin says of a key whose provider no harness of this Household takes. */
@@ -74,7 +75,7 @@ export function petKeys(placed: PlacedPet[], keys: AgentKey[], resolved: Readonl
 export type KeySignin = SigninInfo;
 
 /** The keys as the web UI and the API show them, with the pets that name each: never a value, only its description. */
-export function keyViews(agents: HarnessMap, household: Household, allowances?: (key: string) => Allowance | undefined, signins?: (key: Pick<AgentKey, "name" | "provider" | "value">) => KeySignin | undefined, times: CredentialTimesOf = noTimes, sources: readonly CredentialSource[] = knownCredentialSources()): KeyView[] {
+export function keyViews(agents: HarnessMap, household: Household, allowances?: (key: string) => Allowance | undefined, signins?: (key: Pick<AgentKey, "name" | "provider" | "value">) => KeySignin | undefined, times: CredentialTimesOf = noTimes, sources: readonly CredentialSource[] = knownCredentialSources(), stores: readonly SigninFacts[] = []): KeyView[] {
   const users = new Map<string, string[]>();
   for (const house of household.houses) {
     for (const pet of house.pets) if (pet.key !== undefined) users.set(pet.key, [...(users.get(pet.key) ?? []), `${house.name}/${pet.name}`]);
@@ -83,6 +84,10 @@ export function keyViews(agents: HarnessMap, household: Household, allowances?: 
   // harness runs (p6-design.md A.2.5): with its harness off, a sign-in key still shows its source and details.
   const taken = new Set(takenProviders(agents));
   const sourceOf = (key: AgentKey) => sources.find((source) => namesSource(source, key));
+  // A plugin key source's, by its shipped facts (p68-design.md §2.1): an older release's generated note shows as its
+  // fixed note (M4), an owner's as written.
+  const storeOf = (key: AgentKey) => stores.find((facts) => namesFacts(facts, key));
+  const noteOf = (key: AgentKey) => { const facts = storeOf(key); return facts && legacyGeneratedNote(facts, key.note) ? facts.note : key.note; };
   return household.keys.map((key) => ({
     name: key.name,
     // A provider no harness takes: kept as written, its key of no use, and nothing of its value described.
@@ -90,14 +95,14 @@ export function keyViews(agents: HarnessMap, household: Household, allowances?: 
     kind: keyKind(agents, key, sources) ?? null,
     credential: describeCredential(key.value, taken.has(key.provider) ? keyCredentialKind(key.value) : "opaque"),
     ...times(keyScope(key.name)),
-    note: key.note ?? null,
+    note: noteOf(key) ?? null,
     pets: users.get(key.name) ?? [],
     houses: key.houses ?? null,
     allowOverage: key.allowOverage === true,
     allowance: allowances?.(key.name) ?? null,
     accountConnectors: keyUseOf(agents, key)?.accountConnectors === true,
-    signin: signinView(sourceOf(key) ? signins?.(key) : undefined),
-    source: sourceOf(key)?.id ?? null,
+    signin: signinView(sourceOf(key) || storeOf(key) ? signins?.(key) : undefined),
+    source: sourceOf(key)?.id ?? storeOf(key)?.id ?? null,
     ...(taken.has(key.provider) ? {} : { problem: UNKNOWN_PROVIDER_KEY }),
   }));
 }

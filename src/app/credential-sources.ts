@@ -50,11 +50,13 @@ async function keyEdit(name: string, run: (options: EditOptions) => Promise<unkn
 }
 
 /** The config's keys as a source reads and saves its own, each edit telling its outcome (`keyEdit`). */
-export function configKeys(config: Pick<ConfigStore, "load" | "addKey" | "updateKey">): CredentialKeys {
+export function configKeys(config: Pick<ConfigStore, "load" | "addKey" | "updateKey">, permit?: unknown): CredentialKeys {
   return {
     find: async (name) => (await config.load()).keys.find((key) => key.name === name),
+    // `permit`: what its adds carry to the key guards (a built-in source's own, its attempt's fence lets it through).
     add: (name, fields, still) => keyEdit(name, (options) => config.addKey(name, fields, {
       ...options,
+      ...(permit === undefined ? {} : { permit }),
       ...(still ? { precondition: () => (still() ? undefined : "no longer wanted") } : {}),
     })),
     // A source's own replacement, asked again under the config's lock: never over another kind of key put there

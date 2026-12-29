@@ -143,6 +143,9 @@ export function knownSigninStores(): SigninStoreSpec[] {
   return compileSigninStores(knownCredentialSources(), LEGACY_GRANTS);
 }
 
+/** The folders of every sign-in store this build knows beside household.yaml: the built-in sources' and the plugin key sources' (shipped facts). */
+export const knownSigninFolders = (): string[] => [...new Set([...knownSigninStores().map((store) => store.folder), ...Object.values(LEGACY_GRANTS).flatMap((grant) => (grant.signinSource ? [grant.signinSource.folder] : []))])];
+
 /** The data contributors of a backup (app/backup-data.ts): the sign-ins' stores, each by its source's declaration. */
 export const knownDataContributors = (): DataContributor[] =>
   backupContributors(knownSigninStores().map((store) => ({ id: store.source, folder: store.folder, backup: store.backup, provider: store.provider, marker: store.marker })));

@@ -312,6 +312,7 @@ export class SigninCommits {
       const found = await this.keys.quarantine(def, folder);
       if (found.malformed || !found.descriptor || !found.candidate || found.candidate.digest !== found.descriptor.candidate) return "incomplete";
       if (found.verdict?.candidate === found.descriptor.candidate) return "foreign";
+      this.keys.notePending(facts.id, key.key, found.descriptor.candidate);
       return "pending";
     }
     const canonical = facts.files.find((file) => file.name === facts.canonical)!;

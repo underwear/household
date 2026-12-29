@@ -182,6 +182,11 @@ export interface BackupDeps {
   contributors?: readonly DataContributor[];
   /** The plugins this Household ships (the registry's unless given): what an export lists besides the local ones. */
   bundled?: readonly { manifest: unknown }[];
+  /**
+   * The sign-in stores' folders beside household.yaml (the registry's unless given: tests give others): a restore is
+   * refused while any of their keys holds a stage or a candidate (p68-design.md A3), `--force` included.
+   */
+  signinFolders?: readonly string[];
 }
 
 /** What a tar of everything under `dir` takes (what a restore counts): each entry's 512-byte header, each file rounded up to 512. */

@@ -225,8 +225,11 @@ export interface SigninProgress { phase: SigninPhase; since: number; startedAt: 
 
 /** A sign-in by a link out and a code typed back: one per key at a time, each for a while. */
 export interface CodeSignin {
-  /** Starts key `key`'s sign-in and gives its link; a start for a key whose start is under way joins it. */
-  start(key: string): Promise<PendingSignin>;
+  /**
+   * Starts key `key`'s sign-in and gives its link; a start for a key whose start is under way joins it. `attempt`: the
+   * caller's own id for it, where the flow takes one (a cancel by it before the link exists ends it).
+   */
+  start(key: string, attempt?: string): Promise<PendingSignin>;
   /** Hands the person's code to sign-in `id`; saves its key. */
   finish(id: string, code: string): Promise<SigninAccount>;
   cancel(id: string): Promise<void>;
