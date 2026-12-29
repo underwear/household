@@ -508,6 +508,10 @@ test("M5 (re-check): eight VM boot failures never end a healthy key: they retry 
   expect(r.store.withheld()).toBeUndefined();
   expect(log.ended).toEqual([]);
   expect(r.lines.filter((line) => line.includes("couldn't confirm"))).toEqual([]);
+  // M3 (round 3): each said as it is (its VM didn't start, its actual delay), never "its token holds".
+  const said = r.lines.filter((line) => line.includes("the check's VM didn't start"));
+  expect(said.map((line) => line.match(/trying again in (\d+) minutes/)?.[1])).toEqual(["5", "10", "20", "40", "60", "60", "60", "60"]);
+  expect(r.lines.filter((line) => line.includes("token holds"))).toEqual([]);
 });
 
 test("H1 (write): rotated bytes in hand are tried into quarantine past a write's transient failures (the old budget's ten seconds gone), then checked and promoted", async () => {
@@ -522,4 +526,113 @@ test("H1 (write): rotated bytes in hand are tried into quarantine past a write's
   await r.clock.advance(2_000);
   expect(failures).toBe(0);
   expect(r.store.promoted).toBe(1);
+});
+
+// ---- fix round 4 -----------------------------------------------------------------------------------------------------
+
+/** A rig whose renewal's exchange is held, a successor in force and a newer one pending, and the reads after the promotion paused one by one. */
+async function handover() {
+  const r = rig(30 * 60_000);
+  const gate = Promise.withResolvers<void>();
+  r.script.hold = gate.promise;
+  const firstLog = outLog();
+  const first = fakeOut(firstLog);
+  const holds: Promise<void>[] = [];
+  const renewing = first.out.renewing;
+  first.out.renewing = (ref, underway) => { if (underway) holds.push(underway); renewing(ref, underway); };
+  await r.keeper.keep(1, [refOf("sub")], first.out);
+  first.commit();
+  for (let i = 0; i < 20 && holds.length === 0; i++) await r.clock.advance(200);
+  const secondLog = outLog();
+  const second = fakeOut(secondLog);
+  await r.keeper.keep(2, [refOf("sub")], second.out);
+  second.commit();
+  const thirdLog = outLog();
+  const third = fakeOut(thirdLog);
+  await r.keeper.keep(3, [refOf("sub")], third.out);
+  await settle();
+  // Every read after the promotion waits for its own release, in the order they come (the second keeper's, the third's).
+  const reads: (() => void)[] = [];
+  const read = r.store.read.bind(r.store);
+  r.store.read = async (file: string) => { if (r.store.promoted > 0 && file === "credentials.json") await new Promise<void>((resolve) => reads.push(resolve)); return read(file); };
+  let released = false;
+  void holds[0]!.then(() => { released = true; });
+  gate.resolve();
+  // No clock moves: only the job's outcome wakes the keepers (their own timers stay asleep).
+  for (let i = 0; i < 20 && reads.length < 2; i++) await settle();
+  return { r, reads, third, secondLog, thirdLog, released: () => released };
+}
+
+test("GPT M1 (round 3, retired read first): the in-force keeper retired during its read publishes nothing, and the hold waits for the new one's live publication", async () => {
+  const h = await handover();
+  expect(h.reads).toHaveLength(2);
+  // The third keeper's reload commits: the second is retired with its read still out.
+  h.third.commit();
+  await settle();
+  h.reads[0]!();
+  await settle();
+  expect(h.released()).toBe(false);
+  h.reads[1]!();
+  await settle();
+  expect(h.released()).toBe(true);
+  expect(h.thirdLog.published.at(-1)?.token).toBe(parseCredentials(h.r.store.files["credentials.json"]!)!.accessToken);
+});
+
+test("GPT M1 (round 3, retired read held): the hold ends with the new keeper's live publication, never waiting for the retired one's read; the activation's end settles every wait", async () => {
+  const h = await handover();
+  h.third.commit();
+  await settle();
+  h.reads[1]!();
+  await settle();
+  expect(h.released()).toBe(true);
+  // A wait left is settled when no keeper holds the key's life any more (a reload without it), and by the activation's end.
+  const waitLive = (h.r.keeper as unknown as { waitLive: (ref: unknown) => Promise<void> }).waitLive.bind(h.r.keeper);
+  let over = 0;
+  void waitLive(refOf("sub")).then(() => { over++; });
+  const without = fakeOut(outLog());
+  await h.r.keeper.keep(4, [], without.out);
+  without.commit();
+  await settle();
+  expect(over).toBe(1);
+  const fresh = fakeOut(outLog());
+  void h.r.keeper.keep(5, [refOf("sub")], fresh.out);
+  void waitLive(refOf("sub")).then(() => { over++; });
+  h.r.abort.abort();
+  await settle();
+  expect(over).toBe(2);
+});
+
+test("GPT M1 (round 3): a successor that published the renewed token while still pending lets the hold go the moment its reload commits", async () => {
+  const h = await handover();
+  // The second keeper's read stays out; the third (pending) publishes, staged only.
+  h.reads[1]!();
+  await settle();
+  expect(h.thirdLog.published.at(-1)?.token).toBe(parseCredentials(h.r.store.files["credentials.json"]!)!.accessToken);
+  expect(h.released()).toBe(false);
+  h.third.commit();
+  await settle();
+  expect(h.released()).toBe(true);
+});
+
+test("round 4 (H1/M2 in the keeper): a draining run's dispatched lease (closing) keeps the write trying past the 170 s; an ended lease stops it at once", async () => {
+  const r = rig(30 * 60_000);
+  let attempts = 0;
+  const write = r.store.writeCandidate.bind(r.store);
+  r.store.writeCandidate = async (text, lease) => { attempts++; if (attempts === 1) { r.store.closing = true; r.clock.now += 200_000; throw new Error("refused once"); } return write(text, lease); };
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  await r.keeper.keep(1, [refOf("sub")], out);
+  commit();
+  await r.clock.advance(2_000);
+  expect(attempts).toBe(2);
+  expect(r.store.promoted).toBe(1);
+  // An ended lease: no second attempt.
+  const s = rig(30 * 60_000);
+  let tries = 0;
+  s.store.writeCandidate = async (_text, lease) => { tries++; lease.end(); throw new Error("refused"); };
+  const second = fakeOut(outLog());
+  await s.keeper.keep(1, [refOf("sub")], second.out);
+  second.commit();
+  await s.clock.advance(2_000);
+  expect(tries).toBe(1);
 });

@@ -481,3 +481,75 @@ test("M5 (re-check): a pending key whose checks were given up (its keeper said i
     expect(view.signin!.problem).not.toContain("checks again");
   } finally { await daemon.stop(); }
 }, 60_000);
+
+/** A due key with a bot, the exchange paused until `gate` (right after its final dispatch check). */
+async function dueWithPausedExchange(f: HouseholdFixture, claude: Claude) {
+  seedLegacyPair(configDir(f), "sub", credentials(Date.now() + 30 * 60_000, { refreshTokenExpiresAt: Date.now() + 20 * 24 * HOUR }));
+  await f.config.addKey("sub", { provider: "anthropic", value: MARKER });
+  await f.config.addPet(FIXTURE.house, "chair", { title: "Chair", agent: "claude-code-tmux", key: "sub" });
+  f.runtime.output = () => "READY";
+  answerClaude(f, claude);
+  const gate = Promise.withResolvers<void>();
+  let dispatched = false;
+  const exec = f.runtime.exec.bind(f.runtime);
+  f.runtime.exec = async (container, command, stdin, timeoutMs, still, options) => {
+    if (container.startsWith("household-utility-") && command.join(" ") === EXCHANGE.join(" ")) {
+      if (still && !still()) return { ok: false, output: "", fenced: true };
+      dispatched = true;
+      await gate.promise;
+      return exec(container, command, stdin, timeoutMs, undefined, options);
+    }
+    return exec(container, command, stdin, timeoutMs, still, options);
+  };
+  return { gate, dispatched: () => dispatched };
+}
+
+const finishing = async (f: HouseholdFixture) => (((await f.api("GET", "/api/plugins"))!.body as { plugins: { id: string; reason?: string }[] }).plugins.find((each) => each.id === "claude-signin")?.reason ?? "");
+
+test("round 4 H1: turned off while a dispatched renewal finishes, one failed candidate write is tried again (its lease still closing): the rotation is saved", async () => {
+  const f = await householdFixture();
+  const claude = claudeVm();
+  let rotated: ClaudeCredentials | undefined;
+  claude.renewed = () => (rotated = credentials(Date.now() + 8 * HOUR, { refreshTokenExpiresAt: Date.now() + 20 * 24 * HOUR }));
+  const paused = await dueWithPausedExchange(f, claude);
+  let fail = false;
+  let failed = 0;
+  const daemon = await f.start({ signinSeam: (point) => { if (point === "candidate:prepare" && fail) { fail = false; failed++; throw new Error("injected once"); } } });
+  try {
+    await waitFor(() => paused.dispatched(), 15_000);
+    void f.api("POST", "/api/plugins/claude-signin/disable", {});
+    for (const until = Date.now() + 10_000; !(await finishing(f)).includes("a sign-in renewal is finishing"); await Bun.sleep(50)) if (Date.now() > until) throw new Error("never finishing");
+    fail = true;
+    paused.gate.resolve();
+    await waitFor(() => rotated !== undefined && readFileSync(storeFile(f, "sub", "credentials.json"), "utf8") === credentialsFile(rotated), 15_000);
+    expect(failed).toBe(1);
+    expect(existsSync(storeFile(f, "sub", ".household-candidate/candidate.json"))).toBe(false);
+    expect(claude.ran.filter((each) => each.command === EXCHANGE.join(" "))).toHaveLength(1);
+  } finally { paused.gate.resolve(); await daemon.stop(); }
+}, 60_000);
+
+test("round 4 M2: turned off with a short lease cap while the candidate write is paused: the write's loop ends with the lease, and the stop is quick", async () => {
+  const f = await householdFixture();
+  const claude = claudeVm();
+  const paused = await dueWithPausedExchange(f, claude);
+  const writeGate = Promise.withResolvers<void>();
+  let writing = 0;
+  const daemon = await f.start({ plugins: { timeouts: { leaseCap: 400 } }, signinSeam: async (point) => { if (point === "candidate:prepare") { writing++; if (writing === 1) await writeGate.promise; } } });
+  let stopped = false;
+  try {
+    await waitFor(() => paused.dispatched(), 15_000);
+    paused.gate.resolve();
+    await waitFor(() => writing === 1, 10_000);
+    void f.api("POST", "/api/plugins/claude-signin/disable", {});
+    // Past the lease's cap: the host ends it.
+    await Bun.sleep(1_200);
+    writeGate.resolve();
+    await Bun.sleep(1_500);
+    // The loop ended with the lease: no further write tried after the lease went.
+    expect(writing).toBeLessThanOrEqual(2);
+    const began = Date.now();
+    await daemon.stop();
+    stopped = true;
+    expect(Date.now() - began).toBeLessThan(1_500);
+  } finally { writeGate.resolve(); paused.gate.resolve(); if (!stopped) await daemon.stop(); }
+}, 60_000);

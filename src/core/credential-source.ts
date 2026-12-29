@@ -96,7 +96,7 @@ export type SigninWithheld = "pending" | "unconfirmed" | "foreign" | "mismatch" 
 export function withheldWords(state: SigninWithheld, again: string): string {
   switch (state) {
     // Checked again only while a bot runs on the key and its plugin is on (GPT M9), for a few hours (Opus M2).
-    case "pending": return `a renewal's new tokens couldn't be confirmed for the key's account yet; its bots get no answers meanwhile. Household checks again for a few hours while a bot runs on the key and its plugin is on; with none, or if it stays so, sign in again: ${again}`;
+    case "pending": return `a renewal's new tokens couldn't be confirmed for the key's account yet; its bots get no answers meanwhile. While a bot runs on the key and its plugin is on, Household checks again, up to 8 completed checks over a few hours (a check whose VM can't start is tried again, up to hourly, and counts for none); with no bot on the key, or if it stays so, sign in again: ${again}`;
     // Its checks given up (`pending` and said ended by its keeper): one state, the same in status, the key view and the gateway.
     case "unconfirmed": return `couldn't confirm the account after its renewal (Household stopped checking): sign in again (${again})`;
     case "foreign": return `a renewal came back signed in to another account: it is kept aside and never used. Sign in again (${again}), or remove the key`;

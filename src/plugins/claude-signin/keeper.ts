@@ -84,6 +84,16 @@ export class ClaudeKeeper {
   private readonly bootFailures = new Map<string, number>();
   /** Key lives whose verifications were given up (`VERIFY_TRIES` checks that couldn't decide): said ended, none more. */
   private readonly gaveUp = new Set<string>();
+  /** The access token a key's life's last promotion made canonical: what a live publication must carry (M1). */
+  private readonly expected = new Map<string, string>();
+  /**
+   * Who waits for a key's life's renewed token to be live at the gateway (a hold on its requests): let go by a
+   * publication of it through the keeper in force (whichever that is by then), once no keeper holds the life, at the
+   * activation's end, or at a bound. Never by a retired keeper's read (M1).
+   */
+  private readonly liveWaits = new Map<string, Set<() => void>>();
+  /** Each key's life's wait for its renewed token to be live, set before its job wakes any keeper. */
+  private readonly liveAfter = new Map<string, Promise<void>>();
   /** The generations not stopped yet, newest last. */
   private readonly generations: Generation[] = [];
   private count = 0;
@@ -101,6 +111,8 @@ export class ClaudeKeeper {
     void out.committed.then((inForce) => {
       if (!inForce) { this.stop(gen); return; }
       gen.inForce = !gen.stopped;
+      // What it published while pending is live now: whoever waited for it is let go (M1).
+      if (gen.inForce) for (const ref of gen.refs.values()) { const token = gen.published.get(ref.key); if (token) this.live(jobOf(ref), token); }
       for (const other of [...this.generations]) if (other.id < gen.id) this.stop(other);
     }, () => this.stop(gen));
     await Promise.all([...gen.refs.values()].map((ref) => this.look(gen, ref, true)));
@@ -119,8 +131,10 @@ export class ClaudeKeeper {
     // backoff and failures forgotten.
     const held = (id: string) => this.generations.some((each) => [...each.refs.values()].some((ref) => jobOf(ref) === id));
     for (const [id, job] of this.jobs) if (!held(id)) job.abort.abort();
-    for (const map of [this.retryAt, this.verifyFailures, this.bootFailures]) for (const id of [...map.keys()]) if (!held(id) && !this.jobs.has(id)) map.delete(id);
+    for (const map of [this.retryAt, this.verifyFailures, this.bootFailures, this.expected]) for (const id of [...map.keys()]) if (!held(id) && !this.jobs.has(id)) map.delete(id);
     for (const id of [...this.gaveUp]) if (!held(id) && !this.jobs.has(id)) this.gaveUp.delete(id);
+    // A wait for a token no keeper holds any more is over (cancellation settles it).
+    for (const id of [...this.liveWaits.keys()]) if (!held(id)) this.release(id);
   }
 
   private later(gen: Generation, ms: number, ref: KeyRef): void {
@@ -159,6 +173,37 @@ export class ClaudeKeeper {
       else gen.out.withdraw(withRev(ref, rev));
     } catch { /* a late generation's out: ignored by core */ }
     gen.published.set(ref.key, token);
+    if (token && gen.inForce) this.live(jobOf(ref), token);
+  }
+
+  /** A token of key life `id` live at the gateway: who waits for it (its expected token, or any when none) is let go. */
+  private live(id: string, token: string): void {
+    const want = this.expected.get(id);
+    if (want !== undefined && want !== token) return;
+    this.release(id);
+  }
+
+  private release(id: string): void {
+    const waits = this.liveWaits.get(id);
+    this.liveWaits.delete(id);
+    for (const done of waits ?? []) done();
+  }
+
+  /** Waits for key life `id`'s renewed token to be live (see `liveWaits`); at once when no keeper holds it. */
+  private waitLive(ref: KeyRef): Promise<void> {
+    const id = jobOf(ref);
+    if (this.deps.ctx.signal.aborted || !this.generations.some((each) => each.refs.get(ref.key)?.life === ref.life)) return Promise.resolve();
+    const { promise, resolve } = Promise.withResolvers<void>();
+    let cancel: Cancel | undefined;
+    const quit = () => { this.deps.ctx.signal.removeEventListener("abort", done); cancel?.(); };
+    const done = () => { quit(); this.liveWaits.get(id)?.delete(done); resolve(); };
+    const waits = this.liveWaits.get(id) ?? new Set();
+    waits.add(done);
+    this.liveWaits.set(id, waits);
+    this.deps.ctx.signal.addEventListener("abort", done, { once: true });
+    // Bounded: the gateway's own hold is 5 s; a wait outliving it holds nothing.
+    try { cancel = this.deps.ctx.timers.timeout(done, 10_000); } catch { done(); }
+    return promise;
   }
 
   private ended(gen: Generation, ref: KeyRef, words: string | undefined): void {
@@ -171,7 +216,7 @@ export class ClaudeKeeper {
   private async look(gen: Generation, ref: KeyRef, first: boolean): Promise<void> {
     if (gen.stopped) return;
     const store = this.store(ref);
-    if (!store || !store.current()) { for (const map of [this.retryAt, this.verifyFailures, this.bootFailures]) map.delete(jobOf(ref)); this.gaveUp.delete(jobOf(ref)); return; } // its life is gone: a new keep comes with the next one
+    if (!store || !store.current()) { for (const map of [this.retryAt, this.verifyFailures, this.bootFailures, this.expected]) map.delete(jobOf(ref)); this.gaveUp.delete(jobOf(ref)); return; } // its life is gone: a new keep comes with the next one
     const name = ref.key;
     const again = `(house key signin ${this.deps.source} ${name})`;
     try {
@@ -292,10 +337,11 @@ export class ClaudeKeeper {
       return;
     }
     if (outcome === "failed" || outcome === "lost") {
-      // No check at all (its VM didn't start, the slot taken): its own delay, never the limit.
+      // No check at all (its VM didn't start, the slot taken): its own delay, never the limit; said as it is (M3).
       const n = (this.bootFailures.get(id) ?? 0) + 1;
       this.bootFailures.set(id, n);
       this.retryAt.set(id, this.now() + backoff(n));
+      this.log("warn", `Claude sign-in '${ref.key}': its renewal's new tokens couldn't be checked (the check's VM didn't start); its bots get no answers from Claude meanwhile; trying again in ${Math.round(backoff(n) / 60_000)} minutes`);
     }
   }
 
@@ -317,16 +363,22 @@ export class ClaudeKeeper {
       this.deps.ctx.signal.removeEventListener("abort", quit);
       // Said once per job, whatever became of the keeper that started it (a reload's successor, turned off meanwhile).
       // A verification that couldn't decide is said only when they are given up (`pending`): never one line per try.
-      if (kind === "renewal" || outcome !== "pending") await this.said(ref, outcome);
+      // A verification's outcome is said by its count (`counted`): its delay as it is, never a renewal's words (M3).
+      if (kind === "renewal") await this.said(ref, outcome);
       if (this.jobs.get(id)?.promise === promise) this.jobs.delete(id);
       if (kind === "verify") this.counted(ref, outcome);
       else if (outcome === "failed" || outcome === "lost" || outcome === "pending") this.retryAt.set(id, this.now() + RETRY_MS);
       else if (outcome === "renewed" || outcome === "foreign") { this.retryAt.delete(id); this.verifyFailures.delete(id); this.bootFailures.delete(id); }
+      // Its hold ends once the renewed token is live through whichever keeper is in force by then (set before any keeper
+      // is woken, so no publication is missed), never on a keeper's read alone (M1).
+      if (outcome === "renewed" || outcome === "not-due") {
+        const wait = this.waitLive(ref);
+        this.liveAfter.set(id, wait);
+        void wait.then(() => { if (this.liveAfter.get(id) === wait) this.liveAfter.delete(id); });
+      }
       if (outcome !== "gone" && outcome !== "stopped") {
-        // Every other keeper holding the key's life looks again: the one in force publishes what the job left before
-        // anyone waiting on it is let go (M1: a successor still pending only stages it; the one in force makes it live).
-        const woken = this.generations.filter((each) => each !== gen && !each.stopped && each.refs.get(ref.key)?.life === ref.life).map((each) => ({ each, look: this.look(each, each.refs.get(ref.key)!, false) }));
-        if (outcome === "renewed" || outcome === "not-due") await Promise.all(woken.filter(({ each }) => each.inForce).map(({ look }) => look.catch(() => {})));
+        // Every other keeper holding the key's life looks again (the one in force publishes it; a pending successor stages it).
+        for (const each of this.generations) if (each !== gen && !each.stopped && each.refs.get(ref.key)?.life === ref.life) void this.look(each, each.refs.get(ref.key)!, false);
       }
       return outcome;
     });
@@ -360,7 +412,11 @@ export class ClaudeKeeper {
     const held = Promise.withResolvers<void>();
     const promise = this.job(gen, ref, (signal) => this.renew(ref, store, signal));
     try { gen.out.renewing(ref, held.promise); } catch { /* ignored */ }
-    return { outcome: await promise, settle: () => held.resolve() };
+    const outcome = await promise;
+    // Renewed: the hold ends when the token is live (whichever keeper publishes it); anything else ends it at `settle`.
+    const live = outcome === "renewed" || outcome === "not-due" ? this.liveAfter.get(jobOf(ref)) : undefined;
+    if (live) void live.then(() => held.resolve());
+    return { outcome, settle: () => { if (!live) held.resolve(); } };
   }
 
   private async vm(signal: AbortSignal): Promise<PluginUtilityVm | undefined> {
@@ -441,18 +497,20 @@ export class ClaudeKeeper {
     this.mark(ref, parseCredentials(text));
     // Valid rotated bytes in hand: tried into quarantine until written, its life revoked, or the lease's cap (H1). Never
     // "lost" while they could still be kept.
+    // The lease's own state decides (core's `leaseState`): `closing` (a disable's or a stop's drain) keeps trying until
+    // the host ends the lease, `ended` stops at once, `live` within `KEEP_ROTATED_MS` (H1, M2).
     const keepUntil = this.now() + KEEP_ROTATED_MS;
     for (;;) {
       try { await store.writeCandidate(text, lease); break; } catch {
-        // Its life revoked while its run is on (removed, signed in again): nothing to keep it for. A turned-off run's
-        // handle says not current either: its finishing holder keeps trying, within the cap.
-        if ((!store.current() && !this.deps.ctx.signal.aborted) || this.now() >= keepUntil) return "lost";
+        const state = store.leaseState(lease);
+        if (state === "ended" || (state === "live" && this.now() >= keepUntil)) return "lost";
         await this.deps.ctx.timers.sleep(500).catch(() => {});
+        if (store.leaseState(lease) === "ended") return "lost";
       }
     }
     const status = await vm.exec([...RENEW_STATUS], undefined, STATUS_MS, lease);
     // Its digest is the one core gave it (the text it wrote): asked of no read, which a turned-off run may no longer make.
-    return this.decide(store, lease, status.ok ? status.output : undefined, createHash("sha256").update(text).digest("hex"), true);
+    return this.decide(ref, store, lease, status.ok ? status.output : undefined, createHash("sha256").update(text).digest("hex"), text, true);
   }
 
   /**
@@ -460,7 +518,7 @@ export class ClaudeKeeper {
    * none leaves it pending. Core checks the digest is the waiting candidate's, under its lease (the narrow right: a
    * turned-off run's finishing holder too).
    */
-  private async decide(store: PluginSigninStore, lease: Lease, said: string | undefined, digest: string, renewal: boolean): Promise<Outcome> {
+  private async decide(ref: KeyRef, store: PluginSigninStore, lease: Lease, said: string | undefined, digest: string, text: string, renewal: boolean): Promise<Outcome> {
     const account = said === undefined ? undefined : parseStatus(said);
     if (!account) return "pending";
     if (account.orgId !== store.account) {
@@ -468,6 +526,9 @@ export class ClaudeKeeper {
       return "foreign";
     }
     await store.promote(digest, { account: account.orgId }, lease);
+    // What a live publication of it must carry (M1).
+    const token = parseCredentials(text)?.accessToken;
+    if (token) this.expected.set(jobOf(ref), token);
     if (renewal) await this.renewedAt(store, lease).catch(() => {});
     return "renewed";
   }
@@ -498,7 +559,7 @@ export class ClaudeKeeper {
     if (!lease) { await vm.close().catch(() => {}); return store.current() ? "failed" : "gone"; }
     try {
       const status = await vm.exec([...VERIFY], stdin, STATUS_MS, lease);
-      return await this.decide(store, lease, status.ok ? status.output : undefined, candidate.digest, false);
+      return await this.decide(ref, store, lease, status.ok ? status.output : undefined, candidate.digest, candidate.text, false);
     } finally {
       lease.end();
       void vm.close().catch(() => {});
