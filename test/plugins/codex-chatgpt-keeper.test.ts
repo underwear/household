@@ -643,7 +643,8 @@ test("Opus R1: a pending key with no readable candidate backs off (no loop of ch
   class DescriptorOnly extends FakeStore {
     calls = 0;
     withheld() { return "pending" as const; }
-    async candidate() { this.calls++; return undefined; }
+    // A real read takes a turn of the event loop (as Opus's repro has it): a loop of checks shows as calls piling up.
+    async candidate() { this.calls++; await new Promise<void>((resolve) => setImmediate(resolve)); return undefined; }
   }
   const store = new DescriptorOnly("chatgpt", dueStore(r.clock));
   r.stores.set("chatgpt", store);

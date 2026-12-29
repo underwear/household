@@ -243,3 +243,15 @@ test("round 3 (GPT's false-marker check): a marker that contradicts the driver (
   expect(await vmExchange(agreed.vm, input, guard(), opts)).toEqual({ dispatched: true, uncertain: false });
   expect(agreed.calls.filter(({ command }) => isStore(command))).toHaveLength(0);
 });
+
+test("H2: with an unchanged marker that contradicts the driver, a refused read of the store is tried again: the rotation found", async () => {
+  let clock = 0;
+  let refused = false;
+  const { vm, calls } = scriptedVm((command) => {
+    clock += 1000;
+    if (isStore(command) && !refused) { refused = true; return "throw"; }
+    return isMarker(command) ? marker("done", false) : isStore(command) ? { ok: true, output: rotated } : { ok: true, output: "done\n" };
+  });
+  expect(await vmExchange(vm, input, guard(), { ...opts, now: () => clock, deadline: 85_000 })).toEqual({ dispatched: true, readBack: rotated, uncertain: false });
+  expect(calls.filter(({ command }) => isStore(command))).toHaveLength(2);
+});
