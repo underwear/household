@@ -261,6 +261,12 @@ test("P6.8b request binding: a request on a stored sign-in's key is bound to the
     expect((await answer()).status).toBe(200);
     expect(asked).toEqual([undefined, "L2", "L2"]);
     expect(seen.map(({ headers }) => headers.authorization)).toEqual(["Bearer SUCCESSOR-TOKEN"]);
+    // Not held at all, its life changed while its body came in: asked again right before it goes, 503, never sent.
+    seen.length = 0;
+    let calls = 0;
+    coming = (_secret, _signal, binding) => (++calls === 1 ? { life: "L2" } : binding === "L2" ? { moved: true } : { life: "L3" });
+    expect(await answer()).toEqual({ status: 503, retryAfter: "10", body: `Household gateway: ${SIGNIN_CHANGED}\n` });
+    expect(seen).toEqual([]);
     // A renewal within the same life (a promotion) is what a hold waits for: sent with the renewed token.
     seen.length = 0;
     delete secrets["key.sub"];
