@@ -115,6 +115,8 @@ export interface UtilityVmsDeps {
   remove(pet: string): Promise<boolean>;
   /** Fixed words only. */
   log?(text: string): void;
+  /** A problem the owner should see (`house logs --problems`): fixed words only, never anything a VM said. */
+  warn?(text: string): void;
   timers?: { set(fn: () => void, ms: number): unknown; clear(handle: unknown): void };
   now?(): number;
 }
@@ -197,6 +199,8 @@ export class UtilityVms {
     this.sources.set(pet, ask.source);
     // Asked to boot: from here a VM of this name may exist, and its place goes only once its removal is confirmed.
     let asked = false;
+    /** How far its boot got (`boot`'s progress): what a failure is said to have stopped at. */
+    let stage: "image" | "booting" | undefined;
     let settleBoot: (() => void) | undefined;
     let booted: BootedUtility | undefined;
     /** Given up during the boot, its place and possible VM already seen to (`gaveUp` below). */
@@ -225,7 +229,7 @@ export class UtilityVms {
       };
       asked = true;
       const boot = this.deps.boot(image, { house: UTILITY_SUBJECT, pet }, ask.utility.env, {
-        utility: ask.purpose, ...(ask.progress ? { progress: tell } : {}), ...(ask.lasting ? { lasting: true } : {}), still: mayStart,
+        utility: ask.purpose, progress: (phase: "image" | "booting") => { stage = phase; if (ask.progress) tell(phase); }, ...(ask.lasting ? { lasting: true } : {}), still: mayStart,
       });
       const outcome = await Promise.race([boot.then((vm) => ({ vm }), (error: unknown) => ({ error })), gaveUp.then(() => ({ gaveUp: true as const }))]);
       if ("gaveUp" in outcome) {
@@ -243,7 +247,11 @@ export class UtilityVms {
         }
         throw gone();
       }
-      if ("error" in outcome) throw alive() ? outcome.error : gone();
+      if ("error" in outcome) {
+        if (!alive()) throw gone();
+        this.failedToStart(ask.service, stage, outcome.error);
+        throw outcome.error;
+      }
       booted = outcome.vm;
       if (!alive()) throw gone();
     } catch (error) {
@@ -264,6 +272,15 @@ export class UtilityVms {
     const vm = this.handOut(ask, pet, booted, letGo);
     settleBoot?.();
     return vm;
+  }
+
+  /**
+   * A sign-in VM that could not be made, said as a problem, in fixed words: how far it got, and Household's own words of
+   * why when it has them (a `HouseholdError`: a missing image, a microsandbox folder too deep), never a runtime's text.
+   */
+  private failedToStart(service: string, stage: "image" | "booting" | undefined, error: unknown): void {
+    const why = error instanceof HouseholdError ? error.message : stage === "booting" ? "microsandbox could not start it; house doctor checks microsandbox" : "its image could not be made ready; house doctor checks the images (and Docker, in a checkout)";
+    try { this.deps.warn?.(`${service} sign-in VM could not be started: ${why}`); } catch { /* the log's failure is never the start's */ }
   }
 
   /**

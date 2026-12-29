@@ -293,7 +293,12 @@ export function codexSigninInfo(read: ((name: string) => string | undefined) | u
     const store = parseChatgptStore(text);
     const account = value === undefined ? undefined : parseSubscriptionMarker(value);
     if (value !== undefined && store.accountId !== account) return undefined;
-    return { ...(store.email ? { email: store.email } : {}), ...(store.plan ? { subscriptionType: store.plan } : {}), expiresAt: store.expiresAt };
+    // Renewed when the store on disk says Codex last refreshed it: a rotation's store is saved only once it is checked
+    // (that account's, usable), so this moves with each saved renewal, as a sign-in's own save sets it first.
+    return {
+      ...(store.email ? { email: store.email } : {}), ...(store.plan ? { subscriptionType: store.plan } : {}), expiresAt: store.expiresAt,
+      ...(store.lastRefreshAt !== undefined ? { renewedAt: store.lastRefreshAt } : {}),
+    };
   } catch {
     return undefined;
   }
