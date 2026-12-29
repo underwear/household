@@ -487,6 +487,20 @@ describe("vendor names", () => {
     expect(hits("src/plugins/claude-code/daemon.ts", NO_PLUGIN_NAMES)).toEqual(["1 anthropic identifier", "1 anthropic string", "2 claude identifier"]);
     expect(hits("src/plugins/memory/x.ts")).toHaveLength(3);
   });
+
+  test("P6.9: a bundled sign-in plugin's folder (a credential source with sign-in VMs, `utility`) is a home of every vendor; another plugin's is not", () => {
+    const src = 'const openaiHost = "auth.openai.com";\nconst codex = 1;\n';
+    const signin = { name: "household-plugin-codex-chatgpt", version: "1.0.0", type: "module", household: { id: "codex-chatgpt", provides: { credentialSources: [{ id: "codex-chatgpt", hosts: ["chatgpt.com"], utility: { image: { harness: "codex-app-server" }, home: "/home/agent", hosts: ["auth.openai.com"] } }] } } };
+    const plain = { name: "household-plugin-github-app", version: "1.0.0", type: "module", household: { id: "github-app", provides: { credentialSources: [{ id: "github-app", hosts: ["api.github.com"] }] } } };
+    const root = tree({ "src/plugins/codex-chatgpt/package.json": JSON.stringify(signin), "src/plugins/github-app/package.json": JSON.stringify(plain) });
+    const names = pluginNames(root);
+    expect(names.signins).toEqual(new Set(["src/plugins/codex-chatgpt"]));
+    const hits = (file: string, plugins: PluginNames = names) => only("vendor-names", checkFile(file, src, plugins)).map((h) => `${h.line} ${h.detail.split(" ").slice(0, 2).join(" ")}`);
+    expect(hits("src/plugins/codex-chatgpt/facts.ts")).toEqual([]);
+    // Without its sign-in VMs it is no sign-in plugin: named for no vendor (`codex-chatgpt` is not `codex`), it is no home.
+    expect(hits("src/plugins/codex-chatgpt/facts.ts", NO_PLUGIN_NAMES)).toHaveLength(3);
+    expect(hits("src/plugins/github-app/x.ts")).toHaveLength(3);
+  });
 });
 
 describe("module state", () => {

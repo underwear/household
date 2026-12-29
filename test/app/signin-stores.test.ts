@@ -45,13 +45,17 @@ test("backups: the contributors from the stores are today's from the sources (Co
 
 test("the compile refuses two owners of a plugin, a source, a marker or a folder, a missing source, and names that are not plain", () => {
   const sources = knownCredentialSources();
-  // Of the registry's grants only those with a store (Codex's; Claude's facts are compiled apart: `signinStoreDefs`).
+  // No grant of the registry has a store of its own any more (Claude's and Codex's facts are compiled apart since P6.8,
+  // P6.9: `signinStoreDefs`): the rules held on stores a grant would add.
   const other: CredentialSource = { ...codexSubscription, id: "other-signin", marker: { ...codexSubscription.marker, prefix: "other-signin:" }, folder: "other-auth" };
-  expect(compileSigninStores([...sources, other], { ...LEGACY_GRANTS, more: { signinStore: { source: "other-signin", files: ["a.json"] } } }).length).toBe(2);
-  expect(() => compileSigninStores(sources, { ...LEGACY_GRANTS, more: { signinStore: { source: "codex-chatgpt", files: ["a.json"] } } })).toThrow("share a source");
-  expect(() => compileSigninStores([...sources, { ...other, folder: "codex-auth" }], { ...LEGACY_GRANTS, more: { signinStore: { source: "other-signin", files: ["a.json"] } } })).toThrow("share a folder");
-  expect(() => compileSigninStores([...sources, { ...other, marker: codexSubscription.marker }], { ...LEGACY_GRANTS, more: { signinStore: { source: "other-signin", files: ["a.json"] } } })).toThrow("share a marker");
-  expect(() => compileSigninStores([...sources, { ...other, marker: { ...codexSubscription.marker, prefix: "codex-chatgpt:x" } }], { ...LEGACY_GRANTS, more: { signinStore: { source: "other-signin", files: ["a.json"] } } })).toThrow("overlap");
+  const third: CredentialSource = { ...other, id: "third-signin", marker: { ...other.marker, prefix: "third-signin:" }, folder: "third-auth" };
+  const one = { more: { signinStore: { source: "other-signin", files: ["a.json"] } } };
+  expect(compileSigninStores([...sources, other], { ...LEGACY_GRANTS, ...one }).length).toBe(1);
+  expect(() => compileSigninStores([...sources, other], { ...LEGACY_GRANTS, ...one, again: { signinStore: { source: "other-signin", files: ["a.json"] } } })).toThrow("share a source");
+  const both = { ...one, again: { signinStore: { source: "third-signin", files: ["a.json"] } } };
+  expect(() => compileSigninStores([...sources, other, { ...third, folder: "other-auth" }], { ...LEGACY_GRANTS, ...both })).toThrow("share a folder");
+  expect(() => compileSigninStores([...sources, other, { ...third, marker: other.marker }], { ...LEGACY_GRANTS, ...both })).toThrow("share a marker");
+  expect(() => compileSigninStores([...sources, other, { ...third, marker: { ...other.marker, prefix: "other-signin:x" } }], { ...LEGACY_GRANTS, ...both })).toThrow("overlap");
   expect(() => compileSigninStores(sources, { ...LEGACY_GRANTS, more: { signinStore: { source: "none", files: ["a.json"] } } })).toThrow("no credential source none");
   for (const files of [[], ["a.json", "a.json"], [".hidden"], ["../x"], ["a/b"], ["A.json"], ["a..json"]]) {
     expect(() => compileSigninStores([...sources, other], { ...LEGACY_GRANTS, more: { signinStore: { source: "other-signin", files } } })).toThrow("plain names");

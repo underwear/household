@@ -205,13 +205,15 @@ test("review M6 (GPT's repro): a queued renewal of a key whose last bot moved to
   const daemon = await f.start();
   try {
     await waitFor(() => codex.inExchange, 10_000);
-    // The second key's only bot moves to a pasted key while its renewal waits behind the first.
-    await f.config.updatePet(FIXTURE.house, "coder2", { key: "pasted" });
+    // Both keys are due at once: the worker takes them one at a time, in no promised order (P6.9's keeper asks per key).
+    // The other key's only bot moves to a pasted key while its renewal waits behind the first.
+    const first = JSON.parse(codex.inputs[0]!).tokens.account_id as string;
+    await f.config.updatePet(FIXTURE.house, first === "own-account" ? "coder2" : "coder", { key: "pasted" });
     await f.reload();
     release();
     await Bun.sleep(3000);
     const accounts = codex.inputs.map((input) => JSON.parse(input).tokens.account_id);
-    expect(accounts).toEqual(["own-account"]);
+    expect(accounts).toEqual([first]);
   } finally {
     release();
     await daemon.stop();
