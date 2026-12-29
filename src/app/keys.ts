@@ -1,6 +1,6 @@
 import type { House, Household } from "../core/household";
 import type { AgentKey } from "../core/keys";
-import { namesSource, type CredentialSource, type SigninInfo } from "../core/credential-source";
+import { namesSource, withheldWords, type CredentialSource, type SigninInfo } from "../core/credential-source";
 import type { Allowance } from "../core/allowance";
 import { sameEndpoint } from "../core/network-policy";
 import type { PetKeys } from "./gateway";
@@ -101,15 +101,18 @@ export function keyViews(agents: HarnessMap, household: Household, allowances?: 
     allowOverage: key.allowOverage === true,
     allowance: allowances?.(key.name) ?? null,
     accountConnectors: keyUseOf(agents, key)?.accountConnectors === true,
-    signin: signinView(sourceOf(key) || storeOf(key) ? signins?.(key) : undefined),
+    signin: signinView(sourceOf(key) || storeOf(key) ? signins?.(key) : undefined, `house key signin ${sourceOf(key)?.id ?? storeOf(key)?.id ?? ""} ${key.name}`),
     source: sourceOf(key)?.id ?? storeOf(key)?.id ?? null,
     ...(taken.has(key.provider) ? {} : { problem: UNKNOWN_PROVIDER_KEY }),
   }));
 }
 
-function signinView(info: KeySignin | undefined): SigninView | null {
+function signinView(info: KeySignin | undefined, again: string): SigninView | null {
   if (!info) return null;
-  return { email: info.email ?? null, orgName: info.orgName ?? null, subscriptionType: info.subscriptionType ?? null, expiresAt: info.expiresAt, endsAt: info.endsAt ?? null, renewedAt: info.renewedAt ?? null };
+  return {
+    email: info.email ?? null, orgName: info.orgName ?? null, subscriptionType: info.subscriptionType ?? null, expiresAt: info.expiresAt, endsAt: info.endsAt ?? null, renewedAt: info.renewedAt ?? null,
+    withheld: info.withheld ?? null, problem: info.withheld ? withheldWords(info.withheld, `${again}, or Sign in again in the admin`) : null,
+  };
 }
 
 /** How the first agent of its provider that takes it runs on `key`. */

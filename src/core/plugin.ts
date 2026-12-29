@@ -852,6 +852,12 @@ export interface PluginSigninStore {
   readonly account: string;
   /** Whether its life is still the key's. */
   current(): boolean;
+  /**
+   * Why its value is served to no one now, if it is: a renewal's candidate waits to be checked (`pending`: only a
+   * verification runs), a check found it another account's (`foreign`), its files don't match the key (`mismatch`), or a
+   * crash left evidence (`incomplete`). Undefined: it is served as its store has it.
+   */
+  withheld(): "pending" | "foreign" | "mismatch" | "incomplete" | undefined;
   /** One of its files and the revision it was read under (publish with it); undefined when absent. */
   read(file: string): Promise<{ text: string; rev: number } | undefined>;
   /** `read`'s text at once (for a synchronous view); undefined when absent, unusable or the life gone. */

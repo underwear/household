@@ -136,7 +136,7 @@ import { SourceSignins } from "./source-signins";
 import { PluginSignins, signinStoreDefs } from "./plugin-signins";
 import { RemovalHolds } from "./removal-holds";
 import { SigninFences, type FencePermit } from "./signin-fences";
-import { signinMarker } from "../core/signin-facts";
+import { signinMarker, staticSource } from "../core/signin-facts";
 import { namesSource, type CredentialSource, type Keeper, type SigninPhase, type SigninVm, type SigninVmMode, type SourceUtility } from "../core/credential-source";
 import { workspaceProblems } from "../core/workspace-problems";
 import { ChannelRegistry, channelBotKey, configCheck, configWarnings, knownChannelKinds, knownPlatforms, liveMap, messengerBots, workspaceOwnerProblems } from "./kinds";
@@ -189,7 +189,10 @@ export interface DaemonDeps {
   paths: Paths;
   config: ConfigStore;
   agents: Agents;
-  /** Sign-in keepers by source id, each in place of the one Household keeps itself, or besides them (tests). */
+  /**
+   * Sign-in keepers by source id, each in place of the one Household keeps itself, or besides them (tests). One of a stored
+   * source's id (Claude's) replaces its plugin's key source, its values bound to no life (a test's plain keeper).
+   */
   keepers?: ReadonlyMap<string, Keeper>;
   /**
    * How long a sign-in's bots that never run without a token go on placed once it is withdrawn, for a renewal under way
@@ -1274,9 +1277,9 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     seen: (value) => secretsSeen.remember([value]),
     keySources: keeperSources(sources, deps.keepers),
     // The plugins' key-target sources (p6-design.md §4.3): their run's end reaches their keys (N3).
-    pluginKeySources: () => plugins.keySources(),
+    pluginKeySources: () => plugins.keySources().filter((each) => !deps.keepers?.has(each.id)),
     // A stored source's values bound to its keys' lives and revisions (p68-design.md §3.7, A8).
-    keyLives: { stored: (id) => pluginSignins.keyLives().stored(id), life: (id, key) => pluginSignins.keyLives().life(id, key), current: (id, key, life) => pluginSignins.keyLives().current(id, key, life), publishable: (id, key, life, rev) => pluginSignins.keyLives().publishable(id, key, life, rev), holds: (id, key, life, value) => pluginSignins.keyLives().holds(id, key, life, value) },
+    keyLives: { stored: (id) => !deps.keepers?.has(id) && pluginSignins.keyLives().stored(id), life: (id, key) => pluginSignins.keyLives().life(id, key), current: (id, key, life) => pluginSignins.keyLives().current(id, key, life), publishable: (id, key, life, rev) => pluginSignins.keyLives().publishable(id, key, life, rev), holds: (id, key, life, value) => pluginSignins.keyLives().holds(id, key, life, value) },
     // The queue's job a prepare runs in, if any: its sources are told once it has finished (`SourceOut.reloaded`).
     jobEnded: () => queueJobs.current()?.ended,
     // A token that goes or comes back after a commit: placement follows (`tokenChanged`, below).
@@ -1656,7 +1659,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         const extra: PluginStatus[] = [...(unknown ? [{ id: "local", label: "local plugins", state: "failed", reason: `unknown until the plugin records can be read (${unknown})` }] : []), ...(loop ? [{ id: "local", label: "local plugins", state: "failed", reason: START_LOOP_WORDS }] : [])];
         return shown.length || extra.length ? { plugins: [...shown, ...extra] } : {};
       })(),
-      ...(() => { const signedOut = signedOutKeys([...placed, ...keylessNow()], appliedHousehold?.keys ?? [], (key) => sourceValues.hasToken(key), (key) => sourceValues.hasEnded(key)); return signedOut.length ? { signedOut } : {}; })(),
+      ...(() => { const signedOut = signedOutKeys([...placed, ...keylessNow()], appliedHousehold?.keys ?? [], (key) => sourceValues.hasToken(key), (key) => sourceValues.hasEnded(key), (key) => pluginSignins.withheld(key)); return signedOut.length ? { signedOut } : {}; })(),
       ...(() => { const pin = msbPin(pets.msbEnv(), pets.storageIdentities(), pets.msbExecutable(), pets.msbReach()); return pin ? { msbPin: pin } : {}; })(),
     };
   };
@@ -1707,7 +1710,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       kinds: knownChannelKinds().keys(), platforms: knownPlatforms().keys(),
       // The connector kinds core runs, and its sign-ins (their ids and their markers' names): no plugin may provide one.
       connectors: kinds.map((kind) => kind.provider),
-      credentialSources: knownCredentialSources().flatMap((source) => [source.id, source.marker.prefix.replace(/:+$/, "")]),
+      // A stored source's (its shipped facts: Claude's) is its registry plugin's, reserved for it alone (`signinKeeperOf`).
+      credentialSources: knownCredentialSources().filter((source) => !source.stored).flatMap((source) => [source.id, source.marker.prefix.replace(/:+$/, "")]),
       // Its own harnesses (p6-design.md §2.1): no plugin provides one while core does.
       harnesses: deps.agents.keys(),
       // Its own skills' names (p5-design.md §3.1): never a plugin's.
@@ -4099,10 +4103,16 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   const remindSignins = async () => {
     const household = appliedHousehold;
     if (!household) return;
-    for (const { source, live } of sources) {
+    // The built-in sources' sign-ins (their info), and the stored sources' (their canonical file's end, by core's facts):
+    // never an email of a stored source's in a chat (A7, O2).
+    const reminding = [
+      ...sources.map(({ source, live }) => ({ source, info: (key: Household["keys"][number]) => live.info(key.name, key.value) })),
+      ...pluginSignins.defs().map((def) => ({ source: staticSource(def.facts), info: (key: Household["keys"][number]) => { const times = pluginSignins.times(key); return times ? { endsAt: times.endsAt } : undefined; } })),
+    ];
+    for (const { source, info: infoOf } of reminding) {
       if (source.remindDays === undefined) continue;
       for (const key of household.keys.filter((key) => namesSource(source, key))) {
-        const info = live.info(key.name, key.value);
+        const info = infoOf(key);
         const said = `${source.id}.reminded.v1.${key.name}`;
         const reminder = info && signinReminder(source, key.name, info, Date.now(), records.get(said));
         if (!reminder) continue;

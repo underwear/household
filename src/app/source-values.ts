@@ -768,16 +768,22 @@ export class SourceValues {
    * (until a renewal starts or a token comes); else, while that generation's renewal is under way, what settles once it
    * has its outcome (or the key a token), or once `signal` aborts (the caller's bound): then it waits no more.
    */
-  private keyOutlook(key: string, signal?: AbortSignal, value?: string): { ended: true | "source-off" | "source-failed"; label?: string } | { renewal?: Promise<void>; none?: true } {
+  private keyOutlook(key: string, signal?: AbortSignal, value?: string, intended?: string): { ended: true | "source-off" | "source-failed"; label?: string } | { moved: true } | { renewal?: Promise<void>; none?: true; life?: string } {
     const source = this.keySourceOf(key);
+    // A stored source's key (its sign-ins core stores): the request is bound to the life it was first vetted under
+    // (`life`, "" while the key has none); asked again with that binding (after a hold, right before it goes), a life
+    // changed meanwhile (signed in again, removed and added) is `moved`: 503, tried again, never the successor's token.
+    const life = source && this.storedSource(source.id) ? this.liveLife(source.id, key) : undefined;
+    if (intended !== undefined && life !== undefined && intended !== life) return { moved: true };
+    const bound = life === undefined ? {} : { life };
     // A failed plugin's source (N3) is neither on nor off: what it holds is used until its hold ends, then refused.
     const failed = source && this.failedNow(source) ? source : undefined;
     if (source && !failed && !this.keySourceOn(source)) return { ended: "source-off", ...(source.plugin ? { label: source.plugin.label } : {}) };
     // The keys' generations decide, never a file alone: what the gateway found in it (`value`) is used only while it is
     // a current token of the generation in force, or of the one its reload is applying now (the snapshot its apply wrote).
-    if (value !== undefined && (value === this.currentToken(this.keysInForce, key) || value === this.currentToken(this.keysPending, key))) return {};
+    if (value !== undefined && (value === this.currentToken(this.keysInForce, key) || value === this.currentToken(this.keysPending, key))) return bound;
     // Anything else on disk (a token run out or withdrawn that a write could not correct): not used, as if none.
-    const none = value === undefined ? {} : { none: true as const };
+    const none = value === undefined ? bound : { none: true as const, ...bound };
     const renewal = this.keyRenewals.get(key);
     const ended = this.keysInForce?.ended.has(key) === true && this.currentToken(this.keysInForce, key) === undefined;
     // A failed source's key with no token held any more, and no renewal finishing under its lease: refused in its own words.
@@ -792,6 +798,11 @@ export class SourceValues {
         signal?.addEventListener("abort", finish, { once: true });
       }),
     };
+  }
+
+  /** Stored source `source`'s key `key`'s life now ("" while it has none, or it is revoked): what a request is bound to. */
+  private liveLife(source: string, key: string): string {
+    try { return this.deps.keyLives!.life(source, key) ?? ""; } catch { return ""; }
   }
 
   /** Key `key`'s token in `stage` now, unless it has run out (or `stage` is no generation whose tokens count). */
@@ -1194,10 +1205,11 @@ export class SourceValues {
    * behind, its deletion failed, is not used), and, while a renewal is under way, what settles once it is over, a value
    * comes, or `signal` aborts.
    */
-  outlook(file: string, signal?: AbortSignal, binding?: string, value?: string): { ended: true | "source-off" | "source-failed"; label?: string; elsewhere?: true } | { renewal?: Promise<void>; none?: true } {
-    // A key's file (a sign-in's token): asked before what the gateway found in it (`value`; none: empty) is used.
+  outlook(file: string, signal?: AbortSignal, binding?: string, value?: string): { ended: true | "source-off" | "source-failed"; label?: string; elsewhere?: true } | { moved: true } | { renewal?: Promise<void>; none?: true; life?: string } {
+    // A key's file (a sign-in's token): asked before what the gateway found in it (`value`; none: empty) is used; for a
+    // stored source's key, `binding` is the life the request was first vetted under (`life` in that answer).
     const key = keyOfSecret(file);
-    if (key !== undefined) return this.keyOutlook(key, signal, value);
+    if (key !== undefined) return this.keyOutlook(key, signal, value, binding);
     // A host of the secret's its source gives no values for: refused there, whatever the source has.
     if (isUnfilledSecret(file)) return { ended: true, elsewhere: true };
     const entry = this.live.get(file);

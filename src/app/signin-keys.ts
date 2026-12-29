@@ -605,7 +605,8 @@ export class SigninKeys {
       let kept: Record<string, unknown> = {};
       try { const value: unknown = current ? JSON.parse(current.text) : {}; if (value && typeof value === "object" && !Array.isArray(value)) kept = value as Record<string, unknown>; } catch { kept = {}; }
       const next = { ...(parsed as Record<string, unknown>) };
-      for (const field of [def.facts.meta.email, def.facts.meta.orgName]) {
+      // The owner-facing fields (an older release's email field too, M4) stay as they are: never the plugin's to change.
+      for (const field of [def.facts.meta.email, def.facts.meta.orgName, def.facts.meta.legacyEmail]) {
         if (field === undefined) continue;
         if (Object.hasOwn(kept, field)) next[field] = kept[field];
         else delete next[field];

@@ -1,5 +1,8 @@
 import type { SubscriptionMarker } from "./agent";
+import type { BackupData } from "./backup-data";
+import type { CredentialSource } from "./credential-source";
 import type { Provider } from "./keys";
+import type { SigninSetup } from "./onboarding";
 
 /*
  * The shipped facts of a plugin's key source (p68-design.md §2.1): what core knows of a sign-in source without its
@@ -25,15 +28,27 @@ export interface SigninMetaFacts {
   readonly account: string;
   readonly email?: string;
   readonly orgName?: string;
+  /**
+   * Where an older release kept the email (M4: one that release says in its bots' chats after a downgrade). Shown to the
+   * owner when `email` is absent; never written by a new sign-in (left out of what C0 keeps), kept as it was by a renewal.
+   */
+  readonly legacyEmail?: string;
 }
 
-/** A sign-in source's link, pinned: its origin and path exactly, these parameters with these values, these present. */
+/**
+ * A sign-in source's link, pinned: its origin and path exactly, these parameters with these values, these present; and,
+ * when `query` is given, its whole query (without `?`) of that anchored pattern (a short link of one opaque part).
+ */
 export interface SigninLinkPin {
   readonly origin: string;
   readonly path: string;
   readonly params: Readonly<Record<string, string>>;
   readonly required: readonly string[];
+  readonly query?: RegExp;
 }
+
+/** When a sign-in's current token runs out and when the sign-in itself ends (epoch ms), as its canonical file says. */
+export interface SigninTimes { readonly expiresAt?: number; readonly endsAt?: number }
 
 /** What Household ships of a plugin's key source (`LegacyGrant.signinSource`). */
 export interface SigninFacts {
@@ -56,7 +71,8 @@ export interface SigninFacts {
   readonly meta: SigninMetaFacts;
   /** A code typed back: its whole shape. */
   readonly code: RegExp;
-  readonly link: SigninLinkPin;
+  /** Its link's pin, or the pins of the forms it may take (each measured on the shipped harness). */
+  readonly link: SigninLinkPin | readonly SigninLinkPin[];
   /** The plans a sign-in may say it is on; absent: it says none. */
   readonly plans?: readonly string[];
   /** The note every key it adds gets (fixed: never what a provider said). */
@@ -74,7 +90,19 @@ export interface SigninFacts {
   readonly secrets: (files: Readonly<Record<string, string>>) => readonly string[];
   /** Days before a sign-in ends its bots' chats are reminded; absent: never. */
   readonly remindDays?: number;
+  /** Its canonical file's times (pure; undefined when it doesn't parse): the owner's `expiresAt`, reminders' end. */
+  readonly times?: (canonical: string) => SigninTimes | undefined;
+  /** What signing in through it means for the owner, said before a sign-in starts (plain sentences). */
+  readonly about?: readonly string[];
+  /** How setup offers its sign-in (the admin's setup and Keys, `house onboard`). */
+  readonly setup?: SigninSetup;
+  /** Its data in a backup: absent, excluded with the marker's label. */
+  readonly backup?: BackupData;
 }
+
+/** The pins of `facts`' link, as a list. */
+export const linkPins = (facts: Pick<SigninFacts, "link">): readonly SigninLinkPin[] => (isPinList(facts.link) ? facts.link : [facts.link]);
+const isPinList = (link: SigninLinkPin | readonly SigninLinkPin[]): link is readonly SigninLinkPin[] => Array.isArray(link);
 
 /** Plain names of a store (its folder, each file): one lower-case segment, no dotfile. */
 const STORE_NAME = /^(?=.{1,63}$)[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)*$/;
@@ -93,7 +121,9 @@ export function signinFactsProblem(facts: SigninFacts): string | undefined {
   if (!facts.code.source.startsWith("^") || !facts.code.source.endsWith("$")) return "its code pattern is anchored";
   if (!facts.status.length || !facts.status.every((part) => typeof part === "string" && part.length > 0)) return "its status command has parts";
   if (!facts.exchange.length || !facts.exchange.every((part) => typeof part === "string" && part.length > 0)) return "its exchange command has parts";
-  if (!/^https:\/\/[a-z0-9.-]+(?::\d+)?$/.test(facts.link.origin) || !facts.link.path.startsWith("/")) return "its link is pinned to an https origin and a path";
+  const pins = linkPins(facts);
+  if (!pins.length || pins.some((pin) => !/^https:\/\/[a-z0-9.-]+(?::\d+)?$/.test(pin.origin) || !pin.path.startsWith("/"))) return "its link is pinned to an https origin and a path";
+  if (pins.some((pin) => pin.query !== undefined && (!pin.query.source.startsWith("^") || !pin.query.source.endsWith("$")))) return "its link's query pattern is anchored";
   if (!facts.harnesses.length) return "it names the harnesses its keys run on";
   return undefined;
 }
@@ -252,7 +282,9 @@ export function checkSignin(facts: SigninFacts, given: SigninResultIn, echo: Ech
   const full: EchoContext = { ...echo, secrets };
   if (echoes(account, { ...full, prefixes: [] }, ACCOUNT_CODE_RUN)) return { refused: "echo" };
   // Its owner-facing fields: only those that pass are kept (a field that fails is left out, never stored to be hidden).
+  // Where an older release kept the email is never written by a new sign-in (M4): that release says it in chats.
   let projected = false;
+  if (facts.meta.legacyEmail !== undefined && Object.hasOwn(meta, facts.meta.legacyEmail)) { delete meta[facts.meta.legacyEmail]; projected = true; }
   for (const [kind, field] of [["email", facts.meta.email], ["orgName", facts.meta.orgName]] as const) {
     if (field === undefined || !Object.hasOwn(meta, field)) continue;
     if (shownFieldProblem(kind, meta[field], full)) { delete meta[field]; projected = true; }
@@ -280,7 +312,9 @@ export function signinDisplay(facts: SigninFacts, metaText: string | undefined, 
   const meta = metaText === undefined ? undefined : jsonObject(metaText);
   if (!meta || meta[facts.meta.account] !== account) return {};
   const out: SigninDisplay = {};
-  for (const [kind, field] of [["email", facts.meta.email], ["orgName", facts.meta.orgName]] as const) {
+  // An older release's pair keeps its email where that release wrote it (M4): shown, checked the same, when the new field is absent.
+  const email = facts.meta.email !== undefined && Object.hasOwn(meta, facts.meta.email) ? facts.meta.email : facts.meta.legacyEmail;
+  for (const [kind, field] of [["email", email], ["orgName", facts.meta.orgName]] as const) {
     if (field === undefined || !Object.hasOwn(meta, field)) continue;
     out[kind] = shownFieldProblem(kind, meta[field], echo) ? HIDDEN_FIELD : (meta[field] as string);
   }
@@ -289,7 +323,8 @@ export function signinDisplay(facts: SigninFacts, metaText: string | undefined, 
 
 /**
  * The one link a sign-in's prompt holds, checked by its pin (§2.3): exactly one `https://` link, its origin and path
- * the pin's, each pinned parameter once with its value, each required one present and not empty. Its URL, or why not.
+ * one pin's, each of that pin's parameters once with its value, each required one present and not empty, and its whole
+ * query of the pin's pattern when it has one. Its URL, or why not.
  */
 export function pinnedLink(facts: Pick<SigninFacts, "link">, prompt: unknown): { url: string } | { problem: string } {
   if (typeof prompt !== "string" || prompt.length > 8192) return { problem: "the sign-in gave no link" };
@@ -297,16 +332,23 @@ export function pinnedLink(facts: Pick<SigninFacts, "link">, prompt: unknown): {
   if (links.length !== 1) return { problem: "the sign-in gave no single link" };
   let url: URL;
   try { url = new URL(links[0]!); } catch { return { problem: "the sign-in's link is not a link" }; }
-  if (url.origin !== facts.link.origin || url.pathname !== facts.link.path || url.username || url.password || url.hash) return { problem: "the sign-in's link is not where this sign-in goes" };
-  for (const [name, value] of Object.entries(facts.link.params)) {
+  if (url.username || url.password || url.hash) return { problem: "the sign-in's link is not where this sign-in goes" };
+  return linkPins(facts).some((pin) => matchesPin(pin, url)) ? { url: url.href } : { problem: "the sign-in's link is not where this sign-in goes" };
+}
+
+/** Whether `url` is of pin `pin`: its origin and path, its pinned and required parameters, its query's pattern. */
+function matchesPin(pin: SigninLinkPin, url: URL): boolean {
+  if (url.origin !== pin.origin || url.pathname !== pin.path) return false;
+  if (pin.query !== undefined && !pin.query.test(url.search.slice(1))) return false;
+  for (const [name, value] of Object.entries(pin.params)) {
     const values = url.searchParams.getAll(name);
-    if (values.length !== 1 || values[0] !== value) return { problem: "the sign-in's link is not where this sign-in goes" };
+    if (values.length !== 1 || values[0] !== value) return false;
   }
-  for (const name of facts.link.required) {
+  for (const name of pin.required) {
     const values = url.searchParams.getAll(name);
-    if (values.length !== 1 || !values[0]) return { problem: "the sign-in's link is not where this sign-in goes" };
+    if (values.length !== 1 || !values[0]) return false;
   }
-  return { url: url.href };
+  return true;
 }
 
 /** Why `code` is not a code of `facts` (fixed words), or undefined. */
@@ -338,3 +380,25 @@ export function signinFlowCode(thrown: unknown): SigninFlowCode {
 /** Whether a key's note is one an older release generated from the provider's answer (M4): shown as the fixed note. */
 export const legacyGeneratedNote = (facts: Pick<SigninFacts, "legacyNote">, note: string | undefined): boolean =>
   note !== undefined && facts.legacyNote !== undefined && facts.legacyNote.test(note);
+
+/**
+ * The declaration of a stored source as the rest of Household reads a credential source (`CredentialSource`), from its
+ * shipped facts alone (p68-design.md §2.1): typed-marker and paste-over refusals, the Keys page, setup, offline facts,
+ * reminders and backups find it whatever its plugin's state. It boots nothing and is never started (`stored`).
+ */
+export function staticSource(facts: SigninFacts): CredentialSource {
+  return Object.freeze({
+    id: facts.id,
+    harness: facts.harnesses[0]!,
+    marker: signinMarker(facts),
+    provider: facts.provider,
+    service: facts.service,
+    folder: facts.folder,
+    connect: "code" as const,
+    ...(facts.about ? { about: facts.about } : {}),
+    ...(facts.setup ? { setup: facts.setup } : {}),
+    ...(facts.remindDays === undefined ? {} : { remindDays: facts.remindDays }),
+    backup: facts.backup ?? { kind: "excluded" as const, label: facts.marker.label, why: `a restored Household signs in to ${facts.service} again` },
+    stored: true as const,
+  });
+}

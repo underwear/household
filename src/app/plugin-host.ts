@@ -1381,6 +1381,12 @@ function readScript(path: string): string {
 export class PluginHost {
   /** The calls into a stored source's sign-in flow (`signinFlow`): only their code runs commands on its sign-in VMs (m2). */
   private readonly signinCalls = new WeakSet<CallRecord>();
+  /**
+   * Core's own refusals of a sign-in VM (`ctx.agents.utility`: Household starting, a workspace named for its sign-in VMs,
+   * the plugin turned off), by identity: a sign-in flow that lets one through is said in core's words, which no plugin
+   * can forge (its own throws are classified, H1).
+   */
+  private readonly coreRefusals = new WeakSet<object>();
   private readonly entries = new Map<string, Entry>();
   /**
    * The digest of each local plugin's code this run has tried to import, by id, set before the import (a load that
@@ -1731,11 +1737,17 @@ export class PluginHost {
       const gen = activation.gen;
       // Classified inside the host call (H1): what the plugin throws, synchronously or as a rejection, becomes a fixed
       // code there and is never handed to the call's generic failure (its log line), nor to the owner.
-      const guarded = <T>(run: () => T | Promise<T>) => (): Promise<{ value: T } | { refused: SigninFlowCode }> => {
-        try { return Promise.resolve(run()).then((value) => ({ value }), (thrown: unknown) => ({ refused: signinFlowCode(thrown) })); }
-        catch (thrown) { return Promise.resolve({ refused: signinFlowCode(thrown) }); }
+      // Core's own refusal of its sign-in VM, passed through as it was (by identity), is said in core's words.
+      const classify = (thrown: unknown): { refused: SigninFlowCode } | { core: HouseholdError } => (thrown instanceof HouseholdError && this.coreRefusals.has(thrown) ? { core: thrown } : { refused: signinFlowCode(thrown) });
+      const guarded = <T>(run: () => T | Promise<T>) => (): Promise<{ value: T } | { refused: SigninFlowCode } | { core: HouseholdError }> => {
+        try { return Promise.resolve(run()).then((value) => ({ value }), classify); }
+        catch (thrown) { return Promise.resolve(classify(thrown)); }
       };
-      const outcome = <T>(out: { value: T } | { refused: SigninFlowCode }): T => { if ("refused" in out) throw new SigninFlowRefused(out.refused); return out.value; };
+      const outcome = <T>(out: { value: T } | { refused: SigninFlowCode } | { core: HouseholdError }): T => {
+        if ("core" in out) throw out.core;
+        if ("refused" in out) throw new SigninFlowRefused(out.refused);
+        return out.value;
+      };
       return {
         start: async (attempt, progress) => outcome(await this.call(entry.id, gen, "its sign-in's start", guarded(() => flow.start(attempt, (phase) => { if (["queued", "image", "booting", "login"].includes(phase)) progress(phase); })), { record: (record) => this.signinCalls.add(record) })),
         finish: async (attempt, code) => outcome(await this.call(entry.id, gen, "its sign-in's finish", guarded(() => flow.finish(attempt, code)), { record: (record) => this.signinCalls.add(record) })) as SigninResultIn,
@@ -3208,7 +3220,7 @@ export class PluginHost {
         const label = entry.described?.credentialSources?.find((each) => each.id === source)?.label ?? entry.label;
         const hosts = declared.hosts.flatMap((text) => { const host = secretHost(text); return "problem" in host ? [] : [host]; });
         let handed: UtilityVm | undefined;
-        const vm = await this.deps.utilityVms!.open({
+        const opening = this.deps.utilityVms!.open({
           source, service: label, utility: { image: declared.image.harness, home: declared.home, env: declared.env ?? {} }, hosts, purpose,
           // Its listener is its own code: under its generation, never failing the start.
           ...(typeof progress === "function" ? { progress: (phase: UtilityPhase) => {
@@ -3230,6 +3242,10 @@ export class PluginHost {
             held.delete(handed);
             for (const lease of [...gen.leases]) if (lease.vms.has(handed)) lease.end();
           },
+        });
+        const vm = await opening.catch((error: unknown) => {
+          if (error instanceof HouseholdError) this.coreRefusals.add(error);
+          throw error;
         });
         handed = vm;
         // Its run may have ended since that last check (a turn of the event loop): closed, never handed over.

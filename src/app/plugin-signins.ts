@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { SourceFlow } from "./source-signins";
 import type { SigninRun } from "./plugin-host";
 import { HouseholdError } from "../core/errors";
+import type { SigninWithheld } from "../core/credential-source";
 import type { Household } from "../core/household";
 import type { AgentKey } from "../core/keys";
 import type { Lease, PluginSigninsApi, PluginSigninStore } from "../core/plugin";
@@ -242,6 +243,7 @@ export class PluginSignins {
     return Object.freeze({
       key, account,
       current: () => run.alive() && this.lives.isCurrent(source, key, life),
+      withheld: () => { const now = this.lives.of(source, key); return run.alive() && now?.id === life ? now.withheld : undefined; },
       read: async (file: string) => { const read = await on(() => keys.read(source, key, life, file)); if (!run.alive()) throw new StoreRevoked(key); return read; },
       readNow: (file: string) => (run.alive() ? keys.readNow(source, key, life, file) : undefined),
       candidate: async () => { const found = await on(() => keys.candidate(source, key, life)); if (!run.alive()) throw new StoreRevoked(key); return found; },
@@ -346,18 +348,54 @@ export class PluginSignins {
 
   // ---- the owner's display (§2.3, M4) -----------------------------------------------------------------------------
 
-  /** Key `key`'s sign-in as its owner is shown it: its email and org name, each checked again now; none when not a store's. */
+  /**
+   * Key `key`'s sign-in as its owner is shown it (§2.3, m7): its email and org name, each checked again now; its plan
+   * (allowlisted), when its token runs out and the sign-in ends (the canonical file's times), when it was last renewed;
+   * and why it is withheld, when it is. None when not a store's key, or when its store has nothing of it.
+   */
   display(key: Pick<AgentKey, "name" | "provider" | "value">): KeySignin | undefined {
     const def = this.defOfKey(key);
     if (!def) return undefined;
     const account = signinMarker(def.facts).account(key.value);
+    if (account === undefined) return undefined;
+    if (this.fences.of(key.name)?.kind === "stuck") return { expiresAt: 0, withheld: "stuck" };
     const life = this.lives.of(def.facts.id, key.name);
-    if (account === undefined || !life || life.state === "revoked" || life.withheld) return undefined;
+    if (!life || life.state === "revoked") return undefined;
     const meta = this.keys.readNow(def.facts.id, key.name, life.id, def.facts.meta.file);
     const canonical = this.keys.readNow(def.facts.id, key.name, life.id, def.facts.canonical);
-    if (meta === undefined || canonical === undefined) return undefined;
-    const shown = signinDisplay(def.facts, meta, account, { secrets: [...this.deps.secrets(), ...tokenRuns(canonical)], prefixes: this.deps.stores.map((each) => each.facts.marker.prefix) });
-    return { ...shown, expiresAt: 0 };
+    if (meta === undefined && canonical === undefined) return life.withheld ? { expiresAt: 0, withheld: life.withheld } : undefined;
+    const shown = signinDisplay(def.facts, meta, account, { secrets: [...this.deps.secrets(), ...tokenRuns(canonical ?? "")], prefixes: this.deps.stores.map((each) => each.facts.marker.prefix) });
+    let times: { expiresAt?: number; endsAt?: number } | undefined;
+    try { times = canonical === undefined ? undefined : def.facts.times?.(canonical); } catch { times = undefined; }
+    const fields = (() => { try { const value: unknown = meta === undefined ? undefined : JSON.parse(meta); return value && typeof value === "object" && !Array.isArray(value) && (value as Record<string, unknown>)[def.facts.meta.account] === account ? value as Record<string, unknown> : {}; } catch { return {}; } })();
+    const plan = typeof fields.subscriptionType === "string" && (def.facts.plans ?? []).includes(fields.subscriptionType) ? fields.subscriptionType : undefined;
+    const renewedAt = typeof fields.renewedAt === "number" && Number.isFinite(fields.renewedAt) ? fields.renewedAt : undefined;
+    return {
+      ...shown,
+      ...(plan === undefined ? {} : { subscriptionType: plan }),
+      expiresAt: typeof times?.expiresAt === "number" && Number.isFinite(times.expiresAt) ? times.expiresAt : 0,
+      ...(typeof times?.endsAt === "number" && Number.isFinite(times.endsAt) ? { endsAt: times.endsAt } : {}),
+      ...(renewedAt === undefined ? {} : { renewedAt }),
+      ...(life.withheld ? { withheld: life.withheld } : {}),
+    };
+  }
+
+  /** Why store key `key` (as household.yaml has it) is withheld now, if it is (status and doctor say it, m7). */
+  withheld(key: Pick<AgentKey, "name" | "provider" | "value">): SigninWithheld | undefined {
+    const def = this.defOfKey(key);
+    if (!def) return undefined;
+    if (this.fences.of(key.name)?.kind === "stuck") return "stuck";
+    const life = this.lives.of(def.facts.id, key.name);
+    return life && life.state !== "revoked" ? life.withheld : undefined;
+  }
+
+  /** Each store key's times as reminders read them (its sign-in's end), from its canonical file; none when withheld. */
+  times(key: Pick<AgentKey, "name" | "provider" | "value">): { endsAt?: number } | undefined {
+    const def = this.defOfKey(key);
+    const life = def && this.lives.of(def.facts.id, key.name);
+    if (!def || !life || life.state === "revoked" || life.withheld) return undefined;
+    const canonical = this.keys.readNow(def.facts.id, key.name, life.id, def.facts.canonical);
+    try { return canonical === undefined ? undefined : def.facts.times?.(canonical); } catch { return undefined; }
   }
 
   /** The note a store's key is shown with: an older release's generated note shows as the fixed one (M4), an owner's as written. */

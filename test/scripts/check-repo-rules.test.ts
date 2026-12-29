@@ -465,6 +465,10 @@ describe("vendor names", () => {
     expect(vendorHits("src/agent-adapters/claude-code-tmux/x.ts", src)).toEqual([]);
     expect(vendorHits("src/app/channels.ts", src)).toEqual([]);
     expect(vendorHits("src/app/claude-signins.ts", src)).toHaveLength(4);
+    // A sign-in plugin's folder named after its vendor (`plugins/claude-signin/`) is that vendor's home, no other's.
+    expect(vendorHits("src/plugins/claude-signin/x.ts", 'const claude = "claude.ai";\n')).toEqual([]);
+    expect(vendorHits("src/plugins/claude-signin/x.ts", src)).toEqual(["1 slack identifier", "1 slack string", "3 slack package"]);
+    expect(vendorHits("src/plugins/claude-signins/x.ts", 'const claude = 1;\n')).toHaveLength(1);
     // A folder only starting with a vendor's name is no home of it (`slackers/`), nor one named for another's connector.
     expect(vendorHits("src/plugins/slackers/x.ts", src)).toHaveLength(4);
     expect(vendorHits("src/plugins/google-connector/x.ts", src)).toHaveLength(4);

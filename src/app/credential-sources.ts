@@ -81,7 +81,8 @@ export interface StartedSource { source: CredentialSource; live: LiveCredentialS
 
 /** The sources started, in the registry's order, each in its own folder beside `configFile`. */
 export function startCredentialSources(sources: Iterable<CredentialSource>, configFile: string, deps: (source: CredentialSource) => Omit<CredentialSourceDeps, "root">): StartedSource[] {
-  return [...sources].map((source) => {
+  // A stored source (its plugin keeps its keys, core its files: p68-design.md §2.1) is never started here.
+  return [...sources].flatMap((source) => (source.start ? [source as CredentialSource & Required<Pick<CredentialSource, "start">>] : [])).map((source) => {
     const root = credentialRoot(configFile, source);
     // Its forget deletes through core's checked removal (infra/key-folders.ts), under its own lock.
     return { source, live: source.start({

@@ -5407,11 +5407,11 @@ test("a stop waits for a sign-in renewal under way, whichever harness's keeper r
 
 test("a sign-in renewal's commands are lasting (a stop's cancel spares them), whatever harness's source boots its VM; a new sign-in's are not", async () => {
   const { paths, config, runtime, deps } = setup();
-  runtime.output = (container) => container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?code=true&state=fixture" : READY;
-  const { SigninStore, claudeSignin } = await import("../../src/agent-adapters/claude-code-tmux/credential-source");
-  const { credentialRoot } = await import("../../src/app/credential-sources");
+  runtime.output = (container) => container.startsWith("household-utility-") ? "https://claude.ai/oauth/authorize?z-5ZKx9cfAuozgUxafFhnRw3NUTSsmQHFGEfmhgbGNM6A" : READY;
+  const { seedLegacyPair } = await import("../plugins/claude-signin-kit");
+  const { dirname } = await import("node:path");
   // A sign-in due for renewal: the keeper's first look publishes it, its timer renews it a second later.
-  await new SigninStore(credentialRoot(paths.configFile, claudeSignin)).save("sub", { accessToken: "sk-ant-oat01-due", refreshToken: "sk-ant-ort01-due", expiresAt: Date.now() + 30 * 60_000, refreshTokenExpiresAt: Date.now() + 20 * 86_400_000, scopes: ["user:inference"] }, { orgId: "org-1" }, Date.now());
+  seedLegacyPair(dirname(paths.configFile), "sub", { accessToken: "sk-ant-oat01-due-0123456789", refreshToken: "sk-ant-ort01-due-0123456789", expiresAt: Date.now() + 30 * 60_000, refreshTokenExpiresAt: Date.now() + 20 * 86_400_000, scopes: ["user:inference"] }, { orgId: "org-1" });
   await config.createHouse("work");
   await config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
   await config.addPet("work", "chair", { title: "Chair", key: "sub" });

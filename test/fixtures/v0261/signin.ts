@@ -1,3 +1,6 @@
+// FROZEN: v0.26.1's built-in Claude sign-in source (`git show v0.26.1:src/agent-adapters/claude-code-tmux/signin.ts`), its
+// imports pointed at today's core and nothing else changed. The old reader of the release gates (p68-design.md §8:
+// old-reader fixtures, re-upgrade) and a VM-booting keeper for SourceValues' suites. Never edit its behaviour.
 /*
  * A Claude sign-in Household holds: the full claude.ai login of Claude Code (scope user:mcp_servers, so the bots get
  * the account's claude.ai connectors), made and renewed by Claude Code itself in a throwaway VM of this harness's
@@ -9,9 +12,9 @@
  * dying at once; the refresh token ends about 29 days after the sign-in, renewals not moving that day.
  */
 
-import type { SubscriptionMarker } from "../../core/agent";
-import type { SigninVmExec } from "../../core/credential-source";
-import { HouseholdError } from "../../core/errors";
+import type { SubscriptionMarker } from "../../../src/core/agent";
+import type { SigninVmExec } from "../../../src/core/credential-source";
+import { HouseholdError } from "../../../src/core/errors";
 
 /** A key's value for a sign-in Household holds: a reference, no credential (the tokens stay in Household's files). */
 export const SIGNIN_PREFIX = "claude-signin:";

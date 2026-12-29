@@ -74,11 +74,31 @@ export interface SigninInfo {
   email?: string;
   orgName?: string;
   subscriptionType?: string;
-  /** When its current token runs out (renewed well before). */
+  /** When its current token runs out (renewed well before); 0 when not known. */
   expiresAt: number;
   /** When the sign-in itself ends. */
   endsAt?: number;
   renewedAt?: number;
+  /** Why its token is served to no one now (a stored source's key: p68-design.md §3.6, A4), with its repair (`withheldWords`). */
+  withheld?: SigninWithheld;
+}
+
+/**
+ * Why a stored sign-in's token is served to no one (p68-design.md §3.6, A4): a renewal's result waits to be checked
+ * (`pending`), a check found it another account's (`foreign`), its files don't match its key (`mismatch`), a crash left
+ * its data unfinished (`incomplete`), or it couldn't be checked as Household started (`stuck`).
+ */
+export type SigninWithheld = "pending" | "foreign" | "mismatch" | "incomplete" | "stuck";
+
+/** What the owner is told of a withheld sign-in, with its repair (`again`: how to sign key `key` in again). */
+export function withheldWords(state: SigninWithheld, again: string): string {
+  switch (state) {
+    case "pending": return `a renewal's new tokens wait to be checked (Household checks again every 5 minutes); its bots get no answers meanwhile. If it stays so, sign in again: ${again}`;
+    case "foreign": return `a renewal came back signed in to another account: it is kept aside and never used. Sign in again (${again}), or remove the key`;
+    case "mismatch": return `its sign-in data doesn't match the key: sign in again (${again})`;
+    case "incomplete": return `a crash left its sign-in data unfinished: sign in again (${again}), or remove the key`;
+    case "stuck": return `its sign-in data couldn't be checked as Household started: restart Household to check it again, or sign in again (${again}), or remove the key`;
+  }
 }
 
 /** The account a new sign-in is of, as its provider says. */
@@ -349,7 +369,13 @@ export interface CredentialSource {
    * Household signs in again (its keys say so).
    */
   readonly backup: BackupData;
-  start(deps: CredentialSourceDeps): LiveCredentialSource;
+  /**
+   * A source whose sign-ins core stores for the registry's plugin of it (p68-design.md §2.1: its declaration built from
+   * Household's shipped facts, `staticSource`): never started here; its plugin keeps its keys, core its files.
+   */
+  readonly stored?: true;
+  /** Starts it (a built-in source's); absent for a stored one (its plugin does the IO). */
+  start?(deps: CredentialSourceDeps): LiveCredentialSource;
 }
 
 /** The VM a credential source's sign-ins and renewals boot (`CredentialSource.utility`). */

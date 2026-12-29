@@ -334,21 +334,19 @@ test("one stop controller: a harness's breaker retry waiting for the config lock
 }, 60_000);
 
 test("one stop controller: a built-in keeper running in the start sees mayRenew false right after the signal (synchronously)", async () => {
-  const { SigninStore: Store, claudeSignin: source } = await import("../../src/agent-adapters/claude-code-tmux/credential-source");
-  const { credentialRoot } = await import("../../src/app/credential-sources");
+  // A built-in source's keeper (Codex's: Claude's sign-ins are its plugin's since P6.8), injected.
   const f = await householdFixture();
   f.runtime.output = () => "READY";
-  await new Store(credentialRoot(f.paths.configFile, source)).save("sub", { accessToken: "sk-ant-oat01-fixture", refreshToken: "sk-ant-ort01-fixture", expiresAt: Date.now() + 8 * 3_600_000, refreshTokenExpiresAt: Date.now() + 20 * 86_400_000, scopes: ["user:inference"] }, { orgId: "org-1" }, Date.now());
-  await f.config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
-  await f.config.addPet(FIXTURE.house, "chair", { title: "Chair", agent: "claude-code-tmux", key: "sub" });
+  await f.config.addKey("sub", { provider: "openai", value: "codex-chatgpt:account-1" });
+  await f.config.addPet(FIXTURE.house, "chair", { title: "Chair", agent: "codex-app-server", key: "sub" });
   const stopControl = new StopController();
   const seen: boolean[] = [];
-  const keepers = new Map([["claude-signin", async (options: import("../../src/core/credential-source").KeeperOptions) => {
+  const keepers = new Map([["codex-chatgpt", async (options: import("../../src/core/credential-source").KeeperOptions) => {
     seen.push(options.mayRenew!());
     // The signal comes while the start is still in this first look.
     stopControl.begin(Date.now());
     seen.push(options.mayRenew!());
-    for (const { name } of options.keys) await options.onToken(name, "sk-ant-oat01-fixture");
+    for (const { name } of options.keys) await options.onToken(name, "codex-access-token-fixture-0123456789");
     return { stop() {} };
   }]]);
   const daemon = await f.start({ keepers, stopControl });
@@ -409,18 +407,16 @@ test("as a process: a start interrupted by the signal whose cleanup ends past th
 test("a start that fails on its own begins the stop before any cleanup (no renewal may start from there), and a renewal already under way saves before the start rejects", async () => {
   const { EventLog } = await import("../../src/infra/event-log");
   const { ApprovalService } = await import("../../src/app/approvals");
-  const { SigninStore: Store, claudeSignin: source } = await import("../../src/agent-adapters/claude-code-tmux/credential-source");
-  const { credentialRoot } = await import("../../src/app/credential-sources");
+  // A built-in source's keeper (Codex's: Claude's sign-ins are its plugin's since P6.8), injected.
   const f = await householdFixture();
   f.runtime.output = () => "READY";
-  await new Store(credentialRoot(f.paths.configFile, source)).save("sub", { accessToken: "sk-ant-oat01-fixture", refreshToken: "sk-ant-ort01-fixture", expiresAt: Date.now() + 8 * 3_600_000, refreshTokenExpiresAt: Date.now() + 20 * 86_400_000, scopes: ["user:inference"] }, { orgId: "org-1" }, Date.now());
-  await f.config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
-  await f.config.addPet(FIXTURE.house, "chair", { title: "Chair", agent: "claude-code-tmux", key: "sub" });
+  await f.config.addKey("sub", { provider: "openai", value: "codex-chatgpt:account-1" });
+  await f.config.addPet(FIXTURE.house, "chair", { title: "Chair", agent: "codex-app-server", key: "sub" });
   let keeper: import("../../src/core/credential-source").KeeperOptions | undefined;
   let savedAt = 0;
-  const keepers = new Map([["claude-signin", async (options: import("../../src/core/credential-source").KeeperOptions) => {
+  const keepers = new Map([["codex-chatgpt", async (options: import("../../src/core/credential-source").KeeperOptions) => {
     keeper = options;
-    for (const { name } of options.keys) await options.onToken(name, "sk-ant-oat01-fixture");
+    for (const { name } of options.keys) await options.onToken(name, "codex-access-token-fixture-0123456789");
     // A renewal already under way (its exchange handed the refresh token in): its new tokens save 600 ms from now.
     options.renewing!("sub", true);
     setTimeout(() => { savedAt = Date.now(); options.renewing!("sub", false); }, 600);

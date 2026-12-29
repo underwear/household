@@ -78,11 +78,11 @@ export interface Rig {
   syncs: { fail?: (folder: string) => void };
 }
 
-/** The core pieces over `dir` (a fresh one when not given): what a fresh process would have. */
-export function rig(dir: string = tempDir()): Rig {
+/** The core pieces over `dir` (a fresh one when not given): what a fresh process would have; another source's facts too. */
+export function rig(dir: string = tempDir(), facts: SigninFacts = FIXTURE_FACTS, plugin = "signer"): Rig {
   const config = new ConfigStore(join(dir, "household.yaml"), knownChannelKinds, []);
-  const root = join(dir, FIXTURE_FACTS.folder);
-  const def: SigninStoreDef = { facts: FIXTURE_FACTS, plugin: "signer", root };
+  const root = join(dir, facts.folder);
+  const def: SigninStoreDef = { facts, plugin, root };
   const fences = new SigninFences();
   const lives = new SigninLives();
   const seams: SeamAction[] = [];
@@ -177,7 +177,8 @@ export async function signedInKey(r: Rig, key = "k", account = "org-a", token?: 
 /** A full reload's reconciliation of lives over household.yaml as it is. */
 export async function reconcileLives(r: Rig): Promise<void> {
   const read = r.lives.read();
-  const keys = (await r.config.load()).keys.filter((each) => each.value.startsWith(FIXTURE_FACTS.marker.prefix)).map((each) => ({ source: FIXTURE_FACTS.id, key: each.name, marker: each.value }));
+  const facts = r.def.facts;
+  const keys = (await r.config.load()).keys.filter((each) => each.value.startsWith(facts.marker.prefix)).map((each) => ({ source: facts.id, key: each.name, marker: each.value }));
   await r.lives.reconcile(read, keys, (key) => r.fences.of(key) !== undefined, (key) => r.commits.withheld(r.def, key));
 }
 
@@ -188,8 +189,8 @@ export function drainLeases() {
 
 /** Key `key`'s exchange lease, dispatched (as the host's spawn makes it). */
 export function dispatched(r: Rig, key: string, life: string) {
-  const lease = r.keys.lease(FIXTURE_FACTS.id, key, life, drainLeases())! as { ended: boolean; end(): void };
-  const guard = r.keys.execGuard(lease, ["fixture", "exchange"], true, () => true) as { still(): boolean };
+  const lease = r.keys.lease(r.def.facts.id, key, life, drainLeases())! as { ended: boolean; end(): void };
+  const guard = r.keys.execGuard(lease, r.def.facts.exchange, true, () => true) as { still(): boolean };
   if (!guard.still()) throw new Error("not dispatched");
   return lease;
 }

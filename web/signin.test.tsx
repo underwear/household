@@ -123,7 +123,7 @@ test("Sign in again, by the key's own source: a code sign-in starts with its lin
   expect(device).toContain("Open the link, sign in to ChatGPT and enter the code.");
   expect(device).toContain(">Sign in with ChatGPT<");
   // Whose it is now, with the service's name when the provider says nothing more.
-  const signin = { email: null, orgName: null, subscriptionType: null, expiresAt: 0, endsAt: null, renewedAt: null };
+  const signin = { email: null, orgName: null, subscriptionType: null, expiresAt: 0, endsAt: null, renewedAt: null, withheld: null, problem: null };
   expect(dialog({ again: key({ name: "home", source: "claude-signin", signin }) })).toContain("Now: Claude account. Another account moves its bots there.");
 });
 
@@ -153,7 +153,7 @@ test("a code sign-in's start in words, the same for every source; whose a sign-i
   expect(signinPhaseText({ phase: "booting", since: now - 2_000, startedAt: 0 }, now)).toBe("Booting the sign-in VM…");
   expect(signinPhaseText({ phase: "queued", since: now - 1_000, startedAt: 0 }, now)).toBe("Waiting for a sign-in VM: two at most run at once…");
   expect(signinPhaseText({ phase: "login", since: now - 7_000, startedAt: 0 }, now)).toBe("Starting the sign-in in the VM (7 s)…");
-  expect(signinAccount({ email: "me@example.com", orgName: "Home", subscriptionType: "max", expiresAt: 0, endsAt: null, renewedAt: null }, "S")).toBe("me@example.com · Home · max");
+  expect(signinAccount({ email: "me@example.com", orgName: "Home", subscriptionType: "max", expiresAt: 0, endsAt: null, renewedAt: null, withheld: null, problem: null }, "S")).toBe("me@example.com · Home · max");
 });
 
 test("review M1/M2: a device start is bound at submit to its source, key and id; a cancel ends the wait at once, by that id; a late answer is ignored; too late is told", async () => {

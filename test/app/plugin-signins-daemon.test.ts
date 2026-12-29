@@ -65,7 +65,7 @@ test("A2: another account's sign-in of a present key is refused before the reset
     state.answer = () => ({ files: pair("org-b"), account: "org-b" });
     const answer = await apiSignin(f, "sub");
     expect(answer.status).toBe(400);
-    expect(JSON.stringify(answer.body)).toContain("another account's");
+    expect(JSON.stringify(answer.body)).toContain("of another account than key 'sub'");
     expect(folderOf(storeRoot(f), "sub")).toEqual(before);
     expect(gatewayToken(f, "sub")).toBe(token);
   } finally { await daemon.stop(); }

@@ -14,8 +14,8 @@ import { signinValues, stageSignins, tick } from "./signin-values";
 import { SourceValues, type KeySource, type SourceProvider } from "../../src/app/source-values";
 import type { KeyRef, SourceOut } from "../../src/core/plugin";
 import { claudeCodeTmux } from "../plugins/claude-code-kit";
-import { claudeSignin, SigninState, SigninStore, startClaudeRefresh } from "../../src/agent-adapters/claude-code-tmux/credential-source";
-import { credentialsFile } from "../../src/agent-adapters/claude-code-tmux/signin";
+import { claudeSignin, SigninState, SigninStore, startClaudeRefresh } from "../fixtures/v0261/credential-source";
+import { credentialsFile } from "../fixtures/v0261/signin";
 import { waitFor } from "../helpers";
 
 /*

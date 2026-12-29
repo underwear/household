@@ -9,8 +9,8 @@ import { QueueJobs } from "../../src/app/queue-jobs";
 import { SourceValues, type KeySource } from "../../src/app/source-values";
 import type { KeeperOptions } from "../../src/core/credential-source";
 import type { SourceOut } from "../../src/core/plugin";
-import { claudeSignin, SigninState, SigninStore, startClaudeRefresh } from "../../src/agent-adapters/claude-code-tmux/credential-source";
-import { credentialsFile } from "../../src/agent-adapters/claude-code-tmux/signin";
+import { claudeSignin, SigninState, SigninStore, startClaudeRefresh } from "../fixtures/v0261/credential-source";
+import { credentialsFile } from "../fixtures/v0261/signin";
 import { claudeCodeTmux } from "../plugins/claude-code-kit";
 import { tempDir, waitFor } from "../helpers";
 

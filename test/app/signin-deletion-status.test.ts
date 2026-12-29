@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
 import { renameSync, rmSync, symlinkSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { credentialRoot } from "../../src/app/credential-sources";
 import type { StatusReport } from "../../src/app/daemon";
 import { signinDeletionFindings } from "../../src/app/doctor";
-import { claudeSignin, SigninStore } from "../../src/agent-adapters/claude-code-tmux/credential-source";
+import { CLAUDE as claudeSignin, seedLegacyPair } from "../plugins/claude-signin-kit";
 import { dataLines } from "../../src/cli/status";
 import { callControl } from "../../src/infra/control-socket";
 import { tempDir } from "../helpers";
@@ -19,7 +19,7 @@ import { householdFixture } from "./household-fixture";
 test("a removed key's sign-in still being deleted: in the removal's answer, house status and house doctor, with why; gone once deleted", async () => {
   const f = await householdFixture();
   const root = credentialRoot(f.paths.configFile, claudeSignin);
-  await new SigninStore(root).save("sub", { accessToken: "sk-ant-oat01-held", refreshToken: "sk-ant-ort01-held", expiresAt: Date.now() + 8 * 3_600_000, refreshTokenExpiresAt: Date.now() + 20 * 86_400_000, scopes: ["user:inference"] }, { orgId: "org-1" }, Date.now());
+  seedLegacyPair(dirname(f.paths.configFile), "sub", { accessToken: "sk-ant-oat01-held-0123456789", refreshToken: "sk-ant-ort01-held-0123456789", expiresAt: Date.now() + 8 * 3_600_000, refreshTokenExpiresAt: Date.now() + 20 * 86_400_000, scopes: ["user:inference"] }, { orgId: "org-1" });
   await f.config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
   // Its store moved elsewhere and linked to: not Household's to delete through.
   const real = join(tempDir(), "elsewhere");

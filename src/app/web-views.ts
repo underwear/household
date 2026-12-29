@@ -125,9 +125,14 @@ export interface SigninView {
   email: string | null;
   orgName: string | null;
   subscriptionType: string | null;
+  /** When its current token runs out (renewed well before); 0 when not known. */
   expiresAt: number;
   endsAt: number | null;
   renewedAt: number | null;
+  /** Why its token is served to no one now (p68-design.md §3.6, A4); null: served as kept. */
+  withheld: "pending" | "foreign" | "mismatch" | "incomplete" | "stuck" | null;
+  /** That, in words, with its repair; null when not withheld. */
+  problem: string | null;
 }
 
 /** A code sign-in under way, as the old routes answer it (TODO(v0.24): goes with them): the link to open; the code it shows goes back with `id`. */

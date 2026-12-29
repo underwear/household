@@ -276,7 +276,7 @@ test("A2/O1/O3: a sign-in of a present key runs to its checked result first; ano
   const before = folderOf(r.root, "k");
   const other = attemptsOf(r, () => fakeFlow(() => ({ files: pair("org-b"), account: "org-b" })));
   const started = await other.start("k");
-  await expect(other.finish(started.id, CODE)).rejects.toThrow("another account's");
+  await expect(other.finish(started.id, CODE)).rejects.toThrow("of another account than key 'k'");
   expect(folderOf(r.root, "k")).toEqual(before);
   const fresh = pair("org-a", "tok-fresh-0123456789abcdefghijklmn");
   const same = attemptsOf(r, () => fakeFlow(() => ({ files: fresh, account: "org-a" })));

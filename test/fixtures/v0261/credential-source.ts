@@ -1,3 +1,6 @@
+// FROZEN: v0.26.1's built-in Claude sign-in source (`git show v0.26.1:src/agent-adapters/claude-code-tmux/credential-source.ts`), its
+// imports pointed at today's core and nothing else changed. The old reader of the release gates (p68-design.md §8:
+// old-reader fixtures, re-upgrade) and a VM-booting keeper for SourceValues' suites. Never edit its behaviour.
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { chmod, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -6,10 +9,10 @@ import {
   checkCode, credentialsFile, finishLogin, parseCredentials, parseSigninMarker, renew, SIGNIN_MARKER, SIGNIN_PREFIX, startLogin,
   type ClaudeAccount, type ClaudeCredentials,
 } from "./signin";
-import type { CodeSignin, CredentialSource, CredentialSourceDeps, LiveCredentialSource, PendingSignin, RenewalHold, SigninPhase, SigninProgress, SigninVm } from "../../core/credential-source";
-import { KeyEditRefused, KeyKindChanged, namesSource } from "../../core/credential-source";
-import { MAX_TIMER_MS } from "../../core/clock";
-import { HouseholdError } from "../../core/errors";
+import type { CodeSignin, CredentialSource, CredentialSourceDeps, LiveCredentialSource, PendingSignin, RenewalHold, SigninPhase, SigninProgress, SigninVm } from "../../../src/core/credential-source";
+import { KeyKindChanged, namesSource } from "../../../src/core/credential-source";
+import { MAX_TIMER_MS } from "../../../src/core/clock";
+import { HouseholdError } from "../../../src/core/errors";
 
 /*
  * Household's Claude sign-ins (`claude-signin:` keys): made by Claude Code in a throwaway VM, kept here, renewed by
@@ -595,9 +598,8 @@ function startClaudeSignins(deps: CredentialSourceDeps): LiveCredentialSource {
       return existing && !namesSource(claudeSignin, existing) ? `key '${name}' exists and is not a Claude sign-in: choose another name` : undefined;
     },
     ...(deps.removing ? { removing: (name: string) => deps.removing!(name) } : {}),
-    // Under the key's lock (`finish`): decided add or update there, from household.yaml as it is then. A new key the
-    // config definitely refused (`KeyEditRefused`) leaves none of its data behind; one that may have been added
-    // (`KeyEditUncertain`) or was (a failure after its write) keeps its data: never a key in household.yaml without it.
+    // Under the key's lock (`finish`): decided add or update there, from household.yaml as it is then. A new key that
+    // can't be added leaves none of its data behind.
     saveKey: async (name, value, account) => {
       const fields = { provider: claudeSignin.provider, value, note: `Claude sign-in: ${[account.email, account.orgName].filter(Boolean).join(" · ")}` };
       const existing = await deps.keys.find(name);
@@ -608,21 +610,14 @@ function startClaudeSignins(deps: CredentialSourceDeps): LiveCredentialSource {
         catch (error) { if (error instanceof KeyKindChanged) await store.remove(name).catch(() => {}); throw error; }
         return;
       }
-      try { await deps.keys.add(name, fields); } catch (error) {
-        if (error instanceof KeyEditRefused) await store.remove(name).catch(() => {});
-        throw error;
-      }
+      try { await deps.keys.add(name, fields); } catch (error) { await store.remove(name).catch(() => {}); throw error; }
     },
     ...(deps.apply ? { apply: () => deps.apply!() } : {}),
     ...(deps.now ? { now: deps.now } : {}),
   });
   return {
     refresh: (options) => startClaudeRefresh(options, { store, state, launch: (signal) => launch("renew", undefined, signal), ...(deps.now ? { now: deps.now } : {}) }),
-    // Only for the organization the key's marker names (a stale folder of that name is no one's to show).
-    info: (key, value) => {
-      const info = store.infoNow(key);
-      return info && value !== undefined && info.orgId !== parseSigninMarker(value) ? undefined : info;
-    },
+    info: (key) => store.infoNow(key),
     mint: { kind: "code", flow: signins },
     // Under its lock: after any renewal of it, never between a sign-in's save of its data and of its key.
     forget: (key) => state.lock(key, () => (deps.removeKey ? deps.removeKey(key) : store.remove(key))),
