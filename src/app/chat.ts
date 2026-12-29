@@ -42,6 +42,8 @@ const NOT_HERE = "That is not in this bot's chat";
 
 /** What a person who is not the owner is told when they press one of Household's cards. */
 const OWNER_ONLY = "Only the owner can answer";
+/** What a press naming a card's tag is told when looking it up failed on the way: its buttons stay. */
+const TAG_PRESS_FAILED = "Household couldn't take this press just now: try again in a moment";
 /** What a channel calls content Household cannot take yet, as people do. */
 const UNSUPPORTED_NAMES: Record<string, string> = { poll: "Polls", dice: "Dice", game: "Games", story: "Stories" };
 
@@ -427,7 +429,7 @@ export class Chat {
      */
     private readonly records: ChannelRecords & ChatIds & KeyValueStore & { readonly incarnations: Pick<IncarnationStore, "current" | "historyFloor"> },
     private readonly limits = LIMITS,
-    options: { timing?: LiveTiming; clock?: Clock; commands?: ChatCommands; endedCard?: (house: string, channel: string, post: PostRef) => string | undefined; taggedCard?: TaggedCard; known?: { kinds(): ChannelKinds; platforms(): Platforms }; tags?: () => readonly string[]; redact?: (text: string) => string } = {},
+    options: { timing?: LiveTiming; clock?: Clock; commands?: ChatCommands; endedCard?: (house: string, channel: string, post: PostRef) => string | undefined; taggedCard?: TaggedCard; cardNumbers?: () => number; known?: { kinds(): ChannelKinds; platforms(): Platforms }; tags?: () => readonly string[]; redact?: (text: string) => string } = {},
   ) {
     this.redact = options.redact ?? ((text) => text);
     this.tags = options.tags ?? (() => CORE_TAGS);
@@ -437,7 +439,14 @@ export class Chat {
     this.commands = options.commands ?? coreChatCommands();
     this.endedCard = options.endedCard;
     this.taggedCard = options.taggedCard;
+    this.cardNumbers = options.cardNumbers;
   }
+
+  /**
+   * The highest number a card from before this run that may still be answered shows («Card 3»): a new split card's is
+   * above it, never the same.
+   */
+  private readonly cardNumbers?: () => number;
 
   /**
    * What an owner's press naming a card's tag (`Choices.tag`) on a post this chat knows nothing of comes to, by whoever
@@ -949,7 +958,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     try { pieces = channel.noticePosts?.(referenced(`Card ${this.cardNumber + 1}`), card.format) ?? 1; }
     catch (error) { this.unposted(house, pet, card, this.unpostedOf(error), true); return Promise.resolve(undefined); }
     // A post taken as the card (`adopt`) keeps the number its pieces showed when posted (none kept: a new one).
-    const number = adopt ? (adopt.split ? adopt.number ?? ++this.cardNumber : undefined) : pieces > 1 ? ++this.cardNumber : undefined;
+    const next = () => { this.cardNumber = Math.max(this.cardNumber, this.cardNumbers?.() ?? 0) + 1; return this.cardNumber; };
+    const number = adopt ? (adopt.split ? adopt.number ?? next() : undefined) : pieces > 1 ? next() : undefined;
     const reference = number !== undefined ? `Card ${number}` : undefined;
     const posting = reference ? referenced(reference) : card.text;
     // An approval is granted only for what the owner sees in full (D-50): one too long to show everywhere is never
@@ -2265,7 +2275,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     if (tag !== undefined && !post && this.taggedCard) {
       // Anyone else's leaves its buttons as they are: the owner may still press them.
       if (envelope.from.trust !== "owner") return OWNER_ONLY;
-      const taken = await this.taggedCard(house, key, tag, choice.answersTo).catch(() => undefined);
+      // Whatever failed on the way tells nothing: its buttons stay, for a later press.
+      const taken = await this.taggedCard(house, key, tag, choice.answersTo).catch((): { words: string; ended?: true } => ({ words: TAG_PRESS_FAILED }));
       if (taken && "words" in taken) {
         if (taken.ended) await this.resolve(house, key, channel, choice.answersTo, taken.words);
         return taken.words;

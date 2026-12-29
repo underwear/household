@@ -9,7 +9,7 @@ import { MAIL_FAIL_CLOSED, mailAdopted } from "../core/mail-connectors";
 import { MICROSOFT_FAIL_CLOSED, microsoftAdopted } from "../core/microsoft-connectors";
 import { SLACK_FAIL_CLOSED, slackAdopted } from "../core/slack-connectors";
 import { WHATSAPP_FAIL_CLOSED, whatsappAdopted } from "../core/whatsapp-connectors";
-import { ASKED_CHANGE, ASKED_EMAIL, askedFor, connectionRemovedDetail, type ApprovalOperationDescriptor } from "../core/approval-records";
+import { ASKED_CHANGE, ASKED_EMAIL, askedFor, connectionRemovedDetail, type AdoptedPost, type ApprovalOperationDescriptor } from "../core/approval-records";
 import type { ConnectorSummary } from "../core/connectors";
 import { connectorAccessSchema, connectorWritePolicySchema, type ConnectorWritePolicy } from "../core/connector-write-policy";
 import { tabled, type RouteEntry } from "./route-table";
@@ -21,7 +21,6 @@ import { basisPreview, type StoredApproval } from "../infra/approval-store";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import type { WhatsAppStore } from "../infra/whatsapp/store";
 import type { ConnectorProvider, ConnectorWrites } from "./connector-writes";
-import type { ReaskAt } from "./approvals";
 import { BindingsUnavailable, type ConnectorBindings } from "./connector-host";
 import type { CallerGate } from "./revocations";
 import type { ToolProvider } from "./agent-routes";
@@ -75,10 +74,10 @@ export interface Connector {
    */
   repost?(ids: readonly string[]): Promise<void>;
   /**
-   * Its own approval's card an earlier run asked for whose newest post's answer was lost, asked again at `at` (a resend
-   * there, or a post a press named by its tag: `ApprovalServiceOptions.askCardAgain`); undefined for a record not its own.
+   * Its own approval's card an earlier run asked for whose newest post's answer was lost, taken as `post`, a post a press
+   * named by its tag (`ApprovalServiceOptions.adoptCard`); undefined for a record not its own.
    */
-  reask?(record: StoredApproval, at: ReaskAt): Promise<boolean> | undefined;
+  adopt?(record: StoredApproval, post: AdoptedPost): Promise<boolean> | undefined;
   /** What a card of its own approval posted before a restart says once closed; undefined for a record not its own. */
   closing?(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined;
   /** How one of its own approvals ended, for the owner's Approvals, when its state and detail don't say it all; undefined otherwise. */
@@ -140,7 +139,7 @@ export function connectionGone(connectors: readonly Connector[], record: Pick<St
 }
 
 /** A service and what the daemon reaches it by (tests make a kind over fakes with it). */
-export function connector<S extends Omit<ConnectorService, "tools" | "routes" | "accounts" | "repost" | "reask" | "closing" | "ending" | "connected" | "access"> & { accounts(caller: PetIdentity): { id: string }[]; connected?(house: string, id: string): boolean; repost?(ids: readonly string[]): Promise<void>; reask?(record: StoredApproval, at: ReaskAt): Promise<boolean> | undefined; closing?(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined; ending?(record: StoredApproval): string | undefined }>(
+export function connector<S extends Omit<ConnectorService, "tools" | "routes" | "accounts" | "repost" | "adopt" | "closing" | "ending" | "connected" | "access"> & { accounts(caller: PetIdentity): { id: string }[]; connected?(house: string, id: string): boolean; repost?(ids: readonly string[]): Promise<void>; adopt?(record: StoredApproval, post: AdoptedPost): Promise<boolean> | undefined; closing?(record: StoredApproval, timezone?: string): { text: string; line: string } | undefined; ending?(record: StoredApproval): string | undefined }>(
   service: S, routes: (service: S) => ConnectorRoutes, tools: (service: S) => McpTool<PetIdentity>[],
   access?: (service: S, house: string, id: string, pets: string[], writePolicy?: ConnectorWritePolicy) => unknown,
 ): ConnectorService {
@@ -155,7 +154,7 @@ export function connector<S extends Omit<ConnectorService, "tools" | "routes" | 
     secretValues: () => service.secretValues(),
     claimStart: () => service.claimStart?.(),
     ...(service.repost ? { repost: (ids: readonly string[]) => service.repost!(ids) } : {}),
-    ...(service.reask ? { reask: (record: StoredApproval, at: ReaskAt) => service.reask!(record, at) } : {}),
+    ...(service.adopt ? { adopt: (record: StoredApproval, post: AdoptedPost) => service.adopt!(record, post) } : {}),
     ...(service.closing ? { closing: (record: StoredApproval, timezone?: string) => service.closing!(record, timezone) } : {}),
     ...(service.ending ? { ending: (record: StoredApproval) => service.ending!(record) } : {}),
     ...(service.connected ? { connected: (house: string, id: string) => service.connected!(house, id) } : {}),
@@ -367,8 +366,8 @@ function isolated(kind: ConnectorKind, gate: CallerGate, health: ProviderHealth,
     repost: async (ids) => {
       try { await built?.repost?.(ids); } catch { /* no fresh card: decided in the admin */ }
     },
-    reask: (record, at) => {
-      try { return built?.reask?.(record, at)?.catch(() => false); } catch { return undefined; }
+    adopt: (record, post) => {
+      try { return built?.adopt?.(record, post)?.catch(() => false); } catch { return undefined; }
     },
     closing: (record, timezone) => {
       try { return built?.closing?.(record, timezone); } catch { return undefined; }

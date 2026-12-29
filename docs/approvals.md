@@ -31,7 +31,8 @@ may restart while the card is on its way or up. Household keeps track of the car
 - **A card that arrived anyway can still be answered.** If Household couldn't confirm that its latest card reached the
   chat, you can still answer that card in Telegram or Slack while the change waits, even after a restart, and its
   outcome is written on it. If a replacement card arrives, answer that one instead: the older one no longer counts. If
-  the buttons don't work (another messenger, say), decide on the Approvals page or resend the card when you can.
+  the buttons don't work (another messenger, say), decide on the Approvals page, or resend the card while Household
+  hasn't restarted since.
 - **Until a card is confirmed up,** the change shows **Card not delivered** on the Approvals page, in
   `house approvals` and in `house status` (`house doctor` warns about it too), with why. The bot learns the same when
   it checks on the request, but only the kind of failure, never what the messenger said. The change keeps waiting and
@@ -42,7 +43,8 @@ may restart while the card is on its way or up. Household keeps track of the car
   most once a minute.
 - **After a restart,** a change whose card had been confirmed up, and whose fresh card couldn't go where that card was,
   has no card to answer: decide it on the Approvals page or from the terminal. Its card can't be resent then. One whose
-  latest card was never confirmed can still be answered there, or resent. If the messenger was down when Household
+  latest card was never confirmed can still be answered there if you see it; it isn't resent: otherwise decide it on
+  the Approvals page. If the messenger was down when Household
   started, the old card is closed once a fresh card gets through.
 - **A card replaced by a newer one** (its channel restarted while it was up) loses its buttons and says to answer the
   newer card, where the messenger still lets Household edit it. If it doesn't (the channel now uses another bot), the

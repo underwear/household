@@ -1,7 +1,7 @@
 import type { Admission } from "./chat";
 import { callersLost, chosenIncarnations, mayUse, mayUseConnectors, ownerBindings, stillChosen, workspacePets } from "../core/connector-bindings";
-import { reaskCard, botCardHint, repostCards, type ApprovalCardHooks, type AskAgainAt, type ConnectorWrites, type DurableWrite } from "./connector-writes";
-import { APPROVAL_STATES, basisOf, DoneThen, MayHaveHappened, NotDone, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
+import { adoptCard, botCardHint, repostCards, type ApprovalCardHooks, type AskAgainAt, type ConnectorWrites, type DurableWrite } from "./connector-writes";
+import { APPROVAL_STATES, basisOf, DoneThen, MayHaveHappened, NotDone, type AdoptedPost, type ApprovalBlob, type ApprovalContext, type ApprovalExecutor, type ApprovalOperationDescriptor } from "../core/approval-records";
 import { createHash, randomUUID } from "node:crypto";
 import { MAIL_FAIL_CLOSED, mailBindingFields, mailWritePolicy, mailConnectionSchema, mailSendSchema, type MailConnectionInput, type MailConnectionView, type MailConnectorsView, type MailSendInput, type MailSendView } from "../core/mail-connectors";
 import type { House } from "../core/household";
@@ -11,7 +11,7 @@ import type { StoredApproval } from "../infra/approval-store";
 import type { KeyValueStore } from "../infra/sqlite-store";
 import { mailDriver, mailErrorText, MailTransportError, type MailDelivery, type MailDriver, type MailDriverResult, type MailEnvelope } from "../infra/mail/client";
 import { mailCatalog, mailOperation, mailApprovalPreview, MAIL_APPROVAL_OPERATIONS, MAIL_PROVIDER, type MailChangeWire, type MailSendContent, type MailSendWire } from "../infra/mail/operations";
-import { chunkedSha256, type ApprovalEnd, type InRunExecutor, type ReaskAt } from "./approvals";
+import { chunkedSha256, type ApprovalEnd, type InRunExecutor } from "./approvals";
 import { isMailSend, mailCardOf, mailClosing, mailSendOf, sentCopyNote, type MailCardView } from "./mail-approval";
 import { TokenBucket } from "./token-bucket";
 import type { CallerGate } from "./revocations";
@@ -677,14 +677,14 @@ export class MailConnectors {
     });
   }
   /**
-   * An email's card an earlier run asked for whose newest post's answer was lost, asked again at `at` (`reaskCard`);
-   * undefined for any other record.
+   * An email's card an earlier run asked for whose newest post's answer was lost, taken as `post`, a post a press named
+   * by its tag (`adoptCard`); undefined for any other record.
    */
-  reask(record: StoredApproval, at: ReaskAt): Promise<boolean> | undefined {
+  adopt(record: StoredApproval, post: AdoptedPost): Promise<boolean> | undefined {
     const askAgain = this.approval?.askAgain;
     if (!this.writes || !askAgain) return undefined;
-    return reaskCard({
-      service: this.writes.service, record, at, cardOf: mailCardOf,
+    return adoptCard({
+      service: this.writes.service, record, post, cardOf: mailCardOf,
       askAgain: (caller, send, place, signal, hooks) => askAgain.call(this.approval, caller, send, place, signal, hooks),
       settled: (caller, send, written) => { try { this.approval?.settled?.(caller, send, written); } catch { /* the email's record is what counts */ } },
     });

@@ -111,11 +111,11 @@ export interface ApprovalServiceOptions {
   cardUp?: (record: StoredApproval) => void;
   /**
    * The card of `record`, which waits with no card of this run asking for it (Household restarted since its newest post,
-   * whose answer was lost), asked again by its provider as a fresh card after a restart is (`reaskCard`), at `at`: a
-   * fresh post there (a resend), or `at.adopt`, a post a press named by its tag, taken as the card. Resolves to whether a
-   * card is up (posted, or taken: the chat follows it); undefined when no provider has the record.
+   * whose answer was lost), asked again by its provider as a fresh card after a restart is (`adoptCard` in
+   * connector-writes.ts), on `post`, a post a press named by its tag, taken as the card. Never a fresh post: a card is
+   * not resent after a restart. Resolves to whether it was taken (the chat follows it); undefined when no provider has it.
    */
-  askCardAgain?: (record: StoredApproval, at: ReaskAt) => Promise<boolean> | undefined;
+  adoptCard?: (record: StoredApproval, post: AdoptedPost) => Promise<boolean> | undefined;
 }
 
 /**
@@ -173,9 +173,6 @@ export type CardAttempt =
   /** Nothing more is posted for it (closed, or a fresh card after a restart that can't go where the first one was). */
   | { attempt: number; over: true };
 
-/** Where a record's card is asked again after a restart (`ApprovalServiceOptions.askCardAgain`): a place of a channel, maybe a post there. */
-export interface ReaskAt { place: string; channel: string; adopt?: AdoptedPost }
-
 /** Whether a card may be posted for a record now (`ApprovalService.cardAskable`): it waits, it is being decided, or neither. */
 export type CardAskable = "yes" | "deciding" | "no";
 
@@ -229,6 +226,11 @@ export class ApprovalService {
   private readonly botResends = new Map<string, number>();
   /** The post each record's card is being taken as now (`pressTagged`), by id: a second press on it waits for the first. */
   private readonly adopting = new Map<string, { ref: string; done: Promise<boolean> }>();
+  /**
+   * The records whose card was resent (`resendCard`) and whose fresh post has not started yet: their current post is
+   * given up already, so a press naming its tag meanwhile is a press on a replaced card.
+   */
+  private readonly superseding = new Set<string>();
 
   constructor(private readonly options: ApprovalServiceOptions) {
     this.store = options.store;
@@ -491,6 +493,7 @@ export class ApprovalService {
   cardAttempt(id: string, attempt: CardAttempt): void {
     // Another post started (or none will): the card that was up, if any, is not the one to answer any more.
     this.upCards.delete(id);
+    if ("over" in attempt || attempt.posting) this.superseding.delete(id);
     const record = this.store.get(id);
     if (record?.state !== "pending" || "over" in attempt) { this.attempts.delete(id); return; }
     const before = this.attempts.get(id);
@@ -533,8 +536,8 @@ export class ApprovalService {
     const entry = tags.find((each) => each.tag === tag);
     if (!record || !entry || entry.channel !== channel) return undefined;
     if (record.state !== "pending") return record.state === "preparing" ? undefined : { words: endedWords(record), ended: true };
-    // Only its newest post (a resend gave the older ones up), and only as the post it is, once known.
-    if (tags.at(-1)!.tag !== tag || (entry.ref !== undefined && entry.ref !== ref)) return undefined;
+    // Only its newest post (a resend gave the older ones up, the one just asked for too), and only as the post it is, once known.
+    if (tags.at(-1)!.tag !== tag || (entry.ref !== undefined && entry.ref !== ref) || this.superseding.has(record.id)) return undefined;
     // Still waiting, but not to be taken now: said so, its buttons left for a later press.
     if (this.checking.has(record.id)) return { words: "Household is still starting: decide in a moment" };
     const deferred = this.deferred.get(record.id);
@@ -548,7 +551,7 @@ export class ApprovalService {
     const post: AdoptedPost = { tag, channel, place: entry.place, ref, split: entry.split, ...(entry.number !== undefined ? { number: entry.number } : {}) };
     // This run's post of it (being made, or failed), else (none since a restart) its card asked again on that post.
     const last = this.attempts.get(record.id);
-    const adoption = last?.adopt ? last.adopt(post) : last === undefined ? this.options.askCardAgain?.(record, { place: post.place, channel: post.channel, adopt: post }) : undefined;
+    const adoption = last?.adopt ? last.adopt(post) : last === undefined ? this.options.adoptCard?.(record, post) : undefined;
     if (!adoption) return { words: TAG_NOT_TAKEN };
     const done = adoption.catch(() => false);
     this.adopting.set(record.id, { ref, done });
@@ -560,7 +563,9 @@ export class ApprovalService {
    * or claimed meanwhile: its post's buttons go), or that it waits still (they stay).
    */
   private notTaken(id: string): { words: string; ended?: true } | undefined {
-    const now = this.store.get(id);
+    let now: StoredApproval | undefined;
+    // A read that failed tells nothing: its buttons stay, for a later press.
+    try { now = this.store.get(id); } catch { return { words: TAG_LOOKUP_FAILED }; }
     if (!now || now.state === "preparing") return undefined;
     if (now.state !== "pending") return { words: endedWords(now), ended: true };
     return { words: this.live.get(id)?.lockedAt !== undefined ? BEING_DECIDED : TAG_NOT_TAKEN };
@@ -568,11 +573,23 @@ export class ApprovalService {
 
   /**
    * The newest post of a waiting record's card when nothing of this run asks for it and its answer was lost (a restart
-   * since it, or its asking over): it may be up in the chat, and answered there (`pressTagged`), or resent where it went.
+   * since it, or its asking over): it may be up in the chat, and answered there (`pressTagged`); it is never resent.
    */
   private lostPost(record: StoredApproval): CardTag | undefined {
     const newest = cardTagsOf(record.data).at(-1);
     return newest && newest.ref === undefined ? newest : undefined;
+  }
+
+  /**
+   * The highest number a split card of a record still waiting shows («Card 3», kept with its tags): a new split card's
+   * number is above it, so a card from before a restart, still answerable, never shares one. 0 when none.
+   */
+  highestCardNumber(): number {
+    try {
+      return Math.max(0, ...this.store.list().filter((record) => record.state === "pending").flatMap((record) => cardTagsOf(record.data).flatMap((each) => each.number ?? [])));
+    } catch {
+      return 0;
+    }
   }
 
   /** Whether a card may be posted for `id` now: it waits for a decision, is being decided (wait), or no longer waits. */
@@ -593,12 +610,13 @@ export class ApprovalService {
     const last = this.attempts.get(record.id);
     const at = (ms: number) => new Date(ms).toISOString();
     // Only a card confirmed up and answerable now: the refs its record keeps are for closing them later, never proof. A
-    // newest post whose answer was lost may be up, and answered by a press: not confirmed, resent where it went.
+    // newest post whose answer was lost may be up, and answered by a press: not confirmed.
     if (!last) {
       if (this.upCards.has(record.id)) return undefined;
       const lost = this.lostPost(record);
       if (!lost) return { state: "none", attempts: 0, resendable: false };
-      return { state: "unconfirmed", problem: "uncertain", attempts: 0, resendable: this.options.askCardAgain !== undefined && this.live.has(record.id) && !this.checking.has(record.id) && !this.deferred.has(record.id) };
+      // Not resent: nothing of this run knows when its messenger lets it post again, nor whether its place still takes one.
+      return { state: "unconfirmed", problem: "uncertain", attempts: 0, resendable: false };
     }
     const hung = now - last.at >= CARD_CONFIRM_MS;
     if (last.posting) {
@@ -624,16 +642,17 @@ export class ApprovalService {
     if (record?.state !== "pending") return { refused: "It no longer waits for a decision" };
     const delivery = this.cardDelivery(record), last = this.attempts.get(id);
     if (!delivery) return { refused: last ? "Its card is being posted now" : "Its card is up in the chat already" };
-    const lost = last ? undefined : this.lostPost(record);
-    if (!last && (!lost || !delivery.resendable)) return { refused: "No card can be posted for it now: decide it in Approvals (or with house approvals)" };
+    if (!last) return { refused: "No card can be posted for it now: decide it in Approvals (or with house approvals)" };
+    // A press is taking a post of it as the card now: that is its card, unless it can't be (then resend).
+    if (this.adopting.has(id)) return { refused: "Its card was just pressed: wait a moment" };
     if (!delivery.resendable) return { refused: delivery.resendAt !== undefined ? `Its card can be resent from ${clockSeconds(new Date(delivery.resendAt), this.options.timezone?.())}` : "Its card is being posted now" };
     if (by === "bot") {
       const lastAsked = this.botResends.get(id);
       if (lastAsked !== undefined && this.now() - lastAsked < BOT_RESEND_MS) return { refused: "Its card was resent a moment ago" };
       this.botResends.set(id, this.now());
     }
-    // Nothing of this run asks for it (a restart since its post): asked again where that post went, by its provider.
-    if (!last) return this.options.askCardAgain?.(record, { place: lost!.place, channel: lost!.channel }) ? { resent: true } : { refused: "No card can be posted for it now: decide it in Approvals (or with house approvals)" };
+    // Its current post given up now: a press naming its tag before the fresh one starts is on a replaced card.
+    this.superseding.add(id);
     if (last.posting) last.abandon();
     else last.again();
     return { resent: true };

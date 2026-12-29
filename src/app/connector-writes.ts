@@ -3,7 +3,7 @@ import { HouseholdError } from "../core/errors";
 import { approvalCard, asSentence, clockTime, oneLine, type ApprovalFact, type ApprovalPreview, type ApprovalResult } from "../core/approvals";
 import { html } from "../core/card";
 import { cardDeliveryWords, type AdoptedPost, type ApprovalBlob, type ApprovalExecutor, type ApprovalOperationDescriptor, type ApprovalPin, type CardDelivery, type StoredCard } from "../core/approval-records";
-import { ApprovalService, decidedWhere, NOT_WORKING, waitingLine, type ReaskAt, type ApprovalEnd, type CardAskable, type CardAttempt, type DecisionBy, type DecisionResult, type InRunExecutor } from "./approvals";
+import { ApprovalService, decidedWhere, NOT_WORKING, waitingLine, type ApprovalEnd, type CardAskable, type CardAttempt, type DecisionBy, type DecisionResult, type InRunExecutor } from "./approvals";
 import type { PetIdentity } from "../infra/agent-api";
 import { APPROVAL_STATES, ASKED_CHANGE, ASKED_EMAIL, askedFor, basisOf, connectionRemovedDetail, type ApprovalState } from "../core/approval-records";
 import { ApprovalLocked, basisPreview, type ApprovalStore, type StoredApproval } from "../infra/approval-store";
@@ -392,24 +392,24 @@ export function repostCards<V extends { id: string }>(options: {
 }
 
 /**
- * The card of a record an earlier run asked for whose newest post's answer was lost, asked again at `at`
- * (`ApprovalServiceOptions.askCardAgain`): a fresh post there (a resend), or `at.adopt`, a post a press named by its
- * current tag (`CardTag`, `ApprovalService.pressTagged`), taken as its card. Its presses go through the approvals'
- * service, its end is written on it, as a fresh card after a restart (`repostCards`). Resolves to whether a card is up
- * (posted, or taken: the chat follows it); undefined for a record `cardOf` does not show.
+ * The card of a record an earlier run asked for whose newest post's answer was lost, asked again on `post`, a post a
+ * press named by its current tag (`CardTag`, `ApprovalService.pressTagged`), taken as its card
+ * (`ApprovalServiceOptions.adoptCard`). Its presses go through the approvals' service, its end is written on it, as a
+ * fresh card after a restart (`repostCards`). Resolves to whether it was taken (the chat follows it); undefined for a
+ * record `cardOf` does not show.
  */
-export function reaskCard<V extends { id: string }>(options: {
+export function adoptCard<V extends { id: string }>(options: {
   service: ApprovalService;
   record: StoredApproval;
-  at: ReaskAt;
+  post: AdoptedPost;
   cardOf(record: StoredApproval): V | undefined;
   askAgain(caller: PetIdentity, view: V, place: AskAgainAt, signal: AbortSignal, hooks: ApprovalCardHooks): Promise<"approved" | "denied" | undefined>;
   settled(caller: PetIdentity, view: V, written: (ref: string) => void): void;
 }): Promise<boolean> | undefined {
-  const { record, at } = options;
+  const { record, post } = options;
   const shown = options.cardOf(record);
   if (!shown) return undefined;
-  return askCardAgain(options, record, shown, at, record.cards.at(-1)?.reposts ?? 0);
+  return askCardAgain(options, record, shown, { place: post.place, channel: post.channel, adopt: post }, record.cards.at(-1)?.reposts ?? 0);
 }
 
 /**
@@ -756,14 +756,14 @@ export class ConnectorWrites {
     });
   }
   /**
-   * The card of a change an earlier run asked for whose newest post's answer was lost, asked again at `at` (`reaskCard`);
-   * undefined for a record that is not one of these changes (or with no way to ask again).
+   * The card of a change an earlier run asked for whose newest post's answer was lost, taken as `post`, a post a press
+   * named by its tag (`adoptCard`); undefined for a record that is not one of these changes (or with no way to ask again).
    */
-  reask(record: StoredApproval, at: ReaskAt): Promise<boolean> | undefined {
+  adopt(record: StoredApproval, post: AdoptedPost): Promise<boolean> | undefined {
     const askAgain = this.approval?.askAgain;
     if (!askAgain) return undefined;
-    return reaskCard({
-      service: this.service, record, at, cardOf: (each) => { const w = writeOf(each); return w && view(w); },
+    return adoptCard({
+      service: this.service, record, post, cardOf: (each) => { const w = writeOf(each); return w && view(w); },
       askAgain: (caller, write, place, signal, hooks) => askAgain.call(this.approval, caller, write, place, signal, hooks),
       settled: (caller, write, written) => { try { this.approval?.settled?.(caller, write, written); } catch { /* the change's record is what counts */ } },
     });

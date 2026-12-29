@@ -594,7 +594,7 @@ export type CardProblem = "refused" | "unreachable" | "rate-limited" | "uncertai
 /** Each `CardProblem` in words: the same for the owner and the bot (fixed text, nothing of the messenger's). */
 export const CARD_PROBLEM_WORDS: Record<CardProblem, string> = {
   refused: "the messenger refused the post", unreachable: "the messenger could not be reached", "rate-limited": "the messenger asked Household to wait",
-  uncertain: "the messenger's answer was unclear; if its latest card is in the chat, it can still be answered there", "channel-closed": "its chat channel closed (a reload) while the card was on its way or up",
+  uncertain: "the messenger's answer was unclear. If you see the latest card, try it. If its buttons don't work, decide in Approvals", "channel-closed": "its chat channel closed (a reload) while the card was on its way or up",
   nowhere: "there was no chat to post it in", failed: "the post failed",
 };
 
