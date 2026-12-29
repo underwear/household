@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { gib, hostRamMiB, RAM_STEP_MIB, workspaceResourcesSchema, type HostCapacity, type PetResources, type ResourceAllocation, type WorkspaceBudget } from "../../src/core/resources";
 import { api, type WorkspaceView } from "../api";
 import { botPath, workspacePath } from "../router";
@@ -20,6 +20,15 @@ export const resourcesText = ({ cpus, memoryMiB }: PetResources) => `${cpus} vCP
 /** Whether what is reserved and running already goes beyond the workspace's total (a lowered total, an old config). */
 export const overBudget = (budget: WorkspaceBudget) =>
   (["cpus", "memoryMiB"] as const).some((key) => budget.reserved[key] + budget.helpers[key] > budget.total[key]);
+
+/** The workspaces with each one's budget as last polled (`budgets`, by name) in place of the one they were fetched with. */
+export function withBudgets(houses: WorkspaceView[], budgets: ReadonlyMap<string, WorkspaceBudget>): WorkspaceView[] {
+  if (budgets.size === 0) return houses;
+  return houses.map((house) => {
+    const budget = budgets.get(house.name);
+    return budget ? { ...house, resources: budget } : house;
+  });
+}
 
 /**
  * «… · 1 vCPU · 2 GiB free»: what scouts and sideworkers can still take, linked to the Resources page; for the
@@ -69,13 +78,16 @@ const KIND: Record<ResourceAllocation["kind"], string> = { pet: "Bot", scout: "S
  * Workspace · Resources: what its VMs may take of this machine, and who holds what. Bots keep their size reserved
  * (even paused); scouts and sideworkers start from what is left and give it back once their VM is gone.
  */
-export function ResourcesPage({ house, host, refresh, notify }: { house: WorkspaceView; host: HostCapacity; refresh: () => Promise<void>; notify: Notify }) {
+export function ResourcesPage({ house, host, refresh, notify, onBudget }: { house: WorkspaceView; host: HostCapacity; refresh: () => Promise<void>; notify: Notify; /** Each budget polled, for the rest of the admin. */ onBudget?: (budget: WorkspaceBudget) => void }) {
   const [budget, setBudget] = useState(house.resources);
   const [error, setError] = useState<string>();
   const [changing, setChanging] = useState(false);
+  // The latest callback, so a new one each render does not restart the poll.
+  const shared = useRef(onBudget);
+  shared.current = onBudget;
   useEffect(() => {
     let active = true;
-    const poll = () => void api.resources(house.name).then((value) => { if (active) { setBudget(value); setError(undefined); } }, (e: Error) => { if (active) setError(e.message); });
+    const poll = () => void api.resources(house.name).then((value) => { if (active) { setBudget(value); setError(undefined); shared.current?.(value); } }, (e: Error) => { if (active) setError(e.message); });
     poll();
     const timer = setInterval(poll, 5000);
     return () => { active = false; clearInterval(timer); };

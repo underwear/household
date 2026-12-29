@@ -48,6 +48,7 @@ test("no skills of its own: a clean empty state, its New skill and a link to the
   expect(inline(html)).toBeNull();
   expect(html).not.toContain('role="dialog"');
   expect(html).not.toContain('class="btn" aria-haspopup="dialog"'); // not in the page's head too
+  expect(html.match(/\+ New skill/g)?.length).toBe(1); // the empty state's, not the head's too
 });
 
 test("skills of its own: the same Built-in skills (N) button in the page's head, nothing built-in in the list", () => {
@@ -56,6 +57,7 @@ test("skills of its own: the same Built-in skills (N) button in the page's head,
   expect(html).toContain('<span class="skill-name">review</span>'); // its own, as before
   expect(inline(html)).toBeNull();
   expect(html).not.toContain("skills-blank");
+  expect(html.match(/\+ New skill/g)?.length).toBe(1); // the head's
   // None built in: no button in either state.
   for (const entries of [[], OWN]) expect(page(entries, [])).not.toContain("Built-in skills");
   // A bot's tab and a capability's have their own hint, no dialog.
@@ -70,13 +72,16 @@ test("the built-in skills' dialog opens over either state: each skill's name, pl
     expect(dialog).toContain("household-network");
     expect(dialog).toContain("Reach a blocked host.");
     expect(dialog).toContain("Plugin Memory. Remember things.");
+    expect(dialog).toContain("They change with Household&#x27;s updates.");
     expect(dialog.match(/aria-expanded="false">View<\/button>/g)?.length).toBe(2);
+    for (const { name } of BUILTIN) expect(dialog).toContain(`aria-label="View ${name}"`); // which View, read out
     expect(dialog).not.toContain("Save");
     expect(inline(html)).toBeNull(); // still none on the page under it
   }
 });
 
-test("the built-in skills' dialog closes with ×, Close, Escape or a click outside: × and one Close, no Cancel", () => {
+// No DOM in these tests (static markup only): the ways out are checked as markup and as the handlers they call.
+test("the built-in skills' dialog: × and one Close (no Cancel), its onClose the page's, Escape in its trap closes", () => {
   const html = renderToStaticMarkup(<BuiltinSkillsDialog skills={BUILTIN} onClose={() => {}} />);
   expect(html).toContain('<h2 class="dialog-title">Built-in skills (2)</h2><button type="button" class="icon-btn dialog-close" aria-label="Close">');
   expect(html).toContain('<button type="submit" class="btn primary">Close</button>');

@@ -13,6 +13,7 @@ import { WorkspaceSideworkers } from "./bot-sideworkers";
 import { SideworkerProfiles } from "./sideworker-profiles";
 import { SkillsPage } from "./skills";
 import { NETWORK_PRESETS, type NetworkPreset } from "../../src/core/network-presets";
+import type { WorkspaceBudget } from "../../src/core/resources";
 import { useEffect, useState, type ReactNode } from "react";
 import { api, ApiError, outOfDate, OUT_OF_DATE, type WorkspaceView, type KeyView, type MeView, type WriteView, type WorkspaceAccountsView } from "../api";
 import { workspacePath, navigate, type WorkspaceTab } from "../router";
@@ -42,10 +43,12 @@ export interface WorkspacePageProps {
   refresh: () => Promise<void>;
   /** A toast: what was done, or a warning. */
   notify: (text: string, warning?: boolean) => void;
+  /** The Resources page polled the workspace's budget: shared with the rest of the admin (the sidebar's badge). */
+  onBudget?: (house: string, budget: WorkspaceBudget) => void;
 }
 
 /** A page of a workspace: its bots; its channels and owners; its network (the domains allowlist); its settings (deleting it). */
-export function WorkspacePage({ house, tab, bot, known, keys, capacity, refresh, notify }: WorkspacePageProps) {
+export function WorkspacePage({ house, tab, bot, known, keys, capacity, refresh, notify, onBudget }: WorkspacePageProps) {
   const dialog = useDialog();
   const save = async (write: Promise<WriteView>, done: string) => {
     try {
@@ -105,7 +108,7 @@ export function WorkspacePage({ house, tab, bot, known, keys, capacity, refresh,
       )}
       {tab === "secrets" && <SecretsPage key={house.name} house={house.name} allow={house.allow} noteMax={known.noteMax} reservedEnv={known.reservedEnv} refresh={refresh} notify={notify} />}
       {tab === "volumes" && <VolumesPage key={house.name} house={house} notify={notify} />}
-      {tab === "resources" && <ResourcesPage key={house.name} house={house} host={capacity.host} refresh={refresh} notify={notify} />}
+      {tab === "resources" && <ResourcesPage key={house.name} house={house} host={capacity.host} refresh={refresh} notify={notify} onBudget={onBudget && ((budget) => onBudget(house.name, budget))} />}
       {tab === "settings" && (
         <Page title="Settings">
           <WorkspaceFeatureSettings key={JSON.stringify([house.name, house.features, house.preview])} house={house} refresh={refresh} notify={notify} />

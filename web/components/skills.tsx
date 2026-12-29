@@ -492,9 +492,12 @@ export function SkillsPage({ house, pet, capability: scout, title = pet ?? scout
       actions={
         <>
           {!loading && skills.length > 0 && builtinButton("btn")}
-          <button className="btn primary" onClick={() => setAdding({})}>
-            + New skill
-          </button>
+          {/* None yet: the empty state has it, with the built-in skills' link. */}
+          {(loading || skills.length > 0) && (
+            <button className="btn primary" onClick={() => setAdding({})}>
+              + New skill
+            </button>
+          )}
         </>
       }
     >
@@ -563,7 +566,7 @@ export function BuiltinSkillsDialog({ skills, onClose }: { skills: BuiltinSkill[
       onClose={onClose}
       spec={{
         title: `Built-in skills (${skills.length})`,
-        body: "Household's own and its plugins': every bot has them, read-only.",
+        body: "Household's own and its plugins': every bot has them, read-only. They change with Household's updates.",
         readOnly: true,
         wide: true,
         confirmLabel: "Close",
@@ -577,13 +580,18 @@ export function BuiltinSkillsDialog({ skills, onClose }: { skills: BuiltinSkill[
 /** The built-in skills, a row each (its name, its plugin if one gives it, what it is for); a row opens its text below the list. */
 export function BuiltinSkills({ skills }: { skills: BuiltinSkill[] }) {
   const [open, setOpen] = useState<string>();
+  const preview = useRef<HTMLDivElement>(null);
+  // Opened under the list: brought into view (in the dialog's body, which scrolls), not left below its fold.
+  useEffect(() => {
+    if (open) preview.current?.scrollIntoView({ block: "nearest" });
+  }, [open]);
   if (!skills.length) return null;
   const shown = skills.find((skill) => skill.name === open);
   return (
     <>
       <List columns="minmax(0, 1fr) auto">
         {skills.map((skill) => (
-          <ListRow key={skill.name} actions={<button type="button" className="btn small" aria-expanded={open === skill.name} onClick={() => setOpen(open === skill.name ? undefined : skill.name)}>{open === skill.name ? "Hide" : "View"}</button>}>
+          <ListRow key={skill.name} actions={<button type="button" className="btn small" aria-label={`${open === skill.name ? "Hide" : "View"} ${skill.name}`} aria-expanded={open === skill.name} onClick={() => setOpen(open === skill.name ? undefined : skill.name)}>{open === skill.name ? "Hide" : "View"}</button>}>
             <Cell>
               <span className="cell-lines">
                 <span className="strong mono ellipsis">{skill.name}</span>
@@ -593,7 +601,7 @@ export function BuiltinSkills({ skills }: { skills: BuiltinSkill[] }) {
           </ListRow>
         ))}
       </List>
-      {shown && <div className="builtin-skill"><SkillPreview content={shown.content} /></div>}
+      {shown && <div ref={preview} className="builtin-skill" aria-label={`${shown.name}: its SKILL.md`} role="region"><SkillPreview content={shown.content} /></div>}
     </>
   );
 }

@@ -5,7 +5,7 @@ import { TimezoneSettings } from "./components/timezone-settings";
 import { PluginsSection } from "./components/plugins";
 import { BackupPage } from "./components/backup";
 import { ApprovalsPage, useApprovalsWaiting } from "./components/approvals";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, SignedOut, whenSignedOut, type WorkspaceView, type KeyView, type MeView } from "./api";
 import { useDialog } from "./components/dialog";
 import { WorkspacePage } from "./components/workspace";
@@ -18,12 +18,15 @@ import { BotDetailPage } from "./components/bot-detail";
 import { Shell } from "./components/shell";
 import { SignIn } from "./components/sign-in";
 import { Toast, type ToastSpec } from "./components/toast";
-import { workspacePath, navigate, redirect, routeOf, usePath } from "./router";
+import { approvalsFilter, workspacePath, navigate, redirect, routeOf, usePlace } from "./router";
+import { withBudgets } from "./components/workspace-resources";
+import type { WorkspaceBudget } from "../src/core/resources";
 import { savedTheme, saveTheme } from "./theme";
 
 /** Signed in: the shell and the page of the route; otherwise the sign-in screen. Data is refetched after writes. */
 export function App() {
-  const path = usePath();
+  // The query too: a page that reads it (Approvals' filter) follows a link that changes only it, and Back and Forward.
+  const { path, search } = usePlace();
   const route = routeOf(path);
   // A path that stands for another (a workspace's own: its first page) is replaced by it.
   useEffect(() => {
@@ -32,7 +35,15 @@ export function App() {
   }, [path]);
   /** undefined: not known yet; null: signed out. */
   const [me, setMe] = useState<MeView | null>();
-  const [houses, setWorkspaces] = useState<WorkspaceView[]>();
+  const [fetched, setWorkspaces] = useState<WorkspaceView[]>();
+  /**
+   * What a page polled since the workspaces were fetched (Resources: its budget, every 5 s), by workspace: shown
+   * everywhere in place of the older snapshot (the sidebar's over-capacity badge), until the next fetch.
+   */
+  const [budgets, setBudgets] = useState<ReadonlyMap<string, WorkspaceBudget>>(() => new Map());
+  // The same budget polled again changes nothing (no new workspace object for the pages to react to).
+  const budgetSeen = useCallback((house: string, budget: WorkspaceBudget) => setBudgets((last) => (JSON.stringify(last.get(house)) === JSON.stringify(budget) ? last : new Map(last).set(house, budget))), []);
+  const houses = useMemo(() => fetched && withBudgets(fetched, budgets), [fetched, budgets]);
   const [keys, setKeys] = useState<KeyView[]>([]);
   const [problem, setProblem] = useState<string>();
   const [toast, setToast] = useState<ToastSpec>();
@@ -46,6 +57,7 @@ export function App() {
     try {
       const [foundWorkspaces, foundKeys] = await Promise.all([api.houses(), api.keys()]);
       setWorkspaces(foundWorkspaces);
+      setBudgets(new Map()); // the fetch is newer than what was polled before it
       setKeys(foundKeys);
       setProblem(undefined);
     } catch (error) {
@@ -122,9 +134,9 @@ export function App() {
         approvalsWaiting={approvalsWaiting}
       >
         {route.page === "workspaces" && <WorkspacesPage houses={houses} platforms={me.platforms} onNewWorkspace={() => setCreating(true)} />}
-        {route.page === "approvals" && <ApprovalsPage key={location.search} houses={houses} workspace={new URLSearchParams(location.search).get("workspace") ?? undefined} notify={notify} />}
+        {route.page === "approvals" && <ApprovalsPage key={search} houses={houses} workspace={approvalsFilter(search)} notify={notify} />}
         {route.page === "setup" && (
-          <SetupPage key={path + location.search} houses={houses} keys={keys} agents={me.agents} setup={me.setup} host={me.host} refresh={refresh} />
+          <SetupPage key={path + search} houses={houses} keys={keys} agents={me.agents} setup={me.setup} host={me.host} refresh={refresh} />
         )}
         {route.page === "settings" && (
           <Page title="Settings">
@@ -134,7 +146,7 @@ export function App() {
           </Page>
         )}
         {route.page === "backup" && <BackupPage notify={notify} />}
-        {route.page === "workspace" && house && <WorkspacePage key={house.name} house={house} tab={route.tab} bot={route.bot} known={me} keys={keys} capacity={capacity} refresh={refresh} notify={notify} />}
+        {route.page === "workspace" && house && <WorkspacePage key={house.name} house={house} tab={route.tab} bot={route.bot} known={me} keys={keys} capacity={capacity} refresh={refresh} notify={notify} onBudget={budgetSeen} />}
         {route.page === "capability" && house && <CapabilityPage key={`${house.name}/${route.capability}`} house={house} name={route.capability} reservedEnv={me.reservedEnv} refresh={refresh} notify={notify} />}
         {route.page === "scout-draft" && house && <ScoutDraftPage key={`${house.name}/${route.draft}`} house={house} id={route.draft} refresh={refresh} notify={notify} />}
         {route.page === "scout" && house && <ScoutDetailPage key={`${house.name}/${route.scout}`} house={house} name={route.scout} tab={route.tab} agents={me.agents} keys={keys} refresh={refresh} notify={notify} />}

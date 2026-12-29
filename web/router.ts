@@ -100,6 +100,8 @@ export function isCurrent(target: string, path: string): boolean {
 
 /** The admin's Approvals, of one workspace when one is named (`?workspace=`). */
 export const approvalsPath = (workspace?: string) => `/approvals${workspace ? `?workspace=${encodeURIComponent(workspace)}` : ""}`;
+/** The workspace Approvals is filtered to by its query (`approvalsPath`'s), none for all of them. */
+export const approvalsFilter = (search: string) => new URLSearchParams(search).get("workspace") ?? undefined;
 
 /** A page of a workspace: its Bots (its first page) unless another is named. */
 export const workspacePath = (name: string, tab: WorkspaceTab = "bots") => `/workspaces/${encodeURIComponent(name)}/${tab}`;
@@ -123,15 +125,29 @@ export function redirect(path: string): void {
   dispatchEvent(new PopStateEvent("popstate"));
 }
 
-/** The path on screen, following the history. */
-export function usePath(): string {
-  const [path, setPath] = useState(location.pathname);
+/** Where the browser is: its path and its query (`?workspace=work`, with the `?`; "" for none). */
+export interface Place {
+  path: string;
+  search: string;
+}
+
+/** The place `next` stands for, `last` itself when neither its path nor its query changed (no new render for it). */
+export function nextPlace(last: Place, next: Place): Place {
+  return last.path === next.path && last.search === next.search ? last : { path: next.path, search: next.search };
+}
+
+/**
+ * The place on screen, following the history: a link, Back and Forward, and a change of the query alone (Approvals
+ * → All workspaces), which a page that reads the query must follow too.
+ */
+export function usePlace(): Place {
+  const [place, setPlace] = useState<Place>(() => ({ path: location.pathname, search: location.search }));
   useEffect(() => {
-    const changed = () => setPath(location.pathname);
+    const changed = () => setPlace((last) => nextPlace(last, { path: location.pathname, search: location.search }));
     addEventListener("popstate", changed);
     return () => removeEventListener("popstate", changed);
   }, []);
-  return path;
+  return place;
 }
 
 /** The review of a bot's scout draft. */

@@ -37,11 +37,10 @@ interface NavBadge {
  * Bots, the first entry. What a workspace's owner should see (a channel not open, its budget over the host's capacity,
  * temporary network access) is a badge on the entry of its page, on every page of the workspace.
  */
-const houseNav = (house: string, view?: WorkspaceView, waiting?: number): NavEntry[] => {
+const houseNav = (house: string, view: WorkspaceView | undefined, waiting: number, temporary: number): NavEntry[] => {
   const on = houseFeatures(view ?? {});
   const closed = view?.channels.filter((channel) => channel.problem).length ?? 0;
   const over = view?.resources !== undefined && overBudget(view.resources);
-  const temporary = view?.temporary?.filter(({ expiresAt }) => expiresAt > Date.now()).length ?? 0;
   return [
     { label: "Bots", icon: Bot, path: workspacePath(house, "bots") },
     { label: "Chat", icon: MessageCircle, path: workspacePath(house, "chat") },
@@ -56,16 +55,25 @@ const houseNav = (house: string, view?: WorkspaceView, waiting?: number): NavEnt
     { label: "Resources", icon: Gauge, path: workspacePath(house, "resources"), ...(over ? { badge: { label: "over capacity", danger: true } } : {}) },
     { label: "Secrets", icon: KeyRound, path: workspacePath(house, "secrets") },
     { label: "Volumes", icon: HardDrive, path: workspacePath(house, "volumes") },
-    { label: "Approvals", icon: Stamp, path: approvalsPath(house), also: ["/approvals"], ...(waiting ? { badge: { count: waiting, label: `${waiting} waiting` } } : {}) },
+    { label: "Approvals", icon: Stamp, path: approvalsPath(house), also: ["/approvals"], ...(waiting > 0 ? { badge: { count: waiting, label: `${waiting} waiting` } } : {}) },
     { label: "Settings", icon: Settings, path: workspacePath(house, "settings") },
   ];
 };
-const householdNav = (waiting?: number): NavEntry[] => [
+const householdNav = (waiting: number): NavEntry[] => [
   { label: "Workspaces", icon: Building2, path: "/" },
-  { label: "Approvals", icon: Stamp, path: approvalsPath(), ...(waiting ? { badge: { count: waiting, label: `${waiting} waiting` } } : {}) },
+  { label: "Approvals", icon: Stamp, path: approvalsPath(), ...(waiting > 0 ? { badge: { count: waiting, label: `${waiting} waiting` } } : {}) },
   { label: "Settings", icon: SlidersHorizontal, path: "/settings" },
   { label: "Backup", icon: Archive, path: "/backup" },
 ];
+
+/** How many temporary grants are still on at `now`, and when the next of them ends (none: no timer needed). */
+export function temporaryAccess(grants: readonly { expiresAt: number }[] | undefined, now: number): { count: number; next?: number } {
+  const live = (grants ?? []).filter(({ expiresAt }) => expiresAt > now);
+  return live.length ? { count: live.length, next: Math.min(...live.map(({ expiresAt }) => expiresAt)) } : { count: 0 };
+}
+
+/** How long to wait for `at` from `now`: just past it (the grant is over then), within what a timer can wait. */
+export const untilPast = (at: number, now: number) => Math.min(Math.max(0, at - now) + 1, 2 ** 31 - 1);
 
 /** An entry's badge: its count in a pill, or a dot; red when something is wrong. */
 function Badge({ count, label, danger }: NavBadge) {
@@ -92,7 +100,7 @@ export interface ShellProps {
   onSignOut: () => void;
   onNewWorkspace: () => void;
   /** Approvals waiting for a decision, by workspace: the counts beside Approvals. */
-  approvalsWaiting?: Record<string, number>;
+  approvalsWaiting?: ReadonlyMap<string, number>;
   children: ReactNode;
 }
 
@@ -103,9 +111,18 @@ export interface ShellProps {
  * A problem reaching the daemon shows above the page, and so does a workspace on screen that is paused (its config
  * cannot apply), on each of its pages and its bots'.
  */
-export function Shell({ me, houses, house, pet, path, problem, theme, onToggleTheme, onSignOut, onNewWorkspace, approvalsWaiting = {}, children }: ShellProps) {
-  const nav = house ? houseNav(house, houses.find((each) => each.name === house), approvalsWaiting[house]) : householdNav(Object.values(approvalsWaiting).reduce((total, each) => total + each, 0));
-  const paused = house ? houses.find((each) => each.name === house)?.paused : undefined;
+export function Shell({ me, houses, house, pet, path, problem, theme, onToggleTheme, onSignOut, onNewWorkspace, approvalsWaiting = new Map(), children }: ShellProps) {
+  const view = house ? houses.find((each) => each.name === house) : undefined;
+  // Network's count drops when a grant ends: a render just past the next end, not only at the next poll.
+  const temporary = temporaryAccess(view?.temporary, Date.now());
+  const [, tick] = useState(0);
+  useEffect(() => {
+    if (temporary.next === undefined) return;
+    const timer = setTimeout(() => tick((n) => n + 1), untilPast(temporary.next, Date.now()));
+    return () => clearTimeout(timer);
+  }, [temporary.next]);
+  const nav = house ? houseNav(house, view, approvalsWaiting.get(house) ?? 0, temporary.count) : householdNav([...approvalsWaiting.values()].reduce((total, each) => total + each, 0));
+  const paused = view?.paused;
   const here = (entry: NavEntry) => entry.path !== undefined && (isCurrent(entry.path, path) || (entry.also ?? []).some((other) => isCurrent(other, path)));
   const [open, setOpen] = useState(false);
   const drawer = useRef<HTMLDivElement>(null);
