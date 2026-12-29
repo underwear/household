@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { MessageCircle, KeyRound, Gauge, AppWindow, Compass, BookOpen, Archive, ChevronDown, Globe, Building2, LayoutDashboard, LayoutList, LogOut, Menu, Plus, MessagesSquare, Moon, Bot, Settings, SlidersHorizontal, Stamp, Sun, Pickaxe, X, HardDrive, type LucideIcon } from "lucide-react";
+import { MessageCircle, KeyRound, Gauge, AppWindow, Compass, BookOpen, Archive, ChevronDown, Globe, Building2, LayoutList, LogOut, Menu, Plus, MessagesSquare, Moon, Bot, Settings, SlidersHorizontal, Stamp, Sun, Pickaxe, X, HardDrive, type LucideIcon } from "lucide-react";
 import type { WorkspaceView, MeView } from "../api";
 import { houseFeatures, inboxesSwitch, previewSwitch } from "../../src/core/house-features";
 import { pausedWords } from "../../src/core/resource-state";
@@ -7,6 +7,7 @@ import { workspacePath, isCurrent, botPath, approvalsPath, type WorkspaceTab } f
 import type { Theme } from "../theme";
 import { focusables, useFocusTrap } from "./focus-trap";
 import { petState, withWorkers } from "./bot-state";
+import { overBudget } from "./workspace-resources";
 import { focusPage, NARROW_SHELL } from "./layout";
 import { Link } from "./link";
 
@@ -17,41 +18,61 @@ interface NavEntry {
   path?: string;
   /** Other pages it stands for (Scouts: its capabilities too). */
   also?: string[];
-  /** How many wait there (the Approvals waiting for a decision): beside its label when there are any. */
+  /**
+   * What needs a look there, beside its label: how many (the Approvals waiting for a decision, the channels not open)
+   * or, without a count, a dot; `label` says it in words (read out, and on hover). `danger`: something is wrong.
+   */
+  badge?: NavBadge;
+}
+
+interface NavBadge {
   count?: number;
+  label: string;
+  danger?: boolean;
 }
 
 /**
  * The screens of a workspace and of Household; only the ones built so far go anywhere. A feature the workspace has off
- * (Settings → Features) has no entry: its page still answers its address, saying it is off.
+ * (Settings → Features) has no entry: its page still answers its address, saying it is off. A workspace opens on its
+ * Bots, the first entry. What a workspace's owner should see (a channel not open, its budget over the host's capacity,
+ * temporary network access) is a badge on the entry of its page, on every page of the workspace.
  */
 const houseNav = (house: string, view?: WorkspaceView, waiting?: number): NavEntry[] => {
   const on = houseFeatures(view ?? {});
+  const closed = view?.channels.filter((channel) => channel.problem).length ?? 0;
+  const over = view?.resources !== undefined && overBudget(view.resources);
+  const temporary = view?.temporary?.filter(({ expiresAt }) => expiresAt > Date.now()).length ?? 0;
   return [
-    { label: "Overview", icon: LayoutDashboard, path: workspacePath(house) },
-    { label: "Approvals", icon: Stamp, path: approvalsPath(house), also: ["/approvals"], ...(waiting ? { count: waiting } : {}) },
-    { label: "Chat", icon: MessageCircle, path: workspacePath(house, "chat") },
     { label: "Bots", icon: Bot, path: workspacePath(house, "bots") },
-    { label: "Channels", icon: MessagesSquare, path: workspacePath(house, "channels") },
+    { label: "Chat", icon: MessageCircle, path: workspacePath(house, "chat") },
+    { label: "Channels", icon: MessagesSquare, path: workspacePath(house, "channels"), ...(closed ? { badge: { count: closed, label: `${closed} not open`, danger: true } } : {}) },
     ...(inboxesSwitch(view ?? {}) ? [{ label: "Inboxes", icon: Archive, path: workspacePath(house, "inboxes") }] : []),
     { label: "Connectors", icon: Globe, path: workspacePath(house, "connectors") },
     { label: "Shared Skills", icon: BookOpen, path: workspacePath(house, "skills") },
     ...(on.sideworkers ? [{ label: "Sideworkers", icon: Pickaxe, path: workspacePath(house, "sideworkers") }] : []),
     ...(on.scouts ? [{ label: "Scouts", icon: Compass, path: workspacePath(house, "scouts"), also: [workspacePath(house, "capabilities")] }] : []),
     ...(previewSwitch(view ?? {}) ? [{ label: "Previews", icon: AppWindow, path: workspacePath(house, "previews") }] : []),
-    { label: "Network", icon: Globe, path: workspacePath(house, "network") },
-    { label: "Resources", icon: Gauge, path: workspacePath(house, "resources") },
+    { label: "Network", icon: Globe, path: workspacePath(house, "network"), ...(temporary ? { badge: { count: temporary, label: `${temporary} temporary` } } : {}) },
+    { label: "Resources", icon: Gauge, path: workspacePath(house, "resources"), ...(over ? { badge: { label: "over capacity", danger: true } } : {}) },
     { label: "Secrets", icon: KeyRound, path: workspacePath(house, "secrets") },
     { label: "Volumes", icon: HardDrive, path: workspacePath(house, "volumes") },
+    { label: "Approvals", icon: Stamp, path: approvalsPath(house), also: ["/approvals"], ...(waiting ? { badge: { count: waiting, label: `${waiting} waiting` } } : {}) },
     { label: "Settings", icon: Settings, path: workspacePath(house, "settings") },
   ];
 };
 const householdNav = (waiting?: number): NavEntry[] => [
   { label: "Workspaces", icon: Building2, path: "/" },
-  { label: "Approvals", icon: Stamp, path: approvalsPath(), ...(waiting ? { count: waiting } : {}) },
+  { label: "Approvals", icon: Stamp, path: approvalsPath(), ...(waiting ? { badge: { count: waiting, label: `${waiting} waiting` } } : {}) },
   { label: "Settings", icon: SlidersHorizontal, path: "/settings" },
   { label: "Backup", icon: Archive, path: "/backup" },
 ];
+
+/** An entry's badge: its count in a pill, or a dot; red when something is wrong. */
+function Badge({ count, label, danger }: NavBadge) {
+  return count !== undefined
+    ? <span className={danger ? "tab-count danger" : "tab-count"} aria-label={label} title={label}>{count}</span>
+    : <span className={`dot ${danger ? "danger" : "busy"}`} role="img" aria-label={label} title={label} />;
+}
 
 export interface ShellProps {
   me: MeView;
@@ -85,6 +106,7 @@ export interface ShellProps {
 export function Shell({ me, houses, house, pet, path, problem, theme, onToggleTheme, onSignOut, onNewWorkspace, approvalsWaiting = {}, children }: ShellProps) {
   const nav = house ? houseNav(house, houses.find((each) => each.name === house), approvalsWaiting[house]) : householdNav(Object.values(approvalsWaiting).reduce((total, each) => total + each, 0));
   const paused = house ? houses.find((each) => each.name === house)?.paused : undefined;
+  const here = (entry: NavEntry) => entry.path !== undefined && (isCurrent(entry.path, path) || (entry.also ?? []).some((other) => isCurrent(other, path)));
   const [open, setOpen] = useState(false);
   const drawer = useRef<HTMLDivElement>(null);
   const menuButton = useRef<HTMLButtonElement>(null);
@@ -138,13 +160,13 @@ export function Shell({ me, houses, house, pet, path, problem, theme, onToggleTh
                 <Link
                   key={entry.label}
                   href={entry.path}
-                  current={entry.label === "Overview" ? path === entry.path : isCurrent(entry.path, path) || (entry.also ?? []).some(other => isCurrent(other, path))}
-                  className={`nav-item${(entry.label === "Overview" ? path === entry.path : isCurrent(entry.path, path) || (entry.also ?? []).some(other => isCurrent(other, path))) ? " active" : ""}`}
+                  current={here(entry)}
+                  className={`nav-item${here(entry) ? " active" : ""}`}
                   onClick={followed}
                 >
                   <entry.icon className="icon" size={16} strokeWidth={1.75} aria-hidden />
                   <span className="label">{entry.label}</span>
-                  {entry.count !== undefined && entry.count > 0 && <span className="tab-count" aria-label={`${entry.count} waiting`}>{entry.count}</span>}
+                  {entry.badge && <Badge {...entry.badge} />}
                 </Link>
               ) : (
                 <button key={entry.label} className="nav-item" disabled>
@@ -206,7 +228,7 @@ export function Shell({ me, houses, house, pet, path, problem, theme, onToggleTh
   );
 }
 
-/** A disclosure of workspace overview links and their bots, available in every context. */
+/** A disclosure of the workspaces (each a link to its first page, Bots) and their bots, available in every context. */
 function WorkspaceSwitcher({ houses, house, pet, path, onNewWorkspace }: { houses: WorkspaceView[]; house?: string; pet?: string; path: string; onNewWorkspace: () => void }) {
   const [open, setOpen] = useState(false);
   const button = useRef<HTMLButtonElement>(null);

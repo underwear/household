@@ -23,7 +23,6 @@ import { ChoiceList, SelectField, TextField } from "./fields";
 import { accountsLine, outcomeLines, type AccountsOutcome } from "../../src/core/secret-sources";
 import { Cluster, Page, Panel, Section, Stack } from "./layout";
 import { BotsPage, type Capacity } from "./bots";
-import { WorkspaceOverviewPage } from "./workspace-overview";
 import { AddForm, ListSection, written, type SectionProps } from "./section";
 import { DeleteWithFilesDialog } from "./delete-dialog";
 
@@ -63,7 +62,6 @@ export function WorkspacePage({ house, tab, bot, known, keys, capacity, refresh,
   const props = { house, ask: dialog.open, save };
   return (
     <>
-      {tab === "overview" && <WorkspaceOverviewPage house={house} agents={known.agents} />}
       {tab === "chat" && <ChatPage house={house} bot={bot} notify={notify} refresh={refresh} />}
       {tab === "bots" && <BotsPage {...props} agents={known.agents} keys={keys} capacity={capacity} />}
       {tab === "channels" && <ChannelsPage {...props} kinds={known.channelKinds} platforms={known.platforms} noteMax={known.noteMax} />}

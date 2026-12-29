@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 
-/** A workspace's pages, in navigation order; capabilities sit beside scouts (a tab of the Scouts page). */
-export const WORKSPACE_TABS = ["overview", "chat", "bots", "channels", "inboxes", "connectors", "skills", "sideworkers", "scouts", "capabilities", "previews", "network", "resources", "secrets", "volumes", "settings"] as const;
+/** A workspace's pages, in navigation order, Bots its first; capabilities sit beside scouts (a tab of the Scouts page). */
+export const WORKSPACE_TABS = ["bots", "chat", "channels", "inboxes", "connectors", "skills", "sideworkers", "scouts", "capabilities", "previews", "network", "resources", "secrets", "volumes", "settings"] as const;
 export type WorkspaceTab = (typeof WORKSPACE_TABS)[number];
 /** A bot's pages (tabs on its page), in order. */
 export const BOT_TABS = ["overview", "harness", "instructions", "lifecycle", "channels", "inboxes", "tasks", "skills", "environment", "volumes", "memory", "resources"] as const;
@@ -28,7 +28,8 @@ const ROUTES: RouteEntry[] = [
   ["/logs", () => ({ page: "redirect", to: "/" })],
   ["/keys", () => ({ page: "redirect", to: "/settings" })],
   ["/workspaces/:workspace/logs", ({ workspace }) => ({ page: "redirect", to: workspacePath(workspace!, "bots") })],
-  ["/workspaces/:workspace", ({ workspace }) => ({ page: "workspace", name: workspace!, tab: "overview" })],
+  // A workspace opens on its Bots (its Overview page is gone: its own path and the old one lead there).
+  ...["/workspaces/:workspace", "/workspaces/:workspace/overview"].map((old): RouteEntry => [old, ({ workspace }) => ({ page: "redirect", to: workspacePath(workspace!) })]),
   ["/workspaces/:workspace/bots/:bot", ({ workspace, bot }) => ({ page: "bot", workspace: workspace!, bot: bot!, tab: "overview" })],
   // A bot's logs are a panel from its header now.
   ["/workspaces/:workspace/bots/:bot/logs", ({ workspace, bot }) => ({ page: "redirect", to: botPath(workspace!, bot!) })],
@@ -100,8 +101,8 @@ export function isCurrent(target: string, path: string): boolean {
 /** The admin's Approvals, of one workspace when one is named (`?workspace=`). */
 export const approvalsPath = (workspace?: string) => `/approvals${workspace ? `?workspace=${encodeURIComponent(workspace)}` : ""}`;
 
-/** A page of a workspace: its overview unless another is named. */
-export const workspacePath = (name: string, tab: WorkspaceTab = "overview") => `/workspaces/${encodeURIComponent(name)}${tab === "overview" ? "" : `/${tab}`}`;
+/** A page of a workspace: its Bots (its first page) unless another is named. */
+export const workspacePath = (name: string, tab: WorkspaceTab = "bots") => `/workspaces/${encodeURIComponent(name)}/${tab}`;
 
 /** The workspace's web chat, with `bot`'s conversation open when one is named. */
 export const chatPath = (workspace: string, bot?: string) => `${workspacePath(workspace, "chat")}${bot === undefined ? "" : `/${encodeURIComponent(bot)}`}`;
