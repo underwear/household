@@ -109,6 +109,11 @@ export interface SigninFacts {
    * absent: any secret of the file (`secrets`).
    */
   readonly published?: (canonical: string) => string | undefined;
+  /**
+   * The credential a canonical file carries (its refresh token), pure; undefined when it doesn't parse. What tells a real
+   * replacement from the same sign-in rewritten or reformatted (P6.9 round 2, H-A): core compares it, never the bytes.
+   */
+  readonly credential?: (canonical: string) => string | undefined;
   /** Its canonical file's times (pure; undefined when it doesn't parse): the owner's `expiresAt`, reminders' end. */
   readonly times?: (canonical: string) => SigninTimes | undefined;
   /** What signing in through it means for the owner, said before a sign-in starts (plain sentences). */
@@ -183,6 +188,14 @@ const TOKEN_RUN = /[A-Za-z0-9_-]{24,}/g;
 
 /** The token-shaped runs of `text` (what a credentials file's secrets look like). */
 export const tokenRuns = (text: string): string[] => [...text.matchAll(TOKEN_RUN)].map((match) => match[0]);
+
+/**
+ * The token-shaped runs of canonical file `canonical` that count as its secrets: all of them, but the account's own text
+ * for a source whose canonical file embeds the account (its own metadata: ChatGPT's store). C0 and the owner's display
+ * share this rule (P6.9 round 2).
+ */
+export const canonicalRuns = (facts: Pick<SigninFacts, "meta" | "canonical">, canonical: string, account: string): string[] =>
+  tokenRuns(canonical).filter((run) => facts.meta.file !== facts.canonical || run !== account);
 
 /** The shortest run of a code taken as its echo in a shown field (hidden then, never a refusal). */
 const CODE_RUN = 4;
@@ -324,8 +337,7 @@ export function checkSignin(facts: SigninFacts, given: SigninResultIn, echo: Ech
   // sign-in, as the shipped parser reads its files (their actual values, not their escaped text: H9).
   let parsed: readonly string[] = [];
   try { parsed = facts.secrets(copied).filter((value) => typeof value === "string" && value.length > 0); } catch { parsed = []; }
-  // The canonical file's token-shaped runs, but the account's own text (a store that names its account: ChatGPT's).
-  const secrets = [...echo.secrets, ...tokenRuns(copied[facts.canonical]!).filter((run) => run !== account), ...parsed];
+  const secrets = [...echo.secrets, ...canonicalRuns(facts, copied[facts.canonical]!, account), ...parsed];
   const full: EchoContext = { ...echo, secrets };
   if (echoes(account, { ...full, prefixes: [] }, ACCOUNT_CODE_RUN)) return { refused: "echo" };
   // Its owner-facing fields: only those that pass are kept (a field that fails is left out, never stored to be hidden).
@@ -338,7 +350,9 @@ export function checkSignin(facts: SigninFacts, given: SigninResultIn, echo: Ech
     // A file core never rewrites keeps the field: one that fails only for echoing the code (which display can't know
     // later) would be shown again after the sign-in, so such an answer is refused (P6.9 M4). Any other failure is the
     // same at display time (its shape, a token, a secret of the file), which hides it there.
-    if (facts.meta.fields !== undefined && !shownFieldProblem(kind, meta[field], { ...full, code: undefined })) return { refused: "echo" };
+    // Refused whenever it overlaps the code (M-B), whatever else hides it now: a live value that masks it today may be
+    // gone tomorrow, and display never knows the code.
+    if (facts.meta.fields !== undefined && echo.code !== undefined && echoes(String(meta[field]), { code: echo.code, secrets: [], prefixes: [] })) return { refused: "echo" };
     delete meta[field];
     projected = true;
   }

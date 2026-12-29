@@ -213,3 +213,28 @@ test("H4 (GPT partial legacy rewrite): v0.26.1's refresher cut after writing a b
   expect(existsSync(candidate) && readFileSync(candidate, "utf8") === rotated).toBe(true);
   expect(next.lives.of(FACTS.id, "k")?.withheld).toBe("incomplete");
 });
+
+test("round 2 M-A: an older release's re-login of a key to another ChatGPT account (household.yaml's marker changed with it) supersedes this release's waiting candidate: the new store adopted, nothing withheld", async () => {
+  const { mkdirSync } = await import("node:fs");
+  const r = rig(undefined, FACTS, FACTS.id);
+  const dir = join(r.root, "k");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "auth.json"), storeText({ expiresAt: Date.now() - 1e5 }), { mode: 0o600 });
+  await r.config.addKey("k", { provider: FACTS.provider, value: `${FACTS.marker.prefix}${ACCOUNT}` });
+  await reconcileLives(r);
+  const life = r.lives.of(FACTS.id, "k")!.id;
+  const lease = dispatched(r, "k", life);
+  await r.keys.writeCandidate(FACTS.id, "k", life, storeText({ expiresAt: Date.now() + 9e8, refresh: "new-fake" }), lease);
+  lease.end();
+  // The older release signs the key in again, to another account: its store and its marker both change.
+  const other = storeText({ expiresAt: Date.now() + 9e8, account: "account-2", refresh: "other-fake" });
+  writeFileSync(join(dir, "auth.json"), other);
+  await r.config.updateKey("k", { provider: FACTS.provider, value: `${FACTS.marker.prefix}account-2` });
+  const next = rig(r.dir, FACTS, FACTS.id);
+  await next.commits.recover(next.def);
+  await reconcileLives(next);
+  expect(existsSync(join(dir, ".household-candidate"))).toBe(false);
+  expect(readFileSync(join(dir, "auth.json"), "utf8")).toBe(other);
+  const now = next.lives.of(FACTS.id, "k")!;
+  expect([now.marker, now.withheld]).toEqual([`${FACTS.marker.prefix}account-2`, undefined]);
+});

@@ -68,9 +68,17 @@ test("started sources are found by what they declare: their keepers and sign-ins
   expect(signinFlows([])).toEqual([]);
 });
 
-test("a removed key's sign-in is forgotten by every started source: its folder goes with it, another key's stays", async () => {
+/** A built-in source of the test's own (none is built in since P6.9): its forget through core's checked removal. */
+const fixtureBuiltin: CredentialSource = {
+  ...codexSubscription, id: "fixture-builtin", folder: "fixture-auth", marker: { ...codexSubscription.marker, prefix: "fixture-builtin:" }, stored: undefined,
+  start: (deps) => ({ refresh: async () => ({ stop() {} }), info: () => undefined, forget: async (key) => { await deps.removeKey!(key); } }),
+} as CredentialSource;
+
+test("a removed key's sign-in is forgotten by every started source (a test's built-in one): its folder goes with it, another key's stays; a name is never a path", async () => {
   const config = join(tempDir(), "config", "household.yaml");
-  const started = startCredentialSources(knownCredentialSources(), config, () => ({ keys: noKeys }));
+  const started = startCredentialSources([...knownCredentialSources(), fixtureBuiltin], config, () => ({ keys: noKeys }));
+  // Only the test's own is started (the stored sources never are): the loops below run once.
+  expect(started.map(({ source }) => source.id)).toEqual(["fixture-builtin"]);
   const folder = (source: CredentialSource, key: string) => join(credentialRoot(config, source), key);
   for (const { source } of started) for (const key of ["gone", "kept"]) {
     mkdirSync(folder(source, key), { recursive: true, mode: 0o700 });
@@ -78,7 +86,7 @@ test("a removed key's sign-in is forgotten by every started source: its folder g
   }
   await forgetSignin(started, "gone");
   for (const { source } of started) expect([source.id, existsSync(folder(source, "gone")), existsSync(folder(source, "kept"))]).toEqual([source.id, false, true]);
-  // A name that is no key's is never a path: each source refuses it on its own (Claude's folder beside it untouched).
+  // A name that is no key's is never a path: refused (Claude's folder beside it untouched).
   mkdirSync(folder(claudeSignin, "kept"), { recursive: true, mode: 0o700 });
   for (const { live } of started) {
     await expect(live.forget!(`../${claudeSignin.folder}`)).rejects.toThrow();
@@ -197,21 +205,9 @@ test("a sign-in key no registered source keeps fails closed: no token, no creden
   manager.stop();
 });
 
-test("each built-in source (Codex's) deletes a removed key's sign-in under its own lock for the key, and holds its renewals while asked", async () => {
-  const config = join(tempDir(), "config", "household.yaml");
-  const started = startCredentialSources(knownCredentialSources(), config, () => ({ keys: noKeys }));
-  const folder = (source: CredentialSource, key: string) => join(credentialRoot(config, source), key);
-  for (const { source, live } of started) {
-    mkdirSync(folder(source, "k"), { recursive: true, mode: 0o700 });
-    writeFileSync(join(folder(source, "k"), "login.json"), "{}", { mode: 0o600 });
-    await live.forget!("k");
-    expect(existsSync(folder(source, "k"))).toBe(false);
-    // Each holds its key's renewals while asked to, and lets go.
-    const hold = live.hold!("k");
-    hold.abort();
-    hold.release();
-  }
-});
+// P6.9 round 2: the per-source "deleted under its own lock, renewals held" test is retired: no source is built in any more
+// (a stored source's deletion is core's, under the key's mutex: test/app/signin-keys.test.ts and the deletion suites).
+
 
 // P6.4's "a ChatGPT store is deleted only once a renewal's locked step is over" is core's since P6.9: a stored source's
 // key folder is deleted under the key's mutex, after any write under way (P6.8a: deletionSources, the signin-keys and

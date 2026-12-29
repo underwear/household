@@ -894,11 +894,13 @@ export interface PluginSigninStore {
    */
   leaseState(lease: Lease): "live" | "closing" | "ended";
   /**
-   * The rotated canonical file, into quarantine (the dispatched exchange's lease only). `"changed"`: nothing written, the
-   * canonical file is no longer what the exchange was sent (a source whose exchange takes it by stdin: P6.9 H3); that file
-   * is kept, the rotation is the caller's to set aside.
+   * The rotated canonical file, into quarantine (the dispatched exchange's lease only). For a source whose exchange takes
+   * its canonical file by stdin (P6.9 H3, H-A), when that file is no longer what the exchange was sent: `"changed"`, it is
+   * a complete sign-in of the key's account with another credential (saved meanwhile from outside): kept, nothing
+   * written, the rotation discarded; `"conflict"`, it is no such sign-in (half a file, another account's): the rotation is
+   * written beside it and the key withheld for repair, neither chosen (never promoted).
    */
-  writeCandidate(text: string, lease: Lease): Promise<void | "changed">;
+  writeCandidate(text: string, lease: Lease): Promise<void | "changed" | "conflict">;
   /** The candidate checked as the marker's account: it becomes the canonical file. */
   promote(digest: string, verified: { account: string }, lease: Lease): Promise<void>;
   /** The candidate found another account's: kept with its verdict, the key ended. */

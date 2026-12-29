@@ -306,3 +306,69 @@ test("M6 (GPT parked): a parked store the live reading refuses is not restored b
   expect(existsSync(join(dir, CODEX_FACTS.id, "k", "auth.json"))).toBe(true);
   expect(existsSync(join(r.root, "k", "auth.json"))).toBe(false);
 });
+
+// ---- P6.9 fix round 2: core (GPT's probes B) ------------------------------------------------------------------------
+
+for (const mode of ["partial", "format-live", "format-restart", "sync-descriptor", "sync-file", "sync-always"] as const) {
+  test(`round 2 ${mode}: the rotation is never lost to a file that only changed form, an interrupted write, or a folder sync that failed after a rename`, async () => {
+    const { mkdirSync, writeFileSync, existsSync } = await import("node:fs");
+    const r = rig(undefined, CODEX_FACTS, "codex-chatgpt");
+    const dir = join(r.root, "k"), path = join(dir, "auth.json");
+    mkdirSync(dir, { recursive: true });
+    const old = storeText({ expiresAt: Date.now() - 1e5, account: ACCOUNT }), fresh = storeText({ expiresAt: Date.now() + 9e8, account: ACCOUNT, refresh: "rotated-fake" });
+    writeFileSync(path, old, { mode: 0o600 });
+    await r.config.addKey("k", { provider: CODEX_FACTS.provider, value: `${CODEX_FACTS.marker.prefix}${ACCOUNT}` });
+    await reconcileLives(r);
+    const id = r.lives.of(CODEX_FACTS.id, "k")!.id, lease = dispatched(r, "k", id, old);
+    const candidate = join(dir, ".household-candidate", "auth.json");
+    const formatted = JSON.stringify(JSON.parse(old));
+    if (mode === "partial") writeFileSync(path, "{");
+    if (mode === "format-live") writeFileSync(path, formatted);
+    let syncs = 0;
+    r.syncs.fail = (folder) => {
+      if (!folder.endsWith(".household-candidate")) return;
+      syncs++;
+      if (mode === "sync-always" || syncs === (mode === "sync-descriptor" ? 1 : mode === "sync-file" ? 2 : 0)) throw new Error("unsynced");
+    };
+    const result = await r.keys.writeCandidate(CODEX_FACTS.id, "k", id, fresh, lease);
+    delete r.syncs.fail;
+    lease.end();
+    expect(existsSync(candidate) && readFileSync(candidate, "utf8") === fresh).toBe(true);
+    // An interrupted outside write: both kept, the key withheld for repair, neither chosen (never promoted).
+    expect([mode, result, r.lives.of(CODEX_FACTS.id, "k")!.withheld]).toEqual([mode, mode === "partial" ? "conflict" : undefined, mode === "partial" ? "incomplete" : "pending"]);
+    if (mode === "format-restart") {
+      // The spent base reformatted while Household was stopped: it never supersedes the candidate, which stays to renew it.
+      writeFileSync(path, formatted);
+      const next = rig(r.dir, CODEX_FACTS, "codex-chatgpt");
+      await next.commits.recover(next.def);
+      await reconcileLives(next);
+      expect(existsSync(candidate) && readFileSync(candidate, "utf8") === fresh).toBe(true);
+      expect(next.lives.of(CODEX_FACTS.id, "k")!.withheld).toBe("pending");
+    }
+  });
+}
+
+test("round 2 M-B: a field core can't rewrite that overlaps the code is refused, even while another live value also masks it", () => {
+  const code = "TEST-12345";
+  const text = storeText({ expiresAt: Date.now() + 9e8, account: ACCOUNT, email: "TEST-12345+abcdefgh@example.invalid" });
+  expect(checkSignin(CODEX_FACTS, answerOf(text), { prefixes: [CODEX_FACTS.marker.prefix], secrets: ["other-fake-abcdefgh"], code })).toEqual({ refused: "echo" });
+});
+
+test("round 2 minor: the account-run exception is a store's that embeds its account only: Claude's separate metadata keeps the earlier rule (an account echoing a credentials run is refused)", async () => {
+  const { FACTS: CLAUDE_FACTS, credentials, pairFiles } = await import("../plugins/claude-signin-kit");
+  const { canonicalRuns } = await import("../../src/core/signin-facts");
+  const account = "org-123456789012345678901234";
+  const files = pairFiles(credentials(Date.now() + 1e7, { scopes: [account] }), { orgId: account });
+  expect(checkSignin(CLAUDE_FACTS, { account, files }, { prefixes: [CLAUDE_FACTS.marker.prefix], secrets: [] })).toEqual({ refused: "echo" });
+  expect(canonicalRuns(CLAUDE_FACTS, files["credentials.json"], account)).toContain(account);
+  const store = storeText({ expiresAt: Date.now() + DAY, account: ACCOUNT });
+  expect(canonicalRuns(CODEX_FACTS, store, ACCOUNT)).not.toContain(ACCOUNT);
+});
+
+test("round 2 minor: ChatGPT's facts name what the gateway may serve (the access token alone) and the credential (the refresh token)", () => {
+  const store = storeText({ expiresAt: Date.now() + DAY, account: ACCOUNT, refresh: "refresh-named" });
+  const tokens = JSON.parse(store).tokens as Record<string, string>;
+  expect(CODEX_FACTS.published!(store)).toBe(tokens.access_token!);
+  expect(CODEX_FACTS.credential!(store)).toBe("refresh-named");
+  expect([CODEX_FACTS.published!("{"), CODEX_FACTS.credential!("{")]).toEqual([undefined, undefined]);
+});

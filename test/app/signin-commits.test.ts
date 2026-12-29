@@ -333,6 +333,8 @@ test("§3.6 at a start: each state decided under the mutex, idempotent, and what
   ];
   for (const each of cases) {
     const r = rig();
+    // The key as household.yaml names it now: what a third digest is checked against (P6.9 M-A).
+    await r.config.addKey("k", { provider: FIXTURE_FACTS.provider, value: MARKER("org-a") });
     quarantined(r, each.parts);
     await r.commits.recover(r.def);
     expect([existsSync(join(r.root, "k", ".household-candidate")), (await withheld(r)) as string | undefined]).toEqual([each.left, each.state]);

@@ -8,7 +8,7 @@ import type { SigninWithheld } from "../core/credential-source";
 import type { Household } from "../core/household";
 import type { AgentKey } from "../core/keys";
 import type { Lease, PluginSigninsApi, PluginSigninStore } from "../core/plugin";
-import { legacyGeneratedNote, markerValue, metaAccount, metaFields, namesFacts, signinDisplay, signinFactsProblem, signinMarker, tokenRuns, type SigninFacts } from "../core/signin-facts";
+import { canonicalRuns, legacyGeneratedNote, markerValue, metaAccount, metaFields, namesFacts, signinDisplay, signinFactsProblem, signinMarker, type SigninFacts } from "../core/signin-facts";
 import { removeKeyFolder } from "../infra/key-folders";
 import { CANDIDATE, STAGE } from "../infra/signin-folders";
 import type { BackupKey } from "../core/backup-data";
@@ -444,11 +444,11 @@ export class PluginSignins {
     const meta = this.keys.readNow(def.facts.id, key.name, life.id, def.facts.meta.file);
     const canonical = this.keys.readNow(def.facts.id, key.name, life.id, def.facts.canonical);
     if (meta === undefined && canonical === undefined) return life.withheld ? { expiresAt: 0, withheld: life.withheld } : undefined;
-    // The canonical file's token-shaped runs, but the account's own text (a store that names its account: P6.9).
+    // The canonical file's token-shaped runs (C0's rule: the account's own text only for a store embedding it).
     // And the secret values of its files as the source parses them (M4: what C0 checked a shown field against).
     let parsed: readonly string[] = [];
     try { parsed = def.facts.secrets({ ...(canonical === undefined ? {} : { [def.facts.canonical]: canonical }), ...(meta === undefined ? {} : { [def.facts.meta.file]: meta }) }).filter((value) => typeof value === "string" && value.length > 0); } catch { parsed = []; }
-    const shown = signinDisplay(def.facts, meta, account, { secrets: [...this.deps.secrets(), ...tokenRuns(canonical ?? "").filter((run) => run !== account), ...parsed], prefixes: this.prefixes() });
+    const shown = signinDisplay(def.facts, meta, account, { secrets: [...this.deps.secrets(), ...canonicalRuns(def.facts, canonical ?? "", account), ...parsed], prefixes: this.prefixes() });
     let times: { expiresAt?: number; endsAt?: number } | undefined;
     try { times = canonical === undefined ? undefined : def.facts.times?.(canonical); } catch { times = undefined; }
     const fields = (() => { const value = metaFields(def.facts, meta); return value && value[def.facts.meta.account] === account ? value : {}; })();

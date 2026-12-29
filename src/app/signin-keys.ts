@@ -40,6 +40,8 @@ interface ExchangeHolder {
   kind: "exchange"; id: string; lease: LeaseToken; life: string; state: "provisional" | "dispatched"; end(): void;
   /** The digest of what its exchange was dispatched with (its stdin), bound at the spawn (P6.9 H3): a candidate's base must be it. */
   input?: string;
+  /** The digest of that input's credential (`SigninFacts.credential`, H-A): the same sign-in reformatted is no change. */
+  inputCredential?: string;
 }
 interface VerifyHolder { kind: "verify"; id: string; lease: LeaseToken; life: string; marker: string; candidate: string; end(): void }
 interface AttemptHolder { kind: "attempt"; id: string; attempt: string }
@@ -326,8 +328,12 @@ export class SigninKeys {
         if (holder.state !== "provisional") return false;
         holder.state = "dispatched";
         // What it goes out with, bound to the lease (H3): its candidate is kept only over that very file.
-        if (facts?.exchangeStdin === "canonical") holder.input = sha256Hex(stdin ?? "");
-        else delete holder.input;
+        if (facts?.exchangeStdin === "canonical") {
+          holder.input = sha256Hex(stdin ?? "");
+          const credential = credentialDigest(facts, stdin ?? "");
+          if (credential === undefined) delete holder.inputCredential;
+          else holder.inputCredential = credential;
+        } else { delete holder.input; delete holder.inputCredential; }
         mine = true;
         return true;
       },
@@ -335,6 +341,7 @@ export class SigninKeys {
         if (!(mine && unrun && holder.state === "dispatched")) return;
         holder.state = "provisional";
         delete holder.input;
+        delete holder.inputCredential;
         mine = false;
         // Taken back: whoever waits (a sign-in's reservation) is woken, and ends the provisional lease now (m3).
         this.wake(source, key);
@@ -421,14 +428,14 @@ export class SigninKeys {
    * file now; the marker's account), the revision moved before it (no value served from here on), then the candidate.
    * The slot stays unavailable to a successor until this write has settled (H10).
    */
-  async writeCandidate(source: string, key: string, life: string, text: string, lease: unknown): Promise<void | "changed"> {
+  async writeCandidate(source: string, key: string, life: string, text: string, lease: unknown): Promise<void | "changed" | "conflict"> {
     const def = this.need(source);
     const holder = this.holding(source, key, lease, life);
     if (!holder || holder.kind !== "exchange") throw new HouseholdError(`key '${key}': a candidate is written under the dispatched exchange's lease only`);
     const spec = def.facts.files.find((each) => each.name === def.facts.canonical)!;
     if (typeof text !== "string" || text.includes("\u0000") || !text.isWellFormed() || new TextEncoder().encode(text).length > spec.maxBytes || spec.check(text) !== undefined) throw new HouseholdError(`key '${key}': that candidate is not its sign-in's file`);
     const guard = () => { if (!this.alive(source, key, life) || this.holding(source, key, lease, life) !== holder) throw new StoreRevoked(key); };
-    return this.issued(source, key, () => this.locked(source, key, async (): Promise<void | "changed"> => {
+    return this.issued(source, key, () => this.locked(source, key, async (): Promise<void | "changed" | "conflict"> => {
       await this.seam("candidate:prepare", key);
       guard();
       const folder = this.folder(def, key, guard);
@@ -436,28 +443,45 @@ export class SigninKeys {
       await this.settleLeftover(def, key, folder);
       const base = await folder.read([def.facts.canonical], spec.maxBytes);
       if (!base) throw new StoreRevoked(key);
-      // Not the file its exchange went out with (H3: written meanwhile from outside, a sign-in of its own): that file is
-      // kept, nothing of the rotation is written over it; the caller says so (nothing of either file in the words).
-      if (holder.input !== undefined && base.digest !== holder.input) return "changed";
-      if ((await folder.kind([CANDIDATE])) !== "absent") throw new HouseholdError(`key '${key}': a candidate waits already`);
       const marker = this.deps.lives.of(source, key)!.marker;
       const account = marker.slice(def.facts.marker.prefix.length);
+      const baseCredential = credentialDigest(def.facts, base.text);
+      // Not the file its exchange went out with (H3), decided by credential, never bytes (H-A): the same credential
+      // reformatted or rewritten goes on; a complete sign-in of the key's account with another credential (one saved
+      // meanwhile from outside) is kept and the rotation discarded (said by the caller, nothing of either file in the
+      // words); anything else (half a file, another account's) keeps the rotation beside it for repair, neither chosen.
+      let conflict = false;
+      if (holder.input !== undefined && base.digest !== holder.input) {
+        const same = baseCredential !== undefined && baseCredential === holder.inputCredential;
+        if (!same) {
+          if (def.facts.credential === undefined) return "changed";
+          if (baseCredential !== undefined && (await this.completeSignin(def, folder, base.text, account))) return "changed";
+          conflict = true;
+        }
+      }
+      if ((await folder.kind([CANDIDATE])) !== "absent") throw new HouseholdError(`key '${key}': a candidate waits already`);
       const candidate = sha256Hex(text);
-      this.deps.lives.bump(source, key, "pending");
-      this.notePending(source, key, candidate);
+      this.deps.lives.bump(source, key, conflict ? "incomplete" : "pending");
+      if (!conflict) this.notePending(source, key, candidate);
+      const descriptor = JSON.stringify({ v: 1, base: base.digest, candidate, account, ...(baseCredential === undefined ? {} : { baseCredential }), ...(conflict ? { conflict: true } : {}) });
       // A write renamed into place whose folder's sync failed is written (m3): taken as done, never retried as missing.
       const landed = async (write: () => Promise<unknown>) => { try { await write(); } catch (error) { if (!(error instanceof RenamedNotSynced)) throw error; } };
       try {
         await this.seam("candidate:descriptor", key);
-        await landed(() => folder.write([CANDIDATE, DESCRIPTOR], JSON.stringify({ v: 1, base: base.digest, candidate, account })));
+        // A descriptor renamed into place whose folder's sync then failed (H-B): this exact descriptor read back goes on.
+        await this.writeOrLanded(folder, [CANDIDATE, DESCRIPTOR], descriptor, async () => {
+          const there = await this.quarantine(def, folder);
+          return there.descriptor !== undefined && there.descriptor.candidate === candidate && there.descriptor.base === base.digest && there.descriptor.account === account;
+        });
         await this.seam("candidate:file", key);
         await landed(() => folder.write([CANDIDATE, def.facts.canonical], text));
+        if (conflict) return "conflict";
       } catch (error) {
         // Written all the same (m3: renamed into place, its folder's sync failing after): this very candidate under its own
         // descriptor is taken as written, never retried as missing.
         try {
           const there = await this.quarantine(def, folder);
-          if (there.descriptor?.candidate === candidate && there.descriptor.base === base.digest && there.candidate?.digest === candidate) return;
+          if (there.descriptor?.candidate === candidate && there.descriptor.base === base.digest && there.candidate?.digest === candidate) return conflict ? "conflict" : undefined;
         } catch { /* decided below */ }
         // Nothing of the candidate kept (a descriptor without its file is nothing saved): the key is as it was.
         try {
@@ -470,6 +494,27 @@ export class SigninKeys {
         throw error;
       }
     }));
+  }
+
+  /** `text` written as `inside`; one that threw is taken as written when `landed` reads it back exactly (H-B). */
+  private async writeOrLanded(folder: KeyFolder, inside: readonly string[], text: string, landed: () => Promise<boolean>): Promise<void> {
+    try { await folder.write(inside, text); } catch (error) {
+      if (error instanceof RenamedNotSynced) return;
+      let there = false;
+      try { there = await landed(); } catch { there = false; }
+      if (!there) throw error;
+    }
+  }
+
+  /** Whether `canonical` (and the metadata beside it) is a complete sign-in of `account` as the source reads it. */
+  async completeSignin(def: SigninStoreDef, folder: KeyFolder, canonical: string, account: string): Promise<boolean> {
+    const { facts } = def;
+    try {
+      if (facts.files.find((file) => file.name === facts.canonical)!.check(canonical) !== undefined) return false;
+      const metaSpec = facts.files.find((file) => file.name === facts.meta.file)!;
+      const meta = facts.meta.file === facts.canonical ? canonical : (await folder.read([facts.meta.file], metaSpec.maxBytes))?.text;
+      return meta !== undefined && metaSpec.check(meta) === undefined && metaAccount(facts, meta) === account;
+    } catch { return false; }
   }
 
   /**
@@ -552,6 +597,7 @@ export class SigninKeys {
       const spec = def.facts.files.find((each) => each.name === def.facts.canonical)!;
       const base = await folder.read([def.facts.canonical], spec.maxBytes);
       if (!found.descriptor || !found.candidate || found.descriptor.candidate !== digest || found.candidate.digest !== digest || found.descriptor.account !== account) throw new HouseholdError(`key '${key}': that is not the candidate waiting: not promoted`);
+      if (found.descriptor.conflict) throw new HouseholdError(`key '${key}': that candidate waits beside a sign-in that changed: kept for repair, not promoted`);
       if (found.verdict?.candidate === digest) throw new HouseholdError(`key '${key}': that candidate was found another account's: not promoted`);
       if (!base || base.digest !== found.descriptor.base) throw new HouseholdError(`key '${key}': its sign-in changed since the candidate: not promoted`);
       // The live pair checked against the marker before withholding is cleared (round 3 #3): metadata missing or naming
@@ -655,4 +701,11 @@ class Undecided extends Error {}
 /** Ends lease `lease` (core's drain lease: its `end`). */
 function endOf(lease: LeaseToken): void {
   try { (lease as { end?: () => void }).end?.(); } catch { /* ended as far as it can be */ }
+}
+
+/** The digest of the credential canonical file `text` carries (`SigninFacts.credential`), or undefined. */
+export function credentialDigest(facts: Pick<SigninFacts, "credential">, text: string): string | undefined {
+  let credential: string | undefined;
+  try { credential = facts.credential?.(text); } catch { credential = undefined; }
+  return typeof credential === "string" && credential.length > 0 ? sha256Hex(credential) : undefined;
 }
