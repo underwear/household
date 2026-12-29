@@ -564,8 +564,8 @@ shared files: nothing of the daemon imports from there; the Dockerfile's first l
 `# household-image:claude-code`, which the release-build test finds absent from the compiled `house`). It imports no
 value of Household's: the MCP server's name and the dialog limits are copies in `household.ts`, held equal to core's by
 `test/app/claude-code-plugin.test.ts`; the sign-in's scopes are a fixed literal of its source use (A.1); its allowance
-reading takes core's plain record as `Headers`. The Claude sign-in source stays core's, in
-`src/agent-adapters/claude-code-tmux/` (`credential-source.ts`, `signin.ts`), until P6.8. Tests use the plugin as the
+reading takes core's plain record as `Headers`. Claude sign-ins are the bundled plugin `claude-signin`
+(`src/plugins/claude-signin/`, P6.8b), on core's store: see "Plugin sign-ins core stores" below. Tests use the plugin as the
 daemon composes it, through `test/plugins/claude-code-kit.ts` (`claudeCodeTmux`, `withClaudeCode()`), or through a
 plugin host. A bundled harness plugin's folder is a vendor home for the repo rules, as an adapter's folder was.
 
@@ -1623,6 +1623,26 @@ sign-in VM for it). The coordinator is `app/plugin-signins.ts`; its parts:
 
 Process-crash claims only (no power-loss durability). An import is refused while any store holds a stage or a
 candidate. The owner's display of email and org name is checked again as it is shown, and never logged.
+
+**Claude's source (P6.8b)** is the bundled plugin `claude-signin` (`src/plugins/claude-signin/`; a `<vendor>-signin`
+folder is that vendor's home for the repo rules). `facts.ts` holds the shipped facts and byte formats (no imports);
+`app/plugins.ts` puts them under `LEGACY_GRANTS["claude-signin"].signinSource`, adding the provider and the tokens'
+hosts, and `staticSource` (`core/signin-facts.ts`) builds the declaration every consumer reads from them
+(`knownCredentialSources`: typed-marker and paste-over refusals, setup, the Keys page, backups, reminders, offline
+removal), never started (`CredentialSource.stored`). The plugin's `flow.ts` is the code flow (the pane's link alone
+handed to core's pin: the short `claude.ai/oauth/authorize?z-…` form and the long `claude.com/cai` form with Claude
+Code's client id and manual callback, measured on the pinned 2.1.354); `keeper.ts` is the cadence (90 min before
+expiry, 5 min after a failure shared across keepers of the activation, hourly once ended), one job per key's life, the
+first-look rule, the renewal through the store (lease, the exchange dispatched once, read-back into quarantine at once,
+`claude auth status` in the renewal's folder, promote or reject, the digest its own so a turned-off run's finishing
+holder needs no read) and the verification of a pending candidate (the pinned `VERIFY` command, the candidate handed in
+without its refresh token). New sign-ins keep the email as `ownerEmail` (`meta.legacyEmail` names v0.26's `email`:
+shown, kept by renewals, never written by C0), so a downgrade's reminders never say it. Core's refusals of a sign-in VM
+pass through the flow's classification by identity (`PluginHost.coreRefusals`). The gateway binds a request on a stored
+key to the life it was first vetted under (`TokenOutlook.life`, asked again with it after a hold and before forwarding:
+`moved` is 503 `SIGNIN_CHANGED`); a revision within the life (a promotion) is what a hold waits for. v0.26.1's source is
+frozen in `test/fixtures/v0261/`: the old reader of the release gates (`claude-signin-old-reader.test.ts`) and a
+VM-booting keeper for `SourceValues`' suites.
 
 
 ## Other subsystems

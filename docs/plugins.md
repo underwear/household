@@ -483,10 +483,10 @@ finished", and it comes on by itself then. A plugin that keeps data in Household
 renewed for a minute after its run ended, so its new run waits for that minute: turning it on again right away says
 "turning on in N s: its previous run may still save data for a minute after it ended", and it comes on by itself then.
 
-Claude sign-in keys are an exception for now: Household renews them itself, not through the Claude Code plugin, so
-turning Claude Code off shows it off at once. A renewal that has already handed its refresh token in is never cut: it
-finishes in the background, within about a minute, and saves the new tokens; if it fails, the log says so, and whether
-the token in use still holds. Household's stop waits for it too ([Run it in the background](operating.md#run-it-in-the-background)).
+Claude sign-in keys are renewed by their own built-in plugin, Claude sign-in, not by Claude Code: turning Claude Code
+off doesn't touch them. Turning Claude sign-in off withdraws their tokens (a bot's request is told the sign-in comes from
+a plugin that is off), and a renewal under way finishes first, as above. Household keeps the sign-ins' stored logins and
+checks what the plugin saves whatever its state; a local plugin added in its place with `--override` gets none of them.
 
 If a local plugin's code changed while Household was running, turning it on again asks you to restart Household
 first.
