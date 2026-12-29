@@ -554,13 +554,16 @@ because a sign-in is shared by the harnesses that accept it: the harnesses Claud
 (`codex`), and the sign-in sources Claude sign-in (`claude-signin`) and ChatGPT sign-in (`codex-chatgpt`).
 `knownCredentialSources()` is compiled from their shipped facts (`LEGACY_GRANTS[<id>].signinSource`), never from a
 plugin installed now, so the config check, offline commands, deletion and backup know the sign-ins whatever the plugins'
-state. Turned off, a harness's bots, sideworkers and scout runs are unavailable (their VMs stopped and kept, each bot's
-chat told once, `harnessOffNotice`); a sign-in source's keys get no token from its step 1 (Claude Code's bots stay
-placed and are refused 403 in the off words, Codex's are unavailable), and each bot on them is told once in the off
-words, never "sign in again": `SourceValues.sourceOff` tells an off source from a lapse, the reload that finds a key's
-source off where the one before found it on posts `sourceOffNotice` (none at a start), `readiness` and status say
-`sourceOffWords`, and the lapse path's timer stands down for it. A failed harness keeps its bots as they are
-(§2.10). The step's gate is `test/app/plugins-gate-p6.test.ts` (its header maps each §9 row to the test that proves it).
+state. Turned off, a harness's bots, sideworkers and scout runs are unavailable (their VMs stopped and kept); a sign-in
+source's keys get no token from its step 1 (Claude Code's bots stay placed and are refused 403 in the off words, Codex's
+are unavailable). A failed harness keeps its bots as they are (§2.10). The notices (§4.9) follow transitions the daemon
+observes between reloads, the first reload of a run noting states silently: `harnessOffWas` (each installed harness's
+plugin off or not) tells each configured, enabled bot of a harness whose plugin went off, once, then
+(`harnessOffNotice`); `sourceOffWas` and `toldSourceOff` (each source by id, `SourceValues.sourceOff`, which readiness,
+status and doctor ask too) tell each bot depending on a source that went off (placed on its key, or held for its
+token, its harness's use of the key naming that source) once per turn-off, one placed later included
+(`sourceOffNotice`: "Messages wait." only for a `refuse` harness), never "sign in again"; the lapse path's notice
+stands down for an off source. Never a helper, a bot turned off or one of a paused workspace. The step's gate is `test/app/plugins-gate-p6.test.ts` (its header maps each §9 row to the test that proves it).
 `claude-code-tmux` (interactive Claude Code in tmux, hooks posted to the relay) is the bundled plugin `claude-code` (`src/plugins/claude-code/`, P6.6), the first real harness plugin: the §3.3 layout,
 its driver's modules in the plugin's folder (`daemon.ts` gives `describe`, its declaration `CLAUDE_CODE`, and
 `activate`, its driver `claudeDriver`, whose waits go through `ctx.timers.sleep`), its guest files in `image/` (no

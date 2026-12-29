@@ -78,6 +78,8 @@ export interface ClaudeUtility {
   gate?: () => Promise<void>;
   /** The pairs the provider rotated to, in turn. */
   rotated: ClaudeCredentials[];
+  /** The pair each refresh token handed in was rotated to, by that refresh token. */
+  rotations: Map<string, ClaudeCredentials>;
   /** The refresh tokens handed in, in turn (each exchange's stdin's first line). */
   exchanged: string[];
   /** The refresh tokens the fake provider has retired: an exchange spends the one it was given (rotation). */
@@ -119,7 +121,7 @@ export async function p6Gate(options: { due?: boolean } = {}) {
   const claude: ClaudeUtility = {
     status: () => statusJson({ orgId: ORG }),
     renewed: () => credentials(Date.now() + 8 * HOUR, { refreshTokenExpiresAt: Date.now() + 20 * DAY }),
-    exchanged: [], rotated: [], dead: new Set(), inExchange: 0,
+    exchanged: [], rotated: [], rotations: new Map(), dead: new Set(), inExchange: 0,
   };
   /** What was pasted and submitted into each Claude Code VM's input box, in order. */
   const typed: { vm: string; text: string }[] = [];
@@ -274,6 +276,13 @@ export function p6Snapshot(g: P6Gate) {
  * The providers behind the gateway's interception, stood in for by a local TLS server: api.anthropic.com and chatgpt.com
  * resolve to a public address (never dialed) and their requests come here, answered 200 with what they carried.
  */
+/** Every fake provider still listening: `stopProviders` (each test file's afterEach) stops them, a failed setup's too. */
+const providers = new Set<{ stop: () => void }>();
+export function stopProviders(): void {
+  for (const provider of providers) provider.stop();
+  providers.clear();
+}
+
 async function fakeProvider() {
   const hosts = ["api.anthropic.com", "chatgpt.com"];
   const { files } = await ensureCertificates(join(tempDir(), "provider"), hosts);
@@ -285,9 +294,11 @@ async function fakeProvider() {
       return Response.json({ ok: true });
     },
   });
+  const handle = { stop: () => { providers.delete(handle); void server.stop(true); } };
+  providers.add(handle);
   return {
     seen,
-    stop: () => server.stop(true),
+    stop: handle.stop,
     upstream: {
       resolve: async (host: string) => (hosts.includes(host) ? ["160.79.104.10"] : []),
       upstreamCa: readFileSync(files.caCert, "utf8"),
@@ -299,7 +310,8 @@ async function fakeProvider() {
 /**
  * The bundled plugins, the harness plugins' (`ids`) wrapped so every function of what they describe and of the drivers
  * they activate records the arguments it is given (`recorded`, one line per call: its path and its arguments as JSON,
- * functions shown as `[fn]`): what Household hands harness code.
+ * functions shown as `[fn]`), and every function of their ctx what it returns to them: what Household hands harness
+ * code.
  */
 export function spiedHarnesses(ids: readonly string[] = ["claude-code", "codex"]): { bundled: BundledPlugin[]; recorded: string[] } {
   const recorded: string[] = [];
@@ -317,6 +329,23 @@ export function spiedHarnesses(ids: readonly string[] = ["claude-code", "codex"]
     }
     return value;
   };
+  /** What Household hands the plugin's code back: every function of its ctx (its plain parts; `lib`'s pure helpers
+   * apart) records what it returns, settled promises included, as `path => value`. */
+  const given = <T>(value: T, path: string): T => {
+    if (typeof value === "function") {
+      const fn = value as unknown as (...args: unknown[]) => unknown;
+      return ((...args: unknown[]) => {
+        const out = fn(...args);
+        if (out instanceof Promise) void out.then((settled) => { recorded.push(`${path} => ${show([settled])}`); }, () => {});
+        else recorded.push(`${path} => ${show([out])}`);
+        return out;
+      }) as unknown as T;
+    }
+    if (value !== null && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) {
+      return Object.fromEntries(Object.entries(value).map(([key, each]) => [key, key === "lib" ? each : given(each, `${path}.${key}`)])) as T;
+    }
+    return value;
+  };
   const bundled = bundledPlugins().map((plugin): BundledPlugin => {
     const id = (plugin.manifest as { household: { id: string } }).household.id;
     if (!ids.includes(id)) return plugin;
@@ -327,7 +356,7 @@ export function spiedHarnesses(ids: readonly string[] = ["claude-code", "codex"]
         return {
           ...module,
           describe: (lib: unknown) => spied((module.describe as (lib: unknown) => unknown)(lib), `${id}.describe`),
-          activate: async (ctx: PluginContext) => spied(await module.activate!(ctx), `${id}.activate`),
+          activate: async (ctx: PluginContext) => spied(await module.activate!(given(ctx, `${id}.ctx`)), `${id}.activate`),
         };
       },
     };
@@ -394,7 +423,8 @@ function fakeVms(f: HouseholdFixture, claude: ClaudeUtility, typed: { vm: string
     };
   }
   const exec = f.runtime.exec.bind(f.runtime);
-  let renewed: string | undefined;
+  /** What each renewal VM's exchange wrote (its read-back), by VM: never another VM's. */
+  const renewed = new Map<string, string>();
   const same = (command: readonly string[], want: readonly string[]) => command.length === want.length && command.every((part, at) => part === want[at]);
   f.runtime.exec = async (container, command, stdin, timeoutMs, still, options) => {
     if (container.startsWith("household-utility-")) {
@@ -408,16 +438,18 @@ function fakeVms(f: HouseholdFixture, claude: ClaudeUtility, typed: { vm: string
         claude.dead.add(token);
         const made = claude.renewed();
         claude.rotated.push(made);
+        claude.rotations.set(token, made);
         const pair = credentialsFile(made);
         claude.inExchange++;
         try { await claude.gate?.(); } finally { claude.inExchange--; }
-        renewed = pair;
+        renewed.set(container, pair);
         return { ok: true, output: "" };
       }
       if (same(command, READ_BACK)) {
         const ran = await exec(container, command, stdin, timeoutMs, still, options);
         if ((ran as { fenced?: true }).fenced) return ran;
-        return renewed ? { ok: true, output: renewed } : { ok: false, output: "" };
+        const pair = renewed.get(container);
+        return pair ? { ok: true, output: pair } : { ok: false, output: "" };
       }
       if (same(command, RENEW_STATUS) || same(command, VERIFY)) {
         const ran = await exec(container, command, stdin, timeoutMs, still, options);

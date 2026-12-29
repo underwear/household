@@ -436,13 +436,13 @@ export function withHeldWorkspaces(effective: Effective, held: ReadonlyMap<strin
  * that has none is unready, and so are its sideworkers and scout runs. Decided once, before any policy, credential or
  * caller directory is published, from the same snapshot those are made of.
  */
-export function readiness(placed: readonly PlacedPet[], keys: readonly AgentKey[], tokens: ReadonlyMap<string, string>, sourceOff: (key: string) => SourceOff | undefined = () => undefined): { ready: PlacedPet[]; unready: UnplacedPet[] } {
+export function readiness(placed: readonly PlacedPet[], keys: readonly AgentKey[], tokens: ReadonlyMap<string, string>, sourceOff: (source: string) => SourceOff | undefined = () => undefined): { ready: PlacedPet[]; unready: UnplacedPet[] } {
   const unready: UnplacedPet[] = [];
   const own = placed.filter((pet) => {
     const value = keys.find((each) => each.name === pet.key)?.value;
     const signin = value === undefined ? undefined : sourceUseOf(pet.agent, value);
     if (signin?.withoutToken !== "refuse" || tokens.get(pet.key)) return true;
-    const off = sourceOff(pet.key);
+    const off = sourceOff(signin.source);
     unready.push({ house: pet.house, pet: pet.pet, state: unavailableState("key", `key '${pet.key}': ${off ? sourceOffWords(off) : `${signin.marker.label} is not signed in (no token)`}`) });
     return false;
   });
@@ -466,10 +466,14 @@ export const sourceOffWords = ({ plugin }: SourceOff) => plugin
 
 /**
  * What a bot's chat says, once each time its key's sign-in plugin is turned off (p6-design.md §4.9): no grace period, and
- * never "sign in again".
+ * never "sign in again". `held`: the bot doesn't run without a token (`withoutToken: "refuse"`), so its messages wait;
+ * one that runs on (`empty`) is given them, and its provider's answers are refused until the plugin is on.
  */
-export const sourceOffNotice = (title: string, key: string, { plugin }: SourceOff) =>
-  `${html(title)} gets no answers: key <b>${html(key)}</b> signs in through ${plugin ? `plugin <b>${html(plugin.label)}</b>` : "a plugin"}, which is off. Messages wait.`;
+export const sourceOffNotice = (title: string, key: string, { plugin }: SourceOff, held: boolean) =>
+  `${html(title)} gets no answers: key <b>${html(key)}</b> signs in through ${plugin ? `plugin <b>${html(plugin.label)}</b>` : "a plugin"}, which is off. ${held ? "Messages wait." : "Turn it on to get answers again."}`;
+
+/** The sign-in source a key's value names by its marker (one of this build's sources), if any. */
+export const signinSourceOf = (value: string): string | undefined => knownCredentialSources().find((source) => value.startsWith(source.marker.prefix))?.id;
 
 /**
  * The sign-in keys `placed` bots run on with no live token now (`hasToken`): a harness that places its bots without one
@@ -477,14 +481,14 @@ export const sourceOffNotice = (title: string, key: string, { plugin }: SourceOf
  * here. One that refuses has them unavailable instead (`readiness`) once its grace period is over: the daemon gives
  * those too, as they were placed, while they wait for the key.
  */
-export function signedOutKeys(placed: readonly PlacedPet[], keys: readonly AgentKey[], hasToken: (key: string) => boolean, ended: (key: string) => boolean = () => false, withheld: (key: AgentKey) => SigninWithheld | undefined = () => undefined, sourceOff: (key: string) => SourceOff | undefined = () => undefined): SignedOutKey[] {
+export function signedOutKeys(placed: readonly PlacedPet[], keys: readonly AgentKey[], hasToken: (key: string) => boolean, ended: (key: string) => boolean = () => false, withheld: (key: AgentKey) => SigninWithheld | undefined = () => undefined, sourceOff: (source: string) => SourceOff | undefined = () => undefined): SignedOutKey[] {
   const out = new Map<string, SignedOutKey>();
   for (const pet of placed) {
     const key = keys.find((each) => each.name === pet.key);
     const signin = key === undefined ? undefined : sourceUseOf(pet.agent, key.value);
     if (!key || !signin || hasToken(pet.key)) continue;
     const why = withheld(key);
-    const off = sourceOff(pet.key);
+    const off = sourceOff(signin.source);
     const entry = out.get(pet.key) ?? out.set(pet.key, { key: pet.key, label: signin.marker.label, source: signin.source, ...(ended(pet.key) ? { ended: true as const } : {}), ...(why ? { withheld: why } : {}), ...(off ? { off } : {}), bots: [] }).get(pet.key)!;
     entry.bots.push(`${pet.house}/${pet.pet}`);
   }

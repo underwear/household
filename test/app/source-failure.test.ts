@@ -293,17 +293,17 @@ test("turned off, whoever waits on a key's renewal hears it at once, token or no
 });
 
 
-test("§4.9: a key's source is off (what its bots are told, never \"sign in again\") once its plugin is turned off, with that plugin; not while on, nor while failed (N3)", async () => {
+test("§4.9: a sign-in source is off (what its keys' bots are told, never \"sign in again\") once its plugin is turned off, with that plugin; not while on, nor while failed (N3)", async () => {
   const r = rig();
   const first = await stageSignins(r.values, [pet], [key]);
   r.keyed.keeps[0]!.out.publish(ref, "eyJ-live", r.c.now() + 10 * HOUR);
   first.commit();
-  expect(r.values.sourceOff("codex")).toBeUndefined();
+  expect(r.values.sourceOff(SOURCE)).toBeUndefined();
   r.fail();
-  expect(r.values.sourceOff("codex")).toBeUndefined();
+  expect(r.values.sourceOff(SOURCE)).toBeUndefined();
   r.values.ended("signer", "off");
-  expect(r.values.sourceOff("codex")).toEqual({ plugin: { id: "signer", label: "Signer" } });
-  // A key no source keeps is no sign-in of an off source.
+  expect(r.values.sourceOff(SOURCE)).toEqual({ plugin: { id: "signer", label: "Signer" } });
+  // A source this Household doesn't know is no off source.
   expect(r.values.sourceOff("nobody")).toBeUndefined();
   r.values.stop();
 });

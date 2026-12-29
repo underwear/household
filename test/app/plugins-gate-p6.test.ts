@@ -1,8 +1,10 @@
 import type { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { parseDocument } from "yaml";
 import { INSIDE_RELOAD_WORDS } from "../../src/app/utility-vms";
+import { tokenWithdrawnOff } from "../../src/app/source-values";
 import { credentialsFile } from "../../src/plugins/claude-signin/facts";
 import { USABLE_MARGIN_MS } from "../../src/plugins/codex-chatgpt/facts";
 import { SigninState, SigninStore, startClaudeRefresh } from "../fixtures/v0261/credential-source";
@@ -14,7 +16,7 @@ import { accessOf, storeText } from "../plugins/codex-chatgpt-kit";
 import { credentials, seedLegacyPair } from "../plugins/claude-signin-kit";
 import { waitFor } from "../helpers";
 import { configSnapshot, exported } from "./plugins-gate-fixture";
-import { A, APPROVAL, API_KEY, API_VALUE, B, C, CHATGPT_KEY, CLAUDE_KEY, CLAUDE_MARKER, CODEX_ACCOUNT, S, SECRET, VM, W, p6Gate, p6Snapshot, spiedHarnesses, type P6Gate } from "./plugins-gate-p6-fixture";
+import { A, APPROVAL, API_KEY, API_VALUE, B, C, CHATGPT_KEY, CLAUDE_KEY, CLAUDE_MARKER, CODEX_ACCOUNT, S, SECRET, VM, W, p6Gate, p6Snapshot, spiedHarnesses, stopProviders, type P6Gate } from "./plugins-gate-p6-fixture";
 
 /*
  * The step-6 gate (p6-design.md §9 and its A.7 rows, P6.10), each NEW row against the real daemon on the gate's seed
@@ -46,7 +48,10 @@ import { A, APPROVAL, API_KEY, API_VALUE, B, C, CHATGPT_KEY, CLAUDE_KEY, CLAUDE_
  *                                   lapse keeps its words: NEW "A real lapse with its plugin on keeps the lapse words: …";
  *                                   one under way when it is turned off ends as the off: NEW "A lapse under way when its
  *                                   plugin is turned off ends as the off: …"; the off state itself: source-failure.test.ts
- *                                   "§4.9: a key's source is off …"
+ *                                   "§4.9: a sign-in source is off …". Who is told, and when (P6.10 review): NEW "Told
+ *                                   once per turn-off (§4.9): …", "A start that finds a sign-in plugin off tells nothing
+ *                                   (§4.9): …" (status and doctor agree at once), "Only bots that depend on the source,
+ *                                   or on the harness, are told (§4.9): …" (the harness notice's too)
  *   Renewal under a lease           NEW "Renewal under a lease, disabling is off, downgrade: …" (rotated, the write
  *                                   held, the off waits and says so; the old refresh token dead; on again, the new token)
  *   Disable before the lease        COVERED utility-vms-daemon.test.ts "a sign-in VM still booting when its plugin is
@@ -200,10 +205,21 @@ import { A, APPROVAL, API_KEY, API_VALUE, B, C, CHATGPT_KEY, CLAUDE_KEY, CLAUDE_
  * hand tokens around (no token in it, nor in the database).
  */
 
+afterEach(stopProviders);
+
 const HOUR = 3_600_000;
 const PLUGINS = ["claude-code", "codex", "claude-signin", "codex-chatgpt"] as const;
 /** The runtime's calls on `pet`'s VM since `from` (an index into `calls`). */
 const callsOn = (g: P6Gate, pet: string, from = 0) => g.runtime.calls.slice(from).filter((call) => call.endsWith(` ${VM(pet)}`) || call.endsWith(VM(pet)));
+/** `house doctor`'s findings now, its runtime answering as the pinned one (as the zero-plugins row runs it). */
+async function doctorOf(g: P6Gate) {
+  const healthy = async () => ({ ok: true, stdout: "", stderr: "" });
+  const msb = async (args: string[]) => ({ ok: true, stdout: args[0] === "--version" ? `msb ${MICROSANDBOX_VERSION}` : "", stderr: "" });
+  return await doctor({ paths: g.paths, config: g.config, agents: g.agents, run: healthy, msb });
+}
+/** Household's notices to `pet` that its key's sign-in plugin is off, and that its harness's plugin was turned off. */
+const sourceOffTold = (g: P6Gate, pet: string) => g.notices(pet).filter((text) => text.includes("signs in through"));
+const harnessOffTold = (g: P6Gate, pet: string) => g.notices(pet).filter((text) => text.includes("was turned off in Household"));
 /** Polls `check` (every 50 ms) until it holds, for `ms` at most. */
 async function until(check: () => Promise<boolean>, ms: number): Promise<void> {
   const deadline = Date.now() + ms;
@@ -386,7 +402,8 @@ for (const plugin of ["claude-signin", "codex-chatgpt"] as const) {
   test(`Source off, told once (§4.9): ${label} turned off tells ${claude ? "A (still placed, refused at the gateway)" : "B (unavailable)"} at once, in the off words, never "sign in again" nor a lapse after the grace period; no sideworker, scout run or other bot told; status and doctor say it in the same words; a restart while off is silent; on again clears it, with nothing more told`, async () => {
     const g = await p6Gate();
     let daemon = await g.start({ signinGraceMs: 300 });
-    const told = `${title} gets no answers: key <b>${key}</b> signs in through plugin <b>${label}</b>, which is off. Messages wait.`;
+    // Claude's bots run on (their messages delivered, their provider's answers refused): no promise that messages wait.
+    const told = `${title} gets no answers: key <b>${key}</b> signs in through plugin <b>${label}</b>, which is off. ${claude ? "Turn it on to get answers again." : "Messages wait."}`;
     const words = `its sign-in comes from plugin ${label}, which is off: turn it on (Settings → Plugins, or \`house plugin enable ${plugin}\`)`;
     const notices = () => [A, B, C, S].map((pet) => g.notices(pet).filter((text) => text.includes("signs in through") || text.includes("not signed in on this Household")));
     const quiet = [[], [], [], []] as string[][];
@@ -400,14 +417,17 @@ for (const plugin of ["claude-signin", "codex-chatgpt"] as const) {
       expect(notices()).toEqual(quiet.map((each, at) => ([A, B, C, S][at] === bot ? [told] : each)));
       if (run) expect(g.notices(run).filter((text) => text.includes("signs in through") || text.includes("not signed in"))).toEqual([]);
       // Status and doctor: the off words, not "not signed in".
-      if (claude) {
-        expect(g.placed(A)).toBe(true);
-        const signedOut = (await g.status()).signedOut ?? [];
-        expect(signedOut.map(signedOutLine)).toEqual([`key ${key} (Claude sign-in): its bots (${W}/${A}, ${W}/${S}) get no answers: ${words}`]);
-      } else {
-        expect(await g.problem(B)).toBe(`key '${key}': ${words}`);
-        expect(((await g.status()).signedOut ?? []).map(signedOutLine)).toEqual([`key ${key} (ChatGPT subscription): its bots (${W}/${B}, ${W}/${run}) get no answers: ${words}`]);
-      }
+      const line = claude
+        ? `key ${key} (Claude sign-in): its bots (${W}/${A}, ${W}/${S}) get no answers: ${words}`
+        : `key ${key} (ChatGPT subscription): its bots (${W}/${B}, ${W}/${run}) get no answers: ${words}`;
+      expect(((await g.status()).signedOut ?? []).map(signedOutLine)).toEqual([line]);
+      const found = (await doctorOf(g)).filter(({ ok }) => !ok).map(({ text }) => text);
+      expect(found).toContain(line);
+      expect(found.filter((text) => text.includes("not signed in"))).toEqual([]);
+      if (claude) expect(g.placed(A)).toBe(true);
+      else expect(await g.problem(B)).toBe(`key '${key}': ${words}`);
+      // The log says why too: the plugin is off, nothing to renew or sign in again.
+      expect(g.lines.filter((text) => text.includes(`key ${key}: token withdrawn`))).toEqual([expect.stringContaining(tokenWithdrawnOff(key))]);
       // A restart while off: nothing new told, the same words.
       await daemon.stop();
       daemon = await g.start({ signinGraceMs: 300 }, claude ? [A, B, C, S] : [A, C, S]);
@@ -565,7 +585,7 @@ test("Due ChatGPT store at a start (M5): the first look serves the store's token
   }
 }, 60_000);
 
-test("Four concurrent renewals (minor 3): four Claude sign-ins due at one start renew through two VMs at a time, the other two queued, and all four land", async () => {
+test("Four concurrent renewals (minor 3): four Claude sign-ins due at one start renew through two VMs at a time, the other two queued, and each lands its own rotation (on disk and at the gateway), never another's", async () => {
   const g = await p6Gate({ due: true });
   const extra = ["dora", "eric", "faye"] as const;
   const pairs = new Map<string, ReturnType<typeof credentials>>([[CLAUDE_KEY, g.claudePair]]);
@@ -591,8 +611,13 @@ test("Four concurrent renewals (minor 3): four Claude sign-ins due at one start 
     release();
     await waitFor(() => g.claude.exchanged.length === 4, 30_000);
     expect(new Set(g.claude.exchanged)).toEqual(new Set([...pairs.values()].map((pair) => pair.refreshToken)));
-    // Each key's new token served.
-    await waitFor(() => [...pairs.keys()].every((key) => g.claude.rotated.some((pair) => pair.accessToken === g.gatewayToken(key))), 15_000);
+    // Each key's own rotation, never another's: the pair its refresh token was rotated to, on disk and at the gateway.
+    const own = (key: string) => g.claude.rotations.get(pairs.get(key)!.refreshToken)!;
+    await waitFor(() => [...pairs.keys()].every((key) => g.gatewayToken(key) === own(key).accessToken), 15_000);
+    for (const key of pairs.keys()) {
+      expect({ key, stored: readFileSync(join(g.configDir, "claude-auth", key, "credentials.json"), "utf8") }).toEqual({ key, stored: credentialsFile(own(key)) });
+    }
+    expect(new Set([...pairs.keys()].map((key) => own(key).accessToken)).size).toBe(4);
     await waitFor(() => renewVms().length === 0, 10_000);
   } finally {
     release();
@@ -601,11 +626,15 @@ test("Four concurrent renewals (minor 3): four Claude sign-ins due at one start 
   }
 }, 90_000);
 
-test("Values never in plugin code (D4): every function Claude Code and Codex describe or activate, spied through starts, placements, deliveries, a model listing, a turn-off and on: no key value, secret value or token is ever among its arguments", async () => {
+test("Values never in plugin code (D4): every function Claude Code and Codex describe or activate, and every function of their ctx, spied through starts, placements, deliveries, a model listing, a turn-off and on: no key value, secret value or token (any bot token of the run among them) is ever among what their code is given", async () => {
   const g = await p6Gate();
   const { bundled, recorded } = spiedHarnesses();
   const daemon = await g.start({ plugins: { bundled } });
+  // Every bot token of the run (each relaunch mints new ones): the first, and each after a change.
+  const botTokens = new Set<string>();
+  const noteTokens = () => { for (const pet of [A, B, C, S]) botTokens.add(g.tokens.tokenFor({ house: W, pet })); };
   try {
+    noteTokens();
     await g.finish(A, "queued for A");
     await g.finish(B, "queued for B");
     await g.finish(C, "queued for C");
@@ -617,6 +646,7 @@ test("Values never in plugin code (D4): every function Claude Code and Codex des
     await g.turn("claude-code", true);
     await waitFor(() => [A, C, S].every((pet) => g.placed(pet)), 15_000);
     await g.reload();
+    noteTokens();
   } finally {
     await daemon.stop();
     g.provider.stop();
@@ -625,13 +655,15 @@ test("Values never in plugin code (D4): every function Claude Code and Codex des
   const values = {
     apiKey: API_VALUE, secret: SECRET.value, claudeAccess: g.claudePair.accessToken, claudeRefresh: g.claudePair.refreshToken,
     codexAccess: codex.tokens.access_token!, codexRefresh: codex.tokens.refresh_token!, codexId: codex.tokens.id_token!,
-    ...Object.fromEntries([A, B, C, S].map((pet) => [`token of ${pet}`, g.tokens.tokenFor({ house: W, pet })])),
+    ...Object.fromEntries([...botTokens].map((token, at) => [`bot token ${at}`, token])),
     agentApi: readFileSync(join(g.paths.gatewaySecretsDir, "household-agent-api"), "utf8"),
   };
   // Spied, and called: their sign-in uses asked for env, their drivers for env, sends, models and their hooks' events.
   for (const call of ["claude-code.activate.harnesses[0].env(", "claude-code.activate.harnesses[0].send(", "codex.activate.harnesses[0].env(", "codex.activate.harnesses[0].send(", "codex.activate.harnesses[0].listModels(", "claude-code.activate.harnesses[0].translate(", "claude-code.describe.harnesses[0].accepts[0].env("]) {
     expect({ call, made: recorded.some((line) => line.startsWith(call)) }).toEqual({ call, made: true });
   }
+  // And what their ctx gave back (Claude Code's driver waits on its timers).
+  expect(recorded.some((line) => line.startsWith("claude-code.ctx.timers.sleep => "))).toBe(true);
   const all = recorded.join("\n");
   for (const [what, value] of Object.entries(values)) expect({ what, found: all.includes(value) }).toEqual({ what, found: false });
 }, 90_000);
@@ -655,3 +687,100 @@ test("A lapse under way when its plugin is turned off ends as the off: B's token
     g.provider.stop();
   }
 }, 60_000);
+
+test("Told once per turn-off (§4.9): ChatGPT sign-in off, then Codex off and on again while it stays off: B told the sign-in is off once and Codex was turned off once (though already unplaced for its key); a bot added later on another key of that source is told once too; a workspace paused and recovered tells none again, nor a harness turned off while it was paused", async () => {
+  const g = await p6Gate();
+  const daemon = await g.start();
+  try {
+    await g.turn("codex-chatgpt", false);
+    await waitFor(() => sourceOffTold(g, B).length === 1, 5000);
+    await g.turn("codex", false);
+    await until(async () => (await g.problem(B))?.includes("plugin Codex's") === true, 10_000);
+    await waitFor(() => harnessOffTold(g, B).length === 1, 5000);
+    await g.turn("codex", true);
+    await until(async () => (await g.problem(B))?.includes("its sign-in comes from plugin ChatGPT sign-in") === true, 15_000);
+    await g.reload();
+    await Bun.sleep(1000);
+    expect([sourceOffTold(g, B).length, harnessOffTold(g, B).length]).toEqual([1, 1]);
+    // A bot added while it is off, on another key of that source: said off, and told once (this turn-off's, as B was).
+    await g.config.addKey("chatgpt2", { provider: "openai", value: "codex-chatgpt:other-account" });
+    await g.config.addPet(W, "dora", { title: "Dora", agent: "codex-app-server", key: "chatgpt2" });
+    await g.reload();
+    expect(await g.problem("dora")).toBe("key 'chatgpt2': its sign-in comes from plugin ChatGPT sign-in, which is off: turn it on (Settings → Plugins, or `house plugin enable codex-chatgpt`)");
+    await waitFor(() => sourceOffTold(g, "dora").length === 1, 5000);
+    await g.reload();
+    // The workspace paused (an owner typed wrong, by hand) and recovered: nobody told again.
+    const yaml = readFileSync(g.paths.configFile, "utf8");
+    const doc = parseDocument(yaml);
+    doc.addIn(["houses", W, "people", "owners", "telegram"], "@oleg");
+    writeFileSync(g.paths.configFile, doc.toString());
+    await g.reload();
+    await g.reload();
+    // Codex turned off while the workspace is paused: its bots aren't told (their chats say the workspace is paused).
+    await g.turn("codex", false);
+    await g.reload();
+    writeFileSync(g.paths.configFile, yaml);
+    await g.reload();
+    await Bun.sleep(1000);
+    expect([sourceOffTold(g, B).length, sourceOffTold(g, "dora").length, harnessOffTold(g, B).length]).toEqual([1, 1, 1]);
+  } finally {
+    await daemon.stop();
+  }
+}, 90_000);
+
+test("A start that finds a sign-in plugin off tells nothing (§4.9): Codex and ChatGPT sign-in off at the start, Codex turned on: B is said to be off in one voice by status and doctor at once (before any further reload), and told nothing", async () => {
+  const g = await p6Gate();
+  await g.config.setPlugin("codex", { enabled: false });
+  await g.config.setPlugin("codex-chatgpt", { enabled: false });
+  const daemon = await g.start({}, [A, C, S]);
+  try {
+    await g.reload();
+    await g.turn("codex", true);
+    const words = "its sign-in comes from plugin ChatGPT sign-in, which is off: turn it on (Settings → Plugins, or `house plugin enable codex-chatgpt`)";
+    // The turn-on's own placement: the bot's line and the key's agree, as doctor says them.
+    const found = (await doctorOf(g)).filter(({ ok }) => !ok).map(({ text }) => text);
+    expect(found.filter((text) => text.includes(`${W}/${B}`))).toEqual([
+      expect.stringContaining(`bot ${W}/${B}: unavailable, needs its key: key '${CHATGPT_KEY}': ${words}`),
+      `key ${CHATGPT_KEY} (ChatGPT subscription): its bots (${W}/${B}) get no answers: ${words}`,
+    ]);
+    expect(found.filter((text) => text.includes("not signed in"))).toEqual([]);
+    await g.reload();
+    await Bun.sleep(1000);
+    expect([sourceOffTold(g, B), harnessOffTold(g, B)]).toEqual([[], []]);
+  } finally {
+    await daemon.stop();
+  }
+}, 90_000);
+
+test("Only bots that depend on the source, or on the harness, are told (§4.9): C on ChatGPT's key name under Claude Code (which can't use it) is not told ChatGPT sign-in is off; C moved onto Codex once it is off is not told Codex was turned off; a bot its owner turned off is not told Claude Code was", async () => {
+  const g = await p6Gate();
+  const daemon = await g.start();
+  try {
+    // C on the key name `chatgpt`, still on Claude Code: unavailable for its key's provider, nothing of ChatGPT sign-in.
+    const doc = parseDocument(readFileSync(g.paths.configFile, "utf8"));
+    doc.setIn(["houses", W, "pets", C, "key"], CHATGPT_KEY);
+    writeFileSync(g.paths.configFile, doc.toString());
+    await g.reload();
+    await until(async () => (await g.problem(C)) !== undefined, 5000);
+    await g.turn("codex-chatgpt", false);
+    await waitFor(() => sourceOffTold(g, B).length === 1, 5000);
+    await g.reload();
+    expect(sourceOffTold(g, C)).toEqual([]);
+    // Codex off: B told; C then moved onto it (already off): not told.
+    await g.turn("codex", false);
+    await waitFor(() => harnessOffTold(g, B).length === 1, 5000);
+    expect((await g.api("PATCH", `/api/houses/${W}/pets/${C}`, { agent: "codex-app-server" }))!.status).toBe(200);
+    await g.reload();
+    await Bun.sleep(1000);
+    expect(harnessOffTold(g, C)).toEqual([]);
+    // C turned off by its owner and moved back to Claude Code; then Claude Code off: A told, C not.
+    expect((await g.api("PATCH", `/api/houses/${W}/pets/${C}`, { agent: "claude-code-tmux", key: API_KEY, enabled: false }))!.status).toBe(200);
+    await g.reload();
+    await g.turn("claude-code", false);
+    await waitFor(() => harnessOffTold(g, A).length === 1, 5000);
+    await Bun.sleep(1000);
+    expect([harnessOffTold(g, C), harnessOffTold(g, S)]).toEqual([[], []]);
+  } finally {
+    await daemon.stop();
+  }
+}, 90_000);
