@@ -51,6 +51,7 @@ import { fakeTelegram } from "../fake-telegram";
 import { Onboarding } from "../../src/app/onboarding";
 import { ChatWatches, type ChatWatchView } from "../../src/app/chat-watches";
 import { BotReservations, followWrittenConfig, WrittenBots } from "../../src/app/bot-reservations";
+import { setupRefusesBot } from "../../src/cli/onboard";
 import type { SeenChat } from "../../src/core/channel";
 import { tempDir, waitFor } from "../helpers";
 import { describeCredential, keyCredentialKind } from "../../src/app/credentials";
@@ -1681,7 +1682,8 @@ test("setup: the steps only check: the owner (first to write privately) and the 
   const status = async () => await (await call("GET", `/api/onboarding/telegram/${listen.id}`)).json() as { status: string; contact?: unknown; group?: { problems: string[] } };
   for (let i = 0; i < 100 && !(await status()).group; i++) await Bun.sleep(20);
   expect(await status()).toMatchObject({ status: "waiting", needsGroup: true, group: { id: "-1009876543210", title: "Home", problems: ["make the bot an administrator of the group, with Manage topics and Delete messages"] } });
-  // Ann writes once it watches.
+  // Ann writes once it watches (its backlog read past: what waited before is no one's first message).
+  for (let i = 0; i < 100 && !telegram.calls.some((call) => call.method === "getUpdates" && call.bot === OTHER_BOT.split(":")[0] && call.params.timeout > 0); i++) await Bun.sleep(20);
   telegram.push({ message: { message_id: 1, chat: { id: 555, type: "private" }, from: { id: 555, first_name: "Ann", username: "ann" }, text: "/start" } } as never, OTHER_BOT);
   for (let i = 0; i < 100 && !(await status()).contact; i++) await Bun.sleep(20);
   expect(await status()).toMatchObject({ status: "waiting", contact: { id: "555", name: "Ann", username: "ann" } });
@@ -1837,6 +1839,9 @@ test("setup's bot: a model and effort of what its harness declares are written w
     expect([refused.status, ((await refused.json()) as { error: string }).error]).toEqual([400, error]);
     expect((await store.load()).houses.map((house) => house.name)).toEqual(["work"]);
   }
+  // What `house onboard --cli` asks to tell an older release's setup: today's refuses `{ bot: {} }` for what is missing, not for `bot`.
+  const probe = await call("POST", "/api/onboarding/setup", { bot: {} });
+  expect(setupRefusesBot(probe.status, await probe.json())).toBe(false);
   // The defaults written as nothing (the bot follows its harness's); another model and effort as chosen.
   expect((await call("POST", "/api/onboarding/setup", setupOf(null, { bot: { model: "opus", reasoningEffort: "medium" } }))).status).toBe(201);
   expect((await store.load()).houses.find((house) => house.name === "lab")!.pets[0]).not.toHaveProperty("model");

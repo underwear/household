@@ -54,6 +54,11 @@ export interface OnboardDeps {
    * Household is of a release that does not ask (restarted, it would).
    */
   botProblem?(token: string, house: string, kind: string): Promise<SetupBotProblem | undefined | "older">;
+  /**
+   * Whether the running Household's setup takes the bot's model and effort (one of an older release refuses them);
+   * true with none running (setup is written here then). By default it does.
+   */
+  setupTakesBot?(): Promise<boolean>;
   /** Fixes it (by its id), after the owner said yes. */
   fixBotProblem?(token: string, house: string, kind: string, problem: string): Promise<void>;
   /** What this machine still lacks to run pets (said up front, not a stop). */
@@ -82,6 +87,18 @@ export interface OnboardDeps {
    */
   commit?(plan: SetupPlan, offline: (config: ConfigStore) => Promise<Committed>): Promise<Committed>;
 }
+
+/**
+ * Whether a running Household's answer to a setup asked with `{ bot: {} }` alone says its setup has no `bot` (an older
+ * release's strict body names it as no key of its); a current one refuses that body for what is missing, never for it.
+ */
+export function setupRefusesBot(status: number, body: unknown): boolean {
+  const error = (body as { error?: unknown } | null)?.error;
+  return status >= 400 && typeof error === "string" && /Unrecognized key/.test(error) && error.includes('"bot"');
+}
+
+/** A run's deps, with what it learned on the way: a running Household of an older release (its setup asks less). */
+type RunDeps = OnboardDeps & { olderDaemon?: boolean };
 
 /**
  * What setup chose, every answer, written at the end in one go (`OnboardDeps.commit`): nothing of it is written while
@@ -455,10 +472,11 @@ async function botProblemAsked(deps: OnboardDeps, token: string, house: string, 
       t.say(yellow(`  Household could not check the bot (${inline((error as Error).message)}).`));
       if (await confirm(t, "Check again?")) continue;
       t.say(dim("Going on without it: you type your ids instead."));
-      return "Household could not check whether anything keeps it from being read (a webhook, say): if it does not answer, run this setup again to check.";
+      return "Household could not check whether a webhook keeps it from being read: if it does not answer, remove the bot's webhook (deleteWebhook for this bot), and the channel resumes by itself.";
     }
     if (problem === "older") {
       t.say(dim("The running Household is older: restart it to use this setup. Going on without its check for a webhook."));
+      (deps as RunDeps).olderDaemon = true;
       return false;
     }
     if (!problem) return false;
@@ -500,6 +518,8 @@ async function telegram(deps: OnboardDeps, house: string, chosen: ChannelOption)
   } else if (kept) {
     // Not read, but the wait kept for setup (a running Household hands the bot over by it): the ids are asked for below.
     await deps.watch(token, { group: needsGroup, house, kind: chosen.kind, signal: AbortSignal.timeout(30_000), read: false, onListen: (found) => { listen = found; }, onContact: () => {}, onGroup: () => {} }).catch(() => "timeout" as const);
+    // Nothing found by itself: what the group needs, and its id asked for below.
+    if (needsGroup) t.say(`Add ${bot} to your group as an admin (Manage topics, Delete messages), and type the group's id below.`);
   } else {
     const groupHow = `Add ${bot} to your group as an admin (Manage topics, Delete messages); if it is in the group already, send ${bold(`/start@${bot.slice(1)}`)} there.`;
     t.say(`Now open ${bold(`https://t.me/${bot.slice(1)}`)} and send the bot any message in a private chat (Start works): you become the workspace's owner.`);
@@ -601,6 +621,11 @@ async function botStep(deps: OnboardDeps, house: SetupPlan["house"], provider: P
   const kept = house.kept ? findHouse(await deps.config.load(), house.name)?.pets.find((pet) => roleOf(pet) === "bot") : undefined;
   if (kept) {
     done(t, `Bot ${kept.title ?? kept.name}, as it is`);
+    return undefined;
+  }
+  // A running Household of an older release refuses a model or effort in its setup: none offered, the defaults made.
+  if ((deps as RunDeps).olderDaemon || (deps.setupTakesBot && !(await deps.setupTakesBot()))) {
+    t.say(dim("The running Household is older: restart it to choose a model here; continuing with the defaults."));
     return undefined;
   }
   const offered = deps.setup.providers.find((each) => each.id === provider);

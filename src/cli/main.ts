@@ -38,7 +38,7 @@ import type { WriteView } from "../app/web-views";
 import { approvalLines, pluginLines, channelLines, channelProblemLines, dataLines, degradedLines, keptLines, placementLines, pythonLines, queuedLine, signedOutLines, subjectLine, storageLines } from "./status";
 import { keyRemove, keySignin, signInThroughDaemon, type KeyCommandDeps } from "./signin";
 import type { SetupCatalog } from "../core/onboarding";
-import { onboard, onboardingStart, runnableNow, setupThroughDaemon, type OnboardDeps } from "./onboard";
+import { onboard, onboardingStart, runnableNow, setupRefusesBot, setupThroughDaemon, type OnboardDeps } from "./onboard";
 import { canOpenBrowser, onboardInBrowser } from "./onboard-web";
 import type { SetupBotProblem } from "../core/plugin";
 import { update } from "./update";
@@ -261,6 +261,13 @@ async function startOnboarding(paths: Paths, { display, setup }: { display: Fact
       if (answer.status === 404 || answer.status === 405) return "older";
       if (answer.status >= 400) throw new HouseholdError((answer.body as { error?: string } | null)?.error ?? `daemon: HTTP ${answer.status}`);
       return (answer.body as { problem?: SetupBotProblem | null } | null)?.problem ?? undefined;
+    },
+    // Whether the running Household's setup takes a bot's model and effort: asked with a body no setup makes anything of
+    // (no key, no workspace: refused before anything is read), one of an older release naming `bot` as no key of its.
+    setupTakesBot: async () => {
+      if (!(await daemonUp())) return true;
+      const answer = await callControl<{ status: number; body: unknown }>(paths.socket, "/api", { method: "POST", path: "/api/onboarding/setup", body: { bot: {} } });
+      return !(answer && setupRefusesBot(answer.status, answer.body));
     },
     fixBotProblem: async (token, house, kind, problem) => { await api(paths, "POST", await setupPath(kind, "fix-bot-problem"), { house, kind, token, problem }); },
     // Every sign-in through the daemon, which onboarding brings up first: nothing of a source runs here.

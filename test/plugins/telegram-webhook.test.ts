@@ -70,6 +70,25 @@ test("removed, then the setup given up: nothing queued is left to be taken for a
   expect([end, contacts]).toEqual(["timeout", []]);
 });
 
+test("a webhook removed elsewhere, its queue left: the wait reads past the whole backlog first, and suggests nobody until a fresh message comes", async () => {
+  const { api, setup } = fake();
+  api.webhook.url = HOOK;
+  for (let n = 1; n <= 101; n++) api.push(message(n)); // more than a page, from as many senders
+  const problem = await setup.botProblem!(TOKEN, "telegram-dm");
+  api.webhook.url = ""; // the former service removed its own webhook, keeping its queue
+  await setup.fixBotProblem!(TOKEN, "telegram-dm", problem!.id);
+  expect(api.sent("deleteWebhook")).toEqual([]); // nothing left to remove: its queue is the wait's to read past
+  const contacts: string[] = [];
+  const quiet = await setup.watch!(TOKEN, { kind: "telegram-dm", group: false, signal: new AbortController().signal, timeoutMs: 400, onContact: (contact) => contacts.push(contact.id), onGroup: () => {} });
+  expect([quiet, contacts]).toEqual(["timeout", []]);
+  // A fresh message, once the wait reads: the one suggested.
+  const watching = setup.watch!(TOKEN, { kind: "telegram-dm", group: false, signal: new AbortController().signal, timeoutMs: 5_000, onContact: (contact) => contacts.push(contact.id), onGroup: () => {} });
+  const reads = api.sent("getUpdates").length;
+  await waitFor(() => api.sent("getUpdates").length >= reads + 2);
+  api.push(message(777));
+  expect([await watching, contacts]).toEqual(["done", ["777"]]);
+});
+
 test("a yes goes only to the bot and the webhook the owner saw: another bot's token, a changed webhook, an unknown check are refused, nothing deleted", async () => {
   const { api, setup } = fake();
   api.webhook.url = HOOK;

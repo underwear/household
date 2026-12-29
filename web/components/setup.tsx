@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Check } from "lucide-react";
 import { gib, type HostCapacity } from "../../src/core/resources";
 import type { SetupBotProblem } from "../../src/core/plugin";
@@ -332,6 +332,9 @@ export function ChannelStep({ sub, go, house, onDone, onSkip }: { sub: number; g
   // What the Setup screen got, for the Check screen.
   const [listen, setListen] = useState<BotListenView>();
   const [unread, setUnread] = useState<string>();
+  /** The messenger chosen now: what a check that began under another must not complete. */
+  const selected = useRef<string>(kind);
+  selected.current = kind;
   const [slack, setSlack] = useState<{ token: string; appToken: string }>();
 
   if (sub === 0) {
@@ -350,7 +353,7 @@ export function ChannelStep({ sub, go, house, onDone, onSkip }: { sub: number; g
   if (sub === 1 || (byMember ? !slack : !listen)) {
     return byMember
       ? <SlackTokens option={option} back={() => go(0)} onDone={(tokens) => { setSlack(tokens); go(2); }} />
-      : <TelegramBot option={option} house={house} back={() => go(0)} onDone={(started, why) => { setListen(started); setUnread(why); go(2); }} />;
+      : <TelegramBot option={option} house={house} back={() => go(0)} onDone={forSelection(() => selected.current, option.kind, (started: BotListenView, why?: string) => { setListen(started); setUnread(why); go(2); })} />;
   }
   return byMember
     ? <SlackOwner house={house} kind={kind} tokens={slack!} back={() => go(1)} onDone={(member, owner) => onDone({ kind, label: option.label, slack: { ...slack!, member, owner } })} />
@@ -379,36 +382,49 @@ export type BotCheckStep = { stale: true } | { asked: AskedProblem; error?: stri
  */
 export function botChecks(io: BotCheckApi, house: string, kind: string) {
   let latest = 0;
+  /** What an attempt ends with: stale when another began, or the step was left, while it waited. */
+  const settled = (mine: number, step: BotCheckStep): BotCheckStep => (mine === latest ? step : { stale: true });
   return {
-    /** The token changed: an answer under way is no longer its. */
+    /** The token changed, or the step was left (Back, another messenger): an answer under way is no longer anyone's. */
     invalidate(): void { latest++; },
     async check(token: string): Promise<BotCheckStep> {
       const mine = ++latest;
       const found = (await io.botProblem(house, kind, token)).problem;
       if (mine !== latest) return { stale: true };
       if (found) return { asked: { token, problem: found } };
-      return { listen: await io.listenBot(house, kind, token, true) };
+      return settled(mine, { listen: await io.listenBot(house, kind, token, true) });
     },
     async yes(asked: AskedProblem): Promise<BotCheckStep> {
+      const mine = latest;
       try {
         await io.fixBotProblem(house, kind, asked.token, asked.problem.id);
       } catch (error) {
+        if (mine !== latest) return { stale: true };
         const again = (await io.botProblem(house, kind, asked.token)).problem;
-        if (again) return { asked: { token: asked.token, problem: again }, error: message(error) };
+        if (again) return settled(mine, { asked: { token: asked.token, problem: again }, error: message(error) });
       }
-      return { listen: await io.listenBot(house, kind, asked.token, true) };
+      if (mine !== latest) return { stale: true };
+      return settled(mine, { listen: await io.listenBot(house, kind, asked.token, true) });
     },
     async no(asked: AskedProblem): Promise<BotCheckStep> {
-      return { listen: await io.listenBot(house, kind, asked.token, false), unread: asked.problem.declined };
+      const mine = latest;
+      return settled(mine, { listen: await io.listenBot(house, kind, asked.token, false), unread: asked.problem.declined });
     },
   };
 }
+
+/** A step's completion for the messenger it began with: dropped when the selection is another by then. */
+export const forSelection = <A extends unknown[]>(current: () => string, kind: string, done: (...args: A) => void) => (...args: A): void => {
+  if (current() === kind) done(...args);
+};
 
 export function TelegramBot({ option, house, back, onDone, initialProblem, io = api }: { option: ChannelOption; house: string; back: () => void; onDone: (listen: BotListenView, unread?: string) => void; initialProblem?: AskedProblem; io?: BotCheckApi }) {
   const [token, setToken] = useState("");
   /** What keeps Household from reading the bot (a webhook set elsewhere), for the token it was found on. */
   const [asked, setAsked] = useState<AskedProblem | undefined>(initialProblem);
   const [checks] = useState(() => botChecks(io, house, option.kind));
+  // Left (Back, another messenger, the page): whatever it still waits for ends nowhere.
+  useEffect(() => () => checks.invalidate(), [checks]);
   const action = useAction();
   const go = (step: BotCheckStep) => {
     if ("listen" in step) return onDone(step.listen, step.unread);
@@ -430,7 +446,7 @@ export function TelegramBot({ option, house, back, onDone, initialProblem, io = 
     );
   }
   return (
-    <Screen title={option.label} back={back} primary={
+    <Screen title={option.label} back={() => { checks.invalidate(); back(); }} primary={
       <button className="btn primary" disabled={action.busy || !token.trim()} onClick={() => action.run(async () => go(await checks.check(token.trim())))}>
         {action.busy ? "Checking…" : "Check the bot"}
       </button>
@@ -453,8 +469,8 @@ function CheckLine({ ok, children }: { ok: boolean; children: ReactNode }) {
  * itself and checked (Topics on, the bot an admin that may manage topics and delete messages), each line ticked as
  * it comes. A bot Household runs already, or a watch that ended, takes typed ids instead.
  */
-export function TelegramCheck({ listen, unread, back, onDone }: { listen: BotListenView; unread?: string; back: () => void; onDone: (owner: { id: string; name?: string }, group?: { id: string; title: string }) => void }) {
-  const [state, setState] = useState<BotListenStatus>({ status: "waiting", needsGroup: false });
+export function TelegramCheck({ listen, unread, back, onDone, initial = { status: "waiting", needsGroup: false } }: { listen: BotListenView; unread?: string; back: () => void; onDone: (owner: { id: string; name?: string }, group?: { id: string; title: string }) => void; initial?: BotListenStatus }) {
+  const [state, setState] = useState<BotListenStatus>(initial);
   const [manual, setManual] = useState("");
   const [manualGroup, setManualGroup] = useState("");
   /** Why the watch is gone (Household restarted, or forgot it): only Back is left, to give the token again. */
@@ -500,7 +516,8 @@ export function TelegramCheck({ listen, unread, back, onDone }: { listen: BotLis
           </CheckLine>
           {state.needsGroup && (
             <CheckLine ok={groupReady}>
-              {!group && <>Add the bot to your group as an admin (Manage topics, Delete messages); if it is in the group already, send <code>/start@{listen.bot.replace(/^@/, "")}</code> there. Household finds it by itself.</>}
+              {!group && unread && <>Add the bot to your group as an admin (Manage topics, Delete messages), and type the group's id below.</>}
+              {!group && !unread && <>Add the bot to your group as an admin (Manage topics, Delete messages); if it is in the group already, send <code>/start@{listen.bot.replace(/^@/, "")}</code> there. Household finds it by itself.</>}
               {group && group.problems.length === 0 && <>Group: <b>{group.title}</b></>}
               {group && group.problems.length > 0 && (
                 <Stack gap={2}>

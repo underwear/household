@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { withClaudeCode } from "../test/plugins/claude-code-kit";
 import { renderToStaticMarkup } from "react-dom/server";
-import { BotStep, DoneStep, SetupPage, TelegramBot, TelegramCheck, botChecks, botStart, setupFields, signedInDraft, withChoice, type AskedProblem, type BotCheckApi, type SetupDraft } from "./components/setup";
+import { BotStep, DoneStep, SetupPage, TelegramBot, TelegramCheck, botChecks, forSelection, botStart, setupFields, signedInDraft, withChoice, type AskedProblem, type BotCheckApi, type SetupDraft } from "./components/setup";
 import { CHANNELS, guidePieces } from "../src/core/onboarding";
 import { setupCatalogOf } from "../src/app/agents";
 import { routeOf } from "./router";
@@ -223,6 +223,10 @@ test("a no: the wait started without reading the bot, its reason kept to the end
   expect(api.calls).toEqual(["listen A unread"]);
   const check = renderToStaticMarkup(<TelegramCheck listen={LISTEN("A")} unread={PROBLEM.declined} back={() => {}} onDone={() => {}} />);
   expect(check).not.toContain("send the bot any message");
+  // A group, its webhook kept: what it needs, its id typed; nothing found by itself.
+  const group = renderToStaticMarkup(<TelegramCheck listen={LISTEN("A")} unread={PROBLEM.declined} initial={{ status: "manual", needsGroup: true }} back={() => {}} onDone={() => {}} />);
+  expect(group).toContain("Add the bot to your group as an admin (Manage topics, Delete messages), and type the group&#x27;s id below.");
+  expect(group).not.toContain("finds it by itself");
   const house = { name: "home", pets: [{ name: "assistant", display: "Assistant", state: "running" }] } as never;
   const done = renderToStaticMarkup(<DoneStep house={house} channel={{ kind: "telegram-dm", label: "Telegram, Bot DM Basic", bot: "@fake_bot", telegram: { listen: "A", owner: { id: "777" } }, unread: PROBLEM.declined }} applying={false} />);
   expect(done).toContain("@fake_bot may not hear you yet.");
@@ -260,4 +264,41 @@ test("changing the account to another harness drops the bot's choices; the bot s
   expect(botStart(codex, { model: "sonnet", reasoningEffort: "high" })).toEqual({ model: "", effort: "" });
   expect(botStart(codex, { reasoningEffort: "medium" })).toEqual({ model: "", effort: "medium" });
   expect(botStart(codex, { model: "x", reasoningEffort: "max" })).toEqual({ model: "x", effort: "" });
+});
+
+test("a check left behind (Basic, Back, then Groups) never completes the step: stale whether its problem check, its wait, a yes or a no was under way", async () => {
+  // Basic's check of A, its reply held; Back (the step left); Groups chosen. A's reply comes late: dropped.
+  const held = checkApi({ problem: null });
+  const basic = botChecks(held.io, "home", "telegram-dm");
+  const late = basic.check("A");
+  basic.invalidate();
+  held.answer();
+  expect(await late).toEqual({ stale: true });
+  // The wait under way instead: its answer dropped too.
+  let release!: () => void;
+  const waiting: BotCheckApi = { ...held.io, botProblem: async () => ({ problem: null }), listenBot: async (_h, _k, token) => { await new Promise<void>((resolve) => { release = resolve; }); return LISTEN(token); } };
+  const second = botChecks(waiting, "home", "telegram-dm");
+  const started = second.check("A");
+  await Bun.sleep(0);
+  second.invalidate();
+  release();
+  expect(await started).toEqual({ stale: true });
+  // A yes and a no whose wait comes after the step was left.
+  for (const answer of ["yes", "no"] as const) {
+    const third = botChecks(waiting, "home", "telegram-dm");
+    const pending = third[answer]({ token: "A", problem: PROBLEM });
+    await Bun.sleep(0);
+    third.invalidate();
+    release();
+    expect(await pending).toEqual({ stale: true });
+  }
+  // And the parent takes a completion only for the messenger chosen now.
+  let selected = "telegram-dm";
+  const done: string[] = [];
+  const fromBasic = forSelection(() => selected, "telegram-dm", (listen: { id: string }) => done.push(listen.id));
+  selected = "telegram-group";
+  fromBasic(LISTEN("A"));
+  expect(done).toEqual([]);
+  forSelection(() => selected, "telegram-group", (listen: { id: string }) => done.push(listen.id))(LISTEN("B"));
+  expect(done).toEqual(["B"]);
 });

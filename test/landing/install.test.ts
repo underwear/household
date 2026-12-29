@@ -177,6 +177,23 @@ test("paths with spaces and quotes: each command printed works as pasted, the st
   expect(Bun.spawnSync(["/bin/sh", "-c", onboard.replace(" onboard", " --version")], { env }).stdout.toString()).toBe(`household ${TAG}\n`);
 });
 
+test("a backslash in the path: the startup file's line, pasted into zsh, bash or dash, keeps it, and a new shell finds house", async () => {
+  const run = await install({ onPath: false, householdName: "My\\tools" });
+  expect({ code: run.code, err: run.err }).toEqual({ code: 0, err: "" });
+  const lines = ending(run.out).split("\n");
+  const add = lines[lines.findIndex((line) => line.includes("is not on your PATH yet")) + 1]!.trim();
+  for (const shell of ["/bin/zsh", "/bin/bash", "/bin/dash"].filter((each) => existsSync(each))) {
+    const rc = join(run.home, ".zshrc");
+    writeFileSync(rc, "");
+    const env = { PATH: run.tools, HOME: run.home };
+    const pasted = Bun.spawnSync([shell, ...(shell.endsWith("zsh") ? ["-f"] : []), "-c", `${add}; command -v house`], { env });
+    expect({ shell, found: pasted.stdout.toString().trim() }).toEqual({ shell, found: `${run.homeDir}/bin/house` });
+    expect(readFileSync(rc, "utf8")).toContain("My\\tools/bin");
+    const later = Bun.spawnSync([shell, ...(shell.endsWith("zsh") ? ["-f"] : []), "-c", `. "$HOME/.zshrc"; command -v house`], { env });
+    expect({ shell, found: later.stdout.toString().trim() }).toEqual({ shell, found: `${run.homeDir}/bin/house` });
+  }
+});
+
 test("no HOME: the install still ends well, with this terminal's PATH line and the next steps, and no startup file named", async () => {
   for (const shell of ["/bin/sh", "/bin/dash"]) {
     const run = await install({ onPath: false, noHome: true, shell });
@@ -256,7 +273,7 @@ test("~/.household/bin not on PATH: how to add it, and the next steps use the fu
   const text = ending(run.out);
   expect(text).toContain(`
 Note: ${run.homeDir}/bin is not on your PATH yet. To add it, for new terminals and this one:
-  echo 'export PATH=${run.homeDir}/bin:"$PATH"' >> ${join(run.homeDir, "..", ".zshrc")} && export PATH=${run.homeDir}/bin:"$PATH"
+  printf '%s\\n' 'export PATH=${run.homeDir}/bin:"$PATH"' >> ${join(run.homeDir, "..", ".zshrc")} && export PATH=${run.homeDir}/bin:"$PATH"
 `);
   expect(text).toContain(`\n    ${run.homeDir}/bin/house onboard\n`);
   expect(text).toContain(`\n    ${run.homeDir}/bin/house onboard --cli\n`);

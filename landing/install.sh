@@ -140,7 +140,8 @@ if [ -z "$on_path" ]; then
     shell_rc="$HOME/.profile"
     case "${SHELL:-}" in */zsh) shell_rc="$HOME/.zshrc" ;; */bash) shell_rc="$HOME/.bashrc" ;; esac
     note "$HOME_DIR/bin is not on your PATH yet. To add it, for new terminals and this one:"
-    say "  echo $(q "$export_line") >> $(q "$shell_rc") && $export_line"
+    # printf, not echo: zsh's echo turns a backslash in the path into another character.
+    say "  printf '%s\\n' $(q "$export_line") >> $(q "$shell_rc") && $export_line"
   else
     note "$HOME_DIR/bin is not on your PATH yet. To add it in this terminal (and to your shell's startup file, to keep it):"
     say "  $export_line"

@@ -8,7 +8,10 @@ import { describedHarnesses, readBundled } from "../../src/app/bundled-kinds";
 import { bundledPlugins } from "../../src/app/plugins";
 import { offHarnessWords } from "../../src/core/onboarding";
 import { withBundledKinds, withBundledPlatforms } from "../plugins/http-channel-kit";
-import { onboard, onboardingStart, runnableNow, setupThroughDaemon, type OnboardDeps, type SetupPlan } from "../../src/cli/onboard";
+import { onboard, onboardingStart, runnableNow, setupRefusesBot, setupThroughDaemon, type OnboardDeps, type SetupPlan } from "../../src/cli/onboard";
+import { z } from "zod";
+import { petCpuSchema, petMemorySchema } from "../../src/core/resources";
+import { fieldErrors } from "../../src/app/web-routes";
 import type { Terminal } from "../../src/cli/terminal";
 import { houseFeatures } from "../../src/core/house-features";
 import { ConfigStore, type WriteGate } from "../../src/infra/config-store";
@@ -281,6 +284,9 @@ test("a no: said why, the bot not read (the wait kept), the ids typed, no messag
   const io = await no.run([...FIRST.slice(0, 8), "", "999", GROUP, ...FIRST.slice(9)]);
   expect(io.said()).toContain(WEBHOOK.declined);
   expect(io.said()).not.toContain("send the bot any message");
+  // Its group: what it needs, its id typed; nothing said to be found by itself.
+  expect(io.said()).toContain("Add @house_bot to your group as an admin (Manage topics, Delete messages), and type the group's id below.");
+  expect(io.said()).not.toContain("Household finds the group by itself: ");
   expect([fixed, watched]).toEqual([[], [false]]);
   expect((await no.house()).people.owners).toMatchObject([{ id: "999" }]);
   const end = io.said().slice(io.said().indexOf("✓ Done:"));
@@ -314,16 +320,52 @@ test("a check that fails is said and can be tried again; given up, the bot is ta
   expect(checks).toBe(2);
   expect(io.said()).toContain("Household could not check the bot (Telegram getWebhookInfo failed: no answer in time).");
   expect(watched).toEqual([false]);
-  expect(io.said()).toContain("may not hear you yet. Household could not check whether anything keeps it from being read");
+  expect(io.said()).toContain("may not hear you yet. Household could not check whether a webhook keeps it from being read: if it does not answer, remove the bot's webhook (deleteWebhook for this bot), and the channel resumes by itself.");
+  expect(io.said()).not.toContain("run this setup again");
 });
 
 test("a running Household of an older release, which can't check: said once, and the bot waited for as ever", async () => {
   const { deps, watched } = webhookDeps({ botProblem: async () => "older" });
   const run = setup(deps);
-  const io = await run.run(FIRST);
+  const io = await run.run([...FIRST.slice(0, -3), "n"]); // no model or effort asked of it
   expect(io.said()).toContain("The running Household is older: restart it to use this setup.");
   expect(watched).toEqual([undefined]);
   expect((await run.house()).people.owners).toMatchObject([{ id: "777" }]);
+});
+
+/** v0.27.0's setup body, as strict as it was (`src/app/web-routes.ts` at that tag): no `bot`. */
+const SETUP_BODY_V0270 = z.strictObject({
+  key: z.union([z.string(), z.strictObject({ name: z.string(), saw: z.strictObject({ provider: z.string(), kind: z.string().nullable() }) }), z.strictObject({ name: z.string(), provider: z.string(), value: z.string(), note: z.string().nullish() })]),
+  workspace: z.strictObject({ name: z.string(), cpus: petCpuSchema, memoryMiB: petMemorySchema }),
+  channel: z.union([
+    z.strictObject({ telegram: z.strictObject({ listen: z.string(), owner: z.string(), chat: z.string().nullish() }) }),
+    z.strictObject({ slack: z.strictObject({ token: z.string(), appToken: z.string(), member: z.string() }) }),
+  ]).nullish(),
+});
+
+test("a running Household of an older release: no model or effort offered, said once; the defaults' setup is one its strict body takes", async () => {
+  // As main.ts asks it: a body of `bot` alone, which v0.27.0 refuses naming `bot`, today's for what is missing.
+  const old = SETUP_BODY_V0270.safeParse({ bot: {} });
+  expect(setupRefusesBot(400, { error: fieldErrors(old.error!, SETUP_BODY_V0270) })).toBe(true);
+  expect(setupRefusesBot(400, { error: "key: Invalid input" })).toBe(false);
+  for (const older of [{ setupTakesBot: async () => false }, { botProblem: async () => "older" as const }]) {
+    const sent: unknown[] = [];
+    const run = setup({ daemonUp: async () => true, ...older, async watch(_token, { group, onContact, onGroup, onListen }) {
+      onListen?.("listen-1");
+      onContact({ id: "777", name: "Igor" });
+      if (group) onGroup({ id: GROUP, title: "Home", problems: [] });
+      return "done";
+    } });
+    const io = await run.run(FIRST.slice(0, -3), { commit: async (plan) => {
+      const routed = setupThroughDaemon(plan);
+      if (typeof routed === "string") throw new HouseholdError(routed);
+      return routed(async (call) => { sent.push(call.body); return { house: { pets: [{ name: "assistant" }] } }; });
+    } });
+    expect(io.said()).toContain("The running Household is older: restart it to choose a model here; continuing with the defaults.");
+    expect(io.said()).not.toContain("Which model will");
+    expect(sent).toHaveLength(1);
+    expect(SETUP_BODY_V0270.safeParse(sent[0]).success).toBe(true);
+  }
 });
 
 test("the ChatGPT step signs in through the daemon's real routes: its link and code shown, the key it saves used for the bot", async () => {
