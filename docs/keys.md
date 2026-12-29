@@ -59,7 +59,7 @@ Either way, `house status` and `house doctor` name the key and its bots until it
 
 **Sign in again** on the Keys page (or `house key signin claude-signin <name>` again) keeps the key and every bot on it. Household first runs the whole new sign-in: the link, your code, and a check that it is the same account. Only then does it replace the stored login with the new one, so the bots go without a token for a few seconds, not for as long as you take on the provider's page. If anything fails before that point, the old sign-in is left as it was and keeps working.
 
-A Claude key stays with the one account it was first signed in to: its organization, your personal Claude or your team. A sign-in for another organization is refused before anything changes ("that Claude sign-in is of another account than key 'claude'"). To use the other account, sign it in under another key name, or remove the key first. A ChatGPT key works as before: signed in again with another account, its bots move to that account.
+A Claude key stays with the one account it was first signed in to: its organization, your personal Claude or your team. A sign-in for another organization is refused before anything changes ("that Claude sign-in is of another account than key 'claude'"). To use the other account, sign it in under another key name, or remove the key first.
 
 Household tells accounts apart only by their organization. Two people of one Claude organization count as one account to it. So if another member of your team signs in again under a team key, the bots on it use that member's claude.ai connectors from then on.
 
@@ -78,6 +78,25 @@ Household serves a Claude sign-in's token only when it is sure the token belongs
 Sign-ins saved by Household 0.26 or earlier are kept as they are, and so are sign-ins saved by 0.26 if you go back to it and then update again. Household can tell when such a sign-in's files don't match its key, and then serves nothing. It can't tell when 0.26 stored another organization's tokens under the key's own details: a renewal that 0.26 got back for another account, or a 0.26 crash in the middle of saving. Those tokens are then used as the key's. If a key from 0.26 behaves as if it belonged to someone else, sign in again.
 
 Your Claude account's email and organization name are shown only to you, in the admin's Keys page and `house ls`, and only when they look like an email and a name. Bots never see them: not in their chats, their tools or the reminders. A key added by a sign-in has the note "Claude sign-in"; a note an older Household wrote from the account's details shows as "Claude sign-in" too, while a note you wrote stays yours.
+
+## Signing in to ChatGPT again
+
+**Sign in again** on the Keys page (or `house key signin codex-chatgpt <name>` again) keeps the key and every bot on it. Household first runs the whole new sign-in: ChatGPT's device page, the code you enter there, and a check that it is the same account. Only then does it replace the stored login with the new one, so the bots go without a token for a few seconds, not for as long as you take on ChatGPT's page. If anything fails before that point, the old sign-in is left as it was and keeps working.
+
+A ChatGPT key stays with the one account it was first signed in to. A sign-in for another ChatGPT account under the same key name is refused before anything changes; earlier Households moved the key's bots to the other account instead. To use the other account, sign it in under another key name, or remove the key first.
+
+Removing a key or signing it in again while its sign-in is being saved is refused, not queued: try again in a moment. If Household stops or crashes in the middle of saving a sign-in, the next start undoes the unfinished save and says so; sign in again.
+
+## When Household holds a ChatGPT sign-in back
+
+Household serves a ChatGPT sign-in's token only when the stored login is of the key's own account. When it isn't, the key's bots get no answers, and the Keys page and `house ls` say why and what to do, as do `house status` and `house doctor` for a key a bot runs on:
+
+- **A renewal's new login waits to be checked.** Each renewal's new login is checked against the key's account before it is used. If Household stopped in the middle, the next start checks it.
+- **A renewal came back signed in to another account.** Household keeps that login aside and never uses it, also after a restart. Sign in again, or remove the key.
+- **Its sign-in data doesn't match the key.** The stored login is of another account than the key, or can't be read. Sign in again.
+- **A crash left its sign-in data unfinished.** Sign in again, or remove the key.
+
+ChatGPT sign-ins saved by earlier Households are kept as they are, and keep working if they match their key. Your ChatGPT account's email and plan are shown only to you, in the admin's Keys page and `house ls`. A key added by a ChatGPT sign-in has the note "Household ChatGPT subscription" unless you give it one.
 
 ## A key Household can't use
 
@@ -98,5 +117,7 @@ Like a Claude sign-in, a ChatGPT sign-in is made and renewed by the provider's o
 For a key you paste, the admin's setup and `house onboard` show the steps to get one (for a Claude subscription token, the command to run on any computer); neither runs a program for you.
 
 Claude sign-ins come from the built-in plugin **Claude sign-in**. Turned off, its keys get no token, and their bots are told so; Household keeps their stored logins whatever the plugin's state. Turning Claude Code off doesn't affect them.
+
+ChatGPT sign-ins come from the built-in plugin **ChatGPT sign-in**. Turned off, its keys get no token, and their bots are told so; Household keeps their stored logins whatever the plugin's state. Turning Codex off doesn't affect them.
 
 Before a Claude sign-in ends, Household reminds you in the bots' chats; once it has, press **Sign in again**. Do the same after a [restore](../backup/).

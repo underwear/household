@@ -245,7 +245,8 @@ export class ChatgptKeeper {
       if (!inForce) { this.stop(gen); return; }
       for (const other of [...this.generations]) if (other.id < gen.id) this.stop(other);
     }, () => this.stop(gen));
-    await Promise.all([...gen.refs.values()].map((ref) => this.look(gen, ref, true)));
+    // One key after another, in the order core gave them (P6.4's first look): their renewals are asked for in that order.
+    for (const ref of gen.refs.values()) await this.look(gen, ref, true);
   }
 
   /** Every generation stopped (the activation is ending). */
