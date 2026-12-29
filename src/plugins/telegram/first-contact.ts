@@ -29,6 +29,9 @@ export async function groupProblems(api: BotApi, chat: string | number, signal?:
   return { id, title: info.title ?? id, problems };
 }
 
+/** The most pages of a backlog read before a watch (100 updates each): Telegram keeps a bot's updates a day at most. */
+const BACKLOG_PAGES_MAX = 1000;
+
 const contactOf = (from: NonNullable<NonNullable<Update["message"]>["from"]>): Contact => ({
   id: String(from.id),
   name: [from.first_name, from.last_name].filter(Boolean).join(" ") || String(from.id),
@@ -79,9 +82,22 @@ export async function watchSetup(runtime: TelegramRuntime, token: string, { time
     const chat = update.my_chat_member?.chat ?? message?.chat;
     if (chat) await seeGroup(chat);
   };
-  const pending = await api.call<Update[]>("getUpdates", { offset: 0, timeout: 0, allowed_updates: ["message", "my_chat_member"] }, { signal });
-  for (const update of pending) await seeUpdate(update);
-  let offset = pending.length ? pending.at(-1)!.update_id + 1 : 0;
+  // What waited before the watch, its whole backlog (page after page, until one comes back empty): a fresh-message
+  // boundary. None of it is anyone's first message to the bot (a webhook's queue left behind, a sender from long ago):
+  // read only for the group it shows.
+  let offset = 0;
+  for (let page = 0; page < BACKLOG_PAGES_MAX && !signal?.aborted; page++) {
+    let pending: Update[];
+    try {
+      pending = await api.call<Update[]>("getUpdates", { offset, timeout: 0, limit: 100, allowed_updates: ["message", "my_chat_member"] }, { signal });
+    } catch (error) {
+      if (signal?.aborted) return "timeout";
+      throw error;
+    }
+    if (!pending.length) break;
+    for (const update of pending) await seeUpdate(update);
+    offset = pending.at(-1)!.update_id + 1;
+  }
   // After a long poll the network dropped, a pause that doubles up to 30 s: no busy loop while Telegram is unreachable.
   let pauseMs = 1000;
   while (Date.now() < deadline && !signal?.aborted) {

@@ -1,3 +1,4 @@
+import type { AgentModel } from "./agent";
 import type { Provider } from "./keys";
 import { DEFAULT_PET_CPUS, DEFAULT_PET_MEMORY_MIB } from "./resources";
 
@@ -127,6 +128,14 @@ export interface SetupSource {
   readonly setup?: SigninSetup;
 }
 
+/**
+ * What to do when `service` refuses a device sign-in, with where it says how (`help`, an https address): in setup's
+ * steps (the admin) and said by the terminal only when a sign-in failed. Undefined without a usable address.
+ */
+export function deviceCodeRefusal(service: string, help: string | undefined): { words: string; help: string } | undefined {
+  return help && /^https:\/\/[^\s)]+$/.test(help) ? { words: `If ${service} refuses device codes, allow them in its security settings`, help } : undefined;
+}
+
 /** A sign-in's steps, in core's words, by its flow kind: the same for every source of that kind. */
 function signinSteps(flow: "code" | "device", service: string, harness: string, help: string | undefined): string[] {
   if (flow === "code") {
@@ -136,7 +145,8 @@ function signinSteps(flow: "code" | "device", service: string, harness: string, 
       `Paste the code ${service} shows. Household keeps the sign-in fresh, and asks you to sign in again when ${service} ends it.`,
     ];
   }
-  const allow = help && /^https:\/\/[^\s)]+$/.test(help) ? ` If ${service} refuses device codes, allow them in its security settings ([help](${help})).` : "";
+  const refusal = deviceCodeRefusal(service, help);
+  const allow = refusal ? ` ${refusal.words} ([help](${refusal.help})).` : "";
   return [
     "Start the sign-in: Household shows a link and a one-time code.",
     `Open the link, sign in to ${service} and enter the code.${allow}`,
@@ -223,14 +233,17 @@ export const runnableProviders = (setup: SetupCatalog): ProviderOption[] => setu
 
 export type SetupChannelKind = "telegram-group" | "telegram-private" | "telegram-dm" | "slack-private";
 
-/** A channel setup connects: its kind, what to get ready, and how its owner is found. */
+/** A channel setup connects: its kind, what to get ready, and how its owner is found. The first is the one Enter takes. */
 export interface ChannelOption {
   kind: SetupChannelKind;
   label: string;
   description: string;
-  recommended?: true;
-  beta?: true;
   steps: string[];
+  /**
+   * What Household finds by itself once it reads the bot (a group it is in): said beside the steps where it does, never
+   * where it can't (a webhook kept: nothing is read, the ids are typed).
+   */
+  found?: string;
 }
 
 const BOTFATHER = "In Telegram, open [@BotFather](https://t.me/BotFather), send `/newbot`, choose a name and a username. It gives you a token.";
@@ -238,21 +251,16 @@ const BOTFATHER = "In Telegram, open [@BotFather](https://t.me/BotFather), send 
 export const CHANNELS: ChannelOption[] = [
   {
     // plugin-ids: setup's catalog (the admin's /setup, house onboard) offers Telegram's kinds until plugins bring their own setup (step 5)
-    kind: "telegram-group", recommended: true,
-    label: "Telegram group with topics",
-    description: "A Telegram group of yours with Topics on: a topic per bot, scout and sideworker. Others you add can talk to the bots as guests.",
-    steps: [
-      BOTFATHER,
-      "Create a group (or open yours) and turn on **Topics** in its settings.",
-      "Add your bot to the group and make it an admin with **Manage topics** and **Delete messages**.",
-      "Paste the token here: Household finds the group by itself and checks it.",
-    ],
+    kind: "telegram-dm",
+    label: "Telegram, Bot DM Basic",
+    description: "Your private chat with a bot of yours. Every bot answers there: call one by name, or reply to it.",
+    steps: [BOTFATHER, "Paste the token here."],
   },
   {
     // plugin-ids: setup's catalog (the admin's /setup, house onboard) offers Telegram's kinds until plugins bring their own setup (step 5)
-    kind: "telegram-private", beta: true,
-    label: "Telegram, a thread per bot",
-    description: "Your private chat with a Telegram bot, with a thread per bot. Uses Telegram's bot Threaded Mode, which is still in beta.",
+    kind: "telegram-private",
+    label: "Telegram, Bot DM Threaded",
+    description: "Your private chat with a bot of yours, a thread per bot. Needs Threaded Mode on in BotFather.",
     steps: [
       BOTFATHER,
       "In BotFather's Mini App (the menu button), open your bot → **Bot Settings → Threads Settings**.",
@@ -262,16 +270,22 @@ export const CHANNELS: ChannelOption[] = [
   },
   {
     // plugin-ids: setup's catalog (the admin's /setup, house onboard) offers Telegram's kinds until plugins bring their own setup (step 5)
-    kind: "telegram-dm",
-    label: "Telegram, one plain chat",
-    description: "An ordinary private chat. Every bot answers there; call one by name (“Chef, …”) or reply to its message.",
-    steps: [BOTFATHER, "Paste the token here."],
+    kind: "telegram-group",
+    label: "Telegram, Groups with topics",
+    description: "A group of yours with Topics on, a topic per bot. People you add can talk to the bots as guests.",
+    steps: [
+      BOTFATHER,
+      "Create a group (or open yours) and turn on **Topics** in its settings.",
+      "Add your bot to the group and make it an admin with **Manage topics** and **Delete messages**.",
+      "Paste the token here.",
+    ],
+    found: "Household finds the group by itself and checks it.",
   },
   {
     // plugin-ids: setup's catalog (the admin's /setup, house onboard) offers Slack's DM until plugins bring their own setup (step 5)
     kind: "slack-private",
     label: "Slack DM",
-    description: "A direct message with a Slack app of yours, in your Slack workspace. Bots answer in threads.",
+    description: "A direct message with a Slack app of yours. Bots answer in threads.",
     steps: [
       "Create a Slack app from the Household manifest and install it in your workspace ([guide](https://agents-household.dev/docs/channels/#slack)).",
       "In the app's settings, copy the **Bot User OAuth Token** (OAuth & Permissions, `xoxb-…`).",
@@ -308,6 +322,8 @@ export type WatchBot = (token: string, options: {
    * to hand the bot over to it by that id (`POST /api/onboarding/setup`); none when the watch runs no such wait.
    */
   onListen?: (id: string) => void;
+  /** False: the wait kept for setup, but the bot not read (it can't be: a webhook the owner keeps); the ids are typed. */
+  read?: boolean;
 }) => Promise<"done" | "timeout">;
 
 /** How a Slack member finds their member ID, for the owner's step. */
@@ -318,13 +334,87 @@ export const TELEGRAM_GROUP_ID = /^-100\d{5,16}$/;
 /** A Telegram user's id. */
 export const TELEGRAM_USER_ID = /^[1-9]\d{0,15}$/;
 
-/** The helpers setup turns on in a new workspace, as its bot's first tools (sideworkers are on by default anyway). */
-export const SETUP_FEATURES = { scouts: true } as const;
-
 /** The bot setup makes in a new workspace: an assistant, of the default size as far as the budget allows. */
 export const DEFAULT_BOT = { name: "assistant", title: "Assistant" };
 export function defaultBotSize(budget: { cpus: number; memoryMiB: number }): { cpus: number; memoryMiB: number } {
   return { cpus: Math.max(1, Math.min(DEFAULT_PET_CPUS, budget.cpus)), memoryMiB: Math.max(512, Math.min(DEFAULT_PET_MEMORY_MIB, budget.memoryMiB)) };
+}
+
+/** A model setup offers its bot: its id and label, its reasoning efforts (none: it takes none) and the one it uses unless told. */
+export interface BotModelOption { id: string; label: string; efforts: string[]; defaultEffort?: string }
+
+/** A harness as setup offers its bot's model and effort: what it declares (`AgentAdapter` / `HarnessFacts`). */
+export interface BotHarness {
+  readonly label: string;
+  readonly models: readonly string[];
+  readonly defaultModel: string;
+  acceptsModel?(id: string): boolean;
+  modelOptions?(model: string): AgentModel;
+  acceptsReasoningEffort?(model: string, effort: string): boolean;
+}
+
+/** The models setup offers for its bot, as the harness declares them (in its order), each with its reasoning efforts. */
+export function botModelOptions(models: readonly string[], option: (id: string) => AgentModel | undefined): BotModelOption[] {
+  return models.map((id) => {
+    const declared = option(id);
+    const efforts = declared?.supportedReasoningEfforts?.map(({ reasoningEffort }) => reasoningEffort) ?? [];
+    const defaultEffort = declared?.defaultReasoningEffort;
+    return { id, label: declared?.label ?? id, efforts, ...(defaultEffort && efforts.includes(defaultEffort) ? { defaultEffort } : {}) };
+  });
+}
+
+/**
+ * The bot's model and reasoning effort as setup writes them: each only when it is not the default (the harness's model,
+ * the model's own effort), so a bot left on the defaults follows them; or why they are refused (a model the harness
+ * does not take, an effort its model does not).
+ */
+export function botChoice(harness: BotHarness, given: { model?: string | null; reasoningEffort?: string | null }): { model?: string; reasoningEffort?: string } | { refused: string } {
+  const model = given.model || harness.defaultModel;
+  if (!harness.models.includes(model) && !harness.acceptsModel?.(model)) return { refused: `${harness.label} has no model '${model}': choose one of ${harness.models.join(", ")}` };
+  const effort = given.reasoningEffort || undefined;
+  const declared = harness.modelOptions?.(model);
+  if (effort !== undefined && !harness.acceptsReasoningEffort?.(model, effort)) {
+    const efforts = declared?.supportedReasoningEfforts?.map(({ reasoningEffort }) => reasoningEffort) ?? [];
+    return { refused: efforts.length ? `model '${model}' of ${harness.label} takes no reasoning effort '${effort}': choose one of ${efforts.join(", ")}` : `model '${model}' of ${harness.label} takes no reasoning effort: leave it out` };
+  }
+  // An effort of its own is written with the model it was chosen for: the harness's default model may change later.
+  const ownEffort = effort !== undefined && effort !== declared?.defaultReasoningEffort;
+  return {
+    ...(model === harness.defaultModel && !ownEffort ? {} : { model }),
+    ...(ownEffort ? { reasoningEffort: effort } : {}),
+  };
+}
+
+/** One choice of setup's bot pickers: what it writes (undefined: nothing, the harness's own default), its words, and whether Enter takes it. */
+export interface BotPick { value: string | undefined; label: string; isDefault: boolean }
+
+/** The words of the choice that follows the harness: its default, named when known. */
+const harnessDefault = (name?: string): string => `Harness default${name ? ` (${name})` : ""}`;
+
+/**
+ * The model picker: the harness's models, its default marked; when its default is none of them (a model it picks
+ * itself, `auto`, say), a first choice that follows it and writes nothing. Enter takes the marked one.
+ */
+export function modelPicks(defaultModel: string, models: readonly BotModelOption[]): BotPick[] {
+  const listed = models.some((each) => each.id === defaultModel);
+  return [
+    ...(listed ? [] : [{ value: undefined, label: harnessDefault(defaultModel), isDefault: true }]),
+    ...models.map((each) => ({ value: each.id, label: each.label, isDefault: listed && each.id === defaultModel })),
+  ];
+}
+
+/**
+ * The effort picker for a model: its efforts, the one it uses unless told marked; with none declared as its own, a first
+ * choice that follows the harness and writes nothing. Empty for a model that takes no effort.
+ */
+export function effortPicks(model: BotModelOption | undefined): BotPick[] {
+  const efforts = model?.efforts ?? [];
+  if (!efforts.length) return [];
+  const declared = model?.defaultEffort;
+  return [
+    ...(declared ? [] : [{ value: undefined, label: harnessDefault(), isDefault: true }]),
+    ...efforts.map((each) => ({ value: each, label: each, isDefault: each === declared })),
+  ];
 }
 
 /** A guide line's pieces: words, `code`, **bold** and [text](url) links, in order. */

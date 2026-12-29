@@ -38,7 +38,9 @@ import type { WriteView } from "../app/web-views";
 import { approvalLines, pluginLines, channelLines, channelProblemLines, dataLines, degradedLines, keptLines, placementLines, pythonLines, queuedLine, signedOutLines, subjectLine, storageLines } from "./status";
 import { keyRemove, keySignin, signInThroughDaemon, type KeyCommandDeps } from "./signin";
 import type { SetupCatalog } from "../core/onboarding";
-import { onboard, onboardingStart, runnableNow, setupThroughDaemon, type OnboardDeps } from "./onboard";
+import { onboard, onboardingStart, runnableNow, setupRefusesBot, setupThroughDaemon, type OnboardDeps } from "./onboard";
+import { canOpenBrowser, onboardInBrowser } from "./onboard-web";
+import type { SetupBotProblem } from "../core/plugin";
 import { update } from "./update";
 import { consoleTerminal } from "./terminal";
 import { daemonWatch } from "./telegram/setup-watch";
@@ -71,7 +73,8 @@ import { note, say, warn } from "./print";
 
 /** Every command's entries: a line "  house <command> …" and the indented lines under it (`commandUsage`). */
 const COMMANDS = `  house --version                Household's version (and the commit, from a git checkout)
-  house onboard                  set up a workspace step by step: a key, a Telegram bot, a bot, scouts and sideworkers
+  house onboard [--cli]          set up a workspace: starts Household and opens its setup in the browser; --cli asks
+                                 step by step in the terminal instead (a sign-in, a workspace, a channel, a bot)
   house start                    run the daemon in the foreground (stops on Ctrl-C or SIGTERM)
   house status                   daemon state, network subjects, bots, kept VMs and deletions
   house dashboard [--no-open]    sign in to the web UI: prints a one-time link (60 s) and opens it in the browser
@@ -250,6 +253,23 @@ async function startOnboarding(paths: Paths, { display, setup }: { display: Fact
     // The daemon's own setup wait watches the bot (one reader per bot), under its plugin's setup.
     watch: async (token, options) => daemonWatch(paths, { path: (kind) => setupPath(kind, "watch") })(token, options),
     checkGroup: async (token, chat, house, kind) => api(paths, "POST", await setupPath(kind, "check-chat"), { house, kind, token, chat }),
+    // What keeps a new bot from being read that its messenger's setup can fix, and the fix on a yes: the daemon asks it.
+    botProblem: async (token, house, kind) => {
+      const answer = await callControl<{ status: number; body: unknown }>(paths.socket, "/api", { method: "POST", path: await setupPath(kind, "bot-problem"), body: { house, kind, token } });
+      if (!answer) throw new HouseholdError("daemon not running; start it with `house start`");
+      // No such route: a running Household of a release before it (restarted, it asks).
+      if (answer.status === 404 || answer.status === 405) return "older";
+      if (answer.status >= 400) throw new HouseholdError((answer.body as { error?: string } | null)?.error ?? `daemon: HTTP ${answer.status}`);
+      return (answer.body as { problem?: SetupBotProblem | null } | null)?.problem ?? undefined;
+    },
+    // Whether the running Household's setup takes a bot's model and effort: asked with a body no setup makes anything of
+    // (no key, no workspace: refused before anything is read), one of an older release naming `bot` as no key of its.
+    setupTakesBot: async () => {
+      if (!(await daemonUp())) return true;
+      const answer = await callControl<{ status: number; body: unknown }>(paths.socket, "/api", { method: "POST", path: "/api/onboarding/setup", body: { bot: {} } });
+      return !(answer && setupRefusesBot(answer.status, answer.body));
+    },
+    fixBotProblem: async (token, house, kind, problem) => { await api(paths, "POST", await setupPath(kind, "fix-bot-problem"), { house, kind, token, problem }); },
     // Every sign-in through the daemon, which onboarding brings up first: nothing of a source runs here.
     // As Household decides it (the running one's, or read under its lock with the database): never offered, a harness
     // that can't start.
@@ -261,7 +281,7 @@ async function startOnboarding(paths: Paths, { display, setup }: { display: Fact
       liveHarnesses: async () => (await api<{ agents: { name: string }[] }>(paths, "GET", "/api/me")).agents.map((each) => each.name),
       sections: async () => (await householdConfig(paths.configFile).load()).plugins,
     }),
-    signin: (source, name, terminal) => signInThroughDaemon(paths, terminal, source, name),
+    signin: (source, name, terminal) => signInThroughDaemon(paths, terminal, source, name, { brief: true }),
     async missing() {
       const problems: string[] = [];
       // msb run as Household runs it (`MicrosandboxRuntime.invoke`): a refusal (no executable outside the shares,
@@ -524,7 +544,21 @@ async function main(argv: string[]): Promise<void> {
 
   if (command === "start" && args.length === 0) return runDaemon(paths);
   if (command === "onboard" && args.length === 0) {
-    if (!process.stdin.isTTY || !process.stdout.isTTY) throw new HouseholdError("house onboard asks questions: run it in a terminal");
+    // In the browser: Household started when it is not, then its setup opened with a one-time sign-in link.
+    if (!values.cli) {
+      return onboardInBrowser({
+        ensureDaemon: () => ensureDaemon({
+          up: () => daemonState(paths.socket), log: daemonLog(paths.stateDir), say, again: "run house onboard again",
+          start: () => startDetached({ execPath: process.execPath, argv: process.argv, env: process.env, stateDir: paths.stateDir }),
+        }),
+        link: () => callControl<DashboardLink>(paths.socket, "/dashboard"),
+        setUp: async () => (await config.load()).houses.length > 0,
+        canOpen: canOpenBrowser(process.env, process.platform),
+        open: openInBrowser,
+        say,
+      });
+    }
+    if (!process.stdin.isTTY || !process.stdout.isTTY) throw new HouseholdError("house onboard --cli asks questions: run it in a terminal");
     // The way decided first, then what is read (Household's own, or one read under its lock): never household.yaml before.
     const start = await onboardingStart(edit, (store) => factsIn(store), () => displayFacts(), async () => (await api<{ setup: SetupCatalog }>(paths, "GET", "/api/me")).setup);
     return startOnboarding(paths, start, (store) => factsIn(store), edit);

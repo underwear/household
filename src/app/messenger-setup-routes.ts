@@ -21,11 +21,17 @@ import { tabled, type RouteEntry } from "./route-table";
  */
 
 export const MESSENGER_SETUP_ROUTES: readonly RouteEntry[] = [
-  { method: "POST", pattern: /^\/api\/plugins\/[^/]+\/setup\/(?:bot-name|check-chat|resolve-chat|watch)$/ },
+  { method: "POST", pattern: /^\/api\/plugins\/[^/]+\/setup\/(?:bot-name|check-chat|resolve-chat|watch|bot-problem|fix-bot-problem)$/ },
   { method: "GET", pattern: /^\/api\/plugins\/[^/]+\/setup\/watch\/[^/]+$/ },
   { method: "DELETE", pattern: /^\/api\/plugins\/[^/]+\/setup\/watch\/[^/]+$/ },
   { method: "POST", pattern: /^\/api\/plugins\/[^/]+\/setup\/watch\/[^/]+\/(?:again|check)$/ },
 ];
+
+/** What a setup without a member does not do, as the refusal says it. */
+const SETUP_DOES: Record<keyof Omit<WrappedSetup, "kinds">, string> = {
+  watch: "watch a new bot", checkChat: "check a chat", botName: "name a bot", resolveChat: "find a member's chat",
+  watchChats: "list a bot's chats", botProblem: "look for what keeps a bot from being read", fixBotProblem: "fix what keeps a bot from being read",
+};
 
 export interface MessengerSetupDeps {
   host: Pick<PluginHost, "messengerSetup" | "label">;
@@ -39,6 +45,9 @@ export interface MessengerSetupDeps {
 
 const tokenBody = z.strictObject({ house: z.string().max(200), kind: z.string().max(100), token: z.string().max(4096) });
 const chatBody = tokenBody.extend({ chat: z.string().max(200) });
+const fixBody = tokenBody.extend({ problem: z.string().max(40) });
+// `watch: false`: the wait kept for setup, the bot not read (the owner keeps what keeps it from being read): ids typed.
+const watchBody = tokenBody.extend({ watch: z.boolean().optional() });
 const resolveBody = z.strictObject({ house: z.string().max(200), kind: z.string().max(100), fields: z.record(z.string().max(100), z.string().max(4096)), member: z.string().max(200) });
 
 async function bodyOf<T>(request: Request, schema: z.ZodType<T>): Promise<T> {
@@ -151,11 +160,16 @@ function routes(deps: MessengerSetupDeps) {
     }
   });
 
+  /** The kind asked about, one of the plugin's own; refused otherwise. */
+  function ownKind(setup: WrappedSetup, id: string, kind: string): void {
+    if (!setup.kinds.includes(kind)) throw new HouseholdError(`plugin ${deps.host.label(id)} sets up ${setup.kinds.join(", ") || "no kind"}, not ${kind}`);
+  }
+
   /** The kind asked about, one of the plugin's own, and its member of the setup; refused otherwise. */
   function member<K extends keyof Omit<WrappedSetup, "kinds">>(setup: WrappedSetup, id: string, kind: string, name: K): NonNullable<WrappedSetup[K]> {
-    if (!setup.kinds.includes(kind)) throw new HouseholdError(`plugin ${deps.host.label(id)} sets up ${setup.kinds.join(", ") || "no kind"}, not ${kind}`);
+    ownKind(setup, id, kind);
     const found = setup[name];
-    if (!found) throw Object.assign(new HouseholdError(`plugin ${deps.host.label(id)}'s setup does not ${name === "watch" ? "watch a new bot" : name === "checkChat" ? "check a chat" : name === "botName" ? "name a bot" : "find a member's chat"}`), { status: 404 });
+    if (!found) throw Object.assign(new HouseholdError(`plugin ${deps.host.label(id)}'s setup does not ${SETUP_DOES[name]}`), { status: 404 });
     return found as NonNullable<WrappedSetup[K]>;
   }
 
@@ -192,6 +206,28 @@ function routes(deps: MessengerSetupDeps) {
   }
 
   async function answer(setup: WrappedSetup, id: string, action: string, wait: string | undefined, again: string | undefined, request: Request): Promise<Response> {
+    // What keeps a new bot from being read that the owner may fix (asked before it is watched), and its fix once they said yes.
+    // A plugin's setup without them: none to fix.
+    if (action === "bot-problem" && request.method === "POST") {
+      const { house, kind, token } = await bodyOf(request, tokenBody);
+      ownKind(setup, id, kind);
+      const household = await deps.config.load();
+      const own = await checked(household, house, kind, { token });
+      // A bot a channel or an inbox reads already is the daemon's: setup offers no fix it would refuse.
+      if (usedBy(setup, household, kind, own.token!) !== undefined) return json({ problem: null });
+      return json({ problem: (await setup.botProblem?.(own.token!, kind)) ?? null });
+    }
+    if (action === "fix-bot-problem" && request.method === "POST") {
+      const { house, kind, token, problem } = await bodyOf(request, fixBody);
+      const fix = member(setup, id, kind, "fixBotProblem");
+      const household = await deps.config.load();
+      const own = await checked(household, house, kind, { token });
+      // A bot a channel or an inbox reads already is the daemon's: setup changes nothing on it.
+      const used = usedBy(setup, household, kind, own.token!);
+      if (used) throw new HouseholdError(`${used} uses this bot: setup changes nothing on it`);
+      await fix(own.token!, kind, problem);
+      return json({});
+    }
     if (action === "bot-name" && request.method === "POST") {
       const { house, kind, token } = await bodyOf(request, tokenBody);
       const name = member(setup, id, kind, "botName");
@@ -213,7 +249,7 @@ function routes(deps: MessengerSetupDeps) {
     if (action !== "watch") return json({ error: "not found" }, 404);
     const onboarding = deps.onboarding();
     if (wait === undefined && request.method === "POST") {
-      const { house, kind, token } = await bodyOf(request, tokenBody);
+      const { house, kind, token, watch } = await bodyOf(request, watchBody);
       member(setup, id, kind, "watch");
       const household = await deps.config.load();
       const own = await checked(household, house, kind, { token });
@@ -222,7 +258,7 @@ function routes(deps: MessengerSetupDeps) {
       const shown = secretWords(() => check?.describe(value), value) ?? "your bot";
       // A bot the config gives a channel or an inbox already: its messages are the daemon's, so nobody is watched for here.
       const running = usedBy(setup, household, kind, value) !== undefined;
-      const at = onboarding.listen(value, house, kind, shown, !running);
+      const at = onboarding.listen(value, house, kind, shown, !running && watch !== false);
       return json({ id: at, bot: shown }, 201);
     }
     const at = waitOf(setup, wait);

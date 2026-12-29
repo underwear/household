@@ -21,7 +21,7 @@ curl -fsSL https://agents-household.dev/install.sh | sh
 house doctor
 ```
 
-The installer puts Household into `~/.household`, without Docker or sudo, and tells you how to add `~/.household/bin` to your `PATH`. Fix the ✗ lines `house doctor` shows about the machine; the ones about the config and daemon settle after setup.
+The installer puts Household into `~/.household`, without Docker or sudo, and ends with what to do next: the two ways to set up below. Before that it notes anything to fix first: `~/.household/bin` missing from your `PATH` (with the line that adds it), or another `house` that comes first on your `PATH`, such as an older copy, which would run instead of this one. Until you fix those, run Household by its full path, `~/.household/bin/house`, as the installer shows. Fix the ✗ lines `house doctor` shows about the machine; the ones about the config and daemon settle after setup.
 
 ⚠️ On Linux, bots cannot start without a usable `/dev/kvm`. Add yourself to the group that owns it and log in again, or pick a VM or VPS with KVM.
 
@@ -29,24 +29,22 @@ The installer puts Household into `~/.household`, without Docker or sudo, and te
 
 Setup asks for three things:
 
-1. **Model**: sign in to your subscription, or paste a token or an API key. See [Provider keys](../keys/).
+1. **Account**: what your bots run on: sign in to your subscription, or paste a token or an API key. See [Provider keys](../keys/).
 2. **Workspace**: a name, and how much CPU and memory it may use.
-3. **Channel**: a **Telegram group with topics**, or another kind from [Channels](../channels/).
+3. **Channel**: a private chat with a Telegram bot of yours, threaded or plain, a Telegram group with topics, a Slack DM, or another kind from [Channels](../channels/).
 
-At the end, Household makes your first bot, **Assistant**. Run setup one of two ways:
+Then it makes your first bot, **Assistant**, on its harness's default model and reasoning effort; you can pick others for it before setup makes it. Setup turns on no helpers: [scouts](../scouts/) and [sideworkers](../sideworkers/) are yours to turn on later, in the workspace's settings. Run setup one of two ways:
 
-- **In the web admin:** run `house start` and leave it running, then `house dashboard` in a second terminal. With no workspace yet, the admin opens the guided setup.
-- **In a terminal:** run `house onboard`. When it is done, it offers to start Household.
+- **In the browser:** run `house onboard`. It starts Household if it isn't running and opens the admin's guided setup with a one-time sign-in link. With no browser at hand (over SSH, say), it prints the link instead.
+- **In a terminal:** run `house onboard --cli`. It asks the same things, one at a time, and offers to start Household when it is done.
+
+In v0.27 and earlier, `house onboard` is the terminal's setup, and the admin's opens with `house start`, then `house dashboard` in a second terminal.
 
 ### Before you connect Telegram
 
-For a Telegram group with topics, do this in Telegram first:
+Every Telegram channel starts with a bot of yours: open [@BotFather](https://t.me/BotFather), send `/newbot`, and choose a name and a username. It gives you a token. For a threaded private chat, also turn on **Threaded Mode** in BotFather's bot settings. For a group with topics, also create a group, or open one of yours, turn on **Topics** in its settings, and make your bot an admin with **Manage topics** and **Delete messages**.
 
-1. Open [@BotFather](https://t.me/BotFather), send `/newbot`, and choose a name and a username. It gives you a token.
-2. Create a group, or open one of yours, and turn on **Topics** in its settings.
-3. Add your new bot to the group and make it an admin with **Manage topics** and **Delete messages**.
-
-Then paste the token into setup. Household asks you to send the bot a private message (pressing **Start** works): that is how it learns who you are and makes you the owner. It finds the group itself and tells you if anything is missing.
+Then paste the token into setup. Household asks you to send the bot a private message (pressing **Start** works): that is how it learns who you are and makes you the owner. For a group, it finds the group itself and tells you if anything is missing. Household reads a bot's messages itself, so a bot that sends them to a webhook (one another service set up) can't be used as it is: setup says so and offers to remove the webhook, and does it only if you agree. The removal happens right away, before setup saves anything, and messages still waiting for that webhook are discarded, so none of them is taken for yours. Keep the webhook, and you type your ids instead; the bot answers only once the webhook is gone.
 
 ## Start it
 

@@ -8,11 +8,14 @@ Done when the user writes to their bot in their messenger and it answers. `house
    nested virtualization, or a VPS that offers KVM. Intel Macs only through such a Linux VM.
 2. **Household**: `curl -fsSL https://agents-household.dev/install.sh | sh` installs the newest release into
    `~/.household` (its own microsandbox and Codex inside; no Bun, Docker or sudo) and says what is missing:
-   `~/.household/bin` on `PATH`, `python3` and `openssl` on the machine. `house --version` shows the release.
+   `~/.household/bin` on `PATH`, `python3` and `openssl` on the machine. It also names another `house` that comes
+   first on `PATH` (an older copy answers `house onboard` with its usage): remove it or put `~/.household/bin` first;
+   until then use `~/.household/bin/house`. `house --version` shows the release.
 3. **Check the host**: `house doctor` says whether microVMs can run here.
 
-Steps 4–8 are what `house onboard` asks for, one at a time, in a terminal; the user can run it instead of you
-doing them (it needs a real terminal, it asks questions).
+Steps 4–6 and 8 are what onboarding sets up (from v0.28 `house onboard --cli` asks for them in a terminal, and
+`house onboard` opens the same setup in the browser; in v0.27 `house onboard` is the terminal's); the user can run
+it instead of you doing them. Onboarding turns no helpers on: step 7 is the user's decision.
 
 4. **A key** for the harness the user wants. Ask which account: the bots work as it, and use its plan.
    - **Claude subscription, recommended: Household's own sign-in.** It runs in the daemon (started in the
@@ -32,16 +35,17 @@ doing them (it needs a real terminal, it asks questions).
    (`--harness codex-app-server` for Codex). On a sign-in key, the account's connectors are one setting away, if
    the user wants the bot to act as that account in them: `--setting claudeAiConnectors=true` (Claude's
    claude.ai connectors) or `--setting chatgptApps=true` (ChatGPT's apps). A pasted token or an API key has none.
-7. **Scouts on**: `house features my-workspace scouts=on`.
-8. **A channel** for the workspace. Recommended: a **Telegram group with topics**:
+7. **Scouts, if the user wants them** (off in a new workspace): `house features my-workspace scouts=on`. Ask first:
+   a scout runs a task in its own VM with only the access the user gives it.
+8. **A channel** for the workspace, for example a **Telegram group with topics**:
    - the user creates a bot with @BotFather, makes a group with **Topics** on, and adds the bot as an admin
      with Manage topics and Delete messages; the group's id (`-100…`) is after `#` in its Telegram Web address;
    - the user presses Start in a private chat with the bot;
    - `house owner add my-workspace telegram <their numeric user id>` (e.g. from @userinfobot);
    - `house channel add my-workspace --kind telegram-group --chat <group id> --bots assistant` (token on stdin).
 
-   Other kinds, the same way: `telegram-private` (the bot's own threads: Telegram's Threaded Mode, still beta,
-   turned on in BotFather's Mini App → Bot Settings → Threads Settings; the chat is the user's id),
+   Other kinds, the same way: `telegram-private` (the bot's own threads: Telegram's Threaded Mode, turned on in
+   BotFather's Mini App → Bot Settings → Threads Settings; the chat is the user's id),
    `telegram-dm` (one plain chat; the chat is the user's id) or a Slack DM (see https://agents-household.dev/docs/channels/#slack).
 9. **Running for good**: `house start` as a launchd / systemd user service that restarts it whenever it exits,
    a clean exit too (an update's restart, a stop that is not the service's own): launchd `KeepAlive` `true`

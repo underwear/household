@@ -30,6 +30,7 @@ export const OPTIONS = {
   link: { type: "boolean" },
   code: { type: "string" },
   "no-open": { type: "boolean" },
+  cli: { type: "boolean" },
   cpus: { type: "string" },
   memory: { type: "string" },
   now: { type: "boolean" },

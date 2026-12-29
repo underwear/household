@@ -1,20 +1,22 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Check } from "lucide-react";
 import { gib, type HostCapacity } from "../../src/core/resources";
-import { api, type BotListenStatus, type BotListenView, type KeyView, type SetupFields, type WorkspaceView } from "../api";
+import type { SetupBotProblem } from "../../src/core/plugin";
+import { api, type BotListenStatus, type HarnessView, type BotListenView, type KeyView, type SetupFields, type WorkspaceView } from "../api";
 import { botPath, navigate, workspacePath } from "../router";
 import { ChoiceList, StepperField, TextField } from "./fields";
 import { Cell, Cluster, FormGrid, List, ListRow, Page, Panel, Stack } from "./layout";
 import { Link } from "./link";
 import { Guide, useKeyConnect } from "./key-connect";
 import { petState } from "./bot-state";
-import { CHANNELS, DEFAULT_BOT, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, defaultBotSize, noHarnessWords, runnableProviders, suggestedBudget, type ChannelOption, type KeyMethod, type SetupCatalog } from "../../src/core/onboarding";
+import { CHANNELS, DEFAULT_BOT, SLACK_MEMBER_STEPS, TELEGRAM_GROUP_ID, TELEGRAM_USER_ID, botModelOptions, defaultBotSize, effortPicks, modelPicks, type BotPick, noHarnessWords, runnableProviders, suggestedBudget, type BotModelOption, type ChannelOption, type KeyMethod, type SetupCatalog } from "../../src/core/onboarding";
 
 /** The setup's steps, each with its own screens (listed under it in the stepper while it is the current one). */
 export const SETUP_STEPS = [
-  { id: "model", label: "Model", subs: ["Provider", "Sign-in", "Connect"] },
+  { id: "account", label: "Account", subs: ["Provider", "Sign-in", "Connect"] },
   { id: "workspace", label: "Workspace", subs: [] },
   { id: "channel", label: "Channel", subs: ["Messenger", "Setup", "Check"] },
+  { id: "bot", label: "Bot", subs: [] },
   { id: "review", label: "Review", subs: [] },
 ] as const;
 type StepId = (typeof SETUP_STEPS)[number]["id"];
@@ -41,14 +43,21 @@ export interface ChannelDraft {
   /** The bot watched (`listen`), its owner, and for a group the group found (or typed, for a bot that could not be watched). */
   telegram?: { listen: string; owner: { id: string; name?: string }; group?: { id: string; title: string } };
   slack?: { token: string; appToken: string; member: string; owner: string };
+  /** Why Household can't read the bot (the owner kept what keeps it unread, a webhook): said instead of writing to it. */
+  unread?: string;
 }
+/** The bot's model and reasoning effort, as chosen; absent: its harness's defaults (preselected, so the step is never a stop). */
+export interface BotDraft { model?: string; reasoningEffort?: string }
 /** Everything chosen so far; a channel of null was skipped. */
-export interface SetupDraft { key?: KeyDraft; workspace?: WorkspaceDraft; channel?: ChannelDraft | null }
+export interface SetupDraft { key?: KeyDraft; workspace?: WorkspaceDraft; channel?: ChannelDraft | null; bot?: BotDraft }
+
+/** A harness as setup reads it: its models and their efforts (`AgentView`). */
+export type SetupAgent = Pick<HarnessView, "name" | "label" | "models" | "defaultModel" | "modelOptions">;
 
 export interface SetupProps {
   houses: WorkspaceView[];
   keys: KeyView[];
-  agents: { name: string }[];
+  agents: SetupAgent[];
   /** What setup offers for a model (from the harnesses' and sources' declarations). */
   setup: SetupCatalog;
   host: HostCapacity;
@@ -67,24 +76,26 @@ export interface SetupProps {
 export function SetupPage({ houses, keys, agents, setup, host, refresh, initial = {} }: SetupProps) {
   const [draft, setDraft] = useState<SetupDraft>(initial);
   const [made, setMade] = useState<{ house: WorkspaceView; channel?: ChannelDraft; applying: boolean }>();
-  const done: Record<StepId, boolean> = { model: !!draft.key, workspace: !!draft.workspace, channel: draft.channel !== undefined, review: !!made };
+  // The bot's step is done once the account is chosen: its harness's defaults are chosen until another is.
+  const done: Record<StepId, boolean> = { account: !!draft.key, workspace: !!draft.workspace, channel: draft.channel !== undefined, bot: !!draft.key, review: !!made };
   const firstOpen = SETUP_STEPS.find((step) => !done[step.id])?.id ?? "review";
   const [at, setAt] = useState<{ step: StepId; sub: number }>({ step: firstOpen, sub: 0 });
 
   /** A choice made: kept, and on to the first step still open after it. */
   const choose = <K extends keyof SetupDraft>(from: StepId, key: K, value: SetupDraft[K]) => {
-    const next = { ...draft, [key]: value };
+    const next = withChoice(setup, draft, key, value);
     setDraft(next);
-    const now = { model: !!next.key, workspace: !!next.workspace, channel: next.channel !== undefined, review: false };
+    const now = { account: !!next.key, workspace: !!next.workspace, channel: next.channel !== undefined, bot: !!next.key, review: false };
     const index = SETUP_STEPS.findIndex((step) => step.id === from);
     const open = SETUP_STEPS.slice(index + 1).find((step) => !now[step.id]) ?? SETUP_STEPS.at(-1)!;
     setAt({ step: open.id, sub: 0 });
   };
   const go = (sub: number) => setAt({ step: at.step, sub });
   const summary: Record<StepId, string | undefined> = {
-    model: draft.key && `${providerLabel(setup, draft.key.provider)} · ${draft.key.name}`,
+    account: draft.key && `${providerLabel(setup, draft.key.provider)} · ${draft.key.name}`,
     workspace: draft.workspace && `${draft.workspace.name} · ${draft.workspace.cpus} vCPU · ${gib(draft.workspace.memoryMiB)}`,
     channel: draft.channel === null ? "Skipped" : draft.channel ? [draft.channel.label, draft.channel.bot].filter(Boolean).join(" · ") : undefined,
+    bot: draft.key ? botSummary(botOf(setup, agents, draft.key.provider), draft.bot) : undefined,
     review: undefined,
   };
   // Once it is all made, nothing goes back; until then, any step chosen, and the first open one.
@@ -124,12 +135,14 @@ export function SetupPage({ houses, keys, agents, setup, host, refresh, initial 
           </ol>
         </nav>
         <div className="setup-body">
-          {at.step === "model" && <ModelStep sub={at.sub} go={go} keys={keys} setup={setup} refresh={refresh} onDone={(key) => choose("model", "key", key)} />}
+          {at.step === "account" && <AccountStep sub={at.sub} go={go} keys={keys} setup={setup} refresh={refresh} onDone={(key) => choose("account", "key", key)} />}
           {at.step === "workspace" && <WorkspaceStep houses={houses} host={host} chosen={draft.workspace} onDone={(workspace) => choose("workspace", "workspace", workspace)} />}
           {at.step === "channel" && draft.workspace && (
             <ChannelStep sub={at.sub} go={go} house={draft.workspace.name} onDone={(channel) => choose("channel", "channel", channel)} onSkip={() => choose("channel", "channel", null)} />
           )}
           {at.step === "channel" && !draft.workspace && <Missing step="Workspace" onOpen={() => setAt({ step: "workspace", sub: 0 })} />}
+          {at.step === "bot" && draft.key && <BotStep bot={botOf(setup, agents, draft.key.provider)} chosen={draft.bot} onDone={(bot) => choose("bot", "bot", bot)} />}
+          {at.step === "bot" && !draft.key && <Missing step="Account" onOpen={() => setAt({ step: "account", sub: 0 })} />}
           {at.step === "review" && !made && <ReviewStep draft={draft} agents={agents} setup={setup} open={(step) => setAt({ step, sub: 0 })} refresh={refresh}
             onMade={(house, applying) => setMade({ house, applying, ...(draft.channel ? { channel: draft.channel } : {}) })} />}
           {at.step === "review" && made && <DoneStep house={houses.find((each) => each.name === made.house.name) ?? made.house} channel={made.channel} applying={made.applying} />}
@@ -184,9 +197,9 @@ function useAction() {
   return { busy, run, fail: setError, shown: error ? <p className="error" role="alert">{error}</p> : null };
 }
 
-// ── Model: a provider, how to sign in, then what that needs ─────────────────────────────────────────────────
+// ── Account: a provider, how to sign in, then what that needs ───────────────────────────────────────────────
 
-function ModelStep({ sub, go, keys, setup, refresh, onDone }: { sub: number; go: (sub: number) => void; keys: KeyView[]; setup: SetupCatalog; refresh: () => Promise<void>; onDone: (key: KeyDraft) => void }) {
+function AccountStep({ sub, go, keys, setup, refresh, onDone }: { sub: number; go: (sub: number) => void; keys: KeyView[]; setup: SetupCatalog; refresh: () => Promise<void>; onDone: (key: KeyDraft) => void }) {
   // Only harnesses that run bots now: a saved key or a provider of one whose plugin is off would make a bot that waits.
   const runnable = runnableProviders(setup);
   const fitting = keys.filter((key) => runnable.some((provider) => provider.id === key.provider));
@@ -199,14 +212,14 @@ function ModelStep({ sub, go, keys, setup, refresh, onDone }: { sub: number; go:
 
   if (sub === 0 && !runnable.length) {
     return (
-      <Screen title="Which model will your bots use?" hint="Bots never see the key: Household's gateway adds it to their requests." primary={<button className="btn primary" disabled>Next</button>}>
+      <Screen title="Which account will your bots run on?" hint="Bots never see the key: Household's gateway adds it to their requests." primary={<button className="btn primary" disabled>Next</button>}>
         <p className="hint" role="status">{noHarnessWords(setup)}</p>
       </Screen>
     );
   }
   if (sub === 0) {
     return (
-      <Screen title="Which model will your bots use?" hint="Bots never see the key: Household's gateway adds it to their requests." primary={
+      <Screen title="Which account will your bots run on?" hint="Bots never see the key: Household's gateway adds it to their requests." primary={
         <button className="btn primary" onClick={() => {
           const known = fitting.find((key) => `key:${key.name}` === choice);
           if (known) return onDone({ name: known.name, provider: known.provider, label: known.kind ?? "key", saw: { provider: known.provider, kind: known.kind } });
@@ -298,8 +311,8 @@ function WorkspaceStep({ houses, host, chosen, onDone }: { houses: WorkspaceView
       <TextField label="Name" mono value={name} onChange={setName} maxLength={31} hint="Lowercase letters, digits and dashes." error={nameError} />
       <Stack gap={3}>
         <p className="hint">
-          How much of this machine ({host.cpus} vCPU, {gib(host.memoryMiB)}) the workspace may use. Each bot reserves its own share;
-          scouts and sideworkers take theirs from the rest while they run.
+          How much of this machine ({host.cpus} vCPU, {gib(host.memoryMiB)}) the workspace may use. Each bot reserves its own share
+          of it.
         </p>
         <FormGrid>
           <StepperField label="CPUs" value={cpus} onChange={setCpus} step={1} min={1} max={host.cpus} unit="vCPU" />
@@ -318,6 +331,10 @@ export function ChannelStep({ sub, go, house, onDone, onSkip }: { sub: number; g
   const option = CHANNELS.find((each) => each.kind === kind)!;
   // What the Setup screen got, for the Check screen.
   const [listen, setListen] = useState<BotListenView>();
+  const [unread, setUnread] = useState<string>();
+  /** The messenger chosen now: what a check that began under another must not complete. */
+  const selected = useRef<string>(kind);
+  selected.current = kind;
   const [slack, setSlack] = useState<{ token: string; appToken: string }>();
 
   if (sub === 0) {
@@ -325,7 +342,7 @@ export function ChannelStep({ sub, go, house, onDone, onSkip }: { sub: number; g
       <Screen title="Where will you talk to your bots?" hint="You can add more channels later on the workspace's Channels page." extra={<button className="btn" onClick={onSkip}>Skip for now</button>} primary={<button className="btn primary" onClick={() => go(1)}>Next</button>}>
         <ChoiceList label="Messenger" value={kind} onChange={(value) => { setKind(value as ChannelOption["kind"]); setListen(undefined); setSlack(undefined); }} options={CHANNELS.map((each) => ({
           value: each.kind,
-          label: <span className="setup-option">{each.label}{each.recommended && <span className="soon">Recommended</span>}{each.beta && <span className="soon">Beta</span>}</span>,
+          label: each.label,
           description: each.description,
         }))} />
       </Screen>
@@ -336,25 +353,108 @@ export function ChannelStep({ sub, go, house, onDone, onSkip }: { sub: number; g
   if (sub === 1 || (byMember ? !slack : !listen)) {
     return byMember
       ? <SlackTokens option={option} back={() => go(0)} onDone={(tokens) => { setSlack(tokens); go(2); }} />
-      : <TelegramBot option={option} house={house} back={() => go(0)} onDone={(started) => { setListen(started); go(2); }} />;
+      : <TelegramBot option={option} house={house} back={() => go(0)} onDone={forSelection(() => selected.current, option.kind, (started: BotListenView, why?: string) => { setListen(started); setUnread(why); go(2); })} />;
   }
   return byMember
     ? <SlackOwner house={house} kind={kind} tokens={slack!} back={() => go(1)} onDone={(member, owner) => onDone({ kind, label: option.label, slack: { ...slack!, member, owner } })} />
-    : <TelegramCheck listen={listen!} back={() => go(1)}
-      onDone={(owner, group) => onDone({ kind, label: option.label, bot: listen!.bot, telegram: { listen: listen!.id, owner, ...(group ? { group } : {}) } })} />;
+    : <TelegramCheck listen={listen!} unread={unread} back={() => go(1)}
+      onDone={(owner, group) => onDone({ kind, label: option.label, bot: listen!.bot, telegram: { listen: listen!.id, owner, ...(group ? { group } : {}) }, ...(unread ? { unread } : {}) })} />;
 }
 
-function TelegramBot({ option, house, back, onDone }: { option: ChannelOption; house: string; back: () => void; onDone: (listen: BotListenView) => void }) {
+/** What a new bot's check and its yes or no ask of the daemon (`api`'s, or a test's). */
+export interface BotCheckApi {
+  botProblem(house: string, kind: string, token: string): Promise<{ problem: SetupBotProblem | null }>;
+  fixBotProblem(house: string, kind: string, token: string, problem: string): Promise<unknown>;
+  listenBot(house: string, kind: string, token: string, read?: boolean): Promise<BotListenView>;
+}
+
+/** A problem the owner is asked about, for the bot of the token it was found on: what their yes or no goes to. */
+export interface AskedProblem { token: string; problem: SetupBotProblem }
+
+/** Where a check, a yes or a no left it: a stale answer dropped, a problem to ask about (again), or the bot's wait started. */
+export type BotCheckStep = { stale: true } | { asked: AskedProblem; error?: string } | { listen: BotListenView; unread?: string };
+
+/**
+ * A new bot's check, as the setup page drives it: what keeps Household from reading it (a webhook set elsewhere) asked
+ * before it is watched, each answer for the token it was asked with (one asked for an earlier token is dropped), a yes
+ * fixing it for that token alone, then the wait; a fix refused (what it was asked about changed) checked again and asked
+ * again; a no starting the wait unread, its reason kept for the ids typed and the end.
+ */
+export function botChecks(io: BotCheckApi, house: string, kind: string) {
+  let latest = 0;
+  /** What an attempt ends with: stale when another began, or the step was left, while it waited. */
+  const settled = (mine: number, step: BotCheckStep): BotCheckStep => (mine === latest ? step : { stale: true });
+  return {
+    /** The token changed, or the step was left (Back, another messenger): an answer under way is no longer anyone's. */
+    invalidate(): void { latest++; },
+    async check(token: string): Promise<BotCheckStep> {
+      const mine = ++latest;
+      const found = (await io.botProblem(house, kind, token)).problem;
+      if (mine !== latest) return { stale: true };
+      if (found) return { asked: { token, problem: found } };
+      return settled(mine, { listen: await io.listenBot(house, kind, token, true) });
+    },
+    async yes(asked: AskedProblem): Promise<BotCheckStep> {
+      const mine = latest;
+      try {
+        await io.fixBotProblem(house, kind, asked.token, asked.problem.id);
+      } catch (error) {
+        if (mine !== latest) return { stale: true };
+        const again = (await io.botProblem(house, kind, asked.token)).problem;
+        if (again) return settled(mine, { asked: { token: asked.token, problem: again }, error: message(error) });
+      }
+      if (mine !== latest) return { stale: true };
+      return settled(mine, { listen: await io.listenBot(house, kind, asked.token, true) });
+    },
+    async no(asked: AskedProblem): Promise<BotCheckStep> {
+      const mine = latest;
+      return settled(mine, { listen: await io.listenBot(house, kind, asked.token, false), unread: asked.problem.declined });
+    },
+  };
+}
+
+/** A step's completion for the messenger it began with: dropped when the selection is another by then. */
+export const forSelection = <A extends unknown[]>(current: () => string, kind: string, done: (...args: A) => void) => (...args: A): void => {
+  if (current() === kind) done(...args);
+};
+
+export function TelegramBot({ option, house, back, onDone, initialProblem, io = api }: { option: ChannelOption; house: string; back: () => void; onDone: (listen: BotListenView, unread?: string) => void; initialProblem?: AskedProblem; io?: BotCheckApi }) {
   const [token, setToken] = useState("");
+  /** What keeps Household from reading the bot (a webhook set elsewhere), for the token it was found on. */
+  const [asked, setAsked] = useState<AskedProblem | undefined>(initialProblem);
+  const [checks] = useState(() => botChecks(io, house, option.kind));
+  // Left (Back, another messenger, the page): whatever it still waits for ends nowhere.
+  useEffect(() => () => checks.invalidate(), [checks]);
   const action = useAction();
+  const go = (step: BotCheckStep) => {
+    if ("listen" in step) return onDone(step.listen, step.unread);
+    if ("asked" in step) {
+      setAsked(step.asked);
+      if (step.error) action.fail(step.error);
+    }
+  };
+  if (asked) {
+    return (
+      <Screen title={option.label} back={() => { checks.invalidate(); setAsked(undefined); }}
+        extra={<button className="btn" disabled={action.busy} onClick={() => action.run(async () => go(await checks.no(asked)))}>No, keep it</button>}
+        primary={<button className="btn primary" disabled={action.busy} onClick={() => action.run(async () => go(await checks.yes(asked)))}>Yes</button>}>
+        <p role="status">{asked.problem.says}</p>
+        <p><b>{asked.problem.ask}</b></p>
+        <p className="hint">If you say no: {asked.problem.declined}</p>
+        {action.shown}
+      </Screen>
+    );
+  }
   return (
-    <Screen title={option.label} back={back} primary={
-      <button className="btn primary" disabled={action.busy || !token.trim()} onClick={() => action.run(async () => onDone(await api.listenBot(house, option.kind, token.trim())))}>
+    <Screen title={option.label} back={() => { checks.invalidate(); back(); }} primary={
+      <button className="btn primary" disabled={action.busy || !token.trim()} onClick={() => action.run(async () => go(await checks.check(token.trim())))}>
         {action.busy ? "Checking…" : "Check the bot"}
       </button>
     }>
       <Guide steps={option.steps} />
-      <TextField label="Bot token" type="password" mono value={token} onChange={setToken} placeholder="123456789:AAH…" />
+      {option.found && <p className="hint">{option.found}</p>}
+      {/* Frozen while it is checked: what is asked about is this token's bot. */}
+      <TextField label="Bot token" type="password" mono value={token} onChange={(value) => { checks.invalidate(); setToken(value); }} placeholder="123456789:AAH…" readOnly={action.busy} />
       {action.shown}
     </Screen>
   );
@@ -370,8 +470,8 @@ function CheckLine({ ok, children }: { ok: boolean; children: ReactNode }) {
  * itself and checked (Topics on, the bot an admin that may manage topics and delete messages), each line ticked as
  * it comes. A bot Household runs already, or a watch that ended, takes typed ids instead.
  */
-function TelegramCheck({ listen, back, onDone }: { listen: BotListenView; back: () => void; onDone: (owner: { id: string; name?: string }, group?: { id: string; title: string }) => void }) {
-  const [state, setState] = useState<BotListenStatus>({ status: "waiting", needsGroup: false });
+export function TelegramCheck({ listen, unread, back, onDone, initial = { status: "waiting", needsGroup: false } }: { listen: BotListenView; unread?: string; back: () => void; onDone: (owner: { id: string; name?: string }, group?: { id: string; title: string }) => void; initial?: BotListenStatus }) {
+  const [state, setState] = useState<BotListenStatus>(initial);
   const [manual, setManual] = useState("");
   const [manualGroup, setManualGroup] = useState("");
   /** Why the watch is gone (Household restarted, or forgot it): only Back is left, to give the token again. */
@@ -412,11 +512,13 @@ function TelegramCheck({ listen, back, onDone }: { listen: BotListenView; back: 
           <CheckLine ok={!!state.contact}>
             {state.contact
               ? <>Owner: <b>{state.contact.name}</b>{state.contact.username ? ` (@${state.contact.username})` : ""}</>
+              : unread ? <>Your Telegram id, typed below: you become the workspace's owner.</>
               : <>Open <a className="text-link" href={link} target="_blank" rel="noreferrer">{link}</a> and send the bot any message in a private chat (pressing <b>Start</b> works): you become the workspace's owner.</>}
           </CheckLine>
           {state.needsGroup && (
             <CheckLine ok={groupReady}>
-              {!group && <>Add the bot to your group as an admin (Manage topics, Delete messages); if it is in the group already, send <code>/start@{listen.bot.replace(/^@/, "")}</code> there. Household finds it by itself.</>}
+              {!group && unread && <>Add the bot to your group as an admin (Manage topics, Delete messages), and type the group's id below.</>}
+              {!group && !unread && <>Add the bot to your group as an admin (Manage topics, Delete messages); if it is in the group already, send <code>/start@{listen.bot.replace(/^@/, "")}</code> there. Household finds it by itself.</>}
               {group && group.problems.length === 0 && <>Group: <b>{group.title}</b></>}
               {group && group.problems.length > 0 && (
                 <Stack gap={2}>
@@ -432,7 +534,7 @@ function TelegramCheck({ listen, back, onDone }: { listen: BotListenView; back: 
       {!gone && typed && !ready && (
         <Stack gap={3}>
           <p className="hint">
-            {state.status === "timeout" ? "Nothing came in time. " : state.status === "failed" ? `Household could not read the bot's messages (${state.error}). ` : "Household already runs this bot, so it cannot watch it here. "}
+            {unread ? `${unread} ` : state.status === "timeout" ? "Nothing came in time. " : state.status === "failed" ? `Household could not read the bot's messages (${state.error}). ` : "Household already runs this bot, so it cannot watch it here. "}
             Enter the ids instead (<a className="text-link" href="https://t.me/userinfobot" target="_blank" rel="noreferrer">@userinfobot</a> tells yours){state.status !== "manual" && <>, or <button type="button" className="text-btn plain" onClick={again}>wait again</button></>}.
           </p>
           {!state.contact && <TextField label="Your Telegram id" mono inputMode="numeric" value={manual} onChange={setManual} placeholder="123456789" />}
@@ -479,6 +581,80 @@ function SlackOwner({ house, kind, tokens, back, onDone }: { house: string; kind
   );
 }
 
+// ── Bot: its model and reasoning effort ─────────────────────────────────────────────────────────────────────
+
+/** The bot's harness (the one the chosen key's provider runs) and the models it offers, as `/api/me` describes it. */
+export interface BotHarnessView { label: string; defaultModel: string; models: BotModelOption[] }
+
+function botOf(setup: SetupCatalog, agents: SetupAgent[], provider: string): BotHarnessView | undefined {
+  const offered = setup.providers.find((each) => each.id === provider);
+  const agent = agents.find((each) => each.name === offered?.harness);
+  if (!offered || !agent) return undefined;
+  return { label: offered.harnessLabel, defaultModel: agent.defaultModel, models: botModelOptions(agent.models, (id) => agent.modelOptions?.find((each) => each.id === id)) };
+}
+
+/** The bot's harness, model and effort in a line: what is chosen, else the defaults. */
+function botSummary(bot: BotHarnessView | undefined, chosen: BotDraft | undefined): string {
+  if (!bot) return "No harness";
+  const model = bot.models.find((each) => each.id === (chosen?.model ?? bot.defaultModel));
+  const effort = chosen?.reasoningEffort ?? model?.defaultEffort;
+  return [bot.label, model?.label ?? chosen?.model ?? bot.defaultModel, effort && `effort ${effort}`].filter(Boolean).join(" · ");
+}
+
+/** A choice's label, with the default marked. */
+const marked = (label: string, isDefault: boolean) => <span className="setup-option">{label}{isDefault && <span className="soon">Default</span>}</span>;
+
+/**
+ * The draft with one more choice: an account whose harness is another drops the bot's choices (they were that harness's
+ * models and efforts), so the bot goes back to the new harness's defaults.
+ */
+export function withChoice<K extends keyof SetupDraft>(setup: SetupCatalog, draft: SetupDraft, key: K, value: SetupDraft[K]): SetupDraft {
+  const next: SetupDraft = { ...draft, [key]: value };
+  const harnessOf = (choice?: KeyDraft) => choice && setup.providers.find((each) => each.id === choice.provider)?.harness;
+  if (key === "key" && harnessOf(value as KeyDraft | undefined) !== harnessOf(draft.key)) delete next.bot;
+  return next;
+}
+
+/** What the bot step starts from: the choices made, where they still are the harness's; else its defaults ("": follow the harness). */
+export function botStart(bot: BotHarnessView, chosen?: BotDraft): { model: string; effort: string } {
+  const model = chosen?.model !== undefined && bot.models.some((each) => each.id === chosen.model) ? chosen.model : "";
+  const efforts = bot.models.find((each) => each.id === (model || bot.defaultModel))?.efforts ?? [];
+  const effort = chosen?.reasoningEffort !== undefined && efforts.includes(chosen.reasoningEffort) ? chosen.reasoningEffort : "";
+  return { model, effort };
+}
+
+/**
+ * The bot's draft from the step's pickers ("": a default): nothing when both are defaults; an effort of its own with the
+ * model it was chosen for, as shown (the harness's default then), so what is made is what was reviewed.
+ */
+export function botDraftOf(bot: BotHarnessView, model: string, effort: string): BotDraft {
+  if (!effort) return model ? { model } : {};
+  return { model: model || bot.defaultModel, reasoningEffort: effort };
+}
+
+/** The bot step's pickers' value of a choice: "" for the one that follows the harness, and for a marked default. */
+const pickValue = (pick: BotPick) => (pick.isDefault ? "" : pick.value ?? "");
+
+export function BotStep({ bot, chosen, onDone }: { bot: BotHarnessView | undefined; chosen?: BotDraft; onDone: (bot: BotDraft) => void }) {
+  const start = bot ? botStart(bot, chosen) : { model: "", effort: "" };
+  const [model, setModel] = useState(start.model);
+  const [effort, setEffort] = useState(start.effort);
+  if (!bot) return <Screen title="Which model will the bot run on?"><p className="hint" role="status">No harness runs this key's bots now.</p></Screen>;
+  const declared = bot.models.find((each) => each.id === (model || bot.defaultModel));
+  const efforts = effortPicks(declared);
+  const pick = (value: string) => {
+    setModel(value);
+    setEffort("");
+  };
+  return (
+    <Screen title={`Which model will ${DEFAULT_BOT.title} run on?`} hint={`${bot.label}'s models. Optional: the defaults are chosen until you choose another.`}
+      primary={<button className="btn primary" onClick={() => onDone(botDraftOf(bot, model, effort))}>Next</button>}>
+      <ChoiceList label="Model" value={model} onChange={pick} options={modelPicks(bot.defaultModel, bot.models).map((each) => ({ value: pickValue(each), label: marked(each.label, each.isDefault) }))} />
+      {efforts.length > 1 && <ChoiceList label="Reasoning effort" value={effort} onChange={setEffort} options={efforts.map((each) => ({ value: pickValue(each), label: marked(each.label, each.isDefault) }))} />}
+    </Screen>
+  );
+}
+
 // ── Review: everything chosen, made at once ─────────────────────────────────────────────────────────────────
 
 /** The setup's choices as the one request that makes them; undefined while one is missing. */
@@ -491,10 +667,11 @@ export function setupFields(draft: SetupDraft): SetupFields | undefined {
     channel: channel?.telegram ? { telegram: { listen: channel.telegram.listen, owner: channel.telegram.owner.id, ...(channel.telegram.group ? { chat: channel.telegram.group.id } : {}) } }
       : channel?.slack ? { slack: { token: channel.slack.token, appToken: channel.slack.appToken, member: channel.slack.member } }
       : null,
+    ...(draft.bot && (draft.bot.model || draft.bot.reasoningEffort) ? { bot: draft.bot } : {}),
   };
 }
 
-export function ReviewStep({ draft, agents, setup, open, refresh, onMade }: { draft: SetupDraft; agents: { name: string }[]; setup: SetupCatalog; open: (step: StepId) => void; refresh: () => Promise<void>; onMade: (house: WorkspaceView, applying: boolean) => void }) {
+export function ReviewStep({ draft, agents, setup, open, refresh, onMade }: { draft: SetupDraft; agents: SetupAgent[]; setup: SetupCatalog; open: (step: StepId) => void; refresh: () => Promise<void>; onMade: (house: WorkspaceView, applying: boolean) => void }) {
   const action = useAction();
   const [slow, setSlow] = useState(false);
   const fields = setupFields(draft);
@@ -524,10 +701,10 @@ export function ReviewStep({ draft, agents, setup, open, refresh, onMade }: { dr
       })}>{action.busy ? "Setting up…" : "Set it all up"}</button>}
     >
       <List columns="minmax(0, 0.5fr) minmax(0, 1.5fr) auto">
-        {row("model", "Model", key ? `${providerLabel(setup, key.provider)} · key ${key.name}` : "—", key?.pasted ? "pasted here; saved with the rest" : undefined)}
+        {row("account", "Account", key ? `${providerLabel(setup, key.provider)} · key ${key.name}` : "—", key?.pasted ? "pasted here; saved with the rest" : undefined)}
         {row("workspace", "Workspace", workspace ? workspace.name : "—", workspace && `${workspace.cpus} vCPU · ${gib(workspace.memoryMiB)}`)}
         {row("channel", "Channel", channel === null ? "None yet" : channel ? [channel.label, channel.bot].filter(Boolean).join(" · ") : "—", owner)}
-        {row(undefined, "Bot", `🤖 ${DEFAULT_BOT.title}`, size && `${(offered ?? setup.providers[0])?.harnessLabel ?? "No harness"} · ${size.cpus} vCPU · ${gib(size.memoryMiB)}`)}
+        {row(key ? "bot" : undefined, "Bot", `🤖 ${DEFAULT_BOT.title}`, size && [key ? botSummary(botOf(setup, agents, key.provider), draft.bot) : (offered ?? setup.providers[0])?.harnessLabel ?? "No harness", `${size.cpus} vCPU`, gib(size.memoryMiB)].join(" · "))}
       </List>
       {action.busy && <p className="setup-state"><span className="dot busy" aria-hidden />Got everything. Setting it up, please wait…</p>}
       {slow && <p className="hint">Still setting up: Household applies changes one at a time, and a bot that is starting holds them for a moment.</p>}
@@ -538,7 +715,7 @@ export function ReviewStep({ draft, agents, setup, open, refresh, onMade }: { dr
 
 // ── Done ────────────────────────────────────────────────────────────────────────────────────────────────────
 
-function DoneStep({ house, channel, applying }: { house: WorkspaceView; channel?: ChannelDraft; applying: boolean }) {
+export function DoneStep({ house, channel, applying }: { house: WorkspaceView; channel?: ChannelDraft; applying: boolean }) {
   const pet = house.pets.find((each) => !each.sideworker);
   const state = pet ? petState(pet.state) : undefined;
   // plugin-ids: the setup page offers Telegram's kinds until plugins bring their own setup pages (step 5)
@@ -552,8 +729,10 @@ function DoneStep({ house, channel, applying }: { house: WorkspaceView; channel?
       extra={pet && <Link className="btn" href={botPath(house.name, pet.name)}>Bot settings</Link>}
     >
       {state && <p className="setup-state"><span className={`dot ${state.tone}`} aria-hidden />{state.label}</p>}
-      {link && <p>Now write to it: open <a className="text-link" href={link} target="_blank" rel="noreferrer">{link}</a>{where}</p>}
-      {group && <p>Now write to it in your Telegram group: it has its own topic there.</p>}
+      {/* Not a slow first start: a channel Household can't read until what keeps it unread is dealt with. */}
+      {channel?.unread && <p className="error" role="alert">{channel.bot ?? "The bot"} may not hear you yet. {channel.unread}</p>}
+      {!channel?.unread && link && <p>Now write to it: open <a className="text-link" href={link} target="_blank" rel="noreferrer">{link}</a>{where}</p>}
+      {!channel?.unread && group && <p>Now write to it in your Telegram group: it has its own topic there.</p>}
       {channel?.kind === "slack-private" /* plugin-ids: the setup page's Slack words until step 5 */ && <p>Now write to it in your DM with the Slack app.</p>}
       {!channel && <p className="hint">Connect a channel on the workspace's Channels page to talk to it.</p>}
       <p className="hint">Another workspace? <Link className="text-link" href="/setup">Set one up</Link>.</p>

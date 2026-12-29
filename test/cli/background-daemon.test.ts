@@ -29,7 +29,7 @@ test("no Household running: a plugin's setup path starts one in the background, 
   const path = pluginSetupPath([TELEGRAM], ensure);
   expect(await path("telegram-dm", "bot-name")).toBe("/api/plugins/telegram/setup/bot-name");
   expect(daemon.state.started).toBe(1);
-  expect(said).toEqual(["Starting Household in the background (its log: /state/daemon.log)…"]);
+  expect(said).toEqual(["Starting Household…"]);
   // Running now: asked, never started again.
   expect(await path("telegram-group", "watch")).toBe("/api/plugins/telegram/setup/watch");
   expect(daemon.state.started).toBe(1);
@@ -44,7 +44,7 @@ test("a Household started in the background that never answers: a bounded wait, 
     const ensure = ensureDaemon({ up: daemon.up, start: daemon.start, log: "/state/daemon.log", say: () => {}, timeoutMs: 10_000, wait: async (ms) => { clock += ms; } });
     // Never told to start another (it would meet the first one's lock): it may still be starting.
     const said = await ensure.then(() => "", (error: Error) => error.message);
-    expect(said).toBe("Household did not answer within 10 s of starting in the background: it may still be starting: check `house status`, or see its log: /state/daemon.log; then run `house onboard` again (what is set up so far is kept)");
+    expect(said).toBe("Household did not answer within 10 s of starting in the background: it may still be starting: check `house status`, or see its log: /state/daemon.log; then run `house onboard --cli` again (what is set up so far is kept)");
     expect(said).not.toContain("house start");
   } finally { Date.now = realNow; }
   expect(daemon.state.started).toBe(1);
@@ -62,7 +62,7 @@ test("a Household that answers while still starting is waited for until it runs,
   Date.now = () => clock;
   try {
     const never = ensureDaemon({ up: async () => "starting", start: () => { started++; }, log: "/state/daemon.log", say: () => {}, startingMs: 10_000, wait: async (ms) => { clock += ms; } });
-    expect(await never.then(() => "", (error: Error) => error.message)).toBe("Household did not finish starting within 10 s: it may still be starting: check `house status`, or see its log: /state/daemon.log; then run `house onboard` again (what is set up so far is kept)");
+    expect(await never.then(() => "", (error: Error) => error.message)).toBe("Household did not finish starting within 10 s: it may still be starting: check `house status`, or see its log: /state/daemon.log; then run `house onboard --cli` again (what is set up so far is kept)");
   } finally { Date.now = realNow; }
   expect(started).toBe(0);
 });
@@ -74,13 +74,13 @@ test("one that answers in time but takes minutes to finish starting (its first r
   const up = async () => (started === 0 || clock < 20_000 ? undefined : clock < 260_000 ? "starting" as const : "running" as const);
   await ensureDaemon({ up, start: () => { started++; }, log: "/state/daemon.log", say: (text) => void said.push(text), wait: async (ms) => { clock += ms; }, now: () => clock });
   expect(started).toBe(1);
-  expect(said[0]).toBe("Starting Household in the background (its log: /state/daemon.log)…");
+  expect(said[0]).toBe("Starting Household…");
   // Said from when it answers (20 s), then every 15 s until it runs (260 s).
   expect(said.slice(1)).toEqual(Array.from({ length: 16 }, (_, n) => `Household is still starting (${20 + 15 * n} s)…`));
   // Past the five minutes once it answered: the existing words, and still no second start.
   clock = 0;
   const stuck = await ensureDaemon({ up: async () => (clock < 20_000 ? undefined : "starting"), start: () => { started++; }, log: "/state/daemon.log", say: () => {}, wait: async (ms) => { clock += ms; }, now: () => clock }).then(() => "", (error: Error) => error.message);
-  expect(stuck).toBe("Household did not finish starting within 300 s: it may still be starting: check `house status`, or see its log: /state/daemon.log; then run `house onboard` again (what is set up so far is kept)");
+  expect(stuck).toBe("Household did not finish starting within 300 s: it may still be starting: check `house status`, or see its log: /state/daemon.log; then run `house onboard --cli` again (what is set up so far is kept)");
   expect([started, clock]).toEqual([2, 320_000]);
 });
 
@@ -129,13 +129,29 @@ test("startDetached runs `house start` as this command was run: the compiled bin
   ]);
 });
 
-test("onboarding's setup path brings Household up through the background starter, never in its own process", async () => {
+test("onboarding's setup path brings Household up through the background starter, never in its own process, and says nothing as it starts it", async () => {
   let started = 0, up = false;
-  const daemon = onboardingDaemon({ plugins: [TELEGRAM], up: async () => (up ? "running" : undefined), start: () => { started++; up = true; }, log: "/state/daemon.log", say: () => {} });
+  const said: string[] = [];
+  const daemon = onboardingDaemon({ plugins: [TELEGRAM], up: async () => (up ? "running" : undefined), start: () => { started++; up = true; }, log: "/state/daemon.log", say: (text) => void said.push(text) });
   expect(await daemon.setupPath("telegram-dm", "bot-name")).toBe("/api/plugins/telegram/setup/bot-name");
   expect(started).toBe(1);
   await daemon.ensure();
   expect(started).toBe(1);
+  expect(said).toEqual([]);
+});
+
+test("onboarding's quiet start names its log only when Household does not come", async () => {
+  let clock = 0;
+  const said: string[] = [];
+  const daemon = onboardingDaemon({ plugins: [TELEGRAM], up: async () => undefined, start: () => {}, log: "/state/daemon.log", say: (text) => void said.push(text) });
+  const realNow = Date.now;
+  const realSleep = Bun.sleep;
+  Date.now = () => clock;
+  Bun.sleep = (async (ms: number) => { clock += ms; }) as typeof Bun.sleep;
+  try {
+    expect(await daemon.ensure().then(() => "", (error: Error) => error.message)).toContain("see its log: /state/daemon.log");
+  } finally { Date.now = realNow; Bun.sleep = realSleep; }
+  expect(said).toEqual([]);
 });
 
 test("main.ts wires house onboard's daemon through onboardingDaemon: runDaemon (Household in this process) only for `house start` and onboarding's last step", () => {

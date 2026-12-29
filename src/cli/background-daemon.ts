@@ -4,7 +4,7 @@ import { HouseholdError } from "../core/errors";
 import { callControl } from "../infra/control-socket";
 
 /** What `house onboard` says to do when the Household it started does not answer in time. */
-const ONBOARD_AGAIN = "run `house onboard` again (what is set up so far is kept)";
+const ONBOARD_AGAIN = "run `house onboard --cli` again (what is set up so far is kept)";
 /** How long a Household started in the background has to answer at all (its control socket). */
 export const START_WAIT_MS = 60_000;
 /**
@@ -36,8 +36,10 @@ export interface BackgroundStart {
   start(): void;
   /** Where the started Household writes what it says, for the owner to look at when it does not answer. */
   log: string;
-  /** Said once, as it starts it. */
+  /** Where its lines go: as it starts it (unless `quiet`), while it is slow to come up. */
   say(text: string): void;
+  /** Nothing said as it starts it (`house onboard`: it goes on to what it asked); its log is named only if it does not come. */
+  quiet?: boolean;
   /** How long it has to answer at all (default `START_WAIT_MS`). */
   timeoutMs?: number;
   /** How long, once it answers, it may take to finish starting (default `STARTING_WAIT_MS`). */
@@ -57,14 +59,14 @@ export interface BackgroundStart {
  * at most `startingMs`, a line said every `progressMs`. Never started twice: one that answers while starting is only
  * waited for. One that does not come in time is said in plain words, with what to do instead.
  */
-export async function ensureDaemon({ up, start, log, say, timeoutMs = START_WAIT_MS, startingMs = STARTING_WAIT_MS, progressMs = PROGRESS_EVERY_MS, wait = (ms) => Bun.sleep(ms), now = () => Date.now(), again = ONBOARD_AGAIN }: BackgroundStart): Promise<void> {
+export async function ensureDaemon({ up, start, log, say, quiet = false, timeoutMs = START_WAIT_MS, startingMs = STARTING_WAIT_MS, progressMs = PROGRESS_EVERY_MS, wait = (ms) => Bun.sleep(ms), now = () => Date.now(), again = ONBOARD_AGAIN }: BackgroundStart): Promise<void> {
   const found = await up();
   if (found === "running") return;
   const began = now();
   // One answering while it starts (its API, its first reload not there yet) is waited for, never started again.
   if (found === "starting") say("Household is starting: waiting for it…");
   else {
-    say(`Starting Household in the background (its log: ${log})…`);
+    if (!quiet) say("Starting Household…");
     start();
   }
   let answered = found === "starting" ? began : undefined;
@@ -129,10 +131,11 @@ export const pluginSetupPath = (plugins: readonly SetupPlugin[], ensure: () => P
 
 /**
  * What `house onboard` asks of a running Household, wired (main.ts): `ensure`, a Household that answers, started in the
- * background by `start` when none does (`ensureDaemon`), never in this process; and `setupPath`, a plugin's setup path,
- * that Household brought up first (`pluginSetupPath`).
+ * background by `start` when none does (`ensureDaemon`, quietly: the step goes on to what it asked, and its log is named
+ * only if it does not come), never in this process; and `setupPath`, a plugin's setup path, that Household brought up
+ * first (`pluginSetupPath`).
  */
 export function onboardingDaemon({ plugins, up, start, log, say }: { plugins: readonly SetupPlugin[]; up(): Promise<DaemonState>; start(): void; log: string; say(text: string): void }) {
-  const ensure = () => ensureDaemon({ up, start, log, say });
+  const ensure = () => ensureDaemon({ up, start, log, say, quiet: true });
   return { ensure, setupPath: pluginSetupPath(plugins, ensure) };
 }

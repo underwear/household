@@ -91,10 +91,11 @@ test("a device code's start: an https page on a declared host; its pace and its 
   expect(checkedDeviceStart({ ...start, handle: "" }, ["login.ledger-fixture.com"])).toHaveProperty("refused");
 });
 
-test("where /login sends a browser once signed in: a flow's begin link only, never anywhere else", () => {
+test("where /login sends a browser once signed in: a flow's begin link, or the setup (house onboard's), never anywhere else", () => {
   const begin = `/api/connectors/ledger/begin/${"a".repeat(43)}`;
   expect(signedInPath(begin)).toBe(begin);
-  for (const next of [null, "", "/", "//attacker.example", "https://attacker.example/", "/houses/work", `/api/connectors/ledger/begin/${"a".repeat(42)}`, `/api/connectors/Ledger/begin/${"a".repeat(43)}`, `${begin}?x=1`, `${begin}/x`, `/api/connectors/ledger/callback`]) expect(signedInPath(next)).toBe("/");
+  expect(signedInPath("/setup")).toBe("/setup");
+  for (const next of [null, "", "/", "//attacker.example", "https://attacker.example/", "/houses/work", "/setup/", "/setup?x=1", "//setup", "/setup/../x", "https://attacker.example/setup", `/api/connectors/ledger/begin/${"a".repeat(42)}`, `/api/connectors/Ledger/begin/${"a".repeat(43)}`, `${begin}?x=1`, `${begin}/x`, `/api/connectors/ledger/callback`]) expect(signedInPath(next)).toBe("/");
 });
 
 test("the sign-in's cookie: its path the kind's callback alone, ten minutes, Lax, HttpOnly", () => {

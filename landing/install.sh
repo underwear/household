@@ -10,7 +10,8 @@
 set -eu
 
 REPO="underwear/household"
-HOME_DIR="${HOUSEHOLD_HOME:-$HOME/.household}"
+[ -n "${HOUSEHOLD_HOME:-}" ] || [ -n "${HOME:-}" ] || { printf 'household: HOME is not set: set HOUSEHOLD_HOME to where Household goes\n' >&2; exit 1; }
+HOME_DIR="${HOUSEHOLD_HOME:-${HOME:-}/.household}"
 DOWNLOADS="${HOUSEHOLD_DOWNLOADS:-https://github.com/$REPO/releases/download}"
 
 say() { printf '%s\n' "$*"; }
@@ -69,24 +70,132 @@ for old in "$HOME_DIR"/releases/*; do
 done
 
 "$HOME_DIR/bin/house" --version >/dev/null || fail "the installed house does not run"
-say "✓ installed in $HOME_DIR"
+
+# What it says last: that it worked, notes (none of them an error), then what to do next. Nothing on stderr, and
+# nothing after this point fails the install: each note and step is said as well as it can be.
+set +e
+was="${previous#releases/}"
+if [ -z "$previous" ] || [ "$was" = "$tag" ]; then say "✓ Household $tag is installed in $HOME_DIR"
+else say "✓ Household $tag is installed in $HOME_DIR (it was $was)"; fi
+
+noted=""
+note() { [ -n "$noted" ] || say ""; noted=1; say "Note: $*"; }
+
+# A literal as a shell reads it back when it is pasted: as it is when it is plain, else in single quotes (a quote
+# inside as '\'').
+q() {
+  case "$1" in
+    "" | *[!A-Za-z0-9_./:@%+=,-]*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
 
 for tool in python3 openssl; do
-  command -v "$tool" >/dev/null 2>&1 || say "! Household also needs $tool: install it (macOS: brew install $tool; Linux: your package manager)."
+  command -v "$tool" >/dev/null 2>&1 || note "Household also needs $tool: install it (macOS: brew install $tool; Linux: your package manager)."
 done
 
-case ":$PATH:" in
-  *":$HOME_DIR/bin:"*) house_cmd="house" ;;
-  *)
-    house_cmd="$HOME_DIR/bin/house"
+# Whether two paths are the same file: 0 yes, 1 no, 2 can't tell. `test -ef` first (a shell whose test lacks it errs or
+# says neither yes nor no), then each path resolved (realpath, else its folder by `cd -P` and its links by readlink).
+ef_test() { [ "$1" -ef "$2" ]; }
+# same_file: begin
+resolved() {
+  if command -v realpath >/dev/null 2>&1; then realpath "$1" 2>/dev/null && return 0; fi
+  p=$1 n=0
+  while [ -h "$p" ] && [ "$n" -lt 20 ]; do
+    l=$(readlink "$p") || return 1
+    case "$l" in /*) p=$l ;; *) p=$(dirname "$p")/$l ;; esac
+    n=$((n + 1))
+  done
+  d=$(cd -P "$(dirname "$p")" 2>/dev/null && pwd -P) || return 1
+  printf '%s/%s\n' "$d" "$(basename "$p")"
+}
+same_file() {
+  [ "$1" = "$2" ] && return 0
+  said=$( { ef_test "$1" "$2"; printf 'status=%s' "$?"; } 2>&1 )
+  case "$said" in status=0) return 0 ;; status=1) return 1 ;; esac
+  a=$(resolved "$1") && b=$(resolved "$2") && [ -n "$a" ] && [ -n "$b" ] || return 2
+  [ "$a" = "$b" ]
+}
+# same_file: end
+
+# The house this shell would run: ours (by any path or link to it, relative ones too), another one that comes first (an
+# older install, another program), one that can't be told apart, or none.
+ours="$HOME_DIR/bin/house"
+found="$(command -v house 2>/dev/null)"
+other="" unsure=""
+case "$found" in
+  "") ;;
+  */*) same_file "$found" "$ours"; case $? in 0) ;; 1) other="$found" ;; *) unsure="$found" ;; esac ;;
+  *) unsure="$found" ;;
+esac
+on_path=""
+case ":$PATH:" in *":$HOME_DIR/bin:"* | *":$HOME_DIR/bin/:"*) on_path=1 ;; esac
+[ -n "$found" ] && [ -z "$other" ] && [ -z "$unsure" ] && on_path=1
+house_cmd="house"
+[ -n "$on_path" ] && [ -z "$other" ] && [ -z "$unsure" ] || house_cmd=$(q "$ours")
+
+if [ -z "$on_path" ]; then
+  export_line="export PATH=$(q "$HOME_DIR/bin"):\"\$PATH\""
+  if [ -n "${HOME:-}" ]; then
     shell_rc="$HOME/.profile"
     case "${SHELL:-}" in */zsh) shell_rc="$HOME/.zshrc" ;; */bash) shell_rc="$HOME/.bashrc" ;; esac
-    say ""
-    say "Add house to your PATH:"
-    say "  echo 'export PATH=\"$HOME_DIR/bin:\$PATH\"' >> $shell_rc && export PATH=\"$HOME_DIR/bin:\$PATH\""
-    ;;
-esac
+    note "$HOME_DIR/bin is not on your PATH yet. To add it, for new terminals and this one:"
+    # printf, not echo: zsh's echo turns a backslash in the path into another character.
+    say "  printf '%s\\n' $(q "$export_line") >> $(q "$shell_rc") && $export_line"
+  else
+    note "$HOME_DIR/bin is not on your PATH yet. To add it in this terminal (and to your shell's startup file, to keep it):"
+    say "  $export_line"
+  fi
+fi
+if [ -n "$other" ]; then
+  note "\`house\` runs another copy here: $other (an older Household, or another program)."
+  say "  Remove it, or put $HOME_DIR/bin first in your PATH. Until then, use the full path, as below."
+elif [ -n "$unsure" ]; then
+  note "\`house\` here is $unsure, which can't be told to be this one: use the full path, as below."
+fi
+if [ -n "$previous" ] && [ "$was" != "$tag" ]; then
+  note "If Household is running, it keeps the release it started from. Restart it to use $tag:"
+  say "  Ctrl-C where it runs and \`$house_cmd start\` again, or restart its service."
+fi
+
+# `house onboard` opens the browser's setup in a release that has `--cli` for the terminal's; an older one asks in the
+# terminal, and the browser's setup is the dashboard's. Whether a workspace is set up: the config, as the release reads it.
+browser_setup=""
+"$ours" onboard --help 2>/dev/null | grep -q -e "--cli" && browser_setup=1
+# Its `house ls` failing (a config it can't read): not known either way, so both are said.
+set_up="" unknown=""
+if listed=$("$ours" ls 2>/dev/null) && [ -n "$listed" ]; then
+  printf '%s\n' "$listed" | grep -qx "no workspaces" || set_up=1
+else
+  unknown=1
+fi
 
 say ""
-say "Next: $house_cmd onboard    (a key, a Telegram bot, a bot, step by step)"
-say "Running already? Restart it to use $tag: Ctrl-C and \`house start\`, or restart its service."
+if [ -n "$unknown" ]; then
+  if [ -n "$browser_setup" ]; then
+    say "Next: if you haven't set up a workspace yet, \`$house_cmd onboard\` (or \`$house_cmd onboard --cli\`). Otherwise: \`$house_cmd dashboard\`."
+  else
+    say "Next: if you haven't set up a workspace yet, \`$house_cmd onboard\`. Otherwise: \`$house_cmd dashboard\` (with Household running)."
+  fi
+elif [ -n "$set_up" ]; then
+  say "Next: \`$house_cmd dashboard\` opens the dashboard (with Household running)."
+elif [ -n "$browser_setup" ]; then
+  say "Next, set up your first workspace (an account, a messenger, your first bot), one of two ways:"
+  say ""
+  say "  In the browser (it starts Household and opens its setup):"
+  say "    $house_cmd onboard"
+  say ""
+  say "  In the terminal, step by step:"
+  say "    $house_cmd onboard --cli"
+else
+  say "Next, set up your first workspace (an account, a messenger, your first bot), one of two ways:"
+  say ""
+  say "  In the browser: start Household and leave it running,"
+  say "    $house_cmd start"
+  say "  then, in a second terminal, open the dashboard and its guided setup:"
+  say "    $house_cmd dashboard"
+  say ""
+  say "  In the terminal, step by step:"
+  say "    $house_cmd onboard"
+fi
+exit 0

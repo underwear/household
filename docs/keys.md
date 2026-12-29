@@ -115,7 +115,7 @@ Sign-ins are made by the running Household, whether you start one in the admin, 
 
 Like a Claude sign-in, a ChatGPT sign-in is made and renewed by the provider's own program in a small throwaway VM, here one of the Codex image, so Household carries no Codex of its own. On a computer that has never run a Codex bot, the first ChatGPT sign-in or renewal downloads that image first, which can take a few minutes. While you enter the code, a ChatGPT sign-in holds that small VM for up to 15 minutes; it goes as soon as you finish or cancel. Household only ever shows you ChatGPT's own device page and the code from it.
 
-For a key you paste, the admin's setup and `house onboard` show the steps to get one (for a Claude subscription token, the command to run on any computer); neither runs a program for you.
+For a key you paste, the admin's setup and `house onboard --cli` show the steps to get one (for a Claude subscription token, the command to run on any computer); neither runs a program for you.
 
 Claude sign-ins come from the built-in plugin **Claude sign-in**. Turned off, its keys get no token, and their bots are told so; Household keeps their stored logins whatever the plugin's state. With Claude Code turned off you can still sign in to Claude; a sign-in is renewed only while a bot runs on it.
 

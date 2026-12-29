@@ -51,6 +51,7 @@ import { fakeTelegram } from "../fake-telegram";
 import { Onboarding } from "../../src/app/onboarding";
 import { ChatWatches, type ChatWatchView } from "../../src/app/chat-watches";
 import { BotReservations, followWrittenConfig, WrittenBots } from "../../src/app/bot-reservations";
+import { setupRefusesBot } from "../../src/cli/onboard";
 import type { SeenChat } from "../../src/core/channel";
 import { tempDir, waitFor } from "../helpers";
 import { describeCredential, keyCredentialKind } from "../../src/app/credentials";
@@ -1681,7 +1682,8 @@ test("setup: the steps only check: the owner (first to write privately) and the 
   const status = async () => await (await call("GET", `/api/onboarding/telegram/${listen.id}`)).json() as { status: string; contact?: unknown; group?: { problems: string[] } };
   for (let i = 0; i < 100 && !(await status()).group; i++) await Bun.sleep(20);
   expect(await status()).toMatchObject({ status: "waiting", needsGroup: true, group: { id: "-1009876543210", title: "Home", problems: ["make the bot an administrator of the group, with Manage topics and Delete messages"] } });
-  // Ann writes once it watches.
+  // Ann writes once it watches (its backlog read past: what waited before is no one's first message).
+  for (let i = 0; i < 100 && !telegram.calls.some((call) => call.method === "getUpdates" && call.bot === OTHER_BOT.split(":")[0] && call.params.timeout > 0); i++) await Bun.sleep(20);
   telegram.push({ message: { message_id: 1, chat: { id: 555, type: "private" }, from: { id: 555, first_name: "Ann", username: "ann" }, text: "/start" } } as never, OTHER_BOT);
   for (let i = 0; i < 100 && !(await status()).contact; i++) await Bun.sleep(20);
   expect(await status()).toMatchObject({ status: "waiting", contact: { id: "555", name: "Ann", username: "ann" } });
@@ -1714,8 +1716,40 @@ test("setup: the steps only check: the owner (first to write privately) and the 
   expect(applied).toEqual(["reload"]); // one reload for all of it
   const lab = (await store.load()).houses.find((house) => house.name === "lab")!;
   expect(lab).toMatchObject({ resources: { cpus: 2, memoryMiB: 2048 }, channels: [{ token: OTHER_BOT }], pets: [{ cpus: 2, memoryMiB: 1024 }] });
+  // Setup turns no helper on: no scouts (nor their General scout), the workspace's features as a new one has them.
+  expect(lab.features?.scouts).not.toBe(true);
+  expect(lab.scouts ?? []).toEqual([]);
   expect((await call("GET", `/api/onboarding/telegram/${listen.id}`)).status).toBe(404); // the watch is over
   expect((await store.load()).houses.find((house) => house.name === "lab")!.features?.sideworkers).toBe(false); // made by createHouse: written out off
+});
+
+test("setup: a webhook on the new bot is named by the messenger's setup (host only), removed only when asked; kept, the wait is made without reading it (ids typed)", async () => {
+  const { call, signIn, telegram } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf());
+  await signIn();
+  const ask = async () => ((await (await call("POST", "/api/plugins/telegram/setup/bot-problem", { house: "lab", kind: "telegram-dm", token: OTHER_BOT })).json()) as { problem: { id: string; says: string } | null }).problem;
+  expect(await ask()).toBeNull();
+  telegram.webhook.url = "https://hooks.example.com/s3cr3t?token=abc";
+  const problem = await ask();
+  const id = problem!.id;
+  expect(id).toMatch(/^webhook-[0-9a-f]{16}$/);
+  expect(problem!.says).toContain("a webhook (hooks.example.com)");
+  expect(JSON.stringify(problem)).not.toContain("s3cr3t");
+  // Kept: the wait setup hands the bot over by, made without reading the bot: its owner's id typed.
+  const kept = await (await call("POST", "/api/plugins/telegram/setup/watch", { house: "lab", kind: "telegram-dm", token: OTHER_BOT, watch: false })).json() as { id: string };
+  expect(await (await call("GET", `/api/plugins/telegram/setup/watch/${kept.id}`)).json()).toMatchObject({ status: "manual" });
+  expect(telegram.sent("deleteWebhook")).toEqual([]);
+  // Removed on a yes to that check, its waiting messages discarded.
+  const fixed = await call("POST", "/api/plugins/telegram/setup/fix-bot-problem", { house: "lab", kind: "telegram-dm", token: OTHER_BOT, problem: id });
+  expect([fixed.status, await fixed.text()]).toEqual([200, "{}"]);
+  expect(telegram.sent("deleteWebhook")).toEqual([{ drop_pending_updates: true }]);
+  expect(await ask()).toBeNull();
+  // A bot a channel runs already: no problem offered (its fix would be refused), and a fix asked for anyway refused.
+  telegram.webhook.url = "https://hooks.example.com/again";
+  const used = await (await call("POST", "/api/plugins/telegram/setup/bot-problem", { house: "work", kind: "telegram-private", token: BOT })).json();
+  expect(used).toEqual({ problem: null });
+  const running = await call("POST", "/api/plugins/telegram/setup/fix-bot-problem", { house: "work", kind: "telegram-private", token: BOT, problem: "webhook-0000000000000000" });
+  expect([running.status, ((await running.json()) as { error: string }).error]).toEqual([400, expect.stringContaining("uses this bot: setup changes nothing on it")]);
+  expect(telegram.sent("deleteWebhook")).toHaveLength(1);
 });
 
 test("setup: core's onboarding routes reach only waits of core's onboarding kinds; a plugin's wait is its own routes'", async () => {
@@ -1791,6 +1825,28 @@ test("setup is one edit of the config: another editor's change (a disable, from 
   const after = await store.load();
   expect(after.houses.find((house) => house.name === "lab")?.pets.map((pet) => pet.name)).toEqual(["assistant"]);
   expect(after.plugins?.codex).toEqual({ enabled: false });
+});
+
+test("setup's bot: a model and effort of what its harness declares are written with it; one it does not declare is refused, nothing written", async () => {
+  const agents = withClaudeCode() as unknown as Agents & Map<string, unknown>;
+  const { call, signIn, store } = setup(CONFIG, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onboardingOf(), undefined, () => ({ agents, setup: () => setupCatalogOf(agents) }));
+  await signIn();
+  for (const [bot, error] of [
+    [{ model: "gpt-0-imaginary" }, "Claude Code has no model 'gpt-0-imaginary': choose one of opus, sonnet, haiku, fable"],
+    [{ model: "sonnet", reasoningEffort: "ludicrous" }, "model 'sonnet' of Claude Code takes no reasoning effort 'ludicrous': choose one of low, medium, high, xhigh, max"],
+  ] as const) {
+    const refused = await call("POST", "/api/onboarding/setup", setupOf(null, { bot }));
+    expect([refused.status, ((await refused.json()) as { error: string }).error]).toEqual([400, error]);
+    expect((await store.load()).houses.map((house) => house.name)).toEqual(["work"]);
+  }
+  // What `house onboard --cli` asks to tell an older release's setup: today's refuses `{ bot: {} }` for what is missing, not for `bot`.
+  const probe = await call("POST", "/api/onboarding/setup", { bot: {} });
+  expect(setupRefusesBot(probe.status, await probe.json())).toBe(false);
+  // The defaults written as nothing (the bot follows its harness's); another model and effort as chosen.
+  expect((await call("POST", "/api/onboarding/setup", setupOf(null, { bot: { model: "opus", reasoningEffort: "medium" } }))).status).toBe(201);
+  expect((await store.load()).houses.find((house) => house.name === "lab")!.pets[0]).not.toHaveProperty("model");
+  expect((await call("POST", "/api/onboarding/setup", setupOf(null, { workspace: { name: "lab2", cpus: 2, memoryMiB: 2048 }, bot: { model: "sonnet", reasoningEffort: "high" } }))).status).toBe(201);
+  expect((await store.load()).houses.find((house) => house.name === "lab2")!.pets).toMatchObject([{ name: "assistant", model: "sonnet", reasoningEffort: "high" }]);
 });
 
 test("setup is bound to the key the owner chose (its provider and kind): one replaced under its name since is refused, nothing written; as chosen, made", async () => {

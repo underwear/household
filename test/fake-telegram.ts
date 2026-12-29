@@ -13,7 +13,9 @@ export interface BotCall {
  * under way short with a 409, recorded in `conflicts`), answers createForumTopic with fresh thread ids (editForumTopic renames them, as Telegram does:
  * TOPIC_NOT_MODIFIED for the same name; deleteForumTopic deletes them) and sendMessage with fresh message ids (kept in `messages`). `fail` makes the next calls of a method fail.
  * Files added with `file` are given by getFile and downloaded from `/file/bot<token>/<path>` (method `file` for `fail`).
- * An inbox's reads (GETs, their parameters in the query) are taken as a channel's are; getWebhookInfo says no webhook.
+ * An inbox's reads (GETs, their parameters in the query) are taken as a channel's are; getWebhookInfo says no webhook
+ * unless `webhook.url` is set (getUpdates then answers 409, as Telegram does; deleteWebhook clears it, and its waiting
+ * updates with `drop_pending_updates`).
  */
 export function fakeTelegram(token: string, ...others: string[]) {
   const calls: BotCall[] = [];
@@ -24,6 +26,8 @@ export function fakeTelegram(token: string, ...others: string[]) {
   const chatInfo = { type: "supergroup", is_forum: true };
   const botMember = { status: "administrator", can_manage_topics: true, can_delete_messages: true };
   const botInfo = { has_topics_enabled: true };
+  /** The bots' webhooks (`url` empty: none, polled), as getWebhookInfo says them: set one, and getUpdates answers 409. */
+  const webhook = { url: "" };
   let nextUpdate = 1;
   /** Each bot's long poll under way, by `bot<token>`; the bots whose poll a second reader cut short (409), by id. */
   const polling = new Map<string, { cut: boolean; gone: AbortSignal }>();
@@ -69,6 +73,9 @@ export function fakeTelegram(token: string, ...others: string[]) {
         const { code, description, retry_after } = failure;
         return Response.json({ ok: false, error_code: code, description, parameters: { retry_after } }, { status: code });
       }
+      if (method === "getUpdates" && webhook.url) {
+        return Response.json({ ok: false, error_code: 409, description: "Conflict: can't use getUpdates method while webhook is active; use deleteWebhook to delete the webhook first" }, { status: 409 });
+      }
       if (method === "getUpdates") {
         // A second reader of the bot cuts the first one's long poll short with a 409, as Telegram does.
         const before = polling.get(bot);
@@ -96,8 +103,14 @@ export function fakeTelegram(token: string, ...others: string[]) {
         if (!file) return Response.json({ ok: false, error_code: 400, description: "Bad Request: invalid file_id" }, { status: 400 });
         return Response.json({ ok: true, result: { file_id: params.file_id, file_path: file.path, file_size: file.bytes.byteLength } });
       }
-      // No webhook: a bot polled (an inbox's reads look first), with what is waiting for it.
-      if (method === "getWebhookInfo") return Response.json({ ok: true, result: { url: "", pending_update_count: updates.length } });
+      // No webhook unless one is set: a bot polled (an inbox's reads look first), with what is waiting for it.
+      if (method === "getWebhookInfo") return Response.json({ ok: true, result: { url: webhook.url, pending_update_count: updates.length } });
+      if (method === "deleteWebhook") {
+        webhook.url = "";
+        // Its waiting updates go too when asked (`drop_pending_updates`), as Telegram drops them.
+        if (params.drop_pending_updates) updates?.splice(0);
+        return Response.json({ ok: true, result: true });
+      }
       if (method === "getMe") return Response.json({ ok: true, result: { id: Number(bot.slice(3).split(":")[0]), is_bot: true, username: "fake_bot", ...botInfo } });
       if (method === "getChat") return Response.json({ ok: true, result: chatInfo });
       if (method === "getChatMember") return Response.json({ ok: true, result: botMember });
@@ -127,7 +140,7 @@ export function fakeTelegram(token: string, ...others: string[]) {
   });
   return {
     url: `http://127.0.0.1:${server.port}`,
-    calls, chatInfo, botMember, botInfo,
+    calls, chatInfo, botMember, botInfo, webhook,
     /** The bots (by id) whose long poll another reader cut short with a 409: two readers at once. */
     conflicts,
     /** Messages sent, with the ids they got. */

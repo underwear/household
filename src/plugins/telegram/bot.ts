@@ -3,6 +3,7 @@ import { BotApi, isTelegramError } from "./bot-api.ts";
 import { SeenChats } from "./chats.ts";
 import { failureKind, PollFailures } from "./poll-failures.ts";
 import { handOff } from "./release.ts";
+import { isWebhookConflict, WEBHOOK_WORDS } from "./webhook.ts";
 import type { TelegramRuntime } from "./runtime.ts";
 import type { Update } from "./updates.ts";
 
@@ -196,7 +197,10 @@ export class TelegramBot {
         if (code === 401 || code === 404) this.refused = "Telegram does not accept its bot token (revoked, or mistyped?): replace it in the channel's settings";
         // Its kind: a call that got no answer by its class and why, not how long it ran. 409: another getUpdates on this
         // bot (a second poller, a curl).
-        failures.failed(isTelegramError(error) ? failureKind(error) : message, `polling failed (${message})${code === 409 ? ", another client polls this bot" : ""}; retrying`);
+        // A webhook set on the bot: what it is and how to remove it, as the channel's problem too, not Telegram's words.
+        const webhook = isWebhookConflict(error);
+        if (webhook) this.refused = WEBHOOK_WORDS;
+        failures.failed(isTelegramError(error) ? failureKind(error) : message, webhook ? `${WEBHOOK_WORDS} (retrying)` : `polling failed (${message})${code === 409 ? ", another client polls this bot" : ""}; retrying`);
         await runtime.pause(retryAfter ? retryAfter * 1000 : wait, signal);
         wait = Math.min(wait * 2, MAX_RETRY_MS);
       }

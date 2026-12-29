@@ -26,7 +26,7 @@ import type { ContextBlock } from "../core/context";
 import { CORE_SECTION_TITLES, type ContributedSection } from "../core/prompts";
 import { routeSegments, type RouteSegment } from "../core/plugin-route-paths";
 import { block, carriesAnyHouseholdTag, tagFreeJson } from "../core/tags";
-import { grantWords, type OwnerRequestKind, type PluginOwnerRequests, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, NET_TIMEOUT_MAX_MS, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type PluginTurns, type PluginProcess, type ProcessLedger, type RouteBot, type ToolCaller, type TurnEvent, type TurnTarget, type ConnectorContribution, type DescribedConnector, type PluginConnectors, type CredentialSourceContribution } from "../core/plugin";
+import { grantWords, type OwnerRequestKind, type PluginOwnerRequests, KV_KEY_MAX, KV_LIST_MAX, KV_LIST_MAX_CHARS, KV_VALUE_MAX_BYTES, LISTEN_BODY_MAX, LISTEN_CLOSE_GRACE_MS, LISTEN_IDLE_MAX_S, NET_TIMEOUT_MAX_MS, type BotRef, type ListenOptions, type MessengerSetup, type PluginConnection, type Contributions, type Described, type SetupBotProblem, type SetupChat, type SetupContact, type HouseholdPlugin, type PluginContext, type PluginGrant, type PluginKv, type PluginBot, type PluginBotReader, type PluginLib, type PluginMessenger, type PluginNet, type PluginShortReader, type PluginServer, type PluginSql, type PluginState, type PluginTool, type PluginTurns, type PluginProcess, type ProcessLedger, type RouteBot, type ToolCaller, type TurnEvent, type TurnTarget, type ConnectorContribution, type DescribedConnector, type PluginConnectors, type CredentialSourceContribution } from "../core/plugin";
 import { grantNamesOf, ManifestError, NEVER_CONNECTOR_KINDS, SCRIPT_MAX_BYTES, ownTablePrefix, PLUGIN_ID, pluginSection, sectionWarning, validateManifest, type HarnessFiles, type PluginManifest } from "../core/plugin-manifest";
 import { pluginSettings } from "../core/plugin-settings";
 import { errorRef, type McpTool } from "../infra/mcp-server";
@@ -163,6 +163,12 @@ export interface CallRecord {
   callSignal?: AbortSignal;
   /** Aborted as the call settles (made on demand, `endedSignal`): what a run its call authorized is bound to. */
   ended?: AbortController;
+  /**
+   * A messenger setup's call (`messengerSetup`): the credentials it was given, and every value the plugin marks while it
+   * runs (whatever its length: `ctx.secrets.mark` keeps none under `SLOT_MIN_CHARS` for good), taken out of what its
+   * failure logs and of what the owner is shown of it. The same array as the caller's: what is marked shows there too.
+   */
+  scrubbed?: string[];
   /**
    * An inbox source's `lease` (P5.7): the one bot its `ctx.messenger.holdBot` may take from this call (the inbox's own,
    * `<platform>:<bot>` as core keys it), held as an inbox's reader, named in core's words (its workspace and name).
@@ -1306,7 +1312,7 @@ function narrowed(entry: { manifest?: PluginManifest; described?: Described }, w
 const MESSENGER_PROBLEM_MAX = 300;
 
 /** What a messenger's setup may have (`MessengerSetup`): each optional, each a function. */
-const SETUP_MEMBERS: ReadonlySet<string> = new Set(["watch", "checkChat", "botName", "resolveChat", "watchChats"]);
+const SETUP_MEMBERS: ReadonlySet<string> = new Set(["watch", "checkChat", "botName", "resolveChat", "watchChats", "botProblem", "fixBotProblem"]);
 /** A field check's members: each read once from what a messenger gives at activation (`Contributions.messenger.checks`). */
 const CHECK_MEMBERS = ["accept", "identityOf", "identify", "describe"] as const;
 
@@ -1319,10 +1325,18 @@ export interface WrappedSetup {
   botName?(token: string, kind: string): Promise<string>;
   resolveChat?(fields: Record<string, string>, member: string, kind: string): Promise<{ chat: string; owner: string; url: string }>;
   watchChats?: MessengerSetup["watchChats"];
+  botProblem?(token: string, kind: string): Promise<SetupBotProblem | undefined>;
+  fixBotProblem?(token: string, kind: string, problem: string): Promise<void>;
 }
 
 /** One line of a plugin's setup's text as the owner may be shown it: printable, at most `max` characters; empty when it is not text. */
 const setupLine = (value: unknown, max: number) => (typeof value === "string" ? sanitizeDescription(value, max) : "");
+
+/**
+ * `text` with a call's own credentials taken out (`CallRecord.scrubbed`), however short: they are this request's, so a
+ * match of two characters is still that value, never a guess at another's.
+ */
+const scrubbedOf = (text: string, values: readonly string[]) => (values.length ? redactValues(text, values.filter((value) => typeof value === "string" && value.length > 0), "[redacted]", 1) : text);
 
 /**
  * The JSON Schemas made of a copy's connector operations (by `<connector index>/<operation index>`), by kind and
@@ -1513,10 +1527,11 @@ export class PluginHost {
   // ---- failure isolation -------------------------------------------------------------------------------------------
 
   /** Logs a plugin's failure under a ref (redacted), and the words for the owner. */
-  private failureWords(entry: Entry, what: string, error: unknown): string {
+  private failureWords(entry: Entry, what: string, error: unknown, scrubbed: readonly string[] = []): string {
     const ref = errorRef();
     let words: string;
-    try { words = this.redact(String(error instanceof Error ? error.message : error)).slice(0, 500); } catch { words = "(its message withheld)"; }
+    // A call's own credentials first, at any length (`CallRecord.scrubbed`), then every secret Household knows; then cut.
+    try { words = this.redact(scrubbedOf(String(error instanceof Error ? error.message : error), scrubbed)).slice(0, 500); } catch { words = "(its message withheld)"; }
     this.deps.log.error(`plugin ${entry.id}: ${what} failed (ref ${ref}): ${words}`);
     return `${shownCallback(what)} failed (ref ${ref})`;
   }
@@ -1580,7 +1595,7 @@ export class PluginHost {
    * Runs `fn` (plugin code) under `gen`: refused once it has ended, counted while in flight, and its failure caught and
    * told as the plugin's (`PluginFailure`, with a ref), never its message as is, unless it is a `lib.userError`.
    */
-  call<T>(id: string, gen: Generation | undefined, what: string, fn: () => T, options: { drains?: boolean; drainMs?: number; record?: (record: CallRecord) => void } = {}): T {
+  call<T>(id: string, gen: Generation | undefined, what: string, fn: () => T, options: { drains?: boolean; drainMs?: number; record?: (record: CallRecord) => void; scrub?: string[] } = {}): T {
     const entry = this.entries.get(id);
     if (!entry || !gen?.alive) throw new HouseholdError(offWords(entry?.label ?? id));
     // In the start's parse, the plugin whose callback runs is the one in its phase: a death here is its own.
@@ -1590,7 +1605,7 @@ export class PluginHost {
       try { return this.call(id, gen, what, fn, options); } finally { this.parsing = true; this.deps.marker.leave(id); }
     }
     // Its record goes with everything it starts (§2.6): settled once its answer has come, whatever it left running.
-    const record: CallRecord = { plugin: id, generation: gen.id, entered: this.now(), settled: false, drains: options.drains ?? true, ledger: { dispatched: 0 }, ...(options.drainMs !== undefined ? { drainMs: options.drainMs } : {}) };
+    const record: CallRecord = { plugin: id, generation: gen.id, entered: this.now(), settled: false, drains: options.drains ?? true, ledger: { dispatched: 0 }, ...(options.drainMs !== undefined ? { drainMs: options.drainMs } : {}), ...(options.scrub ? { scrubbed: options.scrub } : {}) };
     options.record?.(record);
     // Settled, its draft destination is no one's (a continuation it left running keeps the record, never the draft).
     const settle = () => { record.settled = true; delete record.ownedDraft; record.ended?.abort(); gen.records.delete(record); gen.inFlight--; };
@@ -1603,12 +1618,12 @@ export class PluginHost {
         async = true;
         return (result as unknown as Promise<unknown>).then(
           (value) => value,
-          (error) => { throw this.callFailure(entry, what, error); },
+          (error) => { throw this.callFailure(entry, what, error, record.scrubbed); },
         ).finally(settle) as T;
       }
       return result;
     } catch (error) {
-      throw this.callFailure(entry, what, error);
+      throw this.callFailure(entry, what, error, record.scrubbed);
     } finally {
       if (!async) settle();
     }
@@ -1668,11 +1683,11 @@ export class PluginHost {
     });
   }
 
-  private callFailure(entry: Entry, what: string, error: unknown): Error {
+  private callFailure(entry: Entry, what: string, error: unknown, scrubbed?: readonly string[]): Error {
     if (error instanceof HouseholdError) return error;
     // What core reads by its brand (a channel's StatusGone, an executor's outcome) goes on as it is, never as a failure.
     if (brandOf(error) !== undefined) return error as Error;
-    return new PluginFailure(entry.label, this.failureWords(entry, what, error), entry.id);
+    return new PluginFailure(entry.label, this.failureWords(entry, what, error, scrubbed), entry.id);
   }
 
   // ---- discovery ---------------------------------------------------------------------------------------------------
@@ -2871,7 +2886,7 @@ export class PluginHost {
     if (setup !== undefined) {
       if (!setup || typeof setup !== "object") return "its messenger's setup is not an object of functions";
       for (const [name, member] of Object.entries(setup)) {
-        if (!SETUP_MEMBERS.has(name)) return `its messenger's setup has ${JSON.stringify(name.slice(0, 40))}, which is none of watch, checkChat, botName, resolveChat and watchChats`;
+        if (!SETUP_MEMBERS.has(name)) return `its messenger's setup has ${JSON.stringify(name.slice(0, 40))}, which is none of ${[...SETUP_MEMBERS].join(", ")}`;
         if (member !== undefined && typeof member !== "function") return `its messenger's setup's ${name} is not a function`;
       }
     }
@@ -3010,7 +3025,14 @@ export class PluginHost {
       },
       // Redaction (§2.4): never refused, never failing; a value marked after the end is redacted all the same.
       secrets: Object.freeze({
-        mark: (slot: string, value: string, expiresAt?: number) => { try { this.slotsOf(entry.id).mark(slot, value, expiresAt); } catch { /* a mark never fails */ } },
+        mark: (slot: string, value: string, expiresAt?: number) => {
+          try {
+            // Marked within a setup's call: taken out of what that call logs and shows, whatever its length.
+            const record = this.calls.getStore();
+            if (record?.plugin === entry.id && record.scrubbed && typeof value === "string" && value) record.scrubbed.push(value);
+            this.slotsOf(entry.id).mark(slot, value, expiresAt);
+          } catch { /* a mark never fails */ }
+        },
         release: (slot: string) => { try { this.slotsOf(entry.id).release(slot); } catch { /* never fails */ } },
       }),
       ...(manifest.hostEnv?.length ? { hostEnv: this.hostEnvOf(entry, manifest.hostEnv) } : {}),
@@ -4708,8 +4730,25 @@ export class PluginHost {
     const { gen } = activation;
     const kinds = (entry.described?.messenger?.kinds ?? []).map((kind) => kind.spec.kind);
     const own = (kind: string) => { if (!kinds.includes(kind)) throw new HouseholdError(`plugin ${entry.label} sets up ${kinds.join(", ") || "no kind"}, not ${kind}`); };
-    const run = <T>(what: string, fn: () => T) => this.call(entry.id, gen, `its messenger's setup's ${what}`, fn);
+    const run = <T>(what: string, fn: () => T, scrub?: string[]) => this.call(entry.id, gen, `its messenger's setup's ${what}`, fn, scrub ? { scrub } : {});
     const fail = (what: string) => new PluginFailure(entry.label, `its messenger's setup's ${what}`, entry.id);
+    /**
+     * Text the owner is shown of a setup's answer or its own error: the credentials it was given (`values`, as they are,
+     * whatever their shape) and every value a plugin marked (`ctx.secrets.mark`) taken out, before any of it is cut.
+     */
+    const scrub = (text: string, values: readonly string[]) => this.redactMarked(scrubbedOf(text, values));
+    const guarded = async <T>(given: readonly string[], fn: (values: string[]) => Promise<T>): Promise<T> => {
+      // This call's credentials, and what the plugin marks while it runs (pushed here by `ctx.secrets.mark`).
+      const values = [...given];
+      try {
+        return await fn(values);
+      } catch (error) {
+        if (error instanceof HouseholdError) {
+          try { error.message = scrub(error.message, values); } catch { error.message = "(its message withheld)"; }
+        }
+        throw error;
+      }
+    };
     const chatOf = (given: unknown, what: string): SetupChat => {
       const chat = given && typeof given === "object" ? given as Record<string, unknown> : {};
       const problems = Array.isArray(chat.problems) ? chat.problems.slice(0, 10).map((problem) => setupLine(problem, 300)).filter(Boolean) : undefined;
@@ -4738,16 +4777,21 @@ export class PluginHost {
     }
     if (setup.checkChat) {
       const checkChat = setup.checkChat;
-      wrapped.checkChat = async (token, chat, kind) => { own(kind); return chatOf(await run("checkChat", () => checkChat(token, chat, kind)), "checkChat"); };
+      wrapped.checkChat = (token, chat, kind) => guarded([token], async (values) => {
+        own(kind);
+        const found = chatOf(await run("checkChat", () => checkChat(token, chat, kind), values), "checkChat");
+        return { ...found, title: scrub(found.title, values), problems: found.problems.map((problem) => scrub(problem, values)) };
+      });
     }
     if (setup.botName) {
       const botName = setup.botName;
-      wrapped.botName = async (token, kind) => {
+      wrapped.botName = (token, kind) => guarded([token], async (values) => {
         own(kind);
-        const name = setupLine(await run("botName", () => botName(token, kind)), 100);
+        const given: unknown = await run("botName", () => botName(token, kind), values);
+        const name = setupLine(typeof given === "string" ? scrub(given, values) : given, 100);
         if (!name) throw fail("botName gave no name");
         return name;
-      };
+      });
     }
     if (setup.resolveChat) {
       const resolveChat = setup.resolveChat;
@@ -4761,6 +4805,24 @@ export class PluginHost {
         if (!word(chat) || !word(owner) || link?.protocol !== "https:") throw fail("resolveChat gave no chat, owner and https link");
         return { chat: chat as string, owner: owner as string, url: link.href };
       };
+    }
+    if (setup.botProblem) {
+      const botProblem = setup.botProblem;
+      wrapped.botProblem = (token, kind) => guarded([token], async (values) => {
+        own(kind);
+        const given: unknown = await run("botProblem", () => botProblem(token, kind), values);
+        if (given === undefined || given === null) return undefined;
+        const { id, says, ask, declined } = typeof given === "object" ? given as Record<string, unknown> : {};
+        const line = (value: unknown, max: number) => setupLine(typeof value === "string" ? scrub(value, values) : value, max);
+        const problem = { says: line(says, 300), ask: line(ask, 160), declined: line(declined, 300) };
+        // An id is only ever said back to the plugin: one that carries a credential is refused, not altered.
+        if (typeof id !== "string" || !/^[a-z][a-z0-9-]{0,39}$/.test(id) || scrub(id, values) !== id || !problem.says || !problem.ask || !problem.declined) throw fail("botProblem gave no problem (id, says, ask, declined)");
+        return { id, ...problem };
+      });
+    }
+    if (setup.fixBotProblem) {
+      const fixBotProblem = setup.fixBotProblem;
+      wrapped.fixBotProblem = (token, kind, problem) => guarded([token], async (values) => { own(kind); await run("fixBotProblem", () => fixBotProblem(token, kind, problem), values); });
     }
     if (setup.watchChats) {
       const watchChats = setup.watchChats;
