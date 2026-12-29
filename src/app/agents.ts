@@ -522,6 +522,8 @@ export const keptFence = (reason: string) => `The bot isn't answering: ${reason}
 
 /** What a bot's chat says, once, as it is kept (`title`: the bot's name as shown; `label`: its harness's). */
 export const keptNotice = (title: string, label: string) => `${html(title)} isn't answering: its harness, <b>${html(label)}</b>, is not working. Messages to it wait.`;
+/** What a bot's chat is told when its harness's plugin is turned off while it runs (p6-design.md §4.9). */
+export const harnessOffNotice = (title: string, label: string) => `${html(title)} is unavailable: its harness, <b>${html(label)}</b>, was turned off in Household. Messages to it wait.`;
 
 /** A pet's agent, model, mode and key as they resolve, the defaults resolved. */
 export interface Resolved<A extends HarnessFacts = AgentAdapter> { agent: A; model: string; reasoningEffort?: string; mode?: string; settings?: Record<string, string>; key: AgentKey; use: KeyUse }

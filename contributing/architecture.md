@@ -162,18 +162,11 @@ web (own package) ──► /api of the daemon; types from src/
   declarations (provider, marker with its own parser, folder, backup), never from a plugin installed now. One owner per
   plugin, source, marker prefix and folder (the compile throws otherwise). A removed key's records stay keyed by the
   source's id (`<source>.delete.v1.<key>`), and the backup's contributors are these stores' (`knownDataContributors`,
-  the same declarations as before). Nothing is handed to a plugin yet: **the per-key store handle, the key's lifetime
-  and the coordinator that orders saves, the guarded YAML save, deletion and restore come with P6.8**, designed against
-  the real sign-in flow as one core-owned commit of an attempt's files and its key. Its design inputs, from the P6.3d
-  plan reviews: bind work to the key's lifetime at its origin (the keeper at its
-  config snapshot, a sign-in at its attempt) and check it on reads, leases and writes; commit an attempt's files with
-  the guarded config edit under one name reservation, superseding older renewals even for the same account; revoke the
-  old lifetime on an ambiguous edit decided as a removal, leaving a successor alone; wait only for a specific run
-  transition, never a healthy run, and never past the stop; cancel unleased work at a disable's step 1 but let a
-  leased renewal finish its read-back; and move every marker consumer (typed-marker and paste-over refusals, offline
-  facts, reservations) with each source.
-  `infra/plain-folder.ts` holds the file rules; today only deletion uses them (`infra/key-folders.ts`: a removal says
-  `removed` or `absent`, and refuses what it can't tell), its reads and writes waiting for P6.8's store handle:
+  the same declarations as before). What a plugin gets of a store, the key's lifetime, the add-only commit of an
+  attempt's files with its key, deletion and reset are core's since P6.8a (`ctx.signins`, the coordinator in
+  `app/plugin-signins.ts`): see "Plugin sign-ins core stores" below.
+  `infra/plain-folder.ts` holds the file rules, for deletion (`infra/key-folders.ts`: a removal says `removed` or
+  `absent`, and refuses what it can't tell) and for core's store (`app/signin-keys.ts`):
   `lstat` at every step with entries named exactly (APFS ignores case), a file opened `O_NOFOLLOW | O_NONBLOCK` and
   held to what was checked (device, inode, a plain file with one link), a read bounded to its limit and a byte, a write
   to a `wx` temporary file (0600) synced and renamed over the name, then the folder synced, folders 0700, only that
@@ -556,6 +549,15 @@ itself (`reservedEnv`, which no workspace secret may take), its own transport en
 a dialog's wait (`dialogWaitMs`, which Household's wait stays below).
 
 Core has no harness of its own any more: `knownAgents()` (`app/agents.ts`) is empty, kept as the registries' core part.
+Step 6 of the plugin contract is finished: Household ships four plugins of it, on by default, two per vendor (D1),
+because a sign-in is shared by the harnesses that accept it: the harnesses Claude Code (`claude-code`) and Codex
+(`codex`), and the sign-in sources Claude sign-in (`claude-signin`) and ChatGPT sign-in (`codex-chatgpt`).
+`knownCredentialSources()` is compiled from their shipped facts (`LEGACY_GRANTS[<id>].signinSource`), never from a
+plugin installed now, so the config check, offline commands, deletion and backup know the sign-ins whatever the plugins'
+state. Turned off, a harness's bots, sideworkers and scout runs are unavailable (their VMs stopped and kept, each bot's
+chat told once, `harnessOffNotice`); a sign-in source's keys get no token from its step 1 (Claude Code's bots stay
+placed and are refused 403 in the off words, Codex's are unavailable). A failed harness keeps its bots as they are
+(§2.10). The step's gate is `test/app/plugins-gate-p6.test.ts` (its header maps each §9 row to the test that proves it).
 `claude-code-tmux` (interactive Claude Code in tmux, hooks posted to the relay) is the bundled plugin `claude-code` (`src/plugins/claude-code/`, P6.6), the first real harness plugin: the §3.3 layout,
 its driver's modules in the plugin's folder (`daemon.ts` gives `describe`, its declaration `CLAUDE_CODE`, and
 `activate`, its driver `claudeDriver`, whose waits go through `ctx.timers.sleep`), its guest files in `image/` (no
@@ -2008,7 +2010,8 @@ events are masked (`app/scout-redaction.ts`) inside `Delivery`, before it logs t
 
 | To add | Implement | Register |
 |---|---|---|
-| A harness | `AgentAdapter` in `agent-adapters/<name>/` with its Dockerfile | `knownAgents()` in `app/agents.ts`; release image in `.github/workflows/images.yml` |
+| A harness | a bundled plugin in `src/plugins/<id>/` with the grant `harness`: its manifest's `provides.harnesses` (wire, image, `reservedEnv`, `envNames`, `files`, `placeholders`), `describe` (the declaration) and `activate` (the driver), its guest files in `image/` (local harness plugins wait for step 8) | `bundledPlugins()` in `app/plugins.ts`; release image in `.github/workflows/images.yml` (its `context`; CI pins its digests in the release's image lock) |
+| A sign-in (a key-target credential source) | a bundled plugin in `src/plugins/<id>/` providing the source with sign-in VMs (`utility`, a harness's locked image), its flow and keeper on core's store (`ctx.signins`) | its shipped facts in `LEGACY_GRANTS` (`app/plugins.ts`); the harness that accepts it declares a `SourceUse` |
 | A messenger or channel kind | `Channel`, `ChannelKindSpec` (its `schema` reads its channels' own fields), `PlatformSpec` in `channel-adapters/<name>/` | `KINDS`, `PLATFORM_SPECS` in `app/kinds.ts`; its `MessengerContribution` in `openChannels` (`app/channels.ts`); `app/channel-fields.ts` |
 | A bot tool | `McpTool<PetIdentity>` in an `app/*-tools.ts` module | a `ToolProvider` in `toolProviders` in `app/daemon.ts` (its `feature` if a workspace feature switches it) |
 | A VM runtime | `ContainerRuntime` in `infra/runtime.ts` | `app/runtime-services.ts` |

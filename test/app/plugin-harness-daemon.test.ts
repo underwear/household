@@ -1,3 +1,4 @@
+import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import type { StatusReport } from "../../src/app/daemon";
@@ -11,7 +12,7 @@ import { FIXTURE, householdFixture } from "./household-fixture";
 /*
  * A plugin's harness in the daemon (p6-design.md §2.7, §6.1, P6.5a): a bot on the fixture harness Echo is placed and
  * launched while its plugin is on, with its environment and its key's placeholder; turned off, it is unavailable,
- * needing the plugin, its VM stopped and kept, its fields opaque (another bot's edit saves); on again, it runs as before,
+ * needing the plugin, its VM stopped and kept, its chat told once, its fields opaque (another bot's edit saves); on again, it runs as before,
  * and the bot on core's harness runs throughout. Nothing real: a fake runtime, no VM booted.
  */
 
@@ -48,6 +49,12 @@ test("a bot on a plugin's harness runs while the plugin is on; off, it needs the
     expect((off.unavailable ?? []).map(({ pet, needs, reason }) => `${pet}: ${needs}: ${reason}`)).toEqual([`${COUSIN}: plugin: harness echo-harness is plugin Echo's, which is off: turn it on (Settings → Plugins, or \`house plugin enable echo\`)`]);
     expect(f.runtime.containers.get(COUSIN_VM)?.state).toBe("stopped");
     expect(f.runtime.containers.get(SIBLING_VM)?.state).toBe("running");
+    // Its chat told once that its harness was turned off (p6-design.md §4.9); the bot on core's harness told nothing.
+    const told = "🤖 Cousin is unavailable: its harness, <b>Echo</b>, was turned off in Household. Messages to it wait.";
+    const offNotices = (pet: string) => f.read((store) => ((store as unknown as { db: Database }).db.query("SELECT text FROM chat_messages WHERE house = ? AND pet = ? AND json_extract(sender, '$.kind') = 'household'").all(FIXTURE.house, pet) as { text: string }[]).map((row) => row.text).filter((text) => text.includes("was turned off in Household")));
+    await waitFor(() => offNotices(COUSIN).length === 1, 5000);
+    await f.reload();
+    expect([offNotices(COUSIN), offNotices(FIXTURE.bot)]).toEqual([[told], []]);
     const view = (await f.api("GET", `/api/houses/${FIXTURE.house}`))!.body as HouseView;
     expect(view.pets.find((pet) => pet.name === COUSIN)).toMatchObject({ state: "unavailable", availability: { needs: "plugin" } });
     // Its fields stay editable while off (the config check leaves them unjudged: plugin-harness.test.ts), and another bot's edit applies.
@@ -60,6 +67,9 @@ test("a bot on a plugin's harness runs while the plugin is on; off, it needs the
     daemon = await f.start({ plugins: { bundled } });
     expect((await status()).unavailable?.map(({ pet, needs }) => `${pet}: ${needs}`)).toEqual([`${COUSIN}: plugin`]);
     expect(f.runtime.containers.get(COUSIN_VM)?.state).toBe("stopped");
+    // A start that finds it off tells nothing new.
+    await f.reload();
+    expect(offNotices(COUSIN)).toEqual([told]);
 
     // On again: placed and running, on the model it now has (its own judging it as usual).
     await f.config.setPlugin("echo", { enabled: true });

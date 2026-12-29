@@ -121,7 +121,7 @@ import { AgentModels } from "./agent-models";
 import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, toolFailureLog, type AgentRoutes, type ToolProvider } from "./agent-routes";
 import { sourceUseOf, withdrawnKeyUse, type AgentAdapter } from "../core/agent";
 import { HarnessRegistry } from "./harness-registry";
-import { DEFAULT_AGENT, harnessLayouts, harnessVariableClashes, reservedVariableClashes, reservedVariableWarning, keptFence, keptSecrets, keptHarnessNames, keptNotice, knownAgents, variableClashWarning, knownCredentialSources, knownDataContributors, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type KeptPet, type LastGood, type PlacedPet, type PromptSections, type SignedOutKey, type UnplacedPet } from "./agents";
+import { DEFAULT_AGENT, harnessLayouts, harnessVariableClashes, reservedVariableClashes, reservedVariableWarning, keptFence, keptSecrets, keptHarnessNames, keptNotice, harnessOffNotice, knownAgents, offHarness, variableClashWarning, knownCredentialSources, knownDataContributors, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type KeptPet, type LastGood, type PlacedPet, type PromptSections, type SignedOutKey, type UnplacedPet } from "./agents";
 import { openChannels, unavailableWords } from "./channels";
 import { channelChecks, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
@@ -709,6 +709,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   let keptNow: KeptPet[] = [];
   /** The kept bots whose chat was told so, once each time they are kept. */
   let keptTold = new Set<string>();
+  /** The bots whose chat was told their harness's plugin was turned off, once each time it is (until placed again). */
+  const offTold = new Set<string>();
   /**
    * The workspaces whose config as written cannot apply (an owner its platform cannot have, more than its budget), by
    * name, with why, as the last reload held them: paused, on every reload until fixed, through the unavailable path.
@@ -3347,6 +3349,18 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         void chat.notice(each.house, each.pet, keptNotice(lifecycleTitle(each.house, each.pet), each.label), "notice", "home").catch(() => {});
       }
       keptTold = new Set(stillKept.map(({ house, pet }) => `${house}/${pet}`));
+      // Each bot that ran until its harness's plugin was turned off is told so, once each time (p6-design.md §4.9); never a
+      // helper, and never at a start that finds the plugin off (nothing of it ran in this run, so nothing new to say).
+      for (const pet of wanted) offTold.delete(`${pet.house}/${pet.pet}`);
+      for (const { house, pet, state } of unavailable) {
+        const name = `${house}/${pet}`;
+        if (state.needs !== "plugin" || !wasPlaced.has(name) || offTold.has(name) || roleWord(household, house, pet) !== "bot") continue;
+        const configured = household.houses.find((each) => each.name === house)?.pets.find((each) => each.name === pet);
+        const off = offHarness(agents, configured?.agent ?? DEFAULT_AGENT);
+        if (!off || off.failed) continue;
+        offTold.add(name);
+        void chat.notice(house, pet, harnessOffNotice(lifecycleTitle(house, pet), off.pluginLabel), "notice", "home").catch(() => {});
+      }
       // What waited from the run before is checked once, now that the bots are placed: one whose bot is gone, replaced,
       // not running or revoked, or whose connection is gone, is cancelled; the rest wait again, decidable from now on.
       // (What the bots were answering as Household stopped is told after the reconcile: `delivery.tellInterrupted` below.)
