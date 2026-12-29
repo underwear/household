@@ -42,7 +42,7 @@ import { onboard, onboardingStart, runnableNow, setupRefusesBot, setupThroughDae
 import { canOpenBrowser, onboardInBrowser } from "./onboard-web";
 import type { SetupBotProblem } from "../core/plugin";
 import { update } from "./update";
-import { restartAfterUpdate, runService, SERVICE_USAGE, type ServiceCommandDeps } from "./service";
+import { offerUnlessYes, onboardingOffer, restartAfterUpdate, runService, SERVICE_USAGE, type ServiceCommandDeps } from "./service";
 import { accountOf, machineLoginService } from "../app/login-service";
 import { installedHouse } from "../infra/release";
 import { consoleTerminal } from "./terminal";
@@ -76,8 +76,9 @@ import { note, say, sayJson, warn } from "./print";
 
 /** Every command's entries: a line "  house <command> …" and the indented lines under it (`commandUsage`). */
 const COMMANDS = `  house --version                Household's version (and the commit, from a git checkout)
-  house onboard [--cli]          set up a workspace: starts Household and opens its setup in the browser; --cli asks
-                                 step by step in the terminal instead (a sign-in, a workspace, a channel, a bot)
+  house onboard [--cli] [--yes]  set up a workspace: starts Household and opens its setup in the browser; --cli asks
+                                 step by step in the terminal instead (a sign-in, a workspace, a channel, a bot), and at
+                                 its end offers to run Household when you log in (house service install; --yes: not asked)
   house start                    run the daemon in the foreground (stops on Ctrl-C or SIGTERM)
   house status                   daemon state, network subjects, bots, kept VMs and deletions
   house dashboard [--no-open]    sign in to the web UI: prints a one-time link (60 s) and opens it in the browser
@@ -206,7 +207,8 @@ function refuseOrphanedName(paths: Paths, name: string): void {
 }
 
 /** The bundled plugins' facts one read of household.yaml (and maybe the database) gave: kinds and platforms, harnesses. */
-async function startOnboarding(paths: Paths, { display, setup }: { display: Facts; setup: SetupCatalog }, factsIn: (store: ConfigStore) => Facts, edit: <T>(plan: EditPlan<T>) => Promise<{ via: "daemon" | "here"; value: T }>): Promise<void> {
+async function startOnboarding(paths: Paths, { display, setup }: { display: Facts; setup: SetupCatalog }, factsIn: (store: ConfigStore) => Facts, edit: <T>(plan: EditPlan<T>) => Promise<{ via: "daemon" | "here"; value: T }>, yes?: boolean): Promise<void> {
+  const loginService = offerUnlessYes(yes, () => onboardingOffer(serviceCommands(paths)));
   const { registry, read } = display;
   const agents = display.harnesses.agents;
   // What onboarding reads and shows, parsed with the kinds it offers (household.yaml's plugins): as the change's own store
@@ -301,6 +303,8 @@ async function startOnboarding(paths: Paths, { display, setup }: { display: Fact
     ensureDaemon: ensure,
     notifyDaemon: () => notifyDaemon(paths),
     startDaemon: () => runDaemon(paths),
+    // Run when the owner logs in, offered at the end (`house service install`'s own path); never with --yes.
+    ...(loginService ? { loginService } : {}),
   });
 }
 
@@ -587,7 +591,7 @@ async function main(argv: string[]): Promise<void> {
     if (!process.stdin.isTTY || !process.stdout.isTTY) throw new HouseholdError("house onboard --cli asks questions: run it in a terminal");
     // The way decided first, then what is read (Household's own, or one read under its lock): never household.yaml before.
     const start = await onboardingStart(edit, (store) => factsIn(store), () => displayFacts(), async () => (await api<{ setup: SetupCatalog }>(paths, "GET", "/api/me")).setup);
-    return startOnboarding(paths, start, (store) => factsIn(store), edit);
+    return startOnboarding(paths, start, (store) => factsIn(store), edit, values.yes);
   }
   if (command === "update" && args.length <= 1) {
     const commands = serviceCommands(paths);

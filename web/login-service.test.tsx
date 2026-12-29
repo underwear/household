@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { LoginServiceSection, ServiceStatus } from "./components/login-service";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { LoginServiceSection, ServiceLine, ServiceStatus } from "./components/login-service";
 import { api, type ServiceView } from "./api";
 
 const FILE = "/Users/a/Library/LaunchAgents/dev.agents-household.house.plist";
@@ -38,4 +40,13 @@ test("the admin only reads it: GET /api/service", async () => {
   } finally {
     globalThis.fetch = original;
   }
+});
+
+test("the setup's finish page: the service's state from the same status as Settings, or the command that turns it on", () => {
+  const line = (view: ServiceView | undefined) => renderToStaticMarkup(<ServiceLine view={view} />);
+  expect(line(undefined)).toBe("");
+  expect(line(off)).toBe('<p class="hint">To start Household whenever you log in, run <code>house service install</code> in a terminal on this computer.</p>');
+  expect(line(running)).toBe(`<p class="hint">Run Household when you log in: on, running (pid 901) (launchd, ${FILE})</p>`);
+  expect(line({ ...off, elsewhere: ["the system service /x.plist"] })).toContain("Now: off.");
+  expect(readFileSync(join(import.meta.dir, "components", "setup.tsx"), "utf8")).toContain("<LoginServiceLine />");
 });

@@ -394,6 +394,12 @@ Decisions (refuse rather than track):
   otherwise "Household is not running: start it with house start". Rewriting an older file stages the new one first;
   any failure after the stop puts the earlier file back, loads and confirms it, and if that fails too both errors are
   said with where things stand.
+- **Onboarding's offer.** `house onboard --cli` ends with "Run Household when you log in?" (`onboardingOffer`,
+  `OnboardDeps.loginService`; never with `--yes`), only when no file of ours is there, no job holds its name and nothing
+  else runs Household, and what runs is either nothing or a Household that answers. The yes is the take-over's
+  confirmation; the install's own path runs (stop through `/stop` with the identity, install, load, confirm, the old
+  Household back in the background on failure), its lines kept quiet and said only on failure. The browser setup's
+  last page shows the same status as Settings (`LoginServiceLine`).
 - **Known narrow race.** The ownership check right before a rename or unlink and the rename or unlink itself are two
   steps: a file put at the service's place by someone else between them is replaced or removed. Creation is safe (a
   hard link that fails if anything is there). Closing it (moving the target aside without clobbering, checking the

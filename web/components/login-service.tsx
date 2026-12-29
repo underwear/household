@@ -42,3 +42,26 @@ export function LoginServiceSection() {
     </Section>
   );
 }
+
+/** The login service in a line, from a view: what runs it, or the command that turns it on (the setup's finish page). */
+export function ServiceLine({ view }: { view: ServiceView | undefined }) {
+  if (!view) return null;
+  if (view.installed) return <p className="hint">{serviceHeadline(view)}</p>;
+  return (
+    <p className="hint">
+      To start Household whenever you log in, run <code>house service install</code> in a terminal on this computer.
+      {serviceNotes(view).length > 0 && <> {serviceHeadline(view).replace(/^Run Household when you log in: /, "Now: ")}.</>}
+    </p>
+  );
+}
+
+/** `ServiceLine`, read from the same status as Settings (`GET /api/service`); nothing while it isn't known. */
+export function LoginServiceLine() {
+  const [view, setView] = useState<ServiceView>();
+  useEffect(() => {
+    let active = true;
+    api.service().then((value) => active && setView(value), () => {});
+    return () => { active = false; };
+  }, []);
+  return <ServiceLine view={view} />;
+}

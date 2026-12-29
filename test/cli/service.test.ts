@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { restartAfterUpdate, runService, statusLines, waitFor, type ApiReply, type ServiceCommandDeps } from "../../src/cli/service";
+import { offerUnlessYes, onboardingOffer, restartAfterUpdate, runService, statusLines, waitFor, type ApiReply, type ServiceCommandDeps } from "../../src/cli/service";
 import { createLoginService, type LoginService } from "../../src/app/login-service";
 import { serviceUnit, SERVICE_LABEL, type ServiceView } from "../../src/core/login-service";
 import { UnknownOutcome } from "../../src/infra/control-socket";
@@ -197,4 +197,36 @@ test("after house update: the new release's own restart (exit 0: done); exit 1 s
 test("the status's lines", () => {
   const view: ServiceView = { kind: "missing", installed: false, outdated: false, problems: [], loaded: false, elsewhere: ["the system service /x.plist"], missing: [], manager: "launchd", file: FILE };
   expect(statusLines(view)).toEqual(["Run Household when you log in: off", "  ! Household already runs under the system service /x.plist: one Household at a time, so no service of this one is installed beside it"]);
+});
+
+test("onboarding's offer: asked only with no service of Household's, nothing else under its name, and what runs either nothing or a Household that answers", async () => {
+  expect(await onboardingOffer(world({ daemon: "answers" }).deps).offer()).toEqual({ running: 77 });
+  expect(await onboardingOffer(world().deps).offer()).toEqual({});
+  expect(await onboardingOffer(world({ daemon: "silent" }).deps).offer()).toBeUndefined();
+  expect(await onboardingOffer(world({ file: CURRENT, state: { loaded: true, pid: 901 } }).deps).offer()).toBeUndefined();
+  expect(await onboardingOffer(world({ state: { loaded: true, pid: 901 } }).deps).offer()).toBeUndefined(); // a job under its name, not Household's file
+  // Nothing running, but a service of Household's there (loaded, its Household not up yet), or a job under its name.
+  expect(await onboardingOffer(world({ file: CURRENT, state: { loaded: true } }).deps).offer()).toBeUndefined();
+  expect(await onboardingOffer(world({ state: { loaded: true } }).deps).offer()).toBeUndefined();
+  // --yes: no offer, not even made.
+  let made = 0;
+  expect(offerUnlessYes(true, () => { made++; return onboardingOffer(world().deps); })).toBeUndefined();
+  expect(offerUnlessYes(undefined, () => { made++; return onboardingOffer(world().deps); })).toBeDefined();
+  expect(made).toBe(1);
+});
+
+test("onboarding's yes runs install's own path: the Household onboarding started stopped as the one confirmed, installed and confirmed; a failure brings it back, in the install's words", async () => {
+  const m = world({ daemon: "answers", load: "starts" });
+  expect(await onboardingOffer(m.deps).install(77)).toEqual({ ok: true });
+  expect(m.asked).toEqual(["api stop 77", "write", "load"]);
+  expect(m.said).toEqual([]); // onboarding says it its own way
+  const fresh = world({ load: "starts" });
+  expect(await onboardingOffer(fresh.deps).install(undefined)).toEqual({ ok: true });
+  const failing = world({ daemon: "answers", load: "fails" });
+  expect(await onboardingOffer(failing.deps).install(77)).toEqual({ ok: false, words: ["Bootstrap failed: 5: Input/output error. The Household that ran was started again in the background (pid 77): nothing else changed"] });
+  expect(failing.asked.at(-1)).toBe("started again in the background");
+  // Loaded, but nothing of it comes up: not ok, in the confirmation's words.
+  const quiet = world({ load: "starts" });
+  quiet.deps.state = async () => undefined;
+  expect(await onboardingOffer(quiet.deps).install(undefined)).toEqual({ ok: false, words: ["not confirmed: no Household of its service answers yet. `house service status` says what runs"] });
 });

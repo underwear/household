@@ -216,3 +216,52 @@ export async function restartAfterUpdate(house: string, deps: AfterUpdateDeps): 
   deps.say("! Household was not restarted through its login service: restart it the way it runs now to use that release (the release you went back to has no `house service`)");
   return true;
 }
+
+/** What `house onboard --cli` offers at its end: Household run as a login service (`OnboardDeps.loginService`). */
+export interface LoginServiceOffer {
+  /**
+   * Whether to ask: no service of Household's here, nothing else running Household, and what runs now either nothing
+   * or a Household that answers; with the pid of that one. None: not asked.
+   */
+  offer(): Promise<{ running?: number } | undefined>;
+  /** `house service install`'s own path (the owner's yes is the confirmation for `running`): whether it came about, and its words when it didn't. */
+  install(running: number | undefined): Promise<{ ok: true } | { ok: false; words: string[] }>;
+}
+
+/** Onboarding's offer, unless `--yes` (setup then asks nothing more of the owner): `make` called only when offered. */
+export const offerUnlessYes = (yes: boolean | undefined, make: () => LoginServiceOffer): LoginServiceOffer | undefined => (yes ? undefined : make());
+
+/**
+ * The login service as onboarding offers it, over `house service install`'s own path: a Household onboarding started
+ * in the background is stopped through its control socket (as the one confirmed), the service installed, loaded and
+ * confirmed, and that Household started again in the background if it fails. Progress and the install's lines are
+ * kept to say only on failure: onboarding says success its own way.
+ */
+export function onboardingOffer(deps: ServiceCommandDeps): LoginServiceOffer {
+  return {
+    async offer() {
+      const view = await (await deps.local()).status();
+      const clear = view.kind === "missing" && !view.strangerJob && !view.unavailable && !view.uncertain && !view.mismatch && view.elsewhere.length === 0 && !view.unchecked?.length;
+      if (!clear) return undefined;
+      const running = view.household;
+      if (running === undefined) return {};
+      // Only one that answers can be asked to stop; a command holding the lock is waited for elsewhere.
+      if (running.runs !== "outside" || (await deps.state()) !== "running") return undefined;
+      return { running: running.pid };
+    },
+    async install(running) {
+      const said: string[] = [];
+      const quiet: ServiceCommandDeps = { ...deps, say: (text) => said.push(text) };
+      try {
+        const service = await deps.local();
+        const outcome = await service.install(running === undefined ? undefined : { pid: running, stop: deps.stopDaemon, startAgain: deps.startInBackground });
+        if (outcome.trouble || (outcome.done !== "installed" && outcome.done !== "updated" && outcome.done !== "already")) return { ok: false, words: [...outcome.words, ...(outcome.trouble ? [outcome.trouble] : [])] };
+        if (!(await waitFor(outcome.next, outcome.before, quiet))) return { ok: false, words: said.filter((line) => line.startsWith("!")).map((line) => line.replace(/^! /, "")) };
+        return { ok: true };
+      } catch (error) {
+        if (!(error instanceof HouseholdError)) throw error;
+        return { ok: false, words: [error.message] };
+      }
+    },
+  };
+}

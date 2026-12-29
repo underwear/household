@@ -36,7 +36,7 @@ Setup asks for three things:
 Then it makes your first bot, **Assistant**, on its harness's default model and reasoning effort; you can pick others for it before setup makes it. Setup turns on no helpers: [scouts](../scouts/) and [sideworkers](../sideworkers/) are yours to turn on later, in the workspace's settings. Run setup one of two ways:
 
 - **In the browser:** run `house onboard`. It starts Household if it isn't running and opens the admin's guided setup with a one-time sign-in link. With no browser at hand (over SSH, say), it prints the link instead.
-- **In a terminal:** run `house onboard --cli`. It asks the same things, one at a time, and offers to start Household when it is done.
+- **In a terminal:** run `house onboard --cli`. It asks the same things, one at a time, and when it is done offers to run Household when you log in (its login service) or to start it.
 
 In v0.27 and earlier, `house onboard` is the terminal's setup, and the admin's opens with `house start`, then `house dashboard` in a second terminal.
 
@@ -50,7 +50,7 @@ Then paste the token into setup. Household asks you to send the bot a private me
 
 If setup did not start Household already, run `house start`. The first start downloads the bot's VM image, so give it a minute or two; `house status` shows your bot as `running` when it is ready.
 
-`house start` stops when you close the terminal. To keep Household running without a terminal, from each login and through a reboot, run it as a login service: `house service install` (the admin's Settings page shows whether it is on); see [Run it in the background](../operating/#run-it-in-the-background).
+`house start` stops when you close the terminal. To keep Household running without a terminal, from each login and through a reboot, run it as a login service: `house service install` (`house onboard --cli` offers it at its end; the admin's Settings page, and the browser setup's last page, show whether it is on); see [Run it in the background](../operating/#run-it-in-the-background).
 
 ## Write to your bot
 

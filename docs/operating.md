@@ -65,7 +65,7 @@ house service status     # whether it is on, what runs now, and what it still la
 house service remove     # stop Household and stop running it at login
 ```
 
-Turning it on or off is a command in a terminal on this computer, never the admin: turning it on can stop the very Household the admin talks to. The admin's **Settings** page shows whether it is on, what runs, and what it lacks, with these commands to copy.
+Turning it on or off is a command in a terminal on this computer, never the admin: turning it on can stop the very Household the admin talks to. The admin's **Settings** page shows whether it is on, what runs, and what it lacks, with these commands to copy. `house onboard --cli` offers it at its end ("Run Household when you log in?"), where nothing else runs Household yet; the answer yes is your word to stop the Household that setup started and run it under the service.
 
 On a Mac the service is a launchd agent of your user: it runs while you are logged in, and stops when you log out (a Household that runs with nobody logged in is a system service, which an administrator sets up and Household leaves alone, below). On Linux it is a systemd user service, which runs while you are logged out only with lingering (below). What it guarantees:
 
