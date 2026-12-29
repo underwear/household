@@ -1314,6 +1314,12 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     ...(deps.signinSeam ? { seam: deps.signinSeam } : {}),
     prefixes: () => knownCredentialSources().map((source) => source.marker.prefix),
   }, signinFences);
+  /**
+   * A stored key's withheld state as the owner is told it: a pending candidate whose keeper gave up its checks (said
+   * ended at the gateway) is `unconfirmed`, never "checks again" beside an ended key (M5): status, the key view and the
+   * gateway agree.
+   */
+  const confirmedState = <W extends string | undefined>(withheld: W, key: string): W | "unconfirmed" => (withheld === "pending" && sourceValues.hasEnded(key) ? "unconfirmed" : withheld);
   // A removed key's sign-in, deleted with it (its renewal cut at once), outside the reload queue, under its source's own
   // lock, its pending record written with the removal (p6-design.md §4.11). The built-in sources are always on, each
   // deleting through its own `forget`.
@@ -1660,7 +1666,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         const extra: PluginStatus[] = [...(unknown ? [{ id: "local", label: "local plugins", state: "failed", reason: `unknown until the plugin records can be read (${unknown})` }] : []), ...(loop ? [{ id: "local", label: "local plugins", state: "failed", reason: START_LOOP_WORDS }] : [])];
         return shown.length || extra.length ? { plugins: [...shown, ...extra] } : {};
       })(),
-      ...(() => { const signedOut = signedOutKeys([...placed, ...keylessNow()], appliedHousehold?.keys ?? [], (key) => sourceValues.hasToken(key), (key) => sourceValues.hasEnded(key), (key) => pluginSignins.withheld(key)); return signedOut.length ? { signedOut } : {}; })(),
+      ...(() => { const signedOut = signedOutKeys([...placed, ...keylessNow()], appliedHousehold?.keys ?? [], (key) => sourceValues.hasToken(key), (key) => sourceValues.hasEnded(key), (key) => confirmedState(pluginSignins.withheld(key), key.name)); return signedOut.length ? { signedOut } : {}; })(),
       ...(() => { const pin = msbPin(pets.msbEnv(), pets.storageIdentities(), pets.msbExecutable(), pets.msbReach()); return pin ? { msbPin: pin } : {}; })(),
     };
   };
@@ -3610,7 +3616,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         sourceSignins,
         setup: () => setupCatalogOf(agents),
         // Whose each sign-in is, from the first source that holds one of that name.
-        signins: (key) => signinInfo(sources, key) ?? pluginSignins.display(key),
+        signins: (key) => signinInfo(sources, key) ?? (() => { const shown = pluginSignins.display(key); return shown?.withheld ? { ...shown, withheld: confirmedState(shown.withheld, key.name) } : shown; })(),
         // The plugin key sources' shipped facts: their keys shown as theirs, an older release's generated note as the fixed one.
         signinStores: () => pluginSignins.defs().map((def) => def.facts),
         // Its sign-in's data deleted in a task of its own, its renewal cut first (the answer never waits for it).

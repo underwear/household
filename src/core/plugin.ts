@@ -1286,7 +1286,14 @@ export interface PluginAgents {
  * lease's first command, checked at spawn: the key's life live, no fence, no candidate, its first dispatch). `unrun`
  * in the answer: nothing was spawned (the exchange did not go).
  */
-export interface UtilityExecOptions { dispatch?: boolean }
+export interface UtilityExecOptions {
+  dispatch?: boolean;
+  /**
+   * The caller's own giving up, asked at the exchange's final dispatch check: aborted before the spawn, nothing runs
+   * (`unrun`); once dispatched it changes nothing (the exchange finishes, its lease kept).
+   */
+  signal?: AbortSignal;
+}
 
 /** A sign-in VM handed to a plugin (`PluginAgents.utility`). What its commands print goes to the plugin alone: Household never logs it. */
 export interface PluginUtilityVm {

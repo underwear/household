@@ -29,6 +29,15 @@ export const STATUS_MS = 35_000;
 export const VERIFY_TRIES = 8;
 /** The longest a verification waits for the next. */
 export const VERIFY_MAX_MS = 60 * 60_000;
+/**
+ * How long rotated bytes in hand are tried into quarantine (a write that fails for a moment): never given up while the
+ * lease may still write them, within its cap (core ends it at 3 minutes past a disable, 100 s past a stop's signal).
+ */
+export const KEEP_ROTATED_MS = 170_000;
+/** The shortest timeout a sign-in VM's command gets (the host's floor): no read starts with less of its budget left. */
+const COMMAND_FLOOR_MS = 1_000;
+/** The delay after the `n`th failure in a row (5 min doubling, at most hourly). */
+const backoff = (n: number) => Math.min(VERIFY_MAX_MS, RETRY_MS * 2 ** Math.max(0, n - 1));
 /** The longest a timer waits (a later look re-arms it). */
 const MAX_TIMER_MS = 2_147_483_647;
 
@@ -51,6 +60,8 @@ interface Generation {
   /** What it last published of each key (a token, or none). */
   readonly published: Map<string, string | undefined>;
   stopped: boolean;
+  /** Its reload committed: what it publishes is live (until a successor commits). */
+  inForce: boolean;
 }
 
 const jobOf = (ref: KeyRef) => `${ref.key}\n${ref.life ?? ""}`;
@@ -67,8 +78,12 @@ export class ClaudeKeeper {
    * the activation holds that key's life any more; a dispatched exchange is never cut by it.
    */
   private readonly jobs = new Map<string, { promise: Promise<Outcome>; abort: AbortController }>();
-  /** Verifications of each key's life's pending candidate that couldn't decide, in a row. */
+  /** Completed verifications of each key's life's pending candidate that couldn't decide, in a row (the 8-try limit). */
   private readonly verifyFailures = new Map<string, number>();
+  /** Verifications that never got to check (a VM that didn't start), in a row: their own retry, no limit (M5). */
+  private readonly bootFailures = new Map<string, number>();
+  /** Key lives whose verifications were given up (`VERIFY_TRIES` checks that couldn't decide): said ended, none more. */
+  private readonly gaveUp = new Set<string>();
   /** The generations not stopped yet, newest last. */
   private readonly generations: Generation[] = [];
   private count = 0;
@@ -79,12 +94,13 @@ export class ClaudeKeeper {
 
   /** What core asks to keep from now on (`CredentialSourceContribution.keep`): resolves once each key's first look is done. */
   async keep(_generation: number, refs: readonly SourceRef[], out: SourceOut): Promise<void> {
-    const gen: Generation = { id: ++this.count, out, refs: new Map(), timers: new Map(), published: new Map(), stopped: false };
+    const gen: Generation = { id: ++this.count, out, refs: new Map(), timers: new Map(), published: new Map(), stopped: false, inForce: false };
     for (const ref of refs) if (ref.target === "key" && ref.life && ref.account && ref.key) gen.refs.set(ref.key, ref);
     this.generations.push(gen);
     // In force once its reload committed: the ones before stop; never in force (failed, replaced first): it stops.
     void out.committed.then((inForce) => {
       if (!inForce) { this.stop(gen); return; }
+      gen.inForce = !gen.stopped;
       for (const other of [...this.generations]) if (other.id < gen.id) this.stop(other);
     }, () => this.stop(gen));
     await Promise.all([...gen.refs.values()].map((ref) => this.look(gen, ref, true)));
@@ -103,7 +119,8 @@ export class ClaudeKeeper {
     // backoff and failures forgotten.
     const held = (id: string) => this.generations.some((each) => [...each.refs.values()].some((ref) => jobOf(ref) === id));
     for (const [id, job] of this.jobs) if (!held(id)) job.abort.abort();
-    for (const map of [this.retryAt, this.verifyFailures]) for (const id of [...map.keys()]) if (!held(id) && !this.jobs.has(id)) map.delete(id);
+    for (const map of [this.retryAt, this.verifyFailures, this.bootFailures]) for (const id of [...map.keys()]) if (!held(id) && !this.jobs.has(id)) map.delete(id);
+    for (const id of [...this.gaveUp]) if (!held(id) && !this.jobs.has(id)) this.gaveUp.delete(id);
   }
 
   private later(gen: Generation, ms: number, ref: KeyRef): void {
@@ -144,17 +161,17 @@ export class ClaudeKeeper {
     gen.published.set(ref.key, token);
   }
 
-  private ended(gen: Generation, ref: KeyRef, words: string): void {
+  private ended(gen: Generation, ref: KeyRef, words: string | undefined): void {
     if (gen.stopped) return;
     try { gen.out.ended(ref); } catch { /* ignored */ }
-    this.log("warn", words);
+    if (words !== undefined) this.log("warn", words);
   }
 
   /** Key `ref`'s look: publish what its store has, then renew, verify, or schedule the next look. */
   private async look(gen: Generation, ref: KeyRef, first: boolean): Promise<void> {
     if (gen.stopped) return;
     const store = this.store(ref);
-    if (!store || !store.current()) { this.retryAt.delete(jobOf(ref)); this.verifyFailures.delete(jobOf(ref)); return; } // its life is gone: a new keep comes with the next one
+    if (!store || !store.current()) { for (const map of [this.retryAt, this.verifyFailures, this.bootFailures]) map.delete(jobOf(ref)); this.gaveUp.delete(jobOf(ref)); return; } // its life is gone: a new keep comes with the next one
     const name = ref.key;
     const again = `(house key signin ${this.deps.source} ${name})`;
     try {
@@ -236,30 +253,50 @@ export class ClaudeKeeper {
 
   /**
    * A key whose renewal's candidate waits: nothing served; a verification after the first look, then after 5, 10, 20,
-   * 40 minutes and hourly; after `VERIFY_TRIES` that couldn't decide, none any more: the key is said ended, to be signed
-   * in again (Opus M2: a status that can't answer on a cold folder never loops on a VM forever).
+   * 40 minutes and hourly; after `VERIFY_TRIES` completed checks that couldn't decide, none any more: the key is said
+   * ended, to be signed in again (Opus M2). A verification whose VM never started is retried on its own delay and counts
+   * for nothing (M5). Each outcome is counted and scheduled once, in the shared job (`job`), whatever keeper waits.
    */
   private async pending(gen: Generation, ref: KeyRef, store: PluginSigninStore, first: boolean): Promise<void> {
     const id = jobOf(ref);
-    if ((this.verifyFailures.get(id) ?? 0) >= VERIFY_TRIES) {
-      if (first) this.ended(gen, ref, `Claude sign-in '${ref.key}': couldn't confirm the account after its renewal; its bots get no answers from Claude until it is signed in again (house key signin ${this.deps.source} ${ref.key})`);
-      return;
-    }
+    if (this.gaveUp.has(id)) { this.ended(gen, ref, undefined); return; }
     const wait = (this.retryAt.get(id) ?? 0) - this.now();
     if (first || wait > 0) { this.later(gen, Math.max(0, wait), ref); return; }
     if (!(await gen.out.reloaded.catch(() => false)) || gen.stopped) return;
     const outcome = await this.job(gen, ref, (signal) => this.verify(ref, store, signal), "verify");
     if (gen.stopped || outcome === "gone" || outcome === "stopped") return;
     if (outcome === "renewed" || outcome === "foreign" || outcome === "not-due") { void this.look(gen, ref, false); return; }
-    const failures = (this.verifyFailures.get(id) ?? 0) + 1;
-    this.verifyFailures.set(id, failures);
-    if (failures >= VERIFY_TRIES) {
-      this.ended(gen, ref, `Claude sign-in '${ref.key}': couldn't confirm the account after its renewal; its bots get no answers from Claude until it is signed in again (house key signin ${this.deps.source} ${ref.key})`);
+    if (this.gaveUp.has(id)) { this.ended(gen, ref, undefined); return; }
+    this.later(gen, Math.max(0, (this.retryAt.get(id) ?? 0) - this.now()), ref);
+  }
+
+  /** A verification's outcome, counted once (in its job, before any keeper is woken): the next delay, or the give-up. */
+  private counted(ref: KeyRef, outcome: Outcome): void {
+    const id = jobOf(ref);
+    if (outcome === "renewed" || outcome === "foreign" || outcome === "not-due") {
+      for (const map of [this.retryAt, this.verifyFailures, this.bootFailures]) map.delete(id);
       return;
     }
-    const next = Math.min(VERIFY_MAX_MS, RETRY_MS * 2 ** (failures - 1));
-    this.retryAt.set(id, this.now() + next);
-    this.later(gen, next, ref);
+    if (outcome === "pending") {
+      // A completed check that couldn't decide.
+      this.bootFailures.delete(id);
+      const n = (this.verifyFailures.get(id) ?? 0) + 1;
+      this.verifyFailures.set(id, n);
+      if (n >= VERIFY_TRIES) {
+        this.gaveUp.add(id);
+        this.retryAt.delete(id);
+        this.log("warn", `Claude sign-in '${ref.key}': couldn't confirm the account after its renewal; its bots get no answers from Claude until it is signed in again (house key signin ${this.deps.source} ${ref.key})`);
+        return;
+      }
+      this.retryAt.set(id, this.now() + backoff(n));
+      return;
+    }
+    if (outcome === "failed" || outcome === "lost") {
+      // No check at all (its VM didn't start, the slot taken): its own delay, never the limit.
+      const n = (this.bootFailures.get(id) ?? 0) + 1;
+      this.bootFailures.set(id, n);
+      this.retryAt.set(id, this.now() + backoff(n));
+    }
   }
 
   /**
@@ -282,14 +319,14 @@ export class ClaudeKeeper {
       // A verification that couldn't decide is said only when they are given up (`pending`): never one line per try.
       if (kind === "renewal" || outcome !== "pending") await this.said(ref, outcome);
       if (this.jobs.get(id)?.promise === promise) this.jobs.delete(id);
-      if (outcome === "failed" || outcome === "lost" || outcome === "pending") this.retryAt.set(id, this.now() + RETRY_MS);
-      else if (outcome === "renewed" || outcome === "foreign") { this.retryAt.delete(id); this.verifyFailures.delete(id); }
-      const current = this.generations[this.generations.length - 1];
-      const held = current?.refs.get(ref.key);
-      if (current && current !== gen && held && held.life === ref.life && !current.stopped && outcome !== "gone" && outcome !== "stopped") {
-        // The keeper in force publishes what the job left before anyone waiting on it is let go (M1).
-        const woken = this.look(current, held, false);
-        if (outcome === "renewed" || outcome === "not-due") await woken.catch(() => {});
+      if (kind === "verify") this.counted(ref, outcome);
+      else if (outcome === "failed" || outcome === "lost" || outcome === "pending") this.retryAt.set(id, this.now() + RETRY_MS);
+      else if (outcome === "renewed" || outcome === "foreign") { this.retryAt.delete(id); this.verifyFailures.delete(id); this.bootFailures.delete(id); }
+      if (outcome !== "gone" && outcome !== "stopped") {
+        // Every other keeper holding the key's life looks again: the one in force publishes what the job left before
+        // anyone waiting on it is let go (M1: a successor still pending only stages it; the one in force makes it live).
+        const woken = this.generations.filter((each) => each !== gen && !each.stopped && each.refs.get(ref.key)?.life === ref.life).map((each) => ({ each, look: this.look(each, each.refs.get(ref.key)!, false) }));
+        if (outcome === "renewed" || outcome === "not-due") await Promise.all(woken.filter(({ each }) => each.inForce).map(({ look }) => look.catch(() => {})));
       }
       return outcome;
     });
@@ -336,14 +373,20 @@ export class ClaudeKeeper {
     } catch { return undefined; }
   }
 
-  /** Retries `step` until it gives something or `until` (epoch ms) has passed; each try is told the time left. */
+  /**
+   * Retries `step` until it gives something or `until` (epoch ms) has passed: no try begins past it, each told what is
+   * left (the host gives a command at least its floor, so the last one may end a moment after). What a try gives is taken
+   * whenever it comes: valid rotated bytes are never thrown away for arriving late (H1).
+   */
   private async retrying(until: number, step: (left: number) => Promise<string | undefined>): Promise<string | undefined> {
     for (;;) {
       const left = until - this.now();
       if (left <= 0) return undefined;
-      const got = await step(left).catch(() => undefined);
-      if (got !== undefined) return this.now() <= until ? got : undefined;
-      await this.deps.ctx.timers.sleep(500).catch(() => {});
+      const got = await step(Math.max(left, COMMAND_FLOOR_MS)).catch(() => undefined);
+      if (got !== undefined) return got;
+      const rest = until - this.now();
+      if (rest <= 0) return undefined;
+      await this.deps.ctx.timers.sleep(Math.min(500, rest)).catch(() => {});
     }
   }
 
@@ -368,23 +411,27 @@ export class ClaudeKeeper {
         await Promise.race([store.whenFree(), new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }))]);
         continue;
       }
-      return await this.exchange(ref, store, vm, lease).finally(() => { lease.end(); void vm.close().catch(() => {}); });
+      return await this.exchange(ref, store, vm, lease, signal).finally(() => { lease.end(); void vm.close().catch(() => {}); });
     }
   }
 
-  private async exchange(ref: KeyRef, store: PluginSigninStore, vm: PluginUtilityVm, lease: Lease): Promise<Outcome> {
+  private async exchange(ref: KeyRef, store: PluginSigninStore, vm: PluginUtilityVm, lease: Lease, signal: AbortSignal): Promise<Outcome> {
     const read = await store.read("credentials.json");
+    // No keeper holds the key's life any more (its last bot gone, M2): nothing is dispatched.
+    if (signal.aborted) return "stopped";
     const current = read ? parseCredentials(read.text) : undefined;
     if (!current) return "failed";
     const now = this.now();
     if (current.expiresAt - now >= RENEW_BEFORE_MS) return "not-due"; // renewed meanwhile
     if (current.refreshTokenExpiresAt !== undefined && current.refreshTokenExpiresAt <= now) return "not-due"; // ended
     const scopes = current.scopes.length ? current.scopes.join(" ") : SIGNIN_SCOPES;
-    const exchanged = await vm.exec([...EXCHANGE], `${current.refreshToken}\n${scopes}\n`, EXCHANGE_MS, lease, { dispatch: true });
-    if (exchanged.unrun) return "unrun"; // nothing went: its guard said no
+    // The job's signal goes to the final dispatch check too: given up before the spawn, nothing runs (M2); once
+    // dispatched it is ignored (the exchange finishes, its tokens saved).
+    const exchanged = await vm.exec([...EXCHANGE], `${current.refreshToken}\n${scopes}\n`, EXCHANGE_MS, lease, { dispatch: true, signal });
+    if (exchanged.unrun) return signal.aborted ? "stopped" : "unrun"; // nothing went: its guard said no
     if (!exchanged.ok) return "failed"; // Claude refused (ended, signed out): the tokens before may still hold
-    // The old tokens are dead from here: the new ones are read back and put into quarantine at once, within one budget
-    // (each read bounded by what is left of it; one that comes back late is not taken).
+    // The old tokens are dead from here: the new ones are read back within one budget (no read starts without the
+    // host's floor left; one that comes back late is still taken) and put into quarantine at once.
     const until = this.now() + READ_BACK_MS;
     const text = await this.retrying(until, async (left) => {
       const back = await vm.exec([...READ_BACK], undefined, left, lease);
@@ -392,8 +439,17 @@ export class ClaudeKeeper {
     });
     if (text === undefined) return "lost";
     this.mark(ref, parseCredentials(text));
-    const written = await this.retrying(Math.max(until, this.now() + 1_000), async () => { await store.writeCandidate(text, lease); return "written"; });
-    if (written === undefined) return "lost";
+    // Valid rotated bytes in hand: tried into quarantine until written, its life revoked, or the lease's cap (H1). Never
+    // "lost" while they could still be kept.
+    const keepUntil = this.now() + KEEP_ROTATED_MS;
+    for (;;) {
+      try { await store.writeCandidate(text, lease); break; } catch {
+        // Its life revoked while its run is on (removed, signed in again): nothing to keep it for. A turned-off run's
+        // handle says not current either: its finishing holder keeps trying, within the cap.
+        if ((!store.current() && !this.deps.ctx.signal.aborted) || this.now() >= keepUntil) return "lost";
+        await this.deps.ctx.timers.sleep(500).catch(() => {});
+      }
+    }
     const status = await vm.exec([...RENEW_STATUS], undefined, STATUS_MS, lease);
     // Its digest is the one core gave it (the text it wrote): asked of no read, which a turned-off run may no longer make.
     return this.decide(store, lease, status.ok ? status.output : undefined, createHash("sha256").update(text).digest("hex"), true);

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { ClaudeKeeper, RENEW_BEFORE_MS, RETRY_MS, VERIFY_TRIES } from "../../src/plugins/claude-signin/keeper";
-import { credentialsFile, EXCHANGE, parseCredentials, RENEW_STATUS, VERIFY } from "../../src/plugins/claude-signin/facts";
+import { credentialsFile, EXCHANGE, parseCredentials, READ_BACK, RENEW_STATUS, VERIFY } from "../../src/plugins/claude-signin/facts";
+import type { PluginUtilityVm } from "../../src/plugin-api";
 import { credentials, FakeClock, fakeContext, fakeOut, FakeStore, ORG, outLog, pairFiles, refOf, settle, statusJson, vmScript } from "./claude-signin-kit";
 
 /*
@@ -355,4 +356,170 @@ test("GPT M2: a renewal waiting for its VM is given up once no keeper holds the 
   await r.clock.advance(2_000);
   expect(exchanges(r.script)).toHaveLength(0);
   expect(r.lines.filter((line) => line.includes("renewal failed"))).toEqual([]);
+});
+
+// ---- fix round 3 (GPT re-check of 57b09fd0) -------------------------------------------------------------------------
+
+/** The rig's VM boots through `wrap` (each VM's exec seen first by it). */
+function wrapVms(r: ReturnType<typeof rig>, wrap: (exec: PluginUtilityVm["exec"], command: string[], stdin?: string, timeoutMs?: number, lease?: unknown, options?: unknown) => ReturnType<PluginUtilityVm["exec"]>) {
+  const agents = (r.keeper as unknown as { deps: { ctx: { agents: { utility: (...args: unknown[]) => Promise<PluginUtilityVm> } } } }).deps.ctx.agents;
+  const boot = agents.utility;
+  agents.utility = async (...args: unknown[]) => {
+    const vm = await boot(...args);
+    return { exec: (command, stdin, timeoutMs, lease, options) => wrap(vm.exec.bind(vm), command, stdin, timeoutMs, lease, options), close: () => vm.close() };
+  };
+  return agents;
+}
+
+test("H1: a read-back that succeeds past the 10 s budget (first read failing at 9 s, the second at 10.2 s) is kept: the candidate written and promoted, never 'lost' with the rotated bytes in hand", async () => {
+  const r = rig(30 * 60_000);
+  let reads = 0;
+  const timeouts: number[] = [];
+  wrapVms(r, async (exec, command, stdin, timeoutMs, lease, options) => {
+    if (command.join(" ") === READ_BACK.join(" ")) {
+      reads++;
+      timeouts.push(timeoutMs ?? 0);
+      if (reads === 1) { r.clock.now += 9_000; return { ok: false, output: "" }; }
+      r.clock.now += 1_201;
+    }
+    return exec(command, stdin, timeoutMs, lease as never, options as never);
+  });
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  await r.keeper.keep(1, [refOf("sub")], out);
+  commit();
+  await r.clock.advance(2_000);
+  expect(reads).toBe(2);
+  expect(timeouts[1]).toBeGreaterThanOrEqual(1_000);
+  expect(r.store.promoted).toBe(1);
+  expect(r.lines.filter((line) => line.includes("renewal failed") || line.includes("no live token"))).toEqual([]);
+});
+
+test("H1: no read begins past the 10 s budget (failing reads of 5.2 s: a third never starts), and each is given at least the host's floor", async () => {
+  const r = rig(30 * 60_000);
+  let reads = 0;
+  wrapVms(r, async (exec, command, stdin, timeoutMs, lease, options) => {
+    if (command.join(" ") === READ_BACK.join(" ")) { reads++; expect(timeoutMs ?? 0).toBeGreaterThanOrEqual(1_000); r.clock.now += 5_200; return { ok: false, output: "" }; }
+    return exec(command, stdin, timeoutMs, lease as never, options as never);
+  });
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  await r.keeper.keep(1, [refOf("sub")], out);
+  commit();
+  await r.clock.advance(2_000);
+  // 5.2 s, 10.4 s: past the budget, no third read; the renewal said lost (no rotated bytes ever came).
+  expect(reads).toBe(2);
+});
+
+test("GPT M1: a keeper superseded mid-renewal (a successor in force, a newer one still pending): the hold ends only after the one in force published the rotated token", async () => {
+  const r = rig(30 * 60_000);
+  const gate = Promise.withResolvers<void>();
+  r.script.hold = gate.promise;
+  const firstLog = outLog();
+  const first = fakeOut(firstLog);
+  const holds: Promise<void>[] = [];
+  const renewing = first.out.renewing;
+  first.out.renewing = (ref, underway) => { if (underway) holds.push(underway); renewing(ref, underway); };
+  await r.keeper.keep(1, [refOf("sub")], first.out);
+  first.commit();
+  for (let i = 0; i < 20 && holds.length === 0; i++) await r.clock.advance(200);
+  expect(holds).toHaveLength(1);
+  // The renewal VM's network reload: a successor commits (in force), then another starts (pending, never committed).
+  const inForceLog = outLog();
+  const inForce = fakeOut(inForceLog);
+  await r.keeper.keep(2, [refOf("sub")], inForce.out);
+  inForce.commit();
+  const pendingLog = outLog();
+  const pending = fakeOut(pendingLog);
+  await r.keeper.keep(3, [refOf("sub")], pending.out);
+  await settle();
+  const seen: (string | undefined)[] = [];
+  void holds[0]!.then(() => { seen.push(inForceLog.published.at(-1)?.token); });
+  gate.resolve();
+  for (let i = 0; i < 20 && seen.length === 0; i++) await r.clock.advance(100);
+  expect(seen).toEqual([parseCredentials(r.store.files["credentials.json"]!)!.accessToken]);
+});
+
+test("GPT M2: the last keeper leaving while the renewal's lease is provisional (its store read paused) dispatches nothing", async () => {
+  const r = rig(30 * 60_000);
+  const gate = Promise.withResolvers<void>();
+  let paused = false;
+  const read = r.store.read.bind(r.store);
+  r.store.read = async (file: string) => { if (r.store.holder && !paused) { paused = true; await gate.promise; } return read(file); };
+  const log = outLog();
+  const first = fakeOut(log);
+  await r.keeper.keep(1, [refOf("sub")], first.out);
+  first.commit();
+  for (let i = 0; i < 20 && !paused; i++) await r.clock.advance(200);
+  expect(paused).toBe(true);
+  // Its only bot removed: a reload hands the keeper no ref of the key any more.
+  const second = fakeOut(outLog());
+  await r.keeper.keep(2, [], second.out);
+  second.commit();
+  await settle();
+  gate.resolve();
+  await r.clock.advance(2_000);
+  expect(exchanges(r.script)).toEqual([]);
+  expect(r.store.holder).toBeUndefined();
+});
+
+test("Opus M2 (re-check): verifications whose VM's network reload replaces the keeper each time are still counted once each: the backoff grows and the limit is reached", async () => {
+  const r = rig(30 * 60_000);
+  r.store.candidateText = credentialsFile(credentials(r.clock.now + 6 * HOUR));
+  r.script.verifyStatus = () => undefined;
+  let n = 1;
+  const agents = (r.keeper as unknown as { deps: { ctx: { agents: { utility: (...args: unknown[]) => Promise<PluginUtilityVm> } } } }).deps.ctx.agents;
+  const boot = agents.utility;
+  agents.utility = async (...args: unknown[]) => {
+    // Each VM's network reload: a successor keeper commits before the verification's outcome.
+    const next = fakeOut(outLog());
+    await r.keeper.keep(++n, [refOf("sub")], next.out);
+    next.commit();
+    return boot(...args);
+  };
+  const log = outLog();
+  const first = fakeOut(log);
+  await r.keeper.keep(1, [refOf("sub")], first.out);
+  first.commit();
+  await r.clock.advance(31 * 60_000);
+  const verifies = () => r.script.ran.filter((each) => each.command === VERIFY.join(" ")).length;
+  // At 5, 10, 20 minutes (a flat 5 minutes would be 6).
+  expect(verifies()).toBe(3);
+  await r.clock.advance(12 * HOUR);
+  expect(verifies()).toBe(VERIFY_TRIES);
+  expect(r.lines.filter((line) => line.includes("couldn't confirm the account after its renewal"))).toHaveLength(1);
+});
+
+test("M5 (re-check): eight VM boot failures never end a healthy key: they retry on their own delay, and once VMs start again the candidate is verified and promoted", async () => {
+  const r = rig(30 * 60_000);
+  r.store.candidateText = credentialsFile(credentials(r.clock.now + 8 * HOUR, { refreshTokenExpiresAt: r.clock.now + 20 * 24 * HOUR }));
+  let failing = 8;
+  const agents = (r.keeper as unknown as { deps: { ctx: { agents: { utility: (...args: unknown[]) => Promise<PluginUtilityVm> } } } }).deps.ctx.agents;
+  const boot = agents.utility;
+  agents.utility = async (...args: unknown[]) => { if (failing > 0) { failing--; throw new Error("the VM did not start"); } return boot(...args); };
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  await r.keeper.keep(1, [refOf("sub")], out);
+  commit();
+  await r.clock.advance(7 * HOUR);
+  expect(failing).toBe(0);
+  expect(r.script.ran.filter((each) => each.command === VERIFY.join(" ")).length).toBeGreaterThanOrEqual(1);
+  expect(r.store.promoted).toBeGreaterThanOrEqual(1);
+  expect(r.store.withheld()).toBeUndefined();
+  expect(log.ended).toEqual([]);
+  expect(r.lines.filter((line) => line.includes("couldn't confirm"))).toEqual([]);
+});
+
+test("H1 (write): rotated bytes in hand are tried into quarantine past a write's transient failures (the old budget's ten seconds gone), then checked and promoted", async () => {
+  const r = rig(30 * 60_000);
+  let failures = 3;
+  const write = r.store.writeCandidate.bind(r.store);
+  r.store.writeCandidate = async (text, lease) => { if (failures > 0) { failures--; r.clock.now += 6_000; throw new Error("busy disk"); } return write(text, lease); };
+  const log = outLog();
+  const { out, commit } = fakeOut(log);
+  await r.keeper.keep(1, [refOf("sub")], out);
+  commit();
+  await r.clock.advance(2_000);
+  expect(failures).toBe(0);
+  expect(r.store.promoted).toBe(1);
 });

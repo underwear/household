@@ -3305,7 +3305,12 @@ export class PluginHost {
             if (binding && !gen.alive && ![...gen.leases].some((each) => each.vms.size === 0)) { try { activation.stepFour?.(); } catch { /* closed at its finish */ } }
             // Repeatable checks first; the store's final transition last, at spawn (`still` may be asked more than once).
             const held = () => !gen.finished && this.leaseLive(entry, gen, open);
-            return told(vm.exec([...command], stdin, ms, { precheck: () => held() && (guard ? guard.precheck() : true), still: () => held() && (guard ? guard.still() : true), signal: open.signal }));
+            // An exchange its caller gave up before the spawn (no keeper needs it any more, M2) is never dispatched.
+            const wanted = dispatch && options !== null && typeof options === "object" && (options as { signal?: unknown }).signal instanceof AbortSignal ? (options as { signal: AbortSignal }).signal : undefined;
+            let spawned = false;
+            const willing = () => spawned || !wanted?.aborted;
+            const still = () => { const ok = held() && willing() && (guard ? guard.still() : true); if (ok) spawned = true; return ok; };
+            return told(vm.exec([...command], stdin, ms, { precheck: () => held() && willing() && (guard ? guard.precheck() : true), still, signal: open.signal }));
           },
           close: () => vm.close(),
         });

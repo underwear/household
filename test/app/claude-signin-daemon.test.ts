@@ -253,7 +253,7 @@ test("GPT M7: a local plugin named claude-signin an older Household allowed (no 
   try {
     const folder = join(pluginsDir(f.paths.stateDir), "claude-signin");
     mkdirSync(folder, { recursive: true });
-    writeFileSync(join(folder, "package.json"), JSON.stringify({ name: "household-plugin-claude-signin", version: "0.1.0", type: "module", engines: { household: ">=0.26.0 <0.27.0" }, household: { id: "claude-signin", label: "My sign-ins", description: "Mine.", entry: { daemon: "./daemon.ts" }, grants: [] } }));
+    writeFileSync(join(folder, "package.json"), JSON.stringify({ name: "household-plugin-claude-signin", version: "0.1.0", type: "module", engines: { household: ">=0.26.0 <0.28.0" }, household: { id: "claude-signin", label: "My sign-ins", description: "Mine.", entry: { daemon: "./daemon.ts" }, grants: [] } }));
     writeFileSync(join(folder, "daemon.ts"), "export const activate = () => undefined;\n");
     store.plugins.put({ id: "claude-signin", version: "0.1.0", digest: digestPluginFolder(folder), grants: [], override: false, addedAt: 1 });
   } finally { store.close(); }
@@ -416,4 +416,68 @@ test("GPT M2: ctx.agents.utility gives up a VM still waiting for its boot when i
     expect([outcome, Date.now() - began < 2_000]).toEqual(["rejected", true]);
     gate.resolve();
   } finally { gate.resolve(); await daemon.stop(); }
+}, 60_000);
+
+test("GPT M2 (re-check): the last bot leaving while the renewal waits at its final dispatch check: the exchange never spawns", async () => {
+  const f = await householdFixture();
+  seedLegacyPair(configDir(f), "sub", credentials(Date.now() + 30 * 60_000, { refreshTokenExpiresAt: Date.now() + 20 * 24 * HOUR }));
+  await f.config.addKey("sub", { provider: "anthropic", value: MARKER });
+  await f.config.addPet(FIXTURE.house, "chair", { title: "Chair", agent: "claude-code-tmux", key: "sub" });
+  const claude = claudeVm();
+  f.runtime.output = () => "READY";
+  answerClaude(f, claude);
+  // Right before the runtime asks the final dispatch check of the exchange: paused until released.
+  const gate = Promise.withResolvers<void>();
+  let waiting = false;
+  let spawned = false;
+  const exec = f.runtime.exec.bind(f.runtime);
+  f.runtime.exec = async (container, command, stdin, timeoutMs, still, options) => {
+    if (container.startsWith("household-utility-") && command.join(" ") === EXCHANGE.join(" ")) {
+      waiting = true;
+      await gate.promise;
+      if (still && !still()) return { ok: false, output: "", fenced: true };
+      spawned = true;
+      return exec(container, command, stdin, timeoutMs, undefined, options);
+    }
+    return exec(container, command, stdin, timeoutMs, still, options);
+  };
+  const daemon = await f.start();
+  try {
+    await waitFor(() => waiting, 15_000);
+    await f.config.removePet(FIXTURE.house, "chair");
+    await f.reload();
+    await Bun.sleep(300);
+    gate.resolve();
+    await Bun.sleep(1_000);
+    expect(spawned).toBe(false);
+    expect(claude.ran.filter((each) => each.command === EXCHANGE.join(" "))).toEqual([]);
+    expect(f.lines.some((line) => line.includes("renewal failed"))).toBe(false);
+  } finally { gate.resolve(); await daemon.stop(); }
+}, 60_000);
+
+test("M5 (re-check): a pending key whose checks were given up (its keeper said it ended) is one state everywhere: status and the key view say 'unconfirmed', never 'checks again' beside an ended key", async () => {
+  const f = await householdFixture();
+  const r = rig(configDir(f), FACTS, "claude-signin");
+  seedLegacyPair(configDir(f), "sub", credentials(Date.now() + 6 * HOUR, { refreshTokenExpiresAt: Date.now() + 20 * 24 * HOUR }));
+  await r.config.addKey("sub", { provider: "anthropic", value: MARKER });
+  await reconcileLives(r);
+  const life = r.lives.of(FACTS.id, "sub")!;
+  await r.keys.writeCandidate(FACTS.id, "sub", life.id, credentialsFile(credentials(Date.now() + 6 * HOUR)), dispatched(r, "sub", life.id));
+  await f.config.addPet(FIXTURE.house, "chair", { title: "Chair", agent: "claude-code-tmux", key: "sub" });
+  // A keeper that gave up its checks: the key said ended at the gateway (the seam's keeper stands for it here).
+  const keepers = new Map([["claude-signin", async ({ keys, ended }: import("../../src/core/credential-source").KeeperOptions) => { for (const { name } of keys) ended?.(name); return { stop() {} }; }]]);
+  f.runtime.output = () => "READY";
+  const daemon = await f.start({ keepers });
+  try {
+    let status: StatusReport | undefined;
+    for (const until = Date.now() + 10_000; Date.now() < until; await Bun.sleep(100)) {
+      status = (await callControl<StatusReport>(f.paths.socket, "/status"))!;
+      if (status.signedOut?.length) break;
+    }
+    expect(status!.signedOut).toEqual([{ key: "sub", label: "Claude sign-in", source: "claude-signin", ended: true, withheld: "unconfirmed", bots: [`${FIXTURE.house}/chair`] }]);
+    const view = (await keyView(f, "sub"))!;
+    expect(view.signin).toMatchObject({ withheld: "unconfirmed" });
+    expect(view.signin!.problem).toContain("couldn't confirm the account after its renewal");
+    expect(view.signin!.problem).not.toContain("checks again");
+  } finally { await daemon.stop(); }
 }, 60_000);

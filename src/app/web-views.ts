@@ -130,7 +130,7 @@ export interface SigninView {
   endsAt: number | null;
   renewedAt: number | null;
   /** Why its token is served to no one now (p68-design.md §3.6, A4); null: served as kept. */
-  withheld: "pending" | "foreign" | "mismatch" | "incomplete" | "stuck" | null;
+  withheld: "pending" | "unconfirmed" | "foreign" | "mismatch" | "incomplete" | "stuck" | null;
   /** That, in words, with its repair; null when not withheld. */
   problem: string | null;
 }

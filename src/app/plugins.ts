@@ -116,7 +116,7 @@ export const bundledPlugins = (): readonly BundledPlugin[] => [
   // Household's Claude sign-ins (P6.8): their store and facts are core's (`LEGACY_GRANTS["claude-signin"]`), its VMs boot
   // Claude Code's image whatever that harness's state.
   // Bundled from the release that ships P6.8 (`since`): a local plugin of this id an older Household allowed blocks it.
-  { manifest: claudeSignin, load: () => import("../plugins/claude-signin/daemon.ts"), files: () => bundledFiles("claude-signin"), guestRoot: () => bundledGuestRoot("claude-signin"), since: "0.27.0" },
+  { manifest: claudeSignin, load: () => import("../plugins/claude-signin/daemon.ts"), files: () => bundledFiles("claude-signin"), guestRoot: () => bundledGuestRoot("claude-signin"), since: "0.28.0" },
 ];
 
 /** `folder` of bundled plugin `id`, when this Household has its folder (a checkout). */
