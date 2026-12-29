@@ -180,8 +180,8 @@ their settings.
   bot uses its key. It is on by default, so a household that signed in to Claude
   before keeps those keys as they were: the same names, the same stored logins, renewed as before. Household keeps the
   stored logins and checks what the plugin saves whatever its state. Turned off, the bots on such a key keep running
-  and every request they make is refused, saying its sign-in comes from a plugin that is off; nothing is renewed and no
-  sign-in starts; a renewal under way finishes first.
+  and every request they make is refused, saying its sign-in comes from a plugin that is off, and each bot's chat is
+  told once; nothing is renewed and no sign-in starts; a renewal under way finishes first.
   If a local plugin named `claude-signin`, added to an older Household, is still installed, Claude sign-in can't start
   until you remove it (`house plugin remove claude-signin`). A local plugin added in its place with `--override` gets
   none of the sign-ins. Its VMs reach only Claude's sign-in and token hosts; its tokens go only where Claude Code's do.
@@ -191,8 +191,8 @@ their settings.
   bot uses its key. It is on by default, so a household that signed in to
   ChatGPT before keeps those keys as they were: the same names, the same stored logins, renewed as before. Household
   keeps the stored logins and checks what the plugin saves whatever its state. Turned off, the bots on such a key stop
-  at once, with their sideworkers and scout runs, and are kept (Codex never runs without its token): they start again
-  when it is on. Nothing is renewed and no sign-in starts meanwhile; a renewal under way finishes first. If a local plugin named `codex-chatgpt`, added to an older Household, is still installed, ChatGPT
+  at once, with their sideworkers and scout runs, and are kept (Codex never runs without its token), each bot's chat
+  told once: they start again when it is on. Nothing is renewed and no sign-in starts meanwhile; a renewal under way finishes first. If a local plugin named `codex-chatgpt`, added to an older Household, is still installed, ChatGPT
   sign-in can't start until you remove it (`house plugin remove codex-chatgpt`). A local plugin added in its place with
   `--override` gets none of the sign-ins. Its VMs reach only ChatGPT's sign-in host; its tokens go only where Codex's
   ChatGPT sign-in does (`chatgpt.com`).

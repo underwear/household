@@ -4,7 +4,9 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { INSIDE_RELOAD_WORDS } from "../../src/app/utility-vms";
 import { credentialsFile } from "../../src/plugins/claude-signin/facts";
+import { USABLE_MARGIN_MS } from "../../src/plugins/codex-chatgpt/facts";
 import { SigninState, SigninStore, startClaudeRefresh } from "../fixtures/v0261/credential-source";
+import { signedOutLine } from "../../src/app/agents";
 import { doctor } from "../../src/app/doctor";
 import { MICROSANDBOX_VERSION } from "../../src/infra/microsandbox-runtime";
 import { runCommand } from "../../src/infra/process";
@@ -36,9 +38,15 @@ import { A, APPROVAL, API_KEY, API_VALUE, B, C, CHATGPT_KEY, CLAUDE_KEY, CLAUDE_
  *                                   untouched, served again on). OBSOLETE: "file deleted": emptied at step 1
  *                                   (source-values.ts, a withdrawal empties the file); "reminders stop": they go on,
  *                                   saying to turn the plugin on (claude-signin-daemon.test.ts "revert #17 / Opus m4:
- *                                   …"). "A told once": TODO below
- *   ChatGPT sign-in off             NEW "ChatGPT sign-in off: …" (B and R held, nothing else relaunched); its words and
- *                                   notice: TODO below
+ *                                   …"). "A told once": NEW "Source off, told once (§4.9): Claude sign-in …"; it was
+ *                                   missing: fixed (`sourceOffNotice`, `sourceOffWords`)
+ *   ChatGPT sign-in off             NEW "ChatGPT sign-in off: …" (B and R held, nothing else relaunched); told once in
+ *                                   the off words, never the lapse's "sign in again": NEW "Source off, told once (§4.9):
+ *                                   ChatGPT sign-in …" (it got the lapse notice after the grace period: fixed); a real
+ *                                   lapse keeps its words: NEW "A real lapse with its plugin on keeps the lapse words: …";
+ *                                   one under way when it is turned off ends as the off: NEW "A lapse under way when its
+ *                                   plugin is turned off ends as the off: …"; the off state itself: source-failure.test.ts
+ *                                   "§4.9: a key's source is off …"
  *   Renewal under a lease           NEW "Renewal under a lease, disabling is off, downgrade: …" (rotated, the write
  *                                   held, the off waits and says so; the old refresh token dead; on again, the new token)
  *   Disable before the lease        COVERED utility-vms-daemon.test.ts "a sign-in VM still booting when its plugin is
@@ -119,9 +127,10 @@ import { A, APPROVAL, API_KEY, API_VALUE, B, C, CHATGPT_KEY, CLAUDE_KEY, CLAUDE_
  *                                   delivery.test.ts "Claude: a freeze before its paste …", "Codex: a backup's freeze
  *                                   …"; harness-send-contract.test.ts (now on the shipped harnesses: it ran none)
  *   Due ChatGPT store (M5)          NEW "Due ChatGPT store at a start (M5): …"; test/plugins/codex-chatgpt-keeper.test.ts
- *                                   "the first look publishes the usable token …" (no boot before the commit). An
- *                                   expired store holds B unplaced until the renewal (codex-renewal-daemon.test.ts "M3:
- *                                   …"), as Codex never runs without a token
+ *                                   "the first look publishes the usable token …" (no boot before the commit).
+ *                                   A deliberate deviation from §4.6 ("rides on the lapse grace period at a start"): an
+ *                                   expired store holds B unplaced until the renewal brings a token
+ *                                   (codex-renewal-daemon.test.ts "M3: …"), since Codex never runs without one
  *   utility inside a reload         COVERED utility-vms-daemon.test.ts "ctx.agents.utility: refused inside the start's
  *                                   reload; …"; utility-vms.test.ts "refused at once from inside a reload's job …"
  *   Offline `house key rm` (M8)     COVERED test/cli/key-signin.test.ts "with no daemon, a key's removal starts no source:
@@ -354,7 +363,7 @@ test("ChatGPT sign-in off: B unavailable at once (Codex never runs without its t
     await g.turn("codex-chatgpt", false);
     // At once: the disable's own reload finds B without a token (its step 1 withdrew it), never the grace period's.
     await waitFor(() => !g.placed(B) && g.runtime.containers.get(VM(B))?.state === "stopped" && g.runtime.containers.get(VM(run))?.state === "stopped", 5000);
-    expect(await g.problem(B)).toBe(`key '${CHATGPT_KEY}': ChatGPT subscription is not signed in (no token)`);
+    expect(await g.problem(B)).toBe(`key '${CHATGPT_KEY}': its sign-in comes from plugin ChatGPT sign-in, which is off: turn it on (Settings → Plugins, or \`house plugin enable codex-chatgpt\`)`);
     expect(await g.problem(run)).toBe(await g.problem(B));
     expect(g.gatewayToken(CHATGPT_KEY)).toBe("");
     expect(g.sourceFiles()).toEqual(store);
@@ -370,7 +379,76 @@ test("ChatGPT sign-in off: B unavailable at once (Codex never runs without its t
   }
 }, 60_000);
 
-test.todo("Source off, told once (p6-design.md §4.9, §6.1): a sign-in plugin turned off is a lapse with no grace in the off words. On main its `refuse` bots' unavailability says only \"ChatGPT subscription is not signed in (no token)\" (agents.ts `readiness`), and their chats get the lapse notice after the grace period with \"sign in again\" (daemon.ts `tokenChanged`, `signinLapsedNotice`), never \"<bot> gets no answers: key k signs in through plugin ChatGPT sign-in, which is off. Messages wait.\"; its `empty` bots (Claude sign-in) are told nothing at all. A restart with it still off should tell nothing new.");
+for (const plugin of ["claude-signin", "codex-chatgpt"] as const) {
+  const claude = plugin === "claude-signin";
+  const label = claude ? "Claude sign-in" : "ChatGPT sign-in";
+  const key = claude ? CLAUDE_KEY : CHATGPT_KEY, bot = claude ? A : B, title = claude ? "🤖 Sibling" : "🤖 Coder";
+  test(`Source off, told once (§4.9): ${label} turned off tells ${claude ? "A (still placed, refused at the gateway)" : "B (unavailable)"} at once, in the off words, never "sign in again" nor a lapse after the grace period; no sideworker, scout run or other bot told; status and doctor say it in the same words; a restart while off is silent; on again clears it, with nothing more told`, async () => {
+    const g = await p6Gate();
+    let daemon = await g.start({ signinGraceMs: 300 });
+    const told = `${title} gets no answers: key <b>${key}</b> signs in through plugin <b>${label}</b>, which is off. Messages wait.`;
+    const words = `its sign-in comes from plugin ${label}, which is off: turn it on (Settings → Plugins, or \`house plugin enable ${plugin}\`)`;
+    const notices = () => [A, B, C, S].map((pet) => g.notices(pet).filter((text) => text.includes("signs in through") || text.includes("not signed in on this Household")));
+    const quiet = [[], [], [], []] as string[][];
+    try {
+      const run = claude ? undefined : await g.scoutRun();
+      await g.turn(plugin, false);
+      await waitFor(() => g.notices(bot).includes(told), 5000);
+      // Past the grace period: nothing else (no lapse notice), and nobody else told.
+      await Bun.sleep(1500);
+      await g.reload();
+      expect(notices()).toEqual(quiet.map((each, at) => ([A, B, C, S][at] === bot ? [told] : each)));
+      if (run) expect(g.notices(run).filter((text) => text.includes("signs in through") || text.includes("not signed in"))).toEqual([]);
+      // Status and doctor: the off words, not "not signed in".
+      if (claude) {
+        expect(g.placed(A)).toBe(true);
+        const signedOut = (await g.status()).signedOut ?? [];
+        expect(signedOut.map(signedOutLine)).toEqual([`key ${key} (Claude sign-in): its bots (${W}/${A}, ${W}/${S}) get no answers: ${words}`]);
+      } else {
+        expect(await g.problem(B)).toBe(`key '${key}': ${words}`);
+        expect(((await g.status()).signedOut ?? []).map(signedOutLine)).toEqual([`key ${key} (ChatGPT subscription): its bots (${W}/${B}, ${W}/${run}) get no answers: ${words}`]);
+      }
+      // A restart while off: nothing new told, the same words.
+      await daemon.stop();
+      daemon = await g.start({ signinGraceMs: 300 }, claude ? [A, B, C, S] : [A, C, S]);
+      await Bun.sleep(1000);
+      await g.reload();
+      expect(notices()).toEqual(quiet.map((each, at) => ([A, B, C, S][at] === bot ? [told] : each)));
+      if (!claude) expect(await g.problem(B)).toBe(`key '${key}': ${words}`);
+      // On again: served, placed, the off state gone, nothing more told.
+      await g.turn(plugin, true);
+      await waitFor(() => g.gatewayToken(key) !== "" && g.placed(bot), 15_000);
+      await Bun.sleep(1000);
+      expect(await g.problem(bot)).toBeUndefined();
+      expect((await g.status()).signedOut ?? []).toEqual([]);
+      expect(notices()).toEqual(quiet.map((each, at) => ([A, B, C, S][at] === bot ? [told] : each)));
+    } finally {
+      await daemon.stop();
+      g.provider.stop();
+    }
+  }, 90_000);
+}
+
+test("A real lapse with its plugin on keeps the lapse words: B's ChatGPT token runs out while its renewal can't finish; after the grace period B is unavailable as not signed in, its chat told to sign in again once, never the off words", async () => {
+  const g = await p6Gate();
+  // B's store due, usable for a few seconds more (its keeper withdraws a token its margin before it ends); its renewal
+  // held (it never lands).
+  writeFileSync(join(g.codexHome, "auth.json"), storeText({ expiresAt: Date.now() + USABLE_MARGIN_MS + 5000, issuedAt: Date.now() - 9 * HOUR, account: CODEX_ACCOUNT, refresh: "refresh-lapsing" }), { mode: 0o600 });
+  let release!: () => void;
+  g.codexHold.gate = () => new Promise<void>((resolve) => { release = resolve; });
+  const daemon = await g.start({ signinGraceMs: 300 });
+  try {
+    expect(g.placed(B)).toBe(true);
+    await waitFor(() => g.notices(B).some((text) => text.includes("not signed in on this Household any more")), 20_000);
+    expect(await g.problem(B)).toBe(`key '${CHATGPT_KEY}': ChatGPT subscription is not signed in (no token)`);
+    expect(g.notices(B).filter((text) => text.includes("sign in again"))).toHaveLength(1);
+    expect(g.notices(B).filter((text) => text.includes("signs in through"))).toEqual([]);
+  } finally {
+    release?.();
+    await daemon.stop();
+    g.provider.stop();
+  }
+}, 60_000);
 
 test("Claude sign-in off: its key's token withdrawn at once (its gateway file emptied, its pair kept); A stays placed and its requests are refused 403 in the off words, never sent; C on its API key is untouched; on again, the pair's token is served and A is answered", async () => {
   const g = await p6Gate();
@@ -557,3 +635,23 @@ test("Values never in plugin code (D4): every function Claude Code and Codex des
   const all = recorded.join("\n");
   for (const [what, value] of Object.entries(values)) expect({ what, found: all.includes(value) }).toEqual({ what, found: false });
 }, 90_000);
+
+test("A lapse under way when its plugin is turned off ends as the off: B's token gone and its grace period running, ChatGPT sign-in turned off tells B in the off words only, never the lapse's \"sign in again\" once the grace period is over", async () => {
+  const g = await p6Gate();
+  writeFileSync(join(g.codexHome, "auth.json"), storeText({ expiresAt: Date.now() + USABLE_MARGIN_MS + 4000, issuedAt: Date.now() - 9 * HOUR, account: CODEX_ACCOUNT, refresh: "refresh-lapsing" }), { mode: 0o600 });
+  let release!: () => void;
+  g.codexHold.gate = () => new Promise<void>((resolve) => { release = resolve; });
+  const daemon = await g.start({ signinGraceMs: 3000 });
+  try {
+    // Its token withdrawn (the lapse's grace period starts), then the plugin turned off within it.
+    await waitFor(() => g.gatewayToken(CHATGPT_KEY) === "", 20_000);
+    await g.turn("codex-chatgpt", false);
+    await Bun.sleep(4500);
+    await g.reload();
+    expect(g.notices(B).filter((text) => text.includes("signs in through") || text.includes("not signed in"))).toEqual(["🤖 Coder gets no answers: key <b>chatgpt</b> signs in through plugin <b>ChatGPT sign-in</b>, which is off. Messages wait."]);
+  } finally {
+    release?.();
+    await daemon.stop();
+    g.provider.stop();
+  }
+}, 60_000);

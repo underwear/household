@@ -121,7 +121,7 @@ import { AgentModels } from "./agent-models";
 import { agentRoutes, chatTools, environmentTools, networkTools, placeTools, toolFailureLog, type AgentRoutes, type ToolProvider } from "./agent-routes";
 import { sourceUseOf, withdrawnKeyUse, type AgentAdapter } from "../core/agent";
 import { HarnessRegistry } from "./harness-registry";
-import { DEFAULT_AGENT, harnessLayouts, harnessVariableClashes, reservedVariableClashes, reservedVariableWarning, keptFence, keptSecrets, keptHarnessNames, keptNotice, harnessOffNotice, knownAgents, offHarness, variableClashWarning, knownCredentialSources, knownDataContributors, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, withHeldWorkspaces, type Agents, type KeptPet, type LastGood, type PlacedPet, type PromptSections, type SignedOutKey, type UnplacedPet } from "./agents";
+import { DEFAULT_AGENT, harnessLayouts, harnessVariableClashes, reservedVariableClashes, reservedVariableWarning, keptFence, keptSecrets, keptHarnessNames, keptNotice, harnessOffNotice, knownAgents, offHarness, variableClashWarning, knownCredentialSources, knownDataContributors, lapseNoticeTargets, setupCatalogOf, placeEffective, readiness, signedOutKeys, signinLapsedNotice, sourceOffNotice, withHeldWorkspaces, type Agents, type KeptPet, type LastGood, type PlacedPet, type PromptSections, type SignedOutKey, type UnplacedPet } from "./agents";
 import { openChannels, unavailableWords } from "./channels";
 import { channelChecks, type ChannelChecks } from "./channel-fields";
 import { ChatWatches } from "./chat-watches";
@@ -711,6 +711,11 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   let keptTold = new Set<string>();
   /** The bots whose chat was told their harness's plugin was turned off, once each time it is (until placed again). */
   const offTold = new Set<string>();
+  /**
+   * Each sign-in key's source as the last reload found it: off or not. A reload finding it off where the one before
+   * found it on tells its bots, once (p6-design.md §4.9); a start that finds it off has nothing before it, so tells none.
+   */
+  let sourceOffWas = new Map<string, boolean>();
   /**
    * The workspaces whose config as written cannot apply (an owner its platform cannot have, more than its budget), by
    * name, with why, as the last reload held them: paused, on every reload until fixed, through the unavailable path.
@@ -1672,7 +1677,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         const extra: PluginStatus[] = [...(unknown ? [{ id: "local", label: "local plugins", state: "failed", reason: `unknown until the plugin records can be read (${unknown})` }] : []), ...(loop ? [{ id: "local", label: "local plugins", state: "failed", reason: START_LOOP_WORDS }] : [])];
         return shown.length || extra.length ? { plugins: [...shown, ...extra] } : {};
       })(),
-      ...(() => { const signedOut = signedOutKeys([...placed, ...keylessNow()], appliedHousehold?.keys ?? [], (key) => sourceValues.hasToken(key), (key) => sourceValues.hasEnded(key), (key) => confirmedState(pluginSignins.withheld(key), key.name)); return signedOut.length ? { signedOut } : {}; })(),
+      ...(() => { const signedOut = signedOutKeys([...placed, ...keylessNow()], appliedHousehold?.keys ?? [], (key) => sourceValues.hasToken(key), (key) => sourceValues.hasEnded(key), (key) => confirmedState(pluginSignins.withheld(key), key.name), (key) => sourceValues.sourceOff(key)); return signedOut.length ? { signedOut } : {}; })(),
       ...(() => { const pin = msbPin(pets.msbEnv(), pets.storageIdentities(), pets.msbExecutable(), pets.msbReach()); return pin ? { msbPin: pin } : {}; })(),
     };
   };
@@ -2104,7 +2109,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       staged = sourceValues.prepare(household.houses, (house, secret) => candidates.some((pet) => pet.house === house && (pet.secrets ?? []).some((each) => each.name === secret)), options.identities ?? appliedIdentities, { placed: candidates, keys: household.keys });
       // The key sources' first looks done: one snapshot of the sign-ins' tokens, which readiness and the credentials share.
       const signins = await staged.signins;
-      ({ ready: wanted, unready } = readiness(offered, household.keys, signins.tokens));
+      ({ ready: wanted, unready } = readiness(offered, household.keys, signins.tokens, (key) => sourceValues.sourceOff(key)));
       noteKeyless(offered, unready, options.grow === true);
       for (const each of unready) pauseIn(pausing, each);
       // Found unable to run: no access from this moment, before anything is published or written (P2). So for an agent
@@ -2264,7 +2269,9 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       lapsing.delete(key);
       void enqueue(async () => {
         const household = appliedHousehold;
-        if (!household || sourceValues.hasToken(key)) return;
+        // Its source turned off (now, or within the grace period) is no lapse (p6-design.md §4.9): its bots were told so
+        // once at the reload that found it off (`sourceOffWas`), never "sign in again".
+        if (!household || sourceValues.hasToken(key) || sourceValues.sourceOff(key)) return;
         if (refusingOn(key).length) await applyPlacement(household, placed);
         // Whichever step found it gone (this one, or a reload or grant meanwhile): their chats are told, never holding up
         // the queue (a messenger slow or failing). A bot of a paused workspace is said to be paused instead, not this.
@@ -3361,6 +3368,23 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         offTold.add(name);
         void chat.notice(house, pet, harnessOffNotice(lifecycleTitle(house, pet), off.pluginLabel), "notice", "home").catch(() => {});
       }
+      // Each bot on a sign-in whose plugin was turned off since the last reload is told so, once, at once (§4.9): its
+      // `empty` bots stay placed (refused at the gateway), its `refuse` ones are unavailable; never a helper (a paused
+      // workspace's bots are neither: unavailable for their workspace, told that instead).
+      const sourceOffNow = new Map<string, boolean>();
+      for (const key of household.keys) {
+        const off = sourceValues.sourceOff(key.name);
+        sourceOffNow.set(key.name, off !== undefined);
+        if (!off || sourceOffWas.get(key.name) !== false) continue;
+        const keyOf = (house: string, pet: string) => household.houses.find((each) => each.name === house)?.pets.find((each) => each.name === pet)?.key;
+        const onKey = [...wanted.map(({ house, pet }) => ({ house, pet })), ...unavailable.filter((each) => each.state.needs === "key")]
+          .filter(({ house, pet }) => keyOf(house, pet) === key.name && roleWord(household, house, pet) === "bot");
+        for (const { house, pet } of onKey) {
+          events.info(`bot ${house}/${pet}: key '${key.name}' gets no token: its sign-in's plugin is off; its chat is told`);
+          void chat.notice(house, pet, sourceOffNotice(lifecycleTitle(house, pet), key.name, off), "notice", "home").catch(() => {});
+        }
+      }
+      sourceOffWas = sourceOffNow;
       // What waited from the run before is checked once, now that the bots are placed: one whose bot is gone, replaced,
       // not running or revoked, or whose connection is gone, is cancelled; the rest wait again, decidable from now on.
       // (What the bots were answering as Household stopped is told after the reconcile: `delivery.tellInterrupted` below.)

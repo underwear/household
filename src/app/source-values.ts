@@ -870,6 +870,19 @@ export class SourceValues {
     }
   }
 
+  /**
+   * Whether sign-in `key`'s source is off now (its plugin turned off, or a stored source with none registered), as the
+   * gateway refuses its requests (`source-off`): with its plugin when known. A failed one is not off (N3).
+   */
+  sourceOff(key: string): { plugin?: { id: string; label: string } } | undefined {
+    const id = this.managedSourceOf(key);
+    if (id === undefined) return undefined;
+    const source = this.keySources().find((each) => each.id === id);
+    if (!source) return this.storedSource(id) ? {} : undefined;
+    if (this.failedNow(source) || this.keySourceOn(source)) return undefined;
+    return source.plugin ? { plugin: { id: source.plugin.id, label: source.plugin.label } } : {};
+  }
+
   /** Whether sign-in `key`'s source said it has ended (until a renewal starts or a token comes): what status says of it. */
   hasEnded(key: string): boolean { return this.keysInForce?.ended.has(key) ?? false; }
 
