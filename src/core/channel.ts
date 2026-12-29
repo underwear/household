@@ -57,8 +57,11 @@ export const CHOICE_TAG = /^[A-Za-z0-9_-]{16,32}$/;
 /** A tag as given back with a press, if it is one (`CHOICE_TAG`); undefined for anything else. */
 export const choiceTag = (value: unknown): string | undefined => (typeof value === "string" && CHOICE_TAG.test(value) ? value : undefined);
 
-/** `rows` with `tag` on them (`Choices.tag`): a copy, the rows as they are. */
-export const taggedChoices = (rows: Choices, tag: string): Choices => Object.assign(rows.map((row) => [...row]), { tag });
+/**
+ * `rows` with `tag` on them (`Choices.tag`): a copy, the rows as they are. The tag is not enumerable: a messenger that
+ * walks the rows any way (`Object.values`, `for…in`) meets rows only; one that knows of it reads `choices.tag`.
+ */
+export const taggedChoices = (rows: Choices, tag: string): Choices => Object.defineProperty(rows.map((row) => [...row]), "tag", { value: tag, enumerable: false });
 /**
  * A button that opens an address instead of answering (Telegram: an inline URL button). Pressing it comes back as
  * nothing: it is only a way there (a place's own thread, …).

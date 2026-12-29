@@ -5,13 +5,14 @@ import { scoutDecision } from "../../src/app/scouts";
 import { SecretRequests } from "../../src/app/secret-requests";
 import { telegramPrivate } from "../plugins/telegram-kit";
 import { expect, spyOn, test } from "bun:test";
+import { copyFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Chat, OPEN_PLACE, type Opened, type OwnerCard, type TaggedCard } from "../../src/app/chat";
 import { networkCard } from "../../src/app/network-requests";
 import { describe } from "../../src/app/live";
 import { Dialogs } from "../../src/app/dialogs";
 import type { Attachment, FileRef, OutgoingAttachment } from "../../src/core/attachment";
-import { CHOICE_TAG, DownloadRefused, RateLimited, type Choices, type InboundMessage, type MessageRef, type Place, type PostRef, type PostedNotice, type SenderRef } from "../../src/core/channel";
+import { CHOICE_TAG, DownloadRefused, RateLimited, taggedChoices, type Choices, type InboundMessage, type MessageRef, type Place, type PostRef, type PostedNotice, type SenderRef } from "../../src/core/channel";
 import { channelKey, homeProblems, inboxKey, petPlaceKey, topicPlaceKey, type ChannelConfig } from "../../src/core/channels";
 import { knownChannelKinds } from "../../src/app/kinds";
 import { bundledRegistry } from "../plugins/http-channel-kit";
@@ -29,10 +30,10 @@ import { approvalCards } from "../../src/app/approval-cards";
 import { ConnectorWrites, oldCardClosing } from "../../src/app/connector-writes";
 import { MailConnectors } from "../../src/app/mail-connectors";
 import type { MailDriver } from "../../src/infra/mail/client";
-import { ApprovalService } from "../../src/app/approvals";
+import { ApprovalService, type ReaskAt } from "../../src/app/approvals";
 import { ApprovalBlobStore } from "../../src/infra/approval-blob-store";
 import { EXPORTED_HEADLINE, scrubExportedApprovals, type RunLineage, type StoredApproval } from "../../src/infra/approval-store";
-import { cardTagsOf, type AdoptedPost, type ApprovalOperationDescriptor } from "../../src/core/approval-records";
+import { cardDeliveryWords, cardTagsOf, type ApprovalOperationDescriptor } from "../../src/core/approval-records";
 import { Database } from "bun:sqlite";
 import { z } from "zod";
 import { whatsappApprovalPreview } from "../../src/infra/whatsapp/operations";
@@ -4675,12 +4676,12 @@ async function mailRun(dir: string, lineage: RunLineage, options: { channels?: C
   const claimed = records.approvals.claimStart({ lineage, now: Date.now(), provider: () => true, operation: () => true, blobs: () => true });
   // As the daemon wires them: a press naming a card's tag is taken on its card; after a restart, asked again on that post.
   let service: ApprovalService | undefined;
-  let adoptBy: ((record: StoredApproval, post: AdoptedPost) => Promise<boolean> | undefined) | undefined;
+  let reaskBy: ((record: StoredApproval, at: ReaskAt) => Promise<boolean> | undefined) | undefined;
   const run = setup({ records, ...(options.redact ? { redact: options.redact } : {}), taggedCard: async (house, channel, tag, post) => service?.pressTagged(house, channel, tag, post) });
   await run.chat.setHouses([work(options.channels)]);
   // As the daemon wires it: a fresh card up again closes what an earlier run left open (`closeWhenUp`).
   let closeOld: () => void = () => {};
-  service = new ApprovalService({ store: records.approvals, blobs: () => blobs, ...(options.now ? { now: options.now } : {}), ...(options.closeWhenUp ? { cardUp: () => closeOld() } : {}), adoptCard: (record, post) => adoptBy?.(record, post) });
+  service = new ApprovalService({ store: records.approvals, blobs: () => blobs, ...(options.now ? { now: options.now } : {}), ...(options.closeWhenUp ? { cardUp: () => closeOld() } : {}), askCardAgain: (record, at) => reaskBy?.(record, at) });
   service.keep(claimed.kept);
   const life = records.incarnations.ensure("work", "sibling", "bot")?.id;
   const writes = new ConnectorWrites(records, undefined, Date.now, 600_000, () => life, undefined, service);
@@ -4698,7 +4699,7 @@ async function mailRun(dir: string, lineage: RunLineage, options: { channels?: C
     return run.chat.closeCard(record.house, card, { name: record.agent }, closing.text, closing.line);
   });
   closeOld = () => { void close(); };
-  adoptBy = (record, post) => writes.adopt(record, post) ?? mail.adopt(record, post);
+  reaskBy = (record, at) => writes.reask(record, at) ?? mail.reask(record, at);
   return { records, blobs, run, service, mail, calls, ask, close, connection };
 }
 
@@ -5004,7 +5005,7 @@ test("#165 QA B4/F4 and E2: a card that did land though its post's answer was un
     expect(noticeRefs(channel)).toHaveLength(1);
     expect(r.service.cardDelivery(r.record())).toMatchObject({ state: "unconfirmed", problem: "uncertain" });
     const hint = r.writes.status({ house: "work", pet: "sibling" }, () => true)[0]!.card!.hint;
-    expect(hint).toContain("the messenger's answer was unclear (none in time, one Household can't read, or its own trouble), so the card may be in the chat, and may still be answered there: if its buttons do nothing, resend it, or decide in Approvals");
+    expect(hint).toContain("Household could not confirm its card is up in the chat: the messenger's answer was unclear; if its latest card is in the chat, it can still be answered there");
     // Its post carried a tag, kept with its record (where it went, its ref unknown), never written to the log.
     const tag = channel.noticeTags[0]!;
     expect(tag).toMatch(CHOICE_TAG);
@@ -5198,7 +5199,9 @@ test("#165 a press after a restart on a card whose post's answer was lost: its t
   await after.mail.repost(adopted);
   const channel = after.run.opened[0]!;
   expect(channel.noticeCalls).toBe(0);
-  expect(after.service.cardDelivery(after.records.approvals.get(record!.id)!)).toMatchObject({ state: "none" });
+  // Not confirmed, not «no card»: it may be up, and can be answered there, or resent.
+  expect(after.service.cardDelivery(after.records.approvals.get(record!.id)!)).toEqual({ state: "unconfirmed", problem: "uncertain", attempts: 0, resendable: true });
+  expect(cardDeliveryWords(after.service.cardDelivery(after.records.approvals.get(record!.id)!)!)).toBe("Card not delivered yet: Household could not confirm its card is up in the chat: the messenger's answer was unclear; if its latest card is in the chat, it can still be answered there");
   // The owner presses the card that landed before the restart.
   await channel.press(orphan, 0, "Send", { place: SIBLING, tag });
   await waitFor(() => after.records.approvals.get(record!.id)!.state === "done");
@@ -5233,6 +5236,423 @@ test("#165 after a restart, a confirmed card's tag names only its own post: pres
   expect(after.records.approvals.get(record!.id)).toMatchObject({ state: "pending", cards: [{ ref: record!.cards[0]!.ref }] });
   expect(after.calls.filter((call) => call.op === "send")).toHaveLength(0);
   await after.run.chat.stop();
+}, 15_000);
+
+/** A durable change's operation of the tests' own (as a plugin's connector's would be): its content a text. */
+const DURABLE_SEND: ApprovalOperationDescriptor<{ text: string }> = {
+  provider: "connector:google", id: "test.send", version: 1, keys: "writes", content: z.strictObject({ text: z.string() }),
+  preview: (content) => ({ kind: "change", where: "Test", action: "Send a text", facts: [{ label: "Text", value: content.text }], shown: ["text"] }),
+  request: (content, seed) => ({ text: content.text, seed }),
+};
+
+/**
+ * A run of a durable connector change's cards over the database and blobs in `dir` (its lineage `lineage`): a real chat,
+ * its approval cards, the connector's writes with DURABLE_SEND bound (`bind: false`: not, as a connector not made;
+ * `execute`: what carrying it out waits on), the start's claim made, as the daemon wires them.
+ */
+async function durableCardRun(dir: string, lineage: RunLineage, options: { execute?: () => Promise<unknown>; bind?: boolean } = {}) {
+  const records = new SqliteStore(join(dir, "household.db")), blobs = new ApprovalBlobStore(join(dir, "approval-blobs.db"));
+  const claimed = records.approvals.claimStart({ lineage, now: Date.now(), provider: () => true, operation: () => true, blobs: () => true });
+  let service: ApprovalService | undefined;
+  let reaskBy: ((record: StoredApproval, at: ReaskAt) => Promise<boolean> | undefined) | undefined;
+  const run = setup({ records, endedCard: (house, channel, post) => service?.endedCard(house, channel, post), taggedCard: async (house, channel, tag, post) => service?.pressTagged(house, channel, tag, post) });
+  await run.chat.setHouses([work()]);
+  service = new ApprovalService({ store: records.approvals, blobs: () => blobs, askCardAgain: (record, at) => reaskBy?.(record, at) });
+  service.keep(claimed.kept);
+  const life = records.incarnations.ensure("work", "sibling", "bot")?.id;
+  const writes = new ConnectorWrites(records, approvalCards(run.chat, () => "UTC").connector, Date.now, 600_000, () => life, undefined, service);
+  reaskBy = (record, at) => writes.reask(record, at);
+  const sent: unknown[] = [];
+  if (options.bind !== false) writes.bind(DURABLE_SEND as ApprovalOperationDescriptor, {
+    authorize: () => {},
+    execute: async (context: { id: string }, content: unknown) => { sent.push(DURABLE_SEND.request(content as { text: string }, context.id, [])); return options.execute ? options.execute() : { ok: true }; },
+  }, undefined, "core");
+  const ask = (text: string) => writes.run({
+    caller: { house: "work", pet: "sibling" }, provider: "google", connection: "conn-1", account: "me@example.org", operation: "test.send", params: { text }, clientRequestId: `durable-${text}`,
+    signal: new AbortController().signal, validate: () => {}, execute: async (): Promise<unknown> => { throw new Error("a durable change runs by name"); },
+    durable: { descriptor: DURABLE_SEND as ApprovalOperationDescriptor, accountId: "subject-1", prepare: async () => ({ content: { text }, blobs: [], review: { text } }) },
+  });
+  const record = () => records.approvals.list().at(-1)!;
+  // As a crash leaves them: nothing stopped first (a graceful stop would end what is under way).
+  const close = () => { records.close(); blobs.close(); };
+  return { records, run, service, writes, sent, ask, record, close };
+}
+
+test("#165 a durable connector change after a restart: its lost card is taken by its tag (through the connector's writes); its decision refused there, it waits; after a second restart that card says to answer the fresh card, which carries it out once", async () => {
+  const dir = tempDir();
+  let last: string | undefined;
+  const lineage: RunLineage = { read: () => last, write: (next) => { last = next; } };
+  const first = await durableCardRun(dir, lineage);
+  first.service.adopt(() => undefined);
+  loseAnswers(first.run.opened[0]!);
+  void first.ask("hello").catch(() => {});
+  await waitFor(() => first.records.approvals.list()[0] !== undefined && first.service.cardDelivery(first.record())?.problem === "uncertain");
+  const lost = noticeRefs(first.run.opened[0]!)[0]! as PostRef;
+  const tag = first.run.opened[0]!.noticeTags[0]!;
+  const id = first.record().id;
+  first.close();
+  // Restarted, its connector not made: taken by its tag through the writes; its decision refused for now, it still
+  // waits, the refusal said under its buttons.
+  const second = await durableCardRun(dir, lineage, { bind: false });
+  expect(second.service.adopt(() => undefined)).toEqual([id]);
+  const channel = second.run.opened[0]!;
+  await channel.press(lost, 0, "Approve change", { place: SIBLING, tag });
+  await waitFor(() => channel.calls.some((call) => call.startsWith(`choices ${lost}: {Approve change}{Don't change} — `)));
+  expect(second.records.approvals.get(id)).toMatchObject({ state: "pending", cards: [{ ref: lost, run: second.records.approvals.run }] });
+  expect(second.sent).toEqual([]);
+  second.close();
+  // Restarted again: a fresh card where it was; the taken one says to answer that, and the fresh one carries it out.
+  const third = await durableCardRun(dir, lineage);
+  third.run.opened[0]!.calls.push("(earlier traffic)", "(earlier traffic)"); // its refs never those of the runs before
+  const adopted = third.service.adopt(() => undefined);
+  await third.writes.repost(adopted);
+  const cards = third.records.approvals.get(id)!.cards;
+  expect(cards).toHaveLength(2);
+  const fresh = cards[1]!.ref as PostRef;
+  const now = third.run.opened[0]!;
+  expect(await now.press(lost, 0, "Approve change", { place: SIBLING, tag })).toBe("Household restarted: answer the new card below");
+  await now.press(fresh, 0, "Approve change", { place: SIBLING });
+  await waitFor(() => third.records.approvals.get(id)!.state === "done");
+  expect(third.sent).toEqual([{ text: "hello", seed: id }]);
+  await waitFor(() => third.records.approvals.get(id)!.cards[1]!.closed === true);
+  await third.run.chat.stop();
+  third.close();
+}, 20_000);
+
+test("#165 restarted right after a press on a taken card claimed its change: it may have happened, nothing waits or is resent, a press says it was answered", async () => {
+  const dir = tempDir();
+  let last: string | undefined;
+  const lineage: RunLineage = { read: () => last, write: (next) => { last = next; } };
+  const first = await durableCardRun(dir, lineage, { execute: () => new Promise(() => {}) });
+  first.service.adopt(() => undefined);
+  const channel = first.run.opened[0]!;
+  loseAnswers(channel);
+  void first.ask("hello").catch(() => {});
+  await waitFor(() => first.records.approvals.list()[0] !== undefined && first.service.cardDelivery(first.record())?.problem === "uncertain");
+  const lost = noticeRefs(channel)[0]! as PostRef;
+  const tag = channel.noticeTags[0]!;
+  const id = first.record().id;
+  await channel.press(lost, 0, "Approve change", { place: SIBLING, tag });
+  await waitFor(() => first.sent.length === 1);
+  first.records.close();
+  const second = await durableCardRun(dir, lineage);
+  second.service.adopt(() => undefined);
+  expect(second.records.approvals.get(id)!.state).toBe("unknown");
+  expect(second.service.resendCard(id)).toEqual({ refused: "It no longer waits for a decision" });
+  expect(await second.run.opened[0]!.press(lost, 0, "Approve change", { place: SIBLING, tag })).toBe("Already answered");
+  expect(second.sent).toEqual([]);
+  await second.run.chat.stop();
+  second.close();
+}, 20_000);
+
+test("#165 a split card taken by its tag keeps its number, and its result replies to the piece pressed: two long requests answered out of order", async () => {
+  const r = await cardRun();
+  const channel = r.opened[0]!;
+  channel.splitNotices = 60;
+  loseAnswers(channel, undefined, 2);
+  const one = r.writes.run(r.input("long-1"));
+  await waitFor(() => r.records.approvals.list().length === 1 && r.service.cardDelivery(r.record())?.problem === "uncertain");
+  const two = r.writes.run({ ...r.input("long-2"), params: { to: "+34600111222", text: "Running late" } });
+  await waitFor(() => noticeRefs(channel).length === 4 && r.records.approvals.list().every((each) => r.service.cardDelivery(each)?.problem === "uncertain"));
+  const [, oneLast, , twoLast] = noticeRefs(channel) as PostRef[];
+  const [oneTag, twoTag] = channel.noticeTags;
+  expect(channel.calls.filter((call) => call.startsWith("notice ")).map((call) => /<i>(Card \d)<\/i>/.exec(call)?.[1]).filter(Boolean)).toEqual(["Card 1", "Card 2"]);
+  expect(r.records.approvals.list().map((each) => cardTagsOf(each.data)[0]!.number)).toEqual([1, 2]);
+  // The second first.
+  await channel.press(twoLast!, 0, "Send", { place: SIBLING, tag: twoTag! });
+  expect(await two).toEqual({ sent: true });
+  await waitFor(() => channel.calls.some((call) => call.startsWith(`reply ${twoLast} `) && call.includes("Sent ✓")));
+  await channel.press(oneLast!, 0, "Send", { place: SIBLING, tag: oneTag! });
+  expect(await one).toEqual({ sent: true });
+  await waitFor(() => channel.calls.some((call) => call.startsWith(`reply ${oneLast} `) && call.includes("Sent ✓")));
+  const results = channel.calls.filter((call) => call.startsWith("reply ") && call.includes("Sent ✓"));
+  expect(results).toEqual([expect.stringMatching(new RegExp(`^reply ${twoLast} [^:]*Sibling: → Card 2 · `)), expect.stringMatching(new RegExp(`^reply ${oneLast} [^:]*Sibling: → Card 1 · `))]);
+  // No other card number was made for either.
+  expect(channel.calls.some((call) => call.includes("Card 3"))).toBe(false);
+  expect(r.executed()).toBe(2);
+  await r.chat.stop();
+});
+
+test("#165 a tagged press while its request is being decided in the admin is told so, its buttons left; once decided, a press says where, its buttons gone; it runs once", async () => {
+  const gate = Promise.withResolvers<void>();
+  const r = await cardRun({ recheck: () => gate.promise });
+  const channel = r.opened[0]!;
+  loseAnswers(channel);
+  const run = r.writes.run(r.input("deciding"));
+  await waitFor(() => r.service.cardDelivery(r.record())?.problem === "uncertain");
+  const [lost] = noticeRefs(channel) as PostRef[];
+  const tag = channel.noticeTags[0]!;
+  const admin = r.admin("approve");
+  await waitFor(() => r.service.cardAskable(r.record().id) === "deciding");
+  expect(await channel.press(lost!, 0, "Send", { place: SIBLING, tag })).toBe("It is being decided already");
+  expect(channel.calls.filter((call) => call.startsWith(`resolve ${lost}`))).toEqual([]);
+  gate.resolve();
+  expect(await admin).toEqual({ taken: "approved" });
+  expect(await run).toEqual({ sent: true });
+  expect(await channel.press(lost!, 0, "Send", { place: SIBLING, tag })).toBe("Already decided in the admin");
+  expect(channel.calls).toContain(`resolve ${lost}: Already decided in the admin`);
+  expect(r.executed()).toBe(1);
+  await r.chat.stop();
+});
+
+test("#165 a tagged press whose post can't be taken (its place gone meanwhile) is told so, its buttons left, even when the post was still being made: its answer landing then is never called replaced; a later press takes it", async () => {
+  for (const held of [false, true]) {
+    let sent!: () => void;
+    const r = await cardRun({ held: new Promise<void>((resolve) => { sent = resolve; }) });
+    const channel = r.opened[0]!;
+    const notice = channel.notice.bind(channel);
+    let release!: () => void;
+    const answer = new Promise<void>((resolve) => { release = resolve; });
+    let first: PostRef[] | undefined;
+    if (held) Object.assign(channel, { notice: async (...args: Parameters<FakeChannel["notice"]>) => { const refs = await notice(...args); if (first) return refs; first = refs; await answer; return refs; } });
+    else loseAnswers(channel);
+    const run = r.writes.run(r.input(`gone-${held}`));
+    await waitFor(() => (held ? first !== undefined : r.service.cardDelivery(r.record())?.problem === "uncertain"));
+    const post = (held ? first![0]! : noticeRefs(channel)[0]!) as PostRef;
+    const tag = channel.noticeTags[0]!;
+    const adoptCard = r.chat.adoptCard.bind(r.chat);
+    r.chat.adoptCard = (() => Promise.resolve(undefined)) as typeof r.chat.adoptCard;
+    expect(await channel.press(post, 0, "Send", { place: SIBLING, tag })).toBe("Household can't take this card right now: try again, or decide in Approvals");
+    release();
+    await Bun.sleep(30);
+    expect(channel.calls.filter((call) => call.startsWith(`resolve ${post}`) || call.startsWith(`choices ${post}`))).toEqual([]);
+    expect(channel.replaced).toEqual([]);
+    expect(r.record()).toMatchObject({ state: "pending", cards: [] });
+    r.chat.adoptCard = adoptCard;
+    await channel.press(post, 0, "Send", { place: SIBLING, tag });
+    await waitFor(() => r.record().state === "executing");
+    sent();
+    expect(await run).toEqual({ sent: true });
+    await waitFor(() => channel.replaced.some((edit) => edit.ref === post && lastLine(edit.text).startsWith("Sent ✓")));
+    expect(channel.replaced.map((edit) => lastLine(edit.text))).toEqual(["Sending…", expect.stringMatching(/^Sent ✓ \d\d:\d\d$/)]);
+    expect(noticeRefs(channel)).toEqual([post]);
+    expect(r.executed()).toBe(1);
+    await r.chat.stop();
+  }
+});
+
+test("#165 a post's answer and a press naming its tag in the same turn, either first: one card, never called replaced, sent once", async () => {
+  for (const order of ["press first", "answer first"] as const) {
+    let sent!: () => void;
+    const r = await cardRun({ held: new Promise<void>((resolve) => { sent = resolve; }) });
+    const channel = r.opened[0]!;
+    const notice = channel.notice.bind(channel);
+    const gate = Promise.withResolvers<PostRef[]>();
+    let refs: PostRef[] | undefined;
+    Object.assign(channel, { notice: (...args: Parameters<FakeChannel["notice"]>) => { if (refs) return notice(...args); void notice(...args).then((out) => { refs = out; }); return gate.promise; } });
+    const run = r.writes.run(r.input(`same-turn-${order.replace(" ", "-")}`));
+    await waitFor(() => refs !== undefined);
+    let pressed: Promise<string | void>;
+    if (order === "press first") { pressed = channel.press(refs![0]!, 0, "Send", { place: SIBLING, tag: channel.noticeTags[0]! }); gate.resolve(refs!); }
+    else { gate.resolve(refs!); pressed = channel.press(refs![0]!, 0, "Send", { place: SIBLING, tag: channel.noticeTags[0]! }); }
+    await pressed;
+    await waitFor(() => r.record().state === "executing");
+    sent();
+    expect(await run).toEqual({ sent: true });
+    await waitFor(() => channel.replaced.some((edit) => lastLine(edit.text).startsWith("Sent ✓")));
+    expect(channel.replaced.map((edit) => `${edit.ref} ${lastLine(edit.text)}`)).toEqual([`${refs![0]} Sending…`, expect.stringMatching(new RegExp(`^${refs![0]} Sent ✓ \\d\\d:\\d\\d$`))]);
+    expect(channel.calls.filter((call) => call.startsWith("resolve "))).toEqual([]);
+    expect(channel.noticeCalls).toBe(1);
+    expect(r.executed()).toBe(1);
+    await r.chat.stop();
+  }
+});
+
+test("#165 a malformed entry among a record's tags hides none of the others; a lookup that fails leaves the card's buttons for a later press", async () => {
+  const r = await cardRun();
+  const channel = r.opened[0]!;
+  loseAnswers(channel);
+  const run = r.writes.run(r.input("malformed"));
+  await waitFor(() => r.service.cardDelivery(r.record())?.problem === "uncertain");
+  const record = r.record();
+  r.records.approvals.update(record.id, ["pending"], { data: { ...record.data, cardTags: ["old", 5, null, ...(record.data.cardTags as unknown[])] } }, Date.now());
+  const [lost] = noticeRefs(channel) as PostRef[];
+  const tag = channel.noticeTags[0]!;
+  expect(r.records.approvals.byCardTag("work", tag)?.id).toBe(record.id);
+  const byCardTag = r.records.approvals.byCardTag.bind(r.records.approvals);
+  r.records.approvals.byCardTag = () => { throw new Error("disk I/O error"); };
+  expect(await channel.press(lost!, 0, "Send", { place: SIBLING, tag })).toBe("Household couldn't look this card up: try again in a moment");
+  expect(channel.calls.filter((call) => call.startsWith(`resolve ${lost}`))).toEqual([]);
+  r.records.approvals.byCardTag = byCardTag;
+  await channel.press(lost!, 0, "Send", { place: SIBLING, tag });
+  expect(await run).toEqual({ sent: true });
+  expect(r.executed()).toBe(1);
+  await r.chat.stop();
+});
+
+test("#165 a card's tag is no row: a messenger that walks its choices with Object.values meets rows only, one that knows of it reads choices.tag", async () => {
+  const rows = taggedChoices([["Send"], ["Don't send"]], "AAAAAAAAAAAAAAAAAAAAAA");
+  expect(rows.tag).toBe("AAAAAAAAAAAAAAAAAAAAAA");
+  expect(Object.values(rows)).toEqual([["Send"], ["Don't send"]]);
+  expect(Object.keys(rows)).toEqual(["0", "1"]);
+  expect(JSON.stringify(rows)).toBe('[["Send"],["Don\'t send"]]');
+  // An older messenger walking the rows so still posts the card; its press, with no tag, works as before.
+  const r = await cardRun();
+  const channel = r.opened[0]!;
+  const notice = channel.notice.bind(channel);
+  const seen: (string | undefined)[] = [];
+  Object.assign(channel, { notice: (place: Place, text: string, choices?: Choices, ...rest: [("plain" | "html")?, (readonly MessageRef[])?]) => {
+    seen.push(choices?.tag);
+    return notice(place, text, choices ? Object.values(choices).map((row) => row.map((label) => label)) : undefined, ...rest);
+  } });
+  const run = r.writes.run(r.input("legacy"));
+  await waitFor(() => r.record()?.cards.length === 1);
+  expect(seen[0]).toMatch(CHOICE_TAG);
+  await channel.press(r.record().cards[0]!.ref, 0, "Send", { place: SIBLING });
+  expect(await run).toEqual({ sent: true });
+  await r.chat.stop();
+});
+
+test("#165 a tagged press on a button its post no longer has (stale) takes nothing", async () => {
+  const r = await cardRun();
+  const channel = r.opened[0]!;
+  loseAnswers(channel);
+  const run = r.writes.run(r.input("stale"));
+  await waitFor(() => r.service.cardDelivery(r.record())?.problem === "uncertain");
+  const [lost] = noticeRefs(channel) as PostRef[];
+  const tag = channel.noticeTags[0]!;
+  expect(await channel.press(lost!, 0, "", { place: SIBLING, tag, stale: true })).toBeUndefined();
+  expect(r.record()).toMatchObject({ state: "pending", cards: [] });
+  expect(channel.calls.filter((call) => call.startsWith(`resolve ${lost}`))).toEqual([]);
+  await channel.press(lost!, 0, "Send", { place: SIBLING, tag });
+  expect(await run).toEqual({ sent: true });
+  await r.chat.stop();
+});
+
+test("#165 a record keeps its 4 newest card tags: the 5th post's makes the 1st no card of anything; the 5th is taken", async () => {
+  let clock = Date.now();
+  const r = await cardRun({ now: () => clock });
+  const channel = r.opened[0]!;
+  loseAnswers(channel, undefined, 5);
+  const run = r.writes.run(r.input("five"));
+  await waitFor(() => r.service.cardDelivery(r.record())?.problem === "uncertain");
+  for (let post = 2; post <= 5; post++) {
+    clock += 15_000;
+    expect(r.service.resendCard(r.record().id)).toEqual({ resent: true });
+    await waitFor(() => noticeRefs(channel).length === post && r.service.cardDelivery(r.record())?.problem === "uncertain");
+  }
+  const refs = noticeRefs(channel) as PostRef[];
+  expect(cardTagsOf(r.record().data).map((each) => each.tag)).toEqual(channel.noticeTags.slice(1) as string[]);
+  expect(await channel.press(refs[0]!, 0, "Send", { place: SIBLING, tag: channel.noticeTags[0]! })).toBeUndefined();
+  expect(channel.calls).toContain(`resolve ${refs[0]}: No longer relevant`);
+  await channel.press(refs[4]!, 0, "Send", { place: SIBLING, tag: channel.noticeTags[4]! });
+  expect(await run).toEqual({ sent: true });
+  expect(r.executed()).toBe(1);
+  await r.chat.stop();
+});
+
+test("#165 a tagged press after a restart while Household is still starting, while its change waits deferred, or as Household stops, is told so; its buttons stay", async () => {
+  const dir = tempDir();
+  let last: string | undefined;
+  const lineage: RunLineage = { read: () => last, write: (next) => { last = next; } };
+  const before = await mailRun(dir, lineage);
+  loseAnswers(before.run.opened[0]!);
+  void before.ask().catch(() => {});
+  await waitFor(() => { const record = before.records.approvals.list()[0]; return record !== undefined && before.service.cardDelivery(record)?.problem === "uncertain"; });
+  const lost = noticeRefs(before.run.opened[0]!)[0]! as PostRef;
+  const tag = before.run.opened[0]!.noticeTags[0]!;
+  before.records.close(); before.blobs.close();
+  const after = await mailRun(dir, lineage);
+  const channel = after.run.opened[0]!;
+  expect(await channel.press(lost, 0, "Send", { place: SIBLING, tag })).toBe("Household is still starting: decide in a moment");
+  after.service.adopt(() => undefined, () => "Its connector is being checked: decide in a moment");
+  expect(await channel.press(lost, 0, "Send", { place: SIBLING, tag })).toBe("Its connector is being checked: decide in a moment");
+  after.service.stop();
+  expect(await channel.press(lost, 0, "Send", { place: SIBLING, tag })).toBe("Its connector is being checked: decide in a moment");
+  expect(channel.calls.filter((call) => call.startsWith("resolve "))).toEqual([]);
+  expect(after.calls.filter((call) => call.op === "send")).toHaveLength(0);
+  await after.run.chat.stop();
+}, 15_000);
+
+test("#165 after a restart, a card whose latest post's answer was lost can be resent where it went: a fresh card, the lost one no longer counts; the fresh one sends once", async () => {
+  const dir = tempDir();
+  let last: string | undefined;
+  const lineage: RunLineage = { read: () => last, write: (next) => { last = next; } };
+  const before = await mailRun(dir, lineage);
+  loseAnswers(before.run.opened[0]!);
+  void before.ask().catch(() => {});
+  await waitFor(() => { const record = before.records.approvals.list()[0]; return record !== undefined && before.service.cardDelivery(record)?.problem === "uncertain"; });
+  const [record] = before.records.approvals.list();
+  const lost = noticeRefs(before.run.opened[0]!)[0]! as PostRef;
+  const tag = before.run.opened[0]!.noticeTags[0]!;
+  before.records.close(); before.blobs.close();
+  const after = await mailRun(dir, lineage);
+  await after.mail.repost(after.service.adopt(() => undefined));
+  const channel = after.run.opened[0]!;
+  channel.calls.push("(earlier traffic)", "(earlier traffic)"); // its refs never those of the run before
+  expect(after.service.resendCard(record!.id)).toEqual({ resent: true });
+  await waitFor(() => after.records.approvals.get(record!.id)!.cards.length === 1);
+  expect(await channel.press(lost, 0, "Send", { place: SIBLING, tag })).toBeUndefined();
+  expect(channel.calls).toContain(`resolve ${lost}: No longer relevant`);
+  await channel.press(after.records.approvals.get(record!.id)!.cards[0]!.ref as PostRef, 0, "Send", { place: SIBLING });
+  await waitFor(() => after.records.approvals.get(record!.id)!.state === "done");
+  expect(after.calls.filter((call) => call.op === "send")).toHaveLength(1);
+  await after.run.chat.stop();
+}, 15_000);
+
+test("#165 after a restart with a confirmed card and a newer post whose answer was lost, the fresh card posted makes that newer post's tag no card of anything", async () => {
+  const dir = tempDir();
+  let last: string | undefined;
+  const lineage: RunLineage = { read: () => last, write: (next) => { last = next; } };
+  const before = await mailRun(dir, lineage, { retryMs: [50] });
+  void before.ask().catch(() => {});
+  await waitFor(() => before.records.approvals.list()[0]?.cards.length === 1);
+  // Its channel reloads while the card is up: a newer post follows, whose answer is lost.
+  await before.run.chat.setHouses([work([{ ...DM, token: "telegram-work-2" }])]);
+  const second = before.run.opened.at(-1)!;
+  second.calls.push("(earlier traffic)", "(earlier traffic)", "(earlier traffic)");
+  loseAnswers(second);
+  await waitFor(() => second.noticeTags.length === 1 && cardTagsOf(before.records.approvals.list()[0]!.data).length === 2);
+  await waitFor(() => before.service.cardDelivery(before.records.approvals.list()[0]!)?.problem === "uncertain");
+  const [record] = before.records.approvals.list();
+  const newer = noticeRefs(second)[0]! as PostRef;
+  const newerTag = second.noticeTags[0]!;
+  before.records.close(); before.blobs.close();
+  const after = await mailRun(dir, lineage);
+  await after.mail.repost(after.service.adopt(() => undefined));
+  expect(after.records.approvals.get(record!.id)!.cards).toHaveLength(2);
+  const channel = after.run.opened[0]!;
+  expect(await channel.press(newer, 0, "Send", { place: SIBLING, tag: newerTag })).toBeUndefined();
+  expect(channel.calls).toContain(`resolve ${newer}: No longer relevant`);
+  expect(after.records.approvals.get(record!.id)!.state).toBe("pending");
+  expect(after.calls.filter((call) => call.op === "send")).toHaveLength(0);
+  await after.run.chat.stop();
+}, 15_000);
+
+test("#165 an export keeps no card tags, of a request in any state; the rest of an ended one's history stays, and the live database keeps its tags", async () => {
+  const dir = tempDir();
+  let last: string | undefined;
+  const lineage: RunLineage = { read: () => last, write: (next) => { last = next; } };
+  const mail = await mailRun(dir, lineage);
+  const dm = mail.run.opened[0]!;
+  const asked = mail.ask();
+  await waitFor(() => mail.records.approvals.list()[0]?.cards.length === 1);
+  await dm.press(mail.records.approvals.list()[0]!.cards[0]!.ref as PostRef, 0, "Send", { place: SIBLING });
+  await asked;
+  await waitFor(() => mail.records.approvals.list()[0]!.cards[0]!.closed === true);
+  await mail.run.chat.stop();
+  mail.records.close(); mail.blobs.close();
+  const live = join(dir, "household.db");
+  const tagsIn = (path: string) => { const db = new Database(path); try { return db.query<{ state: string; tags: number | null; cards: number }, []>("SELECT state, json_array_length(data, '$.cardTags') AS tags, json_array_length(cards) AS cards FROM approvals ORDER BY rowid").all(); } finally { db.close(); } };
+  // Ended requests only.
+  const staged = join(tempDir(), "household.db");
+  copyFileSync(live, staged);
+  expect(scrubExportedApprovals(staged, Date.now())).toEqual({ ended: 0, untagged: 1 });
+  expect(tagsIn(staged)).toEqual([{ state: "done", tags: null, cards: 1 }]);
+  const tag = dm.noticeTags[0]!;
+  expect(readFileSync(staged).includes(Buffer.from(tag))).toBe(false);
+  // Mixed: one ended, one waiting.
+  const again = await mailRun(dir, lineage);
+  void again.mail.sendMessage({ house: "work", pet: "sibling" }, again.connection()!, { clientRequestId: "second", to: ["bob@example.org"], subject: "Hi", text: "Hi Bob" }).catch(() => {});
+  await waitFor(() => again.records.approvals.list().some((each) => each.state === "pending" && each.cards.length === 1));
+  await again.run.chat.stop();
+  again.records.close(); again.blobs.close();
+  const mixed = join(tempDir(), "household.db");
+  copyFileSync(live, mixed);
+  expect(scrubExportedApprovals(mixed, Date.now())).toEqual({ ended: 1, untagged: 2 });
+  expect(tagsIn(mixed)).toEqual([{ state: "done", tags: null, cards: 1 }, { state: "cancelled", tags: null, cards: 1 }]);
+  // The live database keeps them: a late press is still answered.
+  expect(tagsIn(live).map((row) => row.tags)).toEqual([1, 1]);
 }, 15_000);
 
 test("#165 QA R1: Household restarted while a card was up and the messenger was down: once a fresh card is up again, the old card is closed too, pointing to it", async () => {
@@ -5425,7 +5845,7 @@ test("an email waiting when a backup was taken, restored from it: its old card i
   // What `house import` puts back: the export's copy, scrubbed (cancelled, its basis gone, its card's headline too:
   // nothing of its record says to whom it was).
   expect(record!.cards[0]!.headline).toBe("Send an email to ann@example.org?");
-  expect(scrubExportedApprovals(join(dir, "household.db"), Date.now())).toBe(1);
+  expect(scrubExportedApprovals(join(dir, "household.db"), Date.now())).toEqual({ ended: 1, untagged: 1 });
   const scrubbed = new SqliteStore(join(dir, "household.db"));
   const kept = scrubbed.approvals.get(record!.id)!;
   scrubbed.close();

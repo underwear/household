@@ -86,15 +86,17 @@ export const cardChannel = (card: Pick<StoredCard, "channel" | "place">): string
 /**
  * The token one post of a record's card was given (`Choices.tag`), kept in its record's `data.cardTags` (never in its
  * `cards`, whose entries an older Household reads strictly), with where that post went: the key of its channel, its place,
- * whether it was split over several posts, the run that posted it, and its ref once it is known (`ref`: the post Household
- * confirmed, or took as the card when a press named its tag). The last one kept is its current post's: only a press with
- * that tag, through that channel, on no other post than its own, is taken as a press on the record's card.
+ * whether it was split over several posts and the number its pieces showed (`number`: «Card 3», a split card's only), the
+ * run that posted it, and its ref once it is known (`ref`: the post Household confirmed, or took as the card when a press
+ * named its tag). The last one kept is its current post's: only a press with that tag, through that channel, on no other
+ * post than its own, is taken as a press on the record's card.
  */
 export interface CardTag {
   tag: string;
   channel: string;
   place: string;
   split: boolean;
+  number?: number;
   run: string;
   ref?: string;
 }
@@ -105,7 +107,7 @@ export const CARD_TAGS_KEPT = 4;
 // Each entry read as it is kept, unknown fields dropped (a later Household may keep more), one that does not parse skipped.
 const cardTagSchema = z.object({
   tag: z.string().regex(CHOICE_TAG), channel: z.string().max(500), place: z.string().max(1000), split: z.boolean(), run: z.string().max(200),
-  ref: z.string().max(1000).optional(),
+  number: z.number().int().min(1).max(1_000_000_000).optional(), ref: z.string().max(1000).optional(),
 });
 
 /** A record's card tags, read from its `data` (`data.cardTags`), oldest first; none when it has none. */
@@ -115,18 +117,22 @@ export function cardTagsOf(data: unknown): CardTag[] {
   return raw.flatMap((each) => {
     const parsed = cardTagSchema.safeParse(each);
     if (!parsed.success) return [];
-    const { ref, ...rest } = parsed.data;
-    return [{ ...rest, ...(ref === undefined ? {} : { ref }) }];
+    const { ref, number, ...rest } = parsed.data;
+    return [{ ...rest, ...(number === undefined ? {} : { number }), ...(ref === undefined ? {} : { ref }) }];
   });
 }
 
-/** A post a press named by its card's tag, taken as the card (`CardTag`): the tag, where it is, its ref, whether it was split. */
+/**
+ * A post a press named by its card's tag, taken as the card (`CardTag`): the tag, where it is, its ref (the piece pressed:
+ * the last of a split card, its buttons' piece), whether it was split and the number its pieces showed.
+ */
 export interface AdoptedPost {
   tag: string;
   channel: string;
   place: string;
   ref: string;
   split: boolean;
+  number?: number;
 }
 
 /** Whether `card` is post `ref` of channel `channel` (its key): the one a press through that channel on `ref` is on. */
@@ -588,7 +594,7 @@ export type CardProblem = "refused" | "unreachable" | "rate-limited" | "uncertai
 /** Each `CardProblem` in words: the same for the owner and the bot (fixed text, nothing of the messenger's). */
 export const CARD_PROBLEM_WORDS: Record<CardProblem, string> = {
   refused: "the messenger refused the post", unreachable: "the messenger could not be reached", "rate-limited": "the messenger asked Household to wait",
-  uncertain: "the messenger's answer was unclear (none in time, one Household can't read, or its own trouble), so the card may be in the chat, and may still be answered there: if its buttons do nothing, resend it, or decide in Approvals", "channel-closed": "its chat channel closed (a reload) while the card was on its way or up",
+  uncertain: "the messenger's answer was unclear; if its latest card is in the chat, it can still be answered there", "channel-closed": "its chat channel closed (a reload) while the card was on its way or up",
   nowhere: "there was no chat to post it in", failed: "the post failed",
 };
 

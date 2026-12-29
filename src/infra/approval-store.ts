@@ -208,9 +208,10 @@ export class SqliteApprovalStore implements ApprovalStore {
   }
 
   byCardTag(house: string, tag: string): StoredApproval | undefined {
-    // Its tags read where they are kept; a row whose data is not JSON has none (`json_valid`). The newest that parses.
+    // Its tags read where they are kept; a row whose data is not JSON has none (`json_valid`), an entry that is no object
+    // is no tag (read only as one: `CASE`, never `json_extract` of a bare string). The newest that parses.
     const rows = this.db.query<Row, [string, string]>(
-      "SELECT * FROM approvals WHERE house = ? AND json_valid(data) AND json_type(data, '$.cardTags') = 'array' AND EXISTS (SELECT 1 FROM json_each(approvals.data, '$.cardTags') WHERE json_extract(json_each.value, '$.tag') = ?) ORDER BY rowid DESC",
+      "SELECT * FROM approvals WHERE house = ? AND json_valid(data) AND json_type(data, '$.cardTags') = 'array' AND EXISTS (SELECT 1 FROM json_each(approvals.data, '$.cardTags') WHERE CASE WHEN json_each.type = 'object' THEN json_extract(json_each.value, '$.tag') END = ?) ORDER BY rowid DESC",
     ).all(house, tag);
     for (const row of rows) {
       const record = toApproval(row);
@@ -408,14 +409,17 @@ export const EXPORTED_UNKNOWN = "Exported while it was being carried out: it may
  * (p2-design.md §3): one being prepared or waiting is cancelled, one under way unknown, and none keeps its basis (what
  * was shown and would be done, its blobs' hashes: blobs are never exported), its parameters, its data (a preview) or
  * its cards' headlines («Send an email to …?»: a card closed after the restore says `EXPORTED_HEADLINE`). The run
- * lineage still cancels anything waiting a copy restored from elsewhere carries. How many were scrubbed; none when the
- * copy has no approvals.
+ * lineage still cancels anything waiting a copy restored from elsewhere carries. No record of any state keeps its cards'
+ * tags (`data.cardTags`: they answer a card); the rest of an ended record's history stays. `ended`: how many the export
+ * ended; `untagged`: how many records lost their tags (ended ones included). Both none when the copy has no approvals.
  */
-export function scrubExportedApprovals(path: string, now: number): number {
+export function scrubExportedApprovals(path: string, now: number): { ended: number; untagged: number } {
   const db = new Database(path);
   try {
-    if (!db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'approvals'").get()) return 0;
+    if (!db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'approvals'").get()) return { ended: 0, untagged: 0 };
     const scrubbed = db.transaction(() => {
+      // A card's tag answers it: never in an export, whatever state its record is in (the rest of its history stays).
+      const untagged = db.run("UPDATE approvals SET data = json_remove(data, '$.cardTags') WHERE json_valid(data) AND json_type(data, '$.cardTags') IS NOT NULL").changes;
       // Its cards' headlines say what it would do (to whom): a generic one instead, each card otherwise as it was (to close it).
       for (const row of db.query<{ id: string; cards: string }, []>("SELECT id, cards FROM approvals WHERE state IN ('preparing', 'pending', 'executing')").all()) {
         let cards: unknown;
@@ -426,10 +430,10 @@ export function scrubExportedApprovals(path: string, now: number): number {
       // Nor what it would send in any other column: its parameters and what is kept with it (a preview) go too.
       const waiting = db.run("UPDATE approvals SET state = 'cancelled', detail = ?, basis = NULL, params = 'null', data = '{}', updated_at = ?, ended_at = ? WHERE state IN ('preparing', 'pending')", [EXPORTED_DETAIL, now, now]).changes;
       const underWay = db.run("UPDATE approvals SET state = 'unknown', detail = ?, basis = NULL, params = 'null', data = '{}', updated_at = ?, ended_at = ? WHERE state = 'executing'", [EXPORTED_UNKNOWN, now, now]).changes;
-      return waiting + underWay;
+      return { ended: waiting + underWay, untagged };
     })();
-    // Rewritten whole: what the scrubbed bases held never survives in the copy's free pages.
-    if (scrubbed) db.run("VACUUM");
+    // Rewritten whole: what the scrubbed bases and tags held never survives in the copy's free pages.
+    if (scrubbed.ended || scrubbed.untagged) db.run("VACUUM");
     return scrubbed;
   } finally {
     db.close();

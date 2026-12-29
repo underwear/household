@@ -3,7 +3,7 @@ import { SlackBot } from "../../src/plugins/slack/bot.ts";
 import { SlackChannel } from "../../src/plugins/slack/channel.ts";
 import { slackError, SlackWebApi } from "../../src/plugins/slack/api.ts";
 import { parseInbound, type SlackPayload } from "../../src/plugins/slack/events.ts";
-import { blocks, pieces, choiceBlocks, quietMarkdown } from "../../src/plugins/slack/render.ts";
+import { blocks, pieces, choiceBlocks, choiceValue, quietMarkdown } from "../../src/plugins/slack/render.ts";
 import type { SlackApi } from "../../src/plugins/slack/api.ts";
 import type { InboundMessage, MessageRef, SenderRef } from "../../src/core/channel";
 import { DownloadRefused, RateLimited, StatusGone } from "../../src/core/channel";
@@ -171,6 +171,39 @@ test("#165 a card's tag rides in each button's value after its index and comes b
   await s.bot.take(press(`0.${tag}`, "1700000004.000003")); // its index is not its action's
   expect(s.received).toHaveLength(1);
   expect(s.received[0]).toMatchObject({ kind: "choice", index: 1, label: "Don't send", answersTo: post, tag });
+});
+
+test("#165 a card whose post's answer was lost: a press on it brings back its text, so its buttons can be taken away (resolved, or a split card's result beside it) with its text left as it is", async () => {
+  for (const how of ["resolve", "split"] as const) {
+    const s = setup();
+    await s.channel.ensurePlace(pet);
+    s.fail("chat.postMessage", Object.assign(new Error("timeout"), { postFailure: "uncertain" }));
+    const tag = "A".repeat(22);
+    await expect(s.channel.notice(pet, "Send it?", Object.assign([["Send"]], { tag }))).rejects.toThrow("timeout");
+    const thread = s.state.get(`slack.TTEST.DTEST.thread.${pet.id}`)!;
+    const ts = "1700000001.000007";
+    await s.bot.take({ type: "block_actions", team: { id: "TTEST" }, user: { id: "UOWNER" }, channel: { id: "DTEST" }, container: { message_ts: ts }, message: { ts, thread_ts: thread, text: "🏠 *Household* Send it?" }, actions: [{ action_id: "household_choice_0", value: `0.${tag}`, action_ts: "1700000004.000001", text: { text: "Send" } }] });
+    const pressed = s.received[0] as Extract<InboundMessage, { kind: "choice" }>;
+    expect(pressed).toMatchObject({ kind: "choice", index: 0, tag });
+    if (how === "resolve") await s.channel.resolve(pressed.answersTo, "No longer relevant");
+    else { await s.channel.setChoices(pressed.answersTo, []); await s.channel.notice(pet, "→ Card 1 · Send it?: Sent ✓ 09:41"); }
+    const update = s.calls.find((call) => call.method === "chat.update")!;
+    expect(update.params).toMatchObject({ ts, text: "🏠 *Household* Send it?" });
+    expect(JSON.stringify(update.params.blocks)).not.toContain("household_choice");
+    expect(JSON.stringify(update.params.blocks)).toContain("Send it?");
+    if (how === "resolve") expect(JSON.stringify(update.params.blocks)).toContain("No longer relevant");
+    else expect(JSON.stringify(s.calls.filter((call) => call.method === "chat.postMessage").at(-1)!.params.text)).toContain("Sent ✓ 09:41");
+  }
+});
+
+test("#165 a button's value is read strictly: text only, its index as written (no leading zero), a tag of 16 to 32 characters or none", () => {
+  const tag = (n: number) => "a".repeat(n);
+  expect(choiceValue("1")).toEqual({ index: 1 });
+  expect(choiceValue("0")).toEqual({ index: 0 });
+  expect(choiceValue("999")).toEqual({ index: 999 });
+  expect(choiceValue(`1.${tag(16)}`)).toEqual({ index: 1, tag: tag(16) });
+  expect(choiceValue(`1.${tag(32)}`)).toEqual({ index: 1, tag: tag(32) });
+  for (const value of [1, [1], "01", "1000", "1.", `1.${tag(15)}`, `1.${tag(33)}`, "", undefined, null, { toString: () => "1" }]) expect(choiceValue(value)).toBeUndefined();
 });
 
 test("status is one editable post with stop, then deleted; errors retain core semantics", async () => {

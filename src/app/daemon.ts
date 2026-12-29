@@ -1332,9 +1332,9 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     store: records.approvals, log: (line) => events.info(line), blobs: () => approvalBlobs, gate: revocations, timezone: () => timezone,
     // A fresh card up again (its channel takes posts now): the old cards left open meanwhile are closed too.
     cardUp: () => { void closeOldCards(); },
-    // A press after a restart naming the tag of a card whose post's answer was lost: asked again on that post, by the
-    // first that knows the record (a connector's change through the writes, a connector's own such as an email).
-    adoptCard: (record, post) => connectorWrites.adopt(record, post) ?? connectors.reduce<Promise<boolean> | undefined>((found, connector) => found ?? connector.adopt?.(record, post), undefined),
+    // After a restart, a card whose newest post's answer was lost, asked again (a resend, or a press naming its tag taking
+    // that post): by the first that knows the record (a connector's change through the writes, a connector's own such as an email).
+    askCardAgain: (record, at) => connectorWrites.reask(record, at) ?? connectors.reduce<Promise<boolean> | undefined>((found, connector) => found ?? connector.reask?.(record, at), undefined),
     ...(deps.approvalTimers ? { after: deps.approvalTimers } : {}),
   });
   const connectorWrites = new ConnectorWrites(records, approvals.connector, Date.now, undefined, incarnationOf, revocations, approvalService);

@@ -193,11 +193,17 @@ export interface OwnerCard<S> {
   /** The card is up: its handle, to rewrite it later (`rewrite`), after it is answered, and how to end it with no state kept. */
   posted?(notice: PostedCard): void;
   /**
-   * A token for its post about to be made in channel `channel` (its key) at `place` (`split`: over several posts), carried
-   * in its buttons (`Choices.tag`) where the messenger can: a press naming it is how a post whose answer was lost is found
-   * again (`adoptCard`). None: posted without one. Asked once per post; never for a card taken as a post already there.
+   * A token for its post about to be made in channel `channel` (its key) at `place` (`split`: over several posts, showing
+   * `number`, «Card 3»), carried in its buttons (`Choices.tag`) where the messenger can: a press naming it is how a post
+   * whose answer was lost is found again (`adoptCard`). None: posted without one. Asked once per post; never for a card
+   * taken as a post already there.
    */
-  tagFor?(where: { channel: string; place: string; split: boolean }): string | undefined;
+  tagFor?(where: { channel: string; place: string; split: boolean; number?: number }): string | undefined;
+  /**
+   * The post a press took as this card while this post of it was being made (by its tag), said before this post was given
+   * up for it: whenever this post's answer comes, it is never this card's (nor said to be replaced).
+   */
+  takenAs?(): string | undefined;
   /**
    * The card is not up, and nothing of it waits any more (the promise resolves undefined): there was nowhere to post it,
    * its channel refused it or could not be reached, or a reload took its channel while it was posted or up (that card
@@ -912,14 +918,14 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     let spot: Spot;
     try { spot = this.channels.chosenPlace(house, pet, this.channels.publicPlace(house, { id: post.place, kind: "pet-thread", title: pet }).id); } catch { return Promise.resolve(undefined); }
     if (!spot.channel || spot.channel.oneWay || spot.place.id !== post.place || spot.key !== post.channel) return Promise.resolve(undefined);
-    return this.ownerCardAt(house, pet, spot, card, signal, undefined, { ref: post.ref as PostRef, split: post.split });
+    return this.ownerCardAt(house, pet, spot, card, signal, undefined, { ref: post.ref as PostRef, split: post.split, ...(post.number !== undefined ? { number: post.number } : {}) });
   }
 
   /**
    * `bound`: the pet as bound when the operation the card belongs to began (`bind`); bound now when left out. `adopt`: a
    * post of it already up (`adoptCard`): taken as it, nothing posted.
    */
-  private ownerCardAt<S>(house: string, pet: string, at: Spot, card: OwnerCard<S>, signal: AbortSignal, bound?: Bound, adopt?: { ref: PostRef; split: boolean }): Promise<S | undefined> {
+  private ownerCardAt<S>(house: string, pet: string, at: Spot, card: OwnerCard<S>, signal: AbortSignal, bound?: Bound, adopt?: { ref: PostRef; split: boolean; number?: number }): Promise<S | undefined> {
     // Nothing is pressed in a one-way channel: the card goes where the pet's owner can answer it (its home, else the web chat).
     const spot = at.channel?.oneWay ? this.household(house, pet, undefined, false).spot ?? at : at;
     if (signal.aborted) return Promise.resolve(undefined);
@@ -942,7 +948,9 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
     let pieces: number;
     try { pieces = channel.noticePosts?.(referenced(`Card ${this.cardNumber + 1}`), card.format) ?? 1; }
     catch (error) { this.unposted(house, pet, card, this.unpostedOf(error), true); return Promise.resolve(undefined); }
-    const reference = pieces > 1 ? `Card ${++this.cardNumber}` : undefined;
+    // A post taken as the card (`adopt`) keeps the number its pieces showed when posted (none kept: a new one).
+    const number = adopt ? (adopt.split ? adopt.number ?? ++this.cardNumber : undefined) : pieces > 1 ? ++this.cardNumber : undefined;
+    const reference = number !== undefined ? `Card ${number}` : undefined;
     const posting = reference ? referenced(reference) : card.text;
     // An approval is granted only for what the owner sees in full (D-50): one too long to show everywhere is never
     // posted, and the request it is for is refused (its own failure path tells the bot).
@@ -995,18 +1003,22 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       // Its token in its buttons, where the card gives one (an approval's): a press naming it finds this card again.
       let choices = first.choices;
       try {
-        const tag = choiceTag(card.tagFor?.({ channel: spot.key, place: spot.place.id, split: pieces > 1 }));
+        const tag = choiceTag(card.tagFor?.({ channel: spot.key, place: spot.place.id, split: pieces > 1, ...(number !== undefined ? { number } : {}) }));
         if (tag !== undefined) choices = taggedChoices(first.choices, tag);
       } catch { /* posted without one */ }
       try { noticed = channel.notice(spot.place, posting, choices, card.format); } catch (error) { noticed = Promise.reject(error); }
     }
     void noticed.then((refs) => {
-      // Landing after a press took it as its card (by its tag, its answer late): that card's now, nothing more of this one.
-      if (!adopt && refs.length > 0 && this.cards.has(postKey(house, spot.key, refs.at(-1)!))) { finish(); return; }
+      // Given up while it was posted, for a post a press took as the card by its tag (`takenAs`, said before it was given
+      // up), or landing once that post is followed: that card's business, nothing of this post recorded, followed or
+      // edited (it is that very post; or, the post taken failing, it is left as it is, its buttons answered by a later press).
+      if (!adopt && (card.takenAs?.() !== undefined || (refs.length > 0 && this.cards.has(postKey(house, spot.key, refs.at(-1)!))))) { finish(); return; }
       if (!adopt) this.live.replied(live, { channel, place: spot.place });
       this.posted(house, who, spot.place, refs, { kind: "household" }, posting, "card");
       const posted = refs.at(-1)!;
       ref = posted;
+      // A post taken as the card is its piece pressed (its buttons'): its first piece unknown, its answer and result reply
+      // to that piece instead.
       start = refs[0];
       split = adopt ? adopt.split : refs.length > 1;
       // Followed as the post of this channel: only a press through it moves the card (D11).

@@ -41,9 +41,13 @@ export function pieces(lib: Refuse, text: string, limit = 2800, labelled = false
 /** A tag as Household gives one (`Choices.tag`): carried in each button's value after its index; anything else left out. */
 const TAG = /^[A-Za-z0-9_-]{16,32}$/;
 
-/** The index and the tag (when there is one) a button's value names; undefined for a value Household never made. */
-export function choiceValue(value: string): { index: number; tag?: string } | undefined {
-  const match = /^(\d{1,3})(?:\.([A-Za-z0-9_-]{16,32}))?$/.exec(value);
+/**
+ * The index (as Household writes it: no leading zero) and the tag (when there is one) a button's value names; undefined
+ * for anything else (a value Household never made, or not text at all).
+ */
+export function choiceValue(value: unknown): { index: number; tag?: string } | undefined {
+  if (typeof value !== "string") return undefined;
+  const match = /^(0|[1-9]\d{0,2})(?:\.([A-Za-z0-9_-]{16,32}))?$/.exec(value);
   return match ? { index: Number(match[1]), ...(match[2] === undefined ? {} : { tag: match[2] }) } : undefined;
 }
 

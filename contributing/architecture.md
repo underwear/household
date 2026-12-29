@@ -886,8 +886,24 @@ its buttons' press data and gives it back with a press. Each post gets a fresh o
 (no answer in time, an unreadable one) Household never learns its reference; an owner's press naming the newest tag of a
 waiting record, through the channel it was made for, on a post no confirmed tag already names, makes that post the card
 (`ApprovalService.pressTagged`, `Chat.adoptCard`): in this run through the loop asking for it (`approval-cards.ts`,
-`adopt`), after a restart through its provider (`adoptCard` in `connector-writes.ts`). The press then goes through the
-card as any press, so the owner check, the decision rules and the single claim still hold.
+`adopt`), after a restart through its provider (`reaskCard` in `connector-writes.ts`, which also resends such a card
+after a restart). The press then goes through the card as any press, so the owner check, the decision rules and the
+single claim still hold. Details that matter:
+- The tag entry keeps the split card's number («Card 3») so an adopted card keeps it; the pressed piece stands in for an
+  unknown first piece as what its result replies to.
+- A post being made that a press takes over says so first (`OwnerCard.takenAs`), so its answer landing later is never
+  recorded, followed or called replaced.
+- A press that can't be taken while the request still waits (starting, deferred, being decided, stopping, a failed
+  lookup, a place gone) is answered in words and leaves the buttons; one whose request ended or was claimed meanwhile
+  gets the ended words and loses them. Only an unknown, older or foreign tag is "No longer relevant".
+- `taggedChoices` makes the tag non-enumerable, so a messenger walking the rows with `Object.values` sees rows only.
+- Slack keeps a card's text only once its post is answered; a button event brings the text back for one whose answer
+  was lost, so its buttons can be taken away.
+- Exports drop `data.cardTags` from every record (`scrubExportedApprovals`); the live database keeps them so a late
+  press is still answered.
+- The tag is not secret from someone who can read the chat: a bot reading a Slack channel through the Slack connector
+  sees it in a button's value. It can't use it: only the owner's press through the messenger counts, and a bot posts no
+  buttons of Household's.
 A kind of channel is described by a `ChannelKindSpec` and its messenger by a `PlatformSpec` (`core/channels.ts`); the
 web form and the config check are drawn from these descriptions. A channel in household.yaml is an envelope: the
 config's schema reads its `kind` (any name) and what every channel has (`name`, `note`, `pets`, `default`) and passes

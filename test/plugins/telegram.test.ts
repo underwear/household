@@ -8,6 +8,7 @@ import { pluginLib } from "../../src/app/plugin-host";
 import { testRuntime } from "./telegram-kit";
 import { splitText } from "../../src/plugins/telegram/split.ts";
 import { renderStatus } from "../../src/plugins/telegram/status.ts";
+import { pressedChoice } from "../../src/plugins/telegram/keyboard.ts";
 import type { Update } from "../../src/plugins/telegram/updates.ts";
 import type { FileRef } from "../../src/core/attachment";
 import { DownloadRefused, RateLimited, StatusGone, type External, type InboundMessage, type MessageRef, type PostRef, type SenderRef } from "../../src/core/channel";
@@ -747,6 +748,25 @@ test("#165 a card's tag rides in each button's data after its index, within Tele
   expect(received).toHaveLength(1);
   expect(received[0]).toMatchObject({ kind: "choice", answersTo: `telegram.123456.${OWNER}.81`, index: 1, label: "Don't send", tag });
   expect(api.sent("answerCallbackQuery")[1]).toEqual({ callback_query_id: "t2", text: "This button is no longer active" });
+});
+
+test("#165 a button's data is read strictly: text only, its index as written (no leading zero), a tag of 16 to 32 characters or none", () => {
+  const tag = (n: number) => "a".repeat(n);
+  expect(pressedChoice("1")).toEqual({ index: 1 });
+  expect(pressedChoice("0")).toEqual({ index: 0 });
+  expect(pressedChoice("999")).toEqual({ index: 999 });
+  expect(pressedChoice(`1.${tag(16)}`)).toEqual({ index: 1, tag: tag(16) });
+  expect(pressedChoice(`1.${tag(32)}`)).toEqual({ index: 1, tag: tag(32) });
+  for (const data of [1, [1], "01", "1000", "1.", `1.${tag(15)}`, `1.${tag(33)}`, "", undefined, null, { toString: () => "1" }]) expect(pressedChoice(data)).toBeUndefined();
+});
+
+test("#165 a tagged press on a button its message no longer has is stale, its tag passed on with it (Household takes nothing of it)", async () => {
+  const { api, received, open, listen } = setup();
+  listen(open());
+  const tag = "b".repeat(22);
+  api.push({ callback_query: { id: "s1", from: OLEG, message: { message_id: 82, chat: { id: OWNER }, text: "Send it?", reply_markup: { inline_keyboard: [] } }, data: `0.${tag}` } });
+  await waitFor(() => received.length === 1);
+  expect(received[0]).toMatchObject({ kind: "choice", index: 0, label: "", stale: true, tag });
 });
 
 test("a later piece of a pet's text that opens like a notice gets the place's title too", async () => {

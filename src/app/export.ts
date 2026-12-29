@@ -163,7 +163,8 @@ async function exportHeld(
     log(`database: snapshot, schema ${schema}`);
     // No change waiting for approval leaves with an export: cancelled in its copy, nothing of what it would do kept.
     const scrubbed = scrubExportedApprovals(join(staging, BACKUP.database), Date.now());
-    if (scrubbed) log(`database: ${scrubbed} change(s) waiting for approval or under way ended in the export`);
+    if (scrubbed.ended) log(`database: ${scrubbed.ended} change(s) waiting for approval or under way ended in the export`);
+    if (scrubbed.untagged) log(`database: the card tags of ${scrubbed.untagged} change(s) left out of the export`);
     const ca = TLS_FILES.filter((name) => existsSync(join(paths.tlsDir, name)));
     mkdirSync(join(staging, BACKUP.tls), { mode: 0o700 });
     for (const name of ca) {

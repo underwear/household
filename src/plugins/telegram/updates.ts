@@ -255,7 +255,7 @@ function whereOf(message: TelegramMessage, placeOf: ChatContext["placeOf"]): { t
 function choiceOf(callback: CallbackQuery, { chat: id, prefix: chat, placeOf }: ChatContext): Parsed {
   const { from, message } = callback;
   if (message?.chat.id !== id) return { skipped: `a press in another chat` };
-  const pressed = pressedChoice(callback.data ?? "");
+  const pressed = pressedChoice(callback.data);
   if (pressed === undefined) return { skipped: "a press on a button Household did not make", answer: INACTIVE };
   const { index, tag } = pressed;
   const label = message.reply_markup?.inline_keyboard.flat().find((button) => "callback_data" in button && button.callback_data === callback.data)?.text;

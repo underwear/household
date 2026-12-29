@@ -112,7 +112,9 @@ export function approvalCards(chat: Pick<Chat, "ownerCard" | "endCard"> & Partia
         /** This post's tag (`OwnerCard.tagFor`), or the taken post's. */
         let tag = adoption?.post.tag;
         let taken = false;
-        if (!adoption) hooks?.delivery?.({ attempt, posting: true, abandon: () => superseded.abort(), adopt: (post) => { const queued = queue(post); superseded.abort(); return queued; } });
+        /** The post a press took as the card while this one was being made: said before this one is given up for it. */
+        let takenAs: string | undefined;
+        if (!adoption) hooks?.delivery?.({ attempt, posting: true, abandon: () => superseded.abort(), adopt: (post) => { takenAs = post.ref; const queued = queue(post); superseded.abort(); return queued; } });
         let answer: unknown;
         try {
           // Its end is written once, by `end`, whichever way it ends: never «the request closed» before «Expired». Where it
@@ -129,8 +131,9 @@ export function approvalCards(chat: Pick<Chat, "ownerCard" | "endCard"> & Partia
             cancelledText: () => replacedWords(superseded.signal.aborted ? REPLACED_LINE : OUTCOME_FOLLOWS_LINE).text,
             cancelledLine: () => replacedWords(superseded.signal.aborted ? REPLACED_LINE : OUTCOME_FOLLOWS_LINE).line,
             unposted: (why: UnpostedCard) => { failed = why; },
+            takenAs: () => takenAs,
             // The token its post carries, kept with its record first: a press naming it finds this card (`adopt`).
-            ...(adoption ? {} : { tagFor: (where: { channel: string; place: string; split: boolean }) => (tag = hooks?.tag?.(where)) }),
+            ...(adoption ? {} : { tagFor: (where: { channel: string; place: string; split: boolean; number?: number }) => (tag = hooks?.tag?.(where)) }),
           };
           const asking = AbortSignal.any([signal, superseded.signal]);
           answer = adoption ? await (chat.adoptCard?.(house, pet, fresh?.life, adoption.post, shown, asking) ?? undefined)

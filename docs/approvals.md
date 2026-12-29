@@ -28,14 +28,11 @@ may restart while the card is on its way or up. Household keeps track of the car
 - **It tries again on its own** a few times, never sooner than the messenger asked. A post that may still have
   arrived (the messenger didn't answer in time, answered with something Household can't read, or had trouble of its
   own) is never repeated by itself.
-- **A card that arrived anyway can still be answered.** Each post of a card carries its own unguessable token in its
-  buttons, and Household keeps it with the request. When you press a card whose post Household never heard back
-  about, the token tells it which request the card is for: from then on that message is the card, its outcome is
-  written on it, and this still works after a restart. Only the newest post of a waiting request counts this way, and
-  only your press: a card replaced by a resend says it is no longer relevant, and one for a request that already
-  ended says how it ended. Telegram and Slack carry the token; with a messenger that doesn't, such a card's buttons do
-  nothing, so resend it or decide on the Approvals page.
-- **Until a card you can answer is up,** the change shows **Card not delivered** on the Approvals page, in
+- **A card that arrived anyway can still be answered.** If Household couldn't confirm that its latest card reached the
+  chat, you can still answer that card in Telegram or Slack while the change waits, even after a restart, and its
+  outcome is written on it. If a replacement card arrives, answer that one instead: the older one no longer counts. If
+  the buttons don't work (another messenger, say), decide on the Approvals page or resend the card when you can.
+- **Until a card is confirmed up,** the change shows **Card not delivered** on the Approvals page, in
   `house approvals` and in `house status` (`house doctor` warns about it too), with why. The bot learns the same when
   it checks on the request, but only the kind of failure, never what the messenger said. The change keeps waiting and
   nothing is done.
@@ -43,8 +40,9 @@ may restart while the card is on its way or up. Household keeps track of the car
   repeating the request with the same request id. A resend is possible a short while after a failed post, and only
   once the messenger's own wait is over; the page and `house approvals show` say from when. A bot can resend a card at
   most once a minute.
-- **After a restart,** a change whose fresh card couldn't go where its first card was has no card to answer: decide it
-  on the Approvals page or from the terminal. Its card can't be resent then. If the messenger was down when Household
+- **After a restart,** a change whose card had been confirmed up, and whose fresh card couldn't go where that card was,
+  has no card to answer: decide it on the Approvals page or from the terminal. Its card can't be resent then. One whose
+  latest card was never confirmed can still be answered there, or resent. If the messenger was down when Household
   started, the old card is closed once a fresh card gets through.
 - **A card replaced by a newer one** (its channel restarted while it was up) loses its buttons and says to answer the
   newer card, where the messenger still lets Household edit it. If it doesn't (the channel now uses another bot), the
@@ -82,7 +80,8 @@ However many cards it takes, the first decision counts and the change runs at mo
   after the start Household checks that the bot that asked is still there and still allowed; until then deciding
   answers "Household is still starting". Its old card in the chat then says to answer
   the new card below, and a fresh card follows in the same place (when at least two minutes remain, at most three
-  times); otherwise decide on the Approvals page. A press on an old card's buttons says the same and decides nothing.
+  times); otherwise decide on the Approvals page. A press on an old card's buttons says the same and decides nothing
+  (a latest card whose delivery was never confirmed is the exception: see When a card doesn't arrive).
   A change that was being carried out when Household stopped is marked **May have happened** and never runs again. Until Household's WhatsApp linked device is back online after a
   restart, deciding on a WhatsApp change answers that WhatsApp is not connected, and the change keeps waiting: decide
   again a minute later.
