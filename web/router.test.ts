@@ -11,8 +11,9 @@ test("workspace and bot bookmarks redirect to the renamed paths without rewritin
     ["/workspaces/work/bots/owl/agent", "/workspaces/work/bots/owl/harness"],
     ["/houses/work/pets/owl/monitoring", "/workspaces/work/bots/owl/resources"],
     ["/houses/work/pets/owl/sideworkers", "/workspaces/work/sideworkers"],
-    ["/houses/work/scouts/owl/access", "/workspaces/work/scouts/owl/access"],
-    ["/houses/work/capabilities/deploy", "/workspaces/work/capabilities/deploy"],
+    // Earlier releases' named scouts and capabilities: the Scouts page, where they are listed, inert.
+    ["/houses/work/scouts/owl/access", "/workspaces/work/scouts"],
+    ["/houses/work/capabilities/deploy", "/workspaces/work/scouts"],
     ["/houses/house%2Fpets/pets/agent/agent", "/workspaces/house%2Fpets/bots/agent/harness"],
     ["/houses/work/scout-default", "/workspaces/work/scouts"],
   ] as const;

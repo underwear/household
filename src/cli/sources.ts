@@ -45,6 +45,10 @@ export interface SourceValues {
   note?: string;
   value?: string;
   set?: string[];
+  /** Hidden from bots from the start (`--hide-from-bots`), in the same edit. */
+  hidden?: boolean;
+  /** "Scouts may use" (`--scouts`): refused, a credential source's never reaches a scout. */
+  scouts?: boolean;
 }
 
 /** How a command reads a form's fields here: a secret one hidden at a terminal (else from stdin), another asked. */
@@ -127,20 +131,23 @@ async function sourceOf(paths: Paths, house: string, id: string): Promise<Source
 export async function addSecretFrom(paths: Paths, house: string, name: string, values: SourceValues, io: FormIo = terminalForm()): Promise<string[]> {
   if (values.value !== undefined) throw new UsageError("a secret from a credential source takes no --value: its source gives it");
   if (!values.env) throw new UsageError("say the variable bots find its placeholder in: --env VAR");
+  // A credential source's value never reaches a scout: refused before anything is asked, as the route refuses it.
+  if (values.scouts) throw new UsageError("a secret from a credential source never reaches a scout: leave out --scouts");
   const source = await sourceOf(paths, house, values.from);
   const hosts = listOf(values.hosts);
   // A host the source gives no values for: the secret's placeholder is refused there (403), never filled. Said, as the
   // admin's dialog says it.
   const outside = hostsOutside(hosts ?? [], source.hosts);
   const warning = outside.length ? [`warning: ${source.label} gives values only for ${source.hosts.join(", ")}: requests to ${outside.join(", ")} that carry this secret are refused, never filled`] : [];
-  const secret = { name, env: values.env, ...(hosts?.length ? { hosts } : {}), ...(values.header ? { header: values.header } : {}), ...(values.note ? { note: values.note } : {}) };
+  const secret = { name, env: values.env, ...(hosts?.length ? { hosts } : {}), ...(values.header ? { header: values.header } : {}), ...(values.note ? { note: values.note } : {}), ...(values.hidden ? { hidden: true } : {}) };
+  const audience = values.hidden ? "hidden from bots and sideworkers" : `bots get a placeholder in ${values.env} from their next VM`;
   if (values.account !== undefined) {
     if (values.set?.length) throw new UsageError("--set is for a new account's form: leave out --account to add one");
     // The account as listed when fetched (its version): one changed, or removed and added again, since is refused.
     const chosen = source.accounts.find((each) => each.id === values.account);
     if (!chosen) throw new HouseholdError(`no ${inline(source.label)} account ${inline(values.account)} in workspace '${inline(house)}': add it first (its form), then the secret`);
     await api<{ secrets: SecretView[] }>(paths, "POST", `/api/houses/${enc(house)}/secrets`, { ...secret, from: { source: source.id, revision: source.revision, account: values.account, version: chosen.version } });
-    return [`secret '${house}/${name}' added: its value from ${source.label} account ${values.account}; bots get a placeholder in ${values.env} from their next VM`, ...warning];
+    return [`secret '${house}/${name}' added: its value from ${source.label} account ${values.account}; ${audience}`, ...warning];
   }
   const form = source.flows[0];
   if (!form) throw new HouseholdError(`${inline(source.label)}'s accounts can't be added here`);
@@ -154,7 +161,7 @@ export async function addSecretFrom(paths: Paths, house: string, name: string, v
   return [
     ...(made ? [`${source.label} account ${made.account} (${made.label}) added to workspace '${house}'`] : []),
     ...(made?.warning ? [`warning: ${made.warning}`] : []),
-    `secret '${house}/${name}' added: its value from ${source.label}${made ? ` account ${made.account}` : ""}; bots get a placeholder in ${values.env} from their next VM`,
+    `secret '${house}/${name}' added: its value from ${source.label}${made ? ` account ${made.account}` : ""}; ${audience}`,
     ...warning,
   ];
 }

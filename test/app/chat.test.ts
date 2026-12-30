@@ -2951,6 +2951,20 @@ test("closing words come only from the turn going on: a queued turn that ends fi
   await chat.stop();
 });
 
+test("a one-way channel's places offer no placement: no sideworker or scout is ever placed there, and the list says so", async () => {
+  const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], fields: { port: 8790, replyText: "Got it." } };
+  const { chat, byKey } = setup();
+  await chat.setHouses([work([HTTP, DM])]);
+  byKey.get(`work/${channelKey(HTTP)}`)!.oneWay = true;
+  const places = chat.places("work", "sibling");
+  const endpoint = places.filter((place) => place.channelKind === "http-endpoint");
+  expect(endpoint.length).toBeGreaterThan(0);
+  expect(endpoint.every((place) => place.placement.length === 0)).toBe(true);
+  for (const place of endpoint) expect(() => chat.spawnPlace("work", "sibling", place.id)).toThrow("Sideworkers and scouts cannot be placed in a one-way channel");
+  expect(places.some((place) => place.channelKind !== "http-endpoint" && place.placement.length > 0)).toBe(true);
+  await chat.stop();
+});
+
 test("a bot whose only channel is one-way gets its secret prompt in the web chat", async () => {
   const HTTP: ChannelConfig = { kind: "http-endpoint", name: "HomePod", token: "endpoint-token-0123456789", chat: "homepod", pets: ["sibling"], fields: { port: 8790, replyText: "Got it." } };
   const { chat, byKey, records } = setup();
@@ -3527,13 +3541,12 @@ test("guests' presses never act: on every Household card in a group, with topics
 /** The web chat's own place of `pet` in work (its channel is minted after the configured ones). */
 const webPlace = (pet: string) => petPlaceKey(pet, "web:admin");
 
-test("the web chat: every bot and every helper of one has its own place there, a probe none; no inbox, no shared place", async () => {
+test("the web chat: every bot and every helper of one has its own place there; no inbox, no shared place", async () => {
   const { chat, webs, calls, headers } = setup();
   const house = work();
   house.pets.push(
     { name: "sw-same", chatPlace: SIBLING, sideworker: { parent: "sibling", cwd: "/tmp" } },
     { name: "scout-1", scout: { definition: "general", parent: "sibling", homePath: "/tmp", instructions: "x", network: { kind: "allowlist", allow: [] } } },
-    { name: "scout-probe", scout: { probe: true, definition: "general", parent: "sibling", homePath: "/tmp", instructions: "x", network: { kind: "allowlist", allow: [] } } },
   );
   house.channels = [{ ...DM, pets: [...DM.pets, "sw-same", "scout-1"] }];
   await chat.setHouses([house]);
@@ -3547,8 +3560,6 @@ test("the web chat: every bot and every helper of one has its own place there, a
   await chat.hostWrite("work", "sibling", "and you?");
   expect(calls.map((call) => call.split(" ")[1])).toEqual(["work/sw-same", "work/sibling"]);
   expect(headers.map((header) => header.place.id)).toEqual(["pet:sw-same@c2", "pet:sibling@c2"]);
-  // A probe (a capability's test install) talks to nobody: no place there.
-  expect([web("scout-probe"), chat.conversation("work", "scout-probe")?.channels.some((channel) => channel.kind === "web")]).toEqual([[], false]);
   // The web chat's inbox is no place: neither to reply in nor to spawn from.
   await expect(chat.reply("work", "sibling", "everyone", undefined, undefined, "regular", "inbox@c2")).rejects.toThrow("The web chat has no shared place");
   expect(() => chat.spawnPlace("work", "sibling", "inbox@c2")).toThrow("The web chat has no shared place");

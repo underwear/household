@@ -189,8 +189,21 @@ export interface KeysView {
 
 /** An owner's secret as the web UI shows it: never its value (write-only, as the keys'), only what tells it apart. */
 export interface SecretView {
-  onlyForCapabilities?: string[];
   name: string;
+  /** "Hide from bots": no bot or sideworker gets even its placeholder. */
+  hiddenFromBots: boolean;
+  /** "Scouts may use": whether a bot may name it on a scout's Run card (`unavailable`: a credential source's, never). */
+  scouts: "on" | "off" | "unavailable";
+  /**
+   * The old scouts' capabilities whose keys name it (inert since v0.29): v0.28 pauses a workspace whose capability key
+   * names a secret that is gone or that bots get, so showing or deleting it is confirmed (`oldScoutSecretWords`).
+   */
+  oldScouts?: string[];
+  /**
+   * The old scouts' capabilities it is tied to (`oldScoutTies`: those keys', and its own list's): v0.28 judges its
+   * variable within each, so a new variable is confirmed.
+   */
+  oldScoutTies?: string[];
   /** Its value described: last four, length, fingerprint (nothing, for one a credential source gives). */
   credential: CredentialView;
   /** Where its value comes from when a plugin's credential source gives it ("from GitHub App"), and whether it gets one now. */
@@ -424,6 +437,8 @@ export interface WriteView {
   destination?: import("../core/house-inboxes").InboxDestinationView;
   /** A workspace deleted after its credential source accounts were removed: exactly which (`AccountsOutcome`). */
   accounts?: import("../core/secret-sources").AccountsOutcome;
+  /** Saved, but part of what was asked with it was not (a new secret's "Scouts may use"): what, and what to do. */
+  warning?: string;
 }
 
 /** A device sign-in started, as the old routes answer it (TODO(v0.24): goes with them): where to go and the code to enter there. */

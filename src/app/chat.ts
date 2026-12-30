@@ -814,7 +814,8 @@ ${escape(item.text)}${item.url ? "\n\n" + escape(item.url) : ""}`, undefined, "h
       const places = builtin ? [spot.place] : [spot.place, this.channels.inbox(spot.key, spot.channel), ...(topicsAllowed ? spot.channel?.listPlaces?.() ?? [] : [])];
       return places.filter((p, i) => places.findIndex(other => other.id === p.id) === i).map(place => ({
         ...this.channels.publicPlace(house, place), channel: channel.id, channelKind: channel.kind,
-        channelName: channel.name, available: !!spot.channel, canCreatePlace: topicsAllowed && !!spot.channel?.createPlace, placement: place.kind === "topic" ? [] : builtin ? ["thread"] : ["same", "thread"],
+        // No helper is ever placed in a topic or a one-way channel (`spawnPlace`): no placement there.
+        channelName: channel.name, available: !!spot.channel, canCreatePlace: topicsAllowed && !!spot.channel?.createPlace, placement: place.kind === "topic" || spot.channel?.oneWay ? [] : builtin ? ["thread"] : ["same", "thread"],
       }));
     });
   }

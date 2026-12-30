@@ -1,3 +1,4 @@
+import { scoutAccessKey } from "../../src/app/scout-secret-access";
 import { SWEEP_MS } from "../../src/app/approvals";
 import { homesRoot } from "../../src/app/homes";
 import { saveThroughDaemon } from "../../src/app/export";
@@ -25,10 +26,6 @@ import type { Opened } from "../../src/app/chat";
 import { WebChannel } from "../../src/channel-adapters/web";
 import { ConfigStore } from "../../src/infra/config-store";
 import { CONFIG_VERSION } from "../../src/infra/config-migrations";
-import { configSchemas } from "../../src/infra/config-schema";
-
-/** A capability as the config store checks it (with no harness's reserved names: none matter here). */
-const capabilityDefinitionSchema = configSchemas([]).capabilityDefinition;
 import { callControl, serveControl } from "../../src/infra/control-socket";
 import { EventLog } from "../../src/infra/event-log";
 import { resolvePaths, type Paths } from "../../src/infra/paths";
@@ -1191,11 +1188,6 @@ test("each check of a workspace's config that once made the whole config unreada
       ["    features: {inboxes: true}\n    channels:\n      - {kind: telegram-private, token: '" + OTHER + "', chat: 2, pets: [sibling]}\n    inboxes:\n      - {name: feed, title: Feed, enabled: true, intervalSeconds: 3600, channel: '2', pets: [sibling], quiet: [], delivery: announce, initial: new, source: {kind: telegram-bot, token: '" + BOT.replace("token-of", "tokenof") + "'}}\n", "inbox 1 reads a bot a channel or another inbox already reads"],
       ["    volumes:\n      a: {path: /data/shared, access: read, bots: [ghost]}\n", "volume 1 is for a bot this workspace doesn't have"],
       ["    volumes:\n      a: {path: /data/shared, access: write, bots: [sibling]}\n      b: {path: /data/shared/inner, access: read, bots: [sibling]}\n", "volume 1 is read-write, and its folder holds another volume's"],
-      ["    secrets:\n      token: {value: v, hosts: [a.example.com], env: TOKEN}\n    capabilities:\n      - {name: heroku, keys: [{secret: token, via: gateway}]}\n", "capability 1's key 1 is a secret not restricted to this capability"],
-      ["    capabilities:\n      - {name: heroku, owner: nobody}\n", "capability 1 belongs to a scout blueprint this workspace doesn't have"],
-      ["    capabilities:\n      - {name: own, owner: s2}\n    scouts:\n      - {name: s1, description: d, capabilities: [own]}\n      - {name: s2, description: d}\n", "scout blueprint 1's capability 1 is another blueprint's own"],
-      ["    scouts:\n      - {name: s1, description: d, capabilities: [missing]}\n", "scout blueprint 1's capability 1 is none this workspace has"],
-      ["    scouts:\n      - {name: s1, description: d, routine: [sibling]}\n", "scout blueprint 1 is routine, and its network is not limited to exact hosts"],
       ["    secrets:\n      one: {value: v, hosts: [a.example.com], env: TOKEN}\n      two: {value: v, hosts: [b.example.com], env: TOKEN}\n", "secrets 1 and 2 use the same environment variable"],
     ];
     for (const [more, reason] of cases) {
@@ -1604,7 +1596,6 @@ test("a reload asked for after an automatic one already read the config is never
     await config.createHouse(house);
     await config.addPet(house, pet, { key: "claude" });
     await config.setHouseFeatures(house, { features: { scouts: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
-    await config.addScout(house, { name: "breaker", description: "Diagnose incidents", instructions: "", capabilities: [] });
   }
   const daemon = await startDaemon(deps);
   const plane = planes.get(paths.stateDir)!;
@@ -1620,11 +1611,11 @@ test("a reload asked for after an automatic one already read the config is never
     let entered!: () => void;
     const inside = new Promise<void>((resolve) => { entered = resolve; });
     const held = spyOn(plane, "reconcile").mockImplementation(async (...args: Parameters<typeof plane.reconcile>) => { entered(); await gate; held.mockRestore(); return original(...args); });
-    expect(JSON.stringify((await api("POST", "/api/houses/home/scouts/breaker/runs", { task: "look" }))!.body)).toContain("This workspace is paused");
+    expect(JSON.stringify((await api("POST", "/api/houses/home/scout-runs", { task: "look", network: "open" }))!.body)).toContain("This workspace is paused");
     await inside;
     // That reload has read the config. Now workspace work's owner goes wrong too, and a reader there asks again.
     await edit("work");
-    expect(JSON.stringify((await api("POST", "/api/houses/work/scouts/breaker/runs", { task: "look" }))!.body)).toContain("This workspace is paused");
+    expect(JSON.stringify((await api("POST", "/api/houses/work/scout-runs", { task: "look", network: "open" }))!.body)).toContain("This workspace is paused");
     release();
     // The reload under way read the older config; the one asked after it still runs, and pauses work too.
     await untilPaused(paths, "home");
@@ -1674,7 +1665,6 @@ test("readers that keep finding a config that would pause a workspace ask no mor
   await config.createHouse("work");
   await config.addPet("work", "sibling", { key: "claude" });
   await config.setHouseFeatures("work", { features: { scouts: true, sideworkers: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
-  await config.addScout("work", { name: "breaker", description: "Diagnose incidents", instructions: "", capabilities: [] });
   const daemon = await startDaemon(deps);
   const api = (method: string, path: string, body?: object) => callControl<ApiAnswer>(paths.socket, "/api", { method, path, body });
   try {
@@ -1684,7 +1674,7 @@ test("readers that keep finding a config that would pause a workspace ask no mor
     const reloads = () => moved.mock.calls.length;
     const start = reloads();
     for (let i = 0; i < 4; i++) {
-      const run = await api("POST", "/api/houses/work/scouts/breaker/runs", { task: "look" });
+      const run = await api("POST", "/api/houses/work/scout-runs", { task: "look", network: "open" });
       expect(JSON.stringify(run!.body)).toContain("This workspace is paused");
       await Bun.sleep(100);
     }
@@ -1758,7 +1748,6 @@ test("a reload records the digest of the very config it read: a newer edit writt
   await config.createHouse("work");
   await config.addPet("work", "sibling", { key: "claude" });
   await config.setHouseFeatures("work", { features: { scouts: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
-  await config.addScout("work", { name: "breaker", description: "Diagnose incidents", instructions: "", capabilities: [] });
   const daemon = await startDaemon(deps);
   const plane = planes.get(paths.stateDir)!;
   const api = (method: string, path: string, body?: object) => callControl<ApiAnswer>(paths.socket, "/api", { method, path, body });
@@ -1779,7 +1768,7 @@ test("a reload records the digest of the very config it read: a newer edit writt
     expect(await Bun.file(paths.configFile).text()).toBe(invalid);
     void original;
     // A reader finds the invalid config and asks for a reload: never skipped as the config that failed.
-    expect(JSON.stringify((await api("POST", "/api/houses/work/scouts/breaker/runs", { task: "look" }))!.body)).toContain("This workspace is paused");
+    expect(JSON.stringify((await api("POST", "/api/houses/work/scout-runs", { task: "look", network: "open" }))!.body)).toContain("This workspace is paused");
     await untilPaused(paths, "work");
   } finally {
     await daemon.stop();
@@ -1942,9 +1931,7 @@ test("a paused workspace admits no scout or sideworker, by its bot or its owner,
   await config.createHouse("work");
   await config.addPet("work", "sibling", { key: "claude" });
   await config.setHouseFeatures("work", { features: { scouts: true, sideworkers: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
-  await config.addSecret("work", "vmkey", { value: "vm-secret-value-1", hosts: ["api.example.com"], env: "VM_KEY", onlyForCapabilities: ["probe"] });
-  await config.addCapability("work", capabilityDefinitionSchema.parse({ name: "probe", install: "echo", network: { any: false, allow: ["api.example.com"] }, keys: [{ secret: "vmkey", via: "vm", env: "VM_KEY" }] }));
-  await config.addScout("work", { name: "breaker", description: "Diagnose incidents", instructions: "", capabilities: ["probe"] });
+  await config.addSecret("work", "vmkey", { value: "vm-secret-value-1", hosts: ["api.example.com"], env: "VM_KEY", hidden: true });
   const daemon = await startDaemon(deps);
   const api = (method: string, path: string, body?: object) => callControl<ApiAnswer>(paths.socket, "/api", { method, path, body });
   try {
@@ -1952,26 +1939,97 @@ test("a paused workspace admits no scout or sideworker, by its bot or its owner,
     await callControl<ReloadReport>(paths.socket, "/reload");
     expect(await pausedOf(paths)).toEqual(["work"]);
     // Its bot has no access: no tool answers it, a spawn of a sideworker or a scout included.
-    for (const [name, args] of [["sideworker_spawn", { cwd: "/home/agent", task: "x" }], ["scout_spawn", { scout: "breaker", task: "x" }]] as const) {
+    for (const [name, args] of [["sideworker_spawn", { cwd: "/home/agent", task: "x" }], ["scout_spawn", { task: "x", network: "open" }]] as const) {
       const answer = await callMcp(paths, "sibling", { method: "tools/call", params: { name, arguments: args } }).catch((error: Error) => ({ error }));
       expect(JSON.stringify(answer)).not.toContain("\"result\":{\"content\"");
     }
-    // Its owner's own scout run, and a capability test, are refused, saying why; nothing is prepared or launched.
+    // Its owner's own scout run is refused, saying why; nothing is prepared or launched.
     const before = [...runtime.calls];
-    const run = await api("POST", "/api/houses/work/scouts/breaker/runs", { task: "look" });
+    const run = await api("POST", "/api/houses/work/scout-runs", { task: "look", network: "open" });
     expect(run!.status).toBeGreaterThanOrEqual(400);
     expect(JSON.stringify(run!.body)).toContain("This workspace is paused");
-    const test = await api("POST", "/api/houses/work/capabilities/probe/test");
-    expect(JSON.stringify(test!.body)).toContain("This workspace is paused");
     expect(runtime.calls.filter((call) => !before.includes(call) && call.includes("household.work."))).toEqual([]);
     // No VM's storage holds its secret.
     const files = readdirSync(paths.stateDir, { recursive: true }).map(String).filter((file) => existsSync(join(paths.stateDir, file)) && !file.endsWith(".db") && !file.includes("household.db"));
     const holding = files.filter((file) => { try { return readFileSync(join(paths.stateDir, file), "utf8").includes("vm-secret-value-1"); } catch { return false; } });
     expect(holding).toEqual([]);
+    // "Scouts may use" follows its binding there too: rebound and changed back while paused, it is void for good.
+    expect((await api("PUT", "/api/houses/work/secrets/vmkey/scouts", { on: true }))!.status).toBe(200);
+    const scouts = async () => ((await api("GET", "/api/houses/work/secrets"))!.body as { name: string; scouts: string }[]).find((each) => each.name === "vmkey")!.scouts;
+    expect(await scouts()).toBe("on");
+    expect((await api("PATCH", "/api/houses/work/secrets/vmkey", { header: "x-other" }))!.status).toBe(200);
+    expect((await api("PATCH", "/api/houses/work/secrets/vmkey", { header: "authorization" }))!.status).toBe(200);
+    expect(await scouts()).toBe("off");
+    // A workspace deleted takes its record with that write: one made again under its name, with the same secret, before
+    // any reload, starts with none.
+    await config.createHouse("lab");
+    await config.addSecret("lab", "token", { value: "synthetic-lab-token", hosts: ["api.example.com"], env: "LAB_TOKEN" });
+    expect((await api("PUT", "/api/houses/lab/secrets/token/scouts", { on: true }))!.status).toBe(200);
+    await config.deleteHouse("lab");
+    await config.createHouse("lab");
+    await config.addSecret("lab", "token", { value: "synthetic-lab-token", hosts: ["api.example.com"], env: "LAB_TOKEN" });
+    expect(((await api("GET", "/api/houses/lab/secrets"))!.body as { scouts: string }[])[0]!.scouts).toBe("off");
   } finally {
     await daemon.stop();
   }
 }, 15_000);
+
+test("a reload holding an older config never undoes an opt-in made since: a new workspace's secret, a secret rebound and allowed again", async () => {
+  const { paths, config, deps } = setup();
+  await Bun.write(paths.configFile, `version: ${CONFIG_VERSION}\n${await Bun.file(paths.configFile).text()}`);
+  await config.createHouse("work");
+  await config.setHouseFeatures("work", { features: { scouts: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
+  await config.addSecret("work", "sample", { value: "synthetic-sample", hosts: ["example.org"], env: "SAMPLE", hidden: true });
+  const daemon = await startDaemon(deps);
+  const api = (method: string, path: string, body?: object) => callControl<ApiAnswer>(paths.socket, "/api", { method, path, body });
+  const scouts = async (house: string, name: string) => ((await api("GET", `/api/houses/${house}/secrets`))!.body as { name: string; scouts: string }[]).find((each) => each.name === name)?.scouts;
+  // The next reload is held right after it read the config.
+  const paused = async (during: () => Promise<void>) => {
+    const read = config.loadWithDigest.bind(config);
+    const gate = Promise.withResolvers<void>(), reached = Promise.withResolvers<void>();
+    let once = true;
+    config.loadWithDigest = async () => { const got = await read(); if (once) { once = false; reached.resolve(); await gate.promise; } return got; };
+    const reloading = callControl<ReloadReport>(paths.socket, "/reload");
+    await reached.promise;
+    await during();
+    gate.resolve();
+    await reloading;
+    config.loadWithDigest = read;
+  };
+  try {
+    await paused(async () => {
+      await config.createHouse("lab");
+      const added = api("POST", "/api/houses/lab/secrets", { name: "sample", value: "synthetic-sample", hosts: ["example.org"], env: "SAMPLE", hidden: true, scouts: true });
+      await waitFor(() => deps.records.get(scoutAccessKey("lab")) !== undefined, 5000);
+      void added;
+    });
+    expect(await scouts("lab", "sample")).toBe("on");
+    await paused(async () => {
+      void api("PATCH", "/api/houses/work/secrets/sample", { header: "x-other" });
+      await waitFor(() => readFileSync(paths.configFile, "utf8").includes("x-other"), 5000);
+      void api("PUT", "/api/houses/work/secrets/sample/scouts", { on: true });
+      await waitFor(() => deps.records.get(scoutAccessKey("work")) !== undefined, 5000);
+    });
+    expect(await scouts("work", "sample")).toBe("on");
+    // The same for a secrets apply that read the config before a workspace and its opt-in were made.
+    const load = config.load.bind(config);
+    const gate = Promise.withResolvers<void>(), reached = Promise.withResolvers<void>();
+    let armed = true;
+    config.load = async (...args: Parameters<typeof load>) => { const got = await load(...args); if (armed) { armed = false; reached.resolve(); await gate.promise; } return got; };
+    void api("PATCH", "/api/houses/work/secrets/sample", { note: "applies the secrets" });
+    await reached.promise;
+    config.load = load;
+    await config.createHouse("dev");
+    void api("POST", "/api/houses/dev/secrets", { name: "sample", value: "synthetic-sample", hosts: ["example.org"], env: "SAMPLE", hidden: true, scouts: true });
+    await waitFor(() => deps.records.get(scoutAccessKey("dev")) !== undefined, 5000);
+    gate.resolve();
+    await waitFor(() => readFileSync(paths.configFile, "utf8").includes("applies the secrets"), 5000);
+    await Bun.sleep(200);
+    expect(await scouts("dev", "sample")).toBe("on");
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);
 
 test("a workspace whose config cannot apply at the start is paused: its bots unavailable, stopped and kept, nothing of it opens, its queue and inbox events kept; once fixed it starts and gets them", async () => {
   const { paths, config, runtime, deps, network } = setup();
@@ -4040,12 +4098,11 @@ test("a scout run's secret value stays out of the owner's log once the run has e
   await connect(config, "work");
   await config.setHouseFeatures("work", { features: { scouts: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
   await config.setScoutAgent("work", { agent: "claude-code-tmux", key: "claude" });
-  await config.addScout("work", { name: "breaker", description: "Diagnose incidents", instructions: "", capabilities: [] });
   const daemon = await startDaemon(deps);
   const value = "scout-only-value-of-the-run"; // no credential's shape, and in no config
   const runs = () => storedRuns((deps.records as SqliteStore).agentRecords);
   try {
-    const spawned = await callMcp(paths, "sibling", { method: "tools/call", params: { name: "scout_spawn", arguments: { scout: "breaker", task: "Look", secrets: { token: value } } } });
+    const spawned = await callMcp(paths, "sibling", { method: "tools/call", params: { name: "scout_spawn", arguments: { task: "Look", network: "open", values: { token: value } } } });
     const { id } = JSON.parse(spawned.result.content[0].text) as { id: string };
     // Not redacted with before it ends: each line's redaction remembers what is current, and this is about its end.
     await callMcp(paths, "sibling", { method: "tools/call", params: { name: "scout_cancel", arguments: { id } } });
@@ -4380,68 +4437,27 @@ test("disabled pets stay stopped across daemon restart and enable reuses the sam
   } finally { await daemon.stop(); }
 });
 
-test("a scout limited to its own hosts reaches its install hosts while its install scripts run, and not once they have", async () => {
+test("a scout's subject is published as approved: its hosts and its harness's provider, every one reaching public addresses only; nothing installs", async () => {
   const { paths, config, runtime, deps } = setup();
   // Its agent ready: a scout that never is fails its run once its start is waited for (real time), its rule gone.
   runtime.output = () => READY;
   await config.createHouse("work");
   await config.addPet("work", "sibling", { key: "claude" });
   await connect(config, "work"); // a run's thread opens in its bot's channel
-  await config.setHouseFeatures("work", { features: { scouts: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } }); // browser, media, dev
-  await config.setScoutAgent("work", { agent: "claude-code-tmux", key: "claude" });
-  await config.addCapability("work", { name: "meter", description: "The meter's site", install: "", network: { any: false, allow: [{ host: "meter.example.com", port: 443 }] }, keys: [] });
-  await config.putScout("work", { name: "meter", description: "Reads the meter", instructions: "", capabilities: ["browser", "meter"] }, undefined);
-  // What the gateway lets the scout reach, as published.
-  const reach = () => policyOf(paths).rules.filter((rule) => rule.subject.kind === "agent" && rule.subject.role === "scout").map((rule) => rule.policy.allow.map((entry) => `${entry.host}:${entry.port}`));
-  let during: string[][] = [];
-  runtime.duringSetup = (spec) => { if (spec.afterSetup) during = reach(); };
-  const daemon = await startDaemon(deps);
-  try {
-    const started = await callControl<ApiAnswer>(paths.socket, "/api", { method: "POST", path: "/api/houses/work/scouts/meter/runs", body: { task: "Read the meter" } });
-    expect(started).toMatchObject({ status: 201 });
-    await waitFor(() => during.length > 0 && reach().length > 0 && !reach()[0]!.includes("deb.nodesource.com:443"));
-    // While it installs: its own host, and where the browser's install downloads from (public addresses only).
-    expect(during[0]).toEqual(expect.arrayContaining(["meter.example.com:443", "deb.debian.org:80", "deb.nodesource.com:443", "registry.npmjs.org:443", "cdn.playwright.dev:443"]));
-    expect(policyOf(paths).rules.find((rule) => rule.subject.kind === "agent" && rule.subject.role === "scout")).toBeDefined();
-    // Once its install scripts have run, before its agent starts: its own host alone (and its harness's).
-    expect(reach()[0]).toContain("meter.example.com:443");
-    expect(reach()[0]!.filter((host) => /debian|nodesource|npmjs|playwright|docker/.test(host))).toEqual([]);
-  } finally {
-    await daemon.stop();
-  }
-});
-
-test("a scout's setup that finds another bot's sign-in gone mid-reload: that bot is not launched later in the same reload, and is listed as unavailable", async () => {
-  const { paths, config, runtime, deps } = setup();
-  runtime.output = () => READY;
-  const agents = new Map(knownAgents()).set("tester", tester("refuse"));
-  // The tester's sign-ins, as a keeper sees them each time it starts: signed in until the scout's setup has run.
-  let signedIn = true;
-  const keepers = new Map([["claude-signin", async ({ keys, onToken }: KeeperOptions) => { for (const { name } of keys) await onToken(name, signedIn ? "token-of-the-sign-in" : undefined); return { stop() {} }; }]]);
-  await config.createHouse("work");
-  await config.addPet("work", "sibling", { key: "claude" });
-  await connect(config, "work");
   await config.setHouseFeatures("work", { features: { scouts: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
   await config.setScoutAgent("work", { agent: "claude-code-tmux", key: "claude" });
-  await config.addCapability("work", { name: "meter", description: "The meter's site", install: "", network: { any: false, allow: [{ host: "meter.example.com", port: 443 }] }, keys: [] });
-  await config.putScout("work", { name: "meter", description: "Reads the meter", instructions: "", capabilities: ["browser", "meter"] }, undefined);
-  const daemon = await startDaemon({ ...deps, agents, keepers });
+  const rule = () => policyOf(paths).rules.find((each) => each.subject.kind === "agent" && each.subject.role === "scout");
+  const daemon = await startDaemon(deps);
   try {
-    // A bot added in a workspace after the scout's: the reload the run starts places it, to launch after the scout.
-    await config.addKey("sub", { provider: "anthropic", value: "claude-signin:org-1" });
-    await config.createHouse("home");
-    await config.addPet("home", "chair", { key: "sub", agent: "tester" });
-    runtime.duringSetup = (spec) => { if (spec.afterSetup) signedIn = false; };
-    expect(await callControl<ApiAnswer>(paths.socket, "/api", { method: "POST", path: "/api/houses/work/scouts/meter/runs", body: { task: "Read the meter" } })).toMatchObject({ status: 201 });
-    for (const deadline = Date.now() + 5_000; !(await placement(paths)).unavailable.includes("chair: key");) {
-      if (Date.now() > deadline) throw new Error("chair was never listed as unavailable");
-      await Bun.sleep(20);
-    }
-    expect(signedIn).toBe(false);
-    await callControl(paths.socket, "/reload"); // after the run's reload, and the one its shrink queued
-    expect(runtime.calls.filter((call) => call.includes("household.home.chair"))).toEqual([]);
-    expect((await placement(paths)).unavailable).toEqual(["chair: key"]);
-    expect(policyOf(paths).tokens.some(({ house }) => house === "home")).toBe(false);
+    const started = await callControl<ApiAnswer>(paths.socket, "/api", { method: "POST", path: "/api/houses/work/scout-runs", body: { task: "Read the meter", network: ["meter.example.com"] } });
+    expect(started).toMatchObject({ status: 201 });
+    await waitFor(() => rule() !== undefined);
+    expect(rule()!.policy.allow.map((entry) => `${entry.host}:${entry.port}`)).toEqual(["meter.example.com:443", "api.anthropic.com:443"]);
+    expect(rule()!.policy.allow.every((entry) => entry.reach === "public")).toBe(true);
+    // No install step, no install hosts: what runs before its agent is the /work link alone.
+    const spec = runtime.specs.find((each) => each.labels?.["household.pet"]?.startsWith("scout-"))!;
+    expect(spec.environmentSetup).toBe('set -e\nln -sfn "$HOME/work" /work 2>/dev/null || sudo -n ln -sfn "$HOME/work" /work\n');
+    expect(spec.afterSetup).toBeUndefined();
   } finally {
     await daemon.stop();
   }
@@ -4458,11 +4474,9 @@ test("a scout's temporary grant is its own rule's, pinned to the addresses check
   await connect(config, "work"); // a run's thread opens in its bot's channel
   await config.setHouseFeatures("work", { features: { scouts: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
   await config.setScoutAgent("work", { agent: "claude-code-tmux", key: "claude" });
-  await config.addCapability("work", { name: "meter", description: "The meter's site", install: "", network: { any: false, allow: [{ host: "meter.example.com", port: 443 }] }, keys: [] });
-  await config.putScout("work", { name: "meter", description: "Reads the meter", instructions: "", capabilities: ["meter"] }, undefined);
   const daemon = await startDaemon({ ...deps, networkClock: clock, networkResolve: async () => ["140.82.112.6"] });
   try {
-    const started = await callControl<ApiAnswer>(paths.socket, "/api", { method: "POST", path: "/api/houses/work/scouts/meter/runs", body: { task: "Read the meter" } });
+    const started = await callControl<ApiAnswer>(paths.socket, "/api", { method: "POST", path: "/api/houses/work/scout-runs", body: { task: "Read the meter", network: ["meter.example.com"] } });
     const scout = (started!.body as { id: string }).id;
     await waitFor(() => policyOf(paths).tokens.some((entry) => entry.pet === scout) && runtime.containers.has(`household.work.${scout}`), 5000);
     const channel = channels.get("work")!;

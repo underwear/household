@@ -37,7 +37,9 @@ A device on your local network is asked for by its address, such as `192.168.1.2
 
 A secret is a token saved with its hosts and a variable name, say `GITHUB_TOKEN` for `api.github.com`. In the VM the variable holds a placeholder; when the bot sends it in a header to one of those hosts, Household swaps in the real token. The real value never enters a VM, so a bot cannot leak it.
 
-**Add one** under **Workspace → Secrets**. A secret chooses where its value is filled in, not where bots may go: its hosts still have to be allowed. With scout capabilities, you can give a secret to scouts only, keeping even the placeholder from bots.
+**Add one** under **Workspace → Secrets**. A secret chooses where its value is filled in, not where bots may go: its hosts still have to be allowed.
+
+**Two switches.** **Hide from bots** keeps even the placeholder from every bot and sideworker. **Scouts may use** lets a bot name the secret for a [scout](../scouts/#what-it-brings-along), on a card you approve; the scout gets the placeholder, filled in only on the secret's hosts that its network reaches. Each is set on its own (`house secret bots <workspace> <name> show|hide`, `house secret scouts <workspace> <name> on|off`). Changing a secret's hosts, header or variable turns **Scouts may use** off until you turn it on again; a new value doesn't. A secret from a credential source is never a scout's.
 
 **From a plugin.** A secret's value may come from a plugin instead of a token you paste: **Add from GitHub App** fills it with short-lived tokens of a [GitHub App](../github-app/) you own, renewed by Household. Such a secret names an account of the plugin in its own workspace; a value starting with `household-source:` is Household's to write and is refused when typed. Secrets you saved yourself are unaffected.
 

@@ -50,8 +50,7 @@ async function daemon(answer: (path: string) => unknown) {
   return { paths, printed };
 }
 
-const run = { id: "r1", scout: "dev", capabilities: [], parent: "bot", task: HOSTILE, status: "done", steps: 1, createdAt: "2026-12-01T00:00:00Z", tools: {}, files: [], secretRequests: [], networkRequests: [], report: HOSTILE, setupFailure: HOSTILE };
-const capability = { name: "media", description: HOSTILE, install: HOSTILE, network: { any: true, allow: [] }, keys: [], kind: "tool", usedBy: [], keyVariables: [], lastTest: { at: 0, ok: false, seconds: 1, output: HOSTILE }, testing: false };
+const run = { id: "r1", scout: "scout", title: HOSTILE, network: HOSTILE, secrets: [], values: [], parent: "bot", task: HOSTILE, status: "done", steps: 1, createdAt: "2026-12-01T00:00:00Z", tools: {}, files: [], secretRequests: [], networkRequests: [], report: HOSTILE, setupFailure: HOSTILE };
 
 function answers(path: string): unknown {
   const bot = "/api/houses/work/pets/bot";
@@ -67,9 +66,6 @@ function answers(path: string): unknown {
   if (path.startsWith("/api/houses/work/scout-runs/r1/logs?")) return path.includes("after=") ? undefined : { source: "setup", text: HOSTILE, cursor: "1:1", missing: false };
   if (path === "/api/houses/work/scout-runs/r1/screen") return { text: HOSTILE };
   if (path === "/api/houses/work/scout-runs/r1") return run;
-  if (path === "/api/houses/work/scouts/dev/instructions") return { content: HOSTILE, revision: "r1" };
-  if (path.startsWith("/api/houses/work/capabilities/media/skills/file?")) return { content: HOSTILE, revision: "r1" };
-  if (path === "/api/houses/work/capabilities/media") return { capability, history: [{ rev: 1, summary: HOSTILE }], drafts: [] };
   return undefined;
 }
 
@@ -88,9 +84,6 @@ test("no command prints a bot's, its VM's or a scout's controls raw: each shows 
     ["house scout logs", () => runScouts(paths, "scout", ["logs", "work", "r1"], {})],
     ["house scout screen", () => runScouts(paths, "scout", ["screen", "work", "r1"], {})],
     ["house scout status", () => runScouts(paths, "scout", ["status", "work", "r1"], {})],
-    ["house scout instructions", () => runScouts(paths, "scout", ["instructions", "work", "dev"], {})],
-    ["house capability skills cat", () => runScouts(paths, "capability", ["skills", "cat", "work", "media", "SKILL.md"], {})],
-    ["house capability show", () => runScouts(paths, "capability", ["show", "work", "media"], {})],
   ];
   for (const [command, running] of commands) {
     printed.length = 0;
@@ -120,10 +113,9 @@ test("--json stays JSON, with the C1 controls and DEL as \\u escapes and the sam
   const out = printed.join("");
   expect(out).not.toMatch(RAW);
   expect(JSON.parse(out)).toEqual({ text: HOSTILE });
-  // house skills cat --json: the file exactly, as capability skills cat --json gives it.
+  // house skills cat --json: the file exactly.
   for (const [command, running] of [
     ["house skills cat --json", () => runMore(paths, "skills", ["cat", "work", "SKILL.md"], { json: true })],
-    ["house capability skills cat --json", () => runScouts(paths, "capability", ["skills", "cat", "work", "media", "SKILL.md"], { json: true })],
   ] as const) {
     printed.length = 0;
     await running();

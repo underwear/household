@@ -1,5 +1,5 @@
 import { isMap, isScalar, isSeq, visit, type Document, type YAMLMap } from "yaml";
-import { CAPABILITY_TEMPLATES, GENERAL_SCOUT, LEGACY_BROWSER_INSTALL_HOSTS, LEGACY_NODE_INSTALLS } from "../builtin-capabilities";
+import { CAPABILITY_TEMPLATES, GENERAL_SCOUT, LEGACY_BROWSER_INSTALL_HOSTS, LEGACY_NODE_INSTALLS } from "./legacy-scout-config";
 import { HouseholdError } from "../core/errors";
 import { DEFAULT_WORKSPACE_RESOURCES, workspaceBudget } from "../core/resources";
 import { formatAllowEntry } from "../core/network-policy";

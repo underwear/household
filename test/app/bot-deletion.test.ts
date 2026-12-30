@@ -445,10 +445,9 @@ test("every store and service that keeps something of a bot by its name is regis
     f.read((store) => journalOf(store).recordInbox(FIXTURE.house, inbox, { id: "a", title: "CPU spike", text: "high" }));
     mkdirSync(join(homeOf(f, FIXTURE.worker), "work"), { recursive: true });
     writeFileSync(join(homeOf(f, FIXTURE.worker), "work", "notes.md"), "the worker's notes");
-    // A capability it drafted, through its own tool.
-    const drafted = await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "capability_draft", arguments: { name: "probe", description: "A probe", install: "true", network: { any: false, allow: ["probe.example.com"] } } } });
-    expect([drafted.error, drafted.result?.isError ?? false]).toEqual([undefined, false]);
-    expect(f.read((store) => store.get(`capabilities.drafts.v1.${FIXTURE.house}`))).toContain(`"pet":"${FIXTURE.bot}"`);
+    // Drafts it made under an earlier release (inert since v0.29, kept as they were): its own go with it.
+    f.read((store) => { store.set(`capabilities.drafts.v1.${FIXTURE.house}`, JSON.stringify([{ id: "d1", capability: "probe", pet: FIXTURE.bot, at: 1 }])); store.set(`scouts.drafts.v1.${FIXTURE.house}`, JSON.stringify([{ id: "d2", scout: "probe", pet: FIXTURE.bot, at: 1 }, { id: "d3", scout: "other", pet: "someone-else", at: 1 }])); });
+    expect((await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "capability_draft", arguments: { name: "probe" } } })).error).toMatchObject({ message: "unknown tool capability_draft" });
     const token = tokenOf(f, FIXTURE.bot);
     expect(token).toBeDefined();
     expect(naming(f, FIXTURE.bot).length).toBeGreaterThan(0);
@@ -456,6 +455,7 @@ test("every store and service that keeps something of a bot by its name is regis
     expect(intents(f)).toEqual([]);
     // Nothing in the records names it any more (the scan of every key and value), nor in the tables that hold bots' rows.
     expect(naming(f, FIXTURE.bot)).toEqual([]);
+    expect(f.read((store) => JSON.parse(store.get(`scouts.drafts.v1.${FIXTURE.house}`)!))).toEqual([{ id: "d3", scout: "other", pet: "someone-else", at: 1 }]);
     expect(tokenOf(f, FIXTURE.bot)).toBeUndefined();
     // Its sideworker's private home went with its own, into the archive.
     const [archive] = archives(f);

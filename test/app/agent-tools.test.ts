@@ -41,9 +41,26 @@ async function started(f: HouseholdFixture) {
   f.runtime.output = () => "READY";
   const daemon = await f.start();
   await waitFor(() => f.runtime.containers.has(`household.${FIXTURE.house}.${FIXTURE.worker}`), 5000);
-  const answer = await f.api("POST", `/api/houses/${FIXTURE.house}/scouts/meter/runs`, { task: "Read the meter" });
+  const answer = await f.api("POST", `/api/houses/${FIXTURE.house}/scout-runs`, { task: "Read the meter", network: ["meter.example.com"] });
   expect(answer!.status).toBe(201);
   const scout = (answer!.body as { id: string }).id;
+  await waitFor(() => f.runtime.containers.has(`household.${FIXTURE.house}.${scout}`), 5000);
+  return { daemon, scout };
+}
+
+/**
+ * The fixture's daemon with its sideworker up and a scout run its bot started (its owner pressed Run): the run's
+ * calling bot is the bot (an owner's own run has none); `scout` is its run's id.
+ */
+async function botStarted(f: HouseholdFixture) {
+  f.runtime.output = () => "READY";
+  const daemon = await f.start();
+  await waitFor(() => f.runtime.containers.has(`household.${FIXTURE.house}.${FIXTURE.worker}`), 5000);
+  const asked = await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "scout_spawn", arguments: { task: "Read the meter", network: ["meter.example.com"] } } });
+  const scout = (JSON.parse(asked.result.content[0].text) as { id: string }).id;
+  const channel = f.channel!;
+  await waitFor(() => channel.calls.some((call) => call.includes("wants to run a scout")), 5000);
+  await channel.press(`post-${channel.calls.findIndex((call) => call.includes("wants to run a scout")) + 1}`, 0, "Run");
   await waitFor(() => f.runtime.containers.has(`household.${FIXTURE.house}.${scout}`), 5000);
   return { daemon, scout };
 }
@@ -528,7 +545,7 @@ test("a bot configured by hand under a running scout's id is held back until the
 
 test("a scout's approved thread deletion runs before a bot held back under its id is placed: the bot's thread is never the one deleted", async () => {
   const f = await householdFixture();
-  const { daemon, scout } = await started(f);
+  const { daemon, scout } = await botStarted(f);
   try {
     await new ConfigStore(f.paths.configFile, knownChannelKinds, []).addPet(FIXTURE.house, scout, { title: "Taken", agent: FAKE_HARNESS, key: "fake" });
     await callControl(f.paths.socket, "/reload");
@@ -558,7 +575,7 @@ test("a scout's approved thread deletion runs before a bot held back under its i
 
 test("an ended scout's thread is not deleted once another agent has been placed under its id: its thread is that agent's", async () => {
   const f = await householdFixture();
-  const { daemon, scout } = await started(f);
+  const { daemon, scout } = await botStarted(f);
   try {
     await new ConfigStore(f.paths.configFile, knownChannelKinds, []).addPet(FIXTURE.house, scout, { title: "Taken", agent: FAKE_HARNESS, key: "fake" });
     expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/scout-runs/${scout}`))!.status).toBe(200);
@@ -575,7 +592,7 @@ test("an ended scout's thread is not deleted once another agent has been placed 
 
 test("a thread deletion approved while a reload placing a bot under the scout's id is under way waits for it, then refuses: the bot's thread stays", async () => {
   const f = await householdFixture();
-  const { daemon, scout } = await started(f);
+  const { daemon, scout } = await botStarted(f);
   try {
     // The run has ended and is cleaned up: its id is free, its thread still there.
     expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/scout-runs/${scout}`))!.status).toBe(200);
@@ -642,3 +659,35 @@ test("the daemon's own config store and a bot's secret_request, new or update, r
     await daemon.stop();
   }
 });
+
+test("Scouts may use turned off while a scout's VM is being made (and on again before it is up) withdraws it from that run: the start ends, the record says dropped", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  const daemon = await f.start();
+  try {
+    await waitFor(() => f.runtime.containers.has(`household.${FIXTURE.house}.${FIXTURE.worker}`), 5000);
+    expect((await f.api("POST", `/api/houses/${FIXTURE.house}/secrets`, { name: "sample", value: "synthetic-sample", hosts: ["example.org"], env: "SAMPLE", hidden: true, scouts: true }))!.status).toBe(201);
+    // The scout's VM is held as it is made.
+    const gate = Promise.withResolvers<void>();
+    let held = false;
+    const make = f.runtime.runContainer.bind(f.runtime);
+    f.runtime.runContainer = async (spec) => { if (spec.name.includes(".scout-")) { held = true; await gate.promise; } return make(spec); };
+    const answer = await f.api("POST", `/api/houses/${FIXTURE.house}/scout-runs`, { task: "Read example.org", network: ["example.org"], secrets: ["sample"] });
+    expect(answer!.status).toBe(201);
+    const scout = (answer!.body as { id: string }).id;
+    await waitFor(() => held, 5000);
+    const scouts = (on: boolean) => f.api("PUT", `/api/houses/${FIXTURE.house}/secrets/sample/scouts`, { on });
+    void scouts(false);
+    await waitFor(() => f.read((store) => store.get(`scouts.secret-access.v1.${FIXTURE.house}`)) === undefined, 5000);
+    void scouts(true);
+    await waitFor(() => f.read((store) => store.get(`scouts.secret-access.v1.${FIXTURE.house}`)) !== undefined, 5000);
+    gate.resolve();
+    const run = async () => (await f.api("GET", `/api/houses/${FIXTURE.house}/scout-runs/${scout}`))!.body as { status: string; secretHosts?: { name: string; dropped?: true }[] };
+    await waitFor(() => f.lines.some((line) => line.includes(`scout ${FIXTURE.house}/${scout}: secret sample is no longer filled in`)), 5000);
+    for (let tries = 0; tries < 100 && (await run()).status !== "cancelled"; tries++) await Bun.sleep(50);
+    expect(await run()).toMatchObject({ status: "cancelled", secretHosts: [{ name: "sample", dropped: true }] });
+    expect(f.lines.some((line) => line.includes(`scout ${FIXTURE.house}/${scout} started`))).toBe(false);
+  } finally {
+    await daemon.stop();
+  }
+}, 30_000);

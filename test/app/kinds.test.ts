@@ -103,11 +103,11 @@ test("a built-in kind is never a channel an owner adds or changes: its fields ar
   await expect(checkFields(knownChannelKinds(), new Map(), "web", {}, { household, house: "work", ref: () => "" })).rejects.toThrow("Web chat is built in: every workspace has it, and it is not added or changed as a channel");
 });
 
-test("the built-in channels: every bot, and every helper of one but a probe, placed; one a config lists anyway is dropped", () => {
+test("the built-in channels: every bot, and every helper of one, placed; one a config lists anyway is dropped", () => {
   const scout = { definition: "general", parent: "sibling", homePath: "/tmp", instructions: "x", network: { kind: "allowlist" as const, allow: [] } };
   const configured: House = {
     ...house([], [dm, { kind: "web", token: "", chat: "admin", pets: ["sibling"] }, { kind: "web", token: "", chat: "other", pets: [] }]),
-    pets: [{ name: "sibling" }, { name: "chair" }, { name: "sw-1", sideworker: { parent: "sibling", cwd: "/tmp" } }, { name: "scout-1", scout }, { name: "scout-probe", scout: { ...scout, probe: true } }, { name: "orphan", sideworker: { parent: "gone", cwd: "/tmp" } }],
+    pets: [{ name: "sibling" }, { name: "chair" }, { name: "sw-1", sideworker: { parent: "sibling", cwd: "/tmp" } }, { name: "scout-1", scout }, { name: "orphan", sideworker: { parent: "gone", cwd: "/tmp" } }],
   };
   expect(withBuiltinChannels(configured).channels).toEqual([dm, { kind: "web", token: "", chat: "admin", pets: ["sibling", "chair", "sw-1", "scout-1"] }]);
   expect(withBuiltinChannels(house([], [])).channels).toEqual([{ kind: "web", token: "", chat: "admin", pets: [] }]);

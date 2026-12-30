@@ -33,14 +33,13 @@ test("house, house help, --help and -h: the whole usage on stdout, exit 0", asyn
   for (const run of runs) {
     expect(run).toMatchObject({ code: 0, err: "" });
     expect(run.out).toStartWith("usage:\n  house --version");
-    for (const word of ["onboard", "bot", "key", "workspace", "scout", "capability", "features", "volume", "migrate", "logs", "kept", "endpoint", "connector", "inbox"]) expect(words(run.out).has(word)).toBe(true);
+    for (const word of ["onboard", "bot", "key", "workspace", "scout", "features", "volume", "migrate", "logs", "kept", "endpoint", "connector", "inbox"]) expect(words(run.out).has(word)).toBe(true);
   }
   expect(new Set(runs.map((run) => run.out)).size).toBe(1);
 });
 
 const helpCases: [string[], string][] = [
   [["scout", "--help"], "scout"], [["scouts", "-h"], "scout"], [["scout"], "scout"], [["help", "scout"], "scout"],
-  [["capability", "--help"], "capability"], [["capabilities"], "capability"],
   [["features", "--help"], "features"], [["features"], "features"],
   [["volume", "--help"], "volume"], [["volume"], "volume"],
   [["migrate", "--help"], "migrate"],
@@ -57,7 +56,7 @@ test("a command's --help, house help <command>, and a command alone: that comman
     expect(run.out).toStartWith("usage:\n");
     expect([...words(run.out)]).toEqual([word]);
   });
-  expect(runs[0]!.out).toContain("house scout run <workspace> <name>");
+  expect(runs[0]!.out).toContain("house scout run <workspace> (--open | --all-ports | --host h1,h2)");
   expect(runs.find((_, index) => helpCases[index]![1] === "bot")!.out).toContain("house bot memory <workspace> <bot>"); // its lines in the others' part of the usage too
 }, forRuns(helpCases.length));
 
@@ -82,8 +81,8 @@ const errorCases: [string[], string][] = [
   [["logs", "-n", "many"], "-n takes a number of lines\nsee `house logs --help`\n"],
   [["logs", "--kind", "everything"], "--kind: daemon, agent, network\nsee `house logs --help`\n"],
   [["scout", "ls"], "unknown command or missing arguments: house scout ls\nsee `house scout --help`\n"],
-  [["scouts", "draft", "approve", "work", "d1"], "unknown command or missing arguments: house scout draft …\nsee `house scout --help`\n"],
-  [["capability", "ls"], "unknown command or missing arguments: house capability ls\nsee `house capability --help`\n"],
+  [["scouts", "draft", "approve", "work", "d1"], "bots no longer draft scouts (v0.29): the old drafts are counted by house scout legacy\nsee `house scout --help`\n"],
+  [["capability", "ls"], "capabilities are gone since v0.29: there is one standard scout, with a browser and base tools. Its old ones are listed by house scout legacy\nsee `house --help`\n"],
   [["approvals", "ls"], "unknown command or missing arguments: house approvals …\nsee `house approvals --help`\n"],
   [["approvals", "approve"], "unknown command or missing arguments: house approvals approve\nsee `house approvals --help`\n"],
   [["approvals", "show", "a1", "b2"], "unknown command or missing arguments: house approvals show …\nsee `house approvals --help`\n"],
@@ -96,7 +95,7 @@ const errorCases: [string[], string][] = [
   [["import", "--force"], "unknown command or missing arguments: house import\nsee `house import --help`\n"],
   // An empty --value is a mistake on the command line, not a failure running it.
   [["key", "add", "k", "--provider", "anthropic", "--value", ""], "--value is empty: give the value, or leave --value out to give it on stdin\nsee `house key --help`\n"],
-  [["capability", "key", "add", "work", "media", "yt", "--via", "vm", "--host", "x", "--env", "X", "--value", " "], "--value is empty: give the key's value, or leave --value out to give it on stdin\nsee `house capability --help`\n"],
+  [["capability", "key", "add", "work", "media", "yt", "--host", "x", "--env", "X", "--value", " "], "capabilities are gone since v0.29: there is one standard scout, with a browser and base tools. Its old ones are listed by house scout legacy\nsee `house --help`\n"],
   // A wrong -n is said before the daemon is asked for anything.
   [["scout", "logs", "work", "scout-1", "-n", "many"], "-n takes a number of lines\nsee `house scout --help`\n"],
   // The option parser's refusals, each one fixed line naming the option.

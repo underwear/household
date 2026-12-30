@@ -427,151 +427,8 @@
    }
   },
   {
-   "name": "capabilities",
-   "description": "List the workspace's shared capabilities, the bricks your human builds scouts from: name, description, kind (tool: no network limit; access: a host list or keys), hosts and the environment variables of their keys (names only). You call scouts, not capabilities; this is for drafting one, or a scout (scout_draft) that ticks some. Read household-capabilities before drafting.",
-   "inputSchema": {
-    "type": "object",
-    "additionalProperties": false,
-    "properties": {}
-   }
-  },
-  {
-   "name": "capability_draft",
-   "description": "Propose a capability, or a change to one (same name): description, a bash install script (runs as root at the start of every scout run; fetch software with package managers, pin versions in the script if needed), network ({any:true} or {any:false, allow:[\"host\",\"host:port\"]}: where scouts with it may go while they work), install_hosts (where the install script downloads from, such as deb.debian.org:80 for apt: open only while install scripts run, so never list those in network; left out keeps the current ones, [] removes them) and needs_keys (environment variable NAMES the owner must supply, never values). Your human reviews, tests and applies it in the admin; nothing changes until then.",
-   "inputSchema": {
-    "type": "object",
-    "additionalProperties": false,
-    "required": [
-     "name"
-    ],
-    "properties": {
-     "name": {
-      "type": "string"
-     },
-     "description": {
-      "type": "string"
-     },
-     "install": {
-      "type": "string"
-     },
-     "network": {
-      "type": "object",
-      "properties": {
-       "any": {
-        "type": "boolean"
-       },
-       "allow": {
-        "type": "array",
-        "items": {
-         "type": "string"
-        }
-       }
-      },
-      "required": [
-       "any"
-      ],
-      "additionalProperties": false
-     },
-     "install_hosts": {
-      "type": "array",
-      "items": {
-       "type": "string"
-      }
-     },
-     "needs_keys": {
-      "type": "array",
-      "items": {
-       "type": "string"
-      }
-     }
-    }
-   }
-  },
-  {
-   "name": "scout_draft",
-   "description": "Propose a scout, or a change to one (same name), when no scout fits a task that will recur or needs access you should not hold. Read household-scouts (Drafting a scout) first. name; title, emoji; description (when a bot should call it); instructions (how it does its task); capabilities (names of shared ones, from the capabilities tool); setup: its own install script, network ({any:true} or {any:false, allow:[\"host\",\"host:port\"]}: where it may go while it works), install_hosts (where its install script downloads from, open only while install scripts run) and needs_keys (environment variable NAMES your human supplies, never values), as in capability_draft; routine: true to ask that you may run it without asking (low-stakes errands on exact hosts only); reason: one or two lines for your human, why this scout and this access and the worst it could do. Your human reviews and applies it; nothing changes until then, and you are told the outcome. At most 6 drafts in 10 minutes.",
-   "inputSchema": {
-    "type": "object",
-    "additionalProperties": false,
-    "required": [
-     "name",
-     "description",
-     "instructions",
-     "reason"
-    ],
-    "properties": {
-     "name": {
-      "type": "string"
-     },
-     "title": {
-      "type": "string"
-     },
-     "emoji": {
-      "type": "string"
-     },
-     "description": {
-      "type": "string"
-     },
-     "instructions": {
-      "type": "string"
-     },
-     "capabilities": {
-      "type": "array",
-      "items": {
-       "type": "string"
-      }
-     },
-     "setup": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-       "install": {
-        "type": "string"
-       },
-       "network": {
-        "type": "object",
-        "properties": {
-         "any": {
-          "type": "boolean"
-         },
-         "allow": {
-          "type": "array",
-          "items": {
-           "type": "string"
-          }
-         }
-        },
-        "required": [
-         "any"
-        ],
-        "additionalProperties": false
-       },
-       "install_hosts": {
-        "type": "array",
-        "items": {
-         "type": "string"
-        }
-       },
-       "needs_keys": {
-        "type": "array",
-        "items": {
-         "type": "string"
-        }
-       }
-      }
-     },
-     "routine": {
-      "type": "boolean"
-     },
-     "reason": {
-      "type": "string"
-     }
-    }
-   }
-  },
-  {
    "name": "scouts",
-   "description": "List the scouts of your workspace (name, title, description, shared capabilities, network: open internet or only its hosts; routine: true when your human lets you run it without asking): pick the one whose description fits the task and call it with scout_spawn; when none fits, propose one with scout_draft. Read the household-scouts skill.",
+   "description": "What a scout you start gets: the harness, image and default size, the network rules, the workspace secrets your human allowed for scouts (name, hosts, header) and the limits on values. Read the household-scouts skill.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -591,26 +448,52 @@
   },
   {
    "name": "scout_spawn",
-   "description": "Call a scout by name (from the scouts tool) for one task. Your human approves every run (and sees the names of secrets you pass) before it starts, except on a scout routine for you when you pass no secrets and have no other run of it going: that one starts at once (routine: true in the result), and scout_send reaches it once it runs. secrets values never appear in chat; do not put secrets in task. report defaults owner. Use workspace_resources and choose cpus/memoryMiB within the shared available budget; omitted sizes use blueprint/workspace defaults.",
+   "description": "Start Household's standard scout for one task: a disposable VM with a browser and base tools and no context about your human. task: the brief (at most 10 lines, 1000 characters; no secrets in it). network: \"open\" (public hosts on ports 443 and 80) or the hosts it needs, as a list (host, host:port, *.domain). secrets: names of workspace secrets your human allowed for scouts (see scouts), as placeholders filled in on their hosts. values: data you know that the task needs ({name: value}), put inside its VM. Your human sees all of it on a Run card and presses Run. It reports to your human in its own thread; report \"pet\" lets it offer you the result, which reaches you only if your human passes it. Use workspace_resources and choose cpus/memoryMiB within the shared budget; left out, the workspace defaults.",
    "inputSchema": {
     "type": "object",
-    "additionalProperties": false,
+    "additionalProperties": true,
     "properties": {
-     "cpus": {
-      "type": "integer",
-      "minimum": 1,
-      "maximum": 1024
-     },
-     "memoryMiB": {
-      "type": "integer",
-      "minimum": 512,
-      "multipleOf": 128
-     },
-     "scout": {
-      "type": "string"
-     },
      "task": {
       "type": "string"
+     },
+     "network": {
+      "description": "\"open\", or a list of hosts: [\"api.example.com\", \"shop.example.com:8443\", \"*.example.org\"]",
+      "anyOf": [
+       {
+        "type": "string",
+        "enum": [
+         "open"
+        ]
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        },
+        "maxItems": 32
+       }
+      ]
+     },
+     "secrets": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Workspace secret names from the scouts tool."
+     },
+     "values": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      },
+      "description": "Data you know that the task needs: {name: value}, at most 16, each up to 4096 characters."
+     },
+     "report": {
+      "type": "string",
+      "enum": [
+       "pet",
+       "owner"
+      ]
      },
      "place": {
       "type": "string",
@@ -624,23 +507,20 @@
       ],
       "description": "thread (default): a dedicated place in the selected channel; same: share the selected place."
      },
-     "secrets": {
-      "type": "object",
-      "additionalProperties": {
-       "type": "string"
-      }
+     "cpus": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1024
      },
-     "report": {
-      "type": "string",
-      "enum": [
-       "pet",
-       "owner"
-      ]
+     "memoryMiB": {
+      "type": "integer",
+      "minimum": 512,
+      "multipleOf": 128
      }
     },
     "required": [
-     "scout",
-     "task"
+     "task",
+     "network"
     ]
    }
   },
@@ -704,7 +584,7 @@
   },
   {
    "name": "scout_send",
-   "description": "Send a message to the scout you called. Your human reads every message first, on a card in your chat, and passes or drops it: it reaches the scout only on Pass. Returns at once (waiting_owner); you are told only if it was dropped. On a routine run it is delivered at once (sent: true), shown in the scout's thread.",
+   "description": "Send a message to the scout you called. Your human reads every message first, on a card in your chat, and passes or drops it: it reaches the scout only on Pass. Returns at once (waiting_owner); you are told only if it was dropped.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -2972,7 +2852,7 @@
   },
   {
    "name": "secret_ask",
-   "description": "Ask your calling bot for one named secret, without commentary. It decides: gives it, refuses, or brings in your human. The only way to get a credential; never ask your human for one in chat.",
+   "description": "Ask for one named secret, by its name only, without commentary. Household puts it to whoever decides for this run (your brief says who), who gives it or refuses. The only way to get a credential; never ask for one in chat.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -2988,7 +2868,7 @@
   },
   {
    "name": "scout_finish",
-   "description": "Tell your human you are done, with an outcome, once you have shown them your work. They get a card to close you (Close) or keep you (Keep); nothing ends until they press Close. On a routine run you are closed at once. The outcome reaches your calling bot at once, without text.",
+   "description": "Tell your human you are done, with an outcome, once you have shown them your work. They get a card to close you (Close) or keep you (Keep); nothing ends until they press Close. The outcome reaches your calling bot at once, without text.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,

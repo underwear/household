@@ -41,7 +41,7 @@ async function listed(prepare: (f: HouseholdFixture) => Promise<void>, before: (
     if (harness && features.sideworkers !== false) await waitFor(() => f.runtime.containers.has(WORKER_VM), 5000);
     const callers: Record<string, string> = { bot: FIXTURE.bot, sideworker: FIXTURE.worker, unplaced: "ghost" };
     if (harness && features.scouts) {
-      const answer = await f.api("POST", `/api/houses/${FIXTURE.house}/scouts/meter/runs`, { task: "Read the meter" });
+      const answer = await f.api("POST", `/api/houses/${FIXTURE.house}/scout-runs`, { task: "Read the meter", network: ["meter.example.com"] });
       expect(answer!.status).toBe(201);
       const scout = (answer!.body as { id: string }).id;
       await waitFor(() => f.runtime.containers.has(`household.${FIXTURE.house}.${scout}`), 5000);

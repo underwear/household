@@ -130,9 +130,13 @@ export interface KeyFields {
 
 /** An owner's secret as its form sends it. */
 export interface SecretFields {
-  onlyForCapabilities?: string[] | null;
   /** Write-only: left out on an edit, the secret keeps its value. */
   value?: string;
+  /** A new secret's only: hidden from bots from the start, and "Scouts may use" on, in the same request. */
+  hidden?: boolean;
+  scouts?: boolean;
+  /** An edit's: its owner read that an old scout is tied to it, and changes its variable anyway (`SecretView.oldScouts`). */
+  confirm?: "old-scouts";
   hosts: string[];
   header: string | null;
   env: string;
@@ -401,7 +405,12 @@ export const api = {
   removeSourceAccount: (house: string, source: string, account: string, seen: { revision: string; version: string }) => call<{ removed: boolean }>("DELETE", `/api/houses/${encodeURIComponent(house)}/sources/${encodeURIComponent(source)}/accounts/${encodeURIComponent(account)}?revision=${encodeURIComponent(seen.revision)}&version=${encodeURIComponent(seen.version)}`),
   addSecret: (house: string, name: string, secret: SecretFields) => call<{ secrets: SecretView[]; paused?: string; account?: { account: string; label: string; warning?: string } }>("POST", `/api/houses/${encodeURIComponent(house)}/secrets`, { name, ...secret }),
   updateSecret: (house: string, name: string, secret: Partial<SecretFields>) => call<{ secrets: SecretView[]; paused?: string }>("PATCH", `/api/houses/${encodeURIComponent(house)}/secrets/${encodeURIComponent(name)}`, secret),
-  removeSecret: (house: string, name: string) => call<{ secrets: SecretView[]; paused?: string }>("DELETE", `/api/houses/${encodeURIComponent(house)}/secrets/${encodeURIComponent(name)}`),
+  /** `confirmed`: its owner read that an old scout used it (`SecretView.oldScouts`), and removes it anyway. */
+  removeSecret: (house: string, name: string, confirmed = false) => call<{ secrets: SecretView[]; paused?: string }>("DELETE", `/api/houses/${encodeURIComponent(house)}/secrets/${encodeURIComponent(name)}${confirmed ? "?confirm=old-scouts" : ""}`),
+  /** "Hide from bots" off (`visible`) or on: no bot or sideworker gets even its placeholder. */
+  setSecretBots: (house: string, name: string, visible: boolean, confirmed = false) => call<{ secrets: SecretView[]; paused?: string }>("PUT", `/api/houses/${encodeURIComponent(house)}/secrets/${encodeURIComponent(name)}/bots`, { visible, ...(confirmed ? { confirm: "old-scouts" } : {}) }),
+  /** "Scouts may use" on or off: whether a bot may name it on a scout's Run card. */
+  setSecretScouts: (house: string, name: string, on: boolean) => call<{ secrets: SecretView[]; paused?: string }>("PUT", `/api/houses/${encodeURIComponent(house)}/secrets/${encodeURIComponent(name)}/scouts`, { on }),
   signOut: () => call<void>("POST", "/api/logout"),
   // Sign-ins, by their credential source's id (the Keys page and the guided setup): the sources that make them, then one
   // key's sign-in started, followed, finished with the code its page shows (a code sign-in) and cancelled.

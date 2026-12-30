@@ -3,9 +3,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { KeyDialog } from "./components/keys";
 import { SecretDialog, SecretsPage, blockedHosts } from "./components/secrets";
 
-const github = { name: "github", credential: { last4: null, length: "16–31", fingerprint: null }, createdAt: null, updatedAt: null, hosts: ["github.com", "api.github.com"], header: "authorization", env: "GITHUB_TOKEN", placeholder: "household-secret-github", houses: ["work"], note: "mine" };
+const github = { name: "github", credential: { last4: null, length: "16–31", fingerprint: null }, createdAt: null, updatedAt: null, hosts: ["github.com", "api.github.com"], header: "authorization", env: "GITHUB_TOKEN", placeholder: "household-secret-github", houses: ["work"], note: "mine", hiddenFromBots: false, scouts: "off" as const };
 
-const heroku = { name: "heroku", credential: { last4: null, length: "under 16", fingerprint: null }, createdAt: null, updatedAt: null, hosts: ["api.heroku.com"], header: "authorization", env: "HEROKU_API_KEY", placeholder: "household-secret-heroku", note: null, onlyForCapabilities: ["heroku-prod"] };
+const heroku = { name: "heroku", credential: { last4: null, length: "under 16", fingerprint: null }, createdAt: null, updatedAt: null, hosts: ["api.heroku.com"], header: "authorization", env: "HEROKU_API_KEY", placeholder: "household-secret-heroku", note: null, hiddenFromBots: true, scouts: "on" as const };
 const allow = [{ host: "github.com", byAgent: false }, { host: "*.github.com", byAgent: false }];
 
 test("Workspace · Secrets: one page heading, the add button beside it, the list loading under the explanation", () => {
@@ -63,11 +63,11 @@ test("a name already used in the workspace is refused before saving", () => {
   expect(html).toContain("github already exists in work.");
 });
 
-test("a capability-only secret: who gets it is chosen, its capabilities ticked, and bots are told they never get it", () => {
+test("a secret hidden from bots says so, and how a scout gets it; no bot's network is weighed for it", () => {
   const html = renderToStaticMarkup(<SecretDialog house="work" secret={heroku} allow={[]} onClose={() => {}} save={async () => {}} />);
-  expect(html).toContain("Who gets it");
-  expect(html).toContain("Only scouts with heroku-prod get it.");
-  expect(html).not.toContain("Not allowed in Network"); // scouts reach hosts through their capability, not this network
+  expect(html).toContain("Hidden from bots: no bot or sideworker gets it, not even as a placeholder. A scout gets it only if you allow scouts to use it");
+  expect(html).not.toContain("Who gets it");
+  expect(html).not.toContain("Not allowed in Network"); // no bot's request ever goes there with it
 });
 
 test("provider keys can be restricted to the only existing workspace, excluding future workspaces", () => {

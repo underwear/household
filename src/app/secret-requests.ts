@@ -3,7 +3,7 @@ import { secretCommandShape } from "../core/secret-command";
 import type { House } from "../core/household";
 import { isWholeInternet } from "../core/network-policy";
 import { NAME_PATTERN } from "../core/names";
-import { DEFAULT_SECRET_HEADER, envProblem, formatHosts, secretHost, secretPlaceholder, type Secret } from "../core/secrets";
+import { DEFAULT_SECRET_HEADER, envProblem, formatHosts, hiddenFromBots, secretHost, secretPlaceholder, type Secret } from "../core/secrets";
 import { carriesAnyHouseholdTag } from "../core/tags";
 import type { PetIdentity } from "../infra/agent-api";
 import type { McpTool } from "../infra/mcp-server";
@@ -189,7 +189,7 @@ export class SecretRequests {
   private async change(house: string, pet: string, args: { name: unknown; reason: unknown; header?: unknown; env?: unknown; domains?: unknown }, action: "update" | "delete") {
     const configured = this.options.house(house);
     if (this.stopped || !configured?.pets.some(p => p.name === pet) || configured.network.allow.some(isWholeInternet)) return { status: "refused" };
-    const existing = this.options.secrets(house).find(s => s.name === args.name && s.onlyForCapabilities === undefined);
+    const existing = this.options.secrets(house).find(s => s.name === args.name && !hiddenFromBots(s));
     if (!existing) return { status: "refused", message: "No shared workspace secret by that name." };
     if (!this.options.choose || (action === "update" ? !this.options.update : !this.options.remove)) return { status: "unavailable" };
     if (this.changes.has(house) || this.confirmations.has(house) || [...this.pending.values()].some(r => r.house === house)) return { status: "busy" };

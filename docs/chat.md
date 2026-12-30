@@ -14,7 +14,7 @@ The web chat is one more [channel](../channels/), built in: every bot is in it, 
 
 The 🔒 Secret button starts `/secret <name> <value> <domain>`, which saves a secret for that host; `/secret <value>` answers a bot that asked for one. From the moment the field starts with `/secret` it shows dots (👁 shows the text) until you send it or clear it, the browser is told not to remember or spellcheck it, and nothing you type is stored. If you break the command while typing, it is refused, never sent as ordinary words. When you send it, Household keeps your message out of the chat (you see only "🔒 Withheld") and shows you a card to confirm the secret before it saves it. The bot gets a placeholder, never the value ([how secrets work](../network/#secrets)).
 
-**Scouts are the exception.** A scout run that asks for a secret in the middle of its errand needs the real value inside its own VM. When you answer such a request, that run's VM gets the value, for that run only, and the VM is deleted when the run ends ([scouts](../scouts/)). The bot that called the scout still never sees it.
+**Scouts are the exception.** A scout run that asks for a secret in the middle of its errand needs the real value inside its own VM. When you answer such a request, that run's VM gets the value in memory, for that run only, never saved, and the VM is deleted when the run ends ([scouts](../scouts/)). The bot that called the scout still never sees it.
 
 In Telegram, `/secret` works too, but there your message has already reached Telegram's servers: Household can only try to delete it afterwards, and in Slack you delete it yourself.
 

@@ -1,61 +1,50 @@
 # Scouts
 
-A scout is a specialist your bot calls for one errand it shouldn't do itself: "buy me a bus ticket for Friday", "read the reviews on this unfamiliar site". It starts in a fresh VM with only what that errand needs, waits for your OK, and is deleted when it's done. Household creates new workspaces with scouts off: turn them on in the workspace's **Features** or with `house features <workspace> scouts=on`.
+A scout is a separate agent in a disposable VM that your bot starts for one errand it shouldn't do itself: "read the reviews of this 3D printer", "find me a bus from Barcelona to Andorra tomorrow". Household's standard scout comes with a browser, base tools, the open internet when you allow it, and no context about you. It waits for your OK, reports to you, and is deleted when it's done. Household creates new workspaces with scouts off: turn them on in the workspace's **Features** or with `house features <workspace> scouts=on`.
 
 ## Why not let the bot do it
 
-Your bot holds a lot: your files, its memory, your connected accounts. A web page can carry text written to trick an AI. A scout goes there instead, carrying nothing of yours but what the errand needs, so a tricked scout has little to give away, and what it read reaches your bot only if you pass it on.
+Your bot holds a lot: your files, its memory, your connected accounts. Reading forums or comparing prices means visiting sites you don't know, any of which can carry text written to trick an AI, or an exploit for its browser. Approving every site one by one is no answer either. A scout goes there instead, carrying nothing of yours but what the errand needs, so a tricked scout has little to give away, and what it read reaches your bot only if you pass it on.
 
 ## How an errand goes
 
-Say you ask your bot to buy a bus ticket.
+Say you ask your assistant for bus tickets from Barcelona to Andorra.
 
-1. **The bot calls a scout** with a browser and hands it only what the purchase needs, such as your card details and the booking site's login.
-2. **You approve it.** A card in the chat shows the task, where the scout may go and which secrets it gets. Its network line comes first: 🔒 only the hosts it lists, or 🌐 the open internet, with a warning when real secrets would travel with it. Nothing starts until you press **Run**.
-3. **It does the errand** in its own thread, where you can follow it and talk to it. Anything more your bot wants to tell it waits in the bot's chat for your **Pass**: once it runs, nothing reaches a scout unread (unless you made it routine, below).
-4. **It reports** done, failed or blocked. Your bot learns how it went, but the scout's words and files reach the bot only when you pass them on. You get a card to **Close** it, which deletes its VM, or **Keep** it for more (a routine run closes itself, below); nothing carries over to the next run.
+1. **The bot writes the brief and asks for a scout**: the task, where it may go (the open internet, or only the hosts the errand needs), and what it brings along.
+2. **You approve it.** A card in the chat shows all of it before anything starts: the task, every host it may reach with its port, the hosts of its harness's provider it always reaches, the image it runs (the very one its VM is made from: a release's by its digest, or built from your checkout), each secret with the hosts it is filled in on, the data the bot passes by name and size, and where it reports. Nothing starts until you press **Run**.
+3. **It works in its own thread**, where you can follow it and brief it yourself. A bot may instead ask to run it right in the conversation it was asked from, where the chat allows it; the card says which.
+4. **It reports to you**, not to the bot. A scout has just been all over the internet and may have picked up instructions meant to trick an agent: letting it talk to your bot directly would let it talk your bot into things. Your bot automatically gets only the status: done, failed or blocked. The report itself reaches the bot only if you read it and pass it on.
+5. **You close it**, which deletes its VM, or keep it for more. Nothing carries over to the next run.
 
-## Scouts to start with
+## Your bot keeps an eye on it
 
-- **General** (built in): a browser and everyday tools, the open internet, no keys. For reading sites you don't trust: tricked, it has nothing of yours to give away.
-- **A shopper**: a browser with your card details for one run, allowed to reach only the shop.
+The bot that started a scout can see how it is doing: how many steps it took, which tools it used, how many domains it visited, never which ones. If it doesn't like what it sees, it can stop the scout on its own, without asking you.
 
-## What you decide
+## Where it may go
 
-**Capabilities.** A scout is built from capabilities, each one small thing it can do: a tool to install, the hosts it may reach, the keys it gets. Your bot can draft one for you, or a whole scout (below); nothing changes until you apply it. A scout whose network is limited still installs its tools: the hosts an install script downloads from are open while it runs and closed before the scout starts work.
+- **Open internet**: any public host, on the usual web ports (443 and 80). For reading and browsing.
+- **Only these hosts**: up to 32 names, a name with a port, or every subdomain of one (`*.example.com`). For an errand that carries a credential: it can reach nothing else.
 
-**Any host or only these hosts.** **Any host** suits a scout that only reads the web. A scout that carries a card or a password should reach **only these hosts**, the ones its errand needs; mid-task it can ask you for one more, for that run only.
+Either way a scout reaches public addresses only, never your local network or this computer, and always the hosts of its harness's provider (the card lists them). Mid-errand it can ask you for one more host, for that run only. Only your own start (below) may open every port.
 
-**Secrets.** Most keys stay hidden even from the scout: it holds a placeholder, and Household fills in the real value on the way out (see [Network and secrets](../network/)). Card details typed into a page need the real value inside the scout's VM; Household hides it in what the scout posts, and the VM is deleted after the run. Give a scout like that **only these hosts**. A key that goes into the VM can be read by whoever edits that capability's install script, which is you: Household masks it in what a run or a **Test install** shows, but a script can print it in a form no masking recognizes. A bot's draft of an install script waits for your review.
+## What it brings along
 
-**One more secret, mid-errand.** A scout that turns out to need another credential asks the bot that called it, never you. The bot judges whether the errand needs it: it hands over a value it has (you confirm), refuses, or asks you. Then you type the value in the scout's thread, for that run only, or ignore the request. A refusal that comes before the value is on its way wins; once it is being handed over, it can no longer be refused. If Household cannot tell whether a value arrived, it asks you again instead of sending it twice: an answer on a card from before that no longer counts.
+**Workspace secrets, as placeholders.** A bot can name a workspace secret only if you turned on **Scouts may use** for it in **Secrets**. That switch is separate from **Hide from bots**: allowing scouts to use a secret changes nothing about which bots get it, and a secret only scouts should use is one you hide from bots (you can choose both when you add it). The scout gets a placeholder, never the token, and Household fills in the real value only on the secret's own hosts that the scout's network reaches, as the card showed. A host you allow later fills none in. Turning **Scouts may use** off, or changing where a secret goes, takes effect at once, even for a scout already running, and a secret taken away from a running scout stays away for the rest of that run; one taken away while a scout is still starting stops that start, even if you allow it again before the scout is up. A change to its hosts, header or variable turns the switch off for good, until you allow it again, even if you change it back, and even when you make the change with `house` while Household is stopped; a new value is just a rotation. Deleting a workspace takes its switches with it. A secret from a credential source, such as a [GitHub App](../github-app/), is never a scout's.
+
+**Data the bot knows.** Some errands need what the bot already has: buying a ticket needs your passport number. The bot passes it with the scout's start; the card shows each piece by name and size, and warns when it is long. The data goes inside the scout's VM, in memory only, for that run, and is never saved.
+
+**One more secret, mid-errand.** A scout that turns out to need another credential asks for it by name only, `secret_ask("passport_number")`, with no explanation: nothing it could use to talk your bot round. Only the bot that started it is told, and the bot decides from the task whether the request makes sense. A passport number for a ticket, perhaps; an SSH key for a production server, certainly not. It hands over a value it has, which reaches the scout only after you **Allow** it; or refuses, and that is final; or hands the question to you. Then Household asks you privately, in a private chat with the scout or else in the web chat, never in a group: you give the value for that run, and confirm it, or ignore the request and it expires. The bot never sees what you typed. The name of a request also shows to this workspace's bots in a scout's status, since a workspace is one trust zone.
+
+Since nothing of yours is in a scout but what you approved, give it the least: a narrow network for an errand that carries a secret, no more data than the task needs.
+
+## Starting one yourself
+
+You can start a scout without a bot: **Start a scout** on the Scouts page, or `house scout run`. It takes the same task, network, secrets and data, needs no card, may open every port, and its thread opens beside a bot of yours, which hears nothing of it: no status, no request, no report. When such a scout needs another credential, it asks you directly, privately; if what you give can't be confirmed or put into its VM, the request ends and the scout is told; nothing is sent again by itself. It has no bot to send its report to: it shows you its work in its thread. Since there is no card, Household tells you when you start it which secrets will be filled in on which hosts, and which won't because their hosts are outside its network.
 
 A run holds CPU and memory from the moment it waits for **Run**; see [Resources](../resources/).
 
-## Routine scouts
+## Scouts before v0.29
 
-Some errands are small and the same every time, often on a schedule: submit the meter reading on your utility's site each month. Pressing **Run** for each one adds nothing. For a scout like that you can name the bots that run it **without asking**.
+Earlier releases had named scouts built from capabilities, bots' drafts of them and routine scouts that ran without asking. Since v0.29 there is one standard scout, and those are turned off but kept as they were. The Scouts page lists them as **Old scouts (inactive since v0.29)**, by name and count, and so does `house scout legacy`. A notice says once what stopped working, which keys that put a value inside a VM are gone, and which secrets stay hidden from bots until you allow scouts to use them; it stays until you dismiss it. Routine scouts come back in a later release.
 
-**What you give up.** Those bots start it with no **Run** card, and what they tell it reaches it without your **Pass**. A routine scout does whatever these bots tell it, with its access, and a bot can be tricked by something it read. When the scout says it is done, the run closes itself: there is no **Close** or **Keep** for you. Household still posts a notice where the bot called it, so each run is in the chat.
-
-**What stays.** Everything the scout sends back still waits for your **Pass**. A secret the bot hands it still needs your **Allow**, and one more host still needs you.
-
-**When not to.** A scout with production access or your card. Tick a bot only when the worst a tricked bot could do with that scout is acceptable.
-
-**What Household holds it to.**
-
-- **Exact hosts only.** The scout reaches only hosts named in full: not the open internet, and not a wildcard such as `*.github.io`, under which anyone can put up a site.
-- **One run at a time** for each bot: a second one while the first is going waits for **Run**.
-- **Approval comes back.** A run the bot passes secrets to asks for **Run**. Allowing a run one more host, or taking the bot off the list, makes the rest of that run ask like any other.
-
-## Letting a bot propose a scout
-
-You don't have to set a scout up yourself. Describe the errand to your bot, say "submit my meter reading every month", and when no scout fits, it drafts one: what it is for, its instructions, the capabilities it needs, and a setup of its own with the least access it thinks the errand takes. Nothing exists until you apply it. Household tells you in the bot's chat that a draft is waiting, with the facts it computed itself: where the scout could go and which keys it would hold.
-
-**What you read.** The review sets out what you decide on, in order: what the scout is for (and, in the bot's own words, why), what it runs (its instructions and its own install script, in full; the shared capabilities it ticks keep the install scripts you gave them), where it can go (with the hosts it doesn't reach today marked), and what it holds (every key, wherever it comes from). For a change to a scout you have, each part shows how it is now and what the bot proposes. Key values never come from the bot: the draft names the variables it needs, and you add the values after applying.
-
-**Running without asking.** A bot can ask to run its scout without asking, but only you grant that, and only for a scout on exact hosts. Applying a change never keeps that trust on its own: if the scout was routine before, it asks every time again unless you tick its bots once more. A bot that rewrites a scout's hosts or instructions can't take along a trust you gave it for the old ones.
-
-**Keys that would reach somewhere new.** A key whose value sits inside the scout's VM can reach every host the scout reaches. When a change would let such a key go somewhere it couldn't before, adds an install script that runs beside it, or brings in a capability with one, you choose whether the key stays with the scout. If you take your own setup's keys off, they stay among the workspace's secrets.
-
-**A draft that is out of date.** If you have changed the scout since the bot drafted, applying the draft would undo that. Household tells you what changed, and applies it only when you confirm. And if anything you decided on moves while you review (a host, a key, a change of yours), it asks you to look again rather than apply what you didn't see. You can also decline a draft. Either way, the bot is told what you decided.
+Going back to v0.28 finds them as they were. One thing can get in the way: v0.28 pauses a workspace when an old scout's capability uses a secret that is gone, or that bots get. It also pauses one when two secrets an old scout's capability uses share a variable. So showing such a secret to bots, deleting it, or changing its variable asks you to confirm first, saying so; hiding it again puts back what v0.28 needs. Deleting a bot is refused when taking it off an old scout's routine list would change anything else of the old scouts or capabilities, in any workspace (lists shared through YAML anchors): untangle them by hand first.

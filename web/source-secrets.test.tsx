@@ -32,6 +32,9 @@ test("Add from a source: the workspace's accounts to choose, or a new one by its
   expect(html).toContain("Add an installation of your GitHub App");
   expect(html).toContain('value="api.github.com, github.com"');
   expect(html).toContain("A token you saved yourself as a secret is unaffected.");
+  // Hidden from bots can be chosen as it is added; never "Scouts may use" (a source's never reaches a scout).
+  expect(html).toContain("Hide from bots");
+  expect(html).not.toContain("Scouts may use");
   // An account chosen: its form is not shown.
   expect(html).not.toContain("Private key");
 });

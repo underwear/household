@@ -1,11 +1,14 @@
 import type { House, Household } from "../core/household";
+import type { Secret } from "../core/secrets";
 import type { AgentKey } from "../core/keys";
 import { namesSource, withheldWords, type CredentialSource, type SigninInfo } from "../core/credential-source";
 import type { Allowance } from "../core/allowance";
 import { sameEndpoint } from "../core/network-policy";
 import type { PetKeys } from "./gateway";
 import type { KeyView, SecretView, SigninView } from "./web-views";
-import { formatHosts, isSourceManaged, secretPlaceholder } from "../core/secrets";
+import { formatHosts, hiddenFromBots, isSourceManaged, secretPlaceholder } from "../core/secrets";
+import { secretBinding } from "./scout-secret-access";
+import { legacyKeyUsers, oldScoutTies } from "../core/scouts";
 import type { SourcedSecrets } from "./source-values";
 import { sourceMarker, type SecretSourceView } from "../core/secret-sources";
 import { shownName } from "../core/names";
@@ -49,9 +52,13 @@ export function petKeys(placed: PlacedPet[], keys: AgentKey[], resolved: Readonl
       const strip = agent.credentialHeaders.filter(({ target }) => sameEndpoint(target, wire.target)).flatMap(({ headers }) => headers);
       return { ...wire, secret: keySecret(key), strip: [...new Set([wire.header, ...strip])], ...(marker ? { managed: true as const } : {}) };
     });
-    for (const { name, hosts, header, placeholder } of placedSecrets) {
-      const value = houses.find(each => each.name === house)?.secrets?.find(each => each.name === name)?.value;
+    for (const { name, hosts, header, placeholder, binding } of placedSecrets) {
+      const found = houses.find(each => each.name === house)?.secrets?.find(each => each.name === name);
+      const value = found?.value;
       if (value === undefined) continue; // a secret gone since it was placed: its placeholder stays one
+      // A scout run's is looked up by name, so it counts only while it is still the secret the owner approved (amendment
+      // 4): rebound since (its hosts, header, variable or source changed, or made again otherwise), its placeholder stays one.
+      if (binding !== undefined && secretBinding(found!) !== binding) continue;
       if (isSourceManaged(value)) {
         const found = sourced?.of(house, name);
         if (found?.value !== undefined) secrets[ownSecret(house, name)] = found.value;
@@ -127,7 +134,7 @@ function keyUseOf(agents: HarnessMap, key: AgentKey) {
 }
 
 /** The owner's secrets as the web UI and the API show them: never a value, only its description. */
-export function secretViews(house: House, times: CredentialTimesOf = noTimes, sourced?: (value: string) => SecretSourceView | undefined): SecretView[] {
+export function secretViews(house: House, times: CredentialTimesOf = noTimes, sourced?: (value: string) => SecretSourceView | undefined, scouts?: (secret: Secret) => boolean | undefined): SecretView[] {
   return (house.secrets ?? []).map((secret) => ({
     name: secret.name,
     // A credential source's: where it comes from, and whether it gets a value now; its marker is no credential to describe.
@@ -138,7 +145,15 @@ export function secretViews(house: House, times: CredentialTimesOf = noTimes, so
     header: secret.header,
     env: secret.env,
     placeholder: secretPlaceholder(secret.name),
-    ...(secret.onlyForCapabilities ? { onlyForCapabilities: secret.onlyForCapabilities } : {}),
+    // The two switches, each its own (amendment 5): hidden from bots (the legacy field present), and "Scouts may use"
+    // (the owner's record, bound to the secret as it is: app/scout-secret-access.ts). A credential source's never.
+    hiddenFromBots: hiddenFromBots(secret),
+    // Its record unreadable now (`scouts` answers undefined): unavailable, never said on.
+    scouts: isSourceManaged(secret.value) ? "unavailable" : ((allowed) => (allowed === undefined && scouts ? "unavailable" : allowed ? "on" : "off"))(scouts?.(secret)),
+    // What warns before a show or a delete (an old capability key names it) apart from what warns before a new variable
+    // (any old capability it is tied to, its own list's included): each says only what v0.28 would pause over.
+    ...(legacyKeyUsers(house.legacyScouts, secret.name).length ? { oldScouts: legacyKeyUsers(house.legacyScouts, secret.name) } : {}),
+    ...(oldScoutTies(house.legacyScouts, secret).length ? { oldScoutTies: oldScoutTies(house.legacyScouts, secret) } : {}),
     note: secret.note ?? null,
   }));
 }

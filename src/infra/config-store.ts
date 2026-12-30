@@ -1,7 +1,6 @@
 import { roleOf } from "../core/agent-profile";
 import { configInboxSchema, type HouseInbox } from "../core/house-inboxes";
-import { scoutBase, scoutBaseChanges, staleDraftMessage, type CapabilityDefinition, type ScoutAgent, type ScoutBase, type ScoutDefinition, type ScoutLimits } from "../core/scouts";
-import { CAPABILITY_TEMPLATES, GENERAL_SCOUT } from "../builtin-capabilities";
+import { legacyKeyUsers, oldScoutSecretWords, oldScoutTies, type ScoutAgent, type ScoutLimits } from "../core/scouts";
 import { NEW_WORKSPACE_FEATURES, featureSettingsSchema, houseFeatureSettingsSchema, type FeatureSettings, type HouseFeatures, type KeptSwitch, type PreviewSettings } from "../core/house-features";
 import { DEFAULT_WORKSPACE_RESOURCES, budgetProblems, gib, liveBudgetExcess, workspaceResourcesSchema, type ResourceAllocation, type PetResources } from "../core/resources";
 import type { SideworkerProfile } from "../core/household";
@@ -10,7 +9,8 @@ import { createHash, createHmac, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { isMap, isNode, isScalar, isSeq, Pair, parseDocument, Scalar, type Document } from "yaml";
+import { isAlias, isMap, isNode, isScalar, isSeq, Pair, parseDocument, Scalar, type Document } from "yaml";
+import { keepLegacyText } from "./legacy-scout-config";
 import { normalLifecycle, type PetLifecycle } from "../core/lifecycle";
 import { emojiOf } from "../core/emoji";
 import { HouseholdError, OwnerError } from "../core/errors";
@@ -23,7 +23,7 @@ import { DEFAULT_SECRET_HEADER, isSourceManaged, KEY_MOVED, SECRET_MOVED, secret
 import { sourceMarkerOf, typedSourceProblem } from "../core/secret-sources";
 import { allowEntryError, formatAllowEntry, parseAllowEntry, parseEndpoint, sameEndpoint, type AllowEntry } from "../core/network-policy";
 import { workspaceProblems, type MessengerBots } from "../core/workspace-problems";
-import { ConfigInvalid, issuesText, ownerIdOf, parseHousehold, problemsInvalid, unknownKindIssue, sideworkerProfilesSchema, scoutDefinitionSchema, scoutLimitsSchema, scoutAgentSchema, configSchemas, type ConfigSchemas } from "./config-schema";
+import { ConfigInvalid, issuesText, ownerIdOf, parseHousehold, problemsInvalid, unknownKindIssue, sideworkerProfilesSchema, scoutLimitsSchema, scoutAgentSchema, configSchemas, type ConfigSchemas } from "./config-schema";
 import { withFileLock } from "./file-lock";
 import { canonicalConfigPath, countFileOf, nextConfigCount, readConfigCount, readConfigCountAsync } from "./config-count";
 import { CONFIG_MIGRATIONS, CONFIG_VERSION, type ConfigMigration } from "./config-migrations";
@@ -31,6 +31,8 @@ import { configVersionOf, setConfigVersion, setIn, unshared } from "./yaml-doc";
 
 /** An edit named something the config does not have: a house, a pet, a channel. */
 export class NotFoundError extends HouseholdError {}
+/** An edit that would make an old scout's capability key name a secret that is gone or that bots get: done only once confirmed. */
+export class OldScoutsConfirm extends HouseholdError {}
 /** A read of household.yaml that can't tell what it holds (`ConfigStore.conclusiveKeys`): missing, blank, not a file, unreadable. */
 export class Indeterminate extends HouseholdError {
   constructor(path: string, why: string) { super(`${path} can't be read to tell which keys it has (${why})`); }
@@ -69,7 +71,6 @@ export interface EditOptions {
    */
   permit?: unknown;
 }
-export class ScoutRevisionError extends HouseholdError {}
 
 /** A pet's settings as an edit gives them: a field left out stays as it is; null, "" or no aliases removes it. */
 export interface PetFields {
@@ -118,7 +119,8 @@ export interface KeyFields {
 export type VariableProblem = (env: string) => string | undefined;
 
 export interface SecretFields {
-  onlyForCapabilities?: string[] | null;
+  /** Hidden from bots from the start (a new secret's only: `setSecretHidden` changes it after), in the same edit. */
+  hidden?: boolean;
   value?: string;
   hosts?: string[];
   header?: string | null;
@@ -559,14 +561,11 @@ export class ConfigStore {
       }
       unshared(doc, ["houses", name, "preview"]);
       setIn(doc, ["houses", name, "preview"], doc.createNode(value.preview));
-      // Scouts turned on for the first time: the open tools and the General scout made of them, on a pet's agent.
-      if (value.features.scouts && !house.capabilities?.length && !house.scouts?.length) {
-        const tools = CAPABILITY_TEMPLATES.filter(template => GENERAL_SCOUT.capabilities.includes(template.name));
-        setIn(doc, ["houses", name, "capabilities"], doc.createNode(tools.map(({ label: _label, ...template }) => capabilityDefinitionInput({ ...template, keys: [] }))));
-        setIn(doc, ["houses", name, "scouts"], doc.createNode([scoutDefinitionInput({ ...GENERAL_SCOUT, capabilities: tools.map(tool => tool.name) })]));
-        const pet = house.pets.find(each => each.agent && each.key);
-        // The house's scout agent starts as a pet's: the owner changes it in Scouts → Settings.
-        if (pet && !house.scoutAgent) setIn(doc, ["houses", name, "scoutAgent"], doc.createNode({ agent: pet.agent, key: pet.key, ...(pet.model ? { model: pet.model } : {}) }));
+      // Scouts turned on with no harness chosen for them yet: an enabled bot's harness and key (M6), which the owner
+      // changes in Scouts → Settings. Nothing else is written: there is one standard scout.
+      if (value.features.scouts && !house.scoutAgent) {
+        const pet = house.pets.find(each => each.enabled !== false && each.key);
+        if (pet) setIn(doc, ["houses", name, "scoutAgent"], doc.createNode({ agent: pet.agent ?? DEFAULT_HARNESS, key: pet.key, ...(pet.model ? { model: pet.model } : {}) }));
       }
     });
   }
@@ -641,114 +640,6 @@ export class ConfigStore {
       knownHouse(household, house);
       setIn(doc, ["houses", house, "scoutLimits"], doc.createNode(value));
     });
-  }
-
-  async addScout(house: string, definition: ScoutDefinition): Promise<Household> {
-    const raw = scoutDefinitionInput(definition);
-    scoutDefinitionSchema.parse(raw);
-    return this.edit((doc, household) => {
-      if (knownHouse(household, house).scouts?.some(scout => scout.name === definition.name)) throw new HouseholdError(`scout '${definition.name}' already exists`);
-      append(doc, ["houses", house, "scouts"], raw);
-    });
-  }
-
-  /** Full owner-edited definition. Identity is immutable; scripts retain their exact whitespace. */
-  async updateScout(house: string, name: string, definition: ScoutDefinition): Promise<Household> {
-    if (definition.name !== name) throw new HouseholdError("A scout's name cannot be changed");
-    const raw = scoutDefinitionInput(definition);
-    scoutDefinitionSchema.parse(raw);
-    return this.edit((doc, household) => {
-      const index = knownHouse(household, house).scouts?.findIndex(scout => scout.name === name) ?? -1;
-      if (index < 0) throw new NotFoundError(`unknown scout '${house}/${name}'`);
-      doc.setIn(["houses", house, "scouts", index], doc.createNode(raw));
-    });
-  }
-
-  async updateScoutDocument(house: string, name: string, kind: "instructions", content: string, revision: string): Promise<Household> {
-    return this.edit((doc, household) => {
-      const scouts = knownHouse(household, house).scouts ?? [];
-      const index = scouts.findIndex(scout => scout.name === name);
-      if (index < 0) throw new NotFoundError(`unknown scout '${house}/${name}'`);
-      if (createHash("sha256").update(scouts[index]![kind]).digest("hex") !== revision) throw new ScoutRevisionError("This document changed. Reload it before saving.");
-      doc.setIn(["houses", house, "scouts", index, kind], doc.createNode(content));
-    });
-  }
-
-  async addCapability(house: string, definition: CapabilityDefinition): Promise<Household> {
-    const raw = capabilityDefinitionInput(definition);
-    this.schemas.capabilityDefinition.parse(raw);
-    return this.edit((doc, household) => {
-      if (knownHouse(household, house).capabilities?.some(capability => capability.name === definition.name)) throw new HouseholdError(`capability '${definition.name}' already exists`);
-      append(doc, ["houses", house, "capabilities"], raw);
-    });
-  }
-
-  /** The whole definition (its name never changes); the caller keeps the revision history. */
-  async updateCapability(house: string, name: string, definition: CapabilityDefinition): Promise<Household> {
-    if (definition.name !== name) throw new HouseholdError("A capability's name cannot be changed");
-    const raw = capabilityDefinitionInput(definition);
-    this.schemas.capabilityDefinition.parse(raw);
-    return this.edit((doc, household) => {
-      const index = knownHouse(household, house).capabilities?.findIndex(capability => capability.name === name) ?? -1;
-      if (index < 0) throw new NotFoundError(`unknown capability '${house}/${name}'`);
-      doc.setIn(["houses", house, "capabilities", index], doc.createNode(raw));
-    });
-  }
-
-  /** Refused while a scout uses it. Its keys keep their restriction: they never become the pets'. */
-  async removeCapability(house: string, name: string): Promise<Household> {
-    return this.edit((doc, household) => {
-      const found = knownHouse(household, house);
-      const index = found.capabilities?.findIndex(capability => capability.name === name) ?? -1;
-      if (index < 0) throw new NotFoundError(`unknown capability '${house}/${name}'`);
-      const users = (found.scouts ?? []).filter(scout => scout.capabilities.includes(name)).map(scout => scout.name);
-      if (users.length) throw new HouseholdError(`capability '${name}' is used by ${users.join(", ")}`);
-      doc.deleteIn(["houses", house, "capabilities", index]);
-    });
-  }
-
-  /**
-   * Removes a scout and its own capability, in one edit: apart, either half is a config that does not hold (a routine
-   * scout without its own limit is open; an own capability without its scout belongs to no one).
-   */
-  async removeScout(house: string, name: string): Promise<Household> {
-    return this.edit((doc, household) => {
-      const found = knownHouse(household, house), index = found.scouts?.findIndex(scout => scout.name === name) ?? -1;
-      if (index < 0) throw new NotFoundError(`unknown scout '${house}/${name}'`);
-      const own = found.capabilities?.findIndex(capability => capability.owner === name) ?? -1;
-      if (own >= 0) doc.deleteIn(["houses", house, "capabilities", own]);
-      doc.deleteIn(["houses", house, "scouts", index]);
-      // Keep any secret restriction: deleting a scout must never expose its keys to pets.
-    });
-  }
-
-  /**
-   * A scout and its own capability, created or replaced in one edit (a bot's draft its owner applied): written apart,
-   * the config between the two may not hold (a routine scout whose own host limit is not there yet). `own` undefined
-   * leaves its own capability as it is. `dryRun`: every check an edit makes, nothing written. `expected`: the scout as
-   * the caller last saw it (`scoutBase`); one changed since is refused here, under the config's lock, so that no edit
-   * landing in between is overwritten.
-   */
-  async putScout(house: string, definition: ScoutDefinition, own: CapabilityDefinition | undefined, { dryRun = false, expected }: { dryRun?: boolean; expected?: ScoutBase } = {}): Promise<Household> {
-    const raw = scoutDefinitionInput(definition);
-    scoutDefinitionSchema.parse(raw);
-    if (own && own.owner !== definition.name) throw new HouseholdError(`capability '${own.name}' is not the own capability of scout '${definition.name}'`);
-    const ownRaw = own && capabilityDefinitionInput(own);
-    if (ownRaw) this.schemas.capabilityDefinition.parse(ownRaw);
-    return this.edit((doc, household) => {
-      const found = knownHouse(household, house), index = found.scouts?.findIndex(scout => scout.name === definition.name) ?? -1;
-      const changes = expected ? scoutBaseChanges(expected, scoutBase(found, definition.name), definition.name) : [];
-      if (changes.length) throw new ScoutRevisionError(staleDraftMessage(definition.name, changes));
-      if (index < 0) append(doc, ["houses", house, "scouts"], raw);
-      else doc.setIn(["houses", house, "scouts", index], doc.createNode(raw));
-      // What it wrote: the scout (and its own capability), where the parsed lists have them.
-      const touched: PropertyKey[][] = [["houses", house, "scouts", index < 0 ? found.scouts?.length ?? 0 : index]];
-      if (!ownRaw) return touched;
-      const at = found.capabilities?.findIndex(capability => capability.owner === definition.name) ?? -1;
-      if (at < 0) append(doc, ["houses", house, "capabilities"], ownRaw);
-      else doc.setIn(["houses", house, "capabilities", at], doc.createNode(ownRaw));
-      return [...touched, ["houses", house, "capabilities", at < 0 ? found.capabilities?.length ?? 0 : at]];
-    }, dryRun);
   }
 
   /** `options.beforeWrite`: run under the lock once the edit holds, before it is written (a refusal there writes nothing). */
@@ -851,7 +742,7 @@ export class ConfigStore {
       const value = from ? sourceMarkerOf(from.source, from.account) : fields.value?.trim();
       if (!value || !fields.hosts?.length || !fields.env) throw new HouseholdError("a secret needs a value, at least one host and a variable");
       setIn(doc, ["houses", houseName, "secrets", name], doc.createNode({ value, hosts: fields.hosts.map((host) => host.trim()), env: fields.env.trim() }));
-      setFields(doc, ["houses", houseName, "secrets", name], { header: fields.header?.trim().toLowerCase() === DEFAULT_SECRET_HEADER ? null : fields.header, note: fields.note, onlyForCapabilities: fields.onlyForCapabilities });
+      setFields(doc, ["houses", houseName, "secrets", name], { header: fields.header?.trim().toLowerCase() === DEFAULT_SECRET_HEADER ? null : fields.header, note: fields.note, onlyForCapabilities: fields.hidden ? hiddenList(knownHouse(household, houseName), name) : undefined });
     }, dryRun, edit);
   }
 
@@ -861,11 +752,16 @@ export class ConfigStore {
    * value again, unless the owner saw the new destination and kept the value (`keptFor`: an owner card in chat, or
    * `--keep-value` at the command line). Checked and written under one lock, against the config as it is.
    */
-  async updateSecret(houseName: string, name: string, fields: SecretFields, { expected, keptFor, variableProblem }: { expected?: Secret; keptFor?: "owner card" | "command line"; variableProblem?: VariableProblem } = {}): Promise<Household> {
+  /** `confirmed`: a variable changed on a secret an old scout is tied to (`oldScoutTies`), the owner told what it means. */
+  async updateSecret(houseName: string, name: string, fields: SecretFields, { expected, keptFor, variableProblem, confirmed = false }: { expected?: Secret; keptFor?: "owner card" | "command line"; variableProblem?: VariableProblem; confirmed?: boolean } = {}): Promise<Household> {
     return this.edit((doc, household) => {
-      const current = (knownHouse(household, houseName).secrets ?? []).find((secret) => secret.name === name);
+      const house = knownHouse(household, houseName);
+      const current = (house.secrets ?? []).find((secret) => secret.name === name);
       if (expected && JSON.stringify(current) !== JSON.stringify(expected)) throw new HouseholdError("Secret changed while awaiting approval");
       if (!current) throw new NotFoundError(`unknown secret '${name}'`);
+      // Its variable is one v0.28 judges within the old scouts' capabilities it is tied to: changed only once confirmed.
+      const ties = oldScoutTies(house.legacyScouts, current);
+      if (fields.env !== undefined && fields.env.trim() !== current.env && ties.length && !confirmed) throw new OldScoutsConfirm(`${oldScoutSecretWords(houseName, name, ties)} Its variable may then clash there. To change its variable anyway, confirm it (house secret set with --yes).`);
       // Said in its own words only when this edit brings the clash: the saved variable, as it is under this lock, is
       // judged as it always was (a secret grandfathered on one can still be edited and rotated).
       const env = fields.env?.trim();
@@ -884,18 +780,46 @@ export class ConfigStore {
         env: fields.env?.trim(),
         header: fields.header === undefined ? undefined : fields.header?.trim().toLowerCase() === DEFAULT_SECRET_HEADER ? null : fields.header,
         note: fields.note,
-        onlyForCapabilities: fields.onlyForCapabilities,
       });
     });
   }
 
-  async removeSecret(houseName: string, name: string, expected?: Secret): Promise<Household> {
+  /** `confirmed`: the owner read that an old scout's capability key names it (`oldScoutSecretWords`), and goes on. */
+  async removeSecret(houseName: string, name: string, expected?: Secret, { confirmed = false }: { confirmed?: boolean } = {}): Promise<Household> {
     return this.edit((doc, household) => {
-      if (expected && JSON.stringify(knownHouse(household, houseName).secrets?.find(s => s.name === name)) !== JSON.stringify(expected)) throw new HouseholdError("Secret changed while awaiting approval");
-      if (!(knownHouse(household, houseName).secrets ?? []).some((secret) => secret.name === name)) throw new NotFoundError(`unknown secret '${name}'`);
-      const users = [knownHouse(household, houseName)].flatMap(house => (house.capabilities ?? []).filter(capability => capability.keys.some(key => key.secret === name)).map(capability => `${house.name}/${capability.name}`));
-      if (users.length) throw new HouseholdError(`secret '${name}' is in use by ${users.join(", ")}`);
+      const house = knownHouse(household, houseName);
+      if (expected && JSON.stringify(house.secrets?.find(s => s.name === name)) !== JSON.stringify(expected)) throw new HouseholdError("Secret changed while awaiting approval");
+      if (!(house.secrets ?? []).some((secret) => secret.name === name)) throw new NotFoundError(`unknown secret '${name}'`);
+      // An earlier release's capability key naming it is inert (scouts v2.2 §1): it keeps no secret from going, but
+      // v0.28 would pause the workspace over it, so its owner confirms.
+      const users = legacyKeyUsers(house.legacyScouts, name);
+      if (users.length && !confirmed) throw new OldScoutsConfirm(`${oldScoutSecretWords(houseName, name, users)} To delete it anyway, confirm it (house secret rm with --yes).`);
       doc.deleteIn(["houses", houseName, "secrets", name]);
+    });
+  }
+
+  /**
+   * "Hide from bots" (amendment 5): hidden, a secret is never a bot's or sideworker's, not even as a placeholder. It
+   * reuses the field earlier releases read the same way: hiding writes `onlyForCapabilities` with the old scouts'
+   * capabilities whose keys name it (`hiddenList`: none, `[]`, for most), so v0.28 runs those as before; a secret
+   * already hidden, by either legacy field, is left byte for byte (a list is never replaced). Showing removes both
+   * legacy fields: for one an old scout's key names, only once confirmed (`confirmed`), since v0.28 would pause its
+   * workspace over it. No new field, so going back to an earlier release reads it as it was meant.
+   */
+  async setSecretHidden(houseName: string, name: string, hidden: boolean, { confirmed = false }: { confirmed?: boolean } = {}): Promise<Household> {
+    return this.edit((doc, household) => {
+      const house = knownHouse(household, houseName);
+      const current = (house.secrets ?? []).find((secret) => secret.name === name);
+      if (!current) throw new NotFoundError(`unknown secret '${name}'`);
+      const path = ["houses", houseName, "secrets", name];
+      const marked = doc.hasIn([...path, "onlyForCapabilities"]) || doc.hasIn([...path, "onlyForScouts"]);
+      if (hidden && !marked) setIn(doc, [...path, "onlyForCapabilities"], doc.createNode(hiddenList(house, name)));
+      if (!hidden && marked) {
+        const users = legacyKeyUsers(house.legacyScouts, name);
+        if (users.length && !confirmed) throw new OldScoutsConfirm(`${oldScoutSecretWords(houseName, name, users)} To show it to bots anyway, confirm it (house secret bots with --yes).`);
+        doc.deleteIn([...path, "onlyForCapabilities"]);
+        doc.deleteIn([...path, "onlyForScouts"]);
+      }
     });
   }
 
@@ -905,7 +829,6 @@ export class ConfigStore {
       knownKey(household, name);
       const users = household.houses.flatMap((house) => [
         ...(house.scoutAgent?.key === name ? [`${house.name}/scouts`] : []),
-        ...(house.scouts ?? []).filter(scout => scout.agent?.key === name).map(scout => `${house.name}/scout:${scout.name}`),
         ...house.pets.filter((pet) => pet.key === name).map((pet) => `${house.name}/${pet.name}`),
         ...(house.sideworkerProfiles ?? []).filter(profile => profile.key === name).map(profile => `${house.name}/sideworker-profile:${profile.name}`),
       ]);
@@ -978,8 +901,9 @@ export class ConfigStore {
    */
   async removePet(house: string, pet: string, options: EditOptions = {}): Promise<Household> {
     return this.edit((doc, household) => {
-      removeReferences(doc, knownPet(household, house, pet), pet);
+      const verify = removeReferences(doc, knownPet(household, house, pet), pet);
       doc.deleteIn(["houses", house, "pets", pet]);
+      verify();
     }, false, options);
   }
 
@@ -996,7 +920,7 @@ export class ConfigStore {
 
   async removeReferences(house: string, pet: string): Promise<Household> {
     const named = (found: House) => found.channels.some((channel) => channel.pets.includes(pet) || channel.default === pet)
-      || (found.volumes ?? []).some((volume) => volume.bots.includes(pet)) || (found.scouts ?? []).some((scout) => scout.routine?.includes(pet))
+      || (found.volumes ?? []).some((volume) => volume.bots.includes(pet)) || (found.legacyScouts?.scouts ?? []).some((scout) => scout.routine?.includes(pet))
       || (found.inboxes ?? []).some((inbox) => inbox.pets.includes(pet) || inbox.quiet.includes(pet));
     // A workspace gone from the config names no bot any more: nothing is left to clear.
     const loaded = await this.load();
@@ -1004,7 +928,7 @@ export class ConfigStore {
     if (!found || !named(found)) return loaded;
     return this.edit((doc, household) => {
       const now = household.houses.find((each) => each.name === house);
-      if (now) removeReferences(doc, now, pet);
+      if (now) removeReferences(doc, now, pet)();
     });
   }
 
@@ -1308,7 +1232,8 @@ export class ConfigStore {
         const written = this.changed(doc, household, change);
         if (dryRun) return written;
         const previousText = existsSync(this.path) ? await Bun.file(this.path).text() : undefined;
-        const text = doc.toString();
+        // Earlier releases' scout sections the edit left alone keep their text byte for byte (going back to v0.28).
+        const text = keepLegacyText(previousText, doc.toString());
         options.beforeWrite?.({ before: configDigest(previousText ?? ""), after: configDigest(text) });
         ticket?.publish();
         const count = await this.countWrite();
@@ -1397,8 +1322,8 @@ export class ConfigStore {
 
   private async sessionWork<T>(session: Session, tx: ConfigStore, work: (tx: ConfigStore) => Promise<T>, start: string, fresh: boolean, previousText: string, ticket: WriteTicket | undefined): Promise<T> {
     const value = await work(tx);
-    const text = session.doc.toString();
-    if (text === start && !fresh) return value;
+    if (session.doc.toString() === start && !fresh) return value;
+    const text = keepLegacyText(previousText, session.doc.toString());
     for (const before of session.before) before({ before: configDigest(previousText), after: configDigest(text) });
     ticket?.publish();
     const count = await this.countWrite();
@@ -1536,8 +1461,29 @@ function referencesProblem(found: House, pet: string): string | undefined {
   return silent ? `${pet} is the only bot of inbox ${silent.name}, which delivers silently: subscribe another bot, have it announce, or remove the inbox, first` : undefined;
 }
 
-function removeReferences(doc: Document, found: House, pet: string): void {
+/**
+ * Every workspace's legacy sections (`capabilities`, `scouts`) as read now, aliases resolved: what a bot's deletion
+ * compares before any of its edits and after all of them. Unreadable (an alias left without its anchor): undefined.
+ */
+function legacySections(doc: Document): Record<string, unknown> | undefined {
+  try {
+    const houses = doc.getIn(["houses"], true);
+    if (!isMap(houses)) return {};
+    const all = houses.toJS(doc) as Record<string, Record<string, unknown> | null>;
+    return Object.fromEntries(Object.entries(all ?? {}).map(([name, house]) => [name, { capabilities: house?.capabilities ?? null, scouts: house?.scouts ?? null }]));
+  } catch { return undefined; }
+}
+
+/**
+ * Takes the bot out of every field that names it (channels, volumes, old scouts' routine lists, inboxes). Returns the
+ * check to run once the whole edit is made (the bot's own entry deleted too): every workspace's legacy sections, as
+ * read, must be what they were before any of it but for that bot gone from those routine lists; else it is refused,
+ * nothing written.
+ */
+function removeReferences(doc: Document, found: House, pet: string): () => void {
   const house = found.name;
+  // Before any edit of this deletion: what nothing but the routine lists it names may change, in any workspace.
+  const baseline = legacySections(doc);
   found.channels.forEach((channel, index) => {
     if (!channel.pets.includes(pet) && channel.default !== pet) return;
     const path = ["houses", house, "channels", index];
@@ -1551,8 +1497,22 @@ function removeReferences(doc: Document, found: House, pet: string): void {
   });
   // Its volumes stay for their other bots (or none): the folders are the owner's, not the bot's.
   for (const volume of found.volumes ?? []) if (volume.bots.includes(pet)) removeItems(doc, ["houses", house, "volumes", volume.name, "bots"], (item) => item === pet);
-  // Its routine trust goes with it: a bot made later under its name starts strict.
-  (found.scouts ?? []).forEach((scout, index) => { if (scout.routine?.includes(pet)) removeItems(doc, ["houses", house, "scouts", index, "routine"], (item) => item === pet); });
+  // An earlier release's routine list naming it (inert now) loses it too: going back, a bot made later under its name
+  // starts strict there. The one narrowing edit Household makes to the legacy sections.
+  // A list shared through YAML anchors (the list itself an alias or anchored, or an anchored entry in it) is refused:
+  // narrowing it would change what else uses it. Then the legacy sections as read must be what they were but for the
+  // bot gone from routine lists: nothing else of any old scout or capability changed.
+  const legacy = ["houses", house];
+  const touched = (found.legacyScouts?.scouts ?? []).flatMap((scout, index) => (scout.routine?.includes(pet) ? [{ scout, index }] : []));
+  for (const { scout, index } of touched) {
+    const routine = doc.getIn([...legacy, "scouts", index, "routine"], true);
+    const shared = isAlias(routine) || !isSeq(routine) || !!routine.anchor || routine.items.some((item) => isNode(item) && !!item.anchor);
+    if (shared) throw new HouseholdError(`old scout ${scout.name}'s routine list is shared with other entries of household.yaml (a YAML anchor or alias): Household won't take ${pet} off it for you; nothing was changed. Take ${pet} off that list by hand (or give the scout a list of its own), then delete the bot`);
+  }
+  for (const { index } of touched) removeItems(doc, [...legacy, "scouts", index, "routine"], (item) => item === pet);
+  // Through JSON: what anchors share is read as one object, and only the edited workspace's copy may change.
+  const expected = baseline === undefined ? undefined : JSON.parse(JSON.stringify(baseline)) as Record<string, { scouts: ({ routine?: unknown[] } & Record<string, unknown>)[] | null }>;
+  for (const { index } of touched) { const entry = expected?.[house]?.scouts?.[index]; if (entry && Array.isArray(entry.routine)) entry.routine = entry.routine.filter((name) => name !== pet); }
   // Its inbox subscriptions too: a bot made later under its name is subscribed to none. An inbox that delivers silently
   // to it alone would be left with no one: the owner decides first.
   const problem = referencesProblem(found, pet);
@@ -1562,6 +1522,10 @@ function removeReferences(doc: Document, found: House, pet: string): void {
     removeItems(doc, ["houses", house, "inboxes", index, "quiet"], (item) => item === pet);
     removeItems(doc, ["houses", house, "inboxes", index, "pets"], (item) => item === pet);
   });
+  return () => {
+    const after = legacySections(doc);
+    if (baseline !== undefined && (after === undefined || JSON.stringify(after) !== JSON.stringify(expected))) throw new HouseholdError(`deleting ${pet} would change more of the old scouts and capabilities than ${touched.length ? "its routine lists" : "nothing"} (they share YAML anchors with what it changes): nothing was changed; untangle them by hand, then delete the bot`);
+  };
 }
 
 function knownPet(household: Household, house: string, pet: string): House {
@@ -1605,6 +1569,13 @@ function channelIds(key: Uint8Array) {
   };
   return { ref, find };
 }
+
+/**
+ * What hiding secret `name` writes into `onlyForCapabilities`: the old scouts' capabilities whose keys name it, so
+ * v0.28 still runs them (it pauses a workspace whose capability key names a secret not restricted to it); for any
+ * other secret none (`[]`). Either way hidden from bots here.
+ */
+const hiddenList = (house: House, name: string): string[] => legacyKeyUsers(house.legacyScouts, name);
 
 /**
  * Sets the given fields of the map at `path` (its other keys and comments kept); null or "" removes one. A list
@@ -1719,9 +1690,14 @@ function wildcardHint(message: string): string {
 }
 
 /** Drops the items of the list at `path` (by their value) that `drop` picks; the others keep their comments. */
+/**
+ * Drops the list's items `drop` takes, each judged by its value: an alias (`*name`) by the node it stands for, so a
+ * name written through an anchor goes too (the anchor itself, elsewhere, stays for its other users).
+ */
 function removeItems(doc: Document, path: (string | number)[], drop: (value: unknown) => boolean): void {
   const node = doc.getIn(path, true);
-  if (isSeq(node)) node.items = node.items.filter((item) => !drop(isScalar(item) ? item.value : item));
+  const valueOf = (item: unknown): unknown => { const resolved = isAlias(item) ? item.resolve(doc) : item; return isScalar(resolved) ? resolved.value : resolved; };
+  if (isSeq(node)) node.items = node.items.filter((item) => !drop(valueOf(item)));
 }
 
 /** Where a house's allowlist (`allow`, the owner's) or its grants from chat (`granted`) are written. */
@@ -1842,15 +1818,4 @@ function append(doc: Document, path: string[], value: unknown): void {
   const node = doc.getIn(path, true);
   if (isSeq(node)) node.items.push(doc.createNode(value));
   else setIn(doc, path, doc.createNode([value]));
-}
-
-/** The domain network has parsed endpoints; YAML and HTTP inputs use their familiar host:port spelling. */
-export function scoutDefinitionInput(scout: ScoutDefinition) {
-  return { ...scout };
-}
-
-/** The domain network has parsed endpoints; YAML and HTTP inputs use their host:port spelling. */
-export function capabilityDefinitionInput(capability: CapabilityDefinition) {
-  const { installHosts, ...rest } = capability;
-  return { ...rest, network: { any: capability.network.any, allow: capability.network.allow.map(formatAllowEntry) }, ...(installHosts?.length ? { installHosts: installHosts.map(formatAllowEntry) } : {}) };
 }

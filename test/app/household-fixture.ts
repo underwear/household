@@ -89,8 +89,6 @@ export async function householdFixture(options: { database?: string; blobs?: str
   await config.addChannel(FIXTURE.house, { ...telegram, token: FIXTURE.token, pets: [FIXTURE.bot] });
   await config.setHouseFeatures(FIXTURE.house, { features: { scouts: true, sideworkers: true, inboxes: true, preview: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
   await config.setScoutAgent(FIXTURE.house, { agent: FAKE_HARNESS, key: "fake" });
-  await config.addCapability(FIXTURE.house, { name: "meter", description: "The meter's site", install: "", network: { any: false, allow: [{ host: "meter.example.com", port: 443 }] }, keys: [] });
-  await config.putScout(FIXTURE.house, { name: "meter", description: "Reads the meter", instructions: "", capabilities: ["meter"] }, undefined);
 
   const database = join(paths.stateDir, "household.db");
   // A database a Household left before (an older release's), that the fixture's things are added to.

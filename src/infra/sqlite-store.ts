@@ -980,3 +980,24 @@ export class SqliteStore implements MessageStore, KeyValueStore, KeyListing, Inb
     this.db.close();
   }
 }
+
+/**
+ * Household's key-value state in database `path`, for a command run with Household stopped (holding its lock): `work`
+ * gets it, then it is closed. "none" when there is no database yet, or none with that state (nothing kept in it, so
+ * nothing to change); thrown when it is there but can't be opened or read.
+ */
+export function withStoppedState(path: string, work: (state: KeyValueStore & { keysWithPrefix(prefix: string): string[] }) => void): "done" | "none" {
+  if (!existsSync(path)) return "none";
+  const db = new Database(path, { readwrite: true, create: false, strict: true });
+  try {
+    db.run("PRAGMA busy_timeout = 5000");
+    if (!db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'state'").get()) return "none";
+    work({
+      get: (key) => db.query<{ value: string }, [string]>("SELECT value FROM state WHERE key = ?").get(key)?.value,
+      set: (key, value) => { db.run("INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [key, value]); },
+      delete: (key) => { db.run("DELETE FROM state WHERE key = ?", [key]); },
+      keysWithPrefix: (prefix) => db.query<{ key: string }, [number, string]>("SELECT key FROM state WHERE substr(key, 1, ?) = ? ORDER BY key").all(prefix.length, prefix).map((row) => row.key),
+    });
+    return "done";
+  } finally { db.close(); }
+}

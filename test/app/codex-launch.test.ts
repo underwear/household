@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { harnessLayouts, placePets, type HarnessMap } from "../../src/app/agents";
 import { PetPlane } from "../../src/app/pet-plane";
@@ -42,8 +42,8 @@ const PETS = (base: string): Pet[] => [
   pet({ name: "signin", key: "chatgpt", settings: { chatgptApps: "true" } }),
   pet({ name: "signin-off", key: "chatgpt", model: "gpt-6.3-astra", reasoningEffort: "ultra", settings: { chatgptApps: "false" } }),
   pet({ name: "worker", key: "chatgpt", settings: { chatgptApps: "true" }, sideworker: { parent: "signin", cwd: "/home/agent/projects/one", branch: "feature" } }),
-  pet({ name: "s-meter", key: "api", scout: { definition: "meter", parent: "plain", homePath: join(base, "scout-home"), instructions: "Read the meter.", env: { METER_URL: "https://meter.example.com" }, network: NETWORK } }),
-  pet({ name: "s-apps", key: "chatgpt", settings: { chatgptApps: "true" }, scout: { definition: "apps", parent: "signin", homePath: join(base, "scout-apps"), instructions: "Look around.", env: {}, network: NETWORK } }),
+  pet({ name: "s-meter", key: "api", scout: { definition: "meter", parent: "plain", homePath: join(base, "scout-home"), skillsPath: join(base, "scout-skills"), instructions: "", network: NETWORK } }),
+  pet({ name: "s-apps", key: "chatgpt", settings: { chatgptApps: "true" }, scout: { definition: "apps", parent: "signin", homePath: join(base, "scout-apps"), skillsPath: join(base, "scout-skills"), instructions: "", network: NETWORK } }),
 ];
 
 const house = (base: string): House => ({ name: "work", pets: PETS(base), channels: [], people: { owners: [] }, network: { allow: [] }, secrets: [{ name: "tool", env: "TOOL_TOKEN", hosts: ["tool.example.com"], value: "a-secret-value-1234" }] } as unknown as House);
@@ -51,6 +51,9 @@ const house = (base: string): House => ({ name: "work", pets: PETS(base), channe
 /** Each Codex bot's launch, as a fresh plane launches it with `agents`: env, labels (but identity, made of the rest, and lineage) and mounts. */
 export async function codexLaunches(agents: HarnessMap): Promise<Record<string, unknown>> {
   const base = tempDir();
+  // Household's scout skill, as a release ships it: a scout's VM is never made without it.
+  mkdirSync(join(base, "scout-skills", "household-scout-run"), { recursive: true });
+  writeFileSync(join(base, "scout-skills", "household-scout-run", "SKILL.md"), "---\nname: household-scout-run\n---\n");
   const runtime = new FakeRuntime();
   runtime.output = () => "READY";
   const plane = new PetPlane(runtime, "/state/tls/ca.crt", "me", 50, TRANSPORT, new HouseSkills(join(base, "skills")));

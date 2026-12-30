@@ -61,6 +61,7 @@ function writeText(view: WriteView): string | undefined {
   if (partial.length) return `${accounts}Removed from the config. ${partial.map(outcomeText).join(" ")}${later}`;
   if (later) return `${accounts}Removed.${later}`;
   if (view.deleting?.length) return `${accounts}Removed. The VM of ${view.deleting.join(", ")} could not be deleted yet: Household tries again on each reload, and its log says why.`;
+  if (view.warning) return `${accounts}${view.warning}`;
   return accounts ? accounts.trim() : undefined;
 }
 

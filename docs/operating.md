@@ -34,6 +34,8 @@ Copies made by earlier releases aren't checked as a pair (`house migrate backups
 
 If an update finds records of sideworkers or scout runs it cannot read, it keeps them aside, as they were, and runs without them; `house doctor` says how many. Once you have looked, `house migrate forget-unreadable` drops them.
 
+Updating to v0.29 changes nothing in your config or database for scouts. Earlier releases' named scouts, capabilities, routine lists and bots' drafts are kept exactly where they were, turned off ([Scouts before v0.29](../scouts/#scouts-before-v029)): `house scout legacy` lists them, `house status` shows a notice about them until `house scout legacy --dismiss`, and `house doctor` notes what is left. Going back to v0.28 is a matter of installing it again: it finds them as they were. "Hide from bots" is written in a form v0.28 reads the same way, and "Scouts may use" is kept in the database, where v0.28 does not look.
+
 ### How Household checks the images bots run on
 
 Every bot runs in a VM booted from its harness's image, which a release downloads from the registry it was published to. A name and a version tag in a registry can be pointed at other files later, by anyone who can publish there, so Household does not trust them. Each release carries the exact digests (content fingerprints) of the images it was built and tested with. Household downloads an image only by its digest, and checks what it got against the digest before any bot starts on it. An image that doesn't match is refused, and Household never falls back to a tag or to some other image.

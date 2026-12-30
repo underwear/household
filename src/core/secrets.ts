@@ -1,4 +1,3 @@
-import type { CapabilityKey } from "./scouts";
 import { formatAllowEntry, isIpLiteral, parseEndpoint, sameEndpoint, type Endpoint } from "./network-policy";
 
 /**
@@ -18,7 +17,12 @@ export interface Secret {
   env: string;
   /** The owner's own words about it: for the web UI only. */
   note?: string;
-  /** Keys of these capabilities only (in this house): never a pet's or a sideworker's, not even as a placeholder. */
+  /**
+   * Hidden from bots: present at all (an empty list included; an older `onlyForScouts` reads as `[]`), the secret is
+   * never a bot's or a sideworker's, not even as a placeholder (`hiddenFromBots`). Earlier releases listed the
+   * capabilities it was for; since v0.29 only its presence counts, and "Hide from bots" writes `[]`, which means the same
+   * to them, so going back reads it as it was.
+   */
   onlyForCapabilities?: string[];
 }
 
@@ -29,6 +33,11 @@ export interface PlacedSecret {
   header: string;
   env: string;
   placeholder: string;
+  /**
+   * A scout run's: the secret's binding as approved (app/scout-secret-access.ts). The gateway fills it in only while
+   * the secret still has it, on these hosts alone (frozen at Run); a secret rebound since stays a placeholder.
+   */
+  binding?: string;
 }
 
 export const DEFAULT_SECRET_HEADER = "authorization";
@@ -48,25 +57,15 @@ export const secretPlaceholder = (name: string) => `household-secret-${name}`;
 /** Whether a provider key is for `house` (none named: for every house). */
 export const availableTo = (item: { houses?: string[] }, house: string) => item.houses === undefined || item.houses.includes(house);
 
-/** The secrets a house's pets get, from that house's own catalog. */
-export function houseSecrets(secrets: readonly Secret[]): PlacedSecret[] {
-  return secrets.filter((secret) => secret.onlyForCapabilities === undefined).map(({ name, hosts, header, env }) => ({ name, hosts, header, env, placeholder: secretPlaceholder(name) }));
-}
-
-/** A scout's gateway keys, from its capabilities: each a secret restricted to the capability it comes from. Nothing inherited. */
-export function scoutSecrets(secrets: readonly Secret[], keys: readonly (CapabilityKey & { capability: string })[]): PlacedSecret[] {
-  return keys.filter(key => key.via === "gateway").flatMap(key => {
-    const secret = secrets.find(item => item.name === key.secret && item.onlyForCapabilities?.includes(key.capability));
-    return secret ? [{ name: secret.name, hosts: secret.hosts, header: secret.header, env: secret.env, placeholder: secretPlaceholder(secret.name) }] : [];
-  });
-}
-
 /**
- * The value of a scout's key that sits inside its VM, if its secret is restricted to that capability in this house. Never
- * a secret whose value a credential source gives (p4-design.md §5.2): that value reaches no VM, and its marker is no value.
+ * Whether a secret is hidden from bots and sideworkers (amendment 5): any legacy restriction field present, an empty
+ * list included. Such a secret is never placed in a bot's or sideworker's VM, not even as a placeholder.
  */
-export function scoutVmSecret(secrets: readonly Secret[], key: CapabilityKey & { capability: string }): Secret | undefined {
-  return secrets.find(item => item.name === key.secret && item.onlyForCapabilities?.includes(key.capability) && !isSourceManaged(item.value));
+export const hiddenFromBots = (secret: Pick<Secret, "onlyForCapabilities">): boolean => secret.onlyForCapabilities !== undefined;
+
+/** The secrets a house's pets get, from that house's own catalog: every one not hidden from bots. */
+export function houseSecrets(secrets: readonly Secret[]): PlacedSecret[] {
+  return secrets.filter((secret) => !hiddenFromBots(secret)).map(({ name, hosts, header, env }) => ({ name, hosts, header, env, placeholder: secretPlaceholder(name) }));
 }
 
 export const ENV_NAME = /^[A-Z_][A-Z0-9_]{0,63}$/;

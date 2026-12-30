@@ -4,7 +4,6 @@ import { ResourcesPage } from "./workspace-resources";
 import { WorkspaceConnectors } from "./workspace-connectors";
 import { WorkspaceInboxesPage } from "./workspace-inboxes";
 import { ScoutsPage } from "./scouts";
-import { CapabilitiesPage } from "./capabilities";
 import { houseFeatures, inboxesSwitch, previewSwitch } from "../../src/core/house-features";
 import { Link } from "./link";
 import { WorkspaceFeatureSettings, PreviewReachSettings } from "./workspace-features";
@@ -73,7 +72,6 @@ export function WorkspacePage({ house, tab, bot, known, keys, capacity, refresh,
       {tab === "connectors" && <WorkspaceConnectors key={house.name} house={house} notify={notify} />}
       {tab === "skills" && <SkillsPage key={house.name} house={house.name} notify={notify} />}
       {tab === "scouts" && <ScoutsPage house={house} agents={known.agents} keys={keys} host={capacity.host} refresh={refresh} notify={notify} />}
-      {tab === "capabilities" && <CapabilitiesPage house={house} refresh={refresh} notify={notify} />}
       {tab === "network" && (
         <Page title="Network">
           <AllowlistSection {...props} />

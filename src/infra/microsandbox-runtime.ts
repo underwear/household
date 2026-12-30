@@ -409,7 +409,7 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
    */
   async prepareImage(tag: string, contextDir: string | undefined, fetching?: () => void): Promise<{ ref: string; id: string }> {
     await this.ready();
-    const source = (await this.options.images?.(tag, contextDir)) ?? { kind: "build" };
+    const source = await this.imageSource(tag, contextDir);
     // Built here (a development checkout): mostly cached, so not said to be a download. With no folder, nothing to build.
     const buildHere = (): Promise<string> => {
       if (contextDir === undefined) throw new HouseholdError(`no image context: Household doesn't know where the folder of ${tag} is, so it can't build it here`);
@@ -423,6 +423,20 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     if (!source.buildable || pullError instanceof ImageMismatch || pullError instanceof ImageUnreadable) throw pullError;
     try { return { ref: tag, id: await buildHere() }; }
     catch (error) { throw new Error(`${pullError.message}; building it here failed too: ${(error as Error).message}`); }
+  }
+
+  /** Each image's source as first resolved in this process (`imageSource`): one answer for a card and its VM. */
+  private readonly sources = new Map<string, Promise<ImageSource>>();
+  imageSource(tag: string, contextDir: string | undefined): Promise<ImageSource> {
+    const key = `${tag}\0${contextDir ?? ""}`;
+    let found = this.sources.get(key);
+    if (!found) {
+      found = Promise.resolve(this.options.images?.(tag, contextDir) ?? { kind: "build" as const });
+      // One that failed to resolve is asked again next time.
+      found.catch(() => { if (this.sources.get(key) === found) this.sources.delete(key); });
+      this.sources.set(key, found);
+    }
+    return found;
   }
 
   /**

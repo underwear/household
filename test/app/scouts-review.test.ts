@@ -5,8 +5,7 @@ import { ScoutSecretRequests } from "../../src/app/scout-secrets";
 import type { ScoutDeps } from "../../src/app/scouts";
 import type { ScoutRun } from "../../src/core/scouts";
 import type { PostRef } from "../../src/core/channel";
-import { scoutDefinitionSchema } from "../../src/infra/config-schema";
-const definition = { ...scoutDefinitionSchema.parse({ name: "expert", description: "Test" }), agent: "codex-app-server", key: "codex", resources: { cpus: 1, memoryMiB: 1024 } };
+const definition = { name: "expert", description: "Test", instructions: "", capabilities: [], agent: "codex-app-server", key: "codex", resources: { cpus: 1, memoryMiB: 1024 } };
 function fixture() {
   const registry = memoryAgents();
   const sent: string[] = [], delivered: string[] = [];
@@ -16,7 +15,7 @@ function fixture() {
   const deps: ScoutDeps = {
     registry, configured: async () => ({ daemon: {}, keys: [], houses: [] }),
     place: () => { throw new Error("not called"); }, choose: async (_caller, _card, signal) => new Promise(resolve => { decide = resolve; signal.addEventListener("abort", () => resolve(undefined)); }),
-    prepare: async () => undefined, launch: async () => {}, ready: async () => true, remove: async () => {}, closedNotice: () => async () => {}, notice: async () => {},
+    prepare: async () => { throw new Error("not called"); }, harness: () => ({ problem: "not called" }), access: { eligible: () => ({ ok: false as const, reason: "not called" }), allowed: () => false }, launch: async () => {}, ready: async () => true, remove: async () => {}, closedNotice: () => async () => {}, notice: async () => {},
     send: (_h, _p, text) => { sent.push(text); }, secret: async (_r, _k, value) => { delivered.push(value); }, log: () => {},
   };
   const scouts = new Scouts(deps); scouts.run("work", "scout-test")!.status = "running";
@@ -92,17 +91,6 @@ test("capability test VMs are absent from pet observability and cannot be cancel
   await expect(f.scouts.file(caller,self.pet,"credentials.json")).rejects.toThrow("Unknown scout run");
 });
 
-test("concurrent capability tests share the workspace resource budget", async () => {
-  const f=fixture();f.scouts.run(self.house,self.pet)!.status="done";
-  f.deps.configured=async()=>({daemon:{},keys:[],secrets:[],houses:[{name:"work",features:{scouts:true},resources:{cpus:4,memoryMiB:4096},scoutAgent:{agent:"codex-app-server",key:"codex"},scouts:[scoutDefinitionSchema.parse({ name: "expert", description: "Test" })],network:{kind:"allowlist",allow:[]},pets:[{name:"pet"}],people:{owners:[]},channels:[]}]});
-  let prepares=0;f.deps.prepare=async()=>{prepares++;return {definition:definition.name,parent:"pet",homePath:"/tmp/test",instructions:"scout",network:{kind:"allowlist",allow:[]}};};
-  const capability={name:"media",description:"",install:"echo",network:{any:true,allow:[]},keys:[]};
-  const results=await Promise.allSettled([f.scouts.launchProbe("work",capability),f.scouts.launchProbe("work",capability)]);
-  expect(results.filter(r=>r.status==="fulfilled")).toHaveLength(1);
-  expect(results.filter(r=>r.status==="rejected")).toHaveLength(1);
-  expect(prepares).toBe(1);
-  await f.scouts.stop();
-});
 test("an approval decides on the request as it is after the card: a refusal meanwhile wins; once delivering, a refusal is refused", async () => {
   const f = fixture();
   // The owner's own supply: refused by the pet while its card is open: nothing is delivered.
@@ -350,7 +338,7 @@ test("the owner's scout secret typed in a private place is confirmed there: the 
   let answer!: (decision: "yes" | "no" | undefined) => void;
   const giving = f.scouts.ownerSecret(self, "token", "synthetic-value", undefined, async (card) => { asked.push(`here: ${card.text.split("\n")[0]}`); return new Promise((resolve) => { answer = resolve; }); });
   await settle();
-  expect(asked).toEqual(["here: <b>Give expert a secret for this run?</b>"]);
+  expect(asked).toEqual(["here: <b>Give 🧭 expert a secret for this run?</b>"]);
   answer("yes");
   expect(await giving).toEqual({ status: "given" });
 });

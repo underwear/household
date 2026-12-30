@@ -31,7 +31,7 @@ test("a tool for bots reaches the bot only; one for bots and helpers its sidewor
   try {
     await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === FIXTURE.bot), 5000);
     await waitFor(() => f.runtime.containers.has(WORKER_VM), 5000);
-    const answer = await f.api("POST", `/api/houses/${FIXTURE.house}/scouts/meter/runs`, { task: "Read the meter" });
+    const answer = await f.api("POST", `/api/houses/${FIXTURE.house}/scout-runs`, { task: "Read the meter", network: ["meter.example.com"] });
     expect(answer!.status).toBe(201);
     const scout = (answer!.body as { id: string }).id;
     await waitFor(() => f.gateway.policy.tokens.some((entry) => entry.pet === scout), 5000);

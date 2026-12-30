@@ -6,10 +6,10 @@ A bot is a long-lived assistant: a coding-agent harness such as Claude Code or C
 
 | | Bot | Sideworker | Scout |
 | --- | --- | --- | --- |
-| What | Your long-lived assistant | Extra hands for one job | A specialist for one risky task |
+| What | Your long-lived assistant | Extra hands for one job | A disposable agent for one risky errand |
 | Lives | Until you remove it | Until its job is closed | One run |
 | Sees | Its home, memory, folders | Its bot's | Nothing of the bot |
-| Access | The workspace's | Its bot's | Only what you set |
+| Access | The workspace's | Its bot's | Only what you approve on its card |
 | Starts | When you add it | When its bot decides | When you press **Run** |
 
 Projects and long-lived context belong to a bot, a parallel job to a [sideworker](../sideworkers/), an errand on a site you don't trust, or a purchase with your card, to a [scout](../scouts/). Household creates new workspaces with the last two off: turn them on in the workspace's **Features**.

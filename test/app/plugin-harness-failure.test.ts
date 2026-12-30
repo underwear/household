@@ -5,6 +5,7 @@ import { bundledPlugins } from "../../src/app/plugins";
 import type { HouseView } from "../../src/app/web-views";
 import { callControl } from "../../src/infra/control-socket";
 import { waitFor } from "../helpers";
+import { ScoutSecretAccess } from "../../src/app/scout-secret-access";
 import { EchoVm, echoBundled } from "../plugins/fixture-harness";
 import { FAKE_HARNESS, FIXTURE, householdFixture, type HouseholdFixture } from "./household-fixture";
 
@@ -209,6 +210,46 @@ test("a bot kept as it was placed: held from the start of the reload that keeps 
     expect(view.pets.find((pet) => pet.name === FIXTURE.bot)?.availability ?? null).toBeNull();
   } finally {
     gate.resolve();
+    await daemon.stop();
+  }
+}, 60_000);
+
+test("a scout run kept as it was placed (its harness failed mid-run) keeps no secret its owner stopped letting scouts use: a kept placement never holds one a fresh one would not", async () => {
+  const { f, statusWhen, keptPets } = await echoFixture();
+  await f.config.setScoutAgent(FIXTURE.house, { agent: "echo-harness", key: "echo" });
+  // The scout's VM runs Echo too.
+  const scoutVm = new EchoVm(), inner = f.runtime.exec.bind(f.runtime);
+  f.runtime.exec = async (container, command, stdin, timeoutMs, still, options) => container.startsWith(`household.${FIXTURE.house}.scout-`) && command[0] === "echo" ? scoutVm.exec(command, stdin, still) : inner(container, command, stdin, timeoutMs, still, options);
+  const daemon = await f.start({ plugins: { bundled: [...bundledPlugins(), echoBundled()] } });
+  try {
+    expect((await f.api("POST", `/api/houses/${FIXTURE.house}/secrets`, { name: "meter", value: "synthetic-meter-value", hosts: ["meter.example.com"], header: "authorization", env: "METER_TOKEN" }))!.status).toBe(201);
+    const scoutsMay = (on: boolean) => f.api("PUT", `/api/houses/${FIXTURE.house}/secrets/meter/scouts`, { on });
+    expect((await scoutsMay(true))!.status).toBe(200);
+    const answer = await f.api("POST", `/api/houses/${FIXTURE.house}/scout-runs`, { task: "Read the meter", network: ["meter.example.com"], secrets: ["meter"] });
+    expect(answer!.status).toBe(201);
+    const scout = (answer!.body as { id: string }).id;
+    const filled = () => (f.gateway.policy.keys ?? []).find((each) => each.house === FIXTURE.house && each.pet === scout)?.credentials.map((rule) => JSON.stringify(rule)).filter((rule) => rule.includes("meter.example.com")) ?? [];
+    await waitFor(() => filled().length > 0 && f.lines.some((line) => line.includes(`scout ${FIXTURE.house}/${scout} started`)), 5000);
+    // Its harness fails: the run is kept as it was placed.
+    for (let stray = 1; stray <= 5; stray++) daemon.strayError("echo", `ref${stray}`);
+    await statusWhen((each) => keptPets(each).includes(scout));
+    expect(filled().length).toBeGreaterThan(0);
+    // "Scouts may use" off with no hot apply before the next reload (the record changed in the database alone): the
+    // reload keeps the run as it was placed, without that secret.
+    f.read((store) => { new ScoutSecretAccess(store).set(FIXTURE.house, { name: "meter", value: "synthetic-meter-value", hosts: [{ host: "meter.example.com", port: 443 }], header: "authorization", env: "METER_TOKEN" }, false); });
+    await f.reload();
+    expect(keptPets(await statusWhen(() => true))).toContain(scout);
+    expect(filled()).toEqual([]);
+    // Through the admin (on, then off): gone at once (the hot apply), and after a reload.
+    expect((await scoutsMay(true))!.status).toBe(200);
+    expect((await scoutsMay(false))!.status).toBe(200);
+    await f.reload();
+    expect(filled()).toEqual([]);
+    // Allowed again: never back for this run.
+    expect((await scoutsMay(true))!.status).toBe(200);
+    await f.reload();
+    expect(filled()).toEqual([]);
+  } finally {
     await daemon.stop();
   }
 }, 60_000);

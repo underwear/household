@@ -59,14 +59,13 @@ test("trust comes from the config: an owner of the house, as a channel of their 
   expect(trustOf({ owners: [] }, from("t.user.42"))).toBe("guest");
 });
 
-test("withoutPets: the house as if those pets were not configured, in its channels, inboxes, volumes and routine lists too", () => {
+test("withoutPets: the house as if those pets were not configured, in its channels, inboxes and volumes", () => {
   const house = {
     name: "work", network: { kind: "allowlist" as const, allow: [] }, people: { owners: [] },
     pets: [{ name: "sibling" }, { name: "sw-one" }],
     channels: [{ kind: "telegram-private", chat: "1", pets: ["sibling", "sw-one"], default: "sw-one" }, { kind: "telegram-private", chat: "2", pets: ["sibling"], default: "sibling" }],
     inboxes: [{ name: "mail", pets: ["sw-one", "sibling"], quiet: ["sw-one"] }],
     volumes: [{ name: "photos", bots: ["sw-one"] }],
-    scouts: [{ name: "meter", routine: ["sw-one", "sibling"] }, { name: "other" }],
   } as unknown as House;
   expect(withoutPets(house, new Set(["ghost"]))).toBe(house);
   const left = withoutPets(house, new Set(["sw-one"]));
@@ -74,5 +73,4 @@ test("withoutPets: the house as if those pets were not configured, in its channe
   expect(left.channels).toEqual([{ kind: "telegram-private", chat: "1", pets: ["sibling"] }, { kind: "telegram-private", chat: "2", pets: ["sibling"], default: "sibling" }] as never);
   expect(left.inboxes).toEqual([{ name: "mail", pets: ["sibling"], quiet: [] }] as never);
   expect(left.volumes).toEqual([{ name: "photos", bots: [] }] as never);
-  expect(left.scouts).toEqual([{ name: "meter", routine: ["sibling"] }, { name: "other" }] as never);
 });

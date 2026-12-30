@@ -11,6 +11,7 @@ import { configCheck, householdConfig } from "../../src/app/kinds";
 import { httpFeatures, withHttpChecks, withHttpKinds, withHttpPlatforms } from "../plugins/http-channel-kit";
 import { WebAuth } from "../../src/app/web-auth";
 import { webRoutes } from "../../src/app/web-routes";
+import { ScoutSecretAccess, scoutAccessKey } from "../../src/app/scout-secret-access";
 import { envProblem, fillPlaceholder, secretHost } from "../../src/core/secrets";
 import { ConfigStore } from "../../src/infra/config-store";
 import { EventLog } from "../../src/infra/event-log";
@@ -57,13 +58,12 @@ test("secrets live inside a house; values and headers change in place", async ()
   await expect(config.addSecret("work", "github", { value: "x", hosts: ["a.com"], env: "A" })).rejects.toThrow("already exists");
   await expect(config.addSecret("work", "wild", { value: "x", hosts: ["*.github.com"], env: "A" })).rejects.toThrow("never a wildcard");
   await expect(config.addSecret("work", "proxy", { value: "x", hosts: ["a.com"], env: "HTTPS_PROXY" })).rejects.toThrow("set by Household");
-  // A name a harness keeps for itself, as the Household's config store has them (`householdConfig`): in a secret, in a
-  // capability's key, or written into the file by hand.
+  // A name a harness keeps for itself, as the Household's config store has them (`householdConfig`): in a secret,
+  // or written into the file by hand.
   const live = householdConfig(join(tempDir(), "household.yaml"));
   await live.createHouse("work");
   await expect(live.addSecret("work", "harness", { value: "x", hosts: ["a.com"], env: "ANTHROPIC_BASE_URL" })).rejects.toThrow("ANTHROPIC_BASE_URL is set by Household or the agent itself");
   await expect(live.addSecret("work", "harness", { value: "x", hosts: ["a.com"], env: "CODEX_HOME" })).rejects.toThrow("set by Household");
-  expect(() => live.schemas.capabilityDefinition.parse({ name: "c", keys: [{ secret: "k", via: "vm", env: "OPENAI_API_KEY" }] })).toThrow("set by Household");
   await expect(config.updateSecret("mars", "github", { note: "unknown" })).rejects.toThrow("unknown workspace 'mars'");
   await config.removeSecret("work", "github");
   expect((await config.load()).houses[0]!.secrets ?? []).toEqual([]);
@@ -118,7 +118,7 @@ test("the web API lists, adds, changes and removes secrets; secret hosts do not 
   expect((await call("PATCH", "/api/houses/work/secrets/npm", { houses: ["home"] })).status).toBe(400);
   expect((await call("POST", "/api/houses/home/secrets", { name: "npm", value: "home-token", hosts: ["registry.npmjs.org"], env: "NPM_TOKEN" })).status).toBe(201);
   // Write-only: never the value, only what tells it apart (a short one: its length alone).
-  expect(added.body.secrets).toEqual([{ name: "npm", credential: { last4: null, length: "under 16", fingerprint: null }, createdAt: null, updatedAt: null, hosts: ["registry.npmjs.org"], header: "authorization", env: "NPM_TOKEN", placeholder: "household-secret-npm", note: null }]);
+  expect(added.body.secrets).toEqual([{ name: "npm", credential: { last4: null, length: "under 16", fingerprint: null }, createdAt: null, updatedAt: null, hosts: ["registry.npmjs.org"], header: "authorization", env: "NPM_TOKEN", placeholder: "household-secret-npm", hiddenFromBots: false, scouts: "off", note: null }]);
   const work = (await call("GET", "/api/houses/work")).body;
   expect(work.allow.some((entry: { host: string }) => entry.host === "registry.npmjs.org")).toBe(false);
   expect((await call("GET", "/api/houses/home")).body.allow.some((entry: { bySecret?: string }) => entry.bySecret)).toBe(false);
@@ -140,6 +140,95 @@ test("the web API lists, adds, changes and removes secrets; secret hosts do not 
   expect((await call("DELETE", "/api/houses/work/secrets/npm")).status).toBe(404);
   expect((await call("GET", "/api/houses/home/secrets")).body[0]).not.toHaveProperty("value");
   expect(JSON.stringify((await call("GET", "/api/houses/home/secrets")).body)).not.toContain("home-token");
+});
+
+test("the web API adds a secret hidden from bots and allowed for scouts in one request; one an old scout used is shown or removed only when confirmed", async () => {
+  const legacy = `${CONFIG.replace("version: 4", `version: ${CONFIG_VERSION}`).replace("    pets:\n      sibling: {key: claude}\n", "    pets:\n      sibling: {key: claude}\n    secrets:\n      heroku: {value: synthetic-heroku, hosts: [api.heroku.com], env: HEROKU_API_KEY, onlyForCapabilities: [heroku-cli]}\n      spare: {value: synthetic-spare, hosts: [api.spare.example], env: SPARE, onlyForCapabilities: [heroku-cli]}\n    capabilities:\n      - name: heroku-cli\n        network: {any: false, allow: [api.heroku.com]}\n        keys: [{secret: heroku, via: gateway}]\n")}`;
+  const { config, text } = store(legacy);
+  const access = new ScoutSecretAccess(new SqliteStore(":memory:"));
+  const handler = webRoutes({
+    auth: new WebAuth(new SqliteStore(":memory:")), config, agents: withClaudeCode(), channelKinds: withHttpKinds(), platforms: withHttpPlatforms(),
+    checks: withHttpChecks(channelChecks()), features: httpFeatures(), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined, scoutAccess: access,
+    removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
+    state: () => "running", version: "0.1.0", events: new EventLog(join(tempDir(), "events.jsonl"), () => {}),
+  });
+  const call = async (method: string, path: string, body?: unknown) => {
+    const response = await handler.local(new Request(`http://household${path}`, { method, ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }) }));
+    return { status: response.status, body: await response.json() };
+  };
+  // Hidden from the first write: the config never held it visible; and allowed for scouts, bound as saved.
+  const before = text();
+  const added = await call("POST", "/api/houses/work/secrets", { name: "token", value: "synthetic-token", hosts: ["api.example.com"], env: "TOKEN", hidden: true, scouts: true });
+  expect(added.status).toBe(201);
+  expect(added.body.secrets.find((each: { name: string }) => each.name === "token")).toMatchObject({ hiddenFromBots: true, scouts: "on" });
+  expect(text()).toContain("onlyForCapabilities: []");
+  expect(before).not.toContain("token:");
+  // A credential source's never reaches a scout: refused before anything is written.
+  expect((await call("POST", "/api/houses/work/secrets", { name: "x", hosts: ["api.example.com"], env: "X", scouts: true, from: { source: "vault", revision: "0", account: "a", version: "1" } })).status).toBe(400);
+  // The old scout's secret: the view names its capability; show and delete refused in words, then done when confirmed.
+  const heroku = () => call("GET", "/api/houses/work/secrets").then((answer) => answer.body.find((each: { name: string }) => each.name === "heroku"));
+  expect((await heroku()).oldScouts).toEqual(["heroku-cli"]);
+  // Restricted to an old capability, but named by no key of it: its variable is tied there (a new one is confirmed),
+  // but showing or deleting it pauses nothing in v0.28, so neither warns or asks.
+  const spare = await call("GET", "/api/houses/work/secrets").then((answer) => answer.body.find((each: { name: string }) => each.name === "spare"));
+  expect([spare.oldScouts, spare.oldScoutTies]).toEqual([undefined, ["heroku-cli"]]);
+  expect((await call("PATCH", "/api/houses/work/secrets/spare", { env: "SPARE_KEY" })).status).toBe(400);
+  expect((await call("DELETE", "/api/houses/work/secrets/spare")).status).toBe(200);
+  const shown = await call("PUT", "/api/houses/work/secrets/heroku/bots", { visible: true });
+  expect(shown.status).toBe(400);
+  expect(shown.body.error).toContain("An old scout used secret heroku (its capability heroku-cli)");
+  expect((await call("DELETE", "/api/houses/work/secrets/heroku")).status).toBe(400);
+  expect((await heroku()).hiddenFromBots).toBe(true);
+  // Its variable: refused alike, then changed (and back) when confirmed.
+  expect((await call("PATCH", "/api/houses/work/secrets/heroku", { env: "OTHER_KEY" })).body.error).toContain("Its variable may then clash there.");
+  expect((await call("PATCH", "/api/houses/work/secrets/heroku", { env: "OTHER_KEY", confirm: "old-scouts" })).status).toBe(200);
+  expect((await heroku()).env).toBe("OTHER_KEY");
+  expect((await call("PUT", "/api/houses/work/secrets/heroku/bots", { visible: true, confirm: "old-scouts" })).status).toBe(200);
+  expect((await heroku()).hiddenFromBots).toBe(false);
+  expect((await call("DELETE", "/api/houses/work/secrets/heroku?confirm=old-scouts")).status).toBe(200);
+  expect(await heroku()).toBeUndefined();
+});
+
+test("a new secret with Scouts may use: refused before anything is saved when its record can't take it; a failure after the save is said as what it is, and the save applied", async () => {
+  const { config } = store();
+  const kv = new SqliteStore(":memory:");
+  const access = new ScoutSecretAccess(kv);
+  let failAfter = false, applied = 0;
+  const scoutAccess = { allowed: access.allowed.bind(access), assertCanAllow: access.assertCanAllow.bind(access), set: (...args: Parameters<ScoutSecretAccess["set"]>) => { if (failAfter) throw new Error("disk full"); access.set(...args); } };
+  const handler = webRoutes({
+    auth: new WebAuth(new SqliteStore(":memory:")), config, agents: withClaudeCode(), channelKinds: withHttpKinds(), platforms: withHttpPlatforms(),
+    checks: withHttpChecks(channelChecks()), features: httpFeatures(), apply: async () => { applied++; }, petStates: async () => [], channelProblem: () => undefined, scoutAccess,
+    removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
+    state: () => "running", version: "0.1.0", events: new EventLog(join(tempDir(), "events.jsonl"), () => {}),
+  });
+  const call = async (method: string, path: string, body?: unknown) => {
+    const response = await handler.local(new Request(`http://household${path}`, { method, ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }) }));
+    return { status: response.status, body: await response.json() };
+  };
+  const names = async () => ((await config.load()).houses.find((house) => house.name === "work")!.secrets ?? []).map((secret) => secret.name);
+  kv.set(scoutAccessKey("work"), "{not json");
+  const refused = await call("POST", "/api/houses/work/secrets", { name: "sample", value: "synthetic-sample", hosts: ["api.example.com"], env: "SAMPLE", hidden: true, scouts: true });
+  expect(refused.status).toBe(400);
+  expect(refused.body.error).toContain("What scouts may use in workspace work can't be read");
+  expect(await names()).toEqual([]); // nothing saved
+  kv.delete(scoutAccessKey("work"));
+  failAfter = true;
+  const before = applied;
+  const added = await call("POST", "/api/houses/work/secrets", { name: "sample", value: "synthetic-sample", hosts: ["api.example.com"], env: "SAMPLE", hidden: true, scouts: true });
+  expect(added.status).toBe(201);
+  expect(added.body.warning).toBe("Secret sample was added, but scouts may not use it yet: it could not be recorded. Turn on Scouts may use for it again.");
+  expect(added.body.secrets.find((each: { name: string }) => each.name === "sample")).toMatchObject({ hiddenFromBots: true, scouts: "off" });
+  expect(await names()).toEqual(["sample"]);
+  expect(applied).toBeGreaterThan(before);
+  // Its record unreadable once the secret is saved (a storage failure): saved, said, and scouts shown unavailable.
+  failAfter = false;
+  const get = kv.get.bind(kv);
+  config.onWrite(() => { kv.get = () => { throw new Error("I/O failure"); }; });
+  const broken = await call("POST", "/api/houses/work/secrets", { name: "other", value: "synthetic-other", hosts: ["api.example.com"], env: "OTHER", hidden: true, scouts: true });
+  kv.get = get;
+  expect(broken.status).toBe(201);
+  expect(broken.body.warning).toContain("Secret other was added, but scouts may not use it yet");
+  expect(broken.body.secrets.find((each: { name: string }) => each.name === "other")).toMatchObject({ scouts: "unavailable" });
 });
 
 test("placeholder names sharing a prefix select only their own token, including Basic credentials", () => {

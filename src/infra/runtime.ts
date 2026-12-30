@@ -2,6 +2,7 @@ import type { CommitGuard } from "../core/agent";
 import type { EnvironmentPhase } from "../core/environment";
 import type { EnvironmentSetupResult } from "./environment-setup";
 import type { HomeVolume } from "../core/names";
+import type { ImageSource } from "../core/image-lock";
 
 /** What Household does with a pet's VM and its storage (MicrosandboxRuntime, host home storage); faked in tests. */
 export interface ContainerRuntime {
@@ -12,6 +13,11 @@ export interface ContainerRuntime {
    * when Household has no folder for it (a release's, pinned by its lock).
    */
   prepareImage(tag: string, contextDir: string | undefined, fetching?: () => void): Promise<{ ref: string; id: string }>;
+  /**
+   * Where `prepareImage` takes that image from (pinned by digest, built here, or not to be had), resolved once per
+   * image and process: what a scout's Run card shows is what its VM is made from. None: not known before it is made.
+   */
+  imageSource?(tag: string, contextDir: string | undefined): Promise<ImageSource>;
   /** Starts detached, unprivileged; the container is removed when it exits. */
   runContainer(spec: ContainerSpec): Promise<void>;
   isRunning(name: string): Promise<boolean>;

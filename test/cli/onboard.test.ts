@@ -131,7 +131,7 @@ test("Enter all the way: a Claude key, a workspace with a budget, a group found 
   expect(home.pets).toMatchObject([{ name: "assistant", title: "Assistant", agent: "claude-code-tmux", key: "claude", cpus: 2, memoryMiB: 1024 }]);
   // Setup turns no helper on, and asks about none: a new workspace's features as `createHouse` makes them, no General scout.
   expect(houseFeatures(home)).toMatchObject({ scouts: false, sideworkers: false });
-  expect(home.scouts ?? []).toEqual([]);
+  expect(home.legacyScouts).toBeUndefined();
   expect(calls).toEqual(["start"]);
   const said = io.said();
   expect(said).toContain("1/4  Account");

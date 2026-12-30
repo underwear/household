@@ -26,7 +26,7 @@ A small program, `house`, runs on your machine. It starts each bot's VM, talks t
 | Connector | One of your accounts, such as a mailbox: read only, asking you before each change, or with full access. |
 | Inbox | A bot's subscription to outside events, such as new mail or alerts. |
 | Sideworker | Extra hands a bot starts for one job, with its home and access. |
-| Scout | A specialist for one risky or privileged task, in a fresh VM, after you approve. |
+| Scout | A disposable agent with a browser and no context about you, for one risky errand, after you approve. |
 
 The people who set up a workspace are its **owners**: only they give the bots orders and approve requests. Anyone else in a shared chat is a guest.
 

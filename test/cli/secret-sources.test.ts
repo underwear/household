@@ -1,7 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { createPublicKey } from "node:crypto";
 import { writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { addSecretFrom, runSecretSources, type FormIo } from "../../src/cli/sources";
 import { runMore } from "../../src/cli/commands";
 import { blockReader } from "../../src/cli/terminal";
@@ -70,6 +70,22 @@ test("house secret add --from: refused while its plugin is off (and how to turn 
   // A second secret from the same account, by --account: no form, no key asked.
   const noKey: FormIo = { secret: async () => { throw new Error("asked for the key"); }, interactive: false, ask: async () => "" };
   expect(await add("gh3", { from: "github-app", account: INSTALLATION, env: "GH3_TOKEN", hosts: "api.github.com" }, noKey)).toEqual([`secret '${FIXTURE.house}/gh3' added: its value from GitHub App account ${INSTALLATION}; bots get a placeholder in GH3_TOKEN from their next VM`]);
+  // Hidden from bots from the start (--hide-from-bots), written with it; --scouts refused before anything is asked.
+  expect(await add("gh6", { from: "github-app", account: INSTALLATION, env: "GH6_TOKEN", hosts: "api.github.com", hidden: true }, noKey)).toEqual([`secret '${FIXTURE.house}/gh6' added: its value from GitHub App account ${INSTALLATION}; hidden from bots and sideworkers`]);
+  expect((await f.config.load()).houses.find((house) => house.name === FIXTURE.house)!.secrets!.find((secret) => secret.name === "gh6")!.onlyForCapabilities).toEqual([]);
+  expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/secrets/gh6`))!.status).toBe(200);
+  await expect(add("gh7", { from: "github-app", account: INSTALLATION, env: "GH7_TOKEN", scouts: true }, noKey)).rejects.toThrow("a secret from a credential source never reaches a scout: leave out --scouts");
+  // The same through the command itself: its flags reach the request (hidden), or refuse it (--scouts).
+  const cli = async (...args: string[]) => {
+    const proc = Bun.spawn([process.execPath, join(import.meta.dir, "..", "..", "src", "cli", "main.ts"), ...args], { env: { ...process.env, HOUSEHOLD_CONFIG_DIR: dirname(f.paths.configFile), HOUSEHOLD_STATE_DIR: f.paths.stateDir }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    return { code: await proc.exited, out: await new Response(proc.stdout).text(), err: await new Response(proc.stderr).text() };
+  };
+  const hidden = await cli("secret", "add", FIXTURE.house, "gh8", "--from", "github-app", "--account", INSTALLATION, "--env", "GH8_TOKEN", "--hosts", "api.github.com", "--hide-from-bots");
+  expect([hidden.code, hidden.out]).toEqual([0, `secret '${FIXTURE.house}/gh8' added: its value from GitHub App account ${INSTALLATION}; hidden from bots and sideworkers\n`]);
+  expect((await f.config.load()).houses.find((house) => house.name === FIXTURE.house)!.secrets!.find((secret) => secret.name === "gh8")!.onlyForCapabilities).toEqual([]);
+  expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/secrets/gh8`))!.status).toBe(200);
+  const scouts = await cli("secret", "add", FIXTURE.house, "gh9", "--from", "github-app", "--account", INSTALLATION, "--env", "GH9_TOKEN", "--scouts");
+  expect([scouts.code, scouts.err]).toEqual([2, expect.stringContaining("a secret from a credential source never reaches a scout: leave out --scouts")]);
   // A host GitHub App never fills: added, and said.
   expect(await add("gh5", { from: "github-app", account: INSTALLATION, env: "GH5_TOKEN", hosts: "api.github.com,raw.githubusercontent.com" }, noKey)).toEqual([
     `secret '${FIXTURE.house}/gh5' added: its value from GitHub App account ${INSTALLATION}; bots get a placeholder in GH5_TOKEN from their next VM`,

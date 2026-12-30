@@ -12,7 +12,8 @@ import type { House, Household, Pet } from "../core/household";
 import { keyFor, type AgentKey } from "../core/keys";
 import type { AgentSubject } from "../core/egress";
 import { sameEndpoint, type Endpoint } from "../core/network-policy";
-import { houseSecrets, type PlacedSecret } from "../core/secrets";
+import { houseSecrets, type PlacedSecret, type Secret } from "../core/secrets";
+import { secretBinding } from "./scout-secret-access";
 import { volumesOf, type Volume } from "../core/volumes";
 import { kept as keptState, unavailable as unavailableState, type Kept, type ResourceNeed, type Unavailable } from "../core/resource-state";
 import { notWorking, type HarnessFiles } from "../core/plugin-manifest";
@@ -57,15 +58,14 @@ export interface HarnessMap<A extends HarnessFacts = HarnessFacts> extends Reado
 export type Agents = HarnessMap<AgentAdapter>;
 
 /**
- * The harness names bots and agents run on (p6-design.md §2.1): the config's `agent` fields (bots, scouts, workspaces'
- * scout agent, sideworker profiles) and the live agent records' launches. Each stays its provider's: no other plugin
+ * The harness names bots and agents run on (p6-design.md §2.1): the config's `agent` fields (bots, workspaces' scout
+ * harness, sideworker profiles) and the live agent records' launches. Each stays its provider's: no other plugin
  * may take one.
  */
 export function keptHarnessNames(houses: readonly House[], records: readonly { state: string; launch?: { agent?: string } }[]): string[] {
   const names = new Set<string>();
   for (const house of houses) {
     for (const pet of house.pets) names.add(pet.agent ?? DEFAULT_AGENT);
-    for (const scout of house.scouts ?? []) if (scout.agent?.agent) names.add(scout.agent.agent);
     if (house.scoutAgent?.agent) names.add(house.scoutAgent.agent);
     for (const profile of house.sideworkerProfiles ?? []) if (profile.agent) names.add(profile.agent);
   }
@@ -290,7 +290,7 @@ function placedOf<A extends HarnessFacts>(house: House, pet: Pet, found: Resolve
   const contributed = sections(house);
   const unavailable = sections.unavailable?.() ?? [];
   const scheduledTasks = sections.scheduledTasks?.() === true;
-  return { instructions: systemPrompt({ role, features: { ...houseFeatures(house), ...keptSwitches(house) }, ...(unavailable.length ? { unavailable } : {}), volumes, ...(oneWay ? { oneWay } : {}), ...(role.kind === "pet" && pet.lifecycle ? { lifecycle: pet.lifecycle } : {}), ...(contributed.length ? { contributed } : {}), ...(scheduledTasks ? { scheduledTasks } : {}) }), house: house.name, pet: pet.name, ...(volumes.length ? { volumes } : {}), ...(pet.sideworker ? { sideworker: pet.sideworker } : {}), ...(pet.scout ? { scout: pet.scout } : {}), ...(pet.enabled === undefined ? {} : { enabled: pet.enabled }), ...(pet.cpus === undefined ? {} : { cpus: pet.cpus }), ...(pet.memoryMiB === undefined ? {} : { memoryMiB: pet.memoryMiB }), ...(pet.environment === undefined ? {} : { environment: pet.environment }), agent: found.agent, model: found.model, ...(found.reasoningEffort === undefined ? {} : { reasoningEffort: found.reasoningEffort }), ...mode, ...(found.settings === undefined ? {} : { settings: found.settings }), key: found.key.name, keyUse: placedKeyUse(found.use, found.agent, found.settings, !!pet.scout), secrets: pet.scout ? (pet.scout.gatewaySecrets ?? []).filter(selected => secrets.some(secret => secret.name === selected.name && !!secret.onlyForCapabilities?.some(capability => pet.scout!.capabilities?.includes(capability)))) : houseSecrets(secrets) };
+  return { instructions: systemPrompt({ role, features: { ...houseFeatures(house), ...keptSwitches(house) }, ...(unavailable.length ? { unavailable } : {}), volumes, ...(oneWay ? { oneWay } : {}), ...(role.kind === "pet" && pet.lifecycle ? { lifecycle: pet.lifecycle } : {}), ...(contributed.length ? { contributed } : {}), ...(scheduledTasks ? { scheduledTasks } : {}) }), house: house.name, pet: pet.name, ...(volumes.length ? { volumes } : {}), ...(pet.sideworker ? { sideworker: pet.sideworker } : {}), ...(pet.scout ? { scout: pet.scout } : {}), ...(pet.enabled === undefined ? {} : { enabled: pet.enabled }), ...(pet.cpus === undefined ? {} : { cpus: pet.cpus }), ...(pet.memoryMiB === undefined ? {} : { memoryMiB: pet.memoryMiB }), ...(pet.environment === undefined ? {} : { environment: pet.environment }), agent: found.agent, model: found.model, ...(found.reasoningEffort === undefined ? {} : { reasoningEffort: found.reasoningEffort }), ...mode, ...(found.settings === undefined ? {} : { settings: found.settings }), key: found.key.name, keyUse: placedKeyUse(found.use, found.agent, found.settings, !!pet.scout), secrets: pet.scout ? stillBound(pet.scout.gatewaySecrets ?? [], secrets) : houseSecrets(secrets) };
 }
 
 /**
@@ -318,14 +318,25 @@ export interface Effective extends Placement {
 }
 
 /**
- * Of the workspace secrets a kept bot was placed with (`last`), those its workspace's config (`house`) still gives it as
- * they were: a bot's or sideworker's only those for every agent (`houseSecrets`: none restricted to capabilities); a
- * scout run's only those of its capabilities. A secret removed, changed or restricted since goes at once.
+ * Of a scout run's approved secrets (`placed`, each with the binding it was approved with), those the workspace's
+ * secrets (`configured`) still hold with that binding (amendment 4): on the hosts frozen at Run, never more. One gone or
+ * rebound since goes at once (the run itself is ended by `Scouts`); a rotation of its value keeps it.
  */
-export function keptSecrets(last: PlacedPet, house: Pick<House, "secrets"> | undefined): PlacedSecret[] {
+export function stillBound(placed: readonly PlacedSecret[], configured: readonly Secret[]): PlacedSecret[] {
+  return placed.filter((selected) => { const now = configured.find((secret) => secret.name === selected.name); return !!now && selected.binding !== undefined && secretBinding(now) === selected.binding; });
+}
+
+/**
+ * Of the workspace secrets a kept bot was placed with (`last`), those its workspace's config (`house`) still gives it as
+ * they were: a bot's or sideworker's only those for every agent (`houseSecrets`: none hidden from bots); a scout run's
+ * only those still bound as approved (`stillBound`) and that its owner still lets scouts use now (`scoutsMay`, the
+ * same "Scouts may use" a fresh placement asks; none without it). A secret removed, changed, hidden or opted out of
+ * since goes at once: a kept placement never holds one a fresh one would not.
+ */
+export function keptSecrets(last: PlacedPet, house: Pick<House, "name" | "secrets"> | undefined, scoutsMay?: (house: string, secret: Secret) => boolean): PlacedSecret[] {
   const configured = house?.secrets ?? [];
-  const scout = last.scout;
-  const allowed = scout ? configured.filter((secret) => !!secret.onlyForCapabilities?.some((capability) => scout.capabilities?.includes(capability))) : houseSecrets(configured);
+  if (last.scout) return house && scoutsMay ? stillBound(last.secrets ?? [], configured).filter((placed) => scoutsMay(house.name, configured.find((secret) => secret.name === placed.name)!)) : [];
+  const allowed = houseSecrets(configured);
   return (last.secrets ?? []).filter((secret) => allowed.some((now) => now.name === secret.name && JSON.stringify([now.hosts, now.header, now.env]) === JSON.stringify([secret.hosts, secret.header, secret.env])));
 }
 
@@ -623,9 +634,7 @@ export const agentCheck = (agents: HarnessMap) => (household: Household) =>
       return problem ? [`bot ${house.name}/${pet.name}: ${problem}`] : [];
     }),
     ...sideworkerProfileProblems(agents, house, household.keys),
-    // A scout with its own agent.
-    ...(house.scouts ?? []).flatMap(scout => { if (!scout.agent) return []; const problem = judged(agentOf(agents, { name: scout.name, ...scout.agent }, household.keys, house.name)); return problem ? [`scout ${house.name}/${scout.name}: ${problem}`] : []; }),
-    // The house's scout agent (every scout's without its own).
+    // The workspace's scout harness (every scout's).
     ...(house.scoutAgent ? (() => { const problem = judged(agentOf(agents, { name: "scouts", ...house.scoutAgent }, household.keys, house.name)); return problem ? [`scouts of ${house.name}: ${problem}`] : []; })() : []),
   ]);
 
@@ -712,18 +721,20 @@ export function typedKeyProblem(agents: HarnessMap, value: string, sources: read
 /**
  * The pets whose traffic follows a policy of their own (`AgentProfile.network: "own"`), each with its own exact
  * subject: the house allowlist never grants them anything. Among pets only a scout run has one; Household's own
- * throwaway VMs (`utility`) are no pets, and the daemon gives them theirs.
+ * throwaway VMs (`utility`) are no pets, and the daemon gives them theirs. A scout's subject is one union (amendment 1):
+ * its run's entries and its harness's provider hosts, every one with `reach: "public"` (an exact name never reaches this
+ * machine or the local network, and a run entry over a provider host widens nothing); its temporary grants are added
+ * by the gateway, pinned to the public addresses its owner approved.
  */
-export function agentSubjects(pets: PlacedPet[], settingUp: (house: string, pet: string) => boolean = () => false): (import("./gateway").SubjectSpec & { subject: AgentSubject })[] {
+export function agentSubjects(pets: PlacedPet[]): (import("./gateway").SubjectSpec & { subject: AgentSubject })[] {
   return pets.flatMap(pet => {
     const { network, role } = profileOf(pet);
     if (network !== "own") return [];
     const intercept = [...pet.keyUse.wire.map(wire => wire.target), ...(pet.secrets ?? []).flatMap(secret => secret.hosts)];
-    // Its own policy is its run's (without one, only its key's hosts: never its house's). Its install hosts only until
-    // its install scripts have run: its agent never reaches them.
-    const own = pet.scout?.network.allow ?? [];
-    const setup = pet.scout && settingUp(pet.house, pet.pet) ? pet.scout.setupNetwork ?? [] : [];
-    return [{ subject: { kind: "agent" as const, house: pet.house, pet: pet.pet, role }, policy: { kind: "allowlist" as const, allow: [...own, ...setup, ...pet.keyUse.wire.map(wire => wire.target)] }, intercept }];
+    // Its own policy is its run's (without one, only its key's hosts: never its house's).
+    const own = (pet.scout?.network.allow ?? []).map((entry) => ({ ...entry, reach: "public" as const }));
+    const providers = pet.keyUse.wire.map((wire) => ({ ...wire.target, reach: "public" as const }));
+    return [{ subject: { kind: "agent" as const, house: pet.house, pet: pet.pet, role }, policy: { kind: "allowlist" as const, allow: [...own, ...providers] }, intercept }];
   });
 }
 export { probeContexts } from "../core/agent";
@@ -731,11 +742,11 @@ export { probeContexts } from "../core/agent";
 /** The variables harness `agent` sets in its bots' VMs: as it declares them (`envNames`). */
 export const harnessVariables = (agent: Pick<HarnessFacts, "envNames">): string[] => [...agent.envNames];
 
-/** A workspace secret's or capability key's variable that a harness sets too (`harnessVariableClashes`). */
+/** A workspace secret's variable that a harness sets too (`harnessVariableClashes`). */
 export interface VariableClash { house: string; what: string; variable: string; harness: string }
 
 /**
- * The secrets' and capability keys' variables (`env`) of `houses` that a harness of `agents`, or an installed one whose
+ * The secrets' variables (`env`) of `houses` that a harness of `agents`, or an installed one whose
  * plugin is off (by its plugin's label), sets in its bots' VMs too:
  * the harness's value is what its bots get (as it always was), never the placeholder. A new one is refused at write
  * (`configCheck`); one already there is said (`configWarnings`, status), never refused at launch.
@@ -749,12 +760,11 @@ export function harnessVariableClashes(agents: HarnessMap, houses: readonly Hous
   for (const each of agents.installed?.() ?? []) if (!agents.has(each.name)) for (const name of each.envNames) set(name, each.pluginLabel);
   return houses.flatMap((house) => [
     ...(house.secrets ?? []).map((secret) => ({ what: `secret ${secret.name}`, variable: secret.env })),
-    ...(house.capabilities ?? []).flatMap((capability) => capability.keys.flatMap((key) => (key.via === "vm" ? [{ what: `capability ${capability.name}'s key ${key.secret}`, variable: key.env }] : []))),
   ].flatMap(({ what, variable }) => (setters.get(variable) ?? []).map((harness) => ({ house: house.name, what, variable, harness }))));
 }
 
 /**
- * The secrets' and capability keys' variables of `houses` under a prefix an installed harness keeps for itself
+ * The secrets' variables of `houses` under a prefix an installed harness keeps for itself
  * (`reservedEnv`: core's adapters', and every installed plugin's from its manifest, on or off), with the harness. A new
  * one is refused at write (`configCheck`), so turning a plugin on never hides a secret behind its harness's names; one
  * already there (saved before that plugin was installed) is said (`configWarnings`, status), never refused at launch.
@@ -765,7 +775,6 @@ export function reservedVariableClashes(agents: HarnessMap, houses: readonly Hou
   for (const each of agents.installed?.() ?? []) for (const prefix of each.reservedEnv) if (!owners.has(prefix)) owners.set(prefix, each.pluginLabel);
   return houses.flatMap((house) => [
     ...(house.secrets ?? []).map((secret) => ({ what: `secret ${secret.name}`, variable: secret.env })),
-    ...(house.capabilities ?? []).flatMap((capability) => capability.keys.flatMap((key) => (key.via === "vm" ? [{ what: `capability ${capability.name}'s key ${key.secret}`, variable: key.env }] : []))),
   ].flatMap(({ what, variable }) => [...owners].filter(([prefix]) => variable.startsWith(prefix)).slice(0, 1).map(([prefix, harness]) => ({ house: house.name, what, variable, prefix, harness }))));
 }
 
