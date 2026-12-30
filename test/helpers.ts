@@ -1,4 +1,4 @@
-import { afterAll, mock, setDefaultTimeout } from "bun:test";
+import { afterAll, beforeEach, mock, setDefaultTimeout } from "bun:test";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import osDefault, * as osModule from "node:os";
 import { homedir, tmpdir } from "node:os";
@@ -44,6 +44,14 @@ sweepStaleTrees(tmpdir());
 const root = mkdtempSync(join(tmpdir(), "household-test-"));
 writeFileSync(join(root, RUN_OWNER_FILE), `${process.pid}\n`);
 
+// Everything else the run puts in a temp folder goes into its tree too: TMPDIR is a folder in it, for os.tmpdir() (the
+// tests' own temp folders, and the code under test's: its python runs, image exports, update stagings) and for every
+// process the run starts. Removed with the tree, swept with it when the run is killed, never left in the user's temp
+// dir beside it (those leaked when a test timed out before its cleanup, or its rm met a folder locked chmod 000).
+// Made again before each test (`--rerun-each` removes the tree between reruns). The opt-in end-to-end runs keep the
+// machine's (Docker, microsandbox), as they keep its home.
+const runTmp = join(root, "tmp");
+
 // Tests must not write into the home folder of whoever runs them either: its ~/.codex or ~/.claude holds a real
 // sign-in. The run gets a home of its own in its temp tree, with no Codex, Claude or XDG folder of the machine's: in
 // HOME, for what the tests start; in os.homedir() (`node:os` and `os`, mocked: Bun's own keeps the home the process
@@ -55,6 +63,9 @@ const realHome = homedir();
 const keepsRealHome = ["E2E_MICROVM", "E2E_CLAUDE_TMUX", "HOUSEHOLD_NATIVE_ADAPTER_SMOKE"].some(name => process.env[name]);
 const realHomeBefore = keepsRealHome ? undefined : homeEntries(realHome);
 if (!keepsRealHome) {
+  mkdirSync(runTmp);
+  process.env.TMPDIR = runTmp;
+  beforeEach(() => { mkdirSync(runTmp, { recursive: true }); });
   mkdirSync(testHome, { recursive: true });
   process.env.HOME = testHome;
   for (const name of ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]) delete process.env[name];

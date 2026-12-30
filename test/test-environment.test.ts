@@ -184,6 +184,28 @@ test("a run leaves no tree of its own, even with a folder a test left locked; be
   expect(readdirSync(parent)).toEqual(["household-test-Young1"]);
 });
 
+test("a run leaves nothing in the temp dir: what its tests, the code under test and the processes it starts put in a temp folder is in its tree, removed with it (reruns too)", async () => {
+  const parent = tempDir(); // the inner run's temp dir
+  const fixture = join(tempDir(), "temp.test.ts");
+  writeFileSync(fixture, `import { expect, test } from "bun:test";
+import { chmodSync, mkdirSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+test("writes in its temp folder", () => {
+  const own = mkdtempSync(join(tmpdir(), "a-test-")); // a test's own, left behind
+  mkdirSync(join(own, "locked", "deep"), { recursive: true });
+  chmodSync(join(own, "locked"), 0o000); // and locked, as a test that failed before its finally leaves it
+  // A process it starts (the code under test's python, an image export) writes to its TMPDIR.
+  expect(Bun.spawnSync(["sh", "-c", 'echo x > "$(mktemp -d "$TMPDIR/a-child.XXXXXX")/file"']).exitCode).toBe(0);
+});`);
+  const result = await runCommand([process.execPath, "test", "--rerun-each", "2", "--preload", join(import.meta.dir, "helpers.ts"), fixture], {
+    timeoutMs: 15_000, env: { TMPDIR: parent, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" },
+  });
+  expect(result).toMatchObject({ ok: true });
+  expect(result.stderr).toContain("2 pass");
+  expect(readdirSync(parent)).toEqual([]);
+});
+
 for (const signal of ["SIGTERM", "SIGALRM"] as const) {
   test(`a run stopped by ${signal} (a job cancelled, a timeout) removes its tree before it exits`, async () => {
     const parent = tempDir();
