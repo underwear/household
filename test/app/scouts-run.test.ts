@@ -629,3 +629,46 @@ test("its send gate: closed before it can be placed, opened with its task once i
   expect(order).not.toContain(`open ${other.id} task`);
   await f.scouts.stop();
 });
+
+test("an approved run getting its image ready reads as preparing (its record still says waiting_approval, as v0.28 reads it); its bot is told it is starting; its launch card says how it goes, and why it failed", async () => {
+  const { waits, imageReady } = heldImage();
+  const rewrites: string[] = [];
+  const f = fixture({ extra: {
+    imageReady,
+    choose: async (_caller, card) => { card.posted?.({ place: "pet:parent@telegram:x" as never, ref: "post-1" as never }); return "yes"; },
+    rewrite: async (_r, _notice, text) => { rewrites.push(text); },
+  } });
+  const { id } = await f.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  const r = f.scouts.run("work", id)!;
+  expect(r.status).toBe("waiting_approval"); // the durable record, unchanged
+  expect(f.scouts.live("work", id)).toEqual({ stage: "preparing" });
+  expect(runView(r, f.scouts.live("work", id))).toMatchObject({ status: "waiting_approval", stage: "preparing" });
+  expect((f.scouts.status(parent, id) as { stage?: string }).stage).toBe("preparing");
+  await expect(f.scouts.send(parent, id, "one more thing")).rejects.toThrow("Scout is still starting: your human pressed Run and it is getting ready");
+  expect(rewrites.at(-1)).toContain("⏳ Getting its image ready…");
+  waits[0]!.reject(new Error("could not download the standard scout image")); await settle();
+  expect(f.scouts.run("work", id)!.status).toBe("failed");
+  expect(f.scouts.live("work", id)).toEqual({ startFailure: "its image could not be made ready (could not download the standard scout image)" });
+  expect(runView(f.scouts.run("work", id)!, f.scouts.live("work", id))).toMatchObject({ status: "failed", startFailure: expect.stringContaining("could not download") });
+  expect(rewrites.at(-1)).toContain("❌ Could not start: its image could not be made ready");
+  // A run not approved yet: as before.
+  const g = fixture({ run: false });
+  const pending = await g.scouts.spawn(parent, { task: "Wait", network: "open" }); await settle();
+  expect(g.scouts.live("work", pending.id)).toEqual({});
+  await expect(g.scouts.send(parent, pending.id, "x")).rejects.toThrow("your human has not pressed Run");
+  await f.scouts.stop(); await g.scouts.stop();
+});
+
+test("a started run whose VM a later reload cannot make again ends, failed, its allocation freed; outside the reload that said so", async () => {
+  const f = fixture();
+  const { id } = await f.scouts.spawn(parent, { task: "Find tickets", network: "open" }); await settle();
+  expect(f.scouts.run("work", id)!.status).toBe("running");
+  expect(placedScout(f.scouts, f.config)?.name).toBe(id);
+  f.scouts.placementFailed("work", id, "image-missing", "its image is gone; run it again");
+  expect(f.scouts.run("work", id)!.status).toBe("running"); // not inside the reload's own call
+  await settle();
+  expect(f.scouts.run("work", id)!.status).toBe("failed");
+  expect(placedScout(f.scouts, f.config)).toBeUndefined();
+  expect(f.logs.some((line) => line.includes(`scout work/${id}: stopped: image-missing (its image is gone; run it again)`))).toBe(true);
+  await f.scouts.stop();
+});

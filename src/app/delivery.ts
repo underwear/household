@@ -683,6 +683,9 @@ export class Delivery {
     // A scout run still starting (`gateSend`): kept, in order, until its task has gone first; past the bound, dropped.
     const gate = this.gates.get(key(house, pet));
     if (gate) {
+      // A repeat of one kept (a channel replaying it, a retry): kept once.
+      const channel = parsePlaceKey(draft.place)?.channel;
+      if (draft.ref !== undefined && draft.edits === undefined && gate.some((kept) => kept.ref === draft.ref && kept.edits === undefined && parsePlaceKey(kept.place)?.channel === channel)) return { activity: "idle", waiting: true };
       if (gate.length >= GATE_MAX) {
         this.events.error(`bot ${house}/${pet}: a message sent while it starts was dropped: ${GATE_MAX} wait for it already`);
         return { activity: "idle" };

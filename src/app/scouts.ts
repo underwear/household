@@ -405,7 +405,7 @@ export class Scouts {
     const r=this.require(c,id), now=this.now(), domains=Object.values(r.domains??{});
     const tools:Record<string,number>={};for(const action of r.actions)if(action.tool!=="network")tools[action.tool]=(tools[action.tool]??0)+1;
     const requests={pending:0,approved:0,denied:0};for(const q of r.networkRequests??[]){if(q.status==="pending")requests.pending++;else if(GRANTED.includes(q.status))requests.approved++;else requests.denied++;}
-    return { id:r.id,scout:r.scout,parent:r.parent,status:r.status,...(r.place?{place:r.place}:{}),...(r.outcome?{outcome:r.outcome}:{}),started_at:r.startedAt,ended_at:r.endedAt,steps:r.steps,tools,domains:{total:domains.length,new_last_minute:domains.filter(at=>now-at<60_000).length,infrastructure:r.infrastructure??0,requests},secret_requests:structuredClone(r.secretRequests),files:structuredClone(r.files) };
+    return { id:r.id,scout:r.scout,parent:r.parent,status:r.status,...(r.status==="waiting_approval"&&this.stages.has(r.id)?{stage:"preparing"}:{}),...(r.place?{place:r.place}:{}),...(r.outcome?{outcome:r.outcome}:{}),started_at:r.startedAt,ended_at:r.endedAt,steps:r.steps,tools,domains:{total:domains.length,new_last_minute:domains.filter(at=>now-at<60_000).length,infrastructure:r.infrastructure??0,requests},secret_requests:structuredClone(r.secretRequests),files:structuredClone(r.files) };
   }
   running(c: PetIdentity) { return this.runs.filter(r=>r.house===c.house && !r.probe && !terminal(r.status)).map(r=>this.status(c,r.id)); }
   /**
@@ -608,7 +608,8 @@ export class Scouts {
       this.add(r);return r;
     });
     if(stillAdmitted)this.admissions.set(run.id,stillAdmitted);
-    void this.begin(run).finally(()=>this.admissions.delete(run.id)).catch(()=>this.end(run,"failed")).catch(()=>this.log(`scout ${run.house}/${run.id}: cleanup failed`));
+    this.starting.add(run.id);
+    void this.begin(run).finally(()=>{this.admissions.delete(run.id);this.starting.delete(run.id);}).catch(()=>this.end(run,"failed")).catch(()=>this.log(`scout ${run.house}/${run.id}: cleanup failed`));
     // The owner's own start has no card: what each secret is filled in on is said in its answer instead.
     return {id:run.id,status:run.status,...(run.place ? {place:run.place} : {}),...(byOwner&&run.secretHosts?.length?{secrets:structuredClone(run.secretHosts)}:{})};
   }
@@ -698,13 +699,50 @@ export class Scouts {
    */
   placementFailed(house:string,id:string,outcome:"image-missing"|"create-failed",reason:string){
     const r=this.run(house,id);if(!r||terminal(r.status))return;
-    this.startFailures.set(id,{outcome,reason});
+    // Still starting: its start ends it after its launch returns.
+    if(this.starting.has(id)){this.startFailures.set(id,{outcome,reason});return;}
+    // Started already (a reload remade its VM, or found it gone, and could not make it): it ends now, its allocation
+    // freed. Outside the reload job that said so: its cleanup asks for a reload of its own.
+    setTimeout(()=>{void this.lateFailure(r,outcome,reason).catch(()=>this.log(`scout ${r.house}/${r.id}: cleanup failed`));},0);
+  }
+  /**
+   * Approved runs still getting ready (their image made ready, their VM placed), while their record still says
+   * `waiting_approval` (a status v0.28 reads; `update` writes `running` once it is placed): what the owner's views and
+   * its bot are told instead (`live`). And why a start failed, for the owner's views (in memory only).
+   */
+  private readonly stages=new Map<string,"preparing">();
+  private readonly startErrors=new Map<string,string>();
+  /** What the owner's views add to a run's record (in memory only): its stage while it gets ready, why its start failed. */
+  live(house:string,id:string):{stage?:"preparing";startFailure?:string}{
+    const r=this.run(house,id);if(!r)return {};
+    const stage=r.status==="waiting_approval"?this.stages.get(id):undefined,failure=this.startErrors.get(id);
+    return {...(stage?{stage}:{}),...(failure?{startFailure:failure}:{})};
+  }
+  /** Runs whose start (`begin`) is under way: a placement failure meanwhile is its start's to end it with. */
+  private readonly starting=new Set<string>();
+  /** A started run whose VM a reload could not make again: ended, failed, its card saying why. */
+  private async lateFailure(r:ScoutRun,outcome:string,reason:string){
+    if(terminal(r.status))return;
+    this.log(`scout ${r.house}/${r.id}: stopped: ${outcome} (${reason})`);
+    this.card(r,`❌ Stopped: its VM could not be made again (${reason})`);
+    await this.end(r,"failed");
   }
   /** The run's start ends here, failed, on `outcome` (its image could not be had, or its VM not made): no task. */
   private async startFailed(r:ScoutRun,outcome:string,reason:string){
     this.log(`scout ${r.house}/${r.id}: not started: ${outcome} (${reason})`);
+    this.startErrors.set(r.id,reason);
     this.card(r,`❌ Could not start: ${reason}`);
+    // Its own thread may not be there yet: its launch card, in its bot's place, says it too.
+    this.announce(r,`❌ Could not start: ${reason}`);
     await this.end(r,"failed");
+  }
+  /**
+   * The run's launch card (an owner destination that is there before its own thread is) says `line` under what was
+   * approved, until the card links to its thread (`spawned`): then its thread's card says how it goes.
+   */
+  private announce(r:ScoutRun,line:string){
+    const a=r.announcement;if(!a||!this.deps.rewrite||this.announced.has(r.id))return;
+    void this.deps.rewrite(r,{place:a.place,ref:a.ref},`${a.text}\n\n<b>${html(line)}</b>`,false).catch(()=>this.log(`scout ${r.house}/${r.id}: launch card not updated`));
   }
   /** The run ends, cancelled, before it starts: `why` changed since it was approved. */
   private async changed(r:ScoutRun,why:string){
@@ -724,6 +762,8 @@ export class Scouts {
     }
     this.cardTexts.delete(r.id);
     if(terminal(r.status))return;
+    // Approved (or the owner's own): getting ready from here, whatever its record says until it is placed.
+    this.stages.set(r.id,"preparing");
     // Its workspace paused since it was asked: nothing of it is prepared or launched.
     let why=await this.recheck(r);
     if(terminal(r.status))return;
@@ -740,6 +780,7 @@ export class Scouts {
     let prepared:PreparedImage|undefined;
     if(this.deps.imageReady){
       this.card(r,"⏳ Getting its image ready…");
+      this.announce(r,"⏳ Getting its image ready…");
       const control=new AbortController(),controls=this.controls.get(r.id)??new Set<AbortController>();
       controls.add(control);this.controls.set(r.id,controls);
       try{prepared=await this.deps.imageReady(r,this.decisions.get(r.id)!,control.signal);}
@@ -749,7 +790,7 @@ export class Scouts {
         await this.startFailed(r,"image-unavailable",`its image could not be made ready (${error instanceof Error?error.message:"an error"})`);
         return;
       }
-      finally{controls.delete(control);}
+      finally{controls.delete(control);if(!controls.size&&this.controls.get(r.id)===controls)this.controls.delete(r.id);}
       if(terminal(r.status))return;
       // After the wait: anything approved that changed meanwhile ends it before anything of it is prepared.
       why=await this.recheck(r);
@@ -765,6 +806,7 @@ export class Scouts {
     if(!sameEntries(metadata.network.allow,this.decisions.get(r.id)!.network.entries)){await this.deps.remove(r);await this.changed(r,"its network");return;}
     // Running written first; only then is it launched (placed): a failed write leaves no launch to start it.
     this.update(r,n=>{n.status="running";n.startedAt=this.now();});
+    this.stages.delete(r.id);
     this.launches.set(r.id,metadata);this.activities.set(r.id,this.now());
     // Its thread opens with the next reload (`opened`): the card shows the task, and its status line how the start goes.
     this.card(r,"⏳ Starting its VM…",true);
@@ -817,7 +859,7 @@ export class Scouts {
    */
   async send(c:PetIdentity,id:string,text:unknown) {
     const r=this.parent(c,id);if(terminal(r.status))throw new HouseholdError("Scout has ended");
-    if(r.status==="waiting_approval")throw new HouseholdError("Scout has not started yet: your human has not pressed Run");
+    if(r.status==="waiting_approval")throw new HouseholdError(this.stages.has(r.id)?"Scout is still starting: your human pressed Run and it is getting ready; send it your message once it runs":"Scout has not started yet: your human has not pressed Run");
     if(typeof text!=="string"||!text.trim()||text.length>16000)throw new HouseholdError("text must contain 1–16000 characters");
     if((this.pending.get(r.id)??0)>=8)throw new HouseholdError("Too many pending owner decisions");
     // What reaches the scout is what its human can read: characters no one sees are removed, and the card says so.
@@ -1252,7 +1294,7 @@ export class Scouts {
    */
   private markEnded(r:ScoutRun,status:ScoutStatus){
     this.update(r,n=>{n.status=status;n.endedAt=this.now();n.cleanupPending=true;});
-    this.launches.delete(r.id);this.startFailures.delete(r.id);
+    this.launches.delete(r.id);this.startFailures.delete(r.id);this.stages.delete(r.id);
     // Whatever waited at its send gate goes with it, never delivered (none once its task opened it).
     this.deps.drop?.(r.house,r.id);
     if(status!=="done")for(const control of this.controls.get(r.id)??[])control.abort();

@@ -84,6 +84,10 @@ test("a cold pull held for a scout holds up neither another workspace's apply no
   try {
     const scout = await ownerRun(f);
     await waitFor(() => prepares(f) === 1, 5000);
+    // Meanwhile it reads as getting ready, not as waiting for approval (its record says so, as v0.28 reads it).
+    expect(await runOf(f, scout)).toMatchObject({ status: "waiting_approval", stage: "preparing" });
+    const resources = (await f.api("GET", `/api/houses/${FIXTURE.house}/resources`))!.body as { allocations?: { name: string; state?: string }[] };
+    expect(JSON.stringify(resources)).toContain('"preparing"');
     // Another workspace is added and applied, and the bot is restarted, while the scout's image is still being made ready.
     await f.config.createHouse("home");
     await f.config.addPet("home", "other", { agent: FAKE_HARNESS, key: "fake" });
@@ -207,6 +211,26 @@ test("an image made ready that is not the one its card approved (a pin's downloa
     await until(async () => (await runOf(f, scout)).status === "failed");
     expect(f.runtime.specs.some((each) => each.name === `household.${FIXTURE.house}.${scout}`)).toBe(false);
     expect(f.lines.some((line) => line.includes("what was made ready is not the image its Run card approved"))).toBe(true);
+  } finally {
+    await daemon.stop();
+  }
+}, 20_000);
+
+test("a running scout whose VM a later reload cannot make again (gone with its image) ends, failed, outside that reload", async () => {
+  const f = await householdFixture();
+  f.runtime.output = () => "READY";
+  const daemon = await f.start();
+  try {
+    const scout = await ownerRun(f);
+    await until(async () => (await runOf(f, scout)).status === "running");
+    await waitFor(() => f.runtime.containers.has(`household.${FIXTURE.house}.${scout}`), 5000);
+    // Its VM and its image gone from microsandbox (by hand, say): the next reload would make it again, and can't.
+    f.runtime.containers.delete(`household.${FIXTURE.house}.${scout}`);
+    f.runtime.held.delete(SCOUT_IMAGE);
+    await f.reload();
+    await until(async () => (await runOf(f, scout)).status === "failed");
+    expect(f.lines.some((line) => line.includes(`scout ${FIXTURE.house}/${scout}: stopped: image-missing`))).toBe(true);
+    expect(f.runtime.containers.has(`household.${FIXTURE.house}.${scout}`)).toBe(false);
   } finally {
     await daemon.stop();
   }

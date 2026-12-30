@@ -3732,7 +3732,8 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         homesDir: homesRoot(paths), // home-paths: the stores' folder: they write only through handles
         protectedDirs: () => protectedFolders(paths),
         msbShareCheck: (share) => pets.msbShareCheck(share),
-        resourceAllocations: allocationsOf,
+        // An approved scout still getting ready (its record says waiting_approval) reads as such (`Scouts.live`).
+        resourceAllocations: (house) => allocationsOf(house).map((each) => (each.kind === "scout" && scouts.live(house, each.name).stage ? { ...each, state: "preparing" } : each)),
         forgetUnreadableAgents: () => forgetUnreadableAgents(records),
         connectorRoutes: async request => {
           const access = await connectorAccess(request);

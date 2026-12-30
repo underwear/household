@@ -3937,3 +3937,23 @@ test("a scout run's send gate (amendment 13): whatever is sent while it starts w
     delivery.stop();
   }
 });
+
+test("a message repeated while a scout run starts (a channel replaying it, a retry) is kept once, and reaches it once after its task", async () => {
+  const { delivery, sent, send } = setup();
+  try {
+    delivery.gateSend("work", "sibling");
+    send("from the owner", "r1");
+    expect(send("from the owner", "r1")).toEqual({ activity: "idle", waiting: true }); // the repeat
+    // Repeats take no room of the bound: after many of them, another message is still kept.
+    for (let n = 0; n < 40; n++) send("from the owner", "r1");
+    expect(send("one more", "r2")).toEqual({ activity: "idle", waiting: true });
+    delivery.openSend("work", "sibling", { origin: "internal", text: "the task" });
+    await waitFor(() => sent.map(({ text }) => text).join("\n").includes("from the owner"), 5000);
+    // And one arriving again after it opened: the store knows its ref now.
+    send("from the owner", "r1");
+    await Bun.sleep(50);
+    expect(sent.map(({ text }) => text).join("\n").split("from the owner").length - 1).toBe(1);
+  } finally {
+    delivery.stop();
+  }
+});
