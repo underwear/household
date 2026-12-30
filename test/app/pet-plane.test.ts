@@ -100,6 +100,8 @@ test("missing pets are started: own image, labels, limits, home volume, CA, prox
       PLAYWRIGHT_BROWSERS_PATH: "/opt/household/playwright", // where root's installs of per-user tools went
       RUSTUP_HOME: "/opt/household/rustup",
       HOUSEHOLD_PET_TOKEN: "token-sibling",
+      // What its agent's own commands must get as they are, by name (a harness that passes a fixed list adds these).
+      HOUSEHOLD_COMMAND_ENV: "PLAYWRIGHT_BROWSERS_PATH,RUSTUP_HOME",
     },
     labels: {
       "household.owner": "me", "household.house": "work", "household.pet": "sibling",
@@ -334,8 +336,9 @@ test("a secret saved before the upgrade, its VM not restarted since: relabelled 
   const { runtime, plane } = setup();
   await plane.reconcile({ wanted: pets });
   const chair = runtime.containers.get("household.work.chair")!;
-  // An earlier Household launched it with no secret; one was saved since, the VM not restarted.
-  chair.labels["household.launch"] = chair.labels["household.env"]!;
+  // An earlier Household launched it with no secret; one was saved since, the VM not restarted. Its launch label was the
+  // hash of its whole environment then, which had no HOUSEHOLD_COMMAND_ENV: the hash of this one's environment without
+  // it (and without secrets), its launch label now.
   delete chair.labels["household.env"];
   const secret = { name: "maps", hosts: [{ host: "maps.example.com", port: 443 }], header: "x-api-key", env: "MAPS_KEY", placeholder: "household-secret-maps" };
   const withSecret = { ...pets[1]!, secrets: [secret] } as PlacedPet;
@@ -1265,6 +1268,10 @@ test("a scout whose image is lost before its VM is made ends `image-missing`; on
   const other=await plane.reconcile({ wanted: [scoutRun("sc-n")] });
   expect(other.failed[0]!.error).toBeInstanceOf(ScoutImageMissing);
   expect((other.failed[0]!.error as Error).message).toBe("its image is not the one made ready for it; run it again");
+  // No answer in time (a loaded host): never said to be gone; that scout's create fails, said why.
+  runtime.held.set(scoutImageName(agent.name), "unknown");
+  const slow=await plane.reconcile({ wanted: [scoutRun("sc-s")] });
+  expect(slow.failed.map(each=>[scoutCreateOutcome(each.error),(each.error as Error).message])).toEqual([["create-failed","its VM could not be made (its image could not be checked in time; run it again)"]]);
   // Held, but its create fails (an ordinary failure of the runtime's) after part of it was made: that scout alone, its
   // unfinished VM removed on its lineage; the bot after it in the same reload still starts.
   runtime.held.set(scoutImageName(agent.name), "verified");
@@ -1723,4 +1730,21 @@ test("startExited starts the harness of that VM alone, and only while it runs wi
   expect(await plane.startExited(pets[0]!)).toBe(true);
   expect(runtime.calls.filter((call) => !call.startsWith("build") && !call.startsWith("label"))).toEqual(["start household.work.sibling"]);
   expect(runtime.containers.get("household.work.chair")!.state).toBe("exited");
+});
+
+test("a VM names what its agent's own commands must get (its secrets' placeholders, the tool paths), apart from its launch: a secret saved restarts nothing", async () => {
+  const { runtime, plane } = setup();
+  await plane.reconcile({ wanted: [pets[0]!] });
+  const before = runtime.specs.at(-1)!;
+  expect(before.env!.HOUSEHOLD_COMMAND_ENV).toBe("PLAYWRIGHT_BROWSERS_PATH,RUSTUP_HOME");
+  const secret = { name: "maps", hosts: [{ host: "maps.example.com", port: 443 }], header: "x-api-key", env: "MAPS_KEY", placeholder: "household-secret-maps" };
+  const withSecret = { ...pets[0]!, pet: "desk", secrets: [secret] } as PlacedPet;
+  await plane.reconcile({ wanted: [pets[0]!, withSecret] });
+  const after = runtime.specs.at(-1)!;
+  expect(after.env!.HOUSEHOLD_COMMAND_ENV).toBe("MAPS_KEY,PLAYWRIGHT_BROWSERS_PATH,RUSTUP_HOME");
+  expect(after.env!.MAPS_KEY).toBe("household-secret-maps"); // a placeholder, never a value
+  // Its launch is what it would be without the secret: the list naming it is outside it, as the secret is.
+  runtime.calls = [];
+  await plane.reconcile({ wanted: [pets[0]!, { ...withSecret, secrets: [] }] });
+  expect(runtime.calls.filter((call) => /^(stop|start|launch|run) /.test(call))).toEqual([]);
 });

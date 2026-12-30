@@ -20,7 +20,8 @@ import { FakeRuntime } from "./fake-runtime";
  * launch, env and placement hashes that cover it, were the only difference (the sideworker and the two scouts equal
  * throughout; every other variable, its order, the image and the mounts equal). The two scouts' entries recorded again
  * at scouts v2 P1.3: their harness's standard scout image as made ready, no Docker disk (its disk label "none"), the
- * plain-HTTP proxy variables, and the hashes that cover them; every bot's unchanged. Nothing real: a fake runtime, no VM
+ * plain-HTTP proxy variables, and the hashes that cover them; every bot's unchanged. Then every launch's `HOUSEHOLD_COMMAND_ENV` (the names its
+ * agent's own commands must get) and the env hash covering it; the launch and placement hashes unchanged. Nothing real: a fake runtime, no VM
  * booted, nothing sent to OpenAI.
  */
 

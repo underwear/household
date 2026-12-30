@@ -24,8 +24,15 @@ export const RELAY_TOKEN_VARIABLE = "HOUSEHOLD_PET_TOKEN";
 /** The variables core's skill links are given in (app/pet-plane.ts `skillLinks`). */
 export const SKILL_LINK_VARIABLES: readonly string[] = ["HOUSEHOLD_SKILLS_DIRECTORY", "HOUSEHOLD_SKILLS_LINKS", "HOUSEHOLD_WORKSPACE_SKILLS", "HOUSEHOLD_WORKSPACE_SKILLS_LINKS"];
 
-/** What core sets in every launch beside the harness (its tools' variables, its skill links): never a harness's. */
-export const CORE_LAUNCH_NAMES: ReadonlySet<string> = new Set([...Object.keys(AGENT_TOOL_ENV), ...SKILL_LINK_VARIABLES]);
+/**
+ * The variable naming, comma-separated, the variables of a VM's environment its agent's own commands must get as they
+ * are: its secrets' placeholders and `AGENT_TOOL_ENV` (app/pet-plane.ts). A harness that passes its commands a fixed list
+ * of variables (Codex's bridge) adds exactly these. Core's alone: a harness that set it would widen that list.
+ */
+export const COMMAND_ENV_VARIABLE = "HOUSEHOLD_COMMAND_ENV";
+
+/** What core sets in every launch beside the harness (its tools' variables, its skill links, its command list): never a harness's. */
+export const CORE_LAUNCH_NAMES: ReadonlySet<string> = new Set([...Object.keys(AGENT_TOOL_ENV), ...SKILL_LINK_VARIABLES, COMMAND_ENV_VARIABLE]);
 
 /** The proxy variables, either case (`HTTPS_PROXY`, `no_proxy`, `ALL_PROXY`, `FTP_PROXY`): where traffic goes is core's. */
 const PROXY = /(?:^|_)PROXY$/i;

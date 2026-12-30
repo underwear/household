@@ -1,5 +1,6 @@
 import { placementOf, profileOf, roleOf } from "../core/agent-profile";
 import { AGENT_TOOL_ENV } from "../core/install-env";
+import { COMMAND_ENV_VARIABLE } from "../core/harness-env";
 import { effectivePetHome, PET_WORKSPACE, petInstructionsPath } from "../core/household";
 import { scoutImageLabel, type ScoutImage } from "../core/scouts";
 import type { ImageState, PreparedImage } from "../core/image-lock";
@@ -26,6 +27,8 @@ import { petContainer, petDockerDisk, petScopedDisk, type HomeVolume } from "../
 import { homeVolume, placementHome } from "./homes";
 
 export const agentImage = (agent: Pick<AgentAdapter, "name">) => harnessImageName(agent.name);
+/** The variable naming what a VM's agent's own commands must get as they are (core/harness-env.ts `COMMAND_ENV_VARIABLE`). */
+export const COMMAND_ENV = COMMAND_ENV_VARIABLE;
 
 /**
  * `placement`: the placement (`placementOf`) the VM was launched for, with the launch it was written with
@@ -790,6 +793,7 @@ export class PetPlane {
         // `--pull never`): gone or other bytes, nothing is made, and that run alone ends (`image-missing`).
         if (placed.scout) {
           const state = await this.progress.run("checking the scout's image", () => this.scoutImageState(placed), placed);
+          if (state === "unknown") { failed.push({ house: placed.house, pet: placed.pet, what: "place", error: new ScoutCreateFailed(new HouseholdError("its image could not be checked in time; run it again")) }); continue; }
           if (state !== "verified") { failed.push({ house: placed.house, pet: placed.pet, what: "place", error: new ScoutImageMissing(state) }); continue; }
         }
         // A fresh one (nothing removed) is asked again after every await of its preparation, right before it is made;
@@ -1016,13 +1020,16 @@ export class PetPlane {
     return this.runtime.prepareScoutImage(scoutImageName(agent.name), harnessImageName(agent.name), agent.imageContext, signal);
   }
 
-  /** What microsandbox holds of a placed scout's prepared image now: a bounded look, never a pull. */
-  private async scoutImageState(placed: PlacedPet): Promise<ImageState> {
+  /**
+   * What microsandbox holds of a placed scout's prepared image now: a bounded look, never a pull. No answer in time, or
+   * a look that failed to be made: `unknown`, never taken for gone.
+   */
+  private async scoutImageState(placed: PlacedPet): Promise<ImageState | "unknown"> {
     const prepared = placed.scout?.prepared;
     if (!prepared || !this.runtime.inspectImage) return "absent";
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const late = new Promise<ImageState>((resolve) => { timer = setTimeout(() => resolve("absent"), SCOUT_IMAGE_LOOK_MS + 1_000); });
-    try { return await Promise.race([this.runtime.inspectImage(prepared, SCOUT_IMAGE_LOOK_MS).catch(() => "absent" as const), late]); }
+    const late = new Promise<"unknown">((resolve) => { timer = setTimeout(() => resolve("unknown"), SCOUT_IMAGE_LOOK_MS + 1_000); });
+    try { return await Promise.race([this.runtime.inspectImage(prepared, SCOUT_IMAGE_LOOK_MS).catch(() => "unknown" as const), late]); }
     finally { clearTimeout(timer); }
   }
 
@@ -1367,6 +1374,10 @@ export class PetPlane {
       NO_PROXY: host,
       no_proxy: host,
       HOUSEHOLD_PET_TOKEN: token,
+      // Which of these the agent's own commands must get as they are (its secrets' placeholders, where root's per-user
+      // tools went), whatever its harness passes its commands: a harness that passes a fixed list (Codex's bridge) adds
+      // these names, and no other (`COMMAND_ENV`). Names only: their values are the placeholders above, never a secret.
+      [COMMAND_ENV]: [...new Set([...secrets.map(({ env: variable }) => variable), ...Object.keys(AGENT_TOOL_ENV)])].join(","),
     };
     // Core's decision is what the bot gets: nothing after it (its driver's env, its key's) may have replaced it. The
     // checks of the driver's names and of its declaration keep it so; this holds it at the launch itself.
@@ -1392,8 +1403,8 @@ export class PetPlane {
     // Its volumes as configured, not as mounted now: a folder that goes missing or comes back recreates no VM.
     const configured = { mounts: mounts.filter(mount => !mount.target.startsWith(`${VOLUMES_ROOT}/`)), volumes: placed.volumes ?? [] };
     const identity = hash({ image: image.ref, imageId: image.id, labels, ...(placed.volumes?.length ? configured : { mounts }), gateway: { host, proxyPort, relayPort } });
-    // Its secrets' variables apart: a new or changed one waits for the VM's next start (see `petChange`).
-    const secretVariables = new Set(secrets.map(({ env: variable }) => variable));
+    // Its secrets' variables apart, and the list naming them: a new or changed one waits for the VM's next start (see `petChange`).
+    const secretVariables = new Set([...secrets.map(({ env: variable }) => variable), COMMAND_ENV]);
     const launch = hash(Object.fromEntries(Object.entries(env).filter(([variable]) => !secretVariables.has(variable))));
     const whole = hash(env);
     const { cpus, memoryMiB } = petResources(placed);

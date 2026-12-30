@@ -19,7 +19,8 @@ import { FakeRuntime } from "./fake-runtime";
  * (its prompt, given through the plugin host, which this plane alone doesn't run): that section and the hashes that
  * cover it were the only difference, every launch otherwise equal. The scout's entry recorded again at scouts v2 P1.3:
  * its harness's standard scout image as made ready, no Docker disk (its disk label "none"), the plain-HTTP proxy
- * variables, and the hashes that cover them; every bot's unchanged. Nothing real: a fake runtime, no VM booted.
+ * variables, and the hashes that cover them; every bot's unchanged. Then every launch's `HOUSEHOLD_COMMAND_ENV` (the names its
+ * agent's own commands must get) and the env hash covering it; the launch and placement hashes unchanged. Nothing real: a fake runtime, no VM booted.
  */
 
 const FIXTURE = join(import.meta.dir, "..", "fixtures", "claude-code-launch.json");
