@@ -2,7 +2,8 @@ name: Release
 
 # Push a tag `vX.Y.Z` whose version is package.json's: the tests run, the agents' images are published (images.yml)
 # with their image lock, Household is built for each platform with that lock embedded (scripts/build-release.ts), then
-# a GitHub release with those archives, the lock (release-images.json: what a checkout at the tag pulls by), their
+# a GitHub release with those archives, the lock (release-images.json: what a checkout at the tag pulls by), the scout
+# lock (release-scout-images.json: the standard scout images', a file of its own that older releases never read), their
 # SHA256SUMS (what install.sh and `house update` check) and notes from the commits since the last tag.
 # Every action is pinned by commit (its version in the comment).
 
@@ -65,9 +66,13 @@ jobs:
         with:
           name: image-lock
           path: image-lock
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: scout-image-lock
+          path: image-lock
       - run: |
           test -n "$HOUSEHOLD_GOOGLE_CLIENT_SECRET"
-          bun scripts/build-release.ts "$PLATFORM" --image-lock image-lock/release-images.json
+          bun scripts/build-release.ts "$PLATFORM" --image-lock image-lock/release-images.json --scout-image-lock image-lock/release-scout-images.json
         env:
           PLATFORM: ${{ matrix.platform }}
           HOUSEHOLD_GOOGLE_CLIENT_SECRET: ${{ secrets.HOUSEHOLD_GOOGLE_CLIENT_SECRET }}
@@ -93,8 +98,12 @@ jobs:
         with:
           name: image-lock
           path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: scout-image-lock
+          path: dist
       - name: Checksums
-        run: cd dist && sha256sum household-*.tar.gz release-images.json > SHA256SUMS && cat SHA256SUMS
-      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "$GITHUB_REF_NAME" dist/household-*.tar.gz dist/release-images.json dist/SHA256SUMS
+        run: cd dist && sha256sum household-*.tar.gz release-images.json release-scout-images.json > SHA256SUMS && cat SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "$GITHUB_REF_NAME" dist/household-*.tar.gz dist/release-images.json dist/release-scout-images.json dist/SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}

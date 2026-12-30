@@ -1,0 +1,9 @@
+{
+  "name": "household-scout-playwright",
+  "private": true,
+  "description": "Playwright for the standard scout image, at the version and checksums of package-lock.json.",
+  "license": "AGPL-3.0-only",
+  "dependencies": {
+    "playwright": "1.66.1"
+  }
+}

@@ -459,6 +459,38 @@ is `ContainerRuntime` in `infra/runtime.ts` (with narrower `PetRuntime` and `Sto
   writes into every attestation as its source), and the tag must name it. The lock records that commit, and
   `build-release.ts` refuses a lock of another. GHCR keeps untagged manifests, and installed releases pull them by digest: never put a
   cleanup policy on these packages.
+- **Standard scout images.** One per harness, `household-scout-<harness>`, built from `src/scout-image/` (one Dockerfile
+  for every harness, `tools.sh`, `browsers.sh` with `browsers.lock`, `apt-snapshot.sh`, Playwright's `package.json` and
+  lockfile) `FROM` that release's harness image: General's tools plus ripgrep and unzip, nothing about Docker (it stays
+  the parent's). Every input is pinned: Node.js and yt-dlp by sha256; Playwright by its lockfile, with `--ignore-scripts`;
+  its browsers (Chromium, its headless shell, FFmpeg) by `browsers.lock`, each archive checked before it is unpacked
+  into `/opt/household/playwright` as Playwright lays it out (Playwright's installer checks no digest, so it never
+  runs; only `playwright install-deps` does, for the libraries); every Debian package, theirs included, by reading only
+  Debian's snapshot of `DEBIAN_SNAPSHOT` during the build. What it holds (tools, every package and version, the
+  snapshot, the browsers) is written to `/etc/household/scout-image.json`, the snapshot and browsers also as labels.
+  npm's global prefix is `/usr/local`; `require("playwright")` works from any folder through Node's global folder
+  (`/opt/household/node/lib/node`); `/work` links to the agent's `~/work`. `images.yml` builds each arch after its
+  parent's merge (`scout-build`, `scout-merge`), on the parent it verified (`image-lock.ts parent`, passed as
+  `AGENT_IMAGE` and nothing else: the `scout-image` repo rule), smoke-tests the pushed digest before attesting it
+  (`scripts/scout-image.ts smoke`: `household-scout-tools --check` offline as the agent, both Chromium builds opening a
+  page, the harness's files, modes, version and config the parent's, the parent's layers first), and adopts existing
+  tags as it adopts harness images, plus the recorded parent and layers and, for a dispatch, every field of the
+  published scout lock. Where a family was merged in this run, its digests must all be there (`--merged`); a
+  published lock is read by `image-lock.ts released`, where only "not there" is absence and each must match
+  `SHA256SUMS`. Their digests, parents and build times (a real UTC time, never more than a few minutes in the future)
+  go in a lock of their own, `release-scout-images.json` (`core/scout-image-lock.ts`, `scoutLock: 1`), so
+  `release-images.json` keeps its format and an older Household never reads the new file; `build-release.ts` embeds it
+  over the placeholder `app/release-scout-images.json` only when it goes with the image lock (`scoutLockProblem`), and
+  the release publishes it in `SHA256SUMS`. `house images` and `house doctor` list them read-only
+  (`app/scout-images.ts`: compiled, the embedded lock; a clean release-tag checkout, the published one; another
+  checkout, its folder; a missing folder, unavailable): nothing runs on them yet. Before scouts boot them (P1.3): the
+  Codex bridge passes its child a fixed list of variables, without `PLAYWRIGHT_BROWSERS_PATH`
+  (`plugins/codex/image/entrypoint.ts`), so a command Codex runs looks for browsers in a fresh home's cache; the fix
+  belongs there, and must hold for both harnesses through their real launch. And Playwright launches Chromium with its
+  own sandbox off by default: decide and test the browser sandbox policy inside the real VM before scouts browse
+  untrusted pages. To bump a tool, change its version and checksum (Playwright: `npm install --package-lock-only` in
+  `playwright/`, then `browsers.lock` from the new playwright-core's `browsers.json` and download paths, each archive
+  hashed) and keep `tools.sh` and `test/scripts/scout-image.test.ts` in step.
 - **Identity and launch.** A VM carries two hashes. *Identity* (image, mounts, gateway host and ports) changing means
   a new VM (`recreate`); *launch* (environment: prompt, model, effort, mode, placeholders, token) changing means the
   same VM restarts with the new environment (`relaunch`). `petChange()` decides; reconcile follows it only. A running
@@ -2110,7 +2142,8 @@ in the repository. Calling details of a tool belong in its MCP description.
   running `images.yml` again for the same tag at the same commit, keeps what is there: those images are attested at
   that commit. It refuses a `household-agent-*:<tag>` tag that is not: one pushed from another commit (the tag moved, a
   dry run at another commit), by an older workflow without attestations, or by hand; and a `<tag>-<arch>` tag attested
-  at another commit (one with no valid attestation at all is simply built over). Then
+  at another commit, or whose attestations cannot be listed or verified at that commit (one GitHub confirms has no
+  attestation at all is simply built over; a lookup that fails stops the run, so rerun it). Then
   either bump the patch version and tag again (the safe way: nothing published is touched), or, only when no release
   of that tag was ever published and nothing installed can have pulled it, delete those tags (and their per-arch
   tags) from the GHCR packages by hand and run again. Never delete a tag or an untagged manifest of a published
@@ -2131,7 +2164,7 @@ events are masked (`app/scout-redaction.ts`) inside `Delivery`, before it logs t
 
 | To add | Implement | Register |
 |---|---|---|
-| A harness | a bundled plugin in `src/plugins/<id>/` with the grant `harness`: its manifest's `provides.harnesses` (wire, image, `reservedEnv`, `envNames`, `files`, `placeholders`), `describe` (the declaration) and `activate` (the driver), its guest files in `image/` (local harness plugins wait for step 8) | `bundledPlugins()` in `app/plugins.ts`; release image in `.github/workflows/images.yml` (its `context`; CI pins its digests in the release's image lock) |
+| A harness | a bundled plugin in `src/plugins/<id>/` with the grant `harness`: its manifest's `provides.harnesses` (wire, image, `reservedEnv`, `envNames`, `files`, `placeholders`), `describe` (the declaration) and `activate` (the driver), its guest files in `image/` (local harness plugins wait for step 8) | `bundledPlugins()` in `app/plugins.ts`; release image in `.github/workflows/images.yml` (its `context`; CI pins its digests in the release's image lock), and its standard scout image (`IMAGES`, `SCOUT_IMAGES` and the scout matrices' `harness-files` and `harness-version`) |
 | A sign-in (a key-target credential source) | a bundled plugin in `src/plugins/<id>/` providing the source with sign-in VMs (`utility`, a harness's locked image), its flow and keeper on core's store (`ctx.signins`) | its shipped facts in `LEGACY_GRANTS` (`app/plugins.ts`); the harness that accepts it declares a `SourceUse` |
 | A messenger or channel kind | `Channel`, `ChannelKindSpec` (its `schema` reads its channels' own fields), `PlatformSpec` in `channel-adapters/<name>/` | `KINDS`, `PLATFORM_SPECS` in `app/kinds.ts`; its `MessengerContribution` in `openChannels` (`app/channels.ts`); `app/channel-fields.ts` |
 | A bot tool | `McpTool<PetIdentity>` in an `app/*-tools.ts` module | a `ToolProvider` in `toolProviders` in `app/daemon.ts` (its `feature` if a workspace feature switches it) |

@@ -15,6 +15,7 @@ import { bundledManifest, bundledPlugins } from "../app/plugins";
 import { channelChecks, checkFields } from "../app/channel-fields";
 import { doctor } from "../app/doctor";
 import { imageSources } from "../app/agent-images";
+import { scoutImageSources } from "../app/scout-images";
 import { images } from "./images";
 import { exportHousehold } from "../app/export";
 import { importHousehold } from "../app/import";
@@ -87,7 +88,8 @@ const COMMANDS = `  house --version                Household's version (and the 
                                  through its login service when it runs as one (else restart it to run the release)
   house doctor                   check images, microsandbox, openssl, the config, the keys, bots and the daemon
   house images [pull]            each harness's image (pinned by digest in a release) and whether it is downloaded and
-                                 verified; pull downloads and verifies them now (house update does, for a new release)
+                                 verified; pull downloads and verifies them now (house update does, for a new release);
+                                 then each harness's standard scout image, listed only (scouts don't use it yet)
   house ls                       keys, secrets, workspaces and bots from the config: never a key's or secret's value,
                                  only its last four characters, length and sha256 fingerprint (values are write-only)
   house key add <name> --provider anthropic|openai [--value <value>] [--note <text>]
@@ -332,7 +334,7 @@ async function checkUp(paths: Paths, config: ConfigStore): Promise<void> {
   const findings = await doctor({
     paths, config, run: runCommand,
     // Where launchd and systemd look: the user database's home, whatever HOME says.
-    images: imageSources(), systemTmp: tmpdir(), services: { home: (await accountOf(process.platform, process.getuid?.() ?? 0))?.home ?? homedir(), platform: process.platform },
+    images: imageSources(), scoutImages: scoutImageSources(), systemTmp: tmpdir(), services: { home: (await accountOf(process.platform, process.getuid?.() ?? 0))?.home ?? homedir(), platform: process.platform },
     which: (command) => Bun.which(command) ?? undefined, socketPlatform: process.platform,
   });
   for (const { ok, text, warning } of findings) say(`${warning ? "!" : ok ? "✓" : "✗"} ${text}`);

@@ -1,0 +1,13 @@
+# The browsers of playwright-core 1.66.1 (its package/browsers.json: Chromium 161.0.8219.4 and its headless shell at
+# revision 1260, FFmpeg at 1013), each archive pinned per arch by sha256. browsers.sh downloads, checks and unpacks
+# them where Playwright looks (PLAYWRIGHT_BROWSERS_PATH/<name with _>-<revision>), so `playwright install` never runs.
+# Bumping Playwright: take the revisions and URLs from the new playwright-core (its browsers.json, and DOWNLOAD_PATHS in
+# lib/coreBundle.js for debian12/debian13), hash each archive, and change the version on the line below with them.
+# playwright-core 1.66.1
+# name                    revision arch  sha256                                                           url
+chromium                  1260     amd64 bab3d35844e4db61a3393fef2347fb6c8f41d2e8a5eaafb2aa87e4696684d859 https://cdn.playwright.dev/builds/cft/161.0.8219.4/linux64/chrome-linux64.zip
+chromium                  1260     arm64 bf01cb7c4e50570e919d53017cd5f546c65879fe7c68ff84698ef836b2944174 https://cdn.playwright.dev/builds/cft/161.0.8219.4/linux-arm64/chrome-linux-arm64.zip
+chromium-headless-shell   1260     amd64 5a72bbd73f9031eaca95a604d8e0c2a88286bf35109f2036928ca28c0152a430 https://cdn.playwright.dev/builds/cft/161.0.8219.4/linux64/chrome-headless-shell-linux64.zip
+chromium-headless-shell   1260     arm64 92677b97e77ff53aea4b4711b03521179adb880d199b90ba0b838e17273ec5e9 https://cdn.playwright.dev/builds/cft/161.0.8219.4/linux-arm64/chrome-headless-shell-linux-arm64.zip
+ffmpeg                    1013     amd64 ee986434d158f74fb5d9c5ff1092026ceedb63f324fe90b5be89460926b7b679 https://cdn.playwright.dev/dbazure/download/playwright/builds/ffmpeg/1013/ffmpeg-linux.zip
+ffmpeg                    1013     arm64 457360e803a7d8d5f8f7f5ecf562b2d338f6b4f7f86339d0c31938a451e8878b https://cdn.playwright.dev/dbazure/download/playwright/builds/ffmpeg/1013/ffmpeg-linux-arm64.zip

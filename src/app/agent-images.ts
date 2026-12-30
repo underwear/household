@@ -17,7 +17,7 @@ export const LOCK_ASSET = "release-images.json";
 /** The image lock this Household was built with: a release's, or the committed placeholder (a checkout). */
 export const builtLock = (): ImageLock => parseImageLock(embeddedLock);
 
-type Run = (command: string[]) => Promise<{ ok: boolean; stdout: string; stderr: string }>;
+export type Run = (command: string[]) => Promise<{ ok: boolean; stdout: string; stderr: string }>;
 
 export interface ImageSourceOptions {
   /** A compiled Household (a release): only its embedded lock counts. */
@@ -74,7 +74,7 @@ export function imageSources(options: ImageSourceOptions = {}): (tag: string, co
  * Whether `contextDir` is the release's: outside a git checkout, yes; in one, only when the release tag exists and the
  * context has no change from it (committed or not) and no new files.
  */
-async function atRelease(contextDir: string, { root, version, run }: { root: string; version: string; run: Run }): Promise<boolean> {
+export async function atRelease(contextDir: string, { root, version, run }: { root: string; version: string; run: Run }): Promise<boolean> {
   const top = await run(["git", "-C", root, "rev-parse", "--show-toplevel"]);
   if (!top.ok || realpathSync(top.stdout.trim()) !== realpathSync(root)) return true;
   const release = `refs/tags/v${version}`;
@@ -90,7 +90,24 @@ async function atRelease(contextDir: string, { root, version, run }: { root: str
  * matches its line in the release's SHA256SUMS, and is that release's; undefined otherwise (an older release has none).
  * Each file is given `timeoutMs` (body included) and read up to `maxBytes`: a slow or endless answer is no lock.
  */
-export async function publishedLock(version: string, downloads: string, fetchImpl: typeof fetch = fetch, { timeoutMs = LOCK_FETCH_MS, maxBytes = LOCK_MAX_BYTES } = {}): Promise<ImageLock | undefined> {
+export async function publishedLock(version: string, downloads: string, fetchImpl: typeof fetch = fetch, limits: AssetLimits = {}): Promise<ImageLock | undefined> {
+  const [bytes] = (await releaseAssets(version, downloads, [LOCK_ASSET], fetchImpl, limits)) ?? [];
+  if (!bytes) return undefined;
+  try {
+    const lock = parseImageLock(JSON.parse(new TextDecoder().decode(bytes)));
+    return lock.version === version && !isPlaceholderLock(lock) ? lock : undefined;
+  } catch { return undefined; }
+}
+
+/** How long each file of a release is waited for, and the most of it read. */
+export interface AssetLimits { timeoutMs?: number; maxBytes?: number }
+
+/**
+ * Files `files` of release `version` (`<downloads>/v<version>/<file>`), each matching its line in the release's
+ * SHA256SUMS (fetched alongside, once); undefined when any of them does not download, is empty or does not match.
+ * Each file is given `timeoutMs` (body included) and read up to `maxBytes`.
+ */
+export async function releaseAssets(version: string, downloads: string, files: readonly string[], fetchImpl: typeof fetch = fetch, { timeoutMs = LOCK_FETCH_MS, maxBytes = LOCK_MAX_BYTES }: AssetLimits = {}): Promise<Uint8Array[] | undefined> {
   const read = async (file: string, signal: AbortSignal): Promise<Uint8Array | undefined> => {
     try {
       const response = await fetchImpl(`${downloads}/v${version}/${file}`, { signal });
@@ -111,27 +128,30 @@ export async function publishedLock(version: string, downloads: string, fetchImp
     const expired = new Promise<undefined>((resolve) => signal.addEventListener("abort", () => resolve(undefined), { once: true }));
     return Promise.race([read(file, signal), expired]);
   };
-  const [bytes, sums] = await Promise.all([get(LOCK_ASSET), get("SHA256SUMS")]);
-  if (!bytes?.length || !sums) return undefined;
-  const expected = new TextDecoder().decode(sums).split("\n").map((line) => line.trim().split(/\s+\*?/)).find((parts) => parts[1] === LOCK_ASSET)?.[0];
-  if (!expected || new Bun.CryptoHasher("sha256").update(bytes).digest("hex") !== expected) return undefined;
-  try {
-    const lock = parseImageLock(JSON.parse(new TextDecoder().decode(bytes)));
-    return lock.version === version && !isPlaceholderLock(lock) ? lock : undefined;
-  } catch { return undefined; }
+  const [sums, ...got] = await Promise.all([get("SHA256SUMS"), ...files.map(get)]);
+  if (!sums) return undefined;
+  const lines = new TextDecoder().decode(sums).split("\n").map((line) => line.trim().split(/\s+\*?/));
+  const out: Uint8Array[] = [];
+  for (const [at, file] of files.entries()) {
+    const bytes = got[at];
+    const expected = lines.find((parts) => parts[1] === file)?.[0];
+    if (!bytes?.length || !expected || new Bun.CryptoHasher("sha256").update(bytes).digest("hex") !== expected) return undefined;
+    out.push(bytes);
+  }
+  return out;
 }
 
 /** What `house doctor` and `house images` say of one harness's image. */
-export interface ImageStatus {
+export interface ImageStatus<S extends ImageSource = ImageSource> {
   harness: string;
-  source: ImageSource;
+  source: S;
   /** A pinned image, as msb holds it (`pinState`); `unknown` when msb could not be asked. */
   state?: PinState | "unknown";
 }
 
 /** Each harness's image source and, when pinned, what msb holds of it (`inspect`: `msb image inspect <ref> --format json`). */
-export async function imageStatuses(harnesses: readonly { harness: string; image: string; context?: string }[], images: (tag: string, contextDir?: string) => Promise<ImageSource>, inspect: (ref: string) => Promise<{ ok: boolean; stdout: string }>): Promise<ImageStatus[]> {
-  const out: ImageStatus[] = [];
+export async function imageStatuses<S extends ImageSource>(harnesses: readonly { harness: string; image: string; context?: string }[], images: (tag: string, contextDir?: string) => Promise<S>, inspect: (ref: string) => Promise<{ ok: boolean; stdout: string }>): Promise<ImageStatus<S>[]> {
+  const out: ImageStatus<S>[] = [];
   for (const { harness, image, context } of harnesses) {
     const source = await images(image, context);
     if (source.kind !== "pinned") { out.push({ harness, source }); continue; }

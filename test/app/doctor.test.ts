@@ -546,3 +546,27 @@ test("python3: the running Household's own (its path, or none found by it), neve
   daemon = serve(undefined);
   try { expect(line(await check())).toEqual({ ok: true, text: "python3: ready (this command finds /opt/here/bin/python3; the running Household doesn't say which one it uses) (skills, instructions, inbox files and plugins' programs)" }); } finally { void daemon.stop(true); }
 });
+
+test("doctor lists each harness's standard scout image read-only after the harness images: pinned, unavailable, or a development checkout's", async () => {
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+  const config = new ConfigStore(paths.configFile, withBundledKinds, []);
+  const D = (c: string) => `sha256:${c.repeat(64)}`;
+  const pin = { ref: `ghcr.io/underwear/household-scout-claude-code-tmux@${D("8")}`, manifest: D("8"), config: D("9"), index: D("5"), parent: `ghcr.io/underwear/household-agent-claude-code-tmux@${D("3")}`, builtAt: "2026-12-30T10:00:00.000Z" };
+  const inspected: string[] = [];
+  const found = await doctor({
+    paths, config, agents: knownAgents(), run: healthy,
+    msb: async (args) => { if (args[0] === "image") inspected.push(args[2]!); return args[0] === "image" ? { ok: false, stdout: "", stderr: "" } : healthy([MSB, ...args]); },
+    scoutImages: async (image) => (image.endsWith("claude-code-tmux") ? { kind: "pinned", pin } : { kind: "unavailable", reason: "release v1.0.0 has no standard scout image household-scout-codex-app-server for arm64" }),
+  });
+  const texts = found.map((finding) => finding.text);
+  expect(texts).toContain(`standard scout image of claude-code-tmux: pinned ${D("8").slice(0, 19)}…, built 2026-12-30 on ${D("3").slice(0, 19)}…, not downloaded (listed only: scouts do not use it yet)`);
+  expect(found.find((finding) => finding.text.startsWith("standard scout image of codex-app-server"))).toEqual({ ok: false, text: "standard scout image of codex-app-server: release v1.0.0 has no standard scout image household-scout-codex-app-server for arm64" });
+  // Only looked at: msb is asked to describe the pinned one, nothing is pulled.
+  expect(inspected).toEqual([pin.ref]);
+  // A development checkout's: listed too, said as such.
+  const plain = await doctor({ paths, config, agents: knownAgents(), run: healthy, msb, scoutImages: async () => ({ kind: "build" }) });
+  expect(plain.filter((finding) => finding.text.startsWith("standard scout image"))).toEqual([
+    { ok: true, text: "standard scout image of claude-code-tmux: from its folder in this development checkout (listed only: scouts do not use it yet)" },
+    { ok: true, text: "standard scout image of codex-app-server: from its folder in this development checkout (listed only: scouts do not use it yet)" },
+  ]);
+});
