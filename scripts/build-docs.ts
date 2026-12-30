@@ -17,7 +17,7 @@ const groups: { title: string; pages: { slug: string; source: string; title: str
     { slug: "keys", source: "docs/keys.md", title: "Provider keys", heading: "Provider keys", description: "What your bots run on: a Claude or ChatGPT subscription you sign in to, or an API key. The bots never see it." },
     { slug: "instructions", source: "docs/instructions.md", title: "Instructions, skills and memory", heading: "Instructions, skills and memory", description: "Tell a bot who it is and how to work, give it skills, and see what it remembers." },
     { slug: "sideworkers", source: "docs/sideworkers.md", title: "Sideworkers", heading: "Sideworkers", description: "Extra assistants a bot starts for one job, in VMs of their own: coding in another project, a thread you can talk in, parallel work." },
-    { slug: "scouts", source: "docs/scouts.md", title: "Scouts", heading: "Scouts", description: "Specialists your bots call for one task, each in its own VM with only the access you give it. Every run waits for your approval." },
+    { slug: "scouts", source: "docs/scouts.md", title: "Scouts", heading: "Scouts", description: "A disposable agent with a browser and no context about you, which your bots start for one errand. Every run waits for your approval." },
   ] },
   { title: "Talking to bots", pages: [
     { slug: "chat", source: "docs/chat.md", title: "Web chat", heading: "Web chat", description: "Talk to any bot from the web admin or the CLI, no messenger needed, and give it secrets safely." },

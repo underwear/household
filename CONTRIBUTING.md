@@ -114,7 +114,7 @@ said in the log.
 | `src/plugins` | the bundled plugins: messengers, connectors, memory, scheduled tasks, previews, the Claude Code and Codex harnesses |
 | `src/channel-adapters` | one folder per messenger |
 | `src/cli` | the `house` command |
-| `src/builtin-skills`, `src/builtin-capabilities` | skills every bot gets; scout capability templates |
+| `src/builtin-skills`, `src/scout-skills` | skills every bot gets; the one skill a scout gets |
 | `web/` | the web admin (its own package) |
 | `test/` | tests, mirroring `src/` |
 | `docs/` | public user documentation (built into the site by `scripts/build-docs.ts`) |

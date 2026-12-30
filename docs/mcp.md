@@ -26,7 +26,7 @@ It works. We still wouldn't. The internet is not a friendly place, and a browser
 - **Your bot has a lot to lose.** Your projects, its memory, the hosts your workspace allows, the keys it can use. A page that talks it into something talks it into it with all of that at hand.
 - **A browser is a huge program.** Millions of lines of code that read whatever a page sends. Browser makers ship security fixes all the time, which is good news, and also a hint at how often holes are found.
 
-A scout is made for exactly this: a fresh VM with nothing of yours in it, only the access you give it, deleted after the task, and its findings reach your bot only if you pass them. So when your bot needs a website, let it [call a scout](../scouts/).
+A scout is made for exactly this: a fresh VM with a browser and nothing of yours in it, only the access you approve on its card, deleted after the task, and its findings reach your bot only if you pass them. So when your bot needs a website, let it [start a scout](../scouts/).
 
 </details>
 
