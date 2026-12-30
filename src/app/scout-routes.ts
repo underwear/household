@@ -4,7 +4,7 @@ import { runNetworkWords, scoutLimits, type ScoutRun } from "../core/scouts";
 import { scoutAgentSchema, scoutLimitsSchema } from "../infra/config-schema";
 import { ConfigStore, NotFoundError } from "../infra/config-store";
 import { isPetLogSource, PET_LOG_SOURCES, type PetLogSource, type PetLogView } from "./pet-logs";
-import type { Scouts } from "./scouts";
+import { ownerRunBot, type Scouts } from "./scouts";
 import type { OldScouts } from "./old-scouts";
 import { tabled, type RouteEntry, type Router } from "./route-table";
 
@@ -17,6 +17,11 @@ export interface ScoutRoutesDeps {
     log(house: string, run: string, source: PetLogSource, read: { lines?: number; after?: string }): Promise<PetLogView | undefined>;
     screen(house: string, run: string): Promise<{ text: string } | undefined>;
   };
+  /**
+   * Where a bot may open a scout's thread (the owner's own start, `place`/`placement`): its places as the `places` tool
+   * lists them, each with the placements it takes.
+   */
+  places?(house: string, pet: string): { id: string; title: string; channelName?: string; available: boolean; placement: string[] }[];
   /** Earlier releases' scouts, inert: their names and counts, and the one-time notice. */
   oldScouts?: Pick<OldScouts, "view" | "dismiss">;
   apply(): Promise<unknown>;
@@ -31,7 +36,7 @@ export const runView = (run: ScoutRun) => {
   return {
     id: run.id, scout: run.scout, ...(run.blueprint ? { blueprint: run.blueprint } : {}), ...(run.number ? { number: run.number } : {}), ...(run.byOwner ? { byOwner: true } : {}),
     title: `${run.definition.emoji ?? "🧭"} ${run.definition.title ?? run.scout}${run.number ? ` #${run.number}` : ""}`,
-    ...(runNetworkWords(run) ? { network: runNetworkWords(run) } : {}), secrets: run.secretNames ?? [], values: run.values ?? [], ...(run.image ? { image: run.image } : {}),
+    ...(runNetworkWords(run) ? { network: runNetworkWords(run) } : {}), secrets: run.secretNames ?? [], ...(run.secretHosts ? { secretHosts: run.secretHosts } : {}), values: run.values ?? [], ...(run.image ? { image: run.image } : {}),
     ...(legacyNames.length ? { capabilities: legacyNames } : {}),
     parent: run.parent, task: run.task, status: run.status, steps: run.steps,
     ...(run.startedAt ? { startedAt: new Date(run.startedAt).toISOString() } : {}),
@@ -60,7 +65,7 @@ const ONE = "[^/]+";
 export const SCOUT_ROUTES: readonly RouteEntry[] = [
   ...([
     ["GET", "scout-runs"], ["POST", "scout-runs"], ["GET", `scout-runs/${ONE}`], ["DELETE", `scout-runs/${ONE}`], ["GET", `scout-runs/${ONE}/logs`], ["GET", `scout-runs/${ONE}/screen`],
-    ["GET", "scout-limits"], ["PUT", "scout-limits"], ["GET", "scout-agent"], ["PUT", "scout-agent"],
+    ["GET", "scout-limits"], ["PUT", "scout-limits"], ["GET", "scout-agent"], ["PUT", "scout-agent"], ["GET", "scout-places"],
   ] as const).map(([method, path]) => ({ method, pattern: under(path) })),
   // Global, outside the workspace matcher: earlier releases' scouts across workspaces, and dismissing the notice.
   { method: "GET", pattern: /^\/api\/scouts-legacy$/ }, { method: "POST", pattern: /^\/api\/scouts-legacy\/dismiss$/ },
@@ -76,12 +81,19 @@ export function scoutRoutes(deps: ScoutRoutesDeps): Router & { routes: readonly 
         if (url.pathname.endsWith("/dismiss")) { deps.oldScouts.dismiss(); return json({ ok: true }); }
         return json(deps.oldScouts.view(await deps.config.load()));
       }
-      const match = /^\/api\/houses\/([^/]+)\/(scout-runs|scout-limits|scout-agent)(?:\/([^/]+))?(?:\/(.*))?$/.exec(url.pathname);
+      const match = /^\/api\/houses\/([^/]+)\/(scout-runs|scout-limits|scout-agent|scout-places)(?:\/([^/]+))?(?:\/(.*))?$/.exec(url.pathname);
       if (!match) return undefined;
       const houseName = decodeURIComponent(match[1]!), area = match[2]!, name = match[3] && decodeURIComponent(match[3]), tail = match[4] ?? "";
       const config = await deps.config.load(), house = config.houses.find(h => h.name === houseName);
       if (!house) throw new NotFoundError("Unknown workspace");
       const runs = () => deps.scouts.list(houseName);
+      // Where the owner's own run may open its thread, beside bot `pet` (`?pet=`): that bot's places.
+      if (area === "scout-places" && !name && request.method === "GET") {
+        if (!deps.places) return json({ error: "Scouts are unavailable" }, 503);
+        const pet = url.searchParams.get("pet") ?? ownerRunBot(house) ?? "";
+        if (!house.pets.some((each) => each.name === pet)) throw new NotFoundError(pet ? `unknown bot '${pet}'` : "A scout's thread opens beside a bot: this workspace has no enabled bot");
+        return json(deps.places(houseName, pet).map(({ id, title, channelName, available, placement }) => ({ id, title, ...(channelName ? { channelName } : {}), available, placement })));
+      }
 
       if (area === "scout-runs") {
         if (!name) {

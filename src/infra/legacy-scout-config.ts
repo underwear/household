@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { isMap, isNode, isScalar, isSeq, parseDocument, type Document, type YAMLMap } from "yaml";
 import { z } from "zod";
 import { emojiOf } from "../core/emoji";
 import { botReference, NAME_PATTERN, PET_NAME_HINT, PET_NAME_PATTERN } from "../core/names";
@@ -10,7 +12,7 @@ import type { LegacyScouts } from "../core/scouts";
  * The frozen legacy reader (scouts v2.2 §1): what household.yaml held for scouts until v0.28, read exactly as v0.28
  * read it, and nothing more. Since v0.29 scouts are one standard scout a bot asks for on a Run card: the named scouts
  * (`scouts`), their building blocks (`capabilities`), the oldest `defaultScout` and the routine lists are inert. They
- * stay in the file, untouched (a config edit keeps them byte for byte through the YAML Document API), so going back to
+ * stay in the file, untouched (a config edit keeps their text byte for byte: `keepLegacyText`), so going back to
  * v0.28 is a plain swap of the binary, which finds them as they were. Nothing here is offered, run, judged or edited:
  * the config's schema only parses them (a config v0.28 refused is refused, one it took is taken) and the admin and
  * `house scout legacy` show their names and counts (`legacyScoutsOf`). Do not change these schemas: they are what
@@ -113,6 +115,7 @@ export function legacyScoutsOf(read: { capabilities?: readonly ReadCapability[];
     scouts: scouts.map((scout) => ({ name: scout.name, ...(scout.routine?.length ? { routine: [...scout.routine] } : {}) })),
     capabilities: capabilities.map((capability) => capability.name),
     vmKeys: capabilities.flatMap((capability) => capability.keys.flatMap((key) => (key.via === "vm" ? [{ capability: capability.name, secret: key.secret }] : []))),
+    keys: capabilities.flatMap((capability) => capability.keys.map((key) => ({ capability: capability.name, secret: key.secret }))),
     defaultScout: defaultScout !== undefined,
   };
 }
@@ -149,3 +152,77 @@ export const GENERAL_SCOUT = {
   description: "General-purpose assistant on the open internet: browse and buy on sites without an API, download media, inspect repositories, research. No keys of its own.",
   capabilities: ["browser", "media", "dev"],
 };
+
+/** The legacy sections of a workspace, by their field. */
+const LEGACY_SECTIONS = ["capabilities", "scouts", "defaultScout"];
+
+/**
+ * `text` (a config as the YAML library writes it) with what an edit left as it was of the legacy sections of each
+ * workspace (`LEGACY_SECTIONS`) put back as `previous` (the file before the edit) had it, byte for byte: the library
+ * writes a hand-typed layout (a flow map, its spacing, a long line) in its own way. Whole lines are put back, a
+ * section at once or, where the edit changed something in it (a routine list a deleted bot leaves), each entry and
+ * field it left as it was; each only when what comes out still reads as `text` does, with the same comments.
+ */
+export function keepLegacyText(previous: string | undefined, text: string): string {
+  if (!previous || previous === text) return text;
+  const before = parseDocument(previous), after = parseDocument(text);
+  if (before.errors.length || after.errors.length) return text;
+  const houses = after.getIn(["houses"], true), was = before.getIn(["houses"], true);
+  if (!isMap(houses) || !isMap(was)) return text;
+  const spans: Span[] = [];
+  for (const pair of houses.items) {
+    const house = isScalar(pair.key) ? pair.key.value : undefined;
+    const then = was.items.find((each) => isScalar(each.key) && each.key.value === house);
+    if (typeof house !== "string" || !then || !isMap(then.value) || !isMap(pair.value) || then.value.flow || pair.value.flow) continue;
+    keptPairs({ before, after, previous, text }, then.value, pair.value, LEGACY_SECTIONS, spans);
+  }
+  const expected = after.toJS(), comments = commentLines(text);
+  let out = text;
+  // From the end back, so the places of the spans still to come stay where they were; each one checked on its own.
+  for (const span of spans.sort((a, b) => b.from - a.from)) {
+    const next = out.slice(0, span.from) + span.source + out.slice(span.to);
+    const read = parseDocument(next);
+    if (!read.errors.length && isDeepStrictEqual(read.toJS(), expected) && isDeepStrictEqual(commentLines(next), comments)) out = next;
+  }
+  return out;
+}
+
+interface Span { from: number; to: number; source: string }
+interface Texts { before: Document; after: Document; previous: string; text: string }
+
+/** Of block maps `was` and `now`, the pairs (all, or those named `only`) to put back whole, or looked into where they differ. */
+function keptPairs(texts: Texts, was: YAMLMap, now: YAMLMap, only: readonly string[] | undefined, spans: Span[]): void {
+  for (const pair of now.items) {
+    const key = isScalar(pair.key) ? pair.key.value : undefined;
+    if (typeof key !== "string" || (only && !only.includes(key))) continue;
+    const then = was.items.find((each) => isScalar(each.key) && each.key.value === key);
+    if (!then || !isScalar(then.key) || !isScalar(pair.key) || !then.key.range || !pair.key.range || !isNode(then.value) || !isNode(pair.value) || !then.value.range || !pair.value.range) continue;
+    if (isDeepStrictEqual(then.value.toJS(texts.before), pair.value.toJS(texts.after))) {
+      const old = lines(texts.previous, then.key.range[0], then.value.range[1]), fresh = lines(texts.text, pair.key.range[0], pair.value.range[1]);
+      spans.push({ ...fresh, source: texts.previous.slice(old.from, old.to) });
+    } else keptInside(texts, then.value, pair.value, spans);
+  }
+}
+
+/** Of two block collections that differ, what is the same in both, put back (a map's pairs, a list's items by place). */
+function keptInside(texts: Texts, was: unknown, now: unknown, spans: Span[]): void {
+  if (isMap(was) && isMap(now) && !was.flow && !now.flow) { keptPairs(texts, was, now, undefined, spans); return; }
+  if (!isSeq(was) || !isSeq(now) || was.flow || now.flow || was.items.length !== now.items.length) return;
+  now.items.forEach((item, index) => {
+    const then = was.items[index];
+    if (!isNode(then) || !isNode(item) || !then.range || !item.range) return;
+    if (!isDeepStrictEqual(then.toJS(texts.before), item.toJS(texts.after))) { keptInside(texts, then, item, spans); return; }
+    const old = lines(texts.previous, then.range[0], then.range[1]), fresh = lines(texts.text, item.range[0], item.range[1]);
+    spans.push({ ...fresh, source: texts.previous.slice(old.from, old.to) });
+  });
+}
+
+/** Text from `start` to `end` as whole lines: from the start of its first line to the end of its last. */
+function lines(source: string, start: number, end: number): { from: number; to: number } {
+  const from = source.lastIndexOf("\n", start - 1) + 1;
+  const to = source[end - 1] === "\n" ? end : (source.indexOf("\n", end) + 1 || source.length);
+  return { from, to };
+}
+
+/** A text's comment lines, sorted: putting text back loses or doubles none. */
+const commentLines = (text: string) => text.split("\n").map((line) => line.trim()).filter((line) => line.startsWith("#")).sort();

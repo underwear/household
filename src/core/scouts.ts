@@ -84,9 +84,22 @@ export interface ScoutImage {
   label: string;
   /** The release it comes with. */
   release: string;
-  /** Its config digest, short: `sha256:<12 hex>`. */
-  digest: string;
+  /**
+   * Its config digest, whole (`sha256:<64 hex>`), as the release's image lock pins it; cards show it short
+   * (`imageWords`). None when no release pins it: a checkout builds its image itself (`built`).
+   */
+  digest?: string;
+  /** Built from this checkout, with no pinned digest: what the card says instead of one. */
+  built?: "checkout";
 }
+
+/** A digest as cards show it: `sha256:` and its first twelve hex digits. */
+export const shortDigest = (digest: string): string => `sha256:${digest.replace(/^sha256:/, "").slice(0, 12)}`;
+/** What a card says of an image's build: its short digest (`code` formats it), or that a checkout built it. */
+export const IMAGE_BUILT_HERE = "built from this checkout, no pinned digest";
+/** An image in words: its label, release and short digest, or that a checkout built it. */
+export const imageWords = (image: ScoutImage, code: (text: string) => string = (text) => text): string =>
+  `${image.label} (v${image.release} · ${image.digest ? code(shortDigest(image.digest)) : IMAGE_BUILT_HERE})`;
 
 /**
  * A workspace secret a run is approved to use, frozen at Run (amendment 3): the hosts it is filled in on are its own
@@ -115,7 +128,10 @@ export const SCOUT_VALUE_NAME = /^[a-z][a-z0-9_]{0,31}$/;
  * amendment 4): rechecked after every wait of its start and on every placement. It never widens.
  */
 export interface ScoutDecision {
+  /** The brief as the owner read it and the scout gets it: any value its bot passed masked in it, before the card. */
   task: string;
+  /** Its bot wrote a value it passed into the task too: the card says it is masked there. */
+  taskMasked?: true;
   network: ScoutNetwork;
   /** The harness's provider hosts the subject always adds, each with `reach: "public"`. */
   providers: AllowEntry[];
@@ -147,9 +163,35 @@ export interface LegacyScouts {
   capabilities: string[];
   /** Capability keys that put a secret's value inside the VM (`via: vm`), dropped. */
   vmKeys: { capability: string; secret: string }[];
+  /**
+   * Every capability key, by the secret it names: v0.28 pauses a workspace whose capability key names a secret that is
+   * gone or not restricted to it, so these secrets keep their legacy list, and showing or deleting one is confirmed.
+   */
+  keys: { capability: string; secret: string }[];
   /** The oldest form, a workspace's default scout, still there. */
   defaultScout: boolean;
 }
+
+/**
+ * A run's secret as its owner reads it in its status: the hosts it is filled in on, those it is not (outside its
+ * network), or that it is filled in nowhere: asked for, never usable, or no longer (`dropped`).
+ */
+export function secretHostsWords(entry: { name: string; hosts: readonly string[]; unusable: readonly string[]; dropped?: true }): string {
+  if (entry.dropped) return `${entry.name}: no longer filled in`;
+  if (!entry.hosts.length) return `${entry.name}: filled in nowhere (none of its hosts is in its network: ${entry.unusable.join(", ")})`;
+  return `${entry.name} → ${entry.hosts.join(", ")}${entry.unusable.length ? ` (not ${entry.unusable.join(", ")}: not in its network)` : ""}`;
+}
+
+/** The capabilities of an earlier release whose keys name secret `name` in a workspace, each once. */
+export const legacyKeyUsers = (legacy: LegacyScouts | undefined, name: string): string[] => [...new Set((legacy?.keys ?? []).filter((key) => key.secret === name).map((key) => key.capability))];
+
+/**
+ * What showing or deleting a secret an old scout's capability key names means (`capabilities`), in the owner's words:
+ * Household no longer runs it, but v0.28 pauses a workspace whose capability key names a secret that is gone or that
+ * bots get. Said before it is done, and done only once confirmed.
+ */
+export const oldScoutSecretWords = (workspace: string, secret: string, capabilities: readonly string[]): string =>
+  `An old scout used secret ${secret} (its capability ${capabilities.join(", ")}). Household no longer runs it, but going back to v0.28 would pause workspace ${workspace} until that is fixed.`;
 
 /**
  * The scouts note as a bot gets it (the household-scouts block): sent at the start of a session, after compaction and
@@ -206,8 +248,13 @@ export interface ScoutRun {
   threadDeleted?: boolean;
   /** Its network as approved: the mode and its entries as text (`entryWords`). Absent on a run from before v0.29. */
   network?: { mode: ScoutNetworkMode; entries: string[] };
-  /** The workspace secrets it was approved to use, by name. */
+  /** The workspace secrets it was asked with, by name (each usable or not: `secretHosts`). */
   secretNames?: string[];
+  /**
+   * Each of them as approved: the hosts it is filled in on (its own hosts its network reaches) and those it is not;
+   * `dropped` once its human no longer allows it, or it was deleted, while the run went on. Absent before v0.29.
+   */
+  secretHosts?: { name: string; hosts: string[]; unusable: string[]; dropped?: true }[];
   /** The values its bot passed, by name and size (never the values). */
   values?: { name: string; size: number }[];
   /** The image it was approved on. */

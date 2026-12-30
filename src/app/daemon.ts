@@ -84,6 +84,7 @@ import { botErrors, describeError, failureLog } from "./bot-errors";
 import { withheldDetails } from "../infra/failures";
 import { guardStrayErrors, type StrayErrors } from "./stray-errors";
 import { petDisplay, petTitle, withoutPets, type House, type Household } from "../core/household";
+import type { Secret } from "../core/secrets";
 import { instructionsMovedNotice } from "../core/prompts";
 import { ENVIRONMENT_SETUP_RECOVERY_PROMPT } from "../core/instructions";
 import { formatEndpoint, parseTarget, sameEndpoint, type Endpoint } from "../core/network-policy";
@@ -1230,6 +1231,11 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
   }, delivery, (house, from, to, text) => chat.peerMessage(house, from, to, text));
   // "Scouts may use": the owner's record of the secrets a bot may name for a scout (in the database, never the config).
   const scoutAccess = new ScoutSecretAccess(records);
+  // And on every config this daemon writes, as written, under its lock: a secret rebound and changed back between two
+  // reloads is still void (the record never sees its old binding again as allowed).
+  config.onWrite((household) => { for (const house of household.houses) scoutAccess.voidStale(house.name, house.secrets ?? []); });
+  /** Whether a scout may be placed with `secret` now: the same question for a fresh, kept or refreshed placement. */
+  const scoutMay = (house: string, secret: Secret) => scoutAccess.allowed(house, secret);
   const scoutImages = { lock: builtLock(), release: VERSION };
   const { scouts } = wireScouts({
     deps, allocations: allocationsOf, paused: (house, household) => pausedReason(house, household), chat, delivery, homeAccess, inboxes, deletions, active,
@@ -2109,7 +2115,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
       // (and so its allowlist and credentials) once its settings no longer turn them on; one not in the config now (gone,
       // or a helper the config doesn't name) has them withdrawn too. A widening waits for its harness to work again.
       const keyUse = withdrawnKeyUse(last.keyUse, last.agent, pet ? pet.settings : undefined, !!(pet ? pet.scout : last.scout));
-      out.push({ ...rest, keyUse, ...(pet?.enabled === undefined ? {} : { enabled: pet.enabled }), secrets: keptSecrets(last, house) });
+      out.push({ ...rest, keyUse, ...(pet?.enabled === undefined ? {} : { enabled: pet.enabled }), secrets: keptSecrets(last, house, scoutMay) });
     }
     return { placed: out, spared };
   };
@@ -2442,8 +2448,9 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
     const applied = (house: House) => (appliedHousehold?.houses.find(each => each.name === house.name)?.secrets ?? []).filter(secret => (house.secrets ?? []).some(each => same(each, secret)));
     const latest = { ...written, houses: written.houses.map(house => pausedReason(house, written) === undefined ? house : { ...house, secrets: applied(house) }) };
-    // "Scouts may use" bound to a secret changed since is void (amendment 6); a scout run using it ends as it is placed.
-    for (const house of latest.houses) if (pausedReason(house, written) === undefined) scoutAccess.voidStale(house.name, house.secrets ?? []);
+    // "Scouts may use" bound to a secret changed since is void (amendment 6), in a paused workspace too (its config as
+    // written: voiding only narrows); a scout run using it ends as it is placed.
+    for (const house of written.houses) scoutAccess.voidStale(house.name, house.secrets ?? []);
     // A workspace deleted and made again under its name since the config was last applied (its revision moved): its new
     // secrets are never merged into its earlier namesake's bots, still placed. They get none until the full reload this
     // queues places the new one's.
@@ -2456,7 +2463,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     // Each agent placed keeps what it runs on; only its secrets follow the config (none for one that left it).
     const refreshed = placeEffective(agents, scouts.expanded(sideworkers.expanded(placeable(latest).household)), channelRegistry.kinds(), lastOf, promptSections).placed;
     // One kept as it is (its harness not working) is not in `refreshed`: it keeps those of its secrets its config still has as they were.
-    const wanted = placed.map(pet => ({ ...pet, secrets: remade.has(pet.house) ? [] : refreshed.find(p=>p.house===pet.house&&p.pet===pet.pet)?.secrets ?? (keptNow.some((each) => same(each, pet)) ? keptSecrets(pet, latest.houses.find((house) => house.name === pet.house)) : []) }));
+    const wanted = placed.map(pet => ({ ...pet, secrets: remade.has(pet.house) ? [] : refreshed.find(p=>p.house===pet.house&&p.pet===pet.pet)?.secrets ?? (keptNow.some((each) => same(each, pet)) ? keptSecrets(pet, latest.houses.find((house) => house.name === pet.house), scoutMay) : []) }));
     await applyPlacement(household, wanted, [], { identities });
     appliedHousehold = household;
     appliedIdentities = identities;
@@ -3371,10 +3378,10 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
         const keep = composed.houses.flatMap((house) => house.pets.map((pet) => ({ house: house.name, pet: pet.name })));
         networkRequests.setPets(keep, frozen);
         // "Scouts may use" bound to a secret that has changed since (hosts, header, variable, source) is void (amendment 6):
-        // the owner allows it again. Never in a reload's way.
+        // the owner allows it again; a paused workspace's too (voiding only narrows). Never in a reload's way.
         // A workspace gone from the config takes its record with it: one made again under its name starts with none.
         try {
-          for (const house of configured.houses) if (!frozen.has(house.name)) scoutAccess.voidStale(house.name, house.secrets ?? []);
+          for (const house of configured.houses) scoutAccess.voidStale(house.name, house.secrets ?? []);
           for (const key of records.keysWithPrefix(SCOUT_ACCESS_PREFIX)) { const name = key.slice(SCOUT_ACCESS_PREFIX.length); if (!configured.houses.some((house) => house.name === name)) scoutAccess.forget(name); }
         } catch (error) { events.error(`scouts' secret access not checked: ${(error as Error).message}`); }
         secretRequests.setPets(keep, frozen);
@@ -3707,7 +3714,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
           // values credential sources keep now.
           secrets: (house) => appliedHousehold ? chatSecrets(appliedHousehold, channelRegistry.kinds(), [...lastRead ? chatSecrets(lastRead, channelRegistry.kinds(), [], describeInboxKind) : [], ...scouts.list(house).flatMap((run) => scouts.secretValues(house, run.id)), ...liveSubscriptionTokens(), ...liveSourceValues()], describeInboxKind) : [],
         }),
-        scoutRoutes: scoutRoutes({config,scouts,oldScouts,apply:applyConfig,
+        scoutRoutes: scoutRoutes({config,scouts,oldScouts,apply:applyConfig,places:(house,pet)=>chat.places(house,pet),
           vm:{log:async(house,id,source,read)=>placed.some(p=>p.house===house&&p.pet===id)?readPetLog(pets.exec(house,id),source,read):undefined,
             screen:async(house,id)=>{const current=placed.find(p=>p.house===house&&p.pet===id);return current?pets.terminalSnapshot(current):undefined;}}}),
         auth,

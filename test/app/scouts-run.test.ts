@@ -4,8 +4,12 @@ import { ScoutSecretAccess, secretBinding } from "../../src/app/scout-secret-acc
 import { agentSubjects, stillBound, type PlacedPet } from "../../src/app/agents";
 import type { Household, Pet } from "../../src/core/household";
 import type { Secret } from "../../src/core/secrets";
-import type { ScoutDecision } from "../../src/core/scouts";
+import { imageWords, secretHostsWords, shortDigest, type ScoutDecision } from "../../src/core/scouts";
+import { runView } from "../../src/app/scout-routes";
+import { scoutProjection } from "../../src/core/agent-records";
+import { scoutImageOf } from "../../src/app/scout-image";
 import { HouseholdError } from "../../src/core/errors";
+import type { PostRef } from "../../src/core/channel";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { memoryAgents, seedAgents, storedRuns } from "../agent-records-helpers";
 import { fakeSpawnPlace } from "../helpers";
@@ -18,7 +22,7 @@ import { v028ReadRun, v028RunName, v028RunView } from "../fixtures/v028/scout-ru
  */
 
 const providers = [{ host: "api.anthropic.com", port: 443, reach: "public" as const }, { host: "statsig.anthropic.com", port: 443, reach: "public" as const }];
-const image = { label: "Claude Code image", release: "0.29.0", digest: "sha256:0123456789ab" };
+const image = { label: "Claude Code image", release: "0.29.0", digest: `sha256:0123456789ab${"c".repeat(52)}` };
 const secret = (name: string, extra: Partial<Secret> = {}): Secret => ({ name, value: `synthetic-${name}-value`, hosts: [{ host: `api.${name}.example`, port: 443 }], header: "authorization", env: `${name.toUpperCase().replaceAll("-", "_")}_TOKEN`, ...extra });
 const parent = { house: "work", pet: "parent" };
 const settle = () => new Promise((resolve) => setTimeout(resolve, 15));
@@ -130,6 +134,35 @@ test("values: at most 16, each 1–4096 characters without NUL; shown by name an
   await scouts.stop();
 });
 
+test("a value its bot also wrote into the task is masked before the card: the card, its stored copy, the brief and every rewrite of it hold none", async () => {
+  const rewrites: string[] = [];
+  let pending: ((answer: "yes" | "no" | undefined) => void) | undefined;
+  const { scouts, registry, launches, sent } = fixture({ extra: {
+    choose: async (_caller, card) => new Promise((resolve) => {
+      // As Chat does: the card is posted, then answered.
+      if (card.text.includes("wants to run a scout")) { launches.push(card.text); card.posted?.({ place: "telegram:1:-100:0", ref: "7" as PostRef }); resolve("yes"); return; }
+      pending = resolve;
+    }),
+    rewrite: async (_r, _notice, text) => { rewrites.push(text); },
+    status: async () => "card", removeThread: async () => 1,
+  } });
+  const { id } = await scouts.spawn(parent, { task: "Buy the ticket for passport X1234567Z", network: "open", values: { passport_number: "X1234567Z" } }); await settle();
+  expect(launches[0]).toContain("Task:\n<blockquote>Buy the ticket for passport [masked]</blockquote>");
+  expect(launches[0]).toContain("⚠️ The task held data parent passes as a value: it shows, and the scout gets, [masked] there");
+  expect(sent.find((each) => each.pet === id)!.text).toContain("Buy the ticket for passport [masked]");
+  const row = () => registry.list().map((each) => each.data).join("");
+  expect(JSON.parse(registry.get(id)!.data).announcement.text).toBe(launches[0]); // the announcement, as posted
+  await scouts.cancel(parent, id); await settle();
+  const deleting = scouts.deleteThread(parent, id); await settle();
+  pending!("yes"); await deleting;
+  expect(rewrites.some((text) => text.includes("was deleted"))).toBe(true);
+  for (const text of [...launches, ...rewrites, row()]) expect(text).not.toContain("X1234567Z");
+  // A value in a host, or in a value's name, would be shown as written: refused in words.
+  await expect(scouts.spawn(parent, { task: "x", network: ["x1234567z.example.com"], values: { passport_number: "X1234567Z" } })).rejects.toThrow("values: passport_number is also in network");
+  await expect(scouts.spawn(parent, { task: "x", network: "open", values: { x1234567z: "X1234567Z" } })).rejects.toThrow("values: x1234567z is also in a value's name");
+  await scouts.stop();
+});
+
 test("the Run card (amendment 2): network entries with port and reach, the provider list in full as the subject holds it, the image with release and digest, secrets with the hosts they fill, data by size, where it reports", async () => {
   const { scouts, config, access, house, launches } = fixture();
   for (const name of ["github", "anthropic-extra"]) access.set("work", house.secrets!.find((each) => each.name === name)!, true);
@@ -155,7 +188,21 @@ test("the Run card (amendment 2): network entries with port and reach, the provi
   expect(subject.policy.allow.slice(-providers.length).map((entry) => `${entry.host}:${entry.port}`)).toEqual(shownProviders);
   expect(subject.policy.allow.map((entry) => [entry.host, entry.port, entry.reach])).toEqual([["api.github.com", 443, "public"], ["api.anthropic.com", 443, "public"], ["statsig.anthropic.com", 443, "public"]]);
   expect(placed.scout!.image).toEqual(image);
-  expect(card).toContain(placed.scout!.image!.digest);
+  expect(card).toContain(`<code>${shortDigest(placed.scout!.image!.digest!)}</code>`);
+});
+
+test("the image a run is frozen to: a release's pinned config digest, whole (cards show it short); a checkout claims none and says it built it", () => {
+  const digest = (n: string) => `sha256:${n.repeat(64)}`;
+  const platforms = { amd64: { manifest: digest("1"), config: digest("2") }, arm64: { manifest: digest("3"), config: digest("4") } };
+  const lock = { version: "0.29.0", registry: "ghcr.io/example/household", revision: "a".repeat(40), images: { "household-agent-claude-code-tmux": { index: digest("5"), platforms } } };
+  expect(scoutImageOf("claude-code-tmux", "Claude Code", { lock, release: "0.29.0", arch: "arm64" })).toEqual({ label: "Claude Code image", release: "0.29.0", digest: digest("4") });
+  expect(scoutImageOf("claude-code-tmux", "Claude Code", { lock, release: "0.29.0", arch: "x64" })).toEqual({ label: "Claude Code image", release: "0.29.0", digest: digest("2") });
+  const checkout = scoutImageOf("claude-code-tmux", "Claude Code", { lock: { images: {} }, release: "test", arch: "arm64" });
+  expect(checkout).toEqual({ label: "Claude Code image", release: "test", built: "checkout" });
+  expect(imageWords(checkout)).toBe("Claude Code image (vtest · built from this checkout, no pinned digest)");
+  const card = runCard({ pet: "parent", decision: { task: "x", network: { mode: "open", entries: [] }, providers: [], secrets: [], values: [], valuesDigest: "", agent: { agent: "a", key: "k" }, resources: { cpus: 1, memoryMiB: 512 }, image: checkout, report: "owner", channel: "c", origin: "o", publicOrigin: "p", place: "p", placement: "thread" } });
+  expect(card).toContain("🧰 Image: Claude Code image (vtest · built from this checkout, no pinned digest)");
+  expect(card).not.toContain("sha256");
 });
 
 test("the card's conditional lines: real secrets on the open internet, long data, hidden characters; never truncated: one too long refuses the spawn", async () => {
@@ -190,7 +237,23 @@ test("a secret's frozen intersection (amendment 3): only its hosts the whole net
   await scouts.stop();
 });
 
-test("every placement rechecks (amendment 4): opt-out drops the rule at once and says so; deletion drops it; recreation with the same binding is a rotation; another binding ends the run", async () => {
+test("what its owner reads of a run's secrets tells asked from usable: each with the hosts it is filled in on, partly, nowhere, or no longer", async () => {
+  const { scouts, config, access, house } = fixture();
+  for (const name of ["github", "stripe"]) access.set("work", house.secrets!.find((each) => each.name === name)!, true);
+  // The owner's own start, limited to one host: github partly, stripe nowhere; its answer says so (it has no card).
+  const started = await scouts.ownerSpawn("work", { task: "x", network: ["api.github.com"], secrets: ["github", "stripe"] }); await settle();
+  expect(started.secrets).toEqual([{ name: "github", hosts: ["api.github.com:443"], unusable: ["uploads.github.com:443"] }, { name: "stripe", hosts: [], unusable: ["api.stripe.com:443"] }]);
+  const view = () => runView(scouts.run("work", started.id)!);
+  expect(view().secrets).toEqual(["github", "stripe"]);
+  expect(view().secretHosts!.map(secretHostsWords)).toEqual(["github → api.github.com:443 (not uploads.github.com:443: not in its network)", "stripe: filled in nowhere (none of its hosts is in its network: api.stripe.com:443)"]);
+  // Opted out while it runs: its record says so.
+  access.set("work", house.secrets!.find((each) => each.name === "github")!, false);
+  placedScout(scouts, config);
+  expect(view().secretHosts!.map(secretHostsWords)[0]).toBe("github: no longer filled in");
+  await scouts.stop();
+});
+
+test("every placement rechecks (amendment 4): opt-out drops the rule at once and says so, for the rest of the run; a rotation keeps it; deletion drops it for good; another binding ends the run", async () => {
   const { scouts, config, access, house, notices, logs } = fixture();
   const github = () => house.secrets!.find((each) => each.name === "github")!;
   for (const name of ["github", "stripe"]) access.set("work", house.secrets!.find((each) => each.name === name)!, true);
@@ -205,22 +268,31 @@ test("every placement rechecks (amendment 4): opt-out drops the rule at once and
   // Its value rotated: the same binding, still filled in.
   github().value = "rotated-github-value";
   expect(placedScout(scouts, config)!.scout!.gatewaySecrets!.map((each) => each.name)).toEqual(["github"]);
-  // Deleted, then made again exactly as it was: dropped meanwhile, then the same authority again (a rotation).
-  const saved = structuredClone(github());
-  house.secrets = house.secrets!.filter((each) => each.name !== "github");
-  expect(placedScout(scouts, config)!.scout!.gatewaySecrets).toEqual([]);
-  house.secrets!.push({ ...saved, value: "made-again" });
+  // Opted in again: once dropped, dropped for this run (its decision no longer holds it), with no second notice.
+  access.set("work", house.secrets!.find((each) => each.name === "stripe")!, true);
   expect(placedScout(scouts, config)!.scout!.gatewaySecrets!.map((each) => each.name)).toEqual(["github"]);
+  await settle();
+  expect(notices.filter((line) => line.includes("stripe"))).toHaveLength(1);
   // Made again with another header: another binding. The run ends, never placed again.
+  const saved = structuredClone(github());
   house.secrets = house.secrets!.map((each) => each.name === "github" ? { ...each, header: "x-github" } : each);
   expect(placedScout(scouts, config)).toBeUndefined();
   await settle();
   expect(scouts.run("work", id)!.status).toBe("cancelled");
   expect(notices.at(-1)).toContain("Something you approved changed (secret github changed (its hosts, header, variable or source))");
   expect(logs.some((line) => line.includes("ended: something its human approved changed"))).toBe(true);
+  // Another run: deleted, then made again exactly as it was: dropped meanwhile, and not back for that run either.
+  house.secrets = house.secrets!.map((each) => each.name === "github" ? saved : each);
+  const again = await scouts.spawn(parent, { task: "y", network: "open", secrets: ["github"] }); await settle();
+  expect(placedScout(scouts, config)!.scout!.gatewaySecrets!.map((each) => each.name)).toEqual(["github"]);
+  house.secrets = house.secrets!.filter((each) => each.name !== "github");
+  expect(placedScout(scouts, config)!.scout!.gatewaySecrets).toEqual([]);
+  house.secrets!.push({ ...saved, value: "made-again" });
+  expect(placedScout(scouts, config)!.scout!.gatewaySecrets).toEqual([]);
+  expect(scouts.run("work", again.id)!.status).toBe("running");
   // Even a placement that bypassed the service holds: the gateway's own filter keeps only what is still bound.
   const grant = { name: "github", hosts: saved.hosts, header: saved.header, env: saved.env, placeholder: "household-secret-github", binding: secretBinding(saved) };
-  expect(stillBound([grant], house.secrets!)).toEqual([]);
+  expect(stillBound([grant], [{ ...saved, header: "x-github" }])).toEqual([]);
   expect(stillBound([grant], [saved])).toEqual([grant]);
   await scouts.stop();
 });
@@ -252,6 +324,25 @@ test("rechecks before every step of a start (amendment 4): a secret rebound, the
   // During the image pull (the reload that makes its VM): an opt-out, a rebinding.
   await steps((f) => { f.access.set("work", f.house.secrets!.find((each) => each.name === "github")!, false); }, "opted out during the pull", "pull");
   await steps((f) => { f.house.secrets!.find((each) => each.name === "github")!.header = "x-other"; }, "rebound during the pull", "pull");
+});
+
+test("values go into the VM after it is ready and before anything else reaches it: the ready notice and the task come after the last one", async () => {
+  const order: string[] = [];
+  const f = fixture({ extra: { ready: async () => { order.push("ready"); return true; }, secret: async (_r, key) => { order.push(`value ${key}`); }, notice: async (_r, text) => { if (text.includes("is ready")) order.push("ready notice"); }, send: (_h, pet) => { order.push(pet === "parent" ? "to its bot" : "task"); } } });
+  await f.scouts.spawn(parent, { task: "Find a route", network: "open", values: { city: "Andorra", date: "tomorrow" } }); await settle();
+  expect(order).toEqual(["ready", "value city", "value date", "ready notice", "task"]);
+  await f.scouts.stop();
+});
+
+test("values: what was approved is checked again after each one is delivered: scouts turned off during the first, the second is never sent, nor the ready notice or the task", async () => {
+  let f!: ReturnType<typeof fixture>;
+  f = fixture({ extra: { secret: async (_r, key, value) => { f.delivered.push({ key, value }); if (key === "city") f.house.features = { scouts: false }; } } });
+  const { id } = await f.scouts.spawn(parent, { task: "Find a route", network: "open", values: { city: "Andorra", date: "tomorrow" } }); await settle();
+  expect(f.delivered.map((each) => each.key)).toEqual(["city"]);
+  expect(f.scouts.run("work", id)!.status).toBe("cancelled");
+  expect(f.notices.some((text) => text.includes("is ready"))).toBe(false);
+  expect(f.sent.filter((each) => each.pet === id)).toEqual([]);
+  await f.scouts.stop();
 });
 
 test("the frozen decision binds the place too: a run whose conversation is gone, or whose bot was replaced, before Run is not started", async () => {
@@ -309,6 +400,23 @@ test("an intermediate main boot, then an unrelated edit, then the final build: r
   expect(storedRuns(registry)[0]).toEqual({ ...legacy, parentIncarnation: "incarnation-1" } as never);
   expect(v028RunView(v028ReadRun(registry.list("scout")[0]!.data) as never)).toMatchObject({ blueprint: "meter", capabilities: ["meter"] });
   await second.stop();
+});
+
+test("going back to v0.28 and up again with a v0.29 run on record: v0.28 reads and rewrites its row, and this release reads every field it wrote back", async () => {
+  const f = fixture();
+  for (const name of ["github"]) f.access.set("work", f.house.secrets!.find((each) => each.name === name)!, true);
+  const { id } = await f.scouts.spawn(parent, { task: "Find a route", network: ["api.github.com"], secrets: ["github"], values: { city: "Andorra" } }); await settle();
+  await f.scouts.cancel(parent, id); await settle();
+  await f.scouts.stop();
+  const written = storedRuns(f.registry).find((each) => each.id === id)!;
+  // v0.28 boots: takes each row in (its defaults) and writes it back whole, as its constructor does.
+  for (const row of f.registry.list("scout")) { const read = v028ReadRun(row.data); f.registry.update(row.agentId, scoutProjection(read as never), JSON.stringify(read)); }
+  expect(v028RunView(v028ReadRun(f.registry.list("scout").find((row) => row.agentId === id)!.data) as never)).toMatchObject({ id, task: "Find a route", status: "cancelled", capabilities: [] });
+  // Up again: what this release wrote is there as it wrote it.
+  const again = new Scouts({ registry: f.registry, log: () => {} } as unknown as ScoutDeps);
+  expect(storedRuns(f.registry).find((each) => each.id === id)).toEqual(written);
+  expect(runView(again.run("work", id)!)).toMatchObject({ network: "only api.github.com", secretHosts: [{ name: "github", hosts: ["api.github.com:443"], unusable: ["uploads.github.com:443"] }], values: [{ name: "city", size: 7 }], image });
+  await again.stop();
 });
 
 test("the bot's own view stays facts only: status counts, never domain names or text; it cancels any run of its workspace; the report reaches it only on Pass", async () => {

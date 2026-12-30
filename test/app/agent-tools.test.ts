@@ -48,6 +48,23 @@ async function started(f: HouseholdFixture) {
   return { daemon, scout };
 }
 
+/**
+ * The fixture's daemon with its sideworker up and a scout run its bot started (its owner pressed Run): the run's
+ * calling bot is the bot (an owner's own run has none); `scout` is its run's id.
+ */
+async function botStarted(f: HouseholdFixture) {
+  f.runtime.output = () => "READY";
+  const daemon = await f.start();
+  await waitFor(() => f.runtime.containers.has(`household.${FIXTURE.house}.${FIXTURE.worker}`), 5000);
+  const asked = await f.mcp(FIXTURE.bot, { method: "tools/call", params: { name: "scout_spawn", arguments: { task: "Read the meter", network: ["meter.example.com"] } } });
+  const scout = (JSON.parse(asked.result.content[0].text) as { id: string }).id;
+  const channel = f.channel!;
+  await waitFor(() => channel.calls.some((call) => call.includes("wants to run a scout")), 5000);
+  await channel.press(`post-${channel.calls.findIndex((call) => call.includes("wants to run a scout")) + 1}`, 0, "Run");
+  await waitFor(() => f.runtime.containers.has(`household.${FIXTURE.house}.${scout}`), 5000);
+  return { daemon, scout };
+}
+
 const unknownTool = -32602;
 
 test("each kind of caller gets exactly its tools, descriptors and all; an unplaced caller and a sign-in VM none", async () => {
@@ -528,7 +545,7 @@ test("a bot configured by hand under a running scout's id is held back until the
 
 test("a scout's approved thread deletion runs before a bot held back under its id is placed: the bot's thread is never the one deleted", async () => {
   const f = await householdFixture();
-  const { daemon, scout } = await started(f);
+  const { daemon, scout } = await botStarted(f);
   try {
     await new ConfigStore(f.paths.configFile, knownChannelKinds, []).addPet(FIXTURE.house, scout, { title: "Taken", agent: FAKE_HARNESS, key: "fake" });
     await callControl(f.paths.socket, "/reload");
@@ -558,7 +575,7 @@ test("a scout's approved thread deletion runs before a bot held back under its i
 
 test("an ended scout's thread is not deleted once another agent has been placed under its id: its thread is that agent's", async () => {
   const f = await householdFixture();
-  const { daemon, scout } = await started(f);
+  const { daemon, scout } = await botStarted(f);
   try {
     await new ConfigStore(f.paths.configFile, knownChannelKinds, []).addPet(FIXTURE.house, scout, { title: "Taken", agent: FAKE_HARNESS, key: "fake" });
     expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/scout-runs/${scout}`))!.status).toBe(200);
@@ -575,7 +592,7 @@ test("an ended scout's thread is not deleted once another agent has been placed 
 
 test("a thread deletion approved while a reload placing a bot under the scout's id is under way waits for it, then refuses: the bot's thread stays", async () => {
   const f = await householdFixture();
-  const { daemon, scout } = await started(f);
+  const { daemon, scout } = await botStarted(f);
   try {
     // The run has ended and is cleaned up: its id is free, its thread still there.
     expect((await f.api("DELETE", `/api/houses/${FIXTURE.house}/scout-runs/${scout}`))!.status).toBe(200);

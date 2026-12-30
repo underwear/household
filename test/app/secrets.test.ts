@@ -11,6 +11,7 @@ import { configCheck, householdConfig } from "../../src/app/kinds";
 import { httpFeatures, withHttpChecks, withHttpKinds, withHttpPlatforms } from "../plugins/http-channel-kit";
 import { WebAuth } from "../../src/app/web-auth";
 import { webRoutes } from "../../src/app/web-routes";
+import { ScoutSecretAccess } from "../../src/app/scout-secret-access";
 import { envProblem, fillPlaceholder, secretHost } from "../../src/core/secrets";
 import { ConfigStore } from "../../src/infra/config-store";
 import { EventLog } from "../../src/infra/event-log";
@@ -139,6 +140,43 @@ test("the web API lists, adds, changes and removes secrets; secret hosts do not 
   expect((await call("DELETE", "/api/houses/work/secrets/npm")).status).toBe(404);
   expect((await call("GET", "/api/houses/home/secrets")).body[0]).not.toHaveProperty("value");
   expect(JSON.stringify((await call("GET", "/api/houses/home/secrets")).body)).not.toContain("home-token");
+});
+
+test("the web API adds a secret hidden from bots and allowed for scouts in one request; one an old scout used is shown or removed only when confirmed", async () => {
+  const legacy = `${CONFIG.replace("version: 4", `version: ${CONFIG_VERSION}`).replace("    pets:\n      sibling: {key: claude}\n", "    pets:\n      sibling: {key: claude}\n    secrets:\n      heroku: {value: synthetic-heroku, hosts: [api.heroku.com], env: HEROKU_API_KEY, onlyForCapabilities: [heroku-cli]}\n    capabilities:\n      - name: heroku-cli\n        network: {any: false, allow: [api.heroku.com]}\n        keys: [{secret: heroku, via: gateway}]\n")}`;
+  const { config, text } = store(legacy);
+  const access = new ScoutSecretAccess(new SqliteStore(":memory:"));
+  const handler = webRoutes({
+    auth: new WebAuth(new SqliteStore(":memory:")), config, agents: withClaudeCode(), channelKinds: withHttpKinds(), platforms: withHttpPlatforms(),
+    checks: withHttpChecks(channelChecks()), features: httpFeatures(), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined, scoutAccess: access,
+    removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
+    state: () => "running", version: "0.1.0", events: new EventLog(join(tempDir(), "events.jsonl"), () => {}),
+  });
+  const call = async (method: string, path: string, body?: unknown) => {
+    const response = await handler.local(new Request(`http://household${path}`, { method, ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }) }));
+    return { status: response.status, body: await response.json() };
+  };
+  // Hidden from the first write: the config never held it visible; and allowed for scouts, bound as saved.
+  const before = text();
+  const added = await call("POST", "/api/houses/work/secrets", { name: "token", value: "synthetic-token", hosts: ["api.example.com"], env: "TOKEN", hidden: true, scouts: true });
+  expect(added.status).toBe(201);
+  expect(added.body.secrets.find((each: { name: string }) => each.name === "token")).toMatchObject({ hiddenFromBots: true, scouts: "on" });
+  expect(text()).toContain("onlyForCapabilities: []");
+  expect(before).not.toContain("token:");
+  // A credential source's never reaches a scout: refused before anything is written.
+  expect((await call("POST", "/api/houses/work/secrets", { name: "x", hosts: ["api.example.com"], env: "X", scouts: true, from: { source: "vault", revision: "0", account: "a", version: "1" } })).status).toBe(400);
+  // The old scout's secret: the view names its capability; show and delete refused in words, then done when confirmed.
+  const heroku = () => call("GET", "/api/houses/work/secrets").then((answer) => answer.body.find((each: { name: string }) => each.name === "heroku"));
+  expect((await heroku()).oldScouts).toEqual(["heroku-cli"]);
+  const shown = await call("PUT", "/api/houses/work/secrets/heroku/bots", { visible: true });
+  expect(shown.status).toBe(400);
+  expect(shown.body.error).toContain("An old scout used secret heroku (its capability heroku-cli)");
+  expect((await call("DELETE", "/api/houses/work/secrets/heroku")).status).toBe(400);
+  expect((await heroku()).hiddenFromBots).toBe(true);
+  expect((await call("PUT", "/api/houses/work/secrets/heroku/bots", { visible: true, confirm: "old-scouts" })).status).toBe(200);
+  expect((await heroku()).hiddenFromBots).toBe(false);
+  expect((await call("DELETE", "/api/houses/work/secrets/heroku?confirm=old-scouts")).status).toBe(200);
+  expect(await heroku()).toBeUndefined();
 });
 
 test("placeholder names sharing a prefix select only their own token, including Basic credentials", () => {

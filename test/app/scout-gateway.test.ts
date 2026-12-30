@@ -32,20 +32,25 @@ let policy: GatewayPolicy;
 let rules: SubjectRule[] = [];
 const seen: Record<string, string>[] = [];
 let files: Record<string, string> = {};
+/** What the proxy logged of each connect (its refusals' reasons among it). */
+const proxyLog: string[] = [];
 
 const secret = (name: string, extra: Partial<Secret> = {}): Secret => ({ name, value: `real-${name}-value`, hosts: [target], header: "authorization", env: `${name.toUpperCase().replaceAll("-", "_")}_TOKEN`, ...extra });
 /** A secret as a scout run is placed with it: its approved hosts (`usableHosts` of the run's network) and binding. */
 const frozen = (each: Secret, network = [target]): PlacedSecret => ({ name: each.name, hosts: usableHosts(each.hosts, network).usable, header: each.header, env: each.env, placeholder: secretPlaceholder(each.name), binding: secretBinding(each) });
 
-/** The gateway as the daemon publishes it for one scout run of `work`, its secrets placed as given, the workspaces' as given. */
-function publish(placed: PlacedSecret[], houses: Pick<House, "name" | "secrets">[], grants: SubjectRule["grants"] = []) {
-  const pet = { house: "work", pet: "scout-1", agent: { credentialHeaders: [] }, key: "none", keyUse: { wire: [] }, secrets: placed, scout: { definition: "scout", parent: "sibling", homePath: "/tmp", instructions: "", network: { kind: "allowlist", allow: [{ ...target, reach: "public" }] } } } as unknown as PlacedPet;
+/**
+ * The gateway as the daemon publishes it for one scout run of `work`, its secrets placed as given, the workspaces' as
+ * given; its network `allow` (the upstream's host by default), and the owner's grants for the run. `publicOnly`: its
+ * entries as the daemon publishes them, reaching public addresses only (the test's upstream, on this machine, then
+ * refused); else let through, so what is filled in can be seen.
+ */
+function publish(placed: PlacedSecret[], houses: Pick<House, "name" | "secrets">[], grants: SubjectRule["grants"] = [], { allow = [target], publicOnly = false }: { allow?: { host: string; port: number }[]; publicOnly?: boolean } = {}) {
+  const pet = { house: "work", pet: "scout-1", agent: { credentialHeaders: [] }, key: "none", keyUse: { wire: [] }, secrets: placed, scout: { definition: "scout", parent: "sibling", homePath: "/tmp", instructions: "", network: { kind: "allowlist", allow: allow.map((entry) => ({ ...entry, reach: "public" })) } } } as unknown as PlacedPet;
   const keys = petKeys([pet], [], new Map(), houses);
   files = keys.secrets;
   policy = { rules: [], tokens: [], keys: keys.pets } as unknown as GatewayPolicy;
-  // The test's upstream is on this machine, which a scout never reaches (its entries reach public addresses only, below):
-  // here it is let through, so what is filled in can be seen.
-  rules = agentSubjects([pet]).map((spec) => ({ ...spec, policy: { kind: "allowlist" as const, allow: spec.policy.allow.map((entry) => ({ ...entry, reach: undefined })) }, grants }));
+  rules = agentSubjects([pet]).map((spec) => ({ ...spec, policy: publicOnly ? spec.policy : { kind: "allowlist" as const, allow: spec.policy.allow.map((entry) => ({ ...entry, reach: undefined })) }, grants: publicOnly ? grants : grants.map((grant) => ({ ...grant, entry: { ...grant.entry, reach: undefined } })) }));
 }
 
 beforeAll(async () => {
@@ -55,16 +60,21 @@ beforeAll(async () => {
   upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, tls: keyPair, fetch(request) { seen.push(Object.fromEntries(request.headers)); return Response.json({ ok: true }); } });
   target = { host: "localhost", port: upstream.port! };
   interceptor = startInterceptor({ ...keyPair, credentials: (pet, to) => petCredentials(policy, pet, to), readSecret: (name) => files[name], log: () => {}, upstreamCa: ca });
-  proxy = await startProxy({ host: "127.0.0.1", port: 0, rules: () => rules, identify: () => ({ house: "work", pet: "scout-1" }), interceptor, log: () => {} });
+  proxy = await startProxy({ host: "127.0.0.1", port: 0, rules: () => rules, identify: () => ({ house: "work", pet: "scout-1" }), interceptor, log: (entry) => { proxyLog.push(JSON.stringify(entry)); } });
   proxyUrl = `http://127.0.0.1:${(proxy.address() as net.AddressInfo).port}`;
 });
 afterAll(() => { proxy.close(); interceptor.stop(); upstream.stop(true); });
 
-/** What reached the upstream of one request (none: the gateway refused it, never sending it on). */
+/** What reached the upstream of one request (none: the gateway refused it, never sending it on; the proxy too). */
 const send = async (headers: Record<string, string>) => {
   seen.length = 0;
-  const response = await fetch(`https://localhost:${target.port}/check`, { proxy: proxyUrl, tls: { ca }, headers, keepalive: false });
-  await response.text();
+  try {
+    const response = await fetch(`https://localhost:${target.port}/check`, { proxy: proxyUrl, tls: { ca }, headers, keepalive: false });
+    await response.text();
+  } catch (error) {
+    // The proxy refused the tunnel (403): nothing was sent on.
+    if ((error as { code?: string }).code !== "ERR_PROXY_TUNNEL") throw error;
+  }
   return seen[0] ?? {};
 };
 
@@ -105,11 +115,30 @@ test("a secret shown unavailable on the card stays unfilled after its host is gr
   // The run's network named another host: stripe's host was not in it, so it was frozen with no usable host.
   const elsewhere = [{ host: "api.github.example", port: 443 }];
   expect(usableHosts(stripe.hosts, elsewhere)).toEqual({ usable: [], unusable: [target] });
-  const placed = [frozen(github), frozen(stripe, elsewhere)].filter((each) => each.hosts.length);
+  const placed = [frozen(github, [target]), frozen(stripe, elsewhere)].filter((each) => each.hosts.length);
+  expect(placed.map((each) => each.name)).toEqual(["github"]);
+  const houses = [{ name: "work", secrets: [github, stripe] }];
+  // Its network as approved: the upstream's host is not in it, so a request there is refused, never sent on.
+  publish(placed, houses, [], { allow: elsewhere });
+  expect(await send({ authorization: `Bearer ${secretPlaceholder("stripe")}` })).toEqual({});
   // The owner grants the host for this run: it is reached now, and stripe's placeholder still goes as it is.
-  publish(placed, [{ name: "work", secrets: [github, stripe] }], [{ pet: "scout-1", entry: { ...target, expiresAt: Date.now() + 60_000 } }]);
+  publish(placed, houses, [{ pet: "scout-1", entry: { ...target, expiresAt: Date.now() + 60_000 } }], { allow: elsewhere });
   expect((await send({ authorization: `Bearer ${secretPlaceholder("stripe")}` })).authorization).toBe(`Bearer ${secretPlaceholder("stripe")}`);
+  // github was frozen to this host when approved: filled in.
   expect((await send({ authorization: `Bearer ${secretPlaceholder("github")}` })).authorization).toBe("Bearer real-github-value");
+});
+
+test("a scout's exact name that resolves to this machine is refused by the proxy after resolving it (public addresses only), with a secret for it or not", async () => {
+  const github = secret("github");
+  publish([frozen(github)], [{ name: "work", secrets: [github] }], [], { publicOnly: true });
+  expect(rules[0]!.policy.allow.find((entry) => entry.host === "localhost")?.reach).toBe("public");
+  proxyLog.length = 0;
+  expect(await send({ authorization: `Bearer ${secretPlaceholder("github")}` })).toEqual({});
+  // Allowed by name, refused once it resolved: to an address of this machine.
+  expect(proxyLog.some((line) => line.includes(`"reason":"host localhost:${target.port} is not on the public internet`))).toBe(true);
+  // A grant mid-run reaches public addresses only too.
+  publish([frozen(github)], [{ name: "work", secrets: [github] }], [{ pet: "scout-1", entry: { ...target, reach: "public", expiresAt: Date.now() + 60_000 } }], { allow: [{ host: "api.github.example", port: 443 }], publicOnly: true });
+  expect(await send({})).toEqual({});
 });
 
 test("a secret on its harness's provider host, in its own header, is filled in beside the provider's key (a provider-host overlap)", async () => {

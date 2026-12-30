@@ -246,15 +246,19 @@ describe("kept as it is (p6-design.md §2.10)", () => {
   });
 });
 
-test("a kept bot keeps of its workspace secrets only those its config still gives it as they were: never one hidden from bots; a scout run only those still bound as approved", () => {
+test("a kept bot keeps of its workspace secrets only those its config still gives it as they were: never one hidden from bots; a scout run only those still bound as approved and still allowed for scouts", () => {
   const placed = (secrets: { name: string; hosts?: unknown }[]) => secrets.map((each) => ({ name: each.name, hosts: [{ host: "api.example.com", port: 443 }], header: "authorization", env: `${each.name.toUpperCase()}_TOKEN`, placeholder: `household-${each.name}` }));
   const configured = (name: string, extra: Record<string, unknown> = {}) => ({ name, value: "v", hosts: [{ host: "api.example.com", port: 443 }], header: "authorization", env: `${name.toUpperCase()}_TOKEN`, ...extra });
   const last = { house: "work", pet: "kept", agent: fake, model: "small", key: "claude", keyUse: { kind: "API key", env: {}, wire: [] }, secrets: placed([{ name: "same" }, { name: "gone" }, { name: "moved" }, { name: "restricted" }]) } as unknown as Parameters<typeof keptSecrets>[0];
-  const house = { secrets: [configured("same"), configured("moved", { hosts: [{ host: "elsewhere.example.com", port: 443 }] }), configured("restricted", { onlyForCapabilities: ["meter"] })] } as unknown as Parameters<typeof keptSecrets>[1];
+  const house = { name: "work", secrets: [configured("same"), configured("moved", { hosts: [{ host: "elsewhere.example.com", port: 443 }] }), configured("restricted", { onlyForCapabilities: ["meter"] })] } as unknown as Parameters<typeof keptSecrets>[1];
   expect(keptSecrets(last, house).map(({ name }) => name)).toEqual(["same"]);
   expect(keptSecrets(last, undefined)).toEqual([]);
   // A scout run: only the secrets it was approved with, still bound as they were (a hidden one too: scouts may use it).
   const bound = (name: string) => secretBinding(house!.secrets!.find((each) => each.name === name)!);
   const scout = { ...last, scout: { definition: "scout" }, secrets: last.secrets!.map((each) => ({ ...each, ...(["same", "restricted", "moved"].includes(each.name) ? { binding: each.name === "moved" ? "an-older-binding" : bound(each.name) } : {}) })) } as unknown as Parameters<typeof keptSecrets>[0];
-  expect(keptSecrets(scout, house).map(({ name }) => name)).toEqual(["same", "restricted"]);
+  expect(keptSecrets(scout, house, () => true).map(({ name }) => name)).toEqual(["same", "restricted"]);
+  // And only those its owner still lets scouts use now, as a fresh placement asks: one opted out of goes, bound or not;
+  // with no such answer, none (fail closed).
+  expect(keptSecrets(scout, house, (_house, secret) => secret.name !== "same").map(({ name }) => name)).toEqual(["restricted"]);
+  expect(keptSecrets(scout, house)).toEqual([]);
 });

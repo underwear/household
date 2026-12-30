@@ -22,6 +22,7 @@ async function fixture(yaml = "houses:\n  work:\n    network: { allow: [] }\n   
   const started: unknown[] = [];
   const oldScouts = new OldScouts({ store, skillFolders: () => new Map() });
   const routes = scoutRoutes({ config, oldScouts, apply: async () => {},
+    places: (house, pet) => [{ id: `${house}:${pet}:place`, title: "Family chat", channelName: "Telegram", available: true, placement: ["same", "thread"], kind: "group" } as never],
     scouts: { list: (h) => runs.filter((r) => r.house === h), cancel: async (c, id) => { const r = runs.find((r) => r.house === c.house && r.id === id)!; r.status = "cancelled"; return { status: "cancelled" as const }; }, redact: (_h, _r, text) => text,
       ownerSpawn: async (house, input) => { started.push({ house, ...input }); return { id: "scout-new", status: "running" }; } } });
   const call = async (method: string, path: string, data?: unknown) => routes(new Request(`http://local${path}`, { method, ...(data === undefined ? {} : { body: JSON.stringify(data), headers: { "content-type": "application/json" } }) }));
@@ -29,11 +30,11 @@ async function fixture(yaml = "houses:\n  work:\n    network: { allow: [] }\n   
   return { config, runs, call, json, started, store };
 }
 
-test("the route table: runs, the owner's start, the harness and size, and the old scouts list; nothing of named scouts, capabilities or drafts", () => {
+test("the route table: runs, the owner's start, the harness and size, where its thread may open, and the old scouts list; nothing of named scouts, capabilities or drafts", () => {
   const listed = SCOUT_ROUTES.map(({ method, pattern }) => `${method} ${pattern.source.replaceAll("\\/", "/")}`);
   expect(listed).toEqual([
     "GET ^/api/houses/[^/]+/scout-runs$", "POST ^/api/houses/[^/]+/scout-runs$", "GET ^/api/houses/[^/]+/scout-runs/[^/]+$", "DELETE ^/api/houses/[^/]+/scout-runs/[^/]+$", "GET ^/api/houses/[^/]+/scout-runs/[^/]+/logs$", "GET ^/api/houses/[^/]+/scout-runs/[^/]+/screen$",
-    "GET ^/api/houses/[^/]+/scout-limits$", "PUT ^/api/houses/[^/]+/scout-limits$", "GET ^/api/houses/[^/]+/scout-agent$", "PUT ^/api/houses/[^/]+/scout-agent$",
+    "GET ^/api/houses/[^/]+/scout-limits$", "PUT ^/api/houses/[^/]+/scout-limits$", "GET ^/api/houses/[^/]+/scout-agent$", "PUT ^/api/houses/[^/]+/scout-agent$", "GET ^/api/houses/[^/]+/scout-places$",
     "GET ^/api/scouts-legacy$", "POST ^/api/scouts-legacy/dismiss$",
   ]);
 });
@@ -72,6 +73,13 @@ test("the owner's start takes the same fields as a bot's, every port too; a name
   }
 });
 
+test("where the owner's own run may open its thread: a bot's places with their placements; by default the bot it opens beside; an unknown bot is a 404", async () => {
+  const f = await fixture("houses:\n  work:\n    network: { allow: [] }\n    pets:\n      off: { enabled: false }\n      sibling: {}\n    channels: []\n");
+  expect(await f.json("GET", "/api/houses/work/scout-places?pet=sibling")).toEqual([{ id: "work:sibling:place", title: "Family chat", channelName: "Telegram", available: true, placement: ["same", "thread"] }]);
+  expect(await f.json("GET", "/api/houses/work/scout-places")).toEqual([{ id: "work:sibling:place", title: "Family chat", channelName: "Telegram", available: true, placement: ["same", "thread"] }]); // the first enabled bot
+  expect((await f.call("GET", "/api/houses/work/scout-places?pet=nobody"))!.status).toBe(404);
+});
+
 test("harness and default size: read and set; an unknown workspace is a 404", async () => {
   const f = await fixture();
   expect(await f.json("GET", "/api/houses/work/scout-limits")).toEqual({ cpus: 2, memoryMiB: 2048 });
@@ -90,7 +98,7 @@ test("the old scouts list: names and counts per workspace, the notice until it i
   expect(view.vmKeys).toEqual([{ workspace: "work", capability: "heroku-cli", secret: "heroku" }]);
   expect(view.hiddenSecrets).toEqual([{ workspace: "work", secret: "heroku" }]);
   expect(view.notice.lines.join("\n")).toContain("work/heroku-cli → heroku");
-  expect(view.notice.lines.join("\n")).toContain("routines come back in a later release");
+  expect(view.notice.lines.join("\n")).toContain("Routine scouts come back in a later release");
   expect(JSON.stringify(view)).not.toMatch(/SECRET-LOOKING|DO NOT SHOW/);
   expect((await f.call("POST", "/api/scouts-legacy/dismiss"))!.status).toBe(200);
   const after = await f.json("GET", "/api/scouts-legacy");

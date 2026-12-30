@@ -8,6 +8,7 @@ import type { PetKeys } from "./gateway";
 import type { KeyView, SecretView, SigninView } from "./web-views";
 import { formatHosts, hiddenFromBots, isSourceManaged, secretPlaceholder } from "../core/secrets";
 import { secretBinding } from "./scout-secret-access";
+import { legacyKeyUsers } from "../core/scouts";
 import type { SourcedSecrets } from "./source-values";
 import { sourceMarker, type SecretSourceView } from "../core/secret-sources";
 import { shownName } from "../core/names";
@@ -148,6 +149,7 @@ export function secretViews(house: House, times: CredentialTimesOf = noTimes, so
     // (the owner's record, bound to the secret as it is: app/scout-secret-access.ts). A credential source's never.
     hiddenFromBots: hiddenFromBots(secret),
     scouts: isSourceManaged(secret.value) ? "unavailable" : scouts?.(secret) ? "on" : "off",
+    ...(legacyKeyUsers(house.legacyScouts, secret.name).length ? { oldScouts: legacyKeyUsers(house.legacyScouts, secret.name) } : {}),
     note: secret.note ?? null,
   }));
 }

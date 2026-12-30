@@ -166,6 +166,29 @@ test("the owner starts a scout themself: no Run card, the pet hears nothing of i
   await scouts.stop();
 });
 
+test("the owner's own run: its secret requests go to the owner, its end too; the bot beside it is no calling bot and hears none of it", async () => {
+  const { scouts, sent } = fixture(false);
+  const asked: { pet: string; key: string }[] = [];
+  scouts.onOwnerAsk(async (scout, key) => { asked.push({ pet: scout.pet, key }); });
+  const { id } = await scouts.ownerSpawn("work", { network: "open", task: "Find a route" });
+  await settle();
+  const self = { house: "work", pet: id };
+  expect(await scouts.askSecret(self, "city")).toEqual({ key: "city", status: "pending" });
+  expect(asked).toEqual([{ pet: id, key: "city" }]);
+  await scouts.finish(self, "success");
+  expect(sent.filter((each) => each.pet === "parent")).toEqual([]);
+  // The bot its thread opened beside can't act as its caller: no secret, no message, no thread deletion.
+  const acts: (() => unknown)[] = [() => scouts.giveSecret(parent, id, "city", "v"), () => scouts.refuseSecret(parent, id, "city"), () => scouts.send(parent, id, "hi"), () => scouts.deleteThread(parent, id)];
+  for (const act of acts) {
+    await expect(Promise.resolve().then(act)).rejects.toThrow("Your human started this scout themself: it has no calling bot");
+  }
+  // One that can't be put to the owner is refused, and the scout told.
+  scouts.onOwnerAsk(async () => { throw new Error("no private chat"); });
+  expect(await scouts.askSecret(self, "date")).toEqual({ key: "date", status: "refused" });
+  expect(sent.at(-1)).toEqual({ pet: id, text: "Household: your human could not be asked for secret date. Go on without it, or finish as blocked." });
+  await scouts.stop();
+});
+
 /** Owner cards answered at once (`answer` for a thread deletion), each telling its handle; launch-card rewrites and thread removals recorded. */
 function threadFixture(extra: Partial<ScoutDeps> = {}){
  const asked:string[]=[],rewrites:{ref:string;text:string;link:boolean}[]=[],removed:string[]=[];

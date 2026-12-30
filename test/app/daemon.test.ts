@@ -1930,7 +1930,7 @@ test("a paused workspace admits no scout or sideworker, by its bot or its owner,
   await config.createHouse("work");
   await config.addPet("work", "sibling", { key: "claude" });
   await config.setHouseFeatures("work", { features: { scouts: true, sideworkers: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
-  await config.addSecret("work", "vmkey", { value: "vm-secret-value-1", hosts: ["api.example.com"], env: "VM_KEY", onlyForCapabilities: [] });
+  await config.addSecret("work", "vmkey", { value: "vm-secret-value-1", hosts: ["api.example.com"], env: "VM_KEY", hidden: true });
   const daemon = await startDaemon(deps);
   const api = (method: string, path: string, body?: object) => callControl<ApiAnswer>(paths.socket, "/api", { method, path, body });
   try {
@@ -1952,6 +1952,13 @@ test("a paused workspace admits no scout or sideworker, by its bot or its owner,
     const files = readdirSync(paths.stateDir, { recursive: true }).map(String).filter((file) => existsSync(join(paths.stateDir, file)) && !file.endsWith(".db") && !file.includes("household.db"));
     const holding = files.filter((file) => { try { return readFileSync(join(paths.stateDir, file), "utf8").includes("vm-secret-value-1"); } catch { return false; } });
     expect(holding).toEqual([]);
+    // "Scouts may use" follows its binding there too: rebound and changed back while paused, it is void for good.
+    expect((await api("PUT", "/api/houses/work/secrets/vmkey/scouts", { on: true }))!.status).toBe(200);
+    const scouts = async () => ((await api("GET", "/api/houses/work/secrets"))!.body as { name: string; scouts: string }[]).find((each) => each.name === "vmkey")!.scouts;
+    expect(await scouts()).toBe("on");
+    expect((await api("PATCH", "/api/houses/work/secrets/vmkey", { header: "x-other" }))!.status).toBe(200);
+    expect((await api("PATCH", "/api/houses/work/secrets/vmkey", { header: "authorization" }))!.status).toBe(200);
+    expect(await scouts()).toBe("off");
   } finally {
     await daemon.stop();
   }

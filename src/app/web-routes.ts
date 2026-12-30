@@ -326,6 +326,9 @@ const secretFields = { value: z.string().optional(), hosts: z.array(z.string()).
 // workspace has (`account`), or a new one by the source's form (`fields`), added only once the secret checks.
 const newSecretBody = z.strictObject({
   name: z.string(), ...secretFields,
+  // Hidden from bots from the start, written in the same edit (never a moment when bots get it); and "Scouts may use"
+  // on in the same request (a typed value only: a credential source's never reaches a scout).
+  hidden: z.boolean().optional(), scouts: z.boolean().optional(),
   // `revision`: the workspace's as the owner saw it (`SourceSummary.revision`), when the form opened.
   // `version`: the chosen account's, as listed when it was chosen (`SourceAccountView.version`): refused once it changed.
   from: z.strictObject({ source: z.string().max(40), revision: z.string().min(1).max(64), account: z.string().max(200).optional(), version: z.string().min(1).max(64).optional(), fields: z.record(z.string(), z.unknown()).optional() })
@@ -1254,8 +1257,15 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       return json(secretsOf(household, houseName!));
     }],
     ["POST", /^\/api\/houses\/([^/]+)\/secrets$/, async ({ request, params: [houseName] }) => {
-      const { name, from, ...fields } = await bodyOf(request, newSecretBody);
-      if (!from) return secretsWritten(await config.addSecret(houseName!, name, fields, { variableProblem }), houseName!, `${houseName}/${name} added`, 201);
+      const { name, from, scouts, ...fields } = await bodyOf(request, newSecretBody);
+      if (scouts && from) throw new HouseholdError("a secret from a credential source never reaches a scout: add it without Scouts may use");
+      if (scouts && !deps.scoutAccess) throw new HouseholdError("Scouts are unavailable");
+      if (!from) {
+        const added = await config.addSecret(houseName!, name, fields, { variableProblem });
+        const secret = findHouse(added, houseName!)?.secrets?.find((each) => each.name === name);
+        if (scouts && secret) deps.scoutAccess!.set(houseName!, secret, true);
+        return secretsWritten(added, houseName!, `${houseName}/${name} added${fields.hidden ? ", hidden from bots" : ""}${scouts ? ", scouts may use it" : ""}`, 201);
+      }
       // From a source's account: one it has in this very workspace, checked now (and at every reload); its hosts the
       // source's unless the owner names some (a value goes only to those both name). In the workspace's turn: an account
       // removed meanwhile is not there to name, and one removed after waits for this secret (then refuses).
@@ -1367,12 +1377,14 @@ export function webRoutes(deps: WebRoutesDeps): ApiHandler {
       const fields = await bodyOf(request, secretBody);
       return secretsWritten(await config.updateSecret(houseName!, name!, fields, { variableProblem }), houseName!, `${houseName}/${name} changed`);
     }],
-    ["DELETE", /^\/api\/houses\/([^/]+)\/secrets\/([^/]+)$/, async ({ params: [houseName, name] }) => secretsWritten(await config.removeSecret(houseName!, name!), houseName!, `${houseName}/${name} removed`)],
+    // `?confirm=old-scouts`: its owner read that an old scout used it (`OldScoutsConfirm`), and deletes it anyway.
+    ["DELETE", /^\/api\/houses\/([^/]+)\/secrets\/([^/]+)$/, async ({ request, params: [houseName, name] }) => secretsWritten(await config.removeSecret(houseName!, name!, undefined, { confirmed: new URL(request.url).searchParams.get("confirm") === "old-scouts" }), houseName!, `${houseName}/${name} removed`)],
     // The two switches, each on its own (amendment 5): "Hide from bots" (the config's legacy field, read alike by older
     // releases) and "Scouts may use" (the owner's record in the database, bound to the secret as it is now).
     ["PUT", /^\/api\/houses\/([^/]+)\/secrets\/([^/]+)\/bots$/, async ({ request, params: [houseName, name] }) => {
-      const { visible } = await bodyOf(request, z.strictObject({ visible: z.boolean() }));
-      return secretsWritten(await config.setSecretHidden(houseName!, name!, !visible), houseName!, `${houseName}/${name} ${visible ? "shown to" : "hidden from"} bots`);
+      // `confirm`: its owner read that an old scout used it (`OldScoutsConfirm`), and shows it anyway.
+      const { visible, confirm } = await bodyOf(request, z.strictObject({ visible: z.boolean(), confirm: z.literal("old-scouts").optional() }));
+      return secretsWritten(await config.setSecretHidden(houseName!, name!, !visible, { confirmed: confirm === "old-scouts" }), houseName!, `${houseName}/${name} ${visible ? "shown to" : "hidden from"} bots`);
     }],
     ["PUT", /^\/api\/houses\/([^/]+)\/secrets\/([^/]+)\/scouts$/, async ({ request, params: [houseName, name] }) => {
       const { on } = await bodyOf(request, z.strictObject({ on: z.boolean() }));

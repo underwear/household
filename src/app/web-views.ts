@@ -194,6 +194,11 @@ export interface SecretView {
   hiddenFromBots: boolean;
   /** "Scouts may use": whether a bot may name it on a scout's Run card (`unavailable`: a credential source's, never). */
   scouts: "on" | "off" | "unavailable";
+  /**
+   * The old scouts' capabilities whose keys name it (inert since v0.29): v0.28 pauses a workspace whose capability key
+   * names a secret that is gone or that bots get, so showing or deleting it is confirmed (`oldScoutSecretWords`).
+   */
+  oldScouts?: string[];
   /** Its value described: last four, length, fingerprint (nothing, for one a credential source gives). */
   credential: CredentialView;
   /** Where its value comes from when a plugin's credential source gives it ("from GitHub App"), and whether it gets one now. */

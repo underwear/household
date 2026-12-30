@@ -16,23 +16,30 @@ export const scoutRunsRoot = (stateDir: string) => join(stateDir, "scout-runs");
 export const GUEST_SCOUT_VALUES = "/run/household/secrets";
 
 /**
- * The command that puts one value into a run's VM (amendment 7), the value on its stdin, never among its arguments: as
- * the agent's user it learns its own ids, then, as root, makes `GUEST_SCOUT_VALUES` (mounting a tmpfs there unless it
- * is one already, as under a tmpfs `/run`), owned by that user with mode 0700, and writes the value to a file there with
- * mode 0600, replacing one of that name.
+ * What root runs to put one value into a run's VM (`scoutValueCommand`; its arguments: the folder, the agent's user and
+ * group ids, the value's name; the value on stdin): makes the folder, mounting a tmpfs there unless it is one already
+ * (as under a tmpfs `/run`), then reads nothing unless the folder is a tmpfs now (an answer it can't get counts as
+ * none: it fails closed), owned by that user with mode 0700; writes the value to a file there with mode 0600,
+ * replacing one of that name.
  */
-export function scoutValueCommand(name: string): string[] {
-  if (!SCOUT_VALUE_NAME.test(name)) throw new Error("Invalid scout value name");
-  const root = String.raw`set -eu
+export const SCOUT_VALUE_ROOT = String.raw`set -eu
 dir="$1"; u="$2"; g="$3"; name="$4"
 mkdir -p "$dir"
-if [ "$(stat -f -c %T "$dir")" != tmpfs ]; then mount -t tmpfs -o size=1m,mode=0700 household-secrets "$dir"; fi
+if [ "$(stat -f -c %T "$dir" 2>/dev/null || true)" != tmpfs ]; then mount -t tmpfs -o size=1m,mode=0700 household-secrets "$dir"; fi
+if [ "$(stat -f -c %T "$dir" 2>/dev/null || true)" != tmpfs ]; then echo "household: $dir is not memory-backed: nothing written" >&2; exit 1; fi
 chown "$u:$g" "$dir"; chmod 0700 "$dir"
 rm -f "$dir/.$name.part"
 (umask 077; cat > "$dir/.$name.part")
 chown "$u:$g" "$dir/.$name.part"; chmod 0600 "$dir/.$name.part"
 mv -f "$dir/.$name.part" "$dir/$name"`;
-  const user = `set -eu\nexec sudo -n sh -c '${root.replaceAll("'", "'\\''")}' household "$1" "$(id -u)" "$(id -g)" "$2"`;
+
+/**
+ * The command that puts one value into a run's VM (amendment 7), the value on its stdin, never among its arguments: as
+ * the agent's user it learns its own ids, then runs `SCOUT_VALUE_ROOT` as root.
+ */
+export function scoutValueCommand(name: string): string[] {
+  if (!SCOUT_VALUE_NAME.test(name)) throw new Error("Invalid scout value name");
+  const user = `set -eu\nexec sudo -n sh -c '${SCOUT_VALUE_ROOT.replaceAll("'", "'\\''")}' household "$1" "$(id -u)" "$(id -g)" "$2"`;
   return ["sh", "-c", user, "household", GUEST_SCOUT_VALUES, name];
 }
 

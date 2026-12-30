@@ -60,7 +60,7 @@ export function networkCard(text: string, endpoint: string, scout = false, lan =
     format: "html",
     start: { step: "initial" },
     view: (state) => {
-      // A scout's grant lasts for its run: no "forever" (its network is its capabilities').
+      // A scout's grant lasts for its run: no "forever" (its network is the one its Run card approved).
       if (state.step === "initial") return { choices: scout ? [NETWORK_CHOICES[0]!, NETWORK_CHOICES[2]!] : NETWORK_CHOICES, text };
       if (state.step === "confirming") return { choices: CONFIRM_CHOICES, text: cardText({ title: `Allow ${html(endpoint)} for good?`, note: lan ? "Every bot in the workspace can reach this address on your local network until you remove it from the allowlist." : "Every bot in the workspace can reach it until you remove it from the allowlist." }) };
       return { outcome: DECIDED[state.decision] };
@@ -121,7 +121,7 @@ export interface NetworkRequestOptions {
   paused?(house: string): Promise<boolean>;
   /** Scouts ask before DNS so an unapproved hostname cannot exfiltrate data. */
   deferScreen?(house:string,pet:string):boolean;
-  /** More of what the owner should know on the card (HTML facts), for this pet: a routine scout run says so. */
+  /** More of what the owner should know on the card (HTML facts), for this pet: a scout run says its secrets stay as approved. */
   facts?(house: string, pet: string): string[];
   /** The owner allowed the request (for 15 minutes or for good), before anything is applied. */
   allowed?(house: string, pet: string): void;

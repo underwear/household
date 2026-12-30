@@ -329,11 +329,13 @@ export function stillBound(placed: readonly PlacedSecret[], configured: readonly
 /**
  * Of the workspace secrets a kept bot was placed with (`last`), those its workspace's config (`house`) still gives it as
  * they were: a bot's or sideworker's only those for every agent (`houseSecrets`: none hidden from bots); a scout run's
- * only those still bound as approved (`stillBound`). A secret removed, changed or hidden since goes at once.
+ * only those still bound as approved (`stillBound`) and that its owner still lets scouts use now (`scoutsMay`, the
+ * same "Scouts may use" a fresh placement asks; none without it). A secret removed, changed, hidden or opted out of
+ * since goes at once: a kept placement never holds one a fresh one would not.
  */
-export function keptSecrets(last: PlacedPet, house: Pick<House, "secrets"> | undefined): PlacedSecret[] {
+export function keptSecrets(last: PlacedPet, house: Pick<House, "name" | "secrets"> | undefined, scoutsMay?: (house: string, secret: Secret) => boolean): PlacedSecret[] {
   const configured = house?.secrets ?? [];
-  if (last.scout) return stillBound(last.secrets ?? [], configured);
+  if (last.scout) return house && scoutsMay ? stillBound(last.secrets ?? [], configured).filter((placed) => scoutsMay(house.name, configured.find((secret) => secret.name === placed.name)!)) : [];
   const allowed = houseSecrets(configured);
   return (last.secrets ?? []).filter((secret) => allowed.some((now) => now.name === secret.name && JSON.stringify([now.hosts, now.header, now.env]) === JSON.stringify([secret.hosts, secret.header, secret.env])));
 }

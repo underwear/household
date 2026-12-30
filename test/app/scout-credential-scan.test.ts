@@ -29,6 +29,7 @@ test("write-only credentials: every route of the scout router answers 2xx somewh
     scouts: { list: () => runs, cancel: async () => { run.status = "cancelled"; return { status: "cancelled" }; }, redact: (_h, _r, text) => redactValues(text, values(), "[masked]"),
       ownerSpawn: async () => ({ id: "scout-2", status: "running" }) },
     vm: { log: async (_h, _id, source) => ({ source, text: `log ${VALUE}`, cursor: "c", missing: false }), screen: async () => ({ text: `$ echo ${VALUE}` }) },
+    places: () => [{ id: "telegram:1:-100:0", title: "Family chat", available: true, placement: ["same", "thread"] }],
   });
   const secrets = [KEY, SECRET, VALUE, LEGACY_KEY];
   const answered: { method: string; path: string; status: number }[] = [];
@@ -50,6 +51,7 @@ test("write-only credentials: every route of the scout router answers 2xx somewh
   await ok("PUT", "scout-limits", { maxScouts: 4, cpus: 4, memoryMiB: 4096 });
   await ok("PUT", "scout-agent", { agent: "claude-code-tmux", key: "claude", model: "opus" });
   await ok("GET", "scout-agent");
+  await ok("GET", "scout-places?pet=sibling");
   await ok("POST", "scout-runs", { task: "Check the logs", network: "open", secrets: ["github"], values: { passport: VALUE }, pet: "sibling" });
   // A run: listed, read, its log and screen (what went into it masked), cancelled.
   await ok("GET", "scout-runs");

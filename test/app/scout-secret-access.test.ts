@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { scoutAccessKey, ScoutSecretAccess, secretBinding } from "../../src/app/scout-secret-access";
+import { SCOUT_ACCESS_MAX, scoutAccessKey, ScoutSecretAccess, secretBinding } from "../../src/app/scout-secret-access";
 import { CAPABILITY_DRAFTS, noticeLines, OLD_SCOUTS_NOTICE_KEY, OldScouts, SCOUT_DRAFTS } from "../../src/app/old-scouts";
 import { wireScouts } from "../../src/app/wiring/scouts";
 import { KV_CATALOG } from "../../src/app/kv-catalog";
@@ -47,9 +47,35 @@ test("Scouts may use: kept in the database per workspace, bound to the secret as
   expect(KV_CATALOG.some((entry) => OLD_SCOUTS_NOTICE_KEY.startsWith(entry.prefix))).toBe(true);
 });
 
+test("Scouts may use never loses an earlier opt-in: past its limit a new one is refused in words; an unreadable record refuses every edit and stays as it was", () => {
+  const store = new SqliteStore(":memory:");
+  const access = new ScoutSecretAccess(store, () => 1);
+  const numbered = (n: number) => secret({ name: `demo${n}`, env: `DEMO${n}_TOKEN` });
+  const many = Array.from({ length: SCOUT_ACCESS_MAX }, (_, i) => ({ name: `demo${i + 1}`, binding: secretBinding(numbered(i + 1)), at: 1 }));
+  store.set(scoutAccessKey("work"), JSON.stringify(many));
+  expect(access.entries("work")).toHaveLength(SCOUT_ACCESS_MAX);
+  expect(() => access.set("work", numbered(SCOUT_ACCESS_MAX + 1), true)).toThrow(`Scouts may use ${SCOUT_ACCESS_MAX} secrets of workspace work already (those deleted since count): turn it off for one first`);
+  expect(access.entries("work")).toHaveLength(SCOUT_ACCESS_MAX);
+  // One already on stays editable at the limit (re-allowed, turned off), and then there is room again.
+  access.set("work", numbered(1), true);
+  access.set("work", numbered(2), false);
+  access.set("work", numbered(SCOUT_ACCESS_MAX + 1), true);
+  expect(access.entries("work")).toHaveLength(SCOUT_ACCESS_MAX);
+  expect(access.allowed("work", numbered(1)) && access.allowed("work", numbered(SCOUT_ACCESS_MAX + 1)) && !access.allowed("work", numbered(2))).toBe(true);
+  // An unreadable record: allows nothing, refuses every edit, and is never written over (nor voided away).
+  for (const raw of ["{not json", JSON.stringify([...many, { name: "extra", binding: "0".repeat(64), at: 1 }]), JSON.stringify([{ name: "x" }])]) {
+    store.set(scoutAccessKey("work"), raw);
+    expect(access.allowed("work", numbered(1))).toBe(false);
+    expect(() => access.set("work", numbered(1), true)).toThrow("What scouts may use in workspace work can't be read: nothing was changed, and the record is kept as it is");
+    expect(() => access.set("work", numbered(1), false)).toThrow("can't be read");
+    expect(access.voidStale("work", [secret({ name: "demo1", env: "OTHER" })])).toEqual([]);
+    expect(store.get(scoutAccessKey("work"))).toBe(raw);
+  }
+});
+
 const legacyHousehold = (legacy = true): Household => ({ daemon: {}, keys: [], houses: [{ name: "work", network: { kind: "allowlist", allow: [] }, pets: [], people: { owners: [] }, channels: [],
   secrets: [secret({ onlyForCapabilities: ["heroku-cli"] }), secret({ name: "plain" })],
-  ...(legacy ? { legacyScouts: { scouts: [{ name: "prod-ops", routine: ["sibling"] }], capabilities: ["heroku-cli"], vmKeys: [{ capability: "heroku-cli", secret: "heroku" }], defaultScout: false } } : {}) }] });
+  ...(legacy ? { legacyScouts: { scouts: [{ name: "prod-ops", routine: ["sibling"] }], capabilities: ["heroku-cli"], vmKeys: [{ capability: "heroku-cli", secret: "heroku" }], keys: [{ capability: "heroku-cli", secret: "heroku" }], defaultScout: false } } : {}) }] });
 
 test("the old scouts' notice: only while something is left; logged once ever; dismissed for good, the list staying", () => {
   const store = new SqliteStore(":memory:");
@@ -57,10 +83,14 @@ test("the old scouts' notice: only while something is left; logged once ever; di
   expect(old.view(legacyHousehold(false))).toEqual({ workspaces: [], vmKeys: [], hiddenSecrets: [], notice: null });
   const view = old.view(legacyHousehold());
   expect(view.notice!.lines).toEqual(noticeLines(view.workspaces, view.vmKeys, view.hiddenSecrets));
-  expect(view.notice!.lines.join("\n")).toContain("What stopped working: named scouts, their own harness and size, instructions, repository clone, install scripts, capability keys and skills, drafts and Test install.");
+  expect(view.notice!.lines.join("\n")).toContain("What stopped working: named scouts, routine scouts, their own harness and size, instructions, repository clone, install scripts, capability keys and skills, drafts and Test install.");
+  expect(view.notice!.lines.join("\n")).toContain("showing to bots or deleting a secret an old scout used asks you to confirm first, since v0.28 would pause that workspace until it is fixed");
+  // Routines are said to come back whether or not a routine list is left.
+  const none = noticeLines([{ workspace: "work", scouts: ["qa"], capabilities: [], counts: { scouts: 1, capabilities: 0, routineLists: 0, drafts: 0, skillsFolders: 0 } }], [], []).join("\n");
+  expect(none).toContain("Routine scouts come back in a later release");
   expect(view.notice!.lines.join("\n")).toContain("work/heroku-cli → heroku");
   expect(view.notice!.lines.join("\n")).toContain("hidden from bots, and scouts may not use them until you allow it (Secrets → Scouts may use): work/github");
-  expect(view.notice!.lines.join("\n")).toContain("routines come back in a later release");
+  expect(view.notice!.lines.join("\n")).toContain("Routine scouts come back in a later release");
   const lines: string[] = [];
   old.logOnce(view, (line) => lines.push(line));
   old.logOnce(old.view(legacyHousehold()), (line) => lines.push(line));

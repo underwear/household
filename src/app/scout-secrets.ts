@@ -33,6 +33,20 @@ export class ScoutSecretRequests {
     } catch(error) { clearTimeout(timer);this.pending.delete(run.id);throw error; }
     return {status:'waiting_owner'};
   }
+  /**
+   * The owner's own run asks for a secret (`Scouts.onOwnerAsk`): the owner is asked for `/secret <value>` in the
+   * scout's private place, as an escalation does, with no bot in between. One at a time per run; expires in 10 minutes.
+   */
+  async ask(scout:PetIdentity,key:string){
+    const prior=this.pending.get(scout.pet);
+    if(prior&&prior.expires>Date.now())throw new HouseholdError(`your human is already asked for secret ${prior.key}`);
+    if(prior)clearTimeout(prior.timer);
+    const timer=setTimeout(()=>{const current=this.pending.get(scout.pet);if(current?.timer!==timer||current.confirming)return;this.pending.delete(scout.pet);try{this.scouts.secretUnanswered(scout,key);}catch{quietly(this.log,`scout ${scout.house}/${scout.pet}: secret ${key}: its expired request could not be handled`);}},600_000);
+    timer.unref?.();
+    this.pending.set(scout.pet,{key,expires:Date.now()+600_000,confirming:false,timer});
+    try { await this.notice(scout,cardText({title:`Your scout asks you for a secret`,facts:[`Secret: <code>${html(key)}</code>`],note:"To give it, reply <code>/secret &lt;value&gt;</code> here, in this private chat with it: Household deletes your command and asks you to confirm. The value will be inside this scout's VM, for this run only. To refuse, ignore this: it expires in 10 minutes."})); }
+    catch(error) { clearTimeout(timer);this.pending.delete(scout.pet);throw error; }
+  }
   async handle(input:SecretInput):Promise<boolean>{
     if(!input.pet||!this.scouts.isScout({house:input.house,pet:input.pet})||!/^\s*\/secret(?:@\w+)?(?:\s|$)/i.test(input.text))return false;
     if(!input.owner){await input.notice('Only the owner may supply a scout secret.');return true;}

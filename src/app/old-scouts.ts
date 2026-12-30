@@ -132,10 +132,10 @@ export function noticeLines(workspaces: readonly OldScoutsWorkspace[], vmKeys: O
   const routine = sum("routineLists");
   return [
     "Scouts were simplified in v0.29: your bots now start one standard scout with a browser and base tools, and you approve each run on its card.",
-    `Turned off and kept as they were: ${plural(sum("scouts"), "named scout")}${routine ? ` (${plural(routine, "with a routine list", "with routine lists")}: routines come back in a later release)` : ""}, ${plural(sum("capabilities"), "capability", "capabilities")}, ${plural(sum("drafts"), "draft")}, ${plural(sum("skillsFolders"), "skills folder")}. What stopped working: named scouts, their own harness and size, instructions, repository clone, install scripts, capability keys and skills, drafts and Test install.`,
+    `Turned off and kept as they were: ${plural(sum("scouts"), "named scout")}${routine ? ` (${plural(routine, "with a routine list", "with routine lists")})` : ""}, ${plural(sum("capabilities"), "capability", "capabilities")}, ${plural(sum("drafts"), "draft")}, ${plural(sum("skillsFolders"), "skills folder")}. What stopped working: named scouts, routine scouts, their own harness and size, instructions, repository clone, install scripts, capability keys and skills, drafts and Test install. Routine scouts come back in a later release.`,
     ...(vmKeys.length ? [`Keys that put a value inside the VM are gone: ${vmKeys.map((key) => `${key.workspace}/${key.capability} → ${key.secret}`).join(", ")}.`] : []),
     ...(hidden.length ? [`Secrets that were for scouts only stay hidden from bots, and scouts may not use them until you allow it (Secrets → Scouts may use): ${hidden.map((each) => `${each.workspace}/${each.secret}`).join(", ")}.`] : []),
-    "Their names: Scouts → Old scouts, or house scout legacy. Going back to v0.28 finds them as they were.",
+    "Their names: Scouts → Old scouts, or house scout legacy. Going back to v0.28 finds them as they were; showing to bots or deleting a secret an old scout used asks you to confirm first, since v0.28 would pause that workspace until it is fixed.",
   ];
 }
 

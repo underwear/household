@@ -63,7 +63,7 @@ export function wireRequests(wiring: RequestWiring) {
     choose: (house, pet, card, signal, at) => chat.ownerCard(house, pet, card, signal, undefined, undefined, at),
     notice: (house, pet, text, at) => chat.notice(house, pet, text, "notice", at ?? "turn"),
     deferScreen: (house,pet)=>!!scouts.run(house,pet),
-    // A routine scout run: its card says its pet's messages reached it unreviewed, and an allow ends routine at once.
+    // A scout run: its card says its secrets stay as approved (a host allowed now fills none in).
     facts: (house,pet)=>scouts.networkFacts(house,pet),
     allowed: (house,pet)=>scouts.grantDecided(house,pet),
     // The asking bot bound as it asks: its live incarnation and its admission (`revocations`), both still to hold.
@@ -78,8 +78,8 @@ export function wireRequests(wiring: RequestWiring) {
       const written = household.houses.find(({ name }) => name === house);
       return written !== undefined && wiring.paused(written, household) !== undefined;
     },
-    // A scout's grants last for its run only: its card has no "forever" (its network is its capabilities').
-    permanent: async (house, domain, pet, lan) => { if (pet && scouts.run(house, pet)) throw new Error("A scout's network comes from its capabilities"); await (lan ? config.allowHost(house, domain) : config.grantHost(house, domain)); },
+    // A scout's grants last for its run only: its card has no "forever" (its network is the one its Run card approved).
+    permanent: async (house, domain, pet, lan) => { if (pet && scouts.run(house, pet)) throw new Error("A scout's network is the one its Run card approved: a grant lasts for its run only"); await (lan ? config.allowHost(house, domain) : config.grantHost(house, domain)); },
     changed: network.changed,
   });
   const secretRequests = new SecretRequests({
@@ -138,6 +138,8 @@ export function wireRequests(wiring: RequestWiring) {
   // Its text quotes the calling bot's reason, inline: a relay.
   const scoutSecretRequests = new ScoutSecretRequests(scouts,async(c,text)=>{if(!await chat.liveNotice(c.house,c.pet,text,"relay",chat.privateAdmission(c.house,c.pet)))throw new Error("The scout has no private chat to ask in");},text=>events.info(text));
   chat.setSecretRequests({handle:async input=>await scoutSecretRequests.handle(input)||await secretRequests.handle(input)});
+  // The owner's own run asks the owner, never the bot its thread opened beside.
+  scouts.onOwnerAsk((scout,key)=>scoutSecretRequests.ask(scout,key));
   // A preview dials into its VM with msb exec, started through every check a launch passes (fence, pin, isolation).
   const previewGateway = new PreviewGateway((machine, port, signal) => dialPreviewVm(machine, port, (args) => pets.msbStream(args, machine), signal));
   const previews = new Previews({

@@ -3,6 +3,7 @@ import { z } from "zod";
 import { formatAllowEntry } from "../core/network-policy";
 import { isSourceManaged, type Secret } from "../core/secrets";
 import type { KeyValueStore } from "../infra/sqlite-store";
+import { HouseholdError } from "../core/errors";
 
 /*
  * "Scouts may use" (scouts v2.2 §1, amendments 4–6): the owner's record, per workspace, of the secrets a bot may name on
@@ -28,7 +29,12 @@ export function secretBinding(secret: Pick<Secret, "hosts" | "header" | "env" | 
   return createHash("sha256").update(canonical).digest("hex");
 }
 
-const record = z.array(z.strictObject({ name: z.string().max(64), binding: z.string().regex(/^[a-f0-9]{64}$/), at: z.number().int().nonnegative() })).max(512);
+/**
+ * The most entries a workspace's record holds (those of secrets deleted since count: made again, they are the same
+ * authority). One more opt-in past it is refused in words, never made room for by dropping an earlier one.
+ */
+export const SCOUT_ACCESS_MAX = 4096;
+const record = z.array(z.strictObject({ name: z.string().max(64), binding: z.string().regex(/^[a-f0-9]{64}$/), at: z.number().int().nonnegative() })).max(SCOUT_ACCESS_MAX);
 export type ScoutAccessEntry = z.infer<typeof record>[number];
 
 /** Why a secret can't be named on a scout's Run card, in the bot's words; none: it can. */
@@ -39,13 +45,23 @@ export class ScoutSecretAccess {
   constructor(private readonly store: KeyValueStore, now?: () => number) { this.now = now ?? Date.now; }
 
   /** The workspace's entries; an unreadable record is none (fails closed: nothing allowed). */
-  entries(house: string): ScoutAccessEntry[] {
+  entries(house: string): ScoutAccessEntry[] { return this.read(house) ?? []; }
+  /** The workspace's entries as kept; undefined when its record can't be read (then nothing writes over it). */
+  private read(house: string): ScoutAccessEntry[] | undefined {
     const raw = this.store.get(scoutAccessKey(house));
     if (raw === undefined) return [];
-    try { const parsed = record.safeParse(JSON.parse(raw)); return parsed.success ? parsed.data : []; } catch { return []; }
+    try { const parsed = record.safeParse(JSON.parse(raw)); return parsed.success ? parsed.data : undefined; } catch { return undefined; }
   }
+  /** The entries, for an edit: an unreadable record refuses it and stays as it is (for recovery), never read as none. */
+  private editable(house: string): ScoutAccessEntry[] {
+    const entries = this.read(house);
+    if (!entries) throw new HouseholdError(`What scouts may use in workspace ${house} can't be read: nothing was changed, and the record is kept as it is`);
+    return entries;
+  }
+  /** Written only as one the reader takes back: never a record that would read as none. */
   private write(house: string, entries: readonly ScoutAccessEntry[]): void {
-    if (entries.length) this.store.set(scoutAccessKey(house), JSON.stringify(entries));
+    const checked = record.parse(entries);
+    if (checked.length) this.store.set(scoutAccessKey(house), JSON.stringify(checked));
     else this.store.delete(scoutAccessKey(house));
   }
 
@@ -68,7 +84,8 @@ export class ScoutSecretAccess {
 
   /** The owner turns "Scouts may use" on (bound to the secret as it is now) or off. */
   set(house: string, secret: Pick<Secret, "name" | "hosts" | "header" | "env" | "value">, on: boolean): void {
-    const rest = this.entries(house).filter((entry) => entry.name !== secret.name);
+    const rest = this.editable(house).filter((entry) => entry.name !== secret.name);
+    if (on && rest.length >= SCOUT_ACCESS_MAX) throw new HouseholdError(`Scouts may use ${SCOUT_ACCESS_MAX} secrets of workspace ${house} already (those deleted since count): turn it off for one first`);
     this.write(house, on ? [...rest, { name: secret.name, binding: secretBinding(secret), at: this.now() }] : rest);
   }
 
@@ -78,7 +95,9 @@ export class ScoutSecretAccess {
    * is gone keeps its entry: made again exactly as it was, it is the same authority (a rotation). Returns the names voided.
    */
   voidStale(house: string, secrets: readonly Secret[]): string[] {
-    const entries = this.entries(house);
+    // An unreadable record allows nothing already: left as it is.
+    const entries = this.read(house);
+    if (!entries) return [];
     const voided = entries.filter((entry) => { const now = secrets.find((secret) => secret.name === entry.name); return !!now && secretBinding(now) !== entry.binding; });
     if (voided.length) this.write(house, entries.filter((entry) => !voided.includes(entry)));
     return voided.map((entry) => entry.name);
