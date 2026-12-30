@@ -469,8 +469,7 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
    * Standard scout image `image` made ready to boot, off the reload queue (`PreparedImage`): its pin, pulled by its
    * digest and checked (a held one only checked), or, in a checkout, built here from its folder `FROM` its harness image
    * `parent` as resolved for the bots (the pinned harness image by its digest, or the one built here). A pin that cannot
-   * be had is refused, or built here only where its source is `buildable` (a checkout); a compiled Household never
-   * builds. `signal` ends a pull and its retries (its run left), and so does a stop's `cancel()`.
+   * be had is refused, never built around (its runs' cards name it by its digest); a compiled Household never builds. `signal` ends a pull and its retries (its run left), and so does a stop's `cancel()`.
    */
   async prepareScoutImage(image: string, parent: string, parentContext: string | undefined, signal?: AbortSignal): Promise<PreparedImage> {
     await this.ready();
@@ -491,12 +490,9 @@ export class MicrosandboxRuntime implements PetRuntime, ImageBuilder {
     };
     if (source.kind === "build") return buildHere();
     if (source.kind === "unavailable") throw new HouseholdError(source.reason);
-    let pullError: Error;
-    try { return { kind: "pinned", ref: source.pin.ref, id: await this.pullPinned(source.pin, undefined, cancelled, { image: `the standard scout image ${image}`, who: "scouts" }), pin: source.pin }; }
-    catch (error) { pullError = error as Error; }
-    if (!source.buildable || cancelled.aborted || pullError instanceof ImageMismatch || pullError instanceof ImageUnreadable) throw pullError;
-    try { return await buildHere(); }
-    catch (error) { throw new Error(`${pullError.message}; building it here failed too: ${(error as Error).message}`); }
+    // A pin (a release's, or a clean release-tag checkout's): what every run's card names by its digest, so it is pulled
+    // or the run fails; never built here instead (a build here is no image a card approved on the pin).
+    return { kind: "pinned", ref: source.pin.ref, id: await this.pullPinned(source.pin, undefined, cancelled, { image: `the standard scout image ${image}`, who: "scouts" }), pin: source.pin };
   }
 
   /**

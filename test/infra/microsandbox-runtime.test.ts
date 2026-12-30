@@ -944,10 +944,13 @@ test("a checkout builds the scout image from its folder FROM its harness image a
   const pinned = recording(pulling([], { source: { kind: "pinned", pin: PIN, buildable: true }, scout: { context: "/repo/src/scout-image", sources: async () => ({ kind: "build" }) } }));
   expect((await pinned.runtime.prepareScoutImage("household-scout-x", "household-agent-x", "/repo/adapters/x")).kind).toBe("built");
   expect(builds).toEqual([{ tag: "household-scout-x", context: "/repo/src/scout-image", args: { AGENT_IMAGE: PIN.ref } }]);
-  // A checkout's published scout pin that cannot be pulled: built here instead (what its run then refuses, if its card said the pin).
+  // A clean release-tag checkout's published scout pin that cannot be pulled: refused after its tries, never built here
+  // (its runs' cards name the pin; a build here would only be refused after it).
   builds.length = 0;
   const fallback = recording(pulling([], { source: { kind: "build" }, scout: { context: "/repo/src/scout-image", sources: async () => ({ kind: "pinned", pin: SCOUT_PIN, buildable: true }) } }));
-  expect((await fallback.runtime.prepareScoutImage("household-scout-x", "household-agent-x", "/repo/adapters/x")).kind).toBe("built");
+  await expect(fallback.runtime.prepareScoutImage("household-scout-x", "household-agent-x", "/repo/adapters/x")).rejects.toThrow("could not download the standard scout image household-scout-x");
+  expect(fallback.pulls()).toBe(3);
+  expect(builds).toEqual([]);
   // No folder for it (none known): nothing to build from, said so.
   const nowhere = pulling([], { scout: { sources: async () => ({ kind: "build" }) } });
   await expect(nowhere.runtime.prepareScoutImage("household-scout-x", "household-agent-x", "/repo/adapters/x")).rejects.toThrow("Household doesn't know where the folder of household-scout-x is");
