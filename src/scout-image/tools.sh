@@ -4,8 +4,10 @@
 #                                          snapshot and the browsers' revisions, as JSON: the build writes
 #                                          /etc/household/scout-image.json (shown to owners, never trusted for a decision)
 #   household-scout-tools --check          each tool is there and runs, offline, as the agent; Playwright loads from
-#                                          anywhere; headless Chromium (its shell and the full browser) opens a page:
-#                                          CI's smoke test of the pushed digest (scripts/scout-image.ts)
+#                                          anywhere; headless Chromium (its shell and the full browser) opens a page,
+#                                          also with no PLAYWRIGHT_BROWSERS_PATH and an empty home (as a harness that
+#                                          passes its commands a fixed list of variables has it): CI's smoke test of
+#                                          the pushed digest (scripts/scout-image.ts)
 set -eu
 
 # Where Playwright's package and its browsers are (the image's; a test points them elsewhere).
@@ -84,6 +86,13 @@ with open(file, "w") as out:
           if (sum !== 2) throw new Error(`the page ran nothing (${JSON.stringify(options)})`);
         }
       })().catch((error) => { console.error(`household-scout-tools: headless Chromium: ${error.message}`); process.exit(1); });') || fail "headless Chromium did not open a page"
+    # A command run with no PLAYWRIGHT_BROWSERS_PATH and an empty home still finds the image's browsers (Household's
+    # defaults, shim/household-playwright.cjs): what a harness that passes a fixed list of variables gives its commands.
+    bare=$(mktemp -d "${TMPDIR:-/tmp}/household-scout-check.XXXXXX")
+    (cd / && env -u PLAYWRIGHT_BROWSERS_PATH HOME="$bare" node -e '
+      const { chromium } = require("playwright");
+      chromium.launch().then((browser) => browser.close()).catch((error) => { console.error(`household-scout-tools: Chromium with no PLAYWRIGHT_BROWSERS_PATH: ${error.message}`); process.exit(1); });') || { rm -rf "$bare"; fail "Playwright does not find the image's browsers without PLAYWRIGHT_BROWSERS_PATH"; }
+    rm -rf "$bare"
     echo "household-scout-tools: every tool is there and runs"
     ;;
   *)

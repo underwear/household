@@ -45,7 +45,12 @@ test("the final stage is the parent plus decision P2's tools: General's browser,
   expect(finalStage).toContain(`ENV PLAYWRIGHT_BROWSERS_PATH=${AGENT_TOOL_ENV.PLAYWRIGHT_BROWSERS_PATH}`);
   // npm's globals under /usr/local; Playwright found by name from anywhere (Node's global folder); /work, the scout's folder.
   expect(finalStage).toContain("npm config set prefix /usr/local --location=global");
-  expect(finalStage).toContain("ln -sfn /opt/household/scout-tools/node_modules/playwright /opt/household/node/lib/node/playwright");
+  // Through Household's defaults (shim/household-playwright.cjs), never the package alone: the global module and the command.
+  expect(finalStage).toContain("COPY shim/ /opt/household/scout-tools/shim/");
+  expect(finalStage).toContain("ln -sfn /opt/household/scout-tools/shim/playwright /opt/household/node/lib/node/playwright");
+  expect(finalStage).toContain("ln -sfn /opt/household/scout-tools/shim/playwright-core /opt/household/node/lib/node/playwright-core");
+  expect(finalStage).toContain("ln -sf /opt/household/scout-tools/shim/playwright-cli.sh /usr/local/bin/playwright");
+  expect(finalStage).not.toMatch(/ln -sfn? \/opt\/household\/scout-tools\/node_modules\/(playwright|\.bin)/);
   expect(finalStage).toContain('ln -sfn "$(getent passwd agent | cut -d: -f6)/work" /work');
   expect(finalStage).toContain('household-scout-tools --record /etc/household/scout-image.json');
   // The parent recorded, and its user and home back as they were (its entrypoint is never set here: the harness's).
@@ -161,7 +166,7 @@ test("tools.sh --check passes when every tool runs and Chromium opens a page; fa
   const check = (extra: Record<string, string>, drop?: string) => {
     const stubs = checkStubs(extra);
     if (drop) delete (stubs as Record<string, string>)[drop];
-    return sh(hermetic(stubs, ["python3"]), "tools.sh", ["--check"], { HOUSEHOLD_SCOUT_TOOLS_DIR: tempDir() });
+    return sh(hermetic(stubs, ["python3", "env"]), "tools.sh", ["--check"], { HOUSEHOLD_SCOUT_TOOLS_DIR: tempDir(), PLAYWRIGHT_BROWSERS_PATH: "/opt/household/playwright" });
   };
   const passed = check({});
   expect({ code: passed.exitCode, stderr: passed.stderr.toString() }).toEqual({ code: 0, stderr: "" });
@@ -183,6 +188,10 @@ test("tools.sh --check passes when every tool runs and Chromium opens a page; fa
   const launch = check({ node: NODE(`[ -f "${counter}" ] && exit 1; : > "${counter}"`) });
   expect(launch.exitCode).toBe(1);
   expect(launch.stderr.toString()).toContain("headless Chromium did not open a page");
+  // The browsers are found with PLAYWRIGHT_BROWSERS_PATH set, but not without it (in an empty home, as a harness that
+  // passes its commands a fixed list of variables has it): the third node -e fails, and only when the variable is unset.
+  const bare = check({ node: NODE(`[ -z "$PLAYWRIGHT_BROWSERS_PATH" ] && exit 1; exit 0`) });
+  expect({ code: bare.exitCode, said: bare.stderr.toString().includes("Playwright does not find the image's browsers without PLAYWRIGHT_BROWSERS_PATH") }).toEqual({ code: 1, said: true });
 }, 60_000);
 
 /** A zip holding `files`, made by python3's zipfile. */
@@ -314,4 +323,92 @@ test("the smoke test refuses a scout image whose harness, config, parent, layers
   await expect(run(docker({ pull: SCOUT }))).rejects.toThrow("could not be pulled");
   await expect(smoke(docker(), { scout: "ghcr.io/underwear/household-scout-x:v1.2.3", parent: PARENT, harnessFiles: ["/x"], harnessVersion: ["x"] })).rejects.toThrow("is not an image by digest");
   await expect(smoke(docker(), { scout: SCOUT, parent: PARENT, harnessFiles: [], harnessVersion: ["x"] })).rejects.toThrow("--harness-files names no absolute paths");
+});
+
+/** The scout image's Playwright defaults (shim/household-playwright.cjs), loaded as Node loads them in the image. */
+const SHIM = join(FOLDER, "shim", "household-playwright.cjs");
+type Shim = { load(name: string, env: Record<string, string | undefined>): unknown; wrap(real: object, env: Record<string, string | undefined>): Record<string, unknown>; proxyOf(env: Record<string, string | undefined>): unknown; BROWSERS: string };
+const shim = () => require(SHIM) as Shim;
+/** A stand-in Playwright: each launch says what options it was given, and its other members stay as they are. */
+function fakePlaywright() {
+  const launched: { how: string; args: unknown[] }[] = [];
+  const type = (name: string) => ({ name, launch: (...args: unknown[]) => { launched.push({ how: `${name}.launch`, args }); return "browser"; }, launchServer: (...args: unknown[]) => { launched.push({ how: `${name}.launchServer`, args }); return "server"; }, launchPersistentContext: (...args: unknown[]) => { launched.push({ how: `${name}.launchPersistentContext`, args }); return "context"; }, executablePath() { return `/browsers/${this.name}`; } });
+  return { launched, real: { chromium: type("chromium"), firefox: type("firefox"), devices: { "Pixel 7": {} }, version: "1.66.1" } };
+}
+
+test("the browser proxy policy: Chromium goes through Household's proxy for both schemes, with its credentials, unless a launch names its own; its sandbox stays off unless asked", () => {
+  const { wrap, proxyOf } = shim();
+  const env = { HTTPS_PROXY: "http://household:t%40ken@host.microsandbox.internal:3128", HTTP_PROXY: "http://household:t%40ken@host.microsandbox.internal:3128", NO_PROXY: "host.microsandbox.internal" };
+  const proxy = { server: "http://host.microsandbox.internal:3128", username: "household", password: "t@ken", bypass: "host.microsandbox.internal" };
+  expect(proxyOf(env)).toEqual(proxy);
+  // Only an HTTP proxy variable set: the same (Chromium's one proxy serves http:// and https:// alike).
+  expect(proxyOf({ http_proxy: "http://household:t@host.microsandbox.internal:3128" })).toEqual({ server: "http://host.microsandbox.internal:3128", username: "household", password: "t" });
+  expect(proxyOf({})).toBeUndefined();
+  expect(proxyOf({ HTTPS_PROXY: "not a url" })).toBeUndefined();
+  const { launched, real } = fakePlaywright();
+  const playwright = wrap(real, env) as unknown as typeof real;
+  expect(playwright.chromium.launch({ headless: true })).toBe("browser");
+  expect(playwright.chromium.launchServer()).toBe("server");
+  expect(playwright.chromium.launchPersistentContext("/work/profile", { viewport: null })).toBe("context");
+  expect(launched).toEqual([
+    { how: "chromium.launch", args: [{ headless: true, proxy, chromiumSandbox: false }] },
+    { how: "chromium.launchServer", args: [{ proxy, chromiumSandbox: false }] },
+    { how: "chromium.launchPersistentContext", args: ["/work/profile", { viewport: null, proxy, chromiumSandbox: false }] },
+  ]);
+  // A launch's own choice wins: its proxy, its sandbox.
+  launched.length = 0;
+  playwright.chromium.launch({ proxy: { server: "http://other:1" }, chromiumSandbox: true });
+  expect(launched[0]!.args).toEqual([{ proxy: { server: "http://other:1" }, chromiumSandbox: true }]);
+  // Everything else is the real package's, its methods bound to it.
+  expect(playwright.chromium.executablePath()).toBe("/browsers/chromium");
+  expect(playwright.devices).toBe(real.devices);
+  expect(playwright.version).toBe("1.66.1");
+  expect(playwright.chromium).toBe(playwright.chromium); // one wrapper per browser type
+  // With no proxy in the environment: no proxy is made up.
+  launched.length = 0;
+  (wrap(real, {}) as unknown as typeof real).chromium.launch();
+  expect(launched[0]!.args).toEqual([{ chromiumSandbox: false }]);
+});
+
+test("the Codex browsers path: Playwright finds the image's browsers with no PLAYWRIGHT_BROWSERS_PATH, set before the package loads; one already set is kept", () => {
+  const { load, BROWSERS } = shim();
+  expect(BROWSERS).toBe(AGENT_TOOL_ENV.PLAYWRIGHT_BROWSERS_PATH!);
+  // Stand-in packages that record the variable as they load (Playwright reads it then): one per load, none cached.
+  const tools = tempDir();
+  for (const name of ["fake-a", "fake-b", "fake-c"]) {
+    mkdirSync(join(tools, "node_modules", name), { recursive: true });
+    writeFileSync(join(tools, "node_modules", name, "index.js"), "module.exports = { seen: process.env.PLAYWRIGHT_BROWSERS_PATH, chromium: { launch: (o) => o } };\n");
+  }
+  const saved = process.env.PLAYWRIGHT_BROWSERS_PATH;
+  try {
+    delete process.env.PLAYWRIGHT_BROWSERS_PATH;
+    // Given a copy of the environment, it sets the copy's: the package, reading the process's, sees none.
+    expect((load("fake-a", { ...(process.env as Record<string, string | undefined>), HOUSEHOLD_SCOUT_TOOLS_DIR: tools }) as { seen?: string }).seen).toBeUndefined();
+    // Given the process's own (as the global modules give it): set before the package loads.
+    process.env.HOUSEHOLD_SCOUT_TOOLS_DIR = tools;
+    expect((load("fake-b", process.env as Record<string, string | undefined>) as { seen: string }).seen).toBe(BROWSERS);
+    // One set already (a scout's own choice) is kept.
+    process.env.PLAYWRIGHT_BROWSERS_PATH = "/elsewhere";
+    expect((load("fake-c", process.env as Record<string, string | undefined>) as { seen: string }).seen).toBe("/elsewhere");
+  } finally {
+    delete process.env.HOUSEHOLD_SCOUT_TOOLS_DIR;
+    if (saved === undefined) delete process.env.PLAYWRIGHT_BROWSERS_PATH; else process.env.PLAYWRIGHT_BROWSERS_PATH = saved;
+  }
+  // The global modules and the command load it, with no variable of their own.
+  for (const name of ["playwright", "playwright-core"]) {
+    expect(readFileSync(join(FOLDER, "shim", name, "index.js"), "utf8")).toContain(`require("/opt/household/scout-tools/shim/household-playwright.cjs").load("${name}")`);
+    expect(JSON.parse(readFileSync(join(FOLDER, "shim", name, "package.json"), "utf8"))).toMatchObject({ name, main: "index.js" });
+  }
+  expect(readFileSync(join(FOLDER, "shim", "playwright-cli.sh"), "utf8")).toContain(': "${PLAYWRIGHT_BROWSERS_PATH:=/opt/household/playwright}"');
+});
+
+test("the playwright command finds the browsers with no PLAYWRIGHT_BROWSERS_PATH, and keeps one that is set", () => {
+  const tools = tempDir();
+  mkdirSync(join(tools, "node_modules", ".bin"), { recursive: true });
+  writeFileSync(join(tools, "node_modules", ".bin", "playwright"), '#!/bin/sh\necho "browsers=$PLAYWRIGHT_BROWSERS_PATH args=$*"\n');
+  chmodSync(join(tools, "node_modules", ".bin", "playwright"), 0o755);
+  const bin = hermetic({});
+  const run = (env: Record<string, string>) => sh(bin, "shim/playwright-cli.sh", ["--version"], { HOUSEHOLD_SCOUT_TOOLS_DIR: tools, ...env }).stdout.toString().trim();
+  expect(run({})).toBe("browsers=/opt/household/playwright args=--version");
+  expect(run({ PLAYWRIGHT_BROWSERS_PATH: "/elsewhere" })).toBe("browsers=/elsewhere args=--version");
 });

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { BASELINE_FILE, checkFile, collectHits, dockerfileHits, NO_PLUGIN_NAMES, npmScriptHits, pinnedArgs, pluginNames, runCli, scoutWorkflowHits, shellLines, unsetArgs, workflowBuildArgHits, type Hit, type PluginNames } from "../../scripts/check-repo-rules";
+import { BASELINE_FILE, checkFile, collectHits, dockerfileHits, SCOUT_PLAYWRIGHT_LINKS, scoutPlaywrightHits, NO_PLUGIN_NAMES, npmScriptHits, pinnedArgs, pluginNames, runCli, scoutWorkflowHits, shellLines, unsetArgs, workflowBuildArgHits, type Hit, type PluginNames } from "../../scripts/check-repo-rules";
 import { tempDir } from "../helpers";
 
 function tree(files: Record<string, string>): string {
@@ -916,6 +916,17 @@ describe("scout-image", () => {
 
   test("the repository's own scout image folder and images.yml pass", () => {
     expect(only("scout-image", collectHits(join(import.meta.dir, "../..")))).toEqual([]);
+  });
+
+  test("the browser policy: Playwright's global module, its core and its command are linked to Household's defaults, and to nothing else", () => {
+    const run = (...links: string[]) => scoutPlaywrightHits("src/scout-image/Dockerfile", lines("FROM x", `RUN mkdir -p /opt \\\n ${links.map((link) => `&& ${link}`).join(" \\\n ")}`)).map((h) => `${h.line} ${h.detail.split(": ")[1]}`);
+    const shims = Object.entries(SCOUT_PLAYWRIGHT_LINKS).map(([target, shim]) => `ln -sfn ${shim} ${target}`);
+    expect(run(...shims)).toEqual([]);
+    // The package alone (its browsers then looked for in an empty home, Chromium with no proxy credentials): refused.
+    expect(run(shims[0]!, shims[1]!, "ln -sf /opt/household/scout-tools/node_modules/.bin/playwright /usr/local/bin/playwright")).toEqual(["2 /usr/local/bin/playwright is linked to /opt/household/scout-tools/node_modules/.bin/playwright, not /opt/household/scout-tools/shim/playwright-cli.sh"]);
+    expect(run(shims[1]!, shims[2]!)).toEqual(["1 /opt/household/node/lib/node/playwright is not linked to /opt/household/scout-tools/shim/playwright"]);
+    // Linked to the shim, then over it to the package: refused too.
+    expect(run(...shims, "ln -sfn /opt/household/scout-tools/node_modules/playwright-core /opt/household/node/lib/node/playwright-core")).toHaveLength(1);
   });
 });
 

@@ -131,7 +131,7 @@ export const RULES = {
   "plugin-api-types-only": "src/plugin-api holds only types (`export type`, interfaces, `import type` from src/core and packages): plugins import nothing from it at run time, so a local plugin needs none of Household's files. Put a value plugins need into PluginLib, handed over in ctx (AGENTS.md, Layers).",
   "plugin-ids": "Core code names no plugin: a plugin's id, the channel kinds, platforms, features and context tag it provides, and its `<id>_` tool names belong in the plugin and src/app/plugins.ts. Ask the registry or the plugin's contribution for what differs (AGENTS.md, Layers; contract P3).",
   "plugin-image": "A harness plugin's image folder (`image.context`) is guest code: the daemon imports from it only the files its manifest shares (`image.shared`, by their exact path), shared files import only each other (no node: module), guest-only files only their folder, and every FROM (and every image files are copied from) is pinned by digest with no download piped into a shell (p6-design.md §3.3; AGENTS.md, Layers).",
-  "scout-image": "The standard scout image's folder (src/scout-image) is guest code built FROM a harness's image: nothing in src/ or web/ imports it, it holds no link, its Dockerfile pins every FROM by digest but its last, `FROM ${AGENT_IMAGE}` of a global ARG with no default, which images.yml passes only as the parent its scout leg verified (`AGENT_IMAGE=${{ steps.parent.outputs.ref }}`) and no other build argument or build context replaces, files come only from its stages or images by digest, npm runs no package scripts, and no download is piped into a shell (scouts v2, P1.0; AGENTS.md, Layers).",
+  "scout-image": "The standard scout image's folder (src/scout-image) is guest code built FROM a harness's image: nothing in src/ or web/ imports it, it holds no link, Playwright's global module, its core and its command are linked to Household's defaults (src/scout-image/shim: the browsers found with no variable, Chromium through Household's proxy for both schemes), its Dockerfile pins every FROM by digest but its last, `FROM ${AGENT_IMAGE}` of a global ARG with no default, which images.yml passes only as the parent its scout leg verified (`AGENT_IMAGE=${{ steps.parent.outputs.ref }}`) and no other build argument or build context replaces, files come only from its stages or images by digest, npm runs no package scripts, and no download is piped into a shell (scouts v2, P1.0; AGENTS.md, Layers).",
   "home-paths": "Bots' home folders are named only in src/app/homes.ts. Write into a bot's home only through a HomeAccess handle bound to its incarnation (it hands out the HomeVolume the stores take); homeVolume/homesRoot are for the files listed in HOME_NAME_ALLOWED, each with its reason (AGENTS.md, Layers).",
 } as const;
 export type RuleId = keyof typeof RULES;
@@ -1130,7 +1130,7 @@ function scoutFolderHits(root: string, pinned: Set<string>, args: Set<string> = 
       else if (entry.isDirectory()) walk(path);
       else if (rel === context && /^Dockerfile/.test(entry.name)) {
         const src = readFileSync(join(root, path), "utf8");
-        hits.push(...dockerfileHits(path, src, SCOUT_PARENT_ARG));
+        hits.push(...dockerfileHits(path, src, SCOUT_PARENT_ARG), ...scoutPlaywrightHits(path, src));
         for (const name of pinnedArgs(src)) pinned.add(name);
         for (const name of globalArgs(src)) args.add(name);
       } else if (entry.name === "package.json" || entry.name === "package-lock.json") {
@@ -1143,6 +1143,36 @@ function scoutFolderHits(root: string, pinned: Set<string>, args: Set<string> = 
     }
   };
   walk(context);
+  return hits;
+}
+
+/**
+ * Where the scout image's Playwright is found by a scout (its global module and core, through Node's global folder, and
+ * its command), each linked to Household's defaults (`src/scout-image/shim`): the browsers found with no variable (a
+ * harness may pass its commands a fixed list of them) and Chromium through Household's proxy for both schemes.
+ */
+export const SCOUT_PLAYWRIGHT_LINKS: Readonly<Record<string, string>> = {
+  "/opt/household/node/lib/node/playwright": "/opt/household/scout-tools/shim/playwright",
+  "/opt/household/node/lib/node/playwright-core": "/opt/household/scout-tools/shim/playwright-core",
+  "/usr/local/bin/playwright": "/opt/household/scout-tools/shim/playwright-cli.sh",
+};
+
+/** scout-image's browser rule: each of `SCOUT_PLAYWRIGHT_LINKS` made, by `ln`, to its shim and to nothing else. */
+export function scoutPlaywrightHits(file: string, src: string): Hit[] {
+  const hits: Hit[] = [];
+  const made = new Map<string, { source: string; line: number }[]>();
+  for (const { line, text } of dockerInstructions(src)) {
+    if (!/^\s*RUN\s/i.test(text)) continue;
+    for (const link of text.matchAll(/\bln\s+(?:-[a-zA-Z]+\s+)*(\S+)\s+(\S+)/g)) {
+      const [source, target] = [link[1]!, link[2]!.replace(/\/$/, "")];
+      made.set(target, [...(made.get(target) ?? []), { source, line }]);
+    }
+  }
+  for (const [target, shim] of Object.entries(SCOUT_PLAYWRIGHT_LINKS)) {
+    const links = made.get(target) ?? [];
+    if (!links.length) hits.push({ rule: "scout-image", file, line: 1, detail: `Playwright without Household's defaults (its browsers' folder, the proxy for both schemes): ${target} is not linked to ${shim}` });
+    for (const { source, line } of links) if (source !== shim) hits.push({ rule: "scout-image", file, line, detail: `Playwright without Household's defaults (its browsers' folder, the proxy for both schemes): ${target} is linked to ${source}, not ${shim}` });
+  }
   return hits;
 }
 
