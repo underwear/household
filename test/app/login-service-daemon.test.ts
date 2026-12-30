@@ -17,6 +17,10 @@ test("the real daemon over its control socket: GET /api/service is the login ser
     expect(await f.api("GET", "/api/service")).toEqual({ status: 200, body: view });
     expect((await f.api("POST", "/api/service", {}))!.status).toBe(405);
     expect((await f.api("DELETE", "/api/service"))!.status).toBe(405);
+    // The stop is the control socket's alone (`house stop`, `house service install`): no /api route, so the admin and a
+    // bot's tools never reach it.
+    for (const path of ["/api/stop", "/api/daemon/stop", "/api/service/stop"]) expect((await f.api("POST", path, {}))!.status).toBe(404);
+    expect(stops).toEqual([]);
     // GPT P, P2: only the Household confirmed: its pid and its folders; another refuses (409) before anything stops.
     const own = { pid: process.pid, configFile: resolve(f.paths.configFile), stateDir: resolve(f.paths.stateDir) };
     for (const [asked, refusal] of [

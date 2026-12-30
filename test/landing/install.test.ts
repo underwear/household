@@ -135,7 +135,7 @@ test("an upgrade with a workspace: says what it was, notes the restart a running
   expect(ending(run.out)).toBe(`✓ Household ${TAG} is installed in ${run.homeDir} (it was v0.26.1)
 
 Note: If Household is running, it keeps the release it started from. Restart it to use ${TAG}:
-  Ctrl-C where it runs and \`house start\` again, or restart its service.
+  \`house stop\`, then \`house start\`; or \`house service restart\` if it runs as a login service.
 
 Next: \`house dashboard\` opens the dashboard (with Household running).
 `);
@@ -269,7 +269,7 @@ test("another house, and ~/.household/bin not on PATH: both notes; the restart n
   const text = ending(run.out);
   expect(text).toContain(`Note: ${run.homeDir}/bin is not on your PATH yet.`);
   expect(text).toContain(`Note: \`house\` runs another copy here: ${join(run.otherDir, "house")}`);
-  expect(text).toContain(`Ctrl-C where it runs and \`${run.homeDir}/bin/house start\` again`);
+  expect(text).toContain(`\`${run.homeDir}/bin/house stop\`, then \`${run.homeDir}/bin/house start\`; or \`${run.homeDir}/bin/house service restart\``);
   expect(text).toContain(`Next: \`${run.homeDir}/bin/house dashboard\` opens the dashboard`);
 });
 

@@ -8,13 +8,13 @@ Keep Household current, keep it running, and find what went wrong.
 house update            # the newest release; `house update v0.10.2` for a given one
 ```
 
-The new release takes over when Household restarts: `house update` restarts it through its [login service](#run-it-in-the-background) when it runs as one; otherwise restart it yourself. On its first start it copies your config and database aside, then converts them if needed.
+The new release takes over when Household restarts: `house update` restarts it through its [login service](#run-it-in-the-background) when it runs as one; otherwise restart it yourself ([`house stop`](#stop-household), then `house start`). On its first start it copies your config and database aside, then converts them if needed.
 
 A restart of Household does not restart the bots: a bot's VM runs on through it, and a bot in the middle of an answer usually still finishes it and replies. Household tells you that no reply will come only when it sees the answer was really lost: the bot stopped without replying, or it had to be restarted itself (a changed setting, a new VM). If a bot still hasn't replied 15 minutes after the restart and Household can't tell whether it is still working, it says the reply may not come. Changes waiting for your approval keep waiting through a restart, whatever the connector, with a fresh card (see [Approvals](../approvals/)).
 
 **To go back**, the order matters: restore with the release you have now, then go back to the older one.
 
-1. Stop Household, and keep it from being started again meanwhile: if it runs as a login service, `house service remove` (an automatic restart would start it in the middle).
+1. Stop Household, and keep it from being started again meanwhile: `house stop`, or, if it runs as a login service, `house service remove` (an automatic restart would start it in the middle).
 2. With the current release, restore the copy:
 
    ```sh
@@ -76,7 +76,7 @@ On a Mac the service is a launchd agent of your user: it runs while you are logg
 - **It starts Household again whenever it exits**, a clean exit too: a service that restarts it only after a failure can leave it down.
 - **It gives Household time to stop.** A stop takes at most 120 seconds from its signal, up to 100 of them waiting for a sign-in renewal under way to save its new tokens (the only live ones until then). The service asks its manager for 150 seconds before a kill, and on Linux it sends the stop to Household alone, not to the renewal it waits for. launchd may hold a service to a shorter limit (60 seconds has been reported) when it is unloaded or force-restarted, so Household never has launchd kill it: it asks Household to stop, waits until it is gone, and only then unloads the service. A service that kills Household sooner can lose that sign-in, and you sign in again.
 - **It survives updates.** It runs the `house` that install.sh links to the current release, so an update changes nothing in it, and on a Mac it starts Household through `/bin/sh`: macOS ties a background service to the exact program it starts, and `/bin/sh` stays the same across updates, so it comes up on the first try after one. `house update` restarts Household through the service once the new release is in place (`house service restart` does the same by hand), and says so when the service's settings are older than the new release's: `house service install` then updates them. If the new release fails to start, the service stays installed and keeps trying, and its log says why; go back as below.
-- **One Household at a time.** `house service install` while Household runs in a terminal or in the background asks first, then asks that Household to stop, waits until it has, and installs the service, which starts it again; its bots keep running. Only the Household you confirmed stops: one started since, or run with other folders, refuses. If the install fails, the Household that ran is started again in the background, and the command says so once it answers, or tells you to start it. A Household that doesn't answer is never stopped for you: stop it first. While the service runs Household, stop and restart it through the service, not with Ctrl-C or `house start`.
+- **One Household at a time.** `house service install` while Household runs in a terminal or in the background asks first, then asks that Household to stop, waits until it has, and installs the service, which starts it again; its bots keep running. Only the Household you confirmed stops: one started since, or run with other folders, refuses. If the install fails, the Household that ran is started again in the background, and the command says so once it answers, or tells you to start it. A Household that doesn't answer is never stopped for you: stop it first. While the service runs Household, stop and restart it through the service, not with `house stop`, Ctrl-C or `house start`.
 - **It touches only its own file.** Installing it again changes nothing when it is already there and current; one from an older release is rewritten, keeping the config and state folders it gives Household. A file Household didn't write at its place (a service you set up by hand, or another program's) is never replaced or removed, and a job loaded under its name without its file is never taken over or stopped: `house service install` and `house service remove` refuse, and say what to do.
 - **A restart acts only on evidence.** `house service restart`, and so `house update`, restarts Household only when its file is there, the service is loaded, the Household running is the one the service runs, and the service runs this installation's `house`: never while Household runs outside it, nor a service you stopped by hand or one whose last start failed. Each says so, and what to do instead.
 
@@ -148,6 +148,20 @@ WantedBy=default.target
 A service set up from an earlier version of these examples may lack `ExitTimeOut`, `TimeoutStopSec` or `KillMode`, or start `house` itself instead of through `/bin/sh` (macOS then refuses its first start after each update, and launchd tries again ten seconds later): add what it lacks, or stop it, delete it and run `house service install` (which never replaces a file it didn't write).
 
 </details>
+
+## Stop Household
+
+```sh
+house stop
+```
+
+`house stop` stops a Household that runs in the background (as `house onboard` starts it) or in another terminal, the same way Ctrl-C does: it takes no new work, lets work under way save (a sign-in being renewed can take up to two minutes to keep its new tokens), and exits. The command waits until Household has really exited and let go of its state folder, and says so. If that takes longer than two and a half minutes, it says what is still running and exits with an error: Household gives itself two minutes, so something holds it up, and its log says what it was doing. With nothing running, it says so, and that is no error.
+
+A stop doesn't stop your bots' VMs: as through a restart, they run on, and Household picks them up again when it starts. While it is stopped they get no messages and reach no network.
+
+While Household runs as a [login service](#run-it-in-the-background), `house stop` refuses and stops nothing: the service would start it again a few seconds later. Stop it through the service: `house service remove` stops it the same graceful way and keeps it from starting again, until `house service install`. The same goes for a Household that another service runs, which `house stop` names, and for when it can't tell whether one does. A Household from a release before `house stop` (right after an update, say) isn't stopped either: stop it where it runs, or send it SIGTERM (`kill <pid>`), which is the same stop.
+
+Stopping is a command in a terminal on this computer, not something the admin offers: once Household stops there is no admin left to start it again, and bots never get a way to stop it.
 
 ## Check that it runs and read the logs
 

@@ -31,7 +31,7 @@ One backup or restore runs at a time, and Household doesn't start while an expor
 ## Restore or move
 
 1. To move, [install Household](../start/) on the new machine but skip setup: your settings come from the backup.
-2. Stop Household, then run `house import <file>`, `house doctor` and `house start`.
+2. Stop Household (`house stop`), then run `house import <file>`, `house doctor` and `house start`.
 3. Sign in to Claude again if your keys use a Claude sign-in.
 
 A backup records its settings and its database as one pair, taken at one moment, even while Household changes settings meanwhile; import checks the pair before it changes anything, and refuses a backup whose settings or database were changed or swapped since. (The one change the pairing can't see is a config you edit by hand and then put back to the very same text while the export runs: it reads as unchanged, which it then is.) A backup from an earlier release has no such record and is restored as before. Household 0.22 and later still restore a backup made now.
@@ -44,4 +44,4 @@ Import also refuses while a sign-in of this Household was being saved or checked
 
 A backup can hold something the restoring Household has no use for: sign-in data of a harness this version doesn't have, data newer than it reads, or a home or shared skills of a bot or workspace the restored settings don't have. Household never drops that and never puts it where it would be used. It parks it in its own state folder, out of reach of every bot, and `house status` and `house doctor` list it, each with its folder. A later backup carries parked data along. To use it, update Household, or sign in again where you're told to. `house parked` lists it, and the admin's Backup page shows it, each with what it needs. Once Household can use an entry (after an update, say), `house parked restore <entry>` puts it back where it belongs, never over a file already there: replacing one needs Household stopped and `--force`, and what was there is kept aside. A parked ChatGPT sign-in goes back, with Household running, only into a key that still names that account and has no sign-in being saved, checked or removed at that moment; the key then uses it from its next reload. `house parked remove <entry>` deletes an entry for good. Parked homes and shared skills of bots or workspaces you no longer have can only be removed this way, or taken out of the folder by hand.
 
-⚠️ When you move, stop Household on the old machine before you start it on the new one. Otherwise both would answer the same bots.
+⚠️ When you move, stop Household on the old machine before you start it on the new one (`house service remove` if it runs as a login service there, else `house stop`). Otherwise both would answer the same bots.

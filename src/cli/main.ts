@@ -445,7 +445,7 @@ async function restore(paths: Paths, file: string, force: boolean): Promise<void
   // backup lock that is committing (cut off midway) stays, for `--abandon` or a rerun.
   await withBackupLocks(paths.stateDir, "import", async (lock) => {
     if ((await callControl(paths.socket, "/status")) !== undefined) {
-      throw new HouseholdError("the daemon is running: stop it first (Ctrl-C or SIGTERM), then import");
+      throw new HouseholdError("the daemon is running: stop it first (house stop), then import");
     }
     // Nothing else goes in the state dir before the import has checked everything (a refusal leaves it as it was).
     await interruptible(paths, (runtime, signal) => importHousehold({ paths, runtime, log: say, lock }, file, { force, signal }), { outside: true });
@@ -455,7 +455,7 @@ async function restore(paths: Paths, file: string, force: boolean): Promise<void
 /** `house import --abandon`: puts back what a restore cut off midway moved aside (the daemon stopped). */
 async function abandon(paths: Paths, yes: boolean): Promise<void> {
   if ((await callControl(paths.socket, "/status")) !== undefined) {
-    throw new HouseholdError("the daemon is running: stop it first (Ctrl-C or SIGTERM), then abandon");
+    throw new HouseholdError("the daemon is running: stop it first (house stop), then abandon");
   }
   // The daemon's lock first (no start while it puts things back), then the backup lock, which `abandonImport` takes.
   const instance = await holdInstanceLock(paths.stateDir, { holder: "import", makeDir: true });
