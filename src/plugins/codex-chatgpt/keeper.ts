@@ -556,12 +556,26 @@ export class ChatgptKeeper {
     return Promise.all(looks).then(() => {});
   }
 
-  /** Settles once `work` has, or after `ms` (`ctx.timers`), whichever is first; at once when the activation has ended. */
+  /**
+   * Settles once `work` has, after `ms` (`ctx.timers`), or once the activation's signal aborts, whichever is first (the
+   * host cancels its timers as a turn-off begins: a read stalled then would otherwise hold it for good); at once when the
+   * activation has ended. Its listener and timer go on every one of these.
+   */
   private within(work: Promise<void>, ms: number): Promise<void> {
+    const { signal } = this.deps.ctx;
     return new Promise((resolve) => {
       let cancel: Cancel | undefined;
-      const done = () => { cancel?.(); resolve(); };
-      try { cancel = this.deps.ctx.timers.timeout(done, ms); } catch { resolve(); return; }
+      let over = false;
+      const done = () => {
+        if (over) return;
+        over = true;
+        signal.removeEventListener("abort", done);
+        cancel?.();
+        resolve();
+      };
+      if (signal.aborted) { done(); return; }
+      signal.addEventListener("abort", done, { once: true });
+      try { cancel = this.deps.ctx.timers.timeout(done, ms); } catch { done(); return; }
       void work.then(done, done);
     });
   }
