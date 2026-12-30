@@ -270,7 +270,7 @@ test("only the newest five backups are kept", () => {
 });
 
 test("migration 3: browser and dev capabilities left as their templates made them get Node.js 22; edited ones stay", async () => {
-  const { CAPABILITY_TEMPLATES, LEGACY_NODE_INSTALLS } = await import("../../src/builtin-capabilities");
+  const { CAPABILITY_TEMPLATES, LEGACY_NODE_INSTALLS } = await import("../../src/infra/legacy-scout-config");
   const { parseDocument } = await import("yaml");
   const migration = CONFIG_MIGRATIONS.find((each) => each.id === 3)!;
   const doc = parseDocument("houses:\n  work:\n    capabilities: []\n");
@@ -442,7 +442,7 @@ houses:
 
 test("migration 8: the browser, media and dev templates, as they came, say where their installs download from", async () => {
   const { parseDocument } = await import("yaml");
-  const { CAPABILITY_TEMPLATES } = await import("../../src/builtin-capabilities");
+  const { CAPABILITY_TEMPLATES } = await import("../../src/infra/legacy-scout-config");
   const migration = CONFIG_MIGRATIONS.find((each) => each.id === 8)!;
   const template = (name: string) => CAPABILITY_TEMPLATES.find((each) => each.name === name)!;
   const doc = parseDocument("houses:\n  work:\n    capabilities: []\n");
@@ -462,7 +462,7 @@ test("migration 8: the browser, media and dev templates, as they came, say where
 
 test("migration 9: a browser capability with migration 8's install hosts gets Google's storage; one the owner changed stays", async () => {
   const { parseDocument } = await import("yaml");
-  const { CAPABILITY_TEMPLATES, LEGACY_BROWSER_INSTALL_HOSTS } = await import("../../src/builtin-capabilities");
+  const { CAPABILITY_TEMPLATES, LEGACY_BROWSER_INSTALL_HOSTS } = await import("../../src/infra/legacy-scout-config");
   const migration = CONFIG_MIGRATIONS.find((each) => each.id === 9)!;
   const browser = CAPABILITY_TEMPLATES.find((each) => each.name === "browser")!;
   const doc = parseDocument("houses:\n  work:\n    capabilities: []\n  home:\n    capabilities: []\n");

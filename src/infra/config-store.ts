@@ -1,7 +1,6 @@
 import { roleOf } from "../core/agent-profile";
 import { configInboxSchema, type HouseInbox } from "../core/house-inboxes";
-import { scoutBase, scoutBaseChanges, staleDraftMessage, type CapabilityDefinition, type ScoutAgent, type ScoutBase, type ScoutDefinition, type ScoutLimits } from "../core/scouts";
-import { CAPABILITY_TEMPLATES, GENERAL_SCOUT } from "../builtin-capabilities";
+import type { ScoutAgent, ScoutLimits } from "../core/scouts";
 import { NEW_WORKSPACE_FEATURES, featureSettingsSchema, houseFeatureSettingsSchema, type FeatureSettings, type HouseFeatures, type KeptSwitch, type PreviewSettings } from "../core/house-features";
 import { DEFAULT_WORKSPACE_RESOURCES, budgetProblems, gib, liveBudgetExcess, workspaceResourcesSchema, type ResourceAllocation, type PetResources } from "../core/resources";
 import type { SideworkerProfile } from "../core/household";
@@ -23,7 +22,7 @@ import { DEFAULT_SECRET_HEADER, isSourceManaged, KEY_MOVED, SECRET_MOVED, secret
 import { sourceMarkerOf, typedSourceProblem } from "../core/secret-sources";
 import { allowEntryError, formatAllowEntry, parseAllowEntry, parseEndpoint, sameEndpoint, type AllowEntry } from "../core/network-policy";
 import { workspaceProblems, type MessengerBots } from "../core/workspace-problems";
-import { ConfigInvalid, issuesText, ownerIdOf, parseHousehold, problemsInvalid, unknownKindIssue, sideworkerProfilesSchema, scoutDefinitionSchema, scoutLimitsSchema, scoutAgentSchema, configSchemas, type ConfigSchemas } from "./config-schema";
+import { ConfigInvalid, issuesText, ownerIdOf, parseHousehold, problemsInvalid, unknownKindIssue, sideworkerProfilesSchema, scoutLimitsSchema, scoutAgentSchema, configSchemas, type ConfigSchemas } from "./config-schema";
 import { withFileLock } from "./file-lock";
 import { canonicalConfigPath, countFileOf, nextConfigCount, readConfigCount, readConfigCountAsync } from "./config-count";
 import { CONFIG_MIGRATIONS, CONFIG_VERSION, type ConfigMigration } from "./config-migrations";
@@ -69,7 +68,6 @@ export interface EditOptions {
    */
   permit?: unknown;
 }
-export class ScoutRevisionError extends HouseholdError {}
 
 /** A pet's settings as an edit gives them: a field left out stays as it is; null, "" or no aliases removes it. */
 export interface PetFields {
@@ -559,14 +557,11 @@ export class ConfigStore {
       }
       unshared(doc, ["houses", name, "preview"]);
       setIn(doc, ["houses", name, "preview"], doc.createNode(value.preview));
-      // Scouts turned on for the first time: the open tools and the General scout made of them, on a pet's agent.
-      if (value.features.scouts && !house.capabilities?.length && !house.scouts?.length) {
-        const tools = CAPABILITY_TEMPLATES.filter(template => GENERAL_SCOUT.capabilities.includes(template.name));
-        setIn(doc, ["houses", name, "capabilities"], doc.createNode(tools.map(({ label: _label, ...template }) => capabilityDefinitionInput({ ...template, keys: [] }))));
-        setIn(doc, ["houses", name, "scouts"], doc.createNode([scoutDefinitionInput({ ...GENERAL_SCOUT, capabilities: tools.map(tool => tool.name) })]));
-        const pet = house.pets.find(each => each.agent && each.key);
-        // The house's scout agent starts as a pet's: the owner changes it in Scouts → Settings.
-        if (pet && !house.scoutAgent) setIn(doc, ["houses", name, "scoutAgent"], doc.createNode({ agent: pet.agent, key: pet.key, ...(pet.model ? { model: pet.model } : {}) }));
+      // Scouts turned on with no harness chosen for them yet: an enabled bot's harness and key (M6), which the owner
+      // changes in Scouts → Settings. Nothing else is written: there is one standard scout.
+      if (value.features.scouts && !house.scoutAgent) {
+        const pet = house.pets.find(each => each.enabled !== false && each.key);
+        if (pet) setIn(doc, ["houses", name, "scoutAgent"], doc.createNode({ agent: pet.agent ?? DEFAULT_HARNESS, key: pet.key, ...(pet.model ? { model: pet.model } : {}) }));
       }
     });
   }
@@ -641,114 +636,6 @@ export class ConfigStore {
       knownHouse(household, house);
       setIn(doc, ["houses", house, "scoutLimits"], doc.createNode(value));
     });
-  }
-
-  async addScout(house: string, definition: ScoutDefinition): Promise<Household> {
-    const raw = scoutDefinitionInput(definition);
-    scoutDefinitionSchema.parse(raw);
-    return this.edit((doc, household) => {
-      if (knownHouse(household, house).scouts?.some(scout => scout.name === definition.name)) throw new HouseholdError(`scout '${definition.name}' already exists`);
-      append(doc, ["houses", house, "scouts"], raw);
-    });
-  }
-
-  /** Full owner-edited definition. Identity is immutable; scripts retain their exact whitespace. */
-  async updateScout(house: string, name: string, definition: ScoutDefinition): Promise<Household> {
-    if (definition.name !== name) throw new HouseholdError("A scout's name cannot be changed");
-    const raw = scoutDefinitionInput(definition);
-    scoutDefinitionSchema.parse(raw);
-    return this.edit((doc, household) => {
-      const index = knownHouse(household, house).scouts?.findIndex(scout => scout.name === name) ?? -1;
-      if (index < 0) throw new NotFoundError(`unknown scout '${house}/${name}'`);
-      doc.setIn(["houses", house, "scouts", index], doc.createNode(raw));
-    });
-  }
-
-  async updateScoutDocument(house: string, name: string, kind: "instructions", content: string, revision: string): Promise<Household> {
-    return this.edit((doc, household) => {
-      const scouts = knownHouse(household, house).scouts ?? [];
-      const index = scouts.findIndex(scout => scout.name === name);
-      if (index < 0) throw new NotFoundError(`unknown scout '${house}/${name}'`);
-      if (createHash("sha256").update(scouts[index]![kind]).digest("hex") !== revision) throw new ScoutRevisionError("This document changed. Reload it before saving.");
-      doc.setIn(["houses", house, "scouts", index, kind], doc.createNode(content));
-    });
-  }
-
-  async addCapability(house: string, definition: CapabilityDefinition): Promise<Household> {
-    const raw = capabilityDefinitionInput(definition);
-    this.schemas.capabilityDefinition.parse(raw);
-    return this.edit((doc, household) => {
-      if (knownHouse(household, house).capabilities?.some(capability => capability.name === definition.name)) throw new HouseholdError(`capability '${definition.name}' already exists`);
-      append(doc, ["houses", house, "capabilities"], raw);
-    });
-  }
-
-  /** The whole definition (its name never changes); the caller keeps the revision history. */
-  async updateCapability(house: string, name: string, definition: CapabilityDefinition): Promise<Household> {
-    if (definition.name !== name) throw new HouseholdError("A capability's name cannot be changed");
-    const raw = capabilityDefinitionInput(definition);
-    this.schemas.capabilityDefinition.parse(raw);
-    return this.edit((doc, household) => {
-      const index = knownHouse(household, house).capabilities?.findIndex(capability => capability.name === name) ?? -1;
-      if (index < 0) throw new NotFoundError(`unknown capability '${house}/${name}'`);
-      doc.setIn(["houses", house, "capabilities", index], doc.createNode(raw));
-    });
-  }
-
-  /** Refused while a scout uses it. Its keys keep their restriction: they never become the pets'. */
-  async removeCapability(house: string, name: string): Promise<Household> {
-    return this.edit((doc, household) => {
-      const found = knownHouse(household, house);
-      const index = found.capabilities?.findIndex(capability => capability.name === name) ?? -1;
-      if (index < 0) throw new NotFoundError(`unknown capability '${house}/${name}'`);
-      const users = (found.scouts ?? []).filter(scout => scout.capabilities.includes(name)).map(scout => scout.name);
-      if (users.length) throw new HouseholdError(`capability '${name}' is used by ${users.join(", ")}`);
-      doc.deleteIn(["houses", house, "capabilities", index]);
-    });
-  }
-
-  /**
-   * Removes a scout and its own capability, in one edit: apart, either half is a config that does not hold (a routine
-   * scout without its own limit is open; an own capability without its scout belongs to no one).
-   */
-  async removeScout(house: string, name: string): Promise<Household> {
-    return this.edit((doc, household) => {
-      const found = knownHouse(household, house), index = found.scouts?.findIndex(scout => scout.name === name) ?? -1;
-      if (index < 0) throw new NotFoundError(`unknown scout '${house}/${name}'`);
-      const own = found.capabilities?.findIndex(capability => capability.owner === name) ?? -1;
-      if (own >= 0) doc.deleteIn(["houses", house, "capabilities", own]);
-      doc.deleteIn(["houses", house, "scouts", index]);
-      // Keep any secret restriction: deleting a scout must never expose its keys to pets.
-    });
-  }
-
-  /**
-   * A scout and its own capability, created or replaced in one edit (a bot's draft its owner applied): written apart,
-   * the config between the two may not hold (a routine scout whose own host limit is not there yet). `own` undefined
-   * leaves its own capability as it is. `dryRun`: every check an edit makes, nothing written. `expected`: the scout as
-   * the caller last saw it (`scoutBase`); one changed since is refused here, under the config's lock, so that no edit
-   * landing in between is overwritten.
-   */
-  async putScout(house: string, definition: ScoutDefinition, own: CapabilityDefinition | undefined, { dryRun = false, expected }: { dryRun?: boolean; expected?: ScoutBase } = {}): Promise<Household> {
-    const raw = scoutDefinitionInput(definition);
-    scoutDefinitionSchema.parse(raw);
-    if (own && own.owner !== definition.name) throw new HouseholdError(`capability '${own.name}' is not the own capability of scout '${definition.name}'`);
-    const ownRaw = own && capabilityDefinitionInput(own);
-    if (ownRaw) this.schemas.capabilityDefinition.parse(ownRaw);
-    return this.edit((doc, household) => {
-      const found = knownHouse(household, house), index = found.scouts?.findIndex(scout => scout.name === definition.name) ?? -1;
-      const changes = expected ? scoutBaseChanges(expected, scoutBase(found, definition.name), definition.name) : [];
-      if (changes.length) throw new ScoutRevisionError(staleDraftMessage(definition.name, changes));
-      if (index < 0) append(doc, ["houses", house, "scouts"], raw);
-      else doc.setIn(["houses", house, "scouts", index], doc.createNode(raw));
-      // What it wrote: the scout (and its own capability), where the parsed lists have them.
-      const touched: PropertyKey[][] = [["houses", house, "scouts", index < 0 ? found.scouts?.length ?? 0 : index]];
-      if (!ownRaw) return touched;
-      const at = found.capabilities?.findIndex(capability => capability.owner === definition.name) ?? -1;
-      if (at < 0) append(doc, ["houses", house, "capabilities"], ownRaw);
-      else doc.setIn(["houses", house, "capabilities", at], doc.createNode(ownRaw));
-      return [...touched, ["houses", house, "capabilities", at < 0 ? found.capabilities?.length ?? 0 : at]];
-    }, dryRun);
   }
 
   /** `options.beforeWrite`: run under the lock once the edit holds, before it is written (a refusal there writes nothing). */
@@ -893,9 +780,25 @@ export class ConfigStore {
     return this.edit((doc, household) => {
       if (expected && JSON.stringify(knownHouse(household, houseName).secrets?.find(s => s.name === name)) !== JSON.stringify(expected)) throw new HouseholdError("Secret changed while awaiting approval");
       if (!(knownHouse(household, houseName).secrets ?? []).some((secret) => secret.name === name)) throw new NotFoundError(`unknown secret '${name}'`);
-      const users = [knownHouse(household, houseName)].flatMap(house => (house.capabilities ?? []).filter(capability => capability.keys.some(key => key.secret === name)).map(capability => `${house.name}/${capability.name}`));
-      if (users.length) throw new HouseholdError(`secret '${name}' is in use by ${users.join(", ")}`);
+      // An earlier release's capability key naming it is inert (scouts v2.2 §1): it never keeps a secret from going.
       doc.deleteIn(["houses", houseName, "secrets", name]);
+    });
+  }
+
+  /**
+   * "Hide from bots" (amendment 5): hidden, a secret is never a bot's or sideworker's, not even as a placeholder. It
+   * reuses the field earlier releases read the same way: hiding writes `onlyForCapabilities: []` (a secret already
+   * hidden, by either legacy field, is left byte for byte); showing removes both legacy fields. No new field, so going
+   * back to an earlier release reads it as it was meant.
+   */
+  async setSecretHidden(houseName: string, name: string, hidden: boolean): Promise<Household> {
+    return this.edit((doc, household) => {
+      const current = (knownHouse(household, houseName).secrets ?? []).find((secret) => secret.name === name);
+      if (!current) throw new NotFoundError(`unknown secret '${name}'`);
+      const path = ["houses", houseName, "secrets", name];
+      const marked = doc.hasIn([...path, "onlyForCapabilities"]) || doc.hasIn([...path, "onlyForScouts"]);
+      if (hidden && !marked) setIn(doc, [...path, "onlyForCapabilities"], doc.createNode([]));
+      if (!hidden) { doc.deleteIn([...path, "onlyForCapabilities"]); doc.deleteIn([...path, "onlyForScouts"]); }
     });
   }
 
@@ -905,7 +808,6 @@ export class ConfigStore {
       knownKey(household, name);
       const users = household.houses.flatMap((house) => [
         ...(house.scoutAgent?.key === name ? [`${house.name}/scouts`] : []),
-        ...(house.scouts ?? []).filter(scout => scout.agent?.key === name).map(scout => `${house.name}/scout:${scout.name}`),
         ...house.pets.filter((pet) => pet.key === name).map((pet) => `${house.name}/${pet.name}`),
         ...(house.sideworkerProfiles ?? []).filter(profile => profile.key === name).map(profile => `${house.name}/sideworker-profile:${profile.name}`),
       ]);
@@ -996,7 +898,7 @@ export class ConfigStore {
 
   async removeReferences(house: string, pet: string): Promise<Household> {
     const named = (found: House) => found.channels.some((channel) => channel.pets.includes(pet) || channel.default === pet)
-      || (found.volumes ?? []).some((volume) => volume.bots.includes(pet)) || (found.scouts ?? []).some((scout) => scout.routine?.includes(pet))
+      || (found.volumes ?? []).some((volume) => volume.bots.includes(pet)) || (found.legacyScouts?.scouts ?? []).some((scout) => scout.routine?.includes(pet))
       || (found.inboxes ?? []).some((inbox) => inbox.pets.includes(pet) || inbox.quiet.includes(pet));
     // A workspace gone from the config names no bot any more: nothing is left to clear.
     const loaded = await this.load();
@@ -1551,8 +1453,9 @@ function removeReferences(doc: Document, found: House, pet: string): void {
   });
   // Its volumes stay for their other bots (or none): the folders are the owner's, not the bot's.
   for (const volume of found.volumes ?? []) if (volume.bots.includes(pet)) removeItems(doc, ["houses", house, "volumes", volume.name, "bots"], (item) => item === pet);
-  // Its routine trust goes with it: a bot made later under its name starts strict.
-  (found.scouts ?? []).forEach((scout, index) => { if (scout.routine?.includes(pet)) removeItems(doc, ["houses", house, "scouts", index, "routine"], (item) => item === pet); });
+  // An earlier release's routine list naming it (inert now) loses it too: going back, a bot made later under its name
+  // starts strict there. The one narrowing edit Household makes to the legacy sections.
+  (found.legacyScouts?.scouts ?? []).forEach((scout, index) => { if (scout.routine?.includes(pet)) removeItems(doc, ["houses", house, "scouts", index, "routine"], (item) => item === pet); });
   // Its inbox subscriptions too: a bot made later under its name is subscribed to none. An inbox that delivers silently
   // to it alone would be left with no one: the owner decides first.
   const problem = referencesProblem(found, pet);
@@ -1844,13 +1747,4 @@ function append(doc: Document, path: string[], value: unknown): void {
   else setIn(doc, path, doc.createNode([value]));
 }
 
-/** The domain network has parsed endpoints; YAML and HTTP inputs use their familiar host:port spelling. */
-export function scoutDefinitionInput(scout: ScoutDefinition) {
-  return { ...scout };
-}
 
-/** The domain network has parsed endpoints; YAML and HTTP inputs use their host:port spelling. */
-export function capabilityDefinitionInput(capability: CapabilityDefinition) {
-  const { installHosts, ...rest } = capability;
-  return { ...rest, network: { any: capability.network.any, allow: capability.network.allow.map(formatAllowEntry) }, ...(installHosts?.length ? { installHosts: installHosts.map(formatAllowEntry) } : {}) };
-}

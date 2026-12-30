@@ -18,6 +18,8 @@ import { botReference, NAME_PATTERN, PET_NAME_HINT, PET_NAME_PATTERN } from "../
 import { allowEntryError, parseAllowEntry, parseEndpoint } from "../core/network-policy";
 import { volumeFieldsSchema, volumePathProblem } from "../core/volumes";
 import type { ConfigIssue, WorkspaceProblem } from "../core/workspace-problems";
+import type { LegacyScouts } from "../core/scouts";
+import { legacyScoutSchemas, legacyScoutsOf, withoutScoutTimeout } from "./legacy-scout-config";
 
 const name = z.string().regex(NAME_PATTERN, `must match ${NAME_PATTERN.source}`);
 /** A bot's own name (its entry's key). */
@@ -259,37 +261,6 @@ export const scoutAgentSchema = z.strictObject({
   reasoningEffort: z.string().trim().min(1).max(64).optional(),
   mode: z.string().trim().min(1).max(64).optional(),
 });
-export const scoutDefinitionSchema = z.strictObject({
-  name, title: petTitle.optional(), emoji: emoji.optional(),
-  description: z.string().trim().min(1).max(1000),
-  instructions: z.string().max(100_000).default(""),
-  capabilities: z.array(name).max(32).default([]).refine(names => new Set(names).size === names.length, "A capability is listed twice"),
-  workspace: z.strictObject({
-    repo: z.string().trim().max(2048).refine(repo => { try { return new URL(repo).protocol === "https:"; } catch { return false; } }, "Use an https:// repository URL"),
-    branch: z.string().trim().min(1).max(255).regex(/^[A-Za-z0-9._\/-]+$/, "A branch name").optional(),
-  }).optional(),
-  agent: scoutAgentSchema.optional(),
-  resources: z.strictObject({ cpus: petCpuSchema.optional(), memoryMiB: petMemorySchema.optional() }).optional(),
-  /** Bots that run it without asking; the house checks they are its bots and that the scout's network is closed. */
-  routine: z.array(petName).max(64).refine(names => new Set(names).size === names.length, "A bot is listed twice").optional(),
-});
-export const scoutDefinitionsSchema = z.array(scoutDefinitionSchema).superRefine((scouts, ctx) => {
-  if (new Set(scouts.map(scout => scout.name)).size !== scouts.length) ctx.addIssue({ code: "custom", message: "Scout names must be unique within a workspace" });
-});
-
-/**
- * Fields earlier scouts carried and blueprints do not: their own keys, login, files, setup and network (v1); who may
- * call them (every run is approved now). An earlier scout's agent (a name, with key, model… beside it) and resources
- * were required, not chosen: they go too, and it runs on the house's. Dropped on load, not migrated; the entry
- * stays, so the YAML and the parsed list keep the same order (edits address scouts by index).
- */
-const LEGACY_SCOUT_FIELDS = ["setup", "network", "secrets", "login", "files", "call", "key", "model", "reasoningEffort", "mode"];
-const legacyScout = (scout: Record<string, unknown>) => typeof scout.agent === "string"
-  ? Object.fromEntries(Object.entries(scout).filter(([key]) => !LEGACY_SCOUT_FIELDS.includes(key) && key !== "agent" && key !== "resources"))
-  : Object.fromEntries(Object.entries(scout).filter(([key]) => !LEGACY_SCOUT_FIELDS.includes(key)).map(([key, value]) => [key, key === "resources" ? withoutTimeout(value) : value]));
-/** Scouts once had a maximum run time; now they run until they finish or are stopped. The config store drops it. */
-const withoutTimeout = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? Object.fromEntries(Object.entries(value).filter(([key]) => key !== "timeoutMinutes")) : value;
-const scoutsInput = z.preprocess((raw) => Array.isArray(raw) ? raw.map(scout => scout && typeof scout === "object" ? legacyScout(scout as Record<string, unknown>) : scout) : raw, scoutDefinitionsSchema);
 
 // Port 0: any free port (tests).
 const port = z.number().int().min(0).max(65535).optional();
@@ -297,8 +268,8 @@ const daemon = z.strictObject({ agentPort: port, webPort: port });
 
 
 /**
- * The schemas that check environment variable names (a secret's, a capability key's): household.yaml as written and a
- * capability, for `reservedEnv`, the prefixes the harnesses keep for themselves (`envProblem`).
+ * The schemas that check environment variable names (a secret's, a legacy capability key's): household.yaml as written,
+ * for `reservedEnv`, the prefixes the harnesses keep for themselves (`envProblem`).
  */
 export function configSchemas(reservedEnv: readonly string[]) {
   const secret = z.strictObject({
@@ -313,43 +284,24 @@ export function configSchemas(reservedEnv: readonly string[]) {
     const problem = sourceHeaderProblem(secret.value, secret.header ?? DEFAULT_SECRET_HEADER);
     if (problem) ctx.addIssue({ code: "custom", path: ["header"], message: problem });
   });
-  // A secret written for v1 scouts (onlyForScouts) stays restricted, to no capability, until its owner picks some.
+  // A secret written for v1 scouts (onlyForScouts) stays hidden from bots, as one with `onlyForCapabilities` does.
   const secretInput = z.preprocess((raw) => {
     if (!raw || typeof raw !== "object" || !("onlyForScouts" in raw)) return raw;
     const { onlyForScouts: _old, ...rest } = raw as Record<string, unknown>;
     return { onlyForCapabilities: [], ...rest };
   }, secret);
-  const capabilityKey = z.discriminatedUnion("via", [
-    z.strictObject({ secret: name, via: z.literal("gateway") }),
-    z.strictObject({ secret: name, via: z.literal("vm"), env: z.string().superRefine((value, ctx) => { const problem = envProblem(value, reservedEnv); if (problem) ctx.addIssue({ code: "custom", message: problem }); }) }),
-  ]);
-  const capabilityDefinitionSchema = z.strictObject({
-    name,
-    description: z.string().trim().max(1000).default(""),
-    install: z.string().max(100_000).default(""),
-    network: z.strictObject({ any: z.boolean().default(true), allow: list(endpoint) }).default({ any: true, allow: [] }),
-    // Exact hosts only: a wildcard would open setup to hosts anyone can set up.
-    installHosts: list(endpoint).refine(entries => entries.every(entry => !entry.host.startsWith("*")), "Install hosts are exact hosts, without wildcards").optional(),
-    keys: z.array(capabilityKey).max(32).default([]),
-    owner: name.optional(),
-  }).superRefine((capability, ctx) => {
-    const ids = capability.keys.map(key => key.secret);
-    if (new Set(ids).size !== ids.length) ctx.addIssue({ code: "custom", path: ["keys"], message: "A secret is listed twice" });
-    if (!capability.network.any && capability.network.allow.length === 0) ctx.addIssue({ code: "custom", path: ["network"], message: "Name at least one host, or choose Any" });
-  });
-  const capabilityDefinitionsSchema = z.array(capabilityDefinitionSchema).superRefine((capabilities, ctx) => {
-    if (new Set(capabilities.map(capability => capability.name)).size !== capabilities.length) ctx.addIssue({ code: "custom", message: "Capability names must be unique within a workspace" });
-  });
+  // Earlier releases' scouts, capabilities and default scout: read by the frozen legacy reader, inert (scouts v2.2 §1).
+  const legacy = legacyScoutSchemas(reservedEnv);
   const house = z.strictObject({
     secrets: map(secretInput),
     resources: workspaceResourcesSchema.optional(),
     inboxes: houseInboxesSchema.optional(),
-    capabilities: capabilityDefinitionsSchema.optional(),
-    scouts: scoutsInput.optional(),
-    scoutLimits: z.preprocess(withoutTimeout, scoutLimitsSchema).optional(),
+    /** Legacy, inert since v0.29: kept as written (`legacyScoutsOf`). */
+    capabilities: legacy.capabilities.optional(),
+    scouts: legacy.scouts.optional(),
+    scoutLimits: z.preprocess(withoutScoutTimeout, scoutLimitsSchema).optional(),
     scoutAgent: scoutAgentSchema.optional(),
-    /** Legacy: the capabilities pets once assembled a scout from. The config store turns it into the General scout. */
-    defaultScout: z.unknown().optional(),
+    defaultScout: legacy.defaultScout.optional(),
     features: featureSwitchesSchema.optional(),
     preview: previewSettingsSchema.optional(),
     /** Legacy: sideworkers' default VM size. Bots size each one now; dropped on load, and migration 6 removes it. */
@@ -368,7 +320,7 @@ export function configSchemas(reservedEnv: readonly string[]) {
 
   /** household.yaml as written (an empty file is YAML null too). */
   const householdFileSchema = z.strictObject({ version: z.number().int().min(0).optional(), timezone: z.string().max(100).refine(validTimezone, "Expected an IANA timezone").optional(), daemon: daemon.optional(), keys: map(key), houses: map(house), plugins }).nullable();
-  return { householdFile: householdFileSchema, capabilityDefinition: capabilityDefinitionSchema };
+  return { householdFile: householdFileSchema };
 }
 /** `configSchemas`' answer. */
 export type ConfigSchemas = ReturnType<typeof configSchemas>;
@@ -451,6 +403,12 @@ function readChannel(kinds: ChannelKinds, path: PropertyKey[], channel: { kind: 
   return { ...common, ...splitFields(read.data) };
 }
 
+/** What a workspace still holds of earlier releases' scouts, as names and counts (inert): none when it holds none. */
+const legacyOf = (value: Parameters<typeof legacyScoutsOf>[0]): { legacyScouts?: LegacyScouts } => {
+  const found = legacyScoutsOf(value);
+  return found ? { legacyScouts: found } : {};
+};
+
 /** The names of a `plugins` map's sections, when it has any: nothing of what they hold. */
 const sectionsOf = (plugins: Record<string, unknown> | null | undefined): { pluginSections?: string[] } => {
   const names = Object.keys(plugins ?? {});
@@ -481,8 +439,7 @@ export function parseHousehold(raw: unknown, source: string, kinds: ChannelKinds
       ...(Object.keys(value.secrets).length ? { secrets: Object.entries(value.secrets).map(([name, { header, ...secret }]) => ({ name, ...secret, header: header ?? DEFAULT_SECRET_HEADER })) } : {}),
       ...(value.resources ? { resources: value.resources } : {}),
       ...(value.inboxes ? { inboxes: value.inboxes } : {}),
-      ...(value.capabilities ? { capabilities: value.capabilities } : {}),
-      ...(value.scouts ? { scouts: value.scouts } : {}),
+      ...legacyOf(value),
       ...(value.scoutLimits ? { scoutLimits: value.scoutLimits } : {}),
       ...(value.scoutAgent ? { scoutAgent: value.scoutAgent } : {}),
       ...(value.features ? { features: value.features } : {}),

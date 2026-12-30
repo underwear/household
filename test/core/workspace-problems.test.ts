@@ -83,7 +83,7 @@ test("a channel of a kind this build does not know is weighed against nothing: n
   expect(workspaceProblems(household.houses, withHttpKinds()).map(({ house, reason }) => `${house}: ${reason}`)).toEqual(["work: channel 4's settings: chat: must be a Telegram chat id (a private chat's: your user id, digits)"]);
 });
 
-test("what is wrong with a channel's settings is said field by field (no value), in the pause and on the channel; a scout's, capability's and volume's by place", () => {
+test("what is wrong with a channel's settings is said field by field (no value), in the pause and on the channel; earlier releases' scouts and capabilities, inert, are never judged", () => {
   const household = read(`houses:
   work:
     network: {allow: []}
@@ -102,8 +102,6 @@ test("what is wrong with a channel's settings is said field by field (no value),
   expect(workspaceProblemReasons(household.houses, "work", withHttpKinds())).toEqual([
     "channel 1's settings: port: a port is 1 to 65535",
     "channel 1's settings: a field its kind doesn't have",
-    "capability 1's key 2 is no secret of this workspace",
-    "scout blueprint 1's capability 2 is none this workspace has",
   ]);
   expect(unavailableWords(household.houses[0]!.channels[0]!)).toBe("its settings are not ones its kind takes (port: a port is 1 to 65535; a field its kind doesn't have); its workspace is paused until they are fixed");
   expect(workspaceProblemReasons(household.houses, "work", withHttpKinds()).join(" ")).not.toContain("secret-pasted-here");

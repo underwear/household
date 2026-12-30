@@ -1,6 +1,6 @@
 import { roleOf } from "./agent-profile";
 import type { HouseInbox } from "./house-inboxes";
-import type { CapabilityDefinition, ScoutAgent, ScoutDefinition, ScoutLimits } from "./scouts";
+import type { LegacyScouts, ScoutAgent, ScoutImage, ScoutLimits } from "./scouts";
 import type { FeatureSwitches, PreviewSettings } from "./house-features";
 import type { Place } from "./channel";
 import type { ChannelConfig } from "./channels";
@@ -19,7 +19,13 @@ export interface Pet {
   chatPlace?: string;
   /** Runtime-only parent conversation captured when a helper was spawned. */
   originPlace?: string;
-  scout?: { /** Runtime-only: a capability's test install (`Scouts.expanded`), which talks to nobody: no place in a built-in channel. */ probe?: true; gatewaySecrets?: import("./secrets").PlacedSecret[]; /** The capabilities it was made of: its keys must be restricted to one of them. */ capabilities?: string[]; definition: string; parent: string; homePath: string; skillsPath?: string; instructions: string; env?: Record<string, string>; setup?: string; network: NetworkPolicy; /** Open besides `network` only while its install scripts run (`scoutInstallHosts`). */ setupNetwork?: import("./network-policy").AllowEntry[] };
+  /**
+   * Runtime-only: a scout run (`Scouts.expanded`). `gatewaySecrets`: the workspace secrets the owner approved for it,
+   * each frozen to its usable hosts and its binding (amendments 3, 4); `skillsPath`: Household's read-only scout skill,
+   * its only skill (none: its VM is never made); `image`: what it was approved on; `setup`: what runs before its agent (only the `/work` link, until
+   * the standard scout image carries it: P1.3).
+   */
+  scout?: { gatewaySecrets?: import("./secrets").PlacedSecret[]; definition: string; parent: string; homePath: string; skillsPath?: string; instructions: string; network: NetworkPolicy; image?: ScoutImage; setup?: string };
   /** Runtime-only worker identity; workers are persisted separately from configured pets. */
   sideworker?: { parent: string; cwd: string; parentHome?: string; /** Its own git worktree's branch, when it has one. */ branch?: string };
   /** False temporarily stops the pet; omission means enabled. */
@@ -95,10 +101,10 @@ export interface House {
   secrets?: Secret[];
   resources?: import("./resources").PetResources;
   inboxes?: HouseInbox[];
-  capabilities?: CapabilityDefinition[];
-  scouts?: ScoutDefinition[];
+  /** What it still holds of earlier releases' scouts, names and counts only: inert since v0.29 (infra/legacy-scout-config.ts). */
+  legacyScouts?: LegacyScouts;
   scoutLimits?: Partial<ScoutLimits>;
-  /** The agent of every scout of the house that does not set its own. */
+  /** The harness every scout of the workspace runs on. */
   scoutAgent?: ScoutAgent;
   /** Its features' switches as written (`core/house-features.ts`): those this build has are read, any other kept and ignored. */
   features?: FeatureSwitches;
@@ -162,8 +168,8 @@ export function assertCanCreateHouse(household: Household, name: string): void {
 }
 
 /**
- * `house` without its pets `names`, and without them in its channels (a channel's default among them dropped), inboxes,
- * volumes and scouts' routine lists: as if they were not configured. For pets Household holds back for now.
+ * `house` without its pets `names`, and without them in its channels (a channel's default among them dropped), inboxes
+ * and volumes: as if they were not configured. For pets Household holds back for now.
  */
 export function withoutPets(house: House, names: ReadonlySet<string>): House {
   if (!house.pets.some((pet) => names.has(pet.name))) return house;
@@ -174,7 +180,6 @@ export function withoutPets(house: House, names: ReadonlySet<string>): House {
     channels: house.channels.map(({ default: first, ...channel }) => ({ ...channel, pets: kept(channel.pets), ...(first === undefined || names.has(first) ? {} : { default: first }) })),
     ...(house.inboxes ? { inboxes: house.inboxes.map((inbox) => ({ ...inbox, pets: kept(inbox.pets), quiet: kept(inbox.quiet) })) } : {}),
     ...(house.volumes ? { volumes: house.volumes.map((volume) => ({ ...volume, bots: kept(volume.bots) })) } : {}),
-    ...(house.scouts ? { scouts: house.scouts.map((scout) => scout.routine ? { ...scout, routine: kept(scout.routine) } : scout) } : {}),
   };
 }
 

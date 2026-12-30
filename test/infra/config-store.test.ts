@@ -14,10 +14,7 @@ import { houseFeatures, unknownFeatures } from "../../src/core/house-features";
 import { callerOwner, channelKey, channelName, type ChannelKindSpec } from "../../src/core/channels";
 import { unavailableWords } from "../../src/app/channels";
 import { z } from "zod";
-import { configSchemas, issuesText, scoutDefinitionSchema } from "../../src/infra/config-schema";
-
-/** A capability as the config store checks it (with no harness's reserved names: none matter here). */
-const capabilityDefinitionSchema = configSchemas([]).capabilityDefinition;
+import { issuesText } from "../../src/infra/config-schema";
 import { tempDir } from "../helpers";
 
 function store(initial?: string) {
@@ -968,12 +965,6 @@ test("what keeps a workspace from applying, though the config reads, is refused 
   await expect(config.addChannel("home", { kind: "telegram-dm", token: "11:aa", chat: "2" })).rejects.toThrow(refused("✖ houses.home.channels[0].token: the same bot as workspace work's, and a bot serves one workspace"));
   // (One chat, one mode is Telegram's plugin's rule now: its messenger refuses the later one, not the config.)
   await expect(config.addSecret("work", "two", { value: "v", hosts: ["b.example.com"], env: "TOKEN" })).rejects.toThrow(refused("✖ secrets 'one' and 'two' use the same environment variable 'TOKEN' in workspace 'work'"));
-  await expect(config.addCapability("work", capabilityDefinitionSchema.parse({ name: "heroku", owner: "nobody" }))).rejects.toThrow(refused("✖ capability 'work/heroku' belongs to unknown scout blueprint 'nobody'"));
-  await expect(config.addScout("work", scoutDefinitionSchema.parse({ name: "s1", description: "d", capabilities: ["missing"] }))).rejects.toThrow(refused("✖ scout 'work/s1': unknown capability 'missing'"));
-  await expect(config.addScout("work", scoutDefinitionSchema.parse({ name: "s1", description: "d", routine: ["ghost"] }))).rejects.toThrow(refused("✖ scout 'work/s1' is routine for unknown bot 'ghost'\n✖ scout 'work/s1' cannot be routine: reaches the open internet. Limit its network to exact hosts first, or remove its routine bots"));
-  await config.addScout("work", scoutDefinitionSchema.parse({ name: "s2", description: "d" }));
-  await config.addCapability("work", capabilityDefinitionSchema.parse({ name: "own", owner: "s2" }));
-  await expect(config.addScout("work", scoutDefinitionSchema.parse({ name: "s1", description: "d", capabilities: ["own"] }))).rejects.toThrow(refused("✖ scout 'work/s1': 'own' is another blueprint's own capability"));
   await config.setHouseFeatures("work", { features: { inboxes: true }, preview: { bindAddress: "127.0.0.1", publicHost: "127.0.0.1" } });
   await expect(config.putInbox("work", { name: "feed", title: "Feed", enabled: true, intervalSeconds: 3600, channel: "1", pets: ["sibling"], quiet: [], delivery: "announce", initial: "new", source: { kind: "telegram-bot", token: "11:zzzzzzzzzzzzzzzzzzzzzzzz" } } as never, true)).rejects.toThrow(refused("✖ Inbox 'work/feed': Telegram bot is already used by a channel or another inbox. Use a dedicated bot."));
   expect(workspaceProblems((await config.load()).houses, withHttpKinds())).toEqual([]);

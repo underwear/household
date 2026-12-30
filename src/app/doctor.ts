@@ -325,7 +325,7 @@ export async function doctor({ paths, config, agents = knownAgents(), run, image
       }
       findings.push(...vmFindings(status), ...placementFindings(status, findings), ...degradedFindings(status), ...channelProblemFindings(status), ...signedOutFindings(status), ...pluginFindings(status), ...paused);
       if (status.strayErrors) findings.push({ ok: true, warning: true, text: strayErrorsLine(status.strayErrors) });
-      findings.push(...outboundFindings(status), ...connectorRecordFindings(status), ...destinationFindings(status), ...sourceSecretFindings(status), ...signinDeletionFindings(status), ...orphanedSourceFindings(status), ...downgradeFindings(status));
+      findings.push(...outboundFindings(status), ...connectorRecordFindings(status), ...destinationFindings(status), ...sourceSecretFindings(status), ...signinDeletionFindings(status), ...orphanedSourceFindings(status), ...downgradeFindings(status), ...oldScoutsFindings(status));
     }
   } catch (error) {
     findings.push({ ok: false, text: `daemon: does not answer properly (${(error as Error).message})` });
@@ -424,6 +424,9 @@ export const outboundFindings = (status: Pick<StatusReport, "outboundOverrides">
   status.outboundOverrides?.length ? [{ ok: true, warning: true, text: outboundOverridesLine(status.outboundOverrides) }] : [];
 
 /** Plugins off whose records an older Household would misread (`StatusReport.downgrade`): a warning each. */
+/** Earlier releases' scouts left, inert (`StatusReport.oldScouts`): an info line, what is left and where to look. */
+export const oldScoutsFindings = (status: Pick<StatusReport, "oldScouts">): Finding[] =>
+  status.oldScouts ? [{ ok: true, text: status.oldScouts.summary }] : [];
 export const downgradeFindings = (status: Pick<StatusReport, "downgrade">): Finding[] =>
   (status.downgrade ?? []).map((text): Finding => ({ ok: true, warning: true, text }));
 

@@ -1,6 +1,6 @@
 import { botFindings, channelFindings, channelKey, type ChannelConfig, type ChannelKinds } from "./channels";
 import type { House } from "./household";
-import { blueprintCapabilities, blueprintNetwork, routineBlocker, scoutProblems } from "./scouts";
+import { hiddenFromBots } from "./secrets";
 import { nestingIn } from "./volumes";
 
 /** One thing wrong in household.yaml, and where: the path into the document (`[]`: the config as a whole). */
@@ -72,8 +72,8 @@ export function inboxBotFindings(houses: House[], bots: MessengerBots): { house:
 /**
  * What keeps each workspace of `houses` from applying, in the config check's order: its channels' own fields its kind
  * refuses, then its channels, the bots two workspaces' channels share, the inboxes on a bot already read (told apart by
- * `bots`; none: not weighed), then by workspace its volumes, capabilities and scout blueprints, then its secrets that
- * share an environment variable. A problem between two workspaces is the later one's (a bot), or each one's (volumes
+ * `bots`; none: not weighed), then by workspace its volumes, then its secrets that share an environment variable (both
+ * for bots). A problem between two workspaces is the later one's (a bot), or each one's (volumes
  * nested across workspaces). Not what the config's shape refuses (the schema's: then it does not read at all), and not
  * a channel of a kind this build does not know (that channel is unavailable, its workspace runs). `kinds`: the channel
  * kinds the config was read with.
@@ -103,27 +103,7 @@ export function workspaceProblems(houses: House[], kinds: ChannelKinds, bots?: M
       const nested = nestingIn(houses, house.name, volume.name, volume.path, volume.access);
       if (nested) at([], `volume '${house.name}/${volume.name}': ${nested}`, nested.startsWith("That folder holds") ? `volume ${index + 1} is read-write, and its folder holds another volume's` : `volume ${index + 1}'s folder is inside a read-write volume's`);
     }
-    const capabilities = house.capabilities ?? [];
-    for (const [index, capability] of capabilities.entries()) for (const [which, key] of capability.keys.entries()) {
-      const secret = (house.secrets ?? []).find(item => item.name === key.secret);
-      if (!secret || !secret.onlyForCapabilities?.includes(capability.name))
-        at(["houses", house.name, "capabilities", index], `capability '${house.name}/${capability.name}' key '${key.secret}' must be a secret restricted to this capability and workspace`, `capability ${index + 1}'s key ${which + 1} is ${secret ? "a secret not restricted to this capability" : "no secret of this workspace"}`);
-    }
-    for (const [index, capability] of capabilities.entries()) if (capability.owner && !house.scouts?.some(scout => scout.name === capability.owner))
-      at(["houses", house.name, "capabilities", index], `capability '${house.name}/${capability.name}' belongs to unknown scout blueprint '${capability.owner}'`, `capability ${index + 1} belongs to a scout blueprint this workspace doesn't have`);
-    for (const [index, scout] of (house.scouts ?? []).entries()) {
-      const here = ["houses", house.name, "scouts", index];
-      const which = `scout blueprint ${index + 1}`;
-      for (const [listed, name] of scout.capabilities.entries()) if (capabilities.find(capability => capability.name === name)?.owner) at(here, `scout '${house.name}/${scout.name}': '${name}' is another blueprint's own capability`, `${which}'s capability ${listed + 1} is another blueprint's own`);
-      const own = scoutProblems({ capabilities: blueprintCapabilities(scout, capabilities) }, capabilities, secret => (house.secrets ?? []).find(item => item.name === secret)?.env);
-      // `scoutProblems` says the capabilities it lacks first, in the blueprint's order, then the variables put twice.
-      const missing = blueprintCapabilities(scout, capabilities).flatMap((name) => capabilities.some(capability => capability.name === name) ? [] : [scout.capabilities.indexOf(name)]);
-      for (const problem of own) at(here, `scout '${house.name}/${scout.name}': ${problem}`, problem.startsWith("unknown capability") ? `${which}'s capability ${(missing.shift() ?? -1) + 1} is none this workspace has` : `${which} puts one environment variable in its VM twice, from its capabilities' keys`);
-      // Routine skips the owner's Run and Pass: only for a scout that reaches listed hosts alone, so a bot's errand cannot carry its data anywhere.
-      for (const bot of scout.routine ?? []) if (!house.pets.some(pet => pet.name === bot)) at(here, `scout '${house.name}/${scout.name}' is routine for unknown bot '${bot}'`, `${which} is routine for a bot this workspace doesn't have`);
-      const blocker = scout.routine?.length ? routineBlocker(blueprintNetwork(scout, capabilities)) : undefined;
-      if (blocker) at(here, `scout '${house.name}/${scout.name}' cannot be routine: ${blocker[0]!.toLowerCase()}${blocker.slice(1)}. Limit its network to exact hosts first, or remove its routine bots`, `${which} is routine, and its network is not limited to exact hosts`);
-    }
+    // Earlier releases' scouts, capabilities and routine lists are inert (scouts v2.2 §1): never judged here.
   }
   for (const house of houses) {
     const secrets = house.secrets ?? [];
@@ -131,7 +111,8 @@ export function workspaceProblems(houses: House[], kinds: ChannelKinds, bots?: M
       const first = secrets[i]!;
       for (const [offset, second] of secrets.slice(i + 1).entries()) {
         if (first.env !== second.env) continue;
-        const sharedRecipients = first.onlyForCapabilities === undefined && second.onlyForCapabilities === undefined || !!first.onlyForCapabilities?.some(capability => second.onlyForCapabilities?.includes(capability));
+        // Both in every bot's VM. Hidden ones reach only a scout that names them, which refuses two on one variable.
+        const sharedRecipients = !hiddenFromBots(first) && !hiddenFromBots(second);
         const message = `secrets '${first.name}' and '${second.name}' use the same environment variable '${first.env}' in workspace '${house.name}'`;
         if (sharedRecipients) problems.push({ house: house.name, issue: { path: [], message }, reason: `secrets ${i + 1} and ${i + offset + 2} use the same environment variable`, key: `${house.name}\0${message}` });
       }
