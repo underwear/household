@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { compileWithLocks, embeddedImageLock, embeddedScoutLock, legDone, PARENT_LABEL, parentOf, releaseScoutLock, REVISION_LABEL, scoutLockDigests, scoutLockFor, scoutsPublished, SIGNER_WORKFLOW, type Attest, type ImageTools } from "../../scripts/image-lock";
+import { compileWithLocks, downloadReleased, embeddedImageLock, embeddedScoutLock, legDone, lockFor, PARENT_LABEL, parentOf, releaseScoutLock, REVISION_LABEL, scoutLockDigests, scoutLockFor, scoutsPublished, SIGNER_WORKFLOW, type Attest, type Gh, type ImageTools } from "../../scripts/image-lock";
 import { formatImageLock, type ImageLock } from "../../src/core/image-lock";
 import { formatScoutImageLock, type ScoutImageLock } from "../../src/core/scout-image-lock";
 import { tempDir } from "../helpers";
@@ -164,4 +164,73 @@ test("compileWithLocks: both locks in place for the compile only, both placehold
   await expect(compileWithLocks({ locks, compile: () => writeFileSync(binary, formatImageLock(HARNESS_LOCK)), binary })).rejects.toThrow(`${binary} does not embed the scout image lock (5 digests missing)`);
   back();
   expect(scoutLockDigests(SCOUT_LOCK)).toEqual([D("5"), D("6"), D("7"), D("1"), D("8"), D("9"), D("3")]);
+});
+
+const OURS_SCOUT = { [SCOUT]: { amd64: D("6"), arm64: D("8"), index: D("5") } };
+const OURS_HARNESS = { [HARNESS]: { amd64: D("1"), arm64: D("3"), index: D("0") } };
+
+test("a family this run merged must have all its digests: a lost artifact never quietly drops the comparison", async () => {
+  const images = { [HARNESS]: harness(), [SCOUT]: scout() };
+  const lock = (dir: string, merged?: boolean) => scoutLockFor(registry(images), ATTESTED, { ...adoption(dir), images: [SCOUT], harnessLock: HARNESS_LOCK, ...(merged ? { merged } : {}) });
+  expect(await lock(digests(OURS_SCOUT), true)).toEqual(SCOUT_LOCK);
+  expect(await lock(digests(), false)).toEqual(SCOUT_LOCK);
+  await expect(lock(digests(), true)).rejects.toThrow(`this run merged ${SCOUT}, but its amd64 digest is missing`);
+  await expect(lock(digests({ [SCOUT]: { amd64: D("6"), arm64: D("8") } }), true)).rejects.toThrow(`this run merged ${SCOUT}, but its index digest is missing`);
+  // The harness images' lock and a scout leg's parent alike.
+  await expect(lockFor(registry(images), ATTESTED, { ...adoption(digests()), images: [HARNESS], merged: true })).rejects.toThrow(`this run merged ${HARNESS}, but its amd64 digest is missing`);
+  expect((await lockFor(registry(images), ATTESTED, { ...adoption(digests(OURS_HARNESS)), images: [HARNESS], merged: true })).images[HARNESS]?.index).toBe(D("0"));
+  await expect(parentOf(registry(images), ATTESTED, { ...adoption(digests({ [HARNESS]: { amd64: D("1"), arm64: D("3") } })), image: HARNESS, arch: "arm64", merged: true })).rejects.toThrow("its index digest is missing");
+});
+
+test("adoption refuses a build time in the future, and a released scout lock whose any field differs: its parent, its parent's manifest, its build time", async () => {
+  const images = { [HARNESS]: harness(), [SCOUT]: scout() };
+  const lock = (extra: { releasedScouts?: ScoutImageLock; now?: number } = {}, of = images) => scoutLockFor(registry(of), ATTESTED, { ...adoption(), images: [SCOUT], harnessLock: HARNESS_LOCK, ...extra });
+  await expect(lock({}, { [HARNESS]: harness(), [SCOUT]: scout({ arm64: { created: "2099-01-01T00:00:00Z" } }) })).rejects.toThrow("arm64 says it was built at 2099-01-01T00:00:00.000Z, in the future");
+  await expect(lock({ now: Date.parse("2026-12-29T00:00:00Z") })).rejects.toThrow("in the future");
+  expect(await lock({ now: Date.parse("2026-12-30T10:05:00Z") })).toEqual(SCOUT_LOCK);
+  const released = (platform: Partial<ScoutImageLock["images"][string]["platforms"]["arm64"]>, parent?: string): ScoutImageLock => ({ ...SCOUT_LOCK, images: { [SCOUT]: { ...SCOUT_LOCK.images[SCOUT]!, ...(parent ? { parent } : {}), platforms: { ...SCOUT_LOCK.images[SCOUT]!.platforms, arm64: { ...SCOUT_LOCK.images[SCOUT]!.platforms.arm64, ...platform } } } } });
+  expect(await lock({ releasedScouts: released({}) })).toEqual(SCOUT_LOCK);
+  await expect(lock({ releasedScouts: released({ builtAt: "2026-12-30T09:00:00.000Z" }) })).rejects.toThrow("was built at 2026-12-30T10:00:00.123Z, its release locked 2026-12-30T09:00:00.000Z");
+  await expect(lock({ releasedScouts: released({ parentManifest: D("e") }) })).rejects.toThrow(`is built on ${D("3")}, its release locked ${D("e")}`);
+  await expect(lock({ releasedScouts: released({ config: D("e") }) })).rejects.toThrow(`has config ${D("9")}, its release locked ${D("e")}`);
+  // The same moment written another way is the same build time.
+  expect(await lock({ releasedScouts: released({ builtAt: "2026-12-30T10:00:00.123000Z" }) })).toEqual(SCOUT_LOCK);
+  // A release's scout lock with a build time in the future is refused when a release embeds it.
+  const want = { version: "1.2.3", registry: REGISTRY, revision: COMMIT, images: [SCOUT], harnessLock: HARNESS_LOCK };
+  expect(() => releaseScoutLock(formatScoutImageLock(SCOUT_LOCK), { ...want, now: Date.parse("2026-12-01T00:00:00Z") })).toThrow("the scout image lock cannot be believed");
+});
+
+/** gh as `release download` answers: `assets` the release's files (none: no such release), `failing` an error for any download. */
+function gh(assets: Record<string, string> | undefined, failing?: string): Gh & { asked: string[][] } {
+  const asked: string[][] = [];
+  const fake = (async (args: string[]) => {
+    asked.push(args);
+    if (failing) return { ok: false, stdout: "", stderr: `${failing}\n` };
+    if (!assets) return { ok: false, stdout: "", stderr: "release not found\n" };
+    const file = args[args.indexOf("--pattern") + 1]!, dir = args[args.indexOf("--dir") + 1]!;
+    if (!Object.hasOwn(assets, file)) return { ok: false, stdout: "", stderr: "no assets match the file pattern\n" };
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, file), assets[file]!);
+    return { ok: true, stdout: "", stderr: "" };
+  }) as Gh & { asked: string[][] };
+  fake.asked = asked;
+  return fake;
+}
+const sum = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
+
+test("released: only a missing release or asset is absence; any other failure stops the run; each lock must match SHA256SUMS", async () => {
+  const lock = formatImageLock(HARNESS_LOCK), scouts = formatScoutImageLock(SCOUT_LOCK);
+  const sums = `${sum(lock)}  release-images.json\n${sum(scouts)}  release-scout-images.json\nabc  household-v1.2.3-linux-x64.tar.gz\n`;
+  const of = (fake: Gh) => downloadReleased(fake, { repo: "underwear/household", tag: "v1.2.3", dir: tempDir() });
+  expect(await of(gh({ "release-images.json": lock, "release-scout-images.json": scouts, SHA256SUMS: sums }))).toEqual(["release-images.json", "release-scout-images.json"]);
+  // A release before scout images: its image lock alone. No such release (a dispatch on a tag never released): nothing.
+  expect(await of(gh({ "release-images.json": lock, SHA256SUMS: `${sum(lock)}  release-images.json\n` }))).toEqual(["release-images.json"]);
+  expect(await of(gh(undefined))).toEqual([]);
+  // Any other failure is not absence.
+  await expect(of(gh({}, "HTTP 401: Bad credentials (https://api.github.com/repos/underwear/household/releases/tags/v1.2.3)"))).rejects.toThrow("release-images.json of release v1.2.3 could not be downloaded (HTTP 401: Bad credentials");
+  await expect(of(gh({}, "error connecting to api.github.com"))).rejects.toThrow("could not be downloaded (error connecting to api.github.com)");
+  // A lock that does not match its line, or has none, or no SHA256SUMS at all.
+  await expect(of(gh({ "release-images.json": lock, "release-scout-images.json": `${scouts} `, SHA256SUMS: sums }))).rejects.toThrow("release-scout-images.json of release v1.2.3 does not match its line in SHA256SUMS");
+  await expect(of(gh({ "release-images.json": lock, "release-scout-images.json": scouts, SHA256SUMS: `${sum(lock)}  release-images.json\n` }))).rejects.toThrow("release-scout-images.json of release v1.2.3 does not match");
+  await expect(of(gh({ "release-images.json": lock }))).rejects.toThrow("publishes release-images.json without a SHA256SUMS");
 });

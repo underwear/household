@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { LOCK_ASSET, publishedLock, type ImageStatus } from "../../src/app/agent-images";
-import { builtScoutLock, publishedScoutLock, SCOUT_LOCK_ASSET, scoutImageContext, scoutImages, scoutImageSources, scoutImageStatusLine, type ScoutImageSource } from "../../src/app/scout-images";
+import { LOCK_ASSET, type ImageStatus } from "../../src/app/agent-images";
+import { publishedLock as v028PublishedLock } from "../fixtures/v028-image-lock/published-lock";
+import { builtScoutLock, publishedScoutLock, SCOUT_LOCK_ASSET, scoutImageContext, scoutImages, scoutImageSources, scoutImageStatuses, scoutImageStatusLine, type ScoutImageSource } from "../../src/app/scout-images";
 import { formatImageLock, type ImageLock } from "../../src/core/image-lock";
 import { formatScoutImageLock, isPlaceholderScoutLock, type ScoutImageLock } from "../../src/core/scout-image-lock";
 import { reportImages } from "../../src/cli/images";
@@ -128,10 +129,29 @@ test("a dirty checkout (its scout folder or its harness image folder changed, ne
   expect(await of(clean.root, clean.scout, undefined)).toMatchObject({ kind: "unavailable" });
 });
 
-test("an older reader of a release ignores the scout lock beside its own: it asks only its two files, and SHA256SUMS' extra line changes nothing", async () => {
+test("v0.28's reader of a release (frozen) ignores the scout lock beside its own: it asks only its two files, and SHA256SUMS' extra line changes nothing", async () => {
   const site = downloads(release());
-  expect(await publishedLock("1.0.0", "https://downloads.test", site.fetchImpl)).toEqual(LOCK);
+  expect(await v028PublishedLock("1.0.0", "https://downloads.test", site.fetchImpl)).toEqual(LOCK);
   expect(site.asked.sort()).toEqual(["v1.0.0/SHA256SUMS", `v1.0.0/${LOCK_ASSET}`]);
+});
+
+test("a scout folder missing from a checkout (sparse, deleted) is unavailable, said as such, and stops nothing else", async () => {
+  const { root, scout, parent } = await checkout();
+  const site = downloads(release());
+  const sources = scoutImageSources({ compiled: false, root, version: "1.0.0", arch: "arm64", env: site.env, fetchImpl: site.fetchImpl });
+  expect(await sources(SCOUT, join(root, "gone"), parent)).toEqual({ kind: "unavailable", reason: `its folder ${join(root, "gone")} is missing from this checkout` });
+  expect(await sources(SCOUT, scout, join(root, "gone"))).toEqual({ kind: "unavailable", reason: `its folder ${join(root, "gone")} is missing from this checkout` });
+  // Statuses go on for every image, a source that throws included, and never reach msb for an unavailable one.
+  const inspected: string[] = [];
+  const statuses = await scoutImageStatuses(
+    [{ harness: "x", image: SCOUT, context: join(root, "gone"), parentContext: parent }, { harness: "y", image: "household-scout-y", context: scout, parentContext: parent }],
+    async (image, context, parentContext) => { if (image === "household-scout-y") throw new Error("broken"); return sources(image, context, parentContext); },
+    async (ref) => { inspected.push(ref); return { ok: false, stdout: "" }; },
+  );
+  expect(statuses.map((each) => [each.harness, each.source.kind])).toEqual([["x", "unavailable"], ["y", "unavailable"]]);
+  expect(statuses[1]!.source).toEqual({ kind: "unavailable", reason: "where it comes from could not be told (broken)" });
+  expect(inspected).toEqual([]);
+  expect(site.asked).toEqual([]);
 });
 
 test("the standard scout image's lines in house images: pinned, built here or unavailable; read-only, so house images pull never pulls one", async () => {
@@ -139,11 +159,11 @@ test("the standard scout image's lines in house images: pinned, built here or un
   const pinned = { kind: "pinned" as const, pin: ARM64_PIN };
   const head = `standard scout image of x: pinned ${D("8").slice(0, 19)}…, built 2026-12-30 on ${D("3").slice(0, 19)}…`;
   expect(scoutImageStatusLine(scout(pinned, "verified"))).toEqual({ ok: true, text: `${head}, downloaded and verified` });
-  expect(scoutImageStatusLine(scout(pinned, "absent"))).toEqual({ ok: true, text: `${head}, not downloaded yet: a scout's first run on it downloads and verifies it` });
+  expect(scoutImageStatusLine(scout(pinned, "absent"))).toEqual({ ok: true, text: `${head}, not downloaded (listed only: scouts do not use it yet)` });
   expect(scoutImageStatusLine(scout(pinned, "mismatch")).ok).toBe(false);
   expect(scoutImageStatusLine(scout(pinned, "unreadable")).ok).toBe(false);
   expect(scoutImageStatusLine(scout(pinned, "unknown"))).toEqual({ ok: true, text: `${head}, not checked: microsandbox could not be asked` });
-  expect(scoutImageStatusLine(scout({ kind: "build" }))).toEqual({ ok: true, text: "standard scout image of x: built here on its harness's image, from its folder (this is a development checkout)" });
+  expect(scoutImageStatusLine(scout({ kind: "build" }))).toEqual({ ok: true, text: "standard scout image of x: from its folder in this development checkout (listed only: scouts do not use it yet)" });
   expect(scoutImageStatusLine(scout({ kind: "unavailable", reason: "why" }))).toEqual({ ok: false, text: "standard scout image of x: why" });
 
   const harnessPin = { ref: `ghcr.io/underwear/household-agent-x@${D("3")}`, manifest: D("3"), config: D("4"), index: D("0") };
@@ -155,7 +175,7 @@ test("the standard scout image's lines in house images: pinned, built here or un
   expect(await run(true, [scout(pinned, "absent")])).toEqual({
     failed: false,
     pulled: [harnessPin.ref],
-    lines: [`✓ image of x: pinned ${D("3").slice(0, 19)}…, downloaded and verified`, `✓ ${head}, not downloaded yet: a scout's first run on it downloads and verifies it`],
+    lines: [`✓ image of x: pinned ${D("3").slice(0, 19)}…, downloaded and verified`, `✓ ${head}, not downloaded (listed only: scouts do not use it yet)`],
   });
   expect(await run(false, [scout(pinned, "mismatch")])).toMatchObject({ failed: true, pulled: [] });
   expect((await run(false, [scout({ kind: "unavailable", reason: "why" })])).lines.at(-1)).toBe("✗ standard scout image of x: why");

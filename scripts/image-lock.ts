@@ -32,17 +32,56 @@
 //     recording the harness image adopted at its tag and built on its layers), `false` when some do not exist yet.
 //   scout-lock <registry> <tag> <commit> <out> --lock <release-images.json> --digests <dir> [--released-scouts <file>] <image>...
 //     Writes the scout lock (src/core/scout-image-lock.ts), every scout image adopted on the harness image <lock> pins.
+// `--merged` (parent, lock, scout-lock): this run merged those images, so all their digests must be in <dir>.
+//   released <tag> <dir>
+//     The release's published locks (release-images.json, release-scout-images.json) into <dir>, for a dispatch on a
+//     released tag, each checked against its line in the release's SHA256SUMS. Only gh's "not there" (no such release,
+//     no such asset) counts as absent; any other failure to download fails it.
 // Each answer is also written to $GITHUB_OUTPUT.
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { DIGEST, formatImageLock, IMAGE_ARCHES, parseImageLock, type ImageArch, type ImageLock } from "../src/core/image-lock";
-import { formatScoutImageLock, isPlaceholderScoutLock, parseScoutImageLock, SCOUT_IMAGE_NAME, SCOUT_LOCK_VERSION, scoutLockProblem, scoutParentName, type ScoutImageLock } from "../src/core/scout-image-lock";
+import { BUILT_AT_SKEW_MS, formatScoutImageLock, futureBuildProblem, isPlaceholderScoutLock, isUtcTime, parseScoutImageLock, SCOUT_IMAGE_NAME, SCOUT_LOCK_VERSION, scoutLockProblem, scoutParentName, type ScoutImageLock } from "../src/core/scout-image-lock";
 
 type Answer = { ok: boolean; stdout: string; stderr: string };
 export type ImageTools = (args: string[]) => Promise<Answer>;
 /** `gh attestation verify` of `ref` (`<repository>@<digest>`), requiring the source commit `commit` when given. */
 export type Attest = (ref: string, commit?: string) => Promise<Answer>;
+
+/** `gh <args>`, as CI runs it. */
+export type Gh = (args: string[]) => Promise<Answer>;
+/** What gh says when the release, or an asset of it, is not there: absence, unlike every other failure. */
+export const ABSENT_ASSET = /\bno assets match the file pattern\b|\brelease not found\b/i;
+/** The published locks a dispatch compares with. */
+export const RELEASED_LOCKS = ["release-images.json", "release-scout-images.json"] as const;
+
+/**
+ * `released`: the published locks of release `tag` of `repo` downloaded into `dir`, each matching its line in the
+ * release's SHA256SUMS; resolves to the ones the release has. A release or asset that is not there is absent; any other
+ * failure (authorization, the network) throws, so a dispatch never quietly stops comparing with what was published.
+ */
+export async function downloadReleased(gh: Gh, { repo, tag, dir }: { repo: string; tag: string; dir: string }): Promise<string[]> {
+  const fetchOne = async (file: string): Promise<boolean> => {
+    const answer = await gh(["release", "download", tag, "--repo", repo, "--pattern", file, "--dir", dir, "--clobber"]);
+    if (answer.ok) return true;
+    if (ABSENT_ASSET.test(answer.stderr)) return false;
+    throw new Error(`${file} of release ${tag} could not be downloaded (${answer.stderr.trim().split("\n")[0] ?? ""}): a dispatch compares with what was published, so it stops`);
+  };
+  const present: string[] = [];
+  for (const file of RELEASED_LOCKS) if (await fetchOne(file)) present.push(file);
+  if (present.length === 0) return present;
+  if (!(await fetchOne("SHA256SUMS"))) throw new Error(`release ${tag} publishes ${present.join(", ")} without a SHA256SUMS`);
+  const lines = readFileSync(join(dir, "SHA256SUMS"), "utf8").split("\n").map((line) => line.trim().split(/\s+\*?/));
+  for (const file of present) {
+    const expected = lines.find((parts) => parts[1] === file)?.[0];
+    const actual = new Bun.CryptoHasher("sha256").update(readFileSync(join(dir, file))).digest("hex");
+    if (!expected || expected !== actual) throw new Error(`${file} of release ${tag} does not match its line in SHA256SUMS`);
+  }
+  return present;
+}
+
+export const ghCli: Gh = (args) => spawned(["gh", ...args]);
 
 /** The repository and workflow whose attestations alone count. */
 export const SOURCE_REPO = "underwear/household";
@@ -182,7 +221,17 @@ export function legDigest(dir: string, image: string, arch: ImageArch | "index")
   return text;
 }
 
-interface Adoption { registry: string; tag: string; commit: string; digests: string; released?: ImageLock }
+/**
+ * `merged`: this run merged these images (its merge job succeeded), so its digests (`<image>-amd64`, `<image>-arm64`,
+ * `<image>-index`) must all be there: an artifact that failed to download must not quietly drop the comparison.
+ */
+interface Adoption { registry: string; tag: string; commit: string; digests: string; released?: ImageLock; merged?: boolean }
+
+/** Throws when this run merged `image` (`merged`) but `digests` lacks one of its legs or its index. */
+export function requireRunDigests(digests: string, image: string, merged: boolean | undefined): void {
+  if (!merged) return;
+  for (const part of [...IMAGE_ARCHES, "index"] as const) if (!legDigest(digests, image, part)) throw new Error(`this run merged ${image}, but its ${part} digest is missing from ${digests}: an artifact did not download`);
+}
 
 /**
  * An existing tag's index, adopted as this release's: each arch attested by images.yml at `commit` (`attested`) and
@@ -271,6 +320,7 @@ export async function lockFor(tools: ImageTools, attest: Attest, { images, ...ad
   if (images.length === 0) throw new Error("no images named");
   const locked: ImageLock["images"] = {};
   for (const image of images) {
+    requireRunDigests(adoption.digests, image, adoption.merged);
     const found = await readIndex(tools, `${adoption.registry}/${image}:${adoption.tag}`);
     if (!found) throw new Error(`${adoption.registry}/${image}:${adoption.tag}: not found`);
     // The index digest is for display and for comparing with a release's lock: nothing pulls by it, so it carries no
@@ -285,7 +335,8 @@ export async function lockFor(tools: ImageTools, attest: Attest, { images, ...ad
  * entry of the tag's index, which must be this run's leg and merged index where it has them, attested by images.yml at
  * `commit` and labelled with it (the harness's adoption, for one arch). Throws for anything else, a missing tag included.
  */
-export async function parentOf(tools: ImageTools, attest: Attest, { registry, tag, commit, image, arch, digests }: { registry: string; tag: string; commit: string; image: string; arch: ImageArch; digests: string }): Promise<{ ref: string; manifest: string }> {
+export async function parentOf(tools: ImageTools, attest: Attest, { registry, tag, commit, image, arch, digests, merged }: { registry: string; tag: string; commit: string; image: string; arch: ImageArch; digests: string; merged?: boolean }): Promise<{ ref: string; manifest: string }> {
+  requireRunDigests(digests, image, merged);
   const repository = `${registry}/${image}`;
   const found = await readIndex(tools, `${repository}:${tag}`);
   if (!found) throw new Error(`${repository}:${tag}: not found, so no scout image can be built on it`);
@@ -307,7 +358,7 @@ type ScoutPlatforms = ScoutImageLock["images"][string]["platforms"];
  * `parents[arch]`, its harness image's manifest as adopted or locked: recorded as its parent (`org.household.parent`)
  * and its layers starting with that parent's layers. `builtAt` is its config's `created`, in UTC.
  */
-async function adoptScout(tools: ImageTools, attest: Attest, image: string, found: IndexDigests, parents: Record<ImageArch, string>, { registry, tag, commit, digests, releasedScouts }: Omit<Adoption, "released"> & { releasedScouts?: ScoutImageLock }): Promise<ScoutPlatforms> {
+async function adoptScout(tools: ImageTools, attest: Attest, image: string, found: IndexDigests, parents: Record<ImageArch, string>, { registry, tag, commit, digests, releasedScouts, now = Date.now() }: Omit<Adoption, "released"> & { releasedScouts?: ScoutImageLock; now?: number }): Promise<ScoutPlatforms> {
   const repository = `${registry}/${image}`;
   const parent = scoutParentName(image);
   const refuse = (why: string) => new Error(`${repository}:${tag} exists already, ${why}: a release's images are never taken over or pushed again`);
@@ -318,7 +369,7 @@ async function adoptScout(tools: ImageTools, attest: Attest, image: string, foun
   const index = legDigest(digests, image, "index");
   if (index && index !== found.index) throw refuse(`its index is ${found.index}, not the ${index} this run merged`);
   const locked = releasedScouts?.images[image];
-  if (releasedScouts && (locked?.index !== found.index || IMAGE_ARCHES.some((arch) => locked.platforms[arch].manifest !== found[arch]))) throw refuse("not the image its release locked");
+  if (releasedScouts && (locked?.index !== found.index || locked.parent !== parent || IMAGE_ARCHES.some((arch) => locked.platforms[arch].manifest !== found[arch]))) throw refuse("not the image its release locked");
   const platforms = {} as ScoutPlatforms;
   for (const arch of IMAGE_ARCHES) {
     await attested(attest, repository, found[arch], commit);
@@ -329,9 +380,17 @@ async function adoptScout(tools: ImageTools, attest: Attest, image: string, foun
     const base = await readArch(tools, `${registry}/${parent}`, parents[arch], arch);
     if (base.layers.length === 0 || read.layers.length <= base.layers.length || base.layers.some((layer, at) => read.layers[at] !== layer)) throw new Error(`${repository}:${tag} ${arch} is not built on the layers of ${parentRef}`);
     const created = read.created ? new Date(read.created) : undefined;
-    if (!created || Number.isNaN(created.getTime())) throw new Error(`${repository}:${tag} ${arch} says no time it was built`);
-    if (locked && locked.platforms[arch].config !== read.config) throw new Error(`${repository}:${tag} ${arch} has config ${read.config}, its release locked ${locked.platforms[arch].config}`);
-    platforms[arch] = { manifest: found[arch], config: read.config, parentManifest: parents[arch], builtAt: created.toISOString() };
+    if (!created || Number.isNaN(created.getTime()) || !isUtcTime(created.toISOString())) throw new Error(`${repository}:${tag} ${arch} says no time it was built`);
+    if (created.getTime() > now + BUILT_AT_SKEW_MS) throw new Error(`${repository}:${tag} ${arch} says it was built at ${created.toISOString()}, in the future`);
+    const builtAt = created.toISOString();
+    if (locked) {
+      // The released lock's every field for this arch: what an installed release pins and shows.
+      const want = locked.platforms[arch];
+      if (want.config !== read.config) throw new Error(`${repository}:${tag} ${arch} has config ${read.config}, its release locked ${want.config}`);
+      if (want.parentManifest !== parents[arch]) throw new Error(`${repository}:${tag} ${arch} is built on ${parents[arch]}, its release locked ${want.parentManifest}`);
+      if (Date.parse(want.builtAt) !== created.getTime()) throw new Error(`${repository}:${tag} ${arch} was built at ${builtAt}, its release locked ${want.builtAt}`);
+    }
+    platforms[arch] = { manifest: found[arch], config: read.config, parentManifest: parents[arch], builtAt };
   }
   return platforms;
 }
@@ -357,7 +416,7 @@ export async function scoutsPublished(tools: ImageTools, attest: Attest, { image
 }
 
 /** `scout-lock`: the release's scout lock, every scout image adopted on the harness image `harnessLock` (this run's lock) pins. */
-export async function scoutLockFor(tools: ImageTools, attest: Attest, { images, harnessLock, releasedScouts, ...adoption }: Omit<Adoption, "released"> & { images: readonly string[]; harnessLock: ImageLock; releasedScouts?: ScoutImageLock }): Promise<ScoutImageLock> {
+export async function scoutLockFor(tools: ImageTools, attest: Attest, { images, harnessLock, releasedScouts, ...adoption }: Omit<Adoption, "released"> & { images: readonly string[]; harnessLock: ImageLock; releasedScouts?: ScoutImageLock; now?: number }): Promise<ScoutImageLock> {
   const version = /^v(\d+\.\d+\.\d+)$/.exec(adoption.tag)?.[1];
   if (!version) throw new Error(`${adoption.tag}: not a release tag (vX.Y.Z)`);
   if (images.length === 0) throw new Error("no scout images named");
@@ -368,6 +427,7 @@ export async function scoutLockFor(tools: ImageTools, attest: Attest, { images, 
     const parent = scoutParentName(image);
     const pinned = Object.hasOwn(harnessLock.images, parent) ? harnessLock.images[parent] : undefined;
     if (!pinned) throw new Error(`${image}: its harness image ${parent} is not in the image lock`);
+    requireRunDigests(adoption.digests, image, adoption.merged);
     const found = await readIndex(tools, `${adoption.registry}/${image}:${adoption.tag}`);
     if (!found) throw new Error(`${adoption.registry}/${image}:${adoption.tag}: not found`);
     locked[image] = { parent, index: found.index, platforms: await adoptScout(tools, attest, image, found, { amd64: pinned.platforms.amd64.manifest, arm64: pinned.platforms.arm64.manifest }, { ...adoption, ...(releasedScouts ? { releasedScouts } : {}) }) };
@@ -381,7 +441,7 @@ export async function scoutLockFor(tools: ImageTools, attest: Attest, { images, 
  * each built on the harness image `harnessLock` pins (`scoutLockProblem`). What `scripts/build-release.ts` refuses to
  * build without.
  */
-export function releaseScoutLock(text: string, { version, registry, revision, images, harnessLock }: { version: string; registry: string; revision: string; images: readonly string[]; harnessLock: ImageLock }): ScoutImageLock {
+export function releaseScoutLock(text: string, { version, registry, revision, images, harnessLock, now = Date.now() }: { version: string; registry: string; revision: string; images: readonly string[]; harnessLock: ImageLock; now?: number }): ScoutImageLock {
   let value: unknown;
   try { value = JSON.parse(text); } catch { throw new Error("the scout image lock is not JSON"); }
   const lock = parseScoutImageLock(value);
@@ -393,6 +453,8 @@ export function releaseScoutLock(text: string, { version, registry, revision, im
   if (have !== want) throw new Error(`the scout image lock has ${have}; the release's harnesses need ${want}`);
   const problem = scoutLockProblem(lock, harnessLock);
   if (problem) throw new Error(`the scout image lock does not go with the image lock: ${problem}`);
+  const future = futureBuildProblem(lock, now);
+  if (future) throw new Error(`the scout image lock cannot be believed: ${future}`);
   return lock;
 }
 
@@ -473,17 +535,28 @@ if (import.meta.main) {
   const argv = process.argv.slice(2);
   for (let at = 0; at < argv.length; at++) {
     if (["--digests", "--released", "--released-scouts", "--lock", "--parent"].includes(argv[at]!)) options[argv[at]!.slice(2)] = argv[++at] ?? "";
+    else if (argv[at] === "--merged") options.merged = "true";
     else positional.push(argv[at]!);
   }
   const [command, registry, tag, ...rest] = positional;
   const commit = (value: string | undefined) => (value && /^[0-9a-f]{40}$/.test(value) ? value : fail("the commit is not a commit sha"));
+  if (command === "released") {
+    const [, releaseTag, dir] = positional;
+    if (!releaseTag || !/^v\d+\.\d+\.\d+$/.test(releaseTag) || !dir) fail("usage: bun scripts/image-lock.ts released <tag vX.Y.Z> <dir>");
+    try {
+      mkdirSync(dir!, { recursive: true });
+      const present = await downloadReleased(ghCli, { repo: process.env.GITHUB_REPOSITORY || SOURCE_REPO, tag: releaseTag!, dir: dir! });
+      console.log(present.length ? `release ${releaseTag} publishes ${present.join(", ")}, checked against its SHA256SUMS` : `release ${releaseTag} publishes no image lock`);
+    } catch (error) { fail((error as Error).message); }
+    process.exit(0);
+  }
   try {
     if (!registry || !tag || !/^v\d+\.\d+\.\d+$/.test(tag)) fail("usage: bun scripts/image-lock.ts check|leg|merged|lock|parent|scout-check|scout-lock <registry> <tag vX.Y.Z> …");
     if (options.digests === undefined) fail("--digests <dir> is required");
     const released = options.released ? parseImageLock(JSON.parse(readFileSync(options.released, "utf8"))) : undefined;
     const releasedScouts = options["released-scouts"] ? parseScoutImageLock(JSON.parse(readFileSync(options["released-scouts"], "utf8"))) : undefined;
     const arch = (value: string | undefined) => IMAGE_ARCHES.find((each) => each === value) ?? fail("the arch is not amd64 or arm64");
-    const adoption = { registry: registry!, tag: tag!, digests: options.digests!, ...(released ? { released } : {}) };
+    const adoption = { registry: registry!, tag: tag!, digests: options.digests!, ...(released ? { released } : {}), ...(options.merged ? { merged: true } : {}) };
     if (command === "check") {
       const [at, ...images] = rest;
       say("published", await published(dockerImageTools, ghAttest, { ...adoption, commit: commit(at), images }));

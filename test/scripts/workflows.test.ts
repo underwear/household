@@ -212,13 +212,16 @@ test("images.yml: each scout image is built after its parent, on the digest it v
 
   // The parent: the agent's image for this arch as this run merged it, verified; the only thing passed as AGENT_IMAGE.
   const parent = step(build, (each) => each.id === "parent");
-  expect(parent.run).toContain('bun scripts/image-lock.ts parent "$REGISTRY" "$TAG" "$COMMIT" "$PARENT" "$ARCH" --digests digests');
+  expect(parent.run).toContain('bun scripts/image-lock.ts parent "$REGISTRY" "$TAG" "$COMMIT" "$PARENT" "$ARCH" --digests digests "${merged[@]}"');
   expect(build.env).toMatchObject({ IMAGE: "household-scout-${{ matrix.agent }}", PARENT: "household-agent-${{ matrix.agent }}" });
   expect(build.steps!.filter(uses("actions/download-artifact")).map((each) => each.with)).toEqual([
     { path: "digests", pattern: "digest-${{ matrix.agent }}-*", "merge-multiple": true },
-    { name: "index-${{ matrix.agent }}", path: "digests" },
-    { name: "scout-digest-${{ matrix.agent }}-${{ matrix.arch }}", path: "digests" },
+    { path: "digests", pattern: "index-${{ matrix.agent }}", "merge-multiple": true },
+    { path: "digests", pattern: "scout-digest-${{ matrix.agent }}-${{ matrix.arch }}", "merge-multiple": true },
   ]);
+  // When this run merged the agent's image, the parent step requires all its digests (a lost artifact is no absence).
+  expect(parent.env).toEqual({ GH_TOKEN: "${{ github.token }}", MERGED: "${{ needs.merge.result == 'success' }}" });
+  expect(parent.run).toContain('if [ "$MERGED" = true ]; then merged=(--merged); fi');
   const leg = step(build, (each) => each.id === "leg");
   expect(leg.run).toBe('bun scripts/image-lock.ts leg "$REGISTRY" "$TAG" "$COMMIT" "$IMAGE" "$ARCH" --digests digests --parent "$PARENT_REF"');
   expect(leg.env).toEqual({ GH_TOKEN: "${{ github.token }}", PARENT_REF: "${{ steps.parent.outputs.ref }}" });
@@ -243,8 +246,14 @@ test("images.yml: each scout image is built after its parent, on the digest it v
   const order = [parent, leg, push, smoke, upload, attest].map((each) => build.steps!.indexOf(each));
   expect(order).toEqual([...order].sort((a, b) => a - b));
 
-  // Merged as the agents' are, under artifact names of their own.
+  // Merged as the agents' are, under artifact names of their own; whenever its legs ran, the agents' merge run or skipped.
   expect(needs(scoutMerge).sort()).toEqual(["check", "scout-build"]);
+  const runsMerge = (results: Record<string, string>, cancelled = false) => evaluate(scoutMerge.if!, { cancelled, results });
+  expect(runsMerge({ check: "success", merge: "skipped", "scout-build": "success" })).toBe(true);
+  expect(runsMerge({ check: "success", merge: "success", "scout-build": "success" })).toBe(true);
+  expect(runsMerge({ check: "success", "scout-build": "skipped" })).toBe(false);
+  expect(runsMerge({ check: "success", "scout-build": "failure" })).toBe(false);
+  expect(runsMerge({ check: "success", "scout-build": "success" }, true)).toBe(false);
   expect(scoutMerge.env).toEqual({ IMAGE: "household-scout-${{ matrix.agent }}" });
   expect(step(scoutMerge, uses("actions/download-artifact")).with).toEqual({ path: "digests", pattern: "scout-digest-${{ matrix.agent }}-*", "merge-multiple": true });
   expect(runs(scoutMerge)).toContain('bun scripts/image-lock.ts merged "$REGISTRY" "$TAG" "$IMAGE" --digests digests');
@@ -258,6 +267,17 @@ test("images.yml: each scout image is built after its parent, on the digest it v
     { name: "image-lock", path: LOCK_ASSET, "if-no-files-found": "error", overwrite: true },
     { name: "scout-image-lock", path: SCOUT_LOCK_ASSET, "if-no-files-found": "error", overwrite: true },
   ]);
-  // A dispatch on a released tag compares with its published scout lock too.
-  for (const job of [check!, lock!]) expect(runs(job)).toContain(`--pattern ${SCOUT_LOCK_ASSET} --dir released`);
+  // A dispatch on a released tag compares with its published locks, both, checked: only "not there" is absence.
+  for (const job of [check!, lock!]) {
+    const released = step(job, (each) => each.name === "The release's lock, for a dispatch on a released tag");
+    expect(released.run).toBe('bun scripts/image-lock.ts released "$TAG" released');
+    expect(released.env).toEqual({ GH_TOKEN: "${{ github.token }}" });
+  }
+  // No download may fail quietly: optional artifacts go by pattern (none found is no error), never continue-on-error.
+  expect(text).not.toContain("continue-on-error");
+  expect(text).not.toContain("|| echo");
+  // The locks require this run's digests of each family its merge made.
+  const lockSteps = lock!.steps!.filter((each) => each.run?.includes("image-lock.ts lock") || each.run?.includes("image-lock.ts scout-lock"));
+  expect(lockSteps.map((each) => each.env?.MERGED)).toEqual(["${{ needs.merge.result == 'success' }}", "${{ needs.scout-merge.result == 'success' }}"]);
+  for (const each of lockSteps) expect(each.run).toContain('if [ "$MERGED" = true ]; then released+=(--merged); fi');
 });

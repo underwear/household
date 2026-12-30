@@ -1,12 +1,16 @@
 #!/bin/sh
 # household-scout-tools: the standard scout image's tools (src/scout-image/Dockerfile; scouts v2, decision P2).
-#   household-scout-tools --record <file>  each tool's version as JSON: the build writes /etc/household/scout-image.json
-#                                          (shown to owners, never trusted for a decision)
-#   household-scout-tools --check          each tool is there and runs, offline, as the agent, and a headless Chromium
-#                                          opens a page: CI's smoke test of the pushed digest (scripts/scout-image.ts)
+#   household-scout-tools --record <file>  each tool's version, every Debian package with its version, the Debian
+#                                          snapshot and the browsers' revisions, as JSON: the build writes
+#                                          /etc/household/scout-image.json (shown to owners, never trusted for a decision)
+#   household-scout-tools --check          each tool is there and runs, offline, as the agent; Playwright loads from
+#                                          anywhere; headless Chromium (its shell and the full browser) opens a page:
+#                                          CI's smoke test of the pushed digest (scripts/scout-image.ts)
 set -eu
 
-TOOLS_DIR=/opt/household/scout-tools
+# Where Playwright's package and its browsers are (the image's; a test points them elsewhere).
+TOOLS_DIR=${HOUSEHOLD_SCOUT_TOOLS_DIR:-/opt/household/scout-tools}
+BROWSERS=${PLAYWRIGHT_BROWSERS_PATH:-/opt/household/playwright}
 NODE_MAJOR=22
 # name|command|its version argument: each on PATH, its version said on the first line.
 TOOLS='node|node|--version
@@ -22,12 +26,14 @@ rg|rg|--version
 unzip|unzip|-v
 curl|curl|--version'
 
+fail() { echo "household-scout-tools: $*" >&2; exit 1; }
+
 versions() {
   printf '%s\n' "$TOOLS" | while IFS='|' read -r name command argument; do
-    command -v "$command" >/dev/null 2>&1 || { echo "household-scout-tools: $name ($command) is missing" >&2; exit 1; }
-    said=$("$command" "$argument" </dev/null 2>&1) || { echo "household-scout-tools: $name does not run" >&2; exit 1; }
+    command -v "$command" >/dev/null 2>&1 || fail "$name ($command) is missing"
+    said=$("$command" "$argument" </dev/null 2>&1) || fail "$name does not run"
     version=$(printf '%s\n' "$said" | head -n 1)
-    [ -n "$version" ] || { echo "household-scout-tools: $name says no version" >&2; exit 1; }
+    [ -n "$version" ] || fail "$name says no version"
     printf '%s\t%s\n' "$name" "$version"
   done
 }
@@ -37,25 +43,47 @@ case "${1:-}" in
     [ -n "${2:-}" ] || { echo "usage: household-scout-tools --record <file>" >&2; exit 2; }
     mkdir -p "$(dirname "$2")"
     list=$(versions)
-    printf '%s\n' "$list" | python3 -c 'import json, sys; tools = dict(line.rstrip("\n").split("\t", 1) for line in sys.stdin if line.strip()); json.dump({"image": "household-scout", "tools": tools}, open(sys.argv[1], "w"), indent=2, sort_keys=True); open(sys.argv[1], "a").write("\n")' "$2"
+    packages=$(dpkg-query -W -f '${Package}\t${Version}\n') || fail "dpkg-query failed"
+    browsers=$(cd "$BROWSERS" && ls -d -- */ | tr -d /) || fail "no browsers in $BROWSERS"
+    printf '%s\n' "$list" | python3 -c '
+import json, sys
+file, packages, browsers, snapshot, modules = sys.argv[1:6]
+tools = dict(line.rstrip("\n").split("\t", 1) for line in sys.stdin if line.strip())
+record = {
+  "image": "household-scout",
+  "tools": tools,
+  "debianSnapshot": snapshot,
+  "browsers": sorted(each for each in browsers.split() if each),
+  "nodeModules": modules,
+  "packages": dict(line.split("\t", 1) for line in packages.splitlines() if "\t" in line),
+}
+with open(file, "w") as out:
+  json.dump(record, out, indent=2, sort_keys=True)
+  out.write("\n")
+' "$2" "$packages" "$browsers" "${DEBIAN_SNAPSHOT:-}" "$TOOLS_DIR/node_modules"
     ;;
   --check)
-    [ "$(id -un)" = agent ] || { echo "household-scout-tools: runs as $(id -un), not the harness image's agent" >&2; exit 1; }
+    [ "$(id -un)" = agent ] || fail "runs as $(id -un), not the harness image's agent"
     versions
-    node --version | grep -q "^v$NODE_MAJOR\." || { echo "household-scout-tools: node is $(node --version), not $NODE_MAJOR" >&2; exit 1; }
-    expected=$(cd "$TOOLS_DIR" && node -p 'require("./package.json").dependencies.playwright')
-    playwright --version | grep -qx "Version $expected" || { echo "household-scout-tools: playwright is $(playwright --version), not $expected" >&2; exit 1; }
-    # A page in headless Chromium with no network at all: the browser is there, readable by the agent, and starts.
-    (cd "$TOOLS_DIR" && node -e '
+    node --version | grep -q "^v$NODE_MAJOR\." || fail "node is $(node --version), not $NODE_MAJOR"
+    expected=$(cd "$TOOLS_DIR" && node -p 'require("./package.json").dependencies.playwright') || fail "Playwright's package is not readable"
+    playwright --version | grep -qx "Version $expected" || fail "playwright is $(playwright --version), not $expected"
+    # A scout's own script, wherever it runs, loads Playwright by name (Node's global folder, no NODE_PATH needed).
+    (cd / && node -e 'require("playwright")') || fail "require(\"playwright\") does not load outside $TOOLS_DIR"
+    # A page in headless Chromium with no network at all, in its headless shell (the default) and in the full browser:
+    # the browsers are there, readable by the agent, and start.
+    (cd / && node -e '
       const { chromium } = require("playwright");
       (async () => {
-        const browser = await chromium.launch();
-        const page = await browser.newPage();
-        await page.goto("about:blank");
-        const sum = await page.evaluate(() => 1 + 1);
-        await browser.close();
-        if (sum !== 2) throw new Error("the page ran nothing");
-      })().catch((error) => { console.error(`household-scout-tools: headless Chromium: ${error.message}`); process.exit(1); });')
+        for (const options of [{}, { channel: "chromium" }]) {
+          const browser = await chromium.launch(options);
+          const page = await browser.newPage();
+          await page.goto("about:blank");
+          const sum = await page.evaluate(() => 1 + 1);
+          await browser.close();
+          if (sum !== 2) throw new Error(`the page ran nothing (${JSON.stringify(options)})`);
+        }
+      })().catch((error) => { console.error(`household-scout-tools: headless Chromium: ${error.message}`); process.exit(1); });') || fail "headless Chromium did not open a page"
     echo "household-scout-tools: every tool is there and runs"
     ;;
   *)

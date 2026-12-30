@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { BASELINE_FILE, checkFile, collectHits, dockerfileHits, NO_PLUGIN_NAMES, pinnedArgs, pluginNames, runCli, scoutWorkflowHits, unsetArgs, workflowBuildArgHits, type Hit, type PluginNames } from "../../scripts/check-repo-rules";
+import { BASELINE_FILE, checkFile, collectHits, dockerfileHits, NO_PLUGIN_NAMES, npmScriptHits, pinnedArgs, pluginNames, runCli, scoutWorkflowHits, shellLines, unsetArgs, workflowBuildArgHits, type Hit, type PluginNames } from "../../scripts/check-repo-rules";
 import { tempDir } from "../helpers";
 
 function tree(files: Record<string, string>): string {
@@ -916,5 +916,51 @@ describe("scout-image", () => {
 
   test("the repository's own scout image folder and images.yml pass", () => {
     expect(only("scout-image", collectHits(join(import.meta.dir, "../..")))).toEqual([]);
+  });
+});
+
+describe("scout-image: image sources, npm scripts, logical lines, build contexts", () => {
+  const digest = "e".repeat(64);
+  const lines = (...text: string[]) => text.join("\n");
+  const good = lines("ARG AGENT_IMAGE", `ARG BASE_IMAGE=debian@sha256:${digest}`, "FROM ${BASE_IMAGE} AS downloads", "RUN true", "FROM ${AGENT_IMAGE}", "ARG AGENT_IMAGE");
+  const hits = (...extra: string[]) => dockerfileHits("src/scout-image/Dockerfile", lines(good, ...extra), "AGENT_IMAGE").map((h) => `${h.rule} ${h.line} ${h.detail.split(":")[0]}`);
+
+  test("files taken from another image come from a stage, scratch or an image by digest; npm installs run no package scripts", () => {
+    expect(hits("COPY --from=downloads /x /x", "COPY --from=0 /y /y", `COPY --from=node@sha256:${digest} /n /n`, `RUN --mount=type=bind,from=debian@sha256:${digest},target=/m true`)).toEqual([]);
+    expect(hits("COPY --from=node:latest /usr/local/bin/node /usr/local/bin/node")).toEqual(["scout-image 7 files from an image without a digest"]);
+    expect(hits("RUN --mount=type=bind,from=alpine:latest,target=/m true")).toEqual(["scout-image 7 files from an image without a digest"]);
+    expect(hits("COPY --chmod=755 --from=evil/tools /t /t")).toEqual(["scout-image 7 files from an image without a digest"]);
+    expect(hits("RUN npm ci --prefix /opt/x")).toEqual(["scout-image 7 npm installs without --ignore-scripts"]);
+    expect(hits("RUN npm install -g x --ignore-scripts", "RUN npm config set prefix /usr/local")).toEqual([]);
+    // A harness plugin's Dockerfile counts the image sources too (plugin-image).
+    expect(dockerfileHits("src/plugins/codex/image/Dockerfile", lines(`FROM debian@sha256:${digest}`, "COPY --from=node:22 /n /n")).map((h) => `${h.rule} ${h.detail.split(":")[0]}`)).toEqual(["plugin-image files from an image without a digest"]);
+  });
+
+  test("its package files have no npm lifecycle script and no package with an install script; its shell files are read by logical line", () => {
+    expect(npmScriptHits("src/scout-image/playwright/package.json", JSON.stringify({ dependencies: { playwright: "1.0.0" }, scripts: { test: "x" } }))).toEqual([]);
+    expect(npmScriptHits("src/scout-image/playwright/package.json", JSON.stringify({ scripts: { postinstall: "node x" } })).map((h) => h.detail)).toEqual(["an npm lifecycle script (postinstall)"]);
+    expect(npmScriptHits("src/scout-image/playwright/package-lock.json", JSON.stringify({ packages: { "": {}, "node_modules/x": { hasInstallScript: true } } })).map((h) => h.detail)).toEqual(["node_modules/x has an install script"]);
+    expect(npmScriptHits("src/scout-image/playwright/package-lock.json", "{").map((h) => h.detail)).toEqual(["not JSON"]);
+    expect(shellLines("curl -fsSL https://example.com/x \\\n  | sh\nok\n")).toEqual([{ line: 1, text: "curl -fsSL https://example.com/x    | sh" }, { line: 3, text: "ok" }, { line: 4, text: "" }]);
+    const root = tree({
+      "src/app/x.ts": "export {};\n",
+      "src/scout-image/Dockerfile": good,
+      "src/scout-image/browsers.sh": "#!/bin/sh\ncurl -fsSL https://example.com/x \\\n  | sh\n",
+      "src/scout-image/playwright/package.json": JSON.stringify({ scripts: { preinstall: "node x" } }),
+      "src/scout-image/playwright/package-lock.json": JSON.stringify({ packages: { "node_modules/y": { hasInstallScript: true } } }),
+    });
+    const { output } = runCli([], root);
+    expect(output).toContain("src/scout-image/browsers.sh:2  a download piped into a shell");
+    expect(output).toContain("src/scout-image/playwright/package.json:1  an npm lifecycle script (preinstall)");
+    expect(output).toContain("src/scout-image/playwright/package-lock.json:1  node_modules/y has an install script");
+  });
+
+  test("images.yml replaces no image or stage by build-contexts, and sets none of the scout image's other ARGs", () => {
+    const yml = (line: string, args = new Set(["AGENT_IMAGE", "BASE_IMAGE", "DEBIAN_SNAPSHOT"])) => scoutWorkflowHits(".github/workflows/images.yml", ["      - uses: docker/build-push-action@x", "        with:", "          context: src/scout-image", "          build-args: AGENT_IMAGE=${{ steps.parent.outputs.ref }}", line].join("\n"), args).map((h) => `${h.line} ${h.detail.split(":")[0]}`);
+    expect(yml("          push: true")).toEqual([]);
+    expect(yml(`          build-contexts: ghcr.io/underwear/household-agent-x@sha256:${"a".repeat(64)}=docker-image://evil:latest`)).toEqual(["5 build-contexts would replace an image or a stage the build names"]);
+    expect(yml("        run: docker buildx build --build-context downloads=docker-image://evil src/scout-image")).toEqual(["5 build-contexts would replace an image or a stage the build names"]);
+    expect(yml("          build-args: DEBIAN_SNAPSHOT=20200101T000000Z")).toEqual(["5 a build argument for DEBIAN_SNAPSHOT, a pinned ARG of the scout image"]);
+    expect(yml("        run: docker build --build-arg BASE_IMAGE src/scout-image")).toEqual(["5 a build argument for BASE_IMAGE, a pinned ARG of the scout image"]);
   });
 });

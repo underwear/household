@@ -44,9 +44,22 @@ export const runArgs = (ref: string, entrypoint: string, args: readonly string[]
   "--entrypoint", entrypoint, ref, ...args,
 ];
 
-/** The harness's files of `ref` hashed (each file under `files`, sorted), then its version as `version` says it. */
+/**
+ * The script that describes the harness's files in an image: every file and link under the named paths, sorted, each
+ * with its mode and its sha256 (a link: its target). A path that is missing, a traversal or a hash that fails fails it
+ * (each step's status checked: the images' sh may have no pipefail).
+ */
+export const HARNESS_FILES_SCRIPT = String.raw`list=$(find "$@" \( -type f -o -type l \)) || exit 1
+[ -n "$list" ] || exit 1
+printf '%s\n' "$list" | sort | while IFS= read -r file; do
+  mode=$(stat -c %a "$file") || exit 1
+  if [ -L "$file" ]; then what="-> $(readlink "$file")" || exit 1; else what=$(sha256sum < "$file") || exit 1; fi
+  printf '%s %s %s\n' "$mode" "$what" "$file"
+done`;
+
+/** The harness's files of `ref` described (`HARNESS_FILES_SCRIPT`), then its version as `version` says it. */
 async function harnessOf(docker: Docker, ref: string, files: readonly string[], version: readonly string[]): Promise<string> {
-  const hashed = await docker(runArgs(ref, "sh", ["-c", 'find "$@" -type f -exec sha256sum {} + | sort', "sh", ...files]));
+  const hashed = await docker(runArgs(ref, "sh", ["-c", HARNESS_FILES_SCRIPT, "sh", ...files]));
   if (!hashed.ok || !hashed.stdout.trim()) throw new Error(`${ref}: the harness's files could not be read (${hashed.stderr.trim().split("\n")[0] ?? "none found"})`);
   const said = await docker(runArgs(ref, version[0]!, version.slice(1)));
   if (!said.ok || !said.stdout.trim()) throw new Error(`${ref}: ${version.join(" ")} failed (${said.stderr.trim().split("\n")[0] ?? ""})`);

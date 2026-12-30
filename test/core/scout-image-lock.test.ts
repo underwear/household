@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { formatImageLock, parseImageLock, type ImageLock } from "../../src/core/image-lock";
-import { formatScoutImageLock, isPlaceholderScoutLock, parseScoutImageLock, pinnedScoutImage, scoutImageName, scoutLockProblem, scoutParentName, type ScoutImageLock } from "../../src/core/scout-image-lock";
+import { BUILT_AT_SKEW_MS, formatScoutImageLock, futureBuildProblem, isPlaceholderScoutLock, isUtcTime, parseScoutImageLock, pinnedScoutImage, scoutImageName, scoutLockProblem, scoutParentName, type ScoutImageLock } from "../../src/core/scout-image-lock";
 
 const D = (c: string) => `sha256:${c.repeat(64)}`;
 const COMMIT = "a".repeat(40);
@@ -49,6 +49,8 @@ test("anything but exactly a scout lock of this version is refused: strict at ev
     { ...SCOUTS, images: { "household-scout-a": { ...image, platforms: { ...image.platforms, arm64: { ...arm64, builtAt: "2026-12-30" } } } } },
     { ...SCOUTS, images: { "household-scout-a": { ...image, platforms: { ...image.platforms, arm64: { ...arm64, builtAt: "2026-12-30T10:00:00+01:00" } } } } },
     { ...SCOUTS, images: { "household-scout-a": { ...image, platforms: { ...image.platforms, arm64: { ...arm64, builtAt: "2026-13-45T10:00:00Z" } } } } },
+    { ...SCOUTS, images: { "household-scout-a": { ...image, platforms: { ...image.platforms, arm64: { ...arm64, builtAt: "2026-02-31T12:00:00Z" } } } } }, // no such day
+    { ...SCOUTS, images: { "household-scout-a": { ...image, platforms: { ...image.platforms, arm64: { ...arm64, builtAt: "2026-12-30T24:00:00Z" } } } } },
     { ...SCOUTS, images: { "household-scout-a": { ...image, platforms: { ...image.platforms, arm64: { ...arm64, extra: 1 } } } } },
     { ...SCOUTS, images: { "household-scout-a": { ...image, platforms: { ...image.platforms, arm64: (({ builtAt: _, ...rest }) => rest)(arm64) } } } },
     { scoutLock: 1, images: SCOUTS.images }, // images without their release
@@ -90,4 +92,13 @@ test("the pinned scout image of an arch: its digest, its parent by digest and wh
   expect(pinnedScoutImage(SCOUTS, "household-scout-b", "amd64")).toBeUndefined();
   expect(pinnedScoutImage(SCOUTS, "constructor", "amd64")).toBeUndefined();
   expect(pinnedScoutImage({ scoutLock: 1, images: {} }, "household-scout-a", "amd64")).toBeUndefined();
+});
+
+test("a build time is a real UTC moment on the calendar; one beyond a small skew into the future cannot be believed", () => {
+  for (const good of ["2026-12-30T10:00:00Z", "2026-12-30T10:00:00.123456789Z", "2028-02-29T23:59:59Z"]) expect({ good, ok: isUtcTime(good) }).toEqual({ good, ok: true });
+  for (const bad of ["2026-02-31T12:00:00Z", "2027-02-29T00:00:00Z", "2026-12-30T24:00:00Z", "2026-12-30T10:60:00Z", "2026-12-30T10:00:60Z", "1999-12-31T00:00:00Z", "2026-12-30 10:00:00Z", "2026-12-30T10:00:00+00:00"]) expect({ bad, ok: isUtcTime(bad) }).toEqual({ bad, ok: false });
+  const at = Date.parse("2026-12-30T10:00:01Z");
+  expect(futureBuildProblem(SCOUTS, at)).toBeUndefined();
+  expect(futureBuildProblem(SCOUTS, at - BUILT_AT_SKEW_MS + 1000)).toBeUndefined();
+  expect(futureBuildProblem(SCOUTS, at - BUILT_AT_SKEW_MS - 500)).toBe("household-scout-a for arm64 says it was built at 2026-12-30T10:00:01Z, in the future");
 });

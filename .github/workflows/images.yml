@@ -97,25 +97,21 @@ jobs:
           password: ${{ github.token }}
       # Digests an earlier attempt of this run left (none on a fresh run or a rerun of all jobs).
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        continue-on-error: true
         with:
           path: digests
           pattern: digest-*
           merge-multiple: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        continue-on-error: true
         with:
           path: digests
           pattern: index-*
           merge-multiple: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        continue-on-error: true
         with:
           path: digests
           pattern: scout-digest-*
           merge-multiple: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        continue-on-error: true
         with:
           path: digests
           pattern: scout-index-*
@@ -124,9 +120,8 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern release-images.json --dir released || echo "no release with an image lock"
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern release-scout-images.json --dir released || echo "no release with a scout image lock"
+        # Only "no such release or asset" is absence; any other failure stops the run, and each lock must match SHA256SUMS.
+        run: bun scripts/image-lock.ts released "$TAG" released
       - name: An existing tag is taken only if attested at this commit (and agreeing with this run and its release)
         id: published
         env:
@@ -187,12 +182,13 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      # This leg's digest from an earlier attempt of this run (none on a fresh run).
+      # This leg's digest from an earlier attempt of this run (none on a fresh run). By pattern, so none is no error,
+      # while a failed download is.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        continue-on-error: true
         with:
-          name: digest-${{ matrix.agent }}-${{ matrix.arch }}
           path: digests
+          pattern: digest-${{ matrix.agent }}-${{ matrix.arch }}
+          merge-multiple: true
       - name: A per-arch tag that exists is kept only if attested at this commit
         id: leg
         env:
@@ -314,14 +310,14 @@ jobs:
       matrix:
         agent: [claude-code-tmux, codex-app-server]
         arch: [amd64, arm64]
-        # What of each agent's image its scout image must leave exactly as it is: the agent's files (hashed) and the
-        # version it says, compared with the parent's by the smoke test.
+        # What of each agent's image its scout image must leave exactly as it is: the agent and what launches it (each
+        # file's mode and sha256, each link's target) and the version it says, compared with the parent's by the smoke test.
         include:
           - agent: claude-code-tmux
-            harness-files: /usr/local/bin/claude
+            harness-files: /usr/local/bin/claude /usr/local/bin/household-entrypoint /usr/local/bin/household-claude-launch /usr/local/bin/household-claude-trust-paths /usr/local/bin/household-hook /etc/household/claude-settings.json /etc/household/mcp.json /opt/household/seed
             harness-version: claude --version
           - agent: codex-app-server
-            harness-files: /usr/local/bin/codex /opt/codex
+            harness-files: /usr/local/bin/codex /usr/local/bin/bun /opt/codex /etc/household/entrypoint.ts /etc/household/control.ts /etc/household/modes.ts /etc/household/models.ts
             harness-version: codex --version
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     env:
@@ -347,30 +343,33 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
       # The agent's legs and merged index from this run (none when check adopted them), and this leg's digest from an
-      # earlier attempt of this run (none on a fresh run).
+      # earlier attempt of this run (none on a fresh run). By pattern, so none is no error, while a failed download is;
+      # and when this run merged the agent's image, the parent step requires all of its digests.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        continue-on-error: true
         with:
           path: digests
           pattern: digest-${{ matrix.agent }}-*
           merge-multiple: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        continue-on-error: true
         with:
-          name: index-${{ matrix.agent }}
           path: digests
+          pattern: index-${{ matrix.agent }}
+          merge-multiple: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        continue-on-error: true
         with:
-          name: scout-digest-${{ matrix.agent }}-${{ matrix.arch }}
           path: digests
+          pattern: scout-digest-${{ matrix.agent }}-${{ matrix.arch }}
+          merge-multiple: true
       - name: The parent, the agent's image for this arch as this run merged or adopted it
         id: parent
         env:
           GH_TOKEN: ${{ github.token }}
+          MERGED: ${{ needs.merge.result == 'success' }}
         run: |
           mkdir -p digests
-          bun scripts/image-lock.ts parent "$REGISTRY" "$TAG" "$COMMIT" "$PARENT" "$ARCH" --digests digests
+          merged=()
+          if [ "$MERGED" = true ]; then merged=(--merged); fi
+          bun scripts/image-lock.ts parent "$REGISTRY" "$TAG" "$COMMIT" "$PARENT" "$ARCH" --digests digests "${merged[@]}"
       - name: A per-arch scout tag that exists is kept only if attested at this commit and built on this parent
         id: leg
         env:
@@ -420,6 +419,8 @@ jobs:
 
   scout-merge:
     needs: [check, scout-build]
+    # Whether the agents' images were merged in this run or adopted (merge skipped): scout-build alone decides.
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.scout-build.result == 'success' }}
     permissions:
       contents: read
       packages: write
@@ -509,25 +510,21 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        continue-on-error: true
         with:
           path: digests
           pattern: digest-*
           merge-multiple: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        continue-on-error: true
         with:
           path: digests
           pattern: index-*
           merge-multiple: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        continue-on-error: true
         with:
           path: digests
           pattern: scout-digest-*
           merge-multiple: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        continue-on-error: true
         with:
           path: digests
           pattern: scout-index-*
@@ -536,23 +533,26 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern release-images.json --dir released || echo "no release with an image lock"
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern release-scout-images.json --dir released || echo "no release with a scout image lock"
+        # Only "no such release or asset" is absence; any other failure stops the run, and each lock must match SHA256SUMS.
+        run: bun scripts/image-lock.ts released "$TAG" released
       - name: The image lock
         env:
           GH_TOKEN: ${{ github.token }}
+          MERGED: ${{ needs.merge.result == 'success' }}
         run: |
           mkdir -p digests
           released=()
           if [ -f released/release-images.json ]; then released=(--released released/release-images.json); fi
+          if [ "$MERGED" = true ]; then released+=(--merged); fi
           bun scripts/image-lock.ts lock "$REGISTRY" "$TAG" "$COMMIT" release-images.json --digests digests "${released[@]}" $IMAGES
       - name: The scout image lock, on the agents' images just locked
         env:
           GH_TOKEN: ${{ github.token }}
+          MERGED: ${{ needs.scout-merge.result == 'success' }}
         run: |
           released=()
           if [ -f released/release-scout-images.json ]; then released=(--released-scouts released/release-scout-images.json); fi
+          if [ "$MERGED" = true ]; then released+=(--merged); fi
           bun scripts/image-lock.ts scout-lock "$REGISTRY" "$TAG" "$COMMIT" release-scout-images.json --lock release-images.json --digests digests "${released[@]}" $SCOUT_IMAGES
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

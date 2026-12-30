@@ -4,7 +4,7 @@ import { harnessImages, pluginWantedOn } from "../app/harness-images";
 import { householdConfig } from "../app/kinds";
 import { bundledManifest, bundledPlugins } from "../app/plugins";
 import { askDaemonMicrosandbox, microvmRuntime } from "../app/runtime-services";
-import { scoutImages, scoutImageSources, scoutImageStatusLine, type ScoutImageSource } from "../app/scout-images";
+import { scoutImages, scoutImageSources, scoutImageStatuses, scoutImageStatusLine, type ScoutImageSource } from "../app/scout-images";
 import type { PinnedImage } from "../core/image-lock";
 import type { Paths } from "../infra/paths";
 import { inline, say } from "./print";
@@ -14,7 +14,7 @@ import { legacyBlocks } from "../app/plugin-inherited";
  * `house images [pull]`: each harness's image (pinned by digest in a release) and whether microsandbox holds it,
  * verified; `pull` downloads and verifies the pinned ones it does not hold (`house update` runs the new release's, so
  * its restart waits for no download). Then each harness's standard scout image, read-only: listed with its pin and
- * whether microsandbox holds it, never pulled here. A failure sets the exit code; nothing falls back to a tag.
+ * whether microsandbox holds it, never pulled (scouts do not use it yet). A failure sets the exit code; nothing falls back to a tag.
  */
 export async function images(paths: Paths, pull: boolean): Promise<void> {
   // A fenced daemon, or one that cannot say: refused. A running one: its validated storage. None: a snapshot of its own.
@@ -29,10 +29,7 @@ export async function images(paths: Paths, pull: boolean): Promise<void> {
   const harnesses = harnessImages(knownAgents().values(), bundled, bundledManifest, pluginWantedOn(sections, bundled, bundledManifest, blocked));
   const inspect = (ref: string) => runtime.invoke(["image", "inspect", ref, "--format", "json"]);
   const statuses = await imageStatuses(harnesses, imageSources(), inspect);
-  const scouts = scoutImages(harnesses);
-  const scoutSources = scoutImageSources();
-  const parents = new Map(scouts.map((each) => [each.image, each.parentContext]));
-  const scoutStatuses = await imageStatuses(scouts, (image, context) => scoutSources(image, context, parents.get(image)), inspect);
+  const scoutStatuses = await scoutImageStatuses(scoutImages(harnesses), scoutImageSources(), inspect);
   const failed = await reportImages({ statuses, scouts: scoutStatuses, pull, pullPinned: (pin, onPull) => runtime.pullPinned(pin, onPull), say });
   for (const words of blocked.values()) say(`! ${words}`);
   process.exitCode = failed ? 1 : 0;

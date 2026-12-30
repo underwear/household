@@ -25,9 +25,35 @@ export const scoutImageName = (harness: string) => `household-scout-${harness}`;
 export const scoutParentName = (image: string) => image.replace(/^household-scout-/, "household-agent-");
 
 /** An RFC 3339 time in UTC, as `Date.toISOString` writes it (fractions of a second optional). */
-const BUILT_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$/;
+const BUILT_AT = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d{1,9})?Z$/;
+
+/**
+ * Whether `text` is a real moment in UTC as `BUILT_AT` writes it: its date on the calendar (no February 31st), its
+ * hours, minutes and seconds in range (no leap second), from the year 2000.
+ */
+export function isUtcTime(text: string): boolean {
+  const parts = BUILT_AT.exec(text);
+  if (!parts) return false;
+  const [year, month, day, hour, minute, second] = parts.slice(1, 7).map(Number) as [number, number, number, number, number, number];
+  const time = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  return year >= 2000 && time.getUTCFullYear() === year && time.getUTCMonth() === month - 1 && time.getUTCDate() === day
+    && time.getUTCHours() === hour && time.getUTCMinutes() === minute && time.getUTCSeconds() === second;
+}
+
+/** How far ahead of a clock a build time may be and still be believed: clocks of build machines differ a little. */
+export const BUILT_AT_SKEW_MS = 10 * 60_000;
+/** Why scout lock `lock`'s build times cannot be believed at `now` (one in the future beyond the skew), or undefined. */
+export function futureBuildProblem(lock: ScoutImageLock, now: number): string | undefined {
+  for (const [name, image] of Object.entries(lock.images)) {
+    for (const arch of IMAGE_ARCHES) {
+      if (Date.parse(image.platforms[arch].builtAt) > now + BUILT_AT_SKEW_MS) return `${name} for ${arch} says it was built at ${image.platforms[arch].builtAt}, in the future`;
+    }
+  }
+  return undefined;
+}
+
 const digest = z.string().regex(DIGEST, "not a sha256 digest");
-const builtAt = z.string().regex(BUILT_AT, "not a UTC time").refine((text) => !Number.isNaN(Date.parse(text)), "not a time");
+const builtAt = z.string().refine(isUtcTime, "not a UTC time on the calendar");
 const platform = z.object({ manifest: digest, config: digest, parentManifest: digest, builtAt }).strict();
 const scoutImage = z.object({ parent: z.string().regex(IMAGE_NAME), index: digest, platforms: z.object({ amd64: platform, arm64: platform }).strict() }).strict();
 const scoutLock = z.object({

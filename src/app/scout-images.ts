@@ -1,9 +1,10 @@
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { imageArch, isPlaceholderLock, parseImageLock, type ImageLock } from "../core/image-lock";
 import { isPlaceholderScoutLock, parseScoutImageLock, pinnedScoutImage, scoutImageName, scoutLockProblem, type ScoutImageLock, type ScoutPin } from "../core/scout-image-lock";
 import { runCommand } from "../infra/process";
 import { COMPILED } from "../infra/release";
-import { atRelease, builtLock, LOCK_ASSET, releaseAssets, RELEASE_DOWNLOADS, type AssetLimits, type ImageStatus, type Run } from "./agent-images";
+import { atRelease, builtLock, imageStatuses, LOCK_ASSET, releaseAssets, RELEASE_DOWNLOADS, type AssetLimits, type ImageStatus, type Run } from "./agent-images";
 import type { HarnessImage } from "./harness-images";
 import embeddedScoutLock from "./release-scout-images.json" with { type: "json" };
 import { REPO_ROOT, VERSION } from "./version";
@@ -11,8 +12,8 @@ import { REPO_ROOT, VERSION } from "./version";
 /*
  * The standard scout images (scouts v2, P1.0): one per harness, `household-scout-<harness>`, built FROM that release's
  * harness image with the standard tools (`src/scout-image/`), pinned by the release's scout lock
- * (`core/scout-image-lock.ts`), a file of its own beside the image lock. Listed read-only (`house images`); nothing
- * runs on them yet.
+ * (`core/scout-image-lock.ts`), a file of its own beside the image lock. Listed read-only (`house images`, `house
+ * doctor`): nothing runs on them yet, scouts start on them in a later release.
  */
 
 /** The release asset holding the scout lock, listed in the release's SHA256SUMS. */
@@ -83,8 +84,12 @@ export function scoutImageSources(options: ScoutSourceOptions = {}): (image: str
     }
     // A checkout builds it on its harness's image, or checks both folders against the release tag: with either unknown, neither can be done.
     if (contextDir === undefined || parentContext === undefined) return { kind: "unavailable", reason: `no image context: Household doesn't know where the folder of ${image} or of its harness's image is` };
+    // A folder missing from this checkout (a sparse one, a deleted one): nothing to build or check, said as such.
+    for (const folder of [contextDir, parentContext]) if (!existsSync(folder)) return { kind: "unavailable", reason: `its folder ${folder} is missing from this checkout` };
     if (env.HOUSEHOLD_BUILD_IMAGES === "1" || !oci) return { kind: "build" };
-    for (const folder of [contextDir, parentContext]) if (!(await atRelease(folder, { root, version, run }))) return { kind: "build" };
+    try {
+      for (const folder of [contextDir, parentContext]) if (!(await atRelease(folder, { root, version, run }))) return { kind: "build" };
+    } catch (error) { return { kind: "unavailable", reason: `its folder could not be checked against the release (${(error as Error).message})` }; }
     published ??= publishedScoutLock(version, env.HOUSEHOLD_DOWNLOADS || RELEASE_DOWNLOADS, fetchImpl);
     const lockOf = await published;
     const pin = lockOf ? pinnedScoutImage(lockOf, image, oci) : undefined;
@@ -114,11 +119,24 @@ const short = (digest: string) => `${digest.slice(0, 19)}…`;
 export function scoutImageStatusLine({ harness, source, state }: ImageStatus<ScoutImageSource>): { ok: boolean; text: string } {
   const what = `standard scout image of ${harness}`;
   if (source.kind === "unavailable") return { ok: false, text: `${what}: ${source.reason}` };
-  if (source.kind === "build") return { ok: true, text: `${what}: built here on its harness's image, from its folder (this is a development checkout)` };
+  if (source.kind === "build") return { ok: true, text: `${what}: from its folder in this development checkout (listed only: scouts do not use it yet)` };
   const pinned = `${what}: pinned ${short(source.pin.manifest)}, built ${source.pin.builtAt.slice(0, 10)} on ${short(source.pin.parent.slice(source.pin.parent.indexOf("@") + 1))}`;
   if (state === "verified") return { ok: true, text: `${pinned}, downloaded and verified` };
-  if (state === "absent") return { ok: true, text: `${pinned}, not downloaded yet: a scout's first run on it downloads and verifies it` };
+  if (state === "absent") return { ok: true, text: `${pinned}, not downloaded (listed only: scouts do not use it yet)` };
   if (state === "unreadable") return { ok: false, text: `${pinned}: microsandbox's description of it was not understood, so it cannot be verified (is microsandbox the pinned version?)` };
   if (state === "mismatch") return { ok: false, text: `${pinned}: what microsandbox holds is not the image this release was built with; it is refused` };
   return { ok: true, text: `${pinned}, not checked: microsandbox could not be asked` };
+}
+
+/**
+ * Each harness's standard scout image (`scoutImages`) with where it comes from (`sources`) and, when pinned, what
+ * microsandbox holds of it (`inspect`): `house images` and `house doctor`, read-only. One whose source cannot be told
+ * is unavailable, with why, and never stops the others or the harness images.
+ */
+export async function scoutImageStatuses(scouts: readonly ScoutImage[], sources: (image: string, contextDir?: string, parentContext?: string) => Promise<ScoutImageSource>, inspect: (ref: string) => Promise<{ ok: boolean; stdout: string }>): Promise<ImageStatus<ScoutImageSource>[]> {
+  const parents = new Map(scouts.map((each) => [each.image, each.parentContext]));
+  const safely = async (image: string, context?: string): Promise<ScoutImageSource> => {
+    try { return await sources(image, context, parents.get(image)); } catch (error) { return { kind: "unavailable", reason: `where it comes from could not be told (${(error as Error).message})` }; }
+  };
+  return imageStatuses(scouts, safely, inspect);
 }

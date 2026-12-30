@@ -28,6 +28,7 @@ import { unreadableAgentsLine } from "./agent-records";
 import { undeliveredApprovalsLine, unreadableApprovalsLine } from "./approval-routes";
 import { troubleLine } from "./provider-health";
 import { imageStatusLine, imageStatuses } from "./agent-images";
+import { scoutImages as scoutImagesOf, scoutImageStatuses, scoutImageStatusLine, type ScoutImageSource } from "./scout-images";
 import type { ImageSource } from "../core/image-lock";
 import { parkedFindings } from "./parked";
 import { backupFindings } from "./backup-guard";
@@ -57,6 +58,8 @@ export interface DoctorDeps {
   run: (command: string[]) => Promise<{ ok: boolean; stdout: string; stderr: string }>;
   /** Where each agent image comes from (`imageSources`); all are built here when absent. */
   images?: (tag: string, contextDir?: string) => Promise<ImageSource>;
+  /** Where each standard scout image comes from (`scoutImageSources`), listed read-only; none: not listed. */
+  scoutImages?: (image: string, contextDir?: string, parentContext?: string) => Promise<ScoutImageSource>;
   /** The msb to check (`resolveMsbExecutable`, outside the shared folders) unless a test says; none: refused. */
   msb?: (args: string[]) => Promise<{ ok: boolean; stdout: string; stderr: string }>;
   /** Where msb's config is read from: this process's environment and the platform's files unless a test says. */
@@ -120,7 +123,7 @@ const firstLine = (text: string) => text.split("\n")[0]!.trim();
  * Checks what Household needs, in plain words: Docker (only to build images the release does not publish), openssl, the config (only its owner may read it: it holds
  * the keys and bot tokens; each pet has a key), each configured bot with its messenger (the only network calls), the daemon.
  */
-export async function doctor({ paths, config, agents = knownAgents(), run, images = async () => ({ kind: "build" }), microsandbox = {}, msb = (args) => microvmRuntime(paths).invoke(args), systemTmp, bundled = bundledPlugins(), services, which = () => undefined, socketPlatform }: DoctorDeps): Promise<Finding[]> {
+export async function doctor({ paths, config, agents = knownAgents(), run, images = async () => ({ kind: "build" }), scoutImages, microsandbox = {}, msb = (args) => microvmRuntime(paths).invoke(args), systemTmp, bundled = bundledPlugins(), services, which = () => undefined, socketPlatform }: DoctorDeps): Promise<Finding[]> {
   const findings: Finding[] = [];
   // A migration restore not finished, before either store is read: nothing else is checked until it is (the database
   // and the config may be half one backup's).
@@ -137,8 +140,14 @@ export async function doctor({ paths, config, agents = knownAgents(), run, image
   const running = await callControl<StatusReport>(paths.socket, "/status").catch(() => undefined);
   const failedThere = new Map((running?.plugins ?? []).filter((plugin) => plugin.state === "failed").map((plugin) => [plugin.id, plugin.reason]));
   const wantedOn = pluginWantedOn(sections, bundled, bundledManifest, blocked, !running);
-  const statuses = await imageStatuses(harnessImages(agents.values(), bundled, bundledManifest, (id) => (failedThere.has(id) ? "failed" : wantedOn(id))), images, (ref) => msb(["image", "inspect", ref, "--format", "json"]));
+  const harnesses = harnessImages(agents.values(), bundled, bundledManifest, (id) => (failedThere.has(id) ? "failed" : wantedOn(id)));
+  const statuses = await imageStatuses(harnesses, images, (ref) => msb(["image", "inspect", ref, "--format", "json"]));
   findings.push(...statuses.filter((status) => status.source.kind !== "build").map(imageStatusLine));
+  // Each harness's standard scout image, read-only (scouts do not use it yet): a pinned one and what msb holds of it.
+  if (scoutImages) {
+    const scouts = await scoutImageStatuses(scoutImagesOf(harnesses), scoutImages, (ref) => msb(["image", "inspect", ref, "--format", "json"]));
+    findings.push(...scouts.filter((status) => status.source.kind !== "build").map(scoutImageStatusLine));
+  }
   const built = statuses.filter((status) => status.source.kind === "build").map((status) => status.harness);
   if (built.length) {
     findings.push({ ok: true, text: `images built here: this is a development checkout (${built.join(", ")})` });
