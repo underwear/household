@@ -95,6 +95,20 @@ test("scout run: the owner's start says where it may go (one of --open, --all-po
   }
 }, 10_000);
 
+test("scout run says each secret's hosts as approved, and scout places lists where its thread may open (titles made safe)", async () => {
+  const { paths, calls, said } = await daemon({
+    "POST /api/houses/work/scout-runs": { body: { id: "scout-9", status: "running", secrets: [{ name: "github", hosts: ["api.github.com:443"], unusable: ["uploads.github.com:443"] }, { name: "stripe", hosts: [], unusable: ["api.stripe.com:443"] }] } },
+    "GET /api/houses/work/scout-places?pet=sibling": { body: [{ id: "telegram:1:-100:0", title: "Family\u001b[31m chat", channelName: "Telegram", available: true, placement: ["same", "thread"] }] },
+  });
+  await runScouts(paths, "scout", ["run", "work"], { task: "Look", host: "api.github.com", secret: "github,stripe" });
+  expect(said.slice(1, 3)).toEqual(["  secret github → api.github.com:443 (not uploads.github.com:443: not in its network)", "  secret stripe: filled in nowhere (none of its hosts is in its network: api.stripe.com:443)"]);
+  await runScouts(paths, "scout", ["places", "work"], { pet: "sibling" });
+  expect(calls.at(-1)).toEqual({ method: "GET", path: "/api/houses/work/scout-places?pet=sibling" });
+  expect(said.at(-1)).not.toContain("\u001b");
+  expect(said.at(-1)).toContain("telegram:1:-100:0  Family");
+  expect(said.at(-1)).toContain("(Telegram)  --placement same|thread");
+});
+
 test("earlier releases' scout and capability commands are refused in words; the old scouts are listed by name and count, the notice dismissed", async () => {
   const { paths, calls, said } = await daemon({
     "GET /api/scouts-legacy": { body: { workspaces: [{ workspace: "work", scouts: ["prod-ops"], capabilities: ["heroku-cli"], counts: { scouts: 1, capabilities: 1, routineLists: 1, drafts: 2, skillsFolders: 1 } }], vmKeys: [{ workspace: "work", capability: "heroku-cli", secret: "heroku" }], hiddenSecrets: [{ workspace: "work", secret: "heroku" }], notice: { lines: ["x"] } } },

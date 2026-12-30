@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { gib, type HostCapacity } from "../../src/core/resources";
 import { houseFeatures } from "../../src/core/house-features";
+import { secretHostsWords } from "../../src/core/scouts";
 import { api, type HarnessView, type WorkspaceView, type KeyView, type SecretView } from "../api";
-import { scoutApi, type OldScoutsView, type OldScoutsWorkspace, type ScoutHarness, type ScoutLimits, type ScoutRunView, type ScoutStart } from "../scout-api";
+import { scoutApi, type OldScoutsView, type OldScoutsWorkspace, type ScoutHarness, type ScoutLimits, type ScoutPlace, type ScoutRunView, type ScoutStart } from "../scout-api";
 import { botPath, workspacePath } from "../router";
 import { Dialog, useDialog } from "./dialog";
 import { CheckList, ChoiceList, FormGroup, SelectField, StepperField, TextAreaField } from "./fields";
@@ -130,7 +131,13 @@ export function ScoutsPage({ house, agents, keys, refresh, notify, initial }: Sc
       )}
       {starting && view && (
         <StartScoutDialog house={house} limits={view.limits} onClose={() => setStarting(false)}
-          start={async (value) => { await scoutApi.start(house.name, value); await load(); notify("Scout started: its thread opens in the chat"); }} />
+          start={async (value) => {
+            const started = await scoutApi.start(house.name, value);
+            await load();
+            // No card for the owner's own start: a secret filled in nowhere, or not on all its hosts, is said here.
+            const short = (started.secrets ?? []).filter((secret) => secret.unusable.length);
+            notify(short.length ? `Scout started. ${short.map(secretHostsWords).join("; ")}` : "Scout started: its thread opens in the chat", short.length > 0);
+          }} />
       )}
     </Page>
   );
@@ -222,7 +229,7 @@ export function ScoutRuns({ house, pets = [], runs, running = false, refresh }: 
               </Cell>
               <Cell label="Task"><span className="ellipsis" title={run.task}>{run.task}</span></Cell>
               <Cell label={running ? "Network" : "Outcome"}>
-                {running ? <span className="ellipsis" title={run.network}>{run.network ?? "—"}{run.secrets.length ? ` · 🔑 ${run.secrets.join(", ")}` : ""}</span> : <span className="hint"><span className={`dot ${state.tone}`} /> {state.label}</span>}
+                {running ? <span className="ellipsis" title={run.network}>{run.network ?? "—"}{run.secrets.length ? ` · 🔑 ${run.secretHosts ? run.secretHosts.map(secretHostsWords).join("; ") : run.secrets.join(", ")}` : ""}</span> : <span className="hint"><span className={`dot ${state.tone}`} /> {state.label}</span>}
               </Cell>
             </ListRow>
           );
@@ -309,7 +316,11 @@ function StartScoutDialog({ house, limits, onClose, start }: { house: WorkspaceV
   const bots = house.pets.filter((pet) => pet.enabled !== false);
   const [pet, setPet] = useState(bots[0]?.name ?? "");
   const [text, setText] = useState(resourceText(limits));
+  // Where its thread opens: the bot's default (its own thread), or one of that bot's places, in its own thread or there.
+  const [places, setPlaces] = useState<ScoutPlace[]>([]);
+  const [where, setWhere] = useState("");
   useEffect(() => { void api.secrets(house.name).then((list) => setSecrets(list.filter((secret) => secret.scouts === "on")), () => {}); }, [house.name]);
+  useEffect(() => { setWhere(""); if (pet) void scoutApi.places(house.name, pet).then((list) => setPlaces(list.filter((place) => place.available)), () => setPlaces([])); }, [house.name, pet]);
   return (
     <Dialog onClose={onClose} spec={{
       title: "Start a scout",
@@ -320,14 +331,16 @@ function StartScoutDialog({ house, limits, onClose, start }: { house: WorkspaceV
         const network = mode === "limited" ? hosts.split(/[\s,]+/).map((each) => each.trim()).filter(Boolean) : mode;
         if (Array.isArray(network) && network.length === 0) throw new Error("Name at least one host, or choose the open internet.");
         const data: Record<string, string> = {};
-        for (const line of values.split("\n").map((each) => each.trim()).filter(Boolean)) {
+        // A value is taken as typed after its "=" (spaces included); only a blank line is skipped.
+        for (const line of values.split("\n").map((each) => each.replace(/\r$/, "")).filter((each) => each.trim())) {
           const at = line.indexOf("=");
-          if (at < 1) throw new Error("Data: one name=value per line.");
+          if (at < 1 || !line.slice(0, at).trim()) throw new Error("Data: one name=value per line.");
           data[line.slice(0, at).trim()] = line.slice(at + 1);
         }
         const resources = resourceValue(text);
         if (!resourcesValid(resources)) throw new Error("CPU and memory must be whole numbers.");
-        await start({ task, network, ...(chosen.length ? { secrets: chosen } : {}), ...(Object.keys(data).length ? { values: data } : {}), ...(pet ? { pet } : {}), cpus: resources.cpus, memoryMiB: resources.memoryMiB });
+        const [placement, place] = where ? [where.slice(0, where.indexOf("|")) as "same" | "thread", where.slice(where.indexOf("|") + 1)] : [];
+        await start({ task, network, ...(chosen.length ? { secrets: chosen } : {}), ...(Object.keys(data).length ? { values: data } : {}), ...(pet ? { pet } : {}), ...(place ? { place, placement } : {}), cpus: resources.cpus, memoryMiB: resources.memoryMiB });
       },
       children: (
         <>
@@ -338,9 +351,10 @@ function StartScoutDialog({ house, limits, onClose, start }: { house: WorkspaceV
             { value: "all-ports", label: "Open internet, every port", description: "Any public host on any port: only for your own start." },
           ]} />
           {mode === "limited" && <TextAreaField label="Hosts" value={hosts} onChange={setHosts} rows={3} mono placeholder="api.example.com&#10;*.example.org:8443" />}
-          <CheckList label="Secrets, filled in on their hosts" options={secrets.map((secret) => ({ value: secret.name, label: `${secret.name} → ${secret.hosts.join(", ")}` }))} checked={chosen} onToggle={(name) => setChosen(chosen.includes(name) ? chosen.filter((each) => each !== name) : [...chosen, name])} empty={<>None yet: turn on “Scouts may use” for a secret in <Link href={workspacePath(house.name, "secrets")}>Secrets</Link>.</>} />
+          <CheckList label="Secrets, filled in only on their hosts its network reaches" options={secrets.map((secret) => ({ value: secret.name, label: `${secret.name} → ${secret.hosts.join(", ")}` }))} checked={chosen} onToggle={(name) => setChosen(chosen.includes(name) ? chosen.filter((each) => each !== name) : [...chosen, name])} empty={<>None yet: turn on “Scouts may use” for a secret in <Link href={workspacePath(house.name, "secrets")}>Secrets</Link>.</>} />
           <TextAreaField label="Data for this run" hint="name=value, one per line: put inside its VM, in memory, for this run only." value={values} onChange={setValues} rows={3} secret mono />
           {bots.length > 1 && <SelectField label="Its thread opens beside" value={pet} onChange={setPet} options={bots.map((each) => ({ value: each.name, label: each.title }))} />}
+          {places.length > 0 && <SelectField label="Where" value={where} onChange={setWhere} options={[{ value: "", label: "Its own thread, where the bot is by default" }, ...places.flatMap((place) => place.placement.map((mode) => ({ value: `${mode}|${place.id}`, label: `${mode === "same" ? "Right in" : "Its own thread, from"} ${place.title}${place.channelName ? ` (${place.channelName})` : ""}` })))]} />}
           <FormGroup title="Size"><ResourceFields value={text} onChange={setText} /></FormGroup>
         </>
       ),

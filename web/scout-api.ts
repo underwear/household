@@ -15,8 +15,10 @@ export interface ScoutRunView {
   byOwner?: boolean;
   /** Its network as approved, in words; absent on a run from before v0.29. */
   network?: string;
-  /** The workspace secrets it was approved to use, and the data its bot passed (names and sizes only). */
+  /** The workspace secrets it was asked with, and the data its bot passed (names and sizes only). */
   secrets: string[];
+  /** Each secret as approved: the hosts it is filled in on and those it is not (`secretHostsWords`); absent before v0.29. */
+  secretHosts?: { name: string; hosts: string[]; unusable: string[]; dropped?: true }[];
   values: { name: string; size: number }[];
   image?: ScoutImage;
   parent: string;
@@ -50,19 +52,26 @@ export interface ScoutStart {
   secrets?: string[];
   values?: Record<string, string>;
   pet?: string;
+  /** A place of that bot's (`scoutApi.places`), and whether the run talks there (`same`) or in its own thread there. */
+  place?: string;
+  placement?: "same" | "thread";
   cpus?: number;
   memoryMiB?: number;
 }
 
+/** A place a bot may open a scout's thread from, with the placements it takes. */
+export interface ScoutPlace { id: string; title: string; channelName?: string; available: boolean; placement: string[] }
+
 const base = (house: string) => `/api/houses/${encodeURIComponent(house)}`;
 export const scoutApi = {
   runs: (h: string) => call<ScoutRunView[]>("GET", `${base(h)}/scout-runs`),
-  start: (h: string, value: ScoutStart) => call<{ id: string; status: string; place?: string }>("POST", `${base(h)}/scout-runs`, value),
+  start: (h: string, value: ScoutStart) => call<{ id: string; status: string; place?: string; secrets?: NonNullable<ScoutRunView["secretHosts"]> }>("POST", `${base(h)}/scout-runs`, value),
   stop: (h: string, id: string) => call<void>("DELETE", `${base(h)}/scout-runs/${encodeURIComponent(id)}`),
   agent: (h: string) => call<ScoutHarness | null>("GET", `${base(h)}/scout-agent`),
   limits: (h: string) => call<ScoutLimits>("GET", `${base(h)}/scout-limits`),
   setHarness: (h: string, value: ScoutHarness) => call<ScoutHarness>("PUT", `${base(h)}/scout-agent`, value),
   setLimits: (h: string, value: ScoutLimits) => call<ScoutLimits>("PUT", `${base(h)}/scout-limits`, value),
+  places: (h: string, pet: string) => call<ScoutPlace[]>("GET", `${base(h)}/scout-places?pet=${encodeURIComponent(pet)}`),
   legacy: () => call<OldScoutsView>("GET", "/api/scouts-legacy"),
   dismissLegacy: () => call<void>("POST", "/api/scouts-legacy/dismiss"),
 };

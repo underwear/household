@@ -6,6 +6,7 @@ import { api, follow, lineCount, textFrom } from "./commands";
 import { noSuchForm, UsageError } from "./usage";
 import { queuedLine } from "./status";
 import { inline, note, say, sayJson, write } from "./print";
+import { imageWords, secretHostsWords } from "../core/scouts";
 
 /*
  * Features and scouts: what the admin's Scouts page does, through the daemon's own API (the control socket's `/api`),
@@ -34,6 +35,8 @@ export const SCOUT_USAGE = `  house scout ls <workspace>         its scouts' har
                                  for this run. Its thread opens in <bot>'s channel (default: the first bot in one),
                                  the bot hears nothing of it; --wait: until it says it is done or ends, exit 1
                                  unless it succeeded
+  house scout places <workspace> [--bot <bot>]  where your own run may open its thread beside that bot (--place),
+                                 each with the placements it takes
   house scout runs <workspace>       runs, newest first
   house scout status <workspace> <run>  a run: status, outcome, network, secrets, tools, files, secret and network requests
   house scout logs <workspace> <run> [--source setup|on-start|docker|kernel] [-n <lines>] [-f]
@@ -74,7 +77,7 @@ export interface ScoutValues {
 interface ScoutAgent { agent: string; key: string; model?: string; reasoningEffort?: string; mode?: string }
 interface Limits { maxScouts?: number; cpus: number; memoryMiB: number }
 interface RunView {
-  id: string; scout: string; title: string; blueprint?: string; capabilities?: string[]; number?: number; byOwner?: boolean; network?: string; secrets: string[]; values: { name: string; size: number }[];
+  id: string; scout: string; title: string; blueprint?: string; capabilities?: string[]; number?: number; byOwner?: boolean; network?: string; secrets: string[]; secretHosts?: { name: string; hosts: string[]; unusable: string[]; dropped?: true }[]; values: { name: string; size: number }[];
   image?: { label: string; release: string; digest: string }; parent: string; task: string; status: string; steps: number; startedAt?: string; endedAt?: string; outcome?: string; report?: string; setupFailure?: string;
 }
 interface RunDetail extends RunView {
@@ -280,6 +283,13 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
       if (changed.limits || changed.agent) say("saved; runs under way keep what they started with");
     });
   }
+  if (verb === "places" && !name) {
+    const places = await api<{ id: string; title: string; channelName?: string; available: boolean; placement: string[] }[]>(paths, "GET", `${house(h)}/scout-places${values.pet ? `?pet=${enc(values.pet)}` : ""}`);
+    return out(values, places, () => {
+      if (!places.length) { say("no place to open a scout's thread from: it opens where the bot is by default"); return; }
+      for (const place of places) say(`${inline(place.id)}  ${inline(place.title)}${place.channelName ? ` (${inline(place.channelName)})` : ""}  --placement ${place.placement.join("|")}${place.available ? "" : "  (not open now)"}`);
+    });
+  }
   if (verb === "runs" && !name) {
     const runs = (await api<RunView[]>(paths, "GET", `${house(h)}/scout-runs`)).reverse();
     return out(values, runs, () => {
@@ -303,9 +313,10 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
     const limits = values.cpus !== undefined || values.memory !== undefined ? resourcesOf(values, await api<Limits>(paths, "GET", `${house(h)}/scout-limits`)) : undefined;
     const body = { task, network, ...(values.secret !== undefined ? { secrets: list(values.secret) } : {}), ...(Object.keys(valueFiles).length ? { values: valueFiles } : {}),
       ...(values.pet ? { pet: values.pet } : {}), ...(values.place ? { place: values.place } : {}), ...(values.placement ? { placement: values.placement } : {}), ...(limits ? { cpus: limits.cpus, memoryMiB: limits.memoryMiB } : {}) };
-    const started = await api<{ id: string; status: string }>(paths, "POST", `${house(h)}/scout-runs`, body);
+    const started = await api<{ id: string; status: string; secrets?: { name: string; hosts: string[]; unusable: string[] }[] }>(paths, "POST", `${house(h)}/scout-runs`, body);
     if (!values.json) {
       say(`scout started: run ${started.id}`);
+      for (const secret of started.secrets ?? []) say(`  secret ${secretHostsWords(secret)}`);
       say(`  its state: house scout status ${h} ${started.id}    its thread is in the chat`);
     }
     if (!values.wait) return out(values, started, () => {});
@@ -326,9 +337,11 @@ async function scout(paths: Paths, args: string[], values: ScoutValues): Promise
       say(`times        created ${time(r.createdAt)}  started ${time(r.startedAt)}  ended ${time(r.endedAt)}`);
       if (r.network) say(`network      ${r.network}`);
       if (r.capabilities?.length) say(`capabilities ${r.capabilities.join(", ")}  (a run from before v0.29)`);
-      if (r.secrets.length) say(`secrets      ${r.secrets.join(", ")}  (filled in on their hosts)`);
+      // Asked for and usable apart: each with the hosts it is filled in on (a run from before v0.29: its names).
+      if (r.secretHosts?.length) say(`secrets      ${r.secretHosts.map(secretHostsWords).join("; ")}`);
+      else if (r.secrets.length) say(`secrets      ${r.secrets.join(", ")}`);
       if (r.values.length) say(`data         ${r.values.map((value) => `${value.name} (${value.size} characters)`).join(", ")}`);
-      if (r.image || r.runtime) say(`runs on      ${[r.runtime, r.image && `${r.image.label} v${r.image.release} ${r.image.digest}`].filter(Boolean).join("  ")}`);
+      if (r.image || r.runtime) say(`runs on      ${[r.runtime, r.image && imageWords(r.image)].filter(Boolean).join("  ")}`);
       say(`steps        ${r.steps}  ${Object.entries(r.tools).map(([tool, count]) => `${tool} ${count}`).join(", ")}`);
       if (r.files.length) say(`files        ${r.files.map((f) => `${f.id} (${f.type}, ${f.size} B)`).join(", ")}`);
       if (r.secretRequests.length) say(`asked for    ${r.secretRequests.map((q) => `${q.key} ${q.status}`).join(", ")}`);

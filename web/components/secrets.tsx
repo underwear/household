@@ -6,9 +6,10 @@ import { DEFAULT_SECRET_HEADER, SECRET_MOVED, SECRET_PRESETS, envProblem, secret
 import { covers, parseAllowEntry } from "../../src/core/network-policy";
 import { workspacePath } from "../router";
 import { Dialog, useDialog } from "./dialog";
-import { TextField } from "./fields";
+import { SwitchList, TextField } from "./fields";
 import { CredentialLine, credentialDates } from "./credential";
 import { credentialWords } from "../../src/core/credentials";
+import { oldScoutSecretWords } from "../../src/core/scouts";
 import { Cell, FormGrid, List, ListRow, Page, Section } from "./layout";
 import { Link } from "./link";
 import { RowActions, written } from "./section";
@@ -78,14 +79,28 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
       onConfirm: () => save(api.removeSourceAccount(house, source.id, account, seen), `${source.label} account ${label} removed`),
     });
   };
+  // One an old scout used (inactive since v0.29): said before it is removed or shown, since going back to v0.28 would
+  // pause the workspace over it; confirmed here, the server is told so.
+  const oldScouts = (secret: SecretView) => secret.oldScouts?.length ? oldScoutSecretWords(house, secret.name, secret.oldScouts) : undefined;
   const remove = (secret: SecretView) =>
     dialog.open({
       title: `Remove secret ${secret.name}?`,
-      body: "Bots stop getting it right away. They keep running.",
+      body: `Bots stop getting it right away. They keep running.${oldScouts(secret) ? ` ${oldScouts(secret)}` : ""}`,
       confirmLabel: "Remove",
       danger: true,
-      onConfirm: () => save(api.removeSecret(house, secret.name), `Secret ${secret.name} removed`),
+      onConfirm: () => save(api.removeSecret(house, secret.name, !!secret.oldScouts?.length), `Secret ${secret.name} removed`),
     });
+  const showToBots = (secret: SecretView) => {
+    const words = oldScouts(secret);
+    if (!words) { void toggle(api.setSecretBots(house, secret.name, true), `${secret.name} goes to bots again`); return; }
+    dialog.open({
+      title: `Show ${secret.name} to bots?`,
+      body: words,
+      confirmLabel: "Show to bots",
+      danger: true,
+      onConfirm: () => save(api.setSecretBots(house, secret.name, true, true), `${secret.name} goes to bots again`),
+    });
+  };
   const allowHosts = (secret: SecretView, hosts: string[]) =>
     dialog.open({
       title: hosts.length === 1 ? `Allow ${hosts[0]}?` : `Allow ${hosts.length} hosts?`,
@@ -129,7 +144,7 @@ export function SecretsPage({ house, allow, noteMax, reservedEnv, refresh, notif
               <ListRow
                 key={secret.name}
                 actions={<>
-                  <button type="button" className="btn small" aria-pressed={secret.hiddenFromBots} onClick={() => void toggle(api.setSecretBots(house, secret.name, secret.hiddenFromBots), secret.hiddenFromBots ? `${secret.name} goes to bots again` : `${secret.name} hidden from bots`)}>{secret.hiddenFromBots ? "Show to bots" : "Hide from bots"}</button>
+                  <button type="button" className="btn small" aria-pressed={secret.hiddenFromBots} onClick={() => secret.hiddenFromBots ? showToBots(secret) : void toggle(api.setSecretBots(house, secret.name, false), `${secret.name} hidden from bots`)}>{secret.hiddenFromBots ? "Show to bots" : "Hide from bots"}</button>
                   {secret.scouts !== "unavailable" && <button type="button" className="btn small" aria-pressed={secret.scouts === "on"} onClick={() => void toggle(api.setSecretScouts(house, secret.name, secret.scouts !== "on"), secret.scouts === "on" ? `Scouts may no longer use ${secret.name}` : `Scouts may use ${secret.name}`)}>{secret.scouts === "on" ? "Scouts: off" : "Scouts may use"}</button>}
                   <RowActions onEdit={() => setEditing({ secret })} onRemove={() => remove(secret)} />
                 </>}
@@ -207,6 +222,15 @@ export function sourceAccountSeen(source: SourceSummary, account: string): { rev
   return { revision: source.revision, version: source.accounts.find((each) => each.id === account)?.version ?? "" };
 }
 
+/**
+ * What the form saves: a value only when one is typed (an edit keeps the saved one otherwise); a new secret's audience
+ * and "Scouts may use" with it, in the same request (an edit's are its row's switches).
+ */
+export function secretFieldsOf(form: { editing: boolean; value: string; hosts: string[]; env: string; header: string; note: string; hidden: boolean; scouts: boolean }): SecretFields {
+  return { ...(form.editing && !form.value.trim() ? {} : { value: form.value.trim() }), hosts: form.hosts, env: form.env.trim(), header: form.header.trim() || null, note: form.note.trim() || null,
+    ...(form.editing ? {} : { ...(form.hidden ? { hidden: true } : {}), ...(form.scouts ? { scouts: true } : {}) }) };
+}
+
 /** No preset: the form starts empty. */
 const CUSTOM = "";
 /** What a preset's tokens start with, as the value's placeholder. */
@@ -214,7 +238,7 @@ const VALUE_HINTS: Record<string, string> = { github: "ghp_…", npm: "npm_…",
 
 /**
  * A secret's form: a preset (new ones) fills its hosts and variable; then its name, variable, value and hosts;
- * who gets it (every bot, or only scouts with some capabilities); a note, and the header under «Advanced».
+ * a new one's audience (hidden from bots or not) and whether scouts may use it; a note, and the header under «Advanced».
  * Gateway rules update immediately; placeholder variables refresh at the next VM start.
  */
 export function SecretDialog({ house, allow, taken = [], noteMax, reservedEnv = [], secret, preset: initialPreset, onClose, save }: { house: string; /** The workspace's network, to flag hosts bots cannot reach. */ allow?: AllowView[]; /** The names already in use. */ taken?: string[]; noteMax?: number; /** `MeView.reservedEnv`. */ reservedEnv?: readonly string[]; secret?: SecretView; /** A new one's preset, chosen from the empty list. */ preset?: string; onClose: () => void; save: (name: string, fields: SecretFields) => Promise<void> }) {
@@ -227,7 +251,10 @@ export function SecretDialog({ house, allow, taken = [], noteMax, reservedEnv = 
   const [env, setEnv] = useState(secret?.env ?? start?.env ?? "");
   const [header, setHeader] = useState(secret?.header ?? DEFAULT_SECRET_HEADER);
   const [note, setNote] = useState(secret?.note ?? "");
-  const hidden = secret?.hiddenFromBots ?? false;
+  // A new secret's audience and "Scouts may use", chosen here and written with it; an existing one's switches are on its row.
+  const [hideNew, setHideNew] = useState(false);
+  const [scoutsNew, setScoutsNew] = useState(false);
+  const hidden = secret ? secret.hiddenFromBots : hideNew;
   const choose = (chosen: string) => {
     setPreset(chosen);
     const found = SECRET_PRESETS.find(({ id }) => id === chosen);
@@ -257,7 +284,7 @@ export function SecretDialog({ house, allow, taken = [], noteMax, reservedEnv = 
           if (nameError) throw new Error(nameError);
           if (envError) throw new Error(`Variable: ${envError}`);
           if (moved) throw new Error(`${SECRET_MOVED}.`);
-          await save(name.trim(), { ...(secret && !value.trim() ? {} : { value: value.trim() }), hosts: hostList, env: env.trim(), header: header.trim() || null, note: note.trim() || null });
+          await save(name.trim(), secretFieldsOf({ editing: !!secret, value, hosts: hostList, env, header, note, hidden: hideNew, scouts: scoutsNew }));
         },
         children: (
           <>
@@ -288,6 +315,12 @@ export function SecretDialog({ house, allow, taken = [], noteMax, reservedEnv = 
               hint={secret ? "Leave empty to keep the current one while it goes to the same hosts; adding a host takes the value again (removing one doesn't). Household never shows a saved value: keep your own copy." : "Household never shows it again: keep your own copy."} />}
             <TextField label="Hosts" mono value={hosts} onChange={setHosts} placeholder="github.com, api.github.com" hint="Exact hosts, comma-separated."
               warning={blocked.length > 0 && <>Not allowed in Network: {blocked.join(", ")}. Bots cannot reach {blocked.length === 1 ? "it" : "them"} until you allow {blocked.length === 1 ? "it" : "them"}.</>} />
+            {!secret && (
+              <SwitchList label="Who gets it" on={[...(hideNew ? ["hidden"] : []), ...(scoutsNew ? ["scouts"] : [])]} onToggle={(which) => (which === "hidden" ? setHideNew(!hideNew) : setScoutsNew(!scoutsNew))} options={[
+                { value: "hidden", label: "Hide from bots", description: "No bot or sideworker ever gets it, not even as a placeholder." },
+                { value: "scouts", label: "Scouts may use", description: "A bot may name it for a scout on a Run card you approve; the scout gets it filled in on its hosts. Whether bots get it stays as set above." },
+              ]} />
+            )}
             <TextField label="Note" hint="Only you see this." value={note} onChange={setNote} maxLength={noteMax} />
             <details className="field-help disclosure">
               <summary>

@@ -111,16 +111,20 @@ const COMMANDS = `  house --version                Household's version (and the 
                                  a subscription key: whether its bots go on once its allowance is used up, spending
                                  what the provider bills apart (credits); off (the default) refuses them until it resets
   house secret add <workspace> <name> --host h1,h2 --env VAR [--header <name>] [--value <value>] [--note <text>]
+                 [--hide-from-bots] [--scouts]
                                  your own secret (a GitHub token, …): bots get a placeholder in VAR; the gateway puts
                                  the value in its place only in that header (authorization by default) to those hosts
-                                 (exact hosts; the value from stdin when --value is left out)
+                                 (exact hosts; the value from stdin when --value is left out). --hide-from-bots: no
+                                 bot or sideworker ever gets it; --scouts: scouts may use it from the start
   house secret set <workspace> <name> [--host …] [--env …] [--header …] [--value …] [--note …]  ("" removes)
                                  a host added takes the value again (--value), or --keep-value to send the saved
                                  one there too; removing a host, or any other change, keeps it. With no option, the
                                  new value from stdin (piped in; nothing piped: nothing changes)
-  house secret rm <workspace> <name>         remove a secret
-  house secret bots <workspace> <name> show|hide
-                                 hide: no bot or sideworker gets it, not even as a placeholder (show: they all do)
+  house secret rm <workspace> <name> [--yes]  remove a secret
+  house secret bots <workspace> <name> show|hide [--yes]
+                                 hide: no bot or sideworker gets it, not even as a placeholder (show: they all do).
+                                 One an old scout used (inactive since v0.29) is shown or removed only with --yes:
+                                 going back to v0.28 would pause its workspace until that is fixed
   house secret scouts <workspace> <name> on|off
                                  on: a bot may name it for a scout on a Run card you approve, and the scout gets its
                                  placeholder, filled in on its hosts; a change to its hosts, header or variable turns it
@@ -669,12 +673,16 @@ async function main(argv: string[]): Promise<void> {
     // A variable a harness sets itself, or under a prefix one keeps: refused in the words bots get, naming the harness.
     const value = await keyValue(values.value);
     if (listOf(values.host)!.length > SECRET_HOSTS_MAX) throw new HouseholdError(`a secret goes to at most ${SECRET_HOSTS_MAX} hosts`);
-    const fields = { value, hosts: listOf(values.host)!, env: values.env, ...(values.header === undefined ? {} : { header: values.header }), ...(values.note === undefined ? {} : { note: values.note }) };
+    const fields = { value, hosts: listOf(values.host)!, env: values.env, ...(values.header === undefined ? {} : { header: values.header }), ...(values.note === undefined ? {} : { note: values.note }), ...(values["hide-from-bots"] ? { hidden: true } : {}) };
+    // "Scouts may use" is Household's record, in its database: set with the secret only through the running daemon.
     const { via } = await edit({
-      daemon: async (send) => { await send({ method: "POST", path: `/api/houses/${encodeURIComponent(args[1]!)}/secrets`, body: { name: args[2]!, ...fields }, expects: "secrets" }); },
-      here: async (store) => { await store.addSecret(args[1]!, args[2]!, { ...fields, header: values.header, note: values.note }, { variableProblem: (env) => harnessVariableWords(factsIn(store).harnesses.agents, env) }); },
+      daemon: async (send) => { await send({ method: "POST", path: `/api/houses/${encodeURIComponent(args[1]!)}/secrets`, body: { name: args[2]!, ...fields, ...(values.scouts ? { scouts: true } : {}) }, expects: "secrets" }); },
+      here: async (store) => {
+        if (values.scouts) throw new HouseholdError("--scouts is saved by Household itself: start Household, then run this again (or add the secret without it, and later: house secret scouts <workspace> <name> on)");
+        await store.addSecret(args[1]!, args[2]!, { ...fields, header: values.header, note: values.note }, { variableProblem: (env) => harnessVariableWords(factsIn(store).harnesses.agents, env) });
+      },
     });
-    say(`secret '${args[1]}/${args[2]}' added: bots get a placeholder in ${values.env} from their next VM`);
+    say(`secret '${args[1]}/${args[2]}' added: ${values["hide-from-bots"] ? "hidden from bots and sideworkers" : `bots get a placeholder in ${values.env} from their next VM`}${values.scouts ? "; scouts may use it, filled in on its hosts" : ""}`);
     return via === "here" ? notifyDaemon(paths) : undefined;
   }
   if (command === "secret" && args[0] === "set" && args.length === 3) {
@@ -713,9 +721,10 @@ async function main(argv: string[]): Promise<void> {
   if (command === "secret" && args[0] === "bots" && args.length === 4) {
     if (args[3] !== "show" && args[3] !== "hide") throw new UsageError("house secret bots <workspace> <name> show|hide");
     const visible = args[3] === "show";
+    // --yes: shown even though an old scout used it (going back to v0.28 would pause its workspace: said when refused).
     const { via } = await edit({
-      daemon: async (send) => { await send({ method: "PUT", path: `/api/houses/${encodeURIComponent(args[1]!)}/secrets/${encodeURIComponent(args[2]!)}/bots`, body: { visible }, expects: "secrets" }); },
-      here: async (store) => { await store.setSecretHidden(args[1]!, args[2]!, !visible); },
+      daemon: async (send) => { await send({ method: "PUT", path: `/api/houses/${encodeURIComponent(args[1]!)}/secrets/${encodeURIComponent(args[2]!)}/bots`, body: { visible, ...(values.yes ? { confirm: "old-scouts" } : {}) }, expects: "secrets" }); },
+      here: async (store) => { await store.setSecretHidden(args[1]!, args[2]!, !visible, { confirmed: values.yes === true }); },
     });
     say(visible ? `secret '${args[1]}/${args[2]}' goes to every bot again (a placeholder, from their next VM)` : `secret '${args[1]}/${args[2]}' is hidden from bots and sideworkers`);
     return via === "here" ? notifyDaemon(paths) : undefined;
@@ -728,9 +737,10 @@ async function main(argv: string[]): Promise<void> {
     return;
   }
   if (command === "secret" && args[0] === "rm" && args.length === 3) {
+    // --yes: deleted even though an old scout used it (going back to v0.28 would pause its workspace: said when refused).
     const { via } = await edit({
-      daemon: async (send) => { await send({ method: "DELETE", path: `/api/houses/${encodeURIComponent(args[1]!)}/secrets/${encodeURIComponent(args[2]!)}`, expects: "secrets" }); },
-      here: async (store) => { await store.removeSecret(args[1]!, args[2]!); },
+      daemon: async (send) => { await send({ method: "DELETE", path: `/api/houses/${encodeURIComponent(args[1]!)}/secrets/${encodeURIComponent(args[2]!)}${values.yes ? "?confirm=old-scouts" : ""}`, expects: "secrets" }); },
+      here: async (store) => { await store.removeSecret(args[1]!, args[2]!, undefined, { confirmed: values.yes === true }); },
     });
     say(`secret '${args[1]}/${args[2]}' removed`);
     return via === "here" ? notifyDaemon(paths) : undefined;

@@ -61,6 +61,8 @@ export const OPTIONS = {
   secret: { type: "string" },
   "value-file": { type: "string", multiple: true },
   dismiss: { type: "boolean" },
+  "hide-from-bots": { type: "boolean" },
+  scouts: { type: "boolean" },
   place: { type: "string" },
   placement: { type: "string" },
   wait: { type: "boolean" },

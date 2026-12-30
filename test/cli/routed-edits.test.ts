@@ -82,3 +82,28 @@ test("with Household running, each command goes through its route: the daemon's 
   expect([taken.code, taken.err]).toEqual([1, expect.stringContaining("lab")]);
   expect(readFileSync(paths.configFile, "utf8").match(/^ {2}lab:/gm)).toHaveLength(1);
 }, 60_000);
+
+test("secrets: added hidden from bots and allowed for scouts in one request; one an old scout used is shown or removed only with --yes, said why", async () => {
+  const paths = resolvePaths({ HOUSEHOLD_CONFIG_DIR: tempDir(), HOUSEHOLD_STATE_DIR: tempDir() });
+  writeFileSync(paths.configFile, `version: ${CONFIG_VERSION}\nhouses:\n  work:\n    network: {allow: []}\n    secrets:\n      heroku: {value: synthetic-heroku, hosts: [api.heroku.com], env: HEROKU_API_KEY, onlyForCapabilities: [heroku-cli]}\n    capabilities:\n      - name: heroku-cli\n        network: {any: false, allow: [api.heroku.com]}\n        keys: [{secret: heroku, via: gateway}]\n`);
+  const config = new ConfigStore(paths.configFile, knownChannelKinds, reservedEnvOf(), configCheck(knownAgents()));
+  const daemon = await daemonWithRoutes(paths, config);
+  stops.push(daemon.stop);
+  const added = await house(paths, ["secret", "add", "work", "token", "--host", "api.example.com", "--env", "TOKEN", "--value", "synthetic-token", "--hide-from-bots", "--scouts"]);
+  expect([added.code, added.out, added.err]).toEqual([0, "secret 'work/token' added: hidden from bots and sideworkers; scouts may use it, filled in on its hosts\n", ""]);
+  expect(daemon.calls.at(-1)).toMatchObject({ method: "POST", path: "/api/houses/work/secrets", body: { name: "token", hidden: true, scouts: true } });
+  const token = (await config.load()).houses[0]!.secrets!.find((each) => each.name === "token")!;
+  expect(token.onlyForCapabilities).toEqual([]);
+  expect(daemon.scoutAccess.allowed("work", token)).toBe(true);
+  // Without --yes: refused, saying what going back would do; with it, done.
+  for (const args of [["secret", "bots", "work", "heroku", "show"], ["secret", "rm", "work", "heroku"]]) {
+    const refused = await house(paths, args);
+    expect([refused.code, refused.err]).toEqual([1, expect.stringContaining("An old scout used secret heroku (its capability heroku-cli). Household no longer runs it, but going back to v0.28 would pause workspace work until that is fixed.")]);
+    expect(refused.err).toContain("--yes");
+  }
+  expect((await house(paths, ["secret", "bots", "work", "heroku", "show", "--yes"])).code).toBe(0);
+  expect((await config.load()).houses[0]!.secrets!.find((each) => each.name === "heroku")!.onlyForCapabilities).toBeUndefined();
+  expect((await house(paths, ["secret", "rm", "work", "heroku", "--yes"])).code).toBe(0);
+  expect(daemon.said().slice(-2)).toEqual(["PUT /api/houses/work/secrets/heroku/bots", "DELETE /api/houses/work/secrets/heroku?confirm=old-scouts"]);
+  expect(daemon.calls.at(-2)).toMatchObject({ body: { visible: true, confirm: "old-scouts" } });
+});

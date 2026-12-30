@@ -143,5 +143,3 @@ export function usePlace(): Place {
   }, []);
   return place;
 }
-
-

@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { OldScouts, ScoutRuns, ScoutsPage, type ScoutPageView } from "./components/scouts";
-import { SecretDialog } from "./components/secrets";
+import { SecretDialog, secretFieldsOf } from "./components/secrets";
 import { Shell } from "./components/shell";
 import { WorkspaceFeatureSettings } from "./components/workspace-features";
 import { FeatureRegistry } from "../src/core/house-features";
 import { routeOf } from "./router";
-import type { WorkspaceView, SecretView } from "./api";
+import { api, type WorkspaceView, type SecretView } from "./api";
 import { scoutApi, type ScoutRunView } from "./scout-api";
 
 /** The features list as `GET /api/features` gives it with no plugin on. */
@@ -70,6 +70,34 @@ test("secrets: hidden from bots and Scouts may use are two switches of their own
   const dialog = renderToStaticMarkup(<SecretDialog house="work" secret={secret} onClose={() => {}} save={noop} />);
   expect(dialog).toContain("Hidden from bots: no bot or sideworker gets it, not even as a placeholder.");
   for (const gone of ["capabilit", "Who gets it", "Only scouts with"]) expect(dialog).not.toContain(gone);
+});
+
+test("a new secret chooses, in the same form, whether bots get it and whether scouts may use it; the requests carry it, and an old scout's confirmation", async () => {
+  const fresh = renderToStaticMarkup(<SecretDialog house="work" onClose={() => {}} save={noop} />);
+  for (const said of ["Hide from bots", "No bot or sideworker ever gets it, not even as a placeholder.", "Scouts may use", "Whether bots get it stays as set above."]) expect(fresh).toContain(said);
+  const form = { value: " v ", hosts: ["api.github.com"], env: "GITHUB_TOKEN", header: "", note: "", hidden: true, scouts: true };
+  expect(secretFieldsOf({ ...form, editing: false })).toEqual({ value: "v", hosts: ["api.github.com"], env: "GITHUB_TOKEN", header: null, note: null, hidden: true, scouts: true });
+  expect(secretFieldsOf({ ...form, editing: true, value: "" })).toEqual({ hosts: ["api.github.com"], env: "GITHUB_TOKEN", header: null, note: null }); // an edit's switches are its row's
+  const original = globalThis.fetch;
+  const requests: { url: string; method: string; body?: unknown }[] = [];
+  try {
+    globalThis.fetch = (async (url, options) => {
+      requests.push({ url: String(url), method: options!.method!, ...(options!.body ? { body: JSON.parse(options!.body as string) } : {}) });
+      return Response.json({ secrets: [] });
+    }) as typeof fetch;
+    await api.addSecret("work", "github", { value: "v", hosts: ["api.github.com"], header: null, env: "GITHUB_TOKEN", note: null, hidden: true, scouts: true });
+    await api.setSecretBots("work", "github", true, true);
+    await api.removeSecret("work", "github", true);
+    await api.removeSecret("work", "npm");
+    expect(requests).toEqual([
+      { url: "/api/houses/work/secrets", method: "POST", body: { name: "github", value: "v", hosts: ["api.github.com"], header: null, env: "GITHUB_TOKEN", note: null, hidden: true, scouts: true } },
+      { url: "/api/houses/work/secrets/github/bots", method: "PUT", body: { visible: true, confirm: "old-scouts" } },
+      { url: "/api/houses/work/secrets/github?confirm=old-scouts", method: "DELETE" },
+      { url: "/api/houses/work/secrets/npm", method: "DELETE" },
+    ]);
+  } finally {
+    globalThis.fetch = original;
+  }
 });
 
 test("the scouts API: runs, the owner's start, harness and size, and the old scouts list", async () => {

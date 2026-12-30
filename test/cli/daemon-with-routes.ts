@@ -6,6 +6,7 @@ import { Deletions } from "../../src/app/deletions";
 import { SourceSignins } from "../../src/app/source-signins";
 import { CODEX_CHATGPT } from "../../src/plugins/codex-chatgpt/facts";
 import { WebAuth } from "../../src/app/web-auth";
+import { ScoutSecretAccess } from "../../src/app/scout-secret-access";
 import { webRoutes } from "../../src/app/web-routes";
 import type { CodeSignin, DeviceSignin, SigninInfo } from "../../src/core/credential-source";
 import { HouseholdError } from "../../src/core/errors";
@@ -90,12 +91,15 @@ export async function daemonWithRoutes(paths: Paths, config: ConfigStore, { devi
       { source: { id: "codex-chatgpt", service: "ChatGPT", about: ["It's Household's own sign-in."], setup: CODEX_CHATGPT.setup }, mint: { kind: "device", flow: device } },
     ],
   });
+  // "Scouts may use", as the daemon keeps it (in its database).
+  const scoutAccess = new ScoutSecretAccess(new SqliteStore(":memory:"));
   const handle = webRoutes({
     auth: new WebAuth(new SqliteStore(":memory:")), config, agents: knownAgents(), channelKinds: withHttpKinds(), platforms: withHttpPlatforms(),
     checks: withHttpChecks(channelChecks()), features: httpFeatures(), apply: async () => {}, petStates: async () => [], channelProblem: () => undefined,
     removal: { deletions: new Deletions(new SqliteStore(":memory:")), kept: () => [], vm: () => undefined, vms: () => [], heldByHelper: () => false, roleOf: () => "bot", homeRefusal: async () => undefined, sideworkersOf: () => [], leftBehind: async () => false, leftNames: async () => [], incarnation: () => undefined, nameRole: () => undefined, nameInUse: () => undefined, exclusive: (job) => job(), outcome: (_id, pet) => ({ pet, vm: "pending" as const, disk: "pending" as const }) },
     state: () => "running", version: "0.1.0", events: new EventLog(join(tempDir(), "events.jsonl"), () => {}),
     sourceSignins, signins: (key) => signedIn.get(key.name), removeSignin: async (_key, edit) => ({ value: await edit({}), done: Promise.resolve() }), signinDeletions: () => signinDeletions,
+    scoutAccess,
   });
   // The daemon's lock, as a running Household holds it from its first step: a `house` command takes it first and, finding
   // it the daemon's, goes through `/api`.
@@ -131,5 +135,5 @@ export async function daemonWithRoutes(paths: Paths, config: ConfigStore, { devi
     await control.stop();
     lock.release();
   };
-  return { calls, started, stop, said: () => calls.map(({ method, path }) => `${method} ${path}`) };
+  return { calls, started, stop, scoutAccess, said: () => calls.map(({ method, path }) => `${method} ${path}`) };
 }
