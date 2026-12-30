@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { checkSignin, type CheckedSignin } from "../../src/core/signin-facts";
 import { LEFT_DATA_WORDS, NOT_SAVED_WORDS, RESET_REFUSED_WORDS, SAVE_UNCERTAIN_WORDS, unfinishedSaveWords, type Origin } from "../../src/app/signin-commits";
 import type { Fence } from "../../src/app/signin-fences";
-import { SaveCut } from "../../src/app/signin-saves";
+import { SaveCut, SigninSaves, type SaveOp } from "../../src/app/signin-saves";
 import { sha256Hex } from "../../src/infra/plain-folder";
 import { CODE, FIXTURE_FACTS, folderOf, pair, reachedPoint, releaseConfigLock, rig, type Rig } from "./signin-kit";
 
@@ -267,37 +267,45 @@ test("C2 uncertain: one conclusive read decides; present with the marker install
 });
 
 test("the save through the stop: before its first rename it is refused (staging dropped); one past it settles within the grace", async () => {
+  // The saves' clock stands still: the grace is decided by the cutoff alone, never by how slow the machine is. Each save
+  // is paused at a seam it is known to have reached (no sleeps): the cutoff comes exactly there.
+  const now = () => 0;
   const r = rig();
+  const saves = new SigninSaves(now);
   const fence = fenceOf(r, "k");
   r.fences.move(fence, "saving");
-  r.seams.push({ at: "stage:account.json", how: "kill" });
-  // Paused at the stage: the stop's cutoff comes; then it goes on and is refused at its first rename.
-  let resume!: () => void;
-  r.seams.length = 0;
-  const paused = new Promise<void>((resolve) => { resume = resolve; });
+  // Paused at C2 (its stage written, the config's rename not issued yet): the stop's cutoff comes; then it goes on and
+  // is refused at its first rename.
+  const atConfig = Promise.withResolvers<SaveOp>();
+  const resume = Promise.withResolvers<void>();
+  let op1!: SaveOp;
   const seamed = r.keys.deps.seam!;
-  r.keys.deps.seam = async (point, key) => { if (point === "config") await paused; return seamed(point, key); };
-  const save = r.saves.run((op) => r.commits.commit(op, r.def, "k", checked("org-a"), fence, { present: false }));
-  await Bun.sleep(50);
-  r.saves.close(1000);
-  resume();
-  await expect(save).rejects.toThrow();
+  r.keys.deps.seam = async (point, key) => { if (point === "config") { atConfig.resolve(op1); await resume.promise; } return seamed(point, key); };
+  const save = saves.run((op) => { op1 = op; return r.commits.commit(op, r.def, "k", checked("org-a"), fence, { present: false }); });
+  expect((await atConfig.promise).renamed).toBe(false);
+  expect(Object.keys(folderOf(r.root, "k"))).toContain(".household-next/commit.json");
+  saves.close(1000);
+  resume.resolve();
+  await expect(save).rejects.toThrow(NOT_SAVED_WORDS("k"));
   expect(await keyOf(r, "k")).toBeUndefined();
   expect(folderOf(r.root, "k")).toEqual({});
-  await expect(r.saves.run(async () => {})).rejects.toBeInstanceOf(SaveCut);
+  await expect(saves.run(async () => {})).rejects.toBeInstanceOf(SaveCut);
   // One past its first rename (the config's) when the cutoff comes: finishes within the grace.
   const s = rig();
+  const saves2 = new SigninSaves(now);
   const f2 = fenceOf(s, "k");
   s.fences.move(f2, "saving");
-  let go!: () => void;
-  const held = new Promise<void>((resolve) => { go = resolve; });
-  s.keys.deps.seam = async (point) => { if (point === "install:account.json") await held; };
-  const save2 = s.saves.run((op) => s.commits.commit(op, s.def, "k", checked("org-a"), f2, { present: false }));
-  await Bun.sleep(50);
-  s.saves.close(5000);
-  go();
+  const atInstall = Promise.withResolvers<SaveOp>();
+  const held = Promise.withResolvers<void>();
+  let op2!: SaveOp;
+  s.keys.deps.seam = async (point) => { if (point === "install:account.json") { atInstall.resolve(op2); await held.promise; } };
+  const save2 = saves2.run((op) => { op2 = op; return s.commits.commit(op, s.def, "k", checked("org-a"), f2, { present: false }); });
+  expect((await atInstall.promise).renamed).toBe(true);
+  saves2.close(5000);
+  held.resolve();
   await save2;
   expect(folderOf(s.root, "k")).toEqual(pair("org-a"));
+  expect(await keyOf(s, "k")).toMatchObject({ value: MARKER("org-a") });
 });
 
 // ---- quarantine decided at a start (§3.6) -----------------------------------------------------------------------
