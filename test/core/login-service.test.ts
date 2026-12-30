@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { classifyService, parsePlist, readServiceText, serviceCommands, serviceMarked, serviceFile, serviceHeadline, serviceNotes, serviceUnit, serviceWarnings, SERVICE_TEMPLATE, type ServiceView } from "../../src/core/login-service";
+import { classifyService, houseStarts, parsePlist, readServiceText, serviceCommands, serviceMarked, serviceFile, serviceHeadline, serviceNotes, serviceUnit, serviceWarnings, SERVICE_TEMPLATE, type ServiceView } from "../../src/core/login-service";
 import { serviceStopFindings } from "../../src/app/doctor";
 import { installedServices } from "../../src/infra/service-units";
 import { tempDir } from "../helpers";
@@ -230,4 +230,27 @@ test("GPT C: a plist's structure, as launchd reads it: comments, CDATA, entities
   expect(classifyService("launchd", "<plist><dict><key>ProgramArguments</key><array><string>/usr/bin/env</string><string>house</string><string>start</string></array></dict></plist>", "/h")).toBe("unknown");
   expect(classifyService("launchd", "<plist><dict><key>ProgramArguments</key><array><string>/opt/house</string><integer>1</integer></array></dict></plist>", "/h")).toBe("unknown");
   expect(classifyService("launchd", "<plist><dict><key>ProgramArguments</key><array><string>/opt/bin/house", "/h")).toBe("unparsed");
+});
+
+test("M3: the `house start` processes of a listing (`ps -A -ww -o pid= -o uid= -o args=`): the program `house` by its last path part, `start` its first argument", async () => {
+  const listing = [
+    "    1     0 /sbin/launchd",
+    "  610   502 /Users/household/.household/bin/house start",
+    "  611   501 /Users/me/My Apps/household/bin/house start --verbose",
+    "  612   501 house start",
+    "  613   501 /usr/bin/vim /Users/me/notes/house",
+    "  614   501 /Users/me/.household/bin/house status",
+    "  615   501 /opt/bin/household start",
+    "  616   501 /opt/bin/house startle",
+    "garbage",
+    "",
+  ].join("\n");
+  expect(houseStarts(listing)).toEqual([{ pid: 610, uid: 502 }, { pid: 611, uid: 501 }, { pid: 612, uid: 501 }]);
+  // The machine's own listing reads through the same: async, bounded, none when ps fails.
+  const { housesRunning } = await import("../../src/app/login-service");
+  expect(await housesRunning(async () => ({ ok: true, stdout: listing, stderr: "" }))).toEqual([{ pid: 610, uid: 502 }, { pid: 611, uid: 501 }, { pid: 612, uid: 501 }]);
+  expect(await housesRunning(async () => ({ ok: false, stdout: "", stderr: "ps: timed out" }))).toBeUndefined();
+  let asked: string[] = [];
+  await housesRunning(async (command, options) => { asked = [...command, String(options?.timeoutMs)]; return { ok: true, stdout: "", stderr: "" }; });
+  expect(asked).toEqual(["ps", "-A", "-ww", "-o", "pid=", "-o", "uid=", "-o", "args=", "5000"]);
 });

@@ -558,6 +558,12 @@ export interface ServiceView {
    */
   unchecked?: string[];
   /**
+   * System service files this user may not open at all (a daemon's plist that is root's alone): what they run can't be
+   * seen, and no running `house start` of another user or under another supervisor was found, so they are a warning
+   * only (M3). Found with such a process, it is in `elsewhere` instead and blocks.
+   */
+  unseen?: string[];
+  /**
    * Service files, read, whose command runs `house` some way Household doesn't read (not `house start` alone, nor a
    * script running it): nothing is installed or restarted while they are there.
    */
@@ -588,6 +594,28 @@ export interface ServiceOutcome {
 export const uncheckedWords = (files: readonly string[], then: string) =>
   `${files.join(", ")} can't be read here (no permission, too big, or not a well-formed service file), so Household can't tell whether it runs Household: ${then} (make it readable, or ask whoever set it up)`;
 
+/** What is said of system service files this user may not open, none of them found running a Household (M3). */
+export const unseenWords = (files: readonly string[]) =>
+  `${files.join(", ")} can't be read by your user (no permission), so Household can't see what ${files.length === 1 ? "it runs" : "they run"}; no Household runs as another user or under another service now, so this doesn't stop an install or a restart. If ${files.length === 1 ? "it" : "one of them"} does run Household, keep managing it that way`;
+
+/** What is said of a running `house start` of another user while system service files can't be read (it may run under one). */
+export const otherUserHouse = (pid: number, uid: number) => `another user's \`house start\` (pid ${pid}, uid ${uid})`;
+
+/**
+ * The `house start` processes in a process listing (`ps -A -ww -o pid= -o uid= -o args=`): each line's pid, uid and
+ * command, kept when the command is the program `house` (by its last path part) with `start` as its first argument.
+ * A path with spaces is read as far as it can be: the command's text up to `/house start` (or `house start` alone).
+ */
+export function houseStarts(listing: string): { pid: number; uid: number }[] {
+  const found: { pid: number; uid: number }[] = [];
+  for (const line of listing.split("\n")) {
+    const match = /^\s*(\d{1,10})\s+(\d{1,10})\s+(.+)$/.exec(line);
+    if (!match) continue;
+    if (/^(?:\S.*\/)?house\s+start(?:\s|$)/.test(match[3]!)) found.push({ pid: Number(match[1]), uid: Number(match[2]) });
+  }
+  return found;
+}
+
 /** What is said of service files that run `house` some way Household doesn't read, and what follows (`then`). */
 export const unclearWords = (files: readonly string[], then: string) =>
   `${files.join(", ")} ${files.length === 1 ? "runs" : "run"} \`house\` some other way than \`house start\`, so Household can't tell whether ${files.length === 1 ? "it runs" : "they run"} Household: ${then} (if ${files.length === 1 ? "it does" : "one does"}, keep managing it that way; if not, change its command or remove it, or ask whoever set it up)`;
@@ -599,6 +627,7 @@ export function serviceNotes(view: ServiceView): string[] {
   if (view.strangerJob) notes.push(`a job is already loaded under Household's name without Household's file at ${view.file}: Household never takes it over. Remove it the way it was set up, then run house service install`);
   for (const other of view.elsewhere) notes.push(`Household already runs under ${other}: one Household at a time, so no service of this one is installed beside it`);
   if (view.unchecked?.length) notes.push(uncheckedWords(view.unchecked, "nothing is installed or restarted until it can"));
+  if (view.unseen?.length) notes.push(unseenWords(view.unseen));
   if (view.unclear?.length) notes.push(unclearWords(view.unclear, "nothing is installed or restarted while it is there"));
   if (view.kind === "foreign") {
     notes.push(view.handMade

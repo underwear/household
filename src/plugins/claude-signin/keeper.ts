@@ -1,14 +1,14 @@
 import { createHash } from "node:crypto";
 import type { Cancel, KeyRef, Lease, PluginContext, PluginSigninStore, PluginUtilityVm, SourceOut, SourceRef } from "../../plugin-api/index.ts";
-import { EXCHANGE, forVerification, metaProblem, parseCredentials, parseStatus, READ_BACK, RENEW_STATUS, SIGNIN_SCOPES, VERIFY, type ClaudeCredentials } from "./facts.ts";
+import { EXCHANGE, forVerification, metaProblem, parseCredentials, parseProfile, parseStatus, READ_BACK, RENEW_STATUS, SIGNIN_SCOPES, VERIFY, type ClaudeAccount, type ClaudeCredentials } from "./facts.ts";
 
 /*
  * Keeps Claude sign-ins fresh (p68-design.md §2.4): each key's token published as its store has it, renewed in a VM 90
  * minutes before it runs out, through core's store (`ctx.signins`): a lease, the exchange dispatched once, the rotated
  * file into quarantine at once, `claude auth status` on it, then promoted (the marker's organization) or rejected
- * (another's: the key ended). A renewal cut after its exchange leaves its candidate pending: a verification (the status
- * check alone, on the candidate without its refresh token) runs after 5 minutes, then less often (up to hourly), and
- * gives up after `VERIFY_TRIES` (the key ended, "sign in again"). A failed renewal is
+ * (another's: the key ended). A renewal cut after its exchange leaves its candidate pending: a verification (the
+ * provider asked whose the candidate's access token is, its refresh token never handed in) runs after 5 minutes, then
+ * less often (up to hourly), and gives up after `VERIFY_TRIES` (the key ended, "sign in again"). A failed renewal is
  * tried again in 5 minutes, the backoff shared by every keeper of the activation; an ended sign-in (its refresh token
  * past its end, or rejected) is looked at hourly. No renewal or verification starts before the reload that started
  * its keeper has handed its keys over and finished (the first-look rule). A token is withdrawn when it runs out (its
@@ -358,6 +358,8 @@ export class ClaudeKeeper {
         return;
       }
       this.retryAt.set(id, this.now() + backoff(n));
+      // One line per check that couldn't decide (m2): the owner sees a key held back while it is, not only at the give-up.
+      this.log("warn", `Claude sign-in '${ref.key}': its renewed sign-in couldn't be checked yet (check ${n} of ${VERIFY_TRIES}); its bots get no answers from Claude meanwhile; checking again in ${Math.round(backoff(n) / 60_000)} minutes`);
       return;
     }
     if (outcome === "failed" || outcome === "lost" || outcome === "busy") {
@@ -387,8 +389,8 @@ export class ClaudeKeeper {
     const promise: Promise<Outcome> = run(abort.signal).catch((): Outcome => "failed").then(async (outcome) => {
       this.deps.ctx.signal.removeEventListener("abort", quit);
       // Said once per job, whatever became of the keeper that started it (a reload's successor, turned off meanwhile).
-      // A verification that couldn't decide is said only when they are given up (`pending`): never one line per try.
-      // A verification's outcome is said by its count (`counted`): its delay as it is, never a renewal's words (M3).
+      // A verification's outcome is said by its count (`counted`): one line per check that couldn't decide, with its
+      // delay as it is, and the give-up; never a renewal's words (M3).
       if (kind === "renewal") await this.said(ref, outcome);
       if (this.jobs.get(id)?.promise === promise) this.jobs.delete(id);
       if (kind === "verify") this.counted(ref, outcome);
@@ -535,7 +537,7 @@ export class ClaudeKeeper {
     }
     const status = await vm.exec([...RENEW_STATUS], undefined, STATUS_MS, lease);
     // Its digest is the one core gave it (the text it wrote): asked of no read, which a turned-off run may no longer make.
-    return this.decide(ref, store, lease, status.ok ? status.output : undefined, createHash("sha256").update(text).digest("hex"), text, true);
+    return this.decide(ref, store, lease, status.ok ? parseStatus(status.output) : undefined, createHash("sha256").update(text).digest("hex"), text, true);
   }
 
   /**
@@ -543,8 +545,7 @@ export class ClaudeKeeper {
    * none leaves it pending. Core checks the digest is the waiting candidate's, under its lease (the narrow right: a
    * turned-off run's finishing holder too).
    */
-  private async decide(ref: KeyRef, store: PluginSigninStore, lease: Lease, said: string | undefined, digest: string, text: string, renewal: boolean): Promise<Outcome> {
-    const account = said === undefined ? undefined : parseStatus(said);
+  private async decide(ref: KeyRef, store: PluginSigninStore, lease: Lease, account: Pick<ClaudeAccount, "orgId"> | undefined, digest: string, text: string, renewal: boolean): Promise<Outcome> {
     if (!account) return "pending";
     if (account.orgId !== store.account) {
       await store.reject(digest, lease);
@@ -567,8 +568,9 @@ export class ClaudeKeeper {
   }
 
   /**
-   * A verification (§3.6, M3): the reviewed status check alone, on the candidate without its refresh token, under a
-   * verify-only lease (it can never run the exchange); then promoted, rejected or left pending.
+   * A verification (§3.6, M3): the reviewed check alone (`VERIFY`: the provider's profile for the candidate's access
+   * token, its refresh token never handed in), under a verify-only lease (it can never run the exchange); then promoted,
+   * rejected or left pending.
    */
   private async verify(ref: KeyRef, store: PluginSigninStore, signal: AbortSignal): Promise<Outcome> {
     if (!store.current()) return "gone";
@@ -584,7 +586,7 @@ export class ClaudeKeeper {
     if (!lease) { await vm.close().catch(() => {}); return store.current() ? "busy" : "gone"; }
     try {
       const status = await vm.exec([...VERIFY], stdin, STATUS_MS, lease);
-      return await this.decide(ref, store, lease, status.ok ? status.output : undefined, candidate.digest, candidate.text, false);
+      return await this.decide(ref, store, lease, status.ok ? parseProfile(status.output) : undefined, candidate.digest, candidate.text, false);
     } finally {
       lease.end();
       void vm.close().catch(() => {});

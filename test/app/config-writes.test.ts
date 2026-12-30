@@ -296,6 +296,40 @@ test("`house plugin disable` says the plugin is off only on the disable route's 
   }
 });
 
+test("M2: `house plugin disable` while a sign-in renewal finishes takes the route's turning-off answer and says it plainly, sent once, nothing done here; a turning-off answer of another shape is still unknown", async () => {
+  const { paths, store } = household();
+  const daemon = await holdInstanceLock(paths.stateDir);
+  const said: string[] = [];
+  const log = console.log;
+  console.log = (...words: unknown[]) => { said.push(words.join(" ")); };
+  const reason = "turning off: a sign-in renewal is finishing (at most 180 s)";
+  const answered = async (reply: unknown) => {
+    let asked = 0;
+    const server = Bun.serve({ unix: paths.socket, fetch: () => { asked++; return Response.json({ result: { status: 200, body: reply } }); } });
+    try {
+      const config = store();
+      const outcome = await runPlugins(paths, config, "plugin", ["disable", "telegram"], {}, undefined, undefined, (plan) => editOrRoute({ paths, store: () => config }, plan)).catch((error: unknown) => error);
+      return { outcome, asked };
+    } finally { server.stop(true); }
+  };
+  try {
+    expect(await answered({ plugin: { id: "telegram", label: "Telegram", state: "disabling", reason }, done: reason })).toEqual({ outcome: true, asked: 1 });
+    expect(await answered({ plugin: { id: "telegram", label: "Telegram", state: "active" }, done: "turning off: once the reload under way gets to it" })).toEqual({ outcome: true, asked: 1 });
+    expect(said).toEqual([
+      "plugin Telegram: turning off: a sign-in renewal is finishing (at most 180 s); `house plugin ls` shows when it is off",
+      "plugin Telegram: turning off: once the reload under way gets to it; `house plugin ls` shows when it is off",
+    ]);
+    for (const done of ["turning off", "turning off: ", "turning off: a\nsecond line", "turning on: soon", `turning off: ${"x".repeat(301)}`]) {
+      const { outcome, asked } = await answered({ plugin: { id: "telegram", label: "Telegram", state: "disabling" }, done });
+      expect([done, outcome, asked]).toEqual([done, expect.any(UnknownOutcome), 1]);
+    }
+    expect([said.length, houses(paths)]).toEqual([2, CONFIG]);
+  } finally {
+    console.log = log;
+    daemon.release();
+  }
+});
+
 test("another command's lock is tried again only within the wait: a try is never begun past it, and a wait never sleeps past it", async () => {
   const { paths, deps } = household();
   const other = await holdInstanceLock(paths.stateDir, { holder: "cli" });

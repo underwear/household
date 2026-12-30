@@ -1336,7 +1336,7 @@ async function startDaemonWith(deps: DaemonDeps, undo: (() => void)[]) {
     // The plugins' key-target sources (p6-design.md §4.3): their run's end reaches their keys (N3).
     pluginKeySources: () => plugins.keySources().filter((each) => !deps.keepers?.has(each.id)),
     // A stored source's values bound to its keys' lives and revisions (p68-design.md §3.7, A8).
-    keyLives: { stored: (id) => !deps.keepers?.has(id) && pluginSignins.keyLives().stored(id), life: (id, key) => pluginSignins.keyLives().life(id, key), current: (id, key, life) => pluginSignins.keyLives().current(id, key, life), publishable: (id, key, life, rev) => pluginSignins.keyLives().publishable(id, key, life, rev), holds: (id, key, life, value) => pluginSignins.keyLives().holds(id, key, life, value) },
+    keyLives: { stored: (id) => !deps.keepers?.has(id) && pluginSignins.keyLives().stored(id), life: (id, key) => pluginSignins.keyLives().life(id, key), current: (id, key, life) => pluginSignins.keyLives().current(id, key, life), publishable: (id, key, life, rev) => pluginSignins.keyLives().publishable(id, key, life, rev), holds: (id, key, life, value) => pluginSignins.keyLives().holds(id, key, life, value), checking: (id, key) => pluginSignins.keyLives().checking(id, key) },
     // The queue's job a prepare runs in, if any: its sources are told once it has finished (`SourceOut.reloaded`).
     jobEnded: () => queueJobs.current()?.ended,
     // A token that goes or comes back after a commit: placement follows (`tokenChanged`, below).

@@ -29,8 +29,14 @@ interface Machine {
   unreadable?: string[];
   state?: SupervisorState;
   holder?: { pid: number; holder: string };
-  services?: { user?: ServiceStop[]; system?: ServiceStop[]; unchecked?: string[]; unclear?: string[] };
+  services?: { user?: ServiceStop[]; system?: ServiceStop[]; unchecked?: string[]; unclear?: string[]; unseen?: string[] };
   owner?: Supervising;
+  /** Which service runs each pid (beside `owner`, asked for any pid). */
+  owners?: Record<number, Supervising | "unknown">;
+  /** This user's uid (launchd's domain; what a process's owner is compared with). */
+  uid?: number;
+  /** The running `house start` processes the listing finds; "fails": it can't be listed. */
+  processes?: { pid: number; uid: number }[] | "fails";
   /** What the load does: start the service's Household (as pid 901), fail, or nothing. */
   load?: "starts" | "fails";
   /** Whether a stopped process goes (the default) or stays. */
@@ -47,6 +53,8 @@ interface Machine {
 function machine(options: Machine = {}) {
   const files = new Map(Object.entries(options.files ?? {}));
   const asked: string[] = [];
+  /** What was only looked at (the process listing, which service runs a pid): never a change. */
+  const looked: string[] = [];
   const state: SupervisorState = { loaded: false, ...options.state };
   let next = 901, respawns = options.respawns ?? 0, failLoads = options.failLoads ?? 0;
   let holder = options.holder ? { ...options.holder, started: "" } : undefined;
@@ -75,7 +83,7 @@ function machine(options: Machine = {}) {
     restart: async () => { asked.push("restart"); if (state.pid) { living.delete(state.pid); state.pid = 902; living.add(902); holder = { pid: 902, holder: "daemon", started: "" }; } },
     unload: async () => { asked.push("unload"); state.loaded = false; state.enabled = false; },
     reread: async () => { asked.push("reread"); },
-    supervisorOf: async () => options.owner,
+    supervisorOf: async (pid) => { looked.push(`supervisor of ${pid}`); return options.owners?.[pid] ?? options.owner; },
     linger: async () => undefined,
   };
   const io: ServiceFiles = {
@@ -94,7 +102,9 @@ function machine(options: Machine = {}) {
   };
   const deps: LoginServiceDeps = {
     platform: options.platform ?? "darwin", home: HOME, paths, house: HOUSE, supervisor, files: io,
-    services: async () => ({ user: options.services?.user ?? [], system: options.services?.system ?? [], unchecked: options.services?.unchecked ?? [], unclear: options.services?.unclear ?? [] }),
+    services: async () => ({ user: options.services?.user ?? [], system: options.services?.system ?? [], unchecked: options.services?.unchecked ?? [], unclear: options.services?.unclear ?? [], unseen: options.services?.unseen ?? [] }),
+    ...(options.uid === undefined ? {} : { uid: options.uid }),
+    processes: async () => { looked.push("ps"); return options.processes === "fails" ? undefined : options.processes ?? []; },
     holder: () => holder, alive: (pid) => living.has(pid), onPath: () => true,
     wait: async () => {}, now: (() => { let clock = 0; return () => (clock += 1_000); })(),
   };
@@ -105,7 +115,7 @@ function machine(options: Machine = {}) {
     stop: async (identity: StopIdentity) => { stops.push(identity); asked.push("api stop"); if (!options.stays) { holder = undefined; living.delete(77); } },
     startAgain: () => { asked.push("started again in the background"); if (comesBack) { holder = { pid: 77, holder: "daemon", started: "" }; living.add(77); } },
   });
-  return { deps, files, asked, state, stops, service: createLoginService(deps), takeOver, setHolder: (pid: number | undefined) => { holder = pid === undefined ? undefined : { pid, holder: "daemon", started: "" }; if (pid) living.add(pid); } };
+  return { deps, files, asked, looked, state, stops, service: createLoginService(deps), takeOver, setHolder: (pid: number | undefined) => { holder = pid === undefined ? undefined : { pid, holder: "daemon", started: "" }; if (pid) living.add(pid); } };
 }
 const words = (promise: Promise<unknown>) => promise.then(() => "done", (error: Error) => error.message);
 
@@ -398,4 +408,58 @@ test("GPT G: \"removed\" only once its manager confirms the job gone after the u
   const m = machine({ files: { [PLIST]: CURRENT }, state: { loaded: true } });
   m.deps.supervisor!.unload = async () => { m.asked.push("unload (still listed)"); };
   expect(await createLoginService(m.deps).remove()).toMatchObject({ done: "skipped", trouble: "its job wasn't confirmed gone" });
+});
+
+test("M3: a system service file this user may not open (Tailscale's root-only plist) with no Household of another user or service running is a warning, not a block: install, restart and onboarding's offer go on", async () => {
+  const TAILSCALE = "/Library/LaunchDaemons/com.tailscale.tailscaled.plist";
+  // Idle: nothing but this user's own Household outside the service (the takeover's) runs `house start`.
+  const idle = machine({ uid: 501, load: "starts", holder: { pid: 77, holder: "daemon" }, services: { unseen: [TAILSCALE] }, processes: [{ pid: 77, uid: 501 }] });
+  const view = await idle.service.status();
+  expect([view.unchecked, view.unseen, view.elsewhere]).toEqual([undefined, [TAILSCALE], []]);
+  const notes = (await import("../../src/core/login-service")).serviceNotes(view);
+  expect(notes).toContain(`${TAILSCALE} can't be read by your user (no permission), so Household can't see what it runs; no Household runs as another user or under another service now, so this doesn't stop an install or a restart. If it does run Household, keep managing it that way`);
+  expect(await idle.service.install(idle.takeOver())).toMatchObject({ done: "installed" });
+  expect(idle.looked).toContain("ps");
+  // The lock holder is judged by its own check, not asked twice; restart goes on too.
+  const running = machine({ uid: 501, files: { [PLIST]: CURRENT }, state: { loaded: true, pid: 41 }, holder: { pid: 41, holder: "daemon" }, services: { unseen: [TAILSCALE] }, processes: [{ pid: 41, uid: 501 }] });
+  expect(await running.service.restart()).toMatchObject({ done: "restarting" });
+  expect(running.looked).toEqual(["ps"]);
+  // This user's other Household in a terminal (no service runs it): no block either.
+  const terminal = machine({ uid: 501, load: "starts", services: { unseen: [TAILSCALE] }, processes: [{ pid: 300, uid: 501 }] });
+  expect(await terminal.service.install()).toMatchObject({ done: "installed" });
+  expect(terminal.looked).toEqual(["ps", "supervisor of 300"]);
+  // With no unseen file, the processes aren't even listed.
+  const plain = machine({ uid: 501, load: "starts" });
+  await plain.service.status();
+  expect(plain.looked).toEqual([]);
+});
+
+test("M3: a system service file this user may not open blocks once a Household runs as another user, or one of this user's runs under a system service; the processes not listed, it blocks as before", async () => {
+  const TAILSCALE = "/Library/LaunchDaemons/com.tailscale.tailscaled.plist";
+  const refusal = (who: string) => `Household already runs under ${who}: one Household at a time. Keep managing it that way; to let Household's own service run it instead, remove that service the way it was set up (an administrator's, for a system service), then run this again`;
+  // Another user's `house start` (a dedicated user's, run by a daemon whose plist can't be read): refused, nothing done.
+  const other = machine({ uid: 501, load: "starts", services: { unseen: [TAILSCALE] }, processes: [{ pid: 610, uid: 502 }] });
+  expect((await other.service.status()).elsewhere).toEqual(["another user's `house start` (pid 610, uid 502)"]);
+  expect(await words(other.service.install())).toBe(refusal("another user's `house start` (pid 610, uid 502)"));
+  expect(other.asked).toEqual([]);
+  const restart = machine({ uid: 501, files: { [PLIST]: CURRENT }, state: { loaded: true, pid: 41 }, holder: { pid: 41, holder: "daemon" }, services: { unseen: [TAILSCALE] }, processes: [{ pid: 41, uid: 501 }, { pid: 610, uid: 502 }] });
+  expect(await words(restart.service.restart())).toBe(refusal("another user's `house start` (pid 610, uid 502)"));
+  expect(restart.asked).toEqual([]);
+  // Onboarding doesn't offer the service then.
+  const { onboardingOffer } = await import("../../src/cli/service");
+  const offered = await onboardingOffer({ local: async () => other.service, state: async () => "stopped" } as unknown as Parameters<typeof onboardingOffer>[0]).offer();
+  expect(offered).toBeUndefined();
+  // One of this user's run by a system service (systemd says so): refused.
+  const system = machine({ platform: "linux", uid: 501, load: "starts", services: { unseen: ["/etc/systemd/system/vendor.service"] }, processes: [{ pid: 300, uid: 501 }], owners: { 300: { name: "household-alt.service", scope: "system" } } });
+  expect(await words(system.service.install())).toBe(refusal("the systemd system service household-alt.service"));
+  // Which service runs it can't be told: nothing done, try again.
+  const unsure = machine({ uid: 501, load: "starts", services: { unseen: [TAILSCALE] }, processes: [{ pid: 300, uid: 501 }], owners: { 300: "unknown" } });
+  expect(await words(unsure.service.install())).toStartWith("its manager didn't answer clearly (which service runs the `house start` of pid 300 can't be told)");
+  // The processes can't be listed, or this user's uid isn't known: the file blocks as any unreadable one (fail closed).
+  for (const options of [{ uid: 501, processes: "fails" as const }, {}]) {
+    const blind = machine({ ...options, load: "starts", services: { unseen: [TAILSCALE] } });
+    expect((await blind.service.status()).unchecked).toEqual([TAILSCALE]);
+    expect(await words(blind.service.install())).toStartWith(`${TAILSCALE} can't be read here`);
+    expect(blind.asked).toEqual([]);
+  }
 });

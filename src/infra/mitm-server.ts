@@ -81,12 +81,15 @@ export interface InterceptorOptions {
  * gateway still finds (one whose deletion failed) is not used. `elsewhere` (with `ended`): an owner's secret whose source
  * gives no value for this host at all, refused with its own words. `ended: "source-off"`: a key whose source is off,
  * refused at once (403) with its own words; `"source-failed"`: one whose source's plugin (`label`) is not working and
- * holds no token for it any more (p6-design.md §4.8), likewise.
+ * holds no token for it any more (p6-design.md §4.8), likewise. `checking`: its renewed sign-in waits for a check (a
+ * cut renewal's candidate, p68-design.md §3.6), what its 503 says (`TOKEN_CHECKING`) instead of a renewal under way.
  */
-export type TokenOutlook = { ended: true | "source-off" | "source-failed"; label?: string; elsewhere?: true } | { moved: true; none?: never; renewal?: never; life?: never } | { renewal?: Promise<void>; none?: true; life?: string };
+export type TokenOutlook = { ended: true | "source-off" | "source-failed"; label?: string; elsewhere?: true } | { moved: true; none?: never; renewal?: never; life?: never } | { renewal?: Promise<void>; none?: true; life?: string; checking?: true };
 
 /** What a request on a managed key without a token now is told (503), fixed: it names no key, file or secret. */
 export const TOKEN_UNAVAILABLE = "the key's sign-in has no token right now (it is being renewed); try again shortly";
+/** What a request on a sign-in's key is told (503) while its renewed sign-in waits for a check, fixed: no key or file named. */
+export const TOKEN_CHECKING = "the key's renewed sign-in is waiting for a check; try again later";
 /**
  * What a request on a sign-in's key is told when the key's sign-in changed while it waited or came in (signed in again,
  * removed and added: another life, p68-design.md §3.7): 503, try again; never the successor's token for it.
@@ -241,6 +244,7 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
             // A sign-in between tokens: held while its renewal is under way (bounded), then tried once more. Still none:
             // 503 with when to try again (it may be back in a moment), never anything sent without it.
             const lacking = missing();
+            let latest = first;
             const renewals = first.flatMap(({ credential, outlook }) => (lacking.includes(credential) && "renewal" in outlook && outlook.renewal ? [outlook.renewal] : []));
             if (renewals.length > 0) {
               await held(renewals, hold);
@@ -253,9 +257,13 @@ export function startInterceptor(options: InterceptorOptions): Interceptor {
               if (after.some(({ outlook }) => "ended" in outlook)) return refuse(endedWords(after.map(({ outlook }) => outlook)));
               // Its sign-in changed while it waited (signed in again, removed and added): tried again, never the successor's token.
               if (after.some(({ outlook }) => "moved" in outlook)) return refuse(SIGNIN_CHANGED, 503, { "retry-after": String(TOKEN_RETRY_AFTER_S) });
+              latest = after;
             }
             hold.abort();
-            if (missing().length > 0) return refuse(TOKEN_UNAVAILABLE, 503, { "retry-after": String(TOKEN_RETRY_AFTER_S) });
+            const still = missing();
+            // A renewed sign-in waiting for its check is said so, never "being renewed" (m2).
+            const checking = still.length > 0 && latest.some(({ credential, outlook }) => still.includes(credential) && "checking" in outlook && outlook.checking === true);
+            if (still.length > 0) return refuse(checking ? TOKEN_CHECKING : TOKEN_UNAVAILABLE, 503, { "retry-after": String(TOKEN_RETRY_AFTER_S) });
           }
           hold.abort();
           // Every credential header of the host goes; exactly the pet's key's is set. None sent: nothing to replace.

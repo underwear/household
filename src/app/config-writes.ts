@@ -65,12 +65,17 @@ export class LockGate implements WriteGate {
 /**
  * What a route's success always holds, checked before a command says it is done (anything else is `UnknownOutcome`):
  * `house` a workspace's view (`of`: that workspace), `keys` and `secrets` their lists, `entry` the allowlist entry and
- * whether it changed, `plugin-off` the plugin `of` turned off (its view as shown, and so said).
+ * whether it changed, `plugin-off` the plugin `of` turned off or turning off (its view as shown, and so said).
  */
 export type RouteAnswer = "house" | "keys" | "secrets" | "entry" | "plugin-off";
 export interface Routed { method: ApiCall["method"]; path: string; body?: unknown; expects: RouteAnswer; of?: string }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+/**
+ * The disable route's outcomes (`PluginToggleView.done`): off, or turning off (what it had under way finishing, a
+ * renewal under its lease among it, or its reload queued) with why on one line (M2).
+ */
+const turnedOff = (done: unknown) => done === "turned off" || (typeof done === "string" && /^turning off: [^\n\r]{1,300}$/.test(done));
 const ANSWERS: Record<RouteAnswer, (body: Record<string, unknown>, of?: string) => boolean> = {
   house: (body, of) => isRecord(body.house) && typeof body.house.name === "string" && body.house.name !== "" && (of === undefined || body.house.name === of)
     && Array.isArray(body.house.pets) && body.house.pets.every((pet) => isRecord(pet) && typeof pet.name === "string" && pet.name !== "") && Array.isArray(body.house.channels),
@@ -79,7 +84,7 @@ const ANSWERS: Record<RouteAnswer, (body: Record<string, unknown>, of?: string) 
   entry: (body) => typeof body.entry === "string" && body.entry !== "" && typeof body.changed === "boolean",
   "plugin-off": (body, of) => isRecord(body.plugin) && typeof body.plugin.id === "string" && body.plugin.id !== "" && (of === undefined || body.plugin.id === of)
     && typeof body.plugin.label === "string" && body.plugin.label !== "" && typeof body.plugin.state === "string" && body.plugin.state !== ""
-    && (body.plugin.reason === undefined || typeof body.plugin.reason === "string") && body.done === "turned off" && (body.applying === undefined || typeof body.applying === "boolean"),
+    && (body.plugin.reason === undefined || typeof body.plugin.reason === "string") && turnedOff(body.done) && (body.applying === undefined || typeof body.applying === "boolean"),
 };
 
 export interface EditPlan<T> {

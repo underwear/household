@@ -9,7 +9,8 @@ import { staticSource, type SigninFacts } from "../../src/core/signin-facts";
 /*
  * The Claude sign-in plugin (src/plugins/claude-signin/) as tests drive it without a daemon: a fake clock and timers, a
  * fake sign-in VM that answers Claude Code's commands as the pinned build does (as far as fakes go: an expired access
- * token with a refresh token in reach is refreshed, counted as an exchange), and a store with core's rules in small
+ * token with a refresh token in reach is refreshed, counted as an exchange) and the verification's profile request,
+ * and a store with core's rules in small
  * (one slot, a candidate withholds, promote and reject bound to it, the revision moving on each change). Core's own
  * store is exercised through the daemon (claude-signin-daemon.test.ts) and P6.8a's suites.
  */
@@ -29,6 +30,12 @@ export function credentials(expiresAt: number, extra: Partial<ClaudeCredentials>
 
 /** `claude auth status` as Claude Code prints it for a claude.ai login of `account`. */
 export const statusJson = (account: Partial<ClaudeAccount> & { orgId: string }) => JSON.stringify({ loggedIn: true, authMethod: "claude.ai", email: "owner@example.org", orgName: "Example Org", subscriptionType: "max", ...account });
+
+/** The provider's profile answer (`GET /api/oauth/profile`) for a token of organization `orgId`, as the probe's fake has it. */
+export const profileJson = (orgId: string) => JSON.stringify({
+  account: { uuid: "acct-1111", full_name: "Owner", display_name: "Owner", email: "owner@example.org", has_claude_max: true, has_claude_pro: false },
+  organization: { uuid: orgId, name: "Example Org", organization_type: "claude_max", billing_type: "stripe_subscription", rate_limit_tier: "default_claude_max_5x", has_extra_usage_enabled: false },
+});
 
 /** A fake clock and timers bound to it (`advance` runs what comes due, in order). */
 export class FakeClock {
@@ -72,8 +79,8 @@ export interface VmScript {
   hold?: Promise<void>;
   /** Whose the renewal's new tokens are (none: status fails). */
   renewStatus: () => string | undefined;
-  /** Whose a verified candidate is (none: status fails). */
-  verifyStatus: () => string | undefined;
+  /** The provider's answer to a verification's profile request (none: the request fails). */
+  verifyProfile: () => string | undefined;
   /** Exchanges Claude Code made on its own (an expired access token with a refresh token in reach, as far as fakes go). */
   implicitExchanges: number;
   /** The login: its pane (with the link), what it saves once the code is typed, whose it is. */
@@ -88,7 +95,7 @@ export function vmScript(now: () => number): VmScript {
     ran: [], booted: 0, closed: 0, implicitExchanges: 0, now,
     exchange: () => credentials(now() + 8 * HOUR, { refreshTokenExpiresAt: now() + 20 * 24 * HOUR }),
     renewStatus: () => statusJson({ orgId: ORG }),
-    verifyStatus: () => statusJson({ orgId: ORG }),
+    verifyProfile: () => profileJson(ORG),
     pane: "Opening browser to sign in…\nIf the browser didn't open, visit:\nhttps://claude.ai/oauth/authorize?z-5ZKx9cfAuozgUxafFhnRw3NUTSsmQHFGEfmhgbGNM6A\nPaste code here if prompted >",
     loginStatus: () => statusJson({ orgId: ORG }),
   };
@@ -119,12 +126,11 @@ export function fakeVm(script: VmScript): PluginUtilityVm {
       if (same(command, READ_BACK)) return renewed ? { ok: true, output: renewed } : { ok: false, output: "" };
       if (same(command, RENEW_STATUS)) { const said = script.renewStatus(); return said ? { ok: true, output: said } : { ok: false, output: "" }; }
       if (same(command, VERIFY)) {
-        // Claude Code on a cold folder: an expired access token with a refresh token in the file would be refreshed.
-        try {
-          const oauth = (JSON.parse(stdin ?? "") as { claudeAiOauth: Partial<ClaudeCredentials> }).claudeAiOauth;
-          if ((oauth.expiresAt ?? 0) <= script.now() && typeof oauth.refreshToken === "string") script.implicitExchanges++;
-        } catch { /* nothing to refresh */ }
-        const said = script.verifyStatus();
+        // A refresh token in reach of the VM is one that could be exchanged there.
+        if ((stdin ?? "").includes("sk-ant-ort")) script.implicitExchanges++;
+        // The provider answers the request's own token only: one header line, nothing else.
+        if (!/^Authorization: Bearer sk-ant-oat[\x21-\x7e]+\n$/.test(stdin ?? "")) return { ok: false, output: "" };
+        const said = script.verifyProfile();
         return said ? { ok: true, output: said } : { ok: false, output: "" };
       }
       return { ok: false, output: "" };

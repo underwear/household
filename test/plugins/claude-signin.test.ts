@@ -1,12 +1,16 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import signinPackage from "../../src/plugins/claude-signin/package.json" with { type: "json" };
+import { STATUS_MS } from "../../src/plugins/claude-signin/keeper";
 import { checkSignin, codeProblem, legacyGeneratedNote, pinnedLink, signinDisplay, signinFactsProblem, staticSource } from "../../src/core/signin-facts";
 import { ClaudeSigninFlow, linkOf } from "../../src/plugins/claude-signin/flow";
-import { credentialsFile, forVerification, metaFile, metaProblem, parseCredentials, parseStatus, secretsOf } from "../../src/plugins/claude-signin/facts";
+import { credentialsFile, forVerification, metaFile, metaProblem, parseCredentials, parseProfile, parseStatus, PROFILE_URL, secretsOf, VERIFY } from "../../src/plugins/claude-signin/facts";
 import { knownCredentialSources, knownSigninStores, shownKeyNote } from "../../src/app/agents";
 import { bundledManifest, bundledPlugins } from "../../src/app/plugins";
 import type { KeySigninAttempt } from "../../src/plugin-api";
 import type { SourceReach } from "../../src/core/harness-contract";
-import { credentials, FACTS, FakeClock, fakeContext, FakeStore, ORG, statusJson, vmScript } from "./claude-signin-kit";
+import { credentials, FACTS, FakeClock, fakeContext, FakeStore, ORG, profileJson, statusJson, vmScript } from "./claude-signin-kit";
 
 /*
  * The Claude sign-in plugin's shipped facts and its code flow (p68-design.md §2.1, §2.3), ported from the built-in
@@ -113,12 +117,54 @@ test("v0.26's generated note (`Claude sign-in: <email> · <org>`) shows as the f
   expect(shownKeyNote({ provider: "anthropic", value: "sk-ant-oat01-x", note: "Claude sign-in: someone@example.org" })).toBe("Claude sign-in: someone@example.org");
 });
 
-test("a verification hands Claude Code the candidate without its refresh token: nothing in that VM can renew it", () => {
+test("a verification hands in the candidate's access token alone, as one header line by stdin: never its refresh token", () => {
   const creds = credentials(1_800_000_000_000, { refreshTokenExpiresAt: 1_802_000_000_000 });
   const given = forVerification(credentialsFile(creds))!;
+  expect(given).toBe(`Authorization: Bearer ${creds.accessToken}\n`);
   expect(given).not.toContain(creds.refreshToken);
-  expect(JSON.parse(given).claudeAiOauth).toEqual({ accessToken: creds.accessToken, expiresAt: creds.expiresAt, scopes: creds.scopes, refreshTokenExpiresAt: creds.refreshTokenExpiresAt });
   expect(forVerification("{")).toBeUndefined();
+  // A token with a line break or a space is no credentials Household keeps: no second header can ride along.
+  expect(forVerification(credentialsFile({ ...creds, accessToken: `${creds.accessToken}\nX-Other: 1` }))).toBeUndefined();
+  expect(forVerification(credentialsFile({ ...creds, accessToken: `${creds.accessToken} x` }))).toBeUndefined();
+});
+
+test("the verification is the provider's profile request by curl: the token by stdin, HTTPS to the declared host only, no curlrc, no redirect, bounded within the status budget", () => {
+  expect(VERIFY[0]).toBe("curl");
+  expect(VERIFY[1]).toBe("-q");
+  expect(VERIFY.at(-1)).toBe(PROFILE_URL);
+  expect(new URL(PROFILE_URL).host).toBe("api.anthropic.com");
+  const pairs = (flag: string) => VERIFY[VERIFY.indexOf(flag) + 1];
+  expect(pairs("--proto")).toBe("=https");
+  expect(pairs("--max-redirs")).toBe("0");
+  expect(Number(pairs("--max-time")) * 1000).toBeLessThan(STATUS_MS);
+  expect(VERIFY).toContain("--fail");
+  expect(pairs("-H")).toBe("@-");
+  // No token on the command line, and nothing of the expected organization anywhere in what is run.
+  expect(VERIFY.join(" ")).not.toMatch(/sk-ant|Bearer|org/i);
+  // Its host is one the source's sign-in VM may reach (the plugin's declared utility hosts).
+  expect(signinPackage.household.provides.credentialSources[0]!.utility.hosts).toContain(new URL(PROFILE_URL).hostname);
+});
+
+test("the image a verification runs in has curl (the claude-code harness's Dockerfile, its final stage)", () => {
+  const dockerfile = readFileSync(join(import.meta.dir, "../../src/plugins/claude-code/image/Dockerfile"), "utf8");
+  const final = dockerfile.slice(dockerfile.lastIndexOf("\nFROM "));
+  expect(final).toMatch(/apt-get install[^\n]*\bcurl\b/);
+});
+
+test("whose a token is comes from the provider's profile alone, read strictly: the whole answer one JSON object, its organization's uuid an account id", () => {
+  expect(parseProfile(profileJson(ORG))).toEqual({ orgId: ORG });
+  expect(parseProfile(`${profileJson(ORG)}\n`)).toEqual({ orgId: ORG });
+  // `claude auth status`'s own shape, an error, anything around the object, or a uuid of another shape: nothing.
+  expect(parseProfile(statusJson({ orgId: ORG }))).toBeUndefined();
+  expect(parseProfile(JSON.stringify({ type: "error", error: { type: "authentication_error" } }))).toBeUndefined();
+  expect(parseProfile(`note\n${profileJson(ORG)}`)).toBeUndefined();
+  expect(parseProfile(`${profileJson(ORG)}{}`)).toBeUndefined();
+  expect(parseProfile(JSON.stringify({ organization: { uuid: "bad org" } }))).toBeUndefined();
+  expect(parseProfile(JSON.stringify({ organization: { uuid: 7 } }))).toBeUndefined();
+  expect(parseProfile(JSON.stringify({ organization: [ORG] }))).toBeUndefined();
+  expect(parseProfile(JSON.stringify({ account: { uuid: ORG } }))).toBeUndefined();
+  expect(parseProfile(JSON.stringify([{ organization: { uuid: ORG } }]))).toBeUndefined();
+  expect(parseProfile("")).toBeUndefined();
 });
 
 // ---- the code flow --------------------------------------------------------------------------------------------------

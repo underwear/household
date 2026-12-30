@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { petCredentials } from "../../src/app/gateway";
 import type { SubjectRule } from "../../src/core/egress";
 import { ensureCertificates } from "../../src/infra/certificates";
-import { CREDENTIAL_NO_LONGER_ALLOWED, CREDENTIAL_REPLACED, SIGNIN_CHANGED, SIGNIN_ENDED, SIGNIN_SOURCE_OFF, signinSourceFailed, SOURCE_NOT_FOR_HOST, SOURCE_UNAVAILABLE, SOURCE_VALUE_UNAVAILABLE, startInterceptor, TOKEN_UNAVAILABLE, WEBSOCKET_REFUSED, type Interceptor, type TokenOutlook } from "../../src/infra/mitm-server";
+import { CREDENTIAL_NO_LONGER_ALLOWED, CREDENTIAL_REPLACED, SIGNIN_CHANGED, SIGNIN_ENDED, SIGNIN_SOURCE_OFF, signinSourceFailed, SOURCE_NOT_FOR_HOST, SOURCE_UNAVAILABLE, SOURCE_VALUE_UNAVAILABLE, startInterceptor, TOKEN_CHECKING, TOKEN_UNAVAILABLE, WEBSOCKET_REFUSED, type Interceptor, type TokenOutlook } from "../../src/infra/mitm-server";
 import type { GatewayPolicy } from "../../src/infra/gateway-policy";
 import { startProxy, type ProxyLogEntry } from "../../src/infra/proxy-server";
 import { tempDir } from "../helpers";
@@ -234,6 +234,37 @@ test("a sign-in's key between tokens: 503 with when to try again, never sent; he
   expect(requests[0]).toMatchObject({ pet: "signed", swapped: false });
   // The log never names the token.
   expect(JSON.stringify(logs)).not.toContain("RENEWED-TOKEN");
+});
+
+test("m2: a sign-in's key whose renewed sign-in waits for its check is told so (503, try again later), never \"being renewed\"; with a renewal under way it is held first and asked again", async () => {
+  seen.length = 0;
+  logs.length = 0;
+  const answer = async () => {
+    const response = await call("/v1/messages", { authorization: "Bearer placeholder" });
+    return { status: response.status, retryAfter: response.headers.get("retry-after"), body: await response.text() };
+  };
+  const checking = { status: 503, retryAfter: "10", body: `Household gateway: ${TOKEN_CHECKING}\n` };
+  // The test before leaves timers that bring its renewed token back a moment later: let them run first.
+  await Bun.sleep(150);
+  const had = secrets["key.sub"];
+  delete secrets["key.sub"];
+  try {
+    at("signed");
+    coming = () => ({ checking: true });
+    expect(await answer()).toEqual(checking);
+    expect(TOKEN_CHECKING).not.toContain("being renewed");
+    // Held while a renewal is under way, then asked again (with its wait over): that answer decides the words.
+    coming = (_secret, signal) => (signal.aborted ? { checking: true } : { renewal: new Promise<void>((done) => setTimeout(done, 20)) });
+    expect(await answer()).toEqual(checking);
+    coming = (_secret, signal) => (signal.aborted ? {} : { renewal: new Promise<void>((done) => setTimeout(done, 20)), checking: true });
+    expect(await answer()).toEqual({ status: 503, retryAfter: "10", body: `Household gateway: ${TOKEN_UNAVAILABLE}\n` });
+  } finally {
+    coming = undefined;
+    if (had !== undefined) secrets["key.sub"] = had;
+    at("sibling");
+  }
+  expect(seen).toEqual([]);
+  expect(logs.filter((e) => e.kind === "request").map((e) => e.reason)).toEqual([TOKEN_CHECKING, TOKEN_CHECKING, TOKEN_UNAVAILABLE]);
 });
 
 test("P6.8b request binding: a request on a stored sign-in's key is bound to the life it was first vetted under; held across a life change (signed in again, removed and added) it is 503 and tried again, never sent with the successor's token", async () => {
