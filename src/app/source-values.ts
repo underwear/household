@@ -119,6 +119,8 @@ export interface SourceValuesDeps {
     publishable(source: string, key: string, life: unknown, rev: unknown): boolean;
     /** Whether `value` is one the key's canonical file holds now (m10): a value not read from it is never served. */
     holds?(source: string, key: string, life: unknown, value: string): boolean;
+    /** Whether the key's renewed sign-in waits for a check (its life withheld `pending`): what its 503 says (m2). */
+    checking?(source: string, key: string): boolean;
   };
 }
 
@@ -196,6 +198,8 @@ export const FAILED_SOURCE_HOLD_MS = 8 * 60 * 60_000;
 
 /** What the log says when key `key`'s token goes: fixed words, never the token. */
 export const tokenWithdrawn = (key: string) => `key ${key}: token withdrawn: bots on key ${key} get no answers until it is renewed or signed in again`;
+/** What a token's withdrawal says while its sign-in's renewal is under way (m1): its successor comes in a moment, no problem yet. */
+export const tokenWithdrawnRenewing = (key: string) => `key ${key}: token withdrawn while its sign-in is renewed; bots on key ${key} wait for the renewed one`;
 /** The same, its source's plugin turned off: nothing to renew or sign in again, only the plugin to turn on. */
 export const tokenWithdrawnOff = (key: string) => `key ${key}: token withdrawn: its sign-in's plugin is off; bots on key ${key} get no answers until it is on again`;
 
@@ -290,6 +294,8 @@ export class SourceValues {
    * force's.
    */
   private readonly keyRenewals = new Map<string, { underway: Map<Promise<void>, KeyGeneration>; waiting: Set<() => void> }>();
+  /** Keys whose token went as their renewal's candidate entered (said at info): an error if the renewal settles without one back. */
+  private readonly handoffs = new Set<string>();
   /** By key, what is wrong with its gateway file now (a write that failed, tried again until it can): `warnings`. */
   private readonly keyWriteProblems = new Map<string, string>();
   /** The retry of the key files' write, while one waits, and how many times so far. */
@@ -588,7 +594,7 @@ export class SourceValues {
    * Key `key`'s token in generation `stage` now (none: withdrawn), until `until` if given. In force, its file is written
    * at once, its expiry watched, and a token it withdraws or brings back said and told; pending, it waits for the commit.
    */
-  private setKeyToken(stage: KeyGeneration, key: string, token: string | undefined, until?: number): void {
+  private setKeyToken(stage: KeyGeneration, key: string, token: string | undefined, until?: number, why: "handoff" | "lost" = "lost"): void {
     const had = stage.tokens.has(key);
     if (token) stage.tokens.set(key, token);
     else { stage.tokens.delete(key); stage.bindings.delete(key); }
@@ -599,7 +605,16 @@ export class SourceValues {
     this.watchKeyExpiry(stage, key);
     this.writeKeysSafely(stage);
     if (token) this.settleKey(key);
-    if (had && !token) this.keyLog(tokenWithdrawn(key));
+    // A renewal's candidate entering (`handoff`, said by `rebind`) while that renewal is under way is its own step: said
+    // at info, and an error after all if the renewal settles with no token back (`settleHandoff`). Any other withdrawal
+    // (an expiry, a loss, a source's own) is an error at once (m1).
+    if (had && !token) {
+      if (why === "handoff" && stage === this.keysInForce && this.liveRenewals(key) > 0) {
+        this.handoffs.add(key);
+        try { this.deps.log.info(tokenWithdrawnRenewing(key)); } catch { /* the log's failure is never a publication's */ }
+      } else this.keyLog(tokenWithdrawn(key));
+    }
+    if (token) this.handoffs.delete(key);
     if (had !== !!token) this.deps.changed?.(key, !!token);
   }
 
@@ -732,6 +747,19 @@ export class SourceValues {
     if (!renewal) return;
     if (this.liveRenewals(key) === 0 || this.keysInForce?.tokens.has(key)) for (const done of [...renewal.waiting]) done();
     if (renewal.underway.size === 0) this.keyRenewals.delete(key);
+    this.settleHandoff(key);
+  }
+
+  /**
+   * A candidate's handoff (`setKeyToken`'s `handoff`) once its renewal has settled: the promoted token back, nothing more
+   * to say; still none, the withdrawal was a real one after all, said as an error (m1).
+   */
+  private settleHandoff(key: string): void {
+    if (!this.handoffs.has(key)) return;
+    if (this.keysInForce?.tokens.has(key)) { this.handoffs.delete(key); return; }
+    if (this.liveRenewals(key) > 0) return;
+    this.handoffs.delete(key);
+    this.keyLog(tokenWithdrawn(key));
   }
 
   private keysUnderway(): boolean { return [...this.keyRenewals.values()].some((renewal) => renewal.underway.size > 0); }
@@ -775,7 +803,7 @@ export class SourceValues {
    * (until a renewal starts or a token comes); else, while that generation's renewal is under way, what settles once it
    * has its outcome (or the key a token), or once `signal` aborts (the caller's bound): then it waits no more.
    */
-  private keyOutlook(key: string, signal?: AbortSignal, value?: string, intended?: string): { ended: true | "source-off" | "source-failed"; label?: string } | { moved: true } | { renewal?: Promise<void>; none?: true; life?: string } {
+  private keyOutlook(key: string, signal?: AbortSignal, value?: string, intended?: string): { ended: true | "source-off" | "source-failed"; label?: string } | { moved: true } | { renewal?: Promise<void>; none?: true; life?: string; checking?: true } {
     const source = this.keySourceOf(key);
     const id = this.managedSourceOf(key);
     // A stored source's key (its sign-ins core stores): the request is bound to the life it was first vetted under
@@ -795,8 +823,12 @@ export class SourceValues {
     // The keys' generations decide, never a file alone: what the gateway found in it (`value`) is used only while it is
     // a current token of the generation in force, or of the one its reload is applying now (the snapshot its apply wrote).
     if (value !== undefined && (value === this.currentToken(this.keysInForce, key) || value === this.currentToken(this.keysPending, key))) return bound;
-    // Anything else on disk (a token run out or withdrawn that a write could not correct): not used, as if none.
-    const none = value === undefined ? bound : { none: true as const, ...bound };
+    // Anything else on disk (a token run out or withdrawn that a write could not correct): not used, as if none. A
+    // renewed sign-in waiting for its check says so (m2).
+    let checking = false;
+    try { checking = stored && this.deps.keyLives!.checking?.(id, key) === true; } catch { checking = false; }
+    const waits = checking ? { ...bound, checking: true as const } : bound;
+    const none = value === undefined ? waits : { none: true as const, ...waits };
     const renewal = this.keyRenewals.get(key);
     const ended = this.keysInForce?.ended.has(key) === true && this.currentToken(this.keysInForce, key) === undefined;
     // A failed source's key with no token held any more, and no renewal finishing under its lease: refused in its own words.
@@ -868,7 +900,11 @@ export class SourceValues {
       const entry = stage.managed.find((each) => each.key.name === key);
       if (!entry || entry.source !== source) continue;
       const binding = stage.bindings.get(key);
-      if (!binding || !this.deps.keyLives!.publishable(source, key, binding.life, binding.rev)) this.setKeyToken(stage, key, undefined);
+      if (binding && this.deps.keyLives!.publishable(source, key, binding.life, binding.rev)) continue;
+      // Its renewal's candidate entering (the life withheld for its check) is a handoff; anything else, a real withdrawal.
+      let handoff = false;
+      try { handoff = this.deps.keyLives!.checking?.(source, key) === true; } catch { handoff = false; }
+      this.setKeyToken(stage, key, undefined, undefined, handoff ? "handoff" : "lost");
     }
   }
 
@@ -1231,7 +1267,7 @@ export class SourceValues {
    * behind, its deletion failed, is not used), and, while a renewal is under way, what settles once it is over, a value
    * comes, or `signal` aborts.
    */
-  outlook(file: string, signal?: AbortSignal, binding?: string, value?: string): { ended: true | "source-off" | "source-failed"; label?: string; elsewhere?: true } | { moved: true } | { renewal?: Promise<void>; none?: true; life?: string } {
+  outlook(file: string, signal?: AbortSignal, binding?: string, value?: string): { ended: true | "source-off" | "source-failed"; label?: string; elsewhere?: true } | { moved: true } | { renewal?: Promise<void>; none?: true; life?: string; checking?: true } {
     // A key's file (a sign-in's token): asked before what the gateway found in it (`value`; none: empty) is used; for a
     // stored source's key, `binding` is the life the request was first vetted under (`life` in that answer).
     const key = keyOfSecret(file);
@@ -1291,6 +1327,7 @@ export class SourceValues {
     for (const source of this.keySources()) { try { source.stop(); } catch { /* the others still stop */ } }
     for (const renewal of this.keyRenewals.values()) for (const done of [...renewal.waiting]) done();
     this.keyRenewals.clear();
+    this.handoffs.clear();
     for (const timer of this.keysInForce?.expiries.values() ?? []) this.clearTimer(timer);
     if (this.keyWriteRetry) this.clearTimer(this.keyWriteRetry.handle);
     this.hushed();

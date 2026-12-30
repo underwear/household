@@ -12,10 +12,10 @@ import { basisOf } from "../../src/core/approval-records";
 import { approvalRunFile } from "../../src/infra/approval-store";
 import { callControl } from "../../src/infra/control-socket";
 import { scheduleNext } from "../../src/infra/schedule";
-import { credentialsFile, EXCHANGE, READ_BACK, RENEW_STATUS, VERIFY, type ClaudeCredentials } from "../../src/plugins/claude-signin/facts";
+import { credentialsFile, EXCHANGE, parseStatus, READ_BACK, RENEW_STATUS, VERIFY, type ClaudeCredentials } from "../../src/plugins/claude-signin/facts";
 import { tempDir, waitFor } from "../helpers";
 import { ensureCertificates } from "../../src/infra/certificates";
-import { credentials, FACTS, ORG, seedLegacyPair, statusJson } from "../plugins/claude-signin-kit";
+import { credentials, FACTS, ORG, profileAnswer, seedLegacyPair, statusJson } from "../plugins/claude-signin-kit";
 import { storeText } from "../plugins/codex-chatgpt-kit";
 import { codexSubscription } from "./codex-source";
 import { fakeCodexUtility } from "./codex-utility-fake";
@@ -460,6 +460,9 @@ function fakeVms(f: HouseholdFixture, claude: ClaudeUtility, typed: { vm: string
         const ran = await exec(container, command, stdin, timeoutMs, still, options);
         if ((ran as { fenced?: true }).fenced) return ran;
         const said = claude.status();
+        // A verification asks the provider's profile: the same organization, in its answer's shape.
+        const org = said === undefined || !same(command, VERIFY) ? undefined : parseStatus(said)?.orgId;
+        if (same(command, VERIFY)) return org ? { ok: true, output: profileAnswer(org) } : { ok: false, output: "" };
         return said ? { ok: true, output: said } : { ok: false, output: "" };
       }
       return exec(container, command, stdin, timeoutMs, still, options);

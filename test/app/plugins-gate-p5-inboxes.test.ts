@@ -244,7 +244,7 @@ test("Holds as a mask: 50 events picked while A was idle, the flush of the first
   const mark = g.lines.length;
   expect((await g.api("POST", "/api/plugins/inbox/disable", {}))!.status).toBe(200);
   // The off's reload over (the bots placed again: nothing paused), the flush still waiting on its look.
-  await until(() => { const since = g.linesSince(mark); const off = since.findIndex((line) => line.includes("plugins: plugin inbox: turned off")); return off >= 0 && since.slice(off).some((line) => line.includes("reconciled:")); });
+  await until(() => { const since = g.linesSince(mark); const off = since.findIndex((line) => line.includes("plugins: plugin inbox: turning off")); return off >= 0 && since.slice(off).some((line) => line.includes("reconciled:")); });
   // Past the batch's quiet window (nothing queued meanwhile): the flush, resuming, goes straight on to hand out what it
   // picked, unless it checks the mask again (a wait for a window to close, not for an order of events).
   await Bun.sleep(TIMING.batchMs + 1);

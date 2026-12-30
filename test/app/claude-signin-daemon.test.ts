@@ -9,9 +9,9 @@ import type { StatusReport } from "../../src/app/daemon";
 import { callControl } from "../../src/infra/control-socket";
 import { SqliteStore } from "../../src/infra/sqlite-store";
 import { sha256Hex } from "../../src/infra/plain-folder";
-import { credentialsFile, EXCHANGE, READ_BACK, RENEW_STATUS, VERIFY, type ClaudeCredentials } from "../../src/plugins/claude-signin/facts";
+import { credentialsFile, EXCHANGE, parseStatus, READ_BACK, RENEW_STATUS, VERIFY, type ClaudeCredentials } from "../../src/plugins/claude-signin/facts";
 import { waitFor } from "../helpers";
-import { credentials, FACTS, ORG, seedLegacyPair, statusJson } from "../plugins/claude-signin-kit";
+import { credentials, FACTS, ORG, profileAnswer, seedLegacyPair, statusJson } from "../plugins/claude-signin-kit";
 import { FIXTURE, householdFixture, type HouseholdFixture } from "./household-fixture";
 import { dispatched, reconcileLives, rig } from "./signin-kit";
 
@@ -56,11 +56,13 @@ function answerClaude(f: HouseholdFixture, claude: Claude): void {
     if (command[0] === "env" && command[1] === "CLAUDE_CONFIG_DIR=/home/agent/.household-signin") return { ok: true, output: statusJson({ orgId: ORG }) };
     if (same(command, EXCHANGE)) { renewed = credentialsFile(claude.renewed()); return { ok: true, output: "" }; }
     if (same(command, READ_BACK)) return renewed ? { ok: true, output: renewed } : { ok: false, output: "" };
-    if (same(command, RENEW_STATUS) || same(command, VERIFY)) {
-      if (same(command, VERIFY)) {
-        const oauth = (JSON.parse(stdin ?? "{}") as { claudeAiOauth?: Partial<ClaudeCredentials> }).claudeAiOauth ?? {};
-        if ((oauth.expiresAt ?? 0) <= Date.now() && typeof oauth.refreshToken === "string") claude.implicit++;
-      }
+    if (same(command, VERIFY)) {
+      // The provider's profile for the header's token: a refresh token in reach of the VM could be exchanged there.
+      if ((stdin ?? "").includes("sk-ant-ort")) claude.implicit++;
+      const org = parseStatus(claude.status() ?? "")?.orgId;
+      return org ? { ok: true, output: profileAnswer(org) } : { ok: false, output: "" };
+    }
+    if (same(command, RENEW_STATUS)) {
       const said = claude.status();
       return said ? { ok: true, output: said } : { ok: false, output: "" };
     }
@@ -170,7 +172,7 @@ test("registry facts with the plugin off: the key keeps its source and words, a 
   } finally { await daemon.stop(); }
 }, 60_000);
 
-test("release gate (as far as fakes allow): a pending candidate found at a start, its access token expired, is verified cold: the status check alone, given no refresh token, makes no exchange; then promoted and renewed by the one exchange the keeper dispatches", async () => {
+test("release gate (as far as fakes allow): a pending candidate found at a start, its access token expired, is verified cold: the profile check alone (H1), given no refresh token, makes no exchange; then promoted and renewed by the one exchange the keeper dispatches", async () => {
   const f = await householdFixture();
   // A renewal cut after its candidate (a crash): the candidate's access token has run out since.
   const r = rig(configDir(f), FACTS, "claude-signin");

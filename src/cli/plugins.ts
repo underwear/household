@@ -238,6 +238,11 @@ export async function runPlugins(paths: Paths, config: Pick<ConfigStore, "setPlu
       say(`Household is not running: household.yaml now says plugins.${id}.enabled: false, so the plugin stays off when Household starts`);
       return true;
     }
+    // Turning off (what it had under way finishing, a renewal among it, or its reload queued): said as it is, once (M2).
+    if (value.done.startsWith("turning off")) {
+      say(`plugin ${inline(value.plugin.label)}: ${inline(value.done)}; \`house plugin ls\` shows when it is off`);
+      return true;
+    }
     const now = value.plugin.state === "active" ? "on" : value.plugin.state === "disabled" ? "off" : `${value.plugin.state}: ${value.plugin.reason ?? "see the log"}`;
     say(`plugin ${inline(value.plugin.label)}: ${value.done}; now ${now}${value.applying ? " (still applying: house status shows when it is done)" : ""}`);
     return true;

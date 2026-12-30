@@ -585,8 +585,10 @@ export interface ServiceOutcome {
 }
 
 /** What is said of service files (or folders) that couldn't be read, and what follows (`then`). */
-export const uncheckedWords = (files: readonly string[], then: string) =>
-  `${files.join(", ")} can't be read here (no permission, too big, or not a well-formed service file), so Household can't tell whether it runs Household: ${then} (make it readable, or ask whoever set it up)`;
+export const uncheckedWords = (files: readonly string[], then: string) => {
+  const one = files.length === 1;
+  return `${files.join(", ")} can't be read here (no permission, too big, or not a well-formed service file), so Household can't tell whether ${one ? "that service runs" : "those services run"} Household, and a Household under ${one ? "it" : "one of them"} would compete with this one: ${then}. To go on, make ${one ? "it" : "them"} readable (or ask whoever set ${one ? "it" : "them"} up), or run Household without its login service: \`house start\` yourself, or a service of your own ("Managing it yourself" under "Updates and troubleshooting" in the docs)`;
+};
 
 /** What is said of service files that run `house` some way Household doesn't read, and what follows (`then`). */
 export const unclearWords = (files: readonly string[], then: string) =>

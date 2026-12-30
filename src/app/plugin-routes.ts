@@ -292,7 +292,7 @@ export function pluginRoutes(deps: PluginRoutesDeps) {
       const answerBy = Date.now() + TURN_OFF_ANSWER_WAIT_MS;
       await deps.config.setPlugin(id, { enabled: false });
       const state = await applied(answerBy);
-      deps.log(`plugin ${id}: turned off`);
+      deps.log(`plugin ${id}: turning off`);
       // Its finish runs outside the reload queue (p6-design.md §4.7): waited for here (its calls' drain and its
       // deactivate) within what is left of the deadline, never in the queue; answered early once it says it waits for a
       // renewal (that can take minutes).

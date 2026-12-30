@@ -122,8 +122,6 @@ export function secretsOf(files: Readonly<Record<string, string>>): string[] {
 
 /** Where a renewal's Claude Code keeps what it gets: a folder of the VM's own, made afresh. */
 export const RENEW_DIR = "/home/agent/.household-renew";
-/** Where a verification's Claude Code reads the candidate it is handed: a folder of the VM's own, made afresh. */
-export const VERIFY_DIR = "/home/agent/.household-verify";
 
 /**
  * The renewal's exchange, the way Claude Code itself offers (`CLAUDE_CODE_OAUTH_REFRESH_TOKEN` with `claude auth
@@ -135,20 +133,122 @@ CLAUDE_CONFIG_DIR=${RENEW_DIR} CLAUDE_CODE_OAUTH_REFRESH_TOKEN="$token" CLAUDE_C
 export const READ_BACK: readonly string[] = Object.freeze(["cat", `${RENEW_DIR}/.credentials.json`]);
 /** Whose the renewal's new tokens are: `claude auth status` where its login just wrote them. */
 export const RENEW_STATUS: readonly string[] = Object.freeze(["env", `CLAUDE_CONFIG_DIR=${RENEW_DIR}`, "claude", "auth", "status"]);
+/** Where Claude Code itself learns whose a sign-in is (the account and organization its `auth status` shows). */
+export const PROFILE_URL = "https://api.anthropic.com/api/oauth/profile";
 /**
- * The reviewed status check of a verification (a candidate left waiting by a cut renewal, §3.6): a clean folder holding
- * only the candidate it is handed by stdin, then `claude auth status`. The candidate goes in without its refresh token
- * (`forVerification`): whatever Claude Code does with an expired access token there, it can't exchange anything.
+ * The reviewed check of a verification (a candidate left waiting by a cut renewal, §3.6): the provider asked, for the
+ * candidate's own access token, whose it is. Not `claude auth status` in a clean folder: that Claude Code (measured on
+ * the pinned 2.1.354, QA v28rb H1) reads the organization from a `.claude.json` such a folder lacks, starts the
+ * profile fetch and exits before its answer, so through a proxy with any latency it never names one (0 of 20 at
+ * 50–300 ms). Nor that folder seeded with the organization Household expects: the check would echo our own claim.
+ * So the same request Claude Code makes, by the image's `curl` (no curlrc, HTTPS only, no redirect, bounded well
+ * within the status budget), through the VM's proxy to the source's declared host; the token goes in by stdin as the
+ * header line (`forVerification`), never on a command line, and the refresh token never enters the VM. curl writes
+ * the final HTTP status after the body, on a line of its own (`STATUS_MARK`). Only a clean 200 profile for that token
+ * names the organization (`parseProfile`); anything else leaves the candidate pending, never decided either way.
  */
-export const VERIFY: readonly string[] = Object.freeze(["sh", "-c", `set -e; umask 077; rm -rf ${VERIFY_DIR}; mkdir -p ${VERIFY_DIR}; cat > ${VERIFY_DIR}/.credentials.json
-CLAUDE_CONFIG_DIR=${VERIFY_DIR} claude auth status`]);
+export const VERIFY: readonly string[] = Object.freeze([
+  "curl", "-q", "--silent", "--show-error", "--fail", "--proto", "=https", "--max-redirs", "0",
+  "--connect-timeout", "10", "--max-time", "25", "-H", "@-", "-H", "Content-Type: application/json",
+  "--write-out", "\\nhousehold-http-status:%{http_code}\\n", PROFILE_URL,
+]);
+/** What curl writes after the body (`--write-out`): this, the final status's three digits, a line break, at the very end. */
+export const STATUS_MARK = "household-http-status:";
 
-/** A candidate as a verification hands it in: its refresh token taken out (nothing in that VM can renew it). */
+/** What a verification hands in by stdin: the candidate's access token as its header line, nothing else of it. */
 export function forVerification(text: string): string | undefined {
   const credentials = parseCredentials(text);
-  if (!credentials) return undefined;
-  const { refreshToken: _left, ...rest } = credentials;
-  return `${JSON.stringify({ claudeAiOauth: rest }, null, 2)}\n`;
+  // `parseCredentials` admits printable ASCII alone (no space, CR or LF): one header line, nothing a second could hide in.
+  return credentials ? `Authorization: Bearer ${credentials.accessToken}\n` : undefined;
+}
+
+/**
+ * Whose a token is, from what `VERIFY` printed (what Claude Code stores as `oauthAccount.organizationUuid` and its
+ * `auth status` shows as `orgId`), or undefined: anything ambiguous stays undecided (v0.28 gate review).
+ * - The last line is curl's own status line, and it says 200: a redirect's body (curl exits 0 on one) or any other
+ *   status decides nothing.
+ * - The body before it is one JSON object with no key twice anywhere (`JSON.parse` would keep the last one quietly).
+ * - No explicit error: no top-level `error`, no `type: "error"`.
+ * - Its top-level `organization` is an object whose `uuid` is an account id. Other fields are allowed; a nested
+ *   `organization` anywhere else is never read.
+ */
+export function parseProfile(output: string): Pick<ClaudeAccount, "orgId"> | undefined {
+  const tail = `\n${STATUS_MARK}200\n`;
+  if (!output.endsWith(tail) || output.indexOf(STATUS_MARK) !== output.length - tail.length + 1) return undefined;
+  const profile = strictObject(output.slice(0, -tail.length));
+  if (!profile || "error" in profile || profile.type === "error") return undefined;
+  const organization = profile.organization;
+  if (!organization || typeof organization !== "object" || Array.isArray(organization)) return undefined;
+  const uuid = (organization as Record<string, unknown>).uuid;
+  return typeof uuid === "string" && ACCOUNT.test(uuid) ? { orgId: uuid } : undefined;
+}
+
+/** `text` (whitespace around it allowed) as a JSON object when it is exactly one, with no key twice in any object; else undefined. */
+export function strictObject(text: string): Record<string, unknown> | undefined {
+  let at = 0;
+  const ws = () => { while (at < text.length && " \t\n\r".includes(text[at]!)) at++; };
+  const fail = (): never => { throw new SyntaxError("not strict JSON"); };
+  const string = (): string => {
+    const start = at;
+    if (text[at++] !== '"') fail();
+    for (;;) {
+      if (at >= text.length) fail();
+      const c = text[at++]!;
+      if (c === '"') break;
+      if (c === "\\") { at++; continue; }
+      if (c < " ") fail();
+    }
+    return JSON.parse(text.slice(start, at)) as string;
+  };
+  const value = (depth: number): unknown => {
+    if (depth > 64) fail();
+    ws();
+    const c = text[at];
+    if (c === "{") {
+      at++;
+      const out: Record<string, unknown> = {};
+      const seen = new Set<string>();
+      ws();
+      if (text[at] === "}") { at++; return out; }
+      for (;;) {
+        ws();
+        const key = string();
+        if (seen.has(key)) fail();
+        seen.add(key);
+        ws();
+        if (text[at++] !== ":") fail();
+        Object.defineProperty(out, key, { value: value(depth + 1), enumerable: true, configurable: true, writable: true });
+        ws();
+        const next = text[at++];
+        if (next === "}") return out;
+        if (next !== ",") fail();
+      }
+    }
+    if (c === "[") {
+      at++;
+      const out: unknown[] = [];
+      ws();
+      if (text[at] === "]") { at++; return out; }
+      for (;;) {
+        out.push(value(depth + 1));
+        ws();
+        const next = text[at++];
+        if (next === "]") return out;
+        if (next !== ",") fail();
+      }
+    }
+    if (c === '"') return string();
+    const literal = /^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/.exec(text.slice(at, at + 64));
+    if (!literal) fail();
+    at += literal![0].length;
+    return JSON.parse(literal![0]);
+  };
+  try {
+    const parsed = value(0);
+    ws();
+    if (at !== text.length || !parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    return parsed as Record<string, unknown>;
+  } catch { return undefined; }
 }
 
 // ---- the sign-in's link ------------------------------------------------------------------------------------------------

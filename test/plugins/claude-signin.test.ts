@@ -1,12 +1,16 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import signinPackage from "../../src/plugins/claude-signin/package.json" with { type: "json" };
+import { STATUS_MS } from "../../src/plugins/claude-signin/keeper";
 import { checkSignin, codeProblem, legacyGeneratedNote, pinnedLink, signinDisplay, signinFactsProblem, staticSource } from "../../src/core/signin-facts";
 import { ClaudeSigninFlow, linkOf } from "../../src/plugins/claude-signin/flow";
-import { credentialsFile, forVerification, metaFile, metaProblem, parseCredentials, parseStatus, secretsOf } from "../../src/plugins/claude-signin/facts";
+import { credentialsFile, forVerification, metaFile, metaProblem, parseCredentials, parseProfile, parseStatus, PROFILE_URL, secretsOf, STATUS_MARK, strictObject, VERIFY } from "../../src/plugins/claude-signin/facts";
 import { knownCredentialSources, knownSigninStores, shownKeyNote } from "../../src/app/agents";
 import { bundledManifest, bundledPlugins } from "../../src/app/plugins";
 import type { KeySigninAttempt } from "../../src/plugin-api";
 import type { SourceReach } from "../../src/core/harness-contract";
-import { credentials, FACTS, FakeClock, fakeContext, FakeStore, ORG, statusJson, vmScript } from "./claude-signin-kit";
+import { credentials, FACTS, FakeClock, fakeContext, FakeStore, ORG, curlOutput, profileAnswer, profileJson, statusJson, vmScript } from "./claude-signin-kit";
 
 /*
  * The Claude sign-in plugin's shipped facts and its code flow (p68-design.md §2.1, §2.3), ported from the built-in
@@ -113,12 +117,80 @@ test("v0.26's generated note (`Claude sign-in: <email> · <org>`) shows as the f
   expect(shownKeyNote({ provider: "anthropic", value: "sk-ant-oat01-x", note: "Claude sign-in: someone@example.org" })).toBe("Claude sign-in: someone@example.org");
 });
 
-test("a verification hands Claude Code the candidate without its refresh token: nothing in that VM can renew it", () => {
+test("a verification hands in the candidate's access token alone, as one header line by stdin: never its refresh token", () => {
   const creds = credentials(1_800_000_000_000, { refreshTokenExpiresAt: 1_802_000_000_000 });
   const given = forVerification(credentialsFile(creds))!;
+  expect(given).toBe(`Authorization: Bearer ${creds.accessToken}\n`);
   expect(given).not.toContain(creds.refreshToken);
-  expect(JSON.parse(given).claudeAiOauth).toEqual({ accessToken: creds.accessToken, expiresAt: creds.expiresAt, scopes: creds.scopes, refreshTokenExpiresAt: creds.refreshTokenExpiresAt });
   expect(forVerification("{")).toBeUndefined();
+  // A token with a line break or a space is no credentials Household keeps: no second header can ride along.
+  expect(forVerification(credentialsFile({ ...creds, accessToken: `${creds.accessToken}\nX-Other: 1` }))).toBeUndefined();
+  expect(forVerification(credentialsFile({ ...creds, accessToken: `${creds.accessToken} x` }))).toBeUndefined();
+});
+
+test("the verification is the provider's profile request by curl: the token by stdin, HTTPS to the declared host only, no curlrc, no redirect, bounded within the status budget", () => {
+  expect(VERIFY[0]).toBe("curl");
+  expect(VERIFY[1]).toBe("-q");
+  expect(VERIFY.at(-1)).toBe(PROFILE_URL);
+  expect(new URL(PROFILE_URL).host).toBe("api.anthropic.com");
+  const pairs = (flag: string) => VERIFY[VERIFY.indexOf(flag) + 1];
+  expect(pairs("--proto")).toBe("=https");
+  expect(pairs("--max-redirs")).toBe("0");
+  expect(Number(pairs("--max-time")) * 1000).toBeLessThan(STATUS_MS);
+  expect(VERIFY).toContain("--fail");
+  expect(pairs("-H")).toBe("@-");
+  // curl's own status line after the body, on a line of its own: what `parseProfile` reads first.
+  expect(pairs("--write-out")).toBe(`\\n${STATUS_MARK}%{http_code}\\n`);
+  // No token on the command line, and nothing of the expected organization anywhere in what is run.
+  expect(VERIFY.join(" ")).not.toMatch(/sk-ant|Bearer|org/i);
+  // Its host is one the source's sign-in VM may reach (the plugin's declared utility hosts).
+  expect(signinPackage.household.provides.credentialSources[0]!.utility.hosts).toContain(new URL(PROFILE_URL).hostname);
+});
+
+test("the image a verification runs in has curl (the claude-code harness's Dockerfile, its final stage)", () => {
+  const dockerfile = readFileSync(join(import.meta.dir, "../../src/plugins/claude-code/image/Dockerfile"), "utf8");
+  const final = dockerfile.slice(dockerfile.lastIndexOf("\nFROM "));
+  expect(final).toMatch(/apt-get install[^\n]*\bcurl\b/);
+});
+
+test("whose a token is comes only from a clean 200 profile: curl's own status line last, one JSON object with no key twice, no explicit error, a top-level organization's uuid (v0.28 gate review)", () => {
+  const A = ORG, B = "org-bbbb-2222";
+  expect(parseProfile(profileAnswer(A))).toEqual({ orgId: A });
+  expect(parseProfile(profileAnswer(B))).toEqual({ orgId: B });
+  // Unrelated extra fields are allowed; a nested organization is never read.
+  expect(parseProfile(curlOutput(JSON.stringify({ organization: { uuid: B, name: "x", extra: { uuid: A } }, nested: { organization: { uuid: A } }, more: [1, null, true] })))).toEqual({ orgId: B });
+  expect(parseProfile(curlOutput(JSON.stringify({ nested: { organization: { uuid: A } } })))).toBeUndefined();
+  // Not 200 (a redirect's body: curl exits 0 on one), or no status line, or anything after it: nothing.
+  for (const status of [302, 301, 204, 401, 407, 500]) expect([status, parseProfile(curlOutput(profileJson(A), status))]).toEqual([status, undefined]);
+  expect(parseProfile(profileJson(A))).toBeUndefined();
+  expect(parseProfile(`${profileJson(A)}\n`)).toBeUndefined();
+  expect(parseProfile(`${profileAnswer(A)}x`)).toBeUndefined();
+  expect(parseProfile(`${curlOutput(profileJson(A), 302)}${STATUS_MARK}200\n`)).toBeUndefined();
+  // The status line's words inside the body: ambiguous.
+  expect(parseProfile(curlOutput(JSON.stringify({ organization: { uuid: A }, note: `${STATUS_MARK}200` })))).toBeUndefined();
+  // An explicit error beside an organization: nothing.
+  expect(parseProfile(curlOutput(JSON.stringify({ type: "error", error: { type: "authentication_error" }, organization: { uuid: A } })))).toBeUndefined();
+  expect(parseProfile(curlOutput(JSON.stringify({ error: null, organization: { uuid: A } })))).toBeUndefined();
+  // A key twice anywhere (JSON.parse would keep the last one): nothing, whichever comes last.
+  expect(parseProfile(curlOutput(`{"organization":{"uuid":"${B}","uuid":"${A}"}}`))).toBeUndefined();
+  expect(parseProfile(curlOutput(`{"organization":{"uuid":"${B}"},"organization":{"uuid":"${A}"}}`))).toBeUndefined();
+  expect(parseProfile(curlOutput(`{"organization":{"uuid":"${A}"},"account":{"email":"a","email":"b"}}`))).toBeUndefined();
+  expect(parseProfile(curlOutput(`{"organization":{"uuid":"${A}","\\u0075uid":"${B}"}}`))).toBeUndefined();
+  // Other shapes: `claude auth status`'s, text around the object, a uuid that isn't an account id, not an object.
+  expect(parseProfile(curlOutput(statusJson({ orgId: A })))).toBeUndefined();
+  expect(parseProfile(curlOutput(`note\n${profileJson(A)}`))).toBeUndefined();
+  expect(parseProfile(curlOutput(`${profileJson(A)}{}`))).toBeUndefined();
+  expect(parseProfile(curlOutput(JSON.stringify({ organization: { uuid: "bad org" } })))).toBeUndefined();
+  expect(parseProfile(curlOutput(JSON.stringify({ organization: { uuid: 7 } })))).toBeUndefined();
+  expect(parseProfile(curlOutput(JSON.stringify({ organization: [A] })))).toBeUndefined();
+  expect(parseProfile(curlOutput(JSON.stringify([{ organization: { uuid: A } }])))).toBeUndefined();
+  expect(parseProfile(curlOutput(`{"__proto__":{"organization":{"uuid":"${A}"}}}`))).toBeUndefined();
+  expect(parseProfile("")).toBeUndefined();
+});
+
+test("the strict JSON reader agrees with JSON.parse on what it accepts, and refuses keys twice and anything after the value", () => {
+  for (const text of ['{"a":1}', ' { "a" : [1, -2.5e3, "x\\"y", {"b": null}], "c": false } ', '{}', '{"e":"\\u00e9\\n"}']) expect(strictObject(text)).toEqual(JSON.parse(text));
+  for (const text of ['{"a":1,"a":2}', '{"a":{"b":1,"b":1}}', '{"a":1}x', '{"a":01}', "{'a':1}", '{"a":1,}', '[1]', '"x"', '{"a":"\u0001"}', "{".repeat(100) + "}".repeat(100)]) expect([text.slice(0, 20), strictObject(text)]).toEqual([text.slice(0, 20), undefined]);
 });
 
 // ---- the code flow --------------------------------------------------------------------------------------------------

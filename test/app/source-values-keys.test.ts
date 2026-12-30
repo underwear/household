@@ -639,3 +639,102 @@ test("GPT M6: a stored source's key with no source registered for it (its plugin
   expect(values.outlook(keySecret("claude"))).toEqual({ ended: "source-off" });
   values.stop();
 });
+
+/** A stored sign-in's key through `SourceValues`, its keeper's out in hand, the life's revision and check state settable. */
+async function storedKey() {
+  const claudeKey = { name: "claude", provider: "anthropic" as const, value: "claude-signin:org-1" };
+  const claudeUse = keyUse(claudeCodeTmux, claudeKey.provider, claudeKey.value);
+  if ("problem" in claudeUse) throw new Error(claudeUse.problem);
+  const claudePet: PlacedPet = { house: "work", pet: "sibling", agent: claudeCodeTmux, key: "claude", keyUse: claudeUse, model: "opus" };
+  const lines: string[] = [];
+  const state = { rev: 1, checking: false };
+  let out!: SourceOut;
+  let ref!: KeyRef;
+  const values = new SourceValues({
+    directory: tempDir(), sources: () => [], mark: () => {},
+    log: { info: (text) => lines.push(`INFO ${text}`), warn: (text) => lines.push(`WARN ${text}`), error: (text) => lines.push(`ERROR ${text}`) },
+    keySources: [{ id: "claude-signin", keep: (_generation, refs, given) => { out = given; ref = refs[0]!; out.publish({ ...ref, rev: state.rev } as KeyRef, "sk-ant-oat01-token-1"); }, stop: () => {} }],
+    keyLives: {
+      stored: (id) => id === "claude-signin",
+      life: () => "L1",
+      current: (_source, _key, given) => given === "L1",
+      publishable: (_source, _key, given, at) => given === "L1" && at === state.rev,
+      holds: () => true,
+      checking: () => state.checking,
+    },
+  });
+  (await stageSignins(values, [claudePet], [claudeKey])).commit();
+  await tick();
+  expect(values.hasToken("claude")).toBe(true);
+  const at = () => ({ ...ref, rev: state.rev } as KeyRef);
+  return { values, lines, state, out: () => out, at };
+}
+const WITHDRAWN_INFO = "INFO key claude: token withdrawn while its sign-in is renewed; bots on key claude wait for the renewed one";
+const WITHDRAWN_ERROR = "ERROR key claude: token withdrawn: bots on key claude get no answers until it is renewed or signed in again";
+
+test("m1: a renewal's candidate entering withdraws the token at info, and its promoted token coming back says nothing more; a key waiting for its check is told so (m2)", async () => {
+  const k = await storedKey();
+  const renewal = Promise.withResolvers<void>();
+  k.out().renewing(k.at(), renewal.promise);
+  // The candidate enters: the life is withheld for its check and its revision moves.
+  k.state.checking = true;
+  k.state.rev = 2;
+  k.values.rebind("claude-signin", "claude");
+  expect(k.values.hasToken("claude")).toBe(false);
+  expect(k.lines).toEqual([WITHDRAWN_INFO]);
+  // Meanwhile the gateway says the renewed sign-in waits for its check, never "being renewed".
+  expect(k.values.outlook(keySecret("claude"), AbortSignal.abort())).toEqual({ life: "L1", checking: true });
+  // Promoted: the token is back before the renewal settles; nothing more is said.
+  k.state.checking = false;
+  k.state.rev = 3;
+  k.out().publish(k.at(), "sk-ant-oat01-token-2");
+  renewal.resolve();
+  await tick();
+  expect(k.values.outlook(keySecret("claude"), undefined, undefined, "sk-ant-oat01-token-2")).toEqual({ life: "L1" });
+  expect(k.lines).toEqual([WITHDRAWN_INFO]);
+  expect(k.lines.join("\n")).not.toContain("sk-ant");
+  k.values.stop();
+});
+
+test("m1 (gate review): a handoff whose renewal settles with no token back is an error after all; a withdrawal that isn't a candidate's entry is an error at once, renewal or not", async () => {
+  // The renewal settles with its candidate still waiting (its check failed): the key really has no token.
+  const left = await storedKey();
+  const renewal = Promise.withResolvers<void>();
+  left.out().renewing(left.at(), renewal.promise);
+  left.state.checking = true;
+  left.state.rev = 2;
+  left.values.rebind("claude-signin", "claude");
+  expect(left.lines).toEqual([WITHDRAWN_INFO]);
+  renewal.resolve();
+  await tick();
+  expect(left.lines).toEqual([WITHDRAWN_INFO, WITHDRAWN_ERROR]);
+  left.values.stop();
+  // A revision moving for anything else (no check waiting) during a renewal: an error at once.
+  const moved = await storedKey();
+  moved.out().renewing(moved.at(), new Promise<void>(() => {}));
+  moved.state.rev = 2;
+  moved.values.rebind("claude-signin", "claude");
+  expect(moved.lines).toEqual([WITHDRAWN_ERROR]);
+  moved.values.stop();
+  // The source's own withdrawal during a renewal (it lost the token): an error at once.
+  const lost = await storedKey();
+  lost.out().renewing(lost.at(), new Promise<void>(() => {}));
+  lost.out().withdraw(lost.at());
+  expect(lost.lines).toEqual([WITHDRAWN_ERROR]);
+  lost.values.stop();
+});
+
+test("m1 (gate review, GPT's repro): a token that runs out while its renewal's exchange hangs, the exchange then failing, is said as an error when it runs out", async () => {
+  const k = await storedKey();
+  // Republished with an end 80 ms from now, then a renewal that is still under way when it comes.
+  k.out().publish(k.at(), "sk-ant-oat01-token-ending", Date.now() + 80);
+  const renewal = Promise.withResolvers<void>();
+  k.out().renewing(k.at(), renewal.promise);
+  await Bun.sleep(200);
+  expect(k.values.hasToken("claude")).toBe(false);
+  expect(k.lines).toEqual([WITHDRAWN_ERROR]);
+  renewal.resolve(); // the exchange failed: nothing more to say here (its keeper says the failure)
+  await tick();
+  expect(k.lines).toEqual([WITHDRAWN_ERROR]);
+  k.values.stop();
+});

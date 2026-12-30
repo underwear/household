@@ -361,7 +361,10 @@ handed over from inside the daemon, deferred or detached. The daemon only shows 
   marker again right before.
 - `infra/service-units.ts` reads the user's and the system's service files and fails closed: a regular file that can't
   be read or is too big, a binary plist that doesn't convert (`plutil` over stdin, bounded), a folder that can't be
-  listed, or a scan past its limits is `unchecked`, which blocks install and restart. An absent folder is nothing.
+  listed, or a scan past its limits is `unchecked`, which blocks install and restart. An absent folder is nothing. A
+  root-only system plist (Tailscale's daemon ships one) blocks too, by design (v0.28 gate review): what launchd's user
+  domain or a process listing can tell doesn't establish that no system job runs Household, so the refusal names the
+  file and says why instead.
 - `infra/instance-lock.ts` `lockHolder`: who holds the lock by `holdInstanceLock`'s own rules (alive, this user's,
   this boot).
 
@@ -1775,8 +1778,17 @@ Code's client id and manual callback, measured on the pinned 2.1.354); `keeper.t
 expiry, 5 min after a failure shared across keepers of the activation, hourly once ended), one job per key's life, the
 first-look rule, the renewal through the store (lease, the exchange dispatched once, read-back into quarantine at once,
 `claude auth status` in the renewal's folder, promote or reject, the digest its own so a turned-off run's finishing
-holder needs no read) and the verification of a pending candidate (the pinned `VERIFY` command, the candidate handed in
-without its refresh token). New sign-ins keep the email as `ownerEmail` (`meta.legacyEmail` names v0.26's `email`:
+holder needs no read) and the verification of a pending candidate (the pinned `VERIFY` command: the image's `curl`
+asks `api.anthropic.com/api/oauth/profile`, the request Claude Code itself makes, for the candidate's access token, given
+by stdin as its header line, the refresh token never in the VM; curl writes the final status on a line of its own after
+the body, and `parseProfile` decides only on a clean 200: one JSON object with no key twice anywhere (`strictObject`),
+no top-level `error` or `type: "error"`, a top-level `organization.uuid`. The marker's organization promotes, another
+rejects; a redirect, an error, a duplicate or anything else ambiguous stays pending. Not `claude auth status` in a clean folder: the
+pinned 2.1.354 reads the organization from a `.claude.json` such a folder lacks, starts the profile fetch and exits
+before its answer, so through a proxy with any latency it never names one, QA v28rb H1; nor that folder seeded with the
+expected organization, which would echo it. A test holds that the harness image installs `curl`; after a change of the
+image, `bun scripts/claude-verify-probe.ts <image>` checks `VERIFY` in it offline, through a latency-adding proxy, and
+that Claude Code itself still asks that profile path). New sign-ins keep the email as `ownerEmail` (`meta.legacyEmail` names v0.26's `email`:
 shown, kept by renewals, never written by C0), so a downgrade's reminders never say it. Core's refusals of a sign-in VM
 pass through the flow's classification by identity (`PluginHost.coreRefusals`). The gateway binds a request on a stored
 key to the life it was first vetted under (`TokenOutlook.life`, asked again with it after a hold and before forwarding:

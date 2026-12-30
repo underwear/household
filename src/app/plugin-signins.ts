@@ -245,6 +245,7 @@ export class PluginSignins {
         try { values = def.facts.secrets({ [def.facts.canonical]: text }); } catch { values = []; }
         return values.includes(value) || text.includes(value);
       },
+      checking: (source: string, key: string) => { const life = this.lives.of(source, key); return life !== undefined && life.state !== "revoked" && life.withheld === "pending"; },
     };
   }
 

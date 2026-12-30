@@ -185,7 +185,11 @@ test("something else runs Household, or a file can't be told: never a second ser
     expect(m.asked).toEqual([]);
   }
   const unknown = machine({ services: { unchecked: ["/Library/LaunchDaemons/odd.plist"] } });
-  expect(await words(unknown.service.install())).toBe("/Library/LaunchDaemons/odd.plist can't be read here (no permission, too big, or not a well-formed service file), so Household can't tell whether it runs Household: nothing is done until it can (make it readable, or ask whoever set it up)");
+  expect(await words(unknown.service.install())).toBe("/Library/LaunchDaemons/odd.plist can't be read here (no permission, too big, or not a well-formed service file), so Household can't tell whether that service runs Household, and a Household under it would compete with this one: nothing is done until it can. To go on, make it readable (or ask whoever set it up), or run Household without its login service: `house start` yourself, or a service of your own (\"Managing it yourself\" under \"Updates and troubleshooting\" in the docs)");
+  // Several: named, all of them (v0.28 gate review: the file it couldn't read is always said).
+  const two = machine({ services: { unchecked: ["/Library/LaunchDaemons/a.plist", "/Library/LaunchDaemons/com.tailscale.tailscaled.plist"] } });
+  expect(await words(two.service.install())).toStartWith("/Library/LaunchDaemons/a.plist, /Library/LaunchDaemons/com.tailscale.tailscaled.plist can't be read here (no permission, too big, or not a well-formed service file), so Household can't tell whether those services run Household, and a Household under one of them would compete with this one: nothing is done until it can. To go on, make them readable");
+  expect(two.asked).toEqual([]);
   // QA280 M2: a file read whose command runs `house` some way not read: said so, never "can't be read".
   const unclear = machine({ services: { unclear: ["/Library/LaunchDaemons/odd.plist"] } });
   expect((await unclear.service.status()).unclear).toEqual(["/Library/LaunchDaemons/odd.plist"]);
